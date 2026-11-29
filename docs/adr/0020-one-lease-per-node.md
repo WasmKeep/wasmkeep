@@ -2162,21 +2162,57 @@ node's new live bodies, which are older than the fence held and so were
 kept by no read. Counting every read, the node's live body replaces the
 fence held, and it frees no record that names its instance.
 
-Why it is safe: what is judged is still only the body a read just
-returned, never the body kept. At the unpin, the rule before judged the
-body read whatever it was; the rule now judges it only when it is not
-older (`older_than`) than the body kept, the newest older body the
-process was served since its newest held. So it judges a subset of what
-the rule before judged, and afterwards it compares reads against a body
-never older than the one the rule before would have held. Its cost is
-liveness only: a body read after the unpin that is older than the one
-kept waits another window.
+**A stale fence dated close to the live body.** `older_than` ranks a named
+body below a created fence unless it is dated twice the skew after it, so
+that a predecessor's bodies stay older than the fence that ended them. A
+created fence deleted before its date breaks that premise: the node's
+next process starts over the absence, and its live bodies may be dated
+within that window after an earlier created fence of the same node. Kept
+by `older_than` alone, such a stale fence would displace the live body
+as the one to unpin onto, or, read after the unpin, be judged against it,
+and free the record that process holds (two delete-and-fence cycles on
+one node, then a window with no current read of it). So the table also
+uses a strict order (`refused_against`):
 
-What it does not close: a reader that read nothing of the node but the
-stale bodies (no heartbeat round, no listing, no judging read returning a
-current body) after the fence it holds was deleted. The node's live body
-is then known to no read, and the stale body is judged as before. Nodes
-of 0.10 and before keep the limit as described above.
+- To choose the body to unpin onto, a created fence and a named body
+  dated after it are each refused against the other; the named body is
+  kept.
+- Once an unpin chose the body held, and while the bodies held since are
+  named (the node's live process keeps writing newer ones), a created
+  fence dated before the named body held is refused, whatever
+  `older_than` says. A newer created fence held ends this.
+- A body held from current reads alone keeps `older_than`, so a fence
+  that an older command dated within the window before a body is judged
+  at once, as before. The strict order only refuses more; where the fence
+  is in fact the newer, the cost is one more unpin window.
+
+Why it is safe, as an argument: what is judged is still only the body a
+read just returned, never the body kept. At the unpin, the rule before
+judged the body read whatever it was; the rule now judges it only when it
+is not refused against the body kept, the newest older body (in the
+strict order) the process was served since its newest held. So it judges
+a subset of what the rule before judged, and afterwards it compares reads
+against a body never older than the one the rule before would have held.
+This argument needs the order to be consistent, which `older_than` is not
+quite: between two bodies of one instance, an ended (`fenced` or
+`released`) body is newer than any live one whatever their dates, so
+three bodies need not be ordered transitively, and "never older than"
+holds pairwise, not over a chain of replacements. Its cost is liveness
+only: a body read after the unpin that is refused against the one kept
+waits another window.
+
+What it narrows, not closes:
+
+- A reader that reads nothing of the node but stale bodies for a whole
+  window: after the fence it holds was deleted (no heartbeat round,
+  listing or judging read returning a current body), the stale body is
+  judged at the first unpin; and after an unpin, a stale body refused
+  then is the only one kept, so if no read returns a current body for a
+  second whole window, it is judged at the next one. The live process's
+  own bodies, read by any read, confirm the body held and stop both.
+- A reader's clock stepped forward shortens its unpin window by the step,
+  as before.
+- Nodes of 0.10 and before keep the limit as described above.
 
 ### A suspend
 
@@ -2210,10 +2246,15 @@ less a second and the skew (38 s at the defaults); below that the date
 stays.
 
 `cluster fence` already reads the fence's last-modified time after a
-confirmed create, and now warns whenever that shows its clock more than a
-second plus twice the skew behind (`operator_clock_behind_ms`): that the
-fence was moved to the bucket's time, or by how much it is dated less
-ahead than intended, and to set the clock right before fencing again.
+confirmed create, and now warns whenever that time is more than the skew
+after the clock read that dated the fence (`operator_clock_behind_ms`).
+The figure it gives, that time plus its second of resolution less the
+clock read, is an upper bound: it also counts the time the create took
+to land, so a slow create warns too, and the warning says "up to X s
+behind, or the create took that long". It says, from the result of the
+raise, whether the fence was moved to the bucket's time, already had a
+later date, or may be dated up to X s less ahead than intended; if the
+raise fails, the command fails with the warning in its error.
 
 Not detected, and documented only:
 
@@ -2235,8 +2276,15 @@ Not detected, and documented only:
   rule before) the stale fence replaces it and frees the record.
   `a_body_dated_ahead_holds_the_newest_for_a_window_only`: after a clock
   step back, the newest older body read before the step is kept.
+- `node_lease::tests::a_stale_fence_dated_just_before_a_live_body_is_refused_against_it`:
+  the same with the stale fence dated 98 s, the live body 99.5 s (so
+  `older_than` ranks the fence above it), in both orders of arrival: the
+  live body is kept, the stale fence is refused against it at the unpin
+  and on every read while current reads of the node come, and judged
+  only after a second whole window of stale reads alone (the limit kept);
+  with the rule before, it frees at the first unpin.
 - `node_lease::tests::a_create_is_given_up_by_the_wall_clock_after_a_suspend`
-  and `an_operator_clock_behind_is_detected_past_the_resolution_and_skew`.
+  and `an_operator_clock_behind_is_detected_past_the_skew`.
 - `cluster_cmd::fence_tests::a_clock_behind_the_bucket_is_reported` (the
   CLI): in step, nothing; 20 s behind, reported and left; an hour
   behind, reported and moved to the bucket's time.
@@ -2246,10 +2294,17 @@ Not detected, and documented only:
   `a_fence_deleted_before_its_date_unpins_onto_the_newest_older_body`
   asserts the mechanism on it: with the broken variant
   `StaleUnpinOntoRead` (the rule before) the run gives two owners and a
-  created fence held is replaced by an older created fence; with the
-  rule, the run holds and the same fence held is replaced by a named
-  body, never by an older created fence.
+  created fence held for one of the owners' nodes is replaced by an
+  older created fence (an event no seed of 0 to 199 shows); with the
+  rule, the run holds and the same fence of the same node is replaced by
+  a named body, never by an older created fence.
+- Elsewhere in that simulation, the heartbeat rounds, fence watch and
+  start check read through a client that never serves stale bodies, and
+  nothing calls `NewestReads::listed`: the stale reads are the record
+  clients' alone, so the fix of 62397 relies on current heartbeat reads.
+  `StalePeersHotOperator` serves the peers' reads stale too
+  (`stale_peer_reads_with_a_hot_operator_never_free_a_held_record`, the
+  correct rules only); it moves every seed's schedule, so the known
+  seeds above do not carry over to it.
 - The same simulation over the first 130,000 seeds (and the known seeds
-  first), the correct rules under the hot operator: no seed gives two
-  owners or one generation for two holds (2,828,166 leases deleted and
-  fenced, 38,451 acquisitions after a fence).
+  first), the correct rules under the hot operator: HOT_RESULT.

@@ -14,27 +14,34 @@ The text under a version's heading is its GitHub release text
 These entries belong to the release after 0.10.0: move them under a 0.11
 heading once 0.10.0 is tagged.
 
-- **A stale read no longer unpins a deleted created fence onto an older
-  one** ([ADR 0020, follow-ups for 0.11](docs/adr/0020-one-lease-per-node.md#amendment-of-2026-11-28-follow-ups-for-011)).
+- **A stale read is less likely to unpin a deleted created fence onto an
+  older one** ([ADR 0020, follow-ups for 0.11](docs/adr/0020-one-lease-per-node.md#amendment-of-2026-11-28-follow-ups-for-011)).
   When no read has confirmed the newest body a process holds for a node's
   lease for ttl plus grace, it is now replaced by the newest older body
   any read returned since (a judging read, a heartbeat round, a
-  listing), not by whichever body the read at that moment returned. This
-  closes, for processes of this version, the limit 0.10.0 documents for a
-  created fence deleted before its date under stale reads (two owners on
-  simulation seed 62397, which now holds and is no longer skipped).
-  Process-local, no format change; nodes of 0.10 and before keep the
-  limit.
+  listing), not by whichever body the read at that moment returned; and
+  after such an unpin, a created fence dated before the node's live body
+  held is refused. This narrows, for processes of this version, the
+  limit 0.10.0 documents for a created fence deleted before its date
+  under stale reads: two owners now need a reader that reads only stale
+  bodies of the node for a whole unpin window (or two, after an unpin),
+  with no current read of it. Simulation seed 62397, which gave two
+  owners, now holds and is no longer skipped. Process-local, no format
+  change; nodes of 0.10 and before keep the limit.
 - **`cluster fence` and `app delete` give a fence's create up by the wall
   clock too**: the bound also ends once this machine's clock passes it, so
-  a process resumed from a suspend past the fence's date does not keep the
-  create in flight (to within 100 ms of the resume).
-- **`cluster fence` warns about any clock behind the bucket's** by more
-  than a second plus twice the skew, after a create it confirmed: a clock
-  behind by X dates the fence X less ahead of its landing until it is
-  moved to the bucket's time, which happens only past 38 s at the
-  defaults. A create given up on, and `app delete`, are not checked; ADR
-  0020 documents both.
+  a process resumed from a suspend past the fence's date gives the create
+  up within 100 ms of the resume. A retry the client sends in those
+  100 ms still goes out, and a request already sent before the suspend is
+  not recalled.
+- **`cluster fence` warns about a clock behind the bucket's** after a
+  create it confirmed, when the fence's last-modified time is more than
+  the skew after the clock that dated it. The figure is an upper bound
+  ("up to X s behind, or the create took that long"). A clock behind by X
+  dates the fence X less ahead of its landing until it is moved to the
+  bucket's time, which happens only past 38 s at the defaults. A create
+  given up on, and `app delete`, are not checked; ADR 0020 documents
+  both.
 
 Upgrading from 0.9.x, one node at a time or with every node stopped, then
 `wasmkeep cluster upgrade finalize`: see

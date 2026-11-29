@@ -401,31 +401,46 @@ async fn date_by_bucket(
         .map_err(|e| anyhow::anyhow!("reading the fence back: {e:?}"))?
         .ok_or_else(|| anyhow::anyhow!("the fence vanished right after it was read"))?;
     let bucket_ms = bucket_time_ms(modified, lease);
+    // Moved forward only, never back: a reader that read the date may be
+    // served it again later.
+    let dated_ms = *written_at_ms;
+    let raised = if bucket_ms > dated_ms {
+        wasmkeep_cluster::node_lease::raise_created_fence(bucket, key, bucket_ms).await
+    } else {
+        Ok(false)
+    };
+    if raised == Ok(true) {
+        *written_at_ms = bucket_ms;
+    }
     let mut warning = None;
     // This run's create is dated ahead of this machine's clock on purpose
     // (`CREATED_FENCE_AHEAD_MS`): the clock is judged by the time it read.
     if created {
-        let read = written_at_ms.saturating_sub(CREATED_FENCE_AHEAD_MS);
+        let read = dated_ms.saturating_sub(CREATED_FENCE_AHEAD_MS);
         if let Some(behind) =
-            operator_clock_behind_ms(*written_at_ms, CREATED_FENCE_AHEAD_MS, modified, lease)
+            operator_clock_behind_ms(dated_ms, CREATED_FENCE_AHEAD_MS, modified, lease)
         {
             // A clock behind by X dates the fence X less ahead of its
             // landing (ADR 0020, amendments of 2026-11-28, an operator's
-            // clock behind); raised below only once that passes the date
-            // ahead.
-            let effect = if bucket_ms > *written_at_ms {
-                "the fence is moved to the bucket's time".to_owned()
-            } else {
-                format!(
-                    "the fence is dated {:.1} s less ahead than intended",
-                    behind as f64 / 1000.0
-                )
+            // clock behind); raised above only once that passes the date
+            // ahead. The figure is an upper bound: it counts the time the
+            // create took to land too.
+            let behind_s = behind as f64 / 1000.0;
+            let effect = match &raised {
+                Ok(true) => "the fence was moved to the bucket's time".to_owned(),
+                Ok(false) if bucket_ms > dated_ms => {
+                    "the fence has a later date already".to_owned()
+                }
+                Ok(false) => {
+                    format!("the fence may be dated up to {behind_s:.1} s less ahead than intended")
+                }
+                Err(e) => format!("moving the fence to the bucket's time failed ({e:?})"),
             };
             warning = Some(format!(
-                "this machine's clock is {:.1} s behind the bucket's; {effect} (a create that \
-                 is given up on and lands later is never checked): set this machine's clock \
-                 right before fencing again",
-                behind as f64 / 1000.0,
+                "this machine's clock is up to {behind_s:.1} s behind the bucket's, or the \
+                 create took that long to land; {effect} (a create that is given up on and \
+                 lands later is never checked): check this machine's clock before fencing \
+                 again",
             ));
         } else if read > bucket_ms {
             // Dated further ahead: the node's next process writes its first
@@ -438,14 +453,12 @@ async fn date_by_bucket(
             ));
         }
     }
-    // Moved forward only, never back: a reader that read the date may be
-    // served it again later.
-    if bucket_ms > *written_at_ms
-        && wasmkeep_cluster::node_lease::raise_created_fence(bucket, key, bucket_ms)
-            .await
-            .map_err(|e| anyhow::anyhow!("moving the fence to the bucket's time: {e:?}"))?
-    {
-        *written_at_ms = bucket_ms;
+    if let Err(e) = raised {
+        // The clock warning is kept with the error.
+        let warned = warning.map_or_else(String::new, |w| format!(" (warning: {w})"));
+        return Err(anyhow::anyhow!(
+            "moving the fence to the bucket's time: {e:?}{warned}"
+        ));
     }
     Ok(warning)
 }
@@ -593,7 +606,7 @@ mod fence_tests {
         let now = crate::status::now_ms();
         for (key, behind, warned, moved) in [
             ("nodes/a", 0, None, false),
-            ("nodes/b", 20_000, Some("dated 2"), false),
+            ("nodes/b", 20_000, Some("less ahead than intended"), false),
             (
                 "nodes/c",
                 3_600_000,
