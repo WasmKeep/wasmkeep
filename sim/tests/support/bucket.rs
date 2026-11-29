@@ -170,8 +170,9 @@ thread_local! {
 }
 
 /// The writes of `live X` over `fenced X` or `released X` the bucket
-/// applied since the last call, each as `key: was -> now`, taken. Every
-/// simulation that runs node leases asserts it empty.
+/// applied since the last call, each as `key: was -> now`, taken.
+/// `madsim_node_lease` asserts it empty in every variant but the one that
+/// breaks the start.
 pub(crate) fn take_revived() -> Vec<String> {
     REVIVED.with(|r| std::mem::take(&mut *r.borrow_mut()))
 }

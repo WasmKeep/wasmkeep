@@ -2219,8 +2219,11 @@ that starting node. Upgrading every node closes it.
 - The simulated start follows the server's: the first write is tried
   again while it gets no answer, the check is run again only after a
   failed condition, and a check that reads its own instance ended stops
-  the start; `run_node` then starts the process again under a new
-  instance.
+  the start (`LeaseNode::try_start`); `run_node` then starts the process
+  again under a new instance, as do the other simulations whose nodes
+  restart (`madsim_lease_removal`, `madsim_socket_home`, `madsim_expiry`,
+  `madsim_early_release`, `madsim_replication`, `madsim_alarm_index`: the
+  last three reach it within 2,000 seeds).
 - `StalePeersHotOperator` (the hot operator's stale reads, with the
   peers' reads stale too: heartbeat rounds, the fence watch and the start
   check) is a gate,
