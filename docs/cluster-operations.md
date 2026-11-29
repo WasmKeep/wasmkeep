@@ -373,9 +373,13 @@ release's upgrading page says which apply
   markers clean --app TENANT/APP --yes`, then `wasmkeep cluster verify`:
   `lease markers left: 0`, and the generation floor `markers none`
   ([removing them](#removing-the-per-actor-lease-markers)).
-- **Edges.** `cluster status` shows `REBALANCE` `paused (mixed versions)`
-  until the last node runs the new version, then `rebalancing`, then
-  `balanced`.
+- **Edges.** `cluster status` shows `REBALANCE` as `paused` until the
+  last node runs the new version, then `rebalancing`, then `balanced`.
+  The first reason that applies is shown: `<id> drains` or `<id> not
+  serving` while a node is drained or starting, `<id> stopped` for ten
+  minutes after a node stopped and is not live again (`cluster forget`
+  ends it for a node gone for good), and `mixed versions` once every
+  node serves with two minor versions live.
 - **Idle histories.** An actor released by a node that then restarted
   keeps its uncompacted history until it next writes and rests for a
   window ([history in the bucket](cluster.md#history-in-the-bucket)); nothing
@@ -448,7 +452,10 @@ before they saw it, so `balanced` can be stale), then until `cluster
 status` shows the app's `REBALANCE` as `balanced` (during an upgrade
 between minor versions, `paused (mixed versions)`: nothing moves until
 the last node runs the new version), for at most two minutes; then go on
-and note it. The pacing is per app on each node: two moves in flight and
+and note it. Before that, while the node is drained, stopped or
+starting, the word is `paused (<id> drains)`, `paused (<id> stopped)` or
+`paused (<id> not serving)`: wait for the node to serve rather than for
+these to clear. The pacing is per app on each node: two moves in flight and
 500 sockets closed a heartbeat period.
 
 ## Moving one actor

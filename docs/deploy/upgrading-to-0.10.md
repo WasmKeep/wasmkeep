@@ -211,8 +211,15 @@ wasmkeep cluster verify --bucket s3://wasmkeep-demo --app acme/shop             
   markers are `none` or kept, and counts markers left under `markers none`
   as redundant, not as a problem.
 
-The cleanup is not needed for the cluster to work: it removes the
-leftover objects and the read. See
+**The cleanup is not needed to run 0.10**: it removes the leftover
+objects and the read. **It is needed before the upgrade to 0.11**: run
+it once the app's floor is 0.10, and before any node of the app moves
+to 0.11. 0.11 is planned to drop the marker's read, and a 0.11 node then
+refuses an app whose generation floor does not say `markers none`, with
+the cleanup command in its message; the exact check is settled in
+0.11's own rules
+([ADR 0045, section 6](../adr/0045-the-generation-floor-of-a-restored-app.md#6-what-010-keeps-and-011-drops)).
+See
 [removing the per-actor lease markers](../cluster-operations.md#removing-the-per-actor-lease-markers).
 
 ## Released node leases are removed
