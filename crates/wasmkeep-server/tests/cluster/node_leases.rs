@@ -1035,6 +1035,9 @@ async fn a_node_whose_lease_writes_fail_hands_its_actor_over_once_its_lease_ran_
     panic!("the lease task saw the lapse first three times: the case was never exercised");
 }
 
+/// What [`Behind`] writes over a body that landed: made from that body.
+type Replace = fn(&[u8]) -> Vec<u8>;
+
 /// A bucket whose reads of one key answer, while armed, with an older body
 /// of it: a replica behind the write the bucket acknowledged (or a read
 /// that lands late). Every other request goes to the shared bucket.
@@ -1053,7 +1056,7 @@ struct Behind {
     /// The next write to `key` lands, is replaced at once by what this
     /// makes of its body (a peer's fence of it, a twin's body), and its
     /// reply is lost.
-    replace_next_put: std::sync::Mutex<Option<fn(&[u8]) -> Vec<u8>>>,
+    replace_next_put: std::sync::Mutex<Option<Replace>>,
     /// Every body that landed on `key`, in order.
     landed: std::sync::Mutex<Vec<Vec<u8>>>,
 }
@@ -1437,7 +1440,7 @@ fn landed_states(behind: &Behind) -> (Vec<Vec<u8>>, Vec<(String, String)>) {
 async fn start_over_a_replaced_first_write(
     shared: &Arc<dyn ObjectStore>,
     behind: &Arc<Behind>,
-    replace: fn(&[u8]) -> Vec<u8>,
+    replace: Replace,
     verdict: &str,
 ) -> (Vec<Vec<u8>>, Vec<(String, String)>) {
     use object_store::ObjectStoreExt as _;
