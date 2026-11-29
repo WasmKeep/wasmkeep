@@ -104,11 +104,12 @@ pub struct Breaks {
     /// object like any other: read twice unchanged, its first write
     /// replaces it, and the removal's delete then removes that lease.
     pub start_over_mark: bool,
-    /// The start as it was before ADR 0020's amendment of 2026-11-29: a
-    /// first write that gets no answer goes back to the start check (the
-    /// server's is tried again), and the check takes a fence or release of
-    /// this process's own instance for a stopped predecessor's, so the
-    /// instance writes `live` over its own end.
+    /// The server's start as it was before ADR 0020's amendment of
+    /// 2026-11-29: a first write that got no answer is still tried again,
+    /// but a later try whose condition failed goes back to the start check,
+    /// and the check takes a fence of this process's own instance for a
+    /// stopped predecessor's, so the instance can write `live` after its
+    /// own end.
     pub start_over_own_end: bool,
 }
 
@@ -260,15 +261,16 @@ impl<B: Bucket, C: Clock + Copy> LeaseNode<B, C> {
     /// fence or release naming the instance first read ends the wait once
     /// its `written_at` is that old), then the first write, conditioned on
     /// the version read last, tried again while it gets no answer. A first
-    /// write whose condition failed goes back to the check. Returns the
-    /// workload's side and the lease task, to spawn.
+    /// write whose condition failed on its first try goes back to the
+    /// check. Returns the workload's side and the lease task, to spawn.
     ///
-    /// `None`: the start stopped, because a read of the check found a
-    /// fence or a release naming `instance` (its first write landed
-    /// unanswered and was ended before it was confirmed, ADR 0020,
-    /// amendment of 2026-11-29). The instance never writes `live` again:
-    /// the caller starts the process again under a new one, as the
-    /// server's supervisor does.
+    /// `None`: the start stopped (ADR 0020, amendment of 2026-11-29),
+    /// because a try of the first write whose condition failed came after
+    /// one that got no answer (which may have landed and been fenced or
+    /// replaced since), or because a read of the check found a fence naming
+    /// `instance` (a backstop). The instance never writes `live` again: the
+    /// caller starts the process again under a new one, as the server's
+    /// supervisor does.
     pub async fn try_start(
         setup: NodeSetup,
         instance: &str,
@@ -304,15 +306,21 @@ impl<B: Bucket, C: Clock + Copy> LeaseNode<B, C> {
                 }
                 Checked::OwnEnded => return None,
             };
+            let mut unanswered = false;
             let written = loop {
                 match lease.start(expected.as_ref()).await {
                     Ok(()) => break true,
                     // No answer: it may have landed. Tried again; a try
                     // after it landed fails its condition, and the re-read
                     // adopts it if it is still this process's `live` body.
-                    Err(NodeLeaseError::Unavailable(_)) if !before => {
+                    Err(NodeLeaseError::Unavailable(_)) => {
+                        unanswered = true;
                         env.sleep_ms(spacing).await;
                     }
+                    // After a try that got no answer: that one may have
+                    // landed and been fenced or replaced since. The start
+                    // stops.
+                    Err(_) if unanswered && !before => return None,
                     Err(_) => break false,
                 }
             };
@@ -999,19 +1007,20 @@ enum Checked {
     Write(Option<Version>),
     /// A removal's mark stayed past the bound: this start stops.
     MarkStayed,
-    /// A read found a fence or a release naming this process's own
-    /// instance: this start stops, and the instance never writes `live`.
+    /// A read found a fence naming this process's own instance: this
+    /// start stops, and the instance never writes `live`.
     OwnEnded,
 }
 
-/// Whether `read` is a fence or a release naming `own` (`None`: the rule
-/// before, never).
+/// Whether `read` is a fence naming `own` (`None`: the rule before,
+/// never). Only this process writes `released` under its instance, after
+/// its start.
 fn own_ended<E>(read: &Result<Option<(Vec<u8>, Version)>, E>, own: Option<&str>) -> bool {
     let Some(own) = own else {
         return false;
     };
     matches!(read, Ok(Some((body, _))) if NodeLeaseObject::decode(body)
-        .is_some_and(|o| o.state != NodeState::Live && o.instance.as_deref() == Some(own)))
+        .is_some_and(|o| o.state == NodeState::Fenced && o.instance.as_deref() == Some(own)))
 }
 
 /// Whether a read found a removal's mark.

@@ -21,12 +21,16 @@ The text under a version's heading is its GitHub release text
   the node as fenced for as long as its process lived: they routed
   nothing to it and would not fence it if it died. Under stale reads of
   `nodes/` (outside the supported bucket contract) a peer could free a
-  record the node held, and the actor had two owners. The start check now
-  stops the start when it reads a fence or a release of its own process,
-  and `wasmkeep serve` exits with "this node was fenced: ..."; the next
-  process starts under a new instance. The systemd unit of the deployment
-  guides (`Restart=on-failure`) restarts it; `serve --node-file` starts the
-  app's runtime again in place. Present in 0.9.x and 0.10.0; nodes of 0.10.0 and
+  record the node held, and the actor had two owners. A first write whose
+  condition fails after a try that got no answer now stops the start, and
+  so does a start check that reads a fence of its own process; `wasmkeep
+  serve` exits (for example with "this node was fenced: ..."), and the
+  next process starts under a new instance. The systemd unit of the
+  deployment guides (`Restart=on-failure`) restarts it; `serve
+  --node-file` starts the app's runtime again in place; a node run with no
+  supervisor stays down until started again. Still open, outside
+  supported operation: a fenced lease deleted out of band before the
+  unanswered create lands. Present in 0.9.x and 0.10.0; nodes of 0.10.0 and
   before beside 0.10.1 ones keep the old start until upgraded.
 
 Upgrading from 0.9.x, one node at a time or with every node stopped, then

@@ -1050,10 +1050,10 @@ struct Behind {
     /// Written over `key` just before the next write to it lands, so that
     /// write's condition fails: another writer got there first.
     before_next_put: std::sync::Mutex<Option<Vec<u8>>>,
-    /// The next write to `key` lands, is replaced at once by a fence of
-    /// the same instance and date (a peer's, once it is stale), and its
+    /// The next write to `key` lands, is replaced at once by what this
+    /// makes of its body (a peer's fence of it, a twin's body), and its
     /// reply is lost.
-    fence_next_put: AtomicBool,
+    replace_next_put: std::sync::Mutex<Option<fn(&[u8]) -> Vec<u8>>>,
     /// Every body that landed on `key`, in order.
     landed: std::sync::Mutex<Vec<Vec<u8>>>,
 }
@@ -1067,7 +1067,7 @@ impl Behind {
             armed: AtomicBool::new(false),
             served: AtomicUsize::new(0),
             before_next_put: std::sync::Mutex::new(None),
-            fence_next_put: AtomicBool::new(false),
+            replace_next_put: std::sync::Mutex::new(None),
             landed: std::sync::Mutex::new(Vec::new()),
         })
     }
@@ -1116,12 +1116,12 @@ impl ObjectStore for Behind {
         let body = bytes::Bytes::from(payload.clone()).to_vec();
         let put = self.inner.put_opts(location, payload, opts).await?;
         self.landed.lock().unwrap().push(body.clone());
-        if self.fence_next_put.swap(false, Ordering::SeqCst) {
+        let replace = self.replace_next_put.lock().unwrap().take();
+        if let Some(replace) = replace {
             use object_store::ObjectStoreExt as _;
-            let (instance, at) = node_lease_writer(&body);
-            let fenced = node_lease_as(&body, "fenced", &instance, at);
-            self.inner.put(location, fenced.clone().into()).await?;
-            self.landed.lock().unwrap().push(fenced);
+            let over = replace(&body);
+            self.inner.put(location, over.clone().into()).await?;
+            self.landed.lock().unwrap().push(over);
             return Err(object_store::Error::Generic {
                 store: "Behind",
                 source: "the reply was lost".into(),
@@ -1415,36 +1415,10 @@ async fn a_twin_is_found_after_a_restart_whatever_its_body() {
     }
 }
 
-/// A first lease write that lands, is fenced before this process confirms
-/// it (a peer's fence once it is ttl plus grace old, or an operator's),
-/// and whose reply is lost: the start check that follows reads a fence of
-/// this process's own instance. The start stops with the fenced verdict,
-/// and that instance never writes `live` over its fence (ADR 0020,
-/// amendment of 2026-11-29). The next process, under a new instance,
-/// replaces the fence as a stopped predecessor's and starts.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_first_write_fenced_before_its_reply_stops_the_start() {
-    use object_store::ObjectStoreExt as _;
-    let shared: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-    let behind = Behind::over(&shared, "nodes/a");
-    behind.fence_next_put.store(true, Ordering::SeqCst);
-    let seen: Arc<dyn ObjectStore> = behind.clone();
-    let dir = tempfile::tempdir().unwrap();
-    let a = node("a", dir.path(), &seen, Duration::from_secs(30)).await;
-    let checked = tokio::time::timeout(Duration::from_secs(60), a.service.node_id_checked())
-        .await
-        .expect("the start neither stopped nor went on");
-    let why = checked.expect_err("the start went on over its own fence");
-    assert!(
-        why.starts_with("this node was fenced: ")
-            && why.contains("first lease write")
-            && why.contains("node a"),
-        "{why}"
-    );
-    // Some time for a write the start might still send.
-    settle().await;
+/// The states and instances of the bodies that landed on `behind`'s key.
+fn landed_states(behind: &Behind) -> (Vec<Vec<u8>>, Vec<(String, String)>) {
     let landed = behind.landed.lock().unwrap().clone();
-    let states: Vec<(String, String)> = landed
+    let states = landed
         .iter()
         .map(|b| {
             let text = String::from_utf8_lossy(b);
@@ -1452,9 +1426,38 @@ async fn a_first_write_fenced_before_its_reply_stops_the_start() {
             (w.next().unwrap().to_owned(), w.next().unwrap().to_owned())
         })
         .collect();
+    (landed, states)
+}
+
+/// Starts node `a` over `behind`, whose next write to `nodes/a` lands, is
+/// replaced by `replace` of its body and loses its reply. The start must
+/// stop with a verdict starting with `verdict`, naming the unanswered
+/// first write, and nothing more may land on the key: returns the bodies
+/// that did (the first write and its replacement).
+async fn start_over_a_replaced_first_write(
+    shared: &Arc<dyn ObjectStore>,
+    behind: &Arc<Behind>,
+    replace: fn(&[u8]) -> Vec<u8>,
+    verdict: &str,
+) -> (Vec<Vec<u8>>, Vec<(String, String)>) {
+    use object_store::ObjectStoreExt as _;
+    *behind.replace_next_put.lock().unwrap() = Some(replace);
+    let seen: Arc<dyn ObjectStore> = behind.clone();
+    let dir = tempfile::tempdir().unwrap();
+    let a = node("a", dir.path(), &seen, Duration::from_secs(30)).await;
+    let checked = tokio::time::timeout(Duration::from_secs(60), a.service.node_id_checked())
+        .await
+        .expect("the start neither stopped nor went on");
+    let why = checked.expect_err("the start went on after its unanswered write was replaced");
+    assert!(
+        why.starts_with(verdict) && why.contains("got no answer") && why.contains("node a"),
+        "{why}"
+    );
+    // Some time for a write the start might still send.
+    settle().await;
+    let (landed, states) = landed_states(behind);
     assert_eq!(states.len(), 2, "{states:?}");
     assert_eq!(states[0].0, "live");
-    assert_eq!(states[1], ("fenced".to_owned(), states[0].1.clone()));
     let stored = shared
         .get(&object_store::path::Path::from("nodes/a"))
         .await
@@ -1465,10 +1468,33 @@ async fn a_first_write_fenced_before_its_reply_stops_the_start() {
     assert_eq!(
         stored.as_ref(),
         landed[1].as_slice(),
-        "the fence was overwritten"
+        "the replacement was overwritten"
     );
     stop_listening(a).await;
+    (landed, states)
+}
+
+/// A first lease write that lands, is fenced before this process confirms
+/// it (a peer's fence once it is ttl plus grace old, or an operator's),
+/// and whose reply is lost: the retry's condition fails, and the start
+/// stops with the fenced verdict instead of going back to the start check,
+/// which would have taken the fence for a stopped predecessor's (#354).
+/// That instance never writes `live` over its fence (ADR 0020, amendment
+/// of 2026-11-29). The next process, under a new instance, replaces the
+/// fence as a stopped predecessor's and starts.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_first_write_fenced_before_its_reply_stops_the_start() {
+    let shared: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let behind = Behind::over(&shared, "nodes/a");
+    let fence = |body: &[u8]| {
+        let (instance, at) = node_lease_writer(body);
+        node_lease_as(body, "fenced", &instance, at)
+    };
+    let (_, states) =
+        start_over_a_replaced_first_write(&shared, &behind, fence, "this node was fenced: ").await;
+    assert_eq!(states[1], ("fenced".to_owned(), states[0].1.clone()));
     // What a supervisor does next: a new process, a new instance.
+    let seen: Arc<dyn ObjectStore> = behind.clone();
     let dir = tempfile::tempdir().unwrap();
     let again = node("a", dir.path(), &seen, Duration::from_secs(30)).await;
     tokio::time::timeout(Duration::from_secs(60), again.service.node_id_checked())
@@ -1479,4 +1505,28 @@ async fn a_first_write_fenced_before_its_reply_stops_the_start() {
     let (instance, _) = node_lease_writer(landed.last().unwrap());
     assert_ne!(instance, states[0].1, "the next process kept the instance");
     stop_listening(again).await;
+}
+
+/// The same, with the unanswered first write replaced by another process
+/// on this node id: the retry's condition fails on that body, and the
+/// start stops as for a twin. Going back to the start check would let this
+/// instance write `live` again once that body stops changing, after its
+/// first write may have been fenced in between (ADR 0020, amendment of
+/// 2026-11-29).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_first_write_replaced_before_its_reply_stops_the_start() {
+    let shared: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let behind = Behind::over(&shared, "nodes/a");
+    let twin = |body: &[u8]| {
+        let (_, at) = node_lease_writer(body);
+        node_lease_as(body, "live", "feedface", at + 1)
+    };
+    let (_, states) = start_over_a_replaced_first_write(
+        &shared,
+        &behind,
+        twin,
+        "another process runs with this node id: ",
+    )
+    .await;
+    assert_eq!(states[1], ("live".to_owned(), "feedface".to_owned()));
 }

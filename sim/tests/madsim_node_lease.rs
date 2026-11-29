@@ -208,10 +208,11 @@ enum Variant {
     /// amendment of 2026-11-28): a create that lands late, over a later
     /// absence, frees the records of a process that started meanwhile.
     StaleFenceDatedNow,
-    /// The start as before ADR 0020's amendment of 2026-11-29: a first
-    /// write without an answer goes back to the start check, which takes a
-    /// fence or release of the process's own instance for a stopped
-    /// predecessor's, so the instance writes `live` over its own end.
+    /// The server's start as before ADR 0020's amendment of 2026-11-29:
+    /// a first write without an answer is tried again, but a failed
+    /// condition after it goes back to the start check, which takes a
+    /// fence of the process's own instance for a stopped predecessor's, so
+    /// the instance can write `live` after its own end.
     StartOverOwnEnd,
     /// The correct rules, with rebalance moves and cold takes (ADR 0040,
     /// section 14).
@@ -1079,9 +1080,9 @@ async fn run_node(
 }
 
 struct Outcome {
-    /// Writes of `live X` the bucket applied over `fenced X` or
-    /// `released X` ([`bucket::take_revived`]).
-    revived: Vec<String>,
+    /// Writes of `live X` the bucket applied after a `fenced X` or
+    /// `released X` under the same key ([`bucket::take_revived`]).
+    revived: bucket::Revived,
     /// Starts that stopped over a fence or release of their own instance.
     own_ended: u64,
     twin_acquired: u64,
@@ -1320,11 +1321,14 @@ fn simulate_with(seed: u64, variant: Variant, duration: Duration, scenario: bool
     let fences = take_fences();
     let revived = bucket::take_revived();
     // In every variant but the one that breaks it: no instance is written
-    // `live` over its own fence or release (ADR 0020, amendment of
-    // 2026-11-29).
+    // `live` after its own fence or release while that end stays, through
+    // other writes or not (ADR 0020, amendment of 2026-11-29). After a
+    // delete of the key is the documented limit: the operator here deletes
+    // leases out of band.
     assert!(
-        variant == Variant::StartOverOwnEnd || revived.is_empty(),
-        "seed {seed} ({variant:?}): an instance written live over its own end: {revived:?}"
+        variant == Variant::StartOverOwnEnd || revived.over_end.is_empty(),
+        "seed {seed} ({variant:?}): an instance written live after its own end: {:?}",
+        revived.over_end
     );
     let s = out.lock().unwrap();
     Outcome {
@@ -1460,15 +1464,18 @@ fn each_broken_variant_is_caught() {
     }
 }
 
-/// The start as before ADR 0020's amendment of 2026-11-29
-/// (`StartOverOwnEnd`) writes `live` over a fence of its own instance on
-/// some seed, which the bucket's invariant counts; the server's start
-/// (every other variant, where the invariant is asserted) never does.
+/// The server's start as before ADR 0020's amendment of 2026-11-29
+/// (`StartOverOwnEnd`: unanswered first writes still tried again, but a
+/// failed condition after one goes back to the check, which takes its own
+/// fence for a predecessor's) writes `live` after its own end on some
+/// seed, which the bucket's invariant counts; the start of every other
+/// variant, where the invariant is asserted, never does.
 #[test]
 fn a_start_over_its_own_end_is_caught() {
     let caught = (0..seeds().max(200)).find(|&seed| {
         !simulate(seed, Variant::StartOverOwnEnd, Duration::from_secs(30))
             .revived
+            .over_end
             .is_empty()
     });
     eprintln!("StartOverOwnEnd: caught by {caught:?}");

@@ -35,7 +35,7 @@ at the start of `serve`'s exit line, followed there by the details:
 | Reason | What it found |
 | --- | --- |
 | `another process runs with this node id` | another process writes this node id |
-| `this node was fenced` | a peer fenced its lease after it stopped renewing, or an operator ran `wasmkeep cluster fence`; at start, a first lease write that landed without an answer and was fenced before the node confirmed it |
+| `this node was fenced` | a peer fenced its lease after it stopped renewing, or an operator ran `wasmkeep cluster fence`; at start, a first lease write that got no answer and was fenced before the node confirmed it |
 | `this node's lease was released by another process` | another process stopped cleanly under this id |
 | `this node's lease object was deleted` | its `nodes/<id>` object was removed |
 | `an older version of WasmKeep runs with this node id` | a heartbeat in the format from before node leases under this id |

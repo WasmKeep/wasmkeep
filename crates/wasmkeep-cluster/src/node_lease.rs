@@ -355,10 +355,12 @@ pub fn frees(
 ///
 /// - The same instance: a `fenced` or `released` body is newer than any
 ///   `live` one, whatever their dates (that instance never writes `live`
-///   after its fence or release: the start check stops a start that reads
-///   one of its own instance, [ADR 0020] amendment of 2026-11-29; and its
-///   own clock may have stepped back before them); otherwise the earlier
-///   date is older.
+///   after its fence or release, which the start guarantees while that end
+///   stays under the key, [ADR 0020] amendment of 2026-11-29: not after a
+///   fenced lease deleted out of band before the instance's unanswered
+///   create lands, nor for nodes of 0.10.0 and before; and its own clock
+///   may have stepped back before them); otherwise the earlier date is
+///   older.
 /// - A fence an operator created over a deleted object (`fenced`, no
 ///   instance) and a body of a named instance: the body is older if dated
 ///   less than `window_ms` after the fence, newer otherwise; `window_ms`

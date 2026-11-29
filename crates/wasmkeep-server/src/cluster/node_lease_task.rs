@@ -243,13 +243,13 @@ impl Cluster {
     /// write that fails its condition goes back to the start check (ADR
     /// 0020, section 1): a peer may have fenced a stopped predecessor
     /// meanwhile, or a twin started. It keeps this process's instance, so
-    /// that check stops the start if it reads a fence or a release of
-    /// that instance (an earlier try of this write landed without an
-    /// answer and was ended before this process confirmed it): an instance
-    /// never writes `live` after its own end (ADR 0020, amendment of
-    /// 2026-11-29), and `wasmkeep serve` exits, for a new process with a
-    /// new instance. `false` if this node must not run (the verdict is
-    /// published).
+    /// a first write whose condition failed after a try that got no answer
+    /// stops the start (that try may have landed and been fenced or
+    /// replaced since), and so does a check that reads a fence of that
+    /// instance: an instance never writes `live` after its own end while
+    /// its fence stays (ADR 0020, amendment of 2026-11-29), and `wasmkeep
+    /// serve` exits, for a new process with a new instance. `false` if
+    /// this node must not run (the verdict is published).
     async fn start_node_lease(
         &self,
         lease: &mut NodeLease<ObjectStoreBucket, SystemClock>,
@@ -314,8 +314,26 @@ impl Cluster {
                     return false;
                 }
             };
-            if self.first_write(lease, expected.as_ref()).await.is_ok() {
-                return true;
+            match self.first_write(lease, expected.as_ref()).await {
+                Ok(()) => return true,
+                Err(None) => {}
+                // A try that got no answer may have landed, and the object
+                // changed after it: this instance never writes its lease
+                // again (ADR 0020, amendment of 2026-11-29).
+                Err(Some(cause)) => {
+                    let verdict = Stopped::of(cause).identity(&format!(
+                        "node {}'s first lease write got no answer, and a later try found the \
+                         object changed: the unanswered write may have landed and been replaced \
+                         since, so this instance never writes its lease again: start the node \
+                         again (the next process has an instance of its own)",
+                        self.node_id
+                    ));
+                    if let Identity::Taken(_, why) = &verdict {
+                        tracing::error!("{why}");
+                    }
+                    self.identity.send_replace(verdict);
+                    return false;
+                }
             }
             tracing::warn!(
                 "this node's first lease write found the object changed; checking the node id again"
@@ -330,12 +348,16 @@ impl Cluster {
 
     /// The first `live` write after the start check, retried while the
     /// bucket does not answer. `Err` if its condition failed and the re-read
-    /// did not show this process's own write.
+    /// did not show this process's own write: `Err(None)` on the first try
+    /// (the start check runs again), `Err(Some(cause))` after a try that got
+    /// no answer, which may have landed and been ended or replaced since
+    /// (the start stops).
     async fn first_write(
         &self,
         lease: &mut NodeLease<ObjectStoreBucket, SystemClock>,
         expected: Option<&Version>,
-    ) -> Result<(), ()> {
+    ) -> Result<(), Option<wasmkeep_cluster::node_lease::LostCause>> {
+        let mut unanswered = false;
         loop {
             lease.set_payload(self.membership.lease_payload());
             // Bounded as a renewal: a first write slower than that leaves
@@ -346,12 +368,16 @@ impl Cluster {
                     self.node_lease_written(lease);
                     return Ok(());
                 }
-                Ok(Err(NodeLeaseError::Lost(_))) => return Err(()),
+                Ok(Err(NodeLeaseError::Lost(cause))) => {
+                    return Err(unanswered.then_some(cause));
+                }
                 Ok(Err(NodeLeaseError::Unavailable(e))) => {
+                    unanswered = true;
                     crate::metrics::inc(&crate::metrics::METRICS.node_lease_failures);
                     tracing::warn!(error = %e, "writing the node lease failed; retrying before starting");
                 }
                 Err(_) => {
+                    unanswered = true;
                     crate::metrics::inc(&crate::metrics::METRICS.node_lease_failures);
                     tracing::warn!("writing the node lease timed out; retrying before starting");
                 }

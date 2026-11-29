@@ -832,10 +832,12 @@ impl Cluster {
     /// stopped, and this one goes on. Failed reads are retried and never
     /// count as unchanged; nothing is claimed meanwhile.
     ///
-    /// Any read, the first or a later one, that shows a fence or a release
-    /// naming this process's own instance stops the start, with that
-    /// verdict ([`own_end`]): an instance never writes `live` after its own
-    /// end (ADR 0020, amendment of 2026-11-29).
+    /// Any read, the first or a later one, that shows a fence naming this
+    /// process's own instance stops the start, with the fenced verdict
+    /// ([`own_end`]): an instance never writes `live` after its own fence
+    /// (ADR 0020, amendment of 2026-11-29). A backstop: the first write
+    /// already stops the start when its condition fails after a try that
+    /// got no answer, the one way such a fence comes about.
     async fn check_identity_once(
         &self,
         met_removal: bool,
@@ -1080,28 +1082,25 @@ impl Cluster {
 }
 
 /// The verdict that stops a start whose check read `found`, if it is a
-/// fence or a release naming this process's own instance (`own`): a first
-/// lease write of this process landed without an answer and was ended (a
-/// peer's fence once it was ttl plus grace old, an operator's `cluster
-/// fence`) before this process confirmed it. That instance never writes
-/// `live` again: peers that read the end rank every later `live` body of
-/// it as older (ADR 0020, amendment of 2026-11-29). The process exits; the
-/// next one, under an instance of its own, replaces the end as a stopped
-/// predecessor's.
+/// fence naming this process's own instance (`own`): a first lease write
+/// of this process landed without an answer and was fenced (a peer's
+/// fence once it was ttl plus grace old, an operator's `cluster fence`)
+/// before this process confirmed it. That instance never writes `live`
+/// again: peers that read the fence rank every later `live` body of it as
+/// older (ADR 0020, amendment of 2026-11-29). The process exits; the next
+/// one, under an instance of its own, replaces the fence as a stopped
+/// predecessor's. A `released` body of this instance is not looked for:
+/// only this process writes one, after its start.
 fn own_end(node: &str, own: Option<&str>, found: &Option<(Vec<u8>, Version)>) -> Option<Identity> {
     let own = own?;
     let (body, _) = found.as_ref()?;
     let o = NodeLeaseObject::decode(body)?;
-    if o.state == NodeState::Live || o.instance.as_deref() != Some(own) {
+    if o.state != NodeState::Fenced || o.instance.as_deref() != Some(own) {
         return None;
     }
-    let (verdict, ended) = match o.state {
-        NodeState::Fenced => (Stopped::Fenced, "fenced"),
-        _ => (Stopped::Released, "released"),
-    };
-    Some(verdict.identity(&format!(
+    Some(Stopped::Fenced.identity(&format!(
         "node {node}'s first lease write, under this process's instance {own}, landed without an \
-         answer and was {ended} before this process confirmed it; this instance never writes \
+         answer and was fenced before this process confirmed it; this instance never writes \
          its lease again: start the node again (the next process has an instance of its own)"
     )))
 }
@@ -1110,8 +1109,8 @@ fn own_end(node: &str, own: Option<&str>, found: &Option<(Vec<u8>, Version)>) ->
 mod tests {
     use super::*;
 
-    /// A fence or a release naming this process's instance stops the
-    /// start, with that verdict; one naming another instance, a live
+    /// A fence naming this process's instance stops the start, with the
+    /// fenced verdict; one naming another instance, a live or released
     /// body of this one, an operator's fence with no instance and no
     /// object do not.
     #[test]
@@ -1140,10 +1139,7 @@ mod tests {
             stopped(body(NodeState::Fenced, Some("me"))),
             Some(Stopped::Fenced)
         );
-        assert_eq!(
-            stopped(body(NodeState::Released, Some("me"))),
-            Some(Stopped::Released)
-        );
+        assert_eq!(stopped(body(NodeState::Released, Some("me"))), None);
         assert_eq!(stopped(body(NodeState::Live, Some("me"))), None);
         assert_eq!(stopped(body(NodeState::Fenced, Some("other"))), None);
         assert_eq!(stopped(body(NodeState::Released, Some("other"))), None);

@@ -84,15 +84,18 @@
   reader changes. A fence deleted before its date is a new, narrower
   limit under stale reads. See "Amendment of 2026-11-28: a created fence dated
   ahead" at the end.
-- Amended 2026-11-29 (0.10.1): a start never writes `live` over an end
+- Amended 2026-11-29 (0.10.1): a start never writes `live` after a fence
   of its own instance. A first write that landed without an answer and
-  was fenced (or released) before the process confirmed it sent the start
-  check back over that fence under the same instance, and the process
-  wrote `live` over it, which every reader assumes never happens (#354).
-  The start check now stops the start when it reads a fence or a release
-  naming its own instance, and `wasmkeep serve` exits; the next process
-  has a new instance. No reader changes. See "Amendment of 2026-11-29: an
-  instance is never live after its own end" at the end.
+  was fenced before the process confirmed it sent the start check back
+  over that fence under the same instance, and the process wrote `live`
+  over it, which every reader assumes never happens (#354). A first write
+  whose condition fails after a try that got no answer now stops the
+  start, and so does a start check that reads a fence of its own
+  instance; `wasmkeep serve` exits, and the next process has a new
+  instance. No reader changes. One case stays open, outside supported
+  operation: the fence deleted out of band, then the unanswered create
+  landing over the absence. See "Amendment of 2026-11-29: an instance is
+  never live after its own end" at the end.
 - Amended by [ADR 0034](0034-batched-plain-writes.md) (proposed 2026-11-15; if accepted): a hold of a batched actor ends only through a barrier, dropped at once (lapse, lost lease, failure) or flushed first (hibernation, park, drain, move, clean stop); a clean stop flushes within its limit and counts what it drops (this record's sections 3 and 4; that record's sections 6 and 10).
 - Date: 2026-11-07
 - Milestone: [M3](../../ROADMAP.md#m3-first-public-release)
@@ -1297,8 +1300,10 @@ would leave the actors of a restarted node unfreeable.
   a record. It only moves forward. Of two bodies of the same instance, a
   `fenced` or `released` one is newer than any `live` one, whatever their
   dates: that instance never writes `live` after its end (the start
-  check guarantees it from 0.10.1, amendment of 2026-11-29; nodes of
-  0.10.0 and before can break it), and its clock
+  guarantees it from 0.10.1 while the end stays under the key, amendment
+  of 2026-11-29; nodes of 0.10.0 and before can break it, and so can a
+  fenced lease deleted out of band before the instance's unanswered
+  create lands), and its clock
   may have stepped back before it (a fence or a release keeps the
   `written_at` of the last `live` write). A fence an operator created
   over a deleted object (`fenced`, no instance) is newer than a body of a
@@ -2171,12 +2176,22 @@ anything, is judged, and frees the record the node holds.
 
 ### The rule
 
-- Any read of the start check, the first or a later one, that shows a
-  `fenced` or `released` body naming this process's own instance stops
-  the start, with the verdict that body gives ("this node was fenced", or
-  "this node's lease was released by another process"), and a reason that
-  says the first write landed without an answer and was ended before the
-  process confirmed it. The instance writes nothing more.
+- **The first write.** It is tried again while it gets no answer, as
+  before. A try whose condition fails after one that got no answer stops
+  the start, whatever the re-read found (a fence of this instance, a
+  twin's or a successor's body, an absent object): the unanswered try may
+  have landed, and been fenced or replaced since. The verdict is the one
+  that body gives ("this node was fenced", "another process runs with
+  this node id", ...), with a reason saying the first write got no answer
+  and a later try found the object changed. A first write whose condition
+  fails on its first try still goes back to the start check (a peer
+  fenced a stopped predecessor meanwhile, or a twin started), since
+  nothing of this instance can have landed.
+- **The start check**, as a backstop: any of its reads, the first or a
+  later one, that shows a `fenced` body naming this process's own
+  instance stops the start with the fenced verdict. A `released` body of
+  this instance is not looked for: only this process writes one, after
+  its start.
 - `wasmkeep serve` exits with that error (a non-zero status), as for any
   start verdict. The next process has a new instance, reads the fence as
   a stopped predecessor's, waits out its date and replaces it. Nothing was
@@ -2184,7 +2199,8 @@ anything, is judged, and frees the record the node holds.
   restarts it: systemd's `Restart=on-failure` (the deployment guides'
   unit) restarts on that status. With several apps in one process
   (`serve --node-file`), the app's runtime is started again in place after
-  the supervisor's backoff, under a new instance, as after any verdict.
+  the supervisor's backoff, under a new instance, as after any verdict. A
+  node run with no supervisor now stays down where it used to go on.
 - Readers, `older_than` and the view's rule are unchanged. A `live` body
   after a fence cannot be told from a stale one by date (a fence keeps the
   `written_at` of the last `live` write, and the rule ignores dates on
@@ -2195,44 +2211,68 @@ Not chosen: taking a new instance in place inside the process (the
 instance is in the membership payload, the transport and every `Owners`
 of the process), and changing the readers (above).
 
-### Mixed fleets
+### What it does not close
 
-Nodes of 0.10.0 and before keep the old start and can still break the
-premise in a cluster beside 0.10.1 nodes: it needs a first write that
-landed without an answer and then ttl plus grace without the bucket on
-that starting node. Upgrading every node closes it.
+- **A fenced lease deleted out of band, then the unanswered create
+  landing.** It needs both: a start whose first write creates the
+  object (none existed) and gets no answer, its body fenced and the
+  fence deleted (by hand, or by a tool that deletes `nodes/` objects;
+  `cluster forget` refuses a fenced lease, and the live nodes remove only
+  `released` ones), and then a retry of that create landing over the
+  absence. The retry succeeds, so nothing tells the start that its
+  instance was ended. Deleting a fenced lease is outside supported
+  operation, as deleting a live one is.
+- Nodes of 0.10.0 and before keep the old start and can still break the
+  premise in a cluster beside 0.10.1 nodes: it needs a first write that
+  landed without an answer and then ttl plus grace without the bucket on
+  that starting node. Upgrading every node closes it.
 
 ### Tests
 
-- `sim/tests/support/bucket.rs` counts every write of `live X` the
-  simulated bucket applies over `fenced X` or `released X`, and
-  `madsim_node_lease` asserts there is none in every variant but the one
-  that breaks it. Over the first 40,000 seeds, before the fix, it fired
-  on 1,884 seeds of the correct rules (4.7 %), 1,827 of `StaleReads`, 76
-  of `StaleHotOperator` and 50 of `StalePeersHotOperator`; after it, on
-  none of the four, where 402, 442, 28 and 27 starts stopped over their
-  own end instead.
-- `StartOverOwnEnd` (the start as before: a first write without an answer
-  goes back to the check, and the check takes its own fence for a
-  predecessor's) is caught by that count
-  (`a_start_over_its_own_end_is_caught`).
-- The simulated start follows the server's: the first write is tried
-  again while it gets no answer, the check is run again only after a
-  failed condition, and a check that reads its own instance ended stops
-  the start (`LeaseNode::try_start`); `run_node` then starts the process
-  again under a new instance, as do the other simulations whose nodes
-  restart (`madsim_lease_removal`, `madsim_socket_home`, `madsim_expiry`,
-  `madsim_early_release`, `madsim_replication`, `madsim_alarm_index`: the
-  last three reach it within 2,000 seeds).
+- `sim/tests/support/bucket.rs` keeps, per key, the instances its writes
+  ended (`fenced X`, `released X`), and counts every later `live X`
+  written under that key, through other writes or not; one after a delete
+  of the key is counted apart (the limit above). `madsim_node_lease`
+  asserts the first count is zero in every variant but the one that
+  breaks the start. Over the first 40,000 seeds:
+  - On 0.10.0's start, counting only a `live X` written over the body
+    `fenced X` or `released X` it replaced: 1,884 seeds of the correct
+    rules (4.7 %), 1,827 of `StaleReads`, 76 of `StaleHotOperator` and 50
+    of `StalePeersHotOperator`.
+  - With the start check's backstop alone, the per-key count still found
+    9 seeds of the correct rules (5 of them with no delete of the key), 2
+    of `StaleReads`, and 8 and 10 of the two hot-operator variants (all
+    after a delete). In the cases with no delete, a retry whose condition
+    failed on a twin's body went back to the check, which then read the
+    twin's body and let the instance write `live` again.
+  - With this amendment: none in any of the four. 2,415, 2,443, 2,068 and
+    2,787 starts stopped instead. After a delete of the key (the
+    documented limit): none in the correct rules or `StaleReads`, and 8
+    and 9 seeds in the two hot-operator variants, whose operator deletes
+    leases out of band.
+- `StartOverOwnEnd`, the server's start before this amendment (the first
+  write still tried again while it gets no answer, but a failed condition
+  after it goes back to the check, which takes its own fence for a
+  predecessor's), is caught by that count from seed 19 (213 seeds of the
+  first 40,000; `a_start_over_its_own_end_is_caught`).
+- The simulated start follows the server's (`LeaseNode::try_start`).
+  `run_node` then starts the process again under a new instance, and so
+  do the other simulations whose nodes restart: `madsim_lease_removal`,
+  `madsim_socket_home`, `madsim_expiry`, `madsim_early_release`,
+  `madsim_replication` and `madsim_alarm_index` (the last three reach it
+  within 2,000 seeds).
 - `StalePeersHotOperator` (the hot operator's stale reads, with the
   peers' reads stale too: heartbeat rounds, the fence watch and the start
   check) is a gate,
   `stale_peer_reads_with_a_hot_operator_never_free_a_held_record`, with
-  seed 34915 run first. That seed, and seed 37507 of `StaleReads` (run
-  first in `stale_lease_reads_never_free_a_held_record`), gave two owners
-  through this path before the fix.
+  seed 34915 run first. That seed gave two owners through this path
+  before the fix, and so did seed 37507 of `StaleReads`, now run first in
+  `stale_lease_reads_never_free_a_held_record`.
 - `tests/cluster/node_leases.rs`:
-  `a_first_write_fenced_before_its_reply_stops_the_start` (the first PUT
-  lands, is fenced, and its reply is lost: the start stops with the fenced
-  verdict, nothing is written over the fence, and the next process starts
-  under a new instance).
+  - `a_first_write_fenced_before_its_reply_stops_the_start`: the first PUT
+    lands, is fenced, and its reply is lost. The start stops with the
+    fenced verdict, nothing is written over the fence, and the next
+    process starts under a new instance.
+  - `a_first_write_replaced_before_its_reply_stops_the_start`: the same,
+    with the first PUT replaced by a twin's body. The start stops as for a
+    twin.

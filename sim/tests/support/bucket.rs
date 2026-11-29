@@ -160,47 +160,98 @@ fn aimed_delay(request: &[u8]) -> Option<u64> {
     })
 }
 
+/// Writes of `live X` the bucket applied for an instance `X` that a
+/// `fenced X` or `released X` written earlier under the same key had ended
+/// (an instance live again after its own end), each as `key: end -> live`.
+/// See [`take_revived`].
+#[derive(Debug, Default, Clone)]
+pub(crate) struct Revived {
+    /// With that end still the last thing written under the key, or
+    /// replaced by other writes only: what no node may write (ADR 0020,
+    /// section 1; amendment of 2026-11-29).
+    pub(crate) over_end: Vec<String>,
+    /// With the key deleted since that end: the limit the amendment
+    /// documents (a fenced lease deleted out of band, then the instance's
+    /// own create, tried again while it got no answer, landing over the
+    /// absence).
+    pub(crate) after_delete: Vec<String>,
+}
+
+/// An end written under a key: its state and date, and whether the key
+/// was deleted since.
+struct Ended {
+    state: String,
+    written_at_ms: u64,
+    deleted_since: bool,
+}
+
+/// The ends written under each key, by (key, instance).
+type Ends = BTreeMap<(String, String), Ended>;
+
 thread_local! {
-    /// Writes of `live X` that landed over `fenced X` or `released X` (the
-    /// same instance `X`): an instance live again after its own end, which
-    /// no node may write (ADR 0020, section 1; amendment of 2026-11-29).
-    /// See [`take_revived`].
-    static REVIVED: std::cell::RefCell<Vec<String>> =
-        const { std::cell::RefCell::new(Vec::new()) };
+    /// The instances each key's writes ended (`fenced X`, `released X`),
+    /// and what [`take_revived`] returns.
+    static ENDS: std::cell::RefCell<(Ends, Revived)> =
+        std::cell::RefCell::new((BTreeMap::new(), Revived::default()));
 }
 
-/// The writes of `live X` over `fenced X` or `released X` the bucket
-/// applied since the last call, each as `key: was -> now`, taken.
-/// `madsim_node_lease` asserts it empty in every variant but the one that
-/// breaks the start.
-pub(crate) fn take_revived() -> Vec<String> {
-    REVIVED.with(|r| std::mem::take(&mut *r.borrow_mut()))
+/// The revivals the bucket applied since the last call, taken, and the
+/// history of ends cleared (a simulation calls it before it starts).
+/// `madsim_node_lease` asserts `over_end` empty in every variant but the
+/// one that breaks the start.
+pub(crate) fn take_revived() -> Revived {
+    ENDS.with(|e| {
+        let mut e = e.borrow_mut();
+        e.0.clear();
+        std::mem::take(&mut e.1)
+    })
 }
 
-/// Notes a write of `live X` over `fenced X` or `released X`.
-fn note_revived(key: &str, was: Option<&[u8]>, now: &[u8]) {
+/// Notes a node lease written under `key`: an end of an instance, or a
+/// `live` body of an instance an earlier write under the key ended.
+fn note_lease_write(key: &str, now: &[u8]) {
     use wasmkeep_cluster::node_lease::{NodeLeaseObject, NodeState};
-    let (Some(was), Some(now)) = (
-        was.and_then(NodeLeaseObject::decode),
-        NodeLeaseObject::decode(now),
-    ) else {
+    let Some(now) = NodeLeaseObject::decode(now) else {
         return;
     };
-    if was.state != NodeState::Live
-        && now.state == NodeState::Live
-        && was.instance.is_some()
-        && was.instance == now.instance
-    {
-        REVIVED.with(|r| {
-            r.borrow_mut().push(format!(
-                "{key}: {:?} {} at {} -> live at {}",
-                was.state,
-                was.instance.unwrap_or_default(),
-                was.written_at_ms,
-                now.written_at_ms
-            ));
-        });
-    }
+    let Some(instance) = now.instance else {
+        return;
+    };
+    ENDS.with(|e| {
+        let (ends, revived) = &mut *e.borrow_mut();
+        let k = (key.to_owned(), instance);
+        if now.state != NodeState::Live {
+            ends.insert(
+                k,
+                Ended {
+                    state: format!("{:?}", now.state),
+                    written_at_ms: now.written_at_ms,
+                    deleted_since: false,
+                },
+            );
+        } else if let Some(end) = ends.get(&k) {
+            let line = format!(
+                "{key}: {} {} at {} -> live at {}",
+                end.state, k.1, end.written_at_ms, now.written_at_ms
+            );
+            if end.deleted_since {
+                revived.after_delete.push(line);
+            } else {
+                revived.over_end.push(line);
+            }
+        }
+    });
+}
+
+/// Notes a delete of `key` for the ends written under it.
+fn note_delete(key: &str) {
+    ENDS.with(|e| {
+        for ((k, _), end) in e.borrow_mut().0.iter_mut() {
+            if k == key {
+                end.deleted_since = true;
+            }
+        }
+    });
 }
 
 /// Serves the bucket forever, keeping its objects in `store`.
@@ -210,6 +261,8 @@ pub(crate) async fn bucket_node(store: Store) {
 
 /// [`bucket_node`] with faults.
 pub(crate) async fn bucket_node_with(store: Store, faults: Faults) {
+    // A new bucket: no ends written under its keys yet.
+    ENDS.with(|e| e.borrow_mut().0.clear());
     let ep = Arc::new(Endpoint::bind(BUCKET).await.unwrap());
     let next = Arc::new(AtomicU64::new(0));
     let mut buf = vec![0; 1 << 16];
@@ -254,13 +307,8 @@ fn apply(store: &Store, next: &AtomicU64, request: &[u8]) -> (u64, Vec<u8>) {
     let (tag, cmd, key, version) = (h[0].parse::<u64>().unwrap(), &h[1], &h[2], &h[3]);
     let mut store = store.lock().unwrap();
     let current = store.get(key.as_str()).map(|(_, v)| v.to_string());
-    // What a write replaces, and what it writes, for [`note_revived`].
-    let written = matches!(cmd.as_str(), "PUT" | "CREATE" | "REPLACE").then(|| {
-        (
-            store.get(key.as_str()).map(|(b, _)| b.clone()),
-            body.clone(),
-        )
-    });
+    // What a write writes, for [`note_lease_write`].
+    let written = matches!(cmd.as_str(), "PUT" | "CREATE" | "REPLACE").then(|| body.clone());
     let bump = || next.fetch_add(1, Ordering::Relaxed) + 1;
     let reply = match cmd.as_str() {
         "GET" => match store.get(key.as_str()) {
@@ -299,6 +347,7 @@ fn apply(store: &Store, next: &AtomicU64, request: &[u8]) -> (u64, Vec<u8>) {
         // Removes exactly this key; an absent key is fine (as on S3).
         "DELETE" => {
             store.remove(key.as_str());
+            note_delete(key);
             b"OK\n0\n".to_vec()
         }
         // Unconditional overwrite: only a deliberately broken variant uses
@@ -324,9 +373,9 @@ fn apply(store: &Store, next: &AtomicU64, request: &[u8]) -> (u64, Vec<u8>) {
         _ => b"CONFLICT\n".to_vec(),
     };
     if reply.starts_with(b"OK\n")
-        && let Some((was, now)) = &written
+        && let Some(now) = &written
     {
-        note_revived(key, was.as_deref(), now);
+        note_lease_write(key, now);
     }
     (tag, reply)
 }
