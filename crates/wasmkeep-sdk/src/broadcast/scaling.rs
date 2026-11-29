@@ -151,7 +151,14 @@ impl ScaleWindow {
         window: u64,
         cap: u64,
     ) -> Option<u64> {
-        if self.range != (lo, hi) || (count.is_none() && asked) {
+        // A newest count older than two windows (a long gap, an earlier
+        // build that ran meanwhile and did not keep it) or from the future
+        // (a clock that went back) is no window to go on with.
+        let stale = self
+            .slices
+            .back()
+            .is_some_and(|s| now < s.1 || now - s.1 > window.saturating_mul(2));
+        if self.range != (lo, hi) || (count.is_none() && asked) || stale {
             let fresh = Self {
                 range: (lo, hi),
                 ..Self::default()
@@ -207,11 +214,18 @@ impl ScaleWindow {
     /// [`ScaleWindow::encode`]'s form read back; `None` if it is not one.
     pub(super) fn decode(s: &str) -> Option<Self> {
         let parts: Vec<&str> = s.split(' ').collect();
+        // Decimal digits only, as the TypeScript SDK reads them (no `+`).
+        let num = |p: &str| -> Option<u64> {
+            if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            p.parse().ok()
+        };
         let opt = |p: &str| -> Option<Option<u64>> {
             if p == "-" {
                 Some(None)
             } else {
-                p.parse().ok().map(Some)
+                num(p).map(Some)
             }
         };
         if parts.len() < 3 || !(parts.len() - 3).is_multiple_of(3) {
@@ -219,10 +233,10 @@ impl ScaleWindow {
         }
         let mut slices = std::collections::VecDeque::new();
         for t in parts[3..].chunks(3) {
-            slices.push_back((t[0].parse().ok()?, t[1].parse().ok()?, t[2].parse().ok()?));
+            slices.push_back((num(t[0])?, num(t[1])?, num(t[2])?));
         }
         Some(Self {
-            range: (parts[0].parse().ok()?, opt(parts[1])?),
+            range: (num(parts[0])?, opt(parts[1])?),
             since: opt(parts[2])?,
             slices,
             dirty: false,
@@ -739,6 +753,24 @@ mod tests {
         idle.dirty = false;
         idle.observe(0, None, Some(10), true, 123000, 60000, 10);
         assert!(!idle.dirty && idle.encode() == before);
+        // A newest count older than two windows, or from the future, starts
+        // the window again.
+        let mut gap = ScaleWindow::default();
+        gap.observe(0, None, Some(0), true, 0, 60000, 10);
+        assert_eq!(
+            gap.observe(0, None, Some(0), true, 120000, 60000, 10),
+            Some(0)
+        );
+        let mut gap = ScaleWindow::default();
+        gap.observe(0, None, Some(0), true, 0, 60000, 10);
+        assert_eq!(gap.observe(0, None, Some(0), true, 120001, 60000, 10), None);
+        let mut back = ScaleWindow::default();
+        back.observe(0, None, Some(0), true, 100000, 60000, 10);
+        assert_eq!(back.observe(0, None, Some(0), true, 99000, 60000, 10), None);
+        // The kept form is decimal digits only.
+        assert!(ScaleWindow::decode("+1 - -").is_none());
+        assert!(ScaleWindow::decode("1 - - 1 +2 3").is_none());
+        assert!(ScaleWindow::decode("1 - - 1 2 3").is_some());
         // (b) A merge at 0: no other merge before a minute.
         let mut c = vec![
             child(0, Some(1 << 62), 1),
@@ -1090,6 +1122,14 @@ impl ScaleHost {
         }
         kept
     }
+    /// Deletes the kept window of a child no longer in the group (best
+    /// effort: a row left over is deleted when the rows are read back).
+    fn forget_window(&self, name: &str) {
+        let _ = storage::exec(
+            "DELETE FROM wasmkeep_room_windows WHERE name=?1",
+            &[name.to_owned().into()],
+        );
+    }
     /// Keeps one child's scale window (a plain write); false if it failed,
     /// so it is written again next round.
     fn keep_window(&self, name: &str, data: &str) -> bool {
@@ -1252,9 +1292,18 @@ impl Scaling<ScaleHost> {
                 held.insert(c.name.clone(), n);
             }
         }
-        for (name, data) in round.changed_windows() {
-            if self.io.keep_window(&name, &data) {
-                round.window_kept(&name);
+        // Kept at most once a second, and always before the pusher goes
+        // idle (it hibernates only after 30 s idle): a reconnect wave's
+        // rising counts cost one write a child, not one a round.
+        for name in round.gone_windows() {
+            self.io.forget_window(&name);
+        }
+        let idle = result.next.is_none_or(|at| at > now.saturating_add(20));
+        if round.windows_due(now, idle) {
+            for (name, data) in round.changed_windows() {
+                if self.io.keep_window(&name, &data) {
+                    round.window_kept(&name);
+                }
             }
         }
         self.held = Some(held);

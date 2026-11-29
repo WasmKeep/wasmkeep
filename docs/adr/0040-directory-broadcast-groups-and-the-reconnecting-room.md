@@ -593,24 +593,42 @@ its idle rounds: each one is a cold wake. With the counts in memory only,
 each wake started every child's minute again and a quiet room never
 merged. The pusher therefore keeps each child's counts in its own
 storage, the table `wasmkeep_room_windows` (one row a child: its range,
-the time of its first answer and the slices), with a plain write when
-they change, and reads them back once per instance. A count above what
-any merge allows (60% of `edge_cap`) is kept as that bound, so a count
-rising past it writes nothing; otherwise a child's row changes about
-four times a minute while it answers. A row of a child no longer in the
-group is deleted when the rows are read back.
+the time of its first answer and the slices), and reads them back once
+per instance. The changed rows are written (plain writes) at most once a
+second, and always in a round after which the pusher goes idle; it
+leaves memory only after 30 s idle, so nothing is lost to a
+hibernation. A count above what any merge allows (60% of `edge_cap`) is
+kept as that bound, so a count rising past it changes nothing. A
+child's row changes when a quarter of the window begins (four times a
+minute while it answers) and whenever its count rises within the
+quarter below that bound, as during a reconnect wave: the once-a-second
+bound makes that at most one write a child a second, whatever the
+wave. A child's row is deleted when it leaves the group (a merge), and
+any row left over when the rows are read back.
 
 What a wake means is decided on purpose: **a wake does not start the
 minute again.** The counts a woken pusher reads back are those its rounds
 answered, and the time it spent out of memory is covered the way any gap
-between rounds is: the last answer before it stands until the next. A
-missed answer, a range change and a new child still start a minute
-again. A pusher taken over after a crash reads back what its storage
-kept: batched, it may miss the counts of its last seconds, which only
-delays a merge when they were the low ones. A pusher that was out of
-memory for long (a group without sockets) judges its first round on the
-counts from before; at most one merge follows, and a split at
-`edge_cap` is never held off. The table is new: an earlier build ignores
+between rounds is: the last answer before it stands until the next.
+What still starts a child's minute again:
+
+- a round in which it was asked and gave no count (a suspect, a failed
+  push);
+- a range change (a split or a merge);
+- a new child;
+- a newest count older than two minutes (a long gap, such as a group
+  without sockets that kept no alarm, or a rollback to an earlier build
+  that did not keep the rows, and a return), or newer than now (a clock
+  that went back).
+
+And a window read back never decides a merge alone: **both sides of a
+merge must have given a count in this instance** of the pusher. A
+pusher taken over after a crash reads back what its storage kept:
+batched, it may miss the counts of its last seconds, and those of its
+last second were perhaps not written yet. Those counts are lost to the
+window: a merge may then be judged without them, but only after a round
+of the new instance answered for both sides, at most one a minute, and
+a split at `edge_cap` is never held off. The table is new: an earlier build ignores
 it, nothing existing changes meaning, and an app built with an earlier
 SDK keeps the old behaviour until it is rebuilt.
 

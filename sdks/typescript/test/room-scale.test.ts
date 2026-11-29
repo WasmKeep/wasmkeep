@@ -66,6 +66,21 @@ test('R4 a merge waits for counts held low the whole window, and for a minute af
     idle.observe(0n, undefined, 10, true, 123000, 60000, 10);
     assert.equal(idle.dirty, false);
     assert.equal(idle.encode(), before);
+    // A newest count older than two windows, or from the future, starts
+    // the window again.
+    let gap = new ScaleWindow();
+    gap.observe(0n, undefined, 0, true, 0, 60000, 10);
+    assert.equal(gap.observe(0n, undefined, 0, true, 120000, 60000, 10), 0);
+    gap = new ScaleWindow();
+    gap.observe(0n, undefined, 0, true, 0, 60000, 10);
+    assert.equal(gap.observe(0n, undefined, 0, true, 120001, 60000, 10), undefined);
+    const ahead = new ScaleWindow();
+    ahead.observe(0n, undefined, 0, true, 100000, 60000, 10);
+    assert.equal(ahead.observe(0n, undefined, 0, true, 99000, 60000, 10), undefined);
+    // The kept form is decimal digits only.
+    assert.equal(ScaleWindow.decode('+1 - -'), undefined);
+    assert.equal(ScaleWindow.decode('1 - - 1 +2 3'), undefined);
+    assert(ScaleWindow.decode('1 - - 1 2 3') !== undefined);
     // (b) A merge at 0: no other merge before a minute.
     const c = child(0n, 1n << 62n, 1), d = child(1n << 62n, 1n << 63n, 1), e = child(1n << 63n, undefined, 5);
     assert.equal(decide([c, d, e], 10, 1, undefined, 0), undefined);
@@ -258,4 +273,56 @@ test('R5 topology creation/retirement survives every lost durable checkpoint; 25
     assert.equal(s.refused, 1);
     assert.equal(s.op, undefined);
     assert.equal(decide(children.slice(0, 1), 10, 10, undefined, 0, 10)?.kind, 'split');
+});
+
+/** ADR 0040, section 7, amendments of 2026-11-28: the windows the round
+ * keeps, with the Rust SDK's same cases (`round.rs`, `window_tests`). */
+type Inside = { children: { address: string; sockets?: number; asked?: boolean }[] };
+const set = (round: Round, name: string, n?: number) => {
+    const c = (round as unknown as Inside).children.find(c => c.address === name)!;
+    c.sockets = n;
+    c.asked = true;
+};
+test('a window read back decides nothing before a count of this instance', () => {
+    const kept = new ScaleWindow();
+    kept.observe(0n, undefined, 0, true, 0, 60000, 10);
+    assert.equal(kept.observe(0n, undefined, 0, true, 60000, 60000, 10), 0);
+    const round = new Round([]);
+    round.sync([{ name: 'edge/a' }]);
+    round.readWindows([['edge/a', kept]]);
+    assert.equal(round.held('edge/a', 0n, undefined, 61000, 60000, 10), undefined);
+    set(round, 'edge/a', 0);
+    assert.equal(round.held('edge/a', 0n, undefined, 62000, 60000, 10), 0);
+});
+test('a reconnect wave inside a second is kept once', () => {
+    const round = new Round([]);
+    round.sync([{ name: 'edge/a' }]);
+    let writes = 0;
+    // Fifty rounds 20 ms apart, the count rising each time.
+    for (let i = 0; i < 50; i++) {
+        const now = 10 + i * 20;
+        set(round, 'edge/a', i);
+        round.held('edge/a', 0n, undefined, now, 60000, 100);
+        if (round.windowsDue(now, false))
+            for (const [name] of round.changedWindows()) {
+                writes++;
+                round.windowKept(name);
+            }
+    }
+    assert.equal(writes, 1);
+    // Before going idle, always.
+    assert.equal(round.windowsDue(1100, true), true);
+    assert.equal(round.changedWindows().length, 1);
+});
+test('a child that leaves has its window deleted', () => {
+    const round = new Round([]);
+    round.sync([{ name: 'edge/a' }, { name: 'edge/b' }]);
+    for (const c of ['edge/a', 'edge/b'])
+        set(round, c, 1);
+    round.held('edge/a', 0n, 1n << 63n, 0, 60000, 10);
+    round.held('edge/b', 1n << 63n, undefined, 0, 60000, 10);
+    assert.deepEqual(round.goneWindows(), []);
+    round.sync([{ name: 'edge/a' }]);
+    assert.deepEqual(round.goneWindows(), ['edge/b']);
+    assert.deepEqual(round.goneWindows(), []);
 });

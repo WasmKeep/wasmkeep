@@ -60,7 +60,12 @@ export class ScaleWindow {
      * at or before the window's start to now. Undefined until it answered
      * for that long. */
     observe(lo: bigint, hi: bigint | undefined, count: number | undefined, asked: boolean, now: number, window: number, cap: number): number | undefined {
-        if (this.range[0] !== lo || this.range[1] !== hi || (count === undefined && asked)) {
+        // A newest count older than two windows (a long gap, an earlier
+        // build that ran meanwhile and did not keep it) or from the future
+        // (a clock that went back) is no window to go on with.
+        const newest = this.slices.at(-1);
+        const stale = newest !== undefined && (now < newest[1] || now - newest[1] > window * 2);
+        if (this.range[0] !== lo || this.range[1] !== hi || (count === undefined && asked) || stale) {
             const fresh = this.range[0] === lo && this.range[1] === hi && this.since === undefined && !this.slices.length;
             if (!fresh) {
                 this.range = [lo, hi];

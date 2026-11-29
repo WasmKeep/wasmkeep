@@ -82,6 +82,9 @@ interface Child {
     /** It was asked in a round of this instance, or is a suspect: from
      * then on, no count is a missed answer. */
     asked?: boolean;
+    /** It gave a count in this instance: until then its window, read
+     * back, cannot decide a merge alone. */
+    answered?: boolean;
 }
 export class Round {
     private children: Child[];
@@ -114,8 +117,10 @@ export class Round {
         const names = new Set(children.map(c => c.name));
         this.children = this.children.filter(c => names.has(c.address));
         for (const name of this.windows.keys())
-            if (!names.has(name))
+            if (!names.has(name)) {
                 this.windows.delete(name);
+                this.windowsGone.push(name);
+            }
         const have = new Set(this.children.map(c => c.address));
         for (const c of children)
             if (!have.has(c.name))
@@ -135,7 +140,29 @@ export class Round {
         if (!w)
             this.windows.set(name, w = new ScaleWindow());
         const c = this.byAddress.get(name);
-        return w.observe(lo, hi, c?.sockets, c?.asked ?? false, now, window, cap);
+        if (c && c.sockets !== undefined)
+            c.answered = true;
+        const held = w.observe(lo, hi, c?.sockets, c?.asked ?? false, now, window, cap);
+        // A window read back decides nothing before a count of this
+        // instance: one that was lost (a rollback, a long gap) would
+        // otherwise merge on counts no round of now confirmed.
+        return c?.answered ? held : undefined;
+    }
+    private windowsKept?: number;
+    private windowsGone: string[] = [];
+    /** The children whose windows left with them since the last call. */
+    goneWindows(): string[] {
+        const gone = this.windowsGone;
+        this.windowsGone = [];
+        return gone;
+    }
+    /** Whether the changed windows are to be kept now: at most once a
+     * second, and always when the pusher is about to go idle. */
+    windowsDue(now: number, idle: boolean): boolean {
+        const due = idle || this.windowsKept === undefined || now - this.windowsKept >= 1000;
+        if (due)
+            this.windowsKept = now;
+        return due;
     }
     private windowsRead = false;
     /** The windows the pusher kept are still to be read back (once per

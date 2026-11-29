@@ -55,6 +55,14 @@ export class ScaleHost {
         catch { /* no window */ }
         return kept;
     }
+    /** Deletes the kept window of a child no longer in the group (best
+     * effort: a row left over is deleted when the rows are read back). */
+    private forgetWindow(name: string) {
+        try {
+            storage.exec('DELETE FROM wasmkeep_room_windows WHERE name=?1', [{ tag: 'text', val: name }]);
+        }
+        catch { /* read back later */ }
+    }
     /** Keeps one child's scale window (a plain write); false if it failed,
      * so it is written again next round. */
     private keepWindow(name: string, data: string): boolean {
@@ -186,9 +194,16 @@ export class ScaleHost {
             if (n !== undefined)
                 held.set(c.name, n);
         }
-        for (const [name, data] of round.changedWindows())
-            if (this.keepWindow(name, data))
-                round.windowKept(name);
+        // Kept at most once a second, and always before the pusher goes
+        // idle (it hibernates only after 30 s idle): a reconnect wave's
+        // rising counts cost one write a child, not one a round.
+        for (const name of round.goneWindows())
+            this.forgetWindow(name);
+        const idle = result.next === undefined || result.next > now + 20;
+        if (round.windowsDue(now, idle))
+            for (const [name, data] of round.changedWindows())
+                if (this.keepWindow(name, data))
+                    round.windowKept(name);
         this.scaling.held = held;
         if (!stepped && !failed)
             stepped = step();
