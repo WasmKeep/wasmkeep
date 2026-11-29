@@ -18,6 +18,11 @@ What 0.10.0 changes for an operator, in one list:
   their release ([lease removal](#released-node-leases-are-removed)).
 - A node **renews its lease every 2 s** instead of every 3 s
   ([the renewal cadence](#the-lease-renewal-cadence)).
+- **Room apps must be rebuilt with the 0.10.0 SDK.** The fix that keeps
+  a big room from merging its edges while clients reconnect is in the
+  Rust and TypeScript SDKs, not in the node: an app built with an
+  earlier SDK keeps the old behaviour on 0.10 nodes
+  ([rebuild a big room's app](#rebuild-a-big-rooms-app)).
 
 The rules are in [ADR 0043](../adr/0043-rolling-upgrades.md); the commands
 are described in [Upgrading WasmKeep](../cluster-upgrades.md). This page
@@ -71,7 +76,11 @@ The general steps are in
 Supported and safe for data. While each node restarts, its clients
 reconnect to the others. This page states no latency figure for a rolling
 upgrade under load: if the delivery times of a big room matter during the
-window, stop every node instead. For each node in turn:
+window, stop every node instead.
+
+**Upgrade one node at a time, and wait for each to serve before you
+drain the next.** Never drain or stop two nodes at once: the others must
+be able to take the actors of the one you stop. For each node in turn:
 
 1. **Drain it**, and wait until `cluster status` shows it `drained`:
 
@@ -88,7 +97,8 @@ window, stop every node instead. For each node in turn:
    first heartbeat (`wasmkeep cluster undrain node-b`), or start the node
    and run `undrain` then.
 5. **Start it**, and wait for `serving`: `/_wasmkeep/ready` answers 200,
-   and `cluster status` lists it live, on 0.10.0.
+   and `cluster status` lists it live, on 0.10.0. Only then go on to the
+   next node.
 
 While nodes of both versions are live, `cluster status` warns that live
 nodes run different versions, and `wasmkeep cluster upgrade status` says
@@ -96,11 +106,27 @@ nodes run different versions, and `wasmkeep cluster upgrade status` says
 it is meant to last the length of an upgrade, not days.
 
 **Edges stay where they are while two minor versions are live.** The
-rebalance is paused for the whole mixed state (`cluster status` shows the
-app's `REBALANCE` as `paused (mixed versions)`), and no node moves an edge
+rebalance is paused for the whole mixed state, and no node moves an edge
 before the last one runs 0.10. Do not wait for `balanced` between the
 nodes of the upgrade itself. Once the last node serves, the rebalance
 starts by itself ([below](#edge-rebalancing)).
+
+`cluster status` shows the app's `REBALANCE` as `paused`, with the first
+reason that applies, so the word changes as you go through a node's
+steps:
+
+| `REBALANCE` | When | What to do |
+|---|---|---|
+| `paused (<id> drains)` | A live node is draining, drained or stuck in its drain (steps 1 and 2) | Go on with the node's steps |
+| `paused (<id> not serving)` | A live node whose heartbeat says no serving state yet, such as one just started | Wait for it to serve |
+| `paused (<id> stopped)` | A node of the app stopped or went quiet less than ten minutes ago and is not live again (steps 2 to 5) | Start it again under the same id; if it is gone for good, `wasmkeep cluster forget <id>` ends the wait at once |
+| `paused (mixed versions)` | Every node serves, but 0.9 and 0.10 are both live | Upgrade the next node |
+| `rebalancing`, then `balanced` | Every live node runs 0.10 and serves | Nothing: edges go home, two at a time from each node |
+
+A node of 0.9 publishes no `AWAY` count, so a cluster where none is live
+yet on 0.10 shows `-`. In `--json` the reason is `rebalance_paused`. A
+node that restarts under a new id leaves its old lease listed as stopped:
+the rebalance waits ten minutes for it, or until you `cluster forget` it.
 
 ## Finalize
 
@@ -298,6 +324,11 @@ because 0.9 writes them.
 ## What else is new
 
 The [changelog](../../CHANGELOG.md) lists it: `wasmkeep actor move` no
-longer waits for a 30 s timeout, `cluster drain --process` works for a
-process that names none, and `cluster status` reads the bucket
-concurrently.
+longer waits for a 30 s timeout, and the later of two moves of one actor
+within a second counts (two run at once can exit with code 3: check
+where the actor is held before you run it again); a fence that
+`wasmkeep cluster fence` creates over a missing lease is dated 40 s
+ahead, so a node's actors are free 55 s after it instead of 15 s at the
+defaults;
+`cluster drain --process` works for a process that names none; and
+`cluster status` reads the bucket concurrently.

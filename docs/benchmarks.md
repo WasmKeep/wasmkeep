@@ -1763,6 +1763,27 @@ step. Every node's memory came back after the leave: the nodes held
 - Not measured: a killed node, the apart and spread rules on two nodes.
 
 
+## A big room on three nodes, 0.10.0
+
+**TODO: the 0.10.0 envelope is not measured yet.** This section is a
+placeholder for the release; its rows, the build measured, the workload
+and the results file are added once the run is done. No number below
+counts until then.
+
+TODO: the setup (the lobby of [0.8.0](#a-big-room-on-three-nodes-080)
+or another), and the target, written before the run.
+
+During the hold (ranges across the generators):
+
+| Clients | Ready | Delivery p50 | Delivery p99 | Publishes acknowledged/s | Unacknowledged after 30 s | Incomplete clients | Repeats | Target met |
+|---|---|---|---|---|---|---|---|---|
+| TODO | TODO | TODO | TODO | TODO | TODO | TODO | TODO | TODO |
+
+### How to read it
+
+TODO, with the run.
+
+
 ## Local room-memory recovery
 
 A baseline diagnostic at `7b0b544` on Linux/glibc attributed retained room

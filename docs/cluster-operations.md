@@ -88,7 +88,8 @@ warning: mixed plain and TLS nodes: b still plain while a use the cluster listen
   in the bucket (nodes follow within a few seconds). **Rebalance** says
   whether the app's spread actors are on their homes: `balanced` when
   every live node shows `AWAY` 0, `rebalancing` while one does not, or
-  `paused` with why (a node that drains or is not serving, or `mixed
+  `paused` with why (a node that drains or is not serving, a node
+  stopped less than ten minutes ago and not live again, or `mixed
   versions` during an upgrade between minor versions); `-` when no live
   node publishes the count. In `--json`: `rebalance` and
   `rebalance_paused`. A node started with `--no-rebalance` publishes no

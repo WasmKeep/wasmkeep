@@ -7,13 +7,21 @@ command line; its notes say what changed and how to move.
 The text under a version's heading is its GitHub release text
 (`.github/workflows/release.yml` copies it).
 
-## Unreleased
+## 0.10.0 (YYYY-MM-DD)
 
-Upgrading from 0.9.x, one node at a time or with every node stopped, then
-`wasmkeep cluster upgrade finalize`: see
-[upgrading to 0.10.0](docs/deploy/upgrading-to-0.10.md).
+**A cluster that looks after itself between upgrades: released node
+leases go without an operator, a finalized app writes no per-actor lease
+marker, and a big room's edges return to their home node after a node
+rejoins.** The second rolling upgrade: a cluster moves from 0.9.x to
+0.10.0 one node at a time, or with every node stopped, and `wasmkeep
+cluster upgrade finalize` ends the upgrade. Until then any node may go
+back to 0.9; after it there is no way back. Room apps get the fix for
+merges during a reconnect only when they are **rebuilt with the 0.10.0
+Rust or TypeScript SDK** and deployed. The steps are in
+[upgrading to 0.10.0](docs/deploy/upgrading-to-0.10.md). Still a
+**pre-alpha pre-release**.
 
-### Added
+### Released node leases removed by the live nodes (ADR 0020)
 
 - **Released node leases are removed without an operator**
   ([ADR 0020, amendment of 2026-11-27](docs/adr/0020-one-lease-per-node.md#amendment-of-2026-11-27-released-leases-removed-by-the-live-nodes)).
@@ -25,69 +33,18 @@ Upgrading from 0.9.x, one node at a time or with every node stopped, then
   or beside a live node older than 0.9. A mark a removal left behind is
   deleted once it is 16 s old, so a node waiting on it starts; no delete
   leaves a remover past its deadline, and a node starting after a removal
-  under its id waits 45 s over the absent key before creating its lease. At most 16 removals and ends of
-  marks per round, a round every 15 s (a listing of the keys of
-  `nodes/`), one scan of the ownership records for every due lease; a
-  lease a record names waits ten minutes, and failed rounds back off (a
-  minute at most). On by default; `serve --no-lease-removal` or `[process]
-  lease-removal = false` turns it off. New metric
-  `wasmkeep_node_lease_removals_total{outcome}`. Each process's table of
-  newest lease reads now drops a node whose lease has been gone for ttl
-  plus grace (it kept one entry per node id ever read).
-- **A big room's edges return home after a node rejoins**
-  ([ADR 0040, section 14](docs/adr/0040-directory-broadcast-groups-and-the-reconnecting-room.md#amendment-2026-11-26-edges-return-home)).
-  Each spread actor (the built-in `edge`, or a class with `spread =
-  true`) has a home, the node its rendezvous choice names over the nodes
-  that serve. A node holding one away from its home moves it there, with
-  the move of ADR 0017 and without a move request, once no node drains,
-  every live node serves and runs one minor version, no node of the app
-  stopped or went quiet less than ten minutes ago (a node being upgraded
-  is stopped with its drain withdrawn; `cluster forget` ends the wait at
-  once), and the home has served for three heartbeat periods and has
-  room ([amendment of 2026-11-28](docs/adr/0040-directory-broadcast-groups-and-the-reconnecting-room.md#amendment-2026-11-28-no-move-while-a-node-may-come-back)). At most two moves in
-  flight and 500 sockets closed per heartbeat period, per app on each
-  node; an actor moved off its home by a take (an operator's move) stays
-  a minute. While a move closes an edge's sockets, an upgrade for it on
-  that node is answered `503` with `Retry-After: 1`, so clients that
-  reconnect at once do not hold the move up. A take answered `503` (a node
-  alive that cannot take the actor at that moment) is signed and sent
-  again for 2 s; one still answered `503` backs the node off for the
-  rebalance and cold sockets, but no longer makes it suspected. A rolling restart therefore ends with
-  the edges where a cold start puts them, at the cost of one more
-  reconnect for the clients of the restarted node's edges.
-- **A socket for an edge nobody holds wakes it at its home**: the home
-  takes the edge first and the socket is relayed there; if that take is
-  refused or fails, the edge wakes where the socket landed, as before. A
-  mailbox of the edge on the node the socket lands on that holds no lease
-  (left by another socket's check) no longer makes that node wake it: its
-  record is read, so an edge in a move's gap is not woken on a third node.
-- `serve --no-rebalance` and `rebalance = false` under `[process]` in a
-  node file turn the rebalance off (it is off with placement). A 0.9
-  `serve` refuses the node file key: remove it before going back.
-- `cluster status` shows each node's `AWAY` count (`misplaced` in
-  `--json`) and each app's `REBALANCE`: `balanced`, `rebalancing` or
-  `paused` with why (`<id> stopped` for a node stopped within the ten
-  minutes). The heartbeat's load line gains `misplaced=<n>`,
-  which older nodes and CLIs skip.
-- Metrics: `wasmkeep_rebalance_misplaced`, `wasmkeep_rebalance_moves_total{outcome}`,
-  `wasmkeep_rebalance_sockets_closed_total`, `wasmkeep_rebalance_paused{reason}`,
-  and the outcomes `home` and `home_failed` of
-  `wasmkeep_placement_spread_total`.
-- **`wasmkeep cluster markers clean --app TENANT/APP [--yes]`** removes
-  an app's per-actor lease markers once its upgrade floor is 0.10
-  ([ADR 0045](docs/adr/0045-the-generation-floor-of-a-restored-app.md),
-  [removing the markers](docs/cluster-operations.md#removing-the-per-actor-lease-markers)).
-  A marker that is the only carrier of a restore's generation is folded
-  into the app's generation floor before it is deleted; once none is
-  left, nodes stop reading them. `cluster verify` reads the generation
-  floor, and counts markers left under `markers none` as redundant.
-- Nodes announce the heartbeat word `genfloor`, which older nodes skip.
+  under its id waits 45 s over the absent key before creating its lease.
+  At most 16 removals and ends of marks per round, a round every 15 s (a
+  listing of the keys of `nodes/`), one scan of the ownership records for
+  every due lease; a lease a record names waits ten minutes, and failed
+  rounds back off (a minute at most). On by default; `serve
+  --no-lease-removal` or `[process] lease-removal = false` turns it off.
+  New metric `wasmkeep_node_lease_removals_total{outcome}`. Each
+  process's table of newest lease reads now drops a node whose lease has
+  been gone for ttl plus grace (it kept one entry per node id ever read).
 
-### Changed
+### The generation floor and `cluster markers clean` (ADR 0045)
 
-- `cluster status` and `cluster upgrade status` overlap up to 32 reads per
-  batch without waiting for slow earlier objects, keeping their output sorted.
-  CLI app discovery lists tenants and apps without walking deployment history.
 - **Creating an actor no longer writes a per-actor lease marker once the
   app's upgrade floor is 0.10**
   ([ADR 0045](docs/adr/0045-the-generation-floor-of-a-restored-app.md)):
@@ -101,25 +58,78 @@ Upgrading from 0.9.x, one node at a time or with every node stopped, then
   one marker per actor once the target's upgrade floor is 0.10, and reads
   the target's existing one when it restores in place. Below 0.10 it
   writes markers, byte for byte as 0.9.
+- **`wasmkeep cluster markers clean --app TENANT/APP [--yes]`** removes
+  an app's per-actor lease markers once its upgrade floor is 0.10
+  ([removing the markers](docs/cluster-operations.md#removing-the-per-actor-lease-markers)).
+  A marker that is the only carrier of a restore's generation is folded
+  into the app's generation floor before it is deleted; once none is
+  left, nodes stop reading them. Without `--yes` it prints the counts and
+  exits with 2. `cluster verify` reads the generation floor, and counts
+  markers left under `markers none` as redundant.
+- Nodes announce the heartbeat word `genfloor`, which older nodes skip.
+  `markers clean` is refused while a live node of the app does not
+  announce it.
+
+### Edges return home (ADR 0040, section 14; ADR 0041)
+
+- **A big room's edges return home after a node rejoins**
+  ([ADR 0040, section 14](docs/adr/0040-directory-broadcast-groups-and-the-reconnecting-room.md#amendment-2026-11-26-edges-return-home)).
+  Each spread actor (the built-in `edge`, or a class with `spread =
+  true`) has a home, the node its rendezvous choice names over the nodes
+  that serve. A node holding one away from its home moves it there, with
+  the move of ADR 0017 and without a move request, once no node drains,
+  every live node serves and runs one minor version, and the home has
+  served for three heartbeat periods and has room. At most two moves in
+  flight and 500 sockets closed per heartbeat period, per app on each
+  node; an actor moved off its home by a take (an operator's move) stays
+  a minute. While a move closes an edge's sockets, an upgrade for it on
+  that node is answered `503` with `Retry-After: 1`, so clients that
+  reconnect at once do not hold the move up. A rolling restart therefore
+  ends with the edges where a cold start puts them, at the cost of one
+  more reconnect for the clients of the restarted node's edges.
+- **A socket for an edge nobody holds wakes it at its home**: the home
+  takes the edge first and the socket is relayed there; if that take is
+  refused or fails, the edge wakes where the socket landed, as before.
 - Placement's load rule no longer applies to spread classes while the
   rebalance is on: their wake-ups follow the spread rule alone
   ([ADR 0041, amendment of 2026-11-26](docs/adr/0041-placement-at-wake-up.md#amendment-2026-11-26-spread-actors-go-home-and-the-load-rule-leaves-them)).
 - `wasmkeep actor move` of an edge off its home is undone a minute after
-  its take. To place edges by hand, turn the rebalance off.
-- A rolling restart's step now waits for `REBALANCE` `balanced` (or
-  `paused (mixed versions)` during an upgrade) before draining the next
-  node, at most two minutes
+  its take. To place edges by hand, turn the rebalance off:
+  `serve --no-rebalance` or `rebalance = false` under `[process]` in a
+  node file (it is off with placement). A 0.9 `serve` refuses the node
+  file key: remove it before going back.
+- `cluster status` shows each node's `AWAY` count (`misplaced` in
+  `--json`) and each app's `REBALANCE`: `balanced`, `rebalancing` or
+  `paused` with why. The heartbeat's load line gains `misplaced=<n>`,
+  which older nodes and CLIs skip.
+- The documented rolling restart now waits for `REBALANCE` `balanced`
+  (or `paused (mixed versions)` during an upgrade) before draining the
+  next node, at most two minutes
   ([draining a node](docs/cluster-operations.md#draining-a-node)).
+- Metrics: `wasmkeep_rebalance_misplaced`,
+  `wasmkeep_rebalance_moves_total{outcome}`,
+  `wasmkeep_rebalance_sockets_closed_total`,
+  `wasmkeep_rebalance_paused{reason}`, and the outcomes `home` and
+  `home_failed` of `wasmkeep_placement_spread_total`.
 
-- The toolchain image installs `componentize-py` and `ziglang` from the
-  hashed lockfile (`scripts/requirements/languages.txt`, with
-  `--require-hashes --only-binary=:all:`) and checks the installed
-  versions against its pins, instead of an unhashed `pip install`.
-- Releases: `publish.yml` requires a signed annotated tag that GitHub
-  verifies, and `docs.yml` builds only from such a tag
-  ([releasing](docs/releasing.md)).
+### The rebalance waits for a node that may come back (#347)
 
-### Fixed
+- **No edge moves while a node of the app may be restarting**
+  ([ADR 0040, amendment of 2026-11-28](docs/adr/0040-directory-broadcast-groups-and-the-reconnecting-room.md#amendment-2026-11-28-no-move-while-a-node-may-come-back)).
+  The rebalance is also paused while a node of the app stopped or went
+  quiet less than ten minutes ago, drain request or not (a node being
+  upgraded is stopped with its drain withdrawn); `cluster forget` ends
+  the wait at once. `cluster status` then shows `paused (<id> stopped)`.
+- **A take answered `503`** (a node alive that cannot take the actor at
+  that moment) is signed and sent again for 2 s; one still answered
+  `503` backs the node off for the rebalance and cold sockets, but no
+  longer makes it suspected.
+- **No edge woken on a third node in a move's gap.** A mailbox of the
+  edge on the node the socket lands on that holds no lease (left by
+  another socket's check) no longer makes that node wake it: its record
+  is read.
+
+### A big room's edges no longer merge in a cascade (SDKs, #349)
 
 - **A drain no longer merges a big room's edges in a cascade**
   ([ADR 0040, amendment of 2026-11-28](docs/adr/0040-directory-broadcast-groups-and-the-reconnecting-room.md#7-joining-and-how-edges-are-created-found-and-drained)).
@@ -128,19 +138,22 @@ Upgrading from 0.9.x, one node at a time or with every node stopped, then
   merged on one such round, a merge could follow a merge at once, and
   each merge held off splits for a minute: the clients that came back
   were refused with `full` and backed off until it ended: unready for up
-  to the minute after the last merge, plus their backoff (up to 30 s). Both SDKs now merge an
-  edge only when its count, and its neighbour's, stayed low over the
-  whole minute, at most one merge a minute, and split an edge at its
-  capacity at once even within the minute after a merge. The pusher
-  keeps those counts in a new table of its own storage
+  to the minute after the last merge, plus their backoff (up to 30 s).
+  Both SDKs now merge an edge only when its count, and its neighbour's,
+  stayed low over the whole minute, at most one merge a minute, and
+  split an edge at its capacity at once even within the minute after a
+  merge. The pusher keeps those counts in a new table of its own storage
   (`wasmkeep_room_windows`), so they survive its hibernation between
   idle rounds; an earlier build ignores the table. An edge emptied for
   good merges about a minute after its count fell in a busy room, and
-  one to two minutes after in a quiet one (its rounds a minute apart);
-  a group shrinks by one edge a minute at most (60 edges to 10 in about
-  50 minutes), while splits are not limited. In the SDKs only: rebuild
-  and deploy the app with the 0.10.0 Rust or TypeScript SDK to get it;
-  the node binary does not change.
+  one to two minutes after in a quiet one (its rounds a minute apart); a
+  group shrinks by one edge a minute at most (60 edges to 10 in about 50
+  minutes), while splits are not limited. **In the SDKs only: rebuild and
+  deploy the app with the 0.10.0 Rust or TypeScript SDK to get it**; the
+  node binary does not change.
+
+### Moves, late fences and slow renewals
+
 - **The later of two `actor move` requests within one second counts**
   ([ADR 0017, amendment of 2026-11-28](docs/adr/0017-moving-one-actor.md#amendment-of-2026-11-28-the-later-of-two-requests-in-one-second)).
   Nodes keep one request per actor by the bucket's last-modified time,
@@ -155,20 +168,32 @@ Upgrading from 0.9.x, one node at a time or with every node stopped, then
   where the actor is held rather than running the command again at
   once. The key and the nodes' rule are unchanged: nodes of 0.9 read the
   requests as before; a CLI of 0.9 keeps the old behaviour (#339).
-- **A single slow lease renewal no longer runs a node's lease out.**
-  Renewals went a heartbeat period after the previous send, each allowed
-  2.67 s, so after one that timed out the next could be answered after
-  the lease's 8 s of validity, one way to the "this node's lease ran
-  out" warning. A renewal is now due 2 s after the last
-  acknowledged write, each allowed 2 s, a failed one is tried again at
-  once, and one that adopted this process's own write that landed late
-  (an older date) is followed at once, while one that adopted nothing
-  newer counts as a failure. The first write is bounded the same way, the
-  read of the upgrade floor no longer holds a due renewal back, and the
-  last renewal that fits may take the rest of the validity: after a
-  timeout another whole attempt still lands 2 s before the lease runs out
-  ([ADR 0020, amendment of 2026-11-27](docs/adr/0020-one-lease-per-node.md#second-part-same-amendment-the-renewals-budget)).
-  A node writes its lease every 2 s instead of every 3 s.
+- **`wasmkeep actor move` no longer waits for a 30 s timeout.** It made
+  its last check on a second runtime while the first still held the
+  bucket's pooled connection, and that request waited for object_store's
+  30 s timeout: a move took 30 s or more against a bucket that keeps its
+  connections open. `actor move` and `actor delete` now make every
+  request on one runtime.
+- **Parallel moves no longer warn "telling the nodes failed
+  (precondition failed)".** The rewrite of `control/changed` has no
+  condition, but a bucket may answer 409 to one of two writes of the same
+  key at once. The CLI now writes it again after a short pause, up to
+  three times, before it warns; the request itself was always written.
+- **A drain and `wasmkeep actor move` are no longer held up by clients
+  that reconnect at once.** While a drain's hand-over or an operator's
+  move closes an actor's sockets, an upgrade for it on that node is now
+  answered `503` with `Retry-After: 1`, as for a rebalance move. Before,
+  a client reconnecting within a few milliseconds, relayed back by a node
+  that still named the owner, reopened a socket behind the hand-over or
+  the move, which then waited a heartbeat period and found another one,
+  so the drain stayed `draining` and the move did not land. A socket's
+  registration checks the mark again, so an upgrade already past its
+  first check is refused too, or registered in time for the move to
+  wait for it and close it once it is accepted. The mark ends at the
+  release; upgrades after it go to the new owner. The refusals are
+  counted as `moving` in `wasmkeep_admission_refused_total`
+  ([ADR 0040, section 14](docs/adr/0040-directory-broadcast-groups-and-the-reconnecting-room.md#amendment-2026-11-26-edges-return-home)).
+  The node-lease simulation now covers operator moves.
 - **A fence created by `wasmkeep cluster fence` that lands late no
   longer frees a running node's actors**
   ([#303](https://github.com/WasmKeep/wasmkeep/issues/303)). Over a
@@ -185,17 +210,27 @@ Upgrading from 0.9.x, one node at a time or with every node stopped, then
   fence over a missing object (55 s instead of 15 s at the defaults), and
   a process restarting under that id waits about 42 s
   ([ADR 0020, amendment of 2026-11-28](docs/adr/0020-one-lease-per-node.md#amendment-of-2026-11-28-a-created-fence-dated-ahead)).
-- **`wasmkeep actor move` no longer waits for a 30 s timeout.** It made
-  its last check on a second runtime while the first still held the
-  bucket's pooled connection, and that request waited for object_store's
-  30 s timeout: a move took 30 s or more against a bucket that keeps its
-  connections open. `actor move` and `actor delete` now make every
-  request on one runtime.
-- **Parallel moves no longer warn "telling the nodes failed
-  (precondition failed)".** The rewrite of `control/changed` has no
-  condition, but a bucket may answer 409 to one of two writes of the same
-  key at once. The CLI now writes it again after a short pause, up to
-  three times, before it warns; the request itself was always written.
+- **A single slow lease renewal no longer runs a node's lease out.**
+  Renewals went a heartbeat period after the previous send, each allowed
+  2.67 s, so after one that timed out the next could be answered after
+  the lease's 8 s of validity, one way to the "this node's lease ran
+  out" warning. A renewal is now due 2 s after the last
+  acknowledged write, each allowed 2 s, a failed one is tried again at
+  once, and one that adopted this process's own write that landed late
+  (an older date) is followed at once, while one that adopted nothing
+  newer counts as a failure. The first write is bounded the same way, the
+  read of the upgrade floor no longer holds a due renewal back, and the
+  last renewal that fits may take the rest of the validity: after a
+  timeout another whole attempt still lands 2 s before the lease runs out
+  ([ADR 0020, amendment of 2026-11-27](docs/adr/0020-one-lease-per-node.md#second-part-same-amendment-the-renewals-budget)).
+  A node writes its lease every 2 s instead of every 3 s: half as many
+  writes to `nodes/` again.
+
+### Other changes
+
+- `cluster status` and `cluster upgrade status` overlap up to 32 reads per
+  batch without waiting for slow earlier objects, keeping their output sorted.
+  CLI app discovery lists tenants and apps without walking deployment history.
 - **`wasmkeep cluster drain --process ID` works for a process that names
   none.** A node started without a node file, or from one without
   `[process] id`, names no process in its heartbeat, so the drain was
@@ -206,28 +241,18 @@ Upgrading from 0.9.x, one node at a time or with every node stopped, then
   its id.
 - **A conflict on announcing an `actor restore` is retried too**, rather
   than withdrawing the request.
-- **A drain and `wasmkeep actor move` are no longer held up by clients
-  that reconnect at once.** While a drain's hand-over or an operator's
-  move closes an actor's sockets, an upgrade for it on that node is now
-  answered `503` with `Retry-After: 1`, as for a rebalance move. Before,
-  a client reconnecting within a few milliseconds, relayed back by a node
-  that still named the owner, reopened a socket behind the hand-over or
-  the move, which then waited a heartbeat period and found another one,
-  so the drain stayed `draining` and the move did not land. A socket's
-  registration checks the mark again, so an upgrade already past its
-  first check is refused too, or registered in time for the move to
-  wait for it and close it once it is accepted. The mark ends at the
-  release; upgrades after it go to the new owner. The refusals are
-  counted as `moving` in `wasmkeep_admission_refused_total`
-  ([ADR 0040, section 14](docs/adr/0040-directory-broadcast-groups-and-the-reconnecting-room.md#amendment-2026-11-26-edges-return-home)).
 - **The mixed-version check's apart refusal by the old node no longer
   depends on luck.** Placement sent the wake-up to the lighter new peer
   every time; that peer is now asked to drain for the attempts, so the
-  old node is the only target.
-
-- **A drain's and a move's closing mark ends at the release**, and the
-  node-lease simulation now covers operator moves, with a deterministic
-  case for an old node that receives an apart wake-up.
+  old node is the only target. The check covers 0.9.x to 0.10, with a
+  deterministic case for an old node that receives an apart wake-up.
+- The toolchain image installs `componentize-py` and `ziglang` from the
+  hashed lockfile (`scripts/requirements/languages.txt`, with
+  `--require-hashes --only-binary=:all:`) and checks the installed
+  versions against its pins, instead of an unhashed `pip install`.
+- Releases: `publish.yml` requires a signed annotated tag that GitHub
+  verifies, and `docs.yml` builds only from such a tag
+  ([releasing](docs/releasing.md)).
 
 ### Known limits
 
@@ -244,6 +269,11 @@ Upgrading from 0.9.x, one node at a time or with every node stopped, then
   the actor there (for a spread actor with rebalancing on, at its home;
   ADR 0017's "another node took it first"). That node moves it on to the
   target only if it still sees the request.
+- **An idle actor's history is not compacted after its node restarted.**
+  An actor released by a node that then restarted keeps its uncompacted
+  history until it next writes and rests for a window
+  ([history in the bucket](docs/cluster.md#history-in-the-bucket)).
+  Planned for 0.11.0.
 
 ## 0.9.2
 
