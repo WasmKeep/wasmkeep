@@ -338,11 +338,12 @@ fn report_lease_read(event: &wasmkeep_cluster::node_lease::ReadEvent) {
             node,
             held_ms,
             read_ms,
+            ..
         } => tracing::warn!(
             node = %node,
             held_written_at_ms = held_ms,
             read_written_at_ms = read_ms,
-            "no read confirmed a node lease body for ttl plus grace: an older body now counts as its newest (a clock ahead or stepped back)"
+            "no read confirmed a node lease body for ttl plus grace: the newest older body read meanwhile now counts as its newest (a clock ahead or stepped back)"
         ),
     }
 }

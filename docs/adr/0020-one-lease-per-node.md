@@ -2091,7 +2091,9 @@ version's command.
   at least the bound plus 30 s. A start check that waits out the date of
   a created fence it read and that then vanished, or a reader that does
   not unpin onto a body older than one it refused, would narrow it. Both
-  are node changes, and nodes of 0.9 would not have them.
+  are node changes, and nodes of 0.9 would not have them. The second is
+  made for 0.11, and seed 62397 holds with it: see the amendment below,
+  "Follow-ups for 0.11". Readers of 0.10 and before keep this limit.
 
 ### Tests
 
@@ -2118,9 +2120,136 @@ version's command.
   before a fence dated ahead is dated well before it (seed 7548 still
   shows it). Dated ahead, the timings of `StaleAbsentKeepsWindow` moved:
   128996 no longer shows it, and its known seed is now 73281, where the
-  correct rules hold (62397 shows it too, but fails with the correct
-  rules, as said above).
+  correct rules hold (62397 shows it too, but failed with the correct
+  rules of 0.10, as said above).
 - The same simulation over the first 130,000 seeds, the correct rules
   under the hot operator: two seeds give two owners with fences dated
   when sent (87854, 127417), one with fences dated ahead (62397, the
-  limit above: `a_fence_deleted_before_its_date_is_reached_on_its_known_seeds`).
+  limit above; it holds since the follow-ups for 0.11 below, and its test
+  is `a_fence_deleted_before_its_date_unpins_onto_the_newest_older_body`).
+
+## Amendment of 2026-11-28: follow-ups for 0.11
+
+Three follow-ups to the created fence dated ahead (#344), for 0.11. None
+changes a format in the bucket, so none is gated: each holds for the
+process that runs it, and processes of 0.10 and before keep the rules
+above.
+
+### The reader narrowed
+
+`NewestReads` kept the newest body of each node's lease, and once older
+bodies had been read for the unpin window (ttl plus grace) with no read
+confirming it, replaced it by whichever body the read at that moment
+returned. That body may be the stalest one a replica serves: the limit
+of a created fence deleted before its date ("What it does not close"
+above) is that read.
+
+The table now also keeps, for each node, the newest body older than the
+one held that any of the process's reads returned since the held one was
+last confirmed: a judging read that refused it, a heartbeat round or a
+listing. When the window has passed, the held body is replaced by that
+one, not by the body just read, and the body just read is judged against
+it: if older, it is behind, and a window of its own starts. A read
+returning a body not older than the one held confirms it and forgets the
+older one kept. A read finding the lease absent, or a clock stepped back,
+starts the window again and keeps it.
+
+The issue asked for the newest body *refused* during the window. That
+alone does not close seed 62397: there the reader's judging reads of the
+node returned only the stale created fence, twice, 2 s apart (the
+simulation's window is 1.5 s), while its heartbeat rounds read the
+node's new live bodies, which are older than the fence held and so were
+kept by no read. Counting every read, the node's live body replaces the
+fence held, and it frees no record that names its instance.
+
+Why it is safe: what is judged is still only the body a read just
+returned, never the body kept. At the unpin, the rule before judged the
+body read whatever it was; the rule now judges it only when it is not
+older (`older_than`) than the body kept, the newest older body the
+process was served since its newest held. So it judges a subset of what
+the rule before judged, and afterwards it compares reads against a body
+never older than the one the rule before would have held. Its cost is
+liveness only: a body read after the unpin that is older than the one
+kept waits another window.
+
+What it does not close: a reader that read nothing of the node but the
+stale bodies (no heartbeat round, no listing, no judging read returning a
+current body) after the fence it holds was deleted. The node's live body
+is then known to no read, and the stale body is judged as before. Nodes
+of 0.10 and before keep the limit as described above.
+
+### A suspend
+
+`cluster fence` and `app delete` gave a create up with a monotonic sleep
+of its bound (`tokio::time::sleep`). That clock does not advance while
+the machine is suspended, so a process resumed past the fence's date
+could still have its create in flight, and the client could send a retry
+then, landing after that date. The timer (`give_up_after`) now sleeps in
+steps of at most `GIVE_UP_STEP_MS` (100 ms) and reads the wall clock,
+read before the clock that dates the fence, after each: it ends at the
+bound by whichever clock passes it first. A wall clock stepped back
+leaves the monotonic bound, counted as the sum of its steps, so it may
+end later than a single sleep would by each step's timer overshoot (a
+millisecond or so per step at most, on a loaded machine more).
+
+What it narrows, not closes: after a resume, the client's own retry timer
+and this one race, so a retry may still be sent up to one step (100 ms)
+past the bound on the wall clock. The date ahead assumes a create lands
+within `UNRESOLVED_WAIT_MS` (30 s) of the bound, so such a retry must
+land within 29.9 s of being sent. A request already on its way before
+the suspend is recalled by no timer, as before.
+
+### An operator's clock behind
+
+A created fence is dated by the operator's clock plus the date ahead. An
+operator clock behind the bucket's by X dates it X less ahead of its
+landing: a create landing late is protected X less. `cluster fence`
+moves a fence it created to the bucket's time when that is later
+(`raise_created_fence`), which happens only once X passes the date ahead
+less a second and the skew (38 s at the defaults); below that the date
+stays.
+
+`cluster fence` already reads the fence's last-modified time after a
+confirmed create, and now warns whenever that shows its clock more than a
+second plus twice the skew behind (`operator_clock_behind_ms`): that the
+fence was moved to the bucket's time, or by how much it is dated less
+ahead than intended, and to set the clock right before fencing again.
+
+Not detected, and documented only:
+
+- A create given up on (the command fails, asking to run it again): it
+  reads nothing back, and a create landing later is never checked. The
+  run that finds it (`NotLive`) moves it up as before, but warns about the
+  clock only for a fence it created itself.
+- `app delete` (and the restore that fences an app's nodes with it): it
+  reads no time back from the bucket. It creates a fence only when a
+  node's lease, listed live, is deleted before the fence is sent.
+
+### Tests
+
+- `node_lease::tests::an_unpin_goes_onto_the_newest_older_body_read`: a
+  created fence held, the node's live body read by a heartbeat round
+  before any judging read, then stale reads of an older created fence;
+  after the window the live body replaces the fence and the stale fence
+  stays behind, freeing nothing. With `ReadFault::UnpinOntoRead` (the
+  rule before) the stale fence replaces it and frees the record.
+  `a_body_dated_ahead_holds_the_newest_for_a_window_only`: after a clock
+  step back, the newest older body read before the step is kept.
+- `node_lease::tests::a_create_is_given_up_by_the_wall_clock_after_a_suspend`
+  and `an_operator_clock_behind_is_detected_past_the_resolution_and_skew`.
+- `cluster_cmd::fence_tests::a_clock_behind_the_bucket_is_reported` (the
+  CLI): in step, nothing; 20 s behind, reported and left; an hour
+  behind, reported and moved to the bucket's time.
+- `sim/tests/madsim_node_lease.rs`: seed 62397 is no longer skipped and
+  runs first in
+  `stale_lease_reads_with_a_hot_operator_never_free_a_held_record`.
+  `a_fence_deleted_before_its_date_unpins_onto_the_newest_older_body`
+  asserts the mechanism on it: with the broken variant
+  `StaleUnpinOntoRead` (the rule before) the run gives two owners and a
+  created fence held is replaced by an older created fence; with the
+  rule, the run holds and the same fence held is replaced by a named
+  body, never by an older created fence.
+- The same simulation over the first 130,000 seeds (and the known seeds
+  first), the correct rules under the hot operator: no seed gives two
+  owners or one generation for two holds (2,828,166 leases deleted and
+  fenced, 38,451 acquisitions after a fence).

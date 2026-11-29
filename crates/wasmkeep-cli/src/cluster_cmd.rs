@@ -267,7 +267,7 @@ pub(super) fn drain_asked(node: &str) -> String {
 /// `wasmkeep cluster fence` (ADR 0020, section 2).
 pub(super) fn cluster_fence(args: &NodeArgs) -> anyhow::Result<()> {
     use wasmkeep_cluster::node_lease::{
-        FenceCreate, OPERATOR_FENCE_BOUND_MS, OperatorFence, operator_fence,
+        FenceCreate, OPERATOR_FENCE_BOUND_MS, OperatorFence, give_up_after, operator_fence,
     };
     wasmkeep_cluster::membership::validate_node_id(&args.node)
         .map_err(|e| anyhow::anyhow!("invalid node id {:?}: {e}", args.node))?;
@@ -280,9 +280,12 @@ pub(super) fn cluster_fence(args: &NodeArgs) -> anyhow::Result<()> {
     let key = format!("nodes/{}", args.node);
     // A create is given up after its bound, so that one still in flight
     // lands before the date it carries; a fence over the lease waits for
-    // the client (ADR 0020, amendment of 2026-11-28).
+    // the client (ADR 0020, amendment of 2026-11-28). The bound is kept by
+    // the wall clock too, which a suspend of this machine does not stop.
     let create = FenceCreate::bounded(OPERATOR_FENCE_BOUND_MS, |ms| {
-        tokio::time::sleep(std::time::Duration::from_millis(ms))
+        give_up_after(ms, status::Wall, |step| {
+            tokio::time::sleep(std::time::Duration::from_millis(step))
+        })
     });
     let mut outcome = rt
         .block_on(operator_fence(&bucket, &status::Wall, &key, create))
@@ -364,7 +367,8 @@ async fn date_by_bucket(
 ) -> anyhow::Result<Option<String>> {
     use wasmkeep_cluster::lease::Bucket as _;
     use wasmkeep_cluster::node_lease::{
-        CREATED_FENCE_AHEAD_MS, NodeLeaseObject, NodeState, OperatorFence, created_fence,
+        CREATED_FENCE_AHEAD_MS, NodeLeaseObject, NodeState, OperatorFence, bucket_time_ms,
+        created_fence, operator_clock_behind_ms,
     };
     let (written_at_ms, created) = match outcome {
         OperatorFence::Fenced {
@@ -396,17 +400,32 @@ async fn date_by_bucket(
         .await
         .map_err(|e| anyhow::anyhow!("reading the fence back: {e:?}"))?
         .ok_or_else(|| anyhow::anyhow!("the fence vanished right after it was read"))?;
-    let bucket_ms = modified + 1_000 + lease.max_skew_ms();
+    let bucket_ms = bucket_time_ms(modified, lease);
     let mut warning = None;
     // This run's create is dated ahead of this machine's clock on purpose
     // (`CREATED_FENCE_AHEAD_MS`): the clock is judged by the time it read.
     if created {
         let read = written_at_ms.saturating_sub(CREATED_FENCE_AHEAD_MS);
-        if bucket_ms > read && bucket_ms - read > 1_000 + 2 * lease.max_skew_ms() {
+        if let Some(behind) =
+            operator_clock_behind_ms(*written_at_ms, CREATED_FENCE_AHEAD_MS, modified, lease)
+        {
+            // A clock behind by X dates the fence X less ahead of its
+            // landing (ADR 0020, amendments of 2026-11-28, an operator's
+            // clock behind); raised below only once that passes the date
+            // ahead.
+            let effect = if bucket_ms > *written_at_ms {
+                "the fence is moved to the bucket's time".to_owned()
+            } else {
+                format!(
+                    "the fence is dated {:.1} s less ahead than intended",
+                    behind as f64 / 1000.0
+                )
+            };
             warning = Some(format!(
-                "this machine's clock is {:.1} s behind the bucket's; the fence is dated no \
-                 earlier than the bucket's time",
-                (bucket_ms - read) as f64 / 1000.0
+                "this machine's clock is {:.1} s behind the bucket's; {effect} (a create that \
+                 is given up on and lands later is never checked): set this machine's clock \
+                 right before fencing again",
+                behind as f64 / 1000.0,
             ));
         } else if read > bucket_ms {
             // Dated further ahead: the node's next process writes its first
@@ -560,5 +579,50 @@ mod fence_tests {
             date(bucket.get("nodes/b").await.unwrap()).written_at_ms,
             100_000
         );
+    }
+
+    /// A fence this run created by a clock behind the bucket's is
+    /// reported: 20 s behind, dated that much less ahead and left as it is
+    /// (still after the bucket's time); an hour behind, moved to the
+    /// bucket's time. In step, nothing.
+    #[tokio::test]
+    async fn a_clock_behind_the_bucket_is_reported() {
+        use wasmkeep_cluster::node_lease::CREATED_FENCE_AHEAD_MS;
+        let lease = wasmkeep_server::LeaseConfig::default_safe();
+        let bucket = ObjectStoreBucket::new(Arc::new(object_store::memory::InMemory::new()), "");
+        let now = crate::status::now_ms();
+        for (key, behind, warned, moved) in [
+            ("nodes/a", 0, None, false),
+            ("nodes/b", 20_000, Some("dated 2"), false),
+            (
+                "nodes/c",
+                3_600_000,
+                Some("moved to the bucket's time"),
+                true,
+            ),
+        ] {
+            let dated = now - behind + CREATED_FENCE_AHEAD_MS;
+            bucket.create(key, body(None, dated)).await.unwrap();
+            let mut outcome = OperatorFence::Fenced {
+                written_at_ms: dated,
+                instance: None,
+                created: true,
+            };
+            let warning = date_by_bucket(&bucket, key, &lease, &mut outcome)
+                .await
+                .unwrap();
+            match warned {
+                None => assert_eq!(warning, None, "{key}"),
+                Some(text) => {
+                    let warning = warning.unwrap();
+                    assert!(warning.contains("behind the bucket's"), "{warning}");
+                    assert!(warning.contains(text), "{warning}");
+                }
+            }
+            let OperatorFence::Fenced { written_at_ms, .. } = outcome else {
+                unreachable!()
+            };
+            assert_eq!(written_at_ms != dated, moved, "{key}");
+        }
     }
 }
