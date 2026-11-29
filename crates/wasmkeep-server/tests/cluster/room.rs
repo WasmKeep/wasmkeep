@@ -317,7 +317,7 @@ async fn children(addr: SocketAddr) -> Vec<String> {
 
 /// The room's scale pass under a drain (ADR 0040, section 7, amendment of
 /// 2026-11-28). The room `small` (edge capacity 15) with a scale window of
-/// 20 s, and 32 clients chosen to stand eight on each of its four edges
+/// 12 s, and 32 clients chosen to stand eight on each of its four edges
 /// (53 %). Two neighbours merged hold 16, one more than an edge takes.
 /// The node holding most of the edges drains, then
 /// takes them back once its drain is withdrawn (the rebalance moves them
@@ -333,7 +333,7 @@ async fn children(addr: SocketAddr) -> Vec<String> {
 /// was allowed for the window after the last merge.
 #[tokio::test(flavor = "multi_thread")]
 async fn room_drain_under_connected_clients_merges_no_edge() {
-    const WINDOW_MS: u64 = 20_000;
+    const WINDOW_MS: u64 = 12_000;
     let wasm = guests::build_guest("tests/guests/room-scaling", "room_scaling_guest");
     let front = guests::build_guest("tests/guests/room-scaling-front", "room_scaling_front");
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
@@ -468,7 +468,7 @@ async fn room_drain_under_connected_clients_merges_no_edge() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     let after_drain = watch
-        .until_ready(via, &clients, Duration::from_secs(90))
+        .until_ready(via, &clients, Duration::from_secs(30))
         .await;
 
     // The drain withdrawn (`cluster undrain`): the rebalance moves the
@@ -492,7 +492,7 @@ async fn room_drain_under_connected_clients_merges_no_edge() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     let after_moves = watch
-        .until_ready(via, &clients, Duration::from_secs(90))
+        .until_ready(via, &clients, Duration::from_secs(30))
         .await;
     // A whole window more (and the sixteenth of it a window's counts are
     // kept by): a merge judged on a window that holds a dip would have
