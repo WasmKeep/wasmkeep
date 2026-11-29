@@ -63,7 +63,9 @@ pub const RESTORE_TTL_MS: u64 = 50 * 60 * 1000;
 #[allow(async_fn_in_trait)]
 pub trait Keys {
     /// Every key under `prefix`, with its last-modified time (ms since the
-    /// epoch, the bucket's clock). Bodies are not read.
+    /// epoch, the bucket's clock). Keys use the same raw spelling as the
+    /// write/delete methods, with storage path escaping removed exactly once.
+    /// Bodies are not read.
     async fn list_keys(&self, prefix: &str) -> Result<Vec<(String, u64)>, BucketError>;
     /// Writes `key` with an empty body.
     async fn put_empty(&self, key: &str) -> Result<(), BucketError>;
@@ -380,10 +382,10 @@ pub enum MoveWrite {
     /// The request is the actor's only one.
     Alone,
     /// Requests for the same actor to other targets were listed beside it
-    /// after the write: another writer wrote one at the same time. Every
-    /// request of the actor that listing gave, this one included; the
-    /// nodes keep one ([`newest_moves`]) and delete the others, from their
-    /// own copy of a listing, within a few heartbeat periods.
+    /// after the write, or this request is already absent (a node may have
+    /// deleted it). Every request that listing gave, possibly none; this
+    /// is not proof that this writer's request still stands. The nodes keep
+    /// one ([`newest_moves`]) and delete the others from their own listing.
     Concurrent(Vec<MoveIntent>),
     /// Written, but the listing after the write failed: whether another
     /// request stands beside it is not known.
@@ -402,6 +404,8 @@ pub enum MoveWrite {
 /// the other's would drop both). An error means `key` was not written:
 /// the first listing or a delete failed, and an earlier request may be
 /// deleted already. A failed second listing is [`MoveWrite::Unverified`].
+/// A successful second listing reports [`MoveWrite::Alone`] only when
+/// `key` is still present and is the sole request.
 pub async fn write_move<K: Keys>(keys: &K, key: &str) -> Result<MoveWrite, BucketError> {
     for other in actor_moves(keys, key).await? {
         if other.key() != key {
@@ -413,7 +417,7 @@ pub async fn write_move<K: Keys>(keys: &K, key: &str) -> Result<MoveWrite, Bucke
         Ok(listed) => listed,
         Err(e) => return Ok(MoveWrite::Unverified(e)),
     };
-    if listed.iter().all(|m| m.key() == key) {
+    if listed.len() == 1 && listed[0].key() == key {
         return Ok(MoveWrite::Alone);
     }
     Ok(MoveWrite::Concurrent(listed))
@@ -857,6 +861,7 @@ mod tests {
         keys: std::sync::Mutex<std::collections::BTreeMap<String, u64>>,
         then_put: std::sync::Mutex<Option<String>>,
         lists_left: std::sync::Mutex<Option<u32>>,
+        delete_after_put: std::sync::atomic::AtomicBool,
     }
 
     impl Keys for Seconds {
@@ -880,6 +885,12 @@ mod tests {
             keys.insert(key.to_owned(), at);
             if let Some(other) = self.then_put.lock().unwrap().take() {
                 keys.insert(other, at);
+            }
+            if self
+                .delete_after_put
+                .load(std::sync::atomic::Ordering::Relaxed)
+            {
+                keys.remove(key);
             }
             Ok(())
         }
@@ -971,6 +982,26 @@ mod tests {
         // Neither is deleted by the writer: the nodes keep one.
         let keys = bucket.keys.lock().unwrap();
         assert!(keys.contains_key(&mine) && keys.contains_key(&theirs));
+    }
+
+    #[tokio::test]
+    async fn a_move_deleted_before_its_second_listing_is_not_alone() {
+        let root = StateRoot::new("", "acme", "blog");
+        let key = checked_move_key(&root, "room", "x", "node-b").unwrap();
+        for other in [
+            None,
+            Some(checked_move_key(&root, "room", "x", "node-a").unwrap()),
+        ] {
+            let bucket = Seconds::default();
+            *bucket.then_put.lock().unwrap() = other;
+            bucket
+                .delete_after_put
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            assert!(matches!(
+                write_move(&bucket, &key).await,
+                Ok(MoveWrite::Concurrent(_))
+            ));
+        }
     }
 
     #[tokio::test]

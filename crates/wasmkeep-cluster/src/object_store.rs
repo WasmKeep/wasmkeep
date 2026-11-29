@@ -364,23 +364,12 @@ impl Keys for ObjectStoreBucket {
             .try_collect()
             .await
             .map_err(|e: object_store::Error| BucketError::Unavailable(e.to_string()))?;
-        let encoded_prefix = if self.prefix.is_empty() {
-            String::new()
-        } else {
-            format!(
-                "{}/",
-                Path::from(self.prefix.trim_end_matches('/')).as_ref()
-            )
-        };
         Ok(metas
             .into_iter()
             .filter_map(|meta| {
-                let key = meta
-                    .location
-                    .as_ref()
-                    .strip_prefix(encoded_prefix.as_str())?;
+                let key = self.written_key(&meta.location)?;
                 let modified = u64::try_from(meta.last_modified.timestamp_millis()).unwrap_or(0);
-                Some((key.to_owned(), modified))
+                Some((key, modified))
             })
             .collect())
     }
@@ -473,6 +462,72 @@ mod tests {
             assert_eq!(b.get(&to).await.unwrap().unwrap().0, key.as_bytes());
             crate::store::Store::delete(&b, &to).await.unwrap();
             assert!(b.get(&to).await.unwrap().is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn escaped_move_keys_replace_the_previous_target() {
+        use crate::control::{self, Keys as _};
+        use crate::state_root::StateRoot;
+        for text in ["%", "#", "*", "Québec", "%2F", "%2523"] {
+            let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+            let bucket = ObjectStoreBucket::new(store, format!("prefix{text}"));
+            let root = StateRoot::new("", format!("tenant{text}"), format!("app{text}"));
+            let class = format!("room{text}");
+            let first = control::checked_move_key(&root, &class, "x", "node-a").unwrap();
+            let later = control::checked_move_key(&root, &class, "x", "node-b").unwrap();
+            bucket.put_empty(&first).await.unwrap();
+            assert_eq!(
+                control::write_move(&bucket, &later).await.unwrap(),
+                control::MoveWrite::Alone
+            );
+            assert!(
+                bucket.get_body(&first).await.unwrap().is_none(),
+                "earlier key survived: {text}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn escaped_move_keys_are_raw_for_node_parsing_and_expiry() {
+        use crate::control::{self, Keys as _};
+        use crate::state_root::StateRoot;
+        for text in ["%", "#", "*", "Québec", "%2F", "%2523"] {
+            let bucket = ObjectStoreBucket::new(Arc::new(InMemory::new()), format!("prefix{text}"));
+            let root = StateRoot::new("", format!("tenant{text}"), format!("app{text}"));
+            let class = format!("room{text}");
+            let first = control::checked_move_key(&root, &class, "x", "node-a").unwrap();
+            let later = control::checked_move_key(&root, &class, "x", "node-b").unwrap();
+            // The second-listing helper and the node's reader agree on raw keys.
+            bucket.put_empty(&first).await.unwrap();
+            bucket.put_empty(&later).await.unwrap();
+            let listed = control::actor_moves(&bucket, &later).await.unwrap();
+            assert_eq!(listed.len(), 2, "concurrent check: {text}");
+            let read = control::read(&bucket, Some(&root), 0).await.unwrap();
+            assert_eq!(read.moves, listed);
+            for intent in read.moves {
+                assert_eq!(intent.tenant, root.tenant());
+                assert_eq!(intent.app, root.app());
+                assert_eq!(intent.class, class);
+                bucket.delete(&intent.key()).await.unwrap();
+            }
+            assert!(
+                bucket
+                    .list_keys(&root.base(crate::state_root::Family::Moves))
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+            // Expiry also deletes the original key, rather than escaping it twice.
+            bucket.put_empty(&later).await.unwrap();
+            assert!(
+                control::read(&bucket, Some(&root), u64::MAX)
+                    .await
+                    .unwrap()
+                    .moves
+                    .is_empty()
+            );
+            assert!(bucket.get_body(&later).await.unwrap().is_none());
         }
     }
 

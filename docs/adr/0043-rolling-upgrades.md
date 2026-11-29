@@ -421,6 +421,10 @@ not depend on the floor (section 2).
 | The CLI of `0.9` and later | Before any write to the app | Refuses: "this `wasmkeep` is older than the cluster" |
 | A writer of a gated format | In `gate(format)` | n/a: it compares the floor with the format's version |
 
+`actor move` applies this writer check before deleting an earlier request
+or writing its own, including with `--force`. An unreadable floor also
+refuses the command.
+
 A serving node reads the floor only when it sees a newer live node, so
 an idle cluster on one version adds no bucket request.
 

@@ -17,8 +17,10 @@
 //! may be told it stands alone and be replaced, as if it had run first.
 //! Exactly one request is left at the end; if both writers were told they
 //! stand alone, it is the one written last; and a writer told of the
-//! other request predicts it by the nodes' rule over its listing (what
-//! `actor move` reports when the nodes have not decided within its wait).
+//! other request predicts it by the nodes' rule over a nonempty listing
+//! (what `actor move` reports when the nodes have not decided within its
+//! wait). An empty second listing reports an undecided outcome, making no
+//! prediction: another writer may have deleted the key before writing its own.
 //! Over 50 seeds or more, the runs must see writes within one second, a
 //! request deleted by a node, and concurrent writes reported. Broken on
 //! purpose, each is caught on some seed: the writer before 0.10.0 (the
@@ -299,10 +301,13 @@ fn broken(o: &Outcome) -> Option<String> {
         ));
     }
     // A writer told of the other request predicts, by the nodes' rule over
-    // its listing, the one that stands (what `actor move` reports past its
-    // wait).
+    // nonempty listing, the one that stands (what `actor move` reports past
+    // its wait). An empty listing makes no prediction: it reports that the
+    // writer's key no longer stands, not that no request will ever stand.
     for (w, _) in &o.written {
-        if let MoveWrite::Concurrent(listed) = w {
+        if let MoveWrite::Concurrent(listed) = w
+            && !listed.is_empty()
+        {
             let (kept, _) = control::newest_moves(listed.clone());
             let predicted = kept.first().map(MoveIntent::key);
             if predicted.as_ref() != o.left.first() {
@@ -359,6 +364,21 @@ fn the_later_move_counts_and_none_is_dropped_in_silence() {
         "move order: {seeds} seeds: {same_second} with both writes in one second, \
          {ties_deleted} with a request deleted by a node, {reported} concurrent writes reported"
     );
+}
+
+/// A later writer deletes the first key before writing its own. The first
+/// writer's empty second listing is explicitly undecided, not success and
+/// not a prediction that the final listing will remain empty.
+#[test]
+fn an_empty_second_listing_reports_no_prediction() {
+    let outcome = simulate(2, Writer::Production);
+    assert!(
+        outcome.written.iter().any(|(answer, _)| {
+            matches!(answer, MoveWrite::Concurrent(listed) if listed.is_empty())
+        }),
+        "{outcome:?}"
+    );
+    assert_eq!(broken(&outcome), None);
 }
 
 #[test]
