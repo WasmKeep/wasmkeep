@@ -1,5 +1,5 @@
 import { packRelay } from "./room-relay";
-import { Suspect, type Relay } from "./room-scale";
+import { ScaleWindow, Suspect, type Relay } from "./room-scale";
 import * as calls from "wasmkeep:actor/calls@0.2.0";
 import * as actors from "wasmkeep:actor/actors@0.2.0";
 import * as alarms from "wasmkeep:actor/alarms@0.2.0";
@@ -79,6 +79,12 @@ interface Child {
     /** The delay its last answer asked for (lagging sockets, or behind):
      * a child left out keeps it. */
     retry?: number;
+    /** It was asked in a round of this instance, or is a suspect: from
+     * then on, no count is a missed answer. */
+    asked?: boolean;
+    /** It gave a count in this instance: until then its window, read
+     * back, cannot decide a merge alone. */
+    answered?: boolean;
 }
 export class Round {
     private children: Child[];
@@ -110,6 +116,11 @@ export class Round {
                 this.suspects.delete(name);
         const names = new Set(children.map(c => c.name));
         this.children = this.children.filter(c => names.has(c.address));
+        for (const name of this.windows.keys())
+            if (!names.has(name)) {
+                this.windows.delete(name);
+                this.windowsGone.push(name);
+            }
         const have = new Set(this.children.map(c => c.address));
         for (const c of children)
             if (!have.has(c.name))
@@ -119,6 +130,61 @@ export class Round {
     private relayOf = new Map<string, Relay>();
     private byAddress = new Map<string, Child>();
     count(name: string) { return this.byAddress.get(name)?.sockets; }
+    /** Each scaled child's counts over the scale window, by name. */
+    private windows = new Map<string, ScaleWindow>();
+    /** Takes this round's count of `name`, whose range is `[lo, hi)`, into
+     * its scale window: the highest count it held over the whole `window`
+     * ms, undefined until it answered for that long. */
+    held(name: string, lo: bigint, hi: bigint | undefined, now: number, window: number, cap: number): number | undefined {
+        let w = this.windows.get(name);
+        if (!w)
+            this.windows.set(name, w = new ScaleWindow());
+        const c = this.byAddress.get(name);
+        if (c && c.sockets !== undefined)
+            c.answered = true;
+        const held = w.observe(lo, hi, c?.sockets, c?.asked ?? false, now, window, cap);
+        // A window read back decides nothing before a count of this
+        // instance: one that was lost (a rollback, a long gap) would
+        // otherwise merge on counts no round of now confirmed.
+        return c?.answered ? held : undefined;
+    }
+    private windowsKept?: number;
+    private windowsGone: string[] = [];
+    /** The children whose windows left with them since the last call. */
+    goneWindows(): string[] {
+        const gone = this.windowsGone;
+        this.windowsGone = [];
+        return gone;
+    }
+    /** Whether the changed windows are to be kept now: at most once a
+     * second, and always when the pusher is about to go idle. */
+    windowsDue(now: number, idle: boolean): boolean {
+        const due = idle || this.windowsKept === undefined || now - this.windowsKept >= 1000;
+        if (due)
+            this.windowsKept = now;
+        return due;
+    }
+    private windowsRead = false;
+    /** The windows the pusher kept are still to be read back (once per
+     * instance). */
+    windowsUnread() { return !this.windowsRead; }
+    /** Takes the kept windows of the children that have none in memory. */
+    readWindows(kept: [string, ScaleWindow][]) {
+        this.windowsRead = true;
+        for (const [name, w] of kept)
+            if (!this.windows.has(name))
+                this.windows.set(name, w);
+    }
+    /** The windows changed since they were last kept, by name, in their
+     * kept form. */
+    changedWindows(): [string, string][] {
+        return [...this.windows].filter(([, w]) => w.dirty).map(([n, w]) => [n, w.encode()]);
+    }
+    windowKept(name: string) {
+        const w = this.windows.get(name);
+        if (w)
+            w.dirty = false;
+    }
     /** After a cold start: where every child stood when this pusher last
      * went idle (ADR 0040, section 13). The next run gives it to each child
      * that has no position, so a quiet room's first publish after a full
@@ -142,8 +208,10 @@ export class Round {
         const ready = this.children.filter(c => {
             const r = this.relayOf.get(c.address);
             const due = c.suspect.due <= now && !(r && (this.suspects.get(r.name)?.due ?? 0) > now);
-            if (!due)
+            if (!due) {
                 c.sockets = undefined;
+                c.asked = true;
+            }
             return due;
         });
         // A continuation starts at the child the last round deferred first,
@@ -346,6 +414,7 @@ export class Round {
             // A child sent a request this round says its count and retry again.
             c.sockets = undefined;
             c.retry = undefined;
+            c.asked = true;
             if (skipped.has(i))
                 return; // Relay failure belongs to the relay, not its edges.
             try {

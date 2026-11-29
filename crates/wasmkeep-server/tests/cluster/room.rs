@@ -81,3 +81,466 @@ async fn room_reconnect_announces_unsent_numbers_void() {
     let reused = send(b.addr, "GET", "/actor/t/reconnecting-front/publish", "").await;
     assert_eq!((reused.status, reused.body.trim()), (200, "2.2"));
 }
+
+/// A node of the scaling room's app (`tests/guests/room-scaling` for its
+/// actors, the `-front` guest for the rest), in the cluster sharing
+/// `store`, with placement and the rebalance on, as by default.
+async fn scaling_room_node(
+    id: &str,
+    data: &Path,
+    store: &Arc<dyn ObjectStore>,
+    wasm: &[u8],
+    front: &[u8],
+) -> Node {
+    const CLASSES: [&str; 5] = ["room", "pusher", "edge", "directory", "relay"];
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let runtime = Runtime::new(&RuntimeConfig {
+        max_instances: 64,
+        ..RuntimeConfig::default()
+    })
+    .unwrap();
+    let component = guests::compile(&runtime, wasm);
+    let front =
+        wasmkeep_server::HttpComponent::new(runtime.clone(), &guests::compile(&runtime, front))
+            .unwrap();
+    let mut config = ActorConfig::new(data);
+    config.mailbox.idle_timeout = Duration::from_secs(600);
+    for class in CLASSES {
+        config.access.set(class, wasmkeep_server::Access::Internal);
+    }
+    let mut cluster = ClusterConfig::new(id, advertised(addr), Arc::clone(store));
+    cluster.lease = LeaseConfig::new(1_000, 200, 200, 100).unwrap();
+    cluster.heartbeat = Duration::from_millis(100);
+    cluster.alarm_sweep = Duration::from_millis(200);
+    cluster.failover_wait = Some(Duration::ZERO);
+    config.cluster = Some(cluster);
+    let cluster_port = cluster_listener(&mut config).await;
+    let service = ActorService::new(
+        runtime,
+        config,
+        CLASSES
+            .into_iter()
+            .map(|c| (c.to_owned(), component.clone(), wasm.to_vec()))
+            .collect(),
+    )
+    .unwrap();
+    let (stop, stopped) = oneshot::channel::<()>();
+    spawn_serve(
+        listener,
+        cluster_port,
+        wasmkeep_server::App {
+            front: Some(front),
+            actors: Some(service.clone()),
+        },
+        async {
+            let _ = stopped.await;
+        },
+    );
+    let _ = service.node_id_checked().await;
+    Node {
+        addr,
+        service,
+        _stop: stop,
+    }
+}
+
+/// The node the ownership record of the actor `address` (`edge/<name>`,
+/// as the pusher names its children, or `pusher/<name>`) names, if any.
+async fn holder_of(store: &Arc<dyn ObjectStore>, address: &str) -> Option<String> {
+    use object_store::ObjectStoreExt as _;
+    let key = object_store::path::Path::from(test_key(Family::Owners, address));
+    let body = store.get(&key).await.ok()?.bytes().await.ok()?;
+    wasmkeep_cluster::node_lease::OwnerRecord::decode(&body)?
+        .holder
+        .map(|(node, _)| node)
+}
+
+/// `wasmkeep_sdk::directory::point`: where a client id falls in the room's
+/// space (FNV-1a, then fmix64).
+fn point(key: &str) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for b in key.bytes() {
+        h = (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3);
+    }
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+    h ^ (h >> 33)
+}
+
+/// A deterministic draw in `[0, bound)`, for a client's waits.
+fn draw(seed: u64, attempt: u64, bound: u64) -> u64 {
+    let mut z = seed
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        .wrapping_add(attempt.wrapping_mul(0xBF58_476D_1CE4_E5B9));
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    (z ^ (z >> 31)) % bound.max(1)
+}
+
+/// What a room client went through.
+#[derive(Default)]
+struct Joined {
+    /// It holds a socket its edge said `ready` on.
+    ready: AtomicBool,
+    /// Opens refused with `full` (403).
+    full: AtomicUsize,
+}
+
+/// A client of the room `small` through `addr`, which behaves as the
+/// SDK's (ADR 0040, section 6): after a close it waits a random [0, 2 s)
+/// and joins again; after a refused or failed join it backs off, a random
+/// wait up to 250 ms doubled per failure, 2 s at most (shorter than the
+/// SDK's 30 s, so the time to ready measures the room, not this client).
+async fn room_client(
+    addr: SocketAddr,
+    id: String,
+    p: Arc<Joined>,
+    mut stop: tokio::sync::watch::Receiver<bool>,
+) {
+    use futures_util::StreamExt as _;
+    use tokio_tungstenite::tungstenite::{Error, Message};
+    let seed = point(&id);
+    let mut failures = 0u32;
+    let mut attempt = 0u64;
+    loop {
+        if *stop.borrow() {
+            return;
+        }
+        attempt += 1;
+        let url = format!("ws://{addr}/r6/join?room=small&c={id}&n=0");
+        let wait = match tokio_tungstenite::connect_async(url).await {
+            Ok((mut ws, _)) => {
+                failures = 0;
+                loop {
+                    tokio::select! {
+                        _ = stop.changed() => {
+                            let _ = ws.close(None).await;
+                            return;
+                        }
+                        f = ws.next() => match f {
+                            Some(Ok(Message::Text(s))) if s.contains("\"t\":\"ready\"") => {
+                                p.ready.store(true, Ordering::SeqCst);
+                            }
+                            Some(Ok(Message::Close(_)) | Err(_)) | None => break,
+                            Some(Ok(_)) => {}
+                        }
+                    }
+                }
+                p.ready.store(false, Ordering::SeqCst);
+                draw(seed, attempt, 2000)
+            }
+            Err(e) => {
+                if let Error::Http(r) = &e
+                    && r.status() == 403
+                    && r.body()
+                        .as_deref()
+                        .is_some_and(|b| String::from_utf8_lossy(b).trim() == "full")
+                {
+                    p.full.fetch_add(1, Ordering::SeqCst);
+                }
+                failures = failures.saturating_add(1);
+                draw(seed, attempt, (250u64 << failures.min(3)).min(2000))
+            }
+        };
+        tokio::select! {
+            _ = stop.changed() => return,
+            () = tokio::time::sleep(Duration::from_millis(wait)) => {}
+        }
+    }
+}
+
+/// What the test sees of the pusher's children while it waits.
+struct Watch {
+    /// The children once the group stood at four edges.
+    first: Vec<String>,
+    /// The fewest children seen since.
+    fewest: usize,
+    /// Children of `first` seen gone (merged into a neighbour).
+    gone: std::collections::BTreeSet<String>,
+    /// Children seen that `first` did not have (split off).
+    new: std::collections::BTreeSet<String>,
+}
+
+impl Watch {
+    /// One look at the pusher's children, and one publish, so the pusher
+    /// keeps running rounds (each with its scale pass) at its 20 ms clock.
+    async fn look(&mut self, addr: SocketAddr) {
+        let r = send(addr, "GET", "/r6/children?room=small", "").await;
+        if r.status == 200 && !self.first.is_empty() {
+            let now: Vec<String> = r.body.trim().split(',').map(str::to_owned).collect();
+            self.fewest = self.fewest.min(now.len());
+            for c in &self.first {
+                if !now.contains(c) {
+                    self.gone.insert(c.clone());
+                }
+            }
+            for c in now {
+                if !self.first.contains(&c) {
+                    self.new.insert(c);
+                }
+            }
+        }
+        let _ = send(addr, "GET", "/r6/publish?room=small", "").await;
+    }
+    /// Looks until every client is ready, or `within` passed: how long it
+    /// took, `None` if they never were.
+    async fn until_ready(
+        &mut self,
+        addr: SocketAddr,
+        clients: &[Arc<Joined>],
+        within: Duration,
+    ) -> Option<Duration> {
+        let started = std::time::Instant::now();
+        while started.elapsed() < within {
+            if clients.iter().all(|p| p.ready.load(Ordering::SeqCst)) {
+                return Some(started.elapsed());
+            }
+            self.look(addr).await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        None
+    }
+}
+
+/// The pusher's children, by name, through `addr`; none before its first
+/// scale state (the test route then fails).
+async fn children(addr: SocketAddr) -> Vec<String> {
+    let r = send(addr, "GET", "/r6/children?room=small", "").await;
+    if r.status != 200 {
+        return Vec::new();
+    }
+    r.body.trim().split(',').map(str::to_owned).collect()
+}
+
+/// The room's scale pass under a drain (ADR 0040, section 7, amendment of
+/// 2026-11-28). The room `small` (edge capacity 15) with a scale window of
+/// 12 s, and 32 clients chosen to stand eight on each of its four edges
+/// (53 %). Two neighbours merged hold 16, one more than an edge takes.
+/// The node holding most of the edges drains, then
+/// takes them back once its drain is withdrawn (the rebalance moves them
+/// home). Each wave closes their sockets (1012) and their clients come
+/// back within a few seconds: the edges answer low counts meanwhile, for
+/// far less than the window. No edge is merged (nor split), no client is
+/// refused `full`, and every client is ready again within 10 s of the
+/// drain's end and of the last move home.
+///
+/// Before the amendment the scale pass merged on one low count, and a
+/// merge could follow a merge at once: the edges merged in a cascade, the
+/// merged edge refused the clients coming back with `full`, and no split
+/// was allowed for the window after the last merge.
+#[tokio::test(flavor = "multi_thread")]
+async fn room_drain_under_connected_clients_merges_no_edge() {
+    const WINDOW_MS: u64 = 12_000;
+    let wasm = guests::build_guest("tests/guests/room-scaling", "room_scaling_guest");
+    let front = guests::build_guest("tests/guests/room-scaling-front", "room_scaling_front");
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let mut nodes = Vec::new();
+    for (id, dir) in ["a", "b", "c"].into_iter().zip(&dirs) {
+        nodes.push(scaling_room_node(id, dir.path(), &store, &wasm, &front).await);
+    }
+    for id in ["a", "b", "c"] {
+        wait_drain_line(&store, id, "serving").await;
+    }
+    settle().await;
+    let via = nodes[0].addr;
+    // The room, then its pusher (kept apart from it), and the window.
+    let r = send_reachable(via, "GET", "/r6/history?room=small&n=0", "").await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let path = format!("/r6/hysteresis?room=small&ms={WINDOW_MS}");
+    let r = send_reachable(via, "GET", &path, "").await;
+    assert_eq!(r.status, 200, "{}", r.body);
+
+    // Client ids by quarter of the space: eight in each.
+    let mut quarters: [Vec<String>; 4] = Default::default();
+    for i in 0.. {
+        let id = format!("client{i}");
+        let q = usize::try_from(point(&id) >> 62).unwrap();
+        if quarters[q].len() < 8 {
+            quarters[q].push(id);
+        }
+        if quarters.iter().map(Vec::len).sum::<usize>() == 32 {
+            break;
+        }
+    }
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let mut clients: Vec<Arc<Joined>> = Vec::new();
+    let mut tasks = Vec::new();
+    let mut join = |ids: Vec<String>, clients: &mut Vec<Arc<Joined>>| {
+        for id in ids {
+            let p = Arc::new(Joined::default());
+            tasks.push(tokio::spawn(room_client(
+                via,
+                id,
+                Arc::clone(&p),
+                stop_rx.clone(),
+            )));
+            clients.push(p);
+        }
+    };
+    let mut watch = Watch {
+        first: Vec::new(),
+        fewest: usize::MAX,
+        gone: Default::default(),
+        new: Default::default(),
+    };
+    // Twelve clients, three a quarter: the first edge splits at 80 % and
+    // each half holds six (40 %).
+    join(
+        quarters.iter().flat_map(|q| q[..3].to_vec()).collect(),
+        &mut clients,
+    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while children(via).await.len() < 2 || !clients.iter().all(|p| p.ready.load(Ordering::SeqCst)) {
+        assert!(std::time::Instant::now() < deadline, "no first split");
+        watch.look(via).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    // The other twenty: each half splits on the way to 16.
+    join(
+        quarters.iter().flat_map(|q| q[3..].to_vec()).collect(),
+        &mut clients,
+    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        let op = send(via, "GET", "/r6/op?room=small", "").await;
+        if children(via).await.len() == 4
+            && op.status == 200
+            && op.body.trim().is_empty()
+            && clients.iter().all(|p| p.ready.load(Ordering::SeqCst))
+        {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "no four edges");
+        watch.look(via).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    // Past the window since the last split: from then on a merge is not
+    // barred by it.
+    watch.first = children(via).await;
+    watch.fewest = watch.first.len();
+    let settled = std::time::Instant::now();
+    while settled.elapsed() < Duration::from_millis(WINDOW_MS + 2000) {
+        watch.look(via).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert!(
+        watch.gone.is_empty() && watch.new.is_empty(),
+        "the group changed before the drain: {:?} gone, {:?} new",
+        watch.gone,
+        watch.new
+    );
+    let mut homes = Vec::new();
+    for e in &watch.first {
+        homes.push(
+            holder_of(&store, e)
+                .await
+                .expect("an edge without a holder"),
+        );
+    }
+    let target = ["a", "b", "c"]
+        .into_iter()
+        .max_by_key(|n| homes.iter().filter(|h| h == n).count())
+        .unwrap();
+    assert!(
+        target != "a" && homes.iter().filter(|h| *h == target).count() >= 2,
+        "the clients' node holds most edges, or no node holds two: {homes:?}"
+    );
+    // The pusher stays where it is through the drain (its node does not
+    // drain, and these nodes keep an idle actor ten minutes): one instance
+    // judges every round on the windows it holds in memory, not on windows
+    // read back after a wake.
+    let pusher = holder_of(&store, "pusher/small").await;
+    eprintln!("edges on {homes:?}, the pusher on {pusher:?}; {target} drains");
+    assert!(
+        pusher.as_deref().is_some_and(|p| p != target),
+        "the pusher is on the node that drains: {pusher:?}"
+    );
+    let full_before: usize = clients.iter().map(|p| p.full.load(Ordering::SeqCst)).sum();
+
+    drain(&store, target).await;
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        use object_store::ObjectStoreExt as _;
+        let key = object_store::path::Path::from(format!("nodes/{target}"));
+        let body = store.get(&key).await.unwrap().bytes().await.unwrap();
+        if drain_line(&String::from_utf8_lossy(&body)) == Some("drained") {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{target} never drained"
+        );
+        watch.look(via).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let after_drain = watch
+        .until_ready(via, &clients, Duration::from_secs(30))
+        .await;
+
+    // The drain withdrawn (`cluster undrain`): the rebalance moves the
+    // edges home.
+    {
+        use object_store::ObjectStoreExt as _;
+        let marker = object_store::path::Path::from(format!("control/drain/{target}"));
+        store.delete(&marker).await.unwrap();
+        announce_intent(&store).await;
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    let mut home = false;
+    while !home && std::time::Instant::now() < deadline {
+        home = true;
+        for (e, h) in watch.first.iter().zip(&homes) {
+            if holder_of(&store, e).await.as_ref() != Some(h) {
+                home = false;
+            }
+        }
+        watch.look(via).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let after_moves = watch
+        .until_ready(via, &clients, Duration::from_secs(30))
+        .await;
+    // A whole window more (and the sixteenth of it a window's counts are
+    // kept by): a merge judged on a window that holds a dip would have
+    // begun by now.
+    let tail = std::time::Instant::now();
+    while tail.elapsed() < Duration::from_millis(WINDOW_MS + WINDOW_MS / 16 + 2000) {
+        watch.look(via).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let full = clients
+        .iter()
+        .map(|p| p.full.load(Ordering::SeqCst))
+        .sum::<usize>()
+        - full_before;
+    stop_tx.send(true).unwrap();
+    for t in tasks {
+        t.await.unwrap();
+    }
+    let report = format!(
+        "edges {} at first, {} at fewest; merged {:?}, split off {:?}; {full} opens refused \
+         with full; ready {after_drain:?} after the drain of {target}, {after_moves:?} after \
+         the moves home (all home: {home}); the pusher on {pusher:?}, then {:?}",
+        watch.first.len(),
+        watch.fewest,
+        watch.gone,
+        watch.new,
+        holder_of(&store, "pusher/small").await,
+    );
+    eprintln!("{report}");
+    assert!(home, "the edges never went home: {report}");
+    assert_eq!(watch.fewest, watch.first.len(), "{report}");
+    assert!(watch.gone.is_empty() && watch.new.is_empty(), "{report}");
+    assert_eq!(full, 0, "{report}");
+    for ready in [after_drain, after_moves] {
+        assert!(
+            ready.is_some_and(|d| d <= Duration::from_secs(10)),
+            "{report}"
+        );
+    }
+    drop(nodes);
+}

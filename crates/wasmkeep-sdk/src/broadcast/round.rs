@@ -14,6 +14,15 @@ pub struct Round {
     wake: Option<Position>,
     /// The position the first run gave, until a pull refuses it.
     seeded: Option<Position>,
+    /// Each scaled child's counts over the scale window, by name.
+    windows: std::collections::BTreeMap<String, super::scaling::ScaleWindow>,
+    /// The windows the pusher kept were read back (after a cold start).
+    windows_read: bool,
+    /// When the changed windows were last kept.
+    windows_kept: Option<u64>,
+    /// Children that left the group since the last round, whose kept
+    /// windows are to be deleted.
+    windows_gone: Vec<String>,
 }
 #[derive(Debug)]
 struct Child {
@@ -26,6 +35,12 @@ struct Child {
     /// The delay its last answer asked for (lagging sockets, or behind):
     /// a child left out keeps it.
     retry: Option<u64>,
+    /// It was asked in a round of this instance, or is a suspect: from
+    /// then on, no count is a missed answer.
+    asked: bool,
+    /// It gave a count in this instance: until then its window, read
+    /// back, cannot decide a merge alone.
+    answered: bool,
 }
 impl Child {
     /// What a child the work bound leaves out needs (ADR 0040, section 13):
@@ -88,6 +103,14 @@ impl Round {
     pub fn sync(&mut self, children: &[ScaleChild]) {
         self.children
             .retain(|c| children.iter().any(|n| n.name == c.address));
+        let gone = &mut self.windows_gone;
+        self.windows.retain(|name, _| {
+            let stays = children.iter().any(|n| &n.name == name);
+            if !stays {
+                gone.push(name.clone());
+            }
+            stays
+        });
         for c in children {
             if !self.children.iter().any(|n| n.address == c.name) {
                 self.children.push(Child {
@@ -98,6 +121,8 @@ impl Round {
                     sockets: None,
                     lag_retry: LagRetry::default(),
                     retry: None,
+                    asked: false,
+                    answered: false,
                 });
             }
         }
@@ -114,6 +139,77 @@ impl Round {
             .find(|c| c.address == name)
             .and_then(|c| c.sockets)
     }
+    /// Takes this round's count of `name`, whose range is `[lo, hi)`, into
+    /// its scale window: the highest count it held over the whole
+    /// `window` ms, `None` until it answered for that long.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn held(
+        &mut self,
+        name: &str,
+        lo: u64,
+        hi: Option<u64>,
+        now: u64,
+        window: u64,
+        cap: u64,
+    ) -> Option<u64> {
+        let child = self.children.iter_mut().find(|c| c.address == name);
+        let (count, asked, answered) = child.map_or((None, false, false), |c| {
+            c.answered |= c.sockets.is_some();
+            (c.sockets, c.asked, c.answered)
+        });
+        let held = self
+            .windows
+            .entry(name.to_owned())
+            .or_default()
+            .observe(lo, hi, count, asked, now, window, cap);
+        // A window read back decides nothing before a count of this
+        // instance: one that was lost (a rollback, a long gap) would
+        // otherwise merge on counts no round of now confirmed.
+        held.filter(|_| answered)
+    }
+    /// The children whose windows left with them since the last call.
+    pub(super) fn gone_windows(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.windows_gone)
+    }
+    /// Whether the changed windows are to be kept now: at most once a
+    /// second, and always when the pusher is about to go idle.
+    pub(super) fn windows_due(&mut self, now: u64, idle: bool) -> bool {
+        let due = idle
+            || self
+                .windows_kept
+                .is_none_or(|t| now.saturating_sub(t) >= 1000);
+        if due {
+            self.windows_kept = Some(now);
+        }
+        due
+    }
+    /// The windows the pusher kept are still to be read back (once per
+    /// instance).
+    pub(super) fn windows_unread(&self) -> bool {
+        !self.windows_read
+    }
+    /// Takes the kept windows of the children named in `kept` that have
+    /// none in memory.
+    pub(super) fn read_windows(&mut self, kept: Vec<(String, super::scaling::ScaleWindow)>) {
+        self.windows_read = true;
+        for (name, w) in kept {
+            self.windows.entry(name).or_insert(w);
+        }
+    }
+    /// The windows changed since they were last kept, by name, in their
+    /// kept form; `kept` marks one kept.
+    pub(super) fn changed_windows(&self) -> Vec<(String, String)> {
+        self.windows
+            .iter()
+            .filter(|(_, w)| w.dirty)
+            .map(|(n, w)| (n.clone(), w.encode()))
+            .collect()
+    }
+    pub(super) fn window_kept(&mut self, name: &str) {
+        if let Some(w) = self.windows.get_mut(name) {
+            w.dirty = false;
+        }
+    }
 
     pub fn new(addresses: &[&str]) -> Result<Self, String> {
         if addresses.len() > 16 {
@@ -125,6 +221,10 @@ impl Round {
             resume: None,
             wake: None,
             seeded: None,
+            windows: Default::default(),
+            windows_read: false,
+            windows_kept: None,
+            windows_gone: Vec::new(),
             children: addresses
                 .iter()
                 .map(|address| Child {
@@ -135,6 +235,8 @@ impl Round {
                     sockets: None,
                     lag_retry: LagRetry::default(),
                     retry: None,
+                    asked: false,
+                    answered: false,
                 })
                 .collect(),
         })
@@ -220,6 +322,7 @@ impl Round {
             let child = &self.children[index];
             if !due[index] {
                 self.children[index].sockets = None;
+                self.children[index].asked = true;
                 continue;
             }
             if work + PUSH_WORK > ROUND_WORK {
@@ -486,6 +589,7 @@ impl Round {
             // A child sent a request this round says its count and retry again.
             self.children[index].sockets = None;
             self.children[index].retry = None;
+            self.children[index].asked = true;
             if skip.contains(&slot) {
                 continue;
             }
@@ -730,6 +834,8 @@ mod work_tests {
             sockets: Some(3),
             lag_retry: LagRetry::default(),
             retry,
+            asked: true,
+            answered: true,
         }
     }
     #[test]
@@ -757,5 +863,85 @@ mod work_tests {
         assert_eq!(pull_rows(ROUND_WORK, 16, false), 34);
         // More children than the work: still one row.
         assert_eq!(pull_rows(ROUND_WORK, 256, true), 1);
+    }
+}
+/// ADR 0040, section 7, amendments of 2026-11-28: the windows the round
+/// keeps, with the TypeScript SDK's same cases (`room-scale.test.ts`).
+#[cfg(test)]
+mod window_tests {
+    #![allow(clippy::unwrap_used)]
+    use super::super::scaling::ScaleWindow;
+    use super::*;
+    fn edge(name: &str, lo: u64, hi: Option<u64>) -> ScaleChild {
+        ScaleChild {
+            name: name.into(),
+            lo,
+            hi,
+            sockets: None,
+        }
+    }
+    fn set(round: &mut Round, name: &str, n: Option<u64>) {
+        let c = round
+            .children
+            .iter_mut()
+            .find(|c| c.address == name)
+            .unwrap();
+        c.sockets = n;
+        c.asked = true;
+    }
+    #[test]
+    fn a_window_read_back_decides_nothing_before_a_count_of_this_instance() {
+        let mut kept = ScaleWindow::default();
+        kept.observe(0, None, Some(0), true, 0, 60000, 10);
+        assert_eq!(
+            kept.observe(0, None, Some(0), true, 60000, 60000, 10),
+            Some(0)
+        );
+        let mut round = Round::default();
+        round.sync(&[edge("edge/a", 0, None)]);
+        round.read_windows(vec![("edge/a".into(), kept)]);
+        // Not asked yet in this instance: the window alone merges nothing.
+        assert_eq!(round.held("edge/a", 0, None, 61000, 60000, 10), None);
+        set(&mut round, "edge/a", Some(0));
+        assert_eq!(round.held("edge/a", 0, None, 62000, 60000, 10), Some(0));
+    }
+    #[test]
+    fn a_reconnect_wave_inside_a_second_is_kept_once() {
+        let mut round = Round::default();
+        round.sync(&[edge("edge/a", 0, None)]);
+        let mut writes = 0;
+        // Fifty rounds 20 ms apart, the count rising each time.
+        for i in 0..50u64 {
+            let now = 10 + i * 20;
+            set(&mut round, "edge/a", Some(i));
+            round.held("edge/a", 0, None, now, 60000, 100);
+            if round.windows_due(now, false) {
+                for (name, _) in round.changed_windows() {
+                    writes += 1;
+                    round.window_kept(&name);
+                }
+            }
+        }
+        assert_eq!(writes, 1, "writes in one second");
+        // Before going idle, always.
+        assert!(round.windows_due(1100, true));
+        assert_eq!(round.changed_windows().len(), 1);
+    }
+    #[test]
+    fn a_child_that_leaves_has_its_window_deleted() {
+        let mut round = Round::default();
+        round.sync(&[
+            edge("edge/a", 0, Some(1 << 63)),
+            edge("edge/b", 1 << 63, None),
+        ]);
+        for c in ["edge/a", "edge/b"] {
+            set(&mut round, c, Some(1));
+        }
+        round.held("edge/a", 0, Some(1 << 63), 0, 60000, 10);
+        round.held("edge/b", 1 << 63, None, 0, 60000, 10);
+        assert!(round.gone_windows().is_empty());
+        round.sync(&[edge("edge/a", 0, None)]);
+        assert_eq!(round.gone_windows(), vec!["edge/b".to_owned()]);
+        assert!(round.gone_windows().is_empty());
     }
 }

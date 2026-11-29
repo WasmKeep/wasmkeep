@@ -4,7 +4,7 @@ import * as actors from 'wasmkeep:actor/actors@0.2.0';
 import { Client as Directory } from './directory-client';
 import { Reader } from './wire';
 import { errorMessage } from './broadcast-core';
-import { Scaling, decide, type ScaleState, type Command, type Child } from './room-scale';
+import { Scaling, ScaleWindow, decide, type ScaleState, type Command, type Child } from './room-scale';
 import { asSource, type Round, type RoundResult, type Source } from './broadcast-round';
 import type { Core } from './broadcast-core';
 const encode = (s: unknown) => JSON.stringify(s, (_k, v) => typeof v === 'bigint' ? { $u64: v.toString() } : v);
@@ -30,6 +30,49 @@ export class ScaleHost {
     init() {
         storage.exec('CREATE TABLE IF NOT EXISTS wasmkeep_room_scale(id INTEGER PRIMARY KEY CHECK(id=1),data TEXT NOT NULL)', []);
         storage.exec('CREATE TABLE IF NOT EXISTS wasmkeep_room_ops(id TEXT PRIMARY KEY,kind TEXT NOT NULL,step INTEGER NOT NULL,args TEXT NOT NULL)', []);
+        // Since 0.10.0, beside the rows above: an earlier build ignores it.
+        storage.exec('CREATE TABLE IF NOT EXISTS wasmkeep_room_windows(name TEXT PRIMARY KEY,data TEXT NOT NULL)', []);
+    }
+    /** The scale windows this pusher kept, of `children` only; the rows of
+     * other names (children merged away) are deleted. Best effort: a
+     * failed read is no window, which errs towards not merging. */
+    private readWindows(children: Child[]): [string, ScaleWindow][] {
+        const kept: [string, ScaleWindow][] = [];
+        try {
+            const names = new Set(children.map(c => c.name));
+            for (const [name, data] of storage.query('SELECT name,data FROM wasmkeep_room_windows', []).values) {
+                if (name?.tag !== 'text' || data?.tag !== 'text')
+                    continue;
+                if (!names.has(name.val))
+                    storage.exec('DELETE FROM wasmkeep_room_windows WHERE name=?1', [{ tag: 'text', val: name.val }]);
+                else {
+                    const w = ScaleWindow.decode(data.val);
+                    if (w)
+                        kept.push([name.val, w]);
+                }
+            }
+        }
+        catch { /* no window */ }
+        return kept;
+    }
+    /** Deletes the kept window of a child no longer in the group (best
+     * effort: a row left over is deleted when the rows are read back). */
+    private forgetWindow(name: string) {
+        try {
+            storage.exec('DELETE FROM wasmkeep_room_windows WHERE name=?1', [{ tag: 'text', val: name }]);
+        }
+        catch { /* read back later */ }
+    }
+    /** Keeps one child's scale window (a plain write); false if it failed,
+     * so it is written again next round. */
+    private keepWindow(name: string, data: string): boolean {
+        try {
+            storage.exec('INSERT INTO wasmkeep_room_windows(name,data) VALUES(?1,?2) ON CONFLICT(name) DO UPDATE SET data=excluded.data', [{ tag: 'text', val: name }, { tag: 'text', val: data }]);
+            return true;
+        }
+        catch {
+            return false;
+        }
     }
     load(): ScaleState | undefined {
         const row = storage.query('SELECT data FROM wasmkeep_room_scale WHERE id=1', []).values[0]?.[0];
@@ -139,8 +182,29 @@ export class ScaleHost {
         const result = round.run(source, now);
         if (result.delivered)
             this.setHead(result.delivered.e, result.delivered.n);
-        for (const c of state.children)
+        // The windows go on across a hibernation or a move: read back once
+        // per instance, kept when they change (ADR 0040, section 7, second
+        // amendment of 2026-11-28).
+        if (round.windowsUnread())
+            round.readWindows(this.readWindows(state.children));
+        const held = new Map<string, number>();
+        for (const c of state.children) {
             c.sockets = round.count(c.name);
+            const n = round.held(c.name, c.lo, c.hi, now, this.options.hysteresisMs ?? 60000, this.options.capacity ?? 500);
+            if (n !== undefined)
+                held.set(c.name, n);
+        }
+        // Kept at most once a second, and always before the pusher goes
+        // idle (it hibernates only after 30 s idle): a reconnect wave's
+        // rising counts cost one write a child, not one a round.
+        for (const name of round.goneWindows())
+            this.forgetWindow(name);
+        const idle = result.next === undefined || result.next > now + 20;
+        if (round.windowsDue(now, idle))
+            for (const [name, data] of round.changedWindows())
+                if (this.keepWindow(name, data))
+                    round.windowKept(name);
+        this.scaling.held = held;
         if (!stepped && !failed)
             stepped = step();
         // The alarm the round set stands unless scaling has more to do.

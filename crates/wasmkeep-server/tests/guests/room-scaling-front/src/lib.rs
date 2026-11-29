@@ -184,6 +184,12 @@ fn r6(path: &str, out: http::ResponseOutparam) {
         ),
         "/r6/children" => call(format!("pusher/{name}"), "/test-children".into()),
         "/r6/op" => call(format!("pusher/{name}"), "/test-op".into()),
+        "/r6/alarms" => call(format!("pusher/{name}"), "/test-alarms".into()),
+        // How long the scale pass waits (its hysteresis), kept by the pusher.
+        "/r6/hysteresis" => call(
+            format!("pusher/{name}"),
+            format!("/test-hysteresis?ms={}", query(path, "ms").unwrap()),
+        ),
         "/r6/refuse-range" => call(
             format!("edge/{name}.e{}", query(path, "edge").unwrap()),
             format!("/test-refuse-range?on={}", query(path, "on").unwrap()),

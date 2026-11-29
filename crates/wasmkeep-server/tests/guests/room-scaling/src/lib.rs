@@ -34,6 +34,7 @@ impl Actor for Guest {
         if a.class != "pusher" {
             return Ok(());
         }
+        ALARMS.set(ALARMS.get() + 1);
         let mut scale = Scaling::new(
             ScaleHost {
                 directory: format!("directory/bg:{}", a.name),
@@ -89,6 +90,8 @@ impl Actor for Guest {
 thread_local! {
     /// The pusher tests' slow edge: how long each push waits before it is applied.
     static SLOW: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// The alarms this instance ran (a pusher).
+    static ALARMS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// The batched pusher test's stuck operation: this edge refuses `range`.
     static REFUSE_RANGE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -107,6 +110,12 @@ impl http::Guest for Guest {
                 wasmkeep_sdk::storage::query(&sql, &[]).unwrap();
             }
             http::respond(out, 200, "text/plain", b"ok");
+            return;
+        }
+        // The alarms this pusher instance ran (room_scaling: it hibernates
+        // between idle rounds).
+        if path == "/test-alarms" {
+            http::respond(out, 200, "text/plain", ALARMS.get().to_string().as_bytes());
             return;
         }
         if path == "/test-trap" {
