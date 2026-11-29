@@ -160,6 +160,48 @@ fn aimed_delay(request: &[u8]) -> Option<u64> {
     })
 }
 
+thread_local! {
+    /// Writes of `live X` that landed over `fenced X` or `released X` (the
+    /// same instance `X`): an instance live again after its own end, which
+    /// no node may write (ADR 0020, section 1; amendment of 2026-11-29).
+    /// See [`take_revived`].
+    static REVIVED: std::cell::RefCell<Vec<String>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The writes of `live X` over `fenced X` or `released X` the bucket
+/// applied since the last call, each as `key: was -> now`, taken. Every
+/// simulation that runs node leases asserts it empty.
+pub(crate) fn take_revived() -> Vec<String> {
+    REVIVED.with(|r| std::mem::take(&mut *r.borrow_mut()))
+}
+
+/// Notes a write of `live X` over `fenced X` or `released X`.
+fn note_revived(key: &str, was: Option<&[u8]>, now: &[u8]) {
+    use wasmkeep_cluster::node_lease::{NodeLeaseObject, NodeState};
+    let (Some(was), Some(now)) = (
+        was.and_then(NodeLeaseObject::decode),
+        NodeLeaseObject::decode(now),
+    ) else {
+        return;
+    };
+    if was.state != NodeState::Live
+        && now.state == NodeState::Live
+        && was.instance.is_some()
+        && was.instance == now.instance
+    {
+        REVIVED.with(|r| {
+            r.borrow_mut().push(format!(
+                "{key}: {:?} {} at {} -> live at {}",
+                was.state,
+                was.instance.unwrap_or_default(),
+                was.written_at_ms,
+                now.written_at_ms
+            ));
+        });
+    }
+}
+
 /// Serves the bucket forever, keeping its objects in `store`.
 pub(crate) async fn bucket_node(store: Store) {
     bucket_node_with(store, Faults::default()).await;
@@ -211,6 +253,13 @@ fn apply(store: &Store, next: &AtomicU64, request: &[u8]) -> (u64, Vec<u8>) {
     let (tag, cmd, key, version) = (h[0].parse::<u64>().unwrap(), &h[1], &h[2], &h[3]);
     let mut store = store.lock().unwrap();
     let current = store.get(key.as_str()).map(|(_, v)| v.to_string());
+    // What a write replaces, and what it writes, for [`note_revived`].
+    let written = matches!(cmd.as_str(), "PUT" | "CREATE" | "REPLACE").then(|| {
+        (
+            store.get(key.as_str()).map(|(b, _)| b.clone()),
+            body.clone(),
+        )
+    });
     let bump = || next.fetch_add(1, Ordering::Relaxed) + 1;
     let reply = match cmd.as_str() {
         "GET" => match store.get(key.as_str()) {
@@ -273,6 +322,11 @@ fn apply(store: &Store, next: &AtomicU64, request: &[u8]) -> (u64, Vec<u8>) {
         }
         _ => b"CONFLICT\n".to_vec(),
     };
+    if reply.starts_with(b"OK\n")
+        && let Some((was, now)) = &written
+    {
+        note_revived(key, was.as_deref(), now);
+    }
     (tag, reply)
 }
 

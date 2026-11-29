@@ -160,7 +160,7 @@ same words.
 | `shutting down` | A clean stop has begun | Nothing: the node leaves the balancer. |
 | `checking that no other process runs with this node id` | Start-up, a check against the bucket | Wait a heartbeat period or two. If it does not end, check the bucket. |
 | `another process runs with this node id` (for good) | Two processes share a node id | Give each process its own `--node-id`; stop the twin. |
-| `this node was fenced` (for good) | A peer fenced its lease after it stopped renewing, or an operator ran `wasmkeep cluster fence` | Find why it stopped renewing (the bucket, a stalled host), then start it again. |
+| `this node was fenced` (for good) | A peer fenced its lease after it stopped renewing, or an operator ran `wasmkeep cluster fence`. At start, with "first lease write ... landed without an answer": the node's first write reached the bucket, its reply was lost, and it was fenced before a retry got through | Find why it stopped renewing, or could not reach the bucket while starting (the bucket, a stalled host), then start it again: the next process has an instance of its own. |
 | `this node's lease was released by another process` (for good) | Another process stopped cleanly under this id | As for a twin. |
 | `this node's lease object was deleted` (for good) | `nodes/<id>` was removed | Do not delete it by hand; restart the node. |
 | `an older version of WasmKeep runs with this node id`, `a node of an older WasmKeep version runs in this cluster`, `a live node of an older version (no multi-app) runs in this cluster` | A mixed-version cluster | Finish the upgrade, in the order of [Upgrading WasmKeep](cluster-upgrades.md#upgrading-wasmkeep). |

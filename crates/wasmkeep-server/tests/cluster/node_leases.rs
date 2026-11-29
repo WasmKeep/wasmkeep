@@ -1050,6 +1050,12 @@ struct Behind {
     /// Written over `key` just before the next write to it lands, so that
     /// write's condition fails: another writer got there first.
     before_next_put: std::sync::Mutex<Option<Vec<u8>>>,
+    /// The next write to `key` lands, is replaced at once by a fence of
+    /// the same instance and date (a peer's, once it is stale), and its
+    /// reply is lost.
+    fence_next_put: AtomicBool,
+    /// Every body that landed on `key`, in order.
+    landed: std::sync::Mutex<Vec<Vec<u8>>>,
 }
 
 impl Behind {
@@ -1061,6 +1067,8 @@ impl Behind {
             armed: AtomicBool::new(false),
             served: AtomicUsize::new(0),
             before_next_put: std::sync::Mutex::new(None),
+            fence_next_put: AtomicBool::new(false),
+            landed: std::sync::Mutex::new(Vec::new()),
         })
     }
 
@@ -1102,7 +1110,24 @@ impl ObjectStore for Behind {
             use object_store::ObjectStoreExt as _;
             self.inner.put(location, body.into()).await?;
         }
-        self.inner.put_opts(location, payload, opts).await
+        if *location != self.key {
+            return self.inner.put_opts(location, payload, opts).await;
+        }
+        let body = bytes::Bytes::from(payload.clone()).to_vec();
+        let put = self.inner.put_opts(location, payload, opts).await?;
+        self.landed.lock().unwrap().push(body.clone());
+        if self.fence_next_put.swap(false, Ordering::SeqCst) {
+            use object_store::ObjectStoreExt as _;
+            let (instance, at) = node_lease_writer(&body);
+            let fenced = node_lease_as(&body, "fenced", &instance, at);
+            self.inner.put(location, fenced.clone().into()).await?;
+            self.landed.lock().unwrap().push(fenced);
+            return Err(object_store::Error::Generic {
+                store: "Behind",
+                source: "the reply was lost".into(),
+            });
+        }
+        Ok(put)
     }
 
     async fn put_multipart_opts(
@@ -1388,4 +1413,70 @@ async fn a_twin_is_found_after_a_restart_whatever_its_body() {
             .await
             .unwrap();
     }
+}
+
+/// A first lease write that lands, is fenced before this process confirms
+/// it (a peer's fence once it is ttl plus grace old, or an operator's),
+/// and whose reply is lost: the start check that follows reads a fence of
+/// this process's own instance. The start stops with the fenced verdict,
+/// and that instance never writes `live` over its fence (ADR 0020,
+/// amendment of 2026-11-29). The next process, under a new instance,
+/// replaces the fence as a stopped predecessor's and starts.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_first_write_fenced_before_its_reply_stops_the_start() {
+    use object_store::ObjectStoreExt as _;
+    let shared: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let behind = Behind::over(&shared, "nodes/a");
+    behind.fence_next_put.store(true, Ordering::SeqCst);
+    let seen: Arc<dyn ObjectStore> = behind.clone();
+    let dir = tempfile::tempdir().unwrap();
+    let a = node("a", dir.path(), &seen, Duration::from_secs(30)).await;
+    let checked = tokio::time::timeout(Duration::from_secs(60), a.service.node_id_checked())
+        .await
+        .expect("the start neither stopped nor went on");
+    let why = checked.expect_err("the start went on over its own fence");
+    assert!(
+        why.starts_with("this node was fenced: ")
+            && why.contains("first lease write")
+            && why.contains("node a"),
+        "{why}"
+    );
+    // Some time for a write the start might still send.
+    settle().await;
+    let landed = behind.landed.lock().unwrap().clone();
+    let states: Vec<(String, String)> = landed
+        .iter()
+        .map(|b| {
+            let text = String::from_utf8_lossy(b);
+            let mut w = text.split('\n').nth(1).unwrap().split(' ');
+            (w.next().unwrap().to_owned(), w.next().unwrap().to_owned())
+        })
+        .collect();
+    assert_eq!(states.len(), 2, "{states:?}");
+    assert_eq!(states[0].0, "live");
+    assert_eq!(states[1], ("fenced".to_owned(), states[0].1.clone()));
+    let stored = shared
+        .get(&object_store::path::Path::from("nodes/a"))
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    assert_eq!(
+        stored.as_ref(),
+        landed[1].as_slice(),
+        "the fence was overwritten"
+    );
+    stop_listening(a).await;
+    // What a supervisor does next: a new process, a new instance.
+    let dir = tempfile::tempdir().unwrap();
+    let again = node("a", dir.path(), &seen, Duration::from_secs(30)).await;
+    tokio::time::timeout(Duration::from_secs(60), again.service.node_id_checked())
+        .await
+        .expect("the next process never started")
+        .unwrap();
+    let landed = behind.landed.lock().unwrap().clone();
+    let (instance, _) = node_lease_writer(landed.last().unwrap());
+    assert_ne!(instance, states[0].1, "the next process kept the instance");
+    stop_listening(again).await;
 }

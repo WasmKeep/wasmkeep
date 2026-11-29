@@ -84,6 +84,15 @@
   reader changes. A fence deleted before its date is a new, narrower
   limit under stale reads. See "Amendment of 2026-11-28: a created fence dated
   ahead" at the end.
+- Amended 2026-11-29 (0.10.1): a start never writes `live` over an end
+  of its own instance. A first write that landed without an answer and
+  was fenced (or released) before the process confirmed it sent the start
+  check back over that fence under the same instance, and the process
+  wrote `live` over it, which every reader assumes never happens (#354).
+  The start check now stops the start when it reads a fence or a release
+  naming its own instance, and `wasmkeep serve` exits; the next process
+  has a new instance. No reader changes. See "Amendment of 2026-11-29: an
+  instance is never live after its own end" at the end.
 - Amended by [ADR 0034](0034-batched-plain-writes.md) (proposed 2026-11-15; if accepted): a hold of a batched actor ends only through a barrier, dropped at once (lapse, lost lease, failure) or flushed first (hibernation, park, drain, move, clean stop); a clean stop flushes within its limit and counts what it drops (this record's sections 3 and 4; that record's sections 6 and 10).
 - Date: 2026-11-07
 - Milestone: [M3](../../ROADMAP.md#m3-first-public-release)
@@ -189,7 +198,9 @@ reads only the three lease lines.
 - **The first write** after the start check is `If-None-Match: *` if the
   check found no object, and otherwise `If-Match` on the version the
   check read last. If that write fails, the node goes back to the start
-  check; it does not take a new instance. The start check waits ttl
+  check; it does not take a new instance, so a check that reads a fence
+  or a release of that instance stops the start (amendment of
+  2026-11-29). The start check waits ttl
   plus grace in every case, including when no object exists (today it
   returns at once then), so a process whose object was deleted while it
   still ran is always given time to show itself. A peer's `fenced` or
@@ -1285,7 +1296,9 @@ would leave the actors of a restarted node unfreeable.
   process, as their heartbeats as last read), and the reads made to judge
   a record. It only moves forward. Of two bodies of the same instance, a
   `fenced` or `released` one is newer than any `live` one, whatever their
-  dates: that instance never writes `live` after its end, and its clock
+  dates: that instance never writes `live` after its end (the start
+  check guarantees it from 0.10.1, amendment of 2026-11-29; nodes of
+  0.10.0 and before can break it), and its clock
   may have stepped back before it (a fence or a release keeps the
   `written_at` of the last `live` write). A fence an operator created
   over a deleted object (`fenced`, no instance) is newer than a body of a
@@ -2124,3 +2137,99 @@ version's command.
   under the hot operator: two seeds give two owners with fences dated
   when sent (87854, 127417), one with fences dated ahead (62397, the
   limit above: `a_fence_deleted_before_its_date_is_reached_on_its_known_seeds`).
+
+## Amendment of 2026-11-29: an instance is never live after its own end
+
+Readers order two bodies of one instance by state, not by date: a
+`fenced` or `released` body is newer than any `live` one
+(`older_than`), and a peer whose view holds a `fenced` body refuses later
+`live` bodies of that instance. Both rest on one premise: an instance
+never writes `live` after its end. The start broke it (#354):
+
+1. The start check finds the key absent, or a stopped predecessor's
+   body, and sends the first write, `live X`. The bucket applies it, but
+   the reply is lost or times out.
+2. No retry gets through for ttl plus grace (15 s at the defaults). The
+   orphan `live X` is not renewed, and a peer fences it, correctly:
+   `fenced X`. An operator's `cluster fence` on a node stuck starting
+   does the same sooner.
+3. The next retry fails its condition and the re-read finds `fenced X`:
+   the write is lost, and the node goes back to the start check, with the
+   same instance (section 1).
+4. The check read `fenced X` as any fence, a stopped predecessor's, waited
+   out its date, and wrote `live X` over it.
+
+On a read-after-write consistent bucket this costs availability only:
+each peer that read the fence keeps the node fenced in its view for as
+long as that process lives, so it routes nothing to it and never fences
+it again if it dies, and its judging reads of the node's records are
+refused as stale until the unpin window passes. A restart clears it. Under
+stale reads of `nodes/` (outside the supported bucket contract) it gives
+two owners: a peer that holds `fenced X` as its newest body ranks every
+`live X` body below it, so a stale read of the fence is not behind
+anything, is judged, and frees the record the node holds.
+
+### The rule
+
+- Any read of the start check, the first or a later one, that shows a
+  `fenced` or `released` body naming this process's own instance stops
+  the start, with the verdict that body gives ("this node was fenced", or
+  "this node's lease was released by another process"), and a reason that
+  says the first write landed without an answer and was ended before the
+  process confirmed it. The instance writes nothing more.
+- `wasmkeep serve` exits with that error (a non-zero status), as for any
+  start verdict. The next process has a new instance, reads the fence as
+  a stopped predecessor's, waits out its date and replaces it. Nothing was
+  acquired under the old instance, so nothing is stranded. A supervisor
+  restarts it: systemd's `Restart=on-failure` (the deployment guides'
+  unit) restarts on that status. With several apps in one process
+  (`serve --node-file`), the app's runtime is started again in place after
+  the supervisor's backoff, under a new instance, as after any verdict.
+- Readers, `older_than` and the view's rule are unchanged. A `live` body
+  after a fence cannot be told from a stale one by date (a fence keeps the
+  `written_at` of the last `live` write, and the rule ignores dates on
+  purpose, since that clock may have stepped back), so the fix is on the
+  writer, which restores the premise the readers rely on.
+
+Not chosen: taking a new instance in place inside the process (the
+instance is in the membership payload, the transport and every `Owners`
+of the process), and changing the readers (above).
+
+### Mixed fleets
+
+Nodes of 0.10.0 and before keep the old start and can still break the
+premise in a cluster beside 0.10.1 nodes: it needs a first write that
+landed without an answer and then ttl plus grace without the bucket on
+that starting node. Upgrading every node closes it.
+
+### Tests
+
+- `sim/tests/support/bucket.rs` counts every write of `live X` the
+  simulated bucket applies over `fenced X` or `released X`, and
+  `madsim_node_lease` asserts there is none in every variant but the one
+  that breaks it. Over the first 40,000 seeds, before the fix, it fired
+  on 1,884 seeds of the correct rules (4.7 %), 1,827 of `StaleReads`, 76
+  of `StaleHotOperator` and 50 of `StalePeersHotOperator`; after it, on
+  none of the four, where 402, 442, 28 and 27 starts stopped over their
+  own end instead.
+- `StartOverOwnEnd` (the start as before: a first write without an answer
+  goes back to the check, and the check takes its own fence for a
+  predecessor's) is caught by that count
+  (`a_start_over_its_own_end_is_caught`).
+- The simulated start follows the server's: the first write is tried
+  again while it gets no answer, the check is run again only after a
+  failed condition, and a check that reads its own instance ended stops
+  the start; `run_node` then starts the process again under a new
+  instance.
+- `StalePeersHotOperator` (the hot operator's stale reads, with the
+  peers' reads stale too: heartbeat rounds, the fence watch and the start
+  check) is a gate,
+  `stale_peer_reads_with_a_hot_operator_never_free_a_held_record`, with
+  seed 34915 run first. That seed, and seed 37507 of `StaleReads` (run
+  first in `stale_lease_reads_never_free_a_held_record`), gave two owners
+  through this path before the fix.
+- `tests/cluster/node_leases.rs`:
+  `a_first_write_fenced_before_its_reply_stops_the_start` (the first PUT
+  lands, is fenced, and its reply is lost: the start stops with the fenced
+  verdict, nothing is written over the fence, and the next process starts
+  under a new instance).

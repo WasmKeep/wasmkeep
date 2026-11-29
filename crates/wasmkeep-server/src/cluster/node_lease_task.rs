@@ -242,8 +242,14 @@ impl Cluster {
     /// [`node_lease_loop`]). A first
     /// write that fails its condition goes back to the start check (ADR
     /// 0020, section 1): a peer may have fenced a stopped predecessor
-    /// meanwhile, or a twin started. It keeps this process's instance.
-    /// `false` if this node must not run (the verdict is published).
+    /// meanwhile, or a twin started. It keeps this process's instance, so
+    /// that check stops the start if it reads a fence or a release of
+    /// that instance (an earlier try of this write landed without an
+    /// answer and was ended before this process confirmed it): an instance
+    /// never writes `live` after its own end (ADR 0020, amendment of
+    /// 2026-11-29), and `wasmkeep serve` exits, for a new process with a
+    /// new instance. `false` if this node must not run (the verdict is
+    /// published).
     async fn start_node_lease(
         &self,
         lease: &mut NodeLease<ObjectStoreBucket, SystemClock>,

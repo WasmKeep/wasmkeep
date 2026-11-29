@@ -9,6 +9,26 @@ The text under a version's heading is its GitHub release text
 
 ## Unreleased
 
+### Fixed (for 0.10.1)
+
+- **A starting node no longer writes its lease `live` over a fence of its
+  own process** (#354,
+  [ADR 0020, amendment of 2026-11-29](docs/adr/0020-one-lease-per-node.md#amendment-of-2026-11-29-an-instance-is-never-live-after-its-own-end)).
+  When a node's first lease write landed with its reply lost and a peer
+  (or `wasmkeep cluster fence`) fenced it before a retry got through, the
+  start check took that fence for a stopped predecessor's and the same
+  process wrote `live` over it. Peers that had read the fence then kept
+  the node as fenced for as long as its process lived: they routed
+  nothing to it and would not fence it if it died. Under stale reads of
+  `nodes/` (outside the supported bucket contract) a peer could free a
+  record the node held, and the actor had two owners. The start check now
+  stops the start when it reads a fence or a release of its own process,
+  and `wasmkeep serve` exits with "this node was fenced: ..."; the next
+  process starts under a new instance. The systemd unit of the deployment
+  guides (`Restart=on-failure`) restarts it; `serve --node-file` starts the
+  app's runtime again in place. Present in 0.9.x and 0.10.0; nodes of 0.10.0 and
+  before beside 0.10.1 ones keep the old start until upgraded.
+
 Upgrading from 0.9.x, one node at a time or with every node stopped, then
 `wasmkeep cluster upgrade finalize`: see
 [upgrading to 0.10.0](docs/deploy/upgrading-to-0.10.md).

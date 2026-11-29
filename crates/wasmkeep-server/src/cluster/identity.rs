@@ -831,6 +831,11 @@ impl Cluster {
     /// own. Unchanged through a successful read at the end: the predecessor
     /// stopped, and this one goes on. Failed reads are retried and never
     /// count as unchanged; nothing is claimed meanwhile.
+    ///
+    /// Any read, the first or a later one, that shows a fence or a release
+    /// naming this process's own instance stops the start, with that
+    /// verdict ([`own_end`]): an instance never writes `live` after its own
+    /// end (ADR 0020, amendment of 2026-11-29).
     async fn check_identity_once(
         &self,
         met_removal: bool,
@@ -871,9 +876,13 @@ impl Cluster {
             tokio::time::Instant::now() + Duration::from_millis(ms.saturating_sub(now_ms()))
         };
         let window = wasmkeep_cluster::node_lease::fence_window_ms(&self.lease_config);
+        let own = self.membership.instance();
         let mut last = read().await;
         if forgotten(&last) {
             return (Identity::Checking, None, None);
+        }
+        if let Some(verdict) = own_end(&self.node_id, own, &last) {
+            return (verdict, None, None);
         }
         // The lease's ttl plus grace in every case, also with no object: a
         // process whose object was deleted while it ran is given time to
@@ -946,6 +955,9 @@ impl Cluster {
             let now = read().await;
             if forgotten(&now) {
                 return (Identity::Checking, None, None);
+            }
+            if let Some(verdict) = own_end(&self.node_id, own, &now) {
+                return (verdict, None, None);
             }
             // A released node lease that is gone: `cluster forget` removed
             // it (its mark is there for less than the time between two
@@ -1067,9 +1079,78 @@ impl Cluster {
     }
 }
 
+/// The verdict that stops a start whose check read `found`, if it is a
+/// fence or a release naming this process's own instance (`own`): a first
+/// lease write of this process landed without an answer and was ended (a
+/// peer's fence once it was ttl plus grace old, an operator's `cluster
+/// fence`) before this process confirmed it. That instance never writes
+/// `live` again: peers that read the end rank every later `live` body of
+/// it as older (ADR 0020, amendment of 2026-11-29). The process exits; the
+/// next one, under an instance of its own, replaces the end as a stopped
+/// predecessor's.
+fn own_end(node: &str, own: Option<&str>, found: &Option<(Vec<u8>, Version)>) -> Option<Identity> {
+    let own = own?;
+    let (body, _) = found.as_ref()?;
+    let o = NodeLeaseObject::decode(body)?;
+    if o.state == NodeState::Live || o.instance.as_deref() != Some(own) {
+        return None;
+    }
+    let (verdict, ended) = match o.state {
+        NodeState::Fenced => (Stopped::Fenced, "fenced"),
+        _ => (Stopped::Released, "released"),
+    };
+    Some(verdict.identity(&format!(
+        "node {node}'s first lease write, under this process's instance {own}, landed without an \
+         answer and was {ended} before this process confirmed it; this instance never writes \
+         its lease again: start the node again (the next process has an instance of its own)"
+    )))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A fence or a release naming this process's instance stops the
+    /// start, with that verdict; one naming another instance, a live
+    /// body of this one, an operator's fence with no instance and no
+    /// object do not.
+    #[test]
+    fn only_an_end_of_this_instance_stops_the_start() {
+        use wasmkeep_cluster::node_lease::NodeLeaseObject;
+        let body = |state, instance: Option<&str>| {
+            Some((
+                NodeLeaseObject {
+                    state,
+                    instance: instance.map(str::to_owned),
+                    written_at_ms: 1_000,
+                }
+                .encode_with(&[]),
+                Version("1".into()),
+            ))
+        };
+        let stopped = |found| match own_end("a", Some("me"), &found) {
+            Some(Identity::Taken(verdict, why)) => {
+                assert!(why.contains("instance me"), "{why}");
+                Some(verdict)
+            }
+            Some(other) => panic!("{other:?}"),
+            None => None,
+        };
+        assert_eq!(
+            stopped(body(NodeState::Fenced, Some("me"))),
+            Some(Stopped::Fenced)
+        );
+        assert_eq!(
+            stopped(body(NodeState::Released, Some("me"))),
+            Some(Stopped::Released)
+        );
+        assert_eq!(stopped(body(NodeState::Live, Some("me"))), None);
+        assert_eq!(stopped(body(NodeState::Fenced, Some("other"))), None);
+        assert_eq!(stopped(body(NodeState::Released, Some("other"))), None);
+        assert_eq!(stopped(body(NodeState::Fenced, None)), None);
+        assert_eq!(stopped(None), None);
+        assert!(own_end("a", None, &body(NodeState::Fenced, Some("me"))).is_none());
+    }
 
     /// One line when the start check begins, with the node id and the
     /// wait in seconds, and one once the node is ready.

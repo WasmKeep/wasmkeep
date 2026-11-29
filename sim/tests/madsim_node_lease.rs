@@ -198,11 +198,21 @@ enum Variant {
     /// The hot operator's stale reads, with a read that finds a lease
     /// absent leaving the unpin window running (the rule before).
     StaleAbsentKeepsWindow,
+    /// The correct rules under the hot operator's stale reads, with the
+    /// peers' reads stale too: a process's heartbeat rounds, fence watch
+    /// and start check may be served the body before the newest one they
+    /// were served, as its record clients are.
+    StalePeersHotOperator,
     /// The hot operator's stale reads, with its created fences dated by
     /// its clock when sent, not ahead (the rule before ADR 0020's
     /// amendment of 2026-11-28): a create that lands late, over a later
     /// absence, frees the records of a process that started meanwhile.
     StaleFenceDatedNow,
+    /// The start as before ADR 0020's amendment of 2026-11-29: a first
+    /// write without an answer goes back to the start check, which takes a
+    /// fence or release of the process's own instance for a stopped
+    /// predecessor's, so the instance writes `live` over its own end.
+    StartOverOwnEnd,
     /// The correct rules, with rebalance moves and cold takes (ADR 0040,
     /// section 14).
     Moves,
@@ -245,6 +255,7 @@ impl Variant {
                 | Self::StaleHotOperator
                 | Self::StaleFenceByDate
                 | Self::StaleAbsentKeepsWindow
+                | Self::StalePeersHotOperator
                 | Self::StaleFenceDatedNow
         )
     }
@@ -257,6 +268,7 @@ impl Variant {
             Self::StaleHotOperator
                 | Self::StaleFenceByDate
                 | Self::StaleAbsentKeepsWindow
+                | Self::StalePeersHotOperator
                 | Self::StaleFenceDatedNow
         )
     }
@@ -417,6 +429,8 @@ impl Env for SimEnv {
 #[derive(Default)]
 struct Shared {
     claims: Vec<Claim>,
+    /// Starts that stopped over a fence or release of their own instance.
+    own_ended: u64,
     holds: Vec<HoldSeen>,
     acquired: u64,
     clean_stops: u64,
@@ -660,6 +674,7 @@ async fn run_node(
         act_on_cell_only: false,
         read_fault: variant.read_fault(),
         start_over_mark: false,
+        start_over_own_end: variant == Variant::StartOverOwnEnd,
     };
     loop {
         let instance = format!("{:08x}", madsim::rand::random::<u32>());
@@ -690,10 +705,18 @@ async fn run_node(
         let buckets = NodeBuckets {
             lease: StaleNodes::connect(None, false).await,
             task_records: StaleNodes::connect(served.clone(), unseen).await,
-            peers: StaleNodes::connect(None, false).await,
+            // With `StalePeersHotOperator`, the peers' reads too (heartbeat
+            // rounds, the fence watch, the start check).
+            peers: StaleNodes::connect(
+                served
+                    .clone()
+                    .filter(|_| variant == Variant::StalePeersHotOperator),
+                false,
+            )
+            .await,
             records: StaleNodes::connect(served, unseen).await,
         };
-        let (node, task) = LeaseNode::start(
+        let Some((node, task)) = LeaseNode::try_start(
             setup,
             &instance,
             clock,
@@ -701,7 +724,15 @@ async fn run_node(
             payload(u64::from(i)),
             &env,
         )
-        .await;
+        .await
+        else {
+            // The start found this instance's own lease ended: the process
+            // exits, and its supervisor starts the next one, under a new
+            // instance.
+            shared.lock().unwrap().own_ended += 1;
+            sleep(Duration::from_millis(200 + rng.below(800))).await;
+            continue;
+        };
         {
             let mut s = shared.lock().unwrap();
             s.running.insert(slot, (i, process));
@@ -1048,6 +1079,11 @@ async fn run_node(
 }
 
 struct Outcome {
+    /// Writes of `live X` the bucket applied over `fenced X` or
+    /// `released X` ([`bucket::take_revived`]).
+    revived: Vec<String>,
+    /// Starts that stopped over a fence or release of their own instance.
+    own_ended: u64,
     twin_acquired: u64,
     claims: Vec<Claim>,
     holds: Vec<HoldSeen>,
@@ -1102,6 +1138,7 @@ fn simulate_with(seed: u64, variant: Variant, duration: Duration, scenario: bool
         let max_skew = config().max_skew_ms();
         let mut nodes = Vec::new();
         take_fences();
+        bucket::take_revived();
         // Slots 0 to 2 run n1 to n3; slot 3 runs n1's twin.
         for slot in 0..=TWIN {
             // No twin with the hot operator: it deletes a lease so often
@@ -1281,8 +1318,18 @@ fn simulate_with(seed: u64, variant: Variant, duration: Duration, scenario: bool
         }
     });
     let fences = take_fences();
+    let revived = bucket::take_revived();
+    // In every variant but the one that breaks it: no instance is written
+    // `live` over its own fence or release (ADR 0020, amendment of
+    // 2026-11-29).
+    assert!(
+        variant == Variant::StartOverOwnEnd || revived.is_empty(),
+        "seed {seed} ({variant:?}): an instance written live over its own end: {revived:?}"
+    );
     let s = out.lock().unwrap();
     Outcome {
+        own_ended: s.own_ended,
+        revived,
         claims: s.claims.clone(),
         holds: s.holds.clone(),
         fences,
@@ -1329,7 +1376,7 @@ fn only_seed() -> Option<u64> {
 #[test]
 fn one_owner_and_one_generation_per_hold() {
     let (mut acquired, mut fences, mut clean_stops, mut deletions) = (0, 0, 0, 0);
-    let mut twin = 0;
+    let (mut twin, mut own_ended) = (0, 0);
     let mut reasons: HashMap<&'static str, u64> = HashMap::new();
     for seed in 0..seeds() {
         let o = simulate(seed, Variant::Correct, Duration::from_secs(30));
@@ -1345,6 +1392,7 @@ fn one_owner_and_one_generation_per_hold() {
         );
         acquired += o.acquired;
         twin += o.twin_acquired;
+        own_ended += o.own_ended;
         fences += o.fences;
         clean_stops += o.clean_stops;
         deletions += o.deletions;
@@ -1357,7 +1405,8 @@ fn one_owner_and_one_generation_per_hold() {
     eprintln!(
         "{} seeds: {acquired} acquisitions {reasons:?} ({twin} by n1's twin), \
          {fences} fences by nodes, {clean_stops} clean stops, \
-         {deletions} objects deleted then fenced",
+         {deletions} objects deleted then fenced, \
+         {own_ended} starts stopped over their own fence or release",
         seeds()
     );
     let floor = (seeds() / 20).max(1);
@@ -1409,6 +1458,25 @@ fn each_broken_variant_is_caught() {
             seeds()
         );
     }
+}
+
+/// The start as before ADR 0020's amendment of 2026-11-29
+/// (`StartOverOwnEnd`) writes `live` over a fence of its own instance on
+/// some seed, which the bucket's invariant counts; the server's start
+/// (every other variant, where the invariant is asserted) never does.
+#[test]
+fn a_start_over_its_own_end_is_caught() {
+    let caught = (0..seeds().max(200)).find(|&seed| {
+        !simulate(seed, Variant::StartOverOwnEnd, Duration::from_secs(30))
+            .revived
+            .is_empty()
+    });
+    eprintln!("StartOverOwnEnd: caught by {caught:?}");
+    assert!(
+        caught.is_some(),
+        "no instance written live over its own end in {} seeds",
+        seeds().max(200)
+    );
 }
 
 /// Rebalance moves and cold takes (ADR 0040, section 14) as events, under
@@ -1495,7 +1563,11 @@ fn stale_lease_reads_never_free_a_held_record() {
     let mut reasons: HashMap<&'static str, u64> = HashMap::new();
     // `WASMKEEP_SIM_SEED` runs that one seed's checks alone (no floors).
     let only = only_seed();
-    for seed in only.map_or(0..seeds(), |s| s..s + 1) {
+    let run: Box<dyn Iterator<Item = u64>> = match only {
+        Some(s) => Box::new(s..s + 1),
+        None => Box::new(KNOWN_STALE_READS.iter().copied().chain(0..seeds())),
+    };
+    for seed in run {
         let o = simulate(seed, Variant::StaleReads, Duration::from_secs(30));
         if let Some(d) = double_ownership(&o.claims) {
             panic!("seed {seed}: two owners under stale reads: {d:?}");
@@ -1705,6 +1777,54 @@ fn stale_lease_reads_with_a_hot_operator_never_free_a_held_record() {
     let floor = (seeds() / 20).max(1);
     assert!(acquired >= floor, "{acquired} acquisitions after a fence");
 }
+
+/// The hot operator's stale reads with the peers' reads stale too
+/// (`StalePeersHotOperator`): a process's heartbeat rounds, fence watch and
+/// start check may be served the body before the newest one they were
+/// served, as its record clients are. With the correct rules there are
+/// never two owners nor one generation for two holds.
+#[test]
+fn stale_peer_reads_with_a_hot_operator_never_free_a_held_record() {
+    let mut acquired = 0;
+    // `WASMKEEP_SIM_SEED` runs that one seed's checks alone (no floor).
+    let only = only_seed();
+    let all = KNOWN_STALE_PEERS.iter().copied().chain(0..seeds());
+    let run: Box<dyn Iterator<Item = u64>> = match only {
+        Some(s) => Box::new(s..s + 1),
+        None => Box::new(all),
+    };
+    for seed in run {
+        if FENCE_DELETED_BEFORE_ITS_DATE.contains(&seed) {
+            continue;
+        }
+        let o = simulate(
+            seed,
+            Variant::StalePeersHotOperator,
+            Duration::from_secs(30),
+        );
+        if let Some(d) = double_ownership(&o.claims) {
+            panic!("seed {seed}: two owners with stale peer reads: {d:?}");
+        }
+        if let Some(pair) = shared_generation(&o.holds) {
+            panic!("seed {seed}: one generation, two holds with stale peer reads: {pair:?}");
+        }
+        acquired += o.reasons.get("fenced").copied().unwrap_or(0);
+    }
+    if only.is_none() {
+        let floor = (seeds() / 20).max(1);
+        assert!(acquired >= floor, "{acquired} acquisitions after a fence");
+    }
+}
+
+/// Seeds where a start wrote `live` over a fence of its own instance (its
+/// first write had landed unanswered, then a peer fenced it), and a peer
+/// that held that fence as the newest body then judged a stale read of it
+/// and freed the record the node held: two owners before ADR 0020's
+/// amendment of 2026-11-29. 34915 of `StalePeersHotOperator`.
+const KNOWN_STALE_PEERS: [u64; 1] = [34_915];
+
+/// The same, on the stale-reads variant (`StaleReads`): 37507.
+const KNOWN_STALE_READS: [u64; 1] = [37_507];
 
 /// Seeds where the hot operator deletes a running process's live lease,
 /// and a fence it created earlier, whose create had timed out, lands after
