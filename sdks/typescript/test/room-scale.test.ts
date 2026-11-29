@@ -22,25 +22,50 @@ test('R4 a merge waits for counts held low the whole window, and for a minute af
     // (a) Two neighbours at 50 %, answering every second, then at 0.
     const a = child(0n, 1n << 63n, 5), b = child(1n << 63n, undefined, 5);
     const wa = new ScaleWindow(), wb = new ScaleWindow();
-    const held = (now: number) => [wa.observe(a.lo, a.hi, a.sockets, now, 60000), wb.observe(b.lo, b.hi, b.sockets, now, 60000)];
+    const held = (now: number) => [wa.observe(a.lo, a.hi, a.sockets, true, now, 60000, 10), wb.observe(b.lo, b.hi, b.sockets, true, now, 60000, 10)];
     for (let now = 0; now <= 10000; now += 1000)
         assert.equal(decide([a, b], 10, now, undefined, undefined, 60000, held(now)), undefined);
     a.sockets = 0;
     b.sockets = 0;
-    // One round at 0 and 0 merged before; now nothing.
+    // Bare counts (no window) stand for counts held over the window, so
+    // these merge at once; the window, below, has seen one round at 0 and
+    // merges nothing yet.
     assert.equal(decide([a, b], 10, 11000)?.kind, 'merge');
     let merged: number | undefined;
     for (let now = 11000; now <= 80000 && merged === undefined; now += 1000)
         if (decide([a, b], 10, now, undefined, undefined, 60000, held(now)))
             merged = now;
     // Low for the whole window since the last 5 (at 10 s), to the
-    // sixteenth of the window the counts are kept by.
-    assert.equal(merged, 72000);
-    // A round not answered, or a range that changed, starts the window again.
-    assert.equal(wa.observe(a.lo, a.hi, undefined, 73000, 60000), undefined);
-    assert.equal(wa.observe(a.lo, a.hi, 0, 74000, 60000), undefined);
-    assert.equal(wb.observe(b.lo, b.hi, 0, 73000, 60000), 0);
-    assert.equal(wb.observe(0n, b.hi, 0, 74000, 60000), undefined);
+    // quarter of the window the counts are kept by.
+    assert.equal(merged, 75000);
+    // Kept and read back (a pusher that hibernated): the same window.
+    const back = ScaleWindow.decode(wa.encode())!;
+    assert.equal(back.encode(), wa.encode());
+    assert.equal(ScaleWindow.decode('1 x -'), undefined);
+    // A child left out of a round (not asked) keeps its window.
+    assert.equal(back.observe(a.lo, a.hi, undefined, false, 76000, 60000, 10), 0);
+    // A round it was asked in and gave no count, or a range that changed,
+    // starts the window again.
+    assert.equal(wa.observe(a.lo, a.hi, undefined, true, 77000, 60000, 10), undefined);
+    assert.equal(wa.observe(a.lo, a.hi, 0, true, 78000, 60000, 10), undefined);
+    assert.equal(wb.observe(b.lo, b.hi, 0, true, 77000, 60000, 10), 0);
+    assert.equal(wb.observe(0n, b.hi, 0, true, 78000, 60000, 10), undefined);
+    // Rounds a minute apart (an idle room): two low rounds a window apart
+    // merge, the count of the first standing until the second.
+    let idle = new ScaleWindow();
+    assert.equal(idle.observe(0n, undefined, 0, true, 0, 60000, 10), undefined);
+    assert.equal(idle.observe(0n, undefined, 0, true, 60000, 60000, 10), 0);
+    idle = new ScaleWindow();
+    idle.observe(0n, undefined, 5, true, 0, 60000, 10);
+    assert.equal(idle.observe(0n, undefined, 0, true, 61000, 60000, 10), 5);
+    assert.equal(idle.observe(0n, undefined, 0, true, 121000, 60000, 10), 0);
+    // A count past what any merge allows is kept as that bound.
+    assert(idle.observe(0n, undefined, 9, true, 122000, 60000, 10) !== undefined);
+    const before = idle.encode();
+    idle.dirty = false;
+    idle.observe(0n, undefined, 10, true, 123000, 60000, 10);
+    assert.equal(idle.dirty, false);
+    assert.equal(idle.encode(), before);
     // (b) A merge at 0: no other merge before a minute.
     const c = child(0n, 1n << 62n, 1), d = child(1n << 62n, 1n << 63n, 1), e = child(1n << 63n, undefined, 5);
     assert.equal(decide([c, d, e], 10, 1, undefined, 0), undefined);

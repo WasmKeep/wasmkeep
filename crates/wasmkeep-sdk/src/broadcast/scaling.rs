@@ -115,52 +115,118 @@ fn decision(
     None
 }
 /// The counts one child answered over the scale window, for the merge
-/// rule (ADR 0040, section 7, amendment of 2026-11-28). Kept in memory by
-/// the pusher's [`Round`]: a woken pusher starts every window again. A
-/// range that changed, or a round the child did not answer, starts it
-/// again too. The counts are kept per sixteenth of the window, the
-/// highest of each, so at most 18 entries a child.
-#[derive(Debug, Default)]
+/// rule (ADR 0040, section 7, amendments of 2026-11-28). The pusher's
+/// [`Round`] keeps it, and [`Scaling::run`] keeps a copy in the pusher's
+/// own storage (`wasmkeep_room_windows`), so a pusher that hibernates
+/// between idle rounds, or moves, goes on with it. A range that changed,
+/// or a round in which the child was asked and gave no count, starts it
+/// again. The counts are kept per quarter of the window, the highest of
+/// each, so at most 6 entries a child; a count above what any merge
+/// allows is kept as that bound, so a count rising past it changes
+/// nothing to keep.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(super) struct ScaleWindow {
     range: (u64, Option<u64>),
     since: Option<u64>,
     /// (slice, first answer in it, highest count in it), oldest first.
     slices: std::collections::VecDeque<(u64, u64, u64)>,
+    /// Changed since it was last kept.
+    pub(super) dirty: bool,
 }
 impl ScaleWindow {
-    /// Takes this round's `count` and answers the highest count the child
-    /// held over the whole `window`, at least: from its last answer at or
-    /// before the window's start to now. `None` until it answered for
-    /// that long.
+    /// Takes this round's `count` (`asked`: the child was asked this round
+    /// or is a suspect, so no count is a missed answer; otherwise it was
+    /// left out, and nothing is taken) and answers the highest count the
+    /// child held over the whole `window`, at least: from its last answer
+    /// at or before the window's start to now. `None` until it answered
+    /// for that long.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn observe(
         &mut self,
         lo: u64,
         hi: Option<u64>,
         count: Option<u64>,
+        asked: bool,
         now: u64,
         window: u64,
+        cap: u64,
     ) -> Option<u64> {
-        if self.range != (lo, hi) || count.is_none() {
-            *self = Self {
+        if self.range != (lo, hi) || (count.is_none() && asked) {
+            let fresh = Self {
                 range: (lo, hi),
                 ..Self::default()
             };
+            if *self != fresh {
+                *self = Self {
+                    dirty: true,
+                    ..fresh
+                };
+            }
         }
-        let n = count?;
-        let since = *self.since.get_or_insert(now);
-        let slice = now / (window / 16).max(1);
-        match self.slices.back_mut() {
-            Some(s) if s.0 == slice => s.2 = s.2.max(n),
-            _ => self.slices.push_back((slice, now, n)),
+        if let Some(n) = count {
+            // Above 60 % of cap no merge is allowed, whatever the neighbour.
+            let n = n.min(cap * 60 / 100 + 1);
+            if self.since.is_none() {
+                self.since = Some(now);
+                self.dirty = true;
+            }
+            let slice = now / (window / 4).max(1);
+            match self.slices.back_mut() {
+                Some(s) if s.0 == slice => {
+                    if n > s.2 {
+                        s.2 = n;
+                        self.dirty = true;
+                    }
+                }
+                _ => {
+                    self.slices.push_back((slice, now, n));
+                    self.dirty = true;
+                }
+            }
         }
         let start = now.saturating_sub(window);
         while self.slices.get(1).is_some_and(|s| s.1 <= start) {
             self.slices.pop_front();
+            self.dirty = true;
         }
-        if now.saturating_sub(since) < window {
+        if now.saturating_sub(self.since?) < window {
             return None;
         }
         self.slices.iter().map(|s| s.2).max()
+    }
+    /// The kept form: `lo hi since` (`-` for none), then `slice first
+    /// highest` per slice, in decimal, separated by spaces.
+    pub(super) fn encode(&self) -> String {
+        let opt = |v: Option<u64>| v.map_or("-".to_owned(), |v| v.to_string());
+        let mut s = format!("{} {} {}", self.range.0, opt(self.range.1), opt(self.since));
+        for (slice, first, high) in &self.slices {
+            s.push_str(&format!(" {slice} {first} {high}"));
+        }
+        s
+    }
+    /// [`ScaleWindow::encode`]'s form read back; `None` if it is not one.
+    pub(super) fn decode(s: &str) -> Option<Self> {
+        let parts: Vec<&str> = s.split(' ').collect();
+        let opt = |p: &str| -> Option<Option<u64>> {
+            if p == "-" {
+                Some(None)
+            } else {
+                p.parse().ok().map(Some)
+            }
+        };
+        if parts.len() < 3 || !(parts.len() - 3).is_multiple_of(3) {
+            return None;
+        }
+        let mut slices = std::collections::VecDeque::new();
+        for t in parts[3..].chunks(3) {
+            slices.push_back((t[0].parse().ok()?, t[1].parse().ok()?, t[2].parse().ok()?));
+        }
+        Some(Self {
+            range: (parts[0].parse().ok()?, opt(parts[1])?),
+            since: opt(parts[2])?,
+            slices,
+            dirty: false,
+        })
     }
 }
 #[derive(Debug)]
@@ -593,7 +659,7 @@ mod tests {
         let mut held = |c: &[ScaleChild], now: u64| -> Vec<Option<u64>> {
             c.iter()
                 .zip(&mut w)
-                .map(|(c, w)| w.observe(c.lo, c.hi, c.sockets, now, 60000))
+                .map(|(c, w)| w.observe(c.lo, c.hi, c.sockets, true, now, 60000, 10))
                 .collect()
         };
         for now in (0..=10000).step_by(1000) {
@@ -602,7 +668,9 @@ mod tests {
         }
         c[0].sockets = Some(0);
         c[1].sockets = Some(0);
-        // One round at 0 and 0 merged before; now nothing.
+        // Bare counts (`scale_decision`, no window) stand for counts held
+        // over the window, so these merge at once; the window, below, has
+        // seen one round at 0 and merges nothing yet.
         assert_eq!(
             scale_decision(&c, 10, 11000, None, None),
             Some((ScaleKind::Merge, 0, 1))
@@ -612,15 +680,65 @@ mod tests {
             decision(&c, Some(&h), 10, *now, None, None, 60000).is_some()
         });
         // Low for the whole window since the last 5 (at 10 s), to the
-        // sixteenth of the window the counts are kept by.
-        assert_eq!(merged, Some(72000));
-        // A round not answered, or a range that changed, starts the
-        // window again.
+        // quarter of the window the counts are kept by.
+        assert_eq!(merged, Some(75000));
         let [wa, wb] = &mut w;
-        assert_eq!(wa.observe(0, Some(1 << 63), None, 73000, 60000), None);
-        assert_eq!(wa.observe(0, Some(1 << 63), Some(0), 74000, 60000), None);
-        assert_eq!(wb.observe(1 << 63, None, Some(0), 73000, 60000), Some(0));
-        assert_eq!(wb.observe(0, None, Some(0), 74000, 60000), None);
+        // Kept and read back (a pusher that hibernated): the same window.
+        let back = ScaleWindow::decode(&wa.encode()).unwrap();
+        assert_eq!(
+            back,
+            ScaleWindow {
+                dirty: false,
+                ..wa.clone()
+            }
+        );
+        // A child left out of a round (not asked) keeps its window.
+        assert_eq!(
+            wa.observe(0, Some(1 << 63), None, false, 76000, 60000, 10),
+            Some(0)
+        );
+        // A round it was asked in and gave no count, or a range that
+        // changed, starts the window again.
+        assert_eq!(
+            wa.observe(0, Some(1 << 63), None, true, 77000, 60000, 10),
+            None
+        );
+        assert_eq!(
+            wa.observe(0, Some(1 << 63), Some(0), true, 78000, 60000, 10),
+            None
+        );
+        assert_eq!(
+            wb.observe(1 << 63, None, Some(0), true, 77000, 60000, 10),
+            Some(0)
+        );
+        assert_eq!(wb.observe(0, None, Some(0), true, 78000, 60000, 10), None);
+        // Rounds a minute apart (an idle room): two low rounds a window
+        // apart merge, the count of the first standing until the second.
+        let mut idle = ScaleWindow::default();
+        assert_eq!(idle.observe(0, None, Some(0), true, 0, 60000, 10), None);
+        assert_eq!(
+            idle.observe(0, None, Some(0), true, 60000, 60000, 10),
+            Some(0)
+        );
+        let mut idle = ScaleWindow::default();
+        idle.observe(0, None, Some(5), true, 0, 60000, 10);
+        assert_eq!(
+            idle.observe(0, None, Some(0), true, 61000, 60000, 10),
+            Some(5)
+        );
+        assert_eq!(
+            idle.observe(0, None, Some(0), true, 121000, 60000, 10),
+            Some(0)
+        );
+        // A count past what any merge allows is kept as that bound.
+        assert!(
+            idle.observe(0, None, Some(9), true, 122000, 60000, 10)
+                .is_some()
+        );
+        let before = idle.encode();
+        idle.dirty = false;
+        idle.observe(0, None, Some(10), true, 123000, 60000, 10);
+        assert!(!idle.dirty && idle.encode() == before);
         // (b) A merge at 0: no other merge before a minute.
         let mut c = vec![
             child(0, Some(1 << 62), 1),
@@ -938,7 +1056,48 @@ impl ScaleHost {
     pub fn init(&self) -> Result<(), String> {
         storage::exec("CREATE TABLE IF NOT EXISTS wasmkeep_room_scale(id INTEGER PRIMARY KEY CHECK(id=1),data BLOB NOT NULL)",&[]).map_err(|e|e.to_string())?;
         storage::exec("CREATE TABLE IF NOT EXISTS wasmkeep_room_ops(id TEXT PRIMARY KEY,kind TEXT NOT NULL,step INTEGER NOT NULL,args BLOB NOT NULL)",&[]).map_err(|e|e.to_string())?;
+        // Since 0.10.0, beside the rows above: an earlier build ignores it.
+        storage::exec(
+            "CREATE TABLE IF NOT EXISTS wasmkeep_room_windows(name TEXT PRIMARY KEY,data TEXT NOT NULL)",
+            &[],
+        )
+        .map_err(|e| e.to_string())?;
         Ok(())
+    }
+    /// The scale windows this pusher kept, of `children` only; the rows of
+    /// other names (children merged away) are deleted. Best effort: a
+    /// failed read is no window, which errs towards not merging.
+    fn read_windows(&self, children: &[ScaleChild]) -> Vec<(String, ScaleWindow)> {
+        let Ok(rows) = storage::query("SELECT name,data FROM wasmkeep_room_windows", &[]) else {
+            return Vec::new();
+        };
+        let mut kept = Vec::new();
+        for row in &rows.values {
+            let (Some(name), Some(data)) = (
+                row.first().and_then(|v| v.as_str()),
+                row.get(1).and_then(|v| v.as_str()),
+            ) else {
+                continue;
+            };
+            if !children.iter().any(|c| c.name == name) {
+                let _ = storage::exec(
+                    "DELETE FROM wasmkeep_room_windows WHERE name=?1",
+                    &[name.to_owned().into()],
+                );
+            } else if let Some(w) = ScaleWindow::decode(data) {
+                kept.push((name.to_owned(), w));
+            }
+        }
+        kept
+    }
+    /// Keeps one child's scale window (a plain write); false if it failed,
+    /// so it is written again next round.
+    fn keep_window(&self, name: &str, data: &str) -> bool {
+        storage::exec(
+            "INSERT INTO wasmkeep_room_windows(name,data) VALUES(?1,?2) ON CONFLICT(name) DO UPDATE SET data=excluded.data",
+            &[name.to_owned().into(), data.to_owned().into()],
+        )
+        .is_ok()
     }
     fn config(&self, c: &ScaleChild, drain: bool) -> String {
         let mut b = "{\"room\":".to_owned();
@@ -1080,11 +1239,22 @@ impl Scaling<ScaleHost> {
         if let Some(head) = result.delivered {
             self.io.head = head;
         }
+        // The windows go on across a hibernation or a move: read back once
+        // per instance, kept when they change (ADR 0040, section 7,
+        // second amendment of 2026-11-28).
+        if round.windows_unread() {
+            round.read_windows(self.io.read_windows(&s.children));
+        }
         let mut held = std::collections::BTreeMap::new();
         for c in &mut s.children {
             c.sockets = round.count(&c.name);
-            if let Some(n) = round.held(&c.name, c.lo, c.hi, now, self.hysteresis) {
+            if let Some(n) = round.held(&c.name, c.lo, c.hi, now, self.hysteresis, self.capacity) {
                 held.insert(c.name.clone(), n);
+            }
+        }
+        for (name, data) in round.changed_windows() {
+            if self.io.keep_window(&name, &data) {
+                round.window_kept(&name);
             }
         }
         self.held = Some(held);

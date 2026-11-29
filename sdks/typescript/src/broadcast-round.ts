@@ -79,6 +79,9 @@ interface Child {
     /** The delay its last answer asked for (lagging sockets, or behind):
      * a child left out keeps it. */
     retry?: number;
+    /** It was asked in a round of this instance, or is a suspect: from
+     * then on, no count is a missed answer. */
+    asked?: boolean;
 }
 export class Round {
     private children: Child[];
@@ -127,11 +130,33 @@ export class Round {
     /** Takes this round's count of `name`, whose range is `[lo, hi)`, into
      * its scale window: the highest count it held over the whole `window`
      * ms, undefined until it answered for that long. */
-    held(name: string, lo: bigint, hi: bigint | undefined, now: number, window: number): number | undefined {
+    held(name: string, lo: bigint, hi: bigint | undefined, now: number, window: number, cap: number): number | undefined {
         let w = this.windows.get(name);
         if (!w)
             this.windows.set(name, w = new ScaleWindow());
-        return w.observe(lo, hi, this.count(name), now, window);
+        const c = this.byAddress.get(name);
+        return w.observe(lo, hi, c?.sockets, c?.asked ?? false, now, window, cap);
+    }
+    private windowsRead = false;
+    /** The windows the pusher kept are still to be read back (once per
+     * instance). */
+    windowsUnread() { return !this.windowsRead; }
+    /** Takes the kept windows of the children that have none in memory. */
+    readWindows(kept: [string, ScaleWindow][]) {
+        this.windowsRead = true;
+        for (const [name, w] of kept)
+            if (!this.windows.has(name))
+                this.windows.set(name, w);
+    }
+    /** The windows changed since they were last kept, by name, in their
+     * kept form. */
+    changedWindows(): [string, string][] {
+        return [...this.windows].filter(([, w]) => w.dirty).map(([n, w]) => [n, w.encode()]);
+    }
+    windowKept(name: string) {
+        const w = this.windows.get(name);
+        if (w)
+            w.dirty = false;
     }
     /** After a cold start: where every child stood when this pusher last
      * went idle (ADR 0040, section 13). The next run gives it to each child
@@ -156,8 +181,10 @@ export class Round {
         const ready = this.children.filter(c => {
             const r = this.relayOf.get(c.address);
             const due = c.suspect.due <= now && !(r && (this.suspects.get(r.name)?.due ?? 0) > now);
-            if (!due)
+            if (!due) {
                 c.sockets = undefined;
+                c.asked = true;
+            }
             return due;
         });
         // A continuation starts at the child the last round deferred first,
@@ -360,6 +387,7 @@ export class Round {
             // A child sent a request this round says its count and retry again.
             c.sockets = undefined;
             c.retry = undefined;
+            c.asked = true;
             if (skipped.has(i))
                 return; // Relay failure belongs to the relay, not its edges.
             try {

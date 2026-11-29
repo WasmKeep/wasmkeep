@@ -16,6 +16,8 @@ pub struct Round {
     seeded: Option<Position>,
     /// Each scaled child's counts over the scale window, by name.
     windows: std::collections::BTreeMap<String, super::scaling::ScaleWindow>,
+    /// The windows the pusher kept were read back (after a cold start).
+    windows_read: bool,
 }
 #[derive(Debug)]
 struct Child {
@@ -28,6 +30,9 @@ struct Child {
     /// The delay its last answer asked for (lagging sockets, or behind):
     /// a child left out keeps it.
     retry: Option<u64>,
+    /// It was asked in a round of this instance, or is a suspect: from
+    /// then on, no count is a missed answer.
+    asked: bool,
 }
 impl Child {
     /// What a child the work bound leaves out needs (ADR 0040, section 13):
@@ -102,6 +107,7 @@ impl Round {
                     sockets: None,
                     lag_retry: LagRetry::default(),
                     retry: None,
+                    asked: false,
                 });
             }
         }
@@ -121,6 +127,7 @@ impl Round {
     /// Takes this round's count of `name`, whose range is `[lo, hi)`, into
     /// its scale window: the highest count it held over the whole
     /// `window` ms, `None` until it answered for that long.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn held(
         &mut self,
         name: &str,
@@ -128,12 +135,41 @@ impl Round {
         hi: Option<u64>,
         now: u64,
         window: u64,
+        cap: u64,
     ) -> Option<u64> {
-        let count = self.count(name);
+        let child = self.children.iter().find(|c| c.address == name);
+        let (count, asked) = child.map_or((None, false), |c| (c.sockets, c.asked));
         self.windows
             .entry(name.to_owned())
             .or_default()
-            .observe(lo, hi, count, now, window)
+            .observe(lo, hi, count, asked, now, window, cap)
+    }
+    /// The windows the pusher kept are still to be read back (once per
+    /// instance).
+    pub(super) fn windows_unread(&self) -> bool {
+        !self.windows_read
+    }
+    /// Takes the kept windows of the children named in `kept` that have
+    /// none in memory.
+    pub(super) fn read_windows(&mut self, kept: Vec<(String, super::scaling::ScaleWindow)>) {
+        self.windows_read = true;
+        for (name, w) in kept {
+            self.windows.entry(name).or_insert(w);
+        }
+    }
+    /// The windows changed since they were last kept, by name, in their
+    /// kept form; `kept` marks one kept.
+    pub(super) fn changed_windows(&self) -> Vec<(String, String)> {
+        self.windows
+            .iter()
+            .filter(|(_, w)| w.dirty)
+            .map(|(n, w)| (n.clone(), w.encode()))
+            .collect()
+    }
+    pub(super) fn window_kept(&mut self, name: &str) {
+        if let Some(w) = self.windows.get_mut(name) {
+            w.dirty = false;
+        }
     }
 
     pub fn new(addresses: &[&str]) -> Result<Self, String> {
@@ -147,6 +183,7 @@ impl Round {
             wake: None,
             seeded: None,
             windows: Default::default(),
+            windows_read: false,
             children: addresses
                 .iter()
                 .map(|address| Child {
@@ -157,6 +194,7 @@ impl Round {
                     sockets: None,
                     lag_retry: LagRetry::default(),
                     retry: None,
+                    asked: false,
                 })
                 .collect(),
         })
@@ -242,6 +280,7 @@ impl Round {
             let child = &self.children[index];
             if !due[index] {
                 self.children[index].sockets = None;
+                self.children[index].asked = true;
                 continue;
             }
             if work + PUSH_WORK > ROUND_WORK {
@@ -508,6 +547,7 @@ impl Round {
             // A child sent a request this round says its count and retry again.
             self.children[index].sockets = None;
             self.children[index].retry = None;
+            self.children[index].asked = true;
             if skip.contains(&slot) {
                 continue;
             }
@@ -752,6 +792,7 @@ mod work_tests {
             sockets: Some(3),
             lag_retry: LagRetry::default(),
             retry,
+            asked: true,
         }
     }
     #[test]

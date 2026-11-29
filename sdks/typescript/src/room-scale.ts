@@ -38,41 +38,84 @@ export function decide(children: Child[], cap: number, now: number, split?: numb
     }
 }
 /** The counts one child answered over the scale window, for the merge
- * rule (ADR 0040, section 7, amendment of 2026-11-28). Kept in memory by
- * the pusher's `Round`: a woken pusher starts every window again. A range
- * that changed, or a round the child did not answer, starts it again too.
- * The counts are kept per sixteenth of the window, the highest of each,
- * so at most 18 entries a child. */
+ * rule (ADR 0040, section 7, amendments of 2026-11-28). The pusher's
+ * `Round` keeps it, and `ScaleHost.run` keeps a copy in the pusher's own
+ * storage (`wasmkeep_room_windows`), so a pusher that hibernates between
+ * idle rounds, or moves, goes on with it. A range that changed, or a
+ * round in which the child was asked and gave no count, starts it again.
+ * The counts are kept per quarter of the window, the highest of each, so
+ * at most 6 entries a child; a count above what any merge allows is kept
+ * as that bound, so a count rising past it changes nothing to keep. */
 export class ScaleWindow {
-    private range?: [bigint, bigint | undefined];
+    private range: [bigint, bigint | undefined] = [0n, undefined];
     private since?: number;
     /** [slice, first answer in it, highest count in it], oldest first. */
     private slices: [number, number, number][] = [];
-    /** Takes this round's `count` and answers the highest count the child
-     * held over the whole `window`, at least: from its last answer at or
-     * before the window's start to now. Undefined until it answered for
-     * that long. */
-    observe(lo: bigint, hi: bigint | undefined, count: number | undefined, now: number, window: number): number | undefined {
-        if (!this.range || this.range[0] !== lo || this.range[1] !== hi || count === undefined) {
-            this.range = [lo, hi];
-            this.since = undefined;
-            this.slices = [];
+    /** Changed since it was last kept. */
+    dirty = false;
+    /** Takes this round's `count` (`asked`: the child was asked this round
+     * or is a suspect, so no count is a missed answer; otherwise it was
+     * left out, and nothing is taken) and answers the highest count the
+     * child held over the whole `window`, at least: from its last answer
+     * at or before the window's start to now. Undefined until it answered
+     * for that long. */
+    observe(lo: bigint, hi: bigint | undefined, count: number | undefined, asked: boolean, now: number, window: number, cap: number): number | undefined {
+        if (this.range[0] !== lo || this.range[1] !== hi || (count === undefined && asked)) {
+            const fresh = this.range[0] === lo && this.range[1] === hi && this.since === undefined && !this.slices.length;
+            if (!fresh) {
+                this.range = [lo, hi];
+                this.since = undefined;
+                this.slices = [];
+                this.dirty = true;
+            }
         }
-        if (count === undefined)
-            return;
-        this.since ??= now;
-        const slice = Math.floor(now / Math.max(Math.floor(window / 16), 1));
-        const last = this.slices.at(-1);
-        if (last && last[0] === slice)
-            last[2] = Math.max(last[2], count);
-        else
-            this.slices.push([slice, now, count]);
+        if (count !== undefined) {
+            // Above 60 % of cap no merge is allowed, whatever the neighbour.
+            const n = Math.min(count, Math.floor(cap * 60 / 100) + 1);
+            if (this.since === undefined) {
+                this.since = now;
+                this.dirty = true;
+            }
+            const slice = Math.floor(now / Math.max(Math.floor(window / 4), 1));
+            const last = this.slices.at(-1);
+            if (last && last[0] === slice) {
+                if (n > last[2]) {
+                    last[2] = n;
+                    this.dirty = true;
+                }
+            }
+            else {
+                this.slices.push([slice, now, n]);
+                this.dirty = true;
+            }
+        }
         const start = Math.max(now - window, 0);
-        while (this.slices.length > 1 && this.slices[1][1] <= start)
+        while (this.slices.length > 1 && this.slices[1][1] <= start) {
             this.slices.shift();
-        if (now - this.since < window)
+            this.dirty = true;
+        }
+        if (this.since === undefined || now - this.since < window)
             return;
         return Math.max(...this.slices.map(s => s[2]));
+    }
+    /** The kept form: `lo hi since` (`-` for none), then `slice first
+     * highest` per slice, in decimal, separated by spaces. */
+    encode(): string {
+        return [this.range[0].toString(), this.range[1]?.toString() ?? '-', this.since?.toString() ?? '-', ...this.slices.flatMap(s => s.map(String))].join(' ');
+    }
+    /** `encode`'s form read back; undefined if it is not one. */
+    static decode(s: string): ScaleWindow | undefined {
+        const p = s.split(' ');
+        const int = (t: string) => /^[0-9]+$/.test(t);
+        const opt = (t: string) => t === '-' || int(t);
+        if (p.length < 3 || (p.length - 3) % 3 !== 0 || !int(p[0]) || !opt(p[1]) || !opt(p[2]) || !p.slice(3).every(int))
+            return;
+        const w = new ScaleWindow();
+        w.range = [BigInt(p[0]), p[1] === '-' ? undefined : BigInt(p[1])];
+        w.since = p[2] === '-' ? undefined : Number(p[2]);
+        for (let i = 3; i < p.length; i += 3)
+            w.slices.push([Number(p[i]), Number(p[i + 1]), Number(p[i + 2])]);
+        return w;
     }
 }
 export class Suspect {

@@ -592,3 +592,132 @@ async fn room_scaling_a_0_6_0_room_moves_to_its_pusher() {
     let _ = stop.send(());
     server.await.unwrap().unwrap();
 }
+/// ADR 0040, section 7, second amendment of 2026-11-28: the scale window
+/// survives the pusher's hibernation. The room `quiet` (capacity 5, idle
+/// rounds every 3 s) on a node that hibernates an idle actor after 1 s, so
+/// the pusher leaves memory between its idle rounds, with a 5 s window.
+/// Four clients split the first edge; the two of the upper half are not
+/// joined again, so that edge stays empty beside one holding two. With no
+/// publish, only idle rounds run, each in a new pusher instance: the empty
+/// edge is merged all the same, once its window has passed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn room_scaling_an_emptied_edge_merges_across_the_pushers_hibernation() {
+    let wasm = guests::build_guest("tests/guests/room-scaling", "room_scaling_guest");
+    let front_wasm = guests::build_guest("tests/guests/room-scaling-front", "room_scaling_front");
+    let rt = Runtime::new(&RuntimeConfig {
+        max_instances: 16,
+        ..RuntimeConfig::default()
+    })
+    .unwrap();
+    let component = guests::compile(&rt, &wasm);
+    let front = HttpComponent::new(rt.clone(), &guests::compile(&rt, &front_wasm)).unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let mut cfg = ActorConfig::new(data.path());
+    // Under the room's idle round (3 s): the pusher hibernates between them.
+    cfg.mailbox.idle_timeout = Duration::from_secs(1);
+    for c in ["room", "pusher", "edge", "directory", "relay"] {
+        cfg.access.set(c, wasmkeep_server::Access::Internal);
+    }
+    let svc = ActorService::new(
+        rt,
+        cfg,
+        ["room", "pusher", "edge", "directory", "relay"]
+            .into_iter()
+            .map(|c| (c.into(), component.clone(), wasm.clone()))
+            .collect(),
+    )
+    .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(wasmkeep_server::serve_with(
+        listener,
+        App {
+            front: Some(front),
+            actors: Some(svc),
+        },
+        async {
+            let _ = stopped.await;
+        },
+        ServeLimits::default(),
+    ));
+    let children = || async {
+        let (status, c) = get(addr, "/r6/children?room=quiet").await;
+        if status == 200 {
+            c.split(',').count()
+        } else {
+            0
+        }
+    };
+    assert_eq!(get(addr, "/r6/history?room=quiet&n=0").await.0, 200);
+    assert_eq!(get(addr, "/r6/hysteresis?room=quiet&ms=5000").await.0, 200);
+    // Two clients in each half of the space.
+    let (mut lower, mut upper) = (vec![], vec![]);
+    for i in 0.. {
+        let id = format!("quiet-client{i}");
+        let half = if point(&id) < 1 << 63 {
+            &mut lower
+        } else {
+            &mut upper
+        };
+        if half.len() < 2 {
+            half.push(id);
+        }
+        if lower.len() == 2 && upper.len() == 2 {
+            break;
+        }
+    }
+    let mut kept = vec![];
+    let mut gone = vec![];
+    for (ids, into) in [(&lower, &mut kept), (&upper, &mut gone)] {
+        for id in ids {
+            let mut joined = None;
+            for _ in 0..100 {
+                let url = format!("ws://{addr}/r6/join?room=quiet&c={id}&n=0");
+                if let Ok((mut ws, _)) = tokio_tungstenite::connect_async(url).await
+                    && frame(&mut ws).await.to_text().unwrap().contains("ready")
+                {
+                    joined = Some(ws);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            into.push(joined.expect("join failed"));
+        }
+    }
+    // Four sockets on one edge of 5: it splits, and closes the upper half.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while children().await != 2 || !get(addr, "/r6/op?room=quiet").await.1.is_empty() {
+        assert!(Instant::now() < deadline, "no split");
+        let _ = get(addr, "/r6/publish?room=quiet").await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    drop(gone);
+    // From here on no publish: only the idle rounds. Watch the pusher's
+    // instances: each look wakes it if it left memory, and says how many
+    // alarms the instance it reached ran.
+    let started = Instant::now();
+    let mut most = 0u64;
+    loop {
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        let (_, alarms) = get(addr, "/r6/alarms?room=quiet").await;
+        most = most.max(alarms.trim().parse().unwrap_or(0));
+        if children().await == 1 {
+            break;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(60),
+            "the empty edge was not merged; at most {most} alarms in one pusher instance"
+        );
+    }
+    eprintln!(
+        "merged {:?} after the split; at most {most} alarms in one pusher instance",
+        started.elapsed()
+    );
+    // The pusher did leave memory between rounds: an instance that stayed
+    // would have run one alarm every 3 s.
+    assert!(most <= 2, "{most} alarms in one pusher instance");
+    drop(kept);
+    let _ = stop.send(());
+    server.await.unwrap().unwrap();
+}

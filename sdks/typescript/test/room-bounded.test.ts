@@ -127,9 +127,12 @@ test("a scale pass runs one durable step per event and continues on the alarm", 
     assert.equal(alarms.pending, 1n);
     db.close();
 });
-test("a scale pass merges only on counts its rounds saw low for the whole window", () => {
-    // ADR 0040, section 7, amendment of 2026-11-28: ScaleHost.run keeps
-    // each child's counts in the round and decides on them.
+for (const cold of [false, true])
+test(`a scale pass merges only on counts its rounds saw low for the whole window${cold ? ", the pusher woken cold for each round" : ""}`, () => {
+    // ADR 0040, section 7, amendments of 2026-11-28: ScaleHost.run keeps
+    // each child's counts in the round, and in the pusher's storage, and
+    // decides on them. Cold: every round is a new instance (a pusher that
+    // hibernates between idle rounds), which reads the windows back.
     db.install(":memory:");
     const host = new ScaleHost({ directory: "directory/bg:r", edgeClass: "edge", capacity: 10, hysteresisMs: 1000 });
     host.init();
@@ -137,15 +140,18 @@ test("a scale pass merges only on counts its rounds saw low for the whole window
     const core = new Core(db);
     core.init();
     install((_address, r) => ({ status: 200, headers: [], body: new TextEncoder().encode(r.path.endsWith("/push") ? '{"e":1,"n":0,"sockets":0,"lagging":0}' : '{"sockets":0}') }));
-    const round = new Round([]);
+    const warm = new Round([]);
+    const run = (now: number) => cold
+        ? new ScaleHost({ directory: "directory/bg:r", edgeClass: "edge", capacity: 10, hysteresisMs: 1000 }).run(new Round([]), of(core), now)
+        : host.run(warm, of(core), now);
     let now = 0;
     // Both at 0 from the first round: one round's count merged before.
     for (; now < 1000; now += 100) {
-        host.run(round, of(core), now);
+        run(now);
         assert.equal(host.load()!.op, undefined, `a scale operation at ${now} ms`);
     }
     for (; now <= 1500 && !host.load()!.op; now += 100)
-        host.run(round, of(core), now);
+        run(now);
     assert.equal(host.load()!.op?.kind, "merge");
     db.close();
 });
