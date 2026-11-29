@@ -4490,6 +4490,9 @@ async fn the_app_format_setting_decides_the_record_version() {
 #[derive(Debug)]
 struct LaggingList {
     inner: Arc<dyn ObjectStore>,
+    fail_move_deletes: std::sync::atomic::AtomicBool,
+    move_modified_ms: u64,
+    move_list_gate: Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
     lag: std::sync::atomic::AtomicBool,
     hidden: Mutex<std::collections::BTreeSet<String>>,
     lists: std::sync::atomic::AtomicU64,
@@ -4501,6 +4504,9 @@ impl LaggingList {
     fn new() -> Arc<Self> {
         Arc::new(Self {
             inner: Arc::new(object_store::memory::InMemory::new()),
+            fail_move_deletes: std::sync::atomic::AtomicBool::new(false),
+            move_modified_ms: now_ms() / 1_000 * 1_000,
+            move_list_gate: Mutex::default(),
             lag: std::sync::atomic::AtomicBool::new(false),
             hidden: Mutex::default(),
             lists: std::sync::atomic::AtomicU64::new(0),
@@ -4558,6 +4564,26 @@ impl ObjectStore for LaggingList {
         &self,
         locations: futures_util::stream::BoxStream<'static, object_store::Result<StorePath>>,
     ) -> futures_util::stream::BoxStream<'static, object_store::Result<StorePath>> {
+        use futures_util::StreamExt as _;
+        let refuse = self
+            .fail_move_deletes
+            .load(std::sync::atomic::Ordering::SeqCst);
+        let locations = locations
+            .map(move |location| {
+                if refuse
+                    && location
+                        .as_ref()
+                        .is_ok_and(|p| p.as_ref().contains("/moves/"))
+                {
+                    Err(object_store::Error::Generic {
+                        store: "test",
+                        source: "move delete refused".into(),
+                    })
+                } else {
+                    location
+                }
+            })
+            .boxed();
         self.inner.delete_stream(locations)
     }
 
@@ -4567,6 +4593,28 @@ impl ObjectStore for LaggingList {
     ) -> futures_util::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
     {
         use futures_util::StreamExt as _;
+        if prefix.is_some_and(|p| p.as_ref().ends_with("/moves")) {
+            use futures_util::TryStreamExt as _;
+            let gate = self.move_list_gate.lock().unwrap().take();
+            let at = self.move_modified_ms;
+            let listed = self.inner.list(prefix);
+            return futures_util::stream::once(async move {
+                let snapshot: Vec<_> = listed
+                    .map_ok(|mut meta| {
+                        meta.last_modified = (UNIX_EPOCH + Duration::from_millis(at)).into();
+                        meta
+                    })
+                    .collect()
+                    .await;
+                if let Some((started, resume)) = gate {
+                    started.notify_one();
+                    resume.notified().await;
+                }
+                futures_util::stream::iter(snapshot)
+            })
+            .flatten()
+            .boxed();
+        }
         let history = prefix.is_some_and(|p| p.as_ref().contains("/actors/"));
         if history {
             self.lists.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -7006,4 +7054,98 @@ async fn a_lapse_clears_a_continuation_left_armed() {
     p.let_releases_land().await;
     assert!(p.a.idle_passes.entries().is_empty(), "queued after a lapse");
     assert_eq!(continued_stopped(), (continued, stopped + 1));
+}
+
+/// A stale LIST must stay suppressed, but a LIST begun after DELETE proves
+/// a same-key, same-second request was written again.
+#[tokio::test]
+async fn a_rewritten_move_survives_the_deleted_moves_cache() {
+    use wasmkeep_cluster::control::Keys as _;
+    let store = LaggingList::new();
+    let cluster = fast_node("a", &(store.clone() as Arc<dyn ObjectStore>));
+    let key = "state/t/default/moves/room/78/node-b";
+    cluster.control_keys.put_empty(key).await.unwrap();
+    assert!(cluster.refresh_control().await);
+    let intent = cluster.moves()[0].clone();
+    let started = Arc::new(tokio::sync::Notify::new());
+    let resume = Arc::new(tokio::sync::Notify::new());
+    *store.move_list_gate.lock().unwrap() = Some((started.clone(), resume.clone()));
+    let reader = cluster.clone();
+    let stale = tokio::spawn(async move { reader.refresh_control().await });
+    started.notified().await;
+    cluster.delete_move(&intent).await;
+    cluster.control_keys.put_empty(key).await.unwrap();
+    resume.notify_one();
+    assert!(stale.await.unwrap());
+    assert!(
+        cluster.moves().is_empty(),
+        "an in-flight listing resurrected a deleted move"
+    );
+    assert!(cluster.refresh_control().await);
+    assert_eq!(
+        cluster.moves(),
+        [intent],
+        "a later listing proves the identical request was rewritten"
+    );
+    assert!(cluster.deleted_moves.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn move_tie_warning_waits_for_a_successful_delete() {
+    use tracing::instrument::WithSubscriber as _;
+    use wasmkeep_cluster::control::Keys as _;
+    #[derive(Clone, Default)]
+    struct Logs(Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for Logs {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let logs = Logs::default();
+    let writer = logs.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    async {
+        let store = LaggingList::new();
+        let cluster = fast_node("a", &(store.clone() as Arc<dyn ObjectStore>));
+        // A 0.9 CLI writes the pair directly. The empty bodies contain no
+        // evidence of whether the writers were old or concurrent.
+        for target in ["node-a", "node-b"] {
+            cluster
+                .control_keys
+                .put_empty(&format!("state/t/default/moves/room/78/{target}"))
+                .await
+                .unwrap();
+        }
+        assert!(cluster.refresh_control().await);
+        store
+            .fail_move_deletes
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        for _ in 0..3 {
+            cluster.prune_moves().await;
+        }
+        let text = || String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+        assert!(
+            !text().contains("same time"),
+            "warning before delete succeeded: {}",
+            text()
+        );
+        assert_eq!(cluster.moves().len(), 2);
+        store
+            .fail_move_deletes
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        cluster.prune_moves().await;
+        cluster.prune_moves().await;
+        assert_eq!(text().matches("same time").count(), 1, "{}", text());
+        assert!(text().contains("older CLI"), "{}", text());
+        assert_eq!(cluster.moves().len(), 1);
+    }
+    .with_subscriber(subscriber)
+    .await;
 }

@@ -332,8 +332,10 @@ a second, the later could be deleted unread.
   A rerun written meanwhile to the loser's target can be deleted by that
   pass, after the rerun has itself deleted the winner, and the actor then
   moves to neither. Within the same second, the node that deleted the
-  loser also ignores an identical request until it expires (its record
-  of deleted requests matches on the time). So after exit code 3, wait a
+  loser suppresses an identical request from a listing already in flight.
+  It records when the delete completed and stops suppressing the request
+  once a listing begun after that delete shows it again, even with the
+  same last-modified second. So after exit code 3, wait a
   few seconds and check where the actor is held before asking again.
   Unique request ids in the key would remove this hazard, but they are a
   layout change under ADR 0043 and are left for later.
@@ -341,12 +343,19 @@ a second, the later could be deleted unread.
   or a delete failed) means nothing was written, though an earlier
   request may already be gone. A failed listing after the write
   (`MoveWrite::Unverified`) means the request was written but not checked
-  against others. That is exit code 3 too.
+  against others. That is exit code 3 too. The second listing must contain
+  the writer's own key as its sole request to report success: an empty
+  listing, or one containing only another target, also exits with code 3.
+  Absence does not prove the move was carried out; a node may have deleted
+  a tie loser or another writer may have replaced it.
 - **The nodes' rule is unchanged** (`control::newest_moves`, used by
   `moves_pass`): newest first, and on a tie the request met first. Nodes
   of 0.9 and 0.10 keep the same request, so a mixed cluster never deletes
   both ([ADR 0043](0043-rolling-upgrades.md)). A node logs a warning when it
-  deletes a request tied with the one it kept.
+  successfully deletes a request tied with the one it kept. Failed deletes
+  retry without repeating that warning. Since empty move bodies carry no
+  writer version, the warning names concurrent writers and an older CLI
+  as possible causes; it does not claim which produced the pair.
 - **Compatibility.** The key, its empty body and the layout are those of
   0.9: a node of 0.9 reads a request written by `actor move` of 0.10 as
   before, and a node of 0.10 reads one of 0.9. A CLI of 0.9 still writes

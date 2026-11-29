@@ -121,6 +121,17 @@ Upgrading from 0.9.x, one node at a time or with every node stopped, then
 
 ### Fixed
 
+- **Actor move follow-ups** ([#342](https://github.com/WasmKeep/wasmkeep/issues/342)).
+  A node accepts a same-second rewrite to the same target once a listing
+  begun after its delete shows the key again; older in-flight listings
+  remain suppressed. Tie warnings follow successful deletes only and
+  acknowledge requests from older CLIs. The CLI verifies its own key is
+  still present after writing, handles escaped tenant/app/class names
+  consistently with nodes, and refuses a higher or unreadable app upgrade
+  floor before deleting or writing requests, including with `--force`.
+  Move keys and bucket formats are unchanged; unique request ids remain
+  deferred.
+
 - **A drain no longer merges a big room's edges in a cascade**
   ([ADR 0040, amendment of 2026-11-28](docs/adr/0040-directory-broadcast-groups-and-the-reconnecting-room.md#7-joining-and-how-edges-are-created-found-and-drained)).
   While the clients of a drained or moved edge reconnect, its edges

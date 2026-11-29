@@ -646,9 +646,11 @@ pub(crate) struct Cluster {
     /// Woken when [`Self::view_shape`] changes (ADR 0009, amendment of
     /// 2026-11-14).
     pub(crate) view_changed: tokio::sync::Notify,
-    /// Move requests this node deleted, kept out of [`Self::moves`] until
-    /// they expire (a listing in flight could bring one back).
-    deleted_moves: Mutex<Vec<control::MoveIntent>>,
+    /// Requests this node deleted and when the delete completed. Suppresses
+    /// in-flight listings until a later listing proves the key was rewritten,
+    /// or the intent expires. The timestamp is monotonic, not the bucket's
+    /// whole-second last-modified time.
+    deleted_moves: Mutex<Vec<(control::MoveIntent, std::time::Instant)>>,
     /// Delete requests this node ended, kept out of [`Self::deletes`] until
     /// they expire, likewise.
     ended_deletes: Mutex<Vec<control::DeleteIntent>>,
@@ -2217,8 +2219,11 @@ impl Cluster {
             |m: &control::MoveIntent| now.saturating_sub(m.written_at_ms) <= control::MOVE_TTL_MS;
         let deleted = {
             let mut deleted = self.deleted_moves.lock().unwrap_or_else(|p| p.into_inner());
-            deleted.retain(live);
-            deleted.clone()
+            deleted.retain(|(intent, _)| live(intent));
+            deleted
+                .iter()
+                .map(|(intent, _)| intent.clone())
+                .collect::<Vec<_>>()
         };
         self.control
             .read()
@@ -2492,29 +2497,51 @@ impl Cluster {
         .map_err(|_| "restore read timed out".to_owned())?
     }
 
+    /// Keeps one request per actor, deleting the others before reporting ties.
+    pub(crate) async fn prune_moves(&self) -> Vec<control::MoveIntent> {
+        let (newest, superseded) = control::newest_moves(self.moves());
+        for intent in &superseded {
+            // Requests of one actor listed together within one second: written
+            // at the same time by two writers, or by a writer before 0.10.0
+            // (ADR 0017, amendment of 2026-11-28).
+            if self.delete_move(intent).await
+                && newest.iter().any(|kept| {
+                    kept.written_at_ms == intent.written_at_ms
+                        && (&kept.class, &kept.name) == (&intent.class, &intent.name)
+                })
+            {
+                tracing::warn!(app = %crate::logging::named(&format!("{}/{}", self.root.tenant(), self.root.app())), dropped = %intent.target, "two move requests for one actor have the same time (concurrent writers or an older CLI); deleted the other request, keeping the one whose key sorts first");
+            }
+        }
+        newest
+    }
+
     /// Deletes a move request, best effort, forgets it here, and tells the
     /// other nodes (`control/changed`, ADR 0014, amendment of 2026-11-14),
-    /// which would otherwise act on it until their next listing.
-    pub(crate) async fn delete_move(&self, intent: &wasmkeep_cluster::control::MoveIntent) {
+    /// which would otherwise act on it until their next listing. Returns
+    /// whether the delete succeeded, independently of the announcement.
+    pub(crate) async fn delete_move(&self, intent: &wasmkeep_cluster::control::MoveIntent) -> bool {
         use wasmkeep_cluster::control::Keys as _;
         if let Err(e) = self.control_keys.delete(&intent.key()).await {
             tracing::debug!(error = %e, "deleting a move request failed");
-            return;
+            return false;
         }
-        self.control
-            .write()
-            .unwrap_or_else(|p| p.into_inner())
-            .moves
-            .retain(|m| m != intent);
-        // A listing that started before the delete may still bring it back
-        // into the copy: left out of [`Self::moves`] until it expires.
-        self.deleted_moves
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .push(intent.clone());
+        let deleted_at = std::time::Instant::now();
+        {
+            // Same lock order as refresh_control: publishing a listing and
+            // remembering a delete must not leave a gap for a stale copy.
+            let mut deleted = self.deleted_moves.lock().unwrap_or_else(|p| p.into_inner());
+            self.control
+                .write()
+                .unwrap_or_else(|p| p.into_inner())
+                .moves
+                .retain(|m| m != intent);
+            deleted.push((intent.clone(), deleted_at));
+        }
         if let Err(e) = control::announce(&self.control_keys, &self.change_token()).await {
             tracing::debug!(error = %e, "announcing a deleted move request failed");
         }
+        true
     }
 
     /// A body for `control/changed` no writer wrote before: this process's
