@@ -131,11 +131,16 @@ Upgrading from 0.9.x, one node at a time or with every node stopped, then
   to the minute after the last merge, plus their backoff (up to 30 s). Both SDKs now merge an
   edge only when its count, and its neighbour's, stayed low over the
   whole minute, at most one merge a minute, and split an edge at its
-  capacity at once even within the minute after a merge. A room merges
-  an edge emptied for good about a minute later than before. In the
-  SDKs only: rebuild and deploy the app with the 0.10.0 Rust or
-  TypeScript SDK to get it; the node binary and the stored state do not
-  change.
+  capacity at once even within the minute after a merge. The pusher
+  keeps those counts in a new table of its own storage
+  (`wasmkeep_room_windows`), so they survive its hibernation between
+  idle rounds; an earlier build ignores the table. An edge emptied for
+  good merges about a minute after its count fell in a busy room, and
+  one to two minutes after in a quiet one (its rounds a minute apart);
+  a group shrinks by one edge a minute at most (60 edges to 10 in about
+  50 minutes), while splits are not limited. In the SDKs only: rebuild
+  and deploy the app with the 0.10.0 Rust or TypeScript SDK to get it;
+  the node binary does not change.
 - **The later of two `actor move` requests within one second counts**
   ([ADR 0017, amendment of 2026-11-28](docs/adr/0017-moving-one-actor.md#amendment-of-2026-11-28-the-later-of-two-requests-in-one-second)).
   Nodes keep one request per actor by the bucket's last-modified time,

@@ -256,12 +256,15 @@ fix is in the SDKs, not in the node: it reaches a room only when its app
 is **built with the 0.10.0 Rust or TypeScript SDK and deployed**. An app
 built with an earlier SDK keeps merging as before on 0.10 nodes.
 
-- Rebuild and deploy it once the nodes run 0.10. What the change keeps
-  is in the pusher's memory only: no stored format changes, so the
-  room's rows are read alike by the older build and the new one.
+- Rebuild and deploy it once the nodes run 0.10. The new pusher adds one
+  table to its own storage (`wasmkeep_room_windows`, the counts it
+  judges merges on); an older build ignores it, and the room's other
+  rows are read alike by the older build and the new one.
 - Drain one node at a time afterwards, as usual; nothing else changes
   for the room. An edge left empty for good merges about a minute after
-  its count fell, instead of at the next round.
+  its count fell in a busy room, one to two minutes after in a quiet one
+  (its idle rounds come a minute apart), instead of at the next round;
+  and a room shrinks by one edge a minute at most.
 
 ## The lease renewal cadence
 

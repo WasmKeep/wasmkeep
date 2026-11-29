@@ -145,11 +145,11 @@ async fn scaling_room_node(
     }
 }
 
-/// The node the ownership record of `edge` (`edge/<name>`, as the pusher
-/// names its children) names, if any.
-async fn edge_holder(store: &Arc<dyn ObjectStore>, edge: &str) -> Option<String> {
+/// The node the ownership record of the actor `address` (`edge/<name>`,
+/// as the pusher names its children, or `pusher/<name>`) names, if any.
+async fn holder_of(store: &Arc<dyn ObjectStore>, address: &str) -> Option<String> {
     use object_store::ObjectStoreExt as _;
-    let key = object_store::path::Path::from(test_key(Family::Owners, edge));
+    let key = object_store::path::Path::from(test_key(Family::Owners, address));
     let body = store.get(&key).await.ok()?.bytes().await.ok()?;
     wasmkeep_cluster::node_lease::OwnerRecord::decode(&body)?
         .holder
@@ -436,7 +436,7 @@ async fn room_drain_under_connected_clients_merges_no_edge() {
     let mut homes = Vec::new();
     for e in &watch.first {
         homes.push(
-            edge_holder(&store, e)
+            holder_of(&store, e)
                 .await
                 .expect("an edge without a holder"),
         );
@@ -448,6 +448,16 @@ async fn room_drain_under_connected_clients_merges_no_edge() {
     assert!(
         target != "a" && homes.iter().filter(|h| *h == target).count() >= 2,
         "the clients' node holds most edges, or no node holds two: {homes:?}"
+    );
+    // The pusher stays where it is through the drain (its node does not
+    // drain, and these nodes keep an idle actor ten minutes): one instance
+    // judges every round on the windows it holds in memory, not on windows
+    // read back after a wake.
+    let pusher = holder_of(&store, "pusher/small").await;
+    eprintln!("edges on {homes:?}, the pusher on {pusher:?}; {target} drains");
+    assert!(
+        pusher.as_deref().is_some_and(|p| p != target),
+        "the pusher is on the node that drains: {pusher:?}"
     );
     let full_before: usize = clients.iter().map(|p| p.full.load(Ordering::SeqCst)).sum();
 
@@ -484,7 +494,7 @@ async fn room_drain_under_connected_clients_merges_no_edge() {
     while !home && std::time::Instant::now() < deadline {
         home = true;
         for (e, h) in watch.first.iter().zip(&homes) {
-            if edge_holder(&store, e).await.as_ref() != Some(h) {
+            if holder_of(&store, e).await.as_ref() != Some(h) {
                 home = false;
             }
         }
@@ -514,11 +524,12 @@ async fn room_drain_under_connected_clients_merges_no_edge() {
     let report = format!(
         "edges {} at first, {} at fewest; merged {:?}, split off {:?}; {full} opens refused \
          with full; ready {after_drain:?} after the drain of {target}, {after_moves:?} after \
-         the moves home (all home: {home})",
+         the moves home (all home: {home}); the pusher on {pusher:?}, then {:?}",
         watch.first.len(),
         watch.fewest,
         watch.gone,
         watch.new,
+        holder_of(&store, "pusher/small").await,
     );
     eprintln!("{report}");
     assert!(home, "the edges never went home: {report}");
