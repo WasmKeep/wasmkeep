@@ -95,6 +95,13 @@ slow-timeout = { period = "120s", terminate-after = 5 }
 # modules that talk to the bucket alone, keeping their two tests that do
 # cross nodes; nightly and dispatched CI runs run all of it. Written as what is left out,
 # so a new or renamed module runs until someone lists it here.
+[[profile.default.overrides]]
+# The room drain test (ADR 0040, section 7) runs about 45 s of drain, moves
+# home and two scale windows, and builds its guest first; on a cold runner
+# the build alone took most of two minutes. Still ended if it hangs.
+filter = '(binary(cluster) | binary(cluster_over_tls)) & test(/room_drain_under_connected_clients_merges_no_edge$/)'
+slow-timeout = { period = "60s", terminate-after = 5 }
+
 [profile.pr]
 default-filter = 'not (binary(cluster_over_tls) & test(/^suite::(alarms|bucket|deploys|durable_writes)::/)) | test(=suite::deploys::existing_access_checks_the_bucket_and_leaves_nothing_for_unknown_names) | test(=suite::deploys::deployed_rules_and_configuration_reach_nodes_started_without_any)'
 
