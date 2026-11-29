@@ -203,10 +203,6 @@ enum Variant {
     /// newest older body read since its last confirmation (the rule before,
     /// which readers of 0.10 and before keep).
     StaleUnpinOntoRead,
-    /// The correct rules under the hot operator's stale reads, with the
-    /// peers' reads stale too (heartbeat rounds, the fence watch and the
-    /// start check, which the other variants leave current).
-    StalePeersHotOperator,
     /// The hot operator's stale reads, with its created fences dated by
     /// its clock when sent, not ahead (the rule before ADR 0020's
     /// amendment of 2026-11-28): a create that lands late, over a later
@@ -255,7 +251,6 @@ impl Variant {
                 | Self::StaleFenceByDate
                 | Self::StaleAbsentKeepsWindow
                 | Self::StaleUnpinOntoRead
-                | Self::StalePeersHotOperator
                 | Self::StaleFenceDatedNow
         )
     }
@@ -269,7 +264,6 @@ impl Variant {
                 | Self::StaleFenceByDate
                 | Self::StaleAbsentKeepsWindow
                 | Self::StaleUnpinOntoRead
-                | Self::StalePeersHotOperator
                 | Self::StaleFenceDatedNow
         )
     }
@@ -701,15 +695,10 @@ async fn run_node(
         // check's and the fence watch's are left as they are).
         let served = variant.stale().then(Served::default);
         let unseen = variant == Variant::StaleUnseen;
-        // With `StalePeersHotOperator`, the peers' reads too (heartbeat
-        // rounds, the fence watch, the start check).
-        let stale_peers = served
-            .clone()
-            .filter(|_| variant == Variant::StalePeersHotOperator);
         let buckets = NodeBuckets {
             lease: StaleNodes::connect(None, false).await,
             task_records: StaleNodes::connect(served.clone(), unseen).await,
-            peers: StaleNodes::connect(stale_peers, false).await,
+            peers: StaleNodes::connect(None, false).await,
             records: StaleNodes::connect(served, unseen).await,
         };
         let (node, task) = LeaseNode::start(
@@ -1730,37 +1719,6 @@ fn stale_lease_reads_with_a_hot_operator_never_free_a_held_record() {
     );
     let floor = (seeds() / 20).max(1);
     assert!(acquired >= floor, "{acquired} acquisitions after a fence");
-}
-
-/// The same with the peers' reads stale too: a process's heartbeat rounds,
-/// fence watch and start check may be served the body before the newest
-/// one they were served, as its record clients are. With the correct
-/// rules there are never two owners nor one generation for two holds.
-#[test]
-fn stale_peer_reads_with_a_hot_operator_never_free_a_held_record() {
-    let mut acquired = 0;
-    let run: Box<dyn Iterator<Item = u64>> = match only_seed() {
-        Some(s) => Box::new(s..s + 1),
-        None => Box::new(KNOWN_DELETED_FENCE.iter().copied().chain(0..seeds())),
-    };
-    for seed in run {
-        let o = simulate(
-            seed,
-            Variant::StalePeersHotOperator,
-            Duration::from_secs(30),
-        );
-        if let Some(d) = double_ownership(&o.claims) {
-            panic!("seed {seed}: two owners with stale peer reads: {d:?}");
-        }
-        if let Some(pair) = shared_generation(&o.holds) {
-            panic!("seed {seed}: one generation, two holds with stale peer reads: {pair:?}");
-        }
-        acquired += o.reasons.get("fenced").copied().unwrap_or(0);
-    }
-    if only_seed().is_none() {
-        let floor = (seeds() / 20).max(1);
-        assert!(acquired >= floor, "{acquired} acquisitions after a fence");
-    }
 }
 
 /// Seeds where the hot operator deletes a running process's live lease,

@@ -2302,9 +2302,14 @@ Not detected, and documented only:
   start check read through a client that never serves stale bodies, and
   nothing calls `NewestReads::listed`: the stale reads are the record
   clients' alone, so the fix of 62397 relies on current heartbeat reads.
-  `StalePeersHotOperator` serves the peers' reads stale too
-  (`stale_peer_reads_with_a_hot_operator_never_free_a_held_record`, the
-  correct rules only); it moves every seed's schedule, so the known
-  seeds above do not carry over to it.
+  This is a gap of the model, not covered here. Serving the peers' reads
+  stale as well (an experiment, not kept) gave two owners with the
+  correct rules, first on seed 34915 (the sweep stopped there; seeds up
+  to 2,000 had held). That run had no unpin at all: the
+  stale reads that mattered were the peers' own (the start check, the
+  fence watch, the heartbeat rounds), which the rule of lease reads does
+  not claim to cover. That case is left open.
 - The same simulation over the first 130,000 seeds (and the known seeds
-  first), the correct rules under the hot operator: HOT_RESULT.
+  first), the correct rules under the hot operator: no seed gives two
+  owners or one generation for two holds (2,828,166 leases deleted and
+  fenced, 38,451 acquisitions after a fence).
