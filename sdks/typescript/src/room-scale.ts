@@ -10,24 +10,69 @@ export interface Decision {
     a: number;
     b?: number;
 }
-export function decide(children: Child[], cap: number, now: number, split?: number, merge?: number, hysteresis = 60000): Decision | undefined {
-    if (merge === undefined || now - merge >= hysteresis)
-        for (let a = 0; a < children.length; a++) {
-            const c = children[a];
-            if (c.sockets !== undefined && c.sockets * 100 >= cap * 80 && (c.hi ?? (1n << 64n)) - c.lo > 1n)
-                return { kind: 'split', a };
-        }
-    if (split !== undefined && now - split < hysteresis)
-        return;
+/** ADR 0040, section 7 (amendment of 2026-11-28). A split is judged on
+ * the count of this round; it waits for the window after a merge, unless
+ * the edge is at `cap` (it refuses clients). A merge is judged on `held`,
+ * the highest count each child answered over the whole window (undefined:
+ * not answered for that long; without `held`, `sockets` stands for it),
+ * and waits for the window after a split or a merge. */
+export function decide(children: Child[], cap: number, now: number, split?: number, merge?: number, hysteresis = 60000, held?: (number | undefined)[]): Decision | undefined {
+    const within = (t?: number) => t !== undefined && now - t < hysteresis;
     for (let a = 0; a < children.length; a++) {
         const c = children[a];
-        if (c.sockets === undefined || c.sockets * 100 >= cap * 30)
+        if (c.sockets !== undefined && c.sockets * 100 >= cap * 80 && (!within(merge) || c.sockets >= cap) && (c.hi ?? (1n << 64n)) - c.lo > 1n)
+            return { kind: 'split', a };
+    }
+    if (within(split) || within(merge))
+        return;
+    const count = (i: number) => held ? held[i] : children[i].sockets;
+    for (let a = 0; a < children.length; a++) {
+        const n = count(a);
+        if (n === undefined || n * 100 >= cap * 30)
             continue;
-        const neighbors = [a - 1, a + 1].filter(i => i >= 0 && i < children.length && children[i].sockets !== undefined)
-            .sort((i, j) => children[i].sockets! - children[j].sockets!);
+        const neighbors = [a - 1, a + 1].filter(i => i >= 0 && i < children.length && count(i) !== undefined)
+            .sort((i, j) => count(i)! - count(j)!);
         const b = neighbors[0];
-        if (b !== undefined && (c.sockets + children[b].sockets!) * 100 <= cap * 60)
+        if (b !== undefined && (n + count(b)!) * 100 <= cap * 60)
             return { kind: 'merge', a, b };
+    }
+}
+/** The counts one child answered over the scale window, for the merge
+ * rule (ADR 0040, section 7, amendment of 2026-11-28). Kept in memory by
+ * the pusher's `Round`: a woken pusher starts every window again. A range
+ * that changed, or a round the child did not answer, starts it again too.
+ * The counts are kept per sixteenth of the window, the highest of each,
+ * so at most 18 entries a child. */
+export class ScaleWindow {
+    private range?: [bigint, bigint | undefined];
+    private since?: number;
+    /** [slice, first answer in it, highest count in it], oldest first. */
+    private slices: [number, number, number][] = [];
+    /** Takes this round's `count` and answers the highest count the child
+     * held over the whole `window`, at least: from its last answer at or
+     * before the window's start to now. Undefined until it answered for
+     * that long. */
+    observe(lo: bigint, hi: bigint | undefined, count: number | undefined, now: number, window: number): number | undefined {
+        if (!this.range || this.range[0] !== lo || this.range[1] !== hi || count === undefined) {
+            this.range = [lo, hi];
+            this.since = undefined;
+            this.slices = [];
+        }
+        if (count === undefined)
+            return;
+        this.since ??= now;
+        const slice = Math.floor(now / Math.max(Math.floor(window / 16), 1));
+        const last = this.slices.at(-1);
+        if (last && last[0] === slice)
+            last[2] = Math.max(last[2], count);
+        else
+            this.slices.push([slice, now, count]);
+        const start = Math.max(now - window, 0);
+        while (this.slices.length > 1 && this.slices[1][1] <= start)
+            this.slices.shift();
+        if (now - this.since < window)
+            return;
+        return Math.max(...this.slices.map(s => s[2]));
     }
 }
 export class Suspect {
@@ -84,6 +129,10 @@ export interface ScaleIO {
     execute(command: Command): void;
 }
 export class Scaling {
+    /** The highest count of each child over the window, by name, as the
+     * pusher's round saw them; undefined outside a round (each child's
+     * `sockets` stands for it then). */
+    held?: Map<string, number>;
     constructor(readonly io: ScaleIO, readonly prefix: string, readonly capacity = 500, readonly relayPrefix = prefix, readonly hysteresis = 60000) {
         if (!Number.isInteger(capacity) || capacity < 1 || capacity > 500)
             throw Error('invalid edge capacity');
@@ -164,7 +213,8 @@ export class Scaling {
     begin(s: ScaleState, now: number): boolean {
         if (s.op)
             return true;
-        const d = decide(s.children, this.capacity, now, s.split, s.merge, this.hysteresis);
+        const held = this.held;
+        const d = decide(s.children, this.capacity, now, s.split, s.merge, this.hysteresis, held && s.children.map(c => held.get(c.name)));
         if (d?.kind === 'split' && s.children.length >= 256) {
             s.refused = (s.refused ?? 0) + 1;
             this.io.save(s);

@@ -14,6 +14,8 @@ pub struct Round {
     wake: Option<Position>,
     /// The position the first run gave, until a pull refuses it.
     seeded: Option<Position>,
+    /// Each scaled child's counts over the scale window, by name.
+    windows: std::collections::BTreeMap<String, super::scaling::ScaleWindow>,
 }
 #[derive(Debug)]
 struct Child {
@@ -88,6 +90,8 @@ impl Round {
     pub fn sync(&mut self, children: &[ScaleChild]) {
         self.children
             .retain(|c| children.iter().any(|n| n.name == c.address));
+        self.windows
+            .retain(|name, _| children.iter().any(|n| &n.name == name));
         for c in children {
             if !self.children.iter().any(|n| n.address == c.name) {
                 self.children.push(Child {
@@ -114,6 +118,23 @@ impl Round {
             .find(|c| c.address == name)
             .and_then(|c| c.sockets)
     }
+    /// Takes this round's count of `name`, whose range is `[lo, hi)`, into
+    /// its scale window: the highest count it held over the whole
+    /// `window` ms, `None` until it answered for that long.
+    pub(super) fn held(
+        &mut self,
+        name: &str,
+        lo: u64,
+        hi: Option<u64>,
+        now: u64,
+        window: u64,
+    ) -> Option<u64> {
+        let count = self.count(name);
+        self.windows
+            .entry(name.to_owned())
+            .or_default()
+            .observe(lo, hi, count, now, window)
+    }
 
     pub fn new(addresses: &[&str]) -> Result<Self, String> {
         if addresses.len() > 16 {
@@ -125,6 +146,7 @@ impl Round {
             resume: None,
             wake: None,
             seeded: None,
+            windows: Default::default(),
             children: addresses
                 .iter()
                 .map(|address| Child {

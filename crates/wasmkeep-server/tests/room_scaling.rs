@@ -469,7 +469,10 @@ async fn room_relays_grow_deliver_and_retire() {
         task.await.unwrap();
     }
     tokio::time::sleep(Duration::from_millis(1100)).await;
-    let deadline = Instant::now() + Duration::from_secs(20);
+    // At most one merge a window (1 s here, ADR 0040, section 7, amendment
+    // of 2026-11-28): the group shrinks from up to 38 edges to 12 in about
+    // half a minute.
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         assert!(
             Instant::now() < deadline,

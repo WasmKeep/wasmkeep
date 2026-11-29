@@ -139,8 +139,14 @@ export class ScaleHost {
         const result = round.run(source, now);
         if (result.delivered)
             this.setHead(result.delivered.e, result.delivered.n);
-        for (const c of state.children)
+        const held = new Map<string, number>();
+        for (const c of state.children) {
             c.sockets = round.count(c.name);
+            const n = round.held(c.name, c.lo, c.hi, now, this.options.hysteresisMs ?? 60000);
+            if (n !== undefined)
+                held.set(c.name, n);
+        }
+        this.scaling.held = held;
         if (!stepped && !failed)
             stepped = step();
         // The alarm the round set stands unless scaling has more to do.

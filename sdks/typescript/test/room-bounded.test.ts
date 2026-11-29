@@ -127,6 +127,28 @@ test("a scale pass runs one durable step per event and continues on the alarm", 
     assert.equal(alarms.pending, 1n);
     db.close();
 });
+test("a scale pass merges only on counts its rounds saw low for the whole window", () => {
+    // ADR 0040, section 7, amendment of 2026-11-28: ScaleHost.run keeps
+    // each child's counts in the round and decides on them.
+    db.install(":memory:");
+    const host = new ScaleHost({ directory: "directory/bg:r", edgeClass: "edge", capacity: 10, hysteresisMs: 1000 });
+    host.init();
+    host.save({ children: [{ name: "edge/r.e1", lo: 0n, hi: 1n << 63n }, { name: "edge/r.e3", lo: 1n << 63n }], next: 4, version: 2n });
+    const core = new Core(db);
+    core.init();
+    install((_address, r) => ({ status: 200, headers: [], body: new TextEncoder().encode(r.path.endsWith("/push") ? '{"e":1,"n":0,"sockets":0,"lagging":0}' : '{"sockets":0}') }));
+    const round = new Round([]);
+    let now = 0;
+    // Both at 0 from the first round: one round's count merged before.
+    for (; now < 1000; now += 100) {
+        host.run(round, of(core), now);
+        assert.equal(host.load()!.op, undefined, `a scale operation at ${now} ms`);
+    }
+    for (; now <= 1500 && !host.load()!.op; now += 100)
+        host.run(round, of(core), now);
+    assert.equal(host.load()!.op?.kind, "merge");
+    db.close();
+});
 test("the SQLite UTF-8 path answers exactly what TextEncoder and TextDecoder do", () => {
     db.install(":memory:");
     useSqlite(true);

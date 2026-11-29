@@ -58,6 +58,8 @@ pub struct Relay {
     pub name: String,
     pub edges: Vec<String>,
 }
+/// The scale pass's decision with the default minute, each child's
+/// `sockets` taken as the highest count it held over that minute.
 pub fn scale_decision(
     c: &[ScaleChild],
     cap: u64,
@@ -65,44 +67,101 @@ pub fn scale_decision(
     split: Option<u64>,
     merge: Option<u64>,
 ) -> Option<(ScaleKind, usize, usize)> {
-    decision(c, cap, now, split, merge, 60000)
+    decision(c, None, cap, now, split, merge, 60000)
 }
+/// ADR 0040, section 7 (amendment of 2026-11-28). A split is judged on the
+/// count of this round; it waits for the window after a merge, unless the
+/// edge is at `cap` (it refuses clients). A merge is judged on `held`, the
+/// highest count each child answered over the whole window (`None`: not
+/// answered for that long; without `held`, `sockets` stands for it), and
+/// waits for the window after a split or a merge.
 fn decision(
     c: &[ScaleChild],
+    held: Option<&[Option<u64>]>,
     cap: u64,
     now: u64,
     split: Option<u64>,
     merge: Option<u64>,
     hysteresis: u64,
 ) -> Option<(ScaleKind, usize, usize)> {
-    if merge.is_none_or(|t| now.saturating_sub(t) >= hysteresis) {
-        for (i, a) in c.iter().enumerate() {
-            if a.sockets.is_some_and(|n| n * 100 >= cap * 80)
-                && a.hi.map_or(1u128 << 64, u128::from) - u128::from(a.lo) > 1
-            {
-                return Some((ScaleKind::Split, i, i));
-            }
+    let within = |t: Option<u64>| t.is_some_and(|t| now.saturating_sub(t) < hysteresis);
+    for (i, a) in c.iter().enumerate() {
+        if a.sockets
+            .is_some_and(|n| n * 100 >= cap * 80 && (!within(merge) || n >= cap))
+            && a.hi.map_or(1u128 << 64, u128::from) - u128::from(a.lo) > 1
+        {
+            return Some((ScaleKind::Split, i, i));
         }
     }
-    if split.is_some_and(|t| now.saturating_sub(t) < hysteresis) {
+    if within(split) || within(merge) {
         return None;
     }
-    for (i, a) in c.iter().enumerate() {
-        let Some(n) = a.sockets.filter(|n| n * 100 < cap * 30) else {
+    let count = |i: usize| held.map_or(c[i].sockets, |h| h.get(i).copied().flatten());
+    for i in 0..c.len() {
+        let Some(n) = count(i).filter(|n| n * 100 < cap * 30) else {
             continue;
         };
         let neighbor = [i.checked_sub(1), (i + 1 < c.len()).then_some(i + 1)]
             .into_iter()
             .flatten()
-            .filter(|j| c[*j].sockets.is_some())
-            .min_by_key(|j| c[*j].sockets);
+            .filter(|j| count(*j).is_some())
+            .min_by_key(|j| count(*j));
         if let Some(j) = neighbor
-            && c[j].sockets.is_some_and(|m| (n + m) * 100 <= cap * 60)
+            && count(j).is_some_and(|m| (n + m) * 100 <= cap * 60)
         {
             return Some((ScaleKind::Merge, i, j));
         }
     }
     None
+}
+/// The counts one child answered over the scale window, for the merge
+/// rule (ADR 0040, section 7, amendment of 2026-11-28). Kept in memory by
+/// the pusher's [`Round`]: a woken pusher starts every window again. A
+/// range that changed, or a round the child did not answer, starts it
+/// again too. The counts are kept per sixteenth of the window, the
+/// highest of each, so at most 18 entries a child.
+#[derive(Debug, Default)]
+pub(super) struct ScaleWindow {
+    range: (u64, Option<u64>),
+    since: Option<u64>,
+    /// (slice, first answer in it, highest count in it), oldest first.
+    slices: std::collections::VecDeque<(u64, u64, u64)>,
+}
+impl ScaleWindow {
+    /// Takes this round's `count` and answers the highest count the child
+    /// held over the whole `window`, at least: from its last answer at or
+    /// before the window's start to now. `None` until it answered for
+    /// that long.
+    pub(super) fn observe(
+        &mut self,
+        lo: u64,
+        hi: Option<u64>,
+        count: Option<u64>,
+        now: u64,
+        window: u64,
+    ) -> Option<u64> {
+        if self.range != (lo, hi) || count.is_none() {
+            *self = Self {
+                range: (lo, hi),
+                ..Self::default()
+            };
+        }
+        let n = count?;
+        let since = *self.since.get_or_insert(now);
+        let slice = now / (window / 16).max(1);
+        match self.slices.back_mut() {
+            Some(s) if s.0 == slice => s.2 = s.2.max(n),
+            _ => self.slices.push_back((slice, now, n)),
+        }
+        let start = now.saturating_sub(window);
+        while self.slices.get(1).is_some_and(|s| s.1 <= start) {
+            self.slices.pop_front();
+        }
+        if now.saturating_sub(since) < window {
+            return None;
+        }
+        self.slices.iter().map(|s| s.2).max()
+    }
 }
 #[derive(Debug)]
 pub struct Scaling<B: ScaleIo = ScaleHost> {
@@ -111,6 +170,10 @@ pub struct Scaling<B: ScaleIo = ScaleHost> {
     capacity: u64,
     hysteresis: u64,
     relay_prefix: String,
+    /// The highest count of each child over the window, by name, as the
+    /// round in [`Scaling::run`] saw them; `None` outside a run (each
+    /// child's `sockets` stands for it then).
+    held: Option<std::collections::BTreeMap<String, u64>>,
 }
 impl<B: ScaleIo> Scaling<B> {
     pub fn new(io: B, prefix: impl Into<String>, capacity: u64) -> Result<Self, String> {
@@ -128,6 +191,7 @@ impl<B: ScaleIo> Scaling<B> {
             capacity,
             hysteresis: 60000,
             relay_prefix,
+            held: None,
         })
     }
     /// Override the one-minute default for deterministic, paced tests.
@@ -142,8 +206,13 @@ impl<B: ScaleIo> Scaling<B> {
         if s.op.is_some() {
             return Ok(true);
         }
+        let held: Option<Vec<Option<u64>>> = self
+            .held
+            .as_ref()
+            .map(|h| s.children.iter().map(|c| h.get(&c.name).copied()).collect());
         let d = decision(
             &s.children,
+            held.as_deref(),
             self.capacity,
             now,
             s.split,
@@ -456,7 +525,7 @@ mod tests {
         assert!(scale.io.effects.is_empty());
         assert!(s.op.is_none());
         assert_eq!(
-            decision(&s.children[..1], 10, 10, None, Some(0), 10),
+            decision(&s.children[..1], None, 10, 10, None, Some(0), 10),
             Some((ScaleKind::Split, 0, 0))
         );
     }
@@ -507,6 +576,76 @@ mod tests {
         c[1].sockets = Some(2);
         c[0].sockets = Some(5);
         assert_eq!(scale_decision(&c, 10, 60001, None, None), None);
+    }
+    /// ADR 0040, section 7 (amendment of 2026-11-28), with the TypeScript
+    /// SDK's same case (`room-scale.test.ts`).
+    #[test]
+    fn r4_merge_waits_for_a_held_low_window_and_a_minute_after_a_merge() {
+        let child = |lo: u64, hi: Option<u64>, n: u64| ScaleChild {
+            name: format!("edge/{lo}"),
+            lo,
+            hi,
+            sockets: Some(n),
+        };
+        // (a) Two neighbours at 50 %, answering every second, then at 0.
+        let mut c = vec![child(0, Some(1 << 63), 5), child(1 << 63, None, 5)];
+        let mut w = [ScaleWindow::default(), ScaleWindow::default()];
+        let mut held = |c: &[ScaleChild], now: u64| -> Vec<Option<u64>> {
+            c.iter()
+                .zip(&mut w)
+                .map(|(c, w)| w.observe(c.lo, c.hi, c.sockets, now, 60000))
+                .collect()
+        };
+        for now in (0..=10000).step_by(1000) {
+            let h = held(&c, now);
+            assert_eq!(decision(&c, Some(&h), 10, now, None, None, 60000), None);
+        }
+        c[0].sockets = Some(0);
+        c[1].sockets = Some(0);
+        // One round at 0 and 0 merged before; now nothing.
+        assert_eq!(
+            scale_decision(&c, 10, 11000, None, None),
+            Some((ScaleKind::Merge, 0, 1))
+        );
+        let merged = (11000..=80000).step_by(1000).find(|now| {
+            let h = held(&c, *now);
+            decision(&c, Some(&h), 10, *now, None, None, 60000).is_some()
+        });
+        // Low for the whole window since the last 5 (at 10 s), to the
+        // sixteenth of the window the counts are kept by.
+        assert_eq!(merged, Some(72000));
+        // A round not answered, or a range that changed, starts the
+        // window again.
+        let [wa, wb] = &mut w;
+        assert_eq!(wa.observe(0, Some(1 << 63), None, 73000, 60000), None);
+        assert_eq!(wa.observe(0, Some(1 << 63), Some(0), 74000, 60000), None);
+        assert_eq!(wb.observe(1 << 63, None, Some(0), 73000, 60000), Some(0));
+        assert_eq!(wb.observe(0, None, Some(0), 74000, 60000), None);
+        // (b) A merge at 0: no other merge before a minute.
+        let mut c = vec![
+            child(0, Some(1 << 62), 1),
+            child(1 << 62, Some(1 << 63), 1),
+            child(1 << 63, None, 5),
+        ];
+        assert_eq!(scale_decision(&c, 10, 1, None, Some(0)), None);
+        assert_eq!(scale_decision(&c, 10, 59999, None, Some(0)), None);
+        assert_eq!(
+            scale_decision(&c, 10, 60000, None, Some(0)),
+            Some((ScaleKind::Merge, 0, 1))
+        );
+        // (c) A merge at 0, then an edge at cap: split at once; under cap,
+        // it waits.
+        c[2].sockets = Some(10);
+        assert_eq!(
+            scale_decision(&c, 10, 1, None, Some(0)),
+            Some((ScaleKind::Split, 2, 2))
+        );
+        c[2].sockets = Some(9);
+        assert_eq!(scale_decision(&c, 10, 1, None, Some(0)), None);
+        assert_eq!(
+            scale_decision(&c, 10, 60000, None, Some(0)),
+            Some((ScaleKind::Split, 2, 2))
+        );
     }
     #[derive(Debug, Default)]
     struct Fake {
@@ -941,9 +1080,14 @@ impl Scaling<ScaleHost> {
         if let Some(head) = result.delivered {
             self.io.head = head;
         }
+        let mut held = std::collections::BTreeMap::new();
         for c in &mut s.children {
             c.sockets = round.count(&c.name);
+            if let Some(n) = round.held(&c.name, c.lo, c.hi, now, self.hysteresis) {
+                held.insert(c.name.clone(), n);
+            }
         }
+        self.held = Some(held);
         if !stepped && !failed {
             stepped = step(self, &mut s, &mut failed);
         }

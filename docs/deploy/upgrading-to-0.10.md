@@ -244,6 +244,25 @@ the home has served for three heartbeat periods and has room
   for at most two minutes
   ([draining a node](../cluster-operations.md#draining-a-node)).
 
+## Rebuild a big room's app
+
+The room's scale pass no longer merges edges while the clients of a
+drained or moved edge reconnect
+([ADR 0040, amendment of 2026-11-28](../adr/0040-directory-broadcast-groups-and-the-reconnecting-room.md#7-joining-and-how-edges-are-created-found-and-drained)).
+Before, a drain under load merged edges one after the other, and the
+clients coming back were refused with `full` for up to the minute after
+the last merge, then waited out their backoff (up to 30 s). The
+fix is in the SDKs, not in the node: it reaches a room only when its app
+is **built with the 0.10.0 Rust or TypeScript SDK and deployed**. An app
+built with an earlier SDK keeps merging as before on 0.10 nodes.
+
+- Rebuild and deploy it once the nodes run 0.10. What the change keeps
+  is in the pusher's memory only: no stored format changes, so the
+  room's rows are read alike by the older build and the new one.
+- Drain one node at a time afterwards, as usual; nothing else changes
+  for the room. An edge left empty for good merges about a minute after
+  its count fell, instead of at the next round.
+
 ## The lease renewal cadence
 
 A node renews its lease **2 s after its last acknowledged write**,

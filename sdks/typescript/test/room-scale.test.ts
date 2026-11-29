@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { decide, Suspect, type Child } from '../src/room-scale';
+import { decide, ScaleWindow, Suspect, type Child } from '../src/room-scale';
 import { Edge } from '../src/room-edge';
 const child = (lo: bigint, hi: bigint | undefined, sockets: number): Child => ({ name: `edge/${lo}`, lo, hi, sockets });
 test('R4 thresholds, adjacent pair rule and minute hysteresis', () => {
@@ -17,6 +17,41 @@ test('R4 thresholds, adjacent pair rule and minute hysteresis', () => {
     assert.equal(decide([a, b], 10, 60001), undefined);
     a.sockets = undefined;
     assert.equal(decide([a, b], 10, 60001), undefined);
+});
+test('R4 a merge waits for counts held low the whole window, and for a minute after a merge; a split at cap never waits', () => {
+    // (a) Two neighbours at 50 %, answering every second, then at 0.
+    const a = child(0n, 1n << 63n, 5), b = child(1n << 63n, undefined, 5);
+    const wa = new ScaleWindow(), wb = new ScaleWindow();
+    const held = (now: number) => [wa.observe(a.lo, a.hi, a.sockets, now, 60000), wb.observe(b.lo, b.hi, b.sockets, now, 60000)];
+    for (let now = 0; now <= 10000; now += 1000)
+        assert.equal(decide([a, b], 10, now, undefined, undefined, 60000, held(now)), undefined);
+    a.sockets = 0;
+    b.sockets = 0;
+    // One round at 0 and 0 merged before; now nothing.
+    assert.equal(decide([a, b], 10, 11000)?.kind, 'merge');
+    let merged: number | undefined;
+    for (let now = 11000; now <= 80000 && merged === undefined; now += 1000)
+        if (decide([a, b], 10, now, undefined, undefined, 60000, held(now)))
+            merged = now;
+    // Low for the whole window since the last 5 (at 10 s), to the
+    // sixteenth of the window the counts are kept by.
+    assert.equal(merged, 72000);
+    // A round not answered, or a range that changed, starts the window again.
+    assert.equal(wa.observe(a.lo, a.hi, undefined, 73000, 60000), undefined);
+    assert.equal(wa.observe(a.lo, a.hi, 0, 74000, 60000), undefined);
+    assert.equal(wb.observe(b.lo, b.hi, 0, 73000, 60000), 0);
+    assert.equal(wb.observe(0n, b.hi, 0, 74000, 60000), undefined);
+    // (b) A merge at 0: no other merge before a minute.
+    const c = child(0n, 1n << 62n, 1), d = child(1n << 62n, 1n << 63n, 1), e = child(1n << 63n, undefined, 5);
+    assert.equal(decide([c, d, e], 10, 1, undefined, 0), undefined);
+    assert.equal(decide([c, d, e], 10, 59999, undefined, 0), undefined);
+    assert.deepEqual(decide([c, d, e], 10, 60000, undefined, 0), { kind: 'merge', a: 0, b: 1 });
+    // (c) A merge at 0, then an edge at cap: split at once; under cap, it waits.
+    e.sockets = 10;
+    assert.deepEqual(decide([c, d, e], 10, 1, undefined, 0), { kind: 'split', a: 2 });
+    e.sockets = 9;
+    assert.equal(decide([c, d, e], 10, 1, undefined, 0), undefined);
+    assert.equal(decide([c, d, e], 10, 60000, undefined, 0)?.kind, 'split');
 });
 test('R4 suspects skip 2,4,8,16 seconds and clear on success', () => {
     const s = new Suspect();

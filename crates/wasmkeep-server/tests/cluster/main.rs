@@ -177,7 +177,7 @@ async fn cluster_listener(config: &mut ActorConfig) -> Option<TcpListener> {
 fn spawn_serve(
     listener: TcpListener,
     cluster: Option<TcpListener>,
-    service: ActorService,
+    service: impl Into<wasmkeep_server::App> + Send + 'static,
     stop: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> tokio::task::JoinHandle<Result<(), wasmkeep_server::Error>> {
     match cluster {

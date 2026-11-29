@@ -1,5 +1,5 @@
 import { packRelay } from "./room-relay";
-import { Suspect, type Relay } from "./room-scale";
+import { ScaleWindow, Suspect, type Relay } from "./room-scale";
 import * as calls from "wasmkeep:actor/calls@0.2.0";
 import * as actors from "wasmkeep:actor/actors@0.2.0";
 import * as alarms from "wasmkeep:actor/alarms@0.2.0";
@@ -110,6 +110,9 @@ export class Round {
                 this.suspects.delete(name);
         const names = new Set(children.map(c => c.name));
         this.children = this.children.filter(c => names.has(c.address));
+        for (const name of this.windows.keys())
+            if (!names.has(name))
+                this.windows.delete(name);
         const have = new Set(this.children.map(c => c.address));
         for (const c of children)
             if (!have.has(c.name))
@@ -119,6 +122,17 @@ export class Round {
     private relayOf = new Map<string, Relay>();
     private byAddress = new Map<string, Child>();
     count(name: string) { return this.byAddress.get(name)?.sockets; }
+    /** Each scaled child's counts over the scale window, by name. */
+    private windows = new Map<string, ScaleWindow>();
+    /** Takes this round's count of `name`, whose range is `[lo, hi)`, into
+     * its scale window: the highest count it held over the whole `window`
+     * ms, undefined until it answered for that long. */
+    held(name: string, lo: bigint, hi: bigint | undefined, now: number, window: number): number | undefined {
+        let w = this.windows.get(name);
+        if (!w)
+            this.windows.set(name, w = new ScaleWindow());
+        return w.observe(lo, hi, this.count(name), now, window);
+    }
     /** After a cold start: where every child stood when this pusher last
      * went idle (ADR 0040, section 13). The next run gives it to each child
      * that has no position, so a quiet room's first publish after a full

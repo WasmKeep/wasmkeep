@@ -26,6 +26,10 @@
   over the live nodes by default, not on the node that wakes them
   ([section 14](#14-edges-spread-over-the-nodes-amended-2026-11-22)); the
   placement limit of open question 1 is lifted.
+- Amended 2026-11-28 (0.10.0): the scale pass merges only on counts held
+  low for the whole minute, at most one merge a minute, and never holds
+  off a split at `edge_cap`
+  ([section 7](#7-joining-and-how-edges-are-created-found-and-drained)).
 - Date: 2026-11-17
 - Milestone: [Next](../../ROADMAP.md#next), `0.6.0`, "One directory for
   the scaling patterns"
@@ -511,18 +515,73 @@ with a **scale pass**:
 
 - **Grow.** An edge at or above 80% of `edge_cap` is split: its range
   is cut at its midpoint and a new edge takes the upper half.
-- **Shrink.** An edge below 30% is merged with the neighbour holding
-  fewer sockets, if together they hold at most 60%: the neighbour takes
-  the range, the edge drains.
-- **Never both within a minute**: no merge within 60 s of a split, no
-  split within 60 s of a merge, group-wide. An edge that fills during
-  that minute refuses with `full` and its clients retry.
+- **Shrink** (amended 2026-11-28, below). An edge that stayed below 30%
+  for the whole minute is merged with the neighbour that held fewer
+  sockets over it, if together they held at most 60%: the neighbour
+  takes the range, the edge drains. It was one round's counts.
+- **A minute between a merge and the next change** (amended 2026-11-28,
+  below): no merge within 60 s of a split or of a merge, no split within
+  60 s of a merge unless the edge is at `edge_cap`, group-wide. It was
+  "never both within a minute": a merge could follow a merge at once,
+  and an edge that filled during the minute after a merge refused with
+  `full` until it ended.
 - One operation at a time, and one durable step of it per event (amended
   2026-11-18; it was four whole operations): the alarm, set to now, runs
   the next step, so publishes, pokes and history wait behind at most one
   step's calls and durable save, never a scale pass of several operations. `range` and `init` answer the edge's socket count, and an
   edge touched by an operation is not judged again before its next
   push answer.
+
+**Amendment of 2026-11-28: no merge on a dip.** A drain, a rebalance
+move (1012) or a node's death closes an edge's sockets, and for the
+seconds its clients take to come back (rule 5's random wait, the edge's
+wake on another node) it answers low counts. The scale pass read those
+as an edge to shrink and merged on the first round below 30%; nothing
+held off a merge after a merge, so it merged again, and every merge
+restarted the minute that bars splits. The clients then came back to
+edges whose ranges held more of them than `edge_cap`: the excess was
+refused with `full` and backed off (up to 30 s) until the minute after
+the last merge ended and the splits put the edges back. A drain under
+load left clients unready for up to the minute after the last merge
+plus their backoff, and cost two waves of 4801 closes, the merges' and
+the splits'. Three changes, the same in both
+SDKs:
+
+1. **A merge is judged on the whole minute.** The pusher keeps, per
+   child and in memory, the counts it answered over the last minute (the
+   highest per sixteenth of it, so at most 18 entries a child), from its
+   last answer at or before the minute's start. A child is a candidate
+   when the highest of those is below 30%, and the pair rule uses each
+   side's highest. A child not answered for a whole minute is no
+   candidate, nor a neighbour to merge into: a round it did not answer
+   (a suspect, a failed push), a changed range (a split or a merge) and a
+   woken pusher start its minute again. So a dip shorter than the minute
+   merges nothing; an edge emptied for good merges a minute after its
+   count fell (a sixteenth of a minute more at most). The neighbour's highest count is the
+   one used, not its count in the round: an edge truly low beside a
+   neighbour in a dip is not merged into it.
+2. **A merge waits a minute after a merge**, as after a split: at most
+   one merge a minute, so even a wrong merge is one, not a cascade.
+3. **A split is never held off at `edge_cap`.** The minute after a merge
+   keeps a group from flapping; an edge at its cap refuses clients, and
+   there it splits at once (still within the 256-edge ceiling and a
+   splittable range). This is the safety net if a merge was wrong
+   anyway.
+
+No new alarm comes when a minute ends: the next round judges it. A group
+with sockets has one every minute at least (section 13); one without
+sockets keeps none and merges when its next round comes, which costs
+nothing while nobody is connected. The minute is the scale pass's
+hysteresis (`Scaling::with_hysteresis`, `scaling.hysteresisMs`). The
+state is in memory only: no stored format changes, and an app built with
+an earlier SDK keeps the old behaviour until it is rebuilt.
+
+Considered: a smoothed count (an average) instead of the highest, which
+a deep dip still pulls under 30% within its length; a longer split bar
+or a merge bar alone, which still lets one dip merge; and telling the
+pusher which closes were a move's (1012), which only the edge sees and
+which leaves a node's death out. The window needs no new message and
+covers every cause of a dip.
 
 A range is ownership, not a hint: after a split the old edge closes the
 sockets whose point left its range (4801), and they reconnect to the new

@@ -121,6 +121,21 @@ Upgrading from 0.9.x, one node at a time or with every node stopped, then
 
 ### Fixed
 
+- **A drain no longer merges a big room's edges in a cascade**
+  ([ADR 0040, amendment of 2026-11-28](docs/adr/0040-directory-broadcast-groups-and-the-reconnecting-room.md#7-joining-and-how-edges-are-created-found-and-drained)).
+  While the clients of a drained or moved edge reconnect, its edges
+  answer low socket counts for a few seconds. The room's scale pass
+  merged on one such round, a merge could follow a merge at once, and
+  each merge held off splits for a minute: the clients that came back
+  were refused with `full` and backed off until it ended: unready for up
+  to the minute after the last merge, plus their backoff (up to 30 s). Both SDKs now merge an
+  edge only when its count, and its neighbour's, stayed low over the
+  whole minute, at most one merge a minute, and split an edge at its
+  capacity at once even within the minute after a merge. A room merges
+  an edge emptied for good about a minute later than before. In the
+  SDKs only: rebuild and deploy the app with the 0.10.0 Rust or
+  TypeScript SDK to get it; the node binary and the stored state do not
+  change.
 - **The later of two `actor move` requests within one second counts**
   ([ADR 0017, amendment of 2026-11-28](docs/adr/0017-moving-one-actor.md#amendment-of-2026-11-28-the-later-of-two-requests-in-one-second)).
   Nodes keep one request per actor by the bucket's last-modified time,
