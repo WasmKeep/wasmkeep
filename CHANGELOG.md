@@ -128,7 +128,9 @@ Upgrading from 0.9.x, one node at a time or with every node stopped, then
   acknowledge requests from older CLIs. The CLI verifies its own key is
   still present after writing, handles escaped tenant/app/class names
   consistently with nodes, and refuses a higher or unreadable app upgrade
-  floor before deleting or writing requests, including with `--force`.
+  floor, or a live node more than one minor version away, before deleting
+  or writing requests, including with `--force`. A move a node carries out
+  between the write and the second listing now exits with code 3.
   Move keys and bucket formats are unchanged; unique request ids remain
   deferred.
 

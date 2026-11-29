@@ -477,7 +477,9 @@ request was written but the nodes decide the outcome. The other command
 may succeed, as if it had run first.
 
 Exit code 3 also means the request was written but the listing after
-the write failed, so it was not checked against other requests. After
+the write failed, so it was not checked against other requests, or that
+the second listing no longer showed the request: a node may already have
+carried it out and deleted it, which is rare. After
 exit code 3, wait a few seconds and check where the actor is held
 before asking again. Do not rerun at once and do not retry it in a
 script: a node can still delete a request it listed beside the other
