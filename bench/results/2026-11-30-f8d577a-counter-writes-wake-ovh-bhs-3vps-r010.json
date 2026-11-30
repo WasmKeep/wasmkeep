@@ -1,0 +1,86 @@
+{
+  "schema": "counter-envelope-1",
+  "date": "2026-11-30",
+  "commit": "f8d577a",
+  "binary": "0.10.0+test.f8d577a4d11e",
+  "binary_note": "built from f8d577a, the 0.10.0 release candidate, reporting version 0.10.0 (the +test suffix marks a test build)",
+  "hardware": "the three VPS (4 vCPU, 7.7 GB) and nodes of the room run (2026-11-30-f8d577a-room-group-ovh-bhs-3vps-r010.json), a separate app, a real bucket in the same region",
+  "actor": "examples/counter built with its durable feature: every POST is one exec-durable write, answered once the bucket holds it",
+  "writes": {
+    "profile": "three generators, one per machine; each client owns its own counter actor and sends one POST every 2 s, the next only after the answer (closed loop); requests rotate over the three nodes one by one, so about two in three are forwarded to the actor's owner; 15 s client timeout; steps of 120 s, back to back, 90 first",
+    "latency": "client-measured, successful writes only, all three generators together",
+    "steps": [
+      {
+        "target_writes_per_s": 90,
+        "clients": 180,
+        "ok": 10800,
+        "writes_per_s": 88.6,
+        "p50_ms": 68,
+        "p90_ms": 183,
+        "p99_ms": 576,
+        "max_ms": 1701,
+        "failed": {},
+        "value_breaks": 0
+      },
+      {
+        "target_writes_per_s": 180,
+        "clients": 360,
+        "ok": 21385,
+        "writes_per_s": 175.3,
+        "p50_ms": 71,
+        "p90_ms": 287,
+        "p99_ms": 2627,
+        "max_ms": 5875,
+        "failed": {},
+        "value_breaks": 0
+      },
+      {
+        "target_writes_per_s": 270,
+        "clients": 540,
+        "ok": 31613,
+        "writes_per_s": 259.1,
+        "p50_ms": 73,
+        "p90_ms": 536,
+        "p99_ms": 4142,
+        "max_ms": 9567,
+        "failed": {},
+        "value_breaks": 0
+      },
+      {
+        "target_writes_per_s": 360,
+        "clients": 720,
+        "ok": 38979,
+        "writes_per_s": 319.5,
+        "p50_ms": 988,
+        "p90_ms": 2392,
+        "p99_ms": 6973,
+        "max_ms": 14834,
+        "failed": {
+          "timeout_15s": 4
+        },
+        "value_breaks": 0
+      }
+    ],
+    "note": "value_breaks counts answers whose value was not the client's previous value plus one: 0 in every step. The 4 failures at 360/s are client timeouts (no answer in 15 s) on requests sent in the first 1.5 s of the step"
+  },
+  "wake": {
+    "profile": "300 counters each written once, left idle 120 s (the default idle timeout is 30 s), then one GET each (cold), then one more GET each (warm); 8 requests at a time, rotating over the three nodes, from a client on one of the machines, a new connection per request; latency is the client's total request time",
+    "cold": {
+      "ok": 300,
+      "of": 300,
+      "p50_ms": 116.0,
+      "p90_ms": 218.9,
+      "p99_ms": 784.9,
+      "max_ms": 888.7
+    },
+    "warm": {
+      "ok": 300,
+      "of": 300,
+      "p50_ms": 1.9,
+      "p90_ms": 5.0,
+      "p99_ms": 8.9,
+      "max_ms": 14.0
+    }
+  },
+  "not_shown": "node memory, a node killed under writes, rates above 360 writes/s, plain (non-durable) writes"
+}

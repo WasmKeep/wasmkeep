@@ -102,17 +102,29 @@ async fn a_bucket_migrated_by_0_8_is_served_and_an_unmigrated_one_refused() {
     }
     b.put("owners/default/t/ghost", body).await.unwrap();
     // A bucket before `--remove-old`: the old history and lease markers
-    // are still there, beside their copies under the root.
+    // are still there, beside their copies under the root. The history is
+    // what a wrote. The per-actor leases are written by hand, as a node
+    // before 0.4.0 left them (expired): a of this version, its app born at
+    // an upgrade floor of 0.10 or later, writes no per-actor lease marker
+    // (ADR 0045, section 2).
     let mut copies = 0;
-    for (family, bare) in [("actors", "actors"), ("leases", "leases")] {
-        let root = format!("state/default/default/{family}/");
-        for meta in b.list(&root).await.unwrap() {
-            let to = meta.key.replacen(&root, &format!("{bare}/default/"), 1);
-            b.copy(&meta.key, &to).await.unwrap();
-            copies += 1;
-        }
+    let root = "state/default/default/actors/";
+    for meta in b.list(root).await.unwrap() {
+        let to = meta.key.replacen(root, "actors/default/", 1);
+        b.copy(&meta.key, &to).await.unwrap();
+        copies += 1;
     }
     assert!(copies > names.len(), "{copies}");
+    for meta in &records {
+        let actor = meta.key.strip_prefix(rooted).unwrap();
+        let old = b"wasmkeep-lease 1\na\n1\n0\n".to_vec();
+        b.put(&format!("leases/default/{actor}"), old.clone())
+            .await
+            .unwrap();
+        b.put(&format!("state/default/default/leases/{actor}"), old)
+            .await
+            .unwrap();
+    }
     // Before the commit: refused, naming the version that migrates.
     match start_check(&b, "default").await {
         Err(StartRefusal::Unmigrated(tenant, found)) => {

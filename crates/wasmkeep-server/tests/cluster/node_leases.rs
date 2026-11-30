@@ -241,27 +241,30 @@ async fn a_first_ownership_record_goes_above_every_generation_used() {
     let (holder, x_generation) = owner_record(&shared, "x").await.unwrap();
     assert_eq!(holder.as_deref(), Some("b"));
     assert_eq!(x_generation, 10, "above the old lease's generation 9");
-    // Both old leases are markers an old binary never takes over: x's from
-    // b (seeded from its lease's 9), y's still the one a wrote at its very
-    // first acquisition (no keys yet: 0), kept, since b seeds from the keys
-    // too.
-    for (name, seed) in [("x", 9), ("y", 0)] {
-        let body = shared
-            .get(&object_store::path::Path::from(test_key(
-                Family::Leases,
-                &format!("t/{name}"),
-            )))
-            .await
-            .unwrap()
-            .bytes()
-            .await
-            .unwrap();
-        assert_eq!(
-            String::from_utf8_lossy(&body),
-            format!("wasmkeep-lease 2\n{seed}\n"),
-            "{name}"
-        );
-    }
+    // The app was born at this version's upgrade floor, 0.10 or later:
+    // no per-actor marker is written (ADR 0045, section 2), since no binary
+    // that would take an old lease over runs beside it. x's old lease is
+    // left as it was, and y never had one: a wrote none at its first
+    // acquisition. (Below that floor the old lease is replaced by a marker,
+    // which `generation_floor::a_node_serving_through_the_finalize_stops_
+    // writing_markers` covers.)
+    let lease_of = async |name: &str| match shared
+        .get(&object_store::path::Path::from(test_key(
+            Family::Leases,
+            &format!("t/{name}"),
+        )))
+        .await
+    {
+        Ok(got) => Some(String::from_utf8_lossy(&got.bytes().await.unwrap()).into_owned()),
+        Err(object_store::Error::NotFound { .. }) => None,
+        Err(e) => panic!("{name}: {e}"),
+    };
+    assert_eq!(
+        lease_of("x").await.as_deref(),
+        Some("wasmkeep-lease 1\na\n9\n0\n"),
+        "x"
+    );
+    assert_eq!(lease_of("y").await, None, "y");
     let (_, y_generation) = owner_record(&shared, "y").await.unwrap();
     assert!(
         y_generation > y_keys,
