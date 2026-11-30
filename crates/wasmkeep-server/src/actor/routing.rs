@@ -151,12 +151,14 @@ impl ServiceInner {
         // the move is recorded here before its release, so a record found
         // naming nobody because of it finds the move still recorded,
         // unless the move ended meanwhile (the target holds it, or the
-        // take failed and the actor is anybody's again).
+        // take failed and the actor is anybody's again). One past its
+        // deadline is no move, as the state's `moving_target` judges it.
         let moving = self
             .moves
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .contains_key(address);
+            .get(address)
+            .is_some_and(|m| now_ms() < m.until_ms);
         if moving && route == Cold::Nobody {
             return Cold::Here;
         }
