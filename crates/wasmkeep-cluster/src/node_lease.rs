@@ -465,7 +465,17 @@ pub enum ReadFault {
     /// (the first form of the pruning): stale bodies between them let the
     /// entry be dropped, and the next stale body is judged as a first read.
     GoneIgnoresOlder,
+    /// An entry gone for the unpin window is dropped (the rule of 0.10.0):
+    /// the node is then one this process never read, and a stale body of
+    /// its lease from before the delete, served after a new process of the
+    /// id holds a record, is judged as a first read and frees it.
+    GoneDropped,
 }
+
+/// How many entries of leases gone for the unpin window
+/// [`NewestReads`] keeps (the oldest gone are dropped past it): a bound on
+/// the table, far above the node ids an app's leases name.
+pub const GONE_KEPT: usize = 1_024;
 
 /// What [`NewestReads::with_report`] calls.
 type ReportFn = Box<dyn Fn(&ReadEvent) + Send + Sync>;
@@ -701,19 +711,19 @@ impl NewestReads {
 
     /// [`Self::absent`] at `now_ms` (this process's clock), from any read
     /// that found node `node`'s lease gone: a judging read, or a heartbeat
-    /// round's read by key. The entry is dropped once every answer for the
-    /// unpin window (`config`'s ttl plus grace) said gone, with no body read
-    /// in between (any body, an older one too, and any listing that shows
-    /// the key, starts the run again): a lease removed for good (`cluster forget`, or the live
-    /// nodes' removal of released leases) leaves nothing here. Until then
-    /// the stale bodies a replica serves around the delete stay behind.
-    /// After it, the node is one this process never read: a later first
-    /// read is judged as read, the limit the table already has for a first
-    /// read (ADR 0020, amendment on lease reads). Such a removal checked
-    /// that no ownership record names the node, and a process starting
-    /// again under the id writes its lease no sooner than ttl plus grace
-    /// after it found the key absent, so its records come after a body
-    /// its peers' listings show.
+    /// round's read by key. An entry every answer said gone for the unpin
+    /// window (`config`'s ttl plus grace), with no body read in between
+    /// (any body, an older one too, and any listing that shows the key,
+    /// starts the run again), is kept, not dropped: the stale bodies a
+    /// replica serves of the deleted lease stay behind for good, also once
+    /// a new process of the id writes it again and holds records. Dropping
+    /// it would make such a body a first read, judged as read: a lease
+    /// deleted out of band (by an operator, or a delete that landed late)
+    /// and absent for the window, then a restart that acquires, then the
+    /// predecessor's `live` body served stale, freed the new holder's
+    /// record (two owners). Only past [`GONE_KEPT`] such entries are the
+    /// longest gone dropped, which bounds the table for node ids removed
+    /// for good.
     pub fn gone_at(&self, node: &str, now_ms: u64, config: &LeaseConfig) {
         if self.fault == ReadFault::Off {
             return;
@@ -732,8 +742,28 @@ impl NewestReads {
             _ => now_ms,
         };
         held.gone_since_ms = Some(since);
-        if now_ms - since >= window {
+        if now_ms - since < window {
+            return;
+        }
+        if matches!(
+            self.fault,
+            ReadFault::GoneIgnoresOlder | ReadFault::GoneDropped
+        ) {
             newest.remove(node);
+            return;
+        }
+        let gone = |h: &Newest| {
+            h.gone_since_ms
+                .is_some_and(|since| since <= now_ms && now_ms - since >= window)
+        };
+        if newest.values().filter(|h| gone(h)).count() > GONE_KEPT
+            && let Some(oldest) = newest
+                .iter()
+                .filter(|(_, h)| gone(h))
+                .min_by_key(|(_, h)| h.gone_since_ms)
+                .map(|(n, _)| n.clone())
+        {
+            newest.remove(&oldest);
         }
     }
 
@@ -3815,9 +3845,10 @@ mod tests {
         reads.listed(|n| n == "b", at + window - 1, &c);
         reads.gone_at("b", at + window, &c);
         assert!(reads.newest("b").is_some());
-        // Only a whole window of absent answers drops it.
+        // A whole window of absent answers keeps it too: i1's body stays
+        // behind for good.
         reads.gone_at("b", at + 2 * window, &c);
-        assert_eq!(reads.newest("b"), None);
+        assert!(reads.behind("b", &body("i1", 40_000), at + 2 * window, &c));
     }
 
     /// A clean stop whose `released` write meets a conflict, the stored
@@ -3853,35 +3884,66 @@ mod tests {
         assert!(after_removal_wait_ms(&cfg(), 0) > forget_delete_bound_ms(&cfg()));
     }
 
-    /// A lease gone for the unpin window, every answer saying so, is
-    /// dropped from the table; a body read meanwhile keeps it, and so does
-    /// a listing that shows the node. Until the
-    /// window ends, stale bodies of the removed lease stay behind.
+    /// A lease gone for the unpin window, every answer saying so, is kept
+    /// in the table: its node's predecessor bodies stay behind once a new
+    /// process of the id writes it again (seed 10077 of the stale-reads
+    /// simulation: b's i1 fenced, its lease deleted out of band, absent for
+    /// the window, b restarted as i2 and acquired, then i1's `live` body
+    /// served stale freed i2's record). Only past [`GONE_KEPT`] gone
+    /// entries are the longest gone dropped.
     #[test]
-    fn a_lease_gone_for_the_window_is_dropped() {
-        let body = |at| NodeLeaseObject {
-            state: NodeState::Released,
-            instance: Some("k".into()),
-            written_at_ms: at,
-        };
+    fn a_lease_gone_for_the_window_is_kept() {
         let c = cfg();
         let window = c.ttl_ms() + c.grace_ms();
-        let reads = NewestReads::new();
-        reads.observe("b", &body(10_000), &c);
-        reads.observe("keep", &body(10_000), &c);
-        reads.gone_at("b", 20_000, &c);
-        reads.gone_at("b", 20_000 + window - 1, &c);
-        assert!(reads.newest("b").is_some());
-        reads.gone_at("b", 20_000 + window, &c);
-        assert_eq!(reads.newest("b"), None);
-        assert_eq!(reads.len(), 1);
+        let body = |state, instance: &str, at| NodeLeaseObject {
+            state,
+            instance: Some(instance.into()),
+            written_at_ms: at,
+        };
+        for (fault, kept) in [(ReadFault::None, true), (ReadFault::GoneDropped, false)] {
+            let reads = NewestReads::with_fault(fault);
+            reads.observe("b", &body(NodeState::Fenced, "i1", 10_000), &c);
+            reads.gone_at("b", 20_000, &c);
+            reads.gone_at("b", 20_000 + window, &c);
+            assert_eq!(reads.newest("b").is_some(), kept, "{fault:?}");
+            // i1's earlier live body, served stale after b restarted.
+            assert_eq!(
+                reads.behind(
+                    "b",
+                    &body(NodeState::Live, "i1", 9_000),
+                    20_000 + window,
+                    &c
+                ),
+                kept,
+                "{fault:?}"
+            );
+        }
         // The same body read again during the absence starts it again.
+        let reads = NewestReads::new();
+        reads.observe("keep", &body(NodeState::Released, "k", 10_000), &c);
         reads.listed(|n| n != "keep", 100_000, &c);
-        reads.observe("keep", &body(10_000), &c);
+        reads.observe("keep", &body(NodeState::Released, "k", 10_000), &c);
         reads.listed(|n| n != "keep", 100_000 + window, &c);
         assert!(reads.newest("keep").is_some());
-        reads.listed(|n| n != "keep", 100_000 + 2 * window, &c);
-        assert!(reads.is_empty());
+        // Past the bound, the longest gone go first.
+        let reads = NewestReads::new();
+        let n = u64::try_from(GONE_KEPT).unwrap() + 2;
+        for i in 0..n {
+            reads.observe(
+                &format!("g{i}"),
+                &body(NodeState::Released, "k", 10_000),
+                &c,
+            );
+        }
+        for i in 0..n {
+            reads.gone_at(&format!("g{i}"), 20_000 + i, &c);
+        }
+        for i in 0..n {
+            reads.gone_at(&format!("g{i}"), 20_000 + n + window, &c);
+        }
+        assert_eq!(reads.len(), GONE_KEPT);
+        assert!(reads.newest("g0").is_none() && reads.newest("g1").is_none());
+        assert!(reads.newest(&format!("g{}", n - 1)).is_some());
         // Remembering nothing, it drops nothing either.
         let off = NewestReads::off();
         off.gone_at("b", 0, &c);

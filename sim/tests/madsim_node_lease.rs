@@ -198,6 +198,11 @@ enum Variant {
     /// The hot operator's stale reads, with a read that finds a lease
     /// absent leaving the unpin window running (the rule before).
     StaleAbsentKeepsWindow,
+    /// Stale reads with a lease gone for the unpin window dropped from the
+    /// newest reads (the rule of 0.10.0): a lease deleted out of band and
+    /// absent that long, then written again by a new process of its id,
+    /// has the predecessor's bodies judged as first reads.
+    StaleGoneDropped,
     /// The hot operator's stale reads, with its created fences dated by
     /// its clock when sent, not ahead (the rule before ADR 0020's
     /// amendment of 2026-11-28): a create that lands late, over a later
@@ -246,6 +251,7 @@ impl Variant {
                 | Self::StaleFenceByDate
                 | Self::StaleAbsentKeepsWindow
                 | Self::StaleFenceDatedNow
+                | Self::StaleGoneDropped
         )
     }
 
@@ -282,6 +288,7 @@ impl Variant {
             Self::StaleExhaustedJudged => ReadFault::ExhaustedJudged,
             Self::StaleFenceByDate => ReadFault::FenceByDate,
             Self::StaleAbsentKeepsWindow => ReadFault::AbsentKeepsWindow,
+            Self::StaleGoneDropped => ReadFault::GoneDropped,
             _ => ReadFault::None,
         }
     }
@@ -1802,6 +1809,27 @@ fn an_absent_read_keeping_the_window_is_caught() {
 
 /// A seed where [`Variant::StaleAbsentKeepsWindow`] gives two owners.
 const KNOWN_ABSENT: u64 = 73_281;
+
+/// A lease gone for the unpin window dropped from the newest reads (the
+/// rule of 0.10.0) is caught, under the plain stale reads: on seed 10077
+/// n1 fenced n2's process, the operator's delete (its answer lost) landed,
+/// the key stayed absent past ttl plus grace and n1 dropped its entry; n2
+/// started again, created its lease and acquired; n1's next judging read
+/// was served n2's predecessor's `live` body, judged as a first read, and
+/// freed the record. Known seed first, as above.
+#[test]
+fn a_gone_lease_dropped_from_the_newest_reads_is_caught() {
+    let caught = first_caught(Variant::StaleGoneDropped, &[KNOWN_GONE_DROPPED]);
+    eprintln!("gone lease dropped: caught by seed {caught:?}");
+    assert!(caught.is_some(), "a gone lease dropped was never caught");
+    assert!(
+        !caught_by(KNOWN_GONE_DROPPED, Variant::StaleReads),
+        "seed {KNOWN_GONE_DROPPED} fails with the correct rules too"
+    );
+}
+
+/// A seed where [`Variant::StaleGoneDropped`] gives two owners.
+const KNOWN_GONE_DROPPED: u64 = 10_077;
 
 /// Whether `seed` under `variant` gives two owners or one generation for
 /// two holds.
