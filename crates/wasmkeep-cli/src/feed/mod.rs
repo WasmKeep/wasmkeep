@@ -2,6 +2,7 @@
 //! Kinds describe replacement labels, incarnations and retained ancestry.
 mod compact;
 mod listing;
+mod postgres;
 mod views;
 pub mod writer;
 
@@ -18,6 +19,7 @@ use wasmkeep_storage::{Rows, SqlValue, decode_segment, encode_segment};
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum Target {
     Parquet,
+    Postgres,
 }
 
 /// Export changed actor states; runs one poll and only reads the bucket.
@@ -38,10 +40,13 @@ pub struct Args {
     bucket: String,
     #[arg(long, value_enum)]
     to: Target,
-    #[arg(long)]
-    out: PathBuf,
-    #[arg(long)]
-    state: PathBuf,
+    #[arg(long, required_if_eq("to", "parquet"), conflicts_with = "dsn_env")]
+    out: Option<PathBuf>,
+    #[arg(long, required_if_eq("to", "parquet"), conflicts_with = "dsn_env")]
+    state: Option<PathBuf>,
+    /// Environment variable containing the PostgreSQL connection string.
+    #[arg(long, required_if_eq("to", "postgres"))]
+    dsn_env: Option<String>,
     #[arg(long, value_delimiter = ',')]
     classes: Vec<String>,
     #[arg(long, default_value_t = 2 << 30)]
@@ -109,6 +114,7 @@ struct Changed {
     incarnation: String,
     state: writer::State,
     tables: Vec<(String, Rows)>,
+    declarations: postgres::Schema,
 }
 
 /// Inject a local test bucket, or the CLI's S3 store. Returns 2 for actors left
@@ -136,17 +142,23 @@ async fn poll_inner(
     max_actors: usize,
     max_rows: usize,
 ) -> anyhow::Result<i32> {
-    durable_directory(&args.state)?;
+    if matches!(args.to, Target::Postgres) {
+        return postgres::poll(args, store, prefix, checkpoint, max_actors, max_rows).await;
+    }
+    ensure!(args.dsn_env.is_none(), "--dsn-env requires --to postgres");
+    let state_path = args.state.as_ref().context("Parquet requires --state")?;
+    let out_path = args.out.as_ref().context("Parquet requires --out")?;
+    durable_directory(state_path)?;
     let lock = OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
-        .open(args.state.join("lock"))?;
+        .open(state_path.join("lock"))?;
     lock.try_lock().context("feed state is locked")?;
-    durable_directory(&args.out)?;
-    let out = args.out.canonicalize()?;
-    let state = args.state.canonicalize()?;
+    durable_directory(out_path)?;
+    let out = out_path.canonicalize()?;
+    let state = state_path.canonicalize()?;
     ensure!(
         !out.starts_with(&state) && !state.starts_with(&out),
         "output and state directories must be separate"
@@ -778,6 +790,7 @@ async fn read_changed(
                     reason: Some("absent".into()),
                 },
                 tables: vec![],
+                declarations: BTreeMap::new(),
             }));
         }
     }
@@ -810,7 +823,22 @@ async fn read_changed(
     connection.pragma_update(None, "trusted_schema", false)?;
     let tables = connection.prepare("SELECT name FROM pragma_table_list WHERE schema='main' AND type='table' AND lower(substr(name,1,7)) != 'sqlite_' AND lower(substr(name,1,10)) != '_wasmkeep_' ORDER BY name")?.query_map([], |r| r.get::<_,String>(0))?.collect::<Result<Vec<_>,_>>()?;
     let mut data = Vec::new();
+    let mut declarations = BTreeMap::new();
     for table in &tables {
+        if matches!(args.to, Target::Postgres) {
+            declarations.insert(
+                table.to_ascii_lowercase(),
+                connection
+                    .prepare("SELECT name,type FROM pragma_table_xinfo(?1) WHERE hidden != 1")?
+                    .query_map([table], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?.to_ascii_lowercase(),
+                            r.get::<_, String>(1)?.to_ascii_uppercase(),
+                        ))
+                    })?
+                    .collect::<Result<BTreeMap<_, _>, _>>()?,
+            );
+        }
         let mut stmt =
             connection.prepare(&format!("SELECT * FROM \"{}\"", table.replace('"', "\"\"")))?;
         let columns = stmt.column_names().map(str::to_owned).collect::<Vec<_>>();
@@ -873,6 +901,7 @@ async fn read_changed(
             reason: reason.map(str::to_owned),
         },
         tables: data,
+        declarations,
     }))
 }
 
