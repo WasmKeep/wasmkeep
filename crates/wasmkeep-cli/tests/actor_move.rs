@@ -23,6 +23,8 @@ use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, Buf
 #[derive(Default)]
 struct Bucket {
     objects: Mutex<HashMap<String, Vec<u8>>>,
+    /// A node removes each move before the writer's second listing.
+    drop_moves: bool,
     /// Whether each writer's first overwrite of `control/changed` is
     /// answered 409 (writers told apart by the pid in the body,
     /// `cli <pid> <nanos>`).
@@ -94,13 +96,29 @@ fn answer(bucket: &Bucket, method: &str, target: &str, body: Vec<u8>) -> (&'stat
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
     let key = path.trim_start_matches('/').to_owned();
     match method {
-        // Every listing this command makes is of an empty folder here.
-        "GET" if query.contains("list-type=2") => (
-            "200 OK",
-            b"<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListBucketResult><Name>b</Name>\
-              <KeyCount>0</KeyCount><IsTruncated>false</IsTruncated></ListBucketResult>"
-                .to_vec(),
-        ),
+        "GET" if query.contains("list-type=2") => {
+            let url = reqwest::Url::parse(&format!("http://bucket{target}")).unwrap();
+            let prefix = url
+                .query_pairs()
+                .find(|(key, _)| key == "prefix")
+                .map(|(_, value)| value.into_owned())
+                .unwrap_or_default();
+            let bucket_prefix = format!("{key}/");
+            let objects = bucket.objects.lock().unwrap();
+            let mut keys: Vec<_> = objects
+                .keys()
+                .filter_map(|key| key.strip_prefix(&bucket_prefix))
+                .filter(|key| key.starts_with(&prefix))
+                .collect();
+            keys.sort_unstable();
+            // These tests use ASCII path segments and hex actor names.
+            let contents: String = keys.iter().map(|key| format!(
+                "<Contents><Key>{key}</Key><LastModified>2026-11-26T00:00:00Z</LastModified><Size>0</Size><ETag>e</ETag></Contents>"
+            )).collect();
+            ("200 OK", format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListBucketResult><Name>b</Name><KeyCount>{}</KeyCount><IsTruncated>false</IsTruncated>{contents}</ListBucketResult>", keys.len()
+            ).into_bytes())
+        }
         "GET" | "HEAD" => match bucket.objects.lock().unwrap().get(&key) {
             Some(body) => ("200 OK", body.clone()),
             None => (
@@ -127,7 +145,9 @@ fn answer(bucket: &Bucket, method: &str, target: &str, body: Vec<u8>) -> (&'stat
                 }
                 bucket.announced.fetch_add(1, Ordering::SeqCst);
             }
-            bucket.objects.lock().unwrap().insert(key, body);
+            if !bucket.drop_moves || !key.contains("/moves/") {
+                bucket.objects.lock().unwrap().insert(key, body);
+            }
             ("200 OK", Vec::new())
         }
         "DELETE" => {
@@ -266,4 +286,22 @@ fn parallel_moves_all_succeed_when_the_bucket_answers_a_conflict() {
     assert!(took < BOUND, "{MOVES} parallel moves took {took:?}");
     assert_eq!(bucket.conflicted.load(Ordering::SeqCst), MOVES);
     assert_eq!(bucket.announced.load(Ordering::SeqCst), MOVES);
+}
+
+/// A successful PUT is not proof the request survived the node's tie cleanup.
+#[test]
+fn a_move_removed_before_the_second_listing_exits_undecided() {
+    let bucket = Arc::new(Bucket {
+        drop_moves: true,
+        ..Bucket::default()
+    });
+    let out = move_cmd(stand_in(bucket), "gone").output().unwrap();
+    assert_eq!(out.status.code(), Some(3));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("was written but is no longer listed"), "{err}");
+    assert!(
+        err.contains("may have been carried out or replaced"),
+        "{err}"
+    );
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("Asked the owner"));
 }

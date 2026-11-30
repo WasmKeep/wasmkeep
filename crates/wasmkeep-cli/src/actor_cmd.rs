@@ -159,7 +159,8 @@ pub(super) async fn settle_move(
         }
     }
     match listed.as_slice() {
-        [] => "no request is left, so the nodes carried one out".to_owned(),
+        [] => "no request is left; it may have been carried out or replaced by another writer"
+            .to_owned(),
         [one] if one.target == to => format!("they kept this one, to {to}"),
         [one] => format!("they kept the one to {}, and dropped this one", one.target),
         _ => {
@@ -209,6 +210,11 @@ pub(super) fn actor_move_on(
     rt.block_on(async {
         check_layout_async(&args.bucket, &store, &prefix, tenant).await?;
         refuse_deleted_async(&store, &prefix, tenant, &app).await?;
+        let readers =
+            wasmkeep_server::apps::Readers::read(store.clone(), &prefix, tenant, &app).await?;
+        wasmkeep_cluster::upgrade::this_minor()
+            .and_then(|this| readers.writer(this))
+            .map_err(|why| anyhow::anyhow!("{tenant}/{app}: {why}; nothing written"))?;
         match live_node(&keys, to).await? {
             None if !args.force => anyhow::bail!(
                 "no live node has the id {to} (see `wasmkeep cluster status`). Pass --force to \
@@ -245,6 +251,14 @@ pub(super) fn actor_move_on(
             ))
             .into()),
             Ok(control::MoveWrite::Concurrent(listed)) => {
+                if !listed.iter().any(|m| m.key() == key) {
+                    let outcome = settle_move(&keys, &key, to, listed, settle).await;
+                    return Err(MoveUndecided(format!(
+                        "the move request for {actor} to {to} was written but is no longer listed: \
+                         {outcome}. {WAIT_AND_CHECK}"
+                    ))
+                    .into());
+                }
                 let others: Vec<&str> = listed
                     .iter()
                     .filter(|m| m.key() != key)

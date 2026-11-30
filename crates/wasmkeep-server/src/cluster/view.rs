@@ -475,15 +475,24 @@ impl Cluster {
     /// this node is asked to drain. A failed listing keeps the last intents
     /// read (ADR 0014); false then.
     pub(super) async fn refresh_control(&self) -> bool {
+        let started = std::time::Instant::now();
         match control::read(&self.bounded_control(), Some(&self.root), now_ms()).await {
             Ok(read) => {
                 let asked = read.draining.contains(&self.node_id);
-                let was = std::mem::replace(
-                    &mut *self.control.write().unwrap_or_else(|p| p.into_inner()),
-                    read,
-                )
-                .draining
-                .contains(&self.node_id);
+                let was = {
+                    let mut deleted = self.deleted_moves.lock().unwrap_or_else(|p| p.into_inner());
+                    // A strongly consistent listing begun after the delete
+                    // proves this key was rewritten, even in the same second.
+                    deleted.retain(|(intent, at)| {
+                        started <= *at || !read.moves.iter().any(|m| m.key() == intent.key())
+                    });
+                    std::mem::replace(
+                        &mut *self.control.write().unwrap_or_else(|p| p.into_inner()),
+                        read,
+                    )
+                    .draining
+                    .contains(&self.node_id)
+                };
                 if asked != was {
                     tracing::info!(draining = asked, "drain intent changed (ADR 0014)");
                 }

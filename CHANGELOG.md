@@ -7,6 +7,23 @@ command line; its notes say what changed and how to move.
 The text under a version's heading is its GitHub release text
 (`.github/workflows/release.yml` copies it).
 
+## Unreleased
+
+### Fixed
+
+- **Actor move follow-ups** ([#342](https://github.com/WasmKeep/wasmkeep/issues/342)).
+  A node accepts a same-second rewrite to the same target once a listing
+  begun after its delete shows the key again; older in-flight listings
+  remain suppressed. Tie warnings follow successful deletes only and
+  acknowledge requests from older CLIs. The CLI verifies its own key is
+  still present after writing, handles escaped tenant/app/class names
+  consistently with nodes, and refuses a higher or unreadable app upgrade
+  floor, or a live node more than one minor version away, before deleting
+  or writing requests, including with `--force`. A move a node carries out
+  between the write and the second listing now exits with code 3.
+  Move keys and bucket formats are unchanged; unique request ids remain
+  deferred.
+
 ## 0.10.1 (2026-11-30)
 
 **Node leases hold under more stale reads, and a few fixes from running
