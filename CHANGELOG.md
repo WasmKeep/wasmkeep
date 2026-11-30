@@ -122,6 +122,7 @@ Upgrading from 0.9.x, one node at a time or with every node stopped, then
 
 ### Fixed
 
+- **Stale lease reads around an outage no longer free a restarted node's records** ([ADR 0020, amendment of 2026-11-30 (2)](docs/adr/0020-one-lease-per-node.md#amendment-of-2026-11-30-2-the-unpin-window-opens-only-on-a-continuous-run)): a reader stops trusting the newest lease body it read only after continuous behind reads for ttl plus grace, and never for an instance it saw succeeded.
 - **A drain no longer merges a big room's edges in a cascade**
   ([ADR 0040, amendment of 2026-11-28](docs/adr/0040-directory-broadcast-groups-and-the-reconnecting-room.md#7-joining-and-how-edges-are-created-found-and-drained)).
   While the clients of a drained or moved edge reconnect, its edges

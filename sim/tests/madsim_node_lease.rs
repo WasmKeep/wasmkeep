@@ -204,9 +204,10 @@ enum Variant {
     /// absent that long, then written again by a new process of its id,
     /// has the predecessor's bodies judged as first reads.
     StaleGoneDropped,
-    /// Stale reads with the unpin window free to make a body of an
-    /// instance already succeeded the newest (the rule before).
-    StaleUnpinsSuperseded,
+    /// Stale reads with the unpin window counted from the first behind
+    /// read however long no read came since (the rule before), and no
+    /// superseded instances kept, so the gap is what is tested.
+    StaleUnpinAcrossGap,
     /// The hot operator's stale reads, with its created fences dated by
     /// its clock when sent, not ahead (the rule before ADR 0020's
     /// amendment of 2026-11-28): a create that lands late, over a later
@@ -256,7 +257,7 @@ impl Variant {
                 | Self::StaleAbsentKeepsWindow
                 | Self::StaleFenceDatedNow
                 | Self::StaleGoneDropped
-                | Self::StaleUnpinsSuperseded
+                | Self::StaleUnpinAcrossGap
         )
     }
 
@@ -294,7 +295,7 @@ impl Variant {
             Self::StaleFenceByDate => ReadFault::FenceByDate,
             Self::StaleAbsentKeepsWindow => ReadFault::AbsentKeepsWindow,
             Self::StaleGoneDropped => ReadFault::GoneDropped,
-            Self::StaleUnpinsSuperseded => ReadFault::UnpinsSuperseded,
+            Self::StaleUnpinAcrossGap => ReadFault::UnpinAcrossGap,
             _ => ReadFault::None,
         }
     }
@@ -1694,9 +1695,6 @@ fn stale_lease_reads_with_a_hot_operator_never_free_a_held_record() {
         None => Box::new(all),
     };
     for seed in run {
-        if FENCE_DELETED_BEFORE_ITS_DATE.contains(&seed) {
-            continue;
-        }
         let o = simulate(seed, Variant::StaleHotOperator, Duration::from_secs(30));
         if let Some(d) = double_ownership(&o.claims) {
             panic!("seed {seed}: two owners with a hot operator: {d:?}");
@@ -1725,30 +1723,6 @@ fn stale_lease_reads_with_a_hot_operator_never_free_a_held_record() {
 /// operator's clock when sent, it freed the record that process holds
 /// (two owners, #303); dated ahead, it frees nothing early.
 const KNOWN_LATE_FENCE: [u64; 2] = [87_854, 127_417];
-
-/// Seeds where the hot operator reaches the limit ADR 0020 keeps for a
-/// created fence deleted out of band before its date (amendment of
-/// 2026-11-28, "What it does not close"): a delete the bucket applied late
-/// removes a fence dated ahead that a reader holds as its newest; the node
-/// starts over the absence, its bodies dated before that fence, so older
-/// to that reader; once the reader's unpin window has passed on behind
-/// reads, a stale older fence replaces the newest and frees the record the
-/// node holds. Two owners with the correct rules; skipped above, and
-/// checked to still fail below. One seed in the first 130,000, where the
-/// fence dated when sent gave two (`KNOWN_LATE_FENCE`).
-const FENCE_DELETED_BEFORE_ITS_DATE: [u64; 1] = [62_397];
-
-/// The known seeds of the deleted-fence limit still give two owners with
-/// the correct rules: the limit is documented, not closed.
-#[test]
-fn a_fence_deleted_before_its_date_is_reached_on_its_known_seeds() {
-    for seed in FENCE_DELETED_BEFORE_ITS_DATE {
-        assert!(
-            caught_by(seed, Variant::StaleHotOperator),
-            "seed {seed} no longer reaches the deleted-fence limit: drop it from the skips"
-        );
-    }
-}
 
 /// A created fence dated when sent, not ahead, under the hot operator's
 /// stale reads, is caught: on the seeds that showed it first, then on any
@@ -1800,7 +1774,11 @@ const KNOWN_FENCE_BY_DATE: u64 = 16_838;
 /// under a hot operator's stale reads, is caught: a deleted lease's old
 /// bodies, served again with no current answer counted for the window,
 /// replace the newest held and free the record the node's next process
-/// holds. A seed that showed it is checked first, as above.
+/// holds. A seed that showed it is checked first, as above. The fault also
+/// counts the unpin window across gaps between behind reads (the rule
+/// before the continuous run): with the continuous run kept, no seed below
+/// 20,000 catches it, 73281 included, as the behind reads of those runs
+/// are more than ttl apart.
 #[test]
 fn an_absent_read_keeping_the_window_is_caught() {
     let caught = first_caught(Variant::StaleAbsentKeepsWindow, &[KNOWN_ABSENT]);
@@ -1840,30 +1818,30 @@ fn a_gone_lease_dropped_from_the_newest_reads_is_caught() {
 /// A seed where [`Variant::StaleGoneDropped`] gives two owners.
 const KNOWN_GONE_DROPPED: u64 = 10_077;
 
-/// The unpin window making a superseded instance's body the newest is
-/// caught, under the plain stale reads: on seed 10239 n3 holds n1's
-/// `live` body of ada08410 and is served 2a04571f's old `fenced` body
-/// (an instance it saw succeeded) three times; it reads n1 no more for
+/// The unpin window counted across a gap with no reads is caught, under
+/// the plain stale reads, with no superseded instances kept: on seed 10239
+/// n3 holds n1's `live` body of one instance and is served the `fenced`
+/// body of n1's earlier instance three times; it reads n1 no more for
 /// longer than ttl plus grace (its own renewals timing out); n1 restarts
 /// and acquires; the next judging read is served that `fenced` body
-/// again, the window has run, it is unpinned, judged as read, and frees
-/// the record. Known seed first, as above.
+/// again, the window counted across the gap has run, it is unpinned,
+/// judged as read, and frees the record. With the continuous run alone
+/// (superseded instances ignored, `ReadFault::UnpinsSuperseded`) no seed
+/// below 2,000 is caught, so that fault has unit tests only. Known seed
+/// first, as above.
 #[test]
-fn an_unpinned_superseded_body_is_caught() {
-    let caught = first_caught(Variant::StaleUnpinsSuperseded, &[KNOWN_UNPINS_SUPERSEDED]);
-    eprintln!("unpinned superseded body: caught by seed {caught:?}");
+fn an_unpin_across_a_gap_is_caught() {
+    let caught = first_caught(Variant::StaleUnpinAcrossGap, &[KNOWN_UNPIN_ACROSS_GAP]);
+    eprintln!("unpin across a gap: caught by seed {caught:?}");
+    assert!(caught.is_some(), "an unpin across a gap was never caught");
     assert!(
-        caught.is_some(),
-        "an unpinned superseded body was never caught"
-    );
-    assert!(
-        !caught_by(KNOWN_UNPINS_SUPERSEDED, Variant::StaleReads),
-        "seed {KNOWN_UNPINS_SUPERSEDED} fails with the correct rules too"
+        !caught_by(KNOWN_UNPIN_ACROSS_GAP, Variant::StaleReads),
+        "seed {KNOWN_UNPIN_ACROSS_GAP} fails with the correct rules too"
     );
 }
 
-/// A seed where [`Variant::StaleUnpinsSuperseded`] gives two owners.
-const KNOWN_UNPINS_SUPERSEDED: u64 = 10_239;
+/// A seed where [`Variant::StaleUnpinAcrossGap`] gives two owners.
+const KNOWN_UNPIN_ACROSS_GAP: u64 = 10_239;
 
 /// Whether `seed` under `variant` gives two owners or one generation for
 /// two holds.

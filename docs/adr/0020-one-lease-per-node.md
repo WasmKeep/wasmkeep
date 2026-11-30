@@ -2202,3 +2202,105 @@ the record n2's new process held.
   known seeds of two other broken variants, so they have new ones where
   the correct rules hold: `StaleFenceByDate` on 16838 (was 7548) and the
   read-back variant on 6014 (was 4046), found by a 20,000-seed search.
+
+## Amendment of 2026-11-30 (2): the unpin window opens only on a continuous run
+
+Seed 10239 of `madsim_node_lease`, under the plain stale reads, gives two
+owners with the unpin window of the amendment of 2026-11-24. n3 held n1's
+`live` body of one instance, and a stale replica served it the `fenced`
+body of n1's earlier instance three times: behind, so the window started.
+n3 then read n1 no more for longer than ttl plus grace (its own renewals
+timing out). Meanwhile n1 started again and acquired an actor. n3's next
+judging read was served that same `fenced` body. The window counted the
+time with no reads, so it had run: the body was unpinned, judged as read,
+and it freed the record n1's new process held.
+
+### The rule
+
+- **Superseded instances.** Each entry of the newest-reads table keeps
+  every instance whose bodies it held and then replaced with a body of
+  another instance. A process that was succeeded never writes again, so
+  a body naming one of them is a stale read: the unpin window never makes
+  it the newest, however long it is read. The list has no bound, one
+  short string per instance ever seen, for the life of the process, as the
+  entries themselves. A bound (a first form kept the last 8) is passed by
+  a crash-looping node within minutes, and an instance evicted from it
+  could be unpinned again.
+- **A continuous run.** The window counts from the first behind read of
+  a run, and the run starts again at a behind read that comes more than
+  ttl after the behind read before it (or before it on a clock that
+  stepped back). The window so opens only after behind reads for ttl plus
+  grace, none more than ttl after the one before, with no read confirming
+  the newest held. This closes the shape of seed 10239 for every body,
+  not only a superseded instance's: a created fence (no instance), the
+  same instance's `fenced` or `released` body and its `live` one, and a
+  predecessor the reader never held.
+- **Why ttl.** A node's next process writes its first body only after its
+  start check watched the object for ttl plus grace (longer after a
+  removal, `after_removal_wait_ms`: amendment of 2026-11-27). No
+  succession, a restart, its start check and its acquire, fits inside one
+  silent gap of at most ttl between two behind reads: opening the window
+  across a succession needs stale reads all through it (the first limit
+  below), not stale reads on either side of an outage. A reader
+  that wants a record judges it again far more often than every ttl (a
+  waiter asks again within a second), so a body dated ahead, with the
+  same instance's or a successor's current bodies served continuously,
+  still unpins after the window.
+- The broken variants keep the rules before for the tests:
+  `ReadFault::UnpinsSuperseded` ignores the superseded instances (the
+  continuous run kept), and `ReadFault::UnpinAcrossGap` counts the window
+  from the first behind read however long no read came since, with the
+  superseded instances ignored too, so the gap is what it tests.
+
+### What it does not close (for 0.10.1)
+
+- **A store serving the stale body continuously** for ttl plus grace
+  (behind reads none more than ttl apart) still unpins it, as the rule of
+  2026-11-24 says: only a superseded instance's body stays behind.
+- **After a reader restarts**, its table is empty. A predecessor it never
+  held, so never saw succeeded, can be unpinned only through such a
+  continuous run; a first read that is stale stays open, as said in the
+  amendment of 2026-11-24.
+- **Re-pinned by date.** `observe`'s not-older branch can make a body of a
+  superseded instance the newest again by its date (a clock that ran
+  ahead). That holds records back, never frees one: liveness only.
+- **Created fences** (`fenced`, no instance) are not in the superseded
+  list: once a named body replaced one, the fence is held back only by the
+  continuous-run rule and by its order (the window of a created fence).
+- **The deleted-fence limit** of the amendment of 2026-11-28 (a created
+  fence deleted out of band before its date) is narrowed to a continuous
+  run, not closed: its known seed, 62397, now holds with the correct
+  rules, and no other seed is known. The CHANGELOG keeps it as a known
+  limit.
+- **Sparse judging reads.** Judging reads of a node more than ttl apart
+  never open the window, so a body dated ahead can hold that node's
+  records unfreed on that process for as long as that lasts. Liveness
+  only; a waiter's retries are far closer than ttl.
+
+### Tests
+
+- `node_lease::tests::a_superseded_instance_is_never_unpinned`: i1's
+  `fenced` body read behind every 5 s for the window stays behind; with
+  `UnpinsSuperseded` it is unpinned. The same instance's older bodies
+  still unpin.
+- `node_lease::tests::behind_reads_across_a_gap_never_unpin`: a created
+  fence read behind every ttl plus 1 ms never unpins; with
+  `UnpinAcrossGap` it does once the window from the first read passed; a
+  run with reads every ttl unpins after the window.
+- `a_body_dated_ahead_holds_the_newest_for_a_window_only` reads within
+  ttl of each other through the window, and still unpins after it.
+- `sim/tests/madsim_node_lease.rs`: `StaleUnpinAcrossGap` is caught on
+  seed 10239 (`an_unpin_across_a_gap_is_caught`), where the correct rules
+  hold. With the continuous run in place, ignoring the superseded
+  instances alone (`StaleUnpinsSuperseded`, which had caught seed 10239
+  with the window of 2026-11-24) is caught on no seed below 2,000, so
+  that variant is gone and its fault has unit tests only.
+  `StaleAbsentKeepsWindow` was no longer caught on 73281 either, nor on any
+  seed below 20,000, as the continuous run hides it there: its fault now
+  also counts the window across gaps (the rule before), so the absent
+  answer is what it tests, and 73281 stays its known seed.
+  `a_killed_holder_is_taken_over_under_stale_reads_and_a_clock_step`
+  still takes over within its bound. Seed 62397 holds under the hot
+  operator, so its skip in
+  `stale_lease_reads_with_a_hot_operator_never_free_a_held_record` and
+  `a_fence_deleted_before_its_date_is_reached_on_its_known_seeds` is gone.
