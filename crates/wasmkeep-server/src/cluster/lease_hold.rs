@@ -1156,8 +1156,9 @@ impl Cluster {
     /// After an announcement in `control/changed` (ADR 0045, section 4:
     /// `cluster markers clean` makes one once it wrote `markers none`):
     /// a node that has not read `markers none` and knows the app's upgrade
-    /// floor at 0.10 reads the generation floor, within one lease attempt,
-    /// so its next creations skip the marker's read at once. Only a read
+    /// floor at 0.10 reads the generation floor, within one heartbeat read
+    /// attempt as the control task's other reads, so its next creations
+    /// skip the marker's read at once. Only a read
     /// of the generation floor sets it, as at a creation: the announcement
     /// is a hint, and any writer's announcement leads here. Below the
     /// floor, or already learned, nothing is read. A read that fails or
@@ -1172,7 +1173,7 @@ impl Cluster {
         }
         let floor_key = generation_floor::key(&self.root);
         let read = tokio::time::timeout(
-            self.lease_attempt,
+            self.heartbeat_read_attempt,
             generation_floor::read(&self.control_keys, &floor_key),
         )
         .await;

@@ -231,7 +231,11 @@ reads the generation floor when that object changes, within a heartbeat
 period, instead of at its next creations, which in `0.10.0` each still
 read a marker until one of them had read the floor. Only that read sets
 it, as at a creation: the change is a hint any writer may give, and a
-node that misses it learns `none` at its next creation as before.
+node that misses it learns `none` at its next creation as before. The
+cost: until a node has read `none`, every change of `control/changed`
+(a drain, an undrain, a move, any announcement) costs it one GET of the
+generation floor, so a finalized app that is never cleaned pays one GET
+per node per operator action.
 Without `--yes` it prints the counts and writes nothing. It is
 idempotent and may be interrupted at any point: every step leaves the
 rule of the Context true.
