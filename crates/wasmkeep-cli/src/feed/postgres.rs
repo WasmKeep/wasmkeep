@@ -19,7 +19,8 @@ impl Drop for TargetDb {
 }
 impl TargetDb {
     async fn open(dsn: &str) -> anyhow::Result<Self> {
-        // No implicit TLS downgrade: a TLS-requiring DSN fails with NoTls.
+        // With NoTls, the default sslmode=prefer connects in plaintext;
+        // sslmode=require fails instead.
         // Operators can use a Unix socket or an independently secured tunnel.
         let (client, connection) = tokio_postgres::connect(dsn, NoTls)
             .await
@@ -38,6 +39,9 @@ impl TargetDb {
             .await?
             .try_get::<_, Option<String>>(0)?
             .context("PostgreSQL search_path has no existing schema")?;
+        if db.schema == "public" {
+            eprintln!("PostgreSQL feed target uses public; a dedicated schema is recommended");
+        }
         let locked: bool = db
             .client
             .query_one(
@@ -420,6 +424,27 @@ async fn write_table(
     seq: i64,
 ) -> anyhow::Result<()> {
     let name = table.to_ascii_lowercase();
+    let mut sources = BTreeMap::new();
+    for (i, raw) in rows.columns.iter().enumerate() {
+        let col = column(raw);
+        if let Some(previous) = sources.insert(col.clone(), raw) {
+            anyhow::bail!(
+                "ambiguous column in {}.{table}: {previous:?} and {raw:?} both map to {col:?}",
+                actor.class
+            );
+        }
+        ensure!(
+            !rows
+                .values
+                .iter()
+                .any(|row| matches!(&row[i], SqlValue::Text(value) if value.contains('\0'))),
+            "PostgreSQL cannot store TEXT containing U+0000: actor {}/{}/{}/{}, table {table:?}, column {raw:?}",
+            actor.state.actor.tenant,
+            actor.state.actor.app,
+            actor.class,
+            actor.state.actor.name
+        );
+    }
     let target = format!("{}_{}", actor.class, name);
     let qualified = qualified(schema, &target)?;
     let recorded = tx
@@ -440,7 +465,16 @@ async fn write_table(
     }
     for (i, raw) in rows.columns.iter().enumerate() {
         let col = column(raw);
-        let declared = &actor.declarations[&name][&raw.to_ascii_lowercase()];
+        let declared = actor
+            .declarations
+            .get(&name)
+            .and_then(|columns| columns.get(&raw.to_ascii_lowercase()))
+            .with_context(|| {
+                format!(
+                    "missing column declaration for {}.{table}.{raw}",
+                    actor.class
+                )
+            })?;
         let new = kind(
             rows.values.iter().map(|r| r[i].clone()),
             if columns.contains_key(&col) {
@@ -742,18 +776,173 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn writer_rejects_ambiguous_columns_and_missing_declarations() {
+        let Some(db) = Database::new().await else {
+            return;
+        };
+        let mut target = TargetDb::open(&db.dsn).await.unwrap();
+        target.init("test").await.unwrap();
+        let mut actor = Changed {
+            class: "cart".into(),
+            encoded: "a".into(),
+            position: SegmentId {
+                generation: 1,
+                txid: 1,
+            },
+            identity: "test".into(),
+            label: None,
+            incarnation: "[null,null]".into(),
+            state: writer::State {
+                actor: writer::ActorTable {
+                    tenant: "t".into(),
+                    app: "a".into(),
+                    name: "a".into(),
+                    seq: 0,
+                    generation: 1,
+                    txid: 1,
+                    committed_at: 100,
+                    rows: Rows {
+                        columns: vec![],
+                        values: vec![],
+                    },
+                },
+                class: "cart".into(),
+                tables: vec!["items".into()],
+                emitted_at: 200,
+                kind: "state".into(),
+                reason: None,
+            },
+            tables: vec![],
+            declarations: Schema::new(),
+        };
+        // Exercise the writer directly: the shared reader also reserves
+        // _app_wk_ names, so a poll would reject this before write_table.
+        for names in [
+            vec!["_wk_x", "_app_wk_x"],
+            vec!["_WK_X", "_APP_WK_X"],
+            vec!["id"],
+        ] {
+            let rows = Rows {
+                columns: names.iter().map(|s| (*s).into()).collect(),
+                values: vec![vec![SqlValue::Integer(1); names.len()]],
+            };
+            let registry = target.table("_wk_tables").unwrap();
+            let tx = target.client.transaction().await.unwrap();
+            let error = write_table(&tx, &db.schema, &registry, &actor, "items", &rows, 1)
+                .await
+                .unwrap_err()
+                .to_string();
+            if names.len() == 2 {
+                assert!(error.contains("ambiguous column"), "{error}");
+                for name in &names {
+                    assert!(error.contains(name), "{error}");
+                }
+            } else {
+                assert!(
+                    error.contains("missing column declaration for cart.items.id"),
+                    "{error}"
+                );
+            }
+            tx.rollback().await.unwrap();
+        }
+        // A present table with a missing column declaration also returns an error.
+        actor.declarations.insert("items".into(), Columns::new());
+        let registry = target.table("_wk_tables").unwrap();
+        let tx = target.client.transaction().await.unwrap();
+        let rows = Rows {
+            columns: vec!["id".into()],
+            values: vec![],
+        };
+        let error = write_table(&tx, &db.schema, &registry, &actor, "items", &rows, 1)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("missing column declaration for cart.items.id"),
+            "{error}"
+        );
+        tx.rollback().await.unwrap();
+        db.cleanup().await;
+    }
+
+    #[tokio::test]
+    async fn nul_text_reports_source_and_preserves_committed_rows() {
+        let Some(db) = Database::new().await else {
+            return;
+        };
+        let root = tempfile::tempdir().unwrap();
+        let store = store(root.path());
+        for (txid, value) in [
+            (1, "'safe'"),
+            (2, "'before' || char(0) || 'after'"),
+            (3, "'fixed'"),
+        ] {
+            snapshot(
+                &store,
+                "cart",
+                "a",
+                &format!("CREATE TABLE items(note TEXT); INSERT INTO items VALUES({value})"),
+                SegmentId {
+                    generation: 1,
+                    txid,
+                },
+            )
+            .await;
+            if txid == 2 {
+                let error = format!("{:#}", run(&db, &store).await.unwrap_err());
+                for part in [
+                    "U+0000",
+                    "actor t/a/cart/a",
+                    "table \"items\"",
+                    "column \"note\"",
+                ] {
+                    assert!(error.contains(part), "{error}");
+                }
+                assert_eq!(seq(&db).await, 1);
+                assert_eq!(
+                    db.client
+                        .query_one("SELECT note FROM cart_items", &[])
+                        .await
+                        .unwrap()
+                        .get::<_, String>(0),
+                    "safe"
+                );
+            } else {
+                assert_eq!(run(&db, &store).await.unwrap(), 0);
+            }
+        }
+        assert_eq!(seq(&db).await, 2);
+        let rows = db
+            .client
+            .query("SELECT note FROM cart_items", &[])
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].get::<_, String>(0), "fixed");
+        db.cleanup().await;
+    }
+
+    #[tokio::test]
     async fn crash_child() {
         let Ok(root) = std::env::var("WASMKEEP_PG_CHILD_ROOT") else {
             return;
         };
         let dsn = std::env::var("WASMKEEP_PG_CHILD_DSN").unwrap();
         let step = std::env::var("WASMKEEP_PG_CHILD_STEP").unwrap();
+        let hit: usize = std::env::var("WASMKEEP_PG_CHILD_HIT")
+            .unwrap()
+            .parse()
+            .unwrap();
         let root = Path::new(&root);
+        let mut hits = 0;
         let mut checkpoint = |at: &str| {
             if at == step {
-                std::fs::write(root.join("ready"), b"ready").unwrap();
-                loop {
-                    std::thread::park();
+                hits += 1;
+                if hits == hit {
+                    std::fs::write(root.join("ready"), b"ready").unwrap();
+                    loop {
+                        std::thread::park();
+                    }
                 }
             }
             Ok(())
@@ -775,7 +964,17 @@ mod tests {
     #[tokio::test]
     async fn killed_between_batches_and_inside_transaction_resumes_each_row_once() {
         // Each case kills an actual OS process; unwinding cannot finish a commit.
-        for step in ["data", "head", "before_commit", "advanced"] {
+        for (step, hit) in [
+            ("listed", 1),
+            ("reserved", 1),
+            ("data", 1),
+            ("head", 1),
+            ("before_commit", 1),
+            ("advanced", 1),
+            ("listed", 2),
+            ("reserved", 2),
+            ("data", 2),
+        ] {
             let Some(db) = Database::new().await else {
                 return;
             };
@@ -796,6 +995,7 @@ mod tests {
                 .env("TMPDIR", root.path())
                 .env("WASMKEEP_PG_CHILD_DSN", &db.dsn)
                 .env("WASMKEEP_PG_CHILD_STEP", step)
+                .env("WASMKEEP_PG_CHILD_HIT", hit.to_string())
                 .stdout(log.try_clone().unwrap())
                 .stderr(log)
                 .spawn()
@@ -812,7 +1012,7 @@ mod tests {
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
-            if step == "advanced" {
+            if step == "advanced" || hit == 2 {
                 assert_eq!(
                     db.client
                         .query_one("SELECT count(*) FROM cart_items", &[])

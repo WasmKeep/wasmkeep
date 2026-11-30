@@ -84,10 +84,12 @@ wasmkeep feed acme/shop --bucket s3://my-bucket/prefix \
 Use a dedicated database schema, selected by the connection's `search_path`
 (for example `options='-c search_path=shop_feed'` in a keyword connection
 string). Create that schema first and give the feed account permission to create
-and alter tables and read/write rows. One schema belongs to one bucket/app;
+and alter tables and read/write rows. Selecting `public` prints a warning
+recommending a dedicated schema. One schema belongs to one bucket/app;
 a different binding is refused. This target uses a Unix socket or TCP without
-built-in TLS; use a secured tunnel for remote connections. A DSN requiring TLS
-fails. Credentials are read from the named environment variable.
+built-in TLS; use a secured tunnel for remote connections. With `NoTls`, the
+default `sslmode=prefer` connects in plaintext; `sslmode=require` fails.
+Credentials are read from the named environment variable.
 
 No `--out` or `--state` directory is needed or accepted. `_wk_feed`, `_wk_heads`
 and `_wk_tables` in the target schema hold progress and schema information.
@@ -96,6 +98,7 @@ including from another host. Scratch databases are temporary and disposable;
 restarting from another directory or host resumes from the target database.
 An abrupt kill can leave scratch files in the OS temporary directory; they can
 be removed once that feed process has stopped.
+Use a direct connection, not transaction-mode pooling: the advisory lock is session-scoped.
 History listing is sequential for this target; `--list-concurrency` only affects
 Parquet. The bucket remains read-only.
 
@@ -104,6 +107,9 @@ and app-column names are normalized to ASCII lowercase, matching SQLite's
 case-insensitive comparisons. Ambiguous names, pre-existing unrelated tables
 and identifiers longer than PostgreSQL's 63-byte limit are refused. App columns
 beginning with `_wk_` receive the same `_app` escape as Parquet.
+The reader reserves the `_app_wk_` prefix. The PostgreSQL writer also refuses
+ambiguous columns such as `_wk_x` and `_app_wk_x` in the same table, naming
+both source columns because they map to the same `_app_wk_x` target column.
 
 Each batch replaces every affected actor's partition and saves its verified
 head, identity, kind, reason and sequence in **one transaction**. A killed
@@ -113,6 +119,7 @@ Rebases replace rows even at a lower txid. Deleted actors have no data rows;
 empty tables replace their old rows with none. There is no cross-actor snapshot
 and no row-level event history. Batch limits remain 10,000 actors or 1 GiB of
 row data, with a single larger actor kept whole.
+Rows are inserted one statement at a time; batching row inserts is a later change.
 
 Data rows carry `_wk_tenant`, `_wk_app`, `_wk_name`, `_wk_seq`,
 `_wk_generation`, `_wk_txid` and `_wk_committed_at` (a PostgreSQL timestamp
@@ -121,6 +128,9 @@ with time zone). Generation and txid use `numeric(20,0)` to retain unsigned
 `double precision`, `text` and `bytea`; NULL stays NULL. A column with neither
 a non-NULL value nor a recognizable declared type is deferred until its type
 is known. Mixed value types or a change to an established type stop the poll.
+PostgreSQL text cannot contain U+0000 (NUL). Such values are rejected before
+insertion with an error naming the actor, table and column; the batch rolls
+back and the poll cannot advance past it until the upstream value is corrected.
 
 New columns are added transactionally and are nullable for older actors.
 Removing or renaming an actor's previous table/column, or changing its declared
@@ -138,7 +148,8 @@ SELECT key, kind, reason, seq FROM shop_feed._wk_heads ORDER BY key;
 The PostgreSQL tests use `WASMKEEP_TEST_POSTGRES_URL`; when unset they print a
 skip message. Setting it requires a reachable test database and permission to
 create temporary test schemas; connection failures then fail the tests. The
-Linux CLI test job supplies a PostgreSQL service.
+Linux CLI test job supplies a PostgreSQL service only on nightly scheduled
+runs and manually started (`workflow_dispatch`) runs; it does not run on pull requests.
 
 ## Query Parquet directly with DuckDB
 
