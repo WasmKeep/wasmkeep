@@ -1688,8 +1688,13 @@ fn stale_lease_reads_with_a_hot_operator_never_free_a_held_record() {
     let (mut acquired, mut deletions) = (0, 0);
     // `WASMKEEP_SIM_SEED` runs that one seed's checks alone (no floor).
     let only = only_seed();
-    // The seeds that showed a created fence landing late first.
-    let all = KNOWN_LATE_FENCE.iter().copied().chain(0..seeds());
+    // The seeds that showed a created fence landing late first, then the
+    // deleted-fence limit's witness.
+    let all = KNOWN_LATE_FENCE
+        .iter()
+        .copied()
+        .chain(std::iter::once(DELETED_FENCE_HOLDS))
+        .chain(0..seeds());
     let run: Box<dyn Iterator<Item = u64>> = match only {
         Some(s) => Box::new(s..s + 1),
         None => Box::new(all),
@@ -1723,6 +1728,13 @@ fn stale_lease_reads_with_a_hot_operator_never_free_a_held_record() {
 /// operator's clock when sent, it freed the record that process holds
 /// (two owners, #303); dated ahead, it frees nothing early.
 const KNOWN_LATE_FENCE: [u64; 2] = [87_854, 127_417];
+
+/// A seed that reached the limit ADR 0020 keeps for a created fence
+/// deleted out of band before its date (amendment of 2026-11-28): two
+/// owners with the correct rules until the unpin window opened only on a
+/// continuous run (amendment of 2026-11-30 (2)). It must hold now: the
+/// limit's witness, narrowed, not closed.
+const DELETED_FENCE_HOLDS: u64 = 62_397;
 
 /// A created fence dated when sent, not ahead, under the hot operator's
 /// stale reads, is caught: on the seeds that showed it first, then on any

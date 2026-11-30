@@ -718,15 +718,20 @@ impl NewestReads {
         // The first behind read starts the window; a reader's clock that
         // stepped back before it starts it again now. So does a behind read
         // more than ttl after the one before: the run must be continuous.
-        // The bound is ttl because a node's next process writes its first
-        // body only after its start check watched the object for ttl plus
-        // grace (longer after a removal): no succession (a restart, its
-        // start check and its acquire) fits inside one gap of at most ttl
-        // between two behind reads, and stale reads before and after a gap
-        // that could hide one (seed 10239 of the stale-reads simulation)
-        // never open the window. A reader that wants the record judges it
-        // again far more often than every ttl (a waiter asks again within
-        // a second), so a body dated ahead still unpins after the window.
+        // The window so opens only on at least three behind read times
+        // (two, exactly ttl apart, with a grace of 0), none more than ttl
+        // after the one before, spanning ttl plus grace: stale reads on
+        // either side of an outage longer than ttl (seed 10239 of the
+        // stale-reads simulation) never open it. ttl is a heuristic on how
+        // dense the reads must be, not a bound a succession cannot fit in:
+        // a start check over an ended body already ttl plus grace old
+        // returns after one more read, so a restart and its acquire fit in
+        // a second or two, and behind reads at 0, 10 and 15 s (at the
+        // defaults) can straddle one (ADR 0020, amendment of 2026-11-30
+        // (2), what it does not close). A reader that wants the record
+        // judges it again far more often than every ttl (a waiter asks
+        // again within a second), so a body dated ahead still unpins after
+        // the window.
         let gap_ms = config.ttl_ms();
         let run = match held.behind_run {
             Some(run)
@@ -3603,9 +3608,11 @@ mod tests {
     /// (a clock that ran ahead) holds back older bodies only while they
     /// have not persisted for the window with no read confirming it; then
     /// the older body replaces it, reported. The window counts from the
-    /// first behind read, so a gap with no reads at all (an outage) does
-    /// not shorten it; a confirming read ends it; a clock that steps back
-    /// counts it from the step.
+    /// first behind read of a continuous run, each behind read within ttl
+    /// (10 s) of the one before: a gap with no reads at all (an outage)
+    /// neither shortens it nor counts toward it, and a behind read after a
+    /// gap longer than ttl starts it again; a confirming read ends it; a
+    /// clock that steps back counts it from the step.
     #[test]
     fn a_body_dated_ahead_holds_the_newest_for_a_window_only() {
         let live = |i: &str, at| NodeLeaseObject {
