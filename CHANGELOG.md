@@ -35,6 +35,13 @@ The text under a version's heading is its GitHub release text
   at its next creations, which each still read a marker (not found)
   until one of them had read the floor. No safety change: only a read of
   the generation floor makes a node skip the marker.
+- **TypeScript SDK: a big room's pusher keeps its scale windows in one
+  statement per round, not one per child** (#357). The first alarm of a
+  cold pusher keeps every child's window; with 200 children that took
+  about 309 M fuel and 25 ms of CPU on StarlingMonkey, against 163 M and
+  14 ms without the windows (0.10.0's #349 added them), close enough to
+  the 50 ms budget to trap once on a slow runner. Batched: 251 M and
+  20 ms. Room apps get it when rebuilt with this SDK.
 
 ## 0.10.0 (2026-11-30)
 
