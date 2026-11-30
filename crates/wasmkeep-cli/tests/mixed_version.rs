@@ -5,7 +5,9 @@
 //! gate of ADR 0043 (the format the new minor version brings, refused
 //! until `cluster upgrade finalize`), nodes of older releases started after
 //! it, tracing across versions, the old CLI on the finalized cluster, the
-//! skew check and the finalize with no live node. It downloads the
+//! skew check and the finalize with no live node; from a new side of 0.11,
+//! the markers cleaned before the first node moves and an uncleaned app
+//! that a node of 0.11 refuses (ADR 0045, section 6). It downloads the
 //! release (gh), starts moto and takes about a quarter of an hour, so
 //! it runs only when asked twice: with `--run-ignored only` and
 //! `WASMKEEP_MIXED_VERSION=1`.

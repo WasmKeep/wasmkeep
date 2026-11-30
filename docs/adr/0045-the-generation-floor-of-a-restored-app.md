@@ -1,7 +1,8 @@
 # 0045. The generation floor of a restored app
 
 - Status: accepted (2026-11-27), built: see
-  ["Built"](#built).
+  ["Built"](#built); section 6 built for 0.11, see
+  ["As built in 0.11"](#as-built-in-011-2026-11-30).
 - Milestone: `0.10.0` (see [Now](../../ROADMAP.md#now) in ROADMAP.md)
 - Follows: [ADR 0020](0020-one-lease-per-node.md) (ownership records
   under a node lease; section 6, the per-actor lease marker),
@@ -300,7 +301,9 @@ restore's fence check makes.
   tree has no writer once its floor is `0.10`. An app whose object does
   not say `markers none` is then refused at start, with the cleanup
   command in the message; `0.11`'s record decides the exact check, and
-  whether it runs the cleanup at start instead.
+  whether it runs the cleanup at start instead. Settled in
+  ["As built in 0.11"](#as-built-in-011-2026-11-30): it refuses, and
+  never cleans at start.
 
 ## Consequences
 
@@ -399,3 +402,67 @@ As decided, with these notes:
   and deleted.
 - **`genfloor`** is announced only by a node whose version is `0.10` or
   later.
+
+## As built in 0.11 (2026-11-30)
+
+Section 6, for `0.11`, against the `0.10` tree: once an app's floor is
+`0.10`, no `0.10` writer writes a marker, so the marker's read goes.
+
+- **Removed.** `mark_old_lease` (`node_lease.rs`), `read_marker` and
+  `mark_from_read` (`generation_floor.rs`), the `0.9` branch of
+  `seed_generation` (`lease_hold.rs`), and the node's read of the
+  `wasmkeep-lease 2` and `wasmkeep-lease 1` rows. What only served them
+  went too: the cached `markers none` and its `control/changed` hint
+  (section 4, `0.10.1`), the upgrade floor read again at a first
+  acquisition (section 2, steps 3 and 4) and the key helper of the
+  per-actor lease. A node sends no request under `leases/`; a test counts
+  every request two nodes of `0.11` send through a start, first
+  acquisitions, a takeover, a durable delete, an announcement and a
+  restart.
+- **The seed.** The listing of the actor's keys and one GET of the
+  generation floor, never cached; the seed is the higher of the two.
+  Nothing is written. On a node of `0.11` it fails closed: a floor that
+  does not say `markers none` gives no seed.
+- **The refusal.** At start, after the upgrade floor and before the
+  first lease write, a node of `0.11` refuses an app whose generation
+  floor does not say `markers none`, or is unreadable: it is never
+  ready, its message names `wasmkeep cluster markers clean` (or, below
+  the upgrade floor `0.10`, the finalize first), and it never runs the
+  cleanup. That would make a start write and delete under a fence it
+  does not hold, and a start would run it with older nodes live.
+- **An app that holds nothing.** A third writer of the object: a
+  starting node, when the object is absent, the upgrade floor is `0.10`
+  or later, its gate is open, and nothing lives under
+  `state/<tenant>/<app>/` (one listing, read no further than its first
+  key, sent only while the object is absent), creates it at `0` with
+  `markers none`. This is not the cleanup: with no state there is no
+  marker to fold or delete. Without it a new app, or one deployed and
+  never served, would be refused by every node of `0.11`. Created by
+  conditional write, so two starting nodes agree and an interrupted start
+  is done again by the next.
+- **The check before the upgrade.** `wasmkeep cluster upgrade status`
+  lists each app's markers, dormant apps included (every app with state
+  or a deploy folder, besides those with registered nodes): `cleaned`,
+  `empty`, `deleted`, `not cleaned` or `unreadable`, by the same rule the
+  node applies. From a `0.11` `wasmkeep` it exits with 1 while one would
+  be refused; run against the `0.10` cluster, it is the check before any
+  node moves.
+- **Kept.** `cluster markers clean`, `cluster verify` and the restore's
+  collection still read markers, and the restore below the upgrade floor
+  `0.10` still writes them; the `wasmkeep-lease 2` row stays `Frozen` for
+  that writer. The cleanup still announces its end in `control/changed`,
+  which `0.10` nodes read.
+- **The version a build reports.** The refusal and the seed's fail-closed
+  rule are keyed on the node's own minor version, as the gates are. Until
+  the workspace version is raised, a build of this tree reports `0.10`:
+  it skips both, and seeds from the keys and the floor whatever the
+  floor says. The tests that check `0.11` configure that version.
+- **The simulation.** The model (`sim/tests/support/generation_floor.rs`)
+  is rewritten on this path: nodes of `0.10` and `0.11`, two runs of the
+  cleanup each stopped at any step (between two deletes included) and
+  started over, and a whole-app restore in place, step by step with its
+  journal, stopped once and resumed while a cleanup runs beside it. Six
+  mutations are caught: the cleanup deleting, or writing `markers none`,
+  before it raises; a node of `0.11` that ignores `markers kept`; a
+  restore that forgets the floor it clears, one resumed without its
+  journal, and one that skips a listed marker gone at its read.

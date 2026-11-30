@@ -9,6 +9,36 @@ The text under a version's heading is its GitHub release text
 
 ## Unreleased
 
+### Added
+
+- **`cluster upgrade status` checks each app's per-actor markers before
+  0.11** ([ADR 0045, section 6](docs/adr/0045-the-generation-floor-of-a-restored-app.md#as-built-in-011-2026-11-30)).
+  It lists every app's markers, dormant apps included (every app with
+  state or a deploy under the prefix): `cleaned`, `empty`, `deleted`,
+  `not cleaned` (with the `cluster markers clean` command to run) or
+  `unreadable`. From a 0.11 `wasmkeep` it exits with 1 while an app a
+  0.11 node would refuse is left: run it against the 0.10 cluster before
+  upgrading any node ([before the upgrade to 0.11](docs/cluster-operations.md#before-the-upgrade-to-011)).
+  `--json` gains `markers`.
+
+### Changed
+
+- **A node no longer reads per-actor lease markers, and a 0.11 node
+  refuses an app whose markers are not cleaned**
+  ([ADR 0045, section 6](docs/adr/0045-the-generation-floor-of-a-restored-app.md#as-built-in-011-2026-11-30)).
+  An actor's first ownership record is seeded from its history and the
+  app's generation floor alone: a node sends no request under `leases/`,
+  and no longer reads a per-actor lease from before 0.4. A node of 0.11
+  refuses to start for an app whose generation floor does not say
+  `markers none`, naming `wasmkeep cluster markers clean`, and never
+  cleans at start; its first acquisitions fail closed on such a floor
+  too. An app that holds nothing is given `markers none` by its first
+  node once its upgrade floor is 0.10. **Run `wasmkeep cluster markers
+  clean` for every app before upgrading a node to 0.11.** The
+  `control/changed` hint of 0.10.1 that let a node learn `markers none`
+  early is gone with the read; `cluster markers clean` still sends it,
+  for 0.10 nodes.
+
 ### Fixed
 
 - **Actor move follow-ups** ([#342](https://github.com/WasmKeep/wasmkeep/issues/342)).
