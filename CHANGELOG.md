@@ -34,27 +34,35 @@ The text under a version's heading is its GitHub release text
   before beside 0.10.1 ones keep the old start until upgraded.
 - **Stale lease reads free fewer held records**
   ([ADR 0020, amendment of 2026-11-30 (3)](docs/adr/0020-one-lease-per-node.md#amendment-of-2026-11-30-3-superseded-bodies-the-same-instances-end-a-monotonic-run)).
-  These are the follow-ups to 0.10.0's known limits on stale reads of
+  These are follow-ups to 0.10.0's known limits on stale reads of
   `nodes/`, which are outside the supported bucket contract. Each case
-  could give an actor two owners:
-  - A node's earlier process, served by a stale read after its successor
-    was read, is now behind whatever its date. Before, a body dated after
-    the successor's (a clock that ran ahead, then was corrected) was
-    judged at once.
-  - A fence that `wasmkeep cluster fence` created over a missing lease,
-    once the node's next process replaced it, is never trusted again.
+  below could give an actor two owners:
+  - A node's earlier process, once its successor was read and then read
+    writing again, is behind whatever its date, including a body dated
+    after the successor's (a clock that ran ahead, then was corrected).
+    Its stale reads also no longer count toward the time after which a
+    reader stops trusting the newest body it read.
+  - A fence that `wasmkeep cluster fence` created over a missing lease is
+    treated the same once the node's next process replaced it and was
+    read writing again.
   - A stale `fenced` or `released` body of the process a node runs no
-    longer frees its records at once when that process wrote `live`
-    after it, as a 0.10.0 node can.
-  - The time a reader waits before it stops trusting the newest body it
-    read is counted on a monotonic clock, so a step of its wall clock no
-    longer shortens it.
+    longer frees its records at once, on a reader that read a later
+    `live` body of that process (a 0.10.0 node can write one).
+  - That time is counted on a monotonic clock, so a step of the reader's
+    wall clock no longer shortens it.
 
-  The cost: after a node's clock stepped back, its fence can count as
-  stale on a reader for one more lease ttl plus grace (15 s at the
-  defaults) before its actors are free there. Still open: a store that
-  serves one other stale body continuously for ttl plus grace, behind
-  reads straddling a restart, and a first read that is stale.
+  A running process that one stale body replaced (one dated ahead, or
+  one a store kept serving) takes its place back as in 0.10.0: once its
+  own dates pass that body's, or at its first current read after the
+  reader stopped trusting it. The cost: after a node's clock stepped
+  back, its fence counts as stale on a reader until that reader has asked
+  for its actors continuously, each ask within the lease ttl of the one
+  before, for ttl plus grace (15 s at the defaults). A reader that asks
+  less often does not free them. Still open: the cases above before the
+  successor is read writing again; a store that serves one other stale
+  body continuously for ttl plus grace; behind reads straddling a restart;
+  a first read that is stale; and a step back longer than ttl plus grace,
+  as in 0.10.0.
 
 ## 0.10.0 (2026-11-30)
 

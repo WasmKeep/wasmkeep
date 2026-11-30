@@ -367,8 +367,11 @@ pub fn frees(
 ///   records of a running process (amendment of 2026-11-30 (3)). The cost:
 ///   an instance whose clock stepped back writes `live` bodies dated before
 ///   ones it wrote earlier, and its end keeps such a date, so a reader
-///   holding an earlier body dated later holds the end as behind until the
-///   unpin window passes ([`NewestReads::behind`]).
+///   holding an earlier body dated later holds the end as behind until
+///   its judging reads ran continuously for the unpin window
+///   ([`NewestReads::behind`]), and for good if they come more than ttl
+///   apart; a step back longer than ttl plus grace can let a stale body of
+///   it free its successor's records, as before.
 /// - A fence an operator created over a deleted object (`fenced`, no
 ///   instance) and a body of a named instance: the body is older if dated
 ///   less than `window_ms` after the fence, newer otherwise; `window_ms`
@@ -681,8 +684,8 @@ fn current(body: &NodeLeaseObject, wall_ms: Option<u64>, config: &LeaseConfig) -
 /// longer than that while records are judged; at worst, after continuous
 /// behind reads for the window, a body is judged as read, the rule before,
 /// and never one of an instance this entry saw succeeded, nor a created
-/// fence it saw replaced by a named body (they stay behind for good,
-/// whatever their dates).
+/// fence it saw succeeded (replaced by a body of an instance that was then
+/// read writing again): they stay behind for good, whatever their dates.
 ///
 /// This closes a read that goes back behind what the process has seen
 /// recently, not a first read that is stale: that needs the ownership
