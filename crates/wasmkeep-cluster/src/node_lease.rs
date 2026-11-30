@@ -652,9 +652,19 @@ impl NewestReads {
         }
     }
 
+    /// Whether `body` names what `held` saw succeeded, as this table
+    /// applies it (the broken variants ignore it).
+    fn superseded(&self, held: &Newest, body: &NodeLeaseObject) -> bool {
+        !matches!(
+            self.fault,
+            ReadFault::UnpinsSuperseded | ReadFault::UnpinAcrossGap
+        ) && held.names_superseded(body)
+    }
+
     /// Notes `body`, just read for node `node`: it becomes the newest held
     /// if the one held is older than it, and confirms the one held unless it
-    /// is older ([`older_than`], under the node's lease `config`).
+    /// is older ([`older_than`], under the node's lease `config`). A body
+    /// naming an instance this entry saw succeeded does neither.
     pub fn observe(&self, node: &str, body: &NodeLeaseObject, config: &LeaseConfig) {
         if self.fault == ReadFault::Off {
             return;
@@ -667,6 +677,11 @@ impl NewestReads {
                 // the run of absent answers starts again.
                 if self.fault != ReadFault::GoneIgnoresOlder {
                     held.gone_since_ms = None;
+                }
+                // A body of an instance already succeeded neither replaces
+                // nor confirms the newest, whatever its date.
+                if self.superseded(held, body) {
+                    return;
                 }
                 if older_than(&held.body, body, window_ms) {
                     held.replace(body);
@@ -688,8 +703,9 @@ impl NewestReads {
     /// older body replaces the newest held (and is not behind) once older
     /// bodies have been read continuously for the unpin window (`config`'s
     /// ttl plus grace), each within ttl of the one before, with no read
-    /// confirming it, unless it names an instance this entry saw
-    /// succeeded.
+    /// confirming it. A body naming an instance this entry saw succeeded
+    /// is behind whatever its date, and never replaces the newest (ADR
+    /// 0020, amendment of 2026-11-30 (3)).
     pub fn behind(
         &self,
         node: &str,
@@ -711,7 +727,15 @@ impl NewestReads {
         if self.fault != ReadFault::GoneIgnoresOlder {
             held.gone_since_ms = None;
         }
-        if !older_than(body, &held.body, window_ms) {
+        // A body of an instance already succeeded is stale however it is
+        // dated or however long older bodies were read: checked before the
+        // order, so a predecessor's body dated after its successor's (a
+        // clock that ran ahead, then was corrected) never becomes the newest
+        // again, and before the window, since unpinning it would judge a
+        // predecessor's `fenced` or `released` body (or its `live` one)
+        // against the records its successor holds.
+        let superseded = self.superseded(held, body);
+        if !superseded && !older_than(body, &held.body, window_ms) {
             held.gone_since_ms = None;
             if older_than(&held.body, body, window_ms) {
                 held.replace(body);
@@ -757,15 +781,7 @@ impl NewestReads {
         };
         held.behind_run = Some(run);
         let (held_ms, read_ms) = (held.body.written_at_ms, body.written_at_ms);
-        // A body of an instance already succeeded is stale however long
-        // older bodies were read: unpinning it would judge a predecessor's
-        // `fenced` or `released` body (or its `live` one) against the
-        // records its successor holds.
-        let unpins = now_ms - run.since_ms >= unpin_ms
-            && (matches!(
-                self.fault,
-                ReadFault::UnpinsSuperseded | ReadFault::UnpinAcrossGap
-            ) || !held.names_superseded(body));
+        let unpins = now_ms - run.since_ms >= unpin_ms && !superseded;
         if unpins {
             held.replace(body);
             held.behind_run = None;
@@ -4011,6 +4027,53 @@ mod tests {
             assert!(reads.behind("b", &back, at, &c));
         }
         assert!(!reads.behind("b", &back, 30_000 + window, &c));
+        assert_eq!(reads.newest("b"), Some(back));
+    }
+
+    /// A body of an instance already succeeded is behind whatever its
+    /// date: b ran as i1, then as i2; i1's body dated after i2's (i1's clock
+    /// ran ahead, or was corrected back on i2) never becomes the newest
+    /// again, through a judging read or a heartbeat's, and confirms
+    /// nothing. With `UnpinsSuperseded` (the superseded instances ignored)
+    /// it replaces i2's at once.
+    #[test]
+    fn a_superseded_body_dated_later_stays_behind() {
+        let c = cfg();
+        let live = |instance: &str, at| NodeLeaseObject {
+            state: NodeState::Live,
+            instance: Some(instance.into()),
+            written_at_ms: at,
+        };
+        let fenced_i1 = NodeLeaseObject {
+            state: NodeState::Fenced,
+            ..live("i1", 50_000)
+        };
+        for (fault, held) in [
+            (ReadFault::None, true),
+            (ReadFault::UnpinsSuperseded, false),
+        ] {
+            let reads = NewestReads::with_fault(fault);
+            reads.observe("b", &live("i1", 1_000), &c);
+            reads.observe("b", &live("i2", 20_000), &c);
+            assert_eq!(reads.behind("b", &fenced_i1, 30_000, &c), held, "{fault:?}");
+            reads.observe("b", &live("i1", 60_000), &c);
+            assert_eq!(
+                reads.newest("b") == Some(live("i2", 20_000)),
+                held,
+                "{fault:?}"
+            );
+        }
+        // A superseded body read between behind reads of a successor's
+        // older body confirms nothing: that run still unpins.
+        let reads = NewestReads::new();
+        reads.observe("b", &live("i1", 1_000), &c);
+        reads.observe("b", &live("i2", 20_000), &c);
+        let back = live("i2", 18_000);
+        for at in (30_000..45_000).step_by(5_000) {
+            assert!(reads.behind("b", &back, at, &c));
+            reads.observe("b", &live("i1", 90_000), &c);
+        }
+        assert!(!reads.behind("b", &back, 45_000, &c));
         assert_eq!(reads.newest("b"), Some(back));
     }
 
