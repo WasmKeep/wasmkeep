@@ -508,8 +508,9 @@ impl Transport {
                 }
                 // A node this listing leaves out is gone to the newest
                 // lease reads, unless a read issued after it found a body:
-                // its entry goes once it stays gone for the unpin window
-                // (a removed lease).
+                // its entry is kept however long it stays gone (a removed
+                // lease's stale bodies stay behind, ADR 0020, amendment of
+                // 2026-11-30).
                 self.lease_reads.listed(
                     |id| {
                         listed_ids.contains(id)

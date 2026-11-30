@@ -198,6 +198,16 @@ enum Variant {
     /// The hot operator's stale reads, with a read that finds a lease
     /// absent leaving the unpin window running (the rule before).
     StaleAbsentKeepsWindow,
+    /// Stale reads with a lease gone for the unpin window dropped from the
+    /// newest reads (the rule of ADR 0020's amendment of 2026-11-27, never
+    /// released): a lease deleted out of band and
+    /// absent that long, then written again by a new process of its id,
+    /// has the predecessor's bodies judged as first reads.
+    StaleGoneDropped,
+    /// Stale reads with the unpin window counted from the first behind
+    /// read however long no read came since (the rule before), and no
+    /// superseded instances kept, so the gap is what is tested.
+    StaleUnpinAcrossGap,
     /// The hot operator's stale reads, with its created fences dated by
     /// its clock when sent, not ahead (the rule before ADR 0020's
     /// amendment of 2026-11-28): a create that lands late, over a later
@@ -246,6 +256,8 @@ impl Variant {
                 | Self::StaleFenceByDate
                 | Self::StaleAbsentKeepsWindow
                 | Self::StaleFenceDatedNow
+                | Self::StaleGoneDropped
+                | Self::StaleUnpinAcrossGap
         )
     }
 
@@ -282,6 +294,8 @@ impl Variant {
             Self::StaleExhaustedJudged => ReadFault::ExhaustedJudged,
             Self::StaleFenceByDate => ReadFault::FenceByDate,
             Self::StaleAbsentKeepsWindow => ReadFault::AbsentKeepsWindow,
+            Self::StaleGoneDropped => ReadFault::GoneDropped,
+            Self::StaleUnpinAcrossGap => ReadFault::UnpinAcrossGap,
             _ => ReadFault::None,
         }
     }
@@ -1674,16 +1688,18 @@ fn stale_lease_reads_with_a_hot_operator_never_free_a_held_record() {
     let (mut acquired, mut deletions) = (0, 0);
     // `WASMKEEP_SIM_SEED` runs that one seed's checks alone (no floor).
     let only = only_seed();
-    // The seeds that showed a created fence landing late first.
-    let all = KNOWN_LATE_FENCE.iter().copied().chain(0..seeds());
+    // The seeds that showed a created fence landing late first, then the
+    // deleted-fence limit's witness.
+    let all = KNOWN_LATE_FENCE
+        .iter()
+        .copied()
+        .chain(std::iter::once(DELETED_FENCE_HOLDS))
+        .chain(0..seeds());
     let run: Box<dyn Iterator<Item = u64>> = match only {
         Some(s) => Box::new(s..s + 1),
         None => Box::new(all),
     };
     for seed in run {
-        if FENCE_DELETED_BEFORE_ITS_DATE.contains(&seed) {
-            continue;
-        }
         let o = simulate(seed, Variant::StaleHotOperator, Duration::from_secs(30));
         if let Some(d) = double_ownership(&o.claims) {
             panic!("seed {seed}: two owners with a hot operator: {d:?}");
@@ -1713,29 +1729,12 @@ fn stale_lease_reads_with_a_hot_operator_never_free_a_held_record() {
 /// (two owners, #303); dated ahead, it frees nothing early.
 const KNOWN_LATE_FENCE: [u64; 2] = [87_854, 127_417];
 
-/// Seeds where the hot operator reaches the limit ADR 0020 keeps for a
-/// created fence deleted out of band before its date (amendment of
-/// 2026-11-28, "What it does not close"): a delete the bucket applied late
-/// removes a fence dated ahead that a reader holds as its newest; the node
-/// starts over the absence, its bodies dated before that fence, so older
-/// to that reader; once the reader's unpin window has passed on behind
-/// reads, a stale older fence replaces the newest and frees the record the
-/// node holds. Two owners with the correct rules; skipped above, and
-/// checked to still fail below. One seed in the first 130,000, where the
-/// fence dated when sent gave two (`KNOWN_LATE_FENCE`).
-const FENCE_DELETED_BEFORE_ITS_DATE: [u64; 1] = [62_397];
-
-/// The known seeds of the deleted-fence limit still give two owners with
-/// the correct rules: the limit is documented, not closed.
-#[test]
-fn a_fence_deleted_before_its_date_is_reached_on_its_known_seeds() {
-    for seed in FENCE_DELETED_BEFORE_ITS_DATE {
-        assert!(
-            caught_by(seed, Variant::StaleHotOperator),
-            "seed {seed} no longer reaches the deleted-fence limit: drop it from the skips"
-        );
-    }
-}
+/// A seed that reached the limit ADR 0020 keeps for a created fence
+/// deleted out of band before its date (amendment of 2026-11-28): two
+/// owners with the correct rules until the unpin window opened only on a
+/// continuous run (amendment of 2026-11-30 (2)). It must hold now: the
+/// limit's witness, narrowed, not closed.
+const DELETED_FENCE_HOLDS: u64 = 62_397;
 
 /// A created fence dated when sent, not ahead, under the hot operator's
 /// stale reads, is caught: on the seeds that showed it first, then on any
@@ -1764,7 +1763,9 @@ fn first_caught(variant: Variant, known: &[u64]) -> Option<u64> {
 /// operator's stale reads, is caught: a predecessor's body dated after the
 /// fence stays the newest held, and served again once the node runs as
 /// another instance it frees the record that instance holds. Rare (about
-/// once in 5,000 seeds), so a seed that showed it is checked first; should
+/// once in 10,000 seeds or more since gone leases stay in the newest
+/// reads, ADR 0020's change of 2026-11-30), so a seed that showed it is
+/// checked first; should
 /// a change to the simulation move it, search again with
 /// `WASMKEEP_SIM_SEEDS=20000` and replace it.
 #[test]
@@ -1779,13 +1780,17 @@ fn a_created_fence_judged_by_date_is_caught() {
 }
 
 /// A seed where [`Variant::StaleFenceByDate`] gives two owners.
-const KNOWN_FENCE_BY_DATE: u64 = 7_548;
+const KNOWN_FENCE_BY_DATE: u64 = 16_838;
 
 /// A read finding a lease absent that leaves the unpin window running,
 /// under a hot operator's stale reads, is caught: a deleted lease's old
 /// bodies, served again with no current answer counted for the window,
 /// replace the newest held and free the record the node's next process
-/// holds. A seed that showed it is checked first, as above.
+/// holds. A seed that showed it is checked first, as above. The fault also
+/// counts the unpin window across gaps between behind reads (the rule
+/// before the continuous run): with the continuous run kept, no seed below
+/// 20,000 catches it, 73281 included, as the behind reads of those runs
+/// are more than ttl apart.
 #[test]
 fn an_absent_read_keeping_the_window_is_caught() {
     let caught = first_caught(Variant::StaleAbsentKeepsWindow, &[KNOWN_ABSENT]);
@@ -1803,6 +1808,53 @@ fn an_absent_read_keeping_the_window_is_caught() {
 /// A seed where [`Variant::StaleAbsentKeepsWindow`] gives two owners.
 const KNOWN_ABSENT: u64 = 73_281;
 
+/// A lease gone for the unpin window dropped from the newest reads (the
+/// rule of ADR 0020's amendment of 2026-11-27, never released) is caught,
+/// under the plain stale reads: on seed 10077
+/// n1 fenced n2's process, the operator's delete (its answer lost) landed,
+/// the key stayed absent past ttl plus grace and n1 dropped its entry; n2
+/// started again, created its lease and acquired; n1's next judging read
+/// was served n2's predecessor's `live` body, judged as a first read, and
+/// freed the record. Known seed first, as above.
+#[test]
+fn a_gone_lease_dropped_from_the_newest_reads_is_caught() {
+    let caught = first_caught(Variant::StaleGoneDropped, &[KNOWN_GONE_DROPPED]);
+    eprintln!("gone lease dropped: caught by seed {caught:?}");
+    assert!(caught.is_some(), "a gone lease dropped was never caught");
+    assert!(
+        !caught_by(KNOWN_GONE_DROPPED, Variant::StaleReads),
+        "seed {KNOWN_GONE_DROPPED} fails with the correct rules too"
+    );
+}
+
+/// A seed where [`Variant::StaleGoneDropped`] gives two owners.
+const KNOWN_GONE_DROPPED: u64 = 10_077;
+
+/// The unpin window counted across a gap with no reads is caught, under
+/// the plain stale reads, with no superseded instances kept: on seed 10239
+/// n3 holds n1's `live` body of one instance and is served the `fenced`
+/// body of n1's earlier instance three times; it reads n1 no more for
+/// longer than ttl plus grace (its own renewals timing out); n1 restarts
+/// and acquires; the next judging read is served that `fenced` body
+/// again, the window counted across the gap has run, it is unpinned,
+/// judged as read, and frees the record. With the continuous run alone
+/// (superseded instances ignored, `ReadFault::UnpinsSuperseded`) no seed
+/// below 2,000 is caught, so that fault has unit tests only. Known seed
+/// first, as above.
+#[test]
+fn an_unpin_across_a_gap_is_caught() {
+    let caught = first_caught(Variant::StaleUnpinAcrossGap, &[KNOWN_UNPIN_ACROSS_GAP]);
+    eprintln!("unpin across a gap: caught by seed {caught:?}");
+    assert!(caught.is_some(), "an unpin across a gap was never caught");
+    assert!(
+        !caught_by(KNOWN_UNPIN_ACROSS_GAP, Variant::StaleReads),
+        "seed {KNOWN_UNPIN_ACROSS_GAP} fails with the correct rules too"
+    );
+}
+
+/// A seed where [`Variant::StaleUnpinAcrossGap`] gives two owners.
+const KNOWN_UNPIN_ACROSS_GAP: u64 = 10_239;
+
 /// Whether `seed` under `variant` gives two owners or one generation for
 /// two holds.
 fn caught_by(seed: u64, variant: Variant) -> bool {
@@ -1813,13 +1865,17 @@ fn caught_by(seed: u64, variant: Variant) -> bool {
 /// The read back after a failed acquisition write judging its rival's
 /// lease as read, under stale reads, is caught: rarely (its case needs a
 /// failed write, a rival's record and a stale read of that rival's lease
-/// together), so the search runs to 1,000 seeds whatever
-/// `WASMKEEP_SIM_SEEDS` says.
+/// together), so a seed that showed it is checked first. The fallback
+/// search after it, to 1,000 seeds whatever `WASMKEEP_SIM_SEEDS` says, no
+/// longer finds it since gone leases stay in the newest reads; should a
+/// change to the simulation move it, search again with
+/// `WASMKEEP_SIM_SEEDS=20000` (a 20,000-seed search found 6014) and
+/// replace it.
 #[test]
 fn a_read_back_judging_as_read_is_caught() {
-    // Seed 4046 showed it once renewals followed the server's schedule
-    // (ADR 0020, amendment of 2026-11-27); checked first.
-    let caught = std::iter::once(4_046)
+    // Seed 6014 showed it once gone leases stayed in the newest reads
+    // (ADR 0020, amendment of 2026-11-30); checked first.
+    let caught = std::iter::once(6_014)
         .chain(0..seeds().max(1_000))
         .find(|&seed| {
             let o = simulate(
@@ -1833,6 +1889,10 @@ fn a_read_back_judging_as_read_is_caught() {
     assert!(
         caught.is_some(),
         "the read back judging as read was never caught"
+    );
+    assert!(
+        !caught_by(6_014, Variant::StaleReads),
+        "seed 6014 fails with the correct rules too"
     );
 }
 
