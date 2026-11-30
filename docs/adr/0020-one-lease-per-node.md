@@ -2287,7 +2287,7 @@ and it freed the record n1's new process held.
   It is reachable: after a first write that is Lost, the start loop goes
   back to the check keeping the instance, and `fence` keeps the instance
   too, so an ended body of i can be followed by `live(i)` again and then
-  served stale. Accepted for 0.10.0 by the coordinator; the fix for
+  served stale. Accepted as a limit of 0.10.0; the fix for
   0.10.1 is a guard on ended-to-live for one instance plus a fresh
   instance on the start retry.
 - **Created fences** (`fenced`, no instance) are not in the superseded
@@ -2325,8 +2325,7 @@ ahead, then taken over within a bound).
   seed 10239 (`an_unpin_across_a_gap_is_caught`), where the correct rules
   hold.
 - `StaleUnpinsSuperseded` (the superseded instances ignored, the
-  continuous run kept) was dropped from the simulation, under a waiver by
-  the coordinator: it had caught seed 10239 with the window of
+  continuous run kept) was dropped from the simulation: it had caught seed 10239 with the window of
   2026-11-24, and with the continuous run it is caught on no seed below
   2,000. The superseded list so has unit-test evidence only; a
   sticky-stale sim variant is due in 0.10.1.
