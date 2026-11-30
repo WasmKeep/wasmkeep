@@ -598,8 +598,11 @@ to it. No heartbeat capability or other format change is added.
 - Each round lists `owners/` under the configured bucket prefix. Listed
   locations are used for GET; queue and cache keys are relative to that
   prefix. Only records older than **retention + clock skew + 10 minutes**
-  qualify. Every LIST and GET, including its body, is bounded by
-  `lease_attempt`; a timeout counts `failed`.
+  qualify. LISTs bound the gap between keys (and thus pages) by
+  `lease_attempt`, allowing up to three attempts for a stalled listing
+  through the shared replica lister. A listing that keeps progressing
+  can take longer overall. Each GET and its body together are bounded by
+  `lease_attempt`; an exhausted listing or GET timeout counts `failed`.
 - Before any GET, skip a class with an idle limit, an undeployed class, a
   hashed name, or a `(key, ETag)` in the skip set. The set is capped at
   **200,000**. Evict pairs whose key or ETag is no longer listed; keep the
@@ -729,7 +732,7 @@ subtract generations from a bucket record. Two sweepers may queue the
 same released version during membership changes; only one takes it
 unchanged, and the other counts `changed`.
 
-### Simulation guard and oracle limits
+### Simulation guard and benign mutation
 
 The replication model, also used by the backup simulation, checks the
 acquired hold's predecessor generation against the queued generation,
@@ -743,6 +746,8 @@ The stale-discovery mutation uses a writer's `g` with a read-only wake's
 `g+1` record. With the guard enabled it is refused. A separate mutation
 removes the guard and counts mismatched passes that send deletes,
 then reports the existing restore, acknowledged-write and per-pass
-oracles. At 200 seeds none of the existing data oracles caught it; reaching
-the mutation is not evidence that those oracles detect it. There is no
-mutation-specific failure detector.
+oracles. This read-only wake uploads nothing: the writer's snapshot at
+`g` remains at the acknowledged head, so deleting below it is harmless.
+At 200 seeds the data oracles remain satisfied, as expected for this
+benign mutation. The mismatched-delete count demonstrates that the
+scenario is reached.

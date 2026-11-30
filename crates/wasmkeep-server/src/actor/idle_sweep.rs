@@ -5,12 +5,14 @@
 use std::collections::HashSet;
 use std::hash::BuildHasher as _;
 
-use futures_util::{StreamExt as _, TryStreamExt as _};
+use futures_util::StreamExt as _;
 use object_store::{ObjectMeta, ObjectStoreExt as _, path::Path};
 use wasmkeep_cluster::lease::Version;
 use wasmkeep_cluster::node_lease::OwnerRecord;
 use wasmkeep_cluster::replication::{Listing, idle_collectable};
 use wasmkeep_cluster::state_root::Family;
+
+use crate::replica::list_listed;
 
 use super::compaction::{Entry, PushAbsent, address_of};
 use super::*;
@@ -77,14 +79,10 @@ impl Sweep {
             .unwrap_or(u64::MAX)
             .saturating_add(cluster.lease_config.max_skew_ms());
         let age = window.saturating_add(MARGIN_MS);
-        let prefix = Path::from(cluster.state_root().bucket_key(Family::Owners, ""));
-        let listed = attempt(
-            cluster,
-            cluster.store.list(Some(&prefix)).try_collect::<Vec<_>>(),
-        )
-        .await;
+        let prefix = cluster.state_root().bucket_key(Family::Owners, "");
+        let listed = list_listed(&cluster.store, &prefix, Some(cluster.lease_attempt)).await;
         let mut listed = match listed {
-            Ok(listed) => listed,
+            Ok(listed) => listed.into_iter().map(|(_, meta)| meta).collect::<Vec<_>>(),
             Err(_) => {
                 count("failed");
                 return;
@@ -97,13 +95,19 @@ impl Sweep {
         });
         // Keep cached judgments only while that exact record is listed.
         // At capacity, keep the cache and rotate through the uncached tail.
+        // Object-store paths normalize slashes and encode segments when
+        // keys are built; strip the prefix in that same representation.
+        let bucket_prefix = Path::from(cluster.state_root().prefix());
+        let bucket_prefix = if bucket_prefix.as_ref().is_empty() {
+            String::new()
+        } else {
+            format!("{bucket_prefix}/")
+        };
         let present: HashSet<_> = listed
             .iter()
             .filter_map(|m| {
                 Some((
-                    m.location
-                        .as_ref()
-                        .strip_prefix(cluster.state_root().prefix())?,
+                    m.location.as_ref().strip_prefix(bucket_prefix.as_str())?,
                     m.e_tag.as_deref()?,
                 ))
             })
@@ -126,7 +130,7 @@ impl Sweep {
                 let key = meta
                     .location
                     .as_ref()
-                    .strip_prefix(cluster.state_root().prefix())?
+                    .strip_prefix(bucket_prefix.as_str())?
                     .to_owned();
                 let Some(address) = address_of(inner, cluster, &key) else {
                     count("skipped");
@@ -190,7 +194,7 @@ impl Sweep {
     }
 }
 
-// Bound the whole operation, including streamed LISTs and GET bodies.
+// Bound the GET and its body together; LISTs instead bound gaps between keys.
 async fn attempt<T>(
     cluster: &Cluster,
     request: impl std::future::Future<Output = object_store::Result<T>>,
@@ -233,31 +237,18 @@ async fn judge(
         return Ok(Judged::Young);
     }
     let prefix = format!("{}/", cluster.history_key(address));
-    let listed: Vec<ObjectMeta> = attempt(
-        cluster,
-        cluster
-            .store
-            .list(Some(&Path::from(prefix.as_str())))
-            .try_collect(),
-    )
-    .await?;
-    let listing = Listing::from_keys(
-        listed
-            .iter()
-            .filter_map(|m| m.location.as_ref().strip_prefix(&prefix)),
-    );
+    let listed = list_listed(&cluster.store, &prefix, Some(cluster.lease_attempt))
+        .await
+        .map_err(|e| e.to_string())?;
+    let listing = Listing::from_keys(listed.iter().map(|(key, _)| key.as_str()));
     let gone =
         idle_collectable(&listing, record.generation).map_or_else(Vec::new, |(_, gone)| gone);
     if gone.is_empty() {
         return Ok(Judged::Remember("compact", meta.e_tag));
     }
     let gone: HashSet<_> = gone.into_iter().collect();
-    if listed.iter().any(|m| {
-        m.location
-            .as_ref()
-            .strip_prefix(&prefix)
-            .is_some_and(|k| gone.contains(k))
-            && modified(m).saturating_add(window) >= now
+    if listed.iter().any(|(key, meta)| {
+        gone.contains(key.as_str()) && modified(meta).saturating_add(window) >= now
     }) {
         return Ok(Judged::Young);
     }
@@ -309,6 +300,7 @@ pub(super) async fn sweep_loop(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use futures_util::TryStreamExt as _;
     use wasmkeep_cluster::replication::{Segment, SegmentId, segment_key, snapshot_key};
 
     pub(crate) fn fixture() -> (tempfile::TempDir, ActorService, Arc<Cluster>) {
@@ -566,6 +558,44 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn idle_sweep_normalizes_bucket_prefix_for_queue_and_cache() {
+        // The CLI trims outer slashes but preserves internal ones in
+        // s3://b/p//q; an embedded server can also supply a leading slash.
+        for prefix in ["/p", "p//q", "/p//q/"] {
+            let mut config = ClusterConfig::new(
+                "b",
+                "http://b",
+                Arc::new(object_store::memory::InMemory::new()),
+            );
+            config.prefix = prefix.into();
+            let (_dir, service, cluster) = fixture_with(config);
+            let key = released(&cluster, "prefixed").await;
+            let bad = cluster.state_root().key(Family::Owners, "t/bad");
+            cluster
+                .store
+                .put(
+                    &Path::from(format!("{}{bad}", cluster.state_root().prefix())),
+                    vec![0].into(),
+                )
+                .await
+                .unwrap();
+            let mut sweep = Sweep::default();
+            let now = now_ms() + 3_600_000;
+            sweep.round(&service.inner, &cluster, now).await;
+            let entries = cluster.idle_passes.entries();
+            assert_eq!(entries.len(), 1, "prefix {prefix}");
+            assert_eq!(entries[0].key, key);
+            assert!(sweep.skipped.iter().any(|(k, _)| k == &bad));
+            let cached = sweep.skipped.clone();
+            // With no judgments, only retaining the normalized keys can
+            // keep the cache populated on the next round.
+            sweep.judged_max = 0;
+            sweep.round(&service.inner, &cluster, now).await;
+            assert_eq!(sweep.skipped, cached, "prefix {prefix}");
+        }
+    }
+
+    #[tokio::test]
     async fn idle_sweep_small_cache_wraps_and_evicts_deleted_records() {
         let (_dir, service, cluster) = fixture();
         let mut keys = Vec::new();
@@ -669,6 +699,7 @@ pub(crate) mod tests {
         pub(crate) old: bool,
         no_etag: bool,
         hang: std::sync::atomic::AtomicU8,
+        slow_list: u8,
     }
 
     impl SweepStore {
@@ -740,12 +771,27 @@ pub(crate) mod tests {
                 (hang == 1 && p.as_ref().ends_with("/owners"))
                     || (hang == 4 && p.as_ref().contains("/actors/"))
             }) {
-                return futures_util::stream::pending().boxed();
+                return self
+                    .inner
+                    .list(prefix)
+                    .take(1)
+                    .chain(futures_util::stream::pending())
+                    .boxed();
             }
             let old = self.old;
             let no_etag = self.no_etag;
+            let slow = prefix.is_some_and(|p| {
+                (self.slow_list == 1 && p.as_ref().ends_with("/owners"))
+                    || (self.slow_list == 4 && p.as_ref().contains("/actors/"))
+            });
             self.inner
                 .list(prefix)
+                .then(move |item| async move {
+                    if slow {
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                    }
+                    item
+                })
                 .map_ok(move |mut meta| {
                     if old && meta.location.as_ref().starts_with("state/") {
                         meta.last_modified = std::time::UNIX_EPOCH.into();
@@ -774,6 +820,39 @@ pub(crate) mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn idle_sweep_slow_owners_listing_keeps_progressing() {
+        slow_listing_completes(1).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_sweep_slow_history_listing_keeps_progressing() {
+        slow_listing_completes(4).await;
+    }
+
+    async fn slow_listing_completes(stage: u8) {
+        let store = Arc::new(SweepStore {
+            slow_list: stage,
+            ..SweepStore::default()
+        });
+        let (_dir, service, cluster) = fixture_with(ClusterConfig::new("b", "http://b", store));
+        let mut keys = Vec::new();
+        for name in ["first", "second", "third"] {
+            keys.push(released(&cluster, name).await);
+        }
+        // Both listings take three seconds, exceeding lease_attempt,
+        // but each next key arrives within that idle limit.
+        assert!(cluster.lease_attempt < Duration::from_secs(3));
+        assert!(cluster.lease_attempt > Duration::from_secs(1));
+        let mut sweep = Sweep::default();
+        sweep
+            .round(&service.inner, &cluster, now_ms() + 3_600_000)
+            .await;
+        let entries = cluster.idle_passes.entries();
+        assert_eq!(entries.len(), keys.len());
+        assert!(keys.iter().all(|key| entries.iter().any(|e| &e.key == key)));
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn idle_sweep_bounds_list_get_and_body_reads() {
         let store = Arc::new(SweepStore::default());
         let (_dir, service, cluster) =
@@ -792,12 +871,15 @@ pub(crate) mod tests {
             let before = failed();
             let mut sweep = Sweep::default();
             let result = tokio::time::timeout(
-                cluster.lease_attempt * 2,
+                // Listings retry a stalled stream before reporting failure.
+                cluster.lease_attempt * 10,
                 sweep.round(&service.inner, &cluster, now_ms() + 3_600_000),
             )
             .await;
             assert!(result.is_ok(), "sweep stalled at stage {stage}");
             assert_eq!(failed(), before + 1, "timeout must count as failed");
+            assert!(cluster.idle_passes.entries().is_empty());
+            assert!(sweep.skipped.is_empty());
         }
     }
 
