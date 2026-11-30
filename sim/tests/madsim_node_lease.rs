@@ -2031,15 +2031,12 @@ fn first_caught(variant: Variant, known: &[u64]) -> Option<u64> {
     first_caught_in(variant, known, Duration::from_secs(30))
 }
 
-/// [`first_caught`], each run `duration` long. `WASMKEEP_SIM_SEED` runs
-/// that one seed alone.
+/// [`first_caught`], each run `duration` long.
 fn first_caught_in(variant: Variant, known: &[u64], duration: Duration) -> Option<u64> {
-    let only = only_seed();
-    let known = if only.is_some() { &[][..] } else { known };
     known
         .iter()
         .copied()
-        .chain(only.map_or(0..seeds(), |s| s..s + 1))
+        .chain(0..seeds())
         .find(|&seed| caught_in(seed, variant, duration))
 }
 
@@ -2503,9 +2500,10 @@ fn dated_ahead_case(seed: u64) -> AheadCase {
 
 /// The unpin path takes over within a bound ([`dated_ahead_case`]): n1
 /// holds the actor at most the unpin window (1.5 s) after n2's next
-/// process wrote its first body, plus one wait between asks (300 ms) and
-/// the requests of one ask (at most 700 ms here), never before it, and
-/// only after reading n2's lease behind.
+/// process wrote its first body, plus two waits between asks (the first
+/// read behind, and the one that finds the window run: 600 ms) and the
+/// requests of one ask (400 ms), never before it, and only after reading
+/// n2's lease behind.
 #[test]
 fn a_body_dated_ahead_is_unpinned_and_taken_over_within_a_bound() {
     let mut worst = 0;
@@ -2526,7 +2524,7 @@ fn a_body_dated_ahead_is_unpinned_and_taken_over_within_a_bound() {
         );
         let after = taken - successor;
         assert!(
-            after <= 1_500 + 300 + 700,
+            after <= 1_500 + 600 + 400,
             "seed {seed}: taken {after} ms after: {c:?}"
         );
         worst = worst.max(after);
