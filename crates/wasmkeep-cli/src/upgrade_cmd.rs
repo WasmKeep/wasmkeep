@@ -2,7 +2,8 @@
 //! itself, one node at a time ([ADR 0043], section 4).
 //!
 //! `status` reads each app's upgrade floor and its nodes' versions and
-//! names one state. `finalize` is the operator's "the upgrade is done":
+//! names one state, then each app's per-actor markers (ADR 0045): the
+//! check to run before nodes of 0.11 start. `finalize` is the operator's "the upgrade is done":
 //! refused while a live node of the app is older (or, with no node of the
 //! app live, unless every lease of the app is stopped and names this
 //! version or a later one), it raises the floor to this `wasmkeep`'s
@@ -18,6 +19,7 @@ use std::time::Duration;
 use clap::{Args, Subcommand};
 use serde_json::{Value, json};
 use wasmkeep_cluster::app_format::floor::Minor;
+use wasmkeep_cluster::generation_floor as gf;
 use wasmkeep_cluster::object_store::ObjectStoreBucket;
 use wasmkeep_cluster::upgrade::{self, AppUpgrade, Finalize, State};
 
@@ -27,10 +29,15 @@ pub(crate) enum UpgradeCommand {
     /// alone: each registered node with its version, the app's upgrade
     /// floor (the lowest version allowed to serve it), one state (`one
     /// version`, `mixed`, `finalize pending`, `no live node`, `node below
-    /// the floor`, `refused`) and the nodes that block a finalize. Exits
-    /// with 0 for `one version`, 3 while an upgrade is under way (`mixed`,
-    /// `finalize pending`) or no node is live, 1 for a state that needs
-    /// attention or an unreadable floor.
+    /// the floor`, `refused`) and the nodes that block a finalize. Then
+    /// each app's per-actor markers (ADR 0045), dormant apps included
+    /// (every app with state or a deploy under the prefix): whether a node
+    /// of 0.11 would start on it, or refuse it until `wasmkeep cluster
+    /// markers clean` runs. Exits with 0 for `one version`, 3 while an
+    /// upgrade is under way (`mixed`, `finalize pending`) or no node is
+    /// live, 1 for a state that needs attention or an unreadable floor,
+    /// and, from a `wasmkeep` of 0.11, 1 when an app's markers are not
+    /// cleaned: run it before upgrading the nodes.
     Status(StatusArgs),
     /// End an upgrade: raise each app's upgrade floor to this `wasmkeep`'s
     /// minor version, so that no node of an older version starts again
@@ -55,7 +62,8 @@ pub(crate) struct StatusArgs {
     #[arg(long)]
     bucket: String,
 
-    /// One app, TENANT/APP, instead of every app with registered nodes.
+    /// One app, TENANT/APP, instead of every app with registered nodes
+    /// (and, for the markers, every app with state or a deploy).
     #[arg(long, value_parser = crate::parse_app)]
     app: Option<(String, String)>,
 
@@ -115,11 +123,21 @@ pub(crate) fn run(command: UpgradeCommand) -> anyhow::Result<()> {
                     horizon_ms(),
                 ))
                 .map_err(|e| anyhow::anyhow!("reading the cluster: {e}"))?;
-            let code = status_exit(&apps);
-            let out = if args.json {
-                format!("{:#}\n", status_json(&apps, this))
+            let markers = rt
+                .block_on(read_markers(&bucket, named(&args.app).as_deref(), &apps))
+                .map_err(|e| anyhow::anyhow!("reading the generation floors: {e}"))?;
+            let code = if markers_exit(&markers, this) == 1 {
+                1
             } else {
-                status_text(&args.bucket, &apps, this)
+                status_exit(&apps)
+            };
+            let out = if args.json {
+                let mut json = status_json(&apps, this);
+                json["markers"] = markers_json(&args.bucket, &markers);
+                json["exit_code"] = json!(code);
+                format!("{json:#}\n")
+            } else {
+                status_text(&args.bucket, &apps, this) + &markers_text(&args.bucket, &markers, this)
             };
             (out, code)
         }
@@ -160,6 +178,105 @@ pub(crate) fn status_exit(apps: &[AppUpgrade]) -> u8 {
     } else {
         0
     }
+}
+
+/// The generation floor of each app `upgrade status` covers (ADR 0045,
+/// section 6, as built in 0.11): `only`, or every app with registered
+/// nodes (`apps`) and every app with state or a deploy folder under the
+/// prefix, dormant apps included.
+///
+/// # Errors
+/// The bucket did not answer.
+pub(crate) async fn read_markers(
+    bucket: &ObjectStoreBucket,
+    only: Option<&str>,
+    apps: &[AppUpgrade],
+) -> anyhow::Result<Vec<gf::AppMarkers>> {
+    use futures_util::{StreamExt as _, TryStreamExt as _};
+    let mut names: Vec<String> = match only {
+        Some(app) => vec![app.to_owned()],
+        None => {
+            let mut names = gf::apps_in_bucket(bucket).await?;
+            names.extend(apps.iter().map(|a| a.app.clone()));
+            names
+        }
+    };
+    names.sort();
+    names.dedup();
+    let mut read: Vec<gf::AppMarkers> = futures_util::stream::iter(names)
+        .map(|app| async move { gf::read_app_markers(bucket, &app).await })
+        .buffer_unordered(crate::status::STATUS_READS_AT_ONCE)
+        .try_collect()
+        .await?;
+    read.sort_by(|a, b| a.app.cmp(&b.app));
+    Ok(read)
+}
+
+/// 1 when a `wasmkeep` of 0.11 or later (`this`) finds an app a node of
+/// its version would refuse (its markers not cleaned), else 0: the check
+/// before upgrading the nodes. An earlier `wasmkeep` prints the same lines
+/// and exits as before.
+pub(crate) fn markers_exit(markers: &[gf::AppMarkers], this: Minor) -> u8 {
+    u8::from(this >= gf::NONE_REQUIRED_SINCE && markers.iter().any(|m| !m.ready()))
+}
+
+/// The generation floors as text: one line per app, then what a node of
+/// 0.11 needs.
+pub(crate) fn markers_text(bucket: &str, markers: &[gf::AppMarkers], this: Minor) -> String {
+    let mut out = String::new();
+    if markers.is_empty() {
+        return out;
+    }
+    let _ = writeln!(
+        out,
+        "Per-actor markers (nodes of {} start only on an app whose markers are cleaned)",
+        gf::NONE_REQUIRED_SINCE
+    );
+    let rows: Vec<[String; 3]> = markers
+        .iter()
+        .map(|m| {
+            [
+                format!("  {}", m.app),
+                m.state().to_owned(),
+                m.detail(bucket),
+            ]
+        })
+        .collect();
+    crate::status::table(&mut out, ["  APP", "MARKERS", "DETAIL"], &rows);
+    let left = markers.iter().filter(|m| !m.ready()).count();
+    if left > 0 {
+        let _ = writeln!(
+            out,
+            "{left} of {} apps would be refused by a node of {}{}",
+            markers.len(),
+            gf::NONE_REQUIRED_SINCE,
+            if this >= gf::NONE_REQUIRED_SINCE {
+                ": clean them before upgrading any node"
+            } else {
+                ""
+            }
+        );
+    }
+    out
+}
+
+/// The generation floors as JSON, under `markers` in `upgrade status
+/// --json`.
+pub(crate) fn markers_json(bucket: &str, markers: &[gf::AppMarkers]) -> Value {
+    json!(
+        markers
+            .iter()
+            .map(|m| json!({
+                "app": m.app,
+                // `cleaned`, `empty`, `deleted`, `not cleaned`, `unreadable`.
+                "state": m.state(),
+                // Whether a node of 0.11 starts on it.
+                "ready": m.ready(),
+                "generation_floor": m.floor.as_ref().ok().and_then(|f| f.map(|f| f.generation)),
+                "detail": m.detail(bucket),
+            }))
+            .collect::<Vec<_>>()
+    )
 }
 
 /// A read-only command warns and goes on when a live node is outside
@@ -819,5 +936,101 @@ mod tests {
         let apps = read(Some("acme/none")).await;
         assert_eq!(apps[0].state, State::NoLiveNode);
         assert_eq!(status_exit(&apps), 3);
+    }
+
+    /// The check before nodes of 0.11 start (ADR 0045, section 6, as
+    /// built): every app's markers, dormant apps included (state, or a
+    /// deploy folder, and no registered node); from a `wasmkeep` of 0.11
+    /// the exit code is 1 while one would be refused, 0 once each is
+    /// cleaned, empty or deleted. An earlier `wasmkeep` prints the same and
+    /// exits as before.
+    #[tokio::test]
+    async fn status_shows_each_apps_markers_and_fails_from_0_11_until_cleaned() {
+        let b = bucket();
+        let ten = v(0, 10);
+        let eleven = v(0, 11);
+        let raw = async |key: &str, body: &[u8]| b.put_body(key, body.to_vec()).await.unwrap();
+        let floor_at = |m: Minor| wasmkeep_cluster::app_format::floor::encode(m);
+        // A served app with a marker left.
+        put(&b, "acme/shop", "a", "0.10.1", "live").await;
+        raw("formats/acme/shop/floor", &floor_at(ten)).await;
+        raw("state/acme/shop/leases/c/a", b"wasmkeep-lease 2\n3\n").await;
+        // A dormant app, cleaned.
+        raw("formats/acme/blog/floor", &floor_at(ten)).await;
+        raw("state/acme/blog/owners/c/x", b"wasmkeep-owner 1\n- -\n4\n").await;
+        raw("state/acme/blog/generation-floor", &gf::EMPTY.encode()).await;
+        // Deployed, never served: nothing under its state.
+        raw("formats/acme/new/floor", &floor_at(ten)).await;
+        raw("apps/acme/new/current", b"0123456789abcdef 4\n").await;
+        // Deleted before the upgrade to 0.10 was finalized.
+        raw("formats/acme/gone/floor", &floor_at(v(0, 9))).await;
+        raw("apps/acme/gone/deleted", b"x").await;
+        // Dormant, with state, below the floor 0.10.
+        raw("state/acme/stale/owners/c/x", b"wasmkeep-owner 1\n- -\n2\n").await;
+        let statuses = upgrade::read_statuses(&b, None, crate::status::now_ms(), horizon_ms())
+            .await
+            .unwrap();
+        assert_eq!(statuses.len(), 1, "only acme/shop has a node");
+        let markers = read_markers(&b, None, &statuses).await.unwrap();
+        let states: Vec<(&str, &str)> = markers
+            .iter()
+            .map(|m| (m.app.as_str(), m.state()))
+            .collect();
+        assert_eq!(
+            states,
+            [
+                ("acme/blog", "cleaned"),
+                ("acme/gone", "deleted"),
+                ("acme/new", "empty"),
+                ("acme/shop", "not cleaned"),
+                ("acme/stale", "not cleaned"),
+            ]
+        );
+        assert_eq!(
+            markers_exit(&markers, ten),
+            0,
+            "a 0.10 wasmkeep exits as before"
+        );
+        assert_eq!(markers_exit(&markers, eleven), 1);
+        let text = markers_text("s3://b", &markers, eleven);
+        assert!(
+            text.contains(
+                "per-actor markers may be left, and nodes of 0.11 refuse the app: run `wasmkeep \
+                 cluster markers clean --bucket s3://b --app acme/shop --yes`"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains("the upgrade floor is 0.8: finish the upgrade to 0.10"),
+            "{text}"
+        );
+        assert!(
+            text.contains("2 of 5 apps would be refused by a node of 0.11: clean them"),
+            "{text}"
+        );
+        let json = markers_json("s3://b", &markers);
+        assert_eq!(json[0]["ready"], true);
+        assert_eq!(json[0]["generation_floor"], 0);
+        assert_eq!(json[3]["state"], "not cleaned");
+        // One app named: only it.
+        let one = read_markers(&b, Some("acme/blog"), &[]).await.unwrap();
+        assert_eq!(one.len(), 1);
+        assert_eq!(markers_exit(&one, eleven), 0);
+        // Cleaned (as `cluster markers clean` leaves them): exit 0.
+        for app in ["shop", "stale"] {
+            raw(
+                &format!("state/acme/{app}/generation-floor"),
+                &gf::EMPTY.encode(),
+            )
+            .await;
+        }
+        let markers = read_markers(&b, None, &statuses).await.unwrap();
+        assert_eq!(markers_exit(&markers, eleven), 0);
+        assert!(!markers_text("s3://b", &markers, eleven).contains("would be refused"));
+        // An unreadable generation floor is never ready.
+        raw("state/acme/blog/generation-floor", b"junk").await;
+        let markers = read_markers(&b, Some("acme/blog"), &[]).await.unwrap();
+        assert_eq!(markers[0].state(), "unreadable");
+        assert_eq!(markers_exit(&markers, eleven), 1);
     }
 }
