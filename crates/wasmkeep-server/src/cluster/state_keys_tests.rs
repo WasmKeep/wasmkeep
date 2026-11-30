@@ -29,7 +29,7 @@ fn actor(name: &str) -> ActorAddress {
 }
 
 #[tokio::test]
-async fn owner_and_lease_keys_are_relative_to_the_prefix() {
+async fn owner_keys_are_relative_to_the_prefix() {
     for prefix in ["", "p", "p/"] {
         let c = node_on(prefix);
         assert_eq!(
@@ -43,18 +43,6 @@ async fn owner_and_lease_keys_are_relative_to_the_prefix() {
         assert_eq!(
             c.owner_key(&actor(&long())),
             format!("state/acme/blog/owners/chat/{}", long_encoded())
-        );
-        assert_eq!(
-            c.lease_key(&actor(PLAIN)),
-            "state/acme/blog/leases/chat/room-1"
-        );
-        assert_eq!(
-            c.lease_key(&actor(ESCAPED)),
-            "state/acme/blog/leases/chat/%52oom%201%20%C3%A9"
-        );
-        assert_eq!(
-            c.lease_key(&actor(&long())),
-            format!("state/acme/blog/leases/chat/{}", long_encoded())
         );
     }
 }

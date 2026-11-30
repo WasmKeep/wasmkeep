@@ -1114,75 +1114,39 @@ impl Cluster {
     }
 
     /// The first generation of an actor's first ownership record: above
-    /// the generation of its per-actor lease from before ADR 0020, above
-    /// every generation its keys carry and, once the app's upgrade floor
-    /// is 0.10, above the app's generation floor (ADR 0045, section 2), so
-    /// no hold reuses one. Below that floor the old lease is replaced by a
-    /// marker an old binary never takes over, as before; at it nothing is
-    /// written. One still live refuses the acquisition (section 6).
+    /// every generation its keys carry and above the app's generation
+    /// floor (ADR 0045, section 2, as built in 0.11), so no hold reuses
+    /// one. Two requests, the listing of its keys and the floor's GET;
+    /// nothing is written, and no per-actor marker under `leases/` is read.
+    /// On a node of 0.11 or later, a floor that does not say `markers
+    /// none` gives no seed (fail closed): a marker left under the app may
+    /// carry a generation nothing else does, until `wasmkeep cluster
+    /// markers clean` folds it. A build that reports an earlier version
+    /// (this tree before its version is raised, in tests) seeds from the
+    /// keys and the floor whatever it says.
     async fn seed_generation(&self, address: &ActorAddress) -> Result<u64, AcquireError> {
-        use std::sync::atomic::Ordering;
-        use wasmkeep_cluster::generation_floor;
+        use wasmkeep_cluster::generation_floor::{self, SeedError};
         let keys = crate::replica::highest_generation_in_bucket(self, address)
             .await
             .map_err(|_| AcquireError::Unavailable)?;
         let floor_key = generation_floor::key(&self.root);
-        let seeded = generation_floor::seed(
-            &self.control_keys,
-            &SystemClock,
-            &self.lease_config,
-            &self.lease_key(address),
-            &floor_key,
-            keys,
-            self.markers_none.load(Ordering::Relaxed),
-            async || self.floor_at(generation_floor::SINCE).await,
-        )
-        .await;
-        if seeded == Err(AcquireError::Corrupt) {
-            tracing::warn!(
-                key = %self.lease_key(address),
-                floor = %floor_key,
-                "an actor's marker or the app's generation floor is unreadable: its first \
-                 ownership record is not written"
-            );
-        }
-        let seeded = seeded?;
-        if seeded.markers_none {
-            self.markers_none.store(true, Ordering::Relaxed);
-        }
-        seeded.seed.checked_add(1).ok_or(AcquireError::Corrupt)
-    }
-
-    /// After an announcement in `control/changed` (ADR 0045, section 4:
-    /// `cluster markers clean` makes one once it wrote `markers none`):
-    /// a node that has not read `markers none` and knows the app's upgrade
-    /// floor at 0.10 reads the generation floor, within one heartbeat read
-    /// attempt as the control task's other reads, so its next creations
-    /// skip the marker's read at once. Only a read
-    /// of the generation floor sets it, as at a creation: the announcement
-    /// is a hint, and any writer's announcement leads here. Below the
-    /// floor, or already learned, nothing is read. A read that fails or
-    /// is unreadable changes nothing: the next creation reads it anyway.
-    pub(crate) async fn learn_markers_none(&self) {
-        use std::sync::atomic::Ordering;
-        use wasmkeep_cluster::generation_floor::{self, Markers};
-        if self.markers_none.load(Ordering::Relaxed)
-            || !self.knows_floor_at(generation_floor::SINCE)
-        {
-            return;
-        }
-        let floor_key = generation_floor::key(&self.root);
-        let read = tokio::time::timeout(
-            self.heartbeat_read_attempt,
-            generation_floor::read(&self.control_keys, &floor_key),
-        )
-        .await;
-        if let Ok(Ok((floor, _))) = read
-            && floor.markers == Markers::None
-        {
-            self.markers_none.store(true, Ordering::Relaxed);
-            tracing::debug!(floor = %floor_key, "the generation floor says `markers none`: marker reads skipped from now on");
-        }
+        let required = self
+            .own_minor
+            .as_ref()
+            .is_ok_and(|this| *this >= generation_floor::NONE_REQUIRED_SINCE);
+        let seed =
+            match generation_floor::seed(&self.control_keys, &floor_key, keys, required).await {
+                Ok(seed) => seed,
+                Err(SeedError::Unavailable(_)) => return Err(AcquireError::Unavailable),
+                Err(e) => {
+                    tracing::warn!(
+                        actor = %address,
+                        "{e}: its first ownership record is not written"
+                    );
+                    return Err(AcquireError::Corrupt);
+                }
+            };
+        seed.checked_add(1).ok_or(AcquireError::Corrupt)
     }
 
     /// [`wasmkeep_cluster::holds::retry`], bounded by an attempt timeout (no

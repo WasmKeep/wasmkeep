@@ -483,14 +483,6 @@ pub(crate) struct Cluster {
     /// the create showed an older node of the app: why this node must
     /// not start (ADR 0043, section 3).
     born_late: std::sync::Mutex<Option<String>>,
-    /// The highest upgrade floor this node has read (ADR 0045, section 2):
-    /// set only from a read, and only upward. A first acquisition reads
-    /// the floor again while this is below the generation floor's
-    /// version and this node's own version is not.
-    known_floor: std::sync::Mutex<Option<wasmkeep_cluster::app_format::floor::Minor>>,
-    /// This node read `markers none` in the app's generation floor: no
-    /// per-actor marker is left, and a first acquisition skips its read.
-    markers_none: std::sync::atomic::AtomicBool,
     /// How long after its due time an alarm counts as abandoned: a lease
     /// period plus grace, by which its owner fired it or lost the actor.
     pub(crate) alarm_overdue: Duration,
@@ -1003,8 +995,6 @@ impl Cluster {
                 .clone()
                 .unwrap_or_else(|| crate::VERSION.to_owned()),
             born_late: std::sync::Mutex::new(None),
-            known_floor: std::sync::Mutex::new(None),
-            markers_none: std::sync::atomic::AtomicBool::new(false),
             alarm_overdue: Duration::from_millis(
                 config
                     .lease
@@ -1762,6 +1752,12 @@ impl Cluster {
             Identity::Refused(_) => return Some("the bucket does not enforce conditional writes"),
             Identity::BelowFloor(_) => {
                 return Some("the app's upgrade floor is above this node's version, or unreadable");
+            }
+            Identity::MarkersLeft(_) => {
+                return Some(
+                    "the app's generation floor does not say `markers none`: run `wasmkeep \
+                     cluster markers clean`",
+                );
             }
             Identity::VersionSkew(_) => {
                 return Some(
@@ -2576,22 +2572,6 @@ impl Cluster {
     /// Key prefix in the bucket, ending in `/` (or empty).
     pub(crate) fn store_prefix(&self) -> &str {
         self.root.prefix()
-    }
-
-    /// An actor's per-actor lease from before ADR 0020, replaced by a
-    /// marker at its first acquisition under node leases (its generation
-    /// seeds the first ownership record). The name is encoded like the
-    /// database file name, so any actor name is a safe key.
-    pub(crate) fn lease_key(&self, address: &ActorAddress) -> String {
-        self.assert_mine(address);
-        self.root.key(
-            Family::Leases,
-            &format!(
-                "{}/{}",
-                address.class(),
-                wasmkeep_storage::encode_segment(address.name())
-            ),
-        )
     }
 
     /// The folder of `address`'s history in the bucket (ADR 0007), with
