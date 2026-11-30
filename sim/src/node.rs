@@ -853,7 +853,9 @@ impl<B: Bucket, C: Clock + Copy> LeaseTask<B, C> {
                 .flatten()
                 .and_then(|(body, _)| NodeLeaseObject::decode(&body));
             if let Some(o) = &seen {
-                self.owners.reads().observe(&peer, o, &cfg);
+                self.owners
+                    .reads()
+                    .observe_at(&peer, o, Some(self.clock.now_ms()), &cfg);
             }
             match seen.filter(|o| o.state == NodeState::Live) {
                 Some(o) => {

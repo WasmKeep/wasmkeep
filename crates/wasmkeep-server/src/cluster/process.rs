@@ -425,13 +425,14 @@ impl Transport {
         // only move forward.
         let observe = |id: &str, n: &NodeInfo| {
             if let Some(state) = n.lease {
-                self.lease_reads.observe(
+                self.lease_reads.observe_at(
                     id,
                     &wasmkeep_cluster::node_lease::NodeLeaseObject {
                         state,
                         instance: n.instance.clone(),
                         written_at_ms: n.written_at_ms,
                     },
+                    Some(now),
                     lease,
                 );
             }
