@@ -224,7 +224,14 @@ run with nodes live. Per marker:
   live by the old rules stops the command, naming it.
 
 When a listing after the deletes shows `leases/` empty, the command
-writes `markers none`. From then on nodes skip the marker's GET.
+writes `markers none`. From then on nodes skip the marker's GET. It
+then rewrites `control/changed` (ADR 0014; added in `0.10.1`): a node
+that has not read `markers none` and knows the upgrade floor at `0.10`
+reads the generation floor when that object changes, within a heartbeat
+period, instead of at its next creations, which in `0.10.0` each still
+read a marker until one of them had read the floor. Only that read sets
+it, as at a creation: the change is a hint any writer may give, and a
+node that misses it learns `none` at its next creation as before.
 Without `--yes` it prints the counts and writes nothing. It is
 idempotent and may be interrupted at any point: every step leaves the
 rule of the Context true.

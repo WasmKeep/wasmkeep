@@ -352,6 +352,17 @@ impl Cluster {
         }
     }
 
+    /// Whether the upgrade floor this node knows (read before, never read
+    /// here) is at `since` or above, and this node's own version too.
+    pub(super) fn knows_floor_at(&self, since: wasmkeep_cluster::app_format::floor::Minor) -> bool {
+        self.own_minor.as_ref().is_ok_and(|this| *this >= since)
+            && self
+                .known_floor
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .is_some_and(|k| k >= since)
+    }
+
     /// Notes a floor read: the one this node knows only rises.
     fn floor_read(&self, found: Option<wasmkeep_cluster::app_format::floor::Minor>) {
         let mut known = self.known_floor.lock().unwrap_or_else(|p| p.into_inner());

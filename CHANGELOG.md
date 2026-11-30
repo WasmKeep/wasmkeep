@@ -28,6 +28,13 @@ The text under a version's heading is its GitHub release text
   start; every later one was refused with the way down through 0.9,
   although `finalize` with 0.10 records the floor with that node live.
   The refusal now names it, and the nodes of this version that serve.
+- **Nodes stop reading per-actor markers as soon as `wasmkeep cluster
+  markers clean` ends** (#359, ADR 0045, section 4). The command now
+  rewrites `control/changed` after writing `markers none`, and a node of
+  a finalized app reads the generation floor at that change instead of
+  at its next creations, which each still read a marker (not found)
+  until one of them had read the floor. No safety change: only a read of
+  the generation floor makes a node skip the marker.
 
 ## 0.10.0 (2026-11-30)
 

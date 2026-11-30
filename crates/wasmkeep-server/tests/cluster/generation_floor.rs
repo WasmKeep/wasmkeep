@@ -314,6 +314,81 @@ async fn a_node_serving_through_the_finalize_stops_writing_markers() {
     assert_eq!(generation, 42, "every first record after a restore floor");
 }
 
+/// ADR 0045, section 4, issue #359: the end of `cluster markers clean` is
+/// announced in `control/changed`, and a node of a finalized app that has
+/// not read `markers none` reads the generation floor at that change, so
+/// its very next creation skips the marker's read. Before, the first
+/// creations after the clean on each node still read markers (all not
+/// found) until one of them read the floor.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_learns_the_end_of_the_marker_clean_when_it_is_announced() {
+    let shared: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let log = Arc::new(Counted::default());
+    let counting: Arc<dyn ObjectStore> = Arc::new(Counting {
+        inner: Arc::clone(&shared),
+        log: Arc::clone(&log),
+    });
+    // A finalized app.
+    shared
+        .put(
+            &"formats/default/default/floor".into(),
+            floor::encode(gf::SINCE).into(),
+        )
+        .await
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let a = node_configured(
+        "a",
+        dir.path(),
+        &counting,
+        Duration::from_secs(30),
+        &["t"],
+        test_actor_wasm(),
+        Duration::from_secs(30),
+        "",
+        |config| config.cluster.as_mut().unwrap().version = Some("0.10.0".into()),
+    )
+    .await;
+    a.service.node_id_checked().await.unwrap();
+    settle().await;
+    let r = send(a.addr, "POST", "/actor/t/first/durable", "").await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    log.take();
+
+    // The clean, with nodes live: nothing to delete, so `markers none`.
+    let bucket = ObjectStoreBucket::new(Arc::clone(&shared), "");
+    let root = StateRoot::new("", "default", "default");
+    let plan = gf::plan_clean(&bucket, &root, &Now, &LeaseConfig::default_safe())
+        .await
+        .unwrap();
+    let done = gf::clean(&bucket, &root, &plan).await.unwrap();
+    assert_eq!(done.floor.markers, Markers::None);
+    // As the command does once it wrote `markers none`.
+    wasmkeep_cluster::control::announce(&bucket, "markers clean 1")
+        .await
+        .unwrap();
+    // The node reads the generation floor at the change: within a few
+    // heartbeat periods (one read of `control/changed` each).
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let seen = log.take();
+        if seen.iter().any(|r| r == "GET generation-floor") {
+            assert_eq!(seen, ["GET generation-floor"], "the floor alone");
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the node never read the generation floor after the announcement"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // The next creation already skips the marker's read.
+    let r = send(a.addr, "POST", "/actor/t/next/durable", "").await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(log.take(), ["GET generation-floor"]);
+}
+
 /// ADR 0045, section 1: an unreadable generation floor fails the first
 /// acquisition that needs it, and nothing is written; once rewritten, the
 /// actor is acquired.

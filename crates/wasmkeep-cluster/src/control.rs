@@ -520,6 +520,18 @@ impl ControlWatch {
         }
     }
 
+    /// Whether this period's read of [`CHANGED`] differs from the one the
+    /// last successful listing went with: a writer announced something
+    /// since. `false` before any listing, after a read that failed on
+    /// either side, and on a fallback listing alone. Call it before
+    /// [`Self::listed`].
+    pub fn changed(&self, marker: Result<Option<&[u8]>, ()>) -> bool {
+        match (&self.listed_with, marker) {
+            (Listed::Marker(then), Ok(now)) => then.as_deref() != now,
+            _ => false,
+        }
+    }
+
     /// A listing succeeded after this period's read of [`CHANGED`]
     /// (`None`: that read failed).
     pub fn listed(&mut self, marker: Option<Option<Vec<u8>>>) {
@@ -1044,6 +1056,28 @@ mod tests {
         // Listed after a failed read: the next good read lists again.
         w.listed(None);
         assert!(w.should_list(Ok(Some(b"2\n"))));
+    }
+
+    /// `changed` says a writer announced something since the last
+    /// listing: never before the first listing, on a failed read, or on
+    /// the fallback alone.
+    #[test]
+    fn the_watch_tells_a_change_from_a_fallback() {
+        let mut w = ControlWatch::new();
+        assert!(!w.changed(Ok(Some(b"1\n"))), "no listing yet");
+        assert!(w.should_list(Ok(Some(b"1\n"))));
+        w.listed(Some(Some(b"1\n".to_vec())));
+        assert!(!w.changed(Ok(Some(b"1\n"))));
+        assert!(!w.changed(Err(())));
+        assert!(w.changed(Ok(Some(b"2\n"))));
+        assert!(w.changed(Ok(None)), "deleted is a change too");
+        for _ in 1..LISTING_FALLBACK_EVERY {
+            assert!(!w.should_list(Ok(Some(b"1\n"))));
+        }
+        assert!(w.should_list(Ok(Some(b"1\n"))), "the fallback lists");
+        assert!(!w.changed(Ok(Some(b"1\n"))), "but nothing changed");
+        w.listed(None);
+        assert!(!w.changed(Ok(Some(b"1\n"))), "after a failed read");
     }
 
     #[test]
