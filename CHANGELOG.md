@@ -31,30 +31,41 @@ The text under a version's heading is its GitHub release text
   judging read, a heartbeat round, a listing), not by whichever body the
   read at that moment returned; and after such an unpin, a created fence
   dated before the node's live body held is refused. A body of a process
-  the reader saw succeeded is never kept for that, as it is never
-  unpinned. This narrows, for processes of this version, the limit
-  0.10.0 documents for a created fence deleted before its date under
-  stale reads (outside the supported bucket contract): two owners now
-  need a reader that reads only stale bodies of the node for a whole
-  continuous run of behind reads (or two, after an unpin), with no
-  current read of it. On simulation seed 62397, with the window counted
-  across gaps, the rule before gives two owners and this one holds (with
-  0.10.1's continuous run that seed already holds). Process-local, no
-  format change; nodes of 0.10.1 and before keep the limit.
+  the reader saw succeeded, or of a node's process dated beyond the
+  reader's clock plus twice the skew, is never kept for that. This
+  narrows, for processes of this version, the limit 0.10.0 documents for
+  a created fence deleted before its date under stale reads (outside the
+  supported bucket contract): a stale created fence read when the window
+  opens that is already past its date plus ttl plus grace no longer frees
+  the node's records while the node's live bodies were read meanwhile.
+  Still open, as in 0.10.1: a stale read of an earlier deleted fence still
+  dated ahead can become the body held, and once its date plus ttl plus
+  grace has passed it frees the node's records unless a current body of
+  the node dated at least twice the skew after that fence was read first
+  (about 13 s at the defaults); and a reader that reads only stale bodies
+  of the node for a whole continuous run. On simulation seed 62397, with
+  the window counted across gaps, the rule before gives two owners and
+  this one holds (with 0.10.1's continuous run that seed already holds).
+  Process-local, no format change; nodes of 0.10.1 and before keep the
+  limit.
 - **`cluster fence` and `app delete` give a fence's create up by the wall
   clock too**: the bound also ends once this machine's clock passes it, so
   a process resumed from a suspend past the fence's date gives the create
   up within 100 ms of the resume. A retry the client sends in those
   100 ms still goes out, and a request already sent before the suspend is
   not recalled.
-- **`cluster fence` warns about a clock behind the bucket's** after a
-  create it confirmed, when the fence's last-modified time is more than
-  the skew after the clock that dated it. The figure is an upper bound
-  ("up to X s behind, or the create took that long"). A clock behind by X
-  dates the fence X less ahead of its landing until it is moved to the
-  bucket's time, which happens only past 38 s at the defaults. A create
-  given up on, and `app delete`, are not checked; ADR 0020 documents
-  both.
+- **`cluster fence`'s warning about a clock behind the bucket's says what
+  happened.** It fires as before, after a create it confirmed, when the
+  fence's last-modified time is more than the skew after the clock that
+  dated it. The figure is now given as an upper bound ("up to X s behind,
+  or the create took that long"), the text says whether the fence was
+  moved to the bucket's time, already had a later date, or may be dated
+  up to X s less ahead than intended (a clock behind by X dates it X less
+  ahead of its landing; it is moved only past 38 s at the defaults), and
+  if moving it fails the command fails with the warning kept in its
+  error. Before, it said the fence was dated no earlier than the bucket's
+  time even when it was not moved. A create given up on, and `app
+  delete`, are not checked; ADR 0020 documents both.
 
 ## 0.10.1 (2026-11-30)
 

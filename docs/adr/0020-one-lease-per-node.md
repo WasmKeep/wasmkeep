@@ -2823,16 +2823,27 @@ uses a strict order (`refused_against`):
 - A body held from current reads alone keeps `older_than`, so a fence
   that an older command dated within the window before a body is judged
   at once, as before. The strict order only refuses more; where the fence
-  is in fact the newer, the cost is one more unpin window.
+  is in fact the newer, the cost is one more unpin window, that is, one
+  more continuous run of behind reads with no read returning the held body
+  (or one not refused against it).
+- A created fence dated after the named body held is newer by the order of
+  bodies, so it becomes the held body and ends the strict order, even when
+  it is a stale read of a fence deleted since. The strict order covers only
+  fences dated before the named body held.
 
-Why it is safe, as an argument: what is judged is still only the body a
-read just returned, never the body kept. At the unpin, the rule before
-judged the body read whatever it was; the rule now judges it only when it
-is not refused against the body kept, the newest older body (in the
-strict order) the process was served since its newest held. So it judges
-a subset of what the rule before judged, and afterwards it compares reads
-against a body never older than the one the rule before would have held.
-This argument needs the order to be consistent. Before 0.10.1 it was not
+Why it is safe at the unpin, as an argument: what is judged is still only
+the body a read just returned, never the body kept. At the unpin, the rule
+before judged the body read whatever it was; the rule now judges it only
+when it is not refused against the body kept, the newest older body (in
+the strict order) the process was served since its newest held. So at
+that read it judges a subset of what the rule before judged, and the body
+it then holds is never older than the one the rule before would have
+held. That is one step, not an induction: after the unpin the two rules
+hold different bodies and record different things as replaced, displaced
+and superseded, so nothing here says that every later judgement is a
+subset of the rule before's. The decisions in "With the rules of 0.10.1"
+below are what keeps the later steps in line with 0.10.1's records. The
+step needs the order to be consistent. Before 0.10.1 it was not
 quite: of two bodies of one instance, an ended body was newer than any
 live one whatever their dates. Since the amendment of 2026-11-30 (3) the
 same instance is ordered by date, ties by state, so that exception is
@@ -2845,8 +2856,9 @@ that is refused against the one kept waits another window.
 
 ### With the rules of 0.10.1
 
-Where the two rules meet, each choice below takes the side that refuses
-more:
+Where the two rules meet, the choices below. Each keeps what 0.10.1
+refuses, except where it says it falls back to the body read, which is
+what 0.10.1 does at every unpin:
 
 - **What confirms.** For this rule, the held body is confirmed by any read
   not refused against it: the read that also ends the run of behind reads,
@@ -2867,10 +2879,30 @@ more:
   guard; the second depends on the reader's wall clock, which has moved
   since the body was kept. A body kept that fails either is dropped, and
   the unpin goes onto the body just read, which passed both, as in 0.10.1.
+  The body just read is then judged against the body unpinned onto. If it
+  is refused and is now a body of what this unpin displaced, dated beyond
+  the reader's clock plus twice the skew, it is behind, it is not kept and
+  it starts no run, as 0.10.1 holds such a body back; otherwise it starts
+  a run of its own and is kept, if it may be (next item).
+- **Bodies dated ahead are never kept.** A body of a named instance dated
+  beyond the reader's clock plus twice the skew (a clock that ran ahead)
+  is never kept to unpin onto, nor unpinned onto at the unpin on the clock
+  of then: the unpin goes onto the body read instead, as in 0.10.1, which
+  displaces the instance held. Kept, such a body of the instance held
+  would be unpinned onto with nothing displaced, and the instance's later
+  stale bodies, dated further ahead, would take the entry back at once.
+  Created fences are dated ahead on purpose and are not affected.
 - **Pending and displaced bodies.** A body replaced and not yet
   superseded is ordered by date like any body, so it can be kept and
   unpinned onto, as 0.10.1 unpins onto it when read. The unpin records
-  what it displaced as 0.10.1 does, whichever body it goes onto.
+  what it displaced as 0.10.1 does, whichever body it goes onto. The body
+  read at the unpin, if of another instance than the body unpinned onto
+  (or a created fence, the body unpinned onto being named), is recorded as
+  pending too, as if it had been held and then replaced: 0.10.1 would have
+  held it, and the instance unpinned onto, once read writing again after
+  it, supersedes it. Without this, that instance's later end, dated after
+  the body unpinned onto, could become the held body by date and free its
+  records.
 - **The strict order and superseded fences.** 0.10.1 makes a created fence
   superseded once the instance that replaced it is read writing again,
   dated after the fence. The strict order refuses, after an unpin, any
@@ -2887,9 +2919,25 @@ more:
   continuous run, no unpin happens on its known seed. Its pair,
   `ReadFault::RunAcrossGap`, counts the window across gaps with every
   other rule kept, so the unpin rule is what the pair tests.
+  `ReadFault::UnpinOntoReadInRun` is the rule of 0.10.1 exactly (the unpin
+  onto the body read, no strict order, the continuous run kept), for a
+  directed test.
 
 What it narrows, not closes:
 
+- The rule covers a stale created fence read at the unpin that is
+  already past its date plus ttl plus grace (one that would free at once):
+  the node's live body read meanwhile is unpinned onto instead. It does
+  not cover a stale created fence still before that, dated ahead. Take an
+  earlier fence F0 of the node, deleted before its date and dated 40 s
+  ahead: a stale read of it, even by a heartbeat round, outranks the
+  node's current bodies (they are dated less than twice the skew after
+  it), so it is kept and unpinned onto, or held by the order of bodies.
+  Once F0's date plus ttl plus grace has passed, one stale read of F0 is
+  judged and frees the node's records, unless a current body of the node
+  dated at or after F0's date plus twice the skew was read before then
+  (about 13 s at the defaults). No further run is needed once F0 is held.
+  0.10.1 has the same exposure.
 - A reader that reads nothing of the node but stale bodies for a whole
   continuous run: after the fence it holds was deleted (no heartbeat
   round, listing or judging read returning a current body), the stale
@@ -2934,11 +2982,12 @@ moves a fence it created to the bucket's time when that is later
 less a second and the skew (38 s at the defaults); below that the date
 stays.
 
-`cluster fence` already reads the fence's last-modified time after a
-confirmed create, and now warns whenever that time is more than the skew
-after the clock read that dated the fence (`operator_clock_behind_ms`).
-The figure it gives, that time plus its second of resolution less the
-clock read, is an upper bound: it also counts the time the create took
+`cluster fence` already read the fence's last-modified time after a
+confirmed create, and already warned when that time was more than the
+skew after the clock read that dated the fence; the threshold is
+unchanged (`operator_clock_behind_ms` now computes it). What changed is
+the warning. The figure it gives, that time plus its second of
+resolution less the clock read, is an upper bound: it also counts the time the create took
 to land, so a slow create warns too, and the warning says "up to X s
 behind, or the create took that long". It says, from the result of the
 raise, whether the fence was moved to the bucket's time, already had a
@@ -2974,6 +3023,23 @@ Not detected, and documented only:
   - `a_superseded_body_is_never_kept_to_unpin_onto`: i1, superseded, read
     mid-window with an end dated after i2's older bodies; the unpin goes
     onto i2's newest older body read, and i1's end stays behind.
+  - `the_body_read_at_an_unpin_is_recorded_as_replaced`: a created fence
+    held, p's body read by a heartbeat round, q's older bodies judged
+    through the window; the unpin goes onto p, p is read writing again,
+    and q's end dated after p's body stays behind and frees nothing.
+  - `a_body_dated_ahead_is_never_unpinned_onto`: x held on a clock far
+    ahead, a stale earlier body of x read by a heartbeat round; the unpin
+    goes onto y's body read and displaces x, so x's newest body read stale
+    stays behind.
+  - `a_displaced_body_read_at_the_unpin_starts_no_run`: the reader's clock
+    reads earlier than when it kept a created fence; the unpin goes onto
+    that fence and displaces k, and k's body read then, dated ahead of the
+    clock, is behind and starts no run.
+  - `the_unpin_rule_over_the_rule_of_0_10_1`: a created fence held, the
+    node's current bodies judged behind, a stale earlier fence read when
+    the window opens. With `ReadFault::UnpinOntoReadInRun` (0.10.1) the
+    stale fence is unpinned onto and frees the record; with the rule the
+    node's newest body read is, and the stale fence stays behind.
   - `a_body_dated_ahead_holds_the_newest_for_a_window_only`: after the
     time passed to the table goes back, the newest older body read before
     is kept and unpinned onto.
@@ -2990,8 +3056,10 @@ Not detected, and documented only:
   older created fence. With `StaleRunAcrossGap` (the rule, the same
   window) the run holds, and the same fence of the same node is replaced
   by a named body, never by an older created fence. With the correct
-  rules the run holds and no created fence is replaced by an older one.
-  The seed keeps running first in
+  rules the run holds and that fence is never unpinned (the continuous
+  run keeps it held). Should 62397 stop showing the mechanism, the test
+  takes the first seed below `WASMKEEP_SIM_SEEDS` that does. The seed
+  keeps running first in
   `stale_lease_reads_with_a_hot_operator_never_free_a_held_record`.
 - The peers' reads: `StalePeersHotOperator` (amendment of 2026-11-29)
   serves the heartbeat rounds, fence watch and start check stale too, and
