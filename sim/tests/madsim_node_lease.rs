@@ -204,6 +204,9 @@ enum Variant {
     /// absent that long, then written again by a new process of its id,
     /// has the predecessor's bodies judged as first reads.
     StaleGoneDropped,
+    /// Stale reads with the unpin window free to make a body of an
+    /// instance already succeeded the newest (the rule before).
+    StaleUnpinsSuperseded,
     /// The hot operator's stale reads, with its created fences dated by
     /// its clock when sent, not ahead (the rule before ADR 0020's
     /// amendment of 2026-11-28): a create that lands late, over a later
@@ -253,6 +256,7 @@ impl Variant {
                 | Self::StaleAbsentKeepsWindow
                 | Self::StaleFenceDatedNow
                 | Self::StaleGoneDropped
+                | Self::StaleUnpinsSuperseded
         )
     }
 
@@ -290,6 +294,7 @@ impl Variant {
             Self::StaleFenceByDate => ReadFault::FenceByDate,
             Self::StaleAbsentKeepsWindow => ReadFault::AbsentKeepsWindow,
             Self::StaleGoneDropped => ReadFault::GoneDropped,
+            Self::StaleUnpinsSuperseded => ReadFault::UnpinsSuperseded,
             _ => ReadFault::None,
         }
     }
@@ -1834,6 +1839,31 @@ fn a_gone_lease_dropped_from_the_newest_reads_is_caught() {
 
 /// A seed where [`Variant::StaleGoneDropped`] gives two owners.
 const KNOWN_GONE_DROPPED: u64 = 10_077;
+
+/// The unpin window making a superseded instance's body the newest is
+/// caught, under the plain stale reads: on seed 10239 n3 holds n1's
+/// `live` body of ada08410 and is served 2a04571f's old `fenced` body
+/// (an instance it saw succeeded) three times; it reads n1 no more for
+/// longer than ttl plus grace (its own renewals timing out); n1 restarts
+/// and acquires; the next judging read is served that `fenced` body
+/// again, the window has run, it is unpinned, judged as read, and frees
+/// the record. Known seed first, as above.
+#[test]
+fn an_unpinned_superseded_body_is_caught() {
+    let caught = first_caught(Variant::StaleUnpinsSuperseded, &[KNOWN_UNPINS_SUPERSEDED]);
+    eprintln!("unpinned superseded body: caught by seed {caught:?}");
+    assert!(
+        caught.is_some(),
+        "an unpinned superseded body was never caught"
+    );
+    assert!(
+        !caught_by(KNOWN_UNPINS_SUPERSEDED, Variant::StaleReads),
+        "seed {KNOWN_UNPINS_SUPERSEDED} fails with the correct rules too"
+    );
+}
+
+/// A seed where [`Variant::StaleUnpinsSuperseded`] gives two owners.
+const KNOWN_UNPINS_SUPERSEDED: u64 = 10_239;
 
 /// Whether `seed` under `variant` gives two owners or one generation for
 /// two holds.
