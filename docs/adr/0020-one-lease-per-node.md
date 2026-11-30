@@ -2948,6 +2948,13 @@ What it narrows, not closes:
 - A replica serving the held body itself (a stale read equal to it)
   confirms it and forgets the body kept, a limit kept; the next unpin needs a new
   continuous run, and the limit above applies to it.
+- A current created fence dated before the named body held (a 0.9 CLI,
+  or an operator's clock behind by more than the skew), read at the unpin
+  and refused by the strict order, is recorded as pending like any body
+  read there. A stale but still current live body of the node read after
+  it then supersedes it, and that reader holds the fence behind for the
+  rest of its life: the node's records are not freed by that reader. A
+  liveness limit only; in 0.10.1 such a fence was never superseded.
 - Nodes of 0.10.1 and before keep the limit as described in the
   amendment of 2026-11-28, narrowed by the continuous run.
 
