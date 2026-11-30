@@ -486,6 +486,9 @@ pub struct ControlWatch {
     listed_with: Listed,
     /// Periods since the last successful listing.
     since_listing: u32,
+    /// The last good read of [`CHANGED`] (`None`: none yet), for
+    /// [`Self::announced`]: kept whether or not a listing followed.
+    noticed: Option<Option<Vec<u8>>>,
 }
 
 /// [`ControlWatch::listed_with`].
@@ -518,6 +521,21 @@ impl ControlWatch {
             (Listed::Unread, Ok(_)) => true,
             (Listed::Marker(then), Ok(now)) => fallback || then.as_deref() != now,
         }
+    }
+
+    /// Whether this period's read of [`CHANGED`] shows an announcement not
+    /// seen before: a body other than the last good read's. Each body
+    /// answers `true` once, whether or not the listing it leads to
+    /// succeeds, so what a caller does on an announcement is done once per
+    /// announcement, while failed listings are retried every period.
+    /// `false` at the first good read (nothing to compare it with), on a
+    /// failed read, and on the fallback listing alone.
+    pub fn announced(&mut self, marker: Result<Option<&[u8]>, ()>) -> bool {
+        let Ok(now) = marker else {
+            return false;
+        };
+        let was = self.noticed.replace(now.map(<[u8]>::to_vec));
+        was.is_some_and(|then| then.as_deref() != now)
     }
 
     /// A listing succeeded after this period's read of [`CHANGED`]
@@ -1044,6 +1062,36 @@ mod tests {
         // Listed after a failed read: the next good read lists again.
         w.listed(None);
         assert!(w.should_list(Ok(Some(b"2\n"))));
+    }
+
+    /// `announced` is true once per body of `control/changed`: not at the
+    /// first read, not on a failed read or on the fallback alone, and not
+    /// again while listings keep failing with the body unchanged (#359
+    /// review: the action it triggers is bounded per announcement).
+    #[test]
+    fn the_watch_tells_each_announcement_once() {
+        let mut w = ControlWatch::new();
+        assert!(!w.announced(Ok(Some(b"1\n"))), "nothing to compare with");
+        assert!(w.should_list(Ok(Some(b"1\n"))));
+        w.listed(Some(Some(b"1\n".to_vec())));
+        assert!(!w.announced(Ok(Some(b"1\n"))));
+        assert!(!w.announced(Err(())));
+        // A new body: once, though every listing after it fails.
+        assert!(w.announced(Ok(Some(b"2\n"))));
+        for _ in 0..3 * LISTING_FALLBACK_EVERY {
+            assert!(w.should_list(Ok(Some(b"2\n"))), "the listing is retried");
+            assert!(!w.announced(Ok(Some(b"2\n"))), "the announcement is not");
+        }
+        assert!(!w.announced(Err(())));
+        assert!(w.announced(Ok(None)), "deleted is a new body too");
+        assert!(!w.announced(Ok(None)));
+        // The fallback lists with nothing announced.
+        w.listed(Some(None));
+        for _ in 1..LISTING_FALLBACK_EVERY {
+            assert!(!w.should_list(Ok(None)));
+        }
+        assert!(w.should_list(Ok(None)), "the fallback lists");
+        assert!(!w.announced(Ok(None)), "but nothing was announced");
     }
 
     #[test]

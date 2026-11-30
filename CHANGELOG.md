@@ -7,6 +7,96 @@ command line; its notes say what changed and how to move.
 The text under a version's heading is its GitHub release text
 (`.github/workflows/release.yml` copies it).
 
+## Unreleased
+
+### Fixed
+
+- **A starting node no longer writes its lease `live` over a fence of its
+  own process** (#354,
+  [ADR 0020, amendment of 2026-11-29](docs/adr/0020-one-lease-per-node.md#amendment-of-2026-11-29-an-instance-is-never-live-after-its-own-end)).
+  When a node's first lease write landed with its reply lost and a peer
+  (or `wasmkeep cluster fence`) fenced it before a retry got through, the
+  start check took that fence for a stopped predecessor's and the same
+  process wrote `live` over it. Peers that had read the fence then kept
+  the node as fenced for as long as its process lived: they routed
+  nothing to it and would not fence it if it died. Under stale reads of
+  `nodes/` (outside the supported bucket contract) a peer could free a
+  record the node held, and the actor had two owners. A first write whose
+  condition fails after a try that got no answer now stops the start, and
+  so does a start check that reads a fence of its own process; `wasmkeep
+  serve` exits (for example with "this node was fenced: ..."), and the
+  next process starts under a new instance. The systemd unit of the
+  deployment guides (`Restart=on-failure`) restarts it; `serve
+  --node-file` starts the app's runtime again in place; a node run with no
+  supervisor stays down until started again. Still open, outside
+  supported operation: a fenced lease deleted out of band before the
+  unanswered create lands. Present in 0.9.x and 0.10.0; nodes of 0.10.0 and
+  before beside 0.10.1 ones keep the old start until upgraded.
+- **Stale lease reads free fewer held records**
+  ([ADR 0020, amendment of 2026-11-30 (3)](docs/adr/0020-one-lease-per-node.md#amendment-of-2026-11-30-3-superseded-bodies-the-same-instances-end-a-monotonic-run)).
+  These are follow-ups to 0.10.0's known limits on stale reads of
+  `nodes/`, which are outside the supported bucket contract. Each case
+  below could give an actor two owners:
+  - A node's earlier process, once its successor was read and then read
+    writing again, is behind whatever its date, including a body dated
+    after the successor's (a clock that ran ahead, then was corrected).
+    Its stale reads also no longer count toward the time after which a
+    reader stops trusting the newest body it read.
+  - A fence that `wasmkeep cluster fence` created over a missing lease is
+    treated the same once the node's next process replaced it and was
+    read writing again.
+  - A stale `fenced` or `released` body of the process a node runs no
+    longer frees its records at once, on a reader that read a later
+    `live` body of that process (a 0.10.0 node can write one).
+  - That time is counted on a monotonic clock, so a step of the reader's
+    wall clock no longer shortens it.
+
+  A running process that one stale body replaced (one dated ahead, or
+  one a store kept serving) takes its place back as in 0.10.0: once its
+  own dates pass that body's, or at its first current read after the
+  reader stopped trusting it. The cost: after a node's clock stepped
+  back, its fence counts as stale on a reader until that reader has asked
+  for its actors continuously, each ask within the lease ttl of the one
+  before, for ttl plus grace (15 s at the defaults). A reader that asks
+  less often does not free them. Still open: the cases above before the
+  successor is read writing again; a store that serves one other stale
+  body continuously for ttl plus grace; behind reads straddling a restart;
+  a first read that is stale; and a step back longer than ttl plus grace,
+  as in 0.10.0.
+- **Tests: the away-bound rebalance test counts from the stopped node's
+  last lease write** (#361), the date the rebalance judges it by, instead
+  of from when the test saw the stop: on a slow runner the stop and the
+  undrain took about a second, and the test failed with the move on time.
+- **A socket on a node moving a big room's edge no longer has the edge's
+  home take it in the move's gap** (#361, ADR 0040, section 14). After
+  the first upgrade that followed the move, later ones on the moving node
+  read a record naming nobody between the release and the target's take,
+  and asked the home to take the edge: one holder at a time, but on the
+  wrong node. A move under way from the node now routes them to the
+  move's target.
+- **CI: the macOS jobs of CI and the nightly may run 90 minutes**, up
+  from 60, which they hit on 0.10.0's commit (the suite takes about 76).
+- **A node refused beside a live node of its own version is told to run
+  `wasmkeep cluster upgrade finalize`** (#362, ADR 0043, section 3). An
+  app with state but no upgrade-floor record lets its first 0.10 node
+  start; every later one was refused with the way down through 0.9,
+  although `finalize` with 0.10 records the floor with that node live.
+  The refusal now names it, and the nodes of this version that serve.
+- **Nodes stop reading per-actor markers as soon as `wasmkeep cluster
+  markers clean` ends** (#359, ADR 0045, section 4). The command now
+  rewrites `control/changed` after writing `markers none`, and a node of
+  a finalized app reads the generation floor at that change instead of
+  at its next creations, which each still read a marker (not found)
+  until one of them had read the floor. No safety change: only a read of
+  the generation floor makes a node skip the marker.
+- **TypeScript SDK: a big room's pusher keeps its scale windows in one
+  statement per round, not one per child** (#357). The first alarm of a
+  cold pusher keeps every child's window; with 200 children that took
+  about 309 M fuel and 25 ms of CPU on StarlingMonkey, against 163 M and
+  14 ms without the windows (0.10.0's #349 added them), close enough to
+  the 50 ms budget to trap once on a slow runner. Batched: 251 M and
+  20 ms. Room apps get it when rebuilt with this SDK.
+
 ## 0.10.0 (2026-11-30)
 
 **A cluster that looks after itself between upgrades: released node

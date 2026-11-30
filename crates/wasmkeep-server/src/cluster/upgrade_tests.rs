@@ -289,6 +289,28 @@ async fn a_node_restarted_in_place_on_a_newer_binary_creates_no_floor() {
     assert_eq!(floor_of(&same).await, Some(v(0, 9)));
 }
 
+/// Section 3, issue #362: an app with state, no floor record and no
+/// registered node lets its first node of 0.10 start. The next node of
+/// 0.10 is refused, and the refusal names `finalize` with this version
+/// (which records the floor with that node live), not the way down
+/// through 0.9. No lease is written.
+#[tokio::test]
+async fn a_second_node_beside_a_live_one_of_its_version_is_told_to_finalize() {
+    let store = store();
+    lease_of(&store, "first", "t/default", "0.10.0", "live").await;
+    let second = node_at("second", "0.10.0", &store);
+    let why = second.identity().await.unwrap_err();
+    assert!(
+        why.contains("no upgrade floor record")
+            && why.contains("`first`")
+            && why.contains("`wasmkeep cluster upgrade finalize` with this version's"),
+        "{why}"
+    );
+    assert!(!why.contains("bring every node to 0.9"), "{why}");
+    assert!(!exists(&store, "nodes/second").await, "no lease written");
+    assert_eq!(floor_of(&store).await, None);
+}
+
 /// Section 5, "A skipped minor version": an app with no floor whose
 /// nodes are all stopped is started on N only when a lease left names
 /// N-1 or later. Stopped on 0.7, a 0.9 node writes no lease and no floor;

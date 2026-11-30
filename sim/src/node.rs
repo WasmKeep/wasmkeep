@@ -104,6 +104,13 @@ pub struct Breaks {
     /// object like any other: read twice unchanged, its first write
     /// replaces it, and the removal's delete then removes that lease.
     pub start_over_mark: bool,
+    /// The server's start as it was before ADR 0020's amendment of
+    /// 2026-11-29: a first write that got no answer is still tried again,
+    /// but a later try whose condition failed goes back to the start check,
+    /// and the check takes a fence of this process's own instance for a
+    /// stopped predecessor's, so the instance can write `live` after its
+    /// own end.
+    pub start_over_own_end: bool,
 }
 
 /// How long the resolver waits for an unresolved acquire's unchanged record
@@ -222,12 +229,11 @@ pub struct NodeBuckets<B> {
 }
 
 impl<B: Bucket, C: Clock + Copy> LeaseNode<B, C> {
-    /// Starts a process with `instance`: the start check (the object read
-    /// for ttl plus grace, absent or unchanged; a fence or release naming
-    /// the instance first read ends the wait once its `written_at` is that
-    /// old), then the first write, conditioned on the version read last; a
-    /// first write that fails goes back to the check. Returns the workload's
-    /// side and the lease task, to spawn.
+    /// [`Self::try_start`], for a simulation whose process is never
+    /// started again under a new instance. Panics if the start stops
+    /// (see there), which needs a first write that landed unanswered and
+    /// then a bucket out of reach for ttl plus grace: a simulation that
+    /// can reach it uses [`Self::try_start`].
     pub async fn start(
         setup: NodeSetup,
         instance: &str,
@@ -236,10 +242,50 @@ impl<B: Bucket, C: Clock + Copy> LeaseNode<B, C> {
         payload: Vec<u8>,
         env: &impl Env,
     ) -> (Self, LeaseTask<B, C>) {
+        #![expect(
+            clippy::panic,
+            reason = "a simulation with no supervisor cannot start its process again: it fails loudly"
+        )]
+        let id = setup.id.clone();
+        match Self::try_start(setup, instance, clock, buckets, payload, env).await {
+            Some(started) => started,
+            None => panic!(
+                "{id}/{instance}: the start check found this instance's own lease ended; \
+                 a simulation that reaches this starts its process with try_start"
+            ),
+        }
+    }
+
+    /// Starts a process with `instance`, as the server does: the start
+    /// check (the object read for ttl plus grace, absent or unchanged; a
+    /// fence or release naming the instance first read ends the wait once
+    /// its `written_at` is that old), then the first write, conditioned on
+    /// the version read last, tried again while it gets no answer. A first
+    /// write whose condition failed on its first try goes back to the
+    /// check. Returns the workload's side and the lease task, to spawn.
+    ///
+    /// `None`: the start stopped (ADR 0020, amendment of 2026-11-29),
+    /// because a try of the first write whose condition failed came after
+    /// one that got no answer (which may have landed and been fenced or
+    /// replaced since), or because a read of the check found a fence naming
+    /// `instance` (a backstop). The instance never writes `live` again: the
+    /// caller starts the process again under a new one, as the server's
+    /// supervisor does.
+    pub async fn try_start(
+        setup: NodeSetup,
+        instance: &str,
+        clock: C,
+        buckets: NodeBuckets<B>,
+        payload: Vec<u8>,
+        env: &impl Env,
+    ) -> Option<(Self, LeaseTask<B, C>)> {
         let key = format!("{}{}", setup.nodes_prefix, setup.id);
         let cfg = setup.config;
         let mut lease = NodeLease::new(buckets.lease, clock, &key, instance, cfg);
         lease.set_payload(payload);
+        let before = setup.breaks.start_over_own_end;
+        // The server's spacing between tries of the first write.
+        let spacing = Renewals::new(&cfg, cfg.ttl_ms() / 3).spacing_ms;
         loop {
             let expected = match start_check(
                 &buckets.peers,
@@ -248,6 +294,7 @@ impl<B: Bucket, C: Clock + Copy> LeaseNode<B, C> {
                 &cfg,
                 env,
                 setup.breaks.start_over_mark,
+                (!before).then_some(instance),
             )
             .await
             {
@@ -257,8 +304,27 @@ impl<B: Bucket, C: Clock + Copy> LeaseNode<B, C> {
                     MARKS_STAYED.with(|m| m.set(m.get() + 1));
                     continue;
                 }
+                Checked::OwnEnded => return None,
             };
-            if lease.start(expected.as_ref()).await.is_ok() {
+            let mut unanswered = false;
+            let written = loop {
+                match lease.start(expected.as_ref()).await {
+                    Ok(()) => break true,
+                    // No answer: it may have landed. Tried again; a try
+                    // after it landed fails its condition, and the re-read
+                    // adopts it if it is still this process's `live` body.
+                    Err(NodeLeaseError::Unavailable(_)) => {
+                        unanswered = true;
+                        env.sleep_ms(spacing).await;
+                    }
+                    // After a try that got no answer: that one may have
+                    // landed and been fenced or replaced since. The start
+                    // stops.
+                    Err(_) if unanswered && !before => return None,
+                    Err(_) => break false,
+                }
+            };
+            if written {
                 break;
             }
         }
@@ -270,7 +336,10 @@ impl<B: Bucket, C: Clock + Copy> LeaseNode<B, C> {
             UNRESOLVED_WAIT_MS
         };
         // One table of newest lease reads for the process, as the server's
-        // transport holds one for all its apps.
+        // transport holds one for all its apps. Its runs of behind reads
+        // are timed by `std::time::Instant`, which madsim serves as the
+        // simulation's global time: neither skewed nor stepped back with
+        // the node's clock, as a monotonic clock is.
         let reads = Arc::new(NewestReads::with_fault(setup.breaks.read_fault));
         let owners = |b| {
             Owners::new(b, clock, &setup.id, instance, &setup.nodes_prefix, cfg)
@@ -297,7 +366,7 @@ impl<B: Bucket, C: Clock + Copy> LeaseNode<B, C> {
             clock,
             shared,
         };
-        (node, task)
+        Some((node, task))
     }
 
     /// This node's id.
@@ -784,7 +853,9 @@ impl<B: Bucket, C: Clock + Copy> LeaseTask<B, C> {
                 .flatten()
                 .and_then(|(body, _)| NodeLeaseObject::decode(&body));
             if let Some(o) = &seen {
-                self.owners.reads().observe(&peer, o, &cfg);
+                self.owners
+                    .reads()
+                    .observe_at(&peer, o, Some(self.clock.now_ms()), &cfg);
             }
             match seen.filter(|o| o.state == NodeState::Live) {
                 Some(o) => {
@@ -941,6 +1012,20 @@ enum Checked {
     Write(Option<Version>),
     /// A removal's mark stayed past the bound: this start stops.
     MarkStayed,
+    /// A read found a fence naming this process's own instance: this
+    /// start stops, and the instance never writes `live`.
+    OwnEnded,
+}
+
+/// Whether `read` is a fence naming `own` (`None`: the rule before,
+/// never). Only this process writes `released` under its instance, after
+/// its start.
+fn own_ended<E>(read: &Result<Option<(Vec<u8>, Version)>, E>, own: Option<&str>) -> bool {
+    let Some(own) = own else {
+        return false;
+    };
+    matches!(read, Ok(Some((body, _))) if NodeLeaseObject::decode(body)
+        .is_some_and(|o| o.state == NodeState::Fenced && o.instance.as_deref() == Some(own)))
 }
 
 /// Whether a read found a removal's mark.
@@ -972,8 +1057,9 @@ async fn wait_for_no_mark<B: Bucket>(
     }
 }
 
-/// The start check (see [`LeaseNode::start`]): the version to condition the
-/// first write on (`None` to create the object), or a mark that stayed.
+/// The start check (see [`LeaseNode::try_start`]): the version to
+/// condition the first write on (`None` to create the object), a mark that
+/// stayed, or a read showing the process's own instance (`own`) ended.
 async fn start_check<B: Bucket, C: Clock>(
     bucket: &B,
     clock: &C,
@@ -981,6 +1067,7 @@ async fn start_check<B: Bucket, C: Clock>(
     cfg: &LeaseConfig,
     env: &impl Env,
     over_mark: bool,
+    own: Option<&str>,
 ) -> Checked {
     let ttl_grace = cfg.ttl_ms() + cfg.grace_ms();
     let window = wasmkeep_cluster::node_lease::fence_window_ms(cfg);
@@ -997,6 +1084,9 @@ async fn start_check<B: Bucket, C: Clock>(
                 continue;
             }
         };
+        if own_ended(&Ok::<_, ()>(first.clone()), own) {
+            return Checked::OwnEnded;
+        }
         if !over_mark && mark(&Ok::<_, ()>(first.clone())) {
             if !wait_for_no_mark(bucket, key, cfg, env).await {
                 return Checked::MarkStayed;
@@ -1016,6 +1106,9 @@ async fn start_check<B: Bucket, C: Clock>(
             .and_then(|o| o.instance);
         env.sleep_ms(wait).await;
         let second = bucket.get(key).await;
+        if own_ended(&second, own) {
+            return Checked::OwnEnded;
+        }
         if !over_mark && mark(&second) {
             if !wait_for_no_mark(bucket, key, cfg, env).await {
                 return Checked::MarkStayed;

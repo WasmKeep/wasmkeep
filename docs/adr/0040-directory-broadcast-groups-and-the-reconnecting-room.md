@@ -1445,6 +1445,18 @@ bound:
   socket follows an operator's move off home. A read that fails still
   means "try here". Only WebSocket upgrades read it: a plain request that
   lands on such a mailbox is unchanged.
+- *A socket on the moving node went home in the move's gap* (0.10.1,
+  seen once on an ARM runner). The first upgrade that follows a move
+  sends the stub on the moving node away, so the next one finds no
+  mailbox there, reads the record, and finds it naming nobody between
+  the release and the target's take: its home took the edge, one holder
+  at a time but on the wrong node, to be moved again. A record naming nobody while a move from
+  this node is under way is now "try here" for an upgrade, and the state
+  there answers with the move's target, as for the first socket. The move
+  is recorded before its release, so an upgrade that reads the released
+  record finds the move still recorded, unless it ended meanwhile (the
+  target holds the actor, or the take failed and the actor is anybody's
+  again, as before).
 
 A wake-up is still never refused: a socket waits for its home's answer
 (at most the take's 10 s, its retries after a `503` at most 2 s), then

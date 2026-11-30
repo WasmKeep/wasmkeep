@@ -7,6 +7,9 @@ import { errorMessage } from './broadcast-core';
 import { Scaling, ScaleWindow, decide, type ScaleState, type Command, type Child } from './room-scale';
 import { asSource, type Round, type RoundResult, type Source } from './broadcast-round';
 import type { Core } from './broadcast-core';
+/** Scale windows kept per statement: two parameters each, under SQLite's
+ * smallest limit of 999 parameters a statement. */
+const KEPT_PER_WRITE = 256;
 const encode = (s: unknown) => JSON.stringify(s, (_k, v) => typeof v === 'bigint' ? { $u64: v.toString() } : v);
 const decode = (s: string) => JSON.parse(s, (_k, v) => v && typeof v === 'object' && '$u64' in v ? BigInt(v.$u64) : v);
 export interface ScaleOptions {
@@ -63,16 +66,25 @@ export class ScaleHost {
         }
         catch { /* read back later */ }
     }
-    /** Keeps one child's scale window (a plain write); false if it failed,
-     * so it is written again next round. */
-    private keepWindow(name: string, data: string): boolean {
-        try {
-            storage.exec('INSERT INTO wasmkeep_room_windows(name,data) VALUES(?1,?2) ON CONFLICT(name) DO UPDATE SET data=excluded.data', [{ tag: 'text', val: name }, { tag: 'text', val: data }]);
-            return true;
+    /** Keeps the changed scale windows, `KEPT_PER_WRITE` children to a
+     * statement: a cold pusher's first round has every child's window to
+     * keep, and with one statement per child those writes took about as
+     * much CPU as the rest of that round on StarlingMonkey (#357). Answers
+     * the names kept; those of a statement that failed are written again
+     * next time. */
+    private keepWindows(rows: [string, string][]): string[] {
+        const kept: string[] = [];
+        for (let i = 0; i < rows.length; i += KEPT_PER_WRITE) {
+            const chunk = rows.slice(i, i + KEPT_PER_WRITE);
+            const values = chunk.map((_, j) => `(?${2 * j + 1},?${2 * j + 2})`).join(',');
+            try {
+                storage.exec(`INSERT INTO wasmkeep_room_windows(name,data) VALUES${values} ON CONFLICT(name) DO UPDATE SET data=excluded.data`, chunk.flatMap(([name, data]) => [{ tag: 'text' as const, val: name }, { tag: 'text' as const, val: data }]));
+                for (const [name] of chunk)
+                    kept.push(name);
+            }
+            catch { /* written again next time */ }
         }
-        catch {
-            return false;
-        }
+        return kept;
     }
     load(): ScaleState | undefined {
         const row = storage.query('SELECT data FROM wasmkeep_room_scale WHERE id=1', []).values[0]?.[0];
@@ -201,9 +213,8 @@ export class ScaleHost {
             this.forgetWindow(name);
         const idle = result.next === undefined || result.next > now + 20;
         if (round.windowsDue(now, idle))
-            for (const [name, data] of round.changedWindows())
-                if (this.keepWindow(name, data))
-                    round.windowKept(name);
+            for (const name of this.keepWindows(round.changedWindows()))
+                round.windowKept(name);
         this.scaling.held = held;
         if (!stepped && !failed)
             stepped = step();
