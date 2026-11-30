@@ -33,7 +33,8 @@ adds is described on its
    ([benchmarks](docs/benchmarks.md#a-big-room-on-three-nodes-0100)).
 4. **A write acknowledged once another node holds it**: measured and
    designed; built only if the measurement says it is worth it. The
-   measurement is done, and it ships in `0.11.0`.
+   measurement is done, and it ships in `0.11.0`
+   ([ADR 0046](docs/adr/0046-a-write-acknowledged-once-another-node-holds-it.md)).
 
 ## Next
 
@@ -55,7 +56,11 @@ first, and they change places if a user's need or a measurement says so.
    - Aggregation trees on the shared directory (M/L), in Rust and
      TypeScript, as a preview until measured at scale.
    - A write acknowledged once another node holds it (L), on the
-     measurement made for `0.10.0`.
+     measurement made for `0.10.0`
+     ([ADR 0046](docs/adr/0046-a-write-acknowledged-once-another-node-holds-it.md)):
+     an app opts in per class, and `exec-durable` returns once a second
+     node has the write on disk: an estimated 32 ms at p99 against the
+     bucket's 731 ms in that measurement.
    - A PostgreSQL target for the change feed (M), with the same ordering
      and resume contract
      ([ADR 0039](docs/adr/0039-the-change-feed.md)), and a guide to
