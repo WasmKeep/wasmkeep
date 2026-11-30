@@ -7173,7 +7173,11 @@ async fn move_tie_warning_waits_for_a_successful_delete() {
 #[tokio::test]
 async fn idle_sweep_election_ignores_a_lower_id_0_10_peer() {
     let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
-    let older = fast_node("old", &store);
+    let mut old_config = ClusterConfig::new("old", "http://old", Arc::clone(&store));
+    old_config.version = Some("0.10.1".into());
+    old_config.heartbeat = Duration::from_millis(100);
+    old_config.lease = LeaseConfig::new(1_000, 200, 200, 100).unwrap();
+    let older = Cluster::new(&old_config, &StateRoot::new("", "t", "default")).unwrap();
     older.identity().await.unwrap();
     wait_lease_valid(&older).await;
     assert!(
@@ -7208,4 +7212,44 @@ async fn idle_sweep_election_ignores_a_lower_id_0_10_peer() {
         .unwrap()
         .insert("a".into(), Peer::of(&info).unwrap());
     assert!(b.sweeps_idle());
+}
+
+#[tokio::test(start_paused = true)]
+async fn idle_sweep_loop_elects_one_node_and_recovers_a_pass() {
+    use crate::actor::idle_sweep::tests::{SweepStore, fixture_with, released};
+    let store: Arc<dyn ObjectStore> = Arc::new(SweepStore::aged());
+    let config = |id: &str| {
+        let mut c = ClusterConfig::new(id, format!("http://{id}"), Arc::clone(&store));
+        c.version = Some("0.11.0".into());
+        c.heartbeat = Duration::from_millis(100);
+        c
+    };
+    let (_da, _sa, a) = fixture_with(config("a"));
+    let (_db, _sb, b) = fixture_with(config("b"));
+    a.identity().await.unwrap();
+    b.identity().await.unwrap();
+    for _ in 0..100 {
+        if a.node_lease_valid() && b.node_lease_valid() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(a.node_lease_valid() && b.node_lease_valid());
+    // Membership is supplied explicitly; the real spawned sweep loops
+    // still make the election and execute discovery at their due time.
+    let mut info = node_info("a");
+    info.version = "0.11.0".into();
+    info.can_end = true;
+    b.peers
+        .write()
+        .unwrap()
+        .insert("a".into(), Peer::of(&info).unwrap());
+    let key = released(&a, "loop").await;
+    tokio::time::advance(Duration::from_secs(30 * 60)).await;
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(a.idle_passes.entries().len(), 1);
+    assert_eq!(a.idle_passes.entries()[0].key, key);
+    assert!(b.idle_passes.entries().is_empty());
 }

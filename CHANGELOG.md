@@ -11,12 +11,15 @@ The text under a version's heading is its GitHub release text
 
 ### Added
 
-- **Idle compaction recovers after a restart.** One node per app sweeps
+- **Idle compaction recovers after a restart on nodes of 0.11 or later.**
+  One node per app sweeps
   released ownership records every 30 minutes (with jitter), recovering
   lost first passes without waking actors or changing the bucket format.
   Unchanged records already judged held or compact need no further GET
   or actor LIST. Disable discovery with `--no-idle-sweep` or
   `[process] idle-sweep = false`; `--no-idle-compaction` disables it too.
+  These switches are app-wide: set each on every node serving the app,
+  or on none. Peers still defer to the elected node when it is disabled.
   Read-only wakes, dead holders and interrupted continuation chains still
   need a later write and rest ([ADR 0042](docs/adr/0042-compacting-an-idle-actors-history.md)).
 

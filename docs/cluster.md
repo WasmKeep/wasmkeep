@@ -567,8 +567,8 @@ curl -i -X POST localhost:8082/actor/counter/alice   # 2, forwarded to a
 | `--cluster-plaintext` | `refuse` (default) or `accept`: whether plain HTTP between nodes is still used (see below). With `refuse`, a node needs `--cluster-listen` |
 | `--failover-wait-secs` | How long a `GET` or `HEAD` without a body, or a WebSocket upgrade, for an actor whose node died or is stopping is kept until another node took the actor over, instead of a 503 at once; default 25 (from the lease timing), 0 turns it off (see "When a node dies: what a caller sees") |
 | `--history-retention-secs` | How long old actor history stays in the bucket before garbage collection may delete it; default 3600, 0 allowed (see "History in the bucket") |
-| `--no-idle-sweep` | Disable the recovery sweep over released ownership records; `[process] idle-sweep = false` says the same. On by default, with one node per app listing every 30 minutes, ±10% jitter. |
-| `--no-idle-compaction` | Never take a snapshot at the head when an actor hibernates, nor run the idle pass a retention window later ([ADR 0042](adr/0042-compacting-an-idle-actors-history.md), see "History in the bucket"); on by default; `[process] idle-compaction = false` in a node file says the same |
+| `--no-idle-sweep` | Disable the recovery sweep over released ownership records; `[process] idle-sweep = false` says the same. On by default, with one node per app listing every 30 minutes, ±10% jitter. App-wide: set this switch on every node serving the app, or on none; peers still defer to a disabled elected sweeper. |
+| `--no-idle-compaction` | Never take a snapshot at the head when an actor hibernates, nor run the idle pass a retention window later ([ADR 0042](adr/0042-compacting-an-idle-actors-history.md), see "History in the bucket"); on by default; `[process] idle-compaction = false` in a node file says the same App-wide: set this switch on every node serving the app, or on none; peers still defer to a disabled elected sweeper. |
 | `--no-lease-removal` | Never remove released node leases (see "How it works"); by default the lowest-id live node of the app removes them a day after their release, once the app is finalized at 0.9; `[process] lease-removal = false` in a node file says the same |
 | `--secrets-key FILE` | With `--app`: the key the app's secrets are sealed with (`wasmkeep secrets new-key`); given twice during a key change (see "Secrets in the bucket") |
 | `--no-placement` | Never send a wake-up of an actor nobody holds to a lighter node, nor receive one ([ADR 0041](adr/0041-placement-at-wake-up.md)): the node keeps every actor it wakes and does not announce `place`. Placement is on by default; `[process] placement = false` in a node file says the same |
@@ -932,15 +932,19 @@ A sweep recovers lost **first passes** from ownership records that still
 name nobody at the writer's generation. The lowest-id live node among
 peers at 0.11 or later lists `owners/` every 30 minutes, ±10% jitter,
 first after 30 minutes. It judges at most 1,000 records older than
-retention + skew + 10 minutes, oldest first, four at once, and queues at
+retention + skew + 10 minutes, in circular oldest-first order, four at once, and queues at
 most 500. A full queue or a busy pass can be recovered next round.
-Records already judged held or compact are cached by key and ETag
+A cursor on `(last_modified, key)` wraps so repeaters cannot monopolize
+the judgment budget. Records judged held, compact or undecodable are cached by key and ETag
 (up to 200,000); unchanged ones need no further GET or actor LIST.
 `--no-idle-sweep` disables recovery alone. With R records, its nominal
 steady-state added cost is 2 × ceil(R/1000) LIST/hour (two for a nonempty
 app with up to 1,000 records), plus initial and changed-record judgments.
-Clearing the bounded cache also requires fresh judgments, so apps with
-more than 200,000 cached record versions cannot assume a LIST-only total.
+The cache evicts records no longer listed at that ETag; records beyond its
+200,000-entry cap are revisited, so larger apps cannot assume a LIST-only
+total. Every LIST and GET (including its body) has the lease-attempt timeout.
+Both idle switches are app-wide: set each on every node serving the app,
+or on none; peers still defer to a disabled elected sweeper.
 
 What stays uncompacted: a read-only wake that raised the record beyond
 the writer's generation, a record naming a dead holder (including a node

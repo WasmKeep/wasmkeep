@@ -181,8 +181,8 @@ enum Idle {
     /// Unsafe: the pass also deletes the segment at `P`.
     DropSegmentAtP,
     /// The version check dropped: the pass takes the record by a plain
-    /// acquisition, whatever happened since the release, and compacts
-    /// with the generation it remembered.
+    /// acquisition, whatever happened since the release. The generation
+    /// guard still rejects a mismatch before collection.
     ChangedRecord,
     /// A mutation, for the no-gap oracle: the pass also deletes `S`.
     DropSnapshot,
@@ -200,13 +200,18 @@ enum Idle {
     SweptWindowed,
     /// Mutation: use g with the version of a read-only wake's g+1 record.
     SweptWrongGeneration,
+    /// The same discovery mutation, with the server generation guard removed.
+    SweptWrongGenerationUnguarded,
 }
 
 impl Idle {
     fn swept(self) -> bool {
         matches!(
             self,
-            Self::Swept | Self::SweptWindowed | Self::SweptWrongGeneration
+            Self::Swept
+                | Self::SweptWindowed
+                | Self::SweptWrongGeneration
+                | Self::SweptWrongGenerationUnguarded
         )
     }
     fn windowed(self) -> bool {
@@ -352,6 +357,9 @@ const READ_ONLY_WAKE_PERCENT: u64 = 10;
 #[derive(Debug, Clone, Copy, Default)]
 struct IdleCounts {
     swept_other: u64,
+    swept_other_deleted: u64,
+    /// Generation mismatches refused under the acquired hold.
+    generation_rejected: u64,
     /// Idle snapshots created at hibernation.
     snapshots: u64,
     /// Passes started (acquisitions tried).
@@ -1040,6 +1048,7 @@ async fn hibernate(
             generation,
             snapshot_generation: generation,
             passes: 0,
+            swept_other: false,
         },
         version.0,
         delay_ms,
@@ -1078,7 +1087,10 @@ async fn sweep_records(node: Rc<Node>, rules: Rules, mailbox: Rc<Mailbox>, store
                 continue;
             }
             let mut generation = record.generation;
-            if rules.idle == Idle::SweptWrongGeneration {
+            if matches!(
+                rules.idle,
+                Idle::SweptWrongGeneration | Idle::SweptWrongGenerationUnguarded
+            ) {
                 let read_only_head = RELEASED_BY.with(|p| {
                     p.borrow()
                         .get(&record.generation)
@@ -1128,6 +1140,7 @@ async fn sweep_records(node: Rc<Node>, rules: Rules, mailbox: Rc<Mailbox>, store
                     generation,
                     snapshot_generation: generation,
                     passes: 0,
+                    swept_other: other,
                 },
                 version.0,
                 0,
@@ -1147,6 +1160,8 @@ struct Chain {
     generation: u64,
     snapshot_generation: u64,
     passes: u32,
+    /// Discovery provenance, propagated to continuations; never used for selection.
+    swept_other: bool,
 }
 
 /// The idle pass (ADR 0042, section 3), `delay_ms` after the release of
@@ -1209,14 +1224,21 @@ async fn idle_pass(
             return;
         }
     };
-    if !continuation
-        && rules.idle.swept()
-        && chain.generation.checked_add(1) != Some(hold.generation)
+    // Match compact_under: an acquired version is not enough when its
+    // predecessor generation differs from the queued entry's generation.
+    if chain.generation.checked_add(1) != Some(hold.generation)
+        && rules.idle != Idle::SweptWrongGenerationUnguarded
     {
-        IDLE_PROBLEMS.with(|p| {
-            p.borrow_mut()
-                .push("sweep first pass generation differs from acquired record".into())
+        count_idle(|c| {
+            c.changed += 1;
+            c.generation_rejected += 1;
+            if continuation {
+                c.continuations_changed += 1;
+            }
         });
+        node.release(&hold).await;
+        mailbox.pass.set(false);
+        return;
     }
     let (sent, left) = compact(&node, &bucket, &deletes, rules, chain, &hold, cap).await;
     if continuation && !sent.is_empty() {
@@ -1294,6 +1316,7 @@ async fn idle_pass(
                     generation: hold.generation,
                     snapshot_generation: chain.snapshot_generation,
                     passes: chain.passes + 1,
+                    swept_other: chain.swept_other,
                 },
                 version.0,
                 after,
@@ -1384,9 +1407,6 @@ async fn compact(
     gone.drain(..left);
     let violations = pass_violations(&objects, &gone, s);
     IDLE_PROBLEMS.with(|p| p.borrow_mut().extend(violations));
-    if hold.generation != chain.generation + 1 && !gone.is_empty() {
-        count_idle(|c| c.took_changed += 1);
-    }
     if s.generation != generation && !gone.is_empty() {
         count_idle(|c| c.foreign += 1);
     }
@@ -1401,7 +1421,15 @@ async fn compact(
         sent.push(key);
     }
     if !sent.is_empty() {
-        count_idle(|c| c.deleted += 1);
+        count_idle(|c| {
+            c.deleted += 1;
+            if chain.generation.checked_add(1) != Some(hold.generation) {
+                c.took_changed += 1;
+            }
+            if chain.swept_other {
+                c.swept_other_deleted += 1;
+            }
+        });
     }
     (sent, left)
 }
@@ -1744,6 +1772,7 @@ pub(crate) fn backup_simulation(seed: u64, observer: Observer) {
 #[allow(dead_code)]
 pub(crate) struct IdleObserved {
     pub(crate) swept_other: u64,
+    pub(crate) swept_other_deleted: u64,
     /// Passes that sent at least one delete.
     pub(crate) passes_deleted: u64,
     /// Of those, continuations of a pass stopped early.
@@ -1769,6 +1798,7 @@ pub(crate) fn idle_backup_simulation(
     let outcome = simulate_observed(seed, rules, duration, false, Some(observer));
     IdleObserved {
         swept_other: outcome.idle.swept_other,
+        swept_other_deleted: outcome.idle.swept_other_deleted,
         passes_deleted: outcome.idle.deleted,
         continuations_deleted: outcome.idle.continuations_deleted,
         problem: check(&outcome).err(),
@@ -1789,6 +1819,7 @@ pub(crate) fn idle_sweep_backup_simulation(seed: u64, observer: Observer) -> Idl
     );
     IdleObserved {
         swept_other: outcome.idle.swept_other,
+        swept_other_deleted: outcome.idle.swept_other_deleted,
         passes_deleted: outcome.idle.deleted,
         continuations_deleted: outcome.idle.continuations_deleted,
         problem: check(&outcome).err(),
@@ -2632,6 +2663,8 @@ fn idle_holds(rules: Rules, what: &str) -> IdleCounts {
             .unwrap_or(0);
         let c = outcome.idle;
         t.swept_other += c.swept_other;
+        t.swept_other_deleted += c.swept_other_deleted;
+        t.generation_rejected += c.generation_rejected;
         t.snapshots += c.snapshots;
         t.passes += c.passes;
         t.skipped += c.skipped;
@@ -2868,15 +2901,10 @@ fn an_idle_pass_from_any_snapshot_at_the_head_is_reached() {
     );
 }
 
-/// Without the version check (a plain acquisition, the remembered
-/// generation), passes take records that changed since the release and
-/// still delete; the chain survives. Safety of the chain does not rest on
-/// the version check, as ADR 0042 argues: only the released generation's
-/// own snapshots are chosen, at positions every later hold built on. The
-/// simulation has no app incarnations (ADR 0042, constraint 7), which is
-/// what the check is for.
+/// A plain acquisition can take a changed record, but the server's
+/// generation guard still refuses collection before any delete.
 #[test]
-fn an_idle_pass_without_the_version_check_keeps_the_chain() {
+fn an_idle_pass_without_the_version_check_is_rejected_by_the_generation_guard() {
     if !own_binary() {
         return;
     }
@@ -2885,12 +2913,10 @@ fn an_idle_pass_without_the_version_check_keeps_the_chain() {
             idle: Idle::ChangedRecord,
             ..SAFE_IDLE
         },
-        "with idle passes taking changed records",
+        "without the version check",
     );
-    assert!(
-        c.took_changed > 0,
-        "no pass took a changed record and deleted: {c:?}"
-    );
+    assert_eq!(c.took_changed, 0, "a changed generation must not delete");
+    assert!(c.generation_rejected > 0);
 }
 
 #[test]
@@ -2906,36 +2932,79 @@ fn idle_sweeps_on_other_nodes_keep_every_acknowledged_write() {
         "with bucket-discovered passes",
     );
     assert!(c.swept_other > 0, "no pass queued on another node");
-    assert!(c.deleted > 0, "no swept pass deleted");
+    assert!(
+        c.swept_other_deleted > 0,
+        "no pass queued on another node deleted"
+    );
     eprintln!(
-        "idle sweep: {} passes queued on another node",
-        c.swept_other
+        "idle sweep: {} passes queued on another node, {} of those sent deletes",
+        c.swept_other, c.swept_other_deleted
     );
 }
 
+/// A wrong discovery generation must be rejected by the server's guard,
+/// before collection. No mutation-specific oracle is needed for safety.
 #[test]
-fn a_sweep_using_g_on_a_read_only_wakes_g_plus_one_record_is_caught() {
+fn a_sweep_using_g_on_a_read_only_wakes_g_plus_one_record_is_rejected() {
     if !own_binary() {
         return;
     }
-    let caught = first_seed(
-        Rules {
-            idle: Idle::SweptWrongGeneration,
-            ..SAFE_IDLE
-        },
-        |o| {
-            idle_problem(
-                o,
-                "sweep first pass generation differs from acquired record",
-            )
-        },
-    );
-    assert!(
-        caught.is_some(),
-        "no oracle caught the sweep generation mutation"
-    );
+    let mut changed = 0;
+    for seed in 0..seeds() {
+        let o = simulate(
+            seed,
+            Rules {
+                idle: Idle::SweptWrongGeneration,
+                ..SAFE_IDLE
+            },
+            Duration::from_secs(30),
+        );
+        assert!(check(&o).is_ok(), "seed {seed}: {:?}", check(&o));
+        assert_eq!(
+            o.idle.took_changed, 0,
+            "a generation mismatch must not delete"
+        );
+        changed += o.idle.generation_rejected;
+    }
+    assert!(changed > 0);
     eprintln!(
-        "idle sweep: generation mutation caught at seed {}",
-        caught.unwrap()
+        "idle sweep: {changed} generation mismatches rejected in {} seeds",
+        seeds()
+    );
+}
+
+/// Remove the server's generation guard as well as injecting a stale
+/// discovery generation. Count delete requests on mismatched acquisitions,
+/// then report the existing restore/acknowledgment and per-pass oracles.
+/// A reached mutation is not proof that a data oracle detects it. At 200
+/// seeds no existing data oracle caught this mutation; this test reports
+/// that limitation rather than adding a detector for the mutation itself.
+#[test]
+fn an_unguarded_sweep_generation_mutation_reports_existing_oracles() {
+    if !own_binary() {
+        return;
+    }
+    let (mut deleted, mut data_caught, mut pass_caught) = (0, Vec::new(), Vec::new());
+    for seed in 0..seeds() {
+        let o = simulate(
+            seed,
+            Rules {
+                idle: Idle::SweptWrongGenerationUnguarded,
+                ..SAFE_IDLE
+            },
+            Duration::from_secs(30),
+        );
+        deleted += o.idle.took_changed;
+        if !o.problems.is_empty() || check_final(&o).is_err() {
+            data_caught.push(seed);
+        }
+        if !o.idle_problems.is_empty() {
+            pass_caught.push(seed);
+        }
+    }
+    assert!(deleted > 0, "no mismatched-generation pass deleted");
+    eprintln!(
+        "idle sweep without generation guard: {} seeds, {deleted} mismatched passes sent deletes; existing data oracles caught seeds {data_caught:?}; existing per-pass oracles caught seeds {pass_caught:?}",
+        seeds()
     );
 }

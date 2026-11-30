@@ -542,7 +542,8 @@ At 2,000 seeds (30 simulated seconds each):
 
 ## Amendment: recovering first passes from the bucket (2026-11-30)
 
-The idle sweep recovers **first passes**, using the existing
+On nodes of **0.11 or later**, the idle sweep recovers **first passes**,
+using the existing
 `idle_collectable(listing, g)` and `Owners::acquire_unchanged` unchanged.
 It adds no record field, format row or upgrade floor. The earlier claim
 that a sweep closes "five limits" was too broad: in particular, a wake
@@ -586,18 +587,31 @@ One node per app sweeps: the lowest-id live node among peers at **minor
 `collects_expiry`. A lower-id 0.10 peer does not suppress it. A node
 advertising a version before 0.11 never elects itself. Disable it
 with `--no-idle-sweep`, `[process] idle-sweep = false`, or
-`--no-idle-compaction`.
+`--no-idle-compaction` (`[process] idle-compaction = false`). These switches
+are **app-wide**: set each on every node serving the app, or on none.
+They are not advertised in heartbeats. Disabling the elected lowest-id
+node alone leaves the app without a sweeper because peers still defer
+to it. No heartbeat capability or other format change is added.
 
 - Period: **30 minutes**, with **±10% jitter**; the first round waits one
   period after start. No startup scan.
-- Each round lists `owners/`. Only records older than **retention + clock
-  skew + 10 minutes** qualify.
+- Each round lists `owners/` under the configured bucket prefix. Listed
+  locations are used for GET; queue and cache keys are relative to that
+  prefix. Only records older than **retention + clock skew + 10 minutes**
+  qualify. Every LIST and GET, including its body, is bounded by
+  `lease_attempt`; a timeout counts `failed`.
 - Before any GET, skip a class with an idle limit, an undeployed class, a
   hashed name, or a `(key, ETag)` in the skip set. The set is capped at
-  **200,000**, cleared when it would exceed that cap.
-- Judge at most **1,000** records per round, oldest first, **4** at once.
+  **200,000**. Evict pairs whose key or ETag is no longer listed; keep the
+  cache when full and leave additional judgments uncached.
+- Judge at most **1,000** records per round, **4** at once. An in-memory
+  cursor on `(last_modified, key)` continues in oldest-first order and
+  wraps after the tail, putting unvisited records ahead of repeaters.
+  It advances even on failed reads, records without an ETag, and passes
+  that repeatedly end before acquisition, so none monopolize the budget.
   A single GET supplies both the record's generation `g` and its version.
-  A holder counts `held` and enters the skip set. Otherwise LIST the actor
+  A holder counts `held` and enters the skip set; an undecodable body
+  counts `failed` and is also remembered by ETag. Otherwise LIST the actor
   prefix and compute `idle_collectable(listing, g)`.
 - Queue only a nonempty set whose **every key** is older than the window
   by `last_modified`. An empty set counts `compact` and enters the skip
@@ -611,7 +625,7 @@ with `--no-idle-sweep`, `[process] idle-sweep = false`, or
 - `Queue::push_absent` preserves both a releaser's queued entry and an
   armed continuation. Unlike `push`, it never replaces or resets attempts.
   Stop after **500 queued** in a round or when the queue is full (`full`).
-- No bucket cursor and no paging of `Store::list` here; both are deferred.
+- No persisted cursor and no paging of `Store::list` here; both are deferred.
   Each round still materializes the owners listing. With `R` records,
   steady-state added cost, once eligible records are judged and while their
   skip entries remain cached, is **2 × ceil(R/1000) LIST/hour**, including
@@ -619,10 +633,10 @@ with `--no-idle-sweep`, `[process] idle-sweep = false`, or
   changes individual intervals, not the nominal hourly rate. Initial
   judgments and newly changed records additionally cost GETs and actor
   LISTs; unchanged held or compact records cost neither again while cached.
-  Clearing the **200,000**-entry cache requires fresh judgments even of
-  unchanged records. Therefore the LIST-only bound is not an unconditional
-  total-request bound for apps exceeding that cache; the cap and clearing
-  policy are kept here, rather than claiming they eliminate those reads.
+  Records beyond the **200,000**-entry cache are judged again after the
+  cursor wraps, without starving records near the tail. Therefore the
+  LIST-only bound is not an unconditional total-request bound for apps
+  exceeding that cache.
 
 `wasmkeep_idle_sweep_total{outcome}` has `queued`, `held`, `compact`,
 `young`, `skipped`, `full`, and `failed` outcomes. Queue and pass bounds
@@ -649,7 +663,7 @@ These are computed, not a new moto measurement. The GET baseline is
 released-node-lease removal every 15 seconds and **2** from hourly file
 maintenance. The new sweep adds **2** owners LISTs. This assumes nodes
 advertise 0.11 or later, so one node per app sweeps. Startup, first
-judgments, changed records, cache clearing, failures and client retries
+judgments, changed or uncached records, failures and client retries
 are outside this cached baseline; pagination follows the formula above.
 
 ### Failures while holding the actor
@@ -663,6 +677,14 @@ app refuses and never continues. The old `Retry` path released, requeued
 its old version, then counted `changed`; it lost the work after acquiring.
 Failures before acquisition retain **3** retries, spaced
 `RETRY_AFTER × 6^attempts`: **5 s, 30 s, 180 s**.
+
+A collector error does not carry its partial-delete count back to the
+pass. A failure under the hold therefore reports `deleted: 0`, even if
+earlier batches deleted objects; a successful retry also reports only
+that attempt's deletes. The continuation's fruitless accounting can thus
+stop after three failing passes that actually made progress. This
+amendment retains that conservative limitation rather than changing the
+collector's error interface.
 
 ### Every writer of a record naming nobody
 
@@ -706,3 +728,21 @@ Thus recovery does not infer a writer generation from the history or
 subtract generations from a bucket record. Two sweepers may queue the
 same released version during membership changes; only one takes it
 unchanged, and the other counts `changed`.
+
+### Simulation guard and oracle limits
+
+The replication model, also used by the backup simulation, checks the
+acquired hold's predecessor generation against the queued generation,
+as `compact_under` does: a mismatch counts `changed`, releases the hold,
+and deletes nothing. Discovery provenance travels with the pass and its
+continuations, so the simulations directly count passes queued on another
+node that sent a delete, rather than combining unrelated queue and delete
+counts.
+
+The stale-discovery mutation uses a writer's `g` with a read-only wake's
+`g+1` record. With the guard enabled it is refused. A separate mutation
+removes the guard and counts mismatched passes that send deletes,
+then reports the existing restore, acknowledged-write and per-pass
+oracles. At 200 seeds none of the existing data oracles caught it; reaching
+the mutation is not evidence that those oracles detect it. There is no
+mutation-specific failure detector.

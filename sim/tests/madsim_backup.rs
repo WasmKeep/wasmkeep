@@ -1171,12 +1171,12 @@ fn a_backup_reader_racing_passes_swept_on_another_node_keeps_its_content() {
         assert_eq!(r.failure, None, "seed {seed}: backup content");
         assert_eq!(r.exhausted, 0, "seed {seed}: backup retries");
         swept += observed.swept_other;
-        deleted += observed.passes_deleted;
+        deleted += observed.swept_other_deleted;
         backups += r.completed;
     }
     assert!(swept > 0 && deleted > 0 && backups > 0);
     eprintln!(
-        "backup with idle sweeps: {} seeds, {swept} queued on another node, {deleted} passes deleted, {backups} backups",
+        "backup with idle sweeps: {} seeds, {swept} queued on another node, {deleted} of those sent deletes, {backups} backups",
         seeds()
     );
 }
