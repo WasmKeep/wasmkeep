@@ -13,6 +13,13 @@ The text under a version's heading is its GitHub release text
   last lease write** (#361), the date the rebalance judges it by, instead
   of from when the test saw the stop: on a slow runner the stop and the
   undrain took about a second, and the test failed with the move on time.
+- **A socket on a node moving a big room's edge no longer has the edge's
+  home take it in the move's gap** (#361, ADR 0040, section 14). After
+  the first upgrade that followed the move, later ones on the moving node
+  read a record naming nobody between the release and the target's take,
+  and asked the home to take the edge: one holder at a time, but on the
+  wrong node. A move under way from the node now routes them to the
+  move's target.
 
 ## 0.10.0 (2026-11-30)
 

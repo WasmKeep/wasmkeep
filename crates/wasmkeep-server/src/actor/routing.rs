@@ -133,6 +133,13 @@ impl ServiceInner {
     /// as with no mailbox. Otherwise every socket that came after the first
     /// would wake it here, in the gap of a move between other nodes. A
     /// read that fails is `Here`, as before.
+    ///
+    /// A move of it from this node under way is never `Nobody`: between
+    /// the release here and the target's take the record names nobody,
+    /// and the first upgrade that followed the move sent the stub away
+    /// (so later ones read the record). `Here` sends them to a state that
+    /// answers with the move's target, as the first one was, instead of
+    /// asking the actor's home to take it in the move's gap.
     pub(super) async fn upgrade_route(&self, address: &ActorAddress) -> Cold {
         let route = self.cold_route(address).await;
         let Some(cluster) = self.cluster.as_ref() else {
@@ -140,12 +147,19 @@ impl ServiceInner {
         };
         // A move of it from this node is under way: the mailbox answers
         // with the move's target (`Elsewhere`), so the socket follows the
-        // move, not the home in this node's view.
+        // move, not the home in this node's view. Read after the record:
+        // the move is recorded here before its release, so a record found
+        // naming nobody because of it finds the move still recorded,
+        // unless the move ended meanwhile (the target holds it, or the
+        // take failed and the actor is anybody's again).
         let moving = self
             .moves
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .contains_key(address);
+        if moving && route == Cold::Nobody {
+            return Cold::Here;
+        }
         if route == Cold::Here
             && !moving
             && self.mailboxes.contains(address)
