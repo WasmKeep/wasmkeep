@@ -1150,3 +1150,33 @@ fn the_focused_reader_oracles_catch_their_mutations() {
         assert!(caught > 0, "{what}: not caught");
     }
 }
+
+#[test]
+fn a_backup_reader_racing_passes_swept_on_another_node_keeps_its_content() {
+    let (mut swept, mut deleted, mut backups) = (0, 0, 0);
+    for seed in 0..seeds() {
+        let reader = Arc::new(Mutex::new(IdleReader::default()));
+        let observer = reader.clone();
+        let observed = replication::idle_sweep_backup_simulation(
+            seed,
+            Box::new(move |store, acked, owners| {
+                observer
+                    .lock()
+                    .unwrap()
+                    .step(store, acked, owners, IdleBreak::None);
+            }),
+        );
+        let r = reader.lock().unwrap();
+        assert_eq!(observed.problem, None, "seed {seed}: replication");
+        assert_eq!(r.failure, None, "seed {seed}: backup content");
+        assert_eq!(r.exhausted, 0, "seed {seed}: backup retries");
+        swept += observed.swept_other;
+        deleted += observed.passes_deleted;
+        backups += r.completed;
+    }
+    assert!(swept > 0 && deleted > 0 && backups > 0);
+    eprintln!(
+        "backup with idle sweeps: {} seeds, {swept} queued on another node, {deleted} passes deleted, {backups} backups",
+        seeds()
+    );
+}

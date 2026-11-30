@@ -567,6 +567,7 @@ curl -i -X POST localhost:8082/actor/counter/alice   # 2, forwarded to a
 | `--cluster-plaintext` | `refuse` (default) or `accept`: whether plain HTTP between nodes is still used (see below). With `refuse`, a node needs `--cluster-listen` |
 | `--failover-wait-secs` | How long a `GET` or `HEAD` without a body, or a WebSocket upgrade, for an actor whose node died or is stopping is kept until another node took the actor over, instead of a 503 at once; default 25 (from the lease timing), 0 turns it off (see "When a node dies: what a caller sees") |
 | `--history-retention-secs` | How long old actor history stays in the bucket before garbage collection may delete it; default 3600, 0 allowed (see "History in the bucket") |
+| `--no-idle-sweep` | Disable the recovery sweep over released ownership records; `[process] idle-sweep = false` says the same. On by default, with one node per app listing every 30 minutes, ±10% jitter. |
 | `--no-idle-compaction` | Never take a snapshot at the head when an actor hibernates, nor run the idle pass a retention window later ([ADR 0042](adr/0042-compacting-an-idle-actors-history.md), see "History in the bucket"); on by default; `[process] idle-compaction = false` in a node file says the same |
 | `--no-lease-removal` | Never remove released node leases (see "How it works"); by default the lowest-id live node of the app removes them a day after their release, once the app is finalized at 0.9; `[process] lease-removal = false` in a node file says the same |
 | `--secrets-key FILE` | With `--app`: the key the app's secrets are sealed with (`wasmkeep secrets new-key`); given twice during a key change (see "Secrets in the bucket") |
@@ -927,12 +928,30 @@ lease; deleted objects are counted by `wasmkeep_history_collected_total`
   times. Counted by `wasmkeep_idle_compactions_total{outcome}`, its
   deletes by `wasmkeep_history_collected_total`.
 
-What stays uncompacted: actors released by a node that then restarted
-within the window (the memory is lost), actors woken within the window
-without writing, actors whose node crashed, actors whose release's answer
-was lost, what a pass stopped by a request, a drain or the end of its
-hold did not reach, and what a chain of passes gave up on; each is compacted after
-it next writes and rests for a window. `--no-idle-compaction` turns both steps off. Late uploads of
+A sweep recovers lost **first passes** from ownership records that still
+name nobody at the writer's generation. The lowest-id live node among
+peers at 0.11 or later lists `owners/` every 30 minutes, ±10% jitter,
+first after 30 minutes. It judges at most 1,000 records older than
+retention + skew + 10 minutes, oldest first, four at once, and queues at
+most 500. A full queue or a busy pass can be recovered next round.
+Records already judged held or compact are cached by key and ETag
+(up to 200,000); unchanged ones need no further GET or actor LIST.
+`--no-idle-sweep` disables recovery alone. With R records, its nominal
+steady-state added cost is 2 × ceil(R/1000) LIST/hour (two for a nonempty
+app with up to 1,000 records), plus initial and changed-record judgments.
+Clearing the bounded cache also requires fresh judgments, so apps with
+more than 200,000 cached record versions cannot assume a LIST-only total.
+
+What stays uncompacted: a read-only wake that raised the record beyond
+the writer's generation, a record naming a dead holder (including a node
+killed during a pass), and a pass or continuation chain interrupted after
+acquisition once its memory is gone or its three fruitless passes are
+spent. A clean stop takes no idle snapshot. These cases still need a
+later write and rest; durable recovery of them needs a separate record
+format decision. A release that landed with its reply lost is recovered
+when the record is still the writer's release.
+`--no-idle-compaction` disables snapshots, passes and recovery.
+Late uploads of
 earlier owners that land after a pass stay until the next pass. Old
 deploy versions are removed by `wasmkeep deploy` (see
 [Deploying](cluster-deploying.md#deploying)).

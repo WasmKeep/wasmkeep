@@ -7169,3 +7169,43 @@ async fn move_tie_warning_waits_for_a_successful_delete() {
     .with_subscriber(subscriber)
     .await;
 }
+
+#[tokio::test]
+async fn idle_sweep_election_ignores_a_lower_id_0_10_peer() {
+    let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let older = fast_node("old", &store);
+    older.identity().await.unwrap();
+    wait_lease_valid(&older).await;
+    assert!(
+        !older.sweeps_idle(),
+        "a node advertising 0.10 must not elect itself"
+    );
+    let mut config = ClusterConfig::new("b", "http://b", Arc::clone(&store));
+    config.version = Some("0.11.0".into());
+    config.heartbeat = Duration::from_millis(100);
+    config.lease = LeaseConfig::new(1_000, 200, 200, 100).unwrap();
+    let b = Cluster::new(&config, &StateRoot::new("", "t", "default")).unwrap();
+    b.identity().await.unwrap();
+    wait_lease_valid(&b).await;
+    let mut info = node_info("a");
+    info.version = "0.10.1".into();
+    info.can_end = true;
+    b.peers
+        .write()
+        .unwrap()
+        .insert("a".into(), Peer::of(&info).unwrap());
+    assert!(!b.collects_expiry(), "older peer leads expiry");
+    assert!(b.sweeps_idle(), "older peer cannot suppress the sweep");
+    info.version = "0.11.0".into();
+    b.peers
+        .write()
+        .unwrap()
+        .insert("a".into(), Peer::of(&info).unwrap());
+    assert!(!b.sweeps_idle(), "lower-id sweep peer wins");
+    info.drain = Some(DrainState::Draining);
+    b.peers
+        .write()
+        .unwrap()
+        .insert("a".into(), Peer::of(&info).unwrap());
+    assert!(b.sweeps_idle());
+}

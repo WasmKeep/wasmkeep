@@ -445,6 +445,12 @@ pub(super) fn render_with(m: &Metrics, gauges: Gauges, identities: &[Identity]) 
     );
     family(
         &mut out,
+        "wasmkeep_idle_sweep_total",
+        "Idle ownership records judged for recovery, by outcome.",
+        &m.idle_sweep,
+    );
+    family(
+        &mut out,
         "wasmkeep_idle_compactions_total",
         "Idle passes a retention window after an actor's release, by outcome.",
         &m.idle_compactions,

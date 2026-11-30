@@ -167,6 +167,39 @@ pub(crate) struct Entry {
     pub(crate) fruitless: u32,
 }
 
+impl Entry {
+    /// A bucket read can recover only a first pass, never a continuation.
+    pub(crate) fn first_pass(
+        key: String,
+        generation: u64,
+        version: Version,
+        released_ms: u64,
+        now: u64,
+    ) -> Self {
+        let entry = Self {
+            key,
+            generation,
+            snapshot_generation: generation,
+            version,
+            released_ms,
+            due_ms: now,
+            attempts: 0,
+            continued: 0,
+            fruitless: 0,
+        };
+        assert_eq!(entry.generation, entry.snapshot_generation);
+        assert_eq!(entry.continued, 0);
+        entry
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum PushAbsent {
+    Queued,
+    Present,
+    Full,
+}
+
 /// A continuation armed by a pass for its own release
 /// ([`Queue::arm`], [`Queue::continue_from`]).
 #[derive(Debug)]
@@ -247,6 +280,25 @@ impl Queue {
         }
         self.changed.notify_one();
         true
+    }
+
+    /// Recovery must not overwrite a release or an armed continuation.
+    pub(crate) fn push_absent(&self, entry: Entry) -> PushAbsent {
+        // Same lock order as continue_at: continuation, then queue.
+        let continuing = self.continuing();
+        let mut q = self.lock();
+        if continuing.contains_key(&entry.key) || q.by_key.contains_key(&entry.key) {
+            return PushAbsent::Present;
+        }
+        if q.by_key.len() >= QUEUE_MAX {
+            return PushAbsent::Full;
+        }
+        q.by_due.insert((entry.due_ms, entry.key.clone()));
+        q.by_key.insert(entry.key.clone(), entry);
+        drop(q);
+        drop(continuing);
+        self.changed.notify_one();
+        PushAbsent::Queued
     }
 
     /// Forgets `key`'s entry, if any: the actor was acquired here, or
@@ -709,6 +761,8 @@ impl Drop for PassHold<'_> {
 enum Stop {
     /// Its deadline ([`PASS_DEADLINE`]): continued, within the bounds.
     Deadline,
+    /// A bucket failure under a still-valid hold: a fruitless continuation.
+    Failure,
     /// An event waits behind its job: that event's hold comes next.
     Waiting,
     /// The node drains.
@@ -721,6 +775,7 @@ impl Stop {
     fn text(self) -> &'static str {
         match self {
             Self::Deadline => "its deadline",
+            Self::Failure => "a bucket failure",
             Self::Waiting => "an event waiting",
             Self::Drain => "a drain",
             Self::Lease => "its hold ending",
@@ -841,15 +896,28 @@ impl ActorState {
             }
         };
         let registered = PassHold::new(&cluster, cluster.owner_key(&self.address));
-        let (outcome, stop) =
-            compact_under(&cluster, &self.address, &hold, &entry, &app_epoch, waiting).await;
+        let (outcome, stop) = compact_under(
+            &cluster,
+            &self.address,
+            &hold,
+            &entry,
+            &app_epoch,
+            Arc::clone(&waiting),
+        )
+        .await;
         drop(registered);
         // Stopped at its deadline: the rest is for a continuation, which
         // this hold's release queues if it lands with its version.
         let mut bound = None;
         let mut armed = None;
-        if let (Compacted::Stopped { deleted, .. }, Some(Stop::Deadline), Some(generation)) =
-            (&outcome, stop, hold.generation())
+        if let (
+            Compacted::Stopped { deleted, .. },
+            Some(Stop::Deadline | Stop::Failure),
+            Some(generation),
+        ) = (&outcome, stop, hold.generation())
+            && hold.view().is_valid()
+            && !cluster.draining()
+            && !waiting()
         {
             let fruitless = if *deleted == 0 {
                 entry.fruitless + 1
@@ -903,7 +971,7 @@ impl ActorState {
                 left,
                 why: match (stop, bound) {
                     (_, Some(bound)) => format!("{why}; not continued: {bound}"),
-                    (Some(Stop::Deadline), None) => format!(
+                    (Some(Stop::Deadline | Stop::Failure), None) => format!(
                         "{why}; not continued: the release did not land with its version (superseded, \
                          a lapse, the actor acquired here), or the queue is full"
                     ),
@@ -957,7 +1025,10 @@ async fn compact_under(
     // pass holds the actor. A recreated or restored app compacts
     // nothing of what this node remembered.
     if let Some(refused) = other_incarnation(cluster, app_epoch).await {
-        return (refused, None);
+        return match refused {
+            Compacted::Retry(why) => failed_under(cluster, hold, &waiting, why),
+            refused => (refused, None),
+        };
     }
     let deadline = std::time::Instant::now() + PASS_DEADLINE;
     let limits = cluster.idle_passes.limits();
@@ -968,8 +1039,9 @@ async fn compact_under(
     let batches = std::sync::atomic::AtomicUsize::new(0);
     // Asked before each batch: an event or a drain first (neither is
     // continued), then the deadline (or the tests' batch budget).
+    let event_waiting = Arc::clone(&waiting);
     let stop = move || {
-        let why = if waiting() {
+        let why = if event_waiting() {
             Some(Stop::Waiting)
         } else if stopping.draining() {
             Some(Stop::Drain)
@@ -1022,21 +1094,8 @@ async fn compact_under(
             }
             Err(e) => {
                 crate::metrics::inc(&crate::metrics::METRICS.history_collect_failures);
-                // Failed at or past the deadline under a valid hold: the
-                // chain goes on, as for a stop there (its deletes so far
-                // are counted in `wasmkeep_history_collected_total`).
-                if collector.lease_valid() && std::time::Instant::now() >= deadline {
-                    return (
-                        Compacted::Stopped {
-                            deleted: 0,
-                            left: 0,
-                            why: format!("a bucket error at its deadline: {e}"),
-                        },
-                        Some(Stop::Deadline),
-                    );
-                }
                 if attempt == PASS_ATTEMPTS || !collector.lease_valid() || stop() {
-                    return (Compacted::Refused(e.to_string()), None);
+                    return failed_under(cluster, hold, &waiting, e.to_string());
                 }
                 tokio::time::sleep(wait).await;
                 wait *= 2;
@@ -1046,9 +1105,40 @@ async fn compact_under(
     (Compacted::Refused("no attempt left".into()), None)
 }
 
+/// Failures under a hold must not retry the version the acquisition
+/// already replaced. Continue only while that hold still excludes wakes.
+fn failed_under(
+    cluster: &Cluster,
+    hold: &LeaseHold,
+    waiting: &Waiting,
+    why: String,
+) -> (Compacted, Option<Stop>) {
+    let stop = if !hold.view().is_valid() {
+        Stop::Lease
+    } else if waiting() {
+        Stop::Waiting
+    } else if cluster.draining() {
+        Stop::Drain
+    } else {
+        Stop::Failure
+    };
+    (
+        Compacted::Stopped {
+            deleted: 0,
+            left: 0,
+            why,
+        },
+        Some(stop),
+    )
+}
+
 /// The actor an ownership record key names, if it can be told (a name
 /// shortened with a hash cannot: never compacted).
-fn address_of(inner: &ServiceInner, cluster: &Cluster, key: &str) -> Option<ActorAddress> {
+pub(super) fn address_of(
+    inner: &ServiceInner,
+    cluster: &Cluster,
+    key: &str,
+) -> Option<ActorAddress> {
     let base = cluster.state_root().key(Family::Owners, "");
     let (class, encoded) = key.strip_prefix(&base)?.split_once('/')?;
     let name = wasmkeep_storage::decode_segment(encoded)?;
@@ -1121,6 +1211,10 @@ pub(super) async fn compaction_loop(
     }
 }
 
+fn retry_after(attempts: u32) -> Duration {
+    RETRY_AFTER.saturating_mul(6_u32.saturating_pow(attempts))
+}
+
 /// Counts a pass's outcome, or puts its entry back for a passing obstacle
 /// while it has tries left.
 fn settle(cluster: &Cluster, mut entry: Entry, outcome: Compacted) {
@@ -1128,8 +1222,10 @@ fn settle(cluster: &Cluster, mut entry: Entry, outcome: Compacted) {
         && entry.attempts < RETRIES
     {
         tracing::debug!(key = %crate::logging::text(&entry.key), %why, "idle pass: tried again later");
+        entry.due_ms = now_ms().saturating_add(
+            u64::try_from(retry_after(entry.attempts).as_millis()).unwrap_or(u64::MAX),
+        );
         entry.attempts += 1;
-        entry.due_ms = now_ms().saturating_add(u64::try_from(RETRY_AFTER.as_millis()).unwrap_or(0));
         cluster.idle_passes.push(entry);
         return;
     }
@@ -1314,6 +1410,77 @@ mod tests {
         q.remove("c");
         assert!(q.take_due(30, 2).is_empty());
         assert_eq!(q.len(), 0);
+    }
+
+    #[test]
+    fn push_absent_preserves_releases_and_armed_continuations() {
+        let q = Queue::default();
+        let mut released = entry("released", 50);
+        released.attempts = 2;
+        q.push(released.clone());
+        assert_eq!(q.push_absent(entry("released", 0)), PushAbsent::Present);
+        assert_eq!(q.entries(), vec![released]);
+        q.arm(2, entry("armed", 10));
+        assert_eq!(q.push_absent(entry("armed", 0)), PushAbsent::Present);
+        assert!(q.armed_for("armed", 2));
+        assert_eq!(q.len(), 1);
+        assert_eq!(q.push_absent(entry("new", 0)), PushAbsent::Queued);
+    }
+
+    #[test]
+    fn pre_acquisition_retries_back_off_five_thirty_and_one_eighty_seconds() {
+        assert_eq!(
+            (0..RETRIES).map(retry_after).collect::<Vec<_>>(),
+            [5, 30, 180].map(Duration::from_secs)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_busy_pass_without_acquisition_is_recovered_by_the_next_sweep() {
+        use super::super::idle_sweep::{
+            Sweep,
+            tests::{fixture, released},
+        };
+        let (_dir, service, cluster) = fixture();
+        let key = released(&cluster, "busy").await;
+        let now = now_ms() + 3_600_000;
+        let mut sweep = Sweep::default();
+        sweep.round(&service.inner, &cluster, now).await;
+        let entry = cluster.idle_passes.take_due(now, 1).pop().unwrap();
+        let address = ActorAddress::new("default", "t", "busy").unwrap();
+        let (end, stopped) = tokio::sync::oneshot::channel();
+        let job = service.inner.mailboxes.submit(&address, |_| {
+            Box::pin(async move {
+                let _ = stopped.await;
+            })
+        });
+        let slots = Arc::new(tokio::sync::Semaphore::new(1));
+        let outcome = pass_one(
+            &service.inner,
+            &cluster,
+            entry.clone(),
+            String::new(),
+            Slot {
+                _permit: slots.acquire_owned().await.unwrap(),
+                cluster: Arc::clone(&cluster),
+            },
+        )
+        .await;
+        assert_eq!(outcome, Compacted::Busy);
+        settle(&cluster, entry, outcome);
+        end.send(()).unwrap();
+        job.await.unwrap();
+        service.inner.mailboxes.hibernate(&address);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while service.inner.mailboxes.contains(&address) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(cluster.idle_passes.entries().is_empty());
+        sweep.round(&service.inner, &cluster, now).await;
+        assert_eq!(cluster.idle_passes.entries()[0].key, key);
     }
 
     fn hold(key: &str, generation: u64) -> Hold {
