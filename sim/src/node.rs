@@ -336,7 +336,10 @@ impl<B: Bucket, C: Clock + Copy> LeaseNode<B, C> {
             UNRESOLVED_WAIT_MS
         };
         // One table of newest lease reads for the process, as the server's
-        // transport holds one for all its apps.
+        // transport holds one for all its apps. Its runs of behind reads
+        // are timed by `std::time::Instant`, which madsim serves as the
+        // simulation's global time: neither skewed nor stepped back with
+        // the node's clock, as a monotonic clock is.
         let reads = Arc::new(NewestReads::with_fault(setup.breaks.read_fault));
         let owners = |b| {
             Owners::new(b, clock, &setup.id, instance, &setup.nodes_prefix, cfg)

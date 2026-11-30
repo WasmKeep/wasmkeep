@@ -506,6 +506,9 @@ pub enum ReadFault {
 /// What [`NewestReads::with_report`] calls.
 type ReportFn = Box<dyn Fn(&ReadEvent) + Send + Sync>;
 
+/// What [`NewestReads::with_monotonic`] takes.
+type MonotonicFn = Box<dyn Fn() -> u64 + Send + Sync>;
+
 #[derive(Debug, Clone)]
 struct Newest {
     body: NodeLeaseObject,
@@ -536,7 +539,8 @@ struct Newest {
     superseded_fences: Vec<u64>,
 }
 
-/// A run of behind reads of one node's lease, on the reader's clock (ms).
+/// A run of behind reads of one node's lease, on the table's monotonic
+/// clock (ms, [`NewestReads::monotonic_ms`]).
 #[derive(Debug, Clone, Copy)]
 struct BehindRun {
     /// The first behind read of the run.
@@ -616,13 +620,29 @@ impl Newest {
 /// record to carry its holder's lease date, which is a format change.
 ///
 /// [ADR 0020]: ../../../docs/adr/0020-one-lease-per-node.md
-#[derive(Default)]
 pub struct NewestReads {
     newest: std::sync::Mutex<std::collections::HashMap<String, Newest>>,
     /// Reads found older than the newest held, since the start.
     behind: std::sync::atomic::AtomicU64,
     fault: ReadFault,
     report: Option<ReportFn>,
+    /// The origin of [`Self::monotonic_ms`], when no source is given.
+    origin: std::time::Instant,
+    /// The source of [`Self::monotonic_ms`], if not `origin`.
+    monotonic: Option<MonotonicFn>,
+}
+
+impl Default for NewestReads {
+    fn default() -> Self {
+        Self {
+            newest: std::sync::Mutex::default(),
+            behind: std::sync::atomic::AtomicU64::new(0),
+            fault: ReadFault::default(),
+            report: None,
+            origin: std::time::Instant::now(),
+            monotonic: None,
+        }
+    }
 }
 
 impl std::fmt::Debug for NewestReads {
@@ -661,6 +681,26 @@ impl NewestReads {
     pub fn with_report(mut self, report: impl Fn(&ReadEvent) + Send + Sync + 'static) -> Self {
         self.report = Some(Box::new(report));
         self
+    }
+
+    /// Takes [`Self::monotonic_ms`] from `source` (ms, never going back):
+    /// for tests and simulations.
+    #[must_use]
+    pub fn with_monotonic(mut self, source: impl Fn() -> u64 + Send + Sync + 'static) -> Self {
+        self.monotonic = Some(Box::new(source));
+        self
+    }
+
+    /// Milliseconds on a clock that never steps (since the table was
+    /// made, by default), which times the runs of behind reads
+    /// ([`Self::behind`]'s `now_ms`, as [`Owners`] passes it): a reader's
+    /// wall clock stepping back or ahead neither delays nor opens the
+    /// unpin window.
+    pub fn monotonic_ms(&self) -> u64 {
+        match &self.monotonic {
+            Some(source) => source(),
+            None => u64::try_from(self.origin.elapsed().as_millis()).unwrap_or(u64::MAX),
+        }
     }
 
     /// Its fault.
@@ -778,8 +818,11 @@ impl NewestReads {
             held.behind_run = None;
             return false;
         }
-        // The first behind read starts the window; a reader's clock that
-        // stepped back before it starts it again now. So does a behind read
+        // The first behind read starts the window. `now_ms` is monotonic
+        // as `Owners` passes it ([`Self::monotonic_ms`]), so neither a
+        // reader's wall clock stepping back nor one jumping ahead moves the
+        // run; a time that went back anyway starts it again now. So does a
+        // behind read
         // more than ttl after the one before: the run must be continuous.
         // The window so opens only on at least three behind read times
         // (two, exactly ttl apart, with a grace of 0), none more than ttl
@@ -2033,7 +2076,7 @@ impl<B: Bucket, C: Clock> Owners<B, C> {
                 Some(o)
                     if self
                         .reads
-                        .behind(node, o, self.clock.now_ms(), &self.config) =>
+                        .behind(node, o, self.reads.monotonic_ms(), &self.config) =>
                 {
                     last = obj;
                 }
@@ -4366,6 +4409,58 @@ mod tests {
         );
     }
 
+    /// The run of behind reads is timed on the table's monotonic clock, not
+    /// the reader's wall clock: a's wall clock jumps ahead 9 s twice
+    /// between judgements a moment apart, and the stale `released` body of
+    /// b's predecessor stays behind (the window has not run), so it frees
+    /// nothing. Timed on the wall clock, the jumps ran the window, and that
+    /// body, judged, freed the record b holds.
+    #[test]
+    fn a_wall_clock_jump_never_opens_the_unpin_window() {
+        use crate::lease::tests::{At, Mem, run};
+        use std::cell::Cell;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let mem = Mem::default();
+        let t = Cell::new(100_000);
+        let old = NodeLeaseObject {
+            state: NodeState::Released,
+            instance: Some("i1".into()),
+            written_at_ms: 1_000,
+        }
+        .encode();
+        mem.overwrite("nodes/b", Some(&old));
+        let mut lb = NodeLease::new(&mem, At(&t), "nodes/b", "i2", cfg());
+        let v = run((&mem).get("nodes/b")).unwrap().unwrap().1;
+        run(lb.start(Some(&v))).unwrap();
+        let b = Owners::new(&mem, At(&t), "b", "i2", "nodes/", cfg());
+        assert_eq!(
+            run(b.acquire("owners/x", || true, async || Ok(1))).map(|h| h.generation),
+            Ok(1)
+        );
+        let mono = std::sync::Arc::new(AtomicU64::new(7_000));
+        let source = std::sync::Arc::clone(&mono);
+        let reads = std::sync::Arc::new(
+            NewestReads::new().with_monotonic(move || source.load(Ordering::Relaxed)),
+        );
+        let a = Owners::new(&mem, At(&t), "a", "a1", "nodes/", cfg()).with_reads(reads.clone());
+        let current =
+            NodeLeaseObject::decode(&run((&mem).get("nodes/b")).unwrap().unwrap().0).unwrap();
+        reads.observe("b", &current, &cfg());
+        for jump in [0, 9_000, 9_000, 9_000] {
+            t.set(t.get() + jump);
+            mono.fetch_add(100, Ordering::Relaxed);
+            *mem.serve_stale.borrow_mut() =
+                Some(("nodes/b".into(), old.clone(), BEHIND_READS as u32));
+            assert_eq!(
+                run(a.acquire("owners/x", || true, async || Ok(1))),
+                Err(AcquireError::StaleRead { node: "b".into() }),
+                "wall clock {}",
+                t.get()
+            );
+        }
+        assert_eq!(reads.newest("b"), Some(current));
+    }
+
     /// An operator deleted b's lease while b ran as i1 on a clock ahead,
     /// and `cluster fence` created a fence dated by a clock behind it, so
     /// before i1's last `live` body. b then runs as i2 and holds the actor,
@@ -4754,12 +4849,22 @@ mod tests {
                 .encode(),
             ),
         );
-        let reads = std::sync::Arc::new(NewestReads::new());
+        // a's monotonic clock, kept with its wall clock here.
+        let mono = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(50_000));
+        let source = std::sync::Arc::clone(&mono);
+        let reads = std::sync::Arc::new(
+            NewestReads::new()
+                .with_monotonic(move || source.load(std::sync::atomic::Ordering::Relaxed)),
+        );
+        let set = |at| {
+            t.set(at);
+            mono.store(at, std::sync::atomic::Ordering::Relaxed);
+        };
         let a = Owners::new(&mem, At(&t), "a", "a1", "nodes/", cfg()).with_reads(reads.clone());
         // a read b live as i2 at 50 s; b's clock then went back 20 s.
         reads.observe("b", &body(NodeState::Live, 50_000), &cfg());
         mem.overwrite("nodes/b", Some(&body(NodeState::Live, 30_000).encode()));
-        t.set(52_000);
+        set(52_000);
         assert_eq!(
             run(a.acquire("owners/x", || true, async || Ok(1))),
             Err(AcquireError::StaleRead { node: "b".into() }),
@@ -4769,14 +4874,14 @@ mod tests {
         // read every 5 s.
         mem.overwrite("nodes/b", Some(&body(NodeState::Fenced, 30_000).encode()));
         for at in [53_000, 58_000, 63_000] {
-            t.set(at);
+            set(at);
             assert_eq!(
                 run(a.acquire("owners/x", || true, async || Ok(1))),
                 Err(AcquireError::StaleRead { node: "b".into() }),
                 "{at}"
             );
         }
-        t.set(68_000);
+        set(68_000);
         assert_eq!(
             run(a.acquire("owners/x", || true, async || Ok(1))).map(|h| h.generation),
             Ok(4)
