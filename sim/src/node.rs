@@ -24,7 +24,7 @@ use wasmkeep_cluster::holds::{self, Parked, PendingEntry, Validity};
 use wasmkeep_cluster::lease::{Bucket, Clock, LeaseConfig, Version};
 use wasmkeep_cluster::node_lease::{
     AcquireError, Fence, FenceWatch, Hold, NewestReads, NodeLease, NodeLeaseError, NodeLeaseObject,
-    NodeState, Owners, ReadFault, Released, Renewals, fence,
+    NodeState, Owners, ReadEvent, ReadFault, Released, Renewals, fence,
 };
 
 use crate::driver::Env;
@@ -186,6 +186,19 @@ pub fn take_old_epoch_acts() -> u64 {
     OLD_EPOCH_ACTS.with(|k| k.replace(0))
 }
 
+thread_local! {
+    /// The unpins ([`ReadEvent::Unpinned`]) of every process's table of
+    /// newest lease reads in this simulation: what [`take_unpins`] returns.
+    static UNPINS: std::cell::RefCell<Vec<ReadEvent>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The unpins of the processes' tables of newest lease reads in this
+/// simulation so far, and a reset: so a run shows which body a newest held
+/// was replaced by.
+pub fn take_unpins() -> Vec<ReadEvent> {
+    UNPINS.with(|u| u.take())
+}
+
 fn lock(shared: &Mutex<Shared>) -> MutexGuard<'_, Shared> {
     shared
         .lock()
@@ -340,7 +353,13 @@ impl<B: Bucket, C: Clock + Copy> LeaseNode<B, C> {
         // are timed by `std::time::Instant`, which madsim serves as the
         // simulation's global time: neither skewed nor stepped back with
         // the node's clock, as a monotonic clock is.
-        let reads = Arc::new(NewestReads::with_fault(setup.breaks.read_fault));
+        let reads = Arc::new(
+            NewestReads::with_fault(setup.breaks.read_fault).with_report(|e| {
+                if matches!(e, ReadEvent::Unpinned { .. }) {
+                    UNPINS.with(|u| u.borrow_mut().push(e.clone()));
+                }
+            }),
+        );
         let owners = |b| {
             Owners::new(b, clock, &setup.id, instance, &setup.nodes_prefix, cfg)
                 .with_unresolved_wait_ms(wait)

@@ -315,7 +315,8 @@ pub async fn fence_app_nodes(
 ) -> Result<u64, DeployError> {
     use wasmkeep_cluster::membership::NODES_PREFIX;
     use wasmkeep_cluster::node_lease::{
-        FenceCreate, NodeState, OPERATOR_FENCE_BOUND_MS, OperatorFence, operator_fence,
+        FenceCreate, NodeState, OPERATOR_FENCE_BOUND_MS, OperatorFence, give_up_after,
+        operator_fence,
     };
     struct Wall;
     impl wasmkeep_cluster::lease::Clock for Wall {
@@ -340,10 +341,12 @@ pub async fn fence_app_nodes(
             continue;
         }
         let key = format!("{NODES_PREFIX}{}", node.id);
-        // A create bounded, as for `cluster fence` (ADR 0020, amendment of
-        // 2026-11-28).
+        // A create bounded, as for `cluster fence`, by the wall clock too
+        // (ADR 0020, amendment of 2026-11-30 (4)).
         let create = FenceCreate::bounded(OPERATOR_FENCE_BOUND_MS, |ms| {
-            tokio::time::sleep(std::time::Duration::from_millis(ms))
+            give_up_after(ms, Wall, |step| {
+                tokio::time::sleep(std::time::Duration::from_millis(step))
+            })
         });
         if let OperatorFence::Fenced { written_at_ms, .. } =
             operator_fence(&bucket, &Wall, &key, create)

@@ -442,7 +442,8 @@ pub enum ReadEvent {
         node: String,
     },
     /// The newest held was not confirmed by any read for the unpin window
-    /// while reads kept returning an older body: that body replaced it.
+    /// while reads kept returning an older body: the newest older body read
+    /// since its last confirmation replaced it.
     Unpinned {
         /// The node.
         node: String,
@@ -450,6 +451,11 @@ pub enum ReadEvent {
         held_ms: u64,
         /// The date of the body that replaced it.
         read_ms: u64,
+        /// Whether the body replaced is a fence an operator created
+        /// ([`created_fence`]).
+        held_created: bool,
+        /// Whether the body that replaced it is one.
+        read_created: bool,
     },
 }
 
@@ -504,6 +510,26 @@ pub enum ReadFault {
     /// read continuously for the window, it can be unpinned, judged as
     /// read, and free the records the instance that replaced it holds.
     FencesNotSuperseded,
+    /// Once the unpin window has passed, the newest held is replaced by the
+    /// body read at that moment, not by the newest older body read since
+    /// its last confirmation, and reads are never judged by the strict
+    /// order ([`refused_against`]) (the rule of 0.10.1 and before); the
+    /// window also counts across gaps between behind reads, as before the
+    /// continuous run (ADR 0020, amendment of 2026-11-30 (2)): with the run,
+    /// no unpin happens on the known seed of the deleted-fence limit, so
+    /// the unpin is what this tests ([`ReadFault::RunAcrossGap`] is its
+    /// pair with the rule).
+    UnpinOntoRead,
+    /// The unpin goes onto the body read at that moment, with no strict
+    /// order, and the continuous run kept: the rule of 0.10.1 exactly, for
+    /// a directed test of what the unpin rule adds over it.
+    UnpinOntoReadInRun,
+    /// The window counts across gaps between behind reads, as before the
+    /// continuous run, with every other rule kept (the unpin onto the
+    /// newest older body read, the strict order, the superseded bodies):
+    /// the pair of [`ReadFault::UnpinOntoRead`], which shows that the unpin
+    /// rule, not the continuous run, holds where that one breaks.
+    RunAcrossGap,
 }
 
 /// What [`NewestReads::with_report`] calls.
@@ -519,6 +545,20 @@ struct Newest {
     /// body, with no read returning this one (or one not older) since:
     /// `None` while it is confirmed.
     behind_run: Option<BehindRun>,
+    /// The newest ([`older_than`], or the strict order once `unpinned`) of
+    /// the bodies older than `body` read since `body` was last confirmed, by
+    /// any read (a judging read that refused it, a heartbeat round, a
+    /// listing), none of them superseded: what `body` is replaced by once
+    /// the unpin window has passed. `None` once it is confirmed. A run
+    /// started again (a gap, an absent answer) keeps it: it was read, and a
+    /// newer body read since would have replaced it or confirmed `body`.
+    older: Option<NodeLeaseObject>,
+    /// Whether an unpin chose the body held, or one of the named bodies it
+    /// was replaced by since: reads are then judged by the strict order
+    /// ([`refused_against`]), until a newer created fence is held. The
+    /// node's live process keeps writing newer bodies, so this outlives the
+    /// body the unpin chose.
+    unpinned: bool,
     /// Since when (the reader's clock, ms) every answer about this lease
     /// said it is gone (absent, or left out of a listing), with no body
     /// read since: `None` while bodies are read. The entry is kept however
@@ -572,6 +612,8 @@ impl Newest {
         Self {
             body: body.clone(),
             behind_run: None,
+            older: None,
+            unpinned: false,
             gone_since_ms: None,
             superseded: Vec::new(),
             superseded_fence_ms: None,
@@ -638,7 +680,60 @@ impl Newest {
             self.replaced.retain(|(x, _)| x.as_ref() != Some(i));
             self.displaced.retain(|x| x != i);
         }
+        // A newer created fence held, by the order of bodies, ends the
+        // strict order an unpin started.
+        if !unpinned && created_fence(body) {
+            self.unpinned = false;
+        }
         self.body = body.clone();
+    }
+
+    /// `body`, refused at an unpin against the body unpinned onto, is
+    /// recorded as replaced (pending), as [`Self::replace`] records the body
+    /// it replaces: its instance (`None`: a created fence) with its date,
+    /// unless it is of the instance held.
+    fn note_replaced(&mut self, body: &NodeLeaseObject) {
+        if !(body.instance.is_some() || created_fence(body)) {
+            return;
+        }
+        let id = body.instance.clone();
+        if id.is_some() && id == self.body.instance {
+            return;
+        }
+        if id.is_none() && created_fence(&self.body) {
+            return;
+        }
+        let d = body.written_at_ms;
+        match self.replaced.iter_mut().find(|(i, _)| *i == id) {
+            Some(entry) => entry.1 = entry.1.max(d),
+            None => self.replaced.push((id, d)),
+        }
+    }
+
+    /// A body not refused against the one held was read: confirmed. The
+    /// run of behind reads ends, and the older body kept is forgotten.
+    fn confirm(&mut self) {
+        self.behind_run = None;
+        self.older = None;
+    }
+
+    /// `body`, not superseded, was read and refused against the one held:
+    /// kept to unpin onto if it is the newest such body since the last
+    /// confirmation (`strict`: by the strict order, [`refused_against`]).
+    fn read_older(&mut self, body: &NodeLeaseObject, window_ms: u64, strict: bool) {
+        let replaces = |o: &NodeLeaseObject| {
+            if !strict {
+                return older_than(o, body, window_ms);
+            }
+            // In a pair where each is refused against the other (a named
+            // body and a created fence dated before it, within the
+            // fence's window), the named body is kept.
+            refused_against(o, body, window_ms, strict)
+                && (!refused_against(body, o, window_ms, strict) || body.instance.is_some())
+        };
+        if self.older.as_ref().is_none_or(replaces) {
+            self.older = Some(body.clone());
+        }
     }
 
     /// Whether `body` names an instance this entry saw succeeded or is a
@@ -673,6 +768,42 @@ fn current(body: &NodeLeaseObject, wall_ms: Option<u64>, config: &LeaseConfig) -
     })
 }
 
+/// Whether `read`, a body of a node's lease, is refused against `held`, the
+/// newest body of it this process holds ([`NewestReads`]): if it is older
+/// ([`older_than`]), and with `strict`, also if it is a fence an operator
+/// created dated before a named body held.
+///
+/// `older_than` ranks a named body below a created fence unless it is dated
+/// twice the skew after it, so that a predecessor's bodies stay older than
+/// the fence that ended them. A created fence deleted before its date
+/// breaks that premise: the node's next process starts over the absence,
+/// and its live bodies may be dated within that window after the fence. A
+/// stale read of that fence, ranked above such a live body, would be judged
+/// and free the record that process holds. [`NewestReads`] uses the strict
+/// order to choose the body to unpin onto, and to judge reads against a
+/// body an unpin chose, until a newer created fence replaces it: that is
+/// where a reader is known to have been served stale bodies. Refusing there
+/// a created fence dated before the named body held narrows that case
+/// ([ADR 0020], amendment of 2026-11-30 (4), the reader narrowed). It refuses
+/// more, never less: where the fence is in fact the newer (one an older
+/// command dated when sent, landing after bodies dated after it), the cost
+/// is an unpin window. A body held from a current read keeps `older_than`
+/// alone, so such a fence read after it is judged at once, as before.
+///
+/// [ADR 0020]: ../../../docs/adr/0020-one-lease-per-node.md
+fn refused_against(
+    read: &NodeLeaseObject,
+    held: &NodeLeaseObject,
+    window_ms: u64,
+    strict: bool,
+) -> bool {
+    older_than(read, held, window_ms)
+        || (strict
+            && created_fence(read)
+            && held.instance.is_some()
+            && read.written_at_ms < held.written_at_ms)
+}
+
 /// The newest body of each node's lease that a process has read, from any
 /// of its reads (heartbeat rounds and listings, the reads that judge a
 /// record free), shared by every [`Owners`] of the process ([ADR 0020],
@@ -684,13 +815,17 @@ fn current(body: &NodeLeaseObject, wall_ms: Option<u64>, config: &LeaseConfig) -
 /// The newest held is never kept for ever on its date alone: once older
 /// bodies have been read continuously for the unpin window (ttl plus grace,
 /// given by the caller) with no read returning it (or a body not older)
-/// meanwhile, the next older body read replaces it. The window counts from
-/// the first such read, and starts again at a behind read that comes more
-/// than ttl after the one before ([`NewestReads::behind`]), so neither an
-/// outage with no reads nor stale reads around one open it. A clock that
-/// ran ahead or stepped back cannot hold a node's records unfreeable much
-/// longer than that while records are judged; at worst, after continuous
-/// behind reads for the window, a body is judged as read, the rule before,
+/// meanwhile, the newest of the older bodies read since it was last
+/// confirmed (by a judging read that refused it, a heartbeat round or a
+/// listing) replaces it, and the body just read is judged against that one
+/// ([ADR 0020], amendment of 2026-11-30 (4), the reader narrowed). The
+/// window counts from the first such read, and starts again at a behind
+/// read that comes more than ttl after the one before
+/// ([`NewestReads::behind`]), so neither an outage with no reads nor stale
+/// reads around one open it. A clock that ran ahead or stepped back cannot
+/// hold a node's records unfreeable much longer than that while records
+/// are judged; at worst, after continuous behind reads for the window, the
+/// newest body the window read is judged, never a stale one older than it,
 /// and never one of an instance this entry saw succeeded, nor a created
 /// fence it saw succeeded (replaced by a body of an instance that was then
 /// read writing again): they stay behind for good, whatever their dates.
@@ -798,6 +933,16 @@ impl NewestReads {
         }
     }
 
+    /// Whether reads are judged by [`refused_against`]'s strict order and
+    /// unpinned onto the newest older body read: not with the fault that
+    /// keeps the rule of 0.10.1 and before.
+    fn strict(&self) -> bool {
+        !matches!(
+            self.fault,
+            ReadFault::UnpinOntoRead | ReadFault::UnpinOntoReadInRun
+        )
+    }
+
     /// The window that orders a created fence, as this table applies it.
     fn window_ms(&self, config: &LeaseConfig) -> u64 {
         if self.fault == ReadFault::FenceByDate {
@@ -814,6 +959,20 @@ impl NewestReads {
             self.fault,
             ReadFault::UnpinsSuperseded | ReadFault::UnpinAcrossGap
         ) && held.names_superseded(body, self.fault != ReadFault::FencesNotSuperseded)
+    }
+
+    /// Whether `body` may be kept to unpin onto ([`Newest::read_older`]) on a
+    /// reader's wall clock reading `wall_ms` (unknown: yes): not a body of a
+    /// named instance dated beyond that clock plus twice the skew allowed. A
+    /// clock that ran ahead wrote it, and unpinning onto it would hold the
+    /// entry on a date no current read reaches, with nothing displaced, as
+    /// the body held was; a created fence is dated ahead on purpose, so it
+    /// may. The body read at the unpin is unpinned onto instead, as in
+    /// 0.10.1 (ADR 0020, amendment of 2026-11-30 (4)).
+    fn keepable(&self, body: &NodeLeaseObject, wall_ms: Option<u64>, config: &LeaseConfig) -> bool {
+        body.instance.is_none()
+            || wall_ms
+                .is_none_or(|w| body.written_at_ms <= w.saturating_add(fence_window_ms(config)))
     }
 
     /// Whether `body` names what an unpin of `held` displaced and is dated
@@ -845,9 +1004,12 @@ impl NewestReads {
     /// Notes `body`, just read for node `node` when the reader's wall clock
     /// read `wall_ms`: it becomes the newest held if the one held is older
     /// than it, and confirms the one held unless it is older ([`older_than`],
-    /// under the node's lease `config`). A body naming an instance this
-    /// entry saw succeeded does neither, nor does one of an instance an
-    /// unpin displaced dated beyond the reader's clock plus the skew.
+    /// under the node's lease `config`). An older body is kept as one to
+    /// unpin onto ([`Self::behind`]) if it is the newest such body since the
+    /// last confirmation; it starts no window. A body naming an instance
+    /// this entry saw succeeded does none of these, nor does one of an
+    /// instance an unpin displaced dated beyond the reader's clock plus the
+    /// skew.
     pub fn observe_at(
         &self,
         node: &str,
@@ -871,11 +1033,16 @@ impl NewestReads {
                 {
                     return;
                 }
-                if older_than(&held.body, body, window_ms) {
-                    held.replace(body, false, current(body, wall_ms, config));
-                }
-                if !older_than(body, &held.body, window_ms) {
-                    held.behind_run = None;
+                let strict = self.strict();
+                if refused_against(body, &held.body, window_ms, strict && held.unpinned) {
+                    if self.keepable(body, wall_ms, config) {
+                        held.read_older(body, window_ms, strict);
+                    }
+                } else {
+                    if older_than(&held.body, body, window_ms) {
+                        held.replace(body, false, current(body, wall_ms, config));
+                    }
+                    held.confirm();
                     held.gone_since_ms = None;
                 }
             }
@@ -887,12 +1054,14 @@ impl NewestReads {
 
     /// Whether `body`, just read for node `node` at `now_ms`, is older
     /// than the newest held, and so must not be judged (counted and
-    /// reported when it is). If not, it is noted ([`Self::observe`]). An
-    /// older body replaces the newest held (and is not behind) once older
-    /// bodies have been read continuously for the unpin window (`config`'s
-    /// ttl plus grace), each within ttl of the one before, with no read
-    /// confirming it. The reader's wall clock is unknown here
-    /// ([`Self::behind_at`]).
+    /// reported when it is). If not, it is noted ([`Self::observe`]). Once
+    /// older bodies have been read continuously for the unpin window
+    /// (`config`'s ttl plus grace), each within ttl of the one before, with
+    /// no read confirming the newest held, the newest of the bodies older
+    /// than it read since its last confirmation, by any read, replaces it
+    /// (reported), and `body` is judged against that one: behind if refused
+    /// against it, which starts a run of its own. The reader's wall clock is
+    /// unknown here ([`Self::behind_at`]).
     pub fn behind(
         &self,
         node: &str,
@@ -955,13 +1124,17 @@ impl NewestReads {
             });
             return true;
         }
-        if !older_than(body, &held.body, window_ms) {
+        let strict = self.strict();
+        if !refused_against(body, &held.body, window_ms, strict && held.unpinned) {
             held.gone_since_ms = None;
             if older_than(&held.body, body, window_ms) {
                 held.replace(body, false, current(body, wall_ms, config));
             }
-            held.behind_run = None;
+            held.confirm();
             return false;
+        }
+        if self.keepable(body, wall_ms, config) {
+            held.read_older(body, window_ms, strict);
         }
         // The first behind read starts the window. `now_ms` is monotonic
         // as `Owners` passes it ([`Self::monotonic_ms`]), so neither a
@@ -989,7 +1162,10 @@ impl NewestReads {
                 if run.since_ms <= now_ms
                     && (matches!(
                         self.fault,
-                        ReadFault::UnpinAcrossGap | ReadFault::AbsentKeepsWindow
+                        ReadFault::UnpinAcrossGap
+                            | ReadFault::AbsentKeepsWindow
+                            | ReadFault::UnpinOntoRead
+                            | ReadFault::RunAcrossGap
                     ) || (run.last_ms <= now_ms && now_ms - run.last_ms <= gap_ms)) =>
             {
                 BehindRun {
@@ -1003,19 +1179,74 @@ impl NewestReads {
             },
         };
         held.behind_run = Some(run);
-        let (held_ms, read_ms) = (held.body.written_at_ms, body.written_at_ms);
+        let mut unpinned = None;
+        let mut refused_at_unpin = false;
         if now_ms - run.since_ms >= unpin_ms {
-            held.replace(body, true, false);
-            held.behind_run = None;
-            drop(newest);
-            self.report(ReadEvent::Unpinned {
+            // Unpinned onto the newest older body read since the last
+            // confirmation, not onto whichever body this read returned: a
+            // stale body older than one read meanwhile stays behind (ADR
+            // 0020, amendment of 2026-11-30 (4), the reader narrowed). The
+            // body kept was not superseded when read, and an instance is
+            // superseded only at a read that confirms the newest held,
+            // which forgets it; checked again all the same, as a body
+            // displaced and dated ahead is judged on the clock of now. Such
+            // a body is never unpinned onto: this read's is, as before.
+            // So is a named body dated beyond the reader's clock plus the
+            // skew (one kept while the clock was further ahead).
+            let onto = match held.older.take() {
+                Some(older)
+                    if strict
+                        && !self.superseded(held, &older)
+                        && !self.displaced_ahead(held, &older, wall_ms, config)
+                        && self.keepable(&older, wall_ms, config) =>
+                {
+                    older
+                }
+                _ => body.clone(),
+            };
+            unpinned = Some(ReadEvent::Unpinned {
                 node: node.to_owned(),
-                held_ms,
-                read_ms,
+                held_ms: held.body.written_at_ms,
+                read_ms: onto.written_at_ms,
+                held_created: created_fence(&held.body),
+                read_created: created_fence(&onto),
             });
+            held.replace(&onto, true, false);
+            held.unpinned = strict;
+            held.behind_run = None;
+            // The body read is recorded as what the unpin replaced, as if it
+            // had been held and then replaced, as 0.10.1 would have held it:
+            // once the instance unpinned onto is read writing again, after
+            // it, it is superseded.
+            held.note_replaced(body);
+            refused_at_unpin = refused_against(body, &held.body, window_ms, strict);
+            if refused_at_unpin {
+                // Refused again, against the body unpinned onto: a run of
+                // its own starts, unless it is now of what this unpin
+                // displaced and dated ahead (behind, and it touches no run,
+                // as in 0.10.1). Only that read is kept to unpin onto next,
+                // if it may be: a reader that reads nothing newer for that
+                // whole window judges it then (the limit the rule keeps).
+                if !self.displaced_ahead(held, body, wall_ms, config) {
+                    held.behind_run = Some(BehindRun {
+                        since_ms: now_ms,
+                        last_ms: now_ms,
+                    });
+                    if self.keepable(body, wall_ms, config) {
+                        held.older = Some(body.clone());
+                    }
+                }
+            }
+        }
+        let still_behind = held.behind_run.is_some() || refused_at_unpin;
+        let (held_ms, read_ms) = (held.body.written_at_ms, body.written_at_ms);
+        drop(newest);
+        if let Some(event) = unpinned {
+            self.report(event);
+        }
+        if !still_behind {
             return false;
         }
-        drop(newest);
         self.behind
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.report(ReadEvent::Behind {
@@ -1627,6 +1858,49 @@ where
     }
 }
 
+/// The longest single sleep of [`give_up_after`] (ms): how late past its
+/// bound, on the wall clock, it ends after the machine resumes from a
+/// suspend.
+pub const GIVE_UP_STEP_MS: u64 = 100;
+
+/// A timer for [`FenceCreate::bounded`] that ends once `bound_ms` has
+/// passed by either clock: `sleep` (a monotonic sleep, such as
+/// `tokio::time::sleep`), or `clock` (the wall clock), read when this is
+/// called, so before the clock that dates the fence. A monotonic sleep
+/// does not advance while the machine is suspended, so alone it would let
+/// a process resumed past the fence's date keep a create in flight, and a
+/// retry of it sent then could land after that date. It sleeps in steps of
+/// at most [`GIVE_UP_STEP_MS`] and reads the wall clock after each, so it
+/// ends within a step of the resume ([ADR 0020], amendment of 2026-11-30
+/// (4), a suspend). A wall clock stepped back leaves the monotonic bound, the
+/// sum of its steps.
+///
+/// [ADR 0020]: ../../../docs/adr/0020-one-lease-per-node.md
+pub fn give_up_after<C, S, T>(
+    bound_ms: u64,
+    clock: C,
+    mut sleep: S,
+) -> impl std::future::Future<Output = ()>
+where
+    C: Clock,
+    S: FnMut(u64) -> T,
+    T: std::future::Future<Output = ()>,
+{
+    let end_ms = clock.now_ms().saturating_add(bound_ms);
+    async move {
+        let mut slept = 0;
+        while slept < bound_ms {
+            let left = end_ms.saturating_sub(clock.now_ms());
+            if left == 0 {
+                return;
+            }
+            let step = (bound_ms - slept).min(left).min(GIVE_UP_STEP_MS);
+            sleep(step).await;
+            slept += step;
+        }
+    }
+}
+
 impl FenceCreate<fn(u64) -> std::future::Pending<()>> {
     /// Not given up here: the bucket client bounds each create itself, and
     /// `ahead_ms` covers that bound plus the time a create given up on may
@@ -1778,6 +2052,40 @@ pub async fn raise_created_fence<B: Bucket>(
         }
         _ => Ok(false),
     }
+}
+
+/// The bucket's time when it last wrote an object, by its last-modified
+/// time `modified_ms`: that time plus a second (its resolution) and the
+/// skew allowed. What a created fence is raised to ([`raise_created_fence`]).
+pub fn bucket_time_ms(modified_ms: u64, config: &LeaseConfig) -> u64 {
+    modified_ms
+        .saturating_add(1_000)
+        .saturating_add(config.max_skew_ms())
+}
+
+/// At most how far behind the bucket's clock the operator's clock was when
+/// it dated a fence it created, if that is more than the skew allowed:
+/// `written_at_ms` less the date ahead `ahead_ms` is the operator's clock
+/// then, and `modified_ms` the fence's last-modified time (whole seconds,
+/// so the landing is less than a second after it). Detected when the
+/// last-modified time alone is more than the skew after the clock read;
+/// the figure, that time plus the second less the clock read, is an upper
+/// bound, which also counts the time the create took to land. A clock
+/// behind by X shortens the fence's protection (its date past its landing)
+/// by X until a confirmed create raises it to the bucket's time, which
+/// happens only once X passes the date ahead less a second and the skew
+/// ([ADR 0020], amendment of 2026-11-30 (4), an operator's clock behind).
+///
+/// [ADR 0020]: ../../../docs/adr/0020-one-lease-per-node.md
+pub fn operator_clock_behind_ms(
+    written_at_ms: u64,
+    ahead_ms: u64,
+    modified_ms: u64,
+    config: &LeaseConfig,
+) -> Option<u64> {
+    let read = written_at_ms.saturating_sub(ahead_ms);
+    (modified_ms.saturating_sub(read) > config.max_skew_ms())
+        .then(|| modified_ms.saturating_add(1_000).saturating_sub(read))
 }
 
 /// When a node may try to fence another (ADR 0020, section 2): only while
@@ -3892,19 +4200,352 @@ mod tests {
         assert!(events.lock().unwrap().contains(&ReadEvent::Unpinned {
             node: "b".into(),
             held_ms: 3_600_000,
-            read_ms: 95_000
+            read_ms: 95_000,
+            held_created: false,
+            read_created: false,
         }));
-        // The reader's clock steps back: the window counts from the step.
-        // (x, dated ahead, succeeded m, so its successor y is read: m's
-        // bodies never unpin once it was succeeded.)
+        // The reader's clock steps back: the window counts from the step,
+        // and the newest older body read before it is kept: unpinned onto
+        // it, the body read then is still behind. (x, dated ahead, replaced
+        // m, so its successor y is read; m's bodies stay older than y's.)
         reads.observe("b", &live("x", 9_000_000), &c);
         assert!(reads.behind("b", &live("y", 99_000), 99_000, &c));
         assert!(reads.behind("b", &live("y", 50_000), 50_000, &c));
         assert!(reads.behind("b", &live("y", 57_000), 57_000, &c));
         assert!(reads.behind("b", &live("y", 64_000), 64_999, &c));
-        assert!(!reads.behind("b", &live("y", 65_000), 65_000, &c));
+        assert!(reads.behind("b", &live("y", 65_000), 65_000, &c));
+        assert_eq!(reads.newest("b"), Some(live("y", 99_000)));
+        assert!(!reads.behind("b", &live("y", 99_000), 65_100, &c));
         assert!(reads.behind("b", &live("m", 60_000), 66_000, &c));
         assert!(reads.behind("b", &live("m", 60_000), 90_000, &c));
+    }
+
+    /// A created fence held as the newest, then deleted before its date
+    /// (ADR 0020, amendment of 2026-11-30 (4), the reader narrowed): the node
+    /// starts over the absence, its bodies dated before the fence, so
+    /// older; a stale replica serves an older created fence. Once the
+    /// window has passed, the newest held is replaced by the newest older
+    /// body read since its last confirmation, by any read (the node's own
+    /// live body, read by a heartbeat round before the window began), not
+    /// by the stale fence read at that moment, which stays behind and
+    /// frees nothing. Unpinned onto the read body (the rule before, which
+    /// readers of 0.10.1 and before keep), the stale fence frees the record that node
+    /// holds.
+    #[test]
+    fn an_unpin_goes_onto_the_newest_older_body_read() {
+        let created = |at| NodeLeaseObject {
+            state: NodeState::Fenced,
+            instance: None,
+            written_at_ms: at,
+        };
+        let live = |at| NodeLeaseObject {
+            state: NodeState::Live,
+            instance: Some("i".into()),
+            written_at_ms: at,
+        };
+        // ttl plus grace (the unpin window): 15 s; the fence's window 2 s.
+        let c = cfg();
+        for fault in [ReadFault::None, ReadFault::UnpinOntoRead] {
+            let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let seen = std::sync::Arc::clone(&events);
+            let reads = NewestReads::with_fault(fault)
+                .with_report(move |e| seen.lock().unwrap().push(e.clone()));
+            reads.observe("b", &created(100_000), &c);
+            // The node's body, dated before the fence, read by a heartbeat
+            // round before any judging read: older, kept as a body to
+            // unpin onto; no window starts.
+            reads.observe("b", &live(99_500), &c);
+            assert_eq!(reads.newest("b"), Some(created(100_000)));
+            // A judging read served an earlier body of the node: refused,
+            // and the window starts.
+            assert!(reads.behind("b", &live(99_000), 110_000, &c));
+            // A stale replica's older created fence: refused.
+            assert!(reads.behind("b", &created(50_000), 120_000, &c));
+            // The window has passed.
+            let behind = reads.behind("b", &created(50_000), 125_000, &c);
+            let newest = reads.newest("b").unwrap();
+            let unpinned = events.lock().unwrap().iter().any(|e| {
+                matches!(
+                    e,
+                    ReadEvent::Unpinned {
+                        held_ms: 100_000,
+                        held_created: true,
+                        ..
+                    }
+                )
+            });
+            assert!(unpinned, "{fault:?}");
+            if fault == ReadFault::None {
+                assert!(behind, "the stale fence stays behind");
+                assert_eq!(newest, live(99_500));
+                assert!(events.lock().unwrap().contains(&ReadEvent::Unpinned {
+                    node: "b".into(),
+                    held_ms: 100_000,
+                    read_ms: 99_500,
+                    held_created: true,
+                    read_created: false,
+                }));
+                // The node's body is judged as read, and frees nothing.
+                assert!(!reads.behind("b", &live(99_500), 125_100, &c));
+                assert!(!frees("i", Some(&newest), 125_100, &c));
+                // The stale fence read again starts a window of its own.
+                assert!(reads.behind("b", &created(50_000), 139_000, &c));
+                assert!(reads.behind("b", &created(50_000), 139_999, &c));
+            } else {
+                // The rule before: the stale fence is judged, and frees the
+                // record the node's live process holds.
+                assert!(!behind);
+                assert_eq!(newest, created(50_000));
+                assert!(frees("i", Some(&newest), 125_000, &c));
+            }
+        }
+    }
+
+    /// A superseded body is never kept to unpin onto (ADR 0020, amendment of
+    /// 2026-11-30 (4)): i1, succeeded by i2 and i2 then read writing again,
+    /// is read mid-window with an end dated after i2's older bodies, the
+    /// newest of them by date; the unpin goes onto i2's newest older body
+    /// read, and i1's end stays behind.
+    #[test]
+    fn a_superseded_body_is_never_kept_to_unpin_onto() {
+        let body = |state, i: &str, at| NodeLeaseObject {
+            state,
+            instance: Some(i.into()),
+            written_at_ms: at,
+        };
+        let live = |i, at| body(NodeState::Live, i, at);
+        let c = cfg();
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = std::sync::Arc::clone(&events);
+        let reads = NewestReads::new().with_report(move |e| seen.lock().unwrap().push(e.clone()));
+        reads.observe("b", &live("i1", 10_000), &c);
+        reads.observe("b", &live("i2", 20_000), &c);
+        // i2 read writing again: i1 is superseded.
+        reads.observe("b", &live("i2", 21_000), &c);
+        let ended = body(NodeState::Fenced, "i1", 20_500);
+        assert!(older_than(&live("i2", 15_000), &ended, fence_window_ms(&c)));
+        assert!(reads.behind("b", &live("i2", 15_000), 30_000, &c));
+        // Behind, and not kept, by a judging read or any other read.
+        assert!(reads.behind("b", &ended, 35_000, &c));
+        reads.observe("b", &ended, &c);
+        assert!(reads.behind("b", &live("i2", 15_000), 40_000, &c));
+        // The window has passed: onto i2's body read, not i1's end.
+        assert!(reads.behind("b", &live("i2", 14_000), 45_000, &c));
+        assert_eq!(reads.newest("b"), Some(live("i2", 15_000)));
+        assert!(events.lock().unwrap().contains(&ReadEvent::Unpinned {
+            node: "b".into(),
+            held_ms: 21_000,
+            read_ms: 15_000,
+            held_created: false,
+            read_created: false,
+        }));
+        assert!(reads.behind("b", &ended, 45_100, &c));
+    }
+
+    /// The body read at an unpin, of another instance than the body
+    /// unpinned onto, is recorded as replaced (ADR 0020, amendment of
+    /// 2026-11-30 (4)): once that instance is read writing again, the other
+    /// is superseded, as 0.10.1 supersedes it after unpinning onto it. A
+    /// created fence F held; p's body read by a heartbeat round; q's older
+    /// bodies judged through the window, the unpin goes onto p; p read
+    /// writing again; then q's end, dated after p's body, is behind and
+    /// frees nothing.
+    #[test]
+    fn the_body_read_at_an_unpin_is_recorded_as_replaced() {
+        let created = |at| NodeLeaseObject {
+            state: NodeState::Fenced,
+            instance: None,
+            written_at_ms: at,
+        };
+        let body = |state, i: &str, at| NodeLeaseObject {
+            state,
+            instance: Some(i.into()),
+            written_at_ms: at,
+        };
+        let live = |i, at| body(NodeState::Live, i, at);
+        let c = cfg();
+        let reads = NewestReads::new();
+        reads.observe("b", &created(200_000), &c);
+        reads.observe("b", &live("p", 150_000), &c);
+        assert!(reads.behind("b", &live("q", 140_000), 151_000, &c));
+        assert!(reads.behind("b", &live("q", 140_000), 159_000, &c));
+        assert!(reads.behind("b", &live("q", 140_000), 166_000, &c));
+        assert_eq!(reads.newest("b"), Some(live("p", 150_000)));
+        reads.observe("b", &live("p", 167_000), &c);
+        let ended = body(NodeState::Fenced, "q", 168_000);
+        assert!(reads.behind("b", &ended, 168_500, &c));
+        assert_eq!(reads.newest("b"), Some(live("p", 167_000)));
+        let newest = reads.newest("b").unwrap();
+        assert!(!frees("p", Some(&newest), 184_000, &c));
+    }
+
+    /// A named body dated beyond the reader's clock plus twice the skew is
+    /// never unpinned onto (ADR 0020, amendment of 2026-11-30 (4)): x, on a
+    /// clock that ran ahead, held; a heartbeat round reads an earlier stale
+    /// body of x, still dated ahead; y's bodies judged through the window.
+    /// The unpin goes onto y's body and displaces x, as in 0.10.1, so a
+    /// stale read of x's newest body stays behind.
+    #[test]
+    fn a_body_dated_ahead_is_never_unpinned_onto() {
+        let live = |i: &str, at| NodeLeaseObject {
+            state: NodeState::Live,
+            instance: Some(i.into()),
+            written_at_ms: at,
+        };
+        let c = cfg();
+        let reads = NewestReads::new();
+        reads.observe_at("b", &live("x", 9_000_000), Some(99_000), &c);
+        reads.observe_at("b", &live("x", 8_999_000), Some(99_500), &c);
+        for at in [100_000, 108_000] {
+            assert!(reads.behind_at("b", &live("y", at), at, Some(at), &c));
+        }
+        assert!(!reads.behind_at("b", &live("y", 115_000), 115_000, Some(115_000), &c));
+        assert_eq!(reads.newest("b"), Some(live("y", 115_000)));
+        assert!(reads.behind_at("b", &live("x", 9_000_000), 116_000, Some(116_000), &c));
+        assert_eq!(reads.newest("b"), Some(live("y", 115_000)));
+    }
+
+    /// The body read at an unpin, refused against the body unpinned onto,
+    /// and of the instance this unpin displaced dated beyond the reader's
+    /// clock plus twice the skew, is behind and neither kept nor starts a
+    /// run (ADR 0020, amendment of 2026-11-30 (4)), as 0.10.1 holds such a
+    /// body back. k held, a created fence F older than it kept; the
+    /// reader's clock then reads earlier, and k's older bodies, dated ahead
+    /// of it, are judged through the window: the unpin goes onto F and
+    /// displaces k. An older created fence F0 read after it starts a run of
+    /// its own, at its first read.
+    #[test]
+    fn a_displaced_body_read_at_the_unpin_starts_no_run() {
+        let created = |at| NodeLeaseObject {
+            state: NodeState::Fenced,
+            instance: None,
+            written_at_ms: at,
+        };
+        let live = |i: &str, at| NodeLeaseObject {
+            state: NodeState::Live,
+            instance: Some(i.into()),
+            written_at_ms: at,
+        };
+        let c = cfg();
+        let reads = NewestReads::new();
+        reads.observe_at("b", &live("k", 100_000), Some(100_000), &c);
+        reads.observe_at("b", &created(90_000), Some(100_000), &c);
+        let k = live("k", 85_000);
+        for at in [200_000, 208_000] {
+            assert!(reads.behind_at("b", &k, at, Some(50_000), &c));
+        }
+        assert!(reads.behind_at("b", &k, 215_000, Some(50_000), &c));
+        assert_eq!(reads.newest("b"), Some(created(90_000)));
+        // No run was started by k's body: F0's first read starts one.
+        let f0 = created(10_000);
+        assert!(reads.behind_at("b", &f0, 222_000, Some(57_000), &c));
+        assert!(reads.behind_at("b", &f0, 230_000, Some(65_000), &c));
+        assert_eq!(reads.newest("b"), Some(created(90_000)));
+    }
+
+    /// What the unpin rule adds over the rule of 0.10.1, the continuous run
+    /// kept on both sides (ADR 0020, amendment of 2026-11-30 (4)): a created
+    /// fence F held; j's current bodies judged behind; at the read that
+    /// opens the window, a stale earlier fence F'. 0.10.1 unpins onto F' and
+    /// frees j's record; the rule unpins onto j's newest body read, and F'
+    /// stays behind.
+    #[test]
+    fn the_unpin_rule_over_the_rule_of_0_10_1() {
+        let created = |at| NodeLeaseObject {
+            state: NodeState::Fenced,
+            instance: None,
+            written_at_ms: at,
+        };
+        let live = |at| NodeLeaseObject {
+            state: NodeState::Live,
+            instance: Some("j".into()),
+            written_at_ms: at,
+        };
+        let c = cfg();
+        for fault in [ReadFault::None, ReadFault::UnpinOntoReadInRun] {
+            let reads = NewestReads::with_fault(fault);
+            reads.observe("b", &created(140_000), &c);
+            assert!(reads.behind("b", &live(110_000), 110_000, &c));
+            assert!(reads.behind("b", &live(118_000), 118_000, &c));
+            let behind = reads.behind("b", &created(50_000), 125_000, &c);
+            let newest = reads.newest("b").unwrap();
+            if fault == ReadFault::None {
+                assert!(behind);
+                assert_eq!(newest, live(118_000));
+                assert!(!frees("j", Some(&newest), 125_000, &c));
+            } else {
+                assert!(!behind);
+                assert_eq!(newest, created(50_000));
+                assert!(frees("j", Some(&newest), 125_000, &c));
+            }
+        }
+    }
+
+    /// The same, with the stale created fence dated just before the node's
+    /// live body (98 s, the body 99.5 s): within the fence's window, so
+    /// `older_than` ranks the fence above the body. Read in either order,
+    /// the live body is kept to unpin onto, and the stale fence is refused
+    /// against it (dated before a named body held), so it frees nothing
+    /// while any read of the node returns a current body. A reader that
+    /// reads only the stale fence for a second whole window judges it then:
+    /// the limit the rule keeps. With the rule before, it frees at the
+    /// first unpin.
+    #[test]
+    fn a_stale_fence_dated_just_before_a_live_body_is_refused_against_it() {
+        let created = |at| NodeLeaseObject {
+            state: NodeState::Fenced,
+            instance: None,
+            written_at_ms: at,
+        };
+        let live = |at| NodeLeaseObject {
+            state: NodeState::Live,
+            instance: Some("i".into()),
+            written_at_ms: at,
+        };
+        let c = cfg();
+        let stale = created(98_000);
+        assert!(older_than(&live(99_500), &stale, fence_window_ms(&c)));
+        for live_first in [true, false] {
+            for fault in [ReadFault::None, ReadFault::UnpinOntoRead] {
+                let reads = NewestReads::with_fault(fault);
+                reads.observe("b", &created(100_000), &c);
+                // The window starts at 110 s either way.
+                if live_first {
+                    reads.observe("b", &live(99_500), &c);
+                    assert!(reads.behind("b", &stale, 110_000, &c));
+                } else {
+                    assert!(reads.behind("b", &stale, 110_000, &c));
+                    reads.observe("b", &live(99_500), &c);
+                }
+                // Behind reads within ttl of each other: one run.
+                assert!(reads.behind("b", &stale, 118_000, &c));
+                let at = 125_000;
+                let behind = reads.behind("b", &stale, at, &c);
+                let newest = reads.newest("b").unwrap();
+                if fault == ReadFault::UnpinOntoRead {
+                    assert!(!behind, "live first {live_first}");
+                    assert_eq!(newest, stale);
+                    assert!(frees("i", Some(&newest), at, &c));
+                    continue;
+                }
+                assert!(behind, "live first {live_first}");
+                assert_eq!(newest, live(99_500), "live first {live_first}");
+                // Refused again on every read, by date against the live body.
+                assert!(reads.behind("b", &stale, 130_000, &c));
+                // A current read of the node confirms it; the stale fence is
+                // still refused, for as long as current reads come.
+                assert!(!reads.behind("b", &live(99_700), 131_000, &c));
+                for t in (132_000..200_000).step_by(5_000) {
+                    assert!(reads.behind("b", &stale, t, &c));
+                    reads.observe("b", &live(99_700), &c);
+                }
+                // Then only the stale fence, for a whole window: judged.
+                assert!(reads.behind("b", &stale, 200_000, &c));
+                assert!(reads.behind("b", &stale, 207_000, &c));
+                assert!(!reads.behind("b", &stale, 215_000, &c));
+                assert_eq!(reads.newest("b"), Some(stale.clone()));
+            }
+        }
     }
 
     /// A deleted lease answers absent between stale reads of its old
@@ -5190,6 +5831,78 @@ mod tests {
                 created: false
             })
         );
+    }
+
+    /// An operator's clock behind the bucket's is detected once the
+    /// fence's last-modified time is more than the skew (1 s) after the
+    /// clock that dated it (its date less the date ahead); the figure adds
+    /// the second of resolution, an upper bound. The bucket's time a fence
+    /// is raised to is its last-modified time plus a second and the skew.
+    #[test]
+    fn an_operator_clock_behind_is_detected_past_the_skew() {
+        let c = cfg();
+        let ahead = CREATED_FENCE_AHEAD_MS;
+        assert_eq!(bucket_time_ms(100_000, &c), 102_000);
+        // Read at the bucket's time: nothing.
+        assert_eq!(
+            operator_clock_behind_ms(102_000 + ahead, ahead, 100_000, &c),
+            None
+        );
+        // Last modified 1 s after the clock read: within the skew.
+        assert_eq!(
+            operator_clock_behind_ms(99_000 + ahead, ahead, 100_000, &c),
+            None
+        );
+        // 1.001 s and 18 s after: detected, up to a second more.
+        assert_eq!(
+            operator_clock_behind_ms(98_999 + ahead, ahead, 100_000, &c),
+            Some(2_001)
+        );
+        assert_eq!(
+            operator_clock_behind_ms(82_000 + ahead, ahead, 100_000, &c),
+            Some(19_000)
+        );
+        // Ahead: nothing.
+        assert_eq!(
+            operator_clock_behind_ms(150_000 + ahead, ahead, 100_000, &c),
+            None
+        );
+    }
+
+    /// The create's timer ends at its bound by the monotonic sleep alone
+    /// when the wall clock keeps pace; after a suspend (the wall clock past
+    /// the bound, the sleep not), within one step of the resume; and a wall
+    /// clock stepped back does not make it later than the monotonic bound.
+    #[test]
+    fn a_create_is_given_up_by_the_wall_clock_after_a_suspend() {
+        use crate::lease::tests::{At, run};
+        use std::cell::Cell;
+        let wall = Cell::new(100_000);
+        let slept = Cell::new(0);
+        // Each sleep advances the wall clock by `pace(step)`.
+        let timer = |pace: &dyn Fn(u64) -> u64| {
+            wall.set(100_000);
+            slept.set(0);
+            run(give_up_after(OPERATOR_FENCE_BOUND_MS, At(&wall), |step| {
+                assert!(step <= GIVE_UP_STEP_MS);
+                slept.set(slept.get() + step);
+                wall.set(wall.get() + pace(step));
+                std::future::ready(())
+            }));
+            (slept.get(), wall.get())
+        };
+        // In pace: the whole bound, by the sleep.
+        assert_eq!(timer(&|s| s), (OPERATOR_FENCE_BOUND_MS, 110_000));
+        // Suspended for a minute during the third step: it ends there.
+        let n = Cell::new(0);
+        let suspended = |s| {
+            n.set(n.get() + 1);
+            if n.get() == 3 { s + 60_000 } else { s }
+        };
+        assert_eq!(timer(&suspended), (3 * GIVE_UP_STEP_MS, 160_300));
+        // The wall clock stands still (stepped back at each sleep): the
+        // monotonic bound still ends it.
+        assert_eq!(timer(&|_| 0).0, OPERATOR_FENCE_BOUND_MS);
     }
 
     /// b's clock steps back while it runs as i2, then b is fenced: the

@@ -89,14 +89,14 @@ use madsim::time::{Instant, sleep};
 use wasmkeep_cluster::failover::{OwnerWatch, Seen, Shown, Step, Verdict, Waiter};
 use wasmkeep_cluster::lease::{Bucket, BucketError, Clock, LeaseConfig, Version};
 use wasmkeep_cluster::node_lease::{
-    AcquireError, Hold, NodeLeaseObject, NodeState, OwnerRecord, ReadFault, created_fence,
-    fence_window_ms, frees, older_than, operator_fence, tail,
+    AcquireError, Hold, NodeLeaseObject, NodeState, OwnerRecord, ReadEvent, ReadFault,
+    created_fence, fence_window_ms, frees, older_than, operator_fence, tail,
 };
 use wasmkeep_sim::check::{double_ownership, stop_process};
 use wasmkeep_sim::driver::{Claim, Env, SkewedClock};
 use wasmkeep_sim::node::{
     Breaks, Held, LeaseNode, NodeBuckets, NodeSetup, UNRESOLVED_WAIT_MS, take_fences,
-    take_old_epoch_acts,
+    take_old_epoch_acts, take_unpins,
 };
 use wasmkeep_sim::rng::Rng;
 
@@ -202,6 +202,16 @@ enum Variant {
     /// The hot operator's stale reads, with a read that finds a lease
     /// absent leaving the unpin window running (the rule before).
     StaleAbsentKeepsWindow,
+    /// The hot operator's stale reads, with the newest held unpinned onto
+    /// whichever body is read once the window has passed, not onto the
+    /// newest older body read since its last confirmation (the rule of
+    /// 0.10.1 and before), and the window counted across gaps
+    /// (`ReadFault::UnpinOntoRead`).
+    StaleUnpinOntoRead,
+    /// The hot operator's stale reads, with the window counted across gaps
+    /// and every other rule kept (`ReadFault::RunAcrossGap`): the pair of
+    /// `StaleUnpinOntoRead`.
+    StaleRunAcrossGap,
     /// The correct rules under the hot operator's stale reads, with the
     /// peers' reads stale too: a process's heartbeat rounds, fence watch
     /// and start check may be served the body before the newest one they
@@ -287,6 +297,8 @@ impl Variant {
                 | Self::StaleHotOperator
                 | Self::StaleFenceByDate
                 | Self::StaleAbsentKeepsWindow
+                | Self::StaleUnpinOntoRead
+                | Self::StaleRunAcrossGap
                 | Self::StalePeersHotOperator
                 | Self::StaleFenceDatedNow
                 | Self::StaleGoneDropped
@@ -317,6 +329,8 @@ impl Variant {
             Self::StaleHotOperator
                 | Self::StaleFenceByDate
                 | Self::StaleAbsentKeepsWindow
+                | Self::StaleUnpinOntoRead
+                | Self::StaleRunAcrossGap
                 | Self::StalePeersHotOperator
                 | Self::StaleFenceDatedNow
                 | Self::StaleStickyHotOperator
@@ -345,6 +359,8 @@ impl Variant {
             Self::StaleExhaustedJudged => ReadFault::ExhaustedJudged,
             Self::StaleFenceByDate => ReadFault::FenceByDate,
             Self::StaleAbsentKeepsWindow => ReadFault::AbsentKeepsWindow,
+            Self::StaleUnpinOntoRead => ReadFault::UnpinOntoRead,
+            Self::StaleRunAcrossGap => ReadFault::RunAcrossGap,
             Self::StaleGoneDropped => ReadFault::GoneDropped,
             Self::StaleUnpinAcrossGap => ReadFault::UnpinAcrossGap,
             Self::StaleStickyUnpinsSuperseded => ReadFault::UnpinsSuperseded,
@@ -1310,6 +1326,8 @@ struct Outcome {
     /// Lease reads found behind and read again, over every process.
     behind: u64,
     moves: Moves,
+    /// The unpins of every process's table of newest lease reads.
+    unpins: Vec<ReadEvent>,
 }
 
 fn simulate(seed: u64, variant: Variant, duration: Duration) -> Outcome {
@@ -1348,6 +1366,7 @@ fn simulate_with(seed: u64, variant: Variant, duration: Duration, scenario: bool
         let max_skew = config().max_skew_ms();
         let mut nodes = Vec::new();
         take_fences();
+        take_unpins();
         bucket::take_revived();
         // Slots 0 to 2 run n1 to n3; slot 3 runs n1's twin.
         for slot in 0..=TWIN {
@@ -1548,6 +1567,7 @@ fn simulate_with(seed: u64, variant: Variant, duration: Duration, scenario: bool
         }
     });
     let fences = take_fences();
+    let unpins = take_unpins();
     let revived = bucket::take_revived();
     // In every variant but the one that breaks it: no instance is written
     // `live` after its own fence or release while that end stays, through
@@ -1576,6 +1596,7 @@ fn simulate_with(seed: u64, variant: Variant, duration: Duration, scenario: bool
         killed: s.killed_at.map(|at| (at, s.killed_node)),
         behind: s.behind.values().sum(),
         moves: s.moves.clone(),
+        unpins,
     }
 }
 
@@ -2068,12 +2089,125 @@ const KNOWN_STALE_READS: [u64; 1] = [37_507];
 /// (two owners, #303); dated ahead, it frees nothing early.
 const KNOWN_LATE_FENCE: [u64; 2] = [87_854, 127_417];
 
-/// A seed that reached the limit ADR 0020 keeps for a created fence
-/// deleted out of band before its date (amendment of 2026-11-28): two
-/// owners with the correct rules until the unpin window opened only on a
-/// continuous run (amendment of 2026-11-30 (2)). It must hold now: the
-/// limit's witness, narrowed, not closed.
+/// A seed where the hot operator reaches a created fence deleted out of
+/// band before its date (ADR 0020, amendment of 2026-11-28): a delete the
+/// bucket applied late removes a fence dated ahead that a reader holds as
+/// its newest; the node starts over the absence, its bodies dated before
+/// that fence, so older to that reader; once the reader's unpin window has
+/// passed on behind reads, the newest held is replaced. Onto the body read
+/// at that moment (the rule before, which readers of 0.10.1 and before
+/// keep), a stale older created fence replaces it and frees the record the
+/// node holds: two owners. Onto the newest older body read since its last
+/// confirmation, by any read (amendment of 2026-11-30 (4)), the node's own
+/// live body replaces it, which frees nothing. The one seed in the first
+/// 130,000 that gave two owners with fences dated ahead and the rules of
+/// 0.10.0; the limit's witness, narrowed, not closed: it must hold.
 const DELETED_FENCE_HOLDS: u64 = 62_397;
+
+/// Whether `e` replaced a created fence held as the newest by an older
+/// created fence: the step of the deleted-fence case that frees early.
+fn fence_onto_older_fence(e: &ReadEvent) -> bool {
+    matches!(
+        e,
+        ReadEvent::Unpinned {
+            held_created: true,
+            read_created: true,
+            held_ms,
+            read_ms,
+            ..
+        } if read_ms < held_ms
+    )
+}
+
+/// Whether `e` replaced a created fence held as the newest by a named
+/// body (a node's own).
+fn fence_onto_named_body(e: &ReadEvent) -> bool {
+    matches!(
+        e,
+        ReadEvent::Unpinned {
+            held_created: true,
+            read_created: false,
+            ..
+        }
+    )
+}
+
+/// On the deleted-fence limit's witness, under the hot operator's stale
+/// reads, with the unpin window counted across gaps on both sides (with the
+/// continuous run of 0.10.1 no unpin happens on that seed): unpinned onto
+/// the body read at that moment, an older created fence replaces the newest
+/// held and the run gives two owners (the mechanism itself, not any
+/// failure); unpinned onto the newest older body read since its last
+/// confirmation, the same fence held is replaced by a named body instead,
+/// and the run holds. Should a change to the simulation move it, the first
+/// seed below `WASMKEEP_SIM_SEEDS` that shows the mechanism is used. With
+/// the correct rules the run holds and that fence is never unpinned: the
+/// continuous run keeps it held there.
+#[test]
+fn a_fence_deleted_before_its_date_unpins_onto_the_newest_older_body() {
+    let found = std::iter::once(DELETED_FENCE_HOLDS)
+        .chain(0..seeds())
+        .find_map(|seed| {
+            let broken = simulate(seed, Variant::StaleUnpinOntoRead, Duration::from_secs(30));
+            let d = double_ownership(&broken.claims)?;
+            if broken.deletions == 0 {
+                return None;
+            }
+            // The fence unpinned onto an older one is of a node that owned
+            // the actor in the overlap: its record is the one freed.
+            let owners = [format!("n{}", d.a.node), format!("n{}", d.b.node)];
+            broken.unpins.iter().find_map(|e| match e {
+                ReadEvent::Unpinned { node, held_ms, .. }
+                    if fence_onto_older_fence(e) && owners.contains(node) =>
+                {
+                    Some((seed, node.clone(), *held_ms))
+                }
+                _ => None,
+            })
+        });
+    let Some((seed, node, held_ms)) = found else {
+        panic!("no seed shows a created fence of an owner's node unpinned onto an older one");
+    };
+    eprintln!("deleted fence unpinned onto an older one: seed {seed}");
+    // The same window, with the unpin rule: it holds, and the same fence of
+    // the same node is unpinned onto a named body.
+    let narrowed = simulate(seed, Variant::StaleRunAcrossGap, Duration::from_secs(30));
+    assert!(
+        double_ownership(&narrowed.claims).is_none()
+            && shared_generation(&narrowed.holds).is_none(),
+        "seed {seed}: the deleted-fence case still frees early with the unpin rule"
+    );
+    assert!(
+        narrowed.unpins.iter().any(|e| fence_onto_named_body(e)
+            && matches!(e, ReadEvent::Unpinned { node: n, held_ms: h, .. }
+                if *n == node && *h == held_ms)),
+        "seed {seed}: the fence of {node} dated {held_ms} is no longer unpinned onto a \
+         named body: {:?}",
+        narrowed.unpins
+    );
+    assert!(
+        !narrowed.unpins.iter().any(fence_onto_older_fence),
+        "seed {seed}: a created fence was unpinned onto an older one: {:?}",
+        narrowed.unpins
+    );
+    let o = simulate(seed, Variant::StaleHotOperator, Duration::from_secs(30));
+    assert!(
+        double_ownership(&o.claims).is_none() && shared_generation(&o.holds).is_none(),
+        "seed {seed}: the deleted-fence case frees early with the correct rules"
+    );
+    // The continuous run keeps that fence held: if it is ever unpinned with
+    // the correct rules, the check of `StaleRunAcrossGap` above is the one
+    // that says it goes onto a named body; make it assert that here then.
+    assert!(
+        !o.unpins.iter().any(|e| matches!(
+            e,
+            ReadEvent::Unpinned { node: n, held_ms: h, .. } if *n == node && *h == held_ms
+        )),
+        "seed {seed}: the fence of {node} dated {held_ms} is now unpinned with the correct \
+         rules: {:?}",
+        o.unpins
+    );
+}
 
 /// A created fence dated when sent, not ahead, under the hot operator's
 /// stale reads, is caught: on the seeds that showed it first, then on any
