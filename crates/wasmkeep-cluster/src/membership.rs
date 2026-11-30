@@ -1879,7 +1879,7 @@ mod tests {
         assert_eq!(
             payload.lines().nth(8),
             Some(
-                "take front handoff ends flush rate_limits restore actor-restore recorded-head multi-app assets blobs apart"
+                "take front handoff ends flush rate_limits restore actor-restore recorded-head multi-app assets blobs apart genfloor"
             ),
             "{payload}"
         );

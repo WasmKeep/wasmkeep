@@ -186,6 +186,20 @@ async fn fake_peer(store: &Arc<dyn ObjectStore>, answer: Answer) -> FakePeer {
             });
         }
     });
+    // A real node of this version, the first of a fresh app, creates its
+    // upgrade floor at start (ADR 0043, section 3); without it a node of
+    // 0.10 or later finds a registered node and no floor (read as 0.8),
+    // and is refused. Created only when absent, as that node does.
+    {
+        use wasmkeep_cluster::app_format::floor;
+        let _ = store
+            .put_opts(
+                &object_store::path::Path::from(floor::key("", "default", "default")),
+                floor::encode(wasmkeep_cluster::upgrade::this_minor().unwrap()).into(),
+                object_store::PutMode::Create.into(),
+            )
+            .await;
+    }
     let store = Arc::clone(store);
     let beat = tokio::spawn(async move {
         use object_store::ObjectStoreExt as _;

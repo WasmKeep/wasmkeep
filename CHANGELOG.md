@@ -7,7 +7,7 @@ command line; its notes say what changed and how to move.
 The text under a version's heading is its GitHub release text
 (`.github/workflows/release.yml` copies it).
 
-## 0.10.0 (YYYY-MM-DD)
+## 0.10.0 (2026-11-30)
 
 **A cluster that looks after itself between upgrades: released node
 leases go without an operator, a finalized app writes no per-actor lease
