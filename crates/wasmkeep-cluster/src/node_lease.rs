@@ -489,6 +489,12 @@ pub enum ReadFault {
     /// and after an outage with no reads open the window at once, and a
     /// predecessor's old body is judged as read.
     UnpinAcrossGap,
+    /// A fence an operator created over a deleted object (`fenced`, no
+    /// instance), held and then replaced by a body of a named instance, is
+    /// not kept as superseded (the rule before): once older bodies were
+    /// read continuously for the window, it can be unpinned, judged as
+    /// read, and free the records the instance that replaced it holds.
+    FencesNotSuperseded,
 }
 
 /// What [`NewestReads::with_report`] calls.
@@ -515,6 +521,13 @@ struct Newest {
     /// one of them is a stale read, and the unpin window never makes it the
     /// newest ([`NewestReads::behind`]).
     superseded: Vec<String>,
+    /// The dates of the fences an operator created over a deleted object
+    /// (`fenced`, no instance) that this entry held and then replaced with
+    /// a body of a named instance, for the life of the process as above.
+    /// Such a fence names no instance, so its date stands for it: a read
+    /// of it again is the same stale body, behind as a superseded
+    /// instance's.
+    superseded_fences: Vec<u64>,
 }
 
 /// A run of behind reads of one node's lease, on the reader's clock (ms).
@@ -533,11 +546,13 @@ impl Newest {
             behind_run: None,
             gone_since_ms: None,
             superseded: Vec::new(),
+            superseded_fences: Vec::new(),
         }
     }
 
     /// `body` becomes the newest held; the instance it replaces, if another,
-    /// is remembered as superseded.
+    /// is remembered as superseded, and so is a created fence that a body
+    /// of a named instance replaces (by its date).
     fn replace(&mut self, body: &NodeLeaseObject) {
         if let Some(old) = &self.body.instance
             && body.instance.as_ref() != Some(old)
@@ -545,13 +560,26 @@ impl Newest {
         {
             self.superseded.push(old.clone());
         }
+        if created_fence(&self.body)
+            && body.instance.is_some()
+            && !self.superseded_fences.contains(&self.body.written_at_ms)
+        {
+            self.superseded_fences.push(self.body.written_at_ms);
+        }
         self.body = body.clone();
     }
 
-    fn names_superseded(&self, body: &NodeLeaseObject) -> bool {
-        body.instance
-            .as_ref()
-            .is_some_and(|i| self.superseded.contains(i))
+    /// Whether `body` names an instance this entry saw succeeded or is a
+    /// created fence it saw replaced (`fences`: those are counted).
+    fn names_superseded(&self, body: &NodeLeaseObject, fences: bool) -> bool {
+        match &body.instance {
+            Some(i) => self.superseded.contains(i),
+            None => {
+                fences
+                    && created_fence(body)
+                    && self.superseded_fences.contains(&body.written_at_ms)
+            }
+        }
     }
 }
 
@@ -573,8 +601,9 @@ impl Newest {
 /// ran ahead or stepped back cannot hold a node's records unfreeable much
 /// longer than that while records are judged; at worst, after continuous
 /// behind reads for the window, a body is judged as read, the rule before,
-/// and never one of an instance this entry saw succeeded (it stays behind
-/// for good).
+/// and never one of an instance this entry saw succeeded, nor a created
+/// fence it saw replaced by a named body (they stay behind for good,
+/// whatever their dates).
 ///
 /// This closes a read that goes back behind what the process has seen
 /// recently, not a first read that is stale: that needs the ownership
@@ -658,7 +687,7 @@ impl NewestReads {
         !matches!(
             self.fault,
             ReadFault::UnpinsSuperseded | ReadFault::UnpinAcrossGap
-        ) && held.names_superseded(body)
+        ) && held.names_superseded(body, self.fault != ReadFault::FencesNotSuperseded)
     }
 
     /// Notes `body`, just read for node `node`: it becomes the newest held
@@ -4028,6 +4057,53 @@ mod tests {
         }
         assert!(!reads.behind("b", &back, 30_000 + window, &c));
         assert_eq!(reads.newest("b"), Some(back));
+    }
+
+    /// A fence an operator created over a deleted object, held and then
+    /// replaced by a node's `live` body, is superseded: read behind
+    /// continuously for the window, it stays behind, so it never frees the
+    /// records of the process that replaced it. With `FencesNotSuperseded`
+    /// (the rule before) it is unpinned. A created fence with another date
+    /// (a later fence, or one never held) still unpins after the window.
+    #[test]
+    fn a_created_fence_replaced_is_never_unpinned() {
+        let c = cfg();
+        let window = c.ttl_ms() + c.grace_ms();
+        let fence = |at| NodeLeaseObject {
+            state: NodeState::Fenced,
+            instance: None,
+            written_at_ms: at,
+        };
+        let live = NodeLeaseObject {
+            state: NodeState::Live,
+            instance: Some("i2".into()),
+            written_at_ms: 20_000,
+        };
+        for (fault, held) in [
+            (ReadFault::None, true),
+            (ReadFault::FencesNotSuperseded, false),
+        ] {
+            let reads = NewestReads::with_fault(fault);
+            reads.observe("b", &fence(1_000), &c);
+            reads.observe("b", &live, &c);
+            assert_eq!(reads.newest("b"), Some(live.clone()));
+            for at in (30_000..30_000 + window).step_by(5_000) {
+                assert!(reads.behind("b", &fence(1_000), at, &c), "{fault:?} {at}");
+            }
+            assert_eq!(
+                reads.behind("b", &fence(1_000), 30_000 + window, &c),
+                held,
+                "{fault:?}"
+            );
+            assert_eq!(reads.newest("b") == Some(live.clone()), held, "{fault:?}");
+        }
+        let reads = NewestReads::new();
+        reads.observe("b", &fence(1_000), &c);
+        reads.observe("b", &live, &c);
+        for at in (30_000..30_000 + window).step_by(5_000) {
+            assert!(reads.behind("b", &fence(2_000), at, &c), "{at}");
+        }
+        assert!(!reads.behind("b", &fence(2_000), 30_000 + window, &c));
     }
 
     /// A body of an instance already succeeded is behind whatever its
