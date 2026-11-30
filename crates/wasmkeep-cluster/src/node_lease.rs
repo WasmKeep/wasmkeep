@@ -353,14 +353,22 @@ pub fn frees(
 /// Whether `body` is provably older than `seen`, two bodies of one node's
 /// lease ([ADR 0020], amendment on lease reads).
 ///
-/// - The same instance: a `fenced` or `released` body is newer than any
-///   `live` one, whatever their dates (that instance never writes `live`
-///   after its fence or release, which the start guarantees while that end
-///   stays under the key, [ADR 0020] amendment of 2026-11-29: not after a
-///   fenced lease deleted out of band before the instance's unanswered
-///   create lands, nor for nodes of 0.10.0 and before; and its own clock
-///   may have stepped back before them); otherwise the earlier date is
-///   older.
+/// - The same instance: a `fenced` or `released` body is newer than a
+///   `live` one dated the same or earlier, older than one dated later;
+///   otherwise the earlier date is older. An end keeps the date of the
+///   last `live` body it replaced, and that instance never writes `live`
+///   after it (the start guarantees it while that end stays under the key,
+///   [ADR 0020] amendment of 2026-11-29), so a true end is never older
+///   than a `live` body of its instance read before. A `live` body dated
+///   after the end was written after it, by an instance that broke that
+///   rule (a node of 0.10.0 or before, or an unanswered create landing
+///   after a fenced lease was deleted out of band): that end is a stale
+///   read once the later body was read, and judging it would free the
+///   records of a running process (amendment of 2026-11-30 (3)). The cost:
+///   an instance whose clock stepped back writes `live` bodies dated before
+///   ones it wrote earlier, and its end keeps such a date, so a reader
+///   holding an earlier body dated later holds the end as behind until the
+///   unpin window passes ([`NewestReads::behind`]).
 /// - A fence an operator created over a deleted object (`fenced`, no
 ///   instance) and a body of a named instance: the body is older if dated
 ///   less than `window_ms` after the fence, newer otherwise; `window_ms`
@@ -383,11 +391,9 @@ pub fn older_than(body: &NodeLeaseObject, seen: &NodeLeaseObject, window_ms: u64
         }
         _ => {}
     }
-    if body.instance == seen.instance {
+    if body.instance == seen.instance && body.written_at_ms == seen.written_at_ms {
         let ended = |o: &NodeLeaseObject| o.state != NodeState::Live;
-        if ended(body) != ended(seen) {
-            return ended(seen);
-        }
+        return !ended(body) && ended(seen);
     }
     body.written_at_ms < seen.written_at_ms
 }
@@ -3589,12 +3595,17 @@ mod tests {
         ));
         assert!(!older(&live("i1", 1_001), &live("i1", 1_000)));
         for end in [NodeState::Fenced, NodeState::Released] {
-            // The same instance: its fence or release is newer than any of
-            // its live bodies, whatever the dates (its clock stepped back).
-            for at in [999, 1_000, 1_001] {
+            // The same instance: its fence or release keeps the date of the
+            // last live body it replaced, so it is newer than a live body
+            // dated the same or earlier; a live body dated after it was
+            // written after it (an instance that broke the rule that it
+            // never writes `live` after its end) and is newer.
+            for at in [999, 1_000] {
                 assert!(older(&live("i1", at), &body(end, Some("i1"), 1_000)));
                 assert!(!older(&body(end, Some("i1"), 1_000), &live("i1", at)));
             }
+            assert!(older(&body(end, Some("i1"), 1_000), &live("i1", 1_001)));
+            assert!(!older(&live("i1", 1_001), &body(end, Some("i1"), 1_000)));
             // Another instance's, dated the same: not ordered either way.
             assert!(!older(&live("i2", 1_000), &body(end, Some("i1"), 1_000)));
             assert!(!older(&body(end, Some("i1"), 1_000), &live("i2", 1_000)));
@@ -4057,6 +4068,40 @@ mod tests {
         }
         assert!(!reads.behind("b", &back, 30_000 + window, &c));
         assert_eq!(reads.newest("b"), Some(back));
+    }
+
+    /// An instance that wrote `live` after its own end (a node of 0.10.0 or
+    /// before, or the unanswered create over a fence deleted out of band):
+    /// a reader that read the later `live` body holds it, and a stale read
+    /// of the earlier end of that instance is behind, read again, never
+    /// judged at once (it went through the unpin window like any body).
+    /// A true end, dated as the last `live` body it replaced, is judged.
+    #[test]
+    fn an_end_before_a_later_live_body_of_its_instance_is_behind() {
+        let c = cfg();
+        let body = |state, at| NodeLeaseObject {
+            state,
+            instance: Some("i".into()),
+            written_at_ms: at,
+        };
+        for end in [NodeState::Fenced, NodeState::Released] {
+            // Held the end, then read the instance live again.
+            let reads = NewestReads::new();
+            reads.observe("b", &body(end, 10_000), &c);
+            assert!(!reads.behind("b", &body(NodeState::Live, 30_000), 31_000, &c));
+            assert_eq!(reads.newest("b"), Some(body(NodeState::Live, 30_000)));
+            assert!(reads.behind("b", &body(end, 10_000), 32_000, &c), "{end:?}");
+            // Held the later live body only.
+            let reads = NewestReads::new();
+            reads.observe("b", &body(NodeState::Live, 30_000), &c);
+            assert!(reads.behind("b", &body(end, 10_000), 31_000, &c), "{end:?}");
+            // The true end of the live body held: judged.
+            assert!(
+                !reads.behind("b", &body(end, 30_000), 32_000, &c),
+                "{end:?}"
+            );
+            assert_eq!(reads.newest("b"), Some(body(end, 30_000)));
+        }
     }
 
     /// A fence an operator created over a deleted object, held and then
@@ -4682,9 +4727,11 @@ mod tests {
 
     /// b's clock steps back while it runs as i2, then b is fenced: the
     /// fence keeps i2's last date, earlier than a live body a read before
-    /// the step. The fence is still newer (the same instance's end), so the
-    /// record b held frees once that date is ttl plus grace old, as without
-    /// the table.
+    /// the step. Dated before the body held, the fence cannot be told from
+    /// a stale read of an end that i2 wrote `live` after (ADR 0020,
+    /// amendment of 2026-11-30 (3)), so it is behind until behind reads ran
+    /// continuously for the unpin window (ttl plus grace); then it is
+    /// unpinned, judged, and the record b held frees, its date long past.
     #[test]
     fn a_fence_after_a_clock_step_back_frees_after_ttl_and_grace() {
         use crate::lease::tests::{At, Mem, run};
@@ -4718,14 +4765,18 @@ mod tests {
             Err(AcquireError::StaleRead { node: "b".into() }),
             "a live body of i2 dated before one read is not judged"
         );
-        // Fenced over that body: it keeps 30 s.
+        // Fenced over that body: it keeps 30 s. Behind for the window,
+        // read every 5 s.
         mem.overwrite("nodes/b", Some(&body(NodeState::Fenced, 30_000).encode()));
-        t.set(30_000 + 15_000);
-        assert!(matches!(
-            run(a.acquire("owners/x", || true, async || Ok(1))),
-            Err(AcquireError::Held { .. })
-        ));
-        t.set(30_000 + 15_001);
+        for at in [53_000, 58_000, 63_000] {
+            t.set(at);
+            assert_eq!(
+                run(a.acquire("owners/x", || true, async || Ok(1))),
+                Err(AcquireError::StaleRead { node: "b".into() }),
+                "{at}"
+            );
+        }
+        t.set(68_000);
         assert_eq!(
             run(a.acquire("owners/x", || true, async || Ok(1))).map(|h| h.generation),
             Ok(4)
