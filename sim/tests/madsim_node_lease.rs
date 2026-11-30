@@ -384,14 +384,18 @@ struct StaleNodes {
     /// A record client: its reads of node leases go through the
     /// newest-reads table's judgement.
     judging: bool,
+    /// A record client's process clock (global time, skew).
+    reader: Option<(SimEnv, i64)>,
 }
 
 /// Sticky stale reads: per `nodes/` key, the old body a replica keeps
 /// serving a process, and until when (`pins`), and the last body served
-/// that a body of another instance replaced (`succeeded`). A stale answer sticks
-/// only when it names what the process saw succeeded: a body of another
-/// instance than the newest body served, or a created fence (no instance)
-/// that a named body replaced, older than that body ([`older_than`]). The
+/// that a body of another instance replaced, that instance then served
+/// writing again (`succeeded`). A stale answer sticks only when it names
+/// what the process saw succeeded: a body of another instance than the
+/// newest body served, or a created fence (no instance) that a named body
+/// replaced, older than that body ([`older_than`]), and that instance
+/// served again with a newer body, all to the record clients. The
 /// newest-reads table holds such a body behind for good (a superseded
 /// instance or fence), so the correct rules hold under it. The model
 /// leaves out a replica that keeps serving any other old body (one of the
@@ -402,6 +406,9 @@ struct StaleNodes {
 /// twice the unpin window (1.5 s), so the window runs out under it.
 type StickyPins = Arc<Mutex<Sticky>>;
 
+/// A body served, with its version.
+type Body = (Vec<u8>, Version);
+
 /// [`StickyPins`]' state.
 #[derive(Default)]
 struct Sticky {
@@ -409,6 +416,9 @@ struct Sticky {
     succeeded: HashMap<String, (Vec<u8>, Version)>,
     /// The last current answer a record client was served, per key.
     judged: HashMap<String, (Vec<u8>, Version)>,
+    /// A body that another instance's replaced, awaiting a newer body of
+    /// that instance, per key.
+    awaiting: HashMap<String, (Body, Vec<u8>)>,
 }
 
 impl StaleNodes {
@@ -419,6 +429,7 @@ impl StaleNodes {
             unseen,
             sticky: None,
             judging: false,
+            reader: None,
         }
     }
 
@@ -427,10 +438,34 @@ impl StaleNodes {
         self
     }
 
-    fn judging(mut self) -> Self {
+    /// A record client of a process whose clock is `env`'s time shifted by
+    /// `skew_ms`.
+    fn judging(mut self, env: SimEnv, skew_ms: i64) -> Self {
         self.judging = true;
+        self.reader = Some((env, skew_ms));
         self
     }
+}
+
+/// Whether `later` is a newer body of the instance `by` names, dated as a
+/// current one on the reader's clock (`reader`: global time and skew), as
+/// the newest-reads table asks before it holds what `by` replaced as
+/// succeeded.
+fn writes_again(by: &[u8], later: &[u8], reader: Option<(SimEnv, i64)>) -> bool {
+    let (Some(by), Some(later), Some((env, skew))) = (
+        NodeLeaseObject::decode(by),
+        NodeLeaseObject::decode(later),
+        reader,
+    ) else {
+        return false;
+    };
+    let cfg = config();
+    let wall = env.now().saturating_add_signed(skew);
+    by.instance.is_some()
+        && by.instance == later.instance
+        && older_than(&by, &later, fence_window_ms(&cfg))
+        && later.written_at_ms <= wall + fence_window_ms(&cfg)
+        && later.written_at_ms + cfg.ttl_ms() + cfg.grace_ms() >= wall
 }
 
 /// Whether a stale answer `stale` sticks while `newest` is the newest body
@@ -500,11 +535,19 @@ impl Bucket for StaleNodes {
                 && let Some(sticky) = &self.sticky
             {
                 let mut sticky = sticky.lock().unwrap();
+                // A body that another instance's replaced, and that
+                // instance then read writing again (a newer body of it), is
+                // one the table holds as succeeded.
                 if let Some(prev) = sticky.judged.get(key)
                     && sticks(&prev.0, body)
                 {
                     let prev = prev.clone();
-                    sticky.succeeded.insert(key.to_owned(), prev);
+                    sticky.awaiting.insert(key.to_owned(), (prev, body.clone()));
+                } else if let Some((old, by)) = sticky.awaiting.get(key).cloned()
+                    && writes_again(&by, body, self.reader)
+                {
+                    sticky.awaiting.remove(key);
+                    sticky.succeeded.insert(key.to_owned(), old);
                 }
                 sticky
                     .judged
@@ -863,7 +906,7 @@ async fn run_node(
             task_records: StaleNodes::connect(served.clone(), unseen)
                 .await
                 .with_sticky(sticky.clone())
-                .judging(),
+                .judging(env, skew_ms),
             // With `StalePeersHotOperator`, the peers' reads too (heartbeat
             // rounds, the fence watch, the start check). With the sticky
             // variants, only the bodies that stick: a replica that keeps
@@ -880,7 +923,7 @@ async fn run_node(
             records: StaleNodes::connect(served, unseen)
                 .await
                 .with_sticky(sticky)
-                .judging(),
+                .judging(env, skew_ms),
         };
         let Some((node, task)) = LeaseNode::try_start(
             setup,
@@ -2204,21 +2247,21 @@ fn a_superseded_instance_unpinned_is_caught() {
 
 /// Seeds where [`Variant::StaleStickyUnpinsSuperseded`] gives two owners
 /// in a [`STICKY_RUN`], found by a 2,000-seed search.
-const KNOWN_UNPINS_SUPERSEDED: [u64; 1] = [26];
+const KNOWN_UNPINS_SUPERSEDED: [u64; 1] = [60];
 
 /// A created fence that a node's body replaced, not kept as superseded,
 /// is caught under the hot operator's sticky stale reads: a replica keeps
 /// serving the fence past the window after the node's next process
 /// started over it and acquired; it is unpinned, judged as read, and frees
 /// that process's record. The hot operator fences a process every second
-/// or two, so such a run is rare in 30 s: each run is [`STICKY_RUN`] long.
+/// or two, so such a run is rare: each run is [`FENCE_STICKY_RUN`] long.
 /// Known seed first, as above.
 #[test]
 fn a_created_fence_not_superseded_is_caught() {
     let caught = first_caught_in(
         Variant::StaleStickyFencesNotSuperseded,
         &KNOWN_FENCES_NOT_SUPERSEDED,
-        STICKY_RUN,
+        FENCE_STICKY_RUN,
     );
     eprintln!("created fence not superseded: caught by seed {caught:?}");
     assert!(
@@ -2227,18 +2270,25 @@ fn a_created_fence_not_superseded_is_caught() {
     );
     for seed in KNOWN_FENCES_NOT_SUPERSEDED {
         assert!(
-            !caught_in(seed, Variant::StaleStickyHotOperator, STICKY_RUN),
+            !caught_in(seed, Variant::StaleStickyHotOperator, FENCE_STICKY_RUN),
             "seed {seed} fails with the correct rules too"
         );
     }
 }
 
 /// Seeds where [`Variant::StaleStickyFencesNotSuperseded`] gives two owners
-/// in a [`STICKY_RUN`], found by a 2,000-seed search (none in 30 s runs).
-const KNOWN_FENCES_NOT_SUPERSEDED: [u64; 1] = [16];
+/// in a [`FENCE_STICKY_RUN`], found by a 2,000-seed search (none in 30 s or
+/// 60 s runs).
+const KNOWN_FENCES_NOT_SUPERSEDED: [u64; 1] = [190];
 
 /// How long each run of the sticky stale reads' tests is.
 const STICKY_RUN: Duration = Duration::from_secs(60);
+
+/// How long each run of the created fence's sticky test is: the hot
+/// operator fences a process every second or two, and the table holds a
+/// fence as succeeded only once the process that replaced it is read
+/// writing again, so a run that reaches the case is rare.
+const FENCE_STICKY_RUN: Duration = Duration::from_secs(120);
 
 /// Whether `seed` under `variant` gives two owners or one generation for
 /// two holds.
