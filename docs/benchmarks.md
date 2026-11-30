@@ -1771,9 +1771,10 @@ three 4-vCPU nodes with a real bucket as for
 process, six generators of the [harness](#reconnecting-room-harness) (two
 per machine, each aimed at the other two nodes, so clients arrive through
 all three), 600 s join, 900 s hold with 17 stalled readers for 60 s, a
-300 s leave of 600 clients per generator, a 60 s hold, and six closed-loop
-publishers offering 10 messages/s of 256 bytes in total. One fresh room
-per step, 4,500 first. The room app is
+300 s leave (600 clients per generator, 350 at 3,000), a 60 s hold, and
+six closed-loop publishers offering 10 messages/s of 256 bytes in total.
+One fresh room
+per step: 4,500, then 6,000, then 3,000. The room app is
 [ts-big-room](../examples/ts-big-room/README.md) built from the same
 commit, with its edge capacity of 150. **Default placement, no `actor
 move`**, checked with `actor where` during the join, early in the hold and
@@ -1787,24 +1788,23 @@ During the 900 s hold (ranges across the six generators):
 
 | Clients | Ready | Delivery p50 | Delivery p99 | Publishes acknowledged/s | Unacknowledged after 30 s | Incomplete clients | Repeats | Target met |
 |---|---|---|---|---|---|---|---|---|
-| 3,000 | pending | pending | pending | pending | pending | pending | pending | pending |
+| 3,000 | 3,000 | 83-93 ms | 523-619 ms | 9.98 | 0 | 0 | 0 | within it (not gated) |
 | 4,500 | 4,500 | 136-165 ms | 650-711 ms | 9.93 | 0 | 0 | 0 | yes |
 | 6,000 | 6,000 | 123-170 ms | 433-512 ms | 10.00 | 0 | 0 | 0 | within it (not gated) |
-
-**The 3,000-client step is pending**: its row is filled in when the run
-is done.
 
 Where the actors were (`actor where`, early in the hold and near its end):
 
 | Clients | Room | Pusher | Edges per node (a / b / c) |
 |---|---|---|---|
+| 3,000 | a | b | 10 / 14 / 8 |
 | 4,500 | c | b | 24 / 17 / 22 |
 | 6,000 | c | b | 27 / 16 / 21 |
 
 Every edge was on its home node at each check, and the room and its
-pusher stayed on the same nodes from the join to the end of the hold. All
-six generators were valid in both steps, and the stalled readers caught
-up (102 of 102) in both.
+pusher stayed on the same nodes from the join to the end of the hold. At 3,000
+one edge was moved to its home node during the join (5 sockets closed),
+and none after. All six generators were valid in every step, and the
+stalled readers caught up (102 of 102) in every step.
 
 ### Durable counter writes and wake from idle
 
@@ -1841,12 +1841,14 @@ request:
   margin than 0.8.0: delivery p99 650-711 ms against 894-978 ms. 12
   publishes failed during the hold (network errors, 2 per generator);
   none went unacknowledged.
-- **6,000 clients also stay within the target** (delivery p99 433-512 ms,
-  all 10 messages/s acknowledged), where 0.8.0 was just over it
-  (0.99-1.04 s). This step was reported, not gated, and each step is one
-  run on a fresh room, so the lower figures at 6,000 than at 4,500 are not
-  read as a trend. In the 60 s hold after its leave, with 2,400 clients
-  left, delivery p99 was 1.17-1.32 s.
+- **3,000 and 6,000 clients also stay within the target**: delivery p99
+  523-619 ms at 3,000 (one publish failed in the join and was retried) and
+  433-512 ms at 6,000 with all 10 messages/s acknowledged, where 0.8.0 was
+  just over it at 6,000 (0.99-1.04 s). Both steps were reported, not
+  gated, and each step is one run on a fresh room, so the lower p99 at
+  6,000 than at 3,000 and 4,500 is not read as a trend; delivery p50 is
+  lowest at 3,000 (83-93 ms). In the 60 s hold after the 6,000-client
+  step's leave, with 2,400 clients left, delivery p99 was 1.17-1.32 s.
 - **Durable counter writes**: about 260 writes/s were acknowledged with a
   p50 near 70 ms; past 180/s the p99 grows to seconds, and at 360 writes/s
   offered only 319.5/s were acknowledged, with a p50 of 988 ms and 4
@@ -1856,7 +1858,7 @@ request:
   at p50 (785 ms at p99), a warm one in 1.9 ms, both measured end to end
   from a client on one of the machines.
 - Not measured: node memory, a killed node or a rolling restart under this
-  load, 10,000 clients, the 3,000-client step (pending).
+  load, 10,000 clients.
 
 
 ## Local room-memory recovery

@@ -11,10 +11,10 @@
   "publish_rate_total_per_s": 10,
   "publishers": 6,
   "placement": "default: no actor move; the room and its pusher kept apart at wake-up, edges spread over the live nodes",
-  "profile": "per generator: 50 clients, join to N/6 over 600 s, hold 900 s (17 stalled readers at 700 s for 60 s), leave 600 over 300 s, hold 60 s",
+  "profile": "per generator: 50 clients, join to N/6 over 600 s, hold 900 s (17 stalled readers at 700 s for 60 s), leave over 300 s (600 clients per generator at 4,500 and 6,000, 350 at 3,000), hold 60 s",
   "target": "for the 4,500-client step, set before the run, during the 900 s hold (phase 2-hold): delivery p99 at most 1 s on every generator, at least 9.9 of the 10 offered messages/s acknowledged, no message lost or repeated, none unacknowledged",
-  "note": "one fresh room (one fresh app) per step, 4,500 first, then 6,000. The 3,000-client step is pending and is added when it is done. 6,000 is reported, not gated: it would meet the same target. No generator was saturated (at most 2.7 % of samples at 6,000, 0.06 % at 4,500)",
-  "not_shown": "node memory, a killed node, a rolling restart under this load, two nodes, the 3,000-client step (pending), 10,000 clients",
+  "note": "one fresh room (one fresh app) per step: 4,500, then 6,000, then 3,000. 3,000 and 6,000 are reported, not gated: both would meet the same target. No generator was saturated (at most 2.7 % of samples at 6,000, 0.06 % at 4,500 and 3,000)",
+  "not_shown": "node memory, a killed node, a rolling restart under this load, two nodes, 10,000 clients",
   "cells": [
     {
       "clients": 4500,
@@ -276,9 +276,132 @@
     },
     {
       "clients": 3000,
-      "status": "pending",
-      "counted": false,
-      "note": "pending: added when the step is done"
+      "generators": 6,
+      "generators_valid": true,
+      "target_gated": false,
+      "target_met": true,
+      "placement": "default placement, no actor move. actor where 55 s into the hold and 107 s before its end: room on node a, pusher on node b, edges 10 on a, 14 on b, 8 on c (32), every edge on its home node; room and pusher on the same nodes 153 s after the join started, with 13 edges then (3 / 6 / 4), all on their home nodes. One rebalance move to an edge's home during the join (5 sockets closed), none after",
+      "publish_failures_by_status": {
+        "network": 1
+      },
+      "unacknowledged_after_30s": 0,
+      "incomplete_clients": 0,
+      "repeats": 0,
+      "void_numbers": 0,
+      "stalled_readers_caught_up": "102/102",
+      "phases": {
+        "1-join": {
+          "seconds": 600,
+          "ready_at_end": 3000,
+          "delivery_p50_ms_range": [
+            69,
+            83
+          ],
+          "delivery_p95_ms_range": [
+            726,
+            843
+          ],
+          "delivery_p99_ms_range": [
+            1886,
+            2043
+          ],
+          "published_ok_per_s": 9.99,
+          "reconnect_attempts": 1684,
+          "close_4801": 1679,
+          "close_4802": 0,
+          "publish_failed": 1,
+          "publish_unacknowledged": 0,
+          "repeats": 0,
+          "void_numbers": 0,
+          "resets": 0
+        },
+        "2-hold": {
+          "seconds": 900,
+          "ready_at_end": 3000,
+          "delivery_p50_ms_range": [
+            83,
+            93
+          ],
+          "delivery_p95_ms_range": [
+            282,
+            327
+          ],
+          "delivery_p99_ms_range": [
+            523,
+            619
+          ],
+          "published_ok_per_s": 9.98,
+          "reconnect_attempts": 102,
+          "close_4801": 0,
+          "close_4802": 0,
+          "publish_failed": 0,
+          "publish_unacknowledged": 0,
+          "repeats": 0,
+          "void_numbers": 0,
+          "resets": 0,
+          "ack_p50_ms_range": [
+            14,
+            22
+          ],
+          "ack_p99_ms_range": [
+            420,
+            523
+          ],
+          "acknowledged_per_s": 9.98
+        },
+        "3-leave": {
+          "seconds": 300,
+          "ready_at_end": 900,
+          "delivery_p50_ms_range": [
+            70,
+            98
+          ],
+          "delivery_p95_ms_range": [
+            266,
+            337
+          ],
+          "delivery_p99_ms_range": [
+            572,
+            826
+          ],
+          "published_ok_per_s": 9.98,
+          "reconnect_attempts": 28,
+          "close_4801": 28,
+          "close_4802": 0,
+          "publish_failed": 0,
+          "publish_unacknowledged": 0,
+          "repeats": 0,
+          "void_numbers": 0,
+          "resets": 0
+        },
+        "4-hold": {
+          "seconds": 60,
+          "ready_at_end": 900,
+          "delivery_p50_ms_range": [
+            43,
+            96
+          ],
+          "delivery_p95_ms_range": [
+            127,
+            229
+          ],
+          "delivery_p99_ms_range": [
+            487,
+            619
+          ],
+          "published_ok_per_s": 10.02,
+          "reconnect_attempts": 26,
+          "close_4801": 26,
+          "close_4802": 0,
+          "publish_failed": 0,
+          "publish_unacknowledged": 0,
+          "repeats": 0,
+          "void_numbers": 0,
+          "resets": 0
+        }
+      },
+      "counted": true,
+      "note": "reported, not gated. Leave of 350 clients per generator (to 900 in all), not 600. The one failed publish (a network error) falls in the join and was retried and acknowledged"
     }
   ]
 }
