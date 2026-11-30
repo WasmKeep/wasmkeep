@@ -583,14 +583,22 @@ impl Newest {
     /// `body` becomes the newest held: newer by the order of bodies, or
     /// through the unpin window (`unpinned`). What it replaces, if another
     /// instance or a created fence, is remembered as replaced (and, through
-    /// the window, as displaced). A body of the instance held, newer by the
-    /// order and `current` on the reader's clock, shows that instance
-    /// writing again after it replaced the others: what it replaced, dated
-    /// before it, is succeeded from then on.
+    /// the window, as displaced). A `live` body of the instance held, dated
+    /// after the body held and `current` on the reader's clock, shows that
+    /// instance writing again after it replaced the others: what it
+    /// replaced, dated before it, is succeeded from then on.
     fn replace(&mut self, body: &NodeLeaseObject, unpinned: bool, current: bool) {
         let same = body.instance.is_some() && body.instance == self.body.instance;
         if same {
-            if !unpinned && current {
+            // Only the holder writing `live` again, dated after the body
+            // held, confirms it: a fence or a release of it keeps the date
+            // of its last `live` body, and a lagging replica replaying a
+            // fenced predecessor serves exactly such a pair.
+            if !unpinned
+                && current
+                && body.state == NodeState::Live
+                && body.written_at_ms > self.body.written_at_ms
+            {
                 let at = body.written_at_ms;
                 let mut kept = Vec::new();
                 for (id, d) in std::mem::take(&mut self.replaced) {
@@ -4422,6 +4430,31 @@ mod tests {
         assert!(!reads.behind("b", &fence, 30_000, &c));
         assert!(!reads.behind("b", &live("j", 42_001), 42_001, &c));
         assert_eq!(reads.newest("b"), Some(live("j", 42_001)));
+    }
+
+    /// Only a `live` body of the holder dated after the one held confirms
+    /// it: a lagging replica replays a crashed predecessor p, `live(p)`
+    /// dated after the running i2's body, then `fenced(p)` with the same
+    /// date (a fence keeps it). Newer by the order, the fence is not p
+    /// writing again, so i2 is not superseded and takes the entry back
+    /// once its dates pass p's.
+    #[test]
+    fn a_fence_of_the_holder_never_confirms_it() {
+        let c = cfg();
+        let body = |state, instance: &str, at| NodeLeaseObject {
+            state,
+            instance: Some(instance.into()),
+            written_at_ms: at,
+        };
+        let reads = NewestReads::new();
+        reads.observe_at("b", &body(NodeState::Live, "i2", 49_000), Some(49_000), &c);
+        let live_p = body(NodeState::Live, "p", 50_000);
+        assert!(!reads.behind_at("b", &live_p, 49_500, Some(49_500), &c));
+        let fenced_p = body(NodeState::Fenced, "p", 50_000);
+        assert!(!reads.behind_at("b", &fenced_p, 49_600, Some(49_600), &c));
+        let current = body(NodeState::Live, "i2", 50_001);
+        assert!(!reads.behind_at("b", &current, 50_001, Some(50_001), &c));
+        assert_eq!(reads.newest("b"), Some(current));
     }
 
     /// After an unpin to a stale body, the running instance takes the entry

@@ -447,8 +447,8 @@ impl StaleNodes {
     }
 }
 
-/// Whether `later` is a newer body of the instance `by` names, dated as a
-/// current one on the reader's clock (`reader`: global time and skew), as
+/// Whether `later` is a `live` body of the instance `by` names, dated after
+/// it and as a current one on the reader's clock (`reader`: global time and skew), as
 /// the newest-reads table asks before it holds what `by` replaced as
 /// succeeded.
 fn writes_again(by: &[u8], later: &[u8], reader: Option<(SimEnv, i64)>) -> bool {
@@ -463,7 +463,8 @@ fn writes_again(by: &[u8], later: &[u8], reader: Option<(SimEnv, i64)>) -> bool 
     let wall = env.now().saturating_add_signed(skew);
     by.instance.is_some()
         && by.instance == later.instance
-        && older_than(&by, &later, fence_window_ms(&cfg))
+        && later.state == NodeState::Live
+        && later.written_at_ms > by.written_at_ms
         && later.written_at_ms <= wall + fence_window_ms(&cfg)
         && later.written_at_ms + cfg.ttl_ms() + cfg.grace_ms() >= wall
 }
