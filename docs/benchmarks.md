@@ -1765,23 +1765,98 @@ step. Every node's memory came back after the leave: the nodes held
 
 ## A big room on three nodes, 0.10.0
 
-**TODO: the 0.10.0 envelope is not measured yet.** This section is a
-placeholder for the release; its rows, the build measured, the workload
-and the results file are added once the run is done. No number below
-counts until then.
+The same lobby on 0.10.0's release candidate (`f8d577a`), on the same
+three 4-vCPU nodes with a real bucket as for
+[0.8.0](#a-big-room-on-three-nodes-080): one node per machine, two apps per
+process, six generators of the [harness](#reconnecting-room-harness) (two
+per machine, each aimed at the other two nodes, so clients arrive through
+all three), 600 s join, 900 s hold with 17 stalled readers for 60 s, a
+300 s leave of 600 clients per generator, a 60 s hold, and six closed-loop
+publishers offering 10 messages/s of 256 bytes in total. One fresh room
+per step, 4,500 first. The room app is
+[ts-big-room](../examples/ts-big-room/README.md) built from the same
+commit, with its edge capacity of 150. **Default placement, no `actor
+move`**, checked with `actor where` during the join, early in the hold and
+near its end. The target, set before the run for the 4,500-client step:
+delivery p99 under 1 s on every generator and at least 9.9 of the 10
+messages/s acknowledged, with no message lost, repeated or left
+unacknowledged. The other steps are reported against the same figures.
+[Results](../bench/results/2026-11-30-f8d577a-room-group-ovh-bhs-3vps-r010.json).
 
-TODO: the setup (the lobby of [0.8.0](#a-big-room-on-three-nodes-080)
-or another), and the target, written before the run.
-
-During the hold (ranges across the generators):
+During the 900 s hold (ranges across the six generators):
 
 | Clients | Ready | Delivery p50 | Delivery p99 | Publishes acknowledged/s | Unacknowledged after 30 s | Incomplete clients | Repeats | Target met |
 |---|---|---|---|---|---|---|---|---|
-| TODO | TODO | TODO | TODO | TODO | TODO | TODO | TODO | TODO |
+| 3,000 | pending | pending | pending | pending | pending | pending | pending | pending |
+| 4,500 | 4,500 | 136-165 ms | 650-711 ms | 9.93 | 0 | 0 | 0 | yes |
+| 6,000 | 6,000 | 123-170 ms | 433-512 ms | 10.00 | 0 | 0 | 0 | within it (not gated) |
+
+**The 3,000-client step is pending**: its row is filled in when the run
+is done.
+
+Where the actors were (`actor where`, early in the hold and near its end):
+
+| Clients | Room | Pusher | Edges per node (a / b / c) |
+|---|---|---|---|
+| 4,500 | c | b | 24 / 17 / 22 |
+| 6,000 | c | b | 27 / 16 / 21 |
+
+Every edge was on its home node at each check, and the room and its
+pusher stayed on the same nodes from the join to the end of the hold. All
+six generators were valid in both steps, and the stalled readers caught
+up (102 of 102) in both.
+
+### Durable counter writes and wake from idle
+
+On the same nodes, a separate app serving
+[`examples/counter`](../examples/counter) built with its `durable`
+feature: every `POST` is one `exec-durable` write and answers once the
+bucket holds it. Three generators, one per machine; each client owns its
+own counter and sends one `POST` every 2 s, the next only after the
+answer. Requests rotate over the three nodes, so about two in three are
+forwarded to the counter's owner. Steps of 120 s, back to back; latency
+is measured by the client, successful writes only.
+[Results](../bench/results/2026-11-30-f8d577a-counter-writes-wake-ovh-bhs-3vps-r010.json).
+
+| Writes/s offered | Clients | Writes/s acknowledged | p50 | p99 | Failed | Values out of sequence |
+|---|---|---|---|---|---|---|
+| 90 | 180 | 88.6 | 68 ms | 576 ms | 0 | 0 |
+| 180 | 360 | 175.3 | 71 ms | 2,627 ms | 0 | 0 |
+| 270 | 540 | 259.1 | 73 ms | 4,142 ms | 0 | 0 |
+| 360 | 720 | 319.5 | 988 ms | 6,973 ms | 4 (time-outs) | 0 |
+
+Then 300 counters, each written once, were left idle for 120 s (the
+default idle timeout is 30 s) and read once each (cold), then once more
+(warm), 8 requests at a time over the three nodes, a new connection per
+request:
+
+| Read | Answered | p50 | p99 |
+|---|---|---|---|
+| Cold, after 120 s idle | 300 of 300 | 116 ms | 785 ms |
+| Warm | 300 of 300 | 1.9 ms | 8.9 ms |
 
 ### How to read it
 
-TODO, with the run.
+- **4,500 clients meet the target with default placement**, with more
+  margin than 0.8.0: delivery p99 650-711 ms against 894-978 ms. 12
+  publishes failed during the hold (network errors, 2 per generator);
+  none went unacknowledged.
+- **6,000 clients also stay within the target** (delivery p99 433-512 ms,
+  all 10 messages/s acknowledged), where 0.8.0 was just over it
+  (0.99-1.04 s). This step was reported, not gated, and each step is one
+  run on a fresh room, so the lower figures at 6,000 than at 4,500 are not
+  read as a trend. In the 60 s hold after its leave, with 2,400 clients
+  left, delivery p99 was 1.17-1.32 s.
+- **Durable counter writes**: about 260 writes/s were acknowledged with a
+  p50 near 70 ms; past 180/s the p99 grows to seconds, and at 360 writes/s
+  offered only 319.5/s were acknowledged, with a p50 of 988 ms and 4
+  requests that got no answer within the client's 15 s. No counter ever
+  skipped or repeated a value.
+- **Wake from idle**: a counter read after 120 s idle answered in 116 ms
+  at p50 (785 ms at p99), a warm one in 1.9 ms, both measured end to end
+  from a client on one of the machines.
+- Not measured: node memory, a killed node or a rolling restart under this
+  load, 10,000 clients, the 3,000-client step (pending).
 
 
 ## Local room-memory recovery
