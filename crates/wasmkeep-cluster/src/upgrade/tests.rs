@@ -95,23 +95,49 @@ fn a_version_runs_beside_the_one_before_and_the_one_after() {
 /// floor is below N-1. With no record, that stops 0.10 and passes 0.9.
 #[test]
 fn a_floor_below_the_previous_version_stops_a_start() {
-    assert!(floor_from_below(None, v(0, 8), true).is_ok());
-    assert!(floor_from_below(None, v(0, 9), true).is_ok());
-    let why = floor_from_below(None, v(0, 10), true).unwrap_err();
+    assert!(floor_from_below(None, v(0, 8), true, &[]).is_ok());
+    assert!(floor_from_below(None, v(0, 9), true, &[]).is_ok());
+    let why = floor_from_below(None, v(0, 10), true, &[]).unwrap_err();
     assert!(
         why.contains("0.8") && why.contains("0.9") && why.contains("0.10"),
         "{why}"
     );
     assert!(why.contains("finalize"), "{why}");
-    assert!(floor_from_below(Some(v(0, 9)), v(0, 10), true).is_ok());
-    assert!(floor_from_below(Some(v(0, 10)), v(0, 10), true).is_ok());
-    assert!(floor_from_below(Some(v(0, 9)), v(0, 11), true).is_err());
+    assert!(floor_from_below(Some(v(0, 9)), v(0, 10), true, &[]).is_ok());
+    assert!(floor_from_below(Some(v(0, 10)), v(0, 10), true, &[]).is_ok());
+    assert!(floor_from_below(Some(v(0, 9)), v(0, 11), true, &[]).is_err());
     // Above the binary: the floor's own check answers (`floor::allows`).
-    assert!(floor_from_below(Some(v(0, 12)), v(0, 10), true).is_ok());
+    assert!(floor_from_below(Some(v(0, 12)), v(0, 10), true, &[]).is_ok());
     // No node ever registered: nothing ran the app.
-    assert!(floor_from_below(None, v(0, 10), false).is_ok());
+    assert!(floor_from_below(None, v(0, 10), false, &[]).is_ok());
     // Another major version below.
-    assert!(floor_from_below(Some(v(0, 12)), v(1, 0), true).is_err());
+    assert!(floor_from_below(Some(v(0, 12)), v(1, 0), true, &[]).is_err());
+}
+
+/// Section 3, an app with state, no floor record and no registered node:
+/// its first node of 0.10 starts, and the next one is refused while a node
+/// of 0.10 is live. The way out is `finalize` with 0.10, which the
+/// refusal names, not the way down through 0.9.
+#[test]
+fn a_refusal_beside_a_live_node_of_this_version_names_finalize() {
+    let why = floor_from_below(None, v(0, 10), true, &["a", "b"]).unwrap_err();
+    assert!(
+        why.contains("no upgrade floor record")
+            && why.contains("`a`, `b`")
+            && why.contains("`wasmkeep cluster upgrade finalize` with this version's")
+            && why.contains("record the floor at 0.10"),
+        "{why}"
+    );
+    assert!(
+        !why.contains("bring every node to") && !why.contains("never finalized"),
+        "{why}"
+    );
+    // A record below the previous version says so.
+    let why = floor_from_below(Some(v(0, 8)), v(0, 10), true, &["a"]).unwrap_err();
+    assert!(why.contains("upgrade floor at 0.8"), "{why}");
+    // Where the start passes, it still passes.
+    assert!(floor_from_below(Some(v(0, 9)), v(0, 10), true, &["a"]).is_ok());
+    assert!(floor_from_below(None, v(0, 10), false, &["a"]).is_ok());
 }
 
 /// Section 5, "A skipped minor version": with no floor record, the
@@ -206,7 +232,7 @@ fn a_skipped_minor_version_is_refused_by_the_leases_left() {
     // where no record already refuses (`floor_from_below`).
     assert!(skipped_minor(Some(nine), nine, "d", &old).is_ok());
     assert!(skipped_minor(Some(v(0, 8)), nine, "d", &old).is_ok());
-    assert!(floor_from_below(None, v(0, 10), true).is_err());
+    assert!(floor_from_below(None, v(0, 10), true, &[]).is_err());
     // The first minor of a major version has none before it here.
     assert!(check(v(1, 0), "d", &old).is_ok());
     // Another major version below.

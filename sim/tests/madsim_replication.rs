@@ -1730,53 +1730,63 @@ fn simulate_observed(
                         // A new process each start (and restart): its own
                         // instance, through the start check.
                         let clock = NodeClock { time, skew_ms };
-                        let instance = format!("{:08x}", madsim::rand::random::<u32>());
-                        // Lease writes and peers' reads bounded as the
-                        // server bounds a lease write (a third of ttl minus
-                        // safety); records and uploads wait longer.
-                        let attempt =
-                            Duration::from_millis((config.ttl_ms() - config.safety_ms()) / 3);
-                        let setup = NodeSetup {
-                            id: format!("n{i}"),
-                            peers: (1..=3u32)
-                                .filter(|&p| p != i)
-                                .map(|p| format!("n{p}"))
-                                .collect(),
-                            nodes_prefix: NODES.to_owned(),
-                            config,
-                            attempt_ms: u64::try_from(attempt.as_millis()).unwrap(),
-                            breaks: Breaks {
-                                release_before_stop: rules.act_until_answered,
-                                act_on_cell_only: rules.act_until_answered,
-                                ..Breaks::default()
-                            },
+                        let (node, lease_task) = loop {
+                            let instance = format!("{:08x}", madsim::rand::random::<u32>());
+                            // Lease writes and peers' reads bounded as the
+                            // server bounds a lease write (a third of ttl minus
+                            // safety); records and uploads wait longer.
+                            let attempt =
+                                Duration::from_millis((config.ttl_ms() - config.safety_ms()) / 3);
+                            let setup = NodeSetup {
+                                id: format!("n{i}"),
+                                peers: (1..=3u32)
+                                    .filter(|&p| p != i)
+                                    .map(|p| format!("n{p}"))
+                                    .collect(),
+                                nodes_prefix: NODES.to_owned(),
+                                config,
+                                attempt_ms: u64::try_from(attempt.as_millis()).unwrap(),
+                                breaks: Breaks {
+                                    release_before_stop: rules.act_until_answered,
+                                    act_on_cell_only: rules.act_until_answered,
+                                    ..Breaks::default()
+                                },
+                            };
+                            // With lease cuts, the workload's records (its
+                            // acquisitions and releases) wait a lease attempt,
+                            // as the server's foreground releases do.
+                            let records = if rules.lease_cuts { attempt } else { WAIT };
+                            let buckets = NodeBuckets {
+                                lease: CutWrites {
+                                    inner: EpBucket::connect_with_timeout(attempt).await,
+                                    cut: Arc::clone(&cut),
+                                },
+                                task_records: CutWrites::uncut(
+                                    EpBucket::connect_with_timeout(WAIT).await,
+                                ),
+                                peers: CutWrites::uncut(
+                                    EpBucket::connect_with_timeout(attempt).await,
+                                ),
+                                records: CutWrites::uncut(
+                                    EpBucket::connect_with_timeout(records).await,
+                                ),
+                            };
+                            match LeaseNode::try_start(
+                                setup,
+                                &instance,
+                                clock,
+                                buckets,
+                                format!("n{i}\n").into_bytes(),
+                                &SimEnv(time),
+                            )
+                            .await
+                            {
+                                Some(started) => break started,
+                                // The start found this instance's own lease ended: the
+                                // process exits, and the next one has a new instance.
+                                None => madsim::time::sleep(Duration::from_millis(200)).await,
+                            }
                         };
-                        // With lease cuts, the workload's records (its
-                        // acquisitions and releases) wait a lease attempt,
-                        // as the server's foreground releases do.
-                        let records = if rules.lease_cuts { attempt } else { WAIT };
-                        let buckets = NodeBuckets {
-                            lease: CutWrites {
-                                inner: EpBucket::connect_with_timeout(attempt).await,
-                                cut,
-                            },
-                            task_records: CutWrites::uncut(
-                                EpBucket::connect_with_timeout(WAIT).await,
-                            ),
-                            peers: CutWrites::uncut(EpBucket::connect_with_timeout(attempt).await),
-                            records: CutWrites::uncut(
-                                EpBucket::connect_with_timeout(records).await,
-                            ),
-                        };
-                        let (node, lease_task) = LeaseNode::start(
-                            setup,
-                            &instance,
-                            clock,
-                            buckets,
-                            format!("n{i}\n").into_bytes(),
-                            &SimEnv(time),
-                        )
-                        .await;
                         // The lease on a task of its own, as in the server:
                         // it dies with the node.
                         madsim::task::spawn_local(lease_task.run(SimEnv(time)));

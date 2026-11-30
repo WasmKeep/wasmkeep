@@ -1,0 +1,407 @@
+{
+  "schema": "room-group-summary-1",
+  "date": "2026-11-30",
+  "commit": "f8d577a",
+  "binary": "0.10.0+test.f8d577a4d11e",
+  "binary_note": "built from f8d577a, the 0.10.0 release candidate, reporting version 0.10.0 (the +test suffix marks a test build)",
+  "hardware": "three VPS (4 vCPU, 7.7 GB) in one region, each running one node with two apps and two generators aimed at the other two nodes, so clients arrive through all three nodes",
+  "bucket": "a real bucket in the same region",
+  "room_app": "examples/ts-big-room built from f8d577a (edge capacity 150, as in the example)",
+  "payload_bytes": 256,
+  "publish_rate_total_per_s": 10,
+  "publishers": 6,
+  "placement": "default: no actor move; the room and its pusher kept apart at wake-up, edges spread over the live nodes",
+  "profile": "per generator: 50 clients, join to N/6 over 600 s, hold 900 s (17 stalled readers at 700 s for 60 s), leave over 300 s (600 clients per generator at 4,500 and 6,000, 350 at 3,000), hold 60 s",
+  "target": "for the 4,500-client step, set before the run, during the 900 s hold (phase 2-hold): delivery p99 at most 1 s on every generator, at least 9.9 of the 10 offered messages/s acknowledged, no message lost or repeated, none unacknowledged",
+  "note": "one fresh room (one fresh app) per step: 4,500, then 6,000, then 3,000. 3,000 and 6,000 are reported, not gated: both would meet the same target. No generator was saturated (at most 2.7 % of samples at 6,000, 0.06 % at 4,500 and 3,000)",
+  "not_shown": "node memory, a killed node, a rolling restart under this load, two nodes, 10,000 clients",
+  "cells": [
+    {
+      "clients": 4500,
+      "generators": 6,
+      "generators_valid": true,
+      "target_gated": true,
+      "target_met": true,
+      "placement": "default placement, no actor move. actor where 54 s into the hold and 110 s before its end: room on node c, pusher on node b, edges 24 on a, 17 on b, 22 on c (63), every edge on its home node; room and pusher on the same nodes 152 s after the join started, with 16 edges then (5 / 3 / 8), all on their home nodes",
+      "publish_failures_by_status": {
+        "network": 12
+      },
+      "unacknowledged_after_30s": 0,
+      "incomplete_clients": 0,
+      "repeats": 0,
+      "void_numbers": 0,
+      "stalled_readers_caught_up": "102/102",
+      "phases": {
+        "1-join": {
+          "seconds": 600,
+          "ready_at_end": 4500,
+          "delivery_p50_ms_range": [
+            104,
+            128
+          ],
+          "delivery_p95_ms_range": [
+            1230,
+            1399
+          ],
+          "delivery_p99_ms_range": [
+            2468,
+            2753
+          ],
+          "published_ok_per_s": 9.99,
+          "reconnect_attempts": 3581,
+          "close_4801": 3581,
+          "close_4802": 0,
+          "publish_failed": 0,
+          "publish_unacknowledged": 0,
+          "repeats": 0,
+          "void_numbers": 0,
+          "resets": 0
+        },
+        "2-hold": {
+          "seconds": 900,
+          "ready_at_end": 4500,
+          "delivery_p50_ms_range": [
+            136,
+            165
+          ],
+          "delivery_p95_ms_range": [
+            376,
+            428
+          ],
+          "delivery_p99_ms_range": [
+            650,
+            711
+          ],
+          "published_ok_per_s": 9.93,
+          "reconnect_attempts": 102,
+          "close_4801": 0,
+          "close_4802": 0,
+          "publish_failed": 12,
+          "publish_unacknowledged": 0,
+          "repeats": 0,
+          "void_numbers": 0,
+          "resets": 0,
+          "ack_p50_ms_range": [
+            21,
+            48
+          ],
+          "ack_p99_ms_range": [
+            441,
+            533
+          ],
+          "acknowledged_per_s": 9.93
+        },
+        "3-leave": {
+          "seconds": 300,
+          "ready_at_end": 900,
+          "delivery_p50_ms_range": [
+            88,
+            152
+          ],
+          "delivery_p95_ms_range": [
+            201,
+            388
+          ],
+          "delivery_p99_ms_range": [
+            468,
+            631
+          ],
+          "published_ok_per_s": 10.0,
+          "reconnect_attempts": 66,
+          "close_4801": 68,
+          "close_4802": 0,
+          "publish_failed": 0,
+          "publish_unacknowledged": 0,
+          "repeats": 0,
+          "void_numbers": 0,
+          "resets": 0
+        },
+        "4-hold": {
+          "seconds": 60,
+          "ready_at_end": 900,
+          "delivery_p50_ms_range": [
+            67,
+            85
+          ],
+          "delivery_p95_ms_range": [
+            157,
+            305
+          ],
+          "delivery_p99_ms_range": [
+            420,
+            549
+          ],
+          "published_ok_per_s": 9.98,
+          "reconnect_attempts": 31,
+          "close_4801": 31,
+          "close_4802": 0,
+          "publish_failed": 0,
+          "publish_unacknowledged": 0,
+          "repeats": 0,
+          "void_numbers": 0,
+          "resets": 0
+        }
+      },
+      "counted": true,
+      "note": "the 12 failed publishes (2 per generator, network errors) fall in the hold; none went unacknowledged"
+    },
+    {
+      "clients": 6000,
+      "generators": 6,
+      "generators_valid": true,
+      "target_gated": false,
+      "target_met": true,
+      "placement": "default placement, no actor move. actor where 54 s into the hold and 108 s before its end: room on node c, pusher on node b, edges 27 on a, 16 on b, 21 on c (64), every edge on its home node; room and pusher on the same nodes 152 s after the join started, with 18 edges then (6 / 7 / 5), all on their home nodes",
+      "publish_failures_by_status": {
+        "network": 5
+      },
+      "unacknowledged_after_30s": 0,
+      "incomplete_clients": 0,
+      "repeats": 0,
+      "void_numbers": 0,
+      "stalled_readers_caught_up": "102/102",
+      "phases": {
+        "1-join": {
+          "seconds": 600,
+          "ready_at_end": 6000,
+          "delivery_p50_ms_range": [
+            119,
+            165
+          ],
+          "delivery_p95_ms_range": [
+            1008,
+            1059
+          ],
+          "delivery_p99_ms_range": [
+            1886,
+            2002
+          ],
+          "published_ok_per_s": 9.98,
+          "reconnect_attempts": 3614,
+          "close_4801": 3613,
+          "close_4802": 0,
+          "publish_failed": 5,
+          "publish_unacknowledged": 0,
+          "repeats": 0,
+          "void_numbers": 0,
+          "resets": 0
+        },
+        "2-hold": {
+          "seconds": 900,
+          "ready_at_end": 6000,
+          "delivery_p50_ms_range": [
+            123,
+            170
+          ],
+          "delivery_p95_ms_range": [
+            279,
+            351
+          ],
+          "delivery_p99_ms_range": [
+            433,
+            512
+          ],
+          "published_ok_per_s": 10.0,
+          "reconnect_attempts": 102,
+          "close_4801": 0,
+          "close_4802": 0,
+          "publish_failed": 0,
+          "publish_unacknowledged": 0,
+          "repeats": 0,
+          "void_numbers": 0,
+          "resets": 0,
+          "ack_p50_ms_range": [
+            13,
+            38
+          ],
+          "ack_p99_ms_range": [
+            175,
+            276
+          ],
+          "acknowledged_per_s": 10.0
+        },
+        "3-leave": {
+          "seconds": 300,
+          "ready_at_end": 2400,
+          "delivery_p50_ms_range": [
+            115,
+            170
+          ],
+          "delivery_p95_ms_range": [
+            308,
+            428
+          ],
+          "delivery_p99_ms_range": [
+            619,
+            748
+          ],
+          "published_ok_per_s": 10.0,
+          "reconnect_attempts": 32,
+          "close_4801": 32,
+          "close_4802": 0,
+          "publish_failed": 0,
+          "publish_unacknowledged": 0,
+          "repeats": 0,
+          "void_numbers": 0,
+          "resets": 0
+        },
+        "4-hold": {
+          "seconds": 60,
+          "ready_at_end": 2400,
+          "delivery_p50_ms_range": [
+            103,
+            155
+          ],
+          "delivery_p95_ms_range": [
+            327,
+            733
+          ],
+          "delivery_p99_ms_range": [
+            1170,
+            1318
+          ],
+          "published_ok_per_s": 10.0,
+          "reconnect_attempts": 26,
+          "close_4801": 26,
+          "close_4802": 0,
+          "publish_failed": 0,
+          "publish_unacknowledged": 0,
+          "repeats": 0,
+          "void_numbers": 0,
+          "resets": 0
+        }
+      },
+      "counted": true,
+      "note": "reported, not gated; the 5 failed publishes (network errors) fall in the join. The final 60 s hold, with 2,400 clients, had delivery p99 1.17-1.32 s"
+    },
+    {
+      "clients": 3000,
+      "generators": 6,
+      "generators_valid": true,
+      "target_gated": false,
+      "target_met": true,
+      "placement": "default placement, no actor move. actor where 55 s into the hold and 107 s before its end: room on node a, pusher on node b, edges 10 on a, 14 on b, 8 on c (32), every edge on its home node; room and pusher on the same nodes 153 s after the join started, with 13 edges then (3 / 6 / 4), all on their home nodes. One rebalance move to an edge's home during the join (5 sockets closed), none after",
+      "publish_failures_by_status": {
+        "network": 1
+      },
+      "unacknowledged_after_30s": 0,
+      "incomplete_clients": 0,
+      "repeats": 0,
+      "void_numbers": 0,
+      "stalled_readers_caught_up": "102/102",
+      "phases": {
+        "1-join": {
+          "seconds": 600,
+          "ready_at_end": 3000,
+          "delivery_p50_ms_range": [
+            69,
+            83
+          ],
+          "delivery_p95_ms_range": [
+            726,
+            843
+          ],
+          "delivery_p99_ms_range": [
+            1886,
+            2043
+          ],
+          "published_ok_per_s": 9.99,
+          "reconnect_attempts": 1684,
+          "close_4801": 1679,
+          "close_4802": 0,
+          "publish_failed": 1,
+          "publish_unacknowledged": 0,
+          "repeats": 0,
+          "void_numbers": 0,
+          "resets": 0
+        },
+        "2-hold": {
+          "seconds": 900,
+          "ready_at_end": 3000,
+          "delivery_p50_ms_range": [
+            83,
+            93
+          ],
+          "delivery_p95_ms_range": [
+            282,
+            327
+          ],
+          "delivery_p99_ms_range": [
+            523,
+            619
+          ],
+          "published_ok_per_s": 9.98,
+          "reconnect_attempts": 102,
+          "close_4801": 0,
+          "close_4802": 0,
+          "publish_failed": 0,
+          "publish_unacknowledged": 0,
+          "repeats": 0,
+          "void_numbers": 0,
+          "resets": 0,
+          "ack_p50_ms_range": [
+            14,
+            22
+          ],
+          "ack_p99_ms_range": [
+            420,
+            523
+          ],
+          "acknowledged_per_s": 9.98
+        },
+        "3-leave": {
+          "seconds": 300,
+          "ready_at_end": 900,
+          "delivery_p50_ms_range": [
+            70,
+            98
+          ],
+          "delivery_p95_ms_range": [
+            266,
+            337
+          ],
+          "delivery_p99_ms_range": [
+            572,
+            826
+          ],
+          "published_ok_per_s": 9.98,
+          "reconnect_attempts": 28,
+          "close_4801": 28,
+          "close_4802": 0,
+          "publish_failed": 0,
+          "publish_unacknowledged": 0,
+          "repeats": 0,
+          "void_numbers": 0,
+          "resets": 0
+        },
+        "4-hold": {
+          "seconds": 60,
+          "ready_at_end": 900,
+          "delivery_p50_ms_range": [
+            43,
+            96
+          ],
+          "delivery_p95_ms_range": [
+            127,
+            229
+          ],
+          "delivery_p99_ms_range": [
+            487,
+            619
+          ],
+          "published_ok_per_s": 10.02,
+          "reconnect_attempts": 26,
+          "close_4801": 26,
+          "close_4802": 0,
+          "publish_failed": 0,
+          "publish_unacknowledged": 0,
+          "repeats": 0,
+          "void_numbers": 0,
+          "resets": 0
+        }
+      },
+      "counted": true,
+      "note": "reported, not gated. Leave of 350 clients per generator (to 900 in all), not 600. The one failed publish (a network error) falls in the join and was retried and acknowledged"
+    }
+  ]
+}

@@ -85,9 +85,9 @@ status_shows_alice_on_a() {
 run_until 15 status status_shows_alice_on_a
 expect_status 0
 for node in a b c; do expect "^$node +yes +[0-9.]+m?s +serving "; done
-expect '^NODE +LIVE +AGE +STATE +ACTORS +SOCKETS +EV/MIN +FRONT/MIN +VERSION +APP +ADDRESS +CLUSTER ADDRESS +TLS$'
-expect '^APP +DEPLOYED VERSION +SEQ +ACTORS +FRONT$'
-expect '^demo/shop +[0-9a-f]{16} +1 +1 +no$'
+expect '^NODE +LIVE +AGE +STATE +ACTORS +SOCKETS +EV/MIN +FRONT/MIN +FILL +AWAY +VERSION +APP +ADDRESS +CLUSTER ADDRESS +TLS +WORDS$'
+expect '^APP +DEPLOYED VERSION +SEQ +ACTORS +FRONT +FORMAT +REBALANCE$'
+expect '^demo/shop +[0-9a-f]{16} +1 +1 +no +1 +balanced$'
 expect '^3 of 3 nodes live; TLS: 3 with a cluster listener, 0 plain'
 
 # 8. kill -9 a, right after a write.

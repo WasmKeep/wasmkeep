@@ -155,8 +155,9 @@ status`, `cluster verify`, draining, moving and deleting) and
   `[process] lease-removal = false`) turns it off: set it alike on every
   node, since a node with it off is still the one chosen if its id is
   the lowest. Counted by `wasmkeep_node_lease_removals_total{outcome}`.
-  Each node's table of the newest lease bodies it read drops a node whose
-  lease has been gone for 15 s.
+  Each node's table of the newest lease bodies it read keeps a node whose
+  lease is gone, however long, as 0.9 did (about 100 to 200 bytes per node
+  id it ever read), so stale bodies of a removed lease stay behind.
 
 ### When a node dies: what a caller sees
 

@@ -250,8 +250,14 @@ async fn run_node(
             peers: EpBucket::connect().await,
             records: EpBucket::connect().await,
         };
-        let (node, task) =
-            LeaseNode::start(setup, &instance, clock, buckets, Vec::new(), &env).await;
+        let Some((node, task)) =
+            LeaseNode::try_start(setup, &instance, clock, buckets, Vec::new(), &env).await
+        else {
+            // The start found this instance's own lease ended: the
+            // process exits, and the next one has a new instance.
+            sleep(Duration::from_millis(200)).await;
+            continue;
+        };
         let node = Rc::new(node);
         madsim::task::spawn_local(task.run(env));
         let client = EpBucket::connect().await;

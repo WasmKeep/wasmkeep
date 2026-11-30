@@ -1884,6 +1884,26 @@ async fn a_forget_that_ends_between_two_reads_of_the_start_check_lets_the_start_
         ("old format", old),
     ] {
         let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        if what == "old format" {
+            // The heartbeat from before node leases names a version below
+            // this one, so the app has a registered node: with no floor
+            // record (read as 0.8) a node of 0.10 or later is refused by
+            // the floor from below before its start check. The app as the
+            // upgrade before this one left it, finalized at the previous
+            // minor version, lets the start check judge the deletion.
+            use wasmkeep_cluster::app_format::floor;
+            let previous = wasmkeep_cluster::upgrade::this_minor()
+                .unwrap()
+                .previous()
+                .unwrap();
+            store
+                .put(
+                    &StorePath::from(floor::key("", "t", "default")),
+                    floor::encode(previous).into(),
+                )
+                .await
+                .unwrap();
+        }
         store.put(&key, body.into_bytes().into()).await.unwrap();
         let a = fast_node("a", &store);
         tokio::time::sleep(Duration::from_millis(300)).await;

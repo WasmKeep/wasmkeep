@@ -661,35 +661,44 @@ fn simulate(seed: u64, rules: Rules, duration: Duration) -> (Store, Counts, Opti
                             // task of its own (bounded as the server bounds a lease
                             // write), dying with the node.
                             let clock = NodeClock { time, skew_ms };
-                            let instance = format!("{:08x}", madsim::rand::random::<u32>());
-                            let attempt =
-                                Duration::from_millis((config.ttl_ms() - config.safety_ms()) / 3);
-                            let setup = NodeSetup {
-                                id: format!("n{i}"),
-                                peers: (1..=3u32)
-                                    .filter(|&p| p != i)
-                                    .map(|p| format!("n{p}"))
-                                    .collect(),
-                                nodes_prefix: NODES.to_owned(),
-                                config,
-                                attempt_ms: u64::try_from(attempt.as_millis()).unwrap(),
-                                breaks: Breaks::default(),
+                            let (lease_node, lease_task) = loop {
+                                let instance = format!("{:08x}", madsim::rand::random::<u32>());
+                                let attempt = Duration::from_millis(
+                                    (config.ttl_ms() - config.safety_ms()) / 3,
+                                );
+                                let setup = NodeSetup {
+                                    id: format!("n{i}"),
+                                    peers: (1..=3u32)
+                                        .filter(|&p| p != i)
+                                        .map(|p| format!("n{p}"))
+                                        .collect(),
+                                    nodes_prefix: NODES.to_owned(),
+                                    config,
+                                    attempt_ms: u64::try_from(attempt.as_millis()).unwrap(),
+                                    breaks: Breaks::default(),
+                                };
+                                let buckets = NodeBuckets {
+                                    lease: EpBucket::connect_with_timeout(attempt).await,
+                                    task_records: EpBucket::connect_with_timeout(WAIT).await,
+                                    peers: EpBucket::connect_with_timeout(attempt).await,
+                                    records: EpBucket::connect_with_timeout(WAIT).await,
+                                };
+                                match LeaseNode::try_start(
+                                    setup,
+                                    &instance,
+                                    clock,
+                                    buckets,
+                                    format!("n{i}\n").into_bytes(),
+                                    &SimEnv(time),
+                                )
+                                .await
+                                {
+                                    Some(started) => break started,
+                                    // The start found this instance's own lease ended: the
+                                    // process exits, and the next one has a new instance.
+                                    None => madsim::time::sleep(Duration::from_millis(200)).await,
+                                }
                             };
-                            let buckets = NodeBuckets {
-                                lease: EpBucket::connect_with_timeout(attempt).await,
-                                task_records: EpBucket::connect_with_timeout(WAIT).await,
-                                peers: EpBucket::connect_with_timeout(attempt).await,
-                                records: EpBucket::connect_with_timeout(WAIT).await,
-                            };
-                            let (lease_node, lease_task) = LeaseNode::start(
-                                setup,
-                                &instance,
-                                clock,
-                                buckets,
-                                format!("n{i}\n").into_bytes(),
-                                &SimEnv(time),
-                            )
-                            .await;
                             madsim::task::spawn_local(lease_task.run(SimEnv(time)));
                             let bucket = EpBucket::connect_with_timeout(WAIT).await;
                             let deletes = EpBucket::connect_with_timeout(DELETE_WAIT).await;

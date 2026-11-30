@@ -80,10 +80,40 @@ pub fn skew<'a>(this: Minor, live: impl IntoIterator<Item = &'a NodeInfo>) -> Ve
 /// below (section 3): refused when the app has registered nodes and its
 /// floor is below N-1, since the upgrade before this one was never
 /// finalized. An app with no registered node passes: nothing ran it.
-pub fn floor_from_below(floor: Option<Minor>, this: Minor, registered: bool) -> Result<(), String> {
+///
+/// `live_at_this` names the live nodes of the app that run `this` minor
+/// version (the asking node left out). One is there when the app's first
+/// node of `this` started with nothing registered (an app with state but
+/// no floor record, section 3): no older node needs to be brought back,
+/// and `finalize` with this version records the floor, so the refusal
+/// names that instead of the way down.
+pub fn floor_from_below(
+    floor: Option<Minor>,
+    this: Minor,
+    registered: bool,
+    live_at_this: &[&str],
+) -> Result<(), String> {
+    let found = floor;
     let floor = floor::in_force(floor);
     if !registered || floor >= this || this.previous() == Some(floor) {
         return Ok(());
+    }
+    if !live_at_this.is_empty() {
+        let record = found.map_or_else(
+            || format!("has no upgrade floor record (in force: {floor})"),
+            |f| format!("has its upgrade floor at {f}"),
+        );
+        let nodes = live_at_this
+            .iter()
+            .map(|n| format!("`{n}`"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(format!(
+            "this app {record}, and this binary is {this}, but a node of {this} already serves \
+             it ({nodes}): run `wasmkeep cluster upgrade finalize` with this version's \
+             `wasmkeep` to record the floor at {this}, then start this node again. Finalize \
+             names any node that must stop or be upgraded first"
+        ));
     }
     let step = this.previous().map_or_else(
         || "the version before this one".to_owned(),

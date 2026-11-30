@@ -6,7 +6,7 @@ For what each release contained, see the [changelog](CHANGELOG.md); for
 the numbers behind every claim here, [benchmarks](docs/benchmarks.md).
 
 WasmKeep is **pre-alpha**. Its releases so far, `0.1.0`, `0.2.0`,
-`0.3.0`, `0.4.0`, `0.4.1`, `0.4.2`, `0.5.0`, `0.5.1`, `0.6.0`, `0.7.0`, `0.8.0`, `0.8.1`, `0.9.0` and `0.9.2`, are pre-releases for trying it,
+`0.3.0`, `0.4.0`, `0.4.1`, `0.4.2`, `0.5.0`, `0.5.1`, `0.6.0`, `0.7.0`, `0.8.0`, `0.8.1`, `0.9.0`, `0.9.2`, `0.10.0` and `0.10.1`, are pre-releases for trying it,
 side projects and staging.
 
 ## Now
@@ -15,75 +15,126 @@ side projects and staging.
 `0.9.0` made an upgrade rolling (what it brings is under [Built](#built);
 the limits known at release are in the [changelog](CHANGELOG.md) and on
 its [upgrading page](docs/deploy/upgrading-to-0.9.md)). What `0.10.0`
-adds is built and described on its
-[upgrading page](docs/deploy/upgrading-to-0.10.md); what is left before
-the release is below.
+adds is described on its
+[upgrading page](docs/deploy/upgrading-to-0.10.md).
 
-1. **Less left behind**: built are released node leases removed by the
+1. **Less left behind** (done): released node leases removed by the
    live nodes, and no per-actor lease marker written once an app's
-   floor is 0.10 (one bucket write less when an actor is first created).
-   Left: an idle actor's history compacted even when its node restarted.
-2. **The second rolling upgrade** (M): `0.9` to `0.10` one node at a
-   time. Built is a room's edges rebalanced after a node rejoins, so
-   that a rolling upgrade does not leave the last node with few edges;
-   left is proving that the latency goal is met after the upgrade, as
-   was done for the first.
-3. **A measured envelope** (M): what three small nodes and a real bucket
-   carry, as one table with its workload and limits.
+   floor is 0.10 (one bucket write less when an actor is first created),
+   with `wasmkeep cluster markers clean` for the markers written before.
+   An idle actor's history compacted even when its node restarted moves
+   to `0.11.0` ([below](#next)).
+2. **The second rolling upgrade** (M, done): `0.9` to `0.10` one node at
+   a time, with a room's edges returned to their home node after a node
+   rejoins, so that a rolling upgrade does not leave the last node with
+   few edges.
+3. **A measured envelope** (M, done): what three small nodes and a real
+   bucket carry, as one table with its workload and limits
+   ([benchmarks](docs/benchmarks.md#a-big-room-on-three-nodes-0100)).
 4. **A write acknowledged once another node holds it**: measured and
-   designed; built only if the measurement says it is worth it.
+   designed; built only if the measurement says it is worth it. The
+   measurement is done, and it ships in `0.11.0`.
 
 ## Next
 
-After 0.10.0, the items below, not before it. `0.10.0` itself is closed
-by the measured envelope and the second rolling upgrade's proof (items 2
-and 3 above); nothing new is added to it.
+After `0.10.0`, in this order. Every release is closed by a rolling
+upgrade from the one before it, one node at a time under load, and by a
+measurement of its own. The first two are planned in detail. The three
+after them name a direction: each needs its design record accepted
+first, and they change places if a user's need or a measurement says so.
+
+1. `0.11.0`: **nothing left behind by a restart, and aggregation
+   trees.**
+   - An idle actor's history compacted even when its node restarted or
+     crashed (M)
+     ([ADR 0042](docs/adr/0042-compacting-an-idle-actors-history.md)).
+   - The per-actor lease marker no longer read (S/M): the first old path
+     removed across a rolling upgrade. Each app runs `wasmkeep cluster
+     markers clean` on `0.10` first, and a check says which have not
+     ([ADR 0045](docs/adr/0045-the-generation-floor-of-a-restored-app.md)).
+   - Aggregation trees on the shared directory (M/L), in Rust and
+     TypeScript, as a preview until measured at scale.
+   - A write acknowledged once another node holds it (L), on the
+     measurement made for `0.10.0`.
+   - A PostgreSQL target for the change feed (M), with the same ordering
+     and resume contract
+     ([ADR 0039](docs/adr/0039-the-change-feed.md)), and a guide to
+     querying the feed's Parquet output from DuckDB.
+   - A design record for WASI 0.3: components built for it will run
+     beside those built for 0.2, which stays supported for all of 0.x.
+     Nothing changes for a component built today, and an actor still
+     handles one event at a time.
+   - Follow-ups on node leases and actor moves
+     ([#344](https://github.com/WasmKeep/wasmkeep/issues/344),
+     [#342](https://github.com/WasmKeep/wasmkeep/issues/342)).
+2. `0.12.0`: **a WASI 0.3 world beside the 0.2 one, and sharding.**
+   - Components built for WASI 0.3 run on the same nodes as those built
+     for 0.2 (L), Rust first, once Wasmtime's support for it is ready to
+     depend on. The other languages follow as their tools allow
+     ([tiers](docs/languages.md)).
+   - Sharding with controlled resharding on the shared directory (L):
+     an operator or the app starts each change; nothing reshards by
+     itself.
+   - One socket for several actors (M/L), with independent backpressure
+     and reconnect behavior for each channel, if the release has room.
+   - At most two speed fixes, each with a before and an after on a row
+     of the measured envelope.
+3. `0.13.0`: **the PostgreSQL connector, and more languages.**
+   - A PostgreSQL connector through `wasmkeep:connect` (L): queries and
+     batches over a pool the node keeps, the credentials never in the
+     guest. Connectors are host interfaces on WASI 0.2, with SDK
+     functions in Rust and TypeScript first; asynchronous variants come
+     later, in a new version of the package
+     ([ADR 0032](docs/adr/0032-external-databases-and-brokers.md)).
+   - An SDK for standard Go; outbound HTTP and the key-value, queue and
+     workflow clients for D and MoonBit
+     ([tiers](docs/languages.md)).
+4. `0.14.0`: **state only its owner can read, and Redis and Valkey.**
+   Actor state encrypted in the bucket, per app and opt-in (L); a Redis
+   and Valkey connector through `wasmkeep:connect` (M); composing
+   components at deploy time (M).
+5. `0.15.0`: **faster, and compared, on dedicated hardware; MySQL and
+   NATS.** Performance targets on dedicated hardware with a stated scale
+   envelope; the comparison with celld on a cloud bucket with a node per
+   machine ([one machine is measured](docs/compared-with-celld.md)); a
+   run against AWS S3; and the first slice of the
+   [comparison suite](#stretch-goal-the-benchmark-showdown) anyone can
+   run. Until then, numbers come from three small nodes and one bucket,
+   and say so. Also MySQL and NATS connectors (M each). A grant of
+   `wasi:sockets` per class waits until the 0.3 world is in use.
+
+Required before a stable `1.0`: within `1.x`, every upgrade is rolling,
+one node at a time. Each release above proves it once more.
 
 ## After that
 
 Not before the releases above.
 
-- **Operating without the author, continued**: a write acknowledged once
-  another node holds it, if measuring shows it is worth its design;
-  asynchronous handlers once WebAssembly's next system interface (WASI
-  0.3) is ready in Wasmtime and the SDK tools, keeping one event at a
-  time per actor by default. Required before a stable `1.0`: within
-  `1.x`, every upgrade is rolling, one node at a time.
-- **Faster, and compared.** Performance targets on dedicated hardware
-  with a stated scale envelope; the comparison with celld on a cloud bucket
-  with a node per machine
-  ([one machine is measured](docs/compared-with-celld.md)); a run against
-  AWS S3.
-- **Languages**: an SDK for standard Go; outbound HTTP and the key-value,
-  queue and workflow clients for D and MoonBit
-  ([tiers](docs/languages.md)). Java, Kotlin and PHP cannot produce an
-  actor yet, and languages that need Wasm garbage collection wait on a
-  decision of their own.
-- Ideas, each needing a design first: encrypting actor state in the
-  bucket, composing components
-  at deploy time, and loading a component at run time (a user's plugin,
-  a tenant's script, generated code) with only the capabilities its
-  caller grants; a bucket per app, so that an app's data can stay in its
-  owner's account or a chosen country (the cluster itself keeps one
-  bucket).
+- **Languages, continued**: Java, Kotlin and PHP cannot produce an actor
+  yet, and languages that need Wasm garbage collection wait on a
+  decision of their own ([tiers](docs/languages.md)).
+- Ideas, each needing a design first: loading a component at run time
+  (a user's plugin, a tenant's script, generated code) with only the
+  capabilities its caller grants, designed once for both WASI worlds;
+  asynchronous variants of the calls between actors; a bucket per app,
+  so that an app's data can stay in its owner's account or a chosen
+  country (the cluster itself keeps one bucket).
 
 ## Later, on demand
 
 These do not block the releases above. Each needs a concrete workload
 or an explicit owner decision.
 
-- **The rest of the scaling family**: aggregation trees (M/L), and
-  sharding with controlled resharding (L), on the shared directory.
-  Automatic resharding follows only if needed.
-- **More change-feed sinks** (M): PostgreSQL and further DuckDB
-  integration, using the same ordering and resume contract.
+- **Automatic resharding**, on `0.12.0`'s sharding, only if resharding
+  by hand turns out to be needed often.
+- **More change-feed sinks** (M) after PostgreSQL, using the same
+  ordering and resume contract.
 - **Automatic moves of running actors** (L), slowly and within
-  limits, only if placement at wake-up is not enough.
-- **One socket for several actors** (M/L), with independent
-  backpressure and reconnect behavior for each channel.
-- **External databases and brokers through `wasmkeep:connect`**
-  (L for the first connector): PostgreSQL, Redis or Valkey, MySQL
-  and NATS, when a user needs them
+  limits, only if placement at wake-up and spread classes are not
+  enough.
+- **More of `wasmkeep:connect`**: NATS subscriptions (messages that wake
+  actors), connectors beyond the four above, and a `wasi:sockets` grant
+  per class for a protocol no connector covers
   ([ADR 0032](docs/adr/0032-external-databases-and-brokers.md)).
 - **Google Cloud Storage and Azure Blob Storage** (L) are on hold
   until the owner says otherwise
@@ -366,7 +417,7 @@ Started alongside M3; what is left of it is under [Now](#now) and
   over OTLP ([ADR 0044](docs/adr/0044-traces.md)); and `wasmkeep cluster
   migrate` removed, with `0.8.1` the last version that carries it
   ([changelog](CHANGELOG.md)).
-- In `0.10.0` (not yet released), a cluster that cleans up after
+- In `0.10.0`, a cluster that cleans up after
   itself: released node leases removed by the live nodes a day after
   their release ([ADR 0020](docs/adr/0020-one-lease-per-node.md),
   amendment of 2026-11-27); a generation floor per restored app, with no

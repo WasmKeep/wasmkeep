@@ -71,7 +71,8 @@
   lowest-id live node of an app removes its app's `released` node leases
   a day after their release, through the mark of `cluster forget`, once
   the app is finalized at 0.9; a mark a removal left behind is ended; the
-  newest-reads table drops a node gone for ttl plus grace. And the
+  newest-reads table keeps a node whose lease is gone (it dropped it after
+  ttl plus grace until the amendment of 2026-11-30). And the
   renewal's budget: renewals are spaced from the last acknowledged write,
   a quarter of `ttl - safety` apart and as long, so one that times out
   leaves room for another whole one. See "Amendment of 2026-11-27:
@@ -84,6 +85,38 @@
   reader changes. A fence deleted before its date is a new, narrower
   limit under stale reads. See "Amendment of 2026-11-28: a created fence dated
   ahead" at the end.
+- Amended 2026-11-29 (0.10.1): a start never writes `live` after a fence
+  of its own instance. A first write that landed without an answer and
+  was fenced before the process confirmed it sent the start check back
+  over that fence under the same instance, and the process wrote `live`
+  over it, which every reader assumes never happens (#354). A first write
+  whose condition fails after a try that got no answer now stops the
+  start, and so does a start check that reads a fence of its own
+  instance; `wasmkeep serve` exits, and the next process has a new
+  instance. No reader changes. One case stays open, outside supported
+  operation: the fence deleted out of band, then the unanswered create
+  landing over the absence. See "Amendment of 2026-11-29: an instance is
+  never live after its own end" at the end.
+- Amended 2026-11-30: gone leases kept in the newest reads. A node whose
+  lease every answer said gone for ttl plus grace is no longer dropped
+  from a process's newest-reads table, the rule of 0.9.2: dropping it let
+  a stale body of a deleted lease free a record its node's restarted
+  process held (two owners, seed 10077). The same last body served stale
+  after a removal and a restart is a known limit, left for 0.10.1. See
+  "Amendment of 2026-11-30: gone leases kept in the newest reads" at the
+  end.
+- Amended 2026-11-30 (3) (0.10.1): reader follow-ups of the unpin window.
+  An instance (or a created fence) replaced by another, once that one is
+  read writing again, is superseded: its bodies are behind whatever their
+  dates and never count toward the unpin window. Until then, and after an
+  unpin, the running instance recovers by date as in 0.10.0. Of two bodies
+  of one instance, a `live` body dated after its end is newer, so a stale
+  read of that end is not judged at once by a reader that read the later
+  body. The run of behind reads is timed on a monotonic clock. No writer
+  change: the start keeps the stop of 2026-11-29 and takes no new instance
+  in place. See "Amendment of
+  2026-11-30 (3): superseded bodies, the same instance's end, a monotonic
+  run" at the end.
 - Amended by [ADR 0034](0034-batched-plain-writes.md) (proposed 2026-11-15; if accepted): a hold of a batched actor ends only through a barrier, dropped at once (lapse, lost lease, failure) or flushed first (hibernation, park, drain, move, clean stop); a clean stop flushes within its limit and counts what it drops (this record's sections 3 and 4; that record's sections 6 and 10).
 - Date: 2026-11-07
 - Milestone: [M3](../../ROADMAP.md#m3-first-public-release)
@@ -189,7 +222,9 @@ reads only the three lease lines.
 - **The first write** after the start check is `If-None-Match: *` if the
   check found no object, and otherwise `If-Match` on the version the
   check read last. If that write fails, the node goes back to the start
-  check; it does not take a new instance. The start check waits ttl
+  check; it does not take a new instance, so a check that reads a fence
+  or a release of that instance stops the start (amendment of
+  2026-11-29). The start check waits ttl
   plus grace in every case, including when no object exists (today it
   returns at once then), so a process whose object was deleted while it
   still ran is always given time to show itself. A peer's `fenced` or
@@ -1285,9 +1320,15 @@ would leave the actors of a restarted node unfreeable.
   process, as their heartbeats as last read), and the reads made to judge
   a record. It only moves forward. Of two bodies of the same instance, a
   `fenced` or `released` one is newer than any `live` one, whatever their
-  dates: that instance never writes `live` after its end, and its clock
+  dates: that instance never writes `live` after its end (the start
+  guarantees it from 0.10.1 while the end stays under the key, amendment
+  of 2026-11-29; nodes of 0.10.0 and before can break it, and so can a
+  fenced lease deleted out of band before the instance's unanswered
+  create lands), and its clock
   may have stepped back before it (a fence or a release keeps the
-  `written_at` of the last `live` write). A fence an operator created
+  `written_at` of the last `live` write). From 0.10.1 an end is newer only
+  than a `live` body dated the same or earlier: one dated after it was
+  written after it (amendment of 2026-11-30 (3)). A fence an operator created
   over a deleted object (`fenced`, no instance) is newer than a body of a
   named instance dated less than twice the skew after it, and older than
   one dated that much after it or more (see "A fence created over a
@@ -1754,20 +1795,21 @@ choose is who removes, and when.
   app of the process; `cluster forget` then stays the way to remove them.
   A node with it off still counts in the choice of the remover: set it the
   same on every node.
-- **What a process reads.** The newest-reads table (amendment of
-  2026-11-24) drops a node's entry once every answer for ttl plus grace
-  said its lease is gone (absent to a read, or left out of a listing),
-  with no body read in between: any body, an older one too, and any
-  listing that shows the key, starts that run again, so stale bodies of a
-  removed lease read between absent answers never let the entry go. It was never pruned: an entry stayed for each
-  node id the process had ever read. Until then the stale bodies a replica
-  serves around the delete stay behind, as before. After it the node is
-  one the process never read, so a first read of a stale body is judged as
-  read: the limit the table already had for a first read. A removal
-  checked that no record names the node, and a process starting again
-  under the id writes its lease no sooner than ttl plus grace after it
-  found the key absent, so its records come after a body the listings
-  show.
+- **What a process reads.** As first written, this amendment had the
+  newest-reads table (amendment of 2026-11-24) drop a node's entry once
+  every answer for ttl plus grace said its lease is gone (absent to a
+  read, or left out of a listing), with no body read in between. The
+  argument was that the node is then one the process never read, a first
+  read of a stale body is judged as read (the limit the table already had
+  for a first read), and a process starting again under the id writes its
+  records after a body the listings show. That argument is wrong: a stale
+  replica can serve a body of the deleted lease after the restarted
+  process holds a record, and judged as a first read it frees that record
+  (seed 10077). Since the amendment of 2026-11-30 the entry is kept, as
+  before this amendment: an entry stays for each node id the process has
+  ever read, and stale bodies older than the one held stay behind, as
+  for any entry held (the unpin rule of the amendment of 2026-11-24
+  still applies). What that leaves open is said there.
 - Counted: `wasmkeep_node_lease_removals_total{outcome}` (`removed`,
   `ended`, `changed`, `unfinished`, `named`, `blocked`, `failed`), and
   logged.
@@ -1850,7 +1892,9 @@ The same argument as `cluster forget` after the finalize, made by a node:
   the bounds per round (`a_round_is_bounded`,
   `keys_are_read_once_and_a_bounded_number_per_round`) and the command's
   window (`never_younger_than_the_window_of_cluster_forget`).
-- `node_lease::tests::a_lease_gone_for_the_window_is_dropped` and
+- `node_lease::tests::a_lease_gone_for_the_window_is_kept` (named
+  `a_lease_gone_for_the_window_is_dropped` before the amendment of
+  2026-11-30) and
   `absent_answers_between_stale_bodies_never_drop_the_newest`;
   `node_lease::tests::forget::a_held_remover_never_deletes_a_lease_written_after_the_mark`
   (a remover held between its read of a mark and its delete, past its
@@ -1944,7 +1988,9 @@ together, leave stale reads less room: three broken variants of the
 amendment on lease reads are now caught rarely (a created fence judged by
 date at seed 7548, a read back judged as read at 4046, an absent read
 keeping the window at 87854, 127417 and 128996 of the first 130,000), and
-a seed that showed each is checked first. Two of those seeds, 87854 and
+a seed that showed each is checked first (since the amendment of
+2026-11-30 the first two are 16838 and 6014: 7548 and 4046 reached two
+owners only through the pruning that amendment removes). Two of those seeds, 87854 and
 127417, also give two owners with the correct rules under the hot
 operator: on 87854 the operator deletes a live lease, and a fence it
 created earlier, whose create had timed out, lands after that delete with
@@ -2115,8 +2161,8 @@ version's command.
   caught on 87854 (`a_created_fence_dated_when_sent_is_caught`).
   `StaleFenceByDate` keeps fences dated when sent: the window of a created
   fence matters only for one an older command wrote, since a body written
-  before a fence dated ahead is dated well before it (seed 7548 still
-  shows it). Dated ahead, the timings of `StaleAbsentKeepsWindow` moved:
+  before a fence dated ahead is dated well before it (seed 7548 showed
+  it then; 16838 since the amendment of 2026-11-30). Dated ahead, the timings of `StaleAbsentKeepsWindow` moved:
   128996 no longer shows it, and its known seed is now 73281, where the
   correct rules hold (62397 shows it too, but fails with the correct
   rules, as said above).
@@ -2124,3 +2170,578 @@ version's command.
   under the hot operator: two seeds give two owners with fences dated
   when sent (87854, 127417), one with fences dated ahead (62397, the
   limit above: `a_fence_deleted_before_its_date_is_reached_on_its_known_seeds`).
+
+## Amendment of 2026-11-29: an instance is never live after its own end
+
+Readers order two bodies of one instance by state, not by date: a
+`fenced` or `released` body is newer than any `live` one
+(`older_than`), and a peer whose view holds a `fenced` body refuses later
+`live` bodies of that instance. Both rest on one premise: an instance
+never writes `live` after its end. The start broke it (#354):
+
+1. The start check finds the key absent, or a stopped predecessor's
+   body, and sends the first write, `live X`. The bucket applies it, but
+   the reply is lost or times out.
+2. No retry gets through for ttl plus grace (15 s at the defaults). The
+   orphan `live X` is not renewed, and a peer fences it, correctly:
+   `fenced X`. An operator's `cluster fence` on a node stuck starting
+   does the same sooner.
+3. The next retry fails its condition and the re-read finds `fenced X`:
+   the write is lost, and the node goes back to the start check, with the
+   same instance (section 1).
+4. The check read `fenced X` as any fence, a stopped predecessor's, waited
+   out its date, and wrote `live X` over it.
+
+On a read-after-write consistent bucket this costs availability only:
+each peer that read the fence keeps the node fenced in its view for as
+long as that process lives, so it routes nothing to it and never fences
+it again if it dies, and its judging reads of the node's records are
+refused as stale until the unpin window passes. A restart clears it. Under
+stale reads of `nodes/` (outside the supported bucket contract) it gives
+two owners: a peer that holds `fenced X` as its newest body ranks every
+`live X` body below it, so a stale read of the fence is not behind
+anything, is judged, and frees the record the node holds.
+
+### The rule
+
+- **The first write.** It is tried again while it gets no answer, as
+  before. A try whose condition fails after one that got no answer stops
+  the start, whatever the re-read found (a fence of this instance, a
+  twin's or a successor's body, an absent object): the unanswered try may
+  have landed, and been fenced or replaced since. The verdict is the one
+  that body gives ("this node was fenced", "another process runs with
+  this node id", ...), with a reason saying the first write got no answer
+  and a later try found the object changed. A first write whose condition
+  fails on its first try still goes back to the start check (a peer
+  fenced a stopped predecessor meanwhile, or a twin started), since
+  nothing of this instance can have landed.
+- **The start check**, as a backstop: any of its reads, the first or a
+  later one, that shows a `fenced` body naming this process's own
+  instance stops the start with the fenced verdict. A `released` body of
+  this instance is not looked for: only this process writes one, after
+  its start.
+- `wasmkeep serve` exits with that error (a non-zero status), as for any
+  start verdict. The next process has a new instance, reads the fence as
+  a stopped predecessor's, waits out its date and replaces it. Nothing was
+  acquired under the old instance, so nothing is stranded. A supervisor
+  restarts it: systemd's `Restart=on-failure` (the deployment guides'
+  unit) restarts on that status. With several apps in one process
+  (`serve --node-file`), the app's runtime is started again in place after
+  the supervisor's backoff, under a new instance, as after any verdict. A
+  node run with no supervisor now stays down where it used to go on.
+- Readers, `older_than` and the view's rule are unchanged. A `live` body
+  after a fence cannot be told from a stale one by date (a fence keeps the
+  `written_at` of the last `live` write, and the rule ignores dates on
+  purpose, since that clock may have stepped back), so the fix is on the
+  writer, which restores the premise the readers rely on. (The amendment
+  of 2026-11-30 (3) then orders the two by date after all. A stale
+  `live` body is dated at or before the end. An instance whose clock
+  stepped back then holds a reader back from its true end until a dense
+  run of judging reads, or longer: see there.)
+
+Not chosen: taking a new instance in place inside the process (the
+instance is in the membership payload, the transport and every `Owners`
+of the process), and changing the readers (above). The amendment of
+2026-11-30 (3) keeps that choice for the start loop's return to the
+check, since no write of the instance can have landed there.
+
+### What it does not close
+
+- **A fenced lease deleted out of band, then the unanswered create
+  landing.** It needs both: a start whose first write creates the
+  object (none existed) and gets no answer, its body fenced and the
+  fence deleted (by hand, or by a tool that deletes `nodes/` objects;
+  `cluster forget` refuses a fenced lease, and the live nodes remove only
+  `released` ones), and then a retry of that create landing over the
+  absence. The retry succeeds, so nothing tells the start that its
+  instance was ended. Deleting a fenced lease is outside supported
+  operation, as deleting a live one is.
+- Nodes of 0.10.0 and before keep the old start and can still break the
+  premise in a cluster beside 0.10.1 nodes: it needs a first write that
+  landed without an answer and then ttl plus grace without the bucket on
+  that starting node. Upgrading every node closes it.
+
+### Tests
+
+- `sim/tests/support/bucket.rs` keeps, per key, the instances its writes
+  ended (`fenced X`, `released X`), and counts every later `live X`
+  written under that key, through other writes or not; one after a delete
+  of the key is counted apart (the limit above). `madsim_node_lease`
+  asserts the first count is zero in every variant but the one that
+  breaks the start. Over the first 40,000 seeds:
+  - On 0.10.0's start, counting only a `live X` written over the body
+    `fenced X` or `released X` it replaced: 1,884 seeds of the correct
+    rules (4.7 %), 1,827 of `StaleReads`, 76 of `StaleHotOperator` and 50
+    of `StalePeersHotOperator`.
+  - With the start check's backstop alone, the per-key count still found
+    9 seeds of the correct rules (5 of them with no delete of the key), 2
+    of `StaleReads`, and 8 and 10 of the two hot-operator variants (all
+    after a delete). In the cases with no delete, a retry whose condition
+    failed on a twin's body went back to the check, which then read the
+    twin's body and let the instance write `live` again.
+  - With this amendment: none in any of the four. 2,415, 2,443, 2,068 and
+    2,787 starts stopped instead. After a delete of the key (the
+    documented limit): none in the correct rules or `StaleReads`, and 8
+    and 9 seeds in the two hot-operator variants, whose operator deletes
+    leases out of band.
+- `StartOverOwnEnd`, the server's start before this amendment (the first
+  write still tried again while it gets no answer, but a failed condition
+  after it goes back to the check, which takes its own fence for a
+  predecessor's), is caught by that count from seed 19 (213 seeds of the
+  first 40,000; `a_start_over_its_own_end_is_caught`).
+- The simulated start follows the server's (`LeaseNode::try_start`).
+  `run_node` then starts the process again under a new instance, and so
+  do the other simulations whose nodes restart: `madsim_lease_removal`,
+  `madsim_socket_home`, `madsim_expiry`, `madsim_early_release`,
+  `madsim_replication` and `madsim_alarm_index` (the last three reach it
+  within 2,000 seeds).
+- `StalePeersHotOperator` (the hot operator's stale reads, with the
+  peers' reads stale too: heartbeat rounds, the fence watch and the start
+  check) is a gate,
+  `stale_peer_reads_with_a_hot_operator_never_free_a_held_record`, with
+  seed 34915 run first. That seed gave two owners through this path
+  before the fix, and so did seed 37507 of `StaleReads`, now run first in
+  `stale_lease_reads_never_free_a_held_record`.
+- `tests/cluster/node_leases.rs`:
+  - `a_first_write_fenced_before_its_reply_stops_the_start`: the first PUT
+    lands, is fenced, and its reply is lost. The start stops with the
+    fenced verdict, nothing is written over the fence, and the next
+    process starts under a new instance.
+  - `a_first_write_replaced_before_its_reply_stops_the_start`: the same,
+    with the first PUT replaced by a twin's body. The start stops as for a
+    twin.
+## Amendment of 2026-11-30: gone leases kept in the newest reads
+
+The amendment of 2026-11-27 made a process's newest-reads table drop a
+node's entry once every answer for ttl plus grace said the node's lease
+was gone. Seed 10077 of `madsim_node_lease`, under the plain stale reads,
+gives two owners with that rule. n1 fenced n2's process, and the
+operator's delete of the lease (its answer lost) landed. The key stayed
+absent past ttl plus grace, and n1 dropped its entry for n2. n2 then
+started again, created its lease and acquired an actor. n1's next judging
+read was served the `live` body of n2's predecessor by a stale replica.
+With no entry, that body was a first read, judged as read, and it freed
+the record n2's new process held.
+
+### The rule
+
+- An entry is never dropped for being gone. Every answer saying the lease
+  is gone still marks it (`gone_since_ms`), and a body read or a listing
+  that shows the key still clears that mark, but the entry stays, with
+  its newest body, however long the lease stays gone. This is the rule of
+  0.9.2: the table holds one entry per node id the process ever read,
+  about 100 to 200 bytes each, for the life of the process.
+- No bound on gone entries. A first form of this fix evicted the longest
+  gone past 1,024 of them. Once more released leases than that are
+  removed (a cluster whose nodes start under new ids), eviction reopens
+  the hole above for an id that starts again.
+- The broken variant `ReadFault::GoneDropped` keeps the rule of
+  2026-11-27 for the tests.
+
+### What it does not close
+
+- **The same last body, served stale after a removal and a restart.** A
+  reader holds the last body of a lease that is then removed: `released
+  i1` of a day-old lease the remover deleted, or the `fenced` body of a
+  lease deleted out of band. The node starts again as i2 and acquires.
+  A stale replica then serves that same last body, before the reader has
+  read any body of i2 (once it has, the old body is behind). It is not
+  older than the one held, so `behind()` is false, and a `released` or
+  `fenced` body that old frees, so it frees i2's record. Two owners. Only bodies older than the
+  one held (seed 10077's `live` body of i1) are closed by keeping the
+  entry. This is the class "a first read that is stale" of the amendment
+  of 2026-11-24, present in 0.9.2 with `cluster forget`; the removal by
+  the live nodes (amendment of 2026-11-27) makes the removal routine
+  rather than an operator's act. It needs stale reads that serve a body
+  of the deleted lease after the new process's start check (45 s over
+  the absent key after a removal) and its acquire. Known, not closed in
+  0.10.0, and a follow-up for 0.10.1. The ownership record carrying the
+  date of its holder's lease when it acquired, so a reader refuses a body
+  dated before it, would close it (a format change, as said there).
+- The table grows by one entry per node id ever read, as in 0.9.2.
+
+### Tests
+
+- `node_lease::tests::a_lease_gone_for_the_window_is_kept`: a `fenced`
+  body, gone for the window, stays held, and i1's earlier `live` body is
+  behind; with `GoneDropped` the entry goes and that body is not behind.
+  `absent_answers_between_stale_bodies_never_drop_the_newest` ends on a
+  whole window of absent answers with i1's body still behind.
+- `sim/tests/madsim_node_lease.rs`: `StaleGoneDropped` is caught on seed
+  10077 (`a_gone_lease_dropped_from_the_newest_reads_is_caught`), where
+  the correct rules hold. The pruning hole had given two owners on the
+  known seeds of two other broken variants, so they have new ones where
+  the correct rules hold: `StaleFenceByDate` on 16838 (was 7548) and the
+  read-back variant on 6014 (was 4046), found by a 20,000-seed search.
+
+## Amendment of 2026-11-30 (2): the unpin window opens only on a continuous run
+
+Seed 10239 of `madsim_node_lease`, under the plain stale reads, gives two
+owners with the unpin window of the amendment of 2026-11-24. n3 held n1's
+`live` body of one instance, and a stale replica served it the `fenced`
+body of n1's earlier instance three times: behind, so the window started.
+n3 then read n1 no more for longer than ttl plus grace (its own renewals
+timing out). Meanwhile n1 started again and acquired an actor. n3's next
+judging read was served that same `fenced` body. The window counted the
+time with no reads, so it had run: the body was unpinned, judged as read,
+and it freed the record n1's new process held.
+
+### The rule
+
+- **Superseded instances.** Each entry of the newest-reads table keeps
+  every instance whose bodies it held and then replaced with a body of
+  another instance. A process that was succeeded never writes again, so
+  a body naming one of them is a stale read: the unpin window never makes
+  it the newest, however long it is read. The list has no bound, one
+  short string per instance ever seen, for the life of the process, as the
+  entries themselves. A bound (a first form kept the last 8) is passed by
+  a crash-looping node within minutes, and an instance evicted from it
+  could be unpinned again.
+- **A continuous run.** The window counts from the first behind read of
+  a run, and the run starts again at a behind read that comes more than
+  ttl after the behind read before it (or before it on a clock that
+  stepped back). An open window so needs at least three behind read
+  times, none more than ttl after the one before, spanning ttl plus grace
+  (with a grace of 0, which `LeaseConfig::new` allows when safety covers
+  twice the skew, two reads exactly ttl apart open it), with no read
+  confirming the newest held. This closes the windowed form of seed
+  10239, stale reads on either side of a gap in reads longer than ttl,
+  for every body, not only a superseded instance's: a created fence (no
+  instance), the same instance's `fenced` or `released` body read behind
+  its `live` one through a window (the immediate form is not closed:
+  below), and a predecessor the reader never held.
+- **Why ttl.** ttl is a heuristic on how dense the behind reads must be,
+  not a bound tied to the start check: a start check over an ended body
+  already ttl plus grace old returns after one more read
+  (`the_start_check_shortcut_keeps_its_bound`), so a restart and its
+  acquire fit in a second or two, well inside one gap of ttl (the
+  counterexample below). What the rule gives is the read density above:
+  a reader that read the lease behind only around an outage longer than
+  ttl never unpins. A reader that wants a record judges it again far
+  more often than every ttl (a waiter asks again within a second), so a
+  body dated ahead, with the same instance's or a successor's current
+  bodies served continuously, still unpins after the window.
+- The broken variants keep the rules before for the tests:
+  `ReadFault::UnpinsSuperseded` ignores the superseded instances (the
+  continuous run kept), and `ReadFault::UnpinAcrossGap` counts the window
+  from the first behind read however long no read came since, with the
+  superseded instances ignored too, so the gap is what it tests.
+
+### What it does not close (for 0.10.1)
+
+- **A store serving the stale body continuously** for ttl plus grace
+  (behind reads none more than ttl apart) still unpins it, as the rule of
+  2026-11-24 says: only a superseded instance's body stays behind.
+- **Behind reads straddling a restart within the density.** At the
+  defaults (ttl 10 s, grace 5 s), behind reads at 0, 10 and 15 s open the
+  window. A restart and its acquire fit between two of them (the start
+  check's shortcut above), and the read at 15 s, served a body of the
+  predecessor the reader never saw succeeded (or a created fence), is
+  unpinned, judged as read, and frees the new process's record.
+- **After a reader restarts**, its table is empty. A predecessor it never
+  held, so never saw succeeded, can be unpinned only through such a
+  continuous run; a first read that is stale stays open, as said in the
+  amendment of 2026-11-24.
+- **Re-pinned by date: a safety limit.** A predecessor's body dated after
+  its successor's (a clock that ran ahead and was then corrected), served
+  by one stale judging read, is not older by date: it replaces the body
+  held and is judged as read, and it frees the records naming the
+  successor. `replace()` then also records the live successor as
+  superseded, so its true bodies never unpin until their dates catch up.
+  This order-by-date hole predates this amendment (the amendment of
+  2026-11-24 orders bodies of different instances by date, a clock beyond
+  the skew allowed voiding the bound). Narrowed in 0.10.1: once the
+  successor is read writing again, the predecessor is superseded and its
+  bodies stay behind; before that, and for a predecessor the reader never
+  held, it remains (amendment of 2026-11-30 (3)).
+- **The same instance, ended after live, at once.** A limit of 0.10.0.
+  In 0.10.1 the end is behind a later-dated `live` body of its instance,
+  for a reader that has read that body. The start never re-enters the
+  check after a write that may have landed (amendment of 2026-11-30 (3)).
+- **Created fences** (`fenced`, no instance) were not in the superseded
+  list. A limit of 0.10.0. In 0.10.1 one is superseded once the process
+  that replaced it is read writing again (amendment of 2026-11-30 (3)).
+- **The deleted-fence limit** of the amendment of 2026-11-28 (a created
+  fence deleted out of band before its date) is narrowed to a continuous
+  run, not closed: its known seed, 62397, now holds with the correct
+  rules (kept as a seed that must hold, below), and no other seed is
+  known. The CHANGELOG keeps it as a known limit.
+- **Sparse judging reads.** Judging reads of a node more than ttl apart
+  never open the window, so a body dated ahead can hold that node's
+  records unfreed on that process for as long as that lasts. Liveness
+  only; a waiter's retries are far closer than ttl.
+
+Follow-ups for 0.10.1, besides the fixes above: count the run on a
+monotonic clock rather than the wall clock; a sim variant whose store
+keeps serving one stale body (sticky-stale), so the superseded list has
+simulation evidence; and a sim liveness case for the unpin (a body dated
+ahead, then taken over within a bound). All three are done in 0.10.1
+(amendment of 2026-11-30 (3)).
+
+### Tests
+
+- `node_lease::tests::a_superseded_instance_is_never_unpinned`: i1's
+  `fenced` body read behind every 5 s for the window stays behind; with
+  `UnpinsSuperseded` it is unpinned. The same instance's older bodies
+  still unpin.
+- `node_lease::tests::behind_reads_across_a_gap_never_unpin`: a created
+  fence read behind every ttl plus 1 ms never unpins; with
+  `UnpinAcrossGap` it does once the window from the first read passed; a
+  run with reads every ttl unpins after the window.
+- `a_body_dated_ahead_holds_the_newest_for_a_window_only` reads within
+  ttl of each other through the window, and still unpins after it.
+- `sim/tests/madsim_node_lease.rs`: `StaleUnpinAcrossGap` is caught on
+  seed 10239 (`an_unpin_across_a_gap_is_caught`), where the correct rules
+  hold.
+- `StaleUnpinsSuperseded` (the superseded instances ignored, the
+  continuous run kept) was dropped from the simulation: it had caught seed 10239 with the window of
+  2026-11-24, and with the continuous run it is caught on no seed below
+  2,000. The superseded list so has unit-test evidence only; a
+  sticky-stale sim variant is due in 0.10.1.
+- `StaleAbsentKeepsWindow` was no longer caught on 73281 either, nor on
+  any seed below 20,000, as the continuous run hides it there: its fault
+  now also counts the window across gaps (the rule before), so the absent
+  answer is what it tests, and 73281 stays its known seed.
+- `a_killed_holder_is_taken_over_under_stale_reads_and_a_clock_step`
+  still takes over within its bound.
+- Seed 62397 holds under the hot operator: its skip and
+  `a_fence_deleted_before_its_date_is_reached_on_its_known_seeds` are
+  gone, and it runs first in
+  `stale_lease_reads_with_a_hot_operator_never_free_a_held_record`, so
+  the deleted-fence limit keeps a witness that must hold.
+
+## Amendment of 2026-11-30 (3): superseded bodies, the same instance's end, a monotonic run
+
+The amendment of 2026-11-30 (2) left four reader holes for 0.10.1 and
+three follow-ups. This one narrows the holes and does the follow-ups.
+The writer stays as the amendment of 2026-11-29 left it.
+
+### The rule
+
+- **Succeeded, then superseded.** A body of another instance (or a fence
+  an operator created over a deleted object, `fenced` with no instance)
+  can replace the newest body held: by the order of bodies, or through the
+  unpin window. What it replaced is then pending, not yet superseded, and
+  ordered by date like any body. It becomes superseded once the instance
+  now held is read writing again: a `live` body of it, dated strictly
+  after the body held and after the pending one, and current on the
+  reader's wall clock (no later than twice the skew allowed after it, no
+  earlier than ttl plus grace before it). A `fenced` or `released` body of
+  the holder never confirms it, since an end keeps the date of its last
+  `live` body. A renewal or a heartbeat round read a few seconds later
+  does it. A stale body never held, dated ahead, can so replace the
+  running instance by its date, as in 0.10.0. The running instance is not
+  buried by it: once its dates pass the stale body's, it takes the entry
+  back, as in 0.10.0. A dead instance's stale body cannot confirm itself
+  once it is older than ttl plus grace (it is no longer current). Before
+  that it can, through a replica that lags: see "A confirmation from a
+  lagging replica" below.
+- **A superseded body is behind whatever its date.** In `behind()` and
+  `observe()` the check comes before the date order. It never replaces
+  the newest held and never confirms it. It neither starts nor extends the
+  run of behind reads. Before, it was checked only before the unpin, and
+  in a first form of this amendment it still counted toward the run: a
+  lagging replica serving a superseded body through the window, then the
+  running instance's earlier end, unpinned that end at its first read.
+  Superseded instances are kept by name, one short string each, for the
+  life of the process. Superseded created fences are kept as one date,
+  the latest: any created fence dated at or before it is superseded, since
+  an earlier fence, raised or created again since, is dated before it
+  (the skew allowed orders them).
+- **Displaced by an unpin.** An unpin may go to a stale body: a store
+  serving one continuously, a limit kept below. What it displaced is
+  pending like any replaced body, so the running instance takes the entry
+  back at its first current read dated after the unpinned body, whatever
+  stale reads come between (as in 0.10.0). One exception: a body of a
+  displaced instance dated beyond the reader's clock plus twice the skew
+  is behind and does not touch the run. That is a node whose clock ran
+  ahead and was unpinned away from: its stale body does not come back at
+  once by its date, until the reader's clock nears that date. A
+  displaced instance is superseded by the rule above, once a newer
+  current body of the holder dated after it is read.
+- **The same instance's end, by date.** Of two bodies of one instance,
+  an end (`fenced` or `released`) is newer than a `live` body dated the
+  same or earlier, and older than one dated later. Before, it was newer
+  whatever the dates. An end is dated at or after the last `live` body it
+  replaced. `fence` copies that body's `written_at`. `release` keeps the
+  date of the last write it acknowledged or adopted. After a settle that
+  adopted a write of its own no newer than the one held, it keeps the
+  held date, which is not earlier than the body stored. So under the rule
+  of 2026-11-29 (an instance never writes `live` after its end), a true
+  end is never older than a `live` body of its instance read before it,
+  and nothing changes for a reader. A `live` body dated after the end was
+  written after it, by an instance that broke that rule: a node of 0.10.0
+  or before, or an unanswered create landing after a fenced lease was
+  deleted out of band (the limit of 2026-11-29). A reader that has read
+  that later body holds it. A stale read of the earlier end is then
+  behind and goes through the unpin window like any body. Before, the end
+  was judged at once and freed the running process's records. A reader
+  that never read a body of the instance after its end still judges the
+  end: the class "a first read that is stale" (amendment of 2026-11-24).
+  The costs are below.
+- **A monotonic run.** The run of behind reads (its first and last read)
+  is timed on a monotonic clock of the newest-reads table
+  (`NewestReads::monotonic_ms`: an `Instant` taken when the table is
+  made). `Owners` passes it to `behind_at()`, as the start check waits on
+  the monotonic clock. Before, it ran on the reader's wall clock: a step
+  back started the run again, and jumps ahead between judgements a moment
+  apart could run the whole window. The wall clock now only judges whether
+  a body is current, as above. The gone mark (`gone_since_ms`) stays on
+  the wall clock: nothing is dropped by it any more.
+- **No fresh instance in place.** The start loop goes back to the start
+  check only after a first write whose condition failed on its first try
+  (the amendment of 2026-11-29). A failed condition after a try with no
+  answer stops the start. So no write of the instance can have landed,
+  and no end of it can exist, with one exception. The bucket client
+  (`object_store`) retries a conditional write that got a 5xx answer (not
+  one that timed out: it is not marked idempotent), and the first send
+  may have been applied. The retry then fails its condition with an
+  answer. If the object was fenced since, the write's re-read shows that,
+  the start goes back to the check, and the check's first read stops the
+  start (the backstop). A new instance there would buy nothing. Taking one
+  in place would also have to change, at once, the membership payload,
+  the transport and every `Owners` of the process. If `NodeLease` wrote a
+  new instance while they kept the old one, peers would read `live`
+  naming another instance and free this node's records at once. The
+  amendment of 2026-11-29 did not choose it for that reason, and neither
+  does this one. The next process is the fresh instance, as before.
+
+### What it does not close
+
+- **Before the successor is read writing again.** A predecessor's body
+  dated after its successor's (a clock that ran ahead, then was
+  corrected) still replaces the successor by date and is judged ("Re-pinned
+  by date" in the amendment before), as in 0.10.0. That holds until a
+  newer current body of the successor is read, a few seconds at most for a
+  reader whose heartbeat rounds read that node, or for good for a reader
+  that never sees one. A reader whose first body of the node is the
+  successor's never held the predecessor at all, so nothing marks it.
+- **A confirmation from a lagging replica.** Take a predecessor whose
+  clock ran ahead, never held by the reader. A replica serves one of its
+  old bodies dated after the running instance's, and then a later `live`
+  body of it, dated strictly after the first and current on the reader's
+  clock. Both bodies must come before the running instance's dates pass
+  them. A fence or a release of the predecessor after its `live` body
+  does not do it. The
+  running instance is then superseded wrongly and stays behind for the
+  life of the reader, and stale reads of the predecessor are judged
+  against its records. It needs a clock beyond the skew allowed, and a
+  replica lagging by about that clock's lead, within about twice the skew.
+- **A displaced body dated ahead, near its date.** Within twice the skew
+  of the date of a displaced instance's stale body, that body is no longer
+  held back. While the holder's own dates are still before it, it takes
+  the entry back and is judged, as in 0.10.0.
+- **A displaced instance running on a clock ahead.** A displaced instance
+  that really runs on a clock more than twice the skew ahead of the
+  reader writes only bodies dated beyond the reader's clock plus twice the
+  skew. They are behind and do not touch the run, so it never comes back
+  through the window, and its records stay unfreed on that reader by its
+  current bodies. Liveness only, and outside the skew allowed.
+- **After a clock step back, the same instance's end.** An instance whose
+  clock stepped back writes `live` bodies dated before ones it wrote
+  earlier, and its end keeps such a date. A reader that holds an earlier
+  body dated later holds that end as behind. It frees on that reader only
+  through a continuous run of judging reads, each within ttl of the one
+  before, spanning the unpin window. A reader whose asks of those records
+  come more than ttl apart never frees them, until it reads a later body
+  of that node or restarts. This is not liveness only. If the step back
+  was longer than ttl plus grace, the successor's start check can end
+  before the reader's clock reaches the instance's last body dated before
+  the step. The successor's bodies are then dated before that body. A
+  stale read of it is not older, so it is judged and frees the successor's
+  records, as in 0.10.0.
+- Kept from the amendment before:
+  - **A store serving one stale body continuously** for ttl plus grace,
+    with no current read meanwhile, still unpins it unless it is
+    superseded. That covers the same instance's older bodies, its end
+    dated before the body held, a pending body, and a predecessor the
+    reader never held.
+  - **Behind reads straddling a restart** within the density.
+  - **After a reader restarts**, its table is empty.
+  - **The deleted-fence limit** of the amendment of 2026-11-28.
+  - **Sparse judging reads.**
+  - **A first read that is stale.**
+
+### Tests
+
+- `node_lease::tests`:
+  - `a_superseded_read_never_runs_the_window`: i1 superseded, read behind
+    at 30, 35 and 40 s, then i2's earlier `fenced` body at 45 s, which is
+    behind and not unpinned.
+  - `a_replaced_instance_is_superseded_once_its_successor_writes_again`:
+    i1's body dated after i2's replaces i2 by date until i2 is read
+    writing again, and is behind after that.
+  - `a_stale_body_dated_ahead_never_buries_the_running_instance`: one
+    stale body of a never-held instance dated 30 s ahead, or a created
+    fence dated ahead, replaces the running instance, which takes the
+    entry back once its dates pass it.
+  - `a_displaced_instance_takes_the_entry_back_at_its_first_current_read`:
+    after an unpin to a never-held predecessor's body, with stale reads of
+    that body between current ones.
+  - `a_fence_of_the_holder_never_confirms_it`: a replica replays a
+    crashed predecessor's `live` body dated after the running instance's,
+    then its `fenced` body with the same date; the running instance is not
+    superseded and takes the entry back once its dates pass them.
+  - `a_displaced_body_dated_ahead_is_held_back`: k on a clock 50 s ahead,
+    unpinned away from; its stale body stays behind, and is superseded once
+    the holder writes past its date.
+  - `a_superseded_body_dated_later_stays_behind`,
+    `a_superseded_instance_is_never_unpinned`,
+    `a_created_fence_replaced_is_never_unpinned` (with
+    `FencesNotSuperseded`, the rule before, it is unpinned) and
+    `an_earlier_created_fence_than_one_replaced_is_superseded`, each once
+    the successor was read writing again.
+  - `an_end_before_a_later_live_body_of_its_instance_is_behind` and
+    `which_body_of_a_lease_is_older`: the same instance's end against
+    `live` bodies dated before, at and after it.
+  - `a_fence_after_a_clock_step_back_frees_after_ttl_and_grace`: the cost
+    above. The fence dated before the body held is behind for one window
+    of dense behind reads, then judged.
+  - `a_wall_clock_jump_never_opens_the_unpin_window`: the reader's wall
+    clock jumps 9 s ahead twice between judgements 100 ms apart on the
+    monotonic clock. A predecessor's stale `released` body stays behind.
+  - Each of these failed before its fix.
+- `sim/tests/madsim_node_lease.rs`:
+  - **Sticky stale reads.** A replica keeps serving a process one old
+    body to every read of the process, its heartbeat rounds included, for
+    600 ms to 3 s. That is up to twice the unpin window, and nothing
+    confirms the newest held meanwhile. The body is one the table holds
+    as superseded: a predecessor instance or a created fence that a body
+    of another instance replaced, that instance then served again with a
+    later `live` body, dated as a current one. All of these are served to
+    the record clients, whose answers the table judges. Other stuck
+    bodies are left out of the model: they still unpin, a limit above.
+  - In the sticky runs the operator never deletes a fence it created
+    before that fence's date plus twice the skew. Such a delete is the
+    deleted-fence limit of the amendment of 2026-11-28: out of supported
+    operation, still open, and in 0.10.0 too. The plain hot operator's
+    gate keeps it, with seed 62397 run first. Over the sticky runs, twice as
+    long, the 20,000-seed nightly found it on seed 14951 of
+    `StaleStickyHotOperator`, with no sticky body involved:
+    - A reader held a created fence dated ahead.
+    - The operator deleted it before its date.
+    - The node started over the absence with a body dated less than
+      twice the skew after the fence, which is older than the fence by the
+      order of 2026-11-24.
+    - An ordinary stale read of the deleted fence, the body held, was
+      judged and freed the new process's record.
+  - `sticky_stale_reads_never_free_a_held_record`: `StaleSticky` and
+    `StaleStickyHotOperator` hold over 60 s runs on the default seeds, on
+    the first 2,000, and on seeds 14,000 to 16,000.
+  - `a_superseded_instance_unpinned_is_caught`:
+    `StaleStickyUnpinsSuperseded` (the `StaleUnpinsSuperseded` the
+    amendment before dropped) is caught on seed 60 (60 s runs), where the
+    correct rules hold.
+  - `a_created_fence_not_superseded_is_caught`:
+    `StaleStickyFencesNotSuperseded`, under the hot operator, is caught on
+    seed 92 (120 s runs, 2,000-seed search), where the correct rules
+    hold.
+  - `a_body_dated_ahead_is_unpinned_and_taken_over_within_a_bound`: a
+    liveness case for the unpin path. A node holding the actor on a clock
+    4 s ahead crashes and starts again at once, on a clock that is right.
+    The other node asks every 100 to 300 ms and holds the actor within
+    2.5 s of the successor's first body: the window, two waits between
+    asks and the requests of one ask. It never takes over before that
+    body. The worst over 2,000 seeds is 2.1 s.
+  - The seeds searched were 2,000 at most. The known seeds of the other
+    variants are unchanged.
