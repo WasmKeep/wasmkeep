@@ -1138,6 +1138,16 @@ fn edge_homed(all: &[&str], home: &str, rest: &[&str], then: &str) -> String {
         .unwrap()
 }
 
+/// The body of `key` in `store`, if any.
+async fn body_of(store: &Arc<dyn ObjectStore>, key: &str) -> Option<String> {
+    use object_store::ObjectStoreExt as _;
+    match store.get(&object_store::path::Path::from(key)).await {
+        Ok(got) => Some(String::from_utf8(got.bytes().await.unwrap().to_vec()).unwrap()),
+        Err(object_store::Error::NotFound { .. }) => None,
+        Err(e) => panic!("{e}"),
+    }
+}
+
 /// Removes `id`'s drain request, as `cluster undrain` does.
 async fn undrain(store: &Arc<dyn ObjectStore>, id: &str) {
     use object_store::ObjectStoreExt as _;
@@ -1255,10 +1265,24 @@ async fn a_node_gone_for_good_pauses_the_rebalance_only_for_the_away_bound() {
         assert!(std::time::Instant::now() < deadline, "never moved home");
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    let seen_ms = now_ms();
+    // The bound counts from the last write of a's node lease (its last
+    // heartbeat; a release keeps that date), not from when the test saw a
+    // stop: that write came before the drop, and the drop, the wait for
+    // the port to close and the undrain take what a loaded runner gives
+    // them. Read after the move: a released lease is not written again,
+    // so this is the date every node judged a by. Same machine, same wall
+    // clock: no margin.
+    let lease = body_of(&store, "nodes/a")
+        .await
+        .expect("a's released lease is still listed");
+    let written_at = wasmkeep_cluster::node_lease::NodeLeaseObject::decode(lease.as_bytes())
+        .unwrap()
+        .written_at_ms;
     assert!(
-        stopped.elapsed() >= AWAY - Duration::from_millis(500),
-        "moved within the away bound: {:?}",
-        stopped.elapsed()
+        seen_ms >= written_at + u64::try_from(AWAY.as_millis()).unwrap(),
+        "moved within the away bound: {} ms after a's last lease write",
+        seen_ms.saturating_sub(written_at)
     );
     drop(nodes);
 }

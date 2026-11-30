@@ -7,6 +7,13 @@ command line; its notes say what changed and how to move.
 The text under a version's heading is its GitHub release text
 (`.github/workflows/release.yml` copies it).
 
+## Unreleased
+
+- **Tests: the away-bound rebalance test counts from the stopped node's
+  last lease write** (#361), the date the rebalance judges it by, instead
+  of from when the test saw the stop: on a slow runner the stop and the
+  undrain took about a second, and the test failed with the move on time.
+
 ## 0.10.0 (2026-11-30)
 
 **A cluster that looks after itself between upgrades: released node
