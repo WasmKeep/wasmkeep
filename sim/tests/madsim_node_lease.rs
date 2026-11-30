@@ -1786,7 +1786,7 @@ fn a_created_fence_judged_by_date_is_caught() {
 }
 
 /// A seed where [`Variant::StaleFenceByDate`] gives two owners.
-const KNOWN_FENCE_BY_DATE: u64 = 7_548;
+const KNOWN_FENCE_BY_DATE: u64 = 16_838;
 
 /// A read finding a lease absent that leaves the unpin window running,
 /// under a hot operator's stale reads, is caught: a deleted lease's old
@@ -1845,9 +1845,9 @@ fn caught_by(seed: u64, variant: Variant) -> bool {
 /// `WASMKEEP_SIM_SEEDS` says.
 #[test]
 fn a_read_back_judging_as_read_is_caught() {
-    // Seed 4046 showed it once renewals followed the server's schedule
+    // Seed 6014 showed it once gone leases stayed in the newest reads
     // (ADR 0020, amendment of 2026-11-27); checked first.
-    let caught = std::iter::once(4_046)
+    let caught = std::iter::once(6_014)
         .chain(0..seeds().max(1_000))
         .find(|&seed| {
             let o = simulate(
