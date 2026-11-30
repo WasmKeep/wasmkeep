@@ -91,7 +91,7 @@ expect '^required behaviour observed by these checks \(not a proof of safety\)$'
 # 3. Pins. (ACTORS lags a heartbeat, so it is not checked.)
 run status
 expect_status 0
-for node in a b c; do expect "^$node +yes +.* https://127\.0\.0\.1:748[123] +pinned$"; done
+for node in a b c; do expect "^$node +yes +.* https://127\.0\.0\.1:748[123] +pinned( |$)"; done
 expect '^3 of 3 nodes live; TLS: 3 with a cluster listener, 0 plain'
 expect_not '^warning:'
 

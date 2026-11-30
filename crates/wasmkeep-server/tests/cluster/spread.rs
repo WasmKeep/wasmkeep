@@ -927,8 +927,20 @@ async fn a_parked_edge_with_a_socket_moves_home() {
             .unwrap_or(0)
     };
     assert!(after > parked_moves, "closed as a parked room's move");
-    // Reconnected through c, it reaches the edge on b.
-    let (mut ws, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+    // Reconnected through c, it reaches the edge on b. Until c sees the
+    // move end it answers 503 "actor moving; reconnect", as a client is
+    // told to retry; do as one would.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let mut ws = loop {
+        match tokio_tungstenite::connect_async(&url).await {
+            Ok((ws, _)) => break ws,
+            Err(tokio_tungstenite::tungstenite::Error::Http(r)) if r.status() == 503 => {
+                assert!(std::time::Instant::now() < deadline, "still moving: {r:?}");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            Err(e) => panic!("reconnect failed: {e:?}"),
+        }
+    };
     ws.send(Message::text("back")).await.unwrap();
     let echoed = loop {
         match tokio::time::timeout(Duration::from_secs(5), ws.next()).await {
