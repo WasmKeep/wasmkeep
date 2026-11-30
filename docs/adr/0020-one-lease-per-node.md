@@ -2523,16 +2523,19 @@ The writer stays as the amendment of 2026-11-29 left it.
   can replace the newest body held: by the order of bodies, or through the
   unpin window. What it replaced is then pending, not yet superseded, and
   ordered by date like any body. It becomes superseded once the instance
-  now held is read again with a newer body that meets two conditions.
-  The body is current on the reader's wall clock: no later than twice the
-  skew allowed after it, no earlier than ttl plus grace before it. And it
-  is dated after the pending one. A renewal or a heartbeat round read a
-  few seconds later does it. A stale body never held, dated ahead, can so
-  replace the running instance by its date, as in 0.10.0. The running
-  instance is not buried by it: once its dates pass the stale body's, it
-  takes the entry back, as in 0.10.0. A dead instance's stale body cannot
-  confirm itself, since it is not current, and a stale replica serves no
-  body newer than the bucket ever held.
+  now held is read writing again: a `live` body of it, dated strictly
+  after the body held and after the pending one, and current on the
+  reader's wall clock (no later than twice the skew allowed after it, no
+  earlier than ttl plus grace before it). A `fenced` or `released` body of
+  the holder never confirms it, since an end keeps the date of its last
+  `live` body. A renewal or a heartbeat round read a few seconds later
+  does it. A stale body never held, dated ahead, can so replace the
+  running instance by its date, as in 0.10.0. The running instance is not
+  buried by it: once its dates pass the stale body's, it takes the entry
+  back, as in 0.10.0. A dead instance's stale body cannot confirm itself
+  once it is older than ttl plus grace (it is no longer current). Before
+  that it can, through a replica that lags: see "A confirmation from a
+  lagging replica" below.
 - **A superseded body is behind whatever its date.** In `behind()` and
   `observe()` the check comes before the date order. It never replaces
   the newest held and never confirms it. It neither starts nor extends the
@@ -2615,9 +2618,11 @@ The writer stays as the amendment of 2026-11-29 left it.
   successor's never held the predecessor at all, so nothing marks it.
 - **A confirmation from a lagging replica.** Take a predecessor whose
   clock ran ahead, never held by the reader. A replica serves one of its
-  old bodies dated after the running instance's, and then a later one of
-  its bodies once that is dated as current on the reader's clock. Both
-  bodies must come before the running instance's dates pass them. The
+  old bodies dated after the running instance's, and then a later `live`
+  body of it, dated strictly after the first and current on the reader's
+  clock. Both bodies must come before the running instance's dates pass
+  them. A fence or a release of the predecessor after its `live` body
+  does not do it. The
   running instance is then superseded wrongly and stays behind for the
   life of the reader, and stale reads of the predecessor are judged
   against its records. It needs a clock beyond the skew allowed, and a
@@ -2626,6 +2631,12 @@ The writer stays as the amendment of 2026-11-29 left it.
   of the date of a displaced instance's stale body, that body is no longer
   held back. While the holder's own dates are still before it, it takes
   the entry back and is judged, as in 0.10.0.
+- **A displaced instance running on a clock ahead.** A displaced instance
+  that really runs on a clock more than twice the skew ahead of the
+  reader writes only bodies dated beyond the reader's clock plus twice the
+  skew. They are behind and do not touch the run, so it never comes back
+  through the window, and its records stay unfreed on that reader by its
+  current bodies. Liveness only, and outside the skew allowed.
 - **After a clock step back, the same instance's end.** An instance whose
   clock stepped back writes `live` bodies dated before ones it wrote
   earlier, and its end keeps such a date. A reader that holds an earlier
@@ -2667,6 +2678,10 @@ The writer stays as the amendment of 2026-11-29 left it.
   - `a_displaced_instance_takes_the_entry_back_at_its_first_current_read`:
     after an unpin to a never-held predecessor's body, with stale reads of
     that body between current ones.
+  - `a_fence_of_the_holder_never_confirms_it`: a replica replays a
+    crashed predecessor's `live` body dated after the running instance's,
+    then its `fenced` body with the same date; the running instance is not
+    superseded and takes the entry back once its dates pass them.
   - `a_displaced_body_dated_ahead_is_held_back`: k on a clock 50 s ahead,
     unpinned away from; its stale body stays behind, and is superseded once
     the holder writes past its date.
@@ -2693,8 +2708,8 @@ The writer stays as the amendment of 2026-11-29 left it.
     confirms the newest held meanwhile. The body is one the table holds
     as superseded: a predecessor instance or a created fence that a body
     of another instance replaced, that instance then served again with a
-    newer, current body. All of these are served to the record clients,
-    whose answers the table judges. Other stuck bodies are left out of the
+    later `live` body, dated as a current one. All of these are served to
+    the record clients, whose answers the table judges. Other stuck bodies are left out of the
     model: they still unpin, a limit above.
   - `sticky_stale_reads_never_free_a_held_record`: `StaleSticky` and
     `StaleStickyHotOperator` hold over 60 s runs, on the default seeds and

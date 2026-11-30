@@ -395,8 +395,8 @@ struct StaleNodes {
 /// what the process saw succeeded: a body of another instance than the
 /// newest body served, or a created fence (no instance) that a named body
 /// replaced, older than that body ([`older_than`]), and that instance
-/// served again with a newer body, all to the record clients. The
-/// newest-reads table holds such a body behind for good (a superseded
+/// served again with a later, current `live` body, all to the record
+/// clients. The newest-reads table holds such a body behind for good (a superseded
 /// instance or fence), so the correct rules hold under it. The model
 /// leaves out a replica that keeps serving any other old body (one of the
 /// same instance, or of a predecessor the process never saw succeeded):
