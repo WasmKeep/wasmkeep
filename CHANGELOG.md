@@ -20,6 +20,8 @@ The text under a version's heading is its GitHub release text
   and asked the home to take the edge: one holder at a time, but on the
   wrong node. A move under way from the node now routes them to the
   move's target.
+- **CI: the nightly macOS job may run 90 minutes**, up from 60, which it
+  hit on 0.10.0's commit.
 
 ## 0.10.0 (2026-11-30)
 
