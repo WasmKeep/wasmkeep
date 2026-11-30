@@ -11,6 +11,7 @@
 
 use std::ops::Range;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use futures_util::stream::BoxStream;
 use object_store::ObjectStoreExt as _;
@@ -66,6 +67,15 @@ impl Counted {
 struct Counting {
     inner: Arc<dyn ObjectStore>,
     log: Arc<Counted>,
+    /// Listings under `control/` fail while set.
+    fail_control_lists: Arc<AtomicBool>,
+}
+
+impl Counting {
+    fn control_listing_fails(&self, prefix: Option<&StorePath>) -> bool {
+        self.fail_control_lists.load(Ordering::SeqCst)
+            && prefix.is_some_and(|p| p.as_ref().starts_with("control"))
+    }
 }
 
 impl std::fmt::Display for Counting {
@@ -124,6 +134,14 @@ impl ObjectStore for Counting {
         &self,
         prefix: Option<&StorePath>,
     ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        if self.control_listing_fails(prefix) {
+            return Box::pin(futures_util::stream::once(async {
+                Err(object_store::Error::Generic {
+                    store: "counting",
+                    source: "control listing failed".into(),
+                })
+            }));
+        }
         self.inner.list(prefix)
     }
 
@@ -139,6 +157,12 @@ impl ObjectStore for Counting {
         &self,
         prefix: Option<&StorePath>,
     ) -> object_store::Result<ListResult> {
+        if self.control_listing_fails(prefix) {
+            return Err(object_store::Error::Generic {
+                store: "counting",
+                source: "control listing failed".into(),
+            });
+        }
         self.inner.list_with_delimiter(prefix).await
     }
 
@@ -205,6 +229,7 @@ async fn a_node_serving_through_the_finalize_stops_writing_markers() {
     let counting: Arc<dyn ObjectStore> = Arc::new(Counting {
         inner: Arc::clone(&shared),
         log: Arc::clone(&log),
+        fail_control_lists: Arc::default(),
     });
     // The app as an upgrade to 0.9 left it.
     shared
@@ -327,6 +352,7 @@ async fn a_node_learns_the_end_of_the_marker_clean_when_it_is_announced() {
     let counting: Arc<dyn ObjectStore> = Arc::new(Counting {
         inner: Arc::clone(&shared),
         log: Arc::clone(&log),
+        fail_control_lists: Arc::default(),
     });
     // A finalized app.
     shared
@@ -386,6 +412,69 @@ async fn a_node_learns_the_end_of_the_marker_clean_when_it_is_announced() {
     // The next creation already skips the marker's read.
     let r = send(a.addr, "POST", "/actor/t/next/durable", "").await;
     assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(log.take(), ["GET generation-floor"]);
+}
+
+/// ADR 0045, section 4 (review of #359): one announcement costs a node one
+/// read of the generation floor at most, though its listings of
+/// `control/` keep failing and are retried every period, and the floor it
+/// reads still says `markers kept` (a finalized app never cleaned).
+#[tokio::test(flavor = "multi_thread")]
+async fn one_announcement_reads_the_generation_floor_once_while_listings_fail() {
+    let shared: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let log = Arc::new(Counted::default());
+    let fail_control_lists = Arc::new(AtomicBool::new(false));
+    let counting: Arc<dyn ObjectStore> = Arc::new(Counting {
+        inner: Arc::clone(&shared),
+        log: Arc::clone(&log),
+        fail_control_lists: Arc::clone(&fail_control_lists),
+    });
+    // A finalized app whose markers were never cleaned.
+    shared
+        .put(
+            &"formats/default/default/floor".into(),
+            floor::encode(gf::SINCE).into(),
+        )
+        .await
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let a = node_configured(
+        "a",
+        dir.path(),
+        &counting,
+        Duration::from_secs(30),
+        &["t"],
+        test_actor_wasm(),
+        Duration::from_secs(30),
+        "",
+        |config| config.cluster.as_mut().unwrap().version = Some("0.10.0".into()),
+    )
+    .await;
+    a.service.node_id_checked().await.unwrap();
+    settle().await;
+    // A creation: the node knows the floor at 0.10, and `markers kept`.
+    let r = send(a.addr, "POST", "/actor/t/first/durable", "").await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    log.take();
+
+    fail_control_lists.store(true, Ordering::SeqCst);
+    let bucket = ObjectStoreBucket::new(Arc::clone(&shared), "");
+    wasmkeep_cluster::control::announce(&bucket, "a drain, say")
+        .await
+        .unwrap();
+    // Twenty heartbeat periods: twenty failed listings, each retried.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(
+        log.take(),
+        ["GET generation-floor"],
+        "one read for one announcement, not one per failed listing"
+    );
+    fail_control_lists.store(false, Ordering::SeqCst);
+    // A second announcement is a second read.
+    wasmkeep_cluster::control::announce(&bucket, "an undrain")
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(log.take(), ["GET generation-floor"]);
 }
 

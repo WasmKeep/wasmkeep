@@ -234,8 +234,10 @@ it, as at a creation: the change is a hint any writer may give, and a
 node that misses it learns `none` at its next creation as before. The
 cost: until a node has read `none`, every change of `control/changed`
 (a drain, an undrain, a move, any announcement) costs it one GET of the
-generation floor, so a finalized app that is never cleaned pays one GET
-per node per operator action.
+generation floor, at most, so a finalized app that is never cleaned pays
+one GET per node per operator action. One per announcement, not per
+listing: a node whose listing of `control/` keeps failing retries the
+listing every period, not the read.
 Without `--yes` it prints the counts and writes nothing. It is
 idempotent and may be interrupted at any point: every step leaves the
 rule of the Context true.
