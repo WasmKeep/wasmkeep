@@ -397,9 +397,22 @@ fn simulate(seed: u64, variant: Variant, duration: Duration) -> Outcome {
                             peers: client().await,
                             records: client().await,
                         };
-                        let (node, task) =
-                            LeaseNode::start(setup, &instance, clock, buckets, payload("a"), &env)
-                                .await;
+                        let Some((node, task)) = LeaseNode::try_start(
+                            setup,
+                            &instance,
+                            clock,
+                            buckets,
+                            payload("a"),
+                            &env,
+                        )
+                        .await
+                        else {
+                            // The start found this instance's own lease
+                            // ended: the process exits, and the next one
+                            // has a new instance.
+                            sleep(Duration::from_millis(200)).await;
+                            continue;
+                        };
                         out.lock().unwrap().starts += 1;
                         madsim::task::spawn_local(task.run(env));
                         let until = env.now() + 1_000 + rng.below(8_000);

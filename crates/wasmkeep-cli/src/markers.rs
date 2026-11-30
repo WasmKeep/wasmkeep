@@ -156,6 +156,16 @@ pub async fn clean(
             out,
             "No marker is left: nodes no longer read them for {name}."
         );
+        // The end of the clean, told to the nodes: each reads the
+        // generation floor within a heartbeat period instead of at its
+        // next creations, and skips the marker's read from then on.
+        if let Err(e) = announce(&bucket).await {
+            let _ = writeln!(
+                out,
+                "warning: telling the nodes failed ({e}): each stops reading markers after its \
+                 next actor creation instead"
+            );
+        }
     } else {
         let _ = writeln!(
             out,
@@ -165,6 +175,29 @@ pub async fn clean(
         );
     }
     Ok(Outcome { out, code: 0 })
+}
+
+/// Rewrites `control/changed` (ADR 0014, amendment of 2026-11-14) with a
+/// new token, again after a pause while the bucket answers a conflict
+/// (another writer's overwrite in flight).
+async fn announce(bucket: &ObjectStoreBucket) -> Result<(), wasmkeep_cluster::lease::BucketError> {
+    use wasmkeep_cluster::lease::BucketError;
+    let mut pauses = [100u64, 300, 900].into_iter();
+    loop {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let token = format!("cli markers clean {} {nanos}", std::process::id());
+        match wasmkeep_cluster::control::announce(bucket, &token).await {
+            Err(BucketError::Conflict) => {
+                let Some(pause) = pauses.next() else {
+                    return Err(BucketError::Conflict);
+                };
+                tokio::time::sleep(std::time::Duration::from_millis(pause)).await;
+            }
+            r => return r,
+        }
+    }
 }
 
 impl MarkersCommand {
@@ -291,6 +324,7 @@ mod tests {
             exists(&store, "state/acme/shop/leases/c/b").await,
             "nothing written"
         );
+        assert!(!exists(&store, "control/changed").await, "nothing told");
 
         let done = run(true, gf::SINCE).await.unwrap();
         assert_eq!(done.code, 0, "{}", done.out);
@@ -307,6 +341,8 @@ mod tests {
             &body[..],
             b"wasmkeep-generation-floor 1\n17\nmarkers none\n"
         );
+        // The nodes are told, so they read `markers none` at once.
+        assert!(exists(&store, "control/changed").await, "the nodes told");
         // Again: nothing to do, the same floor.
         let again = run(true, gf::SINCE).await.unwrap();
         assert!(again.out.contains("0 per-actor markers"), "{}", again.out);

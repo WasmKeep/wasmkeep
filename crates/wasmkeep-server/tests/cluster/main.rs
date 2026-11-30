@@ -1070,6 +1070,8 @@ struct Flaky {
     fail_gets_of: Arc<std::sync::Mutex<Option<String>>>,
     /// Writes of ownership records (`owners/...`) fail while set.
     fail_owner_puts: Arc<AtomicBool>,
+    /// Writes of ownership records (`owners/...`) sent, landed or not.
+    owner_puts: Arc<std::sync::atomic::AtomicU32>,
     /// Releases of ownership records (a record naming nobody) fail
     /// while set; acquisitions go through.
     fail_owner_releases: Arc<AtomicBool>,
@@ -1143,6 +1145,7 @@ impl Flaky {
             delay_node_lists_ms: Arc::default(),
             fail_gets_of: Arc::default(),
             fail_owner_puts: Arc::default(),
+            owner_puts: Arc::default(),
             fail_owner_releases: Arc::default(),
             lost_owner_release_replies: Arc::default(),
             slow_owner_release_replies: Arc::default(),
@@ -1338,6 +1341,9 @@ impl ObjectStore for Flaky {
                     source: "ownership record release: reply lost".into(),
                 });
             }
+        }
+        if location.as_ref().starts_with(&test_key(Family::Owners, "")) {
+            self.owner_puts.fetch_add(1, Ordering::SeqCst);
         }
         if location.as_ref().starts_with(&test_key(Family::Owners, ""))
             && self.fail_owner_puts.load(Ordering::SeqCst)
@@ -2309,6 +2315,21 @@ async fn orphaned_alarm_fires(stuck: usize) {
                 .put(
                     &object_store::path::Path::from(key),
                     object_store::PutPayload::new(),
+                )
+                .await
+                .unwrap();
+        }
+        if stuck > 0 {
+            // Entries under the app's state make it one that ran, so no
+            // node creates its upgrade floor at start (ADR 0043, section
+            // 3), and with no record (read as 0.8) the second node of
+            // 0.10 or later is refused. The app as a finalize at this
+            // version leaves it.
+            use wasmkeep_cluster::app_format::floor;
+            shared
+                .put(
+                    &object_store::path::Path::from(floor::key("", "default", "default")),
+                    floor::encode(wasmkeep_cluster::upgrade::this_minor().unwrap()).into(),
                 )
                 .await
                 .unwrap();

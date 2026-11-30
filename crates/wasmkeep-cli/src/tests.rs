@@ -195,6 +195,86 @@ fn actor_move_refuses_an_unmigrated_tenant() {
     assert_eq!(listed.len(), 1, "{listed:?}");
 }
 
+/// The writer gate precedes both deleting an earlier move and writing its own,
+/// even with --force, for a higher or unreadable floor. A missing/current floor
+/// remains writable.
+#[test]
+fn actor_move_checks_the_app_floor_before_any_mutation() {
+    use clap::Parser as _;
+    use object_store::{ObjectStore, ObjectStoreExt as _, memory::InMemory, path::Path};
+    use wasmkeep_cluster::{
+        app_format::floor,
+        control::{self, Keys as _},
+    };
+    let this = wasmkeep_cluster::upgrade::this_minor().unwrap();
+    for (body, refused) in [
+        (
+            Some(floor::encode(floor::Minor {
+                major: this.major,
+                minor: this.minor + 1,
+            })),
+            true,
+        ),
+        (Some(b"unreadable floor".to_vec()), true),
+        (Some(floor::encode(this)), false),
+        (None, false),
+    ] {
+        let store: std::sync::Arc<dyn ObjectStore> = std::sync::Arc::new(InMemory::new());
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let keys = wasmkeep_cluster::object_store::ObjectStoreBucket::new(store.clone(), "wk");
+        let earlier = "state/acme/shop/moves/room/78/node-a";
+        rt.block_on(async {
+            keys.put_empty(earlier).await.unwrap();
+            if let Some(body) = body {
+                store
+                    .put(&Path::from("wk/formats/acme/shop/floor"), body.into())
+                    .await
+                    .unwrap();
+            }
+        });
+        let super::Cli {
+            command: super::Command::Actor(super::ActorCommand::Move(args)),
+            ..
+        } = super::Cli::try_parse_from([
+            "wasmkeep",
+            "actor",
+            "move",
+            "--app",
+            "acme/shop",
+            "room/x",
+            "--to",
+            "node-b",
+            "--force",
+            "--bucket",
+            "s3://b/wk",
+        ])
+        .unwrap()
+        else {
+            unreachable!()
+        };
+        let result = super::actor_move_on(&args, || Ok((store.clone(), "wk".into())), SETTLE);
+        if refused {
+            let error = result.unwrap_err().to_string();
+            assert!(
+                error.contains("older than the cluster") || error.contains("unreadable"),
+                "{error}"
+            );
+            rt.block_on(async {
+                assert!(keys.get_body(earlier).await.unwrap().is_some());
+                assert!(
+                    keys.get_body("state/acme/shop/moves/room/78/node-b")
+                        .await
+                        .unwrap()
+                        .is_none()
+                );
+                assert!(keys.get_body(control::CHANGED).await.unwrap().is_none());
+            });
+        } else {
+            result.unwrap();
+        }
+    }
+}
+
 /// `actor move` replaces the actor's request to another target (ADR 0017,
 /// amendment of 2026-11-28): the bucket orders requests by whole seconds,
 /// so two left side by side within one second could keep the earlier.
@@ -301,6 +381,11 @@ fn a_concurrent_move_says_which_request_stands() {
         node.await.unwrap();
         assert!(
             said.contains("kept the one to node-a, and dropped this one"),
+            "{said}"
+        );
+        let said = super::settle_move(&keys, &mine, "node-b", Vec::new(), SETTLE).await;
+        assert!(
+            said.contains("may have been carried out or replaced"),
             "{said}"
         );
     });

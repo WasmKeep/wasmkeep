@@ -63,7 +63,9 @@ pub const RESTORE_TTL_MS: u64 = 50 * 60 * 1000;
 #[allow(async_fn_in_trait)]
 pub trait Keys {
     /// Every key under `prefix`, with its last-modified time (ms since the
-    /// epoch, the bucket's clock). Bodies are not read.
+    /// epoch, the bucket's clock). Keys use the same raw spelling as the
+    /// write/delete methods, with storage path escaping removed exactly once.
+    /// Bodies are not read.
     async fn list_keys(&self, prefix: &str) -> Result<Vec<(String, u64)>, BucketError>;
     /// Writes `key` with an empty body.
     async fn put_empty(&self, key: &str) -> Result<(), BucketError>;
@@ -380,10 +382,10 @@ pub enum MoveWrite {
     /// The request is the actor's only one.
     Alone,
     /// Requests for the same actor to other targets were listed beside it
-    /// after the write: another writer wrote one at the same time. Every
-    /// request of the actor that listing gave, this one included; the
-    /// nodes keep one ([`newest_moves`]) and delete the others, from their
-    /// own copy of a listing, within a few heartbeat periods.
+    /// after the write, or this request is already absent (a node may have
+    /// deleted it). Every request that listing gave, possibly none; this
+    /// is not proof that this writer's request still stands. The nodes keep
+    /// one ([`newest_moves`]) and delete the others from their own listing.
     Concurrent(Vec<MoveIntent>),
     /// Written, but the listing after the write failed: whether another
     /// request stands beside it is not known.
@@ -402,6 +404,8 @@ pub enum MoveWrite {
 /// the other's would drop both). An error means `key` was not written:
 /// the first listing or a delete failed, and an earlier request may be
 /// deleted already. A failed second listing is [`MoveWrite::Unverified`].
+/// A successful second listing reports [`MoveWrite::Alone`] only when
+/// `key` is still present and is the sole request.
 pub async fn write_move<K: Keys>(keys: &K, key: &str) -> Result<MoveWrite, BucketError> {
     for other in actor_moves(keys, key).await? {
         if other.key() != key {
@@ -413,7 +417,7 @@ pub async fn write_move<K: Keys>(keys: &K, key: &str) -> Result<MoveWrite, Bucke
         Ok(listed) => listed,
         Err(e) => return Ok(MoveWrite::Unverified(e)),
     };
-    if listed.iter().all(|m| m.key() == key) {
+    if listed.len() == 1 && listed[0].key() == key {
         return Ok(MoveWrite::Alone);
     }
     Ok(MoveWrite::Concurrent(listed))
@@ -486,6 +490,9 @@ pub struct ControlWatch {
     listed_with: Listed,
     /// Periods since the last successful listing.
     since_listing: u32,
+    /// The last good read of [`CHANGED`] (`None`: none yet), for
+    /// [`Self::announced`]: kept whether or not a listing followed.
+    noticed: Option<Option<Vec<u8>>>,
 }
 
 /// [`ControlWatch::listed_with`].
@@ -518,6 +525,21 @@ impl ControlWatch {
             (Listed::Unread, Ok(_)) => true,
             (Listed::Marker(then), Ok(now)) => fallback || then.as_deref() != now,
         }
+    }
+
+    /// Whether this period's read of [`CHANGED`] shows an announcement not
+    /// seen before: a body other than the last good read's. Each body
+    /// answers `true` once, whether or not the listing it leads to
+    /// succeeds, so what a caller does on an announcement is done once per
+    /// announcement, while failed listings are retried every period.
+    /// `false` at the first good read (nothing to compare it with), on a
+    /// failed read, and on the fallback listing alone.
+    pub fn announced(&mut self, marker: Result<Option<&[u8]>, ()>) -> bool {
+        let Ok(now) = marker else {
+            return false;
+        };
+        let was = self.noticed.replace(now.map(<[u8]>::to_vec));
+        was.is_some_and(|then| then.as_deref() != now)
     }
 
     /// A listing succeeded after this period's read of [`CHANGED`]
@@ -857,6 +879,7 @@ mod tests {
         keys: std::sync::Mutex<std::collections::BTreeMap<String, u64>>,
         then_put: std::sync::Mutex<Option<String>>,
         lists_left: std::sync::Mutex<Option<u32>>,
+        delete_after_put: std::sync::atomic::AtomicBool,
     }
 
     impl Keys for Seconds {
@@ -880,6 +903,12 @@ mod tests {
             keys.insert(key.to_owned(), at);
             if let Some(other) = self.then_put.lock().unwrap().take() {
                 keys.insert(other, at);
+            }
+            if self
+                .delete_after_put
+                .load(std::sync::atomic::Ordering::Relaxed)
+            {
+                keys.remove(key);
             }
             Ok(())
         }
@@ -974,6 +1003,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_move_deleted_before_its_second_listing_is_not_alone() {
+        let root = StateRoot::new("", "acme", "blog");
+        let key = checked_move_key(&root, "room", "x", "node-b").unwrap();
+        for other in [
+            None,
+            Some(checked_move_key(&root, "room", "x", "node-a").unwrap()),
+        ] {
+            let bucket = Seconds::default();
+            *bucket.then_put.lock().unwrap() = other;
+            bucket
+                .delete_after_put
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            assert!(matches!(
+                write_move(&bucket, &key).await,
+                Ok(MoveWrite::Concurrent(_))
+            ));
+        }
+    }
+
+    #[tokio::test]
     async fn a_failed_listing_says_whether_the_move_was_written() {
         let root = StateRoot::new("", "acme", "blog");
         let earlier = checked_move_key(&root, "room", "x", "node-a").unwrap();
@@ -1044,6 +1093,36 @@ mod tests {
         // Listed after a failed read: the next good read lists again.
         w.listed(None);
         assert!(w.should_list(Ok(Some(b"2\n"))));
+    }
+
+    /// `announced` is true once per body of `control/changed`: not at the
+    /// first read, not on a failed read or on the fallback alone, and not
+    /// again while listings keep failing with the body unchanged (#359
+    /// review: the action it triggers is bounded per announcement).
+    #[test]
+    fn the_watch_tells_each_announcement_once() {
+        let mut w = ControlWatch::new();
+        assert!(!w.announced(Ok(Some(b"1\n"))), "nothing to compare with");
+        assert!(w.should_list(Ok(Some(b"1\n"))));
+        w.listed(Some(Some(b"1\n".to_vec())));
+        assert!(!w.announced(Ok(Some(b"1\n"))));
+        assert!(!w.announced(Err(())));
+        // A new body: once, though every listing after it fails.
+        assert!(w.announced(Ok(Some(b"2\n"))));
+        for _ in 0..3 * LISTING_FALLBACK_EVERY {
+            assert!(w.should_list(Ok(Some(b"2\n"))), "the listing is retried");
+            assert!(!w.announced(Ok(Some(b"2\n"))), "the announcement is not");
+        }
+        assert!(!w.announced(Err(())));
+        assert!(w.announced(Ok(None)), "deleted is a new body too");
+        assert!(!w.announced(Ok(None)));
+        // The fallback lists with nothing announced.
+        w.listed(Some(None));
+        for _ in 1..LISTING_FALLBACK_EVERY {
+            assert!(!w.should_list(Ok(None)));
+        }
+        assert!(w.should_list(Ok(None)), "the fallback lists");
+        assert!(!w.announced(Ok(None)), "but nothing was announced");
     }
 
     #[test]

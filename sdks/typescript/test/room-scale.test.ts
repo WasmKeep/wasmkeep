@@ -231,6 +231,25 @@ test('a blocked scale operation never prevents rounds to either side of its map 
     assert.equal(host.load()!.op!.step, 1);
     db.close();
 });
+test('a round keeps the changed window of every child (#357)', () => {
+    db.install(':memory:');
+    const host = new ScaleHost({ directory: 'directory/bg:r', edgeClass: 'edge', capacity: 10 });
+    host.init();
+    const children = Array.from({ length: 3 }, (_, i) => child(BigInt(i) << 62n, i === 2 ? undefined : BigInt(i + 1) << 62n, 1));
+    host.save({ children, next: 3, version: 1n });
+    const core = new Core(db);
+    core.init();
+    install((address, r) => {
+        if (address.startsWith('directory/'))
+            throw Error('directory unavailable');
+        assert(r.path.endsWith('/push'));
+        return { status: 200, headers: [], body: new TextEncoder().encode('{"e":1,"n":0,"sockets":1,"lagging":0}') };
+    });
+    host.run(new Round([]), core, 10);
+    const rows = db.query('SELECT name FROM wasmkeep_room_windows ORDER BY name', []).values.map(r => r[0]?.tag === 'text' ? r[0].val : undefined);
+    assert.deepEqual(rows, children.map(c => c.name).sort());
+    db.close();
+});
 test('R5 grows past sixteen direct edges', () => {
     const edges = Array.from({ length: 16 }, (_, i) => child(BigInt(i) * (1n << 60n), i === 15 ? undefined : BigInt(i + 1) * (1n << 60n), 8));
     assert.equal(decide(edges, 10, 60000)?.kind, 'split');
