@@ -71,7 +71,8 @@
   lowest-id live node of an app removes its app's `released` node leases
   a day after their release, through the mark of `cluster forget`, once
   the app is finalized at 0.9; a mark a removal left behind is ended; the
-  newest-reads table drops a node gone for ttl plus grace. And the
+  newest-reads table keeps a node whose lease is gone (it dropped it after
+  ttl plus grace until the amendment of 2026-11-30). And the
   renewal's budget: renewals are spaced from the last acknowledged write,
   a quarter of `ttl - safety` apart and as long, so one that times out
   leaves room for another whole one. See "Amendment of 2026-11-27:
@@ -84,6 +85,14 @@
   reader changes. A fence deleted before its date is a new, narrower
   limit under stale reads. See "Amendment of 2026-11-28: a created fence dated
   ahead" at the end.
+- Amended 2026-11-30: gone leases kept in the newest reads. A node whose
+  lease every answer said gone for ttl plus grace is no longer dropped
+  from a process's newest-reads table, the rule of 0.9.2: dropping it let
+  a stale body of a deleted lease free a record its node's restarted
+  process held (two owners, seed 10077). The same last body served stale
+  after a removal and a restart is a known limit, left for 0.10.1. See
+  "Amendment of 2026-11-30: gone leases kept in the newest reads" at the
+  end.
 - Amended by [ADR 0034](0034-batched-plain-writes.md) (proposed 2026-11-15; if accepted): a hold of a batched actor ends only through a barrier, dropped at once (lapse, lost lease, failure) or flushed first (hibernation, park, drain, move, clean stop); a clean stop flushes within its limit and counts what it drops (this record's sections 3 and 4; that record's sections 6 and 10).
 - Date: 2026-11-07
 - Milestone: [M3](../../ROADMAP.md#m3-first-public-release)
@@ -1754,20 +1763,21 @@ choose is who removes, and when.
   app of the process; `cluster forget` then stays the way to remove them.
   A node with it off still counts in the choice of the remover: set it the
   same on every node.
-- **What a process reads.** The newest-reads table (amendment of
-  2026-11-24) drops a node's entry once every answer for ttl plus grace
-  said its lease is gone (absent to a read, or left out of a listing),
-  with no body read in between: any body, an older one too, and any
-  listing that shows the key, starts that run again, so stale bodies of a
-  removed lease read between absent answers never let the entry go. It was never pruned: an entry stayed for each
-  node id the process had ever read. Until then the stale bodies a replica
-  serves around the delete stay behind, as before. After it the node is
-  one the process never read, so a first read of a stale body is judged as
-  read: the limit the table already had for a first read. A removal
-  checked that no record names the node, and a process starting again
-  under the id writes its lease no sooner than ttl plus grace after it
-  found the key absent, so its records come after a body the listings
-  show.
+- **What a process reads.** As first written, this amendment had the
+  newest-reads table (amendment of 2026-11-24) drop a node's entry once
+  every answer for ttl plus grace said its lease is gone (absent to a
+  read, or left out of a listing), with no body read in between. The
+  argument was that the node is then one the process never read, a first
+  read of a stale body is judged as read (the limit the table already had
+  for a first read), and a process starting again under the id writes its
+  records after a body the listings show. That argument is wrong: a stale
+  replica can serve a body of the deleted lease after the restarted
+  process holds a record, and judged as a first read it frees that record
+  (seed 10077). Since the amendment of 2026-11-30 the entry is kept, as
+  before this amendment: an entry stays for each node id the process has
+  ever read, and stale bodies older than the one held stay behind, as
+  for any entry held (the unpin rule of the amendment of 2026-11-24
+  still applies). What that leaves open is said there.
 - Counted: `wasmkeep_node_lease_removals_total{outcome}` (`removed`,
   `ended`, `changed`, `unfinished`, `named`, `blocked`, `failed`), and
   logged.
@@ -1850,7 +1860,9 @@ The same argument as `cluster forget` after the finalize, made by a node:
   the bounds per round (`a_round_is_bounded`,
   `keys_are_read_once_and_a_bounded_number_per_round`) and the command's
   window (`never_younger_than_the_window_of_cluster_forget`).
-- `node_lease::tests::a_lease_gone_for_the_window_is_dropped` and
+- `node_lease::tests::a_lease_gone_for_the_window_is_kept` (named
+  `a_lease_gone_for_the_window_is_dropped` before the amendment of
+  2026-11-30) and
   `absent_answers_between_stale_bodies_never_drop_the_newest`;
   `node_lease::tests::forget::a_held_remover_never_deletes_a_lease_written_after_the_mark`
   (a remover held between its read of a mark and its delete, past its
@@ -1944,7 +1956,9 @@ together, leave stale reads less room: three broken variants of the
 amendment on lease reads are now caught rarely (a created fence judged by
 date at seed 7548, a read back judged as read at 4046, an absent read
 keeping the window at 87854, 127417 and 128996 of the first 130,000), and
-a seed that showed each is checked first. Two of those seeds, 87854 and
+a seed that showed each is checked first (since the amendment of
+2026-11-30 the first two are 16838 and 6014: 7548 and 4046 reached two
+owners only through the pruning that amendment removes). Two of those seeds, 87854 and
 127417, also give two owners with the correct rules under the hot
 operator: on 87854 the operator deletes a live lease, and a fence it
 created earlier, whose create had timed out, lands after that delete with
@@ -2115,8 +2129,8 @@ version's command.
   caught on 87854 (`a_created_fence_dated_when_sent_is_caught`).
   `StaleFenceByDate` keeps fences dated when sent: the window of a created
   fence matters only for one an older command wrote, since a body written
-  before a fence dated ahead is dated well before it (seed 7548 still
-  shows it). Dated ahead, the timings of `StaleAbsentKeepsWindow` moved:
+  before a fence dated ahead is dated well before it (seed 7548 showed
+  it then; 16838 since the amendment of 2026-11-30). Dated ahead, the timings of `StaleAbsentKeepsWindow` moved:
   128996 no longer shows it, and its known seed is now 73281, where the
   correct rules hold (62397 shows it too, but fails with the correct
   rules, as said above).
@@ -2124,3 +2138,67 @@ version's command.
   under the hot operator: two seeds give two owners with fences dated
   when sent (87854, 127417), one with fences dated ahead (62397, the
   limit above: `a_fence_deleted_before_its_date_is_reached_on_its_known_seeds`).
+
+## Amendment of 2026-11-30: gone leases kept in the newest reads
+
+The amendment of 2026-11-27 made a process's newest-reads table drop a
+node's entry once every answer for ttl plus grace said the node's lease
+was gone. Seed 10077 of `madsim_node_lease`, under the plain stale reads,
+gives two owners with that rule. n1 fenced n2's process, and the
+operator's delete of the lease (its answer lost) landed. The key stayed
+absent past ttl plus grace, and n1 dropped its entry for n2. n2 then
+started again, created its lease and acquired an actor. n1's next judging
+read was served the `live` body of n2's predecessor by a stale replica.
+With no entry, that body was a first read, judged as read, and it freed
+the record n2's new process held.
+
+### The rule
+
+- An entry is never dropped for being gone. Every answer saying the lease
+  is gone still marks it (`gone_since_ms`), and a body read or a listing
+  that shows the key still clears that mark, but the entry stays, with
+  its newest body, however long the lease stays gone. This is the rule of
+  0.9.2: the table holds one entry per node id the process ever read,
+  about 100 to 200 bytes each, for the life of the process.
+- No bound on gone entries. A first form of this fix evicted the longest
+  gone past 1,024 of them. Once more released leases than that are
+  removed (a cluster whose nodes start under new ids), eviction reopens
+  the hole above for an id that starts again.
+- The broken variant `ReadFault::GoneDropped` keeps the rule of
+  2026-11-27 for the tests.
+
+### What it does not close
+
+- **The same last body, served stale after a removal and a restart.** A
+  reader holds the last body of a lease that is then removed: `released
+  i1` of a day-old lease the remover deleted, or the `fenced` body of a
+  lease deleted out of band. The node starts again as i2 and acquires.
+  A stale replica then serves that same last body, before the reader has
+  read any body of i2 (once it has, the old body is behind). It is not
+  older than the one held, so `behind()` is false, and a `released` or
+  `fenced` body that old frees, so it frees i2's record. Two owners. Only bodies older than the
+  one held (seed 10077's `live` body of i1) are closed by keeping the
+  entry. This is the class "a first read that is stale" of the amendment
+  of 2026-11-24, present in 0.9.2 with `cluster forget`; the removal by
+  the live nodes (amendment of 2026-11-27) makes the removal routine
+  rather than an operator's act. It needs stale reads that serve a body
+  of the deleted lease after the new process's start check (45 s over
+  the absent key after a removal) and its acquire. Known, not closed in
+  0.10.0, and a follow-up for 0.10.1. The ownership record carrying the
+  date of its holder's lease when it acquired, so a reader refuses a body
+  dated before it, would close it (a format change, as said there).
+- The table grows by one entry per node id ever read, as in 0.9.2.
+
+### Tests
+
+- `node_lease::tests::a_lease_gone_for_the_window_is_kept`: a `fenced`
+  body, gone for the window, stays held, and i1's earlier `live` body is
+  behind; with `GoneDropped` the entry goes and that body is not behind.
+  `absent_answers_between_stale_bodies_never_drop_the_newest` ends on a
+  whole window of absent answers with i1's body still behind.
+- `sim/tests/madsim_node_lease.rs`: `StaleGoneDropped` is caught on seed
+  10077 (`a_gone_lease_dropped_from_the_newest_reads_is_caught`), where
+  the correct rules hold. The pruning hole had given two owners on the
+  known seeds of two other broken variants, so they have new ones where
+  the correct rules hold: `StaleFenceByDate` on 16838 (was 7548) and the
+  read-back variant on 6014 (was 4046), found by a 20,000-seed search.

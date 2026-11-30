@@ -199,7 +199,8 @@ enum Variant {
     /// absent leaving the unpin window running (the rule before).
     StaleAbsentKeepsWindow,
     /// Stale reads with a lease gone for the unpin window dropped from the
-    /// newest reads (the rule of 0.10.0): a lease deleted out of band and
+    /// newest reads (the rule of ADR 0020's amendment of 2026-11-27, never
+    /// released): a lease deleted out of band and
     /// absent that long, then written again by a new process of its id,
     /// has the predecessor's bodies judged as first reads.
     StaleGoneDropped,
@@ -1771,7 +1772,9 @@ fn first_caught(variant: Variant, known: &[u64]) -> Option<u64> {
 /// operator's stale reads, is caught: a predecessor's body dated after the
 /// fence stays the newest held, and served again once the node runs as
 /// another instance it frees the record that instance holds. Rare (about
-/// once in 5,000 seeds), so a seed that showed it is checked first; should
+/// once in 10,000 seeds or more since gone leases stay in the newest
+/// reads, ADR 0020's change of 2026-11-30), so a seed that showed it is
+/// checked first; should
 /// a change to the simulation move it, search again with
 /// `WASMKEEP_SIM_SEEDS=20000` and replace it.
 #[test]
@@ -1811,7 +1814,8 @@ fn an_absent_read_keeping_the_window_is_caught() {
 const KNOWN_ABSENT: u64 = 73_281;
 
 /// A lease gone for the unpin window dropped from the newest reads (the
-/// rule of 0.10.0) is caught, under the plain stale reads: on seed 10077
+/// rule of ADR 0020's amendment of 2026-11-27, never released) is caught,
+/// under the plain stale reads: on seed 10077
 /// n1 fenced n2's process, the operator's delete (its answer lost) landed,
 /// the key stayed absent past ttl plus grace and n1 dropped its entry; n2
 /// started again, created its lease and acquired; n1's next judging read
@@ -1841,12 +1845,16 @@ fn caught_by(seed: u64, variant: Variant) -> bool {
 /// The read back after a failed acquisition write judging its rival's
 /// lease as read, under stale reads, is caught: rarely (its case needs a
 /// failed write, a rival's record and a stale read of that rival's lease
-/// together), so the search runs to 1,000 seeds whatever
-/// `WASMKEEP_SIM_SEEDS` says.
+/// together), so a seed that showed it is checked first. The fallback
+/// search after it, to 1,000 seeds whatever `WASMKEEP_SIM_SEEDS` says, no
+/// longer finds it since gone leases stay in the newest reads; should a
+/// change to the simulation move it, search again with
+/// `WASMKEEP_SIM_SEEDS=20000` (a 20,000-seed search found 6014) and
+/// replace it.
 #[test]
 fn a_read_back_judging_as_read_is_caught() {
     // Seed 6014 showed it once gone leases stayed in the newest reads
-    // (ADR 0020, amendment of 2026-11-27); checked first.
+    // (ADR 0020, amendment of 2026-11-30); checked first.
     let caught = std::iter::once(6_014)
         .chain(0..seeds().max(1_000))
         .find(|&seed| {
@@ -1861,6 +1869,10 @@ fn a_read_back_judging_as_read_is_caught() {
     assert!(
         caught.is_some(),
         "the read back judging as read was never caught"
+    );
+    assert!(
+        !caught_by(6_014, Variant::StaleReads),
+        "seed 6014 fails with the correct rules too"
     );
 }
 

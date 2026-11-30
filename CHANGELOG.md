@@ -32,8 +32,9 @@ Upgrading from 0.9.x, one node at a time or with every node stopped, then
   minute at most). On by default; `serve --no-lease-removal` or `[process]
   lease-removal = false` turns it off. New metric
   `wasmkeep_node_lease_removals_total{outcome}`. Each process's table of
-  newest lease reads now drops a node whose lease has been gone for ttl
-  plus grace (it kept one entry per node id ever read).
+  newest lease reads is unchanged: one entry per node id ever read, a
+  removed lease's too
+  ([ADR 0020, amendment of 2026-11-30](docs/adr/0020-one-lease-per-node.md#amendment-of-2026-11-30-gone-leases-kept-in-the-newest-reads)).
 - **A big room's edges return home after a node rejoins**
   ([ADR 0040, section 14](docs/adr/0040-directory-broadcast-groups-and-the-reconnecting-room.md#amendment-2026-11-26-edges-return-home)).
   Each spread actor (the built-in `edge`, or a class with `spread =
