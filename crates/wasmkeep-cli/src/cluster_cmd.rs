@@ -421,7 +421,7 @@ async fn date_by_bucket(
             operator_clock_behind_ms(dated_ms, CREATED_FENCE_AHEAD_MS, modified, lease)
         {
             // A clock behind by X dates the fence X less ahead of its
-            // landing (ADR 0020, amendments of 2026-11-28, an operator's
+            // landing (ADR 0020, amendment of 2026-11-30 (4), an operator's
             // clock behind); raised above only once that passes the date
             // ahead. The figure is an upper bound: it counts the time the
             // create took to land too.

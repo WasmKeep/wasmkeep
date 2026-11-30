@@ -342,7 +342,7 @@ pub async fn fence_app_nodes(
         }
         let key = format!("{NODES_PREFIX}{}", node.id);
         // A create bounded, as for `cluster fence`, by the wall clock too
-        // (ADR 0020, amendments of 2026-11-28).
+        // (ADR 0020, amendment of 2026-11-30 (4)).
         let create = FenceCreate::bounded(OPERATOR_FENCE_BOUND_MS, |ms| {
             give_up_after(ms, Wall, |step| {
                 tokio::time::sleep(std::time::Duration::from_millis(step))

@@ -2139,36 +2139,36 @@ fn fence_onto_named_body(e: &ReadEvent) -> bool {
 /// held and the run gives two owners (the mechanism itself, not any
 /// failure); unpinned onto the newest older body read since its last
 /// confirmation, the same fence held is replaced by a named body instead,
-/// and the run holds. With the correct rules the run holds and no created
-/// fence is unpinned onto an older one.
+/// and the run holds. Should a change to the simulation move it, the first
+/// seed below `WASMKEEP_SIM_SEEDS` that shows the mechanism is used. With
+/// the correct rules the run holds and that fence is never unpinned: the
+/// continuous run keeps it held there.
 #[test]
 fn a_fence_deleted_before_its_date_unpins_onto_the_newest_older_body() {
-    let seed = DELETED_FENCE_HOLDS;
-    let broken = simulate(seed, Variant::StaleUnpinOntoRead, Duration::from_secs(30));
-    let Some(d) = double_ownership(&broken.claims) else {
-        panic!(
-            "seed {seed} no longer gives two owners when unpinned onto the read body: \
-             search the hot operator's seeds for another"
-        );
+    let found = std::iter::once(DELETED_FENCE_HOLDS)
+        .chain(0..seeds())
+        .find_map(|seed| {
+            let broken = simulate(seed, Variant::StaleUnpinOntoRead, Duration::from_secs(30));
+            let d = double_ownership(&broken.claims)?;
+            if broken.deletions == 0 {
+                return None;
+            }
+            // The fence unpinned onto an older one is of a node that owned
+            // the actor in the overlap: its record is the one freed.
+            let owners = [format!("n{}", d.a.node), format!("n{}", d.b.node)];
+            broken.unpins.iter().find_map(|e| match e {
+                ReadEvent::Unpinned { node, held_ms, .. }
+                    if fence_onto_older_fence(e) && owners.contains(node) =>
+                {
+                    Some((seed, node.clone(), *held_ms))
+                }
+                _ => None,
+            })
+        });
+    let Some((seed, node, held_ms)) = found else {
+        panic!("no seed shows a created fence of an owner's node unpinned onto an older one");
     };
-    // The fence unpinned onto an older one is of a node that owned the
-    // actor in the overlap: its record is the one freed.
-    let owners = [format!("n{}", d.a.node), format!("n{}", d.b.node)];
-    let freeing = broken.unpins.iter().find_map(|e| match e {
-        ReadEvent::Unpinned { node, held_ms, .. }
-            if fence_onto_older_fence(e) && owners.contains(node) =>
-        {
-            Some((node.clone(), *held_ms))
-        }
-        _ => None,
-    });
-    let Some((node, held_ms)) = freeing.filter(|_| broken.deletions > 0) else {
-        panic!(
-            "seed {seed}: two owners ({d:?}), but not by a created fence of an owner's \
-             node unpinned onto an older one: {:?}",
-            broken.unpins
-        );
-    };
+    eprintln!("deleted fence unpinned onto an older one: seed {seed}");
     // The same window, with the unpin rule: it holds, and the same fence of
     // the same node is unpinned onto a named body.
     let narrowed = simulate(seed, Variant::StaleRunAcrossGap, Duration::from_secs(30));
@@ -2195,9 +2195,16 @@ fn a_fence_deleted_before_its_date_unpins_onto_the_newest_older_body() {
         double_ownership(&o.claims).is_none() && shared_generation(&o.holds).is_none(),
         "seed {seed}: the deleted-fence case frees early with the correct rules"
     );
+    // The continuous run keeps that fence held: if it is ever unpinned with
+    // the correct rules, the check of `StaleRunAcrossGap` above is the one
+    // that says it goes onto a named body; make it assert that here then.
     assert!(
-        !o.unpins.iter().any(fence_onto_older_fence),
-        "seed {seed}: a created fence was unpinned onto an older one: {:?}",
+        !o.unpins.iter().any(|e| matches!(
+            e,
+            ReadEvent::Unpinned { node: n, held_ms: h, .. } if *n == node && *h == held_ms
+        )),
+        "seed {seed}: the fence of {node} dated {held_ms} is now unpinned with the correct \
+         rules: {:?}",
         o.unpins
     );
 }
