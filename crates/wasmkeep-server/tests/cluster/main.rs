@@ -2313,6 +2313,21 @@ async fn orphaned_alarm_fires(stuck: usize) {
                 .await
                 .unwrap();
         }
+        if stuck > 0 {
+            // Entries under the app's state make it one that ran, so no
+            // node creates its upgrade floor at start (ADR 0043, section
+            // 3), and with no record (read as 0.8) the second node of
+            // 0.10 or later is refused. The app as a finalize at this
+            // version leaves it.
+            use wasmkeep_cluster::app_format::floor;
+            shared
+                .put(
+                    &object_store::path::Path::from(floor::key("", "default", "default")),
+                    floor::encode(wasmkeep_cluster::upgrade::this_minor().unwrap()).into(),
+                )
+                .await
+                .unwrap();
+        }
     }
     let down = Arc::new(AtomicBool::new(false));
     let seen_by_a: Arc<dyn ObjectStore> =
