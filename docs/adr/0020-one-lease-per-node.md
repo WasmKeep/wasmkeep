@@ -2709,19 +2709,33 @@ The writer stays as the amendment of 2026-11-29 left it.
     as superseded: a predecessor instance or a created fence that a body
     of another instance replaced, that instance then served again with a
     later `live` body, dated as a current one. All of these are served to
-    the record clients, whose answers the table judges. Other stuck bodies are left out of the
-    model: they still unpin, a limit above.
+    the record clients, whose answers the table judges. Other stuck
+    bodies are left out of the model: they still unpin, a limit above.
+  - In the sticky runs the operator never deletes a fence it created
+    before that fence's date plus twice the skew. Such a delete is the
+    deleted-fence limit of the amendment of 2026-11-28: out of supported
+    operation, still open, and in 0.10.0 too. The plain hot operator's
+    gate keeps it, with seed 62397 run first. Over the sticky runs, twice as
+    long, the 20,000-seed nightly found it on seed 14951 of
+    `StaleStickyHotOperator`, with no sticky body involved:
+    - A reader held a created fence dated ahead.
+    - The operator deleted it before its date.
+    - The node started over the absence with a body dated less than
+      twice the skew after the fence, which is older than the fence by the
+      order of 2026-11-24.
+    - An ordinary stale read of the deleted fence, the body held, was
+      judged and freed the new process's record.
   - `sticky_stale_reads_never_free_a_held_record`: `StaleSticky` and
-    `StaleStickyHotOperator` hold over 60 s runs, on the default seeds and
-    on the first 2,000.
+    `StaleStickyHotOperator` hold over 60 s runs on the default seeds, on
+    the first 2,000, and on seeds 14,000 to 16,000.
   - `a_superseded_instance_unpinned_is_caught`:
     `StaleStickyUnpinsSuperseded` (the `StaleUnpinsSuperseded` the
     amendment before dropped) is caught on seed 60 (60 s runs), where the
     correct rules hold.
   - `a_created_fence_not_superseded_is_caught`:
     `StaleStickyFencesNotSuperseded`, under the hot operator, is caught on
-    seed 190 (120 s runs; none in 30 s or 60 s runs below 2,000), where
-    the correct rules hold.
+    seed 92 (120 s runs, 2,000-seed search), where the correct rules
+    hold.
   - `a_body_dated_ahead_is_unpinned_and_taken_over_within_a_bound`: a
     liveness case for the unpin path. A node holding the actor on a clock
     4 s ahead crashes and starts again at once, on a clock that is right.

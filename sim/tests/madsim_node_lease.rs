@@ -1428,7 +1428,27 @@ fn simulate_with(seed: u64, variant: Variant, duration: Duration, scenario: bool
                         sleep(Duration::from_millis(pause)).await;
                         let n = 1 + rng.below(3);
                         let key = format!("{NODES}n{n}");
-                        if let Ok(Some((body, _))) = bucket.get(&key).await
+                        let read = bucket.get(&key).await;
+                        // With sticky reads, the operator never deletes a
+                        // fence it created before that fence's date plus
+                        // twice the skew: that is ADR 0020's deleted-fence
+                        // limit (amendment of 2026-11-28), out of supported
+                        // operation and kept open, which the plain hot
+                        // operator's gate covers at its own length. Over
+                        // the sticky runs (twice as long) it gave two owners
+                        // on seed 14951 with no sticky body involved.
+                        let fence_before_its_date = variant.sticky()
+                            && read
+                                .as_ref()
+                                .ok()
+                                .and_then(|r| r.as_ref())
+                                .and_then(|(body, _)| NodeLeaseObject::decode(body))
+                                .is_some_and(|o| {
+                                    created_fence(&o)
+                                        && clock.now_ms()
+                                            < o.written_at_ms + fence_window_ms(&config())
+                                });
+                        if let Ok(Some((body, _))) = read
                             && let Some(o) = NodeLeaseObject::decode(&body)
                             // A fence the operator created names no
                             // instance and has no payload, by design.
@@ -1439,7 +1459,7 @@ fn simulate_with(seed: u64, variant: Variant, duration: Duration, scenario: bool
                         {
                             shared_op.lock().unwrap().lost_payloads += 1;
                         }
-                        if rng.below(4) == 0 || variant.hot_operator() {
+                        if (rng.below(4) == 0 || variant.hot_operator()) && !fence_before_its_date {
                             let _ = bucket.delete(&key).await;
                             shared_op.lock().unwrap().deletions += 1;
                         }
@@ -2278,9 +2298,8 @@ fn a_created_fence_not_superseded_is_caught() {
 }
 
 /// Seeds where [`Variant::StaleStickyFencesNotSuperseded`] gives two owners
-/// in a [`FENCE_STICKY_RUN`], found by a 2,000-seed search (none in 30 s or
-/// 60 s runs).
-const KNOWN_FENCES_NOT_SUPERSEDED: [u64; 1] = [190];
+/// in a [`FENCE_STICKY_RUN`], found by a 2,000-seed search.
+const KNOWN_FENCES_NOT_SUPERSEDED: [u64; 1] = [92];
 
 /// How long each run of the sticky stale reads' tests is.
 const STICKY_RUN: Duration = Duration::from_secs(60);
