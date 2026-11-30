@@ -32,6 +32,29 @@ The text under a version's heading is its GitHub release text
   supported operation: a fenced lease deleted out of band before the
   unanswered create lands. Present in 0.9.x and 0.10.0; nodes of 0.10.0 and
   before beside 0.10.1 ones keep the old start until upgraded.
+- **Stale lease reads free fewer held records**
+  ([ADR 0020, amendment of 2026-11-30 (3)](docs/adr/0020-one-lease-per-node.md#amendment-of-2026-11-30-3-superseded-bodies-the-same-instances-end-a-monotonic-run)).
+  These are the follow-ups to 0.10.0's known limits on stale reads of
+  `nodes/`, which are outside the supported bucket contract. Each case
+  could give an actor two owners:
+  - A node's earlier process, served by a stale read after its successor
+    was read, is now behind whatever its date. Before, a body dated after
+    the successor's (a clock that ran ahead, then was corrected) was
+    judged at once.
+  - A fence that `wasmkeep cluster fence` created over a missing lease,
+    once the node's next process replaced it, is never trusted again.
+  - A stale `fenced` or `released` body of the process a node runs no
+    longer frees its records at once when that process wrote `live`
+    after it, as a 0.10.0 node can.
+  - The time a reader waits before it stops trusting the newest body it
+    read is counted on a monotonic clock, so a step of its wall clock no
+    longer shortens it.
+
+  The cost: after a node's clock stepped back, its fence can count as
+  stale on a reader for one more lease ttl plus grace (15 s at the
+  defaults) before its actors are free there. Still open: a store that
+  serves one other stale body continuously for ttl plus grace, behind
+  reads straddling a restart, and a first read that is stale.
 
 Upgrading from 0.9.x, one node at a time or with every node stopped, then
 `wasmkeep cluster upgrade finalize`: see
