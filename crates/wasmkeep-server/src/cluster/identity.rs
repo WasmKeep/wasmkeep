@@ -559,7 +559,23 @@ impl Cluster {
         // version: a node restarted in place on a newer binary.
         let served = format!("{}/{}", self.root.tenant(), self.root.app());
         let registered = first.registered_at_start(&served, &self.node_id, this);
-        wasmkeep_cluster::upgrade::floor_from_below(floor, this, registered)?;
+        // The live nodes of this app on this minor version: with one, the
+        // way out of a floor below is `finalize` with this version.
+        let now = now_ms();
+        let live_at_this: Vec<&str> = first
+            .nodes
+            .iter()
+            .filter(|n| {
+                n.id != self.node_id
+                    && wasmkeep_cluster::membership::serves(n, &served)
+                    && n.lease.is_some()
+                    && wasmkeep_cluster::membership::is_live(n, now, self.heartbeat_horizon_ms)
+                    && wasmkeep_cluster::app_format::floor::Minor::of_node_version(&n.version)
+                        == Some(this)
+            })
+            .map(|n| n.id.as_str())
+            .collect();
+        wasmkeep_cluster::upgrade::floor_from_below(floor, this, registered, &live_at_this)?;
         // With no floor record, the leases say what last ran the app: a
         // stopped node is not seen by the skew check above.
         let mut of_app: Vec<&NodeInfo> = first

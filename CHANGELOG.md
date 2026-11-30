@@ -22,6 +22,12 @@ The text under a version's heading is its GitHub release text
   move's target.
 - **CI: the nightly macOS job may run 90 minutes**, up from 60, which it
   hit on 0.10.0's commit.
+- **A node refused beside a live node of its own version is told to run
+  `wasmkeep cluster upgrade finalize`** (#362, ADR 0043, section 3). An
+  app with state but no upgrade-floor record lets its first 0.10 node
+  start; every later one was refused with the way down through 0.9,
+  although `finalize` with 0.10 records the floor with that node live.
+  The refusal now names it, and the nodes of this version that serve.
 
 ## 0.10.0 (2026-11-30)
 
