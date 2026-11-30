@@ -1138,6 +1138,16 @@ fn edge_homed(all: &[&str], home: &str, rest: &[&str], then: &str) -> String {
         .unwrap()
 }
 
+/// The body of `key` in `store`, if any.
+async fn body_of(store: &Arc<dyn ObjectStore>, key: &str) -> Option<String> {
+    use object_store::ObjectStoreExt as _;
+    match store.get(&object_store::path::Path::from(key)).await {
+        Ok(got) => Some(String::from_utf8(got.bytes().await.unwrap().to_vec()).unwrap()),
+        Err(object_store::Error::NotFound { .. }) => None,
+        Err(e) => panic!("{e}"),
+    }
+}
+
 /// Removes `id`'s drain request, as `cluster undrain` does.
 async fn undrain(store: &Arc<dyn ObjectStore>, id: &str) {
     use object_store::ObjectStoreExt as _;
@@ -1255,10 +1265,24 @@ async fn a_node_gone_for_good_pauses_the_rebalance_only_for_the_away_bound() {
         assert!(std::time::Instant::now() < deadline, "never moved home");
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    let seen_ms = now_ms();
+    // The bound counts from the last write of a's node lease (its last
+    // heartbeat; a release keeps that date), not from when the test saw a
+    // stop: that write came before the drop, and the drop, the wait for
+    // the port to close and the undrain take what a loaded runner gives
+    // them. Read after the move: a released lease is not written again,
+    // so this is the date every node judged a by. Same machine, same wall
+    // clock: no margin.
+    let lease = body_of(&store, "nodes/a")
+        .await
+        .expect("a's released lease is still listed");
+    let written_at = wasmkeep_cluster::node_lease::NodeLeaseObject::decode(lease.as_bytes())
+        .unwrap()
+        .written_at_ms;
     assert!(
-        stopped.elapsed() >= AWAY - Duration::from_millis(500),
-        "moved within the away bound: {:?}",
-        stopped.elapsed()
+        seen_ms >= written_at + u64::try_from(AWAY.as_millis()).unwrap(),
+        "moved within the away bound: {} ms after a's last lease write",
+        seen_ms.saturating_sub(written_at)
     );
     drop(nodes);
 }
@@ -1363,15 +1387,7 @@ async fn an_operators_move_off_home_is_not_raced_by_sockets_on_its_node() {
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
     // No rebalance move for the length of the test.
-    let nodes = three_with(
-        &store,
-        &dirs,
-        Some(|period| wasmkeep_cluster::rebalance::Settings {
-            settle: Duration::from_secs(600),
-            ..wasmkeep_cluster::rebalance::Settings::for_period(period)
-        }),
-    )
-    .await;
+    let nodes = three_with(&store, &dirs, Some(nothing_moves)).await;
     let edge = edge_on("a", &[]);
     let r = send_reachable(
         nodes[2].addr,
@@ -1414,5 +1430,120 @@ async fn an_operators_move_off_home_is_not_raced_by_sockets_on_its_node() {
     for client in clients {
         client.await.unwrap();
     }
+    drop(nodes);
+}
+
+/// Rebalance settings under which nothing moves for the length of a test.
+fn nothing_moves(period: Duration) -> wasmkeep_cluster::rebalance::Settings {
+    wasmkeep_cluster::rebalance::Settings {
+        settle: Duration::from_secs(600),
+        ..wasmkeep_cluster::rebalance::Settings::for_period(period)
+    }
+}
+
+/// [`an_operators_move_off_home_is_not_raced_by_sockets_on_its_node`],
+/// step by step: the target's take is slow (its reads of ownership records
+/// wait 2 s each, a slow runner or bucket at its worst), so the moving
+/// node's record names nobody for that long, and upgrades reach the
+/// moving node one after another in that gap. The first follows the move
+/// to the target and sends the stub it left on the moving node away; each
+/// later one finds no mailbox there and reads a record that names nobody.
+/// Each still follows the move (it is this node's, recorded before its
+/// release), and the home never takes the edge: its node writes no
+/// ownership record.
+#[tokio::test(flavor = "multi_thread")]
+async fn upgrades_in_the_gap_of_a_move_to_a_slow_target_follow_the_move() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let flaky = || {
+        Arc::new(Flaky::new(
+            Arc::clone(&store),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        ))
+    };
+    // a's ownership writes are counted: it takes the edge only if it
+    // writes one, however briefly it then holds it.
+    let (watched, slow) = (flaky(), flaky());
+    let seen_by_a: Arc<dyn ObjectStore> = Arc::clone(&watched) as Arc<dyn ObjectStore>;
+    let seen_by_b: Arc<dyn ObjectStore> = Arc::clone(&slow) as Arc<dyn ObjectStore>;
+    let mut nodes = Vec::new();
+    for (id, dir) in ["a", "b", "c"].into_iter().zip(&dirs) {
+        let seen = match id {
+            "a" => &seen_by_a,
+            "b" => &seen_by_b,
+            _ => &store,
+        };
+        nodes.push(
+            room_node(id, dir.path(), seen, |config| {
+                let cluster = config.cluster.as_mut().unwrap();
+                cluster.rebalance_settings = Some(nothing_moves(cluster.heartbeat));
+            })
+            .await,
+        );
+    }
+    for id in ["a", "b", "c"] {
+        wait_drain_line(&store, id, "serving").await;
+    }
+    settle().await;
+    let edge = edge_on("a", &[]);
+    let r = send_reachable(
+        nodes[2].addr,
+        "POST",
+        &format!("/actor/edge/{edge}/durable"),
+        "",
+    )
+    .await;
+    assert_eq!(
+        (r.status, r.node.as_deref()),
+        (200, Some("c")),
+        "{}",
+        r.body
+    );
+    let a_wrote = watched.owner_puts.load(Ordering::SeqCst);
+    slow.delay_lease_get_ms.store(2_000, Ordering::SeqCst);
+    request_move_of(&store, "edge", &edge, "b").await;
+    // The gap: c released the edge, b's take has not landed.
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    while holder(&store, "edge", &edge).await.is_some() {
+        assert!(std::time::Instant::now() < deadline, "never released by c");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    // Upgrades through c, one after another while the gap lasts. Each is
+    // given up (the client gone) once c has had time to pass it on: c's
+    // part is local, and the relay then waits on b's slow reads.
+    let url = format!("ws://{}/actor/edge/{edge}", nodes[2].addr);
+    let mut sent = 0;
+    while holder(&store, "edge", &edge).await.is_none() && sent < 5 {
+        let _ = tokio::time::timeout(
+            Duration::from_millis(200),
+            tokio_tungstenite::connect_async(&url),
+        )
+        .await;
+        sent += 1;
+    }
+    assert!(sent >= 2, "the gap closed after {sent} upgrades");
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let at = holder(&store, "edge", &edge).await;
+        if at.as_deref() == Some("b") {
+            break;
+        }
+        assert_ne!(
+            at.as_deref(),
+            Some("a"),
+            "taken by its home in the move's gap"
+        );
+        assert!(
+            std::time::Instant::now() < deadline,
+            "not moved to b: on {at:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    slow.delay_lease_get_ms.store(0, Ordering::SeqCst);
+    assert_eq!(
+        watched.owner_puts.load(Ordering::SeqCst),
+        a_wrote,
+        "taken by its home in the move's gap: a wrote an ownership record"
+    );
     drop(nodes);
 }

@@ -1153,6 +1153,38 @@ impl Cluster {
         seeded.seed.checked_add(1).ok_or(AcquireError::Corrupt)
     }
 
+    /// After an announcement in `control/changed` (ADR 0045, section 4:
+    /// `cluster markers clean` makes one once it wrote `markers none`):
+    /// a node that has not read `markers none` and knows the app's upgrade
+    /// floor at 0.10 reads the generation floor, within one heartbeat read
+    /// attempt as the control task's other reads, so its next creations
+    /// skip the marker's read at once. Only a read
+    /// of the generation floor sets it, as at a creation: the announcement
+    /// is a hint, and any writer's announcement leads here. Below the
+    /// floor, or already learned, nothing is read. A read that fails or
+    /// is unreadable changes nothing: the next creation reads it anyway.
+    pub(crate) async fn learn_markers_none(&self) {
+        use std::sync::atomic::Ordering;
+        use wasmkeep_cluster::generation_floor::{self, Markers};
+        if self.markers_none.load(Ordering::Relaxed)
+            || !self.knows_floor_at(generation_floor::SINCE)
+        {
+            return;
+        }
+        let floor_key = generation_floor::key(&self.root);
+        let read = tokio::time::timeout(
+            self.heartbeat_read_attempt,
+            generation_floor::read(&self.control_keys, &floor_key),
+        )
+        .await;
+        if let Ok(Ok((floor, _))) = read
+            && floor.markers == Markers::None
+        {
+            self.markers_none.store(true, Ordering::Relaxed);
+            tracing::debug!(floor = %floor_key, "the generation floor says `markers none`: marker reads skipped from now on");
+        }
+    }
+
     /// [`wasmkeep_cluster::holds::retry`], bounded by an attempt timeout (no
     /// answer: still pending). Background passes keep the full attempt: a
     /// release sent again after one that landed unanswered needs a write

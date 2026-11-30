@@ -63,6 +63,39 @@ The text under a version's heading is its GitHub release text
   body continuously for ttl plus grace; behind reads straddling a restart;
   a first read that is stale; and a step back longer than ttl plus grace,
   as in 0.10.0.
+- **Tests: the away-bound rebalance test counts from the stopped node's
+  last lease write** (#361), the date the rebalance judges it by, instead
+  of from when the test saw the stop: on a slow runner the stop and the
+  undrain took about a second, and the test failed with the move on time.
+- **A socket on a node moving a big room's edge no longer has the edge's
+  home take it in the move's gap** (#361, ADR 0040, section 14). After
+  the first upgrade that followed the move, later ones on the moving node
+  read a record naming nobody between the release and the target's take,
+  and asked the home to take the edge: one holder at a time, but on the
+  wrong node. A move under way from the node now routes them to the
+  move's target.
+- **CI: the macOS jobs of CI and the nightly may run 90 minutes**, up
+  from 60, which they hit on 0.10.0's commit (the suite takes about 76).
+- **A node refused beside a live node of its own version is told to run
+  `wasmkeep cluster upgrade finalize`** (#362, ADR 0043, section 3). An
+  app with state but no upgrade-floor record lets its first 0.10 node
+  start; every later one was refused with the way down through 0.9,
+  although `finalize` with 0.10 records the floor with that node live.
+  The refusal now names it, and the nodes of this version that serve.
+- **Nodes stop reading per-actor markers as soon as `wasmkeep cluster
+  markers clean` ends** (#359, ADR 0045, section 4). The command now
+  rewrites `control/changed` after writing `markers none`, and a node of
+  a finalized app reads the generation floor at that change instead of
+  at its next creations, which each still read a marker (not found)
+  until one of them had read the floor. No safety change: only a read of
+  the generation floor makes a node skip the marker.
+- **TypeScript SDK: a big room's pusher keeps its scale windows in one
+  statement per round, not one per child** (#357). The first alarm of a
+  cold pusher keeps every child's window; with 200 children that took
+  about 309 M fuel and 25 ms of CPU on StarlingMonkey, against 163 M and
+  14 ms without the windows (0.10.0's #349 added them), close enough to
+  the 50 ms budget to trap once on a slow runner. Batched: 251 M and
+  20 ms. Room apps get it when rebuilt with this SDK.
 
 ## 0.10.0 (2026-11-30)
 

@@ -1070,6 +1070,8 @@ struct Flaky {
     fail_gets_of: Arc<std::sync::Mutex<Option<String>>>,
     /// Writes of ownership records (`owners/...`) fail while set.
     fail_owner_puts: Arc<AtomicBool>,
+    /// Writes of ownership records (`owners/...`) sent, landed or not.
+    owner_puts: Arc<std::sync::atomic::AtomicU32>,
     /// Releases of ownership records (a record naming nobody) fail
     /// while set; acquisitions go through.
     fail_owner_releases: Arc<AtomicBool>,
@@ -1143,6 +1145,7 @@ impl Flaky {
             delay_node_lists_ms: Arc::default(),
             fail_gets_of: Arc::default(),
             fail_owner_puts: Arc::default(),
+            owner_puts: Arc::default(),
             fail_owner_releases: Arc::default(),
             lost_owner_release_replies: Arc::default(),
             slow_owner_release_replies: Arc::default(),
@@ -1338,6 +1341,9 @@ impl ObjectStore for Flaky {
                     source: "ownership record release: reply lost".into(),
                 });
             }
+        }
+        if location.as_ref().starts_with(&test_key(Family::Owners, "")) {
+            self.owner_puts.fetch_add(1, Ordering::SeqCst);
         }
         if location.as_ref().starts_with(&test_key(Family::Owners, ""))
             && self.fail_owner_puts.load(Ordering::SeqCst)
