@@ -22,6 +22,9 @@ impl Server {
     }
 }
 async fn start(data: &std::path::Path, guest: &[u8]) -> Server {
+    start_with_cap(data, guest, 16 * 1024 * 1024).await
+}
+async fn start_with_cap(data: &std::path::Path, guest: &[u8], cap: usize) -> Server {
     let runtime = Runtime::new(&RuntimeConfig {
         max_instances: 128,
         ..RuntimeConfig::default()
@@ -33,6 +36,7 @@ async fn start(data: &std::path::Path, guest: &[u8]) -> Server {
         .map(|name| (name.into(), component.clone(), guest.to_vec()))
         .collect();
     let mut config = ActorConfig::new(data);
+    config.storage.max_result_bytes = cap;
     config.batched.extend(["leaf".into(), "sum".into()]);
     // Leaf controls are exposed only in this guest. Sum/directory remain internal.
     config
@@ -118,7 +122,7 @@ async fn shape(addr: SocketAddr, n: u64) {
     .expect("shape did not complete");
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn aggregation_tree_real_node_and_restart() {
+async fn aggregation_tree_real_node_and_persisted_outbox_restart() {
     let _ = tracing_subscriber::fmt()
         .with_env_filter("wasmkeep_server=warn,wasmkeep_runtime=warn")
         .with_test_writer()
@@ -224,5 +228,134 @@ async fn aggregation_tree_real_node_and_restart() {
     .await
     .expect("durable acknowledgement did not clear the restored outbox");
     until(addr, "read/tree", "2003,2003,1,250").await;
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn root_survives_totals_beyond_query_cap() {
+    let guest = guests::build_guest("../wasmkeep-sdk/tests/aggregate-guest", "aggregate_guest");
+    let data = tempfile::tempdir().unwrap();
+    let server = start_with_cap(data.path(), &guest, 16 * 1024).await;
+    assert_eq!(command(server.addr, "cap-seed/cap").await, "ok");
+    assert_eq!(command(server.addr, "cap-check/cap").await, "ok");
+    // Applies and child confirmation must still work after the cap is exceeded.
+    assert_eq!(command(server.addr, "add/cap/1/1").await, "ok");
+    until(server.addr, "read/cap", "1,1,0,0").await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if command(server.addr, "cap-confirmed/cap").await == "yes" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("root did not confirm its child beyond the query cap");
+    assert_eq!(command(server.addr, "cap-check/cap").await, "ok");
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sdk_seal_restart_preserves_bytes_sequence_and_replay() {
+    let guest = guests::build_guest("../wasmkeep-sdk/tests/aggregate-guest", "aggregate_guest");
+    let data = tempfile::tempdir().unwrap();
+    let server = start(data.path(), &guest).await;
+    let syncs = wasmkeep_storage::faults::local_syncs();
+    assert_eq!(command(server.addr, "sdkseal").await, "ok");
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if request(server.addr, "/actor/leaf/sdkseal.0/test/snapshot")
+                .await
+                .1
+                == "yes,1,2,0,true"
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("SDK seal was not interrupted after durability and before sending");
+    // Neither the add nor the interruption hook asks for durability. The
+    // actual SDK seal must have synced exactly once before it was interrupted.
+    assert_eq!(wasmkeep_storage::faults::local_syncs(), syncs + 1);
+    assert_eq!(command(server.addr, "read/sdkseal").await, "0,0,0,0");
+    server.stop().await;
+    let server = start(data.path(), &guest).await;
+    assert_eq!(
+        request(server.addr, "/actor/leaf/sdkseal.0/test/snapshot")
+            .await
+            .1,
+        "yes,1,2,0,true"
+    );
+    assert_eq!(
+        request(server.addr, "/actor/leaf/sdkseal.0/test/resume")
+            .await
+            .1,
+        "ok"
+    );
+    until(server.addr, "read/sdkseal", "1,7,0,0").await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if request(server.addr, "/actor/leaf/sdkseal.0/test/snapshot")
+                .await
+                .1
+                == "yes,0,2,0,false"
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("confirmed outbox was not deleted");
+    let stats = command(server.addr, "stats/sdkseal").await;
+    let fields: Vec<_> = stats.split(',').collect();
+    assert_eq!(fields[1], "1");
+    assert!(
+        fields[2].parse::<u64>().unwrap() >= 1,
+        "retry must be suppressed: {stats}"
+    );
+    assert_eq!(command(server.addr, "read/sdkseal").await, "1,7,0,0");
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn saturation_survives_sql_reload_and_replay() {
+    let guest = guests::build_guest("../wasmkeep-sdk/tests/aggregate-guest", "aggregate_guest");
+    let data = tempfile::tempdir().unwrap();
+    let mut server = start(data.path(), &guest).await;
+    for phase in 1..=4 {
+        assert_eq!(
+            command(server.addr, &format!("saturation/{phase}")).await,
+            "ok"
+        );
+        assert_eq!(
+            command(
+                server.addr,
+                &format!("saturation-check/{phase}/{}", phase - 1)
+            )
+            .await,
+            "ok"
+        );
+        server.stop().await;
+        server = start(data.path(), &guest).await;
+        assert_eq!(
+            command(
+                server.addr,
+                &format!("saturation-check/{phase}/{}", phase - 1)
+            )
+            .await,
+            "ok"
+        );
+        assert_eq!(
+            command(server.addr, &format!("saturation/{phase}")).await,
+            "ok"
+        );
+        assert_eq!(
+            command(server.addr, &format!("saturation-check/{phase}/{phase}")).await,
+            "ok"
+        );
+    }
     server.stop().await;
 }

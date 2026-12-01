@@ -122,11 +122,15 @@ fn flush_vectors() {
         let expected = nums(p[3]);
         assert_eq!(u64::from(plan.seal), expected[0]);
         assert_eq!(u64::from(plan.send), expected[1]);
+        // COMMIT and replication are independent: exec-durable may commit
+        // locally and then report uploading (or lose the durability response).
+        let durable_snapshot = s.clone();
+        if plan.seal && p[4] == "1" {
+            s.seal().unwrap();
+        }
+        let committed = s.clone();
         let mut deleted = 0;
         let next = if outcome == Durable::Ready {
-            if plan.seal {
-                s.seal().unwrap();
-            }
             s.confirm_children();
             if plan.send && p[2] != "failed" {
                 let old = s.outbox.len();
@@ -140,6 +144,34 @@ fn flush_vectors() {
         } else {
             plan.retry
         };
+        if outcome != Durable::Ready && p[4] == "1" && plan.seal {
+            assert_eq!(s.next_seq, a[1] + 2, "committed seal: {line}");
+            assert!(
+                s.outbox.contains_key(&(a[1] + 1)),
+                "committed bytes: {line}"
+            );
+            assert!(!plan.send);
+            // A retry can seal another batch, but cannot rewrite an existing
+            // batch or reuse its sequence. No child confirmation before ready.
+            let retry = flush_plan(&s, parent, Durable::Uploading, 1050);
+            assert!(!retry.send);
+            if retry.seal {
+                s.seal().unwrap();
+            }
+            for (seq, body) in &committed.outbox {
+                assert_eq!(s.outbox.get(seq), Some(body));
+            }
+            if committed.pending.is_empty() {
+                assert_eq!(s.next_seq, committed.next_seq);
+            }
+            // Losing the locally committed seal is safe: nothing was sent.
+            let mut restored = durable_snapshot.clone();
+            restored.seal().unwrap();
+            assert_eq!(restored.outbox, committed.outbox);
+            assert_eq!(restored.next_seq, committed.next_seq);
+            let ready = flush_plan(&restored, parent, Durable::Ready, 1100);
+            assert!(ready.send);
+        }
         assert_eq!(deleted, expected[2], "{line}");
         assert_eq!(next.unwrap_or(u64::MAX), expected[3], "{line}");
         assert_eq!(u64::from(plan.stopped), expected[4]);

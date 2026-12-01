@@ -7,4 +7,4 @@ publish = false
 [lib]
 crate-type = ["cdylib"]
 [dependencies]
-wasmkeep-sdk = { path = "../.." }
+wasmkeep-sdk = { path = "../..", features = ["fault-injection"] }

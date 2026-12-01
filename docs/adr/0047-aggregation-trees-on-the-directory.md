@@ -581,7 +581,14 @@ three VPS.**
   three leaves and a root, 1,000 adds, the totals; a growth from 3 to
   70 leaves under adds (a middle appears); an `apply` replayed by hand
   is skipped; a caller that is not a child gets `403`; `Leaves(8)`
-  against a map of 3; a restart between a seal and its send.
+  against a map of 3; a persisted-outbox restart test with a manually
+  inserted batch. A separate test interrupts the actual SDK alarm after
+  its durable seal and before sending, checks the local sync, reopens the
+  same disk, and verifies exact batch bytes, `next_seq`, replay suppression,
+  and eventual deletion. These are local-disk restarts, not bucket recovery
+  or process-kill tests. Further real-guest tests exceed a configured 16 KiB
+  query-result cap and exercise unsigned counts through `u64::MAX`, both
+  signed sum bounds, SQL reload, and replay-stable saturation counters.
 - A cluster test with a kill is the three VPS’ T3; a small one in CI is
   optional, depending on its running time.
 

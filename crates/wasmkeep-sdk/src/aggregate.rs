@@ -770,22 +770,15 @@ pub mod node {
             .ok_or_else(corrupt)
     }
     fn load() -> Result<State, Error> {
-        let mut s = State::default();
-        for (table, into) in [("pending", &mut s.pending), ("totals", &mut s.totals)] {
-            let rows = storage::query(
-                &format!("SELECT series,count,sum FROM wasmkeep_aggregate_{table}"),
+        // Pending is capped by MAX_SERIES. Root totals are unbounded and must
+        // only be fetched by key or by a SQL-limited page, never by this loader.
+        let mut s = State {
+            pending: row_totals(storage::query(
+                "SELECT series,count,sum FROM wasmkeep_aggregate_pending",
                 &[],
-            )?;
-            for i in 0..rows.len() {
-                into.insert(
-                    string(&rows, i, "series")?,
-                    Total {
-                        count: integer(&rows, i, "count")? as u64,
-                        sum: integer(&rows, i, "sum")?,
-                    },
-                );
-            }
-        }
+            )?)?,
+            ..State::default()
+        };
         let rows = storage::query(
             "SELECT seq,body FROM wasmkeep_aggregate_outbox ORDER BY seq",
             &[],
@@ -817,6 +810,32 @@ pub mod node {
             s.stats = Stats::decode(&bytes(&rows, 0, "stats")?)?;
         }
         Ok(s)
+    }
+    fn row_totals(rows: crate::Rows) -> Result<BTreeMap<String, Total>, Error> {
+        (0..rows.len())
+            .map(|i| {
+                Ok((
+                    string(&rows, i, "series")?,
+                    Total {
+                        count: integer(&rows, i, "count")? as u64,
+                        sum: integer(&rows, i, "sum")?,
+                    },
+                ))
+            })
+            .collect()
+    }
+    fn load_totals(names: &[String]) -> Result<BTreeMap<String, Total>, Error> {
+        let mut totals = BTreeMap::new();
+        // Bound both the result size and the number of SQL bind parameters.
+        for chunk in names.chunks(64) {
+            let placeholders = vec!["?"; chunk.len()].join(",");
+            let params: Vec<Value> = chunk.iter().cloned().map(Value::Text).collect();
+            totals.extend(row_totals(storage::query(
+                &format!("SELECT series,count,sum FROM wasmkeep_aggregate_totals WHERE series IN ({placeholders})"),
+                &params,
+            )?)?);
+        }
+        Ok(totals)
     }
     // Counts use all 64 bits of SQLite's integer, decoded as u64. Arithmetic
     // happens in the pure core, never SQLite's signed/REAL arithmetic.
@@ -938,6 +957,16 @@ pub mod node {
             }
             "apply" if !matches!(role, Role::Leaf(_)) => {
                 let batches = decode_apply(body)?;
+                let mut before = before;
+                if role == Role::Root {
+                    let have = s.children.get(caller).map_or(0, |a| a.have);
+                    let mut names = std::collections::BTreeSet::new();
+                    for (_, body) in batches.iter().filter(|(seq, _)| **seq > have) {
+                        names.extend(decode_batch(body)?.into_keys());
+                    }
+                    before.totals = load_totals(&names.into_iter().collect::<Vec<_>>())?;
+                    s.totals = before.totals.clone();
+                }
                 let ack = s.apply(caller, &batches, role == Role::Root)?;
                 arm(c);
                 persist(&before, &s, false)?;
@@ -964,13 +993,19 @@ pub mod node {
                 if n > 1024 {
                     return Err(invalid());
                 }
-                let mut w = Writer::default();
+                let mut names = Vec::new();
                 for _ in 0..n {
                     let name = text(&mut r)?;
                     if !series_ok(&name) {
                         return Err(invalid());
                     }
-                    match s.totals.get(&name) {
+                    names.push(name);
+                }
+                end(&r)?;
+                let totals = load_totals(&names)?;
+                let mut w = Writer::default();
+                for name in names {
+                    match totals.get(&name) {
                         Some(t) => {
                             w.u64(1);
                             put_total(&mut w, *t);
@@ -980,7 +1015,6 @@ pub mod node {
                         }
                     }
                 }
-                end(&r)?;
                 Ok((200, w.finish()))
             }
             "list" if role == Role::Root => {
@@ -995,25 +1029,29 @@ pub mod node {
                 {
                     return Err(invalid());
                 }
-                let mut rows = s
-                    .totals
-                    .iter()
-                    .filter(|(k, _)| k.starts_with(&prefix) && *k > &after)
-                    .take(n as usize + 1)
-                    .collect::<Vec<_>>();
+                // BINARY order matches Rust string order; substr treats %, _
+                // and non-ASCII prefixes literally, unlike LIKE.
+                let rows = row_totals(storage::query(
+                    "SELECT series,count,sum FROM wasmkeep_aggregate_totals WHERE series>=?1 AND series>?2 AND substr(series,1,length(?1))=?1 ORDER BY series LIMIT ?3",
+                    &params![prefix, after, n as i64 + 1],
+                )?)?;
                 let more = rows.len() > n as usize;
-                rows.truncate(n as usize);
+                let rows: Vec<_> = rows.into_iter().take(n as usize).collect();
                 let mut w = Writer::default();
                 w.u64(u64::from(more)).u64(rows.len() as u64);
                 for (name, t) in rows {
                     w.bytes(name.as_bytes());
-                    put_total(&mut w, *t);
+                    put_total(&mut w, t);
                 }
                 Ok((200, w.finish()))
             }
             "stats" if role == Role::Root => {
                 end(&r)?;
-                Ok((200, s.stats(true).encode()))
+                let mut stats = s.stats(true);
+                let rows =
+                    storage::query("SELECT COUNT(*) AS n FROM wasmkeep_aggregate_totals", &[])?;
+                stats.series = integer(&rows, 0, "n")? as u64;
+                Ok((200, stats.encode()))
             }
             _ => Err(invalid()),
         }
@@ -1076,6 +1114,19 @@ pub mod node {
     /// Establishes durability before any upward send. A timed-out durable point
     /// retries in 50 ms; other storage errors propagate to the host alarm retry.
     pub fn on_alarm(c: &Config) -> Result<(), Error> {
+        alarm(c, || Ok(()))
+    }
+    /// Integration-test interruption immediately after a successful durable
+    /// point, before child confirmation or any upward call. Not enabled by default.
+    #[cfg(feature = "fault-injection")]
+    #[doc(hidden)]
+    pub fn on_alarm_with_durable_hook(
+        c: &Config,
+        hook: impl FnOnce() -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        alarm(c, hook)
+    }
+    fn alarm(c: &Config, after_durable: impl FnOnce() -> Result<(), Error>) -> Result<(), Error> {
         let a = crate::actors::self_address();
         let (tree, role) = Role::parse(c, &a.class, &a.name)?;
         let parent = role.parent(c, &tree);
@@ -1103,6 +1154,7 @@ pub mod node {
         if plan.stopped {
             return point;
         }
+        after_durable()?;
         // No event can run between the durable point and this plain update.
         let durable_state = s.clone();
         s.confirm_children();

@@ -33,6 +33,8 @@ wasip2 = "2.0.1"
 # import nothing from the actor world beyond `actors` and `env`.
 default = ["actor"]
 actor = []
+# Deterministic durability-boundary injection for integration fixtures only.
+fault-injection = ["actor"]
 # Typed clients for calls between actors (`client::Client`, `contract!`):
 # the Rust side of the TypeScript SDK's typed clients. No dependency, and
 # independent of `actor`: a front can use it too.
