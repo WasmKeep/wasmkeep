@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # The mixed-version check (a gate before tagging a release, docs/releasing.md):
 # three nodes on this machine, against moto as the tutorials and the S3
-# suites run it, start on a published release (OLD_VERSION, v0.9.2 by
+# suites run it, start on a published release (OLD_VERSION, v0.10.1 by
 # default), then move one node at a time to the binary built from this
 # checkout (drain, stop, swap, start, wait for ready and `cluster status`).
 # After each step it checks, through every node: the durable counter keeps
@@ -47,8 +47,10 @@
 #   from a new side of 0.10): beside a node of the old release, the
 #   lowest-id new node removes a lease released two days before, and
 #   keeps one released a minute before;
-# - markers cleaned before 0.11 (ADR 0045, section 6, from a new side of
-#   0.11): before the first node is upgraded, the new CLI's `cluster
+# - markers cleaned first (ADR 0045, section 6, as built in 0.11; in both
+#   modes, since this checkout's nodes read no marker whatever version
+#   they report, and so from an old side of 0.10 or later only): before
+#   the first node is upgraded, the new CLI's `cluster
 #   upgrade status` names the app whose markers are not cleaned and exits
 #   with 1, and with 0 after `cluster markers clean`; at the end, node d
 #   of the new side refuses an uncleaned app (an app that ran on the old
@@ -101,7 +103,7 @@
 # or more than one minor version below the new side).
 #
 # Usage: scripts/mixed-version.sh [OLD_VERSION]
-#   OLD_VERSION (argument or variable, default v0.9.2): the release the
+#   OLD_VERSION (argument or variable, default v0.10.1): the release the
 #   nodes start on. A version without a SHA-256 pinned below is refused
 #   unless OLD_SHA256 gives the hash of its Linux x86_64 archive (from the
 #   release's SHA256SUMS).
@@ -133,7 +135,7 @@ declare -A PINNED_SHA256=(
   [v0.10.0]=d19fb2edb5209ddcbe4ff9cd06e3b1c98c884601e5b7ce9b8c121fc90bc1ef34
   [v0.10.1]=3318e487bb698616d621aad8ac6a906a36d2012b8eaaa6aa56067c93a005e7ce
 )
-OLD_VERSION=${1:-${OLD_VERSION:-v0.9.2}}
+OLD_VERSION=${1:-${OLD_VERSION:-v0.10.1}}
 [[ $OLD_VERSION =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "OLD_VERSION '$OLD_VERSION' is not vX.Y.Z" >&2; exit 2; }
 old_short=${OLD_VERSION#v}
 OLD_ASSET=wasmkeep-$old_short-x86_64-unknown-linux-gnu.tar.gz
@@ -272,15 +274,21 @@ fi
 # one the new side brings.
 gate_manifest=0
 genfloor=0
-markers_required=0
 if [ $gated = 1 ]; then
   minor_ge "$old_minor" 0.9 || gate_manifest=1
   [ "$new_minor" != 0.10 ] || genfloor=1
-  # From 0.11 (ADR 0045, section 6, as built) a node refuses an app whose
-  # markers are not cleaned: `cluster markers clean` runs before the first
-  # node is upgraded, as `cluster upgrade status` says.
-  ! minor_ge "$new_minor" 0.11 || markers_required=1
 fi
+# This checkout's nodes read no per-actor marker, whatever version they
+# report (ADR 0045, section 6, as built in 0.11): they refuse an app whose
+# markers are not cleaned, so `cluster markers clean` runs before the first
+# node is upgraded, as `cluster upgrade status` says, and an uncleaned app
+# is refused at the end. That needs the old side at 0.10 or later (the
+# cleanup needs the floor 0.10), in either mode.
+markers_required=1
+minor_ge "$old_minor" 0.10 || {
+  echo "the old side is $old_minor: this checkout's nodes read no per-actor marker and start" \
+    "only on an app whose markers were cleaned, which needs the floor 0.10. Start from" \
+    "v0.10.x" >&2; exit 2; }
 # A release older than the old one, for the returning node: 0.8.0 (it
 # reads no floor) beside v0.8.1, 0.8.1 (two minor versions below the new
 # side) beside v0.9.x. Each stops on the manifest it cannot read once
@@ -2136,64 +2144,64 @@ if [ $gated = 1 ]; then
   check_status
   check_counter
 
-  if [ $markers_required = 1 ]; then
-    # ---------------------------------------------------------------- an uncleaned app
-    # ADR 0045, section 6, as built in 0.11: node d of the new side refuses
-    # an app whose generation floor does not say `markers none`, names
-    # `wasmkeep cluster markers clean`, writes no live lease and cleans
-    # nothing. The app ran on $old_short (an actor created there), and a
-    # restore's marker, the only carrier of its actor's generation, is
-    # left in it. After the cleanup d serves it, and that actor starts
-    # above the removed marker's number.
-    phase=markers
-    begin markers-refused
-    SIDE_APP=mv/marks
-    run_cli marks-deploy old deploy --no-project --app "$SIDE_APP" --bucket "$BUCKET" --actor "t=$test_actor"
-    [ "$RC" = 0 ] || fail "$old_short CLI deploy of $SIDE_APP: exit $RC: $OUT"
-    start_side "$old_bin"
-    if wait_ready d 90; then
-      req POST d /actor/t/ran/durable
-      [ "$RS" = 200 ] || fail "t/ran on node d ($old_short) in $SIDE_APP: $RS $RB"
-    fi
-    stop_node d
-    s3 "state/$SIDE_APP/leases/t/gone" -X PUT --data-binary $'wasmkeep-lease 2\n41\n' >/dev/null \
-      || fail "writing a restore's marker for $SIDE_APP's t/gone to moto failed"
-    run_cli marks-status new cluster upgrade status --bucket "$BUCKET" --app "$SIDE_APP" --json
-    st=$(jq -r '.markers[0].state' "$run/marks-status.txt" 2>/dev/null)
-    if [ "$RC" = 1 ] && [ "$st" = "not cleaned" ]; then pass "new CLI cluster upgrade status names $SIDE_APP not cleaned (exit 1)"
-    else fail "new CLI cluster upgrade status of $SIDE_APP: exit $RC, '$st' (want not cleaned, exit 1): $OUT"; fi
-    log_from=$(( $(wc -l < "$run/d.log") + 1 ))
-    start_side "$new_bin"; t0=$SECONDS; answered=""
-    while [ $((SECONDS - t0)) -lt 40 ] && kill -0 "${pid[d]}" 2>/dev/null; do
-      code=$(curl -s -m 2 -o /dev/null -w '%{http_code}' "http://127.0.0.1:${port[d]}/_wasmkeep/ready" || true)
-      [ "$code" != 200 ] || answered="ready@$((SECONDS - t0))s"
-      sleep 0.5
-    done
-    said=$(tail -n +"$log_from" "$run/d.log" | grep -F 'wasmkeep cluster markers clean' | head -1 | cut -c1-400)
-    if [ -z "$answered" ] && [ -n "$said" ]; then pass "node d (new) refuses the uncleaned $SIDE_APP, naming the cleanup: $said"
-    else fail "node d (new) on the uncleaned $SIDE_APP: ${answered:-never ready}, $( [ -n "$said" ] && echo 'cleanup named' || echo 'cleanup not named'): $(tail -n +"$log_from" "$run/d.log" | tail -n 3 | tr '\n' ' ' | cut -c1-400)"; fi
-    if [ "$(s3obj nodes/d | sed -n 2p | cut -d' ' -f1)" != live ]; then pass "node d wrote no live lease"
-    else fail "node d wrote a live lease on the uncleaned $SIDE_APP"; fi
-    if [ -n "$(s3obj "state/$SIDE_APP/leases/t/gone")" ]; then pass "nothing was cleaned at start"
-    else fail "the marker of t/gone was removed by the refused start"; fi
-    if kill -0 "${pid[d]}" 2>/dev/null; then stop_node d; else wait "${pid[d]}" 2>/dev/null; pid[d]=; fi
-    run_cli marks-clean new cluster markers clean --bucket "$BUCKET" --app "$SIDE_APP" --yes
-    [ "$RC" = 0 ] || fail "new CLI cluster markers clean of $SIDE_APP: exit $RC: $OUT"
-    start_side "$new_bin"
-    if wait_ready d 90; then
-      req POST d /actor/t/gone/durable
-      g=$(s3obj "state/$SIDE_APP/owners/t/gone" | sed -n 3p)
-      if [ "$RS" = 200 ] && [ "${g:-0}" -gt 41 ]; then pass "after the cleanup node d serves $SIDE_APP; t/gone starts at generation $g, above its removed marker's 41"
-      else fail "t/gone after the cleanup: $RS, generation '${g:-?}' (want above 41)"; fi
-    else fail "node d (new) never ready on $SIDE_APP after the cleanup"; fi
-    stop_node d
-    sleep 26
-    run_cli marks-forget new cluster forget d --bucket "$BUCKET"
-    [ "$RC" = 0 ] || { fail "cluster forget d: exit $RC: $OUT"; del_obj nodes/d; }
-    SIDE_APP=mv/side
-    check_status
-  fi
+fi
 
+if [ $markers_required = 1 ]; then
+  # ---------------------------------------------------------------- an uncleaned app
+  # ADR 0045, section 6, as built in 0.11: node d of the new side refuses
+  # an app whose generation floor does not say `markers none`, names
+  # `wasmkeep cluster markers clean`, writes no live lease and cleans
+  # nothing. The app ran on $old_short (an actor created there), and a
+  # restore's marker, the only carrier of its actor's generation, is
+  # left in it. After the cleanup d serves it, and that actor starts
+  # above the removed marker's number.
+  phase=markers
+  begin markers-refused
+  SIDE_APP=mv/marks
+  run_cli marks-deploy old deploy --no-project --app "$SIDE_APP" --bucket "$BUCKET" --actor "t=$test_actor"
+  [ "$RC" = 0 ] || fail "$old_short CLI deploy of $SIDE_APP: exit $RC: $OUT"
+  start_side "$old_bin"
+  if wait_ready d 90; then
+    req POST d /actor/t/ran/durable
+    [ "$RS" = 200 ] || fail "t/ran on node d ($old_short) in $SIDE_APP: $RS $RB"
+  fi
+  stop_node d
+  s3 "state/$SIDE_APP/leases/t/gone" -X PUT --data-binary $'wasmkeep-lease 2\n41\n' >/dev/null \
+    || fail "writing a restore's marker for $SIDE_APP's t/gone to moto failed"
+  run_cli marks-status new cluster upgrade status --bucket "$BUCKET" --app "$SIDE_APP" --json
+  st=$(jq -r '.markers[0].state' "$run/marks-status.txt" 2>/dev/null)
+  if [ "$RC" = 1 ] && [ "$st" = "not cleaned" ]; then pass "new CLI cluster upgrade status names $SIDE_APP not cleaned (exit 1)"
+  else fail "new CLI cluster upgrade status of $SIDE_APP: exit $RC, '$st' (want not cleaned, exit 1): $OUT"; fi
+  log_from=$(( $(wc -l < "$run/d.log") + 1 ))
+  start_side "$new_bin"; t0=$SECONDS; answered=""
+  while [ $((SECONDS - t0)) -lt 40 ] && kill -0 "${pid[d]}" 2>/dev/null; do
+    code=$(curl -s -m 2 -o /dev/null -w '%{http_code}' "http://127.0.0.1:${port[d]}/_wasmkeep/ready" || true)
+    [ "$code" != 200 ] || answered="ready@$((SECONDS - t0))s"
+    sleep 0.5
+  done
+  said=$(tail -n +"$log_from" "$run/d.log" | grep -F 'wasmkeep cluster markers clean' | head -1 | cut -c1-400)
+  if [ -z "$answered" ] && [ -n "$said" ]; then pass "node d (new) refuses the uncleaned $SIDE_APP, naming the cleanup: $said"
+  else fail "node d (new) on the uncleaned $SIDE_APP: ${answered:-never ready}, $( [ -n "$said" ] && echo 'cleanup named' || echo 'cleanup not named'): $(tail -n +"$log_from" "$run/d.log" | tail -n 3 | tr '\n' ' ' | cut -c1-400)"; fi
+  if [ "$(s3obj nodes/d | sed -n 2p | cut -d' ' -f1)" != live ]; then pass "node d wrote no live lease"
+  else fail "node d wrote a live lease on the uncleaned $SIDE_APP"; fi
+  if [ -n "$(s3obj "state/$SIDE_APP/leases/t/gone")" ]; then pass "nothing was cleaned at start"
+  else fail "the marker of t/gone was removed by the refused start"; fi
+  if kill -0 "${pid[d]}" 2>/dev/null; then stop_node d; else wait "${pid[d]}" 2>/dev/null; pid[d]=; fi
+  run_cli marks-clean new cluster markers clean --bucket "$BUCKET" --app "$SIDE_APP" --yes
+  [ "$RC" = 0 ] || fail "new CLI cluster markers clean of $SIDE_APP: exit $RC: $OUT"
+  start_side "$new_bin"
+  if wait_ready d 90; then
+    req POST d /actor/t/gone/durable
+    g=$(s3obj "state/$SIDE_APP/owners/t/gone" | sed -n 3p)
+    if [ "$RS" = 200 ] && [ "${g:-0}" -gt 41 ]; then pass "after the cleanup node d serves $SIDE_APP; t/gone starts at generation $g, above its removed marker's 41"
+    else fail "t/gone after the cleanup: $RS, generation '${g:-?}' (want above 41)"; fi
+  else fail "node d (new) never ready on $SIDE_APP after the cleanup"; fi
+  stop_node d
+  sleep 26
+  run_cli marks-forget new cluster forget d --bucket "$BUCKET"
+  [ "$RC" = 0 ] || { fail "cluster forget d: exit $RC: $OUT"; del_obj nodes/d; }
+  SIDE_APP=mv/side
+  check_status
 fi
 
 phase=end
