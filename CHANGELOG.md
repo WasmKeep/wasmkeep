@@ -21,6 +21,12 @@ The text under a version's heading is its GitHub release text
   any node ([before the upgrade to 0.11](docs/cluster-operations.md#before-the-upgrade-to-011)).
   `--json` gains `markers`.
 
+- **Aggregation trees in the TypeScript SDK (preview).** `aggregate.define()`
+  and `new aggregate.Client(tree, { route })` speak the same wire and keep the
+  same state as the Rust module, with amounts as `bigint`, and pass the same
+  shared test vectors. Example: `examples/ts-page-views`
+  ([ADR 0047](docs/adr/0047-aggregation-trees-on-the-directory.md)).
+
 - **Aggregation trees in the Rust SDK (preview).** `aggregate::Node` and
   `aggregate::Client` provide growing directory-backed trees of counts and
   signed sums, durable sealed batches, replay suppression, and three routing
