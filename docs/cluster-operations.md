@@ -339,31 +339,38 @@ wasmkeep cluster verify --bucket s3://my-bucket --app acme/shop              # l
 
 From 0.11 a node no longer reads markers at all: it sends no request
 under `leases/`, and seeds an actor's first ownership record from its
-history and the app's generation floor alone. **A node of 0.11 refuses
-to start for an app whose generation floor does not say `markers
-none`**: it is never ready, writes no live lease, and its log names the
-command to run. It never cleans at start. An app that holds nothing
-(new, or deployed and never served) is given `markers none` by the
-first node that starts for it, once its upgrade floor is 0.10.
+history and the app's generation floor alone. **A node refuses to start
+for an app whose generation floor does not say `markers none`**, or that
+holds state and has no generation floor: it is never ready, writes no
+live lease, and its log names the command to run. It never cleans at
+start. An app that holds nothing (new, or deployed and never served; a
+front's files do not count) is given `markers none` by its first
+acquisition, once its upgrade floor is 0.10; below 0.10 its acquisitions
+fail, naming `wasmkeep cluster upgrade finalize`.
 
-So run the check with the 0.11 `wasmkeep` against the cluster still on
-0.10, and clean each app it names, before any node moves to 0.11:
+So run the check with the new `wasmkeep` against the cluster still on
+0.10, and clean each app it names, before any node moves:
 
 ```bash
-wasmkeep cluster upgrade status --bucket s3://my-bucket                    # the 0.11 CLI; exit 1 while one is left
+wasmkeep cluster upgrade status --bucket s3://my-bucket                    # exit 1 while one is left
 wasmkeep cluster markers clean --bucket s3://my-bucket --app acme/shop --yes
 wasmkeep cluster upgrade status --bucket s3://my-bucket                    # exit 0
 ```
 
 `upgrade status` lists every app's markers, dormant apps included (every
 app with state or a deploy under the prefix, not only those with
-registered nodes): `cleaned`, `empty` (a node gives it `markers none` at
-start), `deleted`, `not cleaned` (with the command to run, or the
+registered nodes): `cleaned`, `empty` (its first node gives it `markers
+none`), `deleted`, `not cleaned` (with the command to run, or the
 finalize to finish first when its upgrade floor is below 0.10) or
-`unreadable`. From a 0.11 `wasmkeep` it exits with 1 while any app is
-`not cleaned` or `unreadable`; `--json` gives the list under `markers`.
-A 0.11 node refused this way starts once the cleanup has run: start it
-again.
+`unreadable`. It exits with 1 while any app is `not cleaned` or
+`unreadable`; `--json` gives the list under `markers`. A node refused
+this way starts once the cleanup has run: start it again.
+
+A whole-app restore from a backup below 0.10 into a new app (no upgrade
+floor record, no registered node) gives it this version's floor and the
+app's generation floor, so its nodes start on it. Restored into an app
+whose nodes are still below 0.10, it writes markers as before: finalize,
+then clean.
 
 ## Fencing and forgetting a node
 
