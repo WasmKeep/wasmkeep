@@ -505,23 +505,18 @@ impl Cluster {
         // A floor another writer created meanwhile is read again, a few
         // times at most (a read may lag the create).
         let mut again = 3;
-        // A birth check without an answer is tried again a few times: an
-        // app left without a floor gets no generation floor, so a node of
-        // this version cannot acquire in it until a `finalize` (which its
-        // acquisitions then name). Past that the node starts, as before.
-        let mut unanswered = 3;
+        // A birth check without an answer is tried again, however long it
+        // takes, as the other start reads: an app left without a floor gets
+        // no generation floor, so no node of this version could acquire in
+        // it. Each try waits twice as long as the one before (up to 30 s),
+        // so a slow but answering bucket is answered in the end.
+        let mut patience = self.lease_attempt.saturating_mul(2);
         loop {
             match self.read_floor().await {
-                FloorRead::Allowed(None) => match self.born_finalized().await {
+                FloorRead::Allowed(None) => match self.born_finalized(patience).await {
                     Ok(floor) => return Ok(floor),
-                    Err(BornRetry::NoAnswer) if unanswered > 0 => unanswered -= 1,
                     Err(BornRetry::NoAnswer) => {
-                        tracing::warn!(
-                            "checking whether this app is new got no answer again; starting without \
-                             creating its upgrade floor: its first acquisitions wait for `wasmkeep \
-                             cluster upgrade finalize`"
-                        );
-                        return Ok(None);
+                        patience = patience.saturating_mul(2).min(Duration::from_secs(30));
                     }
                     Err(BornRetry::HasFloor) if again > 0 => again -= 1,
                     Err(BornRetry::HasFloor) => return Ok(None),
@@ -551,13 +546,14 @@ impl Cluster {
     /// ([`Self::version_guard`] reports it).
     async fn born_finalized(
         &self,
+        patience: Duration,
     ) -> Result<Option<wasmkeep_cluster::app_format::floor::Minor>, BornRetry> {
         use wasmkeep_cluster::upgrade::{Born, FirstWriter, born_finalized};
         let Ok(this) = self.own_minor.clone() else {
             return Ok(None);
         };
         let born = tokio::time::timeout(
-            self.lease_attempt.saturating_mul(2),
+            patience,
             born_finalized(
                 &self.control_keys,
                 self.root.tenant(),
