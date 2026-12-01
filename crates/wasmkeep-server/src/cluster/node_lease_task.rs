@@ -269,6 +269,14 @@ impl Cluster {
                 return false;
             }
         };
+        // Then the generation floor (ADR 0045, as built in 0.11): a node
+        // that reads no per-actor marker never serves an app that may have
+        // some left.
+        if let Err(why) = self.check_markers(floor).await {
+            tracing::error!("{why}");
+            self.identity.send_replace(Identity::MarkersLeft(why));
+            return false;
+        }
         loop {
             // The start guard and the start check run together (ADR 0020,
             // section 6): a new node serves about 15 s after it starts when

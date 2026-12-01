@@ -1,18 +1,21 @@
-//! The generation floor of an app (ADR 0045): a node of 0.10 seeds an
-//! actor's first ownership record as 0.9 does until the app's upgrade
-//! floor is 0.10, and from then on writes no per-actor marker; after
-//! `cluster markers clean` it skips the marker's read. Each row of section
-//! 2's table is checked by the requests the node sends for the marker key,
-//! the upgrade floor and the generation floor, on a node that serves
-//! through the finalize without a restart.
+//! The generation floor of an app (ADR 0045, as built in 0.11): a node no
+//! longer reads or writes per-actor markers under `leases/`. It seeds an
+//! actor's first ownership record from its keys and the app's generation
+//! floor, gives an app that holds nothing `markers none` at start, and,
+//! from 0.11, refuses at start an app whose floor does not say `markers
+//! none`, naming `wasmkeep cluster markers clean`.
 //!
-//! The workspace version may still be 0.9: the node is configured to
-//! announce 0.10.0, as the upgrade tests configure theirs.
+//! Every request a node sends is logged by method and key (listings by
+//! their prefix, deletes by key), and the proof that a node of 0.11 sends
+//! none under `leases/` is a count of them.
+//!
+//! The workspace version may still be 0.10: the nodes are configured to
+//! announce 0.11.0, as the upgrade tests configure theirs.
 
 use std::ops::Range;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
 
+use futures_util::StreamExt as _;
 use futures_util::stream::BoxStream;
 use object_store::ObjectStoreExt as _;
 use object_store::path::Path as StorePath;
@@ -26,36 +29,42 @@ use wasmkeep_cluster::object_store::ObjectStoreBucket;
 
 use super::*;
 
-/// The requests a node sends for the keys this test watches, as
-/// `(method, key)`.
+/// Every request a node sends, as `(method, key or prefix)`.
 #[derive(Debug, Default)]
 struct Counted(Mutex<Vec<(&'static str, String)>>);
 
 impl Counted {
     fn note(&self, method: &'static str, key: &str) {
-        let watched = key.contains("/leases/")
-            || key.ends_with("/generation-floor")
-            || (key.starts_with("formats/") && key.ends_with("/floor"));
-        if watched {
-            self.0.lock().unwrap().push((method, key.to_owned()));
-        }
+        self.0.lock().unwrap().push((method, key.to_owned()));
     }
 
-    /// Clears the log and gives what it held, as counts per method and
-    /// family: `GET leases`, `PUT leases`, `GET upgrade-floor`,
-    /// `GET generation-floor`.
-    fn take(&self) -> Vec<String> {
-        let mut out: Vec<String> = std::mem::take(&mut *self.0.lock().unwrap())
-            .into_iter()
-            .map(|(method, key)| {
-                let family = if key.contains("/leases/") {
-                    "leases"
-                } else if key.ends_with("/generation-floor") {
-                    "generation-floor"
+    /// Clears the log and gives what it held.
+    fn take(&self) -> Vec<(&'static str, String)> {
+        std::mem::take(&mut *self.0.lock().unwrap())
+    }
+
+    /// The requests under any app's `leases/`: a key or a listing's prefix
+    /// with that folder.
+    fn under_leases(seen: &[(&'static str, String)]) -> Vec<String> {
+        seen.iter()
+            .filter(|(_, k)| k.split('/').any(|segment| segment == "leases"))
+            .map(|(m, k)| format!("{m} {k}"))
+            .collect()
+    }
+
+    /// The requests for the generation floor, and the listings of the
+    /// app's state as a whole (the emptiness check), as `METHOD what`.
+    fn floor_requests(seen: &[(&'static str, String)]) -> Vec<String> {
+        let mut out: Vec<String> = seen
+            .iter()
+            .filter_map(|(m, k)| {
+                if k.ends_with("/generation-floor") {
+                    Some(format!("{m} generation-floor"))
+                } else if k.starts_with("state/") && k.split('/').count() == 3 {
+                    Some(format!("{m} state"))
                 } else {
-                    "upgrade-floor"
-                };
-                format!("{method} {family}")
+                    None
+                }
             })
             .collect();
         out.sort();
@@ -67,21 +76,19 @@ impl Counted {
 struct Counting {
     inner: Arc<dyn ObjectStore>,
     log: Arc<Counted>,
-    /// Listings under `control/` fail while set.
-    fail_control_lists: Arc<AtomicBool>,
-}
-
-impl Counting {
-    fn control_listing_fails(&self, prefix: Option<&StorePath>) -> bool {
-        self.fail_control_lists.load(Ordering::SeqCst)
-            && prefix.is_some_and(|p| p.as_ref().starts_with("control"))
-    }
+    /// GETs of a generation floor answered "not found" while above 0: a
+    /// read that lags another node's create.
+    hide_floor: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl std::fmt::Display for Counting {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "Counting({})", self.inner)
     }
+}
+
+fn prefix_of(prefix: Option<&StorePath>) -> String {
+    prefix.map_or_else(String::new, |p| p.as_ref().to_owned())
 }
 
 #[async_trait::async_trait]
@@ -101,6 +108,7 @@ impl ObjectStore for Counting {
         location: &StorePath,
         opts: PutMultipartOptions,
     ) -> object_store::Result<Box<dyn MultipartUpload>> {
+        self.log.note("MULTIPART", location.as_ref());
         self.inner.put_multipart_opts(location, opts).await
     }
 
@@ -109,8 +117,22 @@ impl ObjectStore for Counting {
         location: &StorePath,
         options: GetOptions,
     ) -> object_store::Result<GetResult> {
-        if !options.head {
-            self.log.note("GET", location.as_ref());
+        let method = if options.head { "HEAD" } else { "GET" };
+        self.log.note(method, location.as_ref());
+        let hidden = location.as_ref().ends_with("/generation-floor")
+            && self
+                .hide_floor
+                .try_update(
+                    std::sync::atomic::Ordering::SeqCst,
+                    std::sync::atomic::Ordering::SeqCst,
+                    |n| n.checked_sub(1),
+                )
+                .is_ok();
+        if hidden {
+            return Err(object_store::Error::NotFound {
+                path: location.to_string(),
+                source: "hidden".into(),
+            });
         }
         self.inner.get_opts(location, options).await
     }
@@ -120,6 +142,7 @@ impl ObjectStore for Counting {
         location: &StorePath,
         ranges: &[Range<u64>],
     ) -> object_store::Result<Vec<bytes::Bytes>> {
+        self.log.note("RANGES", location.as_ref());
         self.inner.get_ranges(location, ranges).await
     }
 
@@ -127,21 +150,20 @@ impl ObjectStore for Counting {
         &self,
         locations: BoxStream<'static, object_store::Result<StorePath>>,
     ) -> BoxStream<'static, object_store::Result<StorePath>> {
-        self.inner.delete_stream(locations)
+        let log = Arc::clone(&self.log);
+        self.inner
+            .delete_stream(Box::pin(locations.inspect(move |l| {
+                if let Ok(l) = l {
+                    log.note("DELETE", l.as_ref());
+                }
+            })))
     }
 
     fn list(
         &self,
         prefix: Option<&StorePath>,
     ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
-        if self.control_listing_fails(prefix) {
-            return Box::pin(futures_util::stream::once(async {
-                Err(object_store::Error::Generic {
-                    store: "counting",
-                    source: "control listing failed".into(),
-                })
-            }));
-        }
+        self.log.note("LIST", &prefix_of(prefix));
         self.inner.list(prefix)
     }
 
@@ -150,6 +172,7 @@ impl ObjectStore for Counting {
         prefix: Option<&StorePath>,
         offset: &StorePath,
     ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        self.log.note("LIST", &prefix_of(prefix));
         self.inner.list_with_offset(prefix, offset)
     }
 
@@ -157,12 +180,7 @@ impl ObjectStore for Counting {
         &self,
         prefix: Option<&StorePath>,
     ) -> object_store::Result<ListResult> {
-        if self.control_listing_fails(prefix) {
-            return Err(object_store::Error::Generic {
-                store: "counting",
-                source: "control listing failed".into(),
-            });
-        }
+        self.log.note("LIST", &prefix_of(prefix));
         self.inner.list_with_delimiter(prefix).await
     }
 
@@ -172,6 +190,8 @@ impl ObjectStore for Counting {
         to: &StorePath,
         options: CopyOptions,
     ) -> object_store::Result<()> {
+        self.log.note("COPY", from.as_ref());
+        self.log.note("COPY", to.as_ref());
         self.inner.copy_opts(from, to, options).await
     }
 
@@ -181,6 +201,8 @@ impl ObjectStore for Counting {
         to: &StorePath,
         options: RenameOptions,
     ) -> object_store::Result<()> {
+        self.log.note("RENAME", from.as_ref());
+        self.log.note("RENAME", to.as_ref());
         self.inner.rename_opts(from, to, options).await
     }
 }
@@ -193,7 +215,11 @@ impl wasmkeep_cluster::lease::Clock for Now {
     }
 }
 
-const NINE: Minor = Minor { major: 0, minor: 9 };
+const TEN: Minor = Minor {
+    major: 0,
+    minor: 10,
+};
+const ELEVEN: &str = "0.11.0";
 
 async fn body(store: &Arc<dyn ObjectStore>, key: &str) -> Option<String> {
     match store.get(&StorePath::from(key)).await {
@@ -211,92 +237,183 @@ fn generation_floor_key() -> String {
     gf::key(&StateRoot::new("", "default", "default"))
 }
 
-/// ADR 0045, sections 2 and 5, on one node of 0.10 that serves through the
-/// finalize and the cleanup:
-///
-/// - before the finalize it writes exactly what 0.9 does (the marker, from
-///   the keys), reading the upgrade floor once more per first acquisition;
-/// - after it, no marker and no read of the upgrade floor again: the
-///   marker's GET and the generation floor's;
-/// - a restore's marker that is the only carrier of a seed is moved into
-///   the generation floor by the cleanup, and the actor's first record
-///   starts above it with the marker gone;
-/// - after the cleanup, the generation floor's GET alone.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_node_serving_through_the_finalize_stops_writing_markers() {
-    let shared: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+fn counting(shared: &Arc<dyn ObjectStore>) -> (Arc<dyn ObjectStore>, Arc<Counted>) {
     let log = Arc::new(Counted::default());
-    let counting: Arc<dyn ObjectStore> = Arc::new(Counting {
-        inner: Arc::clone(&shared),
+    let store: Arc<dyn ObjectStore> = Arc::new(Counting {
+        inner: Arc::clone(shared),
         log: Arc::clone(&log),
-        fail_control_lists: Arc::default(),
+        hide_floor: Arc::default(),
     });
-    // The app as an upgrade to 0.9 left it.
-    shared
-        .put(
-            &"formats/default/default/floor".into(),
-            floor::encode(NINE).into(),
-        )
-        .await
-        .unwrap();
-    let dir = tempfile::tempdir().unwrap();
-    let a = node_configured(
-        "a",
-        dir.path(),
-        &counting,
+    (store, log)
+}
+
+async fn node_of(id: &str, dir: &Path, store: &Arc<dyn ObjectStore>, version: &str) -> Node {
+    let version = version.to_owned();
+    node_configured(
+        id,
+        dir,
+        store,
         Duration::from_secs(30),
         &["t"],
         test_actor_wasm(),
         Duration::from_secs(30),
         "",
-        |config| config.cluster.as_mut().unwrap().version = Some("0.10.0".into()),
-    )
-    .await;
-    a.service.node_id_checked().await.unwrap();
-    settle().await;
-    log.take();
-
-    // Before the finalize: as 0.9, plus one read of the upgrade floor.
-    let r = send(a.addr, "POST", "/actor/t/before/durable", "").await;
-    assert_eq!(r.status, 200, "{}", r.body);
-    assert_eq!(
-        log.take(),
-        ["GET leases", "GET upgrade-floor", "PUT leases"],
-        "an actor created before the finalize"
-    );
-    assert_eq!(
-        body(&shared, &marker_key("before")).await.as_deref(),
-        Some("wasmkeep-lease 2\n0\n"),
-        "byte for byte 0.9's marker"
-    );
-    assert_eq!(body(&shared, &generation_floor_key()).await, None);
-
-    // The finalize, while the node serves.
-    floor::raise(
-        &ObjectStoreBucket::new(Arc::clone(&shared), ""),
-        "formats/default/default/floor",
-        gf::SINCE,
+        |config| config.cluster.as_mut().unwrap().version = Some(version),
     )
     .await
-    .unwrap();
-    let r = send(a.addr, "POST", "/actor/t/after/durable", "").await;
-    assert_eq!(r.status, 200, "{}", r.body);
+}
+
+/// The exit criterion: a node of 0.11 sends no request under `leases/`,
+/// counted over every request it makes, through its start on a fresh app,
+/// first acquisitions, a takeover by a second node, an actor's durable
+/// delete and its recreate, an announcement in `control/changed`, and a
+/// restart. A marker left under `leases/` after `markers none` is neither
+/// read nor removed. The generation floor is created once, at the first
+/// start (the app held nothing: one listing of its state, sent only while
+/// the floor is absent), and each first acquisition reads it once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_of_0_11_sends_no_request_under_leases() {
+    let shared: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let (store_a, log_a) = counting(&shared);
+    let (store_b, log_b) = counting(&shared);
+    let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let a = node_of("a", da.path(), &store_a, ELEVEN).await;
+    a.service.node_id_checked().await.unwrap();
+    settle().await;
+    let start = log_a.take();
     assert_eq!(
-        log.take(),
-        ["GET generation-floor", "GET leases", "GET upgrade-floor"],
-        "the first creation after the finalize reads both floors once"
+        Counted::floor_requests(&start),
+        ["GET generation-floor", "LIST state", "LIST state"],
+        "the app holds nothing: no floor written at start (one listing of the state is the \
+         upgrade floor's birth check, the other this one)"
     );
-    assert_eq!(body(&shared, &marker_key("after")).await, None, "no marker");
-    let r = send(a.addr, "POST", "/actor/t/later/durable", "").await;
-    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(body(&shared, &generation_floor_key()).await, None);
+    let mut all = start;
+
+    // The first acquisition gives the app its floor, once, with the
+    // node's lease valid: the floor's GET, the state's listing (one key at
+    // most, not under `leases/`), the create. Then the floor's GET alone.
+    for (name, want) in [
+        (
+            "x",
+            &["GET generation-floor", "LIST state", "PUT generation-floor"][..],
+        ),
+        ("y", &["GET generation-floor"][..]),
+    ] {
+        let r = send(a.addr, "POST", &format!("/actor/t/{name}/durable"), "").await;
+        assert_eq!(r.status, 200, "{}", r.body);
+        let seen = log_a.take();
+        assert_eq!(
+            Counted::floor_requests(&seen),
+            want,
+            "{name}'s first acquisition"
+        );
+        all.extend(seen);
+    }
     assert_eq!(
-        log.take(),
-        ["GET generation-floor", "GET leases"],
-        "the upgrade floor is not read again"
+        body(&shared, &generation_floor_key()).await.as_deref(),
+        Some("wasmkeep-generation-floor 1\n0\nmarkers none\n")
     );
 
-    // A marker left by a restore (no history, no record): the only
-    // carrier of its actor's seed. The cleanup folds it, then deletes it.
+    // A leftover marker (written before `none` by an acquisition that read
+    // the upgrade floor just before a finalize): readers ignore it.
+    shared
+        .put(
+            &StorePath::from(marker_key("x")),
+            b"wasmkeep-lease 2\n0\n".to_vec().into(),
+        )
+        .await
+        .unwrap();
+
+    // A second node: the floor exists, so no listing of the state.
+    let b = node_of("b", db.path(), &store_b, ELEVEN).await;
+    b.service.node_id_checked().await.unwrap();
+    settle().await;
+    let seen = log_b.take();
+    assert_eq!(Counted::floor_requests(&seen), ["GET generation-floor"]);
+    all.extend(seen);
+
+    // An announcement (a drain's, say): nothing read for the floor.
+    let bucket = ObjectStoreBucket::new(Arc::clone(&shared), "");
+    wasmkeep_cluster::control::announce(&bucket, "a drain, say")
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    for log in [&log_a, &log_b] {
+        let seen = log.take();
+        assert!(Counted::floor_requests(&seen).is_empty(), "{seen:?}");
+        all.extend(seen);
+    }
+
+    // The durable delete of y, then y again: a record exists, so no seed.
+    let r = send(a.addr, "POST", "/actor/t/y/delete-durable", "").await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let r = send(a.addr, "POST", "/actor/t/y/durable", "").await;
+    assert_eq!(r.status, 200, "{}", r.body);
+
+    // A takes over: a stops, b acquires its actors from their records.
+    stop_listening(a).await;
+    all.extend(log_a.take());
+    let started = std::time::Instant::now();
+    loop {
+        let r = poll_get(b.addr, "/actor/t/x/durable").await;
+        if r.status == 200 {
+            break;
+        }
+        assert!(started.elapsed() < Duration::from_secs(10), "{}", r.body);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    // A restart of a on its data directory.
+    let a = node_of("a", da.path(), &store_a, ELEVEN).await;
+    a.service.node_id_checked().await.unwrap();
+    settle().await;
+    let r = send(a.addr, "POST", "/actor/t/z/durable", "").await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    all.extend(log_a.take());
+    all.extend(log_b.take());
+
+    assert!(all.len() > 50, "the log holds every request: {}", all.len());
+    assert_eq!(
+        Counted::under_leases(&all),
+        Vec::<String>::new(),
+        "no request under leases/ out of {}",
+        all.len()
+    );
+    assert_eq!(
+        body(&shared, &marker_key("x")).await.as_deref(),
+        Some("wasmkeep-lease 2\n0\n"),
+        "the leftover marker is left as it was"
+    );
+    assert_eq!(body(&shared, &marker_key("y")).await, None);
+}
+
+/// ADR 0045, section 6, as built: a node of 0.11 refuses at start an app
+/// whose generation floor does not say `markers none` (absent, with state;
+/// or `markers kept`), names `wasmkeep cluster markers clean`, writes no
+/// lease and cleans nothing. Once the cleanup (run with the app's nodes of
+/// 0.10 live, or none) folds the only carrier of a seed and writes `none`,
+/// the node starts, and the actor's first record goes above the removed
+/// marker's number.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_of_0_11_refuses_an_app_whose_markers_are_not_cleaned() {
+    let shared: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    // An app finalized at 0.10 that ran: a record, and a restore's marker
+    // (no history, no record) that is the only carrier of its seed.
+    shared
+        .put(
+            &"formats/default/default/floor".into(),
+            floor::encode(TEN).into(),
+        )
+        .await
+        .unwrap();
+    shared
+        .put(
+            &StorePath::from(test_key(Family::Owners, "t/ran")),
+            b"wasmkeep-owner 1\n- -\n3\n".to_vec().into(),
+        )
+        .await
+        .unwrap();
     shared
         .put(
             &StorePath::from(marker_key("restored")),
@@ -304,14 +421,49 @@ async fn a_node_serving_through_the_finalize_stops_writing_markers() {
         )
         .await
         .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    for kept in [false, true] {
+        if kept {
+            gf::raise(
+                &ObjectStoreBucket::new(Arc::clone(&shared), ""),
+                &generation_floor_key(),
+                GenerationFloor {
+                    generation: 7,
+                    markers: Markers::Kept,
+                },
+            )
+            .await
+            .unwrap();
+        }
+        let a = node_of("a", dir.path(), &shared, ELEVEN).await;
+        let why = a.service.node_id_checked().await.unwrap_err();
+        assert!(
+            why.contains("does not say `markers none`")
+                && why.contains("wasmkeep cluster markers clean")
+                && why.contains("--app default/default")
+                && why.contains("Nothing was cleaned"),
+            "{why}"
+        );
+        assert!(
+            matches!(
+                shared.head(&"nodes/a".into()).await,
+                Err(object_store::Error::NotFound { .. })
+            ),
+            "no lease written"
+        );
+        assert!(
+            body(&shared, &marker_key("restored")).await.is_some(),
+            "nothing cleaned at start"
+        );
+        drop(a);
+    }
+
+    // The cleanup: the marker is folded into the floor, then deleted.
     let bucket = ObjectStoreBucket::new(Arc::clone(&shared), "");
     let root = StateRoot::new("", "default", "default");
-    let clock = Now;
-    let plan = gf::plan_clean(&bucket, &root, &clock, &LeaseConfig::default_safe())
+    let plan = gf::plan_clean(&bucket, &root, &Now, &LeaseConfig::default_safe())
         .await
         .unwrap();
-    // `before`'s marker is carried by its record; `restored`'s is folded.
-    assert_eq!(plan.counts(), (1, 1));
     let done = gf::clean(&bucket, &root, &plan).await.unwrap();
     assert_eq!(
         done.floor,
@@ -320,174 +472,75 @@ async fn a_node_serving_through_the_finalize_stops_writing_markers() {
             markers: Markers::None
         }
     );
-    assert_eq!(body(&shared, &marker_key("restored")).await, None);
-    assert_eq!(body(&shared, &marker_key("before")).await, None);
-    log.take();
-
-    // The first creation after the cleanup learns `markers none`; the
-    // actor starts above the removed marker's number.
+    let a = node_of("a", dir.path(), &shared, ELEVEN).await;
+    a.service.node_id_checked().await.unwrap();
+    settle().await;
     let r = send(a.addr, "POST", "/actor/t/restored/durable", "").await;
     assert_eq!(r.status, 200, "{}", r.body);
-    assert_eq!(log.take(), ["GET generation-floor", "GET leases"]);
-    let (_, generation) = owner_record(&shared, "restored").await.unwrap();
-    assert_eq!(generation, 42, "above the removed marker's 41");
-    // From then on the generation floor's GET alone.
-    let r = send(a.addr, "POST", "/actor/t/last/durable", "").await;
-    assert_eq!(r.status, 200, "{}", r.body);
-    assert_eq!(log.take(), ["GET generation-floor"]);
-    let (_, generation) = owner_record(&shared, "last").await.unwrap();
-    assert_eq!(generation, 42, "every first record after a restore floor");
-}
-
-/// ADR 0045, section 4, issue #359: the end of `cluster markers clean` is
-/// announced in `control/changed`, and a node of a finalized app that has
-/// not read `markers none` reads the generation floor at that change, so
-/// its very next creation skips the marker's read. Before, the first
-/// creations after the clean on each node still read markers (all not
-/// found) until one of them read the floor.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_node_learns_the_end_of_the_marker_clean_when_it_is_announced() {
-    let shared: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-    let log = Arc::new(Counted::default());
-    let counting: Arc<dyn ObjectStore> = Arc::new(Counting {
-        inner: Arc::clone(&shared),
-        log: Arc::clone(&log),
-        fail_control_lists: Arc::default(),
-    });
-    // A finalized app.
-    shared
-        .put(
-            &"formats/default/default/floor".into(),
-            floor::encode(gf::SINCE).into(),
-        )
-        .await
-        .unwrap();
-    let dir = tempfile::tempdir().unwrap();
-    let a = node_configured(
-        "a",
-        dir.path(),
-        &counting,
-        Duration::from_secs(30),
-        &["t"],
-        test_actor_wasm(),
-        Duration::from_secs(30),
-        "",
-        |config| config.cluster.as_mut().unwrap().version = Some("0.10.0".into()),
-    )
-    .await;
-    a.service.node_id_checked().await.unwrap();
-    settle().await;
-    let r = send(a.addr, "POST", "/actor/t/first/durable", "").await;
-    assert_eq!(r.status, 200, "{}", r.body);
-    log.take();
-
-    // The clean, with nodes live: nothing to delete, so `markers none`.
-    let bucket = ObjectStoreBucket::new(Arc::clone(&shared), "");
-    let root = StateRoot::new("", "default", "default");
-    let plan = gf::plan_clean(&bucket, &root, &Now, &LeaseConfig::default_safe())
-        .await
-        .unwrap();
-    let done = gf::clean(&bucket, &root, &plan).await.unwrap();
-    assert_eq!(done.floor.markers, Markers::None);
-    // As the command does once it wrote `markers none`.
-    wasmkeep_cluster::control::announce(&bucket, "markers clean 1")
-        .await
-        .unwrap();
-    // The node reads the generation floor at the change: within a few
-    // heartbeat periods (one read of `control/changed` each).
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    loop {
-        let seen = log.take();
-        if seen.iter().any(|r| r == "GET generation-floor") {
-            assert_eq!(seen, ["GET generation-floor"], "the floor alone");
-            break;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the node never read the generation floor after the announcement"
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-
-    // The next creation already skips the marker's read.
-    let r = send(a.addr, "POST", "/actor/t/next/durable", "").await;
-    assert_eq!(r.status, 200, "{}", r.body);
-    assert_eq!(log.take(), ["GET generation-floor"]);
-}
-
-/// ADR 0045, section 4 (review of #359): one announcement costs a node one
-/// read of the generation floor at most, though its listings of
-/// `control/` keep failing and are retried every period, and the floor it
-/// reads still says `markers kept` (a finalized app never cleaned).
-#[tokio::test(flavor = "multi_thread")]
-async fn one_announcement_reads_the_generation_floor_once_while_listings_fail() {
-    let shared: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-    let log = Arc::new(Counted::default());
-    let fail_control_lists = Arc::new(AtomicBool::new(false));
-    let counting: Arc<dyn ObjectStore> = Arc::new(Counting {
-        inner: Arc::clone(&shared),
-        log: Arc::clone(&log),
-        fail_control_lists: Arc::clone(&fail_control_lists),
-    });
-    // A finalized app whose markers were never cleaned.
-    shared
-        .put(
-            &"formats/default/default/floor".into(),
-            floor::encode(gf::SINCE).into(),
-        )
-        .await
-        .unwrap();
-    let dir = tempfile::tempdir().unwrap();
-    let a = node_configured(
-        "a",
-        dir.path(),
-        &counting,
-        Duration::from_secs(30),
-        &["t"],
-        test_actor_wasm(),
-        Duration::from_secs(30),
-        "",
-        |config| config.cluster.as_mut().unwrap().version = Some("0.10.0".into()),
-    )
-    .await;
-    a.service.node_id_checked().await.unwrap();
-    settle().await;
-    // A creation: the node knows the floor at 0.10, and `markers kept`.
-    let r = send(a.addr, "POST", "/actor/t/first/durable", "").await;
-    assert_eq!(r.status, 200, "{}", r.body);
-    log.take();
-
-    fail_control_lists.store(true, Ordering::SeqCst);
-    let bucket = ObjectStoreBucket::new(Arc::clone(&shared), "");
-    wasmkeep_cluster::control::announce(&bucket, "a drain, say")
-        .await
-        .unwrap();
-    // Twenty heartbeat periods: twenty failed listings, each retried.
-    tokio::time::sleep(Duration::from_secs(2)).await;
     assert_eq!(
-        log.take(),
-        ["GET generation-floor"],
-        "one read for one announcement, not one per failed listing"
+        owner_record(&shared, "restored").await.unwrap().1,
+        42,
+        "above the removed marker's 41"
     );
-    fail_control_lists.store(false, Ordering::SeqCst);
-    // A second announcement is a second read.
-    wasmkeep_cluster::control::announce(&bucket, "an undrain")
-        .await
-        .unwrap();
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    assert_eq!(log.take(), ["GET generation-floor"]);
 }
 
-/// ADR 0045, section 1: an unreadable generation floor fails the first
-/// acquisition that needs it, and nothing is written; once rewritten, the
-/// actor is acquired.
+/// Below the upgrade floor 0.10 the generation floor cannot be written
+/// (its gate): a node starts on an app that holds nothing (its files
+/// left out), and each first acquisition fails, writing nothing, until
+/// the upgrade to 0.10 is finalized; then the floor is created and the
+/// actor acquired.
 #[tokio::test(flavor = "multi_thread")]
-async fn an_unreadable_generation_floor_fails_a_first_acquisition() {
+async fn below_the_floor_0_10_an_empty_app_gets_no_floor_until_the_finalize() {
     let shared: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     shared
         .put(
             &"formats/default/default/floor".into(),
-            floor::encode(gf::SINCE).into(),
+            floor::encode(Minor { major: 0, minor: 9 }).into(),
+        )
+        .await
+        .unwrap();
+    // A front's file: not state a marker accompanies.
+    shared
+        .put(
+            &"state/default/default/blobs/f/x".into(),
+            b"file".to_vec().into(),
+        )
+        .await
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let a = node_of("a", dir.path(), &shared, ELEVEN).await;
+    a.service.node_id_checked().await.unwrap();
+    settle().await;
+    let r = send(a.addr, "POST", "/actor/t/x/durable", "").await;
+    assert_ne!(r.status, 200, "{}", r.body);
+    assert_eq!(body(&shared, &generation_floor_key()).await, None);
+    assert_eq!(owner_record(&shared, "x").await, None);
+    floor::raise(
+        &ObjectStoreBucket::new(Arc::clone(&shared), ""),
+        "formats/default/default/floor",
+        TEN,
+    )
+    .await
+    .unwrap();
+    let r = send(a.addr, "POST", "/actor/t/x/durable", "").await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(
+        body(&shared, &generation_floor_key()).await.as_deref(),
+        Some("wasmkeep-generation-floor 1\n0\nmarkers none\n")
+    );
+}
+
+/// ADR 0045, section 1: an unreadable generation floor refuses a node at
+/// start, naming the key, whatever version it reports, and writes
+/// nothing; once the floor is rewritten, a node starts and acquires above
+/// it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unreadable_generation_floor_refuses_a_node_whatever_it_reports() {
+    let shared: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    shared
+        .put(
+            &"formats/default/default/floor".into(),
+            floor::encode(TEN).into(),
         )
         .await
         .unwrap();
@@ -498,38 +551,185 @@ async fn an_unreadable_generation_floor_fails_a_first_acquisition() {
         )
         .await
         .unwrap();
-    let dir = tempfile::tempdir().unwrap();
-    let a = node_configured(
-        "a",
-        dir.path(),
-        &shared,
-        Duration::from_secs(30),
-        &["t"],
-        test_actor_wasm(),
-        Duration::from_secs(30),
-        "",
-        |config| config.cluster.as_mut().unwrap().version = Some("0.10.0".into()),
-    )
-    .await;
-    a.service.node_id_checked().await.unwrap();
-    settle().await;
-    let r = send(a.addr, "POST", "/actor/t/x/durable", "").await;
-    assert_ne!(r.status, 200, "{}", r.body);
-    assert_eq!(owner_record(&shared, "x").await, None);
-    assert_eq!(body(&shared, &marker_key("x")).await, None);
+    let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+    for (dir, version) in dirs.iter().zip([ELEVEN, "0.10.0"]) {
+        let refused = node_of("n", dir.path(), &shared, version).await;
+        let why = refused.service.node_id_checked().await.unwrap_err();
+        assert!(
+            why.contains(&generation_floor_key()) && why.contains("unreadable"),
+            "{version}: {why}"
+        );
+        drop(refused);
+    }
     shared
         .put(
             &StorePath::from(generation_floor_key()),
             GenerationFloor {
                 generation: 5,
-                markers: Markers::Kept,
+                markers: Markers::None,
             }
             .encode()
             .into(),
         )
         .await
         .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let a = node_of("a", dir.path(), &shared, "0.10.0").await;
+    a.service.node_id_checked().await.unwrap();
+    settle().await;
     let r = send(a.addr, "POST", "/actor/t/x/durable", "").await;
     assert_eq!(r.status, 200, "{}", r.body);
     assert_eq!(owner_record(&shared, "x").await.unwrap().1, 6);
+    assert_eq!(body(&shared, &marker_key("x")).await, None);
+}
+
+/// Review of the 0.11 path, M2: an app whose whole-app restore is under
+/// way (`restoring`), below or at the upgrade floor 0.10 with nothing
+/// under its state (the restore cleared it): a starting node gives it no
+/// generation floor, at start or later, so the markers the restore may
+/// write are never shadowed by `markers none`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_gives_an_app_being_restored_no_generation_floor() {
+    let shared: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    shared
+        .put(
+            &"formats/default/default/floor".into(),
+            floor::encode(TEN).into(),
+        )
+        .await
+        .unwrap();
+    shared
+        .put(
+            &"apps/default/default/restoring".into(),
+            b"fence".to_vec().into(),
+        )
+        .await
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let a = node_of("a", dir.path(), &shared, ELEVEN).await;
+    if let Err(why) = a.service.node_id_checked().await {
+        assert!(!why.contains("markers clean"), "{why}");
+    }
+    settle().await;
+    let r = send(a.addr, "POST", "/actor/t/x/durable", "").await;
+    assert_ne!(r.status, 200, "{}", r.body);
+    assert_eq!(body(&shared, &generation_floor_key()).await, None);
+    assert_eq!(owner_record(&shared, "x").await, None);
+}
+
+/// An app deployed and never served (its upgrade floor at 0.10, nothing
+/// under its state): two nodes of 0.11 starting at once both start, and
+/// their first acquisitions at once give it one floor, `markers none`.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_nodes_of_0_11_start_on_an_app_deployed_and_never_served() {
+    let shared: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    shared
+        .put(
+            &"formats/default/default/floor".into(),
+            floor::encode(TEN).into(),
+        )
+        .await
+        .unwrap();
+    let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (a, b) = tokio::join!(
+        node_of("a", da.path(), &shared, ELEVEN),
+        node_of("b", db.path(), &shared, ELEVEN)
+    );
+    let (ra, rb) = tokio::join!(a.service.node_id_checked(), b.service.node_id_checked());
+    ra.unwrap();
+    rb.unwrap();
+    settle().await;
+    let (r1, r2) = tokio::join!(
+        send(a.addr, "POST", "/actor/t/x/durable", ""),
+        send(b.addr, "POST", "/actor/t/y/durable", "")
+    );
+    assert_eq!(
+        (r1.status, r2.status),
+        (200, 200),
+        "{} {}",
+        r1.body,
+        r2.body
+    );
+    assert_eq!(
+        body(&shared, &generation_floor_key()).await.as_deref(),
+        Some("wasmkeep-generation-floor 1\n0\nmarkers none\n")
+    );
+}
+
+/// A deleted app that holds nothing (its tombstone, its upgrade floor
+/// left under `formats/`): a starting node writes nothing under its state,
+/// so `deploy --recreate` still finds the prefixes empty, and it is not
+/// told to clean markers.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_starting_into_a_deleted_app_writes_no_generation_floor() {
+    let shared: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    shared
+        .put(
+            &"formats/default/default/floor".into(),
+            floor::encode(TEN).into(),
+        )
+        .await
+        .unwrap();
+    shared
+        .put(
+            &"apps/default/default/deleted".into(),
+            b"wasmkeep-app-deleted 1\nby x\nat 1\nid 1\n"
+                .to_vec()
+                .into(),
+        )
+        .await
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let a = node_of("a", dir.path(), &shared, ELEVEN).await;
+    if let Err(why) = a.service.node_id_checked().await {
+        assert!(!why.contains("markers clean"), "{why}");
+    }
+    settle().await;
+    let state: Vec<_> = {
+        use futures_util::TryStreamExt as _;
+        shared
+            .list(Some(&StorePath::from("state/default/default")))
+            .try_collect()
+            .await
+            .unwrap()
+    };
+    assert!(state.is_empty(), "{state:?}");
+}
+
+/// Review of the 0.11 path: two first acquisitions at once on a fresh app.
+/// This node reads the floor absent (another node had not created it
+/// yet), then finds state under the app (that node's first record): it
+/// reads the floor once more and seeds from it, instead of refusing.
+#[tokio::test(flavor = "multi_thread")]
+async fn state_found_after_an_absent_floor_read_reads_the_floor_again() {
+    let shared: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let hide = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let store: Arc<dyn ObjectStore> = Arc::new(Counting {
+        inner: Arc::clone(&shared),
+        log: Arc::default(),
+        hide_floor: Arc::clone(&hide),
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let a = node_of("a", dir.path(), &store, ELEVEN).await;
+    a.service.node_id_checked().await.unwrap();
+    settle().await;
+    // The other node's work: the floor, and its first record.
+    markers_cleaned(&shared, "default", "default").await;
+    shared
+        .put(
+            &StorePath::from(test_key(Family::Owners, "t/theirs")),
+            b"wasmkeep-owner 1\n- -\n1\n".to_vec().into(),
+        )
+        .await
+        .unwrap();
+    // This node's first read of the floor lags the create.
+    hide.store(1, std::sync::atomic::Ordering::SeqCst);
+    let r = send(a.addr, "POST", "/actor/t/mine/durable", "").await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(
+        hide.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "the lag was met"
+    );
+    assert_eq!(owner_record(&shared, "mine").await.unwrap().1, 1);
 }

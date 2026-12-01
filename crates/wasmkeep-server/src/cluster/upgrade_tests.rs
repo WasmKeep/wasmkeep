@@ -213,6 +213,15 @@ async fn a_fresh_app_is_born_finalized_and_a_forgotten_one_is_not() {
             .unwrap();
     };
     put(&forgotten_state, "state/t/default/owners/room/lobby").await;
+    // Its markers cleaned (ADR 0045, as built in 0.11): a node of this
+    // version starts only on such an app when it holds state.
+    forgotten_state
+        .put(
+            &StorePath::from("state/t/default/generation-floor"),
+            wasmkeep_cluster::generation_floor::EMPTY.encode().into(),
+        )
+        .await
+        .unwrap();
     put(&deployed, "apps/t/default/current").await;
     lease_of(&registered, "gone", "t/default", "0.8.1", "released").await;
     // Another app's state, deploy and node change nothing for this one.
@@ -339,6 +348,14 @@ async fn a_stopped_cluster_is_not_started_over_a_minor_version() {
         .put(
             &StorePath::from("state/t/default/owners/room/lobby"),
             b"x".to_vec().into(),
+        )
+        .await
+        .unwrap();
+    // Its markers cleaned (ADR 0045, as built in 0.11).
+    forgotten
+        .put(
+            &StorePath::from("state/t/default/generation-floor"),
+            wasmkeep_cluster::generation_floor::EMPTY.encode().into(),
         )
         .await
         .unwrap();

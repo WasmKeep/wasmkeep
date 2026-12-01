@@ -1,7 +1,8 @@
 # 0045. The generation floor of a restored app
 
 - Status: accepted (2026-11-27), built: see
-  ["Built"](#built).
+  ["Built"](#built); section 6 built for 0.11, see
+  ["As built in 0.11"](#as-built-in-011-2026-11-30).
 - Milestone: `0.10.0` (see [Now](../../ROADMAP.md#now) in ROADMAP.md)
 - Follows: [ADR 0020](0020-one-lease-per-node.md) (ownership records
   under a node lease; section 6, the per-actor lease marker),
@@ -300,7 +301,9 @@ restore's fence check makes.
   tree has no writer once its floor is `0.10`. An app whose object does
   not say `markers none` is then refused at start, with the cleanup
   command in the message; `0.11`'s record decides the exact check, and
-  whether it runs the cleanup at start instead.
+  whether it runs the cleanup at start instead. Settled in
+  ["As built in 0.11"](#as-built-in-011-2026-11-30): it refuses, and
+  never cleans at start.
 
 ## Consequences
 
@@ -399,3 +402,113 @@ As decided, with these notes:
   and deleted.
 - **`genfloor`** is announced only by a node whose version is `0.10` or
   later.
+
+## As built in 0.11 (2026-11-30)
+
+Section 6, for `0.11`, against the `0.10` tree: once an app's floor is
+`0.10`, no `0.10` writer writes a marker, so the marker's read goes.
+
+- **Removed.** `mark_old_lease` (`node_lease.rs`), `read_marker` and
+  `mark_from_read` (`generation_floor.rs`), the `0.9` branch of
+  `seed_generation` (`lease_hold.rs`), and the node's read of the
+  `wasmkeep-lease 2` and `wasmkeep-lease 1` rows. What only served them
+  went too: the cached `markers none` and its `control/changed` hint
+  (section 4, `0.10.1`), the upgrade floor read again at a first
+  acquisition (section 2, steps 3 and 4) and the key helper of the
+  per-actor lease. A node sends no request under `leases/`; a test counts
+  every request two nodes send through a start, first acquisitions, a
+  takeover, a durable delete, an announcement and a restart.
+- **Not keyed on a version.** This code reads no marker, whatever version
+  a build reports (until the workspace version is raised, `0.10.1`; a
+  nightly, or a patch cut from this tree). So every rule below applies to
+  every build of it: none waits for a minor version.
+- **The seed.** The listing of the actor's keys and one GET of the
+  generation floor, never cached; the seed is the higher of the two, and
+  nothing else is written. It fails closed: a floor that does not say
+  `markers none`, or none with state under the app, gives no seed.
+- **The refusal at start.** After the upgrade floor and before the first
+  lease write, a node refuses an app whose generation floor does not say
+  `markers none` or is unreadable, and one with state and no floor: it is
+  never ready, and its message names `wasmkeep cluster markers clean`
+  (or, below the upgrade floor `0.10`, the finalize first). It never runs
+  the cleanup, which would write and delete under a fence it does not
+  hold, beside older nodes. State here leaves out the folders no marker
+  accompanies: a front's files (`blobs`, `blob-usage`) and the operator's
+  requests (`moves`, `deletes`, `restores`).
+- **An app that holds nothing.** A third writer of the object: a node, at
+  the first acquisition that needs it, when the object is absent, nothing
+  lives under the app's state (as above), the app has no tombstone and no
+  restore fence (`restoring`), and the object's gate is open (the upgrade
+  floor at `0.10`, every live node announcing `genfloor`; a gate that does
+  not answer is not closed, and the acquisition is retried). It creates
+  `0` with `markers none` by a plain conditional create, never a merge,
+  so a `kept` floor another writer left is never turned to `none`. Its
+  tombstone and fence are read again after the create: a tombstone that
+  appeared has the object deleted (no writer raises a deleted app's
+  floor); a restore fence leaves it, since a node stalled past its lease
+  may find the restore's floor there by then, which the restore raised
+  over it (an unconditional delete would lose the restore's
+  generation). State found after an absent read is checked once more
+  against the floor: another node may have created it and written its
+  first record in between. This runs once the node's lease is valid
+  and the app's fences are checked, not at start: a whole-app restore
+  refuses a live node of the app, and one already under way holds the
+  node's acquisitions, so none runs beside the create. At start (no lease
+  yet, invisible to a restore) a node only reads: the simulation shows a
+  create there reuses a generation beside a restore that chose markers,
+  fences read before and after included. Such an app starts at any
+  upgrade floor; below `0.10` its acquisitions fail, naming the finalize.
+  A birth check (ADR 0043, section 3) that gets no answer is tried again
+  without limit, as the other start reads, each try waiting twice as long
+  as the one before, up to 30 s.
+- **A restore that chose markers.** Below the upgrade floor `0.10` the
+  restore still writes markers, byte for byte as `0.9`. After writing
+  them it reads the generation floor, and raises one it finds to the
+  highest marker (it creates none), so a reader that ignores markers under
+  `none` still seeds above them.
+- **A restore into a new app.** A target with no registered node and no
+  upgrade floor record, or one below `0.10` (a deleted app's left under
+  `formats/`, its nodes forgotten), restored from a backup below `0.10`
+  (or with no floor), gets the floor a first deploy would create (this version's, or
+  the lowest live under the prefix), and then the generation floor instead
+  of markers. Without it the app could be started by no node: none
+  creates its generation floor below `0.10`, an offline `finalize` needs a
+  node, and `markers clean` needs the floor at `0.10`. A target with
+  registered nodes below `0.10` still gets markers; its nodes of this
+  version then name the finalize and the cleanup.
+- **The check before the upgrade.** `wasmkeep cluster upgrade status`
+  lists each app's markers, dormant apps included (every app with state
+  or a deploy folder, besides those with registered nodes): `cleaned`,
+  `empty`, `deleted`, `not cleaned` or `unreadable`, by the rule the node
+  applies. An app with nothing under its state and no upgrade floor record
+  is `empty` only with no registered node (its first node creates both).
+  It exits with 1 while one would be refused, whatever version the CLI
+  reports; run against the `0.10` cluster, it is the check before any node
+  moves.
+- **Kept.** `cluster markers clean`, `cluster verify` and the restore's
+  collection still read markers, and the restore below the upgrade floor
+  `0.10` still writes them; the `wasmkeep-lease 2` row stays `Frozen` for
+  that writer. The cleanup still announces its end in `control/changed`,
+  which `0.10` nodes read.
+- **Pre-node-lease binaries.** A binary from before `0.4` writing a
+  `wasmkeep-lease 1` lease after `markers none` is not detected at an
+  acquisition any more; the start guard still covers live heartbeats from
+  before node leases.
+- **The simulation.** The model (`sim/tests/support/generation_floor.rs`)
+  is on this path: nodes of `0.10` and `0.11`, two runs of the cleanup
+  each stopped at any step (between two deletes included) and started
+  over, a whole-app restore in place, step by step with its journal,
+  stopped once and resumed while a cleanup runs beside it, a finalize to
+  `0.10`, a restore that chose markers, and the empty-app window in its
+  five steps (the floor's read, the listing, the fence, the gate, the
+  create) and the fence read again, with a node that stalls past its
+  lease before that last read (its record then refused) while a restore
+  runs. Eight mutations are caught: the cleanup deleting, or writing
+  `markers none`, before it raises; a node that ignores `markers kept`; a
+  restore that forgets the floor it clears, one resumed without its
+  journal, one that skips a listed marker gone at its read; the empty-app
+  window run before the lease; and a node that deletes, on finding the
+  restore fence, a floor it no longer owns. Reading no
+  fence, and merging instead of creating, are not caught: the placement
+  at a first acquisition excludes the interleavings they would need. They
+  stay as defence in depth, and the model checks them harmless.

@@ -456,17 +456,8 @@ impl Cluster {
             tracing::debug!(error = %e, "reading control/changed failed");
         }
         let read = marker.as_ref().map(Option::as_deref).map_err(|_| ());
-        let announced = watch.announced(read);
         if watch.should_list(read) && self.refresh_control().await {
             watch.listed(marker.ok());
-        }
-        // `cluster markers clean` announces its end (ADR 0045, section 4):
-        // a node that has not read `markers none` reads the generation
-        // floor now, not at its next creations. Once per announcement,
-        // whether the listing it led to succeeded or is retried; never on
-        // the fallback listing.
-        if announced {
-            self.learn_markers_none().await;
         }
     }
 

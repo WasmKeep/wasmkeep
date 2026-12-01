@@ -65,14 +65,15 @@
 //! Ignoring the node's epoch rule is never caught here, and a test says
 //! why (`ignoring_the_epoch_is_never_caught_here`).
 //!
-//! The generation floor (ADR 0045) is a bounded interleaving model, not a
-//! seeded run (`support/generation_floor.rs`): first acquisitions on two
-//! nodes that serve through the finalize, racing `cluster markers clean`
-//! over a marker a restore before 0.10 left as the only carrier of a
-//! seed, and an actor's delete and recreate. No record reuses a
-//! generation the actor's history ever carried; the cleanup deleting
-//! before it raises, a node reading either floor before the marker, and a
-//! node keeping the upgrade floor it read at start are each caught.
+//! The generation floor (ADR 0045, as built in 0.11) is a bounded
+//! interleaving model, not a seeded run (`support/generation_floor.rs`):
+//! first acquisitions on a node of 0.10 and one of 0.11 (which reads no
+//! marker and starts only under `markers none`), racing two runs of
+//! `cluster markers clean` that may each stop at any step, over a marker a
+//! restore before 0.10 left as the only carrier of a seed, and an actor's
+//! delete and recreate. No record reuses a generation the actor's history
+//! ever carried; the cleanup deleting or writing `markers none` before it
+//! raises, and a node of 0.11 ignoring `markers kept`, are each caught.
 //!
 //! `RUSTFLAGS="--cfg madsim" cargo test -p wasmkeep-sim --target-dir target/madsim`
 
@@ -2739,50 +2740,60 @@ fn a_body_dated_ahead_is_unpinned_and_taken_over_within_a_bound() {
 #[path = "support/generation_floor.rs"]
 mod generation_floor_model;
 
-/// After a restore before 0.10: actor 0's history carried 5, the restore
-/// copied a plan at 3 and left a marker at 6, its only carrier; actor 1 is
-/// new. Two nodes of 0.10 serve through the finalize, and a cleanup runs
-/// once the floor is 0.10.
+/// An app finalized at 0.10 after a restore before 0.10: actor 0's
+/// history carried 5, the restore copied a plan at 3 and left a marker at
+/// 6, its only carrier; actor 1 is new. A node of 0.10 serves on, a node of
+/// 0.11 starts once the floor says `markers none`, and two runs of the
+/// cleanup race their first acquisitions, each free to stop at any step
+/// (between two deletes included) and the next to start over.
 fn leftover_marker() -> generation_floor_model::Start {
-    use generation_floor_model::{Start, Task};
+    use generation_floor_model::{Start, Task, Version};
     Start {
-        finalized: false,
+        upgrade10: true,
         floor: (0, false),
-        actors: vec![(Some(6), None, 3, 5, 3), (None, None, 0, 0, 0)],
+        actors: vec![(Some(6), None, 3, 5, 3), (Some(0), None, 0, 0, 0)],
         nodes: vec![
-            vec![Task::Acquire(0), Task::Delete(0), Task::Acquire(0)],
-            vec![Task::Acquire(0), Task::Acquire(1)],
+            (
+                Version::V10,
+                vec![Task::Acquire(0), Task::Delete(0), Task::Acquire(0)],
+            ),
+            (Version::V11, vec![Task::Acquire(0), Task::Acquire(1)]),
         ],
+        cleans: 2,
         restores: 0,
-        clean: true,
+        crashes: 0,
     }
 }
 
-/// ADR 0045, section 2: across every interleaving of the finalize, the
-/// cleanup and first acquisitions, no ownership record reuses a
-/// generation; the runs reach a first record seeded from the generation
-/// floor alone, a folded marker, and a recreated actor.
+/// ADR 0045 as built in 0.11: across every interleaving of the cleanup
+/// (stopped and run again) and first acquisitions on nodes of 0.10 and
+/// 0.11, no ownership record reuses a generation; the runs reach records
+/// written by 0.11 seeded from the floor alone, a folded marker, a
+/// recreated actor, a run stopped between its deletes, a second run, and
+/// a first acquisition 0.11 refused before `markers none`.
 #[test]
-fn a_cleanup_racing_first_acquisitions_through_a_finalize_reuses_no_generation() {
+fn a_cleanup_racing_first_acquisitions_on_0_10_and_0_11_reuses_no_generation() {
     use generation_floor_model::{Mutation, explore};
     let reached =
         explore(&leftover_marker(), Mutation::None).unwrap_or_else(|reused| panic!("{reused:?}"));
-    assert!(reached.from_floor > 0, "{reached:?}");
-    assert!(reached.folded > 0, "{reached:?}");
-    assert!(reached.recreated > 0, "{reached:?}");
+    assert!(reached.by_v11 > 0 && reached.from_floor > 0, "{reached:?}");
+    assert!(reached.folded > 0 && reached.recreated > 0, "{reached:?}");
+    assert!(reached.interrupted_deletes > 0, "{reached:?}");
+    assert!(reached.cleans_done > 1, "{reached:?}");
     eprintln!("generation floor: {reached:?}");
 }
 
-/// Each order the cleanup's safety rests on, broken, reuses a generation
-/// on some interleaving.
+/// Each rule the 0.11 path rests on, broken, reuses a generation on some
+/// interleaving: the cleanup deleting before it raises, or writing
+/// `markers none` before it raises, and a node of 0.11 that starts and
+/// seeds whatever the floor says.
 #[test]
-fn each_broken_generation_floor_order_is_caught() {
+fn each_broken_generation_floor_rule_is_caught() {
     use generation_floor_model::{Mutation, explore};
     for mutation in [
         Mutation::DeleteBeforeRaise,
-        Mutation::UpgradeFloorFirst,
-        Mutation::GenerationFloorFirst,
-        Mutation::StartFloor,
+        Mutation::NoneBeforeRaise,
+        Mutation::IgnoreKept,
     ] {
         assert!(
             explore(&leftover_marker(), mutation).is_err(),

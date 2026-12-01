@@ -1,11 +1,13 @@
 //! The mixed-version check, `scripts/mixed-version.sh`, as an ignored test:
-//! three nodes of the previous published release (`OLD_VERSION`, v0.9.2 by
+//! three nodes of the previous published release (`OLD_VERSION`, v0.10.1 by
 //! default) moved one at a time to this checkout's binary, one moved back
 //! and up again; then, when this checkout is the next minor version, the
 //! gate of ADR 0043 (the format the new minor version brings, refused
 //! until `cluster upgrade finalize`), nodes of older releases started after
 //! it, tracing across versions, the old CLI on the finalized cluster, the
-//! skew check and the finalize with no live node. It downloads the
+//! skew check and the finalize with no live node; in both modes, the
+//! markers cleaned before the first node moves and an uncleaned app that a
+//! node of this checkout refuses (ADR 0045, section 6). It downloads the
 //! release (gh), starts moto and takes about a quarter of an hour, so
 //! it runs only when asked twice: with `--run-ignored only` and
 //! `WASMKEEP_MIXED_VERSION=1`.
