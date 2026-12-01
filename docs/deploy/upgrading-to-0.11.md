@@ -288,8 +288,10 @@ node and the CLI; the [changelog](../../CHANGELOG.md) lists no SDK change
 that an existing app waits on, unlike 0.10's room fix. Room apps built
 with the 0.10.x SDK keep working as they are.
 
-The aggregation trees are an opt-in library of the Rust SDK
-(`aggregate::Node` and `aggregate::Client`), a preview: reads are
+The aggregation trees are an opt-in library of the Rust and TypeScript
+SDKs (`aggregate::Node` and `aggregate::Client` in Rust,
+`aggregate.define` and `aggregate.Client` in TypeScript;
+`examples/ts-page-views` uses them), a preview: reads are
 eventual, plain adds keep the loss semantics of batched writes, and the
 workload on three nodes is not measured yet
 ([ADR 0047](../adr/0047-aggregation-trees-on-the-directory.md)). An app

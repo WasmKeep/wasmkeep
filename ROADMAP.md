@@ -17,8 +17,7 @@ the limits known at release are in the [changelog](CHANGELOG.md) and on
 its [upgrading page](docs/deploy/upgrading-to-0.9.md)). What `0.10.0`
 adds is described on its
 [upgrading page](docs/deploy/upgrading-to-0.10.md). The next release,
-`0.11.0`, is built except for the TypeScript aggregation port and the WASI 0.3
-design record ([Next](#next)); how to move to it is on its
+`0.11.0`, is built ([Next](#next)); how to move to it is on its
 [upgrading page](docs/deploy/upgrading-to-0.11.md).
 
 1. **Less left behind** (done): released node leases removed by the
@@ -57,35 +56,36 @@ first, and they change places if a user's need or a measurement says so.
      markers clean` on `0.10` first, and a check says which have not
      ([ADR 0045](docs/adr/0045-the-generation-floor-of-a-restored-app.md)).
    - Aggregation trees on the shared directory (M/L), in Rust and
-     TypeScript, as a preview until measured at scale. Built (preview):
-     the Rust SDK; open: the TypeScript port.
+     TypeScript, as a preview until measured at scale (built, preview;
+     [ADR 0047](docs/adr/0047-aggregation-trees-on-the-directory.md)).
    - A PostgreSQL target for the change feed (M, built), with the same
      ordering and resume contract
      ([ADR 0039](docs/adr/0039-the-change-feed.md)), and a guide to
      querying the feed's Parquet output from DuckDB.
-   - A design record for WASI 0.3: components built for it will run
-     beside those built for 0.2, which stays supported for all of 0.x.
-     Nothing changes for a component built today, and an actor still
-     handles one event at a time.
+   - A design record for WASI 0.3 (written,
+     [ADR 0048](docs/adr/0048-wasi-0-3-beside-0-2.md)): components built
+     for it will run beside those built for 0.2, which stays supported
+     for all of 0.x. Nothing changes for a component built today, and an
+     actor still handles one event at a time. Its readiness check failed
+     for `0.12.0`: Wasmtime's 0.3 support is still marked experimental.
    - Follow-ups on node leases and actor moves (built)
      ([#344](https://github.com/WasmKeep/wasmkeep/issues/344),
      [#342](https://github.com/WasmKeep/wasmkeep/issues/342)).
-2. `0.12.0`: **a WASI 0.3 world beside the 0.2 one, and sharding.**
+2. `0.12.0`: **a write held by a second node, and sharding.**
    - A write acknowledged once another node holds it (L), on the
      measurement made for `0.10.0`
      ([ADR 0046](docs/adr/0046-a-write-acknowledged-once-another-node-holds-it.md)):
      an app opts in per class, and `exec-durable` returns once a second
      node has the write on disk: an estimated 32 ms at p99 against the
      bucket's 731 ms in that measurement.
-   - Components built for WASI 0.3 run on the same nodes as those built
-     for 0.2 (L), Rust first, once Wasmtime's support for it is ready to
-     depend on. The other languages follow as their tools allow
-     ([tiers](docs/languages.md)).
    - Sharding with controlled resharding on the shared directory (L):
      an operator or the app starts each change; nothing reshards by
      itself.
    - One socket for several actors (M/L), with independent backpressure
-     and reconnect behavior for each channel, if the release has room.
+     and reconnect behavior for each channel.
+   - Components built for WASI 0.3 beside those built for 0.2 (L), Rust
+     first, only if ADR 0048's readiness check passes when the release
+     starts; otherwise in the first later release where it does.
    - At most two speed fixes, each with a before and an after on a row
      of the measured envelope.
 3. `0.13.0`: **the PostgreSQL connector, and more languages.**
