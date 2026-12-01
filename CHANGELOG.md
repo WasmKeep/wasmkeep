@@ -21,6 +21,12 @@ The text under a version's heading is its GitHub release text
   any node ([before the upgrade to 0.11](docs/cluster-operations.md#before-the-upgrade-to-011)).
   `--json` gains `markers`.
 
+- **Aggregation trees in the Rust SDK (preview).** `aggregate::Node` and
+  `aggregate::Client` provide growing directory-backed trees of counts and
+  signed sums, durable sealed batches, replay suppression, and three routing
+  choices. Reads are eventual; plain adds retain batched-write loss semantics.
+  The workload on three VPS is not measured yet ([ADR 0047](docs/adr/0047-aggregation-trees-on-the-directory.md)).
+
 - **Idle compaction recovers after a restart on nodes of 0.11 or later.**
   One node per app sweeps
   released ownership records every 30 minutes (with jitter), recovering
