@@ -3,8 +3,8 @@
 //! Retired in the server by [ADR 0020] (one lease per node,
 //! `crate::node_lease`). This module remains for the shared traits and types
 //! ([`Bucket`], [`Clock`], [`LeaseConfig`], [`Version`]), for decoding the
-//! old format ([`LeaseRecord`], read by the upgrade marker,
-//! `crate::node_lease::mark_old_lease`), and for tests. The per-actor lease
+//! old format ([`LeaseRecord`], read by `wasmkeep cluster markers clean`
+//! through `crate::generation_floor::plan_clean`), and for tests. The per-actor lease
 //! operations themselves ([`Leases`], hidden) live in `lease/legacy.rs`, for
 //! `madsim_lease`, the simulation of the retired protocol, and their tests.
 //!

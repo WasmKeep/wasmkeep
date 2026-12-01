@@ -2181,10 +2181,12 @@ impl FenceWatch {
     }
 }
 
-/// The header of the marker that replaces an actor's per-actor lease
+/// The header of the marker that replaced an actor's per-actor lease
 /// (`leases/<tenant>/<class>/<name>`) at its first acquisition under node
-/// leases (ADR 0020, section 6). Binaries from before cannot read it and
-/// never take it over.
+/// leases (ADR 0020, section 6), until 0.10. No node reads or writes it
+/// from 0.11 on: `wasmkeep cluster markers clean` folds and deletes those
+/// left (ADR 0045), and a whole-app restore below the upgrade floor 0.10
+/// still writes it.
 pub const MARKER_HEADER: &str = "wasmkeep-lease 2";
 
 /// A marker carrying `generation`, the seed of the actor's first record.
@@ -2200,26 +2202,6 @@ pub fn decode_marker(body: &[u8]) -> Option<u64> {
         return None;
     }
     lines.next()?.parse().ok()
-}
-
-/// Before an actor's first ownership record: reads its per-actor lease at
-/// `key` and gives the generation to seed the record from (the record goes
-/// at that + 1), at least `keys_generation` (the highest its keys carry).
-/// A lease still live by the old rules (`expires_at + grace` not passed on
-/// this clock), whatever node it names, this one included (an old record
-/// has no instance to tell this process from another), refuses: `Held`.
-/// Otherwise the lease is replaced by a marker carrying the seed (created
-/// if absent, `If-Match` if present), so an old binary never takes the
-/// actor; a marker already there (a crash between the two writes) is kept.
-pub async fn mark_old_lease<B: Bucket, C: Clock>(
-    bucket: &B,
-    clock: &C,
-    config: &LeaseConfig,
-    key: &str,
-    keys_generation: u64,
-) -> Result<u64, AcquireError> {
-    let read = crate::generation_floor::read_marker(bucket, key).await?;
-    crate::generation_floor::mark_from_read(bucket, clock, config, key, read, keys_generation).await
 }
 
 /// Where routing sends a request for an actor ([`Owners::route`]).
@@ -3504,68 +3486,6 @@ mod tests {
                 FenceCreate::by_client(1_000)
             )),
             Ok(OperatorFence::OldFormat)
-        );
-    }
-
-    /// ADR 0020, section 6: the first acquisition under node leases marks
-    /// the per-actor lease so an old binary refuses the actor, seeds from
-    /// it, and refuses an old lease still live, whatever node it names.
-    #[test]
-    fn an_old_lease_is_marked_or_refuses() {
-        use crate::lease::Leases;
-        use crate::lease::tests::{At, Mem, run};
-        use std::cell::Cell;
-        let mem = Mem::default();
-        let t = Cell::new(10_000);
-        let clock = At(&t);
-        let read = |key: &str| run((&mem).get(key)).unwrap().unwrap().0;
-
-        // Absent: a marker at the keys' generation.
-        assert_eq!(
-            run(mark_old_lease(&&mem, &clock, &cfg(), "leases/a", 4)),
-            Ok(4)
-        );
-        assert_eq!(decode_marker(&read("leases/a")), Some(4));
-        // Marked already: kept, the seed never below the keys.
-        assert_eq!(
-            run(mark_old_lease(&&mem, &clock, &cfg(), "leases/a", 2)),
-            Ok(4)
-        );
-        assert_eq!(
-            run(mark_old_lease(&&mem, &clock, &cfg(), "leases/a", 6)),
-            Ok(6)
-        );
-        assert_eq!(decode_marker(&read("leases/a")), Some(4));
-
-        // A live old lease, even this node's own id: refused, untouched.
-        let old = Leases::new(&mem, At(&t), "n1", cfg());
-        run(old.acquire("leases/b")).unwrap();
-        let before = read("leases/b");
-        assert_eq!(
-            run(mark_old_lease(&&mem, &clock, &cfg(), "leases/b", 0)),
-            Err(AcquireError::Held {
-                node: "n1".into(),
-                instance: String::new()
-            })
-        );
-        assert_eq!(read("leases/b"), before);
-        // Past its expiry plus grace: replaced by a marker above its
-        // generation (1) or the keys' (3).
-        t.set(10_000 + cfg().ttl_ms() + cfg().grace_ms() + 1);
-        assert_eq!(
-            run(mark_old_lease(&&mem, &clock, &cfg(), "leases/b", 3)),
-            Ok(3)
-        );
-        assert_eq!(decode_marker(&read("leases/b")), Some(3));
-        // An old binary reads the marker as corrupt and never takes it.
-        assert!(run(old.acquire("leases/b")).is_err());
-        assert!(run(old.acquire("leases/a")).is_err());
-
-        // Something else under the key: corrupt, nothing written.
-        run((&mem).create("leases/c", b"junk".to_vec())).unwrap();
-        assert_eq!(
-            run(mark_old_lease(&&mem, &clock, &cfg(), "leases/c", 0)),
-            Err(AcquireError::Corrupt)
         );
     }
 

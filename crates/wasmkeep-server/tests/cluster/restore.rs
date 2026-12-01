@@ -1548,6 +1548,9 @@ async fn restore_of_a_gated_deploy_goes_through_the_gate_and_carries_the_floor()
         8
     );
     assert_eq!(floor_of(&store).await, Some(floor::encode(NINE)));
+    // Below 0.10 no node gives the app its generation floor: as `markers
+    // clean` leaves an app (ADR 0045, as built in 0.11).
+    markers_cleaned(&store, "default", "shop").await;
     let source_dir = tempfile::tempdir().unwrap();
     let (node, follow) = app_node_following_as("source", source_dir.path(), &store, Some("0.9.0"))
         .await
@@ -1660,9 +1663,46 @@ async fn restore_of_a_gated_deploy_goes_through_the_gate_and_carries_the_floor()
     old_follow.abort();
     drop(old);
 
-    // A node of 0.9 serves the restored state.
+    // The restore below 0.10 wrote markers: a node of this tree refuses
+    // the app whatever it reports (ADR 0045, as built in 0.11), naming
+    // the finalize to 0.10, then the cleanup.
+    let refused_dir = tempfile::tempdir().unwrap();
+    let (refused, refused_follow) =
+        app_node_following_as("new", refused_dir.path(), &target, Some("0.9.0"))
+            .await
+            .unwrap();
+    let why = refused.service.node_id_checked().await.unwrap_err();
+    assert!(
+        why.contains("finish the upgrade to 0.10 first") && why.contains("markers clean"),
+        "{why}"
+    );
+    refused_follow.abort();
+    drop(refused);
+    // Finalized at 0.10 and cleaned: a node serves the restored state.
+    let bucket = wasmkeep_cluster::object_store::ObjectStoreBucket::new(Arc::clone(&target), "");
+    floor::raise(&bucket, FLOOR, wasmkeep_cluster::generation_floor::SINCE)
+        .await
+        .unwrap();
+    let root = StateRoot::new("", "default", "shop");
+    struct Now;
+    impl wasmkeep_cluster::lease::Clock for Now {
+        fn now_ms(&self) -> u64 {
+            now_ms()
+        }
+    }
+    let plan = wasmkeep_cluster::generation_floor::plan_clean(
+        &bucket,
+        &root,
+        &Now,
+        &LeaseConfig::default_safe(),
+    )
+    .await
+    .unwrap();
+    wasmkeep_cluster::generation_floor::clean(&bucket, &root, &plan)
+        .await
+        .unwrap();
     let new_dir = tempfile::tempdir().unwrap();
-    let (new, new_follow) = app_node_following_as("new", new_dir.path(), &target, Some("0.9.0"))
+    let (new, new_follow) = app_node_following_as("new", new_dir.path(), &target, Some("0.10.0"))
         .await
         .unwrap();
     new.service.node_id_checked().await.unwrap();

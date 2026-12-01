@@ -174,12 +174,12 @@ async fn a_restarted_node_keeps_its_id_and_its_actors() {
     assert_eq!((r.status, r.body.trim()), (200, "2"));
 }
 
-/// ADR 0020, section 6: an actor's first ownership record goes above every
-/// generation it already used, whether its keys carry it or its per-actor
-/// lease from before does. Here a node wrote two actors, then their records
-/// are removed, as for a bucket written before ADR 0020: `x` keeps an old
-/// lease at generation 9, `y` only its keys. A new node takes both at fresh
-/// generations, with their data.
+/// ADR 0020, section 6, and ADR 0045 as built in 0.11: an actor's first
+/// ownership record goes above every generation its keys carry. Here a
+/// node wrote two actors, then their records are removed: a new node
+/// takes both at fresh generations, with their data, and writes nothing
+/// under `leases/` (a per-actor lease from before node leases is no longer
+/// read by a node; ADR 0045, Consequences).
 #[tokio::test(flavor = "multi_thread")]
 async fn a_first_ownership_record_goes_above_every_generation_used() {
     use object_store::ObjectStoreExt as _;
@@ -215,13 +215,7 @@ async fn a_first_ownership_record_goes_above_every_generation_used() {
             .await
             .unwrap();
     }
-    shared
-        .put(
-            &object_store::path::Path::from(test_key(Family::Leases, "t/x")),
-            b"wasmkeep-lease 1\na\n9\n0\n".to_vec().into(),
-        )
-        .await
-        .unwrap();
+    let x_keys = highest_key_generation(&shared, "x").await;
     let y_keys = highest_key_generation(&shared, "y").await;
 
     let b = node_with(
@@ -240,31 +234,21 @@ async fn a_first_ownership_record_goes_above_every_generation_used() {
     }
     let (holder, x_generation) = owner_record(&shared, "x").await.unwrap();
     assert_eq!(holder.as_deref(), Some("b"));
-    assert_eq!(x_generation, 10, "above the old lease's generation 9");
-    // The app was born at this version's upgrade floor, 0.10 or later:
-    // no per-actor marker is written (ADR 0045, section 2), since no binary
-    // that would take an old lease over runs beside it. x's old lease is
-    // left as it was, and y never had one: a wrote none at its first
-    // acquisition. (Below that floor the old lease is replaced by a marker,
-    // which `generation_floor::a_node_serving_through_the_finalize_stops_
-    // writing_markers` covers.)
-    let lease_of = async |name: &str| match shared
-        .get(&object_store::path::Path::from(test_key(
-            Family::Leases,
-            &format!("t/{name}"),
-        )))
-        .await
-    {
-        Ok(got) => Some(String::from_utf8_lossy(&got.bytes().await.unwrap()).into_owned()),
-        Err(object_store::Error::NotFound { .. }) => None,
-        Err(e) => panic!("{name}: {e}"),
-    };
-    assert_eq!(
-        lease_of("x").await.as_deref(),
-        Some("wasmkeep-lease 1\na\n9\n0\n"),
-        "x"
+    assert!(
+        x_generation > x_keys,
+        "x's record at {x_generation}, its keys up to {x_keys}"
     );
-    assert_eq!(lease_of("y").await, None, "y");
+    let leases_key = test_key(Family::Leases, "t/x");
+    let leases_prefix = format!("{}/leases", leases_key.split("/leases/").next().unwrap());
+    let leases: Vec<_> = {
+        use futures_util::TryStreamExt as _;
+        shared
+            .list(Some(&object_store::path::Path::from(leases_prefix)))
+            .try_collect()
+            .await
+            .unwrap()
+    };
+    assert!(leases.is_empty(), "nothing under leases/: {leases:?}");
     let (_, y_generation) = owner_record(&shared, "y").await.unwrap();
     assert!(
         y_generation > y_keys,
@@ -352,73 +336,6 @@ async fn a_fence_over_a_deleted_heartbeat_frees_its_actors() {
         "freed before its date plus ttl and grace: {:?}",
         fenced_at.elapsed()
     );
-}
-
-/// ADR 0020, section 6: an actor whose per-actor lease from before is
-/// still live by the old rules is held, whatever node it names (this
-/// node's own id included: an old record has no instance), and is not
-/// taken until that lease runs out; then it is marked and taken.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_live_old_lease_refuses_until_it_runs_out() {
-    use object_store::ObjectStoreExt as _;
-    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-    let db = tempfile::tempdir().unwrap();
-    let b = node_with(
-        "b",
-        db.path(),
-        &store,
-        Duration::from_secs(30),
-        "t",
-        test_actor_wasm(),
-    )
-    .await;
-    settle().await;
-    // Live for 2 s more, plus the 200 ms grace; one names b itself.
-    let until = now_ms() + 2_000;
-    for (name, owner) in [("old", "a"), ("mine", "b")] {
-        store
-            .put(
-                &object_store::path::Path::from(test_key(Family::Leases, &format!("t/{name}"))),
-                format!("wasmkeep-lease 1\n{owner}\n4\n{until}\n")
-                    .into_bytes()
-                    .into(),
-            )
-            .await
-            .unwrap();
-        let r = send(b.addr, "GET", &format!("/actor/t/{name}/durable"), "").await;
-        assert_ne!(
-            r.status, 200,
-            "{name} taken from a live old lease: {}",
-            r.body
-        );
-        assert!(
-            owner_record(&store, name).await.is_none(),
-            "{name}: a record was written"
-        );
-    }
-    // Once it ran out (and its grace passed): marked, taken at 5.
-    while now_ms() <= until + 200 {
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    for name in ["old", "mine"] {
-        let started = std::time::Instant::now();
-        loop {
-            let r = poll_get(b.addr, &format!("/actor/t/{name}/durable")).await;
-            if r.status == 200 {
-                break;
-            }
-            assert!(
-                started.elapsed() < Duration::from_secs(3),
-                "{name}: {}",
-                r.body
-            );
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-        assert_eq!(
-            owner_record(&store, name).await,
-            Some((Some("b".into()), 5))
-        );
-    }
 }
 
 /// ADR 0020, section 2: an absent `nodes/<id>` frees nothing. Its process

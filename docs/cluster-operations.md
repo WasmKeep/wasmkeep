@@ -308,8 +308,9 @@ its deleted history. From 0.10, once an app's upgrade is finalized at
 0.10, a node writes none, and a restore writes one object per app
 instead, the app's generation floor
 ([ADR 0045](adr/0045-the-generation-floor-of-a-restored-app.md)). The
-markers that exist are still read when an actor is first acquired,
-until they are removed:
+markers that exist are still read by nodes of 0.10 when an actor is
+first acquired, until they are removed; nodes of 0.11 read none and need
+them removed ([below](#before-the-upgrade-to-011)):
 
 ```bash
 wasmkeep cluster markers clean --bucket s3://my-bucket --app acme/shop       # counts, writes nothing
@@ -327,11 +328,49 @@ wasmkeep cluster verify --bucket s3://my-bucket --app acme/shop              # l
   lease from before 0.4 that expired less than an hour ago stops the
   command, naming it: the grace its binary ran with is not known.
 - When none is left, the generation floor says so (`markers none`: nodes
-  may ignore any marker), and nodes no longer read markers. A node keeps that in memory: after a restart, its first
-  actor created reads the marker's key once more. A marker written meanwhile by a node that had not yet
+  may ignore any marker), and nodes of 0.10 no longer read markers. A
+  node of 0.10 keeps that in memory: after a restart, its first actor
+  created reads the marker's key once more. A marker written meanwhile by a node that had not yet
   read the finalized floor is reported: run the command again.
 - It may run with nodes live, and be interrupted and run again at any
   point. Without `--yes` it prints the counts and exits with 2.
+
+### Before the upgrade to 0.11
+
+From 0.11 a node no longer reads markers at all: it sends no request
+under `leases/`, and seeds an actor's first ownership record from its
+history and the app's generation floor alone. **A node refuses to start
+for an app whose generation floor does not say `markers none`**, or that
+holds state and has no generation floor: it is never ready, writes no
+live lease, and its log names the command to run. It never cleans at
+start. An app that holds nothing (new, or deployed and never served; a
+front's files do not count) is given `markers none` by its first
+acquisition, once its upgrade floor is 0.10; below 0.10 its acquisitions
+fail, naming `wasmkeep cluster upgrade finalize`.
+
+So run the check with the new `wasmkeep` against the cluster still on
+0.10, and clean each app it names, before any node moves:
+
+```bash
+wasmkeep cluster upgrade status --bucket s3://my-bucket                    # exit 1 while one is left
+wasmkeep cluster markers clean --bucket s3://my-bucket --app acme/shop --yes
+wasmkeep cluster upgrade status --bucket s3://my-bucket                    # exit 0
+```
+
+`upgrade status` lists every app's markers, dormant apps included (every
+app with state or a deploy under the prefix, not only those with
+registered nodes): `cleaned`, `empty` (its first node gives it `markers
+none`), `deleted`, `not cleaned` (with the command to run, or the
+finalize to finish first when its upgrade floor is below 0.10) or
+`unreadable`. It exits with 1 while any app is `not cleaned` or
+`unreadable`; `--json` gives the list under `markers`. A node refused
+this way starts once the cleanup has run: start it again.
+
+A whole-app restore from a backup below 0.10 into a new app (no upgrade
+floor record, no registered node) gives it this version's floor and the
+app's generation floor, so its nodes start on it. Restored into an app
+whose nodes are still below 0.10, it writes markers as before: finalize,
+then clean.
 
 ## Fencing and forgetting a node
 
@@ -372,7 +411,9 @@ release's upgrading page says which apply
 - **Markers.** From 0.10, after the finalize, run `wasmkeep cluster
   markers clean --app TENANT/APP --yes`, then `wasmkeep cluster verify`:
   `lease markers left: 0`, and the generation floor `markers none`
-  ([removing them](#removing-the-per-actor-lease-markers)).
+  ([removing them](#removing-the-per-actor-lease-markers)). It must be
+  done before any node moves to 0.11, which refuses an app whose markers
+  are not cleaned ([before the upgrade to 0.11](#before-the-upgrade-to-011)).
 - **Edges.** `cluster status` shows `REBALANCE` as `paused` until the
   last node runs the new version, then `rebalancing`, then `balanced`.
   The first reason that applies is shown: `<id> drains` or `<id> not

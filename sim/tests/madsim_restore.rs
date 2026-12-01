@@ -6,12 +6,13 @@
 //! Instead this model calls the same fence decisions as the server. The CLI
 //! fault tests exercise the full executor on Tokio; this is not executor coverage.
 //!
-//! The generation floor a restore leaves (ADR 0045) is modelled in
-//! `support/generation_floor.rs`: up to two restores in place of an actor
-//! that lived, before and after the finalize, each followed by the actor
-//! deleting itself and being recreated, with markers left (before 0.10) or
-//! none (at 0.10), and a cleanup. A restore that forgets the generation
-//! floor it clears is caught.
+//! The generation floor a restore leaves (ADR 0045, as built in 0.11) is
+//! modelled in `support/generation_floor.rs`: a restore in place, step by
+//! step with its journal, that may stop at any step and be resumed, beside
+//! a cleanup run that may stop between its deletes, then a node of 0.11
+//! that deletes an actor and recreates it. A restore that forgets the
+//! generation floor it clears, one resumed without its journal, and one
+//! that skips a marker gone after its listing are each caught.
 #![cfg(madsim)]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use wasmkeep_cluster::restore_fence::{marker_matches, start_allowed};
@@ -614,47 +615,199 @@ fn seeded_paused_old_holder_and_unanswered_requests_across_two_restores() {
 #[path = "support/generation_floor.rs"]
 mod generation_floor_model;
 
-/// An actor that lived to generation 5 (the backup's plan at 3), on a node
-/// of 0.10 that acquires it, deletes it and acquires it again; two
-/// restores in place may run at any quiet point, and a cleanup once the
-/// floor is 0.10. `finalized`: the app starts at the floor 0.10 (no
-/// marker is ever written), or below it (the restore writes markers).
-fn lived(finalized: bool) -> generation_floor_model::Start {
-    use generation_floor_model::{Start, Task};
+/// After a restore before 0.10, in an app finalized at 0.10: actor 0
+/// lived to generation 5 (the backup's plan at 3, its marker at 0), actor
+/// 1's history carried 9 and was deleted, a restore's marker at 9 its only
+/// carrier. A node of 0.11 acquires actor 0, deletes it, acquires it again
+/// and acquires actor 1. One cleanup run, and one whole-app restore in
+/// place that may stop once at any step and be resumed, run beside each
+/// other at any point.
+fn restored_twice() -> generation_floor_model::Start {
+    use generation_floor_model::{Start, Task, Version};
     Start {
-        finalized,
+        upgrade10: true,
         floor: (0, false),
-        actors: vec![((!finalized).then_some(0), Some(5), 5, 5, 3)],
-        nodes: vec![vec![
-            Task::Acquire(0),
-            Task::Delete(0),
-            Task::Acquire(0),
-            Task::Acquire(0),
-        ]],
-        restores: 2,
-        clean: true,
+        actors: vec![(Some(0), Some(5), 5, 5, 3), (Some(9), None, 0, 9, 0)],
+        nodes: vec![(
+            Version::V11,
+            vec![
+                Task::Acquire(0),
+                Task::Delete(0),
+                Task::Acquire(0),
+                Task::Acquire(1),
+            ],
+        )],
+        cleans: 1,
+        restores: 1,
+        crashes: 1,
     }
 }
 
-/// ADR 0045, exit criterion: after a whole-app restore in place, an actor
-/// deleted and recreated starts above every generation its deleted
-/// history carried, with leftover markers and without.
+/// ADR 0045 as built in 0.11 (follow-ups of the generation floor's first
+/// version): a restore in place stopped at any step and resumed from its
+/// journal, a cleanup stopped between its deletes, and a restore
+/// overlapping a cleanup leave every record above every generation the
+/// actor's history carried, an actor deleted and recreated after it
+/// included.
 #[test]
-fn delete_and_recreate_after_a_restore_keeps_the_generation_above_its_history() {
+fn a_restore_resumed_and_overlapping_a_cleanup_keeps_the_generation_above_its_history() {
     use generation_floor_model::{Mutation, explore};
-    for finalized in [false, true] {
-        let reached = explore(&lived(finalized), Mutation::None)
-            .unwrap_or_else(|reused| panic!("finalized {finalized}: {reused:?}"));
-        assert!(reached.restored > 0 && reached.recreated > 0, "{reached:?}");
-        assert!(reached.from_floor > 0 || !finalized, "{reached:?}");
-        eprintln!("finalized {finalized}: {reached:?}");
+    let reached =
+        explore(&restored_twice(), Mutation::None).unwrap_or_else(|reused| panic!("{reused:?}"));
+    assert!(reached.restored > 0 && reached.resumed > 0, "{reached:?}");
+    assert!(reached.overlaps > 0 && reached.recreated > 0, "{reached:?}");
+    assert!(reached.by_v11 > 0 && reached.from_floor > 0, "{reached:?}");
+    assert!(reached.clean_stops > 0, "{reached:?}");
+    eprintln!("restore and cleanup: {reached:?}");
+}
+
+/// A restore that does not read the generation floor it clears, one
+/// resumed by collecting again what is left instead of reading its
+/// journal, and one that skips a marker a cleanup deleted after its
+/// listing, each reuse a generation on some interleaving.
+#[test]
+fn each_broken_restore_rule_is_caught() {
+    use generation_floor_model::{Mutation, explore};
+    for mutation in [
+        Mutation::RestoreForgetsFloor,
+        Mutation::ResumeRecollects,
+        Mutation::SkipVanished,
+    ] {
+        assert!(
+            explore(&restored_twice(), mutation).is_err(),
+            "{mutation:?} was never caught"
+        );
     }
 }
 
-/// A second restore in place with no acquisition between, that does not
-/// read the first one's generation floor, reuses a generation.
+/// The empty-app window (ADR 0045, as built in 0.11), beside a restore
+/// that chose markers: actor 0 lived to generation 5 (the backup's plan at
+/// 3) in an app below the upgrade floor 0.10, with no generation floor.
+/// A finalize to 0.10 may run at any point, a restore in place (markers
+/// if it starts before the finalize) may stop once and be resumed, a
+/// cleanup runs once the floor is 0.10, and a node of 0.11 acquires actor
+/// 0, deletes it and acquires it again, giving the app its floor when it
+/// holds nothing. No record reuses a generation.
+fn empty_window() -> generation_floor_model::Start {
+    use generation_floor_model::{Start, Task, Version};
+    Start {
+        upgrade10: false,
+        floor: (0, false),
+        actors: vec![(None, Some(5), 5, 5, 3)],
+        nodes: vec![(
+            Version::V11,
+            vec![Task::Acquire(0), Task::Delete(0), Task::Acquire(0)],
+        )],
+        cleans: 1,
+        restores: 1,
+        crashes: 1,
+    }
+}
+
+/// An app that held nothing: a node of 0.11 creates its floor once the
+/// upgrade floor is 0.10, then a restore of a backup at 3 in place.
+fn empty_then_restored() -> generation_floor_model::Start {
+    use generation_floor_model::{Start, Task, Version};
+    Start {
+        upgrade10: false,
+        floor: (0, false),
+        actors: vec![(None, None, 0, 0, 3)],
+        nodes: vec![(
+            Version::V11,
+            vec![Task::Acquire(0), Task::Delete(0), Task::Acquire(0)],
+        )],
+        cleans: 1,
+        restores: 1,
+        crashes: 1,
+    }
+}
+
+/// M2 of the review of the 0.11 path: the empty-app window, a restore that
+/// chose markers, a finalize, the cleanup and a delete reuse no
+/// generation, with the window at a first acquisition (the node's lease
+/// valid, so no restore runs beside it). Under `PreLease` (the window
+/// before the lease, beside a restore) a generation is reused even with
+/// the fence read before and after the create. Reading no fence, or
+/// merging instead of creating, then changes nothing: the placement
+/// already excludes the interleavings they would need, so they are kept
+/// as defence in depth and checked harmless here.
 #[test]
-fn a_restore_that_forgets_the_generation_floor_is_caught() {
+fn the_empty_app_window_beside_a_restore_that_chose_markers_reuses_no_generation() {
     use generation_floor_model::{Mutation, explore};
-    assert!(explore(&lived(true), Mutation::RestoreForgetsFloor).is_err());
+    let mut total = generation_floor_model::Reached::default();
+    for start in [empty_window(), empty_then_restored()] {
+        let reached = explore(&start, Mutation::None).unwrap_or_else(|reused| panic!("{reused:?}"));
+        total.states += reached.states;
+        total.empty_created += reached.empty_created;
+        total.marker_restores += reached.marker_restores;
+        total.refused += reached.refused;
+        total.restored += reached.restored;
+        total.recreated += reached.recreated;
+        eprintln!("empty window: {reached:?}");
+    }
+    assert!(
+        total.empty_created > 0 && total.marker_restores > 0,
+        "{total:?}"
+    );
+    assert!(
+        total.refused > 0 && total.restored > 0 && total.recreated > 0,
+        "{total:?}"
+    );
+    for mutation in [Mutation::IgnoresRestoring, Mutation::MergeInsteadOfCreate] {
+        for start in [empty_window(), empty_then_restored()] {
+            assert!(explore(&start, mutation).is_ok(), "{mutation:?}");
+        }
+    }
+    assert!(
+        explore(&empty_window(), Mutation::PreLease).is_err(),
+        "the window before the lease was never caught"
+    );
+}
+
+/// Review of the 0.11 path: node A gives a fresh app its floor and stalls
+/// past its lease before it reads the fences again; node C acquires the
+/// actor twice (its history carries 2); a restore in place (A no longer
+/// live) clears it and raises the floor to cover what it collected; then
+/// A resumes and finds the restore fence. Leaving the floor keeps every
+/// record above the history; deleting it (a floor A did not create by
+/// then) loses the restore's generation, and the cleanup's `markers none`
+/// at 0 lets a record reuse one.
+fn stalled_creator() -> generation_floor_model::Start {
+    use generation_floor_model::{Start, Task, Version};
+    Start {
+        upgrade10: true,
+        floor: (0, false),
+        actors: vec![(None, None, 0, 0, 1)],
+        nodes: vec![
+            (Version::V11, vec![Task::Acquire(0)]),
+            (
+                Version::V11,
+                vec![
+                    Task::Acquire(0),
+                    Task::Delete(0),
+                    Task::Acquire(0),
+                    Task::Acquire(0),
+                ],
+            ),
+        ],
+        cleans: 1,
+        restores: 1,
+        crashes: 0,
+    }
+}
+
+#[test]
+fn a_stalled_creator_leaves_a_floor_it_finds_fenced() {
+    use generation_floor_model::{Mutation, explore};
+    let reached =
+        explore(&stalled_creator(), Mutation::None).unwrap_or_else(|reused| panic!("{reused:?}"));
+    assert!(
+        reached.empty_created > 0 && reached.restored > 0,
+        "{reached:?}"
+    );
+    eprintln!("stalled creator: {reached:?}");
+    assert!(
+        explore(&stalled_creator(), Mutation::DeletesFloorItDidNotCreate).is_err(),
+        "deleting a floor it did not create was never caught"
+    );
 }

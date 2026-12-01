@@ -930,9 +930,27 @@ pub(super) async fn execute_settled(
                     .await
                     .map_err(|e| anyhow::anyhow!("{name}: {e}"))?;
         } else {
+            let mut collected = 0u64;
             for (name, seed) in seeds {
+                let seed = seed.as_u64().context("invalid seed")?;
+                collected = collected.max(seed);
                 same_or_create(target, &key(&state, &format!("leases/{name}")),
-                    encode_marker(seed.as_u64().context("invalid seed")?)).await?;
+                    encode_marker(seed)).await?;
+            }
+            // A generation floor someone left in the target meanwhile (a
+            // node of a later version gives an app that holds nothing one,
+            // `markers none`, and a floor raised since the restore chose
+            // markers lets it): raised to cover every marker written, so a
+            // reader that ignores markers under it still seeds above them
+            // (ADR 0045, as built in 0.11). None is created here.
+            use wasmkeep_cluster::generation_floor::{self as gf, GenerationFloor, Markers};
+            let keys = wasmkeep_cluster::object_store::ObjectStoreBucket::new(Arc::clone(target), tp);
+            let floor_key = gf::key(&wasmkeep_cluster::state_root::StateRoot::new("", &args.app.0, &args.app.1));
+            let (_, version) = gf::read(&keys, &floor_key).await.map_err(|e| anyhow::anyhow!("{name}: {e}"))?;
+            if version.is_some() {
+                gf::raise(&keys, &floor_key, GenerationFloor { generation: collected, markers: Markers::Kept })
+                    .await
+                    .map_err(|e| anyhow::anyhow!("{name}: {e}"))?;
             }
         }
         // Then the alarm index derived from the verified committed databases.

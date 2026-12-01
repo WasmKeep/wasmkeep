@@ -348,9 +348,11 @@ pub const FORMATS: &[Format] = &[
         Rule::Frozen,
         "the_floor_is_absent_exact_or_refused",
     ),
-    // The per-actor lease marker: still written, byte for byte, by a
-    // node below the floor at 0.10 (`0.9` writes it), and read only once
-    // the floor is 0.10 (ADR 0045, section 5).
+    // The per-actor lease marker: no node reads or writes it from 0.11
+    // (ADR 0045, section 6, as built). A whole-app restore below the
+    // floor 0.10 still writes it byte for byte, as 0.9 does, and the CLI
+    // reads it (`cluster markers clean`, `cluster verify`, the restore's
+    // collection).
     row(
         "wasmkeep-lease 2",
         m(0, 1),
@@ -362,7 +364,8 @@ pub const FORMATS: &[Format] = &[
     // markers.
     GENERATION_FLOOR,
     // The per-actor lease from before node leases (ADR 0020, section 6):
-    // read once, to seed an actor's first record, and never written.
+    // never written; read only by the CLI from 0.11 (`cluster markers
+    // clean` folds one that is not live and deletes it).
     row(
         "wasmkeep-lease 1",
         m(0, 1),

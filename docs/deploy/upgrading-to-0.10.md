@@ -214,11 +214,12 @@ wasmkeep cluster verify --bucket s3://wasmkeep-demo --app acme/shop             
 **The cleanup is not needed to run 0.10**: it removes the leftover
 objects and the read. **It is needed before the upgrade to 0.11**: run
 it once the app's floor is 0.10, and before any node of the app moves
-to 0.11. 0.11 is planned to drop the marker's read, and a 0.11 node then
-refuses an app whose generation floor does not say `markers none`, with
-the cleanup command in its message; the exact check is settled in
-0.11's own rules
-([ADR 0045, section 6](../adr/0045-the-generation-floor-of-a-restored-app.md#6-what-010-keeps-and-011-drops)).
+to 0.11. 0.11 drops the marker's read, and a 0.11 node refuses to start
+for an app whose generation floor does not say `markers none`, with the
+cleanup command in its message; the 0.11 `wasmkeep cluster upgrade
+status`, run against the 0.10 cluster, names each app still to clean
+([before the upgrade to 0.11](../cluster-operations.md#before-the-upgrade-to-011),
+[ADR 0045, section 6](../adr/0045-the-generation-floor-of-a-restored-app.md#6-what-010-keeps-and-011-drops)).
 See
 [removing the per-actor lease markers](../cluster-operations.md#removing-the-per-actor-lease-markers).
 

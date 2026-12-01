@@ -11,6 +11,16 @@ The text under a version's heading is its GitHub release text
 
 ### Added
 
+- **`cluster upgrade status` checks each app's per-actor markers before
+  the upgrade** ([ADR 0045, section 6](docs/adr/0045-the-generation-floor-of-a-restored-app.md#as-built-in-011-2026-11-30)).
+  It lists every app's markers, dormant apps included (every app with
+  state or a deploy under the prefix): `cleaned`, `empty`, `deleted`,
+  `not cleaned` (with the `cluster markers clean` command to run) or
+  `unreadable`, and exits with 1 while an app a node of this version
+  would refuse is left. Run it against the 0.10 cluster before upgrading
+  any node ([before the upgrade to 0.11](docs/cluster-operations.md#before-the-upgrade-to-011)).
+  `--json` gains `markers`.
+
 - **Idle compaction recovers after a restart on nodes of 0.11 or later.**
   One node per app sweeps
   released ownership records every 30 minutes (with jitter), recovering
@@ -28,6 +38,29 @@ The text under a version's heading is its GitHub release text
   resumes after interruption without duplicate rows, and supports additive columns
   while stopping on other schema drift. See [the feed guide](docs/change-feed.md).
   Dependency: CLI-only `tokio-postgres` provides transactional writes using the driver already selected by ADR 0032 for connectors.
+
+### Changed
+
+- **A node no longer reads per-actor lease markers, and refuses an app
+  whose markers are not cleaned**
+  ([ADR 0045, section 6](docs/adr/0045-the-generation-floor-of-a-restored-app.md#as-built-in-011-2026-11-30)).
+  An actor's first ownership record is seeded from its history and the
+  app's generation floor alone: a node sends no request under `leases/`,
+  and no longer reads a per-actor lease from before 0.4. Whatever version
+  it reports, a node refuses to start for an app whose generation floor
+  does not say `markers none` (or that holds state and has none), naming
+  `wasmkeep cluster markers clean`, and never cleans at start; its first
+  acquisitions also fail closed. An app that holds nothing (a front's
+  files aside) is given `markers none` at its first acquisition, once its
+  upgrade floor is 0.10. **Run `wasmkeep cluster markers clean` for every
+  app before upgrading a node.** The `control/changed` hint of 0.10.1
+  that let a node learn `markers none` early is gone with the read;
+  `cluster markers clean` still sends it, for 0.10 nodes.
+- **A whole-app restore into a new app from a backup below 0.10** (no
+  upgrade floor record in the target, no registered node) gives the
+  target the floor a first deploy would, and writes the app's generation
+  floor instead of markers. A restore that still writes markers raises a
+  generation floor it finds in the target to cover them.
 
 ### Fixed
 
