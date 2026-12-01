@@ -11,98 +11,90 @@ side projects and staging.
 
 ## Now
 
-`0.10.0`: **a cluster that looks after itself between upgrades.**
-`0.9.0` made an upgrade rolling (what it brings is under [Built](#built);
-the limits known at release are in the [changelog](CHANGELOG.md) and on
-its [upgrading page](docs/deploy/upgrading-to-0.9.md)). What `0.10.0`
-adds is described on its
-[upgrading page](docs/deploy/upgrading-to-0.10.md). The next release,
-`0.11.0`, is built ([Next](#next)); how to move to it is on its
-[upgrading page](docs/deploy/upgrading-to-0.11.md).
+`0.11.0`: **nothing left behind by a restart, and aggregation trees.**
+What it brings is under [Built](#built) and in the
+[changelog](CHANGELOG.md); how to move to it is on its
+[upgrading page](docs/deploy/upgrading-to-0.11.md). Run `wasmkeep
+cluster upgrade finalize` after the upgrade: `0.12.0` requires it.
 
-1. **Less left behind** (done): released node leases removed by the
-   live nodes, and no per-actor lease marker written once an app's
-   floor is 0.10 (one bucket write less when an actor is first created),
-   with `wasmkeep cluster markers clean` for the markers written before.
-   An idle actor's history compacted even when its node restarted is built
-   for `0.11.0` ([below](#next)).
-2. **The second rolling upgrade** (M, done): `0.9` to `0.10` one node at
-   a time, with a room's edges returned to their home node after a node
-   rejoins, so that a rolling upgrade does not leave the last node with
-   few edges.
-3. **A measured envelope** (M, done): what three small nodes and a real
-   bucket carry, as one table with its workload and limits
-   ([benchmarks](docs/benchmarks.md#a-big-room-on-three-nodes-0100)).
-4. **A write acknowledged once another node holds it**: measured and
-   designed; built only if the measurement says it is worth it. The
-   measurement is done, and it is planned for `0.12.0`
-   ([ADR 0046](docs/adr/0046-a-write-acknowledged-once-another-node-holds-it.md)).
+1. **Nothing left behind by a restart** (done): an idle actor's history
+   compacted even when its node restarted or crashed
+   ([ADR 0042](docs/adr/0042-compacting-an-idle-actors-history.md)), and
+   the per-actor lease marker no longer read, the first old path removed
+   across a rolling upgrade
+   ([ADR 0045](docs/adr/0045-the-generation-floor-of-a-restored-app.md)).
+2. **Aggregation trees** (done, preview): counts and sums across many
+   actors on the shared directory, in Rust and TypeScript
+   ([ADR 0047](docs/adr/0047-aggregation-trees-on-the-directory.md)).
+3. **A PostgreSQL target for the change feed** (done), with the same
+   ordering and resume contract
+   ([ADR 0039](docs/adr/0039-the-change-feed.md)).
+4. **The third rolling upgrade** (done): `0.10` to `0.11` one node at a
+   time under load.
+5. **WASI 0.3** (designed): [ADR 0048](docs/adr/0048-wasi-0-3-beside-0-2.md)
+   says how components built for it will run beside those built for 0.2.
 
 ## Next
 
-After `0.10.0`, in this order. Every release is closed by a rolling
+After `0.11.0`, in this order. Every release is closed by a rolling
 upgrade from the one before it, one node at a time under load, and by a
-measurement of its own. The first two are planned in detail. The three
-after them name a direction: each needs its design record accepted
-first, and they change places if a user's need or a measurement says so.
+measurement of its own. The first is planned in detail. The ones after
+it name a direction: each needs its design record accepted first, and
+they change places if a user's need or a measurement says so.
 
-1. `0.11.0`: **nothing left behind by a restart, and aggregation
-   trees.**
-   - An idle actor's history compacted even when its node restarted or
-     crashed (M, built)
-     ([ADR 0042](docs/adr/0042-compacting-an-idle-actors-history.md)).
-   - The per-actor lease marker no longer read (S/M, built): the first old path
-     removed across a rolling upgrade. Each app runs `wasmkeep cluster
-     markers clean` on `0.10` first, and a check says which have not
-     ([ADR 0045](docs/adr/0045-the-generation-floor-of-a-restored-app.md)).
-   - Aggregation trees on the shared directory (M/L), in Rust and
-     TypeScript, as a preview until measured at scale (built, preview;
-     [ADR 0047](docs/adr/0047-aggregation-trees-on-the-directory.md)).
-   - A PostgreSQL target for the change feed (M, built), with the same
-     ordering and resume contract
-     ([ADR 0039](docs/adr/0039-the-change-feed.md)), and a guide to
-     querying the feed's Parquet output from DuckDB.
-   - A design record for WASI 0.3 (written,
-     [ADR 0048](docs/adr/0048-wasi-0-3-beside-0-2.md)): components built
-     for it will run beside those built for 0.2, which stays supported
-     for all of 0.x. Nothing changes for a component built today, and an
-     actor still handles one event at a time. Its readiness check failed
-     for `0.12.0`: Wasmtime's 0.3 support is still marked experimental.
-   - Follow-ups on node leases and actor moves (built)
-     ([#344](https://github.com/WasmKeep/wasmkeep/issues/344),
-     [#342](https://github.com/WasmKeep/wasmkeep/issues/342)).
-2. `0.12.0`: **a write held by a second node, and sharding.**
+1. `0.12.0`: **a write held by a second node, and sharding.**
    - A write acknowledged once another node holds it (L), on the
      measurement made for `0.10.0`
      ([ADR 0046](docs/adr/0046-a-write-acknowledged-once-another-node-holds-it.md)):
-     an app opts in per class, and `exec-durable` returns once a second
-     node has the write on disk: an estimated 32 ms at p99 against the
-     bucket's 731 ms in that measurement.
-   - Sharding with controlled resharding on the shared directory (L):
-     an operator or the app starts each change; nothing reshards by
-     itself.
-   - One socket for several actors (M/L), with independent backpressure
-     and reconnect behavior for each channel.
-   - Components built for WASI 0.3 beside those built for 0.2 (L), Rust
-     first, only if ADR 0048's readiness check passes when the release
-     starts; otherwise in the first later release where it does.
+     an app opts in per class (`writes = "peer-held"` in the project
+     file), and `exec-durable` returns once a second node has the write
+     on disk: an estimated 32 ms at p99 against the bucket's 731 ms in
+     that measurement. `storage.flush` still means "in the bucket".
+     Classes with batched writes are unchanged, and a class can opt in
+     only after the upgrade to `0.12` is finalized. The groundwork (the
+     record's amendments and the store that holds another node's
+     writes) is built.
+   - Sharding with controlled resharding on the shared directory (L),
+     in Rust and TypeScript, a sharded key-value store first, as an SDK
+     module with no change to the host. An operator or the app starts
+     each split or merge; nothing reshards by itself. A key is served
+     by at most one shard at any time, and the range being moved is
+     unavailable for a bounded time. Its design record comes first.
    - At most two speed fixes, each with a before and an after on a row
      of the measured envelope.
-3. `0.13.0`: **the PostgreSQL connector, and more languages.**
+   - If the release has room: one socket for several actors (M/L), with
+     independent backpressure and reconnect behavior for each channel.
+     Its design record is written in this release either way.
+   - A few old paths are removed (the heartbeat formats from before
+     node leases), with `0.11.x` as the last version that carries them.
+     `wasmkeep cluster markers clean` stays. The upgrade to `0.11` is
+     finalized before `0.12` is installed.
+   - Not in this release: components built for WASI 0.3. The readiness
+     check of [ADR 0048](docs/adr/0048-wasi-0-3-beside-0-2.md) did not
+     pass (Wasmtime's 0.3 support is still marked experimental); it is
+     repeated when each release starts, and the 0.3 world is built in
+     the first release where it passes.
+2. `0.13.0`: **the PostgreSQL connector, and more languages.**
    - A PostgreSQL connector through `wasmkeep:connect` (L): queries and
      batches over a pool the node keeps, the credentials never in the
      guest. Connectors are host interfaces on WASI 0.2, with SDK
      functions in Rust and TypeScript first; asynchronous variants come
      later, in a new version of the package
-     ([ADR 0032](docs/adr/0032-external-databases-and-brokers.md)).
+     ([ADR 0032](docs/adr/0032-external-databases-and-brokers.md)). If
+     the write held by a second node slips to `0.13.0`, the connector
+     moves to `0.14.0`.
    - An SDK for standard Go; outbound HTTP and the key-value, queue and
      workflow clients for D and MoonBit
      ([tiers](docs/languages.md)).
-4. `0.14.0`: **state only its owner can read, and Redis and Valkey.**
+   - Smaller items: a unique id for each actor move
+     ([#342](https://github.com/WasmKeep/wasmkeep/issues/342)), TLS and
+     multi-row inserts for the feed's PostgreSQL target, and a read path
+     in the host for sharded stores if one is needed.
+3. `0.14.0`: **state only its owner can read, and Redis and Valkey.**
    Actor state encrypted in the bucket, per app and opt-in (L); a Redis
    and Valkey connector through `wasmkeep:connect` (M); composing
    components at deploy time (M).
-5. `0.15.0`: **faster, and compared, on dedicated hardware; MySQL and
+4. `0.15.0`: **faster, and compared, on dedicated hardware; MySQL and
    NATS.** Performance targets on dedicated hardware with a stated scale
    envelope; the comparison with celld on a cloud bucket with a node per
    machine ([one machine is measured](docs/compared-with-celld.md)); a
@@ -439,6 +431,18 @@ Started alongside M3; what is left of it is under [Now](#now) and
   `cluster upgrade status` reading concurrently, and fixes to
   `actor move` and `cluster drain --process`
   ([changelog](CHANGELOG.md)).
+- In `0.11.0`, nothing left behind by a restart: an idle actor's
+  history compacted even when its node restarted, by one node per app
+  sweeping released ownership records
+  ([ADR 0042](docs/adr/0042-compacting-an-idle-actors-history.md)); the
+  per-actor lease marker no longer read, with `cluster upgrade status`
+  naming every app still to clean
+  ([ADR 0045, section 6](docs/adr/0045-the-generation-floor-of-a-restored-app.md#as-built-in-011-2026-11-30));
+  aggregation trees in Rust and TypeScript, as a preview
+  ([ADR 0047](docs/adr/0047-aggregation-trees-on-the-directory.md)); and
+  a PostgreSQL target for `wasmkeep feed`
+  ([the feed guide](docs/change-feed.md),
+  [upgrading](docs/deploy/upgrading-to-0.11.md)).
 
 ## Stretch goal: the benchmark showdown
 
