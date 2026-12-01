@@ -1,8 +1,8 @@
-# Querying the change feed with DuckDB
+# Querying the change feed
 
 The change feed reads one app's bucket history and writes whole actor states
-as local Parquet files. It contacts no node and writes nothing to the bucket.
-This guide describes the change feed as shipped in 0.6.0 (ADR 0039);
+as local Parquet files or replaces rows in PostgreSQL. It contacts no node and writes nothing to the bucket.
+The Parquet contract is described in ADR 0039;
 continuous polling (`--every`) is not implemented yet.
 
 ## Run a poll
@@ -72,6 +72,98 @@ objects each ([benchmarks](benchmarks.md#the-change-feed-at-100000-actors)).
 The parallel implementation targets under 10 s for that workload; a new
 real-bucket measurement is still required. Lag includes the scheduling
 interval, listing, local metadata I/O and restore time.
+
+## PostgreSQL target
+
+```sh
+# SHOP_PG contains a PostgreSQL connection string, supplied by your secret manager.
+wasmkeep feed acme/shop --bucket s3://my-bucket/prefix \
+  --to postgres --dsn-env SHOP_PG
+```
+
+Use a dedicated database schema, selected by the connection's `search_path`
+(for example `options='-c search_path=shop_feed'` in a keyword connection
+string). Create that schema first and give the feed account permission to create
+and alter tables and read/write rows. Selecting `public` prints a warning
+recommending a dedicated schema. One schema belongs to one bucket/app;
+a different binding is refused. This target uses a Unix socket or TCP without
+built-in TLS; use a secured tunnel for remote connections. With `NoTls`, the
+default `sslmode=prefer` connects in plaintext; `sslmode=require` fails.
+Credentials are read from the named environment variable.
+
+No `--out` or `--state` directory is needed or accepted. `_wk_feed`, `_wk_heads`
+and `_wk_tables` in the target schema hold progress and schema information.
+Do not edit them. An advisory lock excludes overlapping polls of that schema,
+including from another host. Scratch databases are temporary and disposable;
+restarting from another directory or host resumes from the target database.
+An abrupt kill can leave scratch files in the OS temporary directory; they can
+be removed once that feed process has stopped.
+Use a direct connection, not transaction-mode pooling: the advisory lock is session-scoped.
+History listing is sequential for this target; `--list-concurrency` only affects
+Parquet. The bucket remains read-only.
+
+Tables are named `<class>_<table>` with quoted PostgreSQL identifiers. Table
+and app-column names are normalized to ASCII lowercase, matching SQLite's
+case-insensitive comparisons. Ambiguous names, pre-existing unrelated tables
+and identifiers longer than PostgreSQL's 63-byte limit are refused. App columns
+beginning with `_wk_` receive the same `_app` escape as Parquet.
+The reader reserves the `_app_wk_` prefix. The PostgreSQL writer also refuses
+ambiguous columns such as `_wk_x` and `_app_wk_x` in the same table, naming
+both source columns because they map to the same `_app_wk_x` target column.
+
+Each batch replaces every affected actor's partition and saves its verified
+head, identity, kind, reason and sequence in **one transaction**. A killed
+process leaves either the complete batch or none of it. On resume, committed
+heads are skipped; replaying an uncommitted batch cannot duplicate rows.
+Rebases replace rows even at a lower txid. Deleted actors have no data rows;
+empty tables replace their old rows with none. There is no cross-actor snapshot
+and no row-level event history. Batch limits remain 10,000 actors or 1 GiB of
+row data, with a single larger actor kept whole.
+Rows are inserted one statement at a time; batching row inserts is a later change.
+
+Data rows carry `_wk_tenant`, `_wk_app`, `_wk_name`, `_wk_seq`,
+`_wk_generation`, `_wk_txid` and `_wk_committed_at` (a PostgreSQL timestamp
+with time zone). Generation and txid use `numeric(20,0)` to retain unsigned
+64-bit positions. SQLite integers, reals, text and blobs become `bigint`,
+`double precision`, `text` and `bytea`; NULL stays NULL. A column with neither
+a non-NULL value nor a recognizable declared type is deferred until its type
+is known. Mixed value types or a change to an established type stop the poll.
+PostgreSQL text cannot contain U+0000 (NUL). Such values are rejected before
+insertion with an error naming the actor, table and column; the batch rolls
+back and the poll cannot advance past it until the upstream value is corrected.
+
+New columns are added transactionally and are nullable for older actors.
+Removing or renaming an actor's previous table/column, or changing its declared
+type, stops with a schema-drift message. The failing batch rolls back, including
+DDL and progress; earlier committed batches remain. Correct the upstream
+schema, or build a fresh projection in a new schema after intentionally
+incompatible changes. Unlike Parquet, PostgreSQL does not widen conflicting
+types. Protect the target and scratch storage like the source bucket.
+
+```sql
+SELECT _wk_name, count(*) FROM shop_feed.carts_items GROUP BY _wk_name;
+SELECT key, kind, reason, seq FROM shop_feed._wk_heads ORDER BY key;
+```
+
+The PostgreSQL tests use `WASMKEEP_TEST_POSTGRES_URL`; when unset they print a
+skip message. Setting it requires a reachable test database and permission to
+create temporary test schemas; connection failures then fail the tests. The
+Linux CLI test job supplies a PostgreSQL service only on nightly scheduled
+runs and manually started (`workflow_dispatch`) runs; it does not run on pull requests.
+
+## Query Parquet directly with DuckDB
+
+DuckDB is installed separately; there is no native DuckDB writer in the CLI.
+For a raw inspection of the emitted states:
+
+```sql
+SELECT _wk_class, _wk_name, _wk_seq, _wk_kind
+FROM read_parquet('shop-feed/_wk_states/*.parquet', union_by_name = true);
+```
+
+These files include historical emissions. For the current actor rows, load the
+generated views below; a bare glob over data files does not apply replacements,
+rebases or deletions.
 
 ## Load the generated views
 

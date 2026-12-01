@@ -23,6 +23,12 @@ The text under a version's heading is its GitHub release text
   Read-only wakes, dead holders and interrupted continuation chains still
   need a later write and rest ([ADR 0042](docs/adr/0042-compacting-an-idle-actors-history.md)).
 
+- **PostgreSQL target for `wasmkeep feed`**: `--to postgres --dsn-env SHOP_PG`
+  replaces each actor's rows and records progress in the same target transaction,
+  resumes after interruption without duplicate rows, and supports additive columns
+  while stopping on other schema drift. See [the feed guide](docs/change-feed.md).
+  Dependency: CLI-only `tokio-postgres` provides transactional writes using the driver already selected by ADR 0032 for connectors.
+
 ### Fixed
 
 - **Idle passes continue after bucket errors under their hold.** Unread
