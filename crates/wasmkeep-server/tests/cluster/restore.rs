@@ -1741,7 +1741,11 @@ async fn a_restore_at_the_floor_0_10_then_a_delete_and_recreate_keeps_generation
         stop_listening(node).await;
     };
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-    deploy(&store).await.unwrap();
+    // Deployed by a `wasmkeep` of 0.10: a first deploy by this build would
+    // create the floor at its own version, above the 0.10 nodes below.
+    super::app_delete::deploy_as(&store, Some(TEN))
+        .await
+        .unwrap();
     floor::raise(
         &wasmkeep_cluster::object_store::ObjectStoreBucket::new(Arc::clone(&store), ""),
         "formats/default/shop/floor",

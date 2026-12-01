@@ -18,17 +18,31 @@ fn app_ref(store: &Arc<dyn ObjectStore>) -> AppRef {
 }
 
 pub(super) async fn deploy(store: &Arc<dyn ObjectStore>) -> Result<(), DeployError> {
-    app_ref(store)
-        .deploy(
-            &deploy_runtime(),
-            vec![
-                ("t".to_owned(), test_actor_wasm().to_vec()),
-                ("chat".to_owned(), chat_wasm().to_vec()),
-                ("blob".to_owned(), super::blobs::blob_actor().to_vec()),
-            ],
-        )
-        .await
-        .map(drop)
+    deploy_as(store, None).await
+}
+
+/// [`deploy`] by a `wasmkeep` of minor version `version` (this build's if
+/// `None`): a first deploy creates the app's upgrade floor at the
+/// writer's version (ADR 0043, section 3).
+pub(super) async fn deploy_as(
+    store: &Arc<dyn ObjectStore>,
+    version: Option<wasmkeep_cluster::app_format::floor::Minor>,
+) -> Result<(), DeployError> {
+    let app = app_ref(store);
+    let app = match version {
+        Some(minor) => app.as_version(minor),
+        None => app,
+    };
+    app.deploy(
+        &deploy_runtime(),
+        vec![
+            ("t".to_owned(), test_actor_wasm().to_vec()),
+            ("chat".to_owned(), chat_wasm().to_vec()),
+            ("blob".to_owned(), super::blobs::blob_actor().to_vec()),
+        ],
+    )
+    .await
+    .map(drop)
 }
 
 /// A node serving `default/shop` as `serve --app` does: its local files

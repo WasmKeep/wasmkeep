@@ -7,7 +7,23 @@ command line; its notes say what changed and how to move.
 The text under a version's heading is its GitHub release text
 (`.github/workflows/release.yml` copies it).
 
-## Unreleased
+## 0.11.0 (2026-12-01)
+
+**Nothing left behind by a restart, and aggregation trees: an idle
+actor's history is compacted even when the node that released it
+restarted, a node reads no per-actor lease marker, and apps can count and
+sum across many actors with a growing tree.** The third rolling upgrade,
+from 0.10.x, with one required step before any node moves: run `wasmkeep
+cluster upgrade status` with the 0.11.0 CLI, then `wasmkeep cluster
+markers clean` for every app it lists as not cleaned, while every node
+still runs 0.10.x. A 0.11
+node refuses to start for an app whose markers are not cleaned. 0.11.0
+writes no format that waits for a finalize, so nodes may go back to 0.10
+until one is run; run `wasmkeep cluster upgrade finalize` before the
+upgrade to 0.12. Aggregation trees (Rust and TypeScript SDKs) and the
+PostgreSQL target of `wasmkeep feed` are new; trees are a **preview**.
+The steps are in [upgrading to 0.11.0](docs/deploy/upgrading-to-0.11.md).
+Still a **pre-alpha pre-release**.
 
 ### Added
 
