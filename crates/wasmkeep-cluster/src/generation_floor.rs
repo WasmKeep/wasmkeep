@@ -356,6 +356,10 @@ pub enum Empty {
     /// It is absent and the app holds something under its state: nothing
     /// written.
     HasState,
+    /// It is absent, the app holds nothing, and it was deleted (its
+    /// tombstone, `apps/<tenant>/<app>/deleted`): nothing written, so that
+    /// `deploy --recreate` finds the app's prefixes empty.
+    Deleted,
     /// It is absent, the app holds nothing, and the gate is closed (the
     /// upgrade floor below [`SINCE`], or a live node without [`WORD`]):
     /// nothing written.
@@ -366,7 +370,8 @@ pub enum Empty {
 /// (ADR 0045, as built in 0.11): when the object at `root`'s
 /// [`key`] is absent and no object lives under `state/<tenant>/<app>/`
 /// (one listing, read no further than its first key; it is not sent when
-/// the object exists). Created by conditional write ([`raise`]), so two
+/// the object exists), and the app has no tombstone (one GET, only then).
+/// Created by conditional write ([`raise`]), so two
 /// writers agree and an interrupted one is done again by the next. This
 /// is not the cleanup: with nothing under the state there is no marker to
 /// fold or delete. `gate` is asked last, right before the write: whether
@@ -392,6 +397,15 @@ pub async fn create_if_empty(
         .map_err(|e| FloorError::Bucket(e.to_string()))?
     {
         return Ok(Empty::HasState);
+    }
+    let tombstone = format!("apps/{}/{}/deleted", root.tenant(), root.app());
+    if bucket
+        .get(&tombstone)
+        .await
+        .map_err(|e| FloorError::Bucket(e.to_string()))?
+        .is_some()
+    {
+        return Ok(Empty::Deleted);
     }
     if !gate().await {
         return Ok(Empty::Gated);
@@ -423,15 +437,19 @@ pub struct AppMarkers {
 impl AppMarkers {
     /// Whether a node of [`NONE_REQUIRED_SINCE`] starts on it: the floor
     /// says `markers none`; or the app holds nothing and either it was
-    /// deleted or its upgrade floor lets a starting node create the floor
-    /// ([`create_if_empty`]).
+    /// deleted (nothing to serve), or its upgrade floor lets a starting
+    /// node create the floor ([`create_if_empty`]), or it has no upgrade
+    /// floor record yet (a starting node creates both: the first at its own
+    /// version).
     pub fn ready(&self) -> bool {
         match self.floor {
             Ok(Some(f)) if markers_cleaned(f) => true,
             Err(_) => false,
             Ok(_) => {
                 self.has_state == Some(false)
-                    && (self.deleted || self.upgrade_floor_in_force().is_some_and(|f| f >= SINCE))
+                    && (self.deleted
+                        || self.upgrade_floor == Ok(None)
+                        || self.upgrade_floor_in_force().is_some_and(|f| f >= SINCE))
             }
         }
     }
@@ -1017,6 +1035,14 @@ mod tests {
                 create_if_empty(&b, &other, async || true).await,
                 Ok(Empty::Created(EMPTY))
             );
+            // A deleted app that holds nothing: nothing written.
+            let gone = StateRoot::new("", "t", "gone");
+            b.put("apps/t/gone/deleted", b"x".to_vec()).await.unwrap();
+            assert_eq!(
+                create_if_empty(&b, &gone, async || true).await,
+                Ok(Empty::Deleted)
+            );
+            assert_eq!(body(&b, &key(&gone)).await, None);
             raise(&b, &key(&r), floor(9, Markers::Kept)).await.unwrap();
             assert_eq!(
                 create_if_empty(&b, &r, async || true).await,

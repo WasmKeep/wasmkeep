@@ -308,8 +308,9 @@ its deleted history. From 0.10, once an app's upgrade is finalized at
 0.10, a node writes none, and a restore writes one object per app
 instead, the app's generation floor
 ([ADR 0045](adr/0045-the-generation-floor-of-a-restored-app.md)). The
-markers that exist are still read when an actor is first acquired,
-until they are removed:
+markers that exist are still read by nodes of 0.10 when an actor is
+first acquired, until they are removed; nodes of 0.11 read none and need
+them removed ([below](#before-the-upgrade-to-011)):
 
 ```bash
 wasmkeep cluster markers clean --bucket s3://my-bucket --app acme/shop       # counts, writes nothing
@@ -327,8 +328,9 @@ wasmkeep cluster verify --bucket s3://my-bucket --app acme/shop              # l
   lease from before 0.4 that expired less than an hour ago stops the
   command, naming it: the grace its binary ran with is not known.
 - When none is left, the generation floor says so (`markers none`: nodes
-  may ignore any marker), and nodes no longer read markers. A node keeps that in memory: after a restart, its first
-  actor created reads the marker's key once more. A marker written meanwhile by a node that had not yet
+  may ignore any marker), and nodes of 0.10 no longer read markers. A
+  node of 0.10 keeps that in memory: after a restart, its first actor
+  created reads the marker's key once more. A marker written meanwhile by a node that had not yet
   read the finalized floor is reported: run the command again.
 - It may run with nodes live, and be interrupted and run again at any
   point. Without `--yes` it prints the counts and exits with 2.

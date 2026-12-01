@@ -47,7 +47,7 @@ impl Counted {
     /// with that folder.
     fn under_leases(seen: &[(&'static str, String)]) -> Vec<String> {
         seen.iter()
-            .filter(|(_, k)| k.contains("/leases/") || k.ends_with("/leases"))
+            .filter(|(_, k)| k.split('/').any(|segment| segment == "leases"))
             .map(|(m, k)| format!("{m} {k}"))
             .collect()
     }
@@ -537,4 +537,74 @@ async fn an_unreadable_generation_floor_refuses_0_11_and_fails_a_first_acquisiti
     let r = send(a.addr, "POST", "/actor/t/x/durable", "").await;
     assert_eq!(r.status, 200, "{}", r.body);
     assert_eq!(owner_record(&shared, "x").await.unwrap().1, 6);
+}
+
+/// An app deployed and never served (its upgrade floor at 0.10, nothing
+/// under its state): two nodes of 0.11 starting at once both start, the
+/// floor `markers none` created once between them, and serve it.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_nodes_of_0_11_start_on_an_app_deployed_and_never_served() {
+    let shared: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    shared
+        .put(
+            &"formats/default/default/floor".into(),
+            floor::encode(TEN).into(),
+        )
+        .await
+        .unwrap();
+    let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (a, b) = tokio::join!(
+        node_of("a", da.path(), &shared, ELEVEN),
+        node_of("b", db.path(), &shared, ELEVEN)
+    );
+    let (ra, rb) = tokio::join!(a.service.node_id_checked(), b.service.node_id_checked());
+    ra.unwrap();
+    rb.unwrap();
+    assert_eq!(
+        body(&shared, &generation_floor_key()).await.as_deref(),
+        Some("wasmkeep-generation-floor 1\n0\nmarkers none\n")
+    );
+    settle().await;
+    let r = send(b.addr, "POST", "/actor/t/x/durable", "").await;
+    assert_eq!(r.status, 200, "{}", r.body);
+}
+
+/// A deleted app that holds nothing (its tombstone, its upgrade floor
+/// left under `formats/`): a starting node writes nothing under its state,
+/// so `deploy --recreate` still finds the prefixes empty, and it is not
+/// told to clean markers.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_starting_into_a_deleted_app_writes_no_generation_floor() {
+    let shared: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    shared
+        .put(
+            &"formats/default/default/floor".into(),
+            floor::encode(TEN).into(),
+        )
+        .await
+        .unwrap();
+    shared
+        .put(
+            &"apps/default/default/deleted".into(),
+            b"wasmkeep-app-deleted 1\nby x\nat 1\nid 1\n"
+                .to_vec()
+                .into(),
+        )
+        .await
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let a = node_of("a", dir.path(), &shared, ELEVEN).await;
+    if let Err(why) = a.service.node_id_checked().await {
+        assert!(!why.contains("markers clean"), "{why}");
+    }
+    settle().await;
+    let state: Vec<_> = {
+        use futures_util::TryStreamExt as _;
+        shared
+            .list(Some(&StorePath::from("state/default/default")))
+            .try_collect()
+            .await
+            .unwrap()
+    };
+    assert!(state.is_empty(), "{state:?}");
 }

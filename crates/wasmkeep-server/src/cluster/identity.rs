@@ -370,7 +370,8 @@ impl Cluster {
     ///   runs the cleanup itself. A build that reports an earlier version
     ///   (this tree before its version is raised) goes on.
     ///
-    /// No answer is tried again every half period, as the upgrade floor.
+    /// No answer is tried again every half period, as the upgrade floor,
+    /// on a node of 0.11; a build that reports an earlier version goes on.
     pub(super) async fn check_markers(
         &self,
         floor: Option<wasmkeep_cluster::app_format::floor::Minor>,
@@ -391,6 +392,9 @@ impl Cluster {
             match read {
                 Ok(Ok(Empty::Found(f) | Empty::Created(f))) => break Some(f),
                 Ok(Ok(Empty::HasState | Empty::Gated)) => break None,
+                // Deleted: the tombstone check refuses it once the lease is
+                // valid, with its own message.
+                Ok(Ok(Empty::Deleted)) => return Ok(()),
                 // Before 0.11 the first acquisitions fail on it instead.
                 Ok(Err(FloorError::Unreadable { .. })) if !required => return Ok(()),
                 Ok(Err(FloorError::Unreadable { key, len })) => {
@@ -399,6 +403,9 @@ impl Cluster {
                          refusing to start. It has no repair command: rewrite it by hand"
                     ));
                 }
+                // Before 0.11 nothing waits on it: the floor is created
+                // at a later start, and nothing is refused meanwhile.
+                Ok(Err(FloorError::Bucket(_))) | Err(_) if !required => return Ok(()),
                 Ok(Err(FloorError::Bucket(e))) => {
                     tracing::warn!(error = %e, "reading the app's generation floor failed; retrying before starting");
                 }

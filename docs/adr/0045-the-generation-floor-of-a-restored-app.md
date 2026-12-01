@@ -432,10 +432,12 @@ Section 6, for `0.11`, against the `0.10` tree: once an app's floor is
   does not hold, and a start would run it with older nodes live.
 - **An app that holds nothing.** A third writer of the object: a
   starting node, when the object is absent, the upgrade floor is `0.10`
-  or later, its gate is open, and nothing lives under
+  or later, its gate is open, nothing lives under
   `state/<tenant>/<app>/` (one listing, read no further than its first
-  key, sent only while the object is absent), creates it at `0` with
-  `markers none`. This is not the cleanup: with no state there is no
+  key, sent only while the object is absent) and the app has no
+  tombstone, creates it at `0` with `markers none`. A deleted app gets
+  nothing, so `deploy --recreate` still finds its prefixes empty, and its
+  node is refused by the tombstone check, not told to clean. This is not the cleanup: with no state there is no
   marker to fold or delete. Without it a new app, or one deployed and
   never served, would be refused by every node of `0.11`. Created by
   conditional write, so two starting nodes agree and an interrupted start
@@ -444,7 +446,8 @@ Section 6, for `0.11`, against the `0.10` tree: once an app's floor is
   lists each app's markers, dormant apps included (every app with state
   or a deploy folder, besides those with registered nodes): `cleaned`,
   `empty`, `deleted`, `not cleaned` or `unreadable`, by the same rule the
-  node applies. From a `0.11` `wasmkeep` it exits with 1 while one would
+  node applies (an app with nothing under its state and no upgrade floor
+  record is `empty`: its first node creates both). From a `0.11` `wasmkeep` it exits with 1 while one would
   be refused; run against the `0.10` cluster, it is the check before any
   node moves.
 - **Kept.** `cluster markers clean`, `cluster verify` and the restore's
@@ -465,4 +468,6 @@ Section 6, for `0.11`, against the `0.10` tree: once an app's floor is
   mutations are caught: the cleanup deleting, or writing `markers none`,
   before it raises; a node of `0.11` that ignores `markers kept`; a
   restore that forgets the floor it clears, one resumed without its
-  journal, and one that skips a listed marker gone at its read.
+  journal, and one that skips a listed marker gone at its read. A
+  starting node as the third writer is not in the model, whose apps
+  always hold state; cluster tests cover it.

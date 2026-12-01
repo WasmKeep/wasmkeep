@@ -965,6 +965,9 @@ mod tests {
         // Deleted before the upgrade to 0.10 was finalized.
         raw("formats/acme/gone/floor", &floor_at(v(0, 9))).await;
         raw("apps/acme/gone/deleted", b"x").await;
+        // Secrets set before a first deploy: nothing under its state, no
+        // upgrade floor yet; a starting node creates both.
+        raw("apps/acme/early/secrets/x", b"x").await;
         // Dormant, with state, below the floor 0.10.
         raw("state/acme/stale/owners/c/x", b"wasmkeep-owner 1\n- -\n2\n").await;
         let statuses = upgrade::read_statuses(&b, None, crate::status::now_ms(), horizon_ms())
@@ -980,6 +983,7 @@ mod tests {
             states,
             [
                 ("acme/blog", "cleaned"),
+                ("acme/early", "empty"),
                 ("acme/gone", "deleted"),
                 ("acme/new", "empty"),
                 ("acme/shop", "not cleaned"),
@@ -1005,13 +1009,13 @@ mod tests {
             "{text}"
         );
         assert!(
-            text.contains("2 of 5 apps would be refused by a node of 0.11: clean them"),
+            text.contains("2 of 6 apps would be refused by a node of 0.11: clean them"),
             "{text}"
         );
         let json = markers_json("s3://b", &markers);
         assert_eq!(json[0]["ready"], true);
         assert_eq!(json[0]["generation_floor"], 0);
-        assert_eq!(json[3]["state"], "not cleaned");
+        assert_eq!(json[4]["state"], "not cleaned");
         // One app named: only it.
         let one = read_markers(&b, Some("acme/blog"), &[]).await.unwrap();
         assert_eq!(one.len(), 1);
