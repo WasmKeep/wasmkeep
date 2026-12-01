@@ -171,7 +171,8 @@ Usage: `wasmkeep serve [OPTIONS] [COMPONENT]`
 | `--cluster-advertise <URL>` |  | URL the other nodes reach the cluster listener at, e.g. https://10.0.0.11:7443 (needs --cluster-listen) |
 | `--cluster-plaintext <MODE>` | `refuse` | Plain HTTP between nodes. One of: accept, refuse. |
 | `--history-retention-secs <SECS>` | `3600` | Seconds an actor's old history stays in the bucket before garbage collection may delete it (ADR 0012); 0 deletes it as soon as the rule allows. |
-| `--no-idle-compaction` |  | Never compact an idle actor's history (ADR 0042): no snapshot at the head when an actor hibernates, and no idle pass a retention window later. |
+| `--no-idle-compaction` |  | Never compact an idle actor's history (ADR 0042): no snapshot at the head when an actor hibernates, no idle pass a retention window later, and no recovery sweep. App-wide: set this switch on every node serving the app, or on none; peers still defer to a disabled elected sweeper. |
+| `--no-idle-sweep` |  | Disable recovery of lost first idle passes from ownership records. `[process] idle-sweep = false` says the same. On by default; also disabled by `--no-idle-compaction`. App-wide: set this switch on every node serving the app, or on none; peers still defer to a disabled elected sweeper. |
 | `--no-lease-removal` |  | Never remove released node leases (ADR 0020, amendment of 2026-11-27). |
 | `--failover-wait-secs <SECS>` |  | Seconds a request for an actor whose node died or is stopping is kept until another node can take the actor over, instead of a 503 at once: a GET or HEAD without a body, or a WebSocket upgrade, arriving from outside. |
 | `--bucket <BUCKET>` |  | Bucket shared by the cluster: s3://BUCKET[/PREFIX]. Credentials, region and endpoint come from the AWS_* environment variables (AWS_ENDPOINT for MinIO or R2, AWS_ALLOW_HTTP=true for plain http) |

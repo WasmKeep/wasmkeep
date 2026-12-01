@@ -108,6 +108,7 @@ pub(super) fn compact(
             incarnation,
             state,
             tables: vec![],
+            declarations: BTreeMap::new(),
         });
     }
     let head_count: i64 = db.query_row("SELECT count(*) FROM heads", [], |r| r.get(0))?;

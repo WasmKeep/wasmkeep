@@ -56,6 +56,7 @@ mod drain;
 mod expiry;
 mod held;
 mod host;
+pub(crate) mod idle_sweep;
 mod load;
 mod memory;
 mod moving;
@@ -872,6 +873,20 @@ impl ActorService {
                 .map(|e| (e.key, e.generation))
                 .collect()
         })
+    }
+
+    /// Tests: run one discovery round at the supplied clock, independent
+    /// of election, to exercise overlapping sweepers and long windows.
+    #[doc(hidden)]
+    pub async fn idle_sweep_at(&self, now: u64) {
+        if let Some(cluster) = &self.inner.cluster {
+            cluster
+                .idle_sweeper
+                .lock()
+                .await
+                .round(&self.inner, cluster, now)
+                .await;
+        }
     }
 
     /// Tests: stops this node taking idle passes from its queue (`true`),

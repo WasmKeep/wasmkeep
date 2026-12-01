@@ -776,6 +776,11 @@ struct Hooked {
     /// long, counted in `heads` once they start.
     delay_owner_head_ms: std::sync::atomic::AtomicU64,
     heads: std::sync::atomic::AtomicU32,
+    fail_markers_on_acquire: std::sync::atomic::AtomicU32,
+    fail_marker: std::sync::atomic::AtomicBool,
+    fail_lists: std::sync::atomic::AtomicU32,
+    owner_gets: std::sync::atomic::AtomicU32,
+    owner_lists: std::sync::atomic::AtomicU32,
 }
 
 impl Hooked {
@@ -787,6 +792,11 @@ impl Hooked {
             marker_at_acquisition: Default::default(),
             delay_owner_head_ms: Default::default(),
             heads: Default::default(),
+            fail_markers_on_acquire: Default::default(),
+            fail_marker: Default::default(),
+            fail_lists: Default::default(),
+            owner_gets: Default::default(),
+            owner_lists: Default::default(),
         })
     }
 }
@@ -810,6 +820,14 @@ impl ObjectStore for Hooked {
             let body: Vec<u8> = (&payload).into_iter().flat_map(|b| b.to_vec()).collect();
             let held = wasmkeep_cluster::node_lease::OwnerRecord::decode(&body)
                 .is_some_and(|r| r.holder.is_some());
+            if held
+                && self
+                    .fail_markers_on_acquire
+                    .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                    .is_ok()
+            {
+                self.fail_marker.store(true, Ordering::SeqCst);
+            }
             let marker = if held {
                 self.marker_at_acquisition.lock().unwrap().take()
             } else {
@@ -840,6 +858,16 @@ impl ObjectStore for Hooked {
         location: &object_store::path::Path,
         options: object_store::GetOptions,
     ) -> object_store::Result<object_store::GetResult> {
+        if !options.head && location.as_ref().contains("/owners/") {
+            self.owner_gets.fetch_add(1, Ordering::SeqCst);
+        }
+        if location.as_ref().ends_with("/deleted") && self.fail_marker.swap(false, Ordering::SeqCst)
+        {
+            return Err(object_store::Error::Generic {
+                store: "test",
+                source: "markers unread under hold".into(),
+            });
+        }
         let delay = self.delay_owner_head_ms.load(Ordering::SeqCst);
         if options.head && delay > 0 && location.as_ref().contains("/owners/") {
             self.heads.fetch_add(1, Ordering::SeqCst);
@@ -867,13 +895,31 @@ impl ObjectStore for Hooked {
         use futures_util::StreamExt as _;
         let delay = self.delay_list_ms.load(Ordering::SeqCst);
         let history = prefix.is_some_and(|p| p.as_ref().contains("/actors/"));
+        if prefix.is_some_and(|p| p.as_ref().contains("/owners")) {
+            self.owner_lists.fetch_add(1, Ordering::SeqCst);
+        }
+        if history
+            && self
+                .fail_lists
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .is_ok()
+        {
+            return futures_util::stream::once(async {
+                Err(object_store::Error::Generic {
+                    store: "test",
+                    source: "collection unavailable".into(),
+                })
+            })
+            .boxed();
+        }
+        if history {
+            self.lists.fetch_add(1, Ordering::SeqCst);
+        }
         let listing = self.inner.list(prefix);
         if delay == 0 || !history {
             return listing;
         }
-        let lists = Arc::clone(&self.lists);
         futures_util::stream::once(async move {
-            lists.fetch_add(1, Ordering::SeqCst);
             tokio::time::sleep(Duration::from_millis(delay)).await;
             listing
         })
@@ -1148,4 +1194,191 @@ async fn on_a_version_2_app_a_pass_keeps_the_recorded_head_and_the_owner_match()
     .await
     .unwrap();
     assert_eq!(strict.raw_checksum, head.raw_checksum);
+}
+
+/// Failures after acquiring must keep the writer generation across releases.
+async fn failure_under_hold(markers: bool, failures: u32) {
+    let hooked = Hooked::new(Arc::new(InMemory::new()));
+    let dir = tempfile::tempdir().unwrap();
+    let (a, before) = rested(dir.path(), &hooked, "retry", Duration::from_millis(500)).await;
+    if markers {
+        hooked
+            .fail_markers_on_acquire
+            .store(failures, Ordering::SeqCst);
+    } else {
+        hooked.fail_lists.store(failures * 3, Ordering::SeqCst);
+    }
+    let changed = compactions("changed").await;
+    for pass in 0..failures {
+        assert_eq!(
+            run_one_pass(&a).await,
+            if pass == 2 { "stopped" } else { "continued" }
+        );
+    }
+    assert_eq!(compactions("changed").await, changed);
+    if failures < 3 {
+        assert_eq!(run_one_pass(&a).await, "done");
+        assert_eq!(actor_keys(&hooked.inner, "retry").await.len(), 2);
+    } else {
+        assert!(a.service.idle_passes_queued().is_empty());
+        assert_eq!(actor_keys(&hooked.inner, "retry").await, before);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn unread_markers_under_hold_continue_instead_of_counting_changed() {
+    failure_under_hold(true, 1).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn three_unread_markers_under_hold_stop_the_chain() {
+    failure_under_hold(true, 3).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn bucket_errors_under_hold_continue_to_done() {
+    failure_under_hold(false, 1).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn three_bucket_errors_under_hold_stop_the_chain() {
+    failure_under_hold(false, 3).await;
+}
+
+fn sweep_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+        + 3_600_000
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sweep_after_restart_inside_window_finishes_without_an_event() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let dir = tempfile::tempdir().unwrap();
+    let a = compacting("a", dir.path(), &store, WINDOW).await;
+    settle().await;
+    writes(&a, "restart", 0, 4).await;
+    hibernated(&a).await;
+    let (before, count) = export(&store, "restart", Point::Head).await;
+    assert_eq!(a.service.idle_passes_queued().len(), 1);
+    stop_listening(a).await;
+    let bdir = tempfile::tempdir().unwrap();
+    let b = compacting("b", bdir.path(), &store, WINDOW).await;
+    assert!(b.service.idle_passes_queued().is_empty());
+    tokio::time::sleep(WINDOW).await;
+    b.service.idle_sweep_at(sweep_now()).await;
+    assert_eq!(b.service.idle_passes_queued().len(), 1);
+    assert_eq!(run_one_pass(&b).await, "done");
+    assert_eq!(actor_keys(&store, "restart").await.len(), 2);
+    let (after, after_count) = export(&store, "restart", Point::Head).await;
+    assert_eq!(before.position, after.position);
+    assert_eq!(before.raw_checksum, after.raw_checksum);
+    assert_eq!(count, after_count);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn two_sweepers_queue_one_done_and_one_changed() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let a = compacting("a", da.path(), &store, Duration::from_millis(500)).await;
+    let b = compacting("b", db.path(), &store, Duration::from_millis(500)).await;
+    settle().await;
+    writes(&a, "two", 0, 4).await;
+    hibernated(&a).await;
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    a.service.idle_sweep_at(sweep_now()).await;
+    b.service.idle_sweep_at(sweep_now()).await;
+    assert_eq!(a.service.idle_passes_queued().len(), 1);
+    assert_eq!(b.service.idle_passes_queued().len(), 1);
+    assert_eq!(run_one_pass(&b).await, "done");
+    assert_eq!(run_one_pass(&a).await, "changed");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_read_only_wakes_record_is_judged_once_and_never_queued() {
+    use object_store::ObjectStoreExt as _;
+    let hooked = Hooked::new(Arc::new(InMemory::new()));
+    let store: Arc<dyn ObjectStore> = hooked.clone();
+    let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let a = compacting("a", da.path(), &store, WINDOW).await;
+    settle().await;
+    writes(&a, "read", 0, 4).await;
+    hibernated(&a).await;
+    let response = send(a.addr, "GET", "/actor/t/read/durable", "").await;
+    assert_eq!(response.status, 200);
+    hibernated(&a).await;
+    assert!(a.service.idle_passes_queued().is_empty());
+    stop_listening(a).await;
+    let b = compacting("b", db.path(), &store, WINDOW).await;
+    let path = object_store::path::Path::from(test_key(Family::Owners, "t/read"));
+    let before = hooked.inner.head(&path).await.unwrap().e_tag;
+    hooked.owner_gets.store(0, Ordering::SeqCst);
+    hooked.lists.store(0, Ordering::SeqCst);
+    hooked.owner_lists.store(0, Ordering::SeqCst);
+    for _ in 0..3 {
+        b.service.idle_sweep_at(sweep_now()).await;
+    }
+    assert!(b.service.idle_passes_queued().is_empty());
+    assert_eq!(hooked.owner_gets.load(Ordering::SeqCst), 1);
+    assert_eq!(hooked.lists.load(Ordering::SeqCst), 1);
+    assert_eq!(hooked.owner_lists.load(Ordering::SeqCst), 3);
+    assert_eq!(hooked.inner.head(&path).await.unwrap().e_tag, before);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dead_holders_record_is_untouched_by_the_sweep() {
+    use object_store::ObjectStoreExt as _;
+    let hooked = Hooked::new(Arc::new(InMemory::new()));
+    let store: Arc<dyn ObjectStore> = hooked.clone();
+    let dir = tempfile::tempdir().unwrap();
+    let a = compacting("a", dir.path(), &store, WINDOW).await;
+    let path = object_store::path::Path::from(test_key(Family::Owners, "t/dead"));
+    let record = wasmkeep_cluster::node_lease::OwnerRecord {
+        holder: Some(("dead".into(), "old-process".into())),
+        generation: 7,
+        recorded: None,
+    };
+    hooked
+        .inner
+        .put(&path, record.encode().into())
+        .await
+        .unwrap();
+    let before = hooked.inner.head(&path).await.unwrap().e_tag;
+    for _ in 0..3 {
+        a.service.idle_sweep_at(sweep_now()).await;
+    }
+    assert!(a.service.idle_passes_queued().is_empty());
+    assert_eq!(hooked.owner_gets.load(Ordering::SeqCst), 1);
+    assert_eq!(hooked.lists.load(Ordering::SeqCst), 0);
+    assert_eq!(hooked.inner.head(&path).await.unwrap().e_tag, before);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn either_idle_switch_disables_discovery_without_listing() {
+    for (compaction, sweep) in [(false, true), (true, false)] {
+        let hooked = Hooked::new(Arc::new(InMemory::new()));
+        let store: Arc<dyn ObjectStore> = hooked.clone();
+        let dir = tempfile::tempdir().unwrap();
+        let node = node_configured(
+            "a",
+            dir.path(),
+            &store,
+            IDLE,
+            &["t"],
+            test_actor_wasm(),
+            Duration::from_secs(30),
+            "",
+            |c| {
+                let cluster = c.cluster.as_mut().unwrap();
+                cluster.idle_compaction = compaction;
+                cluster.idle_sweep = sweep;
+            },
+        )
+        .await;
+        node.service.idle_sweep_at(sweep_now()).await;
+        assert_eq!(hooked.owner_lists.load(Ordering::SeqCst), 0);
+        assert_eq!(hooked.owner_gets.load(Ordering::SeqCst), 0);
+    }
 }

@@ -14,6 +14,8 @@ name = "wasmkeep"
 path = "src/main.rs"
 
 [dependencies]
+# Transactional feed target; also the connector driver named by ADR 0032.
+tokio-postgres = { version = "=0.7.18", default-features = false, features = ["runtime"] }
 # Inspector HTTP transport and bodies: reuse the workspace server stack.
 hyper.workspace = true
 hyper-util.workspace = true

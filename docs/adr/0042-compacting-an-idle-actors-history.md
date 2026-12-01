@@ -199,7 +199,7 @@ One step smaller exists: the idle snapshot plus an immediate pass under the writ
 - More bucket writes: a snapshot at qualifying hibernations, and two ownership PUTs per pass.
 - The golden trace changes on purpose (see Tests).
 
-Known limits, stated rather than fixed here:
+Historical limits (qualified by the 2026-11-30 amendment below):
 
 - **An actor that writes a little at each wake** is collected at each hibernation by the hold that wrote it (slice 4, "As built"): down to the snapshot at its head, the segment under it, and what the retention window keeps. The pass is for what that window kept.
 - **An actor woken within the window without writing keeps its leftovers.** The wake rewrites the record, so the pass is dropped, and a hold that only read cannot collect. It is compacted after it next writes and then rests for a window. A fix needs evidence that survives read-only holds; ADR 0035's released `complete` head is the candidate, but as built nothing reads completeness and the format is off by default. It deserves its own record.
@@ -538,3 +538,216 @@ At 2,000 seeds (30 simulated seconds each):
 - ~~How `ensure_owner_with` can acquire without restoring.~~ Settled in slice 5: it does not; the job calls `LeaseHold::acquire_with` itself (see "As built: the idle pass").
 - The thresholds (8 segments, 256 KiB, 100,000 entries, 4 at once) are proposals with no measurement behind them.
 - Whether a class with an idle limit can be compacted in version 2: not as built, since the expiry collector reads `idle-since` only for actors it refused or judged (see "As built: the idle pass").
+
+
+## Amendment: recovering first passes from the bucket (2026-11-30)
+
+On nodes of **0.11 or later**, the idle sweep recovers **first passes**,
+using the existing
+`idle_collectable(listing, g)` and `Owners::acquire_unchanged` unchanged.
+It adds no record field, format row or upgrade floor. The earlier claim
+that a sweep closes "five limits" was too broad: in particular, a wake
+without writing is **not** closed for free.
+
+### Closed and open cases
+
+When the record is still the writer's release at generation `g`, the
+sweep closes:
+
+- a restart or crash of the node holding the in-memory queue;
+- a full queue;
+- a pass found `busy` (in use without an acquisition);
+- a `Retry` that ran out before acquisition;
+- a release that landed with its reply lost, without additional machinery.
+
+These remain open:
+
+- **Woken without writing.** The wake raises the record's generation, so
+  the old snapshot cannot authorize a first pass at that new generation.
+- **A record naming a dead holder**, including a node killed in a pass's
+  own hold. The sweep never takes a record naming any holder.
+- **A pass failed or stopped after acquisition**, once the node's memory
+  is gone or its 3 fruitless continuations ran out. The record has moved
+  past the snapshot's generation.
+- **A chain interrupted by a restart.** A bucket record cannot reconstruct
+  the chain's writer generation or prove that only passes came between.
+- **A clean stop.** `before_drop` with `DropCause::Stop` takes no idle
+  snapshot (`actor/state.rs`). This change adds none.
+
+A durable fix for those open cases needs a record field (a format), with
+its own ADR. Hashed actor names, undeployed classes and classes with an
+idle limit remain excluded. The existing snapshot thresholds and
+owner-match limitations also remain. The historical statements above
+about restarting, busy passes and full queues apply without this sweep.
+
+### Schedule, bounds and reads
+
+One node per app sweeps: the lowest-id live node among peers at **minor
+0.11 or later**, selected like `removes_released_leases`, not
+`collects_expiry`. A lower-id 0.10 peer does not suppress it. A node
+advertising a version before 0.11 never elects itself. Disable it
+with `--no-idle-sweep`, `[process] idle-sweep = false`, or
+`--no-idle-compaction` (`[process] idle-compaction = false`). These switches
+are **app-wide**: set each on every node serving the app, or on none.
+They are not advertised in heartbeats. Disabling the elected lowest-id
+node alone leaves the app without a sweeper because peers still defer
+to it. No heartbeat capability or other format change is added.
+
+- Period: **30 minutes**, with **±10% jitter**; the first round waits one
+  period after start. No startup scan.
+- Each round lists `owners/` under the configured bucket prefix. Listed
+  locations are used for GET; queue and cache keys are relative to that
+  prefix. Only records older than **retention + clock skew + 10 minutes**
+  qualify. LISTs bound the gap between keys (and thus pages) by
+  `lease_attempt`, allowing up to three attempts for a stalled listing
+  through the shared replica lister. A listing that keeps progressing
+  can take longer overall. Each GET and its body together are bounded by
+  `lease_attempt`; an exhausted listing or GET timeout counts `failed`.
+- Before any GET, skip a class with an idle limit, an undeployed class, a
+  hashed name, or a `(key, ETag)` in the skip set. The set is capped at
+  **200,000**. Evict pairs whose key or ETag is no longer listed; keep the
+  cache when full and leave additional judgments uncached.
+- Judge at most **1,000** records per round, **4** at once. An in-memory
+  cursor on `(last_modified, key)` continues in oldest-first order and
+  wraps after the tail, putting unvisited records ahead of repeaters.
+  It advances even on failed reads, records without an ETag, and passes
+  that repeatedly end before acquisition, so none monopolize the budget.
+  A single GET supplies both the record's generation `g` and its version.
+  A holder counts `held` and enters the skip set; an undecodable body
+  counts `failed` and is also remembered by ETag. Otherwise LIST the actor
+  prefix and compute `idle_collectable(listing, g)`.
+- Queue only a nonempty set whose **every key** is older than the window
+  by `last_modified`. An empty set counts `compact` and enters the skip
+  set; a young set counts `young` and waits for another round. In
+  particular, do not run `nothing` passes that rewrite the record one
+  generation beyond the head every round.
+- A constructor asserts the first-pass invariant:
+  `generation == snapshot_generation == g`, `continued = 0`; the record's
+  last-modified supplies `released_ms`, and the entry is due now. Never
+  construct a continuation from the bucket.
+- `Queue::push_absent` preserves both a releaser's queued entry and an
+  armed continuation. Unlike `push`, it never replaces or resets attempts.
+  Stop after **500 queued** in a round or when the queue is full (`full`).
+- No persisted cursor and no paging of `Store::list` here; both are deferred.
+  Each round still materializes the owners listing. With `R` records,
+  steady-state added cost, once eligible records are judged and while their
+  skip entries remain cached, is **2 × ceil(R/1000) LIST/hour**, including
+  **2 LIST/hour** for a nonempty app with at most 1,000 records. Jitter
+  changes individual intervals, not the nominal hourly rate. Initial
+  judgments and newly changed records additionally cost GETs and actor
+  LISTs; unchanged held or compact records cost neither again while cached.
+  Records beyond the **200,000**-entry cache are judged again after the
+  cursor wraps, without starving records near the tail. Therefore the
+  LIST-only bound is not an unconditional total-request bound for apps
+  exceeding that cache.
+
+`wasmkeep_idle_sweep_total{outcome}` has `queued`, `held`, `compact`,
+`young`, `skipped`, `full`, and `failed` outcomes. Queue and pass bounds
+remain 100,000 entries and 4 concurrent passes per node.
+
+### Computed request accounting
+
+Using the source accounting of `scripts/test_idle_requests.py` and
+`bench/idle-requests.py` (all GET statuses, including 404), the nominal
+healthy baseline for **three processes, one app**, default periods, no
+alarms or files, no old released node leases to remove, and **1 to 1,000**
+stable ownership records that fit the skip cache is:
+
+| Requests/hour | Before the sweep | After the sweep |
+| --- | ---: | ---: |
+| GET | 36,184 | 36,184 |
+| PUT | 3,601 | 3,601 |
+| LIST | 1,562 | 1,564 |
+| Total | 41,347 | 41,349 |
+
+These are computed, not a new moto measurement. The GET baseline is
+`3 × 3.35 × 3600 + 4`; PUT is `3 × 1200 + 1`. LIST is `3 × 420 + 60`
+(membership, intents, empty alarms and file sweeps), plus **240** from
+released-node-lease removal every 15 seconds and **2** from hourly file
+maintenance. The new sweep adds **2** owners LISTs. This assumes nodes
+advertise 0.11 or later, so one node per app sweeps. Startup, first
+judgments, changed or uncached records, failures and client retries
+are outside this cached baseline; pagination follows the formula above.
+
+### Failures while holding the actor
+
+A collect error after **3** `PASS_ATTEMPTS`, or unread markers after
+acquisition, arms the existing 0.8.1 continuation when the lease is still
+valid and no event waits and no drain started. This is a fruitless pass:
+**3** in a row end the chain, as `FRUITLESS_MAX` already specifies; the
+chain still has at most **1,000** passes. A recreated, restored or deleted
+app refuses and never continues. The old `Retry` path released, requeued
+its old version, then counted `changed`; it lost the work after acquiring.
+Failures before acquisition retain **3** retries, spaced
+`RETRY_AFTER × 6^attempts`: **5 s, 30 s, 180 s**.
+
+A collector error does not carry its partial-delete count back to the
+pass. A failure under the hold therefore reports `deleted: 0`, even if
+earlier batches deleted objects; a successful retry also reports only
+that attempt's deletes. The continuation's fruitless accounting can thus
+stop after three failing passes that actually made progress. This
+amendment retains that conservative limitation rather than changing the
+collector's error interface.
+
+### Every writer of a record naming nobody
+
+The argument is within one app incarnation; the pass still checks the
+app's markers before and under its hold. An unchanged released record at
+`g` proves there was no acquisition after `g`. Every acquisition raises
+the generation. A snapshot keyed with `g` could therefore only have been
+uploaded by `g`, and the snapshot's head barrier requires its position to
+be acknowledged. A read-only hold at `g` can upload an older generation's
+snapshot, which does not pass this rule.
+
+- **`node_lease.rs`, `Owners::release_written`:** the production
+  `holder: None` write retains the hold's generation and is conditional
+  on its acquired version. Writer releases, non-writer releases, expiry,
+  delete and idle-pass releases all use this path. If a matching snapshot
+  exists, only that generation's hold could have uploaded it, at its
+  acknowledged head; a non-writer cannot manufacture a matching snapshot.
+- **`node_lease.rs`, `Owners::resolve`:** unresolved acquisitions that
+  landed are released through `release` / `release_written`, at the
+  acquired generation and conditional on the read version. They do not
+  upload snapshots. If the same instance did have a hold at that
+  generation, its snapshot has the same acknowledged-head obligation.
+  The other literal `holder: None` sites in this file are test fixtures,
+  not production writers.
+- **`holds.rs`, pending `retry`:** release retries call `release_written`;
+  unresolved attempts call `resolve`. Neither lowers a generation or
+  uploads a snapshot; the two arguments above apply. Its literal
+  `holder: None` is a test fixture, not another writer.
+- **`recorded_head.rs`:** the `holder: None` site is the version-1 codec
+  round-trip test. This module encodes and validates records; it does not
+  write a bucket record or upload a snapshot. Recorded completeness is
+  not used to authorize this sweep.
+- **`generation_floor::seed`:** this returns a seed above the history,
+  old marker and app floor (and can write an old lease marker below the
+  upgrade floor); it does not write an ownership record naming nobody.
+  The acquisition using its seed names a holder. A later release goes
+  through `release_written`; no existing snapshot can masquerade as one
+  acknowledged at a newly seeded generation above that history.
+
+Thus recovery does not infer a writer generation from the history or
+subtract generations from a bucket record. Two sweepers may queue the
+same released version during membership changes; only one takes it
+unchanged, and the other counts `changed`.
+
+### Simulation guard and benign mutation
+
+The replication model, also used by the backup simulation, checks the
+acquired hold's predecessor generation against the queued generation,
+as `compact_under` does: a mismatch counts `changed`, releases the hold,
+and deletes nothing. Discovery provenance travels with the pass and its
+continuations, so the simulations directly count passes queued on another
+node that sent a delete, rather than combining unrelated queue and delete
+counts.
+
+The stale-discovery mutation uses a writer's `g` with a read-only wake's
+`g+1` record. With the guard enabled it is refused. A separate mutation
+removes the guard and counts mismatched passes that send deletes,
+then reports the existing restore, acknowledged-write and per-pass
+oracles. This read-only wake uploads nothing: the writer's snapshot at
+`g` remains at the acknowledged head, so deleting below it is harmless.
+At 200 seeds the data oracles remain satisfied, as expected for this
+benign mutation. The mismatched-delete count demonstrates that the
+scenario is reached.

@@ -59,8 +59,9 @@ fn args(out: &Path, state: &Path) -> Args {
         app: ("t".into(), "a".into()),
         bucket: "s3://local".into(),
         to: Target::Parquet,
-        out: out.into(),
-        state: state.into(),
+        out: Some(out.into()),
+        state: Some(state.into()),
+        dsn_env: None,
         classes: vec![],
         max_bytes: 2 << 20,
         list_concurrency: 16,
@@ -322,7 +323,7 @@ async fn lock_identity_and_lost_state() {
     );
     args.bucket = "s3://local".into();
     let fresh = tempfile::tempdir().unwrap();
-    args.state = fresh.path().into();
+    args.state = Some(fresh.path().into());
     assert!(
         poll(&args, &store, "")
             .await
@@ -1174,6 +1175,7 @@ async fn f7_compaction_preserves_cross_file_casts_and_column_spelling() {
             &mut db,
             out.path(),
             vec![Changed {
+                declarations: BTreeMap::new(),
                 class: "c".into(),
                 encoded: name.into(),
                 position: SegmentId {
@@ -1511,4 +1513,57 @@ async fn a_poll_after_an_idle_pass_reads_nothing_but_the_markers() {
     );
     assert_eq!(read.len(), 4, "{read:?}");
     assert_eq!(files(out.path()), published, "a batch was committed");
+}
+
+#[test]
+fn postgres_arguments_require_dsn_but_no_local_progress() {
+    use clap::{CommandFactory, FromArgMatches};
+    #[derive(clap::Parser)]
+    struct Feed {
+        #[command(flatten)]
+        command: CommandArgs,
+    }
+    let parsed = Feed::command()
+        .try_get_matches_from([
+            "feed",
+            "t/a",
+            "--bucket",
+            "s3://local",
+            "--to",
+            "postgres",
+            "--dsn-env",
+            "WASMKEEP_TEST_POSTGRES_URL",
+        ])
+        .and_then(|m| Feed::from_arg_matches(&m));
+    assert!(
+        parsed.is_ok(),
+        "PostgreSQL must keep progress in the target: {}",
+        parsed.err().unwrap()
+    );
+    for tail in [
+        vec!["--to", "postgres"],
+        vec!["--to", "postgres", "--dsn-env", "PG", "--out", "unused"],
+        vec!["--to", "postgres", "--dsn-env", "PG", "--state", "unused"],
+        vec!["--to", "parquet"],
+        vec![
+            "--to",
+            "parquet",
+            "--out",
+            "out",
+            "--state",
+            "state",
+            "--dsn-env",
+            "PG",
+        ],
+    ] {
+        assert!(
+            Feed::command()
+                .try_get_matches_from(
+                    ["feed", "t/a", "--bucket", "s3://local"]
+                        .into_iter()
+                        .chain(tail)
+                )
+                .is_err()
+        );
+    }
 }
