@@ -443,8 +443,14 @@ Section 6, for `0.11`, against the `0.10` tree: once an app's floor is
   not answer is not closed, and the acquisition is retried). It creates
   `0` with `markers none` by a plain conditional create, never a merge,
   so a `kept` floor another writer left is never turned to `none`. Its
-  tombstone and fence are read again after the create, and the object is
-  deleted if either appeared. This runs once the node's lease is valid
+  tombstone and fence are read again after the create: a tombstone that
+  appeared has the object deleted (no writer raises a deleted app's
+  floor); a restore fence leaves it, since a node stalled past its lease
+  may find the restore's floor there by then, which the restore raised
+  over it (an unconditional delete would lose the restore's
+  generation). State found after an absent read is checked once more
+  against the floor: another node may have created it and written its
+  first record in between. This runs once the node's lease is valid
   and the app's fences are checked, not at start: a whole-app restore
   refuses a live node of the app, and one already under way holds the
   node's acquisitions, so none runs beside the create. At start (no lease
@@ -452,16 +458,18 @@ Section 6, for `0.11`, against the `0.10` tree: once an app's floor is
   create there reuses a generation beside a restore that chose markers,
   fences read before and after included. Such an app starts at any
   upgrade floor; below `0.10` its acquisitions fail, naming the finalize.
-  A birth check (ADR 0043, section 3) that gets no answer is tried again a
-  few times before a node starts without an upgrade floor.
+  A birth check (ADR 0043, section 3) that gets no answer is tried again
+  without limit, as the other start reads, each try waiting twice as long
+  as the one before, up to 30 s.
 - **A restore that chose markers.** Below the upgrade floor `0.10` the
   restore still writes markers, byte for byte as `0.9`. After writing
   them it reads the generation floor, and raises one it finds to the
   highest marker (it creates none), so a reader that ignores markers under
   `none` still seeds above them.
-- **A restore into a new app.** A target with no upgrade floor record and
-  no registered node, restored from a backup below `0.10` (or with no
-  floor), gets the floor a first deploy would create (this version's, or
+- **A restore into a new app.** A target with no registered node and no
+  upgrade floor record, or one below `0.10` (a deleted app's left under
+  `formats/`, its nodes forgotten), restored from a backup below `0.10`
+  (or with no floor), gets the floor a first deploy would create (this version's, or
   the lowest live under the prefix), and then the generation floor instead
   of markers. Without it the app could be started by no node: none
   creates its generation floor below `0.10`, an offline `finalize` needs a
@@ -493,11 +501,14 @@ Section 6, for `0.11`, against the `0.10` tree: once an app's floor is
   stopped once and resumed while a cleanup runs beside it, a finalize to
   `0.10`, a restore that chose markers, and the empty-app window in its
   five steps (the floor's read, the listing, the fence, the gate, the
-  create) and the fence read again. Seven mutations are caught: the
-  cleanup deleting, or writing `markers none`, before it raises; a node
-  that ignores `markers kept`; a restore that forgets the floor it clears,
-  one resumed without its journal, one that skips a listed marker gone at
-  its read; and the empty-app window run before the lease. Reading no
+  create) and the fence read again, with a node that stalls past its
+  lease before that last read (its record then refused) while a restore
+  runs. Eight mutations are caught: the cleanup deleting, or writing
+  `markers none`, before it raises; a node that ignores `markers kept`; a
+  restore that forgets the floor it clears, one resumed without its
+  journal, one that skips a listed marker gone at its read; the empty-app
+  window run before the lease; and a node that deletes, on finding the
+  restore fence, a floor it no longer owns. Reading no
   fence, and merging instead of creating, are not caught: the placement
   at a first acquisition excludes the interleavings they would need. They
   stay as defence in depth, and the model checks them harmless.
