@@ -5982,18 +5982,36 @@ async fn a_restore_at_the_floor_0_10_into_an_empty_target_writes_the_generation_
     );
 }
 
-/// Below the floor 0.10, by this build or one of 0.10: markers, byte for
-/// byte as 0.9 writes them, and no generation floor.
+/// A node registered for acme/shop, stopped (its lease released long
+/// ago; of 0.10, which honours restore fences): the app is not new to a
+/// restore.
+async fn registered_stopped(store: &Store) {
+    put(
+        store,
+        "nodes/n9",
+        b"wasmkeep-node 3\nreleased beef\n1000\nn9\nhttp://127.0.0.1:9\n0.10.1\nacme/shop\n\n\nserving\n\ntake restore\n"
+            .to_vec(),
+        true,
+    )
+    .await
+    .unwrap();
+}
+
+/// Below the floor 0.10, in a target that is not new, by this build or one
+/// of 0.10: markers, byte for byte as 0.9 writes them, and no generation
+/// floor. A target whose floor record is below 0.10 with no registered
+/// node is given this version's floor instead.
 #[tokio::test]
 async fn a_restore_below_the_floor_0_10_writes_markers_as_before() {
     let f = Fixture::new().await;
     set_floor(&f.source, NINE).await;
     let id = f.create().await;
-    // A target that is not new (its floor record at 0.9): markers, byte
-    // for byte as 0.9, whoever restores.
+    // A target that is not new (its floor record at 0.9, a node
+    // registered): markers, byte for byte as 0.9, whoever restores.
     for writer in [None, Some(NINE), Some(TEN)] {
         let target: Store = Arc::new(object_store::memory::InMemory::new());
         set_floor(&target, NINE).await;
+        registered_stopped(&target).await;
         restore_as(&f, &id, &target, false, writer).await.unwrap();
         assert_eq!(
             read(&target, "state/acme/shop/leases/counter/alice", MAX)
@@ -6005,6 +6023,22 @@ async fn a_restore_below_the_floor_0_10_writes_markers_as_before() {
         assert_eq!(generation_floor_at(&target).await, None, "{writer:?}");
         assert_eq!(floor_at(&target).await, Some(NINE), "{writer:?}");
     }
+    // Its floor record at 0.9 and no registered node (a deleted app's
+    // floor left, its nodes forgotten): this version's floor, and the
+    // generation floor, no marker.
+    let target: Store = Arc::new(object_store::memory::InMemory::new());
+    set_floor(&target, NINE).await;
+    restore_as(&f, &id, &target, false, Some(TEN))
+        .await
+        .unwrap();
+    assert_eq!(floor_at(&target).await, Some(TEN));
+    assert_eq!(
+        optional(&target, "state/acme/shop/leases/counter/alice")
+            .await
+            .unwrap(),
+        None
+    );
+    assert!(generation_floor_at(&target).await.is_some());
     // A 0.9 `wasmkeep` into a new target: markers too (it creates no floor
     // at 0.10).
     let target: Store = Arc::new(object_store::memory::InMemory::new());
@@ -6031,8 +6065,10 @@ async fn a_restore_that_chose_markers_raises_a_generation_floor_it_finds() {
     let f = Fixture::new().await;
     set_floor(&f.source, NINE).await;
     let id = f.create().await;
-    // In place, the app's floor record at 0.9: markers. The generation
-    // floor appears after the clear, at the first marker written.
+    // In place, the app's floor record at 0.9 and a node registered:
+    // markers. The generation floor appears after the clear,
+    // at the first marker written.
+    registered_stopped(&f.source).await;
     let target: Store = Arc::new(FailMutation {
         inner: f.source.clone(),
         count: Arc::new(0.into()),

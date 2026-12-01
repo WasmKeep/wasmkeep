@@ -472,9 +472,11 @@ impl AppRef {
             Arc::clone(&self.store),
             self.prefix.clone(),
         );
-        // A target with no floor record and no registered node, restored
-        // from a backup below 0.10 (or one with no floor): its floor is
-        // created as a first deploy would create it, so that the restore
+        // A target with no registered node and no floor record, or one
+        // below 0.10 (a deleted app's left under `formats/`, its nodes
+        // forgotten), restored from a backup below 0.10 (or one with no
+        // floor): its floor is set as a first deploy would create it, so
+        // that the restore
         // writes the app's generation floor, not markers that no node of
         // this version reads (ADR 0045, as built in 0.11). Without it the
         // app could be started by no node: below 0.10 none gives it a
@@ -482,10 +484,12 @@ impl AppRef {
         // needs the floor at 0.10.
         let since = wasmkeep_cluster::generation_floor::SINCE;
         let plan = match (&plan, readers.floor()) {
-            (upgrade::RestoreFloor::Keep | upgrade::RestoreFloor::Raise(_), Ok(None)) => {
+            (upgrade::RestoreFloor::Keep | upgrade::RestoreFloor::Raise(_), Ok(existing))
+                if floor::in_force(*existing) < since =>
+            {
                 let to = match plan {
                     upgrade::RestoreFloor::Raise(f) => f,
-                    _ => floor::ABSENT,
+                    _ => floor::in_force(*existing),
                 };
                 let registered = upgrade::list_nodes(&keys)
                     .await
