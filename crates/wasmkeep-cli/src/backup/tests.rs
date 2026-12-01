@@ -1931,13 +1931,20 @@ async fn restore_replays_head_seeds_generation_and_rebuilds_alarm() {
     .await
     .unwrap();
     assert_eq!(result.position.txid, 2);
+    // A new target (no floor record, no registered node): its floor is
+    // created at this version, and one generation floor carries the seed
+    // (the plan's 1, plus one into another prefix), no marker.
     assert_eq!(
-        wasmkeep_cluster::node_lease::decode_marker(
-            &read(&target, "state/acme/shop/leases/counter/alice", MAX)
-                .await
-                .unwrap()
-        ),
-        Some(1)
+        generation_floor_at(&target)
+            .await
+            .map(|f| (f.generation, f.markers)),
+        Some((2, wasmkeep_cluster::generation_floor::Markers::None))
+    );
+    assert_eq!(
+        optional(&target, "state/acme/shop/leases/counter/alice")
+            .await
+            .unwrap(),
+        None
     );
     assert!(
         !list_bounded(&target, "state/acme/shop/alarms/")
@@ -1981,13 +1988,13 @@ async fn restore_in_place_keeps_old_only_actor_generation_and_undo() {
     )
     .await
     .unwrap();
+    // The old-only actor's 42 (its marker) carried, plus one, by the app's
+    // generation floor: the app had no floor record and no registered node.
     assert_eq!(
-        wasmkeep_cluster::node_lease::decode_marker(
-            &read(&f.source, "state/acme/shop/leases/counter/absent", MAX)
-                .await
-                .unwrap()
-        ),
-        Some(43)
+        generation_floor_at(&f.source)
+            .await
+            .map(|f| (f.generation, f.markers)),
+        Some((43, wasmkeep_cluster::generation_floor::Markers::None))
     );
     assert!(
         list_bounded(&f.dest, "before-restore/")
@@ -2005,6 +2012,10 @@ struct FailMutation {
     fail: usize,
     lost: bool,
     stray: bool,
+    /// At the first marker written, a generation floor `markers none`
+    /// appears in the target (as a node of a later version gives an app
+    /// that holds nothing).
+    floor_on_marker: bool,
 }
 impl std::fmt::Display for FailMutation {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -2033,7 +2044,18 @@ impl ObjectStore for FailMutation {
             mutation(&self.count, self.fail)?;
         }
         let result = self.inner.put_opts(key, payload, opts).await;
-        if self.stray && key.as_ref().starts_with("state/acme/shop/leases/") {
+        if self.floor_on_marker && key.as_ref().starts_with("state/acme/shop/leases/") {
+            let _ = put(
+                &self.inner,
+                "state/acme/shop/generation-floor",
+                wasmkeep_cluster::generation_floor::EMPTY.encode(),
+                false,
+            )
+            .await;
+        }
+        let floors_written = key.as_ref().starts_with("state/acme/shop/leases/")
+            || key.as_ref() == "state/acme/shop/generation-floor";
+        if self.stray && floors_written {
             let original = list_bounded(&self.inner, "state/acme/shop/actors/counter/alice/")
                 .await
                 .unwrap();
@@ -2180,6 +2202,7 @@ async fn resume_at_each_mutation(ten: bool) {
             fail,
             lost,
             stray: false,
+            floor_on_marker: false,
         });
         let archive: Store = Arc::new(FailMutation {
             inner: f.dest.clone(),
@@ -2187,12 +2210,14 @@ async fn resume_at_each_mutation(ten: bool) {
             fail,
             lost,
             stray: false,
+            floor_on_marker: false,
         });
         let mut args = restore_args(&id, true);
         args.deploy = Some(DeployChoice::Backup);
-        if ten {
-            args.writer = Some(TEN);
-        }
+        // Below 0.10 the restore writes markers, as 0.9 does: a 0.9
+        // `wasmkeep` (one of this version creates the floor of an app
+        // without one, and writes the generation floor).
+        args.writer = Some(if ten { TEN } else { NINE });
         let result =
             restore::execute(&args, &archive, "", &target, "", std::time::Duration::ZERO).await;
         let total = count.load(std::sync::atomic::Ordering::SeqCst);
@@ -2719,6 +2744,7 @@ async fn review4_stray_higher_generation_keeps_fence() {
         fail: usize::MAX,
         lost: false,
         stray: true,
+        floor_on_marker: false,
     });
     assert!(
         restore::execute(
@@ -2749,6 +2775,7 @@ async fn review7_fault_applies_before_losing_response() {
         fail: 0,
         lost: true,
         stray: false,
+        floor_on_marker: false,
     });
     assert!(
         put(&store, "key", b"applied".to_vec(), false)
@@ -3222,6 +3249,7 @@ async fn a_write_answered_only_after_it_landed_keeps_the_lock_although_the_resto
             fail,
             lost: true,
             stray: false,
+            floor_on_marker: false,
         });
         let start = tokio::time::Instant::now();
         let result =
@@ -3345,6 +3373,7 @@ async fn review2_partial_pinned_undo_recovers_only_covered_actors() {
         fail: usize::MAX,
         lost: false,
         stray: true,
+        floor_on_marker: false,
     });
     let mut args = restore_args(&id, true);
     args.force = true;
@@ -3419,6 +3448,7 @@ async fn restore_abort_empty_root_every_phase_without_archive() {
                 fail,
                 lost: false,
                 stray: false,
+                floor_on_marker: false,
             });
             let mut args = restore_args("lost", false);
             args.run = None;
@@ -3585,6 +3615,7 @@ async fn restore_abort_failed_copy_with_stray_history_and_lost_archive() {
         fail: usize::MAX,
         lost: false,
         stray: true,
+        floor_on_marker: false,
     });
     let mut args = restore_args(&id, false);
     let err = restore::execute(&args, &f.dest, "", &faulty, "", std::time::Duration::ZERO)
@@ -3813,6 +3844,7 @@ async fn prune_interruption_each_mutation_and_lost_response() {
                 fail,
                 lost,
                 stray: false,
+                floor_on_marker: false,
             });
             let result = prune::execute(&faulty, "", 0, prune_time()).await;
             let mutations = count.load(std::sync::atomic::Ordering::SeqCst);
@@ -4059,6 +4091,7 @@ async fn prune_protects_run_of_real_interrupted_restore_fence() {
         fail: 3,
         lost: false,
         stray: false,
+        floor_on_marker: false,
     });
     assert!(
         restore::execute(
@@ -5415,10 +5448,12 @@ async fn restore_of_a_format_8_app_into_an_empty_prefix_creates_the_floor() {
             .unwrap()
             .starts_with(b"wasmkeep-manifest 8\n")
     );
-    // A newer `wasmkeep` restores the floor the backup carries, not its own.
+    // A newer `wasmkeep` gives a new target its own floor when the backup's
+    // is below 0.10 (ADR 0045, as built in 0.11: so that the restore writes
+    // the generation floor, not markers no node of this version reads).
     let newer: Store = Arc::new(object_store::memory::InMemory::new());
     restore_as(&f, &id, &newer, false, Some(TEN)).await.unwrap();
-    assert_eq!(floor_at(&newer).await, Some(NINE));
+    assert_eq!(floor_at(&newer).await, Some(TEN));
 }
 
 /// The floor is written before the app's state and deploy: a restore that
@@ -5438,6 +5473,7 @@ async fn the_restored_floor_precedes_the_apps_state_and_deploy() {
             fail,
             lost: false,
             stray: false,
+            floor_on_marker: false,
         });
         let done = restore_as(&f, &id, &failing, false, Some(NINE)).await;
         let keys = keys_of(&inner).await;
@@ -5953,8 +5989,11 @@ async fn a_restore_below_the_floor_0_10_writes_markers_as_before() {
     let f = Fixture::new().await;
     set_floor(&f.source, NINE).await;
     let id = f.create().await;
+    // A target that is not new (its floor record at 0.9): markers, byte
+    // for byte as 0.9, whoever restores.
     for writer in [None, Some(NINE), Some(TEN)] {
         let target: Store = Arc::new(object_store::memory::InMemory::new());
+        set_floor(&target, NINE).await;
         restore_as(&f, &id, &target, false, writer).await.unwrap();
         assert_eq!(
             read(&target, "state/acme/shop/leases/counter/alice", MAX)
@@ -5964,5 +6003,101 @@ async fn a_restore_below_the_floor_0_10_writes_markers_as_before() {
             "{writer:?}"
         );
         assert_eq!(generation_floor_at(&target).await, None, "{writer:?}");
+        assert_eq!(floor_at(&target).await, Some(NINE), "{writer:?}");
+    }
+    // A 0.9 `wasmkeep` into a new target: markers too (it creates no floor
+    // at 0.10).
+    let target: Store = Arc::new(object_store::memory::InMemory::new());
+    restore_as(&f, &id, &target, false, Some(NINE))
+        .await
+        .unwrap();
+    assert!(
+        optional(&target, "state/acme/shop/leases/counter/alice")
+            .await
+            .unwrap()
+            .is_some()
+    );
+}
+
+/// Review of the 0.11 path, M2: a restore that chose markers (its target
+/// below the upgrade floor 0.10) and finds a generation floor in the
+/// target after writing them (a node of a later version gives an app that
+/// holds nothing one, `markers none`) raises it to cover every marker, so
+/// a reader that ignores markers under it still seeds above them. None is
+/// created when absent.
+#[tokio::test]
+async fn a_restore_that_chose_markers_raises_a_generation_floor_it_finds() {
+    use wasmkeep_cluster::generation_floor::Markers;
+    let f = Fixture::new().await;
+    set_floor(&f.source, NINE).await;
+    let id = f.create().await;
+    // In place, the app's floor record at 0.9: markers. The generation
+    // floor appears after the clear, at the first marker written.
+    let target: Store = Arc::new(FailMutation {
+        inner: f.source.clone(),
+        count: Arc::new(0.into()),
+        fail: usize::MAX,
+        lost: false,
+        stray: false,
+        floor_on_marker: true,
+    });
+    let args = {
+        let mut args = restore_args(&id, true);
+        args.writer = Some(TEN);
+        args
+    };
+    restore::execute(&args, &f.dest, "", &target, "", std::time::Duration::ZERO)
+        .await
+        .unwrap();
+    let mut highest = 0;
+    for (tail, meta) in list_bounded(&f.source, "state/acme/shop/leases/")
+        .await
+        .unwrap()
+    {
+        let body = read(&f.source, meta.location.as_ref(), MAX).await.unwrap();
+        let marker =
+            wasmkeep_cluster::node_lease::decode_marker(&body).unwrap_or_else(|| panic!("{tail}"));
+        highest = highest.max(marker);
+    }
+    assert!(highest > 0);
+    let floor = generation_floor_at(&f.source).await.unwrap();
+    assert_eq!(
+        (floor.generation, floor.markers),
+        (highest, Markers::None),
+        "raised to the highest marker; `none` is never turned back"
+    );
+}
+
+/// Review of the 0.11 path, M3: a backup from below 0.10 restored by this
+/// `wasmkeep` into a target with no floor record and no registered node
+/// gets the floor a first deploy would create (this version's), and the
+/// app's generation floor instead of markers, so a node of this version
+/// starts on it.
+#[tokio::test]
+async fn a_restore_from_below_0_10_into_a_new_app_creates_its_floor_and_writes_no_marker() {
+    use wasmkeep_cluster::generation_floor::Markers;
+    let f = Fixture::new().await;
+    for floor in [None, Some(NINE)] {
+        let source_floor = floor;
+        if let Some(floor) = source_floor {
+            set_floor(&f.source, floor).await;
+        }
+        let id = f.create().await;
+        for writer in [None, Some(TEN)] {
+            let target: Store = Arc::new(object_store::memory::InMemory::new());
+            restore_as(&f, &id, &target, false, writer).await.unwrap();
+            let want = writer.unwrap_or_else(|| wasmkeep_cluster::upgrade::this_minor().unwrap());
+            assert_eq!(floor_at(&target).await, Some(want), "{floor:?} {writer:?}");
+            assert_eq!(
+                optional(&target, "state/acme/shop/leases/counter/alice")
+                    .await
+                    .unwrap(),
+                None,
+                "{floor:?} {writer:?}"
+            );
+            let gf = generation_floor_at(&target).await.unwrap();
+            assert_eq!(gf.markers, Markers::None, "{floor:?} {writer:?}");
+            assert!(gf.generation >= 1, "{gf:?}");
+        }
     }
 }
