@@ -124,4 +124,5 @@ are designs, not available capabilities. -->
 - [0044 Traces (accepted, not built)](adr/0044-traces.md)
 - [0045 The generation floor of a restored app](adr/0045-the-generation-floor-of-a-restored-app.md)
 - [0046 A write acknowledged once another node holds it (accepted, not built)](adr/0046-a-write-acknowledged-once-another-node-holds-it.md)
+- [0047 Aggregation trees on the shared directory (proposed, preview in 0.11)](adr/0047-aggregation-trees-on-the-directory.md)
 

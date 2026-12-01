@@ -1,0 +1,6 @@
+# have,durable | request sequences (each contributes total=1) | have,durable,applied,repeats,gaps,missed
+0,0|1|1,0,1,0,0,0
+2,1|1,2,3|3,1,1,2,0,0
+3,3|1,2|3,3,0,2,0,0
+0,0|3,5|5,0,2,0,2,3
+4,2|3,4,5,7|7,2,2,2,1,1

@@ -1,0 +1,707 @@
+# 0047. Aggregation trees on the shared directory
+
+- Status: proposed, preview in 0.11 (2026-11-30). **Not measured on three VPS.**
+- Milestone: `0.11.0`, "Aggregation trees on the shared directory", as a
+  preview until the workload of [section 9](#9-the-workload-and-its-targets)
+  is run.
+- Follows: [ADR 0040](0040-directory-broadcast-groups-and-the-reconnecting-room.md)
+  (the directory, section 2, and its open question 5),
+  [ADR 0025](0025-calling-several-actors-at-once.md) (`reentrant`, and
+  two chains that wait on each other),
+  [ADR 0034](0034-batched-plain-writes.md) (batched plain writes, their
+  loss bound, `storage.flush`),
+  [ADR 0009](0009-alarms-in-a-cluster.md) (the alarm index) and
+  [ADR 0015](0015-kv-and-queues-as-sdk-patterns.md) (a pattern is SDK
+  code an app's own class runs).
+- Amends: nothing. **No WIT change, no host call, no host change, no
+  format row, no gate** ([section 11](#11-no-wit-change-and-no-host-call)).
+
+## Context
+
+A counter that many callers add to is one actor, and one actor runs one
+event at a time. [Designing for hot actors](../designing-for-hot-actors.md)
+says to split independent state, but a total is not independent state:
+every add wants the same row. The usual answer is a tree. Many leaves
+each take a share of the adds, keep a small sum, and pass it up now and
+then; the root holds the total, a little late.
+
+ADR 0040 built the directory for this ("the broadcast group is its
+first user, sharding and aggregation are to reuse it"). What the
+platform gives, and what this record must work within:
+
+- A chain of calls must not come back. An actor waiting in a chain is
+  `reentrant`; two chains waiting on each other end in `timeout`
+  (ADR 0025).
+- An alarm is the only timer, and an actor has one. Changing it is a
+  write, and in a cluster an index PUT; in a batched class the PUT is
+  made once per segment, before the segment's own, and the entry it
+  replaces is deleted after the acknowledgement (ADR 0034, section 9).
+- A plain write of a batched class can be lost with its node, and what
+  later events sent to other actors may already rest on it: "another
+  actor can make durable what this one loses", "counters and ids can be
+  handed out again" (ADR 0034, section 12).
+- `storage.flush` returns once every write committed before it is in
+  the bucket; `exec-durable` is `exec` then `flush`. Its `internal`
+  starting `not durable: still uploading` means the wait ran out, not
+  that anything failed (ADR 0034, section 4).
+- A callee sees `x-wasmkeep-caller`, set by the host and removed from
+  outside requests (`actor.wit`, `actors.call`).
+- A front has no memory between requests, so it cannot keep a lookup
+  (ADR 0040, open question 5).
+- A durable write on three VPS (one node per OVH VPS-2, 4 vCPU, 8 GB) takes 54 to 79 ms at p50 and
+  0.4 to 1 s at p99 ([benchmarks](../benchmarks.md#three-nodes-against-a-real-bucket)).
+
+## Decision
+
+One SDK module, in Rust (`wasmkeep_sdk::aggregate`) and TypeScript
+(`aggregate` in `@wasmkeep/sdk`). The app deploys the module's node
+under two class names, a **leaf** class and a **sum** class, both
+`internal`, beside the **directory** class it may already have. The
+front, or any actor of the app, uses one client: `add`, `read`.
+
+```text
+callers ──add──▶ leaf ──apply (on its alarm)──▶ [middle] ──apply (on its alarm)──▶ root ◀──read── callers
+                                                                                    │
+                                              directory ◀──create, split (on its alarm)
+```
+
+### 1. What a tree holds
+
+A tree has a name (1 to 48 bytes of `a-z`, `0-9`, `_`, `-`). It sums
+**series**. A series is a name (1 to 128 bytes of UTF-8, no control
+character) with two numbers: `count`, the adds it received, and `sum`,
+the signed 64-bit total of their amounts. An amount may be negative.
+Both saturate at their bounds; `stats` counts each time one did.
+Saturation happens at each merge. Signed saturation is not associative:
+near the bounds, grouping and arrival order can change the final sum.
+Exact-sum claims below require that no merge saturates.
+
+Nothing else is aggregated in this version: no minimum, no maximum, no
+sketch, no window. A window is the app's: it names the series
+`views:2026-11-30T10`.
+
+Three roles, one handler. The role is read from the actor's own
+address (`actors.self-address`):
+
+| Role | Address | Parent |
+|---|---|---|
+| leaf `n` | `<leaf class>/<tree>.<n>` | the root when `n < 64`; otherwise the middle `<tree>.m<n / 64>` |
+| middle `j` (`j >= 1`) | `<sum class>/<tree>.m<j>` | the root |
+| root | `<sum class>/<tree>` | none |
+
+`64` is this version's fan-in and is not an option: a child's parent is
+then a function of its own name, for its whole life. The first 64
+leaves report to the root; every further 64 share a middle. A tree has
+at most 4,096 leaves (the directory's entry limit), so the root has at
+most 127 children.
+
+A leaf exists from its first event *(inferred: an actor's `on-init`
+runs with the first event sent to its address)*. Nobody creates it and
+nobody tells it its parent.
+
+### 2. Calls go upward only
+
+Order the actors: caller, leaf, middle, root, directory. **Every call
+goes from an actor to one later in that order, and never back.**
+
+| Who | Calls | In which event |
+|---|---|---|
+| a front, or an app's actor | a leaf (`add`); the root (`read`, `list`, `stats`, `setup`); the directory (`lookup`, `entries`) | its own |
+| a leaf | its parent (`apply`) | `on-alarm` only |
+| a middle | the root (`apply`) | `on-alarm` only |
+| the root | the directory (`create`, `entries`, `split`) | `on-alarm` only |
+| the directory | nobody (ADR 0040) | |
+
+**No handler of a request makes a call.** `add`, `apply`, `read`,
+`list`, `stats` and `setup` read and write the actor's own database and
+answer. A call is made only from `on-alarm`, one at a time
+(`actors.call`, never `call-many`), to an actor whose handler calls
+nobody.
+
+So ADR 0025's two failures cannot be reached:
+
+- `reentrant` needs a call into an actor already waiting in the chain.
+  A chain here has one caller and one callee, and the callee calls
+  nobody *(inferred: an alarm's event starts a chain of its own)*.
+- Two chains waiting on each other need two actors that each call the
+  other, or a callee that calls. A parent never calls a child, and the
+  order above has no cycle.
+
+What the rule forbids, and this version therefore does not have:
+
+- **A fresh read.** The root cannot ask the leaves what they hold. A
+  read is the root's own rows, as late as section 7 says.
+- **A drain or a merge driven from above.** The root cannot tell a leaf
+  to stop, to flush or to hand over. A tree grows; it does not shrink
+  (section 6).
+- **A parent told to a leaf.** Hence the names of section 1.
+
+An app must not add a call to these classes' handlers. Its own actors
+may call `add` and `read` from any event; their chain ends at the leaf
+or the root.
+
+### 3. A delta is applied exactly once
+
+**State**, in each node's SQLite (tables prefixed
+`wasmkeep_aggregate_`):
+
+```sql
+CREATE TABLE pending  (series TEXT PRIMARY KEY, count INTEGER NOT NULL, sum INTEGER NOT NULL); -- leaf, middle
+CREATE TABLE outbox   (seq INTEGER PRIMARY KEY, body BLOB NOT NULL);                         -- leaf, middle
+CREATE TABLE children (child TEXT PRIMARY KEY,                                               -- middle, root
+                       have INTEGER NOT NULL, durable INTEGER NOT NULL);
+CREATE TABLE totals   (series TEXT PRIMARY KEY, count INTEGER NOT NULL, sum INTEGER NOT NULL); -- root
+-- plus one meta row: next_seq, the confirm wait, the shape (root), counters for stats
+```
+
+**Sealing.** A child turns its `pending` rows into a **batch**: one
+transaction inserts `outbox(seq = next_seq, body)`, deletes the rows it
+took and adds one to `next_seq`, and **commits with `exec-durable`**.
+The body is the series in byte order with their two numbers, framed
+with the SDK's `wire` module. A batch holds at most 1,024 series and is
+never changed once sealed: a batch sent twice is the same bytes.
+
+**A batch is sent only after a durable point of the same event
+answered `ok`.** The child never calls its parent on a seal the bucket
+does not hold.
+
+**The idempotence key is `(child, seq)`**, where `child` is the
+`x-wasmkeep-caller` the host set, not a field of the body, and `seq` is
+the child's own counter from 1. The parent keeps one row per child.
+
+**`apply(batches)`**, a request from a child carrying its whole outbox
+in `seq` order (at most 4 batches). The parent, in one transaction with
+a plain commit:
+
+1. refuses a caller that is not a leaf or a middle of this tree, by
+   class and name (`403`);
+2. reads `have` for the caller (0 without a row);
+3. for each batch: `seq <= have` is skipped; `seq = have + 1` is added
+   to `pending` (a middle) or `totals` (the root), and `have` becomes
+   `seq`; a larger `seq` is a gap (below);
+4. writes the row, and sets its alarm to `now + flush_every` if none is
+   pending;
+5. answers `(have, durable)`.
+
+The sums and `have` are in one transaction, so a parent that loses the
+commit loses both together.
+
+**`durable`** is the highest `seq` of that child the parent knows to be
+in the bucket. The parent learns it only one way: in its `on-alarm`,
+after its own durable point answered `ok` (its seal's `exec-durable`,
+or `storage.flush` when it has nothing to seal, which is always the
+root's case), it runs `UPDATE children SET durable = have WHERE durable
+< have`. No event runs between the durable point and that statement, so
+every batch counted in `durable` was committed before the flush. The
+statement is a plain write: losing it only makes `durable` smaller.
+
+**The child deletes a batch only when `seq <= durable`.** Until then it
+sends the batch again with every `apply`. This is the room and the edge
+of ADR 0040 turned around: the answer says what the receiver has, and
+the sender resends from there.
+
+**The two crashes.**
+
+- *The child's node dies after the parent applied `seq = s`.* The seal
+  of `s` was in the bucket before the call, with `next_seq = s + 1` in
+  the same commit. The restored child still has batch `s` in its
+  outbox, the same bytes, and sends it; the parent skips it. It can
+  never seal other adds as `s`. Without the durable seal it would:
+  the restored child would number a different batch `s`, the parent
+  would drop it as a repeat, and the adds restored in `pending`, already
+  counted above in the first `s`, would be counted or lost by chance.
+  What the child does lose is plain: deletes of confirmed batches (they
+  come back and are skipped again) and adds not yet sealed (section 5).
+- *The parent's node dies after it answered.* If the parent is batched,
+  its commit may be lost: `have` goes back to some `h`, and the sums
+  with it. `h` is at least the `durable` it ever answered, because that
+  figure only counted commits a flush had covered. The child kept every
+  batch above `durable`, so its next `apply` carries `h + 1` onward and
+  the parent applies them once more, to sums that no longer hold them.
+  A middle's own sealed batches are safe the same way: a seal is
+  durable, and a flush covers every commit before it, so a sealed batch
+  never contains an apply the middle could lose.
+
+So at every durable state, a parent holds an exact prefix of each
+child's batches, each once.
+
+**A gap** (`seq > have + 1`) cannot follow from a failover, by the
+above. It can follow from a restore of the app to an earlier point
+which puts actors back to different moments. The parent
+then applies the batch, sets `have`, and counts the gap and the batches
+missed in `stats`: a tree that is restored keeps running and says by
+how much it is off. The opposite case, a child restored behind its
+parent, repeats numbers the parent skips; it is not detected in this
+version ([Not settled](#not-settled), 3).
+
+**Not chosen: the parent applies with `exec-durable` and the child
+deletes on `ok`.** Simpler, and exact. But the parent then runs one
+apply per bucket round trip, about 18 a second next to the bucket and
+1 to 2.5 a second at the three VPS’ p99, against up to 127 children each
+calling once per `flush_every`; and every leaf's flush would wait for
+two durable writes instead of one. The `durable` column buys a parent
+that applies at the speed of a plain write.
+
+### 4. What a flush costs
+
+**One alarm, three uses.** A node sets its alarm:
+
+- to `now + flush_every` when an `add` or an `apply` finds none pending
+  (`alarms.get-alarm` is none). An event that finds one pending does
+  not touch it;
+- to `now + confirm wait` at the end of an `on-alarm` that leaves
+  batches unconfirmed and nothing pending (the wait starts at twice
+  `flush_every` and doubles to 60 s);
+- to now, at the root, while its shape is not complete (section 6).
+
+A node with nothing pending, nothing unconfirmed and a complete shape
+has no alarm. An idle tree costs no request.
+
+`flush_every` is 2 s by default (200 ms to 60 s), per class.
+
+**`on-alarm`**, the same steps for every role:
+
+1. **The durable point.** With a parent, rows in `pending` and fewer
+   than 4 batches in the outbox: seal (section 3). Otherwise
+   `storage.flush`. On `not durable: still uploading`, set the alarm to
+   `now + 50 ms` and return `ok`: nothing is sent. On any other
+   `internal`, return the error (replication stopped; the host retries
+   the alarm, 1 s doubling to 5 min, ADR 0009).
+2. `UPDATE children SET durable = have ...` (a middle, the root).
+3. The root: one step of its shape, if any is left (section 6).
+4. With a parent and a non-empty outbox: one `apply`. On `200`, delete
+   the batches at or below `durable`. On a failure, a `timeout` or a
+   `503`, nothing.
+5. Set the next alarm by the rules above: now if a seal left rows
+   behind (more than 1,024 series), `now + flush_every` if `pending` is
+   not empty or the send failed, the confirm wait if only unconfirmed
+   batches are left, none otherwise.
+
+The handler returns `ok` in every case but a stopped replica, so its
+waits are its own and not the host's retry schedule.
+
+**In bucket requests**, for a batched leaf under steady adds, per
+`flush_every`:
+
+| What | Requests |
+|---|---|
+| The first add after a flush sets the alarm | 1 index PUT, before that segment's own PUT (that segment takes two round trips) |
+| The alarm fires and is consumed | 1 index DELETE of the retired entry, after the next acknowledgement *(inferred for an alarm that becomes none: ADR 0034 section 9 states the retirement for an entry replaced by another)* |
+| The seal | no request of its own: it waits for segments the leaf uploads anyway |
+| The `apply` and the deletes after it | none: one event on the parent, one plain write on each side |
+
+So a busy leaf pays **one index PUT and one index DELETE per
+`flush_every`** on top of its segments, which it uploads at about one
+per round trip whatever the tree does.
+
+**In time.** The seal waits for one upload when the uploader is idle,
+two when a segment is in flight, three at most (ADR 0034, section 4).
+The leaf runs no other event meanwhile: adds wait in its mailbox. With
+the call, a flush holds the leaf for about 110 to 240 ms at the three VPS’
+p50, and for one to three seconds at its p99. At `flush_every = 2 s`
+that is 5 to 12 % of the leaf's time at p50. A caller's `add` that
+arrives during a flush waits that long, and a leaf's mailbox is
+bounded: past its queue a call fails with `callee overloaded`
+(`actor/routing.rs`). The rate at which a slow flush turns waiting
+adds into refusals is not measured ([Not settled](#not-settled), 8). The workload of
+section 9 measures both. This is why the default is 2 s and not the
+room's 20 ms.
+
+**A lone add** is the worst case per add: its own segment and index
+PUT, then the alarm (a DELETE, the seal's segment, the call, the
+parent's own cycle), then one confirm cycle (an index PUT, a DELETE, a
+call, a segment for the delete). About five PUTs and two DELETEs on the
+leaf for one increment, against one PUT in a plain counter. A tree is
+for series that are hot; a cold counter should stay an actor.
+
+**A strict leaf** uploads every add before its next event starts: one
+round trip per add, about 18 adds a second next to the bucket, and its
+seal ships only the sealing event. It works and loses at most the add
+under way, but it is not what a tree is for. Leaf and sum classes
+should be `writes = "batched"`. A strict root is correct too, and holds
+about 16 children at `flush_every = 1 s` *(derived from 18 events a
+second, not measured)*.
+
+### 5. What a batched leaf may lose
+
+An `add` is one event: a transaction that adds to `pending` and commits
+with a plain `exec`, answered `204`. In a batched leaf it is
+acknowledged before it is uploaded.
+
+**Lost with the leaf's node: the adds acknowledged and not yet in the
+bucket**, which is ADR 0034's bound (section 3) unchanged. With `r` the
+bucket's round trip:
+
+- with a healthy bucket, the adds of about the last `r` to `2r`, and
+  `3r` for the one segment per `flush_every` that also publishes the
+  alarm's entry. A leaf's adds are short events, so the bound's `e` is
+  small; a flush is long, but no add is acknowledged during one;
+- under a stalled bucket, up to `--max-unsent-age` (500 ms) plus two
+  events.
+
+In counts, at 100 adds a second per leaf (the scale section 9's T3
+reports its rate against) and `r` = 55 to 80 ms: 6 to 24 adds per
+leaf, so about 120 to 500 for a node holding a third of 64 leaves
+*(derived)*. The two-hour batched soak on the same three VPS (commit
+`57b76c2`) lost 785 plain increments over 39 kills.
+
+**The loss is an undercount of adds, never a duplicated add.** For
+nonnegative amounts without saturation, the numeric sum is also never
+above the adds made. With negative amounts, losing a negative add can
+leave a larger sum; the numeric inequality does not apply. A lost add never
+reached a seal, so nothing above the leaf ever counted it. Nothing
+sealed is lost (section 3), on any node's death.
+
+**What does not lose.** `add_durable` commits with `exec-durable` and
+answers once the bucket holds the add: one upload per call, at a strict
+actor's pace on that leaf while they last. It also makes every earlier
+add of that leaf durable. An app uses it for the adds it cannot lose
+(a charge) and plain adds for the rest (a view).
+
+**What can count twice: the caller's own retry.** A caller that gets no
+answer and sends the add again may have it counted twice; the leaf
+keeps no ids in this version ([Not settled](#not-settled), 1).
+
+**An alarm that fires from a setting never acknowledged** (ADR 0034,
+section 12) is harmless here: the handler seals what the database
+holds, durably, before it sends anything.
+
+**Bounds, so that nothing is dropped in silence.** `pending` holds at
+most 16,384 series. An `add` that would pass it answers `503 full` and
+sets the alarm to now. A middle that is full answers `503` to `apply`;
+the child keeps its batches, stops sealing at 4, and its own `pending`
+fills in turn. Pressure travels down to the callers as refusals.
+
+### 6. The directory: the tree's size, and routing
+
+**The map.** A tree's map is the directory actor `agg:<tree>`. Its
+owner is the root, because the root creates it (the directory takes the
+owner from `x-wasmkeep-caller`). Entry targets are leaf addresses;
+`meta` is empty.
+
+**`setup(leaves)`** is a request to the root, from the front or an
+operator's script. The root records the wanted count with
+`exec-durable` and sets its alarm to now. Each `on-alarm` then does one
+step: `entries()` (or `create`, naming leaf 0, on a `404`), and if the
+map has fewer entries than wanted, one `split` of the widest entry (the
+lowest `lo` among equals) at its midpoint, naming leaf `n` = the
+entries so far, with `expect` = the version read and `op` = `s<n>`. An
+unknown outcome is settled by the next step's `entries()`. The
+directory is the record of how far the shape got; the root keeps none.
+
+Ranges are equal only for a count that is a power of two: three
+leaves cover a quarter, a quarter and a half. The two routes that use
+the map then load leaves unevenly; `setup` takes any count, and the
+docs recommend a power of two.
+
+A tree only grows. `setup` with a smaller count answers `409`. Growing
+needs no move of data and no call to a leaf: a new leaf starts empty,
+and the leaf that covered its range keeps what it holds and sends it up
+as before.
+
+**Any leaf is the right leaf.** Sums commute, and a leaf's parent
+depends only on its name. An add sent to a leaf that does not cover its
+point, to a leaf the map does not name yet, or by a caller with an old
+map, is counted once like any other. **Routing decides only how evenly
+the leaves are loaded.** So a stale route is safe, and the client
+offers three:
+
+| Route | Calls per add | For |
+|---|---|---|
+| `Leaves(n)`: leaf `(point(key) * n) >> 64` | 1 | a front: `n` is a constant of the app or an `env` value |
+| `Snapshot(map)`: `Map::lookup` on a copy | 1 | an actor that keeps the map in memory and reads `entries()` again now and then |
+| `Directory`: `lookup(point(key))` first | 2 | a caller that must follow a growing tree at once |
+
+`key` is any bytes that spread the callers (a user id, a client
+address); `point` is the directory's, with its shared vectors. A front
+uses the client as an actor does: the SDK's `actors` is the front's
+when the crate is built without its `actor` feature (`lib.rs`), and
+the TypeScript room client is already used from a front
+(`examples/ts-big-room/src/front.ts`). A front reads `n` with
+`env.get`.
+
+**The `Directory` route puts every add through one actor**, the
+directory, whose lookup loads the whole map
+(`directory.rs`, `handler::load`). A tree routed that way takes no more
+adds than its directory answers lookups, which is likely no more than
+one counter takes. This is ADR 0040's open question 5 met in earnest.
+This record does not answer it with a host read path: it routes around
+it, because for sums it can, and measures the ceiling (section 9, cell
+T4). Sharding cannot route around it, and inherits the question.
+
+### 7. Reading
+
+`read(series...)` and `list(prefix, after, limit)` are requests to the
+root and answer its `totals`. `stats` answers the root's local counters (it does not collect counters
+from descendants):
+children, batches applied, repeats skipped, gaps, saturations, the
+largest `have - durable`, series held, and the shape wanted and
+reached.
+
+**How late.** An add is in the root's rows at most `flush_every` plus
+one flush after its answer, for a leaf that reports to the root; a
+middle adds its own `flush_every` and flush. At the defaults: about 2 s
+and 4 s, plus the uploads. A read never sees a batch in part: an apply
+is one transaction.
+
+The root is one actor: reads and applies share its events. A page that
+many clients poll is cached by the front's answer headers, not read per
+client.
+
+### 8. The API
+
+**Rust**
+
+```rust
+use wasmkeep_sdk::aggregate::{self, Client, Config, Route, Total};
+
+// The leaf class and the sum class: the same code, deployed twice.
+struct Node;
+fn config() -> Config { Config::new() }           // classes "leaf", "sum", "directory"; flush_every 2 s
+impl wasmkeep_sdk::Actor for Node {
+    fn on_init() -> Result<(), String> { aggregate::node::init().map_err(|e| e.to_string()) }
+    fn on_alarm() -> Result<(), String> { aggregate::node::on_alarm(&config()).map_err(|e| e.to_string()) }
+}
+impl wasmkeep_sdk::http::Guest for Node {
+    fn handle(r: wasmkeep_sdk::http::IncomingRequest, o: wasmkeep_sdk::http::ResponseOutparam) {
+        aggregate::node::handle(&config(), r, o)
+    }
+}
+wasmkeep_sdk::export!(Node);
+
+// A caller (a front or an actor):
+let views = Client::new("views").route(Route::Leaves(64));
+views.add(user_id.as_bytes(), &[("total", 1), ("page:42", 1)])?;
+views.add_durable(user_id.as_bytes(), &[("paid", 250)])?;
+let totals: Vec<Option<Total>> = views.read(&["total", "page:42"])?;   // Total { count: u64, sum: i64 }
+let (page, more) = views.list("page:", None, 100)?;
+views.setup(64)?;                                                       // once, or to grow
+```
+
+`aggregate::Node` is the same class ready-made with the default
+`Config` (`wasmkeep_sdk::export!(aggregate::Node)`), as
+`directory::Directory` is. `Client::with(config)` names other classes.
+An `add` takes at most 64 amounts. Errors: `Full`, `Forbidden`,
+`Conflict`, `Invalid`, `Call`, as the directory's.
+
+**TypeScript**
+
+```ts
+import { aggregate } from "@wasmkeep/sdk";
+
+// leaf.ts and sum.ts
+export default aggregate.define({ flushEveryMs: 2000 });
+
+// a caller
+const views = new aggregate.Client("views", { route: { leaves: 64 } });
+views.add(userId, [["total", 1n], ["page:42", 1n]]);
+views.addDurable(userId, [["paid", 250n]]);
+const [total] = views.read(["total"]);            // { count: bigint, sum: bigint } | undefined
+const { entries, more } = views.list("page:", undefined, 100);
+views.setup(64);
+```
+
+**Rust preview encoding.** Integer fields are big-endian `u64`; signed
+sums use their two's-complement bits. Strings and nested batch bodies use
+`wire` byte-string framing. A batch starts with its series count, then
+`(series, count, sum)` in UTF-8 byte order. An apply starts with its batch
+count, then `(seq, batch body)` in increasing sequence order; its answer
+is `(have, durable)`. Counts use all 64 bits of SQLite INTEGER storage,
+with unsigned arithmetic in the SDK. The confirm wait doubles from twice
+the interval, capped at 60 s even when the interval itself exceeds 30 s.
+
+Requests use the root-relative path prefix `wasmkeep-aggregate/v1/`, framed
+with the SDK's `wire` module like the directory's. Both ends are built
+from one SDK version, as for `kv` (ADR 0015).
+
+**Shared test vectors**, in `crates/wasmkeep-sdk/src/aggregate/`, read
+by the Rust tests with `include_str!` and by the TypeScript tests from
+the same path, as the directory's and the room's are:
+
+| File | A line is | Checks |
+|---|---|---|
+| `batch-vectors.txt` | a list of adds, then the sealed body in hex | merge, saturation, byte order of series, the 1,024 cut, the bytes |
+| `apply-vectors.txt` | `have`, `durable`, the `seq` list of a request, then the new `have`, which were applied, gaps | skip, apply, gap, the answer |
+| `flush-vectors.txt` | a node's state and the durable point's outcome, then what `on-alarm` does: seal or flush, send or not, deletes, the next alarm | section 4's steps, as a pure function with the clock given |
+| `shape-vectors.txt` | a leaf count, then the cuts in order, each leaf's address and parent; and `key`, `n`, then the leaf `Leaves(n)` picks | the widest-first cut, names, the fan-in, the route |
+
+**The example**, `examples/ts-page-views`: the three classes, a front
+with root-relative routes `POST hit/<page>` (an `add` of `total` and `page:<page>` keyed by
+the client's address), `GET counts` (a `read`, with `Cache-Control:
+max-age=1`), `POST setup`, and one static page that shows the counts
+and refreshes them. Icons, if any, are inline SVG. Its README gives the
+`serve` line with `--writes leaf=batched --writes sum=batched`.
+
+### 9. The workload and its targets
+
+Written before any run. Three VPS run one node per OVH VPS-2 (4 vCPU, 8 GB),
+next to their bucket, one generator per machine, adds sent through each
+node's front with `Leaves(n)`, no retry by the generator: an add
+without an answer is counted `unknown`. Every add carries `total` and
+one of 1,000 `page:` series drawn with a skew. T0, T1, T2 and T4 send
+plain adds only: a durable add holds its leaf for a bucket round trip,
+and a knee found with them would measure the bucket. T3 alone adds
+`add_durable` calls to `paid`, at 2 a second per leaf beside its plain
+adds. Both classes batched, defaults otherwise.
+
+A **knee** is the highest step, of 120 s, at which 97 % of the offered
+adds are acknowledged with p99 at or below 500 ms.
+
+| Cell | Shape | What runs | Target |
+|---|---|---|---|
+| T0 | 1 leaf, the root | steps to the knee | none: it is the baseline, one hot actor behind the same front |
+| T1 | 64 leaves, the root | steps to the knee, then 900 s at half of it | knee at least 4 times T0's. After the stop and 10 s: `total`'s count at the root equals the adds acknowledged, to the unit, when `unknown` is 0, and lies between acknowledged and acknowledged plus `unknown` otherwise; `gaps` 0. An add visible at the root within 6 s at p99 (a prober adds to a series of its own and reads every 100 ms) |
+| T2 | 256 leaves, 3 middles, the root | 900 s at T1's rate | the same equality; visible within 10 s at p99 for a leaf under a middle |
+| T3 | T1's shape, at half T1's knee (reported as adds a second per leaf) | 3,600 s, one node killed every 3 min and kept down 75 s, as the soak: 20 kills | **never above**: every series at most acknowledged plus `unknown`. `paid` at least its acknowledged count: no durable add lost. Plain adds short by at most what that node's leaves acknowledged in the 2 s before the kill, per kill, each reported. `gaps` 0 |
+| T4 | T1's shape, route `Directory` | steps to the knee | none: reported beside T0 and T1. It is the measurement ADR 0040's open question 5 waits for |
+
+Reported with every cell, each beside the row of the three VPS’ envelope
+it belongs to (bucket requests per node, the counter's durable write):
+bucket requests per add; index PUTs per leaf per second, expected at
+most `1 / flush_every`; the share of a leaf's time spent in `on-alarm`;
+the p99 of an `add`; and, after the load stops, the time until the tree
+makes no bucket request, expected within 5 min and then equal to the
+envelope's "bucket requests per node at rest".
+
+The 4 of T1 is a chosen threshold, not a derived one: a tree that does
+not take several times one actor's adds on three small nodes is not
+worth its staleness. **Trees stay a preview until T1, T2 and T3 pass on
+three VPS.**
+
+### 10. Tests
+
+- Unit tests in both SDKs over the four vector files.
+- A model test in Rust, as the directory's "arbitrary sequences": leaves,
+  a middle and a root as pure states; random adds, alarms, lost
+  answers, repeated requests, and a node put back to its last durable
+  point at any step. After every step: no series at the root above the
+  adds made; after a quiet end with no rollback: equal to them; after
+  rollbacks: equal to the adds whose seal or durable add was reached.
+- One node, real guests (`crates/wasmkeep-server/tests/aggregate.rs`):
+  three leaves and a root, 1,000 adds, the totals; a growth from 3 to
+  70 leaves under adds (a middle appears); an `apply` replayed by hand
+  is skipped; a caller that is not a child gets `403`; `Leaves(8)`
+  against a map of 3; a restart between a seal and its send.
+- A cluster test with a kill is the three VPS’ T3; a small one in CI is
+  optional, depending on its running time.
+
+### 11. No WIT change and no host call
+
+The module uses, from `wasmkeep:actor@0.2.0` as it is:
+`storage.exec`, `storage.exec-durable`, `storage.query`,
+`storage.flush`; `alarms.set-alarm`, `alarms.get-alarm`;
+`actors.call`, `actors.self-address`; the `x-wasmkeep-caller` header;
+and the wall clock the SDK's `now_ms` reads. These interfaces are defined in
+`crates/wasmkeep-sdk/wit/actor.wit`. `flush` needs
+nodes of 0.5.0 or later, as any batched class does.
+
+The existing interfaces cover three requirements:
+
+- **A second timer.** One alarm carries the flush, the confirm wait and
+  the shape, because each `on-alarm` does all that is due and sets the
+  earliest next one.
+- **A question to the host, "is my write durable yet".**
+  `storage.flush` answering `ok` is that answer, and the `durable`
+  column is built on it alone.
+- **A directory read that is not an event** (ADR 0040, open question
+  5). Not needed for sums, by section 6. If T4 shows the directory to
+  be the ceiling, that is a finding for sharding's record, not a change
+  here.
+
+No stored format of the node changes, no gate is added, and a rolling
+upgrade sees nothing. The tree's own tables and its wire are the SDK's,
+versioned by the path prefix.
+
+## Consequences
+
+- A hot total becomes many small actors and one late reader. The total
+  is exact for everything sealed, and short by a bounded, reported kind
+  of loss otherwise; it never duplicates a sealed batch. Numeric undercount bounds apply to
+  nonnegative amounts without saturation.
+- A read is 2 to 4 s late at the defaults, and a tree cannot be asked
+  for better.
+- A leaf stops for its flush: an `add` can wait a bucket round trip or
+  three, once per `flush_every`.
+- A cold series through a tree costs several times a plain counter.
+- A tree only grows, and an unused leaf stays in the bucket as a small
+  database.
+- A retried add can count twice.
+- The fan-in is fixed at 64 and the tree at two levels above the
+  leaves' adds: 4,096 leaves at most.
+- The app deploys two more classes, both batched.
+
+## Alternatives
+
+- **A durable apply at the parent** (section 3).
+- **A leaf reports its running totals, not deltas**, and the parent
+  keeps each child's last report. Idempotent with no seal. But a leaf
+  then keeps every series it ever saw, a parent keeps every series per
+  child, and after a cold start a leaf must send all of them again or
+  the parent stays above what the leaf holds.
+- **An epoch per cold start**, as the room's, in place of the durable
+  seal. It voids numbers; it cannot void sums a parent already added
+  and passed on.
+- **A parent that pulls from its children with `call-many`**, as the
+  pusher pulls from the room. Sixteen at a time, downward: a child
+  cannot then also call up, flushes wait for the slowest child, and a
+  quiet tree needs an alarm at the top to keep asking.
+- **The leaf's parent in the directory entry's `meta`**, passed along
+  with each add. It lets the root re-parent leaves, and then a batch
+  sealed for one parent meets another: a sequence per pair, for a
+  freedom the tree does not use.
+- **Flushing inside an `add` when enough time has passed.** The last
+  adds before a quiet period still need the alarm, so the alarm is set
+  anyway and nothing is saved.
+- **A lookup per add as the only route.** Section 6.
+
+## Docs to change when accepted
+
+A page for the pattern (what a tree promises, the three routes, the
+loss), [Designing for hot actors](../designing-for-hot-actors.md) (the
+row "one counter every request adds to"), [languages](../languages.md),
+the API reference, [benchmarks](../benchmarks.md) once the cells are
+run, the ROADMAP item. ADR 0040's open question 5 gains a pointer to
+T4.
+
+## Not settled
+
+1. **Ids on adds**, so that a caller's retry is not counted twice: a
+   table of recent ids per leaf, lost with the leaf's plain writes like
+   the adds themselves, and split by any change of route.
+2. **Shrinking**, and ending a leaf that is no longer named. A leaf
+   that deletes itself and is then sent an add starts again at `seq`
+   1, below its parent's `have`; it needs a life id in the key.
+3. **A restore of the app to an earlier point** leaves parents and
+   children at different moments. A gap is counted; a child behind its
+   parent is not seen. The same life id, renewed by the restore, would
+   show it.
+4. **Removing or expiring a series.** `totals` grows with the names the
+   app invents.
+5. **Other aggregates** (minimum, maximum, distinct counts by sketch),
+   and a fan-in or `flush_every` chosen from T1 and T2 instead of
+   written down.
+6. **A read that does not take a root event**, if polls and applies
+   compete at the root.
+7. **Whether `flush_every` should stretch by itself** when the bucket
+   is slow, since a flush's length is the bucket's.
+8. **A leaf's mailbox during a slow flush.** Whether adds waiting
+   through a flush of several seconds reach the queue's bound and fail
+   as `callee overloaded`, at what rate per leaf, and whether the
+   client should then try the next leaf (any leaf is the right one).
+   T1's 97 % is where it shows.
+
+## Implementation stages
+
+Each stage includes tests; the Rust module's vectors are the
+TypeScript port's specification.
+
+- **A1. The pure core, Rust.** Merge, batch bytes, `apply`'s decision,
+  `on-alarm`'s decision, the shape. Proof: the four vector files and
+  the model test.
+- **A2. The node and the client, Rust.** Proof: the one-node server
+  test.
+- **A3. TypeScript**, from the vectors. Proof: the same vectors, and
+  the one-node test's guests built from TypeScript.
+- **A4. The example.**
+- **A5. The three VPS workload** (T0 to T4), in a run on three VPS.
+  Without it the pattern ships as a preview.
