@@ -11,6 +11,18 @@ The text under a version's heading is its GitHub release text
 
 ### Added
 
+- **Idle compaction recovers after a restart on nodes of 0.11 or later.**
+  One node per app sweeps
+  released ownership records every 30 minutes (with jitter), recovering
+  lost first passes without waking actors or changing the bucket format.
+  Unchanged records already judged held or compact need no further GET
+  or actor LIST. Disable discovery with `--no-idle-sweep` or
+  `[process] idle-sweep = false`; `--no-idle-compaction` disables it too.
+  These switches are app-wide: set each on every node serving the app,
+  or on none. Peers still defer to the elected node when it is disabled.
+  Read-only wakes, dead holders and interrupted continuation chains still
+  need a later write and rest ([ADR 0042](docs/adr/0042-compacting-an-idle-actors-history.md)).
+
 - **PostgreSQL target for `wasmkeep feed`**: `--to postgres --dsn-env SHOP_PG`
   replaces each actor's rows and records progress in the same target transaction,
   resumes after interruption without duplicate rows, and supports additive columns
@@ -19,6 +31,12 @@ The text under a version's heading is its GitHub release text
 
 ### Fixed
 
+- **Idle passes continue after bucket errors under their hold.** Unread
+  app markers or three failed collection attempts now arm the existing
+  bounded continuation when the lease remains valid and no event or
+  drain is waiting. They no longer retry an already-replaced version and
+  count `changed`. Three fruitless passes still stop the chain; retries
+  before acquisition now wait 5, 30 and 180 seconds.
 - **Actor move follow-ups** ([#342](https://github.com/WasmKeep/wasmkeep/issues/342)).
   A node accepts a same-second rewrite to the same target once a listing
   begun after its delete shows the key again; older in-flight listings

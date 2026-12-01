@@ -1,0 +1,912 @@
+//! Recover first idle passes from released ownership records (ADR 0042).
+//! This is discovery only: the mailbox pass still acquires unchanged and
+//! checks the app incarnation before deleting anything.
+
+use std::collections::HashSet;
+use std::hash::BuildHasher as _;
+
+use futures_util::StreamExt as _;
+use object_store::{ObjectMeta, ObjectStoreExt as _, path::Path};
+use wasmkeep_cluster::lease::Version;
+use wasmkeep_cluster::node_lease::OwnerRecord;
+use wasmkeep_cluster::replication::{Listing, idle_collectable};
+use wasmkeep_cluster::state_root::Family;
+
+use crate::replica::list_listed;
+
+use super::compaction::{Entry, PushAbsent, address_of};
+use super::*;
+
+const PERIOD_MS: u64 = 30 * 60 * 1000;
+const MARGIN_MS: u64 = 10 * 60 * 1000;
+const SKIP_MAX: usize = 200_000;
+const JUDGED_MAX: usize = 1_000;
+const QUEUED_MAX: usize = 500;
+const PARALLEL: usize = 4;
+
+#[derive(Debug)]
+pub(crate) struct Sweep {
+    skipped: HashSet<(String, String)>,
+    skip_max: usize,
+    judged_max: usize,
+    cursor: Option<(std::time::SystemTime, String)>,
+}
+
+impl Default for Sweep {
+    fn default() -> Self {
+        Self {
+            skipped: HashSet::new(),
+            skip_max: SKIP_MAX,
+            judged_max: JUDGED_MAX,
+            cursor: None,
+        }
+    }
+}
+
+enum Judged {
+    Queue(Entry),
+    Remember(&'static str, Option<String>),
+    Young,
+}
+
+fn count(outcome: &str) {
+    crate::metrics::inc(
+        &crate::metrics::METRICS
+            .idle_sweep
+            .get(&[("outcome", outcome)]),
+    );
+}
+
+fn modified(meta: &ObjectMeta) -> u64 {
+    u64::try_from(meta.last_modified.timestamp_millis()).unwrap_or(u64::MAX)
+}
+
+impl Sweep {
+    fn remember(&mut self, key: String, etag: Option<String>) {
+        // Without an ETag we cannot know that a later listing is unchanged.
+        if let Some(etag) = etag
+            && self.skipped.len() < self.skip_max
+        {
+            self.skipped.insert((key, etag));
+        }
+    }
+
+    pub(super) async fn round(&mut self, inner: &ServiceInner, cluster: &Cluster, now: u64) {
+        if !cluster.idle_sweep || !cluster.idle_compaction || cluster.app_refusal().is_some() {
+            return;
+        }
+        let window = u64::try_from(cluster.history_retention.as_millis())
+            .unwrap_or(u64::MAX)
+            .saturating_add(cluster.lease_config.max_skew_ms());
+        let age = window.saturating_add(MARGIN_MS);
+        let prefix = cluster.state_root().bucket_key(Family::Owners, "");
+        let listed = list_listed(&cluster.store, &prefix, Some(cluster.lease_attempt)).await;
+        let mut listed = match listed {
+            Ok(listed) => listed.into_iter().map(|(_, meta)| meta).collect::<Vec<_>>(),
+            Err(_) => {
+                count("failed");
+                return;
+            }
+        };
+        listed.sort_by(|a, b| {
+            a.last_modified
+                .cmp(&b.last_modified)
+                .then(a.location.cmp(&b.location))
+        });
+        // Keep cached judgments only while that exact record is listed.
+        // At capacity, keep the cache and rotate through the uncached tail.
+        // Object-store paths normalize slashes and encode segments when
+        // keys are built; strip the prefix in that same representation.
+        let bucket_prefix = Path::from(cluster.state_root().prefix());
+        let bucket_prefix = if bucket_prefix.as_ref().is_empty() {
+            String::new()
+        } else {
+            format!("{bucket_prefix}/")
+        };
+        let present: HashSet<_> = listed
+            .iter()
+            .filter_map(|m| {
+                Some((
+                    m.location.as_ref().strip_prefix(bucket_prefix.as_str())?,
+                    m.e_tag.as_deref()?,
+                ))
+            })
+            .collect();
+        self.skipped
+            .retain(|(key, etag)| present.contains(&(key.as_str(), etag.as_str())));
+        // Unvisited records come before repeaters (including records without
+        // ETags and passes that never acquired). Wrap only after the tail.
+        if let Some(cursor) = &self.cursor {
+            let split = listed
+                .partition_point(|m| (m.last_modified.into(), m.location.to_string()) <= *cursor);
+            listed.rotate_left(split);
+        }
+        let candidates: Vec<_> = listed
+            .into_iter()
+            .filter_map(|meta| {
+                if modified(&meta).saturating_add(age) >= now {
+                    return None;
+                }
+                let key = meta
+                    .location
+                    .as_ref()
+                    .strip_prefix(bucket_prefix.as_str())?
+                    .to_owned();
+                let Some(address) = address_of(inner, cluster, &key) else {
+                    count("skipped");
+                    return None;
+                };
+                if !read(&inner.classes).contains_key(address.class())
+                    || inner
+                        .expiry
+                        .read()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .contains_key(address.class())
+                    || meta
+                        .e_tag
+                        .as_ref()
+                        .is_some_and(|tag| self.skipped.contains(&(key.clone(), tag.clone())))
+                {
+                    count("skipped");
+                    return None;
+                }
+                Some((key, address, meta))
+            })
+            .take(self.judged_max)
+            .collect();
+        // Preserve circular oldest-first order even with concurrent reads.
+        let mut judging = futures_util::stream::iter(candidates)
+            .map(|(key, address, meta)| async move {
+                let result = judge(cluster, &meta.location, &key, &address, now, window, age).await;
+                (
+                    key,
+                    (meta.last_modified.into(), meta.location.to_string()),
+                    result,
+                )
+            })
+            .buffered(PARALLEL);
+        let mut queued = 0;
+        while let Some((key, cursor, result)) = judging.next().await {
+            self.cursor = Some(cursor);
+            match result {
+                Ok(Judged::Queue(entry)) => match cluster.idle_passes.push_absent(entry) {
+                    PushAbsent::Queued => {
+                        count("queued");
+                        queued += 1;
+                    }
+                    PushAbsent::Present => count("skipped"),
+                    PushAbsent::Full => {
+                        count("full");
+                        break;
+                    }
+                },
+                Ok(Judged::Remember(outcome, etag)) => {
+                    count(outcome);
+                    self.remember(key, etag);
+                }
+                Ok(Judged::Young) => count("young"),
+                Err(_) => count("failed"),
+            }
+            if queued >= QUEUED_MAX {
+                break;
+            }
+        }
+    }
+}
+
+// Bound the GET and its body together; LISTs instead bound gaps between keys.
+async fn attempt<T>(
+    cluster: &Cluster,
+    request: impl std::future::Future<Output = object_store::Result<T>>,
+) -> Result<T, String> {
+    tokio::time::timeout(cluster.lease_attempt, request)
+        .await
+        .map_err(|_| "idle sweep bucket request timed out".to_owned())?
+        .map_err(|e| e.to_string())
+}
+
+async fn judge(
+    cluster: &Cluster,
+    location: &Path,
+    key: &str,
+    address: &ActorAddress,
+    now: u64,
+    window: u64,
+    age: u64,
+) -> Result<Judged, String> {
+    // Generation, version, and release time all come from this one GET.
+    let (meta, body) = attempt(cluster, async {
+        let got = cluster.store.get(location).await?;
+        let meta = got.meta.clone();
+        Ok((meta, got.bytes().await?))
+    })
+    .await?;
+    let released_ms = modified(&meta);
+    let version = Version(format!(
+        "{}\n{}",
+        meta.e_tag.as_deref().unwrap_or_default(),
+        meta.version.as_deref().unwrap_or_default()
+    ));
+    let Some(record) = OwnerRecord::decode(&body) else {
+        return Ok(Judged::Remember("failed", meta.e_tag));
+    };
+    if record.holder.is_some() {
+        return Ok(Judged::Remember("held", meta.e_tag));
+    }
+    if released_ms.saturating_add(age) >= now {
+        return Ok(Judged::Young);
+    }
+    let prefix = format!("{}/", cluster.history_key(address));
+    let listed = list_listed(&cluster.store, &prefix, Some(cluster.lease_attempt))
+        .await
+        .map_err(|e| e.to_string())?;
+    let listing = Listing::from_keys(listed.iter().map(|(key, _)| key.as_str()));
+    let gone =
+        idle_collectable(&listing, record.generation).map_or_else(Vec::new, |(_, gone)| gone);
+    if gone.is_empty() {
+        return Ok(Judged::Remember("compact", meta.e_tag));
+    }
+    let gone: HashSet<_> = gone.into_iter().collect();
+    if listed.iter().any(|(key, meta)| {
+        gone.contains(key.as_str()) && modified(meta).saturating_add(window) >= now
+    }) {
+        return Ok(Judged::Young);
+    }
+    Ok(Judged::Queue(Entry::first_pass(
+        key.to_owned(),
+        record.generation,
+        version,
+        released_ms,
+        now,
+    )))
+}
+
+pub(super) async fn sweep_loop(
+    service: std::sync::Weak<ServiceInner>,
+    cluster: std::sync::Weak<Cluster>,
+) {
+    let random = std::collections::hash_map::RandomState::new();
+    let mut round = 0_u64;
+    let mut due = tokio::time::Instant::now() + Duration::from_millis(PERIOD_MS);
+    loop {
+        tokio::time::sleep_until(due).await;
+        let Some(inner) = service.upgrade() else {
+            return;
+        };
+        if inner.mailboxes.is_closed() {
+            return;
+        }
+        let Some(cluster) = cluster.upgrade() else {
+            return;
+        };
+        if !cluster.idle_sweep || !cluster.idle_compaction {
+            return;
+        }
+        if cluster.sweeps_idle() {
+            cluster
+                .idle_sweeper
+                .lock()
+                .await
+                .round(&inner, &cluster, now_ms())
+                .await;
+        }
+        round = round.wrapping_add(1);
+        due += Duration::from_millis(
+            PERIOD_MS * 9 / 10 + random.hash_one(round) % (PERIOD_MS / 5 + 1),
+        );
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use futures_util::TryStreamExt as _;
+    use wasmkeep_cluster::replication::{Segment, SegmentId, segment_key, snapshot_key};
+
+    pub(crate) fn fixture() -> (tempfile::TempDir, ActorService, Arc<Cluster>) {
+        fixture_with(ClusterConfig::new(
+            "b",
+            "http://b",
+            Arc::new(object_store::memory::InMemory::new()),
+        ))
+    }
+
+    pub(crate) fn fixture_with(
+        mut cluster: ClusterConfig,
+    ) -> (tempfile::TempDir, ActorService, Arc<Cluster>) {
+        let dir = tempfile::tempdir().unwrap();
+        let wasm = super::super::admission_tests::guests::build_guest(
+            "tests/guests/test-actor",
+            "test_actor",
+        );
+        let runtime =
+            wasmkeep_runtime::Runtime::new(&wasmkeep_runtime::RuntimeConfig::default()).unwrap();
+        let component = runtime.compile(&wasm).unwrap();
+        let mut config = ActorConfig::new(dir.path());
+        cluster.history_retention = Duration::from_secs(60);
+        config.cluster = Some(cluster);
+        let service =
+            ActorService::new(runtime, config, vec![("t".into(), component, wasm)]).unwrap();
+        let cluster = service.inner.cluster.clone().unwrap();
+        cluster.idle_passes.pause(true);
+        (dir, service, cluster)
+    }
+
+    pub(crate) async fn released(cluster: &Cluster, name: &str) -> String {
+        let address = ActorAddress::new("default", "t", name).unwrap();
+        let key = cluster.owner_key(&address);
+        cluster
+            .store
+            .put(
+                &Path::from(format!("{}{key}", cluster.state_root().prefix())),
+                OwnerRecord {
+                    holder: None,
+                    generation: 1,
+                    recorded: None,
+                }
+                .encode()
+                .into(),
+            )
+            .await
+            .unwrap();
+        let prefix = format!("{}/", cluster.history_key(&address));
+        let head = SegmentId {
+            generation: 1,
+            txid: 2,
+        };
+        for key in [
+            segment_key(&Segment {
+                id: SegmentId {
+                    generation: 1,
+                    txid: 1,
+                },
+                parent_generation: 0,
+            }),
+            segment_key(&Segment {
+                id: head,
+                parent_generation: 1,
+            }),
+            snapshot_key(head),
+        ] {
+            cluster
+                .store
+                .put(&Path::from(format!("{prefix}{key}")), vec![0].into())
+                .await
+                .unwrap();
+        }
+        key
+    }
+
+    #[tokio::test]
+    async fn a_full_queue_is_recovered_next_round() {
+        let (_dir, service, cluster) = fixture();
+        let key = released(&cluster, "full").await;
+        for n in 0..super::super::compaction::QUEUE_MAX {
+            cluster.idle_passes.push(Entry::first_pass(
+                format!("filler/{n}"),
+                1,
+                Version("v".into()),
+                0,
+                u64::MAX,
+            ));
+        }
+        let mut sweep = Sweep::default();
+        let now = now_ms() + 3_600_000;
+        sweep.round(&service.inner, &cluster, now).await;
+        assert!(!cluster.idle_passes.entries().iter().any(|e| e.key == key));
+        cluster.idle_passes.clear();
+        sweep.round(&service.inner, &cluster, now).await;
+        let entries = cluster.idle_passes.entries();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].key, key);
+        assert_eq!(entries[0].generation, entries[0].snapshot_generation);
+        assert_eq!(entries[0].continued, 0);
+    }
+
+    #[tokio::test]
+    async fn a_round_queues_at_most_five_hundred_and_skips_existing_entries() {
+        let (_dir, service, cluster) = fixture();
+        for n in 0..505 {
+            released(&cluster, &format!("n{n:04}")).await;
+        }
+        let mut sweep = Sweep::default();
+        sweep
+            .round(&service.inner, &cluster, now_ms() + 3_600_000)
+            .await;
+        assert_eq!(cluster.idle_passes.len(), 500);
+        sweep
+            .round(&service.inner, &cluster, now_ms() + 3_600_000)
+            .await;
+        assert_eq!(cluster.idle_passes.len(), 505);
+    }
+
+    #[tokio::test]
+    async fn a_round_judges_at_most_one_thousand_oldest_records() {
+        let (_dir, service, cluster) = fixture();
+        for n in 0..1_005 {
+            let key = cluster
+                .state_root()
+                .key(Family::Owners, &format!("t/n{n:04}"));
+            cluster
+                .store
+                .put(
+                    &Path::from(key),
+                    OwnerRecord {
+                        holder: Some(("dead".into(), "old".into())),
+                        generation: 1,
+                        recorded: None,
+                    }
+                    .encode()
+                    .into(),
+                )
+                .await
+                .unwrap();
+        }
+        let mut sweep = Sweep::default();
+        sweep
+            .round(&service.inner, &cluster, now_ms() + 3_600_000)
+            .await;
+        assert_eq!(sweep.skipped.len(), 1_000);
+        assert!(sweep.skipped.iter().all(|(key, _)| !key.ends_with("n1004")));
+        sweep
+            .round(&service.inner, &cluster, now_ms() + 3_600_000)
+            .await;
+        assert_eq!(sweep.skipped.len(), 1_005);
+    }
+
+    #[tokio::test]
+    async fn young_objects_wait_and_changed_etags_are_judged_again() {
+        let (_dir, service, cluster) = fixture();
+        let key = released(&cluster, "young").await;
+        let address = ActorAddress::new("default", "t", "young").unwrap();
+        // Supply a future retention cutoff so the record qualifies but
+        // one object below the snapshot is still young.
+        let now = now_ms() + 3_600_000;
+        let window = 3_700_000;
+        assert!(matches!(
+            judge(
+                &cluster,
+                &Path::from(key.as_str()),
+                &key,
+                &address,
+                now,
+                window,
+                0
+            )
+            .await
+            .unwrap(),
+            Judged::Young
+        ));
+        assert!(matches!(
+            judge(
+                &cluster,
+                &Path::from(key.as_str()),
+                &key,
+                &address,
+                now,
+                0,
+                0
+            )
+            .await
+            .unwrap(),
+            Judged::Queue(_)
+        ));
+        let mut sweep = Sweep::default();
+        sweep.remember(key.clone(), Some("old".into()));
+        sweep.round(&service.inner, &cluster, now).await;
+        assert_eq!(cluster.idle_passes.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn excluded_classes_and_hashed_names_need_no_record_get() {
+        let (_dir, service, cluster) = fixture();
+        // Invalid bodies prove excluded records never reach GET/decode:
+        // no 'failed' outcome, and no skip-set entries from judging.
+        let hashed = wasmkeep_storage::encode_segment(&"x".repeat(2_000));
+        service
+            .inner
+            .expiry
+            .write()
+            .unwrap()
+            .insert("t".into(), Duration::from_secs(60));
+        for suffix in [
+            "t/idle".to_owned(),
+            "missing/name".to_owned(),
+            format!("t/{hashed}"),
+        ] {
+            let key = cluster.state_root().key(Family::Owners, &suffix);
+            cluster
+                .store
+                .put(&Path::from(key), vec![0].into())
+                .await
+                .unwrap();
+        }
+        let failed = || {
+            crate::metrics::METRICS
+                .idle_sweep
+                .get(&[("outcome", "failed")])
+                .load(std::sync::atomic::Ordering::Relaxed)
+        };
+        let before = failed();
+        let mut sweep = Sweep::default();
+        sweep
+            .round(&service.inner, &cluster, now_ms() + 3_600_000)
+            .await;
+        assert_eq!(failed(), before);
+        assert!(sweep.skipped.is_empty());
+        assert!(cluster.idle_passes.entries().is_empty());
+    }
+
+    #[tokio::test]
+    async fn idle_sweep_round_honours_bucket_prefix() {
+        let mut config = ClusterConfig::new(
+            "b",
+            "http://b",
+            Arc::new(object_store::memory::InMemory::new()),
+        );
+        config.prefix = "p".into();
+        let (_dir, service, cluster) = fixture_with(config);
+        let key = released(&cluster, "prefixed").await;
+        let mut sweep = Sweep::default();
+        sweep
+            .round(&service.inner, &cluster, now_ms() + 3_600_000)
+            .await;
+        let entries = cluster.idle_passes.entries();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].key, key);
+        assert!(!key.starts_with("p/"));
+    }
+
+    #[tokio::test]
+    async fn idle_sweep_normalizes_bucket_prefix_for_queue_and_cache() {
+        // The CLI trims outer slashes but preserves internal ones in
+        // s3://b/p//q; an embedded server can also supply a leading slash.
+        for prefix in ["/p", "p//q", "/p//q/"] {
+            let mut config = ClusterConfig::new(
+                "b",
+                "http://b",
+                Arc::new(object_store::memory::InMemory::new()),
+            );
+            config.prefix = prefix.into();
+            let (_dir, service, cluster) = fixture_with(config);
+            let key = released(&cluster, "prefixed").await;
+            let bad = cluster.state_root().key(Family::Owners, "t/bad");
+            cluster
+                .store
+                .put(
+                    &Path::from(format!("{}{bad}", cluster.state_root().prefix())),
+                    vec![0].into(),
+                )
+                .await
+                .unwrap();
+            let mut sweep = Sweep::default();
+            let now = now_ms() + 3_600_000;
+            sweep.round(&service.inner, &cluster, now).await;
+            let entries = cluster.idle_passes.entries();
+            assert_eq!(entries.len(), 1, "prefix {prefix}");
+            assert_eq!(entries[0].key, key);
+            assert!(sweep.skipped.iter().any(|(k, _)| k == &bad));
+            let cached = sweep.skipped.clone();
+            // With no judgments, only retaining the normalized keys can
+            // keep the cache populated on the next round.
+            sweep.judged_max = 0;
+            sweep.round(&service.inner, &cluster, now).await;
+            assert_eq!(sweep.skipped, cached, "prefix {prefix}");
+        }
+    }
+
+    #[tokio::test]
+    async fn idle_sweep_small_cache_wraps_and_evicts_deleted_records() {
+        let (_dir, service, cluster) = fixture();
+        let mut keys = Vec::new();
+        for n in 0..5 {
+            let key = cluster.state_root().key(Family::Owners, &format!("t/n{n}"));
+            cluster
+                .store
+                .put(
+                    &Path::from(key.as_str()),
+                    OwnerRecord {
+                        holder: Some(("dead".into(), "old".into())),
+                        generation: 1,
+                        recorded: None,
+                    }
+                    .encode()
+                    .into(),
+                )
+                .await
+                .unwrap();
+            keys.push(key);
+        }
+        let mut sweep = Sweep {
+            skip_max: 2,
+            judged_max: 2,
+            ..Sweep::default()
+        };
+        let now = now_ms() + 3_600_000;
+        sweep.round(&service.inner, &cluster, now).await;
+        let first = sweep.skipped.clone();
+        sweep.round(&service.inner, &cluster, now).await;
+        assert_eq!(
+            sweep.skipped.len(),
+            2,
+            "must not clear the cache at capacity"
+        );
+        assert_eq!(sweep.skipped, first);
+        sweep.judged_max = 1;
+        cluster
+            .store
+            .delete(&Path::from(keys[0].as_str()))
+            .await
+            .unwrap();
+        sweep.round(&service.inner, &cluster, now).await;
+        assert!(!sweep.skipped.iter().any(|(key, _)| key == &keys[0]));
+        assert!(
+            sweep.skipped.iter().any(|(key, _)| key == &keys[4]),
+            "cursor must reach the tail"
+        );
+        cluster
+            .store
+            .delete(&Path::from(keys[1].as_str()))
+            .await
+            .unwrap();
+        sweep.round(&service.inner, &cluster, now).await;
+        assert!(
+            sweep.skipped.iter().any(|(key, _)| key == &keys[2]),
+            "cursor must wrap"
+        );
+    }
+
+    #[tokio::test]
+    async fn idle_sweep_undecodable_records_are_remembered() {
+        let (_dir, service, cluster) = fixture();
+        let key = cluster.state_root().key(Family::Owners, "t/bad");
+        cluster
+            .store
+            .put(&Path::from(key.as_str()), vec![0].into())
+            .await
+            .unwrap();
+        let mut sweep = Sweep::default();
+        sweep
+            .round(&service.inner, &cluster, now_ms() + 3_600_000)
+            .await;
+        assert!(sweep.skipped.iter().any(|(k, _)| k == &key));
+    }
+
+    #[tokio::test]
+    async fn idle_sweep_repeating_passes_follow_unjudged_records() {
+        let (_dir, service, cluster) = fixture();
+        let first = released(&cluster, "first").await;
+        let last = released(&cluster, "last").await;
+        let mut sweep = Sweep {
+            judged_max: 1,
+            ..Sweep::default()
+        };
+        let now = now_ms() + 3_600_000;
+        sweep.round(&service.inner, &cluster, now).await;
+        assert_eq!(cluster.idle_passes.entries()[0].key, first);
+        // A pass that ends before acquisition (busy, resident limit or
+        // deploy_behind) leaves the same record and no queued entry.
+        cluster.idle_passes.clear();
+        sweep.round(&service.inner, &cluster, now).await;
+        assert_eq!(cluster.idle_passes.entries()[0].key, last);
+        cluster.idle_passes.clear();
+        sweep.round(&service.inner, &cluster, now).await;
+        assert_eq!(cluster.idle_passes.entries()[0].key, first);
+    }
+    #[derive(Debug, Default)]
+    pub(crate) struct SweepStore {
+        inner: object_store::memory::InMemory,
+        pub(crate) old: bool,
+        no_etag: bool,
+        hang: std::sync::atomic::AtomicU8,
+        slow_list: u8,
+    }
+
+    impl SweepStore {
+        pub(crate) fn aged() -> Self {
+            Self {
+                old: true,
+                ..Self::default()
+            }
+        }
+    }
+
+    impl std::fmt::Display for SweepStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "sweep test store")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl object_store::ObjectStore for SweepStore {
+        async fn put_opts(
+            &self,
+            path: &Path,
+            payload: object_store::PutPayload,
+            opts: object_store::PutOptions,
+        ) -> object_store::Result<object_store::PutResult> {
+            self.inner.put_opts(path, payload, opts).await
+        }
+        async fn put_multipart_opts(
+            &self,
+            path: &Path,
+            opts: object_store::PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+            self.inner.put_multipart_opts(path, opts).await
+        }
+        async fn get_opts(
+            &self,
+            path: &Path,
+            opts: object_store::GetOptions,
+        ) -> object_store::Result<object_store::GetResult> {
+            let hang = self.hang.load(std::sync::atomic::Ordering::Relaxed);
+            if path.as_ref().contains("/owners/") && hang == 2 {
+                std::future::pending::<()>().await;
+            }
+            let mut got = self.inner.get_opts(path, opts).await?;
+            if self.old && path.as_ref().starts_with("state/") {
+                got.meta.last_modified = std::time::UNIX_EPOCH.into();
+            }
+            if self.no_etag {
+                got.meta.e_tag = None;
+            }
+            if path.as_ref().contains("/owners/") && hang == 3 {
+                got.payload =
+                    object_store::GetResultPayload::Stream(futures_util::stream::pending().boxed());
+            }
+            Ok(got)
+        }
+        fn delete_stream(
+            &self,
+            locations: futures_util::stream::BoxStream<'static, object_store::Result<Path>>,
+        ) -> futures_util::stream::BoxStream<'static, object_store::Result<Path>> {
+            self.inner.delete_stream(locations)
+        }
+        fn list(
+            &self,
+            prefix: Option<&Path>,
+        ) -> futures_util::stream::BoxStream<'static, object_store::Result<ObjectMeta>> {
+            let hang = self.hang.load(std::sync::atomic::Ordering::Relaxed);
+            if prefix.is_some_and(|p| {
+                (hang == 1 && p.as_ref().ends_with("/owners"))
+                    || (hang == 4 && p.as_ref().contains("/actors/"))
+            }) {
+                return self
+                    .inner
+                    .list(prefix)
+                    .take(1)
+                    .chain(futures_util::stream::pending())
+                    .boxed();
+            }
+            let old = self.old;
+            let no_etag = self.no_etag;
+            let slow = prefix.is_some_and(|p| {
+                (self.slow_list == 1 && p.as_ref().ends_with("/owners"))
+                    || (self.slow_list == 4 && p.as_ref().contains("/actors/"))
+            });
+            self.inner
+                .list(prefix)
+                .then(move |item| async move {
+                    if slow {
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                    }
+                    item
+                })
+                .map_ok(move |mut meta| {
+                    if old && meta.location.as_ref().starts_with("state/") {
+                        meta.last_modified = std::time::UNIX_EPOCH.into();
+                    }
+                    if no_etag {
+                        meta.e_tag = None;
+                    }
+                    meta
+                })
+                .boxed()
+        }
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&Path>,
+        ) -> object_store::Result<object_store::ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+        async fn copy_opts(
+            &self,
+            from: &Path,
+            to: &Path,
+            options: object_store::CopyOptions,
+        ) -> object_store::Result<()> {
+            self.inner.copy_opts(from, to, options).await
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_sweep_slow_owners_listing_keeps_progressing() {
+        slow_listing_completes(1).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_sweep_slow_history_listing_keeps_progressing() {
+        slow_listing_completes(4).await;
+    }
+
+    async fn slow_listing_completes(stage: u8) {
+        let store = Arc::new(SweepStore {
+            slow_list: stage,
+            ..SweepStore::default()
+        });
+        let (_dir, service, cluster) = fixture_with(ClusterConfig::new("b", "http://b", store));
+        let mut keys = Vec::new();
+        for name in ["first", "second", "third"] {
+            keys.push(released(&cluster, name).await);
+        }
+        // Both listings take three seconds, exceeding lease_attempt,
+        // but each next key arrives within that idle limit.
+        assert!(cluster.lease_attempt < Duration::from_secs(3));
+        assert!(cluster.lease_attempt > Duration::from_secs(1));
+        let mut sweep = Sweep::default();
+        sweep
+            .round(&service.inner, &cluster, now_ms() + 3_600_000)
+            .await;
+        let entries = cluster.idle_passes.entries();
+        assert_eq!(entries.len(), keys.len());
+        assert!(keys.iter().all(|key| entries.iter().any(|e| &e.key == key)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_sweep_bounds_list_get_and_body_reads() {
+        let store = Arc::new(SweepStore::default());
+        let (_dir, service, cluster) =
+            fixture_with(ClusterConfig::new("b", "http://b", store.clone()));
+        released(&cluster, "timeout").await;
+        let failed = || {
+            crate::metrics::METRICS
+                .idle_sweep
+                .get(&[("outcome", "failed")])
+                .load(std::sync::atomic::Ordering::Relaxed)
+        };
+        for stage in 1..=4 {
+            store
+                .hang
+                .store(stage, std::sync::atomic::Ordering::Relaxed);
+            let before = failed();
+            let mut sweep = Sweep::default();
+            let result = tokio::time::timeout(
+                // Listings retry a stalled stream before reporting failure.
+                cluster.lease_attempt * 10,
+                sweep.round(&service.inner, &cluster, now_ms() + 3_600_000),
+            )
+            .await;
+            assert!(result.is_ok(), "sweep stalled at stage {stage}");
+            assert_eq!(failed(), before + 1, "timeout must count as failed");
+            assert!(cluster.idle_passes.entries().is_empty());
+            assert!(sweep.skipped.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn idle_sweep_without_etags_reaches_unjudged_records() {
+        let store = Arc::new(SweepStore {
+            no_etag: true,
+            ..SweepStore::default()
+        });
+        let (_dir, service, cluster) = fixture_with(ClusterConfig::new("b", "http://b", store));
+        let bad = cluster.state_root().key(Family::Owners, "t/bad");
+        cluster
+            .store
+            .put(&Path::from(bad), vec![0].into())
+            .await
+            .unwrap();
+        let key = released(&cluster, "last").await;
+        let mut sweep = Sweep {
+            judged_max: 1,
+            ..Sweep::default()
+        };
+        for _ in 0..2 {
+            sweep
+                .round(&service.inner, &cluster, now_ms() + 3_600_000)
+                .await;
+        }
+        assert_eq!(cluster.idle_passes.entries().len(), 1);
+        assert_eq!(cluster.idle_passes.entries()[0].key, key);
+    }
+}

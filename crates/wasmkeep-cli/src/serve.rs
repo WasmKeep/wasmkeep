@@ -110,6 +110,10 @@ pub(super) struct ServeArgs {
     #[arg(long)]
     pub(super) no_idle_compaction: bool,
 
+    /// Disable recovery of idle passes from the bucket (ADR 0042).
+    #[arg(long)]
+    pub(super) no_idle_sweep: bool,
+
     /// Never remove released node leases (ADR 0020, amendment of
     /// 2026-11-27). By default the lowest-id live node of an app removes
     /// its app's `released` node leases a day after their release, once
@@ -834,6 +838,7 @@ pub(super) fn serve(mut args: ServeArgs) -> anyhow::Result<()> {
             cluster.prefix = prefix;
             cluster.history_retention = std::time::Duration::from_secs(args.history_retention_secs);
             cluster.idle_compaction = !args.no_idle_compaction;
+            cluster.idle_sweep = !args.no_idle_sweep;
             if args.no_lease_removal {
                 cluster.lease_removal = None;
             }

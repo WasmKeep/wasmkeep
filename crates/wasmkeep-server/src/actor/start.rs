@@ -427,6 +427,10 @@ impl ActorService {
                 Arc::clone(&cluster),
                 config.blob_epoch.clone(),
             ));
+            tokio::spawn(idle_sweep::sweep_loop(
+                Arc::downgrade(&service.inner),
+                Arc::downgrade(&cluster),
+            ));
             // Deleted actors' files and other epochs' (ADR 0030), on the
             // same node.
             tokio::spawn(blob_sweeps::sweep_loop(

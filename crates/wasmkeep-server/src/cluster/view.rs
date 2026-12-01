@@ -666,6 +666,23 @@ impl Cluster {
         self.collects(|peer| Minor::of_node_version(&peer.version).is_some_and(|v| v >= own))
     }
 
+    /// Lowest live id among nodes implementing the 0.11 sweep or later.
+    /// An older peer cannot suppress discovery (ADR 0042 amendment).
+    pub(crate) fn sweeps_idle(&self) -> bool {
+        use wasmkeep_cluster::app_format::floor::Minor;
+        let first = Minor {
+            major: 0,
+            minor: 11,
+        };
+        let Some(own) = Minor::of_node_version(&self.own_version) else {
+            return false;
+        };
+        if own < first {
+            return false;
+        }
+        self.collects(|peer| Minor::of_node_version(&peer.version).is_some_and(|v| v >= own))
+    }
+
     fn collects(&self, also: impl Fn(&Peer) -> bool) -> bool {
         if self.draining() || !self.lease_valid_now() {
             return false;

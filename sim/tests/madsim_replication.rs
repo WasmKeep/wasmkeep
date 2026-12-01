@@ -181,8 +181,8 @@ enum Idle {
     /// Unsafe: the pass also deletes the segment at `P`.
     DropSegmentAtP,
     /// The version check dropped: the pass takes the record by a plain
-    /// acquisition, whatever happened since the release, and compacts
-    /// with the generation it remembered.
+    /// acquisition, whatever happened since the release. The generation
+    /// guard still rejects a mismatch before collection.
     ChangedRecord,
     /// A mutation, for the no-gap oracle: the pass also deletes `S`.
     DropSnapshot,
@@ -194,6 +194,29 @@ enum Idle {
     /// its node's clock (`Safe` deletes at once, ignoring the window).
     /// For the backup reader racing passes (`madsim_backup.rs`).
     Windowed,
+    /// First passes discovered from bucket records by other nodes.
+    Swept,
+    /// The same with the backup reader's retention window.
+    SweptWindowed,
+    /// Mutation: use g with the version of a read-only wake's g+1 record.
+    SweptWrongGeneration,
+    /// The same discovery mutation, with the server generation guard removed.
+    SweptWrongGenerationUnguarded,
+}
+
+impl Idle {
+    fn swept(self) -> bool {
+        matches!(
+            self,
+            Self::Swept
+                | Self::SweptWindowed
+                | Self::SweptWrongGeneration
+                | Self::SweptWrongGenerationUnguarded
+        )
+    }
+    fn windowed(self) -> bool {
+        matches!(self, Self::Windowed | Self::SweptWindowed)
+    }
 }
 
 /// The retention window of `Idle::Windowed`, in ms: above ADR 0033's
@@ -333,6 +356,10 @@ const READ_ONLY_WAKE_PERCENT: u64 = 10;
 /// What the idle passes of one run did (ADR 0042): the non-vacuity counts.
 #[derive(Debug, Clone, Copy, Default)]
 struct IdleCounts {
+    swept_other: u64,
+    swept_other_deleted: u64,
+    /// Generation mismatches refused under the acquired hold.
+    generation_rejected: u64,
     /// Idle snapshots created at hibernation.
     snapshots: u64,
     /// Passes started (acquisitions tried).
@@ -373,6 +400,11 @@ struct IdleCounts {
     /// Of those, continued once that release's retry ended, on the record
     /// read back.
     continued_after_pending: u64,
+}
+
+thread_local! {
+    // Oracle-only provenance; discovery never uses it except to inject the mutation.
+    static RELEASED_BY: std::cell::RefCell<std::collections::HashMap<u64, (String, u64)>> = Default::default();
 }
 
 fn count_idle(f: impl FnOnce(&mut IdleCounts)) {
@@ -991,6 +1023,13 @@ async fn hibernate(
         let until = Instant::now() + Duration::from_millis(quiet_ms);
         q.set(Some(q.get().map_or(until, |u| u.max(until))));
     });
+    RELEASED_BY.with(|p| {
+        p.borrow_mut()
+            .insert(generation, (node.id().to_owned(), o.head.generation));
+    });
+    if rules.idle.swept() {
+        return;
+    }
     // The version the release wrote. The server's release is to return it
     // (slice 5; `Owners::release` drops it today); here it is read back:
     // a record naming nobody at this generation is that write, since every
@@ -1009,12 +1048,108 @@ async fn hibernate(
             generation,
             snapshot_generation: generation,
             passes: 0,
+            swept_other: false,
         },
         version.0,
         delay_ms,
         Rc::clone(mailbox),
         Arc::clone(store),
     ));
+}
+
+/// Discovery on every simulated node deliberately allows competing sweepers.
+/// The single-actor model scales the schedule to 1 s and omits the extra
+/// ten-minute holdback; it keeps the window and the exact GET's generation
+/// and version. A restart loses this task and starts it afresh.
+async fn sweep_records(node: Rc<Node>, rules: Rules, mailbox: Rc<Mailbox>, store: Store) {
+    let bucket = EpBucket::connect_with_timeout(WAIT).await;
+    let mut skipped = BTreeSet::new();
+    loop {
+        sleep(Duration::from_millis(1_000)).await;
+        if node.lost() {
+            return;
+        }
+        let Ok(records) = bucket.list_versions("owners/").await else {
+            continue;
+        };
+        for (key, etag, _) in records {
+            if key != RECORD || skipped.contains(&etag) {
+                continue;
+            }
+            let Ok(Some((body, version))) = bucket.get(&key).await else {
+                continue;
+            };
+            let Some(record) = OwnerRecord::decode(&body) else {
+                continue;
+            };
+            if record.holder.is_some() {
+                skipped.insert(etag);
+                continue;
+            }
+            let mut generation = record.generation;
+            if matches!(
+                rules.idle,
+                Idle::SweptWrongGeneration | Idle::SweptWrongGenerationUnguarded
+            ) {
+                let read_only_head = RELEASED_BY.with(|p| {
+                    p.borrow()
+                        .get(&record.generation)
+                        .filter(|(_, head)| head.checked_add(1) == Some(record.generation))
+                        .map(|(_, head)| *head)
+                });
+                if let Some(head) = read_only_head {
+                    generation = head;
+                }
+            }
+            let Ok(objects) = bucket.list(PREFIX).await else {
+                continue;
+            };
+            let listing = read_listing(objects.iter().map(|(key, _)| key.as_str()));
+            let gone =
+                idle_collectable(&listing, generation).map_or_else(Vec::new, |(_, gone)| gone);
+            if gone.is_empty() {
+                skipped.insert(etag);
+                continue;
+            }
+            if rules.idle.windowed() {
+                let Ok(timed) = bucket.list_versions(PREFIX).await else {
+                    continue;
+                };
+                let now =
+                    wasmkeep_cluster::lease::Clock::now_ms(node.clock()).saturating_sub(EPOCH_MS);
+                if timed.iter().any(|(key, _, modified)| {
+                    key.strip_prefix(PREFIX)
+                        .is_some_and(|key| gone.iter().any(|g| g == key))
+                        && modified.saturating_add(IDLE_WINDOW_MS + MAX_SKEW_MS) >= now
+                }) {
+                    continue;
+                }
+            }
+            let other = RELEASED_BY.with(|p| {
+                p.borrow()
+                    .get(&record.generation)
+                    .is_some_and(|(writer, _)| writer != node.id())
+            });
+            if other {
+                count_idle(|c| c.swept_other += 1);
+            }
+            idle_pass(
+                Rc::clone(&node),
+                rules,
+                Chain {
+                    generation,
+                    snapshot_generation: generation,
+                    passes: 0,
+                    swept_other: other,
+                },
+                version.0,
+                0,
+                Rc::clone(&mailbox),
+                Arc::clone(&store),
+            )
+            .await;
+        }
+    }
 }
 
 /// Which pass of a chain runs: the released record's generation, the
@@ -1025,6 +1160,8 @@ struct Chain {
     generation: u64,
     snapshot_generation: u64,
     passes: u32,
+    /// Discovery provenance, propagated to continuations; never used for selection.
+    swept_other: bool,
 }
 
 /// The idle pass (ADR 0042, section 3), `delay_ms` after the release of
@@ -1087,6 +1224,22 @@ async fn idle_pass(
             return;
         }
     };
+    // Match compact_under: an acquired version is not enough when its
+    // predecessor generation differs from the queued entry's generation.
+    if chain.generation.checked_add(1) != Some(hold.generation)
+        && rules.idle != Idle::SweptWrongGenerationUnguarded
+    {
+        count_idle(|c| {
+            c.changed += 1;
+            c.generation_rejected += 1;
+            if continuation {
+                c.continuations_changed += 1;
+            }
+        });
+        node.release(&hold).await;
+        mailbox.pass.set(false);
+        return;
+    }
     let (sent, left) = compact(&node, &bucket, &deletes, rules, chain, &hold, cap).await;
     if continuation && !sent.is_empty() {
         count_idle(|c| c.continuations_deleted += 1);
@@ -1163,6 +1316,7 @@ async fn idle_pass(
                     generation: hold.generation,
                     snapshot_generation: chain.snapshot_generation,
                     passes: chain.passes + 1,
+                    swept_other: chain.swept_other,
                 },
                 version.0,
                 after,
@@ -1229,7 +1383,7 @@ async fn compact(
             }
         }
         Idle::DropSnapshot => gone.push(snapshot_key(s)),
-        Idle::Windowed => {
+        Idle::Windowed | Idle::SweptWindowed => {
             // The retention window (ADR 0012): only what was last modified
             // longer than `IDLE_WINDOW_MS` ago on this node's clock, from
             // a listing with times (one more LIST, as the server's
@@ -1253,9 +1407,6 @@ async fn compact(
     gone.drain(..left);
     let violations = pass_violations(&objects, &gone, s);
     IDLE_PROBLEMS.with(|p| p.borrow_mut().extend(violations));
-    if hold.generation != chain.generation + 1 && !gone.is_empty() {
-        count_idle(|c| c.took_changed += 1);
-    }
     if s.generation != generation && !gone.is_empty() {
         count_idle(|c| c.foreign += 1);
     }
@@ -1270,7 +1421,15 @@ async fn compact(
         sent.push(key);
     }
     if !sent.is_empty() {
-        count_idle(|c| c.deleted += 1);
+        count_idle(|c| {
+            c.deleted += 1;
+            if chain.generation.checked_add(1) != Some(hold.generation) {
+                c.took_changed += 1;
+            }
+            if chain.swept_other {
+                c.swept_other_deleted += 1;
+            }
+        });
     }
     (sent, left)
 }
@@ -1612,6 +1771,8 @@ pub(crate) fn backup_simulation(seed: u64, observer: Observer) {
 /// What the idle passes of an observed run did, for `madsim_backup.rs`.
 #[allow(dead_code)]
 pub(crate) struct IdleObserved {
+    pub(crate) swept_other: u64,
+    pub(crate) swept_other_deleted: u64,
     /// Passes that sent at least one delete.
     pub(crate) passes_deleted: u64,
     /// Of those, continuations of a pass stopped early.
@@ -1636,11 +1797,35 @@ pub(crate) fn idle_backup_simulation(
     };
     let outcome = simulate_observed(seed, rules, duration, false, Some(observer));
     IdleObserved {
+        swept_other: outcome.idle.swept_other,
+        swept_other_deleted: outcome.idle.swept_other_deleted,
         passes_deleted: outcome.idle.deleted,
         continuations_deleted: outcome.idle.continuations_deleted,
         problem: check(&outcome).err(),
     }
 }
+/// Bucket-discovered first passes with the same backup reader and oracles.
+#[allow(dead_code)]
+pub(crate) fn idle_sweep_backup_simulation(seed: u64, observer: Observer) -> IdleObserved {
+    let outcome = simulate_observed(
+        seed,
+        Rules {
+            idle: Idle::SweptWindowed,
+            ..SAFE_IDLE
+        },
+        Duration::from_secs(60),
+        false,
+        Some(observer),
+    );
+    IdleObserved {
+        swept_other: outcome.idle.swept_other,
+        swept_other_deleted: outcome.idle.swept_other_deleted,
+        passes_deleted: outcome.idle.deleted,
+        continuations_deleted: outcome.idle.continuations_deleted,
+        problem: check(&outcome).err(),
+    }
+}
+
 fn simulate_observed(
     seed: u64,
     rules: Rules,
@@ -1658,6 +1843,7 @@ fn simulate_observed(
     READ_ACKS.with(|r| r.set(0));
     IDLE.with(|c| *c.borrow_mut() = IdleCounts::default());
     IDLE_PROBLEMS.with(|p| p.borrow_mut().clear());
+    RELEASED_BY.with(|p| p.borrow_mut().clear());
     QUIET_UNTIL.with(|q| q.set(None));
     let _ = take_fences();
     let config = LeaseConfig::new(1_000, 500, 200, 300).unwrap();
@@ -1681,7 +1867,8 @@ fn simulate_observed(
         let mut pending_export: Option<(Plan, Vec<SegmentId>, usize)> = None;
         // Listings with last-modified times, from the same instant as the
         // nodes' global clock, only for the window's passes.
-        let _timestamps = (rules.idle == Idle::Windowed).then(bucket::reset_modified);
+        let _timestamps =
+            (rules.idle.windowed() || rules.idle.swept()).then(bucket::reset_modified);
         let handle = Handle::current();
         let time = GlobalTime(Instant::now());
         let mut rng = Rng::new(seed ^ 0x5EED_0007);
@@ -1797,17 +1984,18 @@ fn simulate_observed(
                         let bucket = EpBucket::connect_with_timeout(uploads).await;
                         let deletes = EpBucket::connect_with_timeout(DELETE_WAIT).await;
                         let mut rng = Rng::new(node_seed);
+                        let mailbox = Rc::new(Mailbox::default());
+                        if rules.idle.swept() {
+                            madsim::task::spawn_local(sweep_records(
+                                Rc::clone(&node),
+                                rules,
+                                Rc::clone(&mailbox),
+                                Arc::clone(&store),
+                            ));
+                        }
                         run_node(
-                            &node,
-                            &bucket,
-                            &deletes,
-                            rules,
-                            &mut rng,
-                            &acked,
-                            &resets,
-                            &problems,
-                            &Rc::new(Mailbox::default()),
-                            &store,
+                            &node, &bucket, &deletes, rules, &mut rng, &acked, &resets, &problems,
+                            &mailbox, &store,
                         )
                         .await;
                     }
@@ -2474,6 +2662,9 @@ fn idle_holds(rules: Rules, what: &str) -> IdleCounts {
             .max()
             .unwrap_or(0);
         let c = outcome.idle;
+        t.swept_other += c.swept_other;
+        t.swept_other_deleted += c.swept_other_deleted;
+        t.generation_rejected += c.generation_rejected;
         t.snapshots += c.snapshots;
         t.passes += c.passes;
         t.skipped += c.skipped;
@@ -2710,15 +2901,10 @@ fn an_idle_pass_from_any_snapshot_at_the_head_is_reached() {
     );
 }
 
-/// Without the version check (a plain acquisition, the remembered
-/// generation), passes take records that changed since the release and
-/// still delete; the chain survives. Safety of the chain does not rest on
-/// the version check, as ADR 0042 argues: only the released generation's
-/// own snapshots are chosen, at positions every later hold built on. The
-/// simulation has no app incarnations (ADR 0042, constraint 7), which is
-/// what the check is for.
+/// A plain acquisition can take a changed record, but the server's
+/// generation guard still refuses collection before any delete.
 #[test]
-fn an_idle_pass_without_the_version_check_keeps_the_chain() {
+fn an_idle_pass_without_the_version_check_is_rejected_by_the_generation_guard() {
     if !own_binary() {
         return;
     }
@@ -2727,10 +2913,98 @@ fn an_idle_pass_without_the_version_check_keeps_the_chain() {
             idle: Idle::ChangedRecord,
             ..SAFE_IDLE
         },
-        "with idle passes taking changed records",
+        "without the version check",
     );
+    assert_eq!(c.took_changed, 0, "a changed generation must not delete");
+    assert!(c.generation_rejected > 0);
+}
+
+#[test]
+fn idle_sweeps_on_other_nodes_keep_every_acknowledged_write() {
+    if !own_binary() {
+        return;
+    }
+    let c = idle_holds(
+        Rules {
+            idle: Idle::Swept,
+            ..SAFE_IDLE
+        },
+        "with bucket-discovered passes",
+    );
+    assert!(c.swept_other > 0, "no pass queued on another node");
     assert!(
-        c.took_changed > 0,
-        "no pass took a changed record and deleted: {c:?}"
+        c.swept_other_deleted > 0,
+        "no pass queued on another node deleted"
+    );
+    eprintln!(
+        "idle sweep: {} passes queued on another node, {} of those sent deletes",
+        c.swept_other, c.swept_other_deleted
+    );
+}
+
+/// A wrong discovery generation must be rejected by the server's guard,
+/// before collection. No mutation-specific oracle is needed for safety.
+#[test]
+fn a_sweep_using_g_on_a_read_only_wakes_g_plus_one_record_is_rejected() {
+    if !own_binary() {
+        return;
+    }
+    let mut changed = 0;
+    for seed in 0..seeds() {
+        let o = simulate(
+            seed,
+            Rules {
+                idle: Idle::SweptWrongGeneration,
+                ..SAFE_IDLE
+            },
+            Duration::from_secs(30),
+        );
+        assert!(check(&o).is_ok(), "seed {seed}: {:?}", check(&o));
+        assert_eq!(
+            o.idle.took_changed, 0,
+            "a generation mismatch must not delete"
+        );
+        changed += o.idle.generation_rejected;
+    }
+    assert!(changed > 0);
+    eprintln!(
+        "idle sweep: {changed} generation mismatches rejected in {} seeds",
+        seeds()
+    );
+}
+
+/// Remove the server's generation guard as well as injecting a stale
+/// discovery generation. Count delete requests on mismatched acquisitions,
+/// then report the existing restore/acknowledgment and per-pass oracles.
+/// A reached mutation is not proof that a data oracle detects it. At 200
+/// seeds no existing data oracle caught this mutation; this test reports
+/// that limitation rather than adding a detector for the mutation itself.
+#[test]
+fn an_unguarded_sweep_generation_mutation_reports_existing_oracles() {
+    if !own_binary() {
+        return;
+    }
+    let (mut deleted, mut data_caught, mut pass_caught) = (0, Vec::new(), Vec::new());
+    for seed in 0..seeds() {
+        let o = simulate(
+            seed,
+            Rules {
+                idle: Idle::SweptWrongGenerationUnguarded,
+                ..SAFE_IDLE
+            },
+            Duration::from_secs(30),
+        );
+        deleted += o.idle.took_changed;
+        if !o.problems.is_empty() || check_final(&o).is_err() {
+            data_caught.push(seed);
+        }
+        if !o.idle_problems.is_empty() {
+            pass_caught.push(seed);
+        }
+    }
+    assert!(deleted > 0, "no mismatched-generation pass deleted");
+    eprintln!(
+        "idle sweep without generation guard: {} seeds, {deleted} mismatched passes sent deletes; existing data oracles caught seeds {data_caught:?}; existing per-pass oracles caught seeds {pass_caught:?}",
+        seeds()
     );
 }

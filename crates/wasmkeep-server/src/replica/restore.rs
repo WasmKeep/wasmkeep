@@ -678,9 +678,10 @@ pub(super) async fn list_with(
 /// location, its size, its last-modified time), in the order listed: the
 /// replica's one lister ([`bucket::list`]) for those that hold or are
 /// taking the actor's lease (a restore, the listing that seeds a first
-/// generation, a collection pass). An empty prefix names no actor and
-/// lists nothing: what a collection pass lists, it may delete.
-pub(super) async fn list_listed(
+/// generation, a collection pass), and for idle-sweep discovery. An empty
+/// prefix names no actor and lists nothing: what a collection pass lists,
+/// it may delete.
+pub(crate) async fn list_listed(
     store: &Arc<dyn ObjectStore>,
     prefix: &str,
     idle: Option<std::time::Duration>,

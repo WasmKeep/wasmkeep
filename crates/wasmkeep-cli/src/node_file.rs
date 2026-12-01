@@ -38,6 +38,8 @@ pub(crate) struct Process {
     /// off for every app of the process, as `serve --no-idle-compaction`
     /// does; `None`: on.
     pub(crate) idle_compaction: Option<bool>,
+    /// Recover idle passes from the bucket, on by default.
+    pub(crate) idle_sweep: Option<bool>,
     /// `lease-removal` (ADR 0020, amendment of 2026-11-27): `Some(false)`
     /// keeps released node leases for every app of the process, as `serve
     /// --no-lease-removal` does; `None`: removed a day after release.
@@ -122,6 +124,7 @@ const PROCESS: &[&str] = &[
     "placement",
     "rebalance",
     "idle-compaction",
+    "idle-sweep",
     "lease-removal",
     "otlp-endpoint",
     "trace-sample",
@@ -220,6 +223,9 @@ pub(crate) fn parse_any(text: &str, path: &Path) -> Result<NodeFile, String> {
         }
         if crate::project::get(t, "rebalance").is_some() {
             file.process.rebalance = Some(boolean(&src, t, "rebalance", "[process]")?);
+        }
+        if crate::project::get(t, "idle-sweep").is_some() {
+            file.process.idle_sweep = Some(boolean(&src, t, "idle-sweep", "[process]")?);
         }
         if crate::project::get(t, "idle-compaction").is_some() {
             file.process.idle_compaction = Some(boolean(&src, t, "idle-compaction", "[process]")?);
@@ -798,6 +804,7 @@ impl NodeFile {
                 placement: args.no_placement.then_some(false),
                 rebalance: args.no_rebalance.then_some(false),
                 idle_compaction: args.no_idle_compaction.then_some(false),
+                idle_sweep: args.no_idle_sweep.then_some(false),
                 lease_removal: args.no_lease_removal.then_some(false),
                 otlp_endpoint: args.otlp_endpoint.clone(),
                 trace_sample: Some(args.trace_sample),
@@ -905,6 +912,9 @@ impl NodeFile {
             args.no_rebalance = true;
         }
         // ADR 0042's switch, the same way.
+        if self.process.idle_sweep == Some(false) {
+            args.no_idle_sweep = true;
+        }
         if self.process.idle_compaction == Some(false) {
             args.no_idle_compaction = true;
         }

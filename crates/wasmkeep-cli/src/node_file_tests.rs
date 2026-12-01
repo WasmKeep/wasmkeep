@@ -934,3 +934,27 @@ fn traces_cli_defaults_overrides_and_node_round_trip() {
     assert_eq!(round.trace_sample, args.trace_sample);
     assert!(round.trace_trust_incoming);
 }
+
+#[test]
+fn idle_sweep_is_a_process_switch_on_by_default() {
+    let on = parse(&format!("{LISTEN}{}", app("acme/shop", "shop-1", "")), at()).unwrap();
+    assert_eq!(on.process.idle_sweep, None);
+    assert!(!through_file(&on).no_idle_sweep);
+    let off = parse(
+        &format!(
+            "[process]\nidle-sweep = false\n{LISTEN}{}",
+            app("acme/shop", "shop-1", "")
+        ),
+        at(),
+    )
+    .unwrap();
+    assert_eq!(off.process.idle_sweep, Some(false));
+    assert!(through_file(&off).no_idle_sweep);
+    let e = err(&format!(
+        "[process]\nidle-sweep = 0\n{LISTEN}{}",
+        app("acme/shop", "shop-1", "")
+    ));
+    assert!(e.contains("idle-sweep"), "{e}");
+    assert!(serve(&["--no-idle-sweep"]).unwrap().no_idle_sweep);
+    assert!(!serve(&[]).unwrap().no_idle_sweep);
+}

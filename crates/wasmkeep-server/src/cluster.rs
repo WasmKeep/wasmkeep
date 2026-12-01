@@ -174,6 +174,8 @@ pub struct ClusterConfig {
     /// hibernation's snapshot at the head (section 2); the pass that
     /// deletes comes later.
     pub idle_compaction: bool,
+    /// Recover first idle passes from released records (ADR 0042).
+    pub idle_sweep: bool,
     /// How old a `released` node lease of this app must be before the live
     /// nodes remove it (ADR 0020, amendment of 2026-11-27): a day by
     /// default; `None` with `serve --no-lease-removal`. The lowest-id live
@@ -297,6 +299,7 @@ impl ClusterConfig {
             migrated: false,
             history_retention: Duration::from_secs(3600),
             idle_compaction: true,
+            idle_sweep: true,
             lease_removal: Some(Duration::from_millis(
                 wasmkeep_cluster::lease_removal::DEFAULT_AFTER_MS,
             )),
@@ -502,6 +505,8 @@ pub(crate) struct Cluster {
     pub(crate) history_retention: Duration,
     /// [`ClusterConfig::idle_compaction`].
     pub(crate) idle_compaction: bool,
+    pub(crate) idle_sweep: bool,
+    pub(crate) idle_sweeper: tokio::sync::Mutex<crate::actor::idle_sweep::Sweep>,
     /// [`ClusterConfig::lease_removal`].
     lease_removal: Option<Duration>,
     /// [`ClusterConfig::lease_removal_every`], resolved.
@@ -1015,6 +1020,8 @@ impl Cluster {
             socket_sweep: config.socket_sweep,
             history_retention: config.history_retention,
             idle_compaction: config.idle_compaction,
+            idle_sweep: config.idle_sweep,
+            idle_sweeper: tokio::sync::Mutex::default(),
             lease_removal: config.lease_removal,
             after_removal_wait: config.after_removal_wait.unwrap_or_else(|| {
                 Duration::from_millis(wasmkeep_cluster::node_lease::after_removal_wait_ms(

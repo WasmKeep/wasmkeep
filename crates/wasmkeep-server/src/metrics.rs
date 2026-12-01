@@ -597,6 +597,7 @@ pub(crate) struct Metrics {
     /// Idle passes a retention window after a release (ADR 0042, section
     /// 3), by `outcome` ([`IDLE_COMPACTION_OUTCOMES`]).
     pub(crate) idle_compactions: Family<AtomicU64>,
+    pub(crate) idle_sweep: Family<AtomicU64>,
     /// What the removal of released node leases did (ADR 0020, amendment
     /// of 2026-11-27), by `outcome` ([`LEASE_REMOVAL_OUTCOMES`]).
     pub(crate) lease_removals: Family<AtomicU64>,
@@ -1287,6 +1288,13 @@ impl Metrics {
         one(&m.signatures_refused_full, "record", &SIGNATURE_RECORDS);
         one(&m.idle_snapshots, "outcome", &IDLE_SNAPSHOT_OUTCOMES);
         one(&m.idle_compactions, "outcome", &IDLE_COMPACTION_OUTCOMES);
+        one(
+            &m.idle_sweep,
+            "outcome",
+            &[
+                "queued", "held", "compact", "young", "skipped", "full", "failed",
+            ],
+        );
         one(&m.lease_removals, "outcome", &LEASE_REMOVAL_OUTCOMES);
         one(&m.websocket_owner_closes, "reason", &OWNER_CLOSE_REASONS);
         one(&m.actor_deletes, "how", &DELETE_HOWS);

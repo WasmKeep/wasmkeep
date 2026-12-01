@@ -371,6 +371,7 @@ async fn start_runtime(
     cluster.prefix = shared.prefix.clone();
     cluster.history_retention = std::time::Duration::from_secs(args.history_retention_secs);
     cluster.idle_compaction = !args.no_idle_compaction;
+    cluster.idle_sweep = !args.no_idle_sweep;
     if args.no_lease_removal {
         cluster.lease_removal = None;
     }
