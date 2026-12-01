@@ -1116,36 +1116,34 @@ impl Cluster {
     /// The first generation of an actor's first ownership record: above
     /// every generation its keys carry and above the app's generation
     /// floor (ADR 0045, section 2, as built in 0.11), so no hold reuses
-    /// one. Two requests, the listing of its keys and the floor's GET;
-    /// nothing is written, and no per-actor marker under `leases/` is read.
-    /// On a node of 0.11 or later, a floor that does not say `markers
-    /// none` gives no seed (fail closed): a marker left under the app may
-    /// carry a generation nothing else does, until `wasmkeep cluster
-    /// markers clean` folds it. A build that reports an earlier version
-    /// (this tree before its version is raised, in tests) seeds from the
-    /// keys and the floor whatever it says.
+    /// one. The listing of its keys and the floor's GET; no per-actor
+    /// marker under `leases/` is read or written. An app that holds
+    /// nothing gets its floor, `markers none`, here, at the first
+    /// acquisition that needs it: this node's lease is valid and the app's
+    /// fences checked, so no whole-app restore runs beside it.
+    ///
+    /// Fails closed, whatever version this node reports: a floor that does
+    /// not say `markers none`, or none with state under the app, gives no
+    /// seed, since a marker left under the app may carry a generation
+    /// nothing else does, until `wasmkeep cluster markers clean` folds it.
     async fn seed_generation(&self, address: &ActorAddress) -> Result<u64, AcquireError> {
         use wasmkeep_cluster::generation_floor::{self, SeedError};
         let keys = crate::replica::highest_generation_in_bucket(self, address)
             .await
             .map_err(|_| AcquireError::Unavailable)?;
-        let floor_key = generation_floor::key(&self.root);
-        let required = self
-            .own_minor
-            .as_ref()
-            .is_ok_and(|this| *this >= generation_floor::NONE_REQUIRED_SINCE);
-        let seed =
-            match generation_floor::seed(&self.control_keys, &floor_key, keys, required).await {
-                Ok(seed) => seed,
-                Err(SeedError::Unavailable(_)) => return Err(AcquireError::Unavailable),
-                Err(e) => {
-                    tracing::warn!(
-                        actor = %address,
-                        "{e}: its first ownership record is not written"
-                    );
-                    return Err(AcquireError::Corrupt);
-                }
-            };
+        let gate = async || self.generation_floor_gate().await;
+        let seed = match generation_floor::seed(&self.control_keys, &self.root, keys, gate).await {
+            Ok(seed) => seed,
+            Err(SeedError::Unavailable(_)) => return Err(AcquireError::Unavailable),
+            Err(SeedError::Fenced) => return Err(AcquireError::Unavailable),
+            Err(e) => {
+                tracing::warn!(
+                    actor = %address,
+                    "{e}: its first ownership record is not written"
+                );
+                return Err(AcquireError::Corrupt);
+            }
+        };
         seed.checked_add(1).ok_or(AcquireError::Corrupt)
     }
 

@@ -1172,11 +1172,13 @@ async fn feed_f4_late_tip_collection_and_generation_zero() {
     let branch = copy_bucket(&store).await;
     // Independent ownership in the branch, history generations still seed it.
     for meta in branch.list(None).try_collect::<Vec<_>>().await.unwrap() {
-        if !meta
+        // The history, and the app's generation floor (ADR 0045).
+        let kept = meta
             .location
             .as_ref()
             .starts_with("state/default/default/actors/")
-        {
+            || meta.location.as_ref() == "state/default/default/generation-floor";
+        if !kept {
             branch.delete(&meta.location).await.unwrap();
         }
     }

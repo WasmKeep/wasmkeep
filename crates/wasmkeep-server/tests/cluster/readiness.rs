@@ -94,6 +94,13 @@ async fn a_request_right_after_ready_on_a_fresh_node_runs() {
         slow: watched,
     });
     let dir = tempfile::tempdir().unwrap();
+    // The check answers 1.5 s after the node started. Its start reads the
+    // tombstone too (whether the app is new, retried while it gets no
+    // answer), so the clock starts before the node does.
+    let release = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(1_500)).await;
+        slow.send_replace(false);
+    });
     let (node, _service) = node_app(
         "fresh",
         dir.path(),
@@ -102,12 +109,6 @@ async fn a_request_right_after_ready_on_a_fresh_node_runs() {
         Duration::from_secs(60),
     )
     .await;
-    // The check answers 1.5 s after the node started, well after its
-    // first lease write.
-    let release = tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(1_500)).await;
-        slow.send_replace(false);
-    });
     let started = std::time::Instant::now();
     let mut not_ready = 0;
     loop {

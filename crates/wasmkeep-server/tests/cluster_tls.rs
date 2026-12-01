@@ -190,6 +190,30 @@ async fn send(addr: SocketAddr, method: &str, path: &str) -> Reply {
     parse(&raw)
 }
 
+/// Gives the app the generation floor `markers none` (ADR 0045, as built
+/// in 0.11): these tests write a heartbeat of a stranger node that
+/// announces no `genfloor`, beside which no node creates it. With state
+/// under it the app is no longer new, so its upgrade floor is written too,
+/// at this version, as its first node would.
+async fn markers_cleaned(store: &Arc<dyn ObjectStore>) {
+    use object_store::ObjectStoreExt as _;
+    use wasmkeep_cluster::app_format::floor;
+    store
+        .put(
+            &object_store::path::Path::from(floor::key("", "default", "default")),
+            floor::encode(wasmkeep_cluster::upgrade::this_minor().unwrap()).into(),
+        )
+        .await
+        .unwrap();
+    store
+        .put(
+            &object_store::path::Path::from("state/default/default/generation-floor"),
+            wasmkeep_cluster::generation_floor::EMPTY.encode().into(),
+        )
+        .await
+        .unwrap();
+}
+
 /// Makes `name` (class `t`) resident on the node at `owner`.
 async fn place(owner: SocketAddr, name: &str) {
     let r = send(owner, "GET", &format!("/actor/t/{name}/fired")).await;
@@ -455,6 +479,7 @@ async fn the_cluster_port_trusts_live_pins_only_and_never_forwards() {
     use tokio_tungstenite::tungstenite::Message;
 
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    markers_cleaned(&store).await;
     let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let a = node("a", da.path(), &store, Mode::TlsOnly).await;
     let b = node("b", db.path(), &store, Mode::TlsOnly).await;
@@ -615,6 +640,7 @@ where
 #[tokio::test(flavor = "multi_thread")]
 async fn refuse_mode_honours_node_calls_on_the_cluster_port_only() {
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    markers_cleaned(&store).await;
     let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     // a accepts plaintext, b refuses it; both serve their public port.
     let a = node("a", da.path(), &store, Mode::Both).await;

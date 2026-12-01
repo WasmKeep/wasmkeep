@@ -377,6 +377,9 @@ async fn upgrades_are_never_placed_and_calls_are() {
         return;
     }
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    // The fake peer announces no `genfloor`: no node creates the app's
+    // generation floor beside it (ADR 0045), so the test gives it one.
+    markers_cleaned(&store, "default", "default").await;
     let data = tempfile::tempdir().unwrap();
     // The peer first, so a's first listing finds it. The process's
     // resident limit (14 with the tests' 16 instances): x0, the caller

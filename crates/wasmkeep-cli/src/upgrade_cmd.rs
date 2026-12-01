@@ -32,12 +32,12 @@ pub(crate) enum UpgradeCommand {
     /// the floor`, `refused`) and the nodes that block a finalize. Then
     /// each app's per-actor markers (ADR 0045), dormant apps included
     /// (every app with state or a deploy under the prefix): whether a node
-    /// of 0.11 would start on it, or refuse it until `wasmkeep cluster
+    /// of this version would start on it, or refuse it until `wasmkeep cluster
     /// markers clean` runs. Exits with 0 for `one version`, 3 while an
     /// upgrade is under way (`mixed`, `finalize pending`) or no node is
     /// live, 1 for a state that needs attention or an unreadable floor,
-    /// and, from a `wasmkeep` of 0.11, 1 when an app's markers are not
-    /// cleaned: run it before upgrading the nodes.
+    /// and 1 when an app's markers are not cleaned (whatever version this
+    /// `wasmkeep` reports): run it before upgrading the nodes.
     Status(StatusArgs),
     /// End an upgrade: raise each app's upgrade floor to this `wasmkeep`'s
     /// minor version, so that no node of an older version starts again
@@ -126,7 +126,7 @@ pub(crate) fn run(command: UpgradeCommand) -> anyhow::Result<()> {
             let markers = rt
                 .block_on(read_markers(&bucket, named(&args.app).as_deref(), &apps))
                 .map_err(|e| anyhow::anyhow!("reading the generation floors: {e}"))?;
-            let code = if markers_exit(&markers, this) == 1 {
+            let code = if markers_exit(&markers) == 1 {
                 1
             } else {
                 status_exit(&apps)
@@ -203,8 +203,12 @@ pub(crate) async fn read_markers(
     };
     names.sort();
     names.dedup();
+    let registered = |name: &str| apps.iter().any(|a| a.app == name && !a.nodes.is_empty());
     let mut read: Vec<gf::AppMarkers> = futures_util::stream::iter(names)
-        .map(|app| async move { gf::read_app_markers(bucket, &app).await })
+        .map(|app| {
+            let registered = registered(&app);
+            async move { gf::read_app_markers(bucket, &app, registered).await }
+        })
         .buffer_unordered(crate::status::STATUS_READS_AT_ONCE)
         .try_collect()
         .await?;
@@ -212,16 +216,17 @@ pub(crate) async fn read_markers(
     Ok(read)
 }
 
-/// 1 when a `wasmkeep` of 0.11 or later (`this`) finds an app a node of
-/// its version would refuse (its markers not cleaned), else 0: the check
-/// before upgrading the nodes. An earlier `wasmkeep` prints the same lines
-/// and exits as before.
-pub(crate) fn markers_exit(markers: &[gf::AppMarkers], this: Minor) -> u8 {
-    u8::from(this >= gf::NONE_REQUIRED_SINCE && markers.iter().any(|m| !m.ready()))
+/// 1 when an app is found that a node of this version would refuse (its
+/// markers not cleaned, or its generation floor unreadable), else 0: the
+/// check before upgrading the nodes. It does not depend on the version
+/// this `wasmkeep` reports: its nodes read no marker, whatever they report
+/// (ADR 0045, as built in 0.11).
+pub(crate) fn markers_exit(markers: &[gf::AppMarkers]) -> u8 {
+    u8::from(markers.iter().any(|m| !m.ready()))
 }
 
 /// The generation floors as text: one line per app, then what a node of
-/// 0.11 needs.
+/// this version needs.
 pub(crate) fn markers_text(bucket: &str, markers: &[gf::AppMarkers], this: Minor) -> String {
     let mut out = String::new();
     if markers.is_empty() {
@@ -229,8 +234,8 @@ pub(crate) fn markers_text(bucket: &str, markers: &[gf::AppMarkers], this: Minor
     }
     let _ = writeln!(
         out,
-        "Per-actor markers (nodes of {} start only on an app whose markers are cleaned)",
-        gf::NONE_REQUIRED_SINCE
+        "Per-actor markers (nodes of this version, {this}, start only on an app whose markers \
+         are cleaned)"
     );
     let rows: Vec<[String; 3]> = markers
         .iter()
@@ -247,14 +252,9 @@ pub(crate) fn markers_text(bucket: &str, markers: &[gf::AppMarkers], this: Minor
     if left > 0 {
         let _ = writeln!(
             out,
-            "{left} of {} apps would be refused by a node of {}{}",
-            markers.len(),
-            gf::NONE_REQUIRED_SINCE,
-            if this >= gf::NONE_REQUIRED_SINCE {
-                ": clean them before upgrading any node"
-            } else {
-                ""
-            }
+            "{left} of {} apps would be refused by a node of this version: clean them before \
+             upgrading any node",
+            markers.len()
         );
     }
     out
@@ -270,7 +270,7 @@ pub(crate) fn markers_json(bucket: &str, markers: &[gf::AppMarkers]) -> Value {
                 "app": m.app,
                 // `cleaned`, `empty`, `deleted`, `not cleaned`, `unreadable`.
                 "state": m.state(),
-                // Whether a node of 0.11 starts on it.
+                // Whether a node of this version starts on it.
                 "ready": m.ready(),
                 "generation_floor": m.floor.as_ref().ok().and_then(|f| f.map(|f| f.generation)),
                 "detail": m.detail(bucket),
@@ -938,14 +938,15 @@ mod tests {
         assert_eq!(status_exit(&apps), 3);
     }
 
-    /// The check before nodes of 0.11 start (ADR 0045, section 6, as
-    /// built): every app's markers, dormant apps included (state, or a
-    /// deploy folder, and no registered node); from a `wasmkeep` of 0.11
-    /// the exit code is 1 while one would be refused, 0 once each is
-    /// cleaned, empty or deleted. An earlier `wasmkeep` prints the same and
-    /// exits as before.
+    /// The check before nodes of this version start (ADR 0045, section 6,
+    /// as built): every app's markers, dormant apps included (state, or a
+    /// deploy folder, and no registered node); the exit code is 1 while
+    /// one would be refused, 0 once each is cleaned, empty or deleted,
+    /// whatever version this `wasmkeep` reports. An app with nothing under
+    /// its state and no upgrade floor is empty only with no registered
+    /// node.
     #[tokio::test]
-    async fn status_shows_each_apps_markers_and_fails_from_0_11_until_cleaned() {
+    async fn status_shows_each_apps_markers_and_fails_until_cleaned() {
         let b = bucket();
         let ten = v(0, 10);
         let eleven = v(0, 11);
@@ -990,16 +991,11 @@ mod tests {
                 ("acme/stale", "not cleaned"),
             ]
         );
-        assert_eq!(
-            markers_exit(&markers, ten),
-            0,
-            "a 0.10 wasmkeep exits as before"
-        );
-        assert_eq!(markers_exit(&markers, eleven), 1);
+        assert_eq!(markers_exit(&markers), 1, "whatever this wasmkeep reports");
         let text = markers_text("s3://b", &markers, eleven);
         assert!(
             text.contains(
-                "per-actor markers may be left, and nodes of 0.11 refuse the app: run `wasmkeep \
+                "per-actor markers may be left, and nodes of this version refuse the app: run `wasmkeep \
                  cluster markers clean --bucket s3://b --app acme/shop --yes`"
             ),
             "{text}"
@@ -1009,7 +1005,7 @@ mod tests {
             "{text}"
         );
         assert!(
-            text.contains("2 of 6 apps would be refused by a node of 0.11: clean them"),
+            text.contains("2 of 6 apps would be refused by a node of this version: clean them"),
             "{text}"
         );
         let json = markers_json("s3://b", &markers);
@@ -1019,7 +1015,7 @@ mod tests {
         // One app named: only it.
         let one = read_markers(&b, Some("acme/blog"), &[]).await.unwrap();
         assert_eq!(one.len(), 1);
-        assert_eq!(markers_exit(&one, eleven), 0);
+        assert_eq!(markers_exit(&one), 0);
         // Cleaned (as `cluster markers clean` leaves them): exit 0.
         for app in ["shop", "stale"] {
             raw(
@@ -1029,12 +1025,34 @@ mod tests {
             .await;
         }
         let markers = read_markers(&b, None, &statuses).await.unwrap();
-        assert_eq!(markers_exit(&markers, eleven), 0);
+        assert_eq!(markers_exit(&markers), 0);
         assert!(!markers_text("s3://b", &markers, eleven).contains("would be refused"));
+        // Nothing under its state and no upgrade floor, but a registered
+        // node: its node creates neither, so it is not ready.
+        put(&b, "acme/early", "e", "0.10.1", "released").await;
+        let statuses = upgrade::read_statuses(
+            &b,
+            Some("acme/early"),
+            crate::status::now_ms(),
+            horizon_ms(),
+        )
+        .await
+        .unwrap();
+        let early = read_markers(&b, Some("acme/early"), &statuses)
+            .await
+            .unwrap();
+        assert_eq!(early[0].state(), "not cleaned");
+        assert!(
+            early[0]
+                .detail("s3://b")
+                .contains("finish the upgrade to 0.10"),
+            "{}",
+            early[0].detail("s3://b")
+        );
         // An unreadable generation floor is never ready.
         raw("state/acme/blog/generation-floor", b"junk").await;
         let markers = read_markers(&b, Some("acme/blog"), &[]).await.unwrap();
         assert_eq!(markers[0].state(), "unreadable");
-        assert_eq!(markers_exit(&markers, eleven), 1);
+        assert_eq!(markers_exit(&markers), 1);
     }
 }

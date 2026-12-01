@@ -2749,6 +2749,7 @@ mod generation_floor_model;
 fn leftover_marker() -> generation_floor_model::Start {
     use generation_floor_model::{Start, Task, Version};
     Start {
+        upgrade10: true,
         floor: (0, false),
         actors: vec![(Some(6), None, 3, 5, 3), (Some(0), None, 0, 0, 0)],
         nodes: vec![

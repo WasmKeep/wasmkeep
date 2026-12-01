@@ -817,6 +817,8 @@ async fn an_entry_for_an_actor_the_bucket_never_had_stays_without_creating_it() 
     // bucket either (that would replace the owner's data when it comes
     // back). And the entry is retried with backoff, not on every sweep.
     let shared: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    // The entry is put under the app's state before any acquisition.
+    markers_cleaned(&shared, "default", "default").await;
     let flaky = Arc::new(Flaky::new(
         Arc::clone(&shared),
         Arc::new(AtomicBool::new(false)),

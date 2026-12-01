@@ -248,18 +248,11 @@ pub fn decode_lease_key(body: &[u8], version: Version) -> Option<MarkerRead> {
     LeaseRecord::decode(body).map(|old| MarkerRead::Old(old, version))
 }
 
-/// The minor version from which a node refuses, at start, an app whose
-/// generation floor does not say `markers none` (ADR 0045, section 6, as
-/// built in 0.11): it no longer reads per-actor markers, so one left
-/// under the app could carry a generation nothing else does.
-pub const NONE_REQUIRED_SINCE: Minor = Minor {
-    major: 0,
-    minor: 11,
-};
-
 /// Whether `floor` lets a node that reads no per-actor marker seed the
 /// app's actors: it says `markers none`. The one rule the node's start
-/// check, its seed and `cluster upgrade status` share.
+/// check, its seed and `cluster upgrade status` share. It does not depend
+/// on the version a build reports: this code reads no marker, whatever it
+/// advertises (ADR 0045, as built in 0.11).
 pub fn markers_cleaned(floor: GenerationFloor) -> bool {
     floor.markers == Markers::None
 }
@@ -278,18 +271,28 @@ pub enum SeedError {
         /// Its length.
         len: usize,
     },
-    /// The generation floor does not say `markers none`: a per-actor
-    /// marker left under the app may carry a generation this version no
-    /// longer reads.
+    /// The generation floor does not say `markers none` (absent with
+    /// state under the app included): a per-actor marker left under the
+    /// app may carry a generation this version does not read.
     #[error(
         "the app's generation floor `{key}` does not say `markers none`: per-actor markers may \
-         be left, and this version no longer reads them. Run `wasmkeep cluster markers clean` \
+         be left, and this version does not read them. Run `wasmkeep cluster markers clean` \
          for the app"
     )]
     MarkersKept {
         /// The key.
         key: String,
     },
+    /// The generation floor is absent, the app holds nothing, and its gate
+    /// is closed: the upgrade floor is below [`SINCE`].
+    #[error(
+        "the app has no generation floor and its upgrade floor is below {SINCE}: finish the \
+         upgrade to {SINCE} (`wasmkeep cluster upgrade finalize`)"
+    )]
+    Gated,
+    /// The app is deleted or being restored: no floor is created for it.
+    #[error("the app is deleted or being restored")]
+    Fenced,
 }
 
 impl From<FloorError> for SeedError {
@@ -301,40 +304,9 @@ impl From<FloorError> for SeedError {
     }
 }
 
-/// The seed of an actor's first ownership record (ADR 0045, section 2, as
-/// built in 0.11): the record goes at that + 1. `keys_generation` is the
-/// highest generation the actor's history keys carry. One read, the
-/// app's generation floor at `floor_key` (never cached: a restore may
-/// raise it); nothing is written, and no per-actor marker is read.
-///
-/// With `require_none` (a node of [`NONE_REQUIRED_SINCE`] or later) it
-/// fails closed: a floor that does not say `markers none` gives no seed,
-/// since a marker the cleanup has not folded yet could carry a generation
-/// above the keys and the floor. Without it (a build that reports an
-/// earlier version: this tree before its version is raised), the keys and
-/// the floor alone.
-///
-/// # Errors
-/// The bucket did not answer, the floor is unreadable, or, with
-/// `require_none`, it does not say `markers none`.
-pub async fn seed<B: Bucket>(
-    bucket: &B,
-    floor_key: &str,
-    keys_generation: u64,
-    require_none: bool,
-) -> Result<u64, SeedError> {
-    let (floor, _) = read(bucket, floor_key).await?;
-    if !require_none {
-        return Ok(keys_generation.max(floor.generation));
-    }
-    seed_from(floor, keys_generation).ok_or_else(|| SeedError::MarkersKept {
-        key: floor_key.to_owned(),
-    })
-}
-
-/// [`seed`]'s decision from what it read: the higher of `keys_generation`
-/// and the floor's generation, or `None` for a floor that does not say
-/// `markers none`.
+/// [`seed`]'s decision from the floor it read: the higher of
+/// `keys_generation` and the floor's generation, or `None` for a floor
+/// that does not say `markers none`.
 pub fn seed_from(floor: GenerationFloor, keys_generation: u64) -> Option<u64> {
     markers_cleaned(floor).then(|| keys_generation.max(floor.generation))
 }
@@ -346,13 +318,17 @@ pub const EMPTY: GenerationFloor = GenerationFloor {
     markers: Markers::None,
 };
 
-/// What [`create_if_empty`] found.
+/// What [`read_or_absent`] and [`create_if_empty`] found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Empty {
     /// The object exists: as read (or as another writer left it).
     Found(GenerationFloor),
     /// It was absent and the app holds nothing: created as [`EMPTY`].
     Created(GenerationFloor),
+    /// It is absent, and the app holds nothing and is neither deleted nor
+    /// being restored: [`create_if_empty`] may create it ([`read_or_absent`]
+    /// only).
+    Creatable,
     /// It is absent and the app holds something under its state: nothing
     /// written.
     HasState,
@@ -360,62 +336,178 @@ pub enum Empty {
     /// tombstone, `apps/<tenant>/<app>/deleted`): nothing written, so that
     /// `deploy --recreate` finds the app's prefixes empty.
     Deleted,
+    /// It is absent, the app holds nothing, and a whole-app restore is
+    /// under way (`apps/<tenant>/<app>/restoring`): nothing written. The
+    /// restore decides what carries the generations.
+    Restoring,
     /// It is absent, the app holds nothing, and the gate is closed (the
     /// upgrade floor below [`SINCE`], or a live node without [`WORD`]):
     /// nothing written.
     Gated,
 }
 
-/// Gives an app that holds nothing its generation floor, `markers none`
-/// (ADR 0045, as built in 0.11): when the object at `root`'s
-/// [`key`] is absent and no object lives under `state/<tenant>/<app>/`
-/// (one listing, read no further than its first key; it is not sent when
-/// the object exists), and the app has no tombstone (one GET, only then).
-/// Created by conditional write ([`raise`]), so two
-/// writers agree and an interrupted one is done again by the next. This
-/// is not the cleanup: with nothing under the state there is no marker to
-/// fold or delete. `gate` is asked last, right before the write: whether
-/// the object's gate is open (the upgrade floor at [`SINCE`], every live
-/// node of the app announcing [`WORD`]).
+/// The folders of an app's state that no per-actor marker accompanies:
+/// the files of its front and actors (`blobs`, `blob-usage`) and the
+/// operator's requests (`moves`, `deletes`, `restores`). A front stores
+/// files before any actor is acquired; markers come with history, records
+/// or a restore, under the other folders.
+pub const WITHOUT_MARKERS: &[&str] = &["blobs", "blob-usage", "moves", "deletes", "restores"];
+
+/// Whether anything lives under the app's state that a per-actor marker
+/// may accompany: one listing of its folders (by delimiter, no key read;
+/// none is sent under `leases/`), [`WITHOUT_MARKERS`] left out.
+#[cfg(feature = "object-store")]
+pub async fn has_state(
+    bucket: &crate::object_store::ObjectStoreBucket,
+    root: &StateRoot,
+) -> Result<bool, BucketError> {
+    let folders = crate::store::Store::list_dirs(bucket, &root.bucket()).await?;
+    Ok(folders
+        .iter()
+        .any(|f| !WITHOUT_MARKERS.contains(&f.as_str())))
+}
+
+/// The app's tombstone or restore fence, read now.
+#[cfg(feature = "object-store")]
+async fn fenced(
+    bucket: &crate::object_store::ObjectStoreBucket,
+    root: &StateRoot,
+) -> Result<Option<Empty>, FloorError> {
+    let bucket_err = |e: BucketError| FloorError::Bucket(e.to_string());
+    let base = format!("apps/{}/{}", root.tenant(), root.app());
+    if bucket
+        .get(&format!("{base}/deleted"))
+        .await
+        .map_err(bucket_err)?
+        .is_some()
+    {
+        return Ok(Some(Empty::Deleted));
+    }
+    if bucket
+        .get(&format!("{base}/restoring"))
+        .await
+        .map_err(bucket_err)?
+        .is_some()
+    {
+        return Ok(Some(Empty::Restoring));
+    }
+    Ok(None)
+}
+
+/// Reads the app's generation floor and, when it is absent, why: state
+/// under the app ([`has_state`]), its tombstone, its restore fence, or
+/// none of these. Writes nothing: what a
+/// node checks at start, before its first lease write.
 ///
 /// # Errors
 /// The object is unreadable, or the bucket did not answer.
 #[cfg(feature = "object-store")]
-pub async fn create_if_empty(
+pub async fn read_or_absent(
     bucket: &crate::object_store::ObjectStoreBucket,
     root: &StateRoot,
-    gate: impl AsyncFnOnce() -> bool,
 ) -> Result<Empty, FloorError> {
-    let floor_key = key(root);
-    let (found, version) = read(bucket, &floor_key).await?;
+    let (found, version) = read(bucket, &key(root)).await?;
     if version.is_some() {
         return Ok(Empty::Found(found));
     }
-    if bucket
-        .any_key(&root.bucket())
+    if has_state(bucket, root)
         .await
         .map_err(|e| FloorError::Bucket(e.to_string()))?
     {
         return Ok(Empty::HasState);
     }
-    let tombstone = format!("apps/{}/{}/deleted", root.tenant(), root.app());
-    if bucket
-        .get(&tombstone)
-        .await
-        .map_err(|e| FloorError::Bucket(e.to_string()))?
-        .is_some()
-    {
-        return Ok(Empty::Deleted);
+    Ok(fenced(bucket, root).await?.unwrap_or(Empty::Creatable))
+}
+
+/// Gives an app that holds nothing its generation floor, `markers none`
+/// (ADR 0045, as built in 0.11), written by a node at the first
+/// acquisition that needs it, once its lease is valid and the app's
+/// fences are checked: a whole-app restore then cannot run beside it (it
+/// refuses a live node of the app). When [`read_or_absent`] says
+/// [`Empty::Creatable`] and `gate` says the object's gate is open (the
+/// upgrade floor at [`SINCE`], every live node of the app announcing
+/// [`WORD`]; `Err` for no answer), it is created by a plain conditional
+/// create: never merged into a floor another writer left (one found by a
+/// lost race is read and given as found). Its tombstone and restore fence
+/// are read again after the create; when either appeared meanwhile, the
+/// object just created is deleted, so a deleted or restored app is left
+/// as its writer leaves it. This is not the cleanup: with nothing under
+/// the state there is no marker to fold or delete.
+///
+/// # Errors
+/// The object is unreadable, or the bucket did not answer (the gate's
+/// listing included).
+#[cfg(feature = "object-store")]
+pub async fn create_if_empty(
+    bucket: &crate::object_store::ObjectStoreBucket,
+    root: &StateRoot,
+    gate: impl AsyncFnOnce() -> Result<bool, FloorError>,
+) -> Result<Empty, FloorError> {
+    let found = read_or_absent(bucket, root).await?;
+    if found != Empty::Creatable {
+        return Ok(found);
     }
-    if !gate().await {
+    if !gate().await? {
         return Ok(Empty::Gated);
     }
-    raise(bucket, &floor_key, EMPTY).await.map(Empty::Created)
+    let floor_key = key(root);
+    match bucket.create(&floor_key, EMPTY.encode()).await {
+        Ok(_) => {}
+        Err(BucketError::Conflict) => {
+            let (found, version) = read(bucket, &floor_key).await?;
+            return match version {
+                Some(_) => Ok(Empty::Found(found)),
+                None => Err(FloorError::Bucket(
+                    "the generation floor was created and removed meanwhile".to_owned(),
+                )),
+            };
+        }
+        Err(e) => return Err(FloorError::Bucket(e.to_string())),
+    }
+    if let Some(fence) = fenced(bucket, root).await? {
+        crate::store::Store::delete(bucket, &floor_key)
+            .await
+            .map_err(|e| FloorError::Bucket(e.to_string()))?;
+        return Ok(fence);
+    }
+    Ok(Empty::Created(EMPTY))
+}
+
+/// The seed of an actor's first ownership record (ADR 0045, section 2, as
+/// built in 0.11): the record goes at that + 1. `keys_generation` is the
+/// highest generation the actor's history keys carry. One read, the
+/// app's generation floor (never cached: a restore may raise it); no
+/// per-actor marker is read or written. An app that holds nothing gets
+/// its floor here ([`create_if_empty`]).
+///
+/// Fails closed, whatever version the build reports: a floor that does
+/// not say `markers none`, or none with state under the app, gives no
+/// seed, since a marker the cleanup has not folded yet could carry a
+/// generation above the keys and the floor.
+///
+/// # Errors
+/// What [`SeedError`] names.
+#[cfg(feature = "object-store")]
+pub async fn seed(
+    bucket: &crate::object_store::ObjectStoreBucket,
+    root: &StateRoot,
+    keys_generation: u64,
+    gate: impl AsyncFnOnce() -> Result<bool, FloorError>,
+) -> Result<u64, SeedError> {
+    let floor = match create_if_empty(bucket, root, gate).await? {
+        Empty::Found(f) | Empty::Created(f) => f,
+        Empty::HasState | Empty::Creatable => {
+            return Err(SeedError::MarkersKept { key: key(root) });
+        }
+        Empty::Deleted | Empty::Restoring => return Err(SeedError::Fenced),
+        Empty::Gated => return Err(SeedError::Gated),
+    };
+    seed_from(floor, keys_generation).ok_or_else(|| SeedError::MarkersKept { key: key(root) })
 }
 
 /// One app's generation floor as `cluster upgrade status` reads it (the
-/// check before nodes of [`NONE_REQUIRED_SINCE`] start): whether such a
-/// node would start on it, read from the bucket alone.
+/// check before nodes of this version start): whether such a node would
+/// start on it, read from the bucket alone.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppMarkers {
     /// The app, `tenant/app`.
@@ -426,21 +518,24 @@ pub struct AppMarkers {
     /// Its generation floor: `Ok(None)` without one, `Err` with the length
     /// of a body this version cannot read.
     pub floor: Result<Option<GenerationFloor>, usize>,
-    /// Whether anything lives under its state; read only when the floor
-    /// does not say `markers none`.
+    /// Whether anything lives under its state that a marker may accompany
+    /// ([`has_state`]); read only when the floor does not say `markers
+    /// none`.
     pub has_state: Option<bool>,
     /// Its tombstone (`apps/<tenant>/<app>/deleted`) exists; read only
     /// when its state is empty and its floor does not say `none`.
     pub deleted: bool,
+    /// A node is registered for it (a lease under `nodes/` naming it).
+    pub registered: bool,
 }
 
 impl AppMarkers {
-    /// Whether a node of [`NONE_REQUIRED_SINCE`] starts on it: the floor
-    /// says `markers none`; or the app holds nothing and either it was
-    /// deleted (nothing to serve), or its upgrade floor lets a starting
-    /// node create the floor ([`create_if_empty`]), or it has no upgrade
-    /// floor record yet (a starting node creates both: the first at its own
-    /// version).
+    /// Whether a node of this version starts on it: the floor says
+    /// `markers none`; or the app holds nothing and either it was deleted
+    /// (nothing to serve), or its upgrade floor lets a node create the
+    /// floor ([`create_if_empty`]), or it has no upgrade floor record and
+    /// no registered node (its first node creates both, the first at its
+    /// own version; with a registered node it creates neither).
     pub fn ready(&self) -> bool {
         match self.floor {
             Ok(Some(f)) if markers_cleaned(f) => true,
@@ -448,7 +543,7 @@ impl AppMarkers {
             Ok(_) => {
                 self.has_state == Some(false)
                     && (self.deleted
-                        || self.upgrade_floor == Ok(None)
+                        || (self.upgrade_floor == Ok(None) && !self.registered)
                         || self.upgrade_floor_in_force().is_some_and(|f| f >= SINCE))
             }
         }
@@ -481,26 +576,32 @@ impl AppMarkers {
             self.app
         );
         match self.state() {
-            "cleaned" => "the generation floor says `markers none`: nodes of 0.11 start".to_owned(),
+            "cleaned" => "the generation floor says `markers none`: nodes of this version start".to_owned(),
             "unreadable" => format!(
-                "the generation floor is unreadable ({} bytes): no node of 0.11 starts until it \
+                "the generation floor is unreadable ({} bytes): no node of this version starts until it \
                  is rewritten by hand",
                 self.floor.err().unwrap_or_default()
             ),
             "deleted" => "deleted, nothing under its state: nothing to clean".to_owned(),
-            "empty" => "nothing under its state: a node of 0.11 gives it `markers none` at start"
+            "empty" => "nothing under its state: a node of this version gives it `markers none` at its first \
+                 acquisition"
                 .to_owned(),
             _ => match floor {
                 Some(f) if f >= SINCE => format!(
-                    "per-actor markers may be left, and nodes of 0.11 refuse the app: run {clean}"
+                    "per-actor markers may be left, and nodes of this version refuse the app: run {clean}"
+                ),
+                Some(f) if self.has_state == Some(false) => format!(
+                    "nothing under its state, but its upgrade floor is {f}: finish the upgrade \
+                     to {SINCE} (`wasmkeep cluster upgrade finalize`); nodes of this version \
+                     refuse the app until then"
                 ),
                 Some(f) => format!(
                     "the upgrade floor is {f}: finish the upgrade to {SINCE} (`wasmkeep cluster \
-                     upgrade finalize`), then run {clean}; nodes of 0.11 refuse the app until \
+                     upgrade finalize`), then run {clean}; nodes of this version refuse the app until \
                      then"
                 ),
                 None => format!(
-                    "the upgrade floor is unreadable ({} bytes); nodes of 0.11 refuse the app",
+                    "the upgrade floor is unreadable ({} bytes); nodes of this version refuse the app",
                     self.upgrade_floor.err().unwrap_or_default()
                 ),
             },
@@ -535,7 +636,8 @@ pub async fn apps_in_bucket<B: crate::store::Store>(
 /// Reads [`AppMarkers`] for `app` (`tenant/app`): its upgrade floor and
 /// generation floor, and, unless the latter says `markers none`, whether
 /// anything lives under its state (a listing read no further than its
-/// first key) and, when nothing does, its tombstone. Writes nothing.
+/// first key) and, when nothing does, its tombstone. `registered`: a node
+/// is registered for it. Writes nothing.
 ///
 /// # Errors
 /// The bucket did not answer.
@@ -543,6 +645,7 @@ pub async fn apps_in_bucket<B: crate::store::Store>(
 pub async fn read_app_markers(
     bucket: &crate::object_store::ObjectStoreBucket,
     app: &str,
+    registered: bool,
 ) -> Result<AppMarkers, BucketError> {
     let (tenant, name) = app.split_once('/').unwrap_or((app, ""));
     let root = StateRoot::new("", tenant, name);
@@ -564,9 +667,10 @@ pub async fn read_app_markers(
         floor,
         has_state: None,
         deleted: false,
+        registered,
     };
     if !matches!(out.floor, Ok(Some(f)) if markers_cleaned(f)) {
-        let has = bucket.any_key(&root.bucket()).await?;
+        let has = has_state(bucket, &root).await?;
         out.has_state = Some(has);
         if !has {
             out.deleted = bucket
@@ -947,74 +1051,75 @@ mod tests {
             assert_eq!(body(&b, &k).await.unwrap(), b"junk");
         }
 
-        /// The seed reads the generation floor alone: the highest of the
-        /// keys and the floor, nothing written, a marker under the app
-        /// never read; an unreadable floor, or one that does not say
-        /// `markers none` (absent included), gives no seed.
+        /// The seed reads the generation floor alone and fails closed,
+        /// whatever version the build reports: an app with state and no
+        /// floor, or `markers kept`, gives no seed; under `markers none`
+        /// the highest of the keys and the floor, nothing written, a marker
+        /// under the app never read. An unreadable floor gives none.
         #[tokio::test]
         async fn the_seed_reads_the_floor_alone_and_fails_closed() {
             let b = bucket();
-            let fk = key(&root());
+            let r = root();
+            let fk = key(&r);
             let lk = "state/t/a/leases/c/x";
-            // Absent reads as `markers kept`: refused.
-            assert_eq!(
-                seed(&b, &fk, 3, true).await,
-                Err(SeedError::MarkersKept { key: fk.clone() })
-            );
-            raise(&b, &fk, floor(8, Markers::Kept)).await.unwrap();
-            assert!(matches!(
-                seed(&b, &fk, 3, true).await,
-                Err(SeedError::MarkersKept { .. })
-            ));
-            // A build reporting a version before 0.11 seeds from the keys
-            // and the floor whatever it says.
-            assert_eq!(seed(&b, &fk, 3, false).await, Ok(8));
-            // A marker above both is not read: the cleanup folded it
-            // into the floor before `none` was written.
+            let open = async || Ok(true);
+            // State and no floor: refused, nothing written.
             crate::store::Store::put(&b, lk, encode_marker(50))
                 .await
                 .unwrap();
+            assert_eq!(
+                seed(&b, &r, 3, open).await,
+                Err(SeedError::MarkersKept { key: fk.clone() })
+            );
+            assert_eq!(body(&b, &fk).await, None);
+            raise(&b, &fk, floor(8, Markers::Kept)).await.unwrap();
+            assert!(matches!(
+                seed(&b, &r, 3, open).await,
+                Err(SeedError::MarkersKept { .. })
+            ));
+            // A marker above both is not read: the cleanup folded it into
+            // the floor before `none` was written.
             raise(&b, &fk, floor(0, Markers::None)).await.unwrap();
-            assert_eq!(
-                seed(&b, &fk, 3, true).await,
-                Ok(8),
-                "the floor above the keys"
-            );
-            assert_eq!(
-                seed(&b, &fk, 20, true).await,
-                Ok(20),
-                "the keys above the floor"
-            );
+            assert_eq!(seed(&b, &r, 3, open).await, Ok(8), "the floor above");
+            assert_eq!(seed(&b, &r, 20, open).await, Ok(20), "the keys above");
             assert_eq!(body(&b, lk).await.unwrap(), encode_marker(50), "left");
-            assert_eq!(body(&b, "state/t/a/leases/c/y").await, None);
             crate::store::Store::put(&b, &fk, b"junk".to_vec())
                 .await
                 .unwrap();
             assert!(matches!(
-                seed(&b, &fk, 3, true).await,
+                seed(&b, &r, 3, open).await,
                 Err(SeedError::Unreadable { ref key, len: 4 }) if *key == fk
             ));
         }
 
-        /// An app that holds nothing gets `markers none` once its gate is
-        /// open (twice: the second finds it); one with anything under its
-        /// state gets nothing, and an existing floor is read and left.
+        /// An app that holds nothing gets `markers none` at its first seed
+        /// once its gate is open (then it is found); a closed gate, or no
+        /// answer from it, writes nothing; one with state gets nothing; a
+        /// deleted app and one being restored get nothing; an existing
+        /// floor is read and never merged.
         #[tokio::test]
         async fn an_empty_app_gets_markers_none_and_no_other_does() {
             use crate::store::Store as _;
             let b = bucket();
             let r = root();
+            assert_eq!(read_or_absent(&b, &r).await, Ok(Empty::Creatable));
             assert_eq!(
-                create_if_empty(&b, &r, async || false).await,
+                create_if_empty(&b, &r, async || Ok(false)).await,
                 Ok(Empty::Gated)
             );
-            assert_eq!(body(&b, &key(&r)).await, None, "the gate closed: nothing");
             assert_eq!(
-                create_if_empty(&b, &r, async || true).await,
-                Ok(Empty::Created(EMPTY))
+                seed(&b, &r, 0, async || Ok(false)).await,
+                Err(SeedError::Gated)
             );
+            assert!(matches!(
+                create_if_empty(&b, &r, async || Err(FloorError::Bucket("x".into()))).await,
+                Err(FloorError::Bucket(_))
+            ));
+            assert_eq!(body(&b, &key(&r)).await, None, "nothing written");
+            assert_eq!(seed(&b, &r, 2, async || Ok(true)).await, Ok(2));
+            assert_eq!(read_or_absent(&b, &r).await, Ok(Empty::Found(EMPTY)));
             assert_eq!(
-                create_if_empty(&b, &r, async || true).await,
+                create_if_empty(&b, &r, async || Ok(true)).await,
                 Ok(Empty::Found(EMPTY))
             );
             // Another app whose name starts with this one's is not state.
@@ -1027,26 +1132,70 @@ mod tests {
             .unwrap();
             b.delete(&key(&r)).await.unwrap();
             assert_eq!(
-                create_if_empty(&b, &r, async || true).await,
+                create_if_empty(&b, &r, async || Ok(true)).await,
                 Ok(Empty::HasState)
             );
             assert_eq!(body(&b, &key(&r)).await, None, "nothing written");
             assert_eq!(
-                create_if_empty(&b, &other, async || true).await,
+                create_if_empty(&b, &other, async || Ok(true)).await,
                 Ok(Empty::Created(EMPTY))
             );
-            // A deleted app that holds nothing: nothing written.
-            let gone = StateRoot::new("", "t", "gone");
-            b.put("apps/t/gone/deleted", b"x".to_vec()).await.unwrap();
+            // A front's files are not state a marker accompanies.
+            let files = StateRoot::new("", "t", "files");
+            b.put("state/t/files/blobs/f/x", b"x".to_vec())
+                .await
+                .unwrap();
+            b.put("state/t/files/blob-usage/u", b"x".to_vec())
+                .await
+                .unwrap();
             assert_eq!(
-                create_if_empty(&b, &gone, async || true).await,
-                Ok(Empty::Deleted)
+                create_if_empty(&b, &files, async || Ok(true)).await,
+                Ok(Empty::Created(EMPTY))
             );
-            assert_eq!(body(&b, &key(&gone)).await, None);
-            raise(&b, &key(&r), floor(9, Markers::Kept)).await.unwrap();
+            // Deleted, or being restored: nothing written.
+            for (app, marker, want) in [
+                ("gone", "deleted", Empty::Deleted),
+                ("back", "restoring", Empty::Restoring),
+            ] {
+                let fenced = StateRoot::new("", "t", app);
+                b.put(&format!("apps/t/{app}/{marker}"), b"x".to_vec())
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    create_if_empty(&b, &fenced, async || Ok(true)).await,
+                    Ok(want)
+                );
+                assert_eq!(
+                    seed(&b, &fenced, 0, async || Ok(true)).await,
+                    Err(SeedError::Fenced)
+                );
+                assert_eq!(body(&b, &key(&fenced)).await, None);
+            }
+            // A fence written between the checks and the create: the
+            // object just created is removed.
+            let late = StateRoot::new("", "t", "late");
+            let gate = async || {
+                b.put("apps/t/late/restoring", b"x".to_vec()).await.unwrap();
+                Ok(true)
+            };
+            assert_eq!(create_if_empty(&b, &late, gate).await, Ok(Empty::Restoring));
+            assert_eq!(body(&b, &key(&late)).await, None, "removed");
+            // A floor another writer left between the read and the create
+            // is found as it is: `kept` is never turned to `none`.
+            let raced = StateRoot::new("", "t", "raced");
+            let gate = async || {
+                raise(&b, &key(&raced), floor(9, Markers::Kept))
+                    .await
+                    .unwrap();
+                Ok(true)
+            };
             assert_eq!(
-                create_if_empty(&b, &r, async || true).await,
+                create_if_empty(&b, &raced, gate).await,
                 Ok(Empty::Found(floor(9, Markers::Kept)))
+            );
+            assert_eq!(
+                read(&b, &key(&raced)).await.unwrap().0,
+                floor(9, Markers::Kept)
             );
         }
 

@@ -264,21 +264,37 @@ async fn a_node_of_0_11_sends_no_request_under_leases() {
     let start = log_a.take();
     assert_eq!(
         Counted::floor_requests(&start),
-        [
-            "GET generation-floor",
-            "GET generation-floor",
-            "LIST state",
-            "LIST state",
-            "PUT generation-floor"
-        ],
-        "the app held nothing: its floor created once (`raise` reads it before its create); \
-         one listing of the state is the upgrade floor's birth check, the other this one"
+        ["GET generation-floor", "LIST state", "LIST state"],
+        "the app holds nothing: no floor written at start (one listing of the state is the \
+         upgrade floor's birth check, the other this one)"
     );
+    assert_eq!(body(&shared, &generation_floor_key()).await, None);
+    let mut all = start;
+
+    // The first acquisition gives the app its floor, once, with the
+    // node's lease valid: the floor's GET, the state's listing (one key at
+    // most, not under `leases/`), the create. Then the floor's GET alone.
+    for (name, want) in [
+        (
+            "x",
+            &["GET generation-floor", "LIST state", "PUT generation-floor"][..],
+        ),
+        ("y", &["GET generation-floor"][..]),
+    ] {
+        let r = send(a.addr, "POST", &format!("/actor/t/{name}/durable"), "").await;
+        assert_eq!(r.status, 200, "{}", r.body);
+        let seen = log_a.take();
+        assert_eq!(
+            Counted::floor_requests(&seen),
+            want,
+            "{name}'s first acquisition"
+        );
+        all.extend(seen);
+    }
     assert_eq!(
         body(&shared, &generation_floor_key()).await.as_deref(),
         Some("wasmkeep-generation-floor 1\n0\nmarkers none\n")
     );
-    let mut all = start;
 
     // A leftover marker (written before `none` by an acquisition that read
     // the upgrade floor just before a finalize): readers ignore it.
@@ -289,19 +305,6 @@ async fn a_node_of_0_11_sends_no_request_under_leases() {
         )
         .await
         .unwrap();
-
-    // First acquisitions: the generation floor's GET each.
-    for name in ["x", "y"] {
-        let r = send(a.addr, "POST", &format!("/actor/t/{name}/durable"), "").await;
-        assert_eq!(r.status, 200, "{}", r.body);
-        let seen = log_a.take();
-        assert_eq!(
-            Counted::floor_requests(&seen),
-            ["GET generation-floor"],
-            "{name}'s first acquisition"
-        );
-        all.extend(seen);
-    }
 
     // A second node: the floor exists, so no listing of the state.
     let b = node_of("b", db.path(), &store_b, ELEVEN).await;
@@ -463,11 +466,12 @@ async fn a_node_of_0_11_refuses_an_app_whose_markers_are_not_cleaned() {
 }
 
 /// Below the upgrade floor 0.10 the generation floor cannot be written
-/// (its gate), so a node of 0.11 refuses even an app that holds nothing,
-/// and says to finish the upgrade to 0.10 first. A build that reports 0.10
-/// starts there, as before.
+/// (its gate): a node starts on an app that holds nothing (its files
+/// left out), and each first acquisition fails, writing nothing, until
+/// the upgrade to 0.10 is finalized; then the floor is created and the
+/// actor acquired.
 #[tokio::test(flavor = "multi_thread")]
-async fn below_the_floor_0_10_a_node_of_0_11_says_to_finalize_first() {
+async fn below_the_floor_0_10_an_empty_app_gets_no_floor_until_the_finalize() {
     let shared: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     shared
         .put(
@@ -476,22 +480,43 @@ async fn below_the_floor_0_10_a_node_of_0_11_says_to_finalize_first() {
         )
         .await
         .unwrap();
+    // A front's file: not state a marker accompanies.
+    shared
+        .put(
+            &"state/default/default/blobs/f/x".into(),
+            b"file".to_vec().into(),
+        )
+        .await
+        .unwrap();
     let dir = tempfile::tempdir().unwrap();
     let a = node_of("a", dir.path(), &shared, ELEVEN).await;
-    let why = a.service.node_id_checked().await.unwrap_err();
-    assert!(
-        why.contains("the app's upgrade floor is 0.9: finish the upgrade to 0.10 first"),
-        "{why}"
-    );
+    a.service.node_id_checked().await.unwrap();
+    settle().await;
+    let r = send(a.addr, "POST", "/actor/t/x/durable", "").await;
+    assert_ne!(r.status, 200, "{}", r.body);
     assert_eq!(body(&shared, &generation_floor_key()).await, None);
+    assert_eq!(owner_record(&shared, "x").await, None);
+    floor::raise(
+        &ObjectStoreBucket::new(Arc::clone(&shared), ""),
+        "formats/default/default/floor",
+        TEN,
+    )
+    .await
+    .unwrap();
+    let r = send(a.addr, "POST", "/actor/t/x/durable", "").await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(
+        body(&shared, &generation_floor_key()).await.as_deref(),
+        Some("wasmkeep-generation-floor 1\n0\nmarkers none\n")
+    );
 }
 
-/// ADR 0045, section 1: an unreadable generation floor refuses a node of
-/// 0.11 at start, naming the key; a build that reports 0.10 starts and
-/// fails each first acquisition instead, writing nothing; once the floor
-/// is rewritten, the actor is acquired above it.
+/// ADR 0045, section 1: an unreadable generation floor refuses a node at
+/// start, naming the key, whatever version it reports, and writes
+/// nothing; once the floor is rewritten, a node starts and acquires above
+/// it.
 #[tokio::test(flavor = "multi_thread")]
-async fn an_unreadable_generation_floor_refuses_0_11_and_fails_a_first_acquisition() {
+async fn an_unreadable_generation_floor_refuses_a_node_whatever_it_reports() {
     let shared: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     shared
         .put(
@@ -507,21 +532,16 @@ async fn an_unreadable_generation_floor_refuses_0_11_and_fails_a_first_acquisiti
         )
         .await
         .unwrap();
-    let (d11, d10) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-    let refused = node_of("n11", d11.path(), &shared, ELEVEN).await;
-    let why = refused.service.node_id_checked().await.unwrap_err();
-    assert!(
-        why.contains(&generation_floor_key()) && why.contains("unreadable"),
-        "{why}"
-    );
-    drop(refused);
-    let a = node_of("a", d10.path(), &shared, "0.10.0").await;
-    a.service.node_id_checked().await.unwrap();
-    settle().await;
-    let r = send(a.addr, "POST", "/actor/t/x/durable", "").await;
-    assert_ne!(r.status, 200, "{}", r.body);
-    assert_eq!(owner_record(&shared, "x").await, None);
-    assert_eq!(body(&shared, &marker_key("x")).await, None);
+    let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+    for (dir, version) in dirs.iter().zip([ELEVEN, "0.10.0"]) {
+        let refused = node_of("n", dir.path(), &shared, version).await;
+        let why = refused.service.node_id_checked().await.unwrap_err();
+        assert!(
+            why.contains(&generation_floor_key()) && why.contains("unreadable"),
+            "{version}: {why}"
+        );
+        drop(refused);
+    }
     shared
         .put(
             &StorePath::from(generation_floor_key()),
@@ -534,14 +554,53 @@ async fn an_unreadable_generation_floor_refuses_0_11_and_fails_a_first_acquisiti
         )
         .await
         .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let a = node_of("a", dir.path(), &shared, "0.10.0").await;
+    a.service.node_id_checked().await.unwrap();
+    settle().await;
     let r = send(a.addr, "POST", "/actor/t/x/durable", "").await;
     assert_eq!(r.status, 200, "{}", r.body);
     assert_eq!(owner_record(&shared, "x").await.unwrap().1, 6);
+    assert_eq!(body(&shared, &marker_key("x")).await, None);
+}
+
+/// Review of the 0.11 path, M2: an app whose whole-app restore is under
+/// way (`restoring`), below or at the upgrade floor 0.10 with nothing
+/// under its state (the restore cleared it): a starting node gives it no
+/// generation floor, at start or later, so the markers the restore may
+/// write are never shadowed by `markers none`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_gives_an_app_being_restored_no_generation_floor() {
+    let shared: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    shared
+        .put(
+            &"formats/default/default/floor".into(),
+            floor::encode(TEN).into(),
+        )
+        .await
+        .unwrap();
+    shared
+        .put(
+            &"apps/default/default/restoring".into(),
+            b"fence".to_vec().into(),
+        )
+        .await
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let a = node_of("a", dir.path(), &shared, ELEVEN).await;
+    if let Err(why) = a.service.node_id_checked().await {
+        assert!(!why.contains("markers clean"), "{why}");
+    }
+    settle().await;
+    let r = send(a.addr, "POST", "/actor/t/x/durable", "").await;
+    assert_ne!(r.status, 200, "{}", r.body);
+    assert_eq!(body(&shared, &generation_floor_key()).await, None);
+    assert_eq!(owner_record(&shared, "x").await, None);
 }
 
 /// An app deployed and never served (its upgrade floor at 0.10, nothing
-/// under its state): two nodes of 0.11 starting at once both start, the
-/// floor `markers none` created once between them, and serve it.
+/// under its state): two nodes of 0.11 starting at once both start, and
+/// their first acquisitions at once give it one floor, `markers none`.
 #[tokio::test(flavor = "multi_thread")]
 async fn two_nodes_of_0_11_start_on_an_app_deployed_and_never_served() {
     let shared: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
@@ -560,13 +619,22 @@ async fn two_nodes_of_0_11_start_on_an_app_deployed_and_never_served() {
     let (ra, rb) = tokio::join!(a.service.node_id_checked(), b.service.node_id_checked());
     ra.unwrap();
     rb.unwrap();
+    settle().await;
+    let (r1, r2) = tokio::join!(
+        send(a.addr, "POST", "/actor/t/x/durable", ""),
+        send(b.addr, "POST", "/actor/t/y/durable", "")
+    );
+    assert_eq!(
+        (r1.status, r2.status),
+        (200, 200),
+        "{} {}",
+        r1.body,
+        r2.body
+    );
     assert_eq!(
         body(&shared, &generation_floor_key()).await.as_deref(),
         Some("wasmkeep-generation-floor 1\n0\nmarkers none\n")
     );
-    settle().await;
-    let r = send(b.addr, "POST", "/actor/t/x/durable", "").await;
-    assert_eq!(r.status, 200, "{}", r.body);
 }
 
 /// A deleted app that holds nothing (its tombstone, its upgrade floor

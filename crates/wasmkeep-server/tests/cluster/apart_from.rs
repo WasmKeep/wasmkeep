@@ -175,6 +175,9 @@ async fn a_deploy_with_apart_from_waits_for_the_floor_and_the_word_then_places()
         )
         .await
         .unwrap();
+    // Below 0.10 no node gives the app its generation floor (ADR 0045, as
+    // built in 0.11): as `markers clean` leaves it.
+    markers_cleaned(&store, "default", "default").await;
     let bucket = ObjectStoreBucket::new(Arc::clone(&store), "");
     let app = AppRef::new(Arc::clone(&store), "", "default", "default").as_version(NINE);
     let rt = deploy_runtime();

@@ -13,7 +13,16 @@
 //!   over;
 //! - whole-app restores in place, step by step with their journal, each
 //!   stopping at any step and resumed, while a cleanup runs beside them
-//!   (nodes are stopped by the restore's fence, and start again after it).
+//!   (nodes are stopped by the restore's fence, and start again after it);
+//!   a restore that chose markers (its target below the upgrade floor
+//!   0.10) raises a generation floor it finds after writing them;
+//! - `cluster upgrade finalize` to 0.10, from a start below it;
+//! - the window in which a node of 0.11 gives an app that holds nothing
+//!   its generation floor, in its five steps (the floor's read, the
+//!   listing of the state, the restore fence, the gate, the plain create),
+//!   then the fence read again: at a first acquisition, once the node's
+//!   lease is valid and the fences checked, so that no restore runs
+//!   beside it.
 //!
 //! The decisions are the crate's own (`wasmkeep_cluster::generation_floor`:
 //! the floor's merge, `markers_cleaned`, `seed_from`, the cleanup's
@@ -51,6 +60,15 @@ pub(crate) enum Mutation {
     /// A restore skips a listed marker gone at its read, instead of
     /// failing the run.
     SkipVanished,
+    /// A node of 0.11 runs its start and first acquisitions, the
+    /// empty-app window included, before its lease is seen: beside a
+    /// restore, which does not wait for it (as a create at start would).
+    PreLease,
+    /// The empty-app window does not read the restore fence.
+    IgnoresRestoring,
+    /// The empty-app window merges `markers none` into a floor it finds,
+    /// instead of a plain create.
+    MergeInsteadOfCreate,
 }
 
 /// One actor's objects.
@@ -92,6 +110,23 @@ struct Acq {
     keys: u64,
     marker: Option<u64>,
     floor: (u64, bool),
+    /// The floor this acquisition created.
+    created: bool,
+}
+
+/// The program counters of a node of 0.11's first acquisition: the floor
+/// read, then the empty-app window (listing, fence, gate, create, fence
+/// again), then the decision.
+const V11_FLOOR: u8 = 2;
+const W_LIST: u8 = 3;
+const W_FENCE: u8 = 4;
+const W_GATE: u8 = 5;
+const W_CREATE: u8 = 6;
+const W_AGAIN: u8 = 7;
+const DECIDE: u8 = 10;
+
+fn in_window(acq: Option<Acq>) -> bool {
+    acq.is_some_and(|a| (W_LIST..=W_AGAIN).contains(&a.pc))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -127,6 +162,8 @@ enum Phase {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct Restore {
+    /// It chose markers: its target below the upgrade floor 0.10.
+    markers_mode: bool,
     phase: Phase,
     pc: u8,
     /// Its listing of the state: the floor, and per actor (marker,
@@ -145,6 +182,8 @@ struct Restore {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct State {
+    /// The upgrade floor is 0.10.
+    upgrade10: bool,
     floor: (u64, bool),
     actors: Vec<Actor>,
     nodes: Vec<Node>,
@@ -161,7 +200,9 @@ pub(crate) type ActorStart = (Option<u64>, Option<u64>, u64, u64, u64);
 /// What a scenario starts from: an app finalized at 0.10.
 #[derive(Debug, Clone)]
 pub(crate) struct Start {
-    /// (generation, markers none).
+    /// The upgrade floor is 0.10 (otherwise 0.9, and a finalize may run).
+    pub(crate) upgrade10: bool,
+    /// (generation, markers none); (0, false) is absent.
     pub(crate) floor: (u64, bool),
     /// Per actor: marker, record, keys, ever, plan.
     pub(crate) actors: Vec<ActorStart>,
@@ -200,6 +241,14 @@ pub(crate) struct Reached {
     pub(crate) resumed: usize,
     /// Cleanup steps taken while a restore ran.
     pub(crate) overlaps: usize,
+    /// Floors created for an app that held nothing, and those removed
+    /// again because a fence appeared.
+    pub(crate) empty_created: usize,
+    pub(crate) empty_removed: usize,
+    /// Restores that chose markers, and those that raised a floor they
+    /// found after writing them.
+    pub(crate) marker_restores: usize,
+    pub(crate) marker_raises: usize,
 }
 
 /// Broken: a record at `generation` for an actor whose history carried
@@ -232,6 +281,7 @@ fn raise(n: &mut State, to: GenerationFloor) {
 /// The first reused generation found.
 pub(crate) fn explore(start: &Start, mutation: Mutation) -> Result<Reached, Reused> {
     let state = State {
+        upgrade10: start.upgrade10,
         floor: start.floor,
         actors: start
             .actors
@@ -280,17 +330,33 @@ pub(crate) fn explore(start: &Start, mutation: Mutation) -> Result<Reached, Reus
 
 fn successors(s: &State, m: Mutation, r: &mut Reached) -> Result<Vec<State>, Reused> {
     let mut out = Vec::new();
-    // The restore's fence: no node runs while it does.
-    if s.restore.is_none() {
-        for i in 0..s.nodes.len() {
-            if let Some(next) = node_step(s, i, m, r)? {
-                out.push(next);
-            }
+    for i in 0..s.nodes.len() {
+        // The restore's fence: no node runs while it does (a lease written
+        // stops the restore; one not written yet does not serve). Under
+        // `PreLease` the empty-app window runs beside it.
+        let beside = m == Mutation::PreLease && s.nodes[i].version == Version::V11;
+        if (s.restore.is_none() || beside)
+            && let Some(next) = node_step(s, i, m, r)?
+        {
+            out.push(next);
         }
+    }
+    if !s.upgrade10 {
+        let mut n = s.clone();
+        n.upgrade10 = true;
+        out.push(n);
     }
     out.extend(clean_steps(s, m, r));
     out.extend(restore_steps(s, m, r));
     Ok(out)
+}
+
+/// Nothing under the app's state (history, records, markers, the floor).
+fn state_empty(s: &State) -> bool {
+    s.floor == (0, false)
+        && s.actors
+            .iter()
+            .all(|a| a.keys == 0 && a.record.is_none() && a.marker.is_none())
 }
 
 /// Writes actor `x`'s record at `generation`, checked.
@@ -313,9 +379,16 @@ fn record(n: &mut State, x: usize, generation: u64, r: &mut Reached) -> Result<(
 fn node_step(s: &State, i: usize, m: Mutation, r: &mut Reached) -> Result<Option<State>, Reused> {
     let node = &s.nodes[i];
     let mut n = s.clone();
-    // The start check of 0.11: the generation floor, read once.
+    // The start check of 0.11: `markers none`, or no floor and nothing
+    // under the state at the upgrade floor 0.10 (the floor is created at
+    // the first acquisition), or a fenced app (its fence check holds it).
     if !node.started {
-        if gf::markers_cleaned(to_floor(s.floor)) || m == Mutation::IgnoreKept {
+        let absent = s.floor == (0, false);
+        let ok = gf::markers_cleaned(to_floor(s.floor))
+            || (absent && state_empty(s) && s.upgrade10)
+            || (absent && s.restore.is_some())
+            || m == Mutation::IgnoreKept;
+        if ok {
             n.nodes[i].started = true;
             return Ok(Some(n));
         }
@@ -368,10 +441,65 @@ fn node_step(s: &State, i: usize, m: Mutation, r: &mut Reached) -> Result<Option
                     }
                     acq.pc = 3;
                 }
-                // The generation floor (0.11 reads nothing before it).
-                (2, true) | (3, false) => {
+                // 0.10: the generation floor.
+                (3, false) => {
                     acq.floor = s.floor;
-                    acq.pc = 4;
+                    acq.pc = DECIDE;
+                }
+                // 0.11: the generation floor, nothing before it. Absent:
+                // the empty-app window.
+                (V11_FLOOR, true) => {
+                    acq.floor = s.floor;
+                    acq.pc = if s.floor == (0, false) && m != Mutation::IgnoreKept {
+                        W_LIST
+                    } else {
+                        DECIDE
+                    };
+                }
+                (W_LIST, true) => {
+                    if !state_empty(s) {
+                        // Absent with state: no seed (fail closed).
+                        r.refused += 1;
+                        finish(&mut n);
+                        return Ok(Some(n));
+                    }
+                    acq.pc = W_FENCE;
+                }
+                (W_FENCE, true) => {
+                    if s.restore.is_some() && m != Mutation::IgnoresRestoring {
+                        finish(&mut n);
+                        return Ok(Some(n));
+                    }
+                    acq.pc = W_GATE;
+                }
+                (W_GATE, true) => {
+                    if !s.upgrade10 {
+                        r.refused += 1;
+                        finish(&mut n);
+                        return Ok(Some(n));
+                    }
+                    acq.pc = W_CREATE;
+                }
+                (W_CREATE, true) => {
+                    if s.floor == (0, false) {
+                        n.floor = of_floor(gf::EMPTY);
+                        acq.created = true;
+                        r.empty_created += 1;
+                    } else if m == Mutation::MergeInsteadOfCreate {
+                        raise(&mut n, gf::EMPTY);
+                    }
+                    // A lost race: the floor as found.
+                    acq.floor = n.floor;
+                    acq.pc = W_AGAIN;
+                }
+                (W_AGAIN, true) => {
+                    if acq.created && s.restore.is_some() && m != Mutation::IgnoresRestoring {
+                        n.floor = (0, false);
+                        r.empty_removed += 1;
+                        finish(&mut n);
+                        return Ok(Some(n));
+                    }
+                    acq.pc = DECIDE;
                 }
                 // The decision, and the record's create.
                 _ => {
@@ -549,14 +677,22 @@ fn clean_steps(s: &State, m: Mutation, r: &mut Reached) -> Vec<State> {
 
 fn restore_steps(s: &State, m: Mutation, r: &mut Reached) -> Vec<State> {
     let Some(rs) = &s.restore else {
-        // A restore starts at a quiet point: no acquisition in flight.
-        let quiet = s.nodes.iter().all(|n| n.acq.is_none());
+        // A restore starts at a quiet point: no acquisition in flight
+        // (under `PreLease`, a node in the empty-app window is not seen).
+        let quiet = s
+            .nodes
+            .iter()
+            .all(|n| n.acq.is_none() || (m == Mutation::PreLease && n.version == Version::V11));
         if s.restores == 0 || !quiet {
             return Vec::new();
         }
         let mut n = s.clone();
         n.restores -= 1;
+        if !s.upgrade10 {
+            r.marker_restores += 1;
+        }
         n.restore = Some(Restore {
+            markers_mode: !s.upgrade10,
             phase: Phase::Prepare,
             pc: 0,
             listed_floor: false,
@@ -672,16 +808,34 @@ fn restore_steps(s: &State, m: Mutation, r: &mut Reached) -> Vec<State> {
                     a.ever = a.ever.max(a.plan);
                 }
                 rs.pc = 1;
+            } else if rs.markers_mode && rs.pc == 1 {
+                // Below 0.10: one marker per actor, the seed.
+                let (seeds, _) = rs.journal.clone().unwrap();
+                for (a, seed) in n.actors.iter_mut().zip(seeds) {
+                    a.marker = Some(seed);
+                }
+                rs.pc = 2;
             } else {
-                // The one generation floor: the highest seed, above the
-                // target's own floor; `none` when `leases/` lists empty.
                 let (seeds, kept) = rs.journal.clone().unwrap();
                 let mut generation = seeds.iter().copied().max().unwrap_or(0);
-                if let Some(k) = kept {
-                    generation = generation.max(k + 1);
+                if rs.markers_mode {
+                    // A floor found after the markers (an empty app's,
+                    // created meanwhile) is raised to cover them; none is
+                    // created.
+                    if n.floor != (0, false) {
+                        raise(&mut n, to_floor((generation, false)));
+                        r.marker_raises += 1;
+                    }
+                } else {
+                    // The one generation floor: the highest seed, above
+                    // the target's own floor; `none` when `leases/` lists
+                    // empty.
+                    if let Some(k) = kept {
+                        generation = generation.max(k + 1);
+                    }
+                    let none = n.actors.iter().all(|a| a.marker.is_none());
+                    raise(&mut n, to_floor((generation, none)));
                 }
-                let none = n.actors.iter().all(|a| a.marker.is_none());
-                raise(&mut n, to_floor((generation, none)));
                 n.restore = None;
                 r.restored += 1;
                 if rs.resumed {

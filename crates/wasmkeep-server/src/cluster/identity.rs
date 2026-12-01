@@ -34,6 +34,16 @@ pub(crate) enum Identity {
     MarkersLeft(String),
 }
 
+/// Why [`Cluster::born_finalized`] gives no floor yet: read the floor
+/// again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum BornRetry {
+    /// The app has a floor (another writer created it first).
+    HasFloor,
+    /// The bucket did not answer.
+    NoAnswer,
+}
+
 /// What one read of the app's upgrade floor found ([`Cluster::read_floor`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum FloorRead {
@@ -357,55 +367,42 @@ impl Cluster {
 
     /// The app's generation floor at start (ADR 0045, section 6, as built
     /// in 0.11), after the upgrade floor (`floor`, as read) and before the
-    /// first lease write: `Err(why)` if this node must not start.
+    /// first lease write: `Err(why)` if this node must not start. It reads
+    /// no per-actor marker, whatever version it reports, so it refuses an
+    /// app whose floor does not say `markers none` or is unreadable, and
+    /// one with state under it and no floor, naming `wasmkeep cluster
+    /// markers clean` (or, below the upgrade floor 0.10, the finalize
+    /// first). It never cleans and writes nothing here.
     ///
-    /// - An app that holds nothing, with no generation floor yet, is given
-    ///   `markers none` when the object's gate is open
-    ///   ([`wasmkeep_cluster::generation_floor::create_if_empty`]): the
-    ///   listing of its state is sent only while the object is absent.
-    /// - A node whose own version is 0.11 or later
-    ///   ([`wasmkeep_cluster::generation_floor::NONE_REQUIRED_SINCE`])
-    ///   refuses an app whose floor does not say `markers none`, or is
-    ///   unreadable, and names `wasmkeep cluster markers clean`. It never
-    ///   runs the cleanup itself. A build that reports an earlier version
-    ///   (this tree before its version is raised) goes on.
+    /// An app that holds nothing and has no floor starts: its floor is
+    /// created at the first acquisition that needs it, once this node's
+    /// lease is valid and the app's fences are checked
+    /// ([`wasmkeep_cluster::generation_floor::seed`]); below the upgrade
+    /// floor 0.10 it cannot be, and acquisitions fail, naming the finalize.
+    /// A deleted app, or one being restored, is left to the checks of those
+    /// fences.
     ///
-    /// No answer is tried again every half period, as the upgrade floor,
-    /// on a node of 0.11; a build that reports an earlier version goes on.
+    /// No answer is tried again every half period, as the upgrade floor.
     pub(super) async fn check_markers(
         &self,
         floor: Option<wasmkeep_cluster::app_format::floor::Minor>,
     ) -> Result<(), String> {
         use wasmkeep_cluster::generation_floor::{self as gf, Empty, FloorError};
         let key = gf::key(&self.root);
-        let required = self
-            .own_minor
-            .as_ref()
-            .is_ok_and(|this| *this >= gf::NONE_REQUIRED_SINCE);
         let found = loop {
-            let gate = async || self.generation_floor_gate(floor).await;
             let read = tokio::time::timeout(
                 self.lease_attempt.saturating_mul(2),
-                gf::create_if_empty(&self.control_keys, &self.root, gate),
+                gf::read_or_absent(&self.control_keys, &self.root),
             )
             .await;
             match read {
-                Ok(Ok(Empty::Found(f) | Empty::Created(f))) => break Some(f),
-                Ok(Ok(Empty::HasState | Empty::Gated)) => break None,
-                // Deleted: the tombstone check refuses it once the lease is
-                // valid, with its own message.
-                Ok(Ok(Empty::Deleted)) => return Ok(()),
-                // Before 0.11 the first acquisitions fail on it instead.
-                Ok(Err(FloorError::Unreadable { .. })) if !required => return Ok(()),
+                Ok(Ok(found)) => break found,
                 Ok(Err(FloorError::Unreadable { key, len })) => {
                     return Err(format!(
                         "the app's generation floor `{key}` is unreadable ({len} bytes); \
                          refusing to start. It has no repair command: rewrite it by hand"
                     ));
                 }
-                // Before 0.11 nothing waits on it: the floor is created
-                // at a later start, and nothing is refused meanwhile.
-                Ok(Err(FloorError::Bucket(_))) | Err(_) if !required => return Ok(()),
                 Ok(Err(FloorError::Bucket(e))) => {
                     tracing::warn!(error = %e, "reading the app's generation floor failed; retrying before starting");
                 }
@@ -417,49 +414,63 @@ impl Cluster {
             }
             tokio::time::sleep(self.heartbeat_every / 2).await;
         };
-        if !required || found.is_some_and(gf::markers_cleaned) {
-            return Ok(());
+        let at_since = wasmkeep_cluster::app_format::floor::in_force(floor) >= gf::SINCE;
+        match found {
+            Empty::Found(f) if gf::markers_cleaned(f) => return Ok(()),
+            Empty::Deleted | Empty::Restoring => return Ok(()),
+            // Its floor is created at the first acquisition, which fails
+            // until the upgrade floor is 0.10 (the object's gate).
+            Empty::Creatable => return Ok(()),
+            _ => {}
         }
         let app = format!("{}/{}", self.root.tenant(), self.root.app());
         let floor_text = floor.map_or_else(|| "none".to_owned(), |f| f.to_string());
-        let how = if floor.is_some_and(|f| f >= gf::SINCE) {
+        let clean = format!(
+            "`wasmkeep cluster markers clean --bucket <this cluster's bucket> --app {app} --yes`"
+        );
+        let how = if at_since {
             format!(
-                "run `wasmkeep cluster markers clean --bucket <this cluster's bucket> --app {app} \
-                 --yes` (with nodes of the previous version live or none), then start this node \
-                 again"
+                "run {clean} (with nodes of the previous version live or none), then start this node again"
             )
         } else {
             format!(
                 "the app's upgrade floor is {floor_text}: finish the upgrade to {} first (every \
-                 node on it, then `wasmkeep cluster upgrade finalize`), then run `wasmkeep \
-                 cluster markers clean --bucket <this cluster's bucket> --app {app} --yes`, then \
+                 node on it, then `wasmkeep cluster upgrade finalize`), then run {clean}, then \
                  start this node again",
                 gf::SINCE
             )
         };
         Err(format!(
             "the app's generation floor `{key}` does not say `markers none`: per-actor markers \
-             may be left under the app, and this version no longer reads them, so it could \
-             reuse a generation a restore recorded there. Nothing was cleaned; {how}"
+             may be left under the app, and this version does not read them, so it could reuse \
+             a generation a restore recorded there. Nothing was cleaned; {how}"
         ))
     }
 
-    /// Whether the generation floor's gate is open for this starting node
-    /// (ADR 0043, section 2): the upgrade floor `floor` at 0.10, and every
-    /// live node of the app, this one left out, announcing `genfloor`. A
-    /// listing that fails is a closed gate.
-    async fn generation_floor_gate(
+    /// Whether the generation floor's gate is open (ADR 0043, section 2):
+    /// the app's upgrade floor, read now, at 0.10, and every live node of
+    /// the app, this one left out, announcing `genfloor`. `Err` when the
+    /// bucket did not answer: no answer is not a closed gate.
+    pub(super) async fn generation_floor_gate(
         &self,
-        floor: Option<wasmkeep_cluster::app_format::floor::Minor>,
-    ) -> bool {
+    ) -> Result<bool, wasmkeep_cluster::generation_floor::FloorError> {
+        use wasmkeep_cluster::generation_floor::FloorError;
+        let floor = match self.read_floor().await {
+            FloorRead::Allowed(floor) => floor,
+            FloorRead::Refused(why) => {
+                tracing::warn!("{why}");
+                return Ok(false);
+            }
+            FloorRead::NoAnswer(e) => return Err(FloorError::Bucket(e)),
+        };
         if wasmkeep_cluster::app_format::floor::in_force(floor)
             < wasmkeep_cluster::generation_floor::SINCE
         {
-            return false;
+            return Ok(false);
         }
-        let Ok(listed) = wasmkeep_cluster::upgrade::list_nodes(&self.control_keys).await else {
-            return false;
-        };
+        let listed = wasmkeep_cluster::upgrade::list_nodes(&self.control_keys)
+            .await
+            .map_err(|e| FloorError::Bucket(e.to_string()))?;
         let served = format!("{}/{}", self.root.tenant(), self.root.app());
         let now = now_ms();
         let live: Vec<_> = listed
@@ -471,12 +482,12 @@ impl Cluster {
                     && wasmkeep_cluster::membership::is_live(n, now, self.heartbeat_horizon_ms)
             })
             .collect();
-        wasmkeep_cluster::upgrade::gate(
+        Ok(wasmkeep_cluster::upgrade::gate(
             &wasmkeep_cluster::upgrade::GENERATION_FLOOR,
             Ok(floor),
             live.iter().copied(),
         )
-        .is_ok()
+        .is_ok())
     }
 
     /// The app's upgrade floor, read before this node writes its first
@@ -494,12 +505,26 @@ impl Cluster {
         // A floor another writer created meanwhile is read again, a few
         // times at most (a read may lag the create).
         let mut again = 3;
+        // A birth check without an answer is tried again a few times: an
+        // app left without a floor gets no generation floor, so a node of
+        // this version cannot acquire in it until a `finalize` (which its
+        // acquisitions then name). Past that the node starts, as before.
+        let mut unanswered = 3;
         loop {
             match self.read_floor().await {
                 FloorRead::Allowed(None) => match self.born_finalized().await {
                     Ok(floor) => return Ok(floor),
-                    Err(()) if again > 0 => again -= 1,
-                    Err(()) => return Ok(None),
+                    Err(BornRetry::NoAnswer) if unanswered > 0 => unanswered -= 1,
+                    Err(BornRetry::NoAnswer) => {
+                        tracing::warn!(
+                            "checking whether this app is new got no answer again; starting without \
+                             creating its upgrade floor: its first acquisitions wait for `wasmkeep \
+                             cluster upgrade finalize`"
+                        );
+                        return Ok(None);
+                    }
+                    Err(BornRetry::HasFloor) if again > 0 => again -= 1,
+                    Err(BornRetry::HasFloor) => return Ok(None),
                 },
                 FloorRead::Allowed(found) => return Ok(found),
                 FloorRead::Refused(why) => return Err(why),
@@ -526,7 +551,7 @@ impl Cluster {
     /// ([`Self::version_guard`] reports it).
     async fn born_finalized(
         &self,
-    ) -> Result<Option<wasmkeep_cluster::app_format::floor::Minor>, ()> {
+    ) -> Result<Option<wasmkeep_cluster::app_format::floor::Minor>, BornRetry> {
         use wasmkeep_cluster::upgrade::{Born, FirstWriter, born_finalized};
         let Ok(this) = self.own_minor.clone() else {
             return Ok(None);
@@ -562,17 +587,22 @@ impl Cluster {
                 );
                 Ok(Some(floor))
             }
-            Ok(Ok(Born::HasFloor)) => Err(()),
+            Ok(Ok(Born::HasFloor)) => Err(BornRetry::HasFloor),
             Ok(Ok(Born::NotFresh(_))) => Ok(None),
+            // No answer is not an app that is not new: a node of this
+            // version could not serve an app left without a floor (its
+            // generation floor needs 0.10), so the check is tried again.
             Ok(Err(e)) => {
-                tracing::warn!(error = %e, "checking whether this app is new failed; starting without creating its upgrade floor");
-                Ok(None)
+                tracing::warn!(error = %e, "checking whether this app is new failed; retrying before starting");
+                tokio::time::sleep(self.heartbeat_every / 2).await;
+                Err(BornRetry::NoAnswer)
             }
             Err(_) => {
                 tracing::warn!(
-                    "checking whether this app is new got no answer; starting without creating its upgrade floor"
+                    "checking whether this app is new got no answer; retrying before starting"
                 );
-                Ok(None)
+                tokio::time::sleep(self.heartbeat_every / 2).await;
+                Err(BornRetry::NoAnswer)
             }
         }
     }
