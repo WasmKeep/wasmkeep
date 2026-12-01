@@ -2,11 +2,11 @@
 
 - Status: accepted (2026-11-30), not built. **Measured first, designed
   second.** Measured on 2026-11-28 (section 2): both conditions are met,
-  and the answer is to build in `0.11`. Section 1 was written before the
+  and the answer is to build in `0.12`. Section 1 was written before the
   run. Statements marked
   *(inferred)* were not read in the code.
 - Milestone: `0.10.0` for the measurement and this record; the build in
-  `0.11`
+  `0.12`
 - Follows: [ADR 0007](0007-replication-protocol.md) (replication),
   [ADR 0020](0020-one-lease-per-node.md) (ownership records),
   [ADR 0034](0034-batched-plain-writes.md) (write modes per class),
@@ -92,7 +92,7 @@ p99. If the room's delivery tail is not made of durable uploads, halving
 them does not move the number a user sees, and the answer is no
 whatever the first threshold says.
 
-**The answer** is one of: build in `0.11`; do not build, and say what
+**The answer** is one of: build in `0.12`; do not build, and say what
 would change that (a slower bucket class, another workload); not
 decided, with what was not valid.
 
@@ -130,9 +130,11 @@ decided, with what was not valid.
 
 **First condition:** met in both cells, at p50 and at p99.
 
-**Second condition:** met. The strict p99 of 731 ms (the room alone 754 ms) is above the delivery p99 divided by three, 244 to 289 ms. The strict p99 is 0.84 to 1.0 times the delivery p99, so the room's tail is made of durable uploads.
+**Second condition:** met as a measurement of the exit cell. The first
+build benefits the counter cell only: the room and pusher are batched
+and gain nothing from it (amendment of 2026-12-01). The strict p99 of 731 ms (the room alone 754 ms) is above the delivery p99 divided by three, 244 to 289 ms. The strict p99 is 0.84 to 1.0 times the delivery p99, so the room's tail is made of durable uploads.
 
-**The answer: build in `0.11`.**
+**The answer: build in `0.12`.**
 
 What this does not cover:
 - The estimate adds percentiles, and leaves out the witness's own queueing under failures (Not settled, 4).
@@ -218,17 +220,18 @@ There is no third.
 Per class, as ADR 0034's write modes are: a new value of `writes`, and a
 host call's meaning does not change by itself. `exec-durable` in a
 class with the new mode returns at the peer-held level; `storage.flush`
-with a new option, or a class left on the default, keeps the strict
-one. An app that needs the bucket for one write in such a class asks
-for it by name. No call silently means less than it did.
+with capture-and-drain, or a class left on the default, keeps the
+strict one (amendment of 2026-12-01). An app that needs the bucket for
+one write in such a class asks for it by name. No call silently means less than it did.
 
 ### 3.6 Gates
 
 Three new forms, so three rows in `upgrade::FORMATS`, all behind the
-floor of the minor version that introduces them and a new capability
-word:
+floor of **0.12** and the new capability word `witness`. Every gated
+row has `since = 0.12`:
 
-- the ownership record's new version (the witness);
+- ownership record version 3 (the witness and the tail), also requiring
+  `recorded-head`;
 - the manifest line for the write mode;
 - the body of the witness calls (append, landed, seal), a new signed
   call body.
@@ -263,15 +266,228 @@ feature.
 - **Any peer, chosen per write.** No fixed witness means a takeover
   must ask every node, and cannot tell silence from absence.
 
+## Amendment (2026-12-01): the backlog's bounds, and which classes use the level
+
+Closes "Not settled" 2 and 3. The build milestone is **0.12**. Written
+before the build; the numbers below are constants of the first build,
+not settings. Batched classes gain nothing in this first build; the
+expected benefit is limited to the counter cell. The exit cell's second
+condition remains a measurement, not a benefit claimed for this build.
+
+### The backlog's bounds
+
+The **backlog** of an actor is what the owner has been answered for by
+the witness and the bucket does not hold yet. The owner uploads it in
+order, one segment at a time, as it uploads today.
+
+A write is acknowledged at this level only while, counting its own
+segment, the backlog is within both bounds:
+
+- **4 MiB** per actor: four segments at the default segment cap of
+  1 MiB;
+- **2 s**: the age of the oldest segment of the backlog.
+
+Past either, the write waits until the backlog is back within the
+bounds or its own segment has landed in the bucket, whichever comes
+first. A write answered after its own segment lands has the strict
+acknowledgement; one answered after the backlog returns within bounds
+has the peer-held acknowledgement. The level is not ended. The next
+write is judged again.
+
+Why these numbers. The run this record decides on counted a bucket as
+ordinary when at most 2.5 % of its small writes took over 1 s. On such
+a bucket a backlog older than 2 s can mean a slow upload, consecutive
+slow uploads, or an actor that writes faster than one upload at a time
+carries. These are not the conditions the level was measured for;
+the honest answer then is the bucket's own latency. Four segments keeps what one actor can
+put on another node's disk small; the number is a choice, not a
+measurement, and the first run with the level reports how often it is
+reached.
+
+**What the bounds limit, and what they do not.** They limit how far
+acknowledgements run ahead of the bucket: at most 4 MiB and 2 s of one
+actor's writes are held by two nodes only. They do not limit how long
+one acknowledged write stays there: an upload that started may take its
+whole budget, and if it fails replication stops, the actor is given up,
+and the takeover of section 3.3 carries the backlog to the bucket.
+
+**The witness has a bound of its own.** A node holds at most 256 MiB
+of other nodes' backlogs, the size of its own budget of uploads in
+flight, shared between the apps it serves as that budget is. Three
+answers of a witness are kept apart:
+
+| The witness | This write | The level |
+|---|---|---|
+| answers "held" within 1 s | acknowledged, if the backlog is within its bounds | goes on |
+| answers "no room" | waits for the bucket | goes on; the next write asks again |
+| does not answer within 1 s, or answers with an error | waits for the bucket | ends for this tenure (section 3.2) |
+
+One second is the mark the validity probe uses for a slow bucket write:
+a witness slower than that is no faster than what it stands in for.
+After a missing answer the witness may or may not hold the segment. The
+owner uploads it as any other, and a takeover that finds it on the
+witness uploads it: a write that was never acknowledged may then be
+kept, as a late upload may be today.
+
+A witness that could not put a segment on its disk (a full disk, a
+failed fsync) answers with an error and accepts nothing more until it
+is restarted. It never answers "held" for bytes whose fsync failed.
+
+Three numbers are exported: the backlog in bytes and the age of its
+oldest segment, per node as the highest among its actors, and the bytes
+a node holds for others. A write that waited at a bound is counted.
+
+### Which classes use the level
+
+**A class is `strict`, `batched` or `peer-held`.** The first build adds
+the third value of `writes` and changes nothing in the other two.
+
+A `peer-held` class is a strict class whose waits on the bucket for a
+write become waits on the witness. Its writes are captured and cut into
+segments exactly as a strict class's are:
+
+| In a `peer-held` class | Returns, or lets the event go on, once |
+|---|---|
+| `exec-durable` | the witness holds the write (this level) |
+| the upload of plain writes at an event's end | the witness holds them, wherever a strict class waits for the bucket |
+| `storage.flush` | the bucket holds every write committed before the call: its meaning does not change, and the backlog is empty when it returns |
+| `storage.delete-self-durable` | the bucket holds the delete, as today |
+| a snapshot, a reset | taken only when the backlog is empty, on the bucket's head |
+
+`storage.flush` **captures and drains**: it first captures this event's
+committed writes that have not yet been queued, then waits for those
+segments and all earlier queued segments to reach the bucket. Waiting
+only for the existing queue to empty is insufficient.
+
+`storage.flush` is how an app asks for the bucket by name for one write
+in such a class (section 3.5). It takes no new option, so the guest
+interface does not change; the comment on `exec-durable`, which says
+"replicated to the bucket", gains the sentence for this mode. A tenure
+with no witness, or whose level has ended, is strict throughout.
+
+**A batched class does not use the level.** Its `storage.flush` and
+`exec-durable` keep the strict acknowledgement. Three reasons:
+
+- A batched actor has one segment in flight and two positions, the
+  captured one and the acknowledged one (ADR 0034, sections 2 and 5).
+  This level puts several acknowledged segments ahead of the bucket.
+  Joining the two means a second set of positions on the witness and a
+  new answer to what a batched actor may lose, and that is a design of
+  its own.
+- What was measured is one segment per durable call. A batched flush
+  waits for the segment in flight and then for its own; moving only the
+  second wait to a witness was not measured.
+- A batched class already chose what it may lose for speed. A second,
+  different weakening in the same class is the combination an app is
+  least likely to reason about correctly.
+
+The cost is stated: in the run of 2026-11-28 the room and its pusher
+are batched classes, so the first build does not shorten the delivery
+tail that the second condition of section 1 measured. A class moved
+from `batched` to `peer-held` trades the batched class's unanswered
+uploads for one witness round trip per event, which is a different
+workload and is measured before it is recommended. The question is
+reopened with that measurement, not before.
+
+**Also not in the first build**, as section 3 allowed either way:
+
+- the takeover with a silent witness waits; "proceed after a deadline"
+  (section 3.4) is not built. An operator accepts the loss by a command
+  that names the actor;
+- no per-call option to ask for the strict level beyond `storage.flush`.
+
+## Amendment (2026-12-01): a takeover that is itself interrupted
+
+Amends section 3.3 and the record of section 3.2 for the 0.12 build.
+
+**The gap.** Section 3.3 has the new owner acquire at generation G+1,
+then seal, upload and restore. Its acquisition replaces the record that
+named the witness of G. If the new owner stops between that write and
+the upload of the sealed tail, the record at G+1 no longer says that a
+witness holds acknowledged writes of G. The next node takes over from
+the bucket and they are lost, with one node lost at a time.
+
+**The rule.** Ownership record **version 3** carries version 2's
+recorded head and two additional fields, not one:
+
+- `witness`: the witness of this tenure, with the id of its store, or
+  none;
+- `tail`: a witness that may still hold acknowledged writes of an
+  earlier generation, with the id of its store and that generation, or
+  none.
+
+Then:
+
+1. An acquisition over a record that is held and names a witness
+   writes that witness and the record's generation as its own `tail`.
+   An acquisition over a record that carries a `tail`, held or
+   released, copies it unchanged. A record never drops a `tail` by
+   being acquired.
+2. A hold whose record carries a `tail` **resolves it before it
+   restores**: it asks that store to seal the generation, uploads what
+   the store holds above the bucket's head, in order, and tells the
+   store it landed. Only then does it restore and serve. Each step can
+   be repeated: a seal is asked twice without harm, and the uploads are
+   the same bytes under the same keys.
+3. A hold that ends after resolving releases a record with no `tail`.
+   One that ends before, for any reason, releases a record that keeps
+   it.
+4. A hold that carries a `tail` names no witness of its own: that
+   tenure is strict. The record therefore holds one witness or one
+   tail, never a list. Every other acquisition, whose new record
+   carries no `tail` (an actor's first record included), picks its
+   witness as section 3.2 says.
+5. The owner of a tenure with a witness releases a record with neither
+   field only once its backlog is empty. A release written with a
+   backlog still on the witness, by a node whose replication failed or
+   whose lease ran out, turns its `witness` into a `tail` at its own
+   generation. The same node acquiring its own actor again follows rule
+   1 like any other.
+6. A `tail` is also resolved, without asking its store, when the
+   chain the restore selects holds a validated segment of a generation
+   above the tail's: that generation uploaded only after resolving it
+   (the argument of ADR 0035, section 3). So a store lost for good
+   after its tail was carried over does not block a later takeover of
+   an actor that has written since.
+7. A record that must carry a `witness` or a `tail` is written in the
+   new version or not at all. If a live node cannot read that version,
+   the acquisition is refused; it never falls back to an older version
+   that would drop the field.
+
+**The store id.** A witness's files live in one directory with an id
+drawn when the directory is created. The record names the id beside the
+node. A seal is answered only by the store with that id. A node that
+came back under the same name with an empty disk has another id, and
+its answer counts as no answer: the takeover waits, as for a silent
+witness. Under a matching id, "nothing held above the bucket's head" is
+true: everything that store ever answered for is either still there or
+was dropped because the bucket has it.
+
+**The cost.** After a takeover from a node that stopped uncleanly, the
+actor is strict until it is next released cleanly. Naming a new witness
+in the same tenure needs a second write of the record by its holder,
+which no hold makes today; it is left for a later release.
+
+**Accepting a loss** is one write per actor. The operator's command
+takes a record that names nobody, or whose holder is free by the
+evidence an acquisition needs, and that carries a `witness` or a
+`tail`. It writes it one generation up, naming nobody, with neither
+field and its recorded head (ADR 0035) as "unknown", and logs the
+actor, the store and the generation given up. It is given an actor, or
+a node: then it does this for every record that names that node's
+store. A record names its witness even when the backlog is empty, so
+after two nodes are lost together every actor of that pair waits, not
+only those that had writes in the window; the command by node is what
+ends that wait.
+
 ## Not settled
 
 1. Whether the estimate should be replaced by a prototype of the append
    call before the decision, if the numbers land within 20 % of the
    threshold. The estimate leaves out the witness's own queueing under
    load and counts a hop's checks that an append might not need.
-2. The backlog's bounds.
-3. Whether a batched class (ADR 0034) may use the level, or only
-   durable calls.
+2. The backlog's bounds: closed by the amendment of 2026-12-01.
+3. Which classes use the level: closed by the amendment of 2026-12-01.
 4. Where the traces go during the cells: the exporter needs a collector
    each node can reach without a change to the machines' network rules.
 5. The second condition of section 1 (a third of the delivery p99) is
