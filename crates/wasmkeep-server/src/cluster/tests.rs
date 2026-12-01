@@ -1947,7 +1947,10 @@ async fn a_fence_during_the_start_check_is_not_a_twin() {
     let body = store.get(&key).await.unwrap().bytes().await.unwrap();
     let text = String::from_utf8_lossy(&body);
     assert!(text.starts_with("wasmkeep-node 3\nlive "), "{text}");
-    assert!(!text.contains("beef"), "{text}");
+    // The second line is `live <instance>`: a new instance, not the fence's.
+    // (A substring check failed when a random instance id contained "beef".)
+    assert_ne!(text.lines().nth(1), Some("live beef"), "{text}");
+    assert_ne!(text.lines().nth(1), Some("fenced beef"), "{text}");
 }
 
 /// A node that starts while `wasmkeep cluster forget` is half-way (ADR
