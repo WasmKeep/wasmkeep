@@ -763,3 +763,51 @@ fn the_empty_app_window_beside_a_restore_that_chose_markers_reuses_no_generation
         "the window before the lease was never caught"
     );
 }
+
+/// Review of the 0.11 path: node A gives a fresh app its floor and stalls
+/// past its lease before it reads the fences again; node C acquires the
+/// actor twice (its history carries 2); a restore in place (A no longer
+/// live) clears it and raises the floor to cover what it collected; then
+/// A resumes and finds the restore fence. Leaving the floor keeps every
+/// record above the history; deleting it (a floor A did not create by
+/// then) loses the restore's generation, and the cleanup's `markers none`
+/// at 0 lets a record reuse one.
+fn stalled_creator() -> generation_floor_model::Start {
+    use generation_floor_model::{Start, Task, Version};
+    Start {
+        upgrade10: true,
+        floor: (0, false),
+        actors: vec![(None, None, 0, 0, 1)],
+        nodes: vec![
+            (Version::V11, vec![Task::Acquire(0)]),
+            (
+                Version::V11,
+                vec![
+                    Task::Acquire(0),
+                    Task::Delete(0),
+                    Task::Acquire(0),
+                    Task::Acquire(0),
+                ],
+            ),
+        ],
+        cleans: 1,
+        restores: 1,
+        crashes: 0,
+    }
+}
+
+#[test]
+fn a_stalled_creator_leaves_a_floor_it_finds_fenced() {
+    use generation_floor_model::{Mutation, explore};
+    let reached =
+        explore(&stalled_creator(), Mutation::None).unwrap_or_else(|reused| panic!("{reused:?}"));
+    assert!(
+        reached.empty_created > 0 && reached.restored > 0,
+        "{reached:?}"
+    );
+    eprintln!("stalled creator: {reached:?}");
+    assert!(
+        explore(&stalled_creator(), Mutation::DeletesFloorItDidNotCreate).is_err(),
+        "deleting a floor it did not create was never caught"
+    );
+}

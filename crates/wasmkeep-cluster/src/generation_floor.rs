@@ -429,9 +429,12 @@ pub async fn read_or_absent(
 /// [`WORD`]; `Err` for no answer), it is created by a plain conditional
 /// create: never merged into a floor another writer left (one found by a
 /// lost race is read and given as found). Its tombstone and restore fence
-/// are read again after the create; when either appeared meanwhile, the
-/// object just created is deleted, so a deleted or restored app is left
-/// as its writer leaves it. This is not the cleanup: with nothing under
+/// are read again after the create: a tombstone that appeared meanwhile
+/// has the object just created deleted; a restore fence leaves it (the
+/// restore raises or clears a floor it finds, and the object may be the
+/// restore's by then). State found after an absent read is checked once
+/// more against the floor: another node may have created it and written
+/// its first record in between. This is not the cleanup: with nothing under
 /// the state there is no marker to fold or delete.
 ///
 /// # Errors
@@ -443,7 +446,16 @@ pub async fn create_if_empty(
     root: &StateRoot,
     gate: impl AsyncFnOnce() -> Result<bool, FloorError>,
 ) -> Result<Empty, FloorError> {
-    let found = read_or_absent(bucket, root).await?;
+    let found = match read_or_absent(bucket, root).await? {
+        // State that appeared after the floor's read: another node may have
+        // just created the floor and written its first record. Read once
+        // more; a floor now present is the one to use.
+        Empty::HasState => match read(bucket, &key(root)).await? {
+            (found, Some(_)) => Empty::Found(found),
+            (_, None) => Empty::HasState,
+        },
+        found => found,
+    };
     if found != Empty::Creatable {
         return Ok(found);
     }
@@ -464,13 +476,23 @@ pub async fn create_if_empty(
         }
         Err(e) => return Err(FloorError::Bucket(e.to_string())),
     }
-    if let Some(fence) = fenced(bucket, root).await? {
-        crate::store::Store::delete(bucket, &floor_key)
-            .await
-            .map_err(|e| FloorError::Bucket(e.to_string()))?;
-        return Ok(fence);
+    match fenced(bucket, root).await? {
+        // Deleted meanwhile: the floor just created is removed, so that
+        // `deploy --recreate` finds the prefixes empty. The delete has no
+        // condition, but no writer raises the floor of a deleted app.
+        Some(Empty::Deleted) => {
+            crate::store::Store::delete(bucket, &floor_key)
+                .await
+                .map_err(|e| FloorError::Bucket(e.to_string()))?;
+            Ok(Empty::Deleted)
+        }
+        // A restore began meanwhile: the floor is left. It may be the
+        // restore's by now (a node stalled past its lease, the restore
+        // having raised it), and the restore raises or clears any floor
+        // it finds; deleting it could lose the restore's generation.
+        Some(fence) => Ok(fence),
+        None => Ok(Empty::Created(EMPTY)),
     }
-    Ok(Empty::Created(EMPTY))
 }
 
 /// The seed of an actor's first ownership record (ADR 0045, section 2, as
@@ -1171,15 +1193,33 @@ mod tests {
                 );
                 assert_eq!(body(&b, &key(&fenced)).await, None);
             }
-            // A fence written between the checks and the create: the
+            // A tombstone written between the checks and the create: the
             // object just created is removed.
             let late = StateRoot::new("", "t", "late");
             let gate = async || {
-                b.put("apps/t/late/restoring", b"x".to_vec()).await.unwrap();
+                b.put("apps/t/late/deleted", b"x".to_vec()).await.unwrap();
                 Ok(true)
             };
-            assert_eq!(create_if_empty(&b, &late, gate).await, Ok(Empty::Restoring));
+            assert_eq!(create_if_empty(&b, &late, gate).await, Ok(Empty::Deleted));
             assert_eq!(body(&b, &key(&late)).await, None, "removed");
+            // A restore fence: the object is left (by then it may be the
+            // restore's, which raises or clears a floor it finds).
+            let fenced_late = StateRoot::new("", "t", "fenced-late");
+            let gate = async || {
+                b.put("apps/t/fenced-late/restoring", b"x".to_vec())
+                    .await
+                    .unwrap();
+                Ok(true)
+            };
+            assert_eq!(
+                create_if_empty(&b, &fenced_late, gate).await,
+                Ok(Empty::Restoring)
+            );
+            assert_eq!(
+                body(&b, &key(&fenced_late)).await,
+                Some(EMPTY.encode()),
+                "left"
+            );
             // A floor another writer left between the read and the create
             // is found as it is: `kept` is never turned to `none`.
             let raced = StateRoot::new("", "t", "raced");

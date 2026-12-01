@@ -76,6 +76,9 @@ impl Counted {
 struct Counting {
     inner: Arc<dyn ObjectStore>,
     log: Arc<Counted>,
+    /// GETs of a generation floor answered "not found" while above 0: a
+    /// read that lags another node's create.
+    hide_floor: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl std::fmt::Display for Counting {
@@ -116,6 +119,21 @@ impl ObjectStore for Counting {
     ) -> object_store::Result<GetResult> {
         let method = if options.head { "HEAD" } else { "GET" };
         self.log.note(method, location.as_ref());
+        let hidden = location.as_ref().ends_with("/generation-floor")
+            && self
+                .hide_floor
+                .try_update(
+                    std::sync::atomic::Ordering::SeqCst,
+                    std::sync::atomic::Ordering::SeqCst,
+                    |n| n.checked_sub(1),
+                )
+                .is_ok();
+        if hidden {
+            return Err(object_store::Error::NotFound {
+                path: location.to_string(),
+                source: "hidden".into(),
+            });
+        }
         self.inner.get_opts(location, options).await
     }
 
@@ -224,6 +242,7 @@ fn counting(shared: &Arc<dyn ObjectStore>) -> (Arc<dyn ObjectStore>, Arc<Counted
     let store: Arc<dyn ObjectStore> = Arc::new(Counting {
         inner: Arc::clone(shared),
         log: Arc::clone(&log),
+        hide_floor: Arc::default(),
     });
     (store, log)
 }
@@ -675,4 +694,42 @@ async fn a_node_starting_into_a_deleted_app_writes_no_generation_floor() {
             .unwrap()
     };
     assert!(state.is_empty(), "{state:?}");
+}
+
+/// Review of the 0.11 path: two first acquisitions at once on a fresh app.
+/// This node reads the floor absent (another node had not created it
+/// yet), then finds state under the app (that node's first record): it
+/// reads the floor once more and seeds from it, instead of refusing.
+#[tokio::test(flavor = "multi_thread")]
+async fn state_found_after_an_absent_floor_read_reads_the_floor_again() {
+    let shared: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let hide = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let store: Arc<dyn ObjectStore> = Arc::new(Counting {
+        inner: Arc::clone(&shared),
+        log: Arc::default(),
+        hide_floor: Arc::clone(&hide),
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let a = node_of("a", dir.path(), &store, ELEVEN).await;
+    a.service.node_id_checked().await.unwrap();
+    settle().await;
+    // The other node's work: the floor, and its first record.
+    markers_cleaned(&shared, "default", "default").await;
+    shared
+        .put(
+            &StorePath::from(test_key(Family::Owners, "t/theirs")),
+            b"wasmkeep-owner 1\n- -\n1\n".to_vec().into(),
+        )
+        .await
+        .unwrap();
+    // This node's first read of the floor lags the create.
+    hide.store(1, std::sync::atomic::Ordering::SeqCst);
+    let r = send(a.addr, "POST", "/actor/t/mine/durable", "").await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(
+        hide.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "the lag was met"
+    );
+    assert_eq!(owner_record(&shared, "mine").await.unwrap().1, 1);
 }

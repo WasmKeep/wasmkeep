@@ -69,6 +69,9 @@ pub(crate) enum Mutation {
     /// The empty-app window merges `markers none` into a floor it finds,
     /// instead of a plain create.
     MergeInsteadOfCreate,
+    /// A node that finds a restore fence after its create deletes the
+    /// floor, which by then may be the restore's.
+    DeletesFloorItDidNotCreate,
 }
 
 /// One actor's objects.
@@ -112,6 +115,9 @@ struct Acq {
     floor: (u64, bool),
     /// The floor this acquisition created.
     created: bool,
+    /// Its node's lease lapsed while it stalled (a restore began): it
+    /// writes no record.
+    lapsed: bool,
 }
 
 /// The program counters of a node of 0.11's first acquisition: the floor
@@ -334,7 +340,10 @@ fn successors(s: &State, m: Mutation, r: &mut Reached) -> Result<Vec<State>, Reu
         // The restore's fence: no node runs while it does (a lease written
         // stops the restore; one not written yet does not serve). Under
         // `PreLease` the empty-app window runs beside it.
-        let beside = m == Mutation::PreLease && s.nodes[i].version == Version::V11;
+        // A node stalled past its lease before its fence read again (the
+        // last step of the window) resumes whatever runs.
+        let stalled = s.nodes[i].acq.is_some_and(|a| a.pc == W_AGAIN);
+        let beside = stalled || (m == Mutation::PreLease && s.nodes[i].version == Version::V11);
         if (s.restore.is_none() || beside)
             && let Some(next) = node_step(s, i, m, r)?
         {
@@ -492,10 +501,21 @@ fn node_step(s: &State, i: usize, m: Mutation, r: &mut Reached) -> Result<Option
                     acq.floor = n.floor;
                     acq.pc = W_AGAIN;
                 }
+                // The fence read again. A restore that began meanwhile (this
+                // node stalled past its lease, so the restore saw no live
+                // node) leaves the floor where it is: the restore raises or
+                // clears it, and it may be the restore's by now.
                 (W_AGAIN, true) => {
                     if acq.created && s.restore.is_some() && m != Mutation::IgnoresRestoring {
-                        n.floor = (0, false);
-                        r.empty_removed += 1;
+                        if m == Mutation::DeletesFloorItDidNotCreate {
+                            n.floor = (0, false);
+                            r.empty_removed += 1;
+                        }
+                        finish(&mut n);
+                        return Ok(Some(n));
+                    }
+                    if acq.lapsed {
+                        // Its lease ran out: the record's write is refused.
                         finish(&mut n);
                         return Ok(Some(n));
                     }
@@ -679,10 +699,12 @@ fn restore_steps(s: &State, m: Mutation, r: &mut Reached) -> Vec<State> {
     let Some(rs) = &s.restore else {
         // A restore starts at a quiet point: no acquisition in flight
         // (under `PreLease`, a node in the empty-app window is not seen).
-        let quiet = s
-            .nodes
-            .iter()
-            .all(|n| n.acq.is_none() || (m == Mutation::PreLease && n.version == Version::V11));
+        let quiet = s.nodes.iter().all(|n| {
+            n.acq.is_none()
+                    // Stalled past its lease: no live node to the restore.
+                    || n.acq.is_some_and(|a| a.pc == W_AGAIN)
+                    || (m == Mutation::PreLease && n.version == Version::V11)
+        });
         if s.restores == 0 || !quiet {
             return Vec::new();
         }
@@ -690,6 +712,14 @@ fn restore_steps(s: &State, m: Mutation, r: &mut Reached) -> Vec<State> {
         n.restores -= 1;
         if !s.upgrade10 {
             r.marker_restores += 1;
+        }
+        // A node stalled in its window is past its lease.
+        for node in &mut n.nodes {
+            if let Some(a) = node.acq.as_mut()
+                && a.pc == W_AGAIN
+            {
+                a.lapsed = true;
+            }
         }
         n.restore = Some(Restore {
             markers_mode: !s.upgrade10,
@@ -802,7 +832,23 @@ fn restore_steps(s: &State, m: Mutation, r: &mut Reached) -> Vec<State> {
             rs.pc += 1;
         }
         Phase::Copy => {
-            if rs.pc == 0 {
+            if rs.pc == 9 {
+                // The fence opened last, the restore done.
+                n.restore = None;
+                r.restored += 1;
+                if rs.resumed {
+                    r.resumed += 1;
+                }
+                // The nodes start again: a node of 0.11 checks the floor
+                // anew, one of 0.10 reads markers until it reads `none`.
+                for node in &mut n.nodes {
+                    node.started = node.version == Version::V10;
+                    node.markers_none = false;
+                    node.holds.clear();
+                }
+                out.push(n);
+                return out;
+            } else if rs.pc == 0 {
                 for a in &mut n.actors {
                     a.keys = a.plan;
                     a.ever = a.ever.max(a.plan);
@@ -836,20 +882,7 @@ fn restore_steps(s: &State, m: Mutation, r: &mut Reached) -> Vec<State> {
                     let none = n.actors.iter().all(|a| a.marker.is_none());
                     raise(&mut n, to_floor((generation, none)));
                 }
-                n.restore = None;
-                r.restored += 1;
-                if rs.resumed {
-                    r.resumed += 1;
-                }
-                // The nodes start again: a node of 0.11 checks the floor
-                // anew, one of 0.10 reads markers until it reads `none`.
-                for node in &mut n.nodes {
-                    node.started = node.version == Version::V10;
-                    node.markers_none = false;
-                    node.holds.clear();
-                }
-                out.push(n);
-                return out;
+                rs.pc = 9;
             }
         }
     }
