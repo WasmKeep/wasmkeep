@@ -436,6 +436,42 @@ binary protocol and uses the same point hash.
 This implements R1 of the proposed ADR only; broadcast groups and rooms
 are not provided by this module.
 
+## Aggregation trees (ADR 0047, preview)
+
+A total that many callers add to is one hot actor. `aggregate` splits it:
+many **leaf** actors each take a share of the adds, keep a small sum and pass
+it up every couple of seconds to a **sum** actor, the root, which holds the
+total a little late. Export the same node as two internal classes, beside a
+directory class, all batched:
+
+```ts
+// leaf.ts and sum.ts
+import { aggregate } from "@wasmkeep/sdk";
+export default aggregate.define({ flushEveryMs: 2000 });
+
+// a front or an actor
+const views = new aggregate.Client("views", { route: { leaves: 64 } });
+views.setup(64);                                          // once, or to grow
+views.add(userId, [["total", 1n], ["page:42", 1n]]);      // amounts are bigint
+views.addDurable(userId, [["paid", 250n]]);               // answered once in the bucket
+const [total] = views.read(["total"]);                    // { count, sum } | undefined
+const { entries, more } = views.list("page:", undefined, 100);
+```
+
+A series is a name (1 to 128 bytes, no control character) with a `count` of
+adds and a signed 64-bit `sum`; both saturate, and the root's `stats()` counts
+each time one did. An `add` takes at most 64 amounts. The `route` is
+`{ leaves: n }` (one call per add), `{ snapshot: map }` (a copy of the
+directory's map) or `{ directory: true }` (a lookup first); routing decides
+only how evenly the leaves are loaded, never what is counted. From a front,
+import the client from `@wasmkeep/sdk/front`. `AggregateError` has a `kind`:
+`full`, `forbidden`, `conflict`, `invalid`, `storage` or `call`.
+
+Reads are eventual (2 to 4 s late at the defaults). A plain add can be lost
+with its leaf's node, like any batched write; a sealed batch is applied once.
+A retried add can count twice. The Rust SDK speaks the same wire and passes the
+same vectors. `examples/ts-page-views` in the repository runs it.
+
 ### Room core (ADR 0040, R2)
 
 `broadcast.define({ confirm: false })` defines an internal room actor.

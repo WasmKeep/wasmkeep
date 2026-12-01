@@ -1,0 +1,10 @@
+{
+  "name": "wasmkeep-example-ts-page-views",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node build.mjs",
+    "build:starlingmonkey": "node build.mjs --engine starlingmonkey"
+  },
+  "dependencies": { "@wasmkeep/sdk": "file:../../sdks/typescript" }
+}

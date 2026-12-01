@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Page views</title>
+<style>
+  :root { color-scheme: light dark; --bg: #fafaf8; --fg: #1d1f21; --muted: #6b7078; --line: #d9dbd6; --bar: #2f6f8f; --card: #ffffff; }
+  @media (prefers-color-scheme: dark) { :root { --bg: #16181a; --fg: #e8e9e6; --muted: #9a9fa6; --line: #33373b; --bar: #6fb1d0; --card: #1e2124; } }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--fg); font: 16px/1.5 system-ui, sans-serif; }
+  main { max-width: 40rem; margin: 0 auto; padding: 2rem 1rem; }
+  h1 { display: flex; align-items: center; gap: .6rem; font-size: 1.4rem; margin: 0 0 .25rem; }
+  p.note { color: var(--muted); margin: 0 0 1.5rem; font-size: .9rem; }
+  .total { background: var(--card); border: 1px solid var(--line); border-radius: .5rem; padding: 1rem; margin-bottom: 1rem; }
+  .total output { display: block; font-size: 2.2rem; font-weight: 600; font-variant-numeric: tabular-nums; }
+  .total span { color: var(--muted); font-size: .85rem; }
+  .actions { display: flex; flex-wrap: wrap; gap: .5rem; margin-bottom: 1.25rem; }
+  button { display: inline-flex; align-items: center; gap: .4rem; font: inherit; color: var(--fg); background: var(--card); border: 1px solid var(--line); border-radius: .4rem; padding: .45rem .8rem; cursor: pointer; }
+  button:hover { border-color: var(--bar); }
+  button:focus-visible { outline: 2px solid var(--bar); outline-offset: 2px; }
+  ul { list-style: none; margin: 0; padding: 0; }
+  li { display: grid; grid-template-columns: 6rem 1fr 4rem; align-items: center; gap: .75rem; padding: .3rem 0; }
+  li .bar { height: .7rem; background: var(--line); border-radius: .35rem; overflow: hidden; }
+  li .bar i { display: block; height: 100%; background: var(--bar); }
+  li b { font-weight: 500; overflow-wrap: anywhere; }
+  li em { font-style: normal; text-align: right; font-variant-numeric: tabular-nums; }
+  #status { color: var(--muted); font-size: .85rem; min-height: 1.3em; }
+  svg { flex: none; }
+</style>
+</head>
+<body>
+<main>
+  <h1>
+    <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 20h18"/><rect x="5" y="11" width="3" height="9"/><rect x="10.5" y="5" width="3" height="15"/><rect x="16" y="8" width="3" height="12"/></svg>
+    Page views
+  </h1>
+  <p class="note">Each view goes to one of a few small counters, which pass their sums up every couple of seconds. The numbers below are the root's, so they trail your clicks by a few seconds.</p>
+  <section class="total" aria-live="polite"><span>All pages</span><output id="total">0</output></section>
+  <div class="actions" id="actions"></div>
+  <ul id="pages"></ul>
+  <p id="status" role="status"></p>
+</main>
+<script>
+const names = ['home', 'pricing', 'docs'];
+const status = document.getElementById('status');
+const say = text => { status.textContent = text; };
+const icon = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>';
+for (const name of names) {
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.insertAdjacentHTML('afterbegin', icon);
+  button.append('View ' + name);
+  button.onclick = async () => {
+    const r = await fetch('hit/' + name, { method: 'POST' });
+    say(r.ok ? 'Counted a view of ' + name + '. It shows up in a few seconds.' : 'The view was not counted (' + r.status + '); try again.');
+  };
+  document.getElementById('actions').append(button);
+}
+async function refresh() {
+  try {
+    const r = await fetch('counts');
+    if (!r.ok) throw new Error(String(r.status));
+    const data = await r.json();
+    document.getElementById('total').textContent = data.total.toLocaleString();
+    const top = Math.max(1, ...data.pages.map(p => p.views));
+    const items = data.pages.map(p => {
+      const li = document.createElement('li'), label = document.createElement('b'), bar = document.createElement('span'), fill = document.createElement('i'), n = document.createElement('em');
+      label.textContent = p.page;
+      bar.className = 'bar';
+      fill.style.width = (100 * p.views / top) + '%';
+      bar.append(fill);
+      n.textContent = p.views.toLocaleString();
+      li.append(label, bar, n);
+      return li;
+    });
+    document.getElementById('pages').replaceChildren(...items);
+  } catch (e) {
+    say('Could not read the counts (' + e.message + '). If the tree is new, run POST /setup once.');
+  }
+}
+refresh();
+setInterval(refresh, 2000);
+</script>
+</body>
+</html>
