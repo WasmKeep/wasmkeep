@@ -364,7 +364,8 @@ none`), `deleted`, `not cleaned` (with the command to run, or the
 finalize to finish first when its upgrade floor is below 0.10) or
 `unreadable`. It exits with 1 while any app is `not cleaned` or
 `unreadable`; `--json` gives the list under `markers`. A node refused
-this way starts once the cleanup has run: start it again.
+this way starts once the cleanup has run: start it again. The steps,
+node by node, are on [the page for 0.11.0](deploy/upgrading-to-0.11.md).
 
 A whole-app restore from a backup below 0.10 into a new app (no upgrade
 floor record, no registered node) gives it this version's floor and the
@@ -398,7 +399,8 @@ way for an app with no live node, or with `--no-lease-removal`.
 
 When every node runs the new version, check these, in this order. The
 release's upgrading page says which apply
-([0.10.0](deploy/upgrading-to-0.10.md)).
+([0.10.0](deploy/upgrading-to-0.10.md),
+[0.11.0](deploy/upgrading-to-0.11.md)).
 
 - **Finalize.** `wasmkeep cluster upgrade status` shows `finalize
   pending`; run `wasmkeep cluster upgrade finalize --yes`. Leases and
