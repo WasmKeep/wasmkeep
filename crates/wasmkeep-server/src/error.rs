@@ -51,8 +51,9 @@ pub enum Error {
     #[error("configuration: {0}")]
     Config(String),
 
-    /// The data directory holds databases of the layout before 0.4.0 that
-    /// cannot be moved into this app's root (ADR 0022), or the move failed.
+    /// The data directory's marker names a later or an unreadable layout,
+    /// or it holds databases of the layout before 0.4.0 that cannot be
+    /// moved into this app's root (ADR 0022), or the move failed.
     #[error("data directory: {0}")]
     LocalLayout(String),
 

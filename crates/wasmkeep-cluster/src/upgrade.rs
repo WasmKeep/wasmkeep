@@ -244,6 +244,10 @@ pub enum Rule {
     ReadOnly,
     /// Not a cluster format: only the CLI reads it.
     CliOnly,
+    /// Not a cluster format: only this node's data directory holds it,
+    /// and only this node reads it. No floor and no word: a binary that
+    /// cannot read it refuses its own start.
+    Local,
 }
 
 /// One row of the gate table: a header constant or a key family.
@@ -530,6 +534,15 @@ pub const FORMATS: &[Format] = &[
         m(0, 9),
         Rule::CliOnly,
         "a_run_with_a_floor_is_format_2_and_one_without_stays_format_1",
+    ),
+    // The node's own: the data directory's layout (ADR 0043, section 2's table): written
+    // at start before any change to that layout. A later number refuses
+    // the start; a binary from before it does not read the file.
+    row(
+        "wasmkeep-data 1",
+        m(0, 12),
+        Rule::Local,
+        "a_later_data_directory_marker_refuses_the_start",
     ),
 ];
 
