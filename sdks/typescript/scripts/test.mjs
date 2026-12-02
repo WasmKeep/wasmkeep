@@ -52,7 +52,9 @@ const envStub = join(root, "test", "env-stub.ts");
   const tsc = spawnSync(process.execPath, [join(root, "node_modules", "typescript", "bin", "tsc"), "--noEmit", "-p", root], { stdio: "inherit" });
   if (tsc.status !== 0) process.exit(tsc.status ?? 1);
 }
-const tests = (await readdir(join(root, "test"))).filter((f) => f.endsWith(".test.ts"));
+const filters = process.argv.slice(2);
+const tests = (await readdir(join(root, "test"))).filter((f) => f.endsWith(".test.ts") && (!filters.length || filters.some(s => f.includes(s))));
+if (!tests.length) { console.error("No test files match the requested filters."); process.exit(1); }
 const out = await mkdtemp(join(tmpdir(), "wasmkeep-sdk-test-"));
 try {
   await build({
@@ -75,6 +77,8 @@ try {
           b.onResolve({ filter: /^wasmkeep:actor\/websockets@/ }, () => ({ path: join(root, "test", "sockets-stub.ts") }));
           b.onResolve({ filter: /^wasmkeep:actor\/storage@/ }, () => ({ path: join(root, "test", "directory-storage-stub.ts") }));
           b.onResolve({ filter: /^wasmkeep:actor\/blobs@/ }, () => ({ path: join(root, "test", "blobs-stub.ts") }));
+          b.onResolve({ filter: /^wasi:random\/random@/ }, () => ({ path: join(root, "test", "shard-time-stub.ts") }));
+          b.onResolve({ filter: /^wasi:clocks\/monotonic-clock@/ }, () => ({ path: join(root, "test", "shard-time-stub.ts") }));
           b.onResolve({ filter: /^(wasmkeep|wasi):/ }, (a) => ({
             errors: [{ text: `${a.path} is not available under node: test a module that does not import it` }],
           }));
@@ -83,7 +87,7 @@ try {
     ],
   });
   const files = tests.map((f) => join(out, f.replace(/\.ts$/, ".mjs")));
-  const run = spawnSync(process.execPath, ["--test", ...files], { stdio: "inherit" });
+  const run = spawnSync(process.execPath, ["--test", "--test-concurrency=4", ...files], { stdio: "inherit" });
   process.exitCode = run.status ?? 1;
 } finally {
   await rm(out, { recursive: true, force: true });

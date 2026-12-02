@@ -1,0 +1,525 @@
+/** Source-driven split/merge protocol. Calls leave the source only in drive(). */
+import { Reader, Writer } from './wire';
+import { point } from './directory-state';
+import { WALKED, PAGE_ROWS, U64_MAX, ShardError, corrupt, invalid, eq, sat, contains, nextAction, retry, newChange, decodeAsk, encodeAsk, decodePage, encodePage, decodeProgress, encodeProgress, encodeShardStatus, pageDecision, parseCursor, walkCursor, num, bytes, text, end, one, u64s, type ChangeRow, type Config, type Page, type Progress, type PageDecision, type Reply, type Row } from './shard-state';
+import { transaction, flush, releaseHeld, coalesce, loadChange, saveChange, deleteChange, meta, setEnded, outcome, setRange, namesOf, shardCaller, rangesIn, pt, optPt, int, blob, str, textReply, errorReply, callOrFail, type Db, type Env, type Store } from './shard-node';
+type Next = 'continue' | 'yield' | bigint;
+const succeeded = (r: ChangeRow) => { r.retryAt = 0n; r.backoff = 0n; };
+function failed(env: Env, r: ChangeRow, now: bigint): bigint { [r.retryAt, r.backoff] = retry(r, now); r.have = undefined; saveChange(env, r); return r.retryAt; }
+const peer = (r: ChangeRow): string => r.peer ?? corrupt();
+const opOf = (r: ChangeRow): bigint => r.op ?? corrupt();
+const keeper = (e: Env): string => namesOf(e)[0].keeper();
+export function drive(env: Env, store: Store, config: Config): bigint | undefined {
+    const now = env.nowMs();
+    if (!releaseHeld(env))
+        return now + 50n;
+    for (let i = 0; i < 32; i++) {
+        const r = loadChange(env);
+        if (!r || r.side !== 'source')
+            return;
+        let page: DeltaPage | undefined;
+        if (r.step === 'copying' && r.have !== undefined && eq(r.cursor, WALKED))
+            page = deltaPage(env, store, config);
+        const a = nextAction(r, now, config, page?.all ?? false, !!page && !page.rows.length && !page.absent.length);
+        if (typeof a === 'object')
+            return a.wait === U64_MAX ? undefined : a.wait;
+        let next: Next;
+        switch (a) {
+            case 'begin':
+                next = begin(env, r, now);
+                break;
+            case 'progress':
+                next = progress(env, r, now);
+                break;
+            case 'walk':
+                next = walk(env, store, config, r, now);
+                break;
+            case 'delta':
+                next = sendDelta(env, r, page!, 0n, new Uint8Array(), now);
+                break;
+            case 'fence':
+                next = fence(env, r, now);
+                break;
+            case 'last':
+                next = last(env, store, config, r, now);
+                break;
+            case 'reopen':
+                next = reopen(env, r, now);
+                break;
+            case 'commit':
+                next = commit(env, r, now);
+                break;
+            case 'open':
+                next = open(env, r, now);
+                break;
+            case 'clean':
+                next = clean(env, store, config, r);
+                break;
+            case 'finish':
+                next = finish(env, r, now);
+                break;
+            case 'cancel':
+                cancelNow(env, r, now);
+                next = 'continue';
+                break;
+            case 'drop':
+                next = dropTarget(env, r, now);
+                break;
+        }
+        if (next === 'yield')
+            return now;
+        if (typeof next === 'bigint')
+            return next;
+    }
+    return now;
+}
+function begin(env: Env, r: ChangeRow, now: bigint): Next {
+    if (!flush(env))
+        return now + 50n;
+    const kind = r.kind ?? corrupt(), body = encodeAsk({ lo: r.entry, hi: r.hi, kind }, new Writer().bytes(r.request)).finish();
+    const answer = callOrFail(env, keeper(env), 'begin', body);
+    if (answer?.status === 200) {
+        const rd = new Reader(answer.body), op = num(rd), target = text(rd);
+        num(rd);
+        end(rd);
+        r.op = op;
+        r.peer = target;
+        r.started = now;
+        succeeded(r);
+        transaction(env, false, db => {
+            if (r.cancel)
+                r.step = 'cancelling';
+            else {
+                if (kind.kind === 'split') {
+                    if (db.exec("UPDATE wasmkeep_shard_ranges SET hi = ?1 WHERE lo = ?2 AND state = 'serving' AND held = 0 AND hi IS ?3", [pt(kind.at), pt(r.entry), optPt(r.hi)]) !== 1n)
+                        corrupt();
+                    db.exec("INSERT INTO wasmkeep_shard_ranges (lo, hi, state, version) SELECT ?1, ?2, 'serving', version FROM wasmkeep_shard_ranges WHERE lo = ?3", [pt(kind.at), optPt(r.hi), pt(r.entry)]);
+                }
+                r.step = 'copying';
+                r.have = undefined;
+            }
+            saveChange(db, r);
+        });
+        return 'continue';
+    }
+    if (answer?.status === 409) {
+        transaction(env, false, db => { deleteChange(db); outcome(db, r.request, undefined, `refused: ${new TextDecoder().decode(answer.body).trim()}`, now); });
+        flush(env);
+        return 'continue';
+    }
+    return failed(env, r, now);
+}
+function adopt(r: ChangeRow, p: Progress, now: bigint): void { r.have = p.have; r.cursor = p.cursor; r.lastId = p.lastId; if (eq(r.cursor, WALKED) && r.walked === undefined)
+    r.walked = now; }
+function sealed(env: Env, r: ChangeRow, now: bigint): Next { r.sealed = r.round; r.step = 'sealed'; succeeded(r); saveChange(env, r); return flush(env) ? 'continue' : now + 50n; }
+function progress(env: Env, r: ChangeRow, now: bigint): Next {
+    const a = callOrFail(env, peer(r), 'progress', u64s(opOf(r)));
+    if (a?.status !== 200)
+        return failed(env, r, now);
+    const p = decodeProgress(a.body);
+    adopt(r, p, now);
+    if (r.step === 'closed' && p.sealed === r.round)
+        return sealed(env, r, now);
+    succeeded(r);
+    saveChange(env, r);
+    return 'continue';
+}
+function send(env: Env, r: ChangeRow, page: Page): Progress | undefined {
+    const a = callOrFail(env, peer(r), 'page', encodePage(page));
+    if (a?.status !== 200)
+        return;
+    try {
+        return decodeProgress(a.body);
+    }
+    catch (e) {
+        if (e instanceof ShardError && e.kind === 'invalid')
+            return;
+        throw e;
+    }
+}
+function newPage(env: Env, r: ChangeRow): Page {
+    return { op: opOf(r), lo: r.lo, hi: r.hi, seq: (r.have ?? corrupt()) + 1n, id: env.random(), after: r.cursor, end: new Uint8Array(), last: 0n, seal: new Uint8Array(), rows: [], absent: [] };
+}
+function walk(env: Env, store: Store, config: Config, r: ChangeRow, now: bigint): Next {
+    if (!flush(env))
+        return now + 50n;
+    const [rows, more] = store.rowsAfter(env, r.lo, r.hi, parseCursor(r.cursor), Math.max(1, Math.min(config.pageRows, PAGE_ROWS)), config.pageBytes);
+    const page = newPage(env, r), last = rows.at(-1);
+    page.end = more && last ? walkCursor(last.point, last.key) : WALKED;
+    page.rows = rows;
+    const p = send(env, r, page);
+    if (!p)
+        return failed(env, r, now);
+    adopt(r, p, now);
+    if (eq(p.lastId, page.id)) {
+        r.pages++;
+        r.started = now;
+    }
+    succeeded(r);
+    saveChange(env, r);
+    return 'yield';
+}
+export interface DeltaPage {
+    rows: Row[];
+    absent: Uint8Array[];
+    keys: Uint8Array[];
+    all: boolean;
+}
+export function deltaPage(db: Db, store: Store, c: Config): DeltaPage {
+    const max = Math.max(1, Math.min(c.pageRows, PAGE_ROWS)), keys = db.query('SELECT key FROM wasmkeep_shard_delta ORDER BY key LIMIT ?1', [BigInt(max + 1)]);
+    const p: DeltaPage = { rows: [], absent: [], keys: [], all: true };
+    let size = 0;
+    for (const k of keys) {
+        const key = blob(k[0]) ?? corrupt(), row = store.row(db, key), n = key.length + (row?.data.length ?? 0);
+        if (p.keys.length && (p.keys.length === max || size + n > c.pageBytes)) {
+            p.all = false;
+            break;
+        }
+        size += n;
+        if (row)
+            p.rows.push(row);
+        else
+            p.absent.push(key);
+        p.keys.push(key);
+    }
+    return p;
+}
+function sendDelta(env: Env, r: ChangeRow, d: DeltaPage, last: bigint, seal: Uint8Array, now: bigint): Next {
+    if (!flush(env))
+        return now + 50n;
+    const page = newPage(env, r);
+    Object.assign(page, { after: WALKED, end: WALKED, rows: d.rows, absent: d.absent, last, seal });
+    const p = send(env, r, page);
+    if (!p)
+        return failed(env, r, now);
+    adopt(r, p, now);
+    if (eq(p.lastId, page.id)) {
+        r.pages++;
+        transaction(env, false, db => { for (const k of d.keys)
+            db.exec('DELETE FROM wasmkeep_shard_delta WHERE key = ?1', [k]); });
+    }
+    if (last > 0n && p.sealed === last && last === r.round)
+        return sealed(env, r, now);
+    succeeded(r);
+    saveChange(env, r);
+    return 'yield';
+}
+function fence(env: Env, r: ChangeRow, now: bigint): Next {
+    transaction(env, false, db => { setRange(db, r.lo, 'closed', false); r.step = 'closed'; r.closedAt = now; succeeded(r); saveChange(db, r); });
+    return flush(env) ? 'continue' : now + 50n;
+}
+function last(env: Env, store: Store, c: Config, r: ChangeRow, now: bigint): Next {
+    if (!flush(env))
+        return now + 50n;
+    const d = deltaPage(env, store, c);
+    return sendDelta(env, r, d, d.all ? r.round : 0n, d.all ? store.sealData(env) : new Uint8Array(), now);
+}
+function reopen(env: Env, r: ChangeRow, now: bigint): Next {
+    transaction(env, false, db => {
+        setRange(db, r.lo, 'serving', true);
+        r.round++;
+        r.sealed = 0n;
+        r.step = 'copying';
+        r.have = undefined;
+        r.fenceWait = r.fenceWait * 2n < 1000n ? 1000n : r.fenceWait * 2n > 60000n ? 60000n : r.fenceWait * 2n;
+        r.fenceAfter = sat(now + r.fenceWait);
+        r.reopenings++;
+        r.closedMs += sat(now - (r.closedAt ?? now));
+        r.closedAt = undefined;
+        succeeded(r);
+        saveChange(db, r);
+    });
+    return releaseHeld(env) ? 'continue' : now + 50n;
+}
+export function cancelNow(db: Db, r: ChangeRow, now: bigint): void {
+    transaction(db, false, db => {
+        if (r.step === 'closed' || r.step === 'sealed') {
+            setRange(db, r.lo, 'serving', true);
+            r.closedMs += sat(now - (r.closedAt ?? now));
+            r.closedAt = undefined;
+        }
+        r.round++;
+        r.sealed = 0n;
+        r.step = 'cancelling';
+        succeeded(r);
+        saveChange(db, r);
+    });
+    if (releaseHeld(db))
+        flush(db);
+}
+function commit(env: Env, r: ChangeRow, now: bigint): Next {
+    if (r.sealed !== r.round)
+        corrupt();
+    if (!flush(env))
+        return now + 50n;
+    const a = callOrFail(env, keeper(env), 'commit', u64s(opOf(r)));
+    if (a?.status === 200) {
+        r.version = one(a.body)[0];
+        r.step = 'committed';
+        succeeded(r);
+        saveChange(env, r);
+        return 'continue';
+    }
+    if (a?.status === 409 && new TextDecoder().decode(a.body).startsWith('failed')) {
+        cancelNow(env, r, now);
+        return 'continue';
+    }
+    return failed(env, r, now);
+}
+function open(env: Env, r: ChangeRow, now: bigint): Next {
+    const a = callOrFail(env, peer(r), 'open', u64s(opOf(r), r.round, r.version ?? corrupt()));
+    if (a?.status !== 200)
+        return failed(env, r, now);
+    r.step = 'cleaning';
+    r.closedMs += sat(now - (r.closedAt ?? now));
+    r.closedAt = undefined;
+    succeeded(r);
+    saveChange(env, r);
+    return 'continue';
+}
+function clean(env: Env, store: Store, c: Config, r: ChangeRow): Next {
+    if (store.deleteRange(env, r.lo, r.hi, Math.max(c.cleanRows, 1)) > 0n)
+        return 'yield';
+    const v = r.version ?? corrupt();
+    transaction(env, false, db => {
+        db.exec('DELETE FROM wasmkeep_shard_ranges WHERE lo = ?1', [pt(r.lo)]);
+        db.exec('DELETE FROM wasmkeep_shard_delta');
+        db.exec('UPDATE wasmkeep_shard_meta SET version = max(version, ?1) WHERE id = 1', [v]);
+        db.exec('UPDATE wasmkeep_shard_ranges SET version = max(version, ?1)', [v]);
+        r.step = 'finishing';
+        saveChange(db, r);
+    });
+    return 'continue';
+}
+function finish(env: Env, r: ChangeRow, now: bigint): Next {
+    if (!flush(env))
+        return now + 50n;
+    const op = opOf(r);
+    if (callOrFail(env, peer(r), 'done', u64s(op))?.status !== 200 || callOrFail(env, keeper(env), 'end', u64s(op))?.status !== 200)
+        return failed(env, r, now);
+    transaction(env, false, db => { deleteChange(db); setEnded(db, op); outcome(db, r.request, op, 'done', now); });
+    flush(env);
+    return 'continue';
+}
+function dropTarget(env: Env, r: ChangeRow, now: bigint): Next {
+    if (!flush(env))
+        return now + 50n;
+    const op = opOf(r), a = callOrFail(env, peer(r), 'drop', u64s(op));
+    if (a?.status !== 200)
+        return failed(env, r, now);
+    if (!eq(a.body, u64s(1n)))
+        return 'yield';
+    if (callOrFail(env, keeper(env), 'end', u64s(op))?.status !== 200)
+        return failed(env, r, now);
+    transaction(env, false, db => { deleteChange(db); db.exec('DELETE FROM wasmkeep_shard_delta'); setEnded(db, op); coalesce(db); outcome(db, r.request, op, 'cancelled', now); });
+    flush(env);
+    return 'continue';
+}
+function start(env: Env, body: Uint8Array): Reply {
+    const rd = new Reader(body), ask = decodeAsk(rd);
+    end(rd);
+    namesOf(env);
+    const current = loadChange(env);
+    if (current)
+        return textReply(409, `busy: a change is in progress (step ${current.step})`);
+    if (!rangesIn(env)[0].some(r => r.state === 'serving' && !r.held && r.lo === ask.lo && r.hi === ask.hi))
+        return textReply(409, 'refused: this shard does not serve that entry');
+    const now = env.nowMs(), r = newChange('source', 'asked', ask.kind.kind === 'split' ? ask.kind.at : ask.lo, ask.hi, now);
+    env.exec('UPDATE wasmkeep_shard_meta SET asks = asks + 1 WHERE id = 1');
+    r.request = u64s(int(env.query('SELECT asks FROM wasmkeep_shard_meta WHERE id = 1')[0]?.[0]) ?? corrupt());
+    r.kind = ask.kind;
+    r.entry = ask.lo;
+    saveChange(env, r);
+    if (!flush(env)) {
+        env.setAlarm(now + 50n);
+        return textReply(503, 'not durable: still uploading');
+    }
+    env.setAlarm(now);
+    return { status: 200, body: new Writer().bytes(r.request).finish() };
+}
+function cancel(env: Env, body: Uint8Array): Reply {
+    const rd = new Reader(body), op = num(rd), request = bytes(rd);
+    end(rd);
+    const now = env.nowMs(), r = loadChange(env);
+    if (!r)
+        return textReply(409, 'no change in progress');
+    if (!((op !== 0n && r.op === op) || (request.length > 0 && eq(r.request, request))))
+        return textReply(409, 'stale: not the change in progress');
+    if (r.side !== 'source')
+        return textReply(409, 'this shard is the target of the change');
+    switch (r.step) {
+        case 'asked':
+            r.cancel = true;
+            saveChange(env, r);
+            flush(env);
+            break;
+        case 'copying':
+        case 'closed':
+            cancelNow(env, r, now);
+            break;
+        case 'cancelling': break;
+        default: return textReply(409, 'sealed: the change can no longer be cancelled');
+    }
+    env.setAlarm(now);
+    return textReply(200, 'cancelling');
+}
+function status(env: Env, c: Config): Reply {
+    const now = env.nowMs(), delta = int(env.query('SELECT count(*) FROM wasmkeep_shard_delta')[0]?.[0]) ?? 0n, r = loadChange(env);
+    const change = r && { source: r.side === 'source', op: r.op, request: r.request, step: r.step, round: r.round, lo: r.lo, hi: r.hi, peer: r.peer ?? '', delta,
+        stalled: r.step === 'copying' && r.walked !== undefined && now >= sat(r.walked + c.stallAfterMs), closedMs: r.closedMs + (r.closedAt === undefined ? 0n : sat(now - r.closedAt)), reopenings: r.reopenings, pages: r.pages };
+    const outcomes = env.query('SELECT request, op, result FROM wasmkeep_shard_outcome ORDER BY at DESC').map(r => [blob(r[0]) ?? new Uint8Array(), int(r[1]), str(r[2]) ?? ''] as [
+        Uint8Array,
+        bigint | undefined,
+        string
+    ]);
+    return { status: 200, body: encodeShardStatus({ change, outcomes }) };
+}
+function stateAnswer(env: Env, r: ChangeRow, decision: PageDecision): Reply {
+    if (!flush(env))
+        return textReply(503, 'not durable: still uploading');
+    return { status: 200, body: encodeProgress({ decision, have: r.have ?? 0n, cursor: r.cursor, lastId: r.lastId, sealed: r.sealed }) };
+}
+function page(env: Env, store: Store, caller: string, body: Uint8Array): Reply {
+    const [names] = namesOf(env), from = shardCaller(env, names, caller);
+    if (!from)
+        return textReply(403, 'only a shard of this map may send pages');
+    const p = decodePage(body), [seen, ended] = meta(env);
+    if (p.op <= ended)
+        return textReply(409, 'stale: that change has ended here');
+    let r = loadChange(env), creating = false;
+    if (!r) {
+        const overlaps = rangesIn(env)[0].some(r => (r.hi === undefined || p.lo < r.hi) && (p.hi === undefined || r.lo < p.hi));
+        if (p.seq !== 1n || p.op <= seen || p.after.length > 0 || overlaps)
+            return textReply(409, 'stale: not the first page of a new change');
+        r = newChange('target', 'incoming', p.lo, p.hi, env.nowMs());
+        r.op = p.op;
+        r.peer = from;
+        r.have = 0n;
+        creating = true;
+    }
+    else if (r.side !== 'target' || r.op !== p.op || r.peer !== from || r.lo !== p.lo || r.hi !== p.hi)
+        return textReply(409, 'busy: another change holds this shard');
+    const row = r, decision = pageDecision(row.have ?? 0n, row.cursor, row.step === 'open', p.seq, p.after);
+    if (decision !== 'apply')
+        return stateAnswer(env, row, decision);
+    if (!p.rows.every(r => contains(p.lo, p.hi, r.point)) || !p.absent.every(k => contains(p.lo, p.hi, point(k))))
+        throw new ShardError('invalid', "a row outside the page's range");
+    transaction(env, false, db => {
+        if (creating) {
+            db.exec("INSERT INTO wasmkeep_shard_ranges (lo, hi, state, version) VALUES (?1, ?2, 'incoming', 0)", [pt(p.lo), optPt(p.hi)]);
+            db.exec('UPDATE wasmkeep_shard_meta SET seen = max(seen, ?1) WHERE id = 1', [p.op]);
+        }
+        store.apply(db, p.rows, p.absent);
+        row.have = p.seq;
+        row.cursor = p.end;
+        row.lastId = p.id;
+        row.sealed = p.last;
+        if (p.last > 0n)
+            store.applySeal(db, p.seal);
+        saveChange(db, row);
+    });
+    return stateAnswer(env, row, 'apply');
+}
+/** undefined means ended; a 404 reply means no page has arrived yet. */
+function targetRow(env: Env, caller: string, op: bigint): ChangeRow | Reply | undefined {
+    const from = shardCaller(env, namesOf(env)[0], caller);
+    if (!from)
+        return textReply(403, 'only a shard of this map');
+    if (op <= meta(env)[1])
+        return;
+    const r = loadChange(env);
+    if (!r)
+        return { status: 404, body: new Uint8Array() };
+    return r.side === 'target' && r.op === op && r.peer === from ? r : textReply(409, 'busy: another change holds this shard');
+}
+function targetProgress(env: Env, caller: string, body: Uint8Array): Reply {
+    const r = targetRow(env, caller, one(body)[0]);
+    if (!r)
+        return textReply(409, 'stale: that change has ended here');
+    if ('status' in r) {
+        if (r.status !== 404)
+            return r;
+        const empty = newChange('target', 'incoming', 0n, undefined, 0n);
+        empty.have = 0n;
+        return stateAnswer(env, empty, 'skip');
+    }
+    return stateAnswer(env, r, 'skip');
+}
+function targetOpen(env: Env, caller: string, body: Uint8Array): Reply {
+    const [op, round, version] = one(body, 3), r = targetRow(env, caller, op);
+    if (!r)
+        return textReply(409, 'stale: that change has ended here');
+    if ('status' in r)
+        return r.status === 404 ? textReply(409, 'stale: no such change here') : r;
+    if (r.step === 'incoming') {
+        if (r.sealed === 0n || r.sealed !== round)
+            return textReply(409, 'not sealed in that round');
+        transaction(env, false, db => {
+            if (db.exec("UPDATE wasmkeep_shard_ranges SET state = 'serving', version = ?1, held = 0 WHERE lo = ?2 AND state = 'incoming'", [version, pt(r.lo)]) !== 1n)
+                corrupt();
+            db.exec('UPDATE wasmkeep_shard_meta SET version = max(version, ?1) WHERE id = 1', [version]);
+            coalesce(db);
+            r.step = 'open';
+            saveChange(db, r);
+        });
+    }
+    if (!flush(env))
+        return textReply(503, 'not durable: still uploading');
+    const now = env.nowMs(), at = env.alarm();
+    if (at === undefined || at > now)
+        env.setAlarm(now);
+    return textReply(200, 'open');
+}
+function targetDrop(env: Env, store: Store, c: Config, caller: string, body: Uint8Array): Reply {
+    const batch = Math.max(c.cleanRows, 1), op = one(body)[0];
+    let r = targetRow(env, caller, op);
+    if (!r)
+        return { status: 200, body: u64s(1n) };
+    if ('status' in r) {
+        if (r.status !== 404)
+            return r;
+        r = undefined;
+    }
+    if (r) {
+        if (r.step === 'open')
+            return textReply(409, 'open: an opened range is never dropped');
+        if (store.deleteRange(env, r.lo, r.hi, batch) === BigInt(batch))
+            return { status: 200, body: u64s(0n) };
+    }
+    const row = r;
+    transaction(env, false, db => { if (row) {
+        db.exec("DELETE FROM wasmkeep_shard_ranges WHERE lo = ?1 AND state = 'incoming'", [pt(row.lo)]);
+        deleteChange(db);
+    } setEnded(db, op); });
+    return flush(env) ? { status: 200, body: u64s(1n) } : textReply(503, 'not durable: still uploading');
+}
+function targetDone(env: Env, caller: string, body: Uint8Array): Reply {
+    const op = one(body)[0], r = targetRow(env, caller, op);
+    if (!r)
+        return textReply(200, 'done');
+    if ('status' in r)
+        return r.status === 404 ? textReply(409, 'stale: no such change here') : r;
+    if (r.step !== 'open')
+        return textReply(409, 'not open');
+    transaction(env, false, db => { deleteChange(db); setEnded(db, op); });
+    return flush(env) ? textReply(200, 'done') : textReply(503, 'not durable: still uploading');
+}
+export function serveWith(env: Env, store: Store, config: Config, caller: string, op: string, body: Uint8Array): Reply | undefined {
+    try {
+        switch (op) {
+            case 'start': return start(env, body);
+            case 'cancel': return cancel(env, body);
+            case 'status': return status(env, config);
+            case 'page': return page(env, store, caller, body);
+            case 'progress': return targetProgress(env, caller, body);
+            case 'open': return targetOpen(env, caller, body);
+            case 'drop': return targetDrop(env, store, config, caller, body);
+            case 'done': return targetDone(env, caller, body);
+        }
+    }
+    catch (e) {
+        if (!(e instanceof Error))
+            throw e;
+        return errorReply(e);
+    }
+}

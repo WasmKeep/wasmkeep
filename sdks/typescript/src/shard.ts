@@ -1,0 +1,51 @@
+/** Sharding on a directory map (ADR 0049). See kv.defineMapped() for the
+ * ready-made store, or implement node.Store for application rows. */
+import * as storage from 'wasmkeep:actor/storage@0.2.0';
+import * as alarms from 'wasmkeep:actor/alarms@0.2.0';
+import { selfAddress } from 'wasmkeep:actor/actors@0.2.0';
+import { getRandomBytes } from 'wasi:random/random@0.2.12';
+import type { Value as WitValue } from 'wasmkeep:actor/types@0.2.0';
+import { call } from './call';
+import { Client as Directory } from './directory-client';
+import { PREFIX, ShardError, defaultConfig, type Config } from './shard-state';
+import { initWith, admitIn, rangesIn, servingIn, type Value, type Env, type Dir, type Store } from './shard-node';
+import { drive, serveWith } from './shard-change';
+import { serveKeeperWith } from './shard-keeper';
+export * from './shard-state';
+export { Admin, type Status } from './shard-client';
+export * as node from './shard-node';
+export { drive, serveWith, serveKeeperWith };
+export type { Env, Db, Dir, Store, Me } from './shard-node';
+function lower(v: Value): WitValue { return v === null ? { tag: 'null' } : typeof v === 'bigint' ? { tag: 'integer', val: v > 0x7fffffffffffffffn ? 0x7fffffffffffffffn : v } : typeof v === 'string' ? { tag: 'text', val: v } : { tag: 'blob', val: v }; }
+function lift(v: WitValue): Value { if (v.tag === 'null')
+    return null; if (v.tag === 'real')
+    throw new ShardError('storage', 'invalid shard state'); return v.val; }
+function sql<T>(f: () => T): T { try {
+    return f();
+}
+catch (e) {
+    const p = (e as {
+        payload?: {
+            message?: string;
+        };
+    }).payload;
+    throw new ShardError('storage', p?.message ?? String(e));
+} }
+export const host: Env = {
+    exec: (s, p = []) => sql(() => storage.exec(s, p.map(lower))), execDurable: (s, p = []) => sql(() => storage.execDurable(s, p.map(lower))),
+    query: (s, p = []) => sql(() => storage.query(s, p.map(lower)).values.map(r => r.map(lift))), flush: () => sql(() => storage.flush()),
+    nowMs: () => BigInt(Date.now()), random: () => getRandomBytes(16n), alarm: () => alarms.getAlarm() ?? undefined,
+    setAlarm: at => { if (at === undefined)
+        alarms.clearAlarm();
+    else
+        alarms.setAlarm(at); }, me: selfAddress,
+    call: (to, op, body) => { const a = call(to, 'POST', PREFIX + op, [], body); if ('error' in a)
+        throw new ShardError('call', a.error); return a.reply; },
+};
+export const hostDir: Dir = { create: (a, t) => new Directory(a).create(t), entries: a => new Directory(a).entries(), change: (a, c) => new Directory(a).change(c) };
+export function init(): void { initWith(host); }
+export function admit(point: bigint) { return admitIn(host, point); }
+export function ranges() { return rangesIn(host); }
+export function serving() { return servingIn(host); }
+/** Return the requested next alarm; combine it with your application's uses. */
+export function onAlarm(store: Store, config: Config = defaultConfig): bigint | undefined { return drive(host, store, config); }

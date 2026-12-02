@@ -15,6 +15,7 @@
   "bin": { "wasmkeep-ts": "./bin/wasmkeep-ts.mjs" },
   "files": ["src", "bin", "wit", "types", "NOTICE"],
   "scripts": {
+    "build": "node scripts/build.mjs",
     "sync": "node scripts/sync.mjs",
     "check": "tsc --noEmit",
     "test": "node scripts/test.mjs"
