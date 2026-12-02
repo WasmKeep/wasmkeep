@@ -263,21 +263,11 @@ impl Output {
     }
 
     fn emit(&mut self, which: usize, line: &[u8]) {
-        let allowed = self.bucket.take() && self.shared.take();
-        if !allowed {
+        self.report_dropped();
+        if !self.allowed() {
             self.dropped += 1;
             crate::metrics::inc(&crate::metrics::METRICS.guest_log_dropped);
             return;
-        }
-        if self.dropped > 0 {
-            tracing::warn!(
-                target: "wasmkeep::guest",
-                app = %self.app,
-                actor = %self.who,
-                dropped = self.dropped,
-                "guest output dropped: over the line rate"
-            );
-            self.dropped = 0;
         }
         crate::metrics::inc(&crate::metrics::METRICS.guest_log_lines);
         let text = clean(line);
@@ -290,6 +280,24 @@ impl Output {
             "guest output"
         );
     }
+
+    fn allowed(&mut self) -> bool {
+        self.bucket.take() && self.shared.take()
+    }
+
+    /// A warning is a log line too, including when an instance ends.
+    fn report_dropped(&mut self) {
+        if self.dropped > 0 && self.allowed() {
+            tracing::warn!(
+                target: "wasmkeep::guest",
+                app = %self.app,
+                actor = %self.who,
+                dropped = self.dropped,
+                "guest output dropped: over the line rate"
+            );
+            self.dropped = 0;
+        }
+    }
 }
 
 impl Drop for Output {
@@ -301,15 +309,7 @@ impl Drop for Output {
                 self.emit(which, &rest);
             }
         }
-        if self.dropped > 0 {
-            tracing::warn!(
-                target: "wasmkeep::guest",
-                app = %self.app,
-                actor = %self.who,
-                dropped = self.dropped,
-                "guest output dropped: over the line rate"
-            );
-        }
+        self.report_dropped();
     }
 }
 
@@ -451,6 +451,78 @@ mod tests {
             clean(br#"hi" level=error x=\"#),
             r#""hi\" level=error x=\\""#
         );
+    }
+
+    #[test]
+    fn dropped_warnings_share_instance_app_and_node_budgets() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tracing_subscriber::prelude::*;
+        struct Count(Arc<AtomicUsize>);
+        impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Count {
+            fn on_event(
+                &self,
+                event: &tracing::Event<'_>,
+                _: tracing_subscriber::layer::Context<'_, S>,
+            ) {
+                if event.metadata().target() == "wasmkeep::guest" {
+                    self.0.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        }
+        stop_clock();
+        let count = Arc::new(AtomicUsize::new(0));
+        let subscriber = tracing_subscriber::registry().with(Count(Arc::clone(&count)));
+        tracing::subscriber::with_default(subscriber, || {
+            let log = GuestLog::new(1);
+            let apps: Vec<_> = (0..6).map(|i| log.for_app(&format!("t/a{i}"))).collect();
+            let output = |i: usize| Output {
+                app: format!("t/a{i}"),
+                who: "_front".into(),
+                pending: [Vec::new(), Vec::new()],
+                bucket: Bucket::new(1),
+                shared: apps[i].budget(&format!("t/a{i}")),
+                dropped: 0,
+            };
+            let mut first = output(0);
+            first.write(STDOUT, b"one\ntwo\nthree\n");
+            assert_eq!(count.load(Ordering::SeqCst), 2);
+            drop(first);
+            assert_eq!(
+                count.load(Ordering::SeqCst),
+                2,
+                "drop cannot bypass the instance budget"
+            );
+            // One refilled token can log the warning, but not also a line.
+            let mut next = output(0);
+            next.write(STDOUT, b"one\ntwo\nthree\n");
+            advance(Duration::from_secs(1));
+            next.write(STDOUT, b"four\n");
+            assert_eq!(count.load(Ordering::SeqCst), 5);
+            drop(next);
+            assert_eq!(count.load(Ordering::SeqCst), 5);
+
+            // Fresh instances with pending warnings still share the app
+            // and process budgets, even when they never emit a guest line.
+            count.store(0, Ordering::SeqCst);
+            let log = GuestLog::new(1);
+            let apps: Vec<_> = (0..6).map(|i| log.for_app(&format!("t/a{i}"))).collect();
+            for (i, app) in apps.iter().enumerate() {
+                for _ in 0..APP_RATE * 3 {
+                    drop(Output {
+                        app: format!("t/a{i}"),
+                        who: "_front".into(),
+                        pending: [Vec::new(), Vec::new()],
+                        bucket: Bucket::new(1),
+                        shared: app.budget(&format!("t/a{i}")),
+                        dropped: 1,
+                    });
+                }
+                if i == 0 {
+                    assert_eq!(count.load(Ordering::SeqCst), 2 * APP_RATE as usize);
+                }
+            }
+            assert_eq!(count.load(Ordering::SeqCst), 2 * NODE_RATE as usize);
+        });
     }
 
     #[test]

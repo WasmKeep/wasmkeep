@@ -122,7 +122,10 @@ impl SecretStore {
                     e_tag: r.meta.e_tag.clone(),
                     version: r.meta.version.clone(),
                 };
-                let bytes = r.bytes().await.map_err(bucket)?;
+                let bytes = crate::apps::bounded_bytes(r, 17)
+                    .await
+                    .map_err(bucket)?
+                    .ok_or_else(|| SecretStoreError::Corrupt("secrets/current".into()))?;
                 let seq = std::str::from_utf8(&bytes)
                     .ok()
                     .and_then(|t| t.strip_suffix('\n'))
@@ -160,23 +163,12 @@ impl SecretStore {
     /// larger than [`secrets::MAX_OBJECT`] is refused before it is read.
     pub async fn read(&self, keys: &[SecretsKey], seq: u64) -> Result<SecretSet, SecretStoreError> {
         let name = secrets::object_name(seq);
-        let path = self.path(&name);
-        let meta = match self.store.head(&path).await {
-            Ok(meta) => meta,
-            Err(object_store::Error::NotFound { .. }) => {
-                return Err(SecretStoreError::Missing(name));
+        let bytes = match self.fetch(&self.path(&name)).await? {
+            Fetched::Gone => return Err(SecretStoreError::Missing(name)),
+            Fetched::TooLarge => {
+                return Err(SecretStoreError::Sealed(name, SecretsError::TooLarge));
             }
-            Err(e) => return Err(bucket(e)),
-        };
-        if meta.size > secrets::MAX_OBJECT as u64 {
-            return Err(SecretStoreError::Sealed(name, SecretsError::TooLarge));
-        }
-        let bytes = match self.store.get(&path).await {
-            Ok(r) => r.bytes().await.map_err(bucket)?,
-            Err(object_store::Error::NotFound { .. }) => {
-                return Err(SecretStoreError::Missing(name));
-            }
-            Err(e) => return Err(bucket(e)),
+            Fetched::Bytes(bytes) => bytes,
         };
         secrets::open(keys, &self.place(), seq, &bytes)
             .map_err(|e| SecretStoreError::Sealed(name, e))
@@ -427,14 +419,16 @@ impl SecretStore {
 
     /// An object's bytes, unless it is gone or too large to be one.
     async fn fetch(&self, path: &StorePath) -> Result<Fetched, SecretStoreError> {
-        match self.store.head(path).await {
-            Ok(meta) if meta.size > secrets::MAX_OBJECT as u64 => return Ok(Fetched::TooLarge),
-            Ok(_) => {}
-            Err(object_store::Error::NotFound { .. }) => return Ok(Fetched::Gone),
-            Err(e) => return Err(bucket(e)),
-        }
         match self.store.get(path).await {
-            Ok(r) => Ok(Fetched::Bytes(r.bytes().await.map_err(bucket)?)),
+            Ok(r) => Ok(
+                match crate::apps::bounded_bytes(r, secrets::MAX_OBJECT)
+                    .await
+                    .map_err(bucket)?
+                {
+                    Some(bytes) => Fetched::Bytes(bytes),
+                    None => Fetched::TooLarge,
+                },
+            ),
             Err(object_store::Error::NotFound { .. }) => Ok(Fetched::Gone),
             Err(e) => Err(bucket(e)),
         }
@@ -444,7 +438,7 @@ impl SecretStore {
 enum Fetched {
     Gone,
     TooLarge,
-    Bytes(bytes::Bytes),
+    Bytes(Vec<u8>),
 }
 
 /// How long a node may go without opening the set `current` names before
@@ -1017,6 +1011,34 @@ mod tests {
             assert_eq!(left, [3, 4]);
             assert_eq!(app.read_current(keys).await.unwrap().0, Some(4));
         });
+    }
+
+    #[tokio::test]
+    async fn current_and_retirement_reads_reject_oversized_objects() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let app = app(&store);
+        assert!(app.current().await.unwrap().is_none());
+        store
+            .put(&app.path("current"), b"0000000000000001\n".to_vec().into())
+            .await
+            .unwrap();
+        let (seq, version) = app.current().await.unwrap().unwrap();
+        assert_eq!(seq, 1);
+        assert!(version.e_tag.is_some());
+        store
+            .put(&app.path("current"), vec![b'x'; 18].into())
+            .await
+            .unwrap();
+        assert!(matches!(
+            app.current().await,
+            Err(SecretStoreError::Corrupt(_))
+        ));
+        let path = app.path(&secrets::object_name(1));
+        store
+            .put(&path, vec![0; secrets::MAX_OBJECT + 1].into())
+            .await
+            .unwrap();
+        assert!(matches!(app.fetch(&path).await.unwrap(), Fetched::TooLarge));
     }
 
     #[test]

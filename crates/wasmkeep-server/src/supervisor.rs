@@ -78,6 +78,38 @@ impl Default for Supervisor {
     }
 }
 
+/// Owns the metrics listener and ends it before a serving scope returns.
+/// Dropping the scope also aborts it, including its connection tasks.
+struct MetricsTask {
+    stop: tokio::sync::oneshot::Sender<()>,
+    tasks: tokio::task::JoinSet<()>,
+}
+
+impl MetricsTask {
+    fn start(
+        listener: Option<TcpListener>,
+        metered: crate::http::Metered,
+        hosts: Vec<String>,
+    ) -> Self {
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        let mut tasks = tokio::task::JoinSet::new();
+        if let Some(listener) = listener {
+            tasks.spawn(async move {
+                let _ = crate::http::serve_metrics_of(listener, metered, Arc::from(hosts), async {
+                    let _ = stopped.await;
+                })
+                .await;
+            });
+        }
+        Self { stop, tasks }
+    }
+
+    async fn shutdown(mut self) {
+        let _ = self.stop.send(());
+        while self.tasks.join_next().await.is_some() {}
+    }
+}
+
 impl Supervisor {
     /// A supervisor for a process serving no app yet.
     pub fn new() -> Self {
@@ -101,8 +133,8 @@ impl Supervisor {
 
     /// Serves `app` on `listeners` until `stop()` resolves (`Ok(None)`),
     /// or until the app is deleted or its node id lost: then shuts down as
-    /// for a stop and returns why (`Ok(Some(why))`). `stop` is called once
-    /// for the metrics page and once for the shutdown.
+    /// for a stop and returns why (`Ok(Some(why))`). `stop` is called once;
+    /// the metrics listener ends with this serving scope.
     pub async fn serve<F>(
         &self,
         listeners: Listeners,
@@ -113,14 +145,11 @@ impl Supervisor {
     where
         F: Future<Output = ()> + Send + 'static,
     {
-        if let Some(metrics) = listeners.metrics {
-            let metered = crate::http::Metered::One(app.actors.clone());
-            let names = Arc::from(listeners.metrics_hosts);
-            let stop = stop();
-            tokio::spawn(async move {
-                let _ = crate::http::serve_metrics_of(metrics, metered, names, stop).await;
-            });
-        }
+        let metrics = MetricsTask::start(
+            listeners.metrics,
+            crate::http::Metered::One(app.actors.clone()),
+            listeners.metrics_hosts,
+        );
         // A second process found running with this node id (both started
         // at the same moment) stops this one too: it takes no more leases,
         // and shuts down like a stop, then returns the reason.
@@ -154,7 +183,7 @@ impl Supervisor {
                 }
             }
         };
-        match listeners.cluster {
+        let served = match listeners.cluster {
             Some(cluster) => {
                 crate::http::serve_with_cluster_listener(
                     listeners.public,
@@ -163,10 +192,12 @@ impl Supervisor {
                     shutdown,
                     limits,
                 )
-                .await?;
+                .await
             }
-            None => crate::http::serve_with(listeners.public, app, shutdown, limits).await?,
-        }
+            None => crate::http::serve_with(listeners.public, app, shutdown, limits).await,
+        };
+        metrics.shutdown().await;
+        served?;
         Ok(lost
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -243,16 +274,11 @@ impl Supervisor {
             }
             None => None,
         };
-        if let Some(metrics) = listeners.metrics {
-            // One page for the process: app series carry their app's labels
-            // (ADR 0038, section 9); the process's gauges sum the apps'.
-            let metered = crate::http::Metered::Table(Arc::clone(&table));
-            let names = Arc::from(listeners.metrics_hosts);
-            let stop = stop();
-            tokio::spawn(async move {
-                let _ = crate::http::serve_metrics_of(metrics, metered, names, stop).await;
-            });
-        }
+        let metrics = MetricsTask::start(
+            listeners.metrics,
+            crate::http::Metered::Table(Arc::clone(&table)),
+            listeners.metrics_hosts,
+        );
         let shutdown = stop();
         let stopping_on = async move {
             shutdown.await;
@@ -267,6 +293,7 @@ impl Supervisor {
             limits,
         )
         .await;
+        metrics.shutdown().await;
         // A runtime stopping after a verdict finishes its stop; the rest
         // return at the stop. Bounded, then aborted.
         let all = futures_util::future::join_all(runners.iter_mut());
@@ -453,6 +480,92 @@ pub async fn nodes_without_multi_app(
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[tokio::test]
+    async fn metrics_end_with_single_and_multi_app_serving_scopes() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        for multi in [false, true] {
+            let public = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let metrics = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = metrics.local_addr().unwrap();
+            let listeners = Listeners {
+                public,
+                metrics: Some(metrics),
+                cluster: None,
+                metrics_hosts: vec![],
+            };
+            let stop = Arc::new(tokio::sync::Notify::new());
+            let stopped = Arc::clone(&stop);
+            let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let called = Arc::clone(&calls);
+            let task = tokio::spawn(async move {
+                let shutdown = || {
+                    called.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let stopped = Arc::clone(&stopped);
+                    async move { stopped.notified().await }
+                };
+                let supervisor = Supervisor::new();
+                if multi {
+                    supervisor
+                        .serve_apps(listeners, vec![], shutdown, ServeLimits::default())
+                        .await
+                } else {
+                    supervisor
+                        .serve(
+                            listeners,
+                            App {
+                                front: None,
+                                actors: None,
+                            },
+                            shutdown,
+                            ServeLimits::default(),
+                        )
+                        .await
+                        .map(|_| ())
+                }
+            });
+            let mut scraper = tokio::net::TcpStream::connect(address).await.unwrap();
+            scraper
+                .write_all(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .await
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(5), scraper.read_exact(&mut [0]))
+                .await
+                .unwrap()
+                .unwrap();
+            stop.notify_one();
+            tokio::time::timeout(Duration::from_secs(5), task)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+            tokio::time::timeout(Duration::from_secs(5), scraper.read_to_end(&mut Vec::new()))
+                .await
+                .unwrap()
+                .unwrap();
+            TcpListener::bind(address).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn dropping_a_metrics_scope_aborts_its_listener() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let metrics = MetricsTask::start(Some(listener), crate::http::Metered::One(None), vec![]);
+        // Closing the scope also works before its listener task is polled.
+        drop(metrics);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Ok(listener) = TcpListener::bind(address).await {
+                    break listener;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+    }
 
     #[test]
     fn repeated_verdicts_back_off_and_a_long_run_starts_over() {

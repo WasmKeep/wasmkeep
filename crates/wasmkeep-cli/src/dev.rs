@@ -2,7 +2,7 @@
 //! every source change.
 
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
 use wasmkeep_runtime::{Runtime, RuntimeConfig};
@@ -12,85 +12,142 @@ use wasmkeep_server::{ActorConfig, ActorService};
 struct Project {
     dir: PathBuf,
     class: String,
-    artifact: PathBuf,
+    package_id: String,
+}
+
+fn cargo() -> std::process::Command {
+    std::process::Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()))
 }
 
 impl Project {
     fn new(dir: PathBuf) -> anyhow::Result<Self> {
-        let manifest = dir.join("Cargo.toml");
-        let text = std::fs::read_to_string(&manifest)
-            .with_context(|| format!("reading {}", manifest.display()))?;
-        let package = package_name(&text)
-            .with_context(|| format!("no [package] name in {}", manifest.display()))?;
+        let manifest = dir
+            .join("Cargo.toml")
+            .canonicalize()
+            .with_context(|| format!("reading {}", dir.join("Cargo.toml").display()))?;
+        let output = cargo()
+            .current_dir(&dir)
+            .args(["metadata", "--no-deps", "--format-version", "1"])
+            .stderr(std::process::Stdio::inherit())
+            .output()
+            .context("running cargo metadata")?;
+        anyhow::ensure!(output.status.success(), "cargo metadata failed");
+        let metadata: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+        let package = metadata["packages"]
+            .as_array()
+            .and_then(|packages| {
+                packages.iter().find(|p| {
+                    p["manifest_path"]
+                        .as_str()
+                        .is_some_and(|path| Path::new(path) == manifest)
+                })
+            })
+            .context("the directory must name a Cargo package, not a virtual workspace")?;
         Ok(Self {
-            class: package.replace('_', "-"),
-            artifact: dir
-                .join("target/wasm32-wasip2/release")
-                .join(format!("{}.wasm", package.replace('-', "_"))),
+            class: package["name"]
+                .as_str()
+                .context("Cargo package has no name")?
+                .replace('_', "-"),
+            package_id: package["id"]
+                .as_str()
+                .context("Cargo package has no id")?
+                .to_owned(),
             dir,
         })
     }
 
-    /// `cargo build --release --target wasm32-wasip2`, output to the
-    /// terminal; returns the component bytes.
+    /// Cargo reports the actual output path, including workspace target
+    /// directories, target-name overrides and CARGO_TARGET_DIR.
     fn build(&self) -> anyhow::Result<Vec<u8>> {
-        let status =
-            std::process::Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()))
-                .current_dir(&self.dir)
-                .args(["build", "--release", "--target", "wasm32-wasip2"])
-                .status()
-                .context("running cargo")?;
+        let mut child = cargo()
+            .current_dir(&self.dir)
+            .args([
+                "build",
+                "--release",
+                "--target",
+                "wasm32-wasip2",
+                "--message-format=json-render-diagnostics",
+                "--package",
+                &self.package_id,
+            ])
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .context("running cargo")?;
+        let stdout = child.stdout.take().context("Cargo stdout unavailable")?;
+        let artifact = build_artifact(std::io::BufReader::new(stdout), &self.package_id);
+        let status = child.wait().context("waiting for cargo")?;
         anyhow::ensure!(status.success(), "cargo build failed");
-        std::fs::read(&self.artifact)
-            .with_context(|| format!("reading {}", self.artifact.display()))
+        let artifact = artifact?;
+        std::fs::read(&artifact).with_context(|| format!("reading {}", artifact.display()))
     }
 
-    /// Latest modification time and file count of the sources, as a cheap
-    /// change detector (polling: portable, no extra dependency).
-    fn fingerprint(&self) -> (Option<SystemTime>, usize) {
-        let mut latest = None;
-        let mut count = 0;
-        let mut visit = |path: &Path| {
-            if let Ok(modified) = std::fs::metadata(path).and_then(|m| m.modified()) {
-                latest = latest.max(Some(modified));
-                count += 1;
-            }
-        };
-        for file in ["Cargo.toml", "Cargo.lock"] {
-            visit(&self.dir.join(file));
-        }
-        let mut stack = vec![self.dir.join("src")];
-        while let Some(dir) = stack.pop() {
-            let Ok(entries) = std::fs::read_dir(&dir) else {
-                continue;
-            };
-            for entry in entries.filter_map(Result::ok) {
-                let path = entry.path();
-                if path.is_dir() {
-                    stack.push(path);
-                } else {
-                    visit(&path);
-                }
-            }
-        }
-        (latest, count)
+    fn fingerprint(&self) -> u64 {
+        fingerprint(
+            ["Cargo.toml", "Cargo.lock", "src"]
+                .map(|p| self.dir.join(p))
+                .iter()
+                .map(PathBuf::as_path),
+        )
     }
 }
 
-/// The `name` in `[package]`, from the manifest text.
-fn package_name(manifest: &str) -> Option<String> {
-    let mut in_package = false;
-    for line in manifest.lines().map(str::trim) {
-        if line.starts_with('[') {
-            in_package = line == "[package]";
-        } else if in_package
-            && let Some(value) = line.strip_prefix("name").map(str::trim_start)
-            && let Some(value) = value.strip_prefix('=')
+fn build_artifact(output: impl std::io::BufRead, package_id: &str) -> anyhow::Result<PathBuf> {
+    let mut artifacts = std::collections::BTreeSet::new();
+    for line in output.lines() {
+        let message: serde_json::Value = serde_json::from_str(&line?)?;
+        if message["reason"] == "compiler-message"
+            && let Some(rendered) = message["message"]["rendered"].as_str()
         {
-            return Some(value.trim().trim_matches('"').to_owned());
+            eprint!("{rendered}");
+        }
+        if message["reason"] == "compiler-artifact"
+            && message["package_id"] == package_id
+            && let Some(files) = message["filenames"].as_array()
+        {
+            artifacts.extend(
+                files
+                    .iter()
+                    .filter_map(|file| file.as_str())
+                    .map(PathBuf::from)
+                    .filter(|path| path.extension().is_some_and(|ext| ext == "wasm")),
+            );
         }
     }
-    None
+    anyhow::ensure!(
+        artifacts.len() == 1,
+        "expected one Wasm artifact for the actor package; Cargo reported {}",
+        artifacts.len()
+    );
+    artifacts
+        .into_iter()
+        .next()
+        .context("Cargo reported no Wasm artifact")
+}
+
+/// Each path contributes its own metadata, so renames and edits to older
+/// files are visible. Symlinks are recorded but never followed.
+pub(crate) fn fingerprint<'a>(paths: impl IntoIterator<Item = &'a Path>) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hash = std::collections::hash_map::DefaultHasher::new();
+    let mut pending: std::collections::BTreeSet<PathBuf> =
+        paths.into_iter().map(Path::to_path_buf).collect();
+    while let Some(path) = pending.pop_first() {
+        path.hash(&mut hash);
+        if let Ok(meta) = std::fs::symlink_metadata(&path) {
+            meta.len().hash(&mut hash);
+            meta.modified().ok().hash(&mut hash);
+            meta.is_dir().hash(&mut hash);
+            meta.is_symlink().hash(&mut hash);
+            if meta.is_symlink() {
+                std::fs::read_link(&path).ok().hash(&mut hash);
+            } else if meta.is_dir()
+                && let Ok(entries) = std::fs::read_dir(&path)
+            {
+                pending.extend(entries.filter_map(Result::ok).map(|e| e.path()));
+            }
+        }
+    }
+    hash.finish()
 }
 
 pub(crate) struct DevOptions {
@@ -189,11 +246,9 @@ async fn watch(projects: Vec<Project>, service: ActorService, poll: Duration) {
             tracing::info!(class = %project.class, "change detected, rebuilding");
             let started = Instant::now();
             let dir = project.dir.clone();
-            let built = tokio::task::spawn_blocking({
-                let project = Project::new(dir);
-                move || project.and_then(|p| p.build())
-            })
-            .await;
+            let built =
+                tokio::task::spawn_blocking(move || Project::new(dir).and_then(|p| p.build()))
+                    .await;
             let wasm = match built {
                 Ok(Ok(wasm)) => wasm,
                 Ok(Err(e)) => {
@@ -237,16 +292,88 @@ async fn watch(projects: Vec<Project>, service: ActorService, poll: Duration) {
 
 #[cfg(test)]
 mod tests {
-    use super::package_name;
+    use super::*;
 
     #[test]
-    fn reads_the_package_name() {
-        let toml = "[package]\nname = \"chat-room\"\nversion = \"0.1.0\"\n\n[dependencies]\nname = \"x\"\n";
-        assert_eq!(package_name(toml).as_deref(), Some("chat-room"));
-        assert_eq!(package_name("[workspace]\n[lib]\nname = \"x\"\n"), None);
+    fn cargo_metadata_resolves_workspace_packages_and_toml_syntax() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(
+            root.path().join("Cargo.toml"),
+            "[workspace]\nmembers=['actor']\nresolver='2'\n",
+        )
+        .unwrap();
+        let dir = root.path().join("actor");
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src/lib.rs"), "").unwrap();
+        std::fs::write(dir.join("Cargo.toml"), "[package] # a comment\nname='chat_room' # single quotes\nversion='0.1.0'\n[lib]\nname='custom_target'\ncrate-type=['cdylib']\n").unwrap();
+        let project = Project::new(dir).unwrap();
+        assert_eq!(project.class, "chat-room");
+        assert!(Project::new(root.path().to_owned()).is_err());
+    }
+
+    #[test]
+    fn cargo_artifacts_use_reported_paths_and_only_the_selected_package() {
+        let lines = [
+            serde_json::json!({"reason":"compiler-artifact", "package_id":"dependency", "filenames":["/other/dependency.wasm"]}),
+            serde_json::json!({"reason":"compiler-artifact", "package_id":"actor", "filenames":["/custom-target/wasm32-wasip2/release/custom_name.wasm", "/custom-target/custom_name.d"]}),
+            serde_json::json!({"reason":"build-finished", "success":true}),
+        ];
+        let output = lines
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
         assert_eq!(
-            package_name("[package]\nname=\"a_b\"\n").as_deref(),
-            Some("a_b")
+            build_artifact(output.as_bytes(), "actor").unwrap(),
+            Path::new("/custom-target/wasm32-wasip2/release/custom_name.wasm")
         );
+        assert!(build_artifact(output.as_bytes(), "missing").is_err());
+        let ambiguous = format!(
+            "{output}\n{}",
+            serde_json::json!({"reason":"compiler-artifact", "package_id":"actor", "filenames":["/another.wasm"]})
+        );
+        assert!(build_artifact(ambiguous.as_bytes(), "actor").is_err());
+    }
+
+    #[test]
+    fn fingerprints_detect_renames_and_changes_below_the_newest_mtime() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = dir.path().join("old");
+        let newest = dir.path().join("newest");
+        std::fs::write(&old, "old").unwrap();
+        std::fs::write(&newest, "new").unwrap();
+        let set_time = |path: &Path, seconds| {
+            std::fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_times(
+                    std::fs::FileTimes::new()
+                        .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(seconds)),
+                )
+                .unwrap();
+        };
+        set_time(&old, 1);
+        set_time(&newest, 100);
+        let before = fingerprint([dir.path()]);
+        set_time(&old, 2);
+        let edited = fingerprint([dir.path()]);
+        assert_ne!(before, edited);
+        std::fs::rename(&old, dir.path().join("renamed")).unwrap();
+        assert_ne!(edited, fingerprint([dir.path()]));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fingerprints_do_not_follow_symlink_cycles() {
+        let dir = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(dir.path(), dir.path().join("cycle")).unwrap();
+        let before = fingerprint([dir.path()]);
+        assert_eq!(before, fingerprint([dir.path()]));
+        let target = tempfile::NamedTempFile::new().unwrap();
+        std::os::unix::fs::symlink(target.path(), dir.path().join("file")).unwrap();
+        let before = fingerprint([dir.path()]);
+        std::fs::write(target.path(), "changed outside the watch paths").unwrap();
+        assert_eq!(before, fingerprint([dir.path()]));
     }
 }
