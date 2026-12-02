@@ -1,0 +1,614 @@
+//! The key-value store on a map (ADR 0049, section 8): the shard class, its
+//! store of rows for a change, and its requests, over the shard module's
+//! seams so the module's model test runs this code.
+use super::*;
+use crate::shard::node::{
+    self, Config, Db, Env, Host, Row, Store, blob, i, int, opt_pt, pt, sql, transaction,
+};
+
+/// The shard class of a key-value store on a map (ADR 0049):
+/// `wasmkeep_sdk::export!(MappedShard)`. The map's shards and its keeper
+/// are actors of this one class. It answers only other actors, serves a key
+/// only from a range its own database says it serves, and uses the alarm
+/// for the change it drives and to delete expired keys of the ranges it
+/// serves.
+#[derive(Debug)]
+pub struct MappedShard;
+
+impl crate::Actor for MappedShard {
+    fn on_init() -> Result<(), String> {
+        mapped::init().map_err(|e| e.to_string())
+    }
+
+    fn on_alarm() -> Result<(), String> {
+        mapped::on_alarm().map_err(|e| e.to_string())
+    }
+}
+
+impl http::Guest for MappedShard {
+    fn handle(request: IncomingRequest, out: ResponseOutparam) {
+        mapped::handle(request, out);
+    }
+}
+
+const KV: &str = "wasmkeep_shard_kv";
+/// The largest value a mapped shard stores: the call's 16 MiB cap less room
+/// for a page's framing, so that any row can move as a page of its own.
+pub const MAX_MAPPED_VALUE: usize = MAX_BODY - 64 * 1024;
+
+/// The key-value store's rows, as a change moves them: the value, its
+/// version and its expiry travel with the key.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct KvStore;
+
+fn encode_data(value: &[u8], version: u64, expires_at: Option<u64>) -> Vec<u8> {
+    let mut w = Writer::default();
+    w.u64(version).u64(expires_at.unwrap_or(0)).bytes(value);
+    w.finish()
+}
+fn decode_data(data: &[u8]) -> Result<(Vec<u8>, u64, Option<u64>), crate::shard::Error> {
+    let mut r = Reader::new(data);
+    let bad = || crate::shard::Error::Invalid("a malformed row".into());
+    let version = r.u64().ok_or_else(bad)?;
+    let expires = r.u64().ok_or_else(bad)?;
+    let value = r.bytes().ok_or_else(bad)?.to_vec();
+    if !r.is_empty() {
+        return Err(bad());
+    }
+    Ok((value, version, (expires != 0).then_some(expires)))
+}
+fn row_of(r: &[Value], point: u64, key: Vec<u8>) -> Result<Row, crate::shard::Error> {
+    let value = blob(r.first()).unwrap_or_default();
+    let version = int(r.get(1)).ok_or_else(node::corrupt)?;
+    let expires = int(r.get(2));
+    Ok(Row {
+        point,
+        key,
+        data: encode_data(&value, version, expires),
+    })
+}
+
+impl Store for KvStore {
+    fn rows_after(
+        &self,
+        db: &mut dyn Db,
+        lo: u64,
+        hi: Option<u64>,
+        after: Option<(u64, &[u8])>,
+        max_rows: usize,
+        max_bytes: usize,
+    ) -> Result<(Vec<Row>, bool), crate::shard::Error> {
+        let (ap, ak) = match after {
+            Some((p, k)) => (pt(p), Value::Blob(k.to_vec())),
+            None => (Value::Null, Value::Null),
+        };
+        let filter = format!(
+            "FROM {KV} WHERE point >= ?1 AND (?2 IS NULL OR point < ?2)
+             AND (?3 IS NULL OR point > ?3 OR (point = ?3 AND key > ?4))
+             ORDER BY point, key LIMIT ?5"
+        );
+        let sizes = db
+            .query(
+                &format!("SELECT length(key) + length(value) {filter}"),
+                &[
+                    pt(lo),
+                    opt_pt(hi),
+                    ap.clone(),
+                    ak.clone(),
+                    i(max_rows as u64 + 1),
+                ],
+            )
+            .map_err(sql)?;
+        let (mut count, mut size) = (0usize, 0usize);
+        for r in &sizes {
+            let n = usize::try_from(int(r.first()).unwrap_or(0)).unwrap_or(usize::MAX);
+            if count > 0 && (count == max_rows || size.saturating_add(n) > max_bytes) {
+                break;
+            }
+            count += 1;
+            size = size.saturating_add(n);
+        }
+        let more = count < sizes.len();
+        let rows = db
+            .query(
+                &format!("SELECT value, version, expires_at, point, key {filter}"),
+                &[pt(lo), opt_pt(hi), ap, ak, i(count as u64)],
+            )
+            .map_err(sql)?;
+        let mut out = Vec::new();
+        for r in &rows {
+            let point = node::point_of(r.get(3))?;
+            let key = blob(r.get(4)).ok_or_else(node::corrupt)?;
+            out.push(row_of(r, point, key)?);
+        }
+        Ok((out, more))
+    }
+
+    fn row(&self, db: &mut dyn Db, key: &[u8]) -> Result<Option<Row>, crate::shard::Error> {
+        let rows = db
+            .query(
+                &format!("SELECT value, version, expires_at, point FROM {KV} WHERE key = ?1"),
+                &[Value::Blob(key.to_vec())],
+            )
+            .map_err(sql)?;
+        rows.first()
+            .map(|r| row_of(r, node::point_of(r.get(3))?, key.to_vec()))
+            .transpose()
+    }
+
+    fn apply(
+        &self,
+        db: &mut dyn Db,
+        rows: &[Row],
+        absent: &[Vec<u8>],
+    ) -> Result<(), crate::shard::Error> {
+        for r in rows {
+            if directory::point(&r.key) != r.point {
+                return Err(crate::shard::Error::Invalid(
+                    "a row with another point".into(),
+                ));
+            }
+            let (value, version, expires) = decode_data(&r.data)?;
+            db.exec(
+                &format!(
+                    "INSERT OR REPLACE INTO {KV} (key, point, value, version, expires_at) VALUES (?1, ?2, ?3, ?4, ?5)"
+                ),
+                &[
+                    Value::Blob(r.key.clone()),
+                    pt(r.point),
+                    Value::Blob(value),
+                    i(version),
+                    expires.map_or(Value::Null, i),
+                ],
+            )
+            .map_err(sql)?;
+        }
+        for k in absent {
+            db.exec(
+                &format!("DELETE FROM {KV} WHERE key = ?1"),
+                &[Value::Blob(k.clone())],
+            )
+            .map_err(sql)?;
+        }
+        Ok(())
+    }
+
+    fn delete_range(
+        &self,
+        db: &mut dyn Db,
+        lo: u64,
+        hi: Option<u64>,
+        limit: u64,
+    ) -> Result<u64, crate::shard::Error> {
+        db.exec(
+            &format!(
+                "DELETE FROM {KV} WHERE key IN (SELECT key FROM {KV} WHERE point >= ?1 AND (?2 IS NULL OR point < ?2) LIMIT ?3)"
+            ),
+            &[pt(lo), opt_pt(hi), i(limit)],
+        )
+        .map_err(sql)
+    }
+
+    fn seal_data(&self, db: &mut dyn Db) -> Result<Vec<u8>, crate::shard::Error> {
+        let mut w = Writer::default();
+        w.u64(seq(db)?);
+        Ok(w.finish())
+    }
+
+    fn apply_seal(&self, db: &mut dyn Db, data: &[u8]) -> Result<(), crate::shard::Error> {
+        // Versions stay unique per key across a move: the target's counter
+        // is raised to at least the source's.
+        let mut r = Reader::new(data);
+        let theirs = r
+            .u64()
+            .ok_or_else(|| crate::shard::Error::Invalid("a malformed seal".into()))?;
+        db.exec(
+            "UPDATE wasmkeep_shard_kv_meta SET seq = max(seq, ?1) WHERE id = 1",
+            &[i(theirs)],
+        )
+        .map_err(sql)?;
+        Ok(())
+    }
+}
+fn seq(db: &mut dyn Db) -> Result<u64, crate::shard::Error> {
+    let rows = db
+        .query("SELECT seq FROM wasmkeep_shard_kv_meta WHERE id = 1", &[])
+        .map_err(sql)?;
+    int(rows.first().and_then(|r| r.first())).ok_or_else(node::corrupt)
+}
+
+/// The mapped shard's side, for a class with code of its own; otherwise
+/// export [`MappedShard`].
+pub mod mapped {
+    use super::*;
+
+    fn store_error(e: crate::shard::Error) -> Error {
+        match e {
+            crate::shard::Error::Conflict => Error::Conflict,
+            e => Error::Storage(e.to_string()),
+        }
+    }
+
+    /// A request for one key.
+    #[derive(Debug, Clone)]
+    pub enum KeyOp {
+        Get,
+        Put { value: Vec<u8>, options: PutOptions },
+        Delete { expect: Expect, durable: bool },
+    }
+
+    /// Creates the shard module's tables and the store's (idempotent), and
+    /// writes the shard's first state if it has none.
+    pub fn init_with(env: &mut impl Env) -> Result<(), Error> {
+        node::init_with(env).map_err(store_error)?;
+        for stmt in [
+            "CREATE TABLE IF NOT EXISTS wasmkeep_shard_kv (
+                key BLOB PRIMARY KEY,
+                point BLOB NOT NULL CHECK (length(point) = 8),
+                value BLOB NOT NULL,
+                version INTEGER NOT NULL,
+                expires_at INTEGER
+            ) WITHOUT ROWID",
+            "CREATE INDEX IF NOT EXISTS wasmkeep_shard_kv_point ON wasmkeep_shard_kv (point, key)",
+            "CREATE INDEX IF NOT EXISTS wasmkeep_shard_kv_expiry ON wasmkeep_shard_kv (expires_at)
+             WHERE expires_at IS NOT NULL",
+            "CREATE TABLE IF NOT EXISTS wasmkeep_shard_kv_meta (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                seq INTEGER NOT NULL
+            )",
+            "INSERT OR IGNORE INTO wasmkeep_shard_kv_meta (id, seq) VALUES (1, 0)",
+        ] {
+            env.exec(stmt, &[]).map_err(Error::Storage)?;
+        }
+        Ok(())
+    }
+    /// [`init_with`] on the host. Call from `on_init`.
+    pub fn init() -> Result<(), Error> {
+        init_with(&mut Host)
+    }
+
+    fn live(db: &mut dyn Db, key: &[u8], now: u64) -> Result<Option<Entry>, crate::shard::Error> {
+        let rows = db
+            .query(
+                &format!(
+                    "SELECT value, version, expires_at FROM {KV} WHERE key = ?1 AND (expires_at IS NULL OR expires_at > ?2)"
+                ),
+                &[Value::Blob(key.to_vec()), i(now)],
+            )
+            .map_err(sql)?;
+        Ok(rows.first().map(|r| Entry {
+            value: blob(r.first()).unwrap_or_default(),
+            version: int(r.get(1)).unwrap_or(0),
+            expires_at: int(r.get(2)),
+        }))
+    }
+    /// Writes or deletes one key in one transaction with its `delta` entry
+    /// (when a change is copying the key's range), acknowledged only after
+    /// that commit (ADR 0049, section 5).
+    fn write(
+        db: &mut dyn Db,
+        key: &[u8],
+        expect: Expect,
+        durable: bool,
+        now: u64,
+        put: Option<(&[u8], Option<u64>)>,
+    ) -> Result<(u64, bool), crate::shard::Error> {
+        let point = directory::point(key);
+        transaction(db, durable, |db| {
+            let current = live(db, key, now)?.map(|e| e.version);
+            if !expect.allows(current) {
+                return Err(crate::shard::Error::Conflict);
+            }
+            let version = match put {
+                Some((value, expires)) => {
+                    db.exec(
+                        "UPDATE wasmkeep_shard_kv_meta SET seq = seq + 1 WHERE id = 1",
+                        &[],
+                    )
+                    .map_err(sql)?;
+                    let version = seq(db)?;
+                    db.exec(
+                        &format!(
+                            "INSERT INTO {KV} (key, point, value, version, expires_at) VALUES (?1, ?2, ?3, ?4, ?5)
+                             ON CONFLICT (key) DO UPDATE SET value = excluded.value,
+                                version = excluded.version, expires_at = excluded.expires_at"
+                        ),
+                        &[
+                            Value::Blob(key.to_vec()),
+                            pt(point),
+                            Value::Blob(value.to_vec()),
+                            i(version),
+                            expires.map_or(Value::Null, i),
+                        ],
+                    )
+                    .map_err(sql)?;
+                    version
+                }
+                None => {
+                    db.exec(
+                        &format!("DELETE FROM {KV} WHERE key = ?1"),
+                        &[Value::Blob(key.to_vec())],
+                    )
+                    .map_err(sql)?;
+                    0
+                }
+            };
+            if node::delta_needed(db, point)? {
+                node::record_delta(db, key)?;
+            }
+            Ok((version, current.is_some()))
+        })
+    }
+    /// One key's request on a shard: the check from the shard's own rows in
+    /// this event, then the read or the write.
+    pub fn key_request<E: Env>(
+        env: &mut E,
+        key: &[u8],
+        op: KeyOp,
+    ) -> Result<(u16, Vec<u8>), Error> {
+        check_key(key)?;
+        let answer = node::admit_in(env, directory::point(key)).map_err(store_error)?;
+        if let Some(refusal) = node::refuse(answer) {
+            return Ok(refusal);
+        }
+        let now = env.now_ms();
+        match op {
+            KeyOp::Get => Ok(match live(env, key, now).map_err(store_error)? {
+                Some(e) => (200, encode_entry(&e)),
+                None => (404, b"no such key\n".to_vec()),
+            }),
+            KeyOp::Put { value, options } => {
+                if value.len() > MAX_MAPPED_VALUE {
+                    return Ok((413, b"value too large for a mapped shard\n".to_vec()));
+                }
+                let expires = options.ttl_ms.map(|t| now.saturating_add(t));
+                let (v, _) = write(
+                    env,
+                    key,
+                    options.expect,
+                    options.durable,
+                    now,
+                    Some((&value, expires)),
+                )
+                .map_err(store_error)?;
+                if let Some(at) = expires
+                    && env.alarm().is_none_or(|pending| pending > at)
+                {
+                    env.set_alarm(Some(at));
+                }
+                let mut w = Writer::default();
+                w.u64(v);
+                Ok((200, w.finish()))
+            }
+            KeyOp::Delete { expect, durable } => {
+                let (_, removed) =
+                    write(env, key, expect, durable, now, None).map_err(store_error)?;
+                let mut w = Writer::default();
+                w.u64(u64::from(removed));
+                Ok((200, w.finish()))
+            }
+        }
+    }
+    /// A listing of the ranges this shard serves, naming them.
+    pub fn list_request<E: Env>(
+        env: &mut E,
+        prefix: &[u8],
+        after: Option<&[u8]>,
+        limit: u32,
+    ) -> Result<(u16, Vec<u8>), Error> {
+        let serving = node::serving_in(env).map_err(store_error)?;
+        let now = env.now_ms();
+        let (filter, mut params) = shard::in_ranges(&serving, 6);
+        let len = i64::try_from(prefix.len()).unwrap_or(i64::MAX);
+        let mut p = params![
+            prefix,
+            len,
+            after.map(<[u8]>::to_vec),
+            i64::try_from(now).unwrap_or(i64::MAX),
+            i64::from(limit)
+        ];
+        p.append(&mut params);
+        let rows = env
+            .query(
+                &format!(
+                    "SELECT key FROM {KV}
+                     WHERE key >= ?1 AND substr(key, 1, ?2) = ?1
+                       AND (?3 IS NULL OR key > ?3)
+                       AND (expires_at IS NULL OR expires_at > ?4)
+                       AND {filter}
+                     ORDER BY key LIMIT ?5"
+                ),
+                &p,
+            )
+            .map_err(Error::Storage)?;
+        let keys: Vec<Vec<u8>> = rows.iter().filter_map(|r| blob(r.first())).collect();
+        Ok((200, encode_listing(&serving, &keys)))
+    }
+    /// Deletes expired rows of `ranges` (up to a batch); returns the next
+    /// expiry among them.
+    fn purge(
+        db: &mut dyn Db,
+        ranges: &[(u64, Option<u64>)],
+        now: u64,
+    ) -> Result<Option<u64>, Error> {
+        let (filter, more) = shard::in_ranges(ranges, 3);
+        let mut p = vec![i(now), i(500)];
+        p.extend(more);
+        db.exec(
+            &format!(
+                "DELETE FROM {KV} WHERE key IN (
+                    SELECT key FROM {KV} WHERE expires_at IS NOT NULL AND expires_at <= ?1 AND {filter}
+                    ORDER BY expires_at LIMIT ?2)"
+            ),
+            &p,
+        )
+        .map_err(Error::Storage)?;
+        let (filter, more) = shard::in_ranges(ranges, 1);
+        let rows = db
+            .query(
+                &format!(
+                    "SELECT MIN(expires_at) FROM {KV} WHERE expires_at IS NOT NULL AND {filter}"
+                ),
+                &more,
+            )
+            .map_err(Error::Storage)?;
+        Ok(int(rows.first().and_then(|r| r.first())))
+    }
+    /// The alarm: the change's due steps, then the expiry of the ranges
+    /// this shard serves; the alarm is set once, to the earliest of both.
+    pub fn on_alarm_with<E: Env>(env: &mut E, config: &Config) -> Result<(), Error> {
+        let change = node::on_alarm_with(env, &KvStore, config).map_err(store_error);
+        let serving = node::serving_in(env).map_err(store_error)?;
+        let now = env.now_ms();
+        let expiry = purge(env, &serving, now)?;
+        let next = match (change.as_ref().ok().copied().flatten(), expiry) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        // A step that failed is retried by the host; keep the alarm for it.
+        let next = if change.is_err() {
+            Some(now + 250)
+        } else {
+            next
+        };
+        env.set_alarm(next);
+        change.map(drop)
+    }
+    /// [`on_alarm_with`] on the host, with the default [`Config`].
+    pub fn on_alarm() -> Result<(), Error> {
+        on_alarm_with(&mut Host, &Config::default())
+    }
+
+    /// Serves the map's protocol: the keeper's calls on the keeper, the
+    /// store's and the change's on a shard. Requests from outside clients
+    /// get `403`.
+    pub fn handle(request: IncomingRequest, out: ResponseOutparam) {
+        handle_allowing(request, out, |_| true);
+    }
+
+    /// Like [`handle`], also refusing (`403`) actors for which `allow`
+    /// returns `false`; it gets the caller's `tenant/class/name`.
+    pub fn handle_allowing(
+        request: IncomingRequest,
+        out: ResponseOutparam,
+        allow: impl Fn(&str) -> bool,
+    ) {
+        handle_with(request, out, allow, &Config::default());
+    }
+
+    /// Like [`handle_allowing`], with a change's [`Config`].
+    pub fn handle_with(
+        request: IncomingRequest,
+        out: ResponseOutparam,
+        allow: impl Fn(&str) -> bool,
+        config: &Config,
+    ) {
+        let (status, body) = match wire::caller(&request) {
+            Some(caller) if !caller.is_empty() && allow(&caller) => {
+                serve(&request, &caller, config)
+            }
+            _ => (403, b"only other actors may use this shard\n".to_vec()),
+        };
+        let content_type = if status == 200 {
+            "application/octet-stream"
+        } else {
+            "text/plain"
+        };
+        http::respond(out, status, content_type, &body);
+    }
+
+    fn serve(request: &IncomingRequest, caller: &str, config: &Config) -> (u16, Vec<u8>) {
+        let path = request.path_with_query().unwrap_or_default();
+        let Some(rest) = path.strip_prefix(crate::shard::PREFIX) else {
+            return (404, b"not a shard path\n".to_vec());
+        };
+        let me = crate::actors::self_address();
+        match crate::shard::Role::parse(&me.name) {
+            Ok(crate::shard::Role::Keeper { .. }) => {
+                if !matches!(request.method(), Method::Post) {
+                    return (405, b"use POST\n".to_vec());
+                }
+                let Some(body) = http::read_body(request, 64 * 1024) else {
+                    return (413, b"body too large\n".to_vec());
+                };
+                node::serve_keeper(caller, rest, &body)
+                    .unwrap_or_else(|| (404, b"not a keeper call\n".to_vec()))
+            }
+            Ok(crate::shard::Role::Shard { .. }) => {
+                let result = serve_shard(request, rest, caller, config);
+                let _ = node::wake_if_lost(&mut Host);
+                match result {
+                    Ok(r) => r,
+                    Err(Error::Conflict) => (409, b"conflict\n".to_vec()),
+                    Err(Error::KeyTooLong) => (400, b"key too long\n".to_vec()),
+                    Err(e) => (500, format!("{e}\n").into_bytes()),
+                }
+            }
+            Err(_) => (404, b"not an actor of a map\n".to_vec()),
+        }
+    }
+
+    fn serve_shard(
+        request: &IncomingRequest,
+        rest: &str,
+        caller: &str,
+        config: &Config,
+    ) -> Result<(u16, Vec<u8>), Error> {
+        let method = request.method();
+        if let Some(hex) = rest.strip_prefix("kv/k/") {
+            let Some(key) = wire::unhex(hex.split('?').next().unwrap_or_default()) else {
+                return Ok((400, b"key is not hex\n".to_vec()));
+            };
+            let headers = wire::request_headers(request);
+            let expect = match wire::header(&headers, EXPECT).map(Expect::decode) {
+                None => Expect::Any,
+                Some(Some(e)) => e,
+                Some(None) => return Ok((400, b"bad expect header\n".to_vec())),
+            };
+            let durable = wire::header(&headers, DURABLE) != Some("0");
+            let op = match method {
+                Method::Get => KeyOp::Get,
+                Method::Put => {
+                    let Some(value) = http::read_body(request, MAX_BODY) else {
+                        return Ok((413, b"value too large\n".to_vec()));
+                    };
+                    let ttl_ms = wire::header(&headers, TTL).and_then(|t| t.parse().ok());
+                    KeyOp::Put {
+                        value,
+                        options: PutOptions {
+                            expect,
+                            ttl_ms,
+                            durable,
+                        },
+                    }
+                }
+                Method::Delete => KeyOp::Delete { expect, durable },
+                _ => return Ok((405, b"use GET, PUT or DELETE\n".to_vec())),
+            };
+            return key_request(&mut Host, &key, op);
+        }
+        if rest.starts_with("kv/list") && matches!(method, Method::Get) {
+            let prefix = wire::query_param(rest, "prefix").map_or(Some(Vec::new()), wire::unhex);
+            let after = wire::query_param(rest, "after").map(wire::unhex);
+            let limit = wire::query_param(rest, "limit")
+                .and_then(|l| l.parse().ok())
+                .unwrap_or(1000_u32);
+            return match (prefix, after) {
+                (Some(prefix), None) => list_request(&mut Host, &prefix, None, limit),
+                (Some(prefix), Some(Some(after))) => {
+                    list_request(&mut Host, &prefix, Some(&after), limit)
+                }
+                _ => Ok((400, b"prefix or after is not hex\n".to_vec())),
+            };
+        }
+        if matches!(method, Method::Post) {
+            let Some(body) = http::read_body(request, MAX_BODY + 64 * 1024) else {
+                return Ok((413, b"body too large\n".to_vec()));
+            };
+            if let Some(r) = node::serve_with(&mut Host, &KvStore, config, caller, rest, &body) {
+                return Ok(r);
+            }
+        }
+        Ok((404, b"not a shard path\n".to_vec()))
+    }
+}

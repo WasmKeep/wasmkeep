@@ -126,15 +126,15 @@ pub fn point(key: &[u8]) -> u64 {
 }
 #[cfg(any(feature = "actor", test))]
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct State {
-    owner: String,
-    map: Map,
-    last_op: Option<String>,
-    last_result: Option<Vec<u8>>,
+pub(crate) struct State {
+    pub(crate) owner: String,
+    pub(crate) map: Map,
+    pub(crate) last_op: Option<String>,
+    pub(crate) last_result: Option<Vec<u8>>,
 }
 #[cfg(any(feature = "actor", test))]
 impl State {
-    fn create(owner: &str, target: &str, meta: &[u8]) -> Result<Self, Error> {
+    pub(crate) fn create(owner: &str, target: &str, meta: &[u8]) -> Result<Self, Error> {
         target_meta(target, meta)?;
         Ok(Self {
             owner: owner.into(),
@@ -152,7 +152,7 @@ impl State {
             last_result: None,
         })
     }
-    fn change(&self, caller: &str, change: &Change) -> Result<Self, Error> {
+    pub(crate) fn change(&self, caller: &str, change: &Change) -> Result<Self, Error> {
         if caller != self.owner {
             return Err(Error::Forbidden);
         }

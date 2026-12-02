@@ -82,6 +82,7 @@ pub mod kv;
 pub mod problem;
 #[cfg(feature = "actor")]
 pub mod queue;
+pub mod shard;
 #[cfg(feature = "actor")]
 mod value;
 mod wire;

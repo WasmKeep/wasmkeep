@@ -1,0 +1,31 @@
+# ADR 0049, section 2: a shard's own ranges, its map version and a point, then its answer.
+# ranges|version|point|answer
+# ranges: lo,hi,state;... in hex (hi "max" is 2^64), "-" for none. answer: serve, moved N, closed MS.
+# shard 0 at birth
+0000000000000000,max,serving|1|0000000000000000|serve
+0000000000000000,max,serving|1|ffffffffffffffff|serve
+0000000000000000,max,serving|1|8000000000000000|serve
+# any other shard at birth: no range row
+-|0|0000000000000000|moved 0
+-|0|ffffffffffffffff|moved 0
+# hi is exclusive, lo inclusive
+0000000000000000,8000000000000000,serving|2|7fffffffffffffff|serve
+0000000000000000,8000000000000000,serving|2|8000000000000000|moved 2
+8000000000000000,max,serving|2|8000000000000000|serve
+8000000000000000,max,serving|2|7fffffffffffffff|moved 2
+# a change moving a range: closed on the source, incoming on the target
+0000000000000000,8000000000000000,serving;8000000000000000,max,closed|3|9000000000000000|closed 50
+0000000000000000,8000000000000000,serving;8000000000000000,max,closed|3|1000000000000000|serve
+4000000000000000,8000000000000000,incoming|3|5000000000000000|closed 50
+4000000000000000,8000000000000000,incoming|3|3fffffffffffffff|moved 3
+# aside: kept, never served, and the caller is sent to the map
+0000000000000000,max,aside|5|0000000000000001|moved 5
+# several ranges, a hole between them
+0000000000000000,1000000000000000,serving;2000000000000000,3000000000000000,serving|4|1800000000000000|moved 4
+0000000000000000,1000000000000000,serving;2000000000000000,3000000000000000,serving|4|2fffffffffffffff|serve
+# a point covered by two rows is never served, whatever their states
+0000000000000000,max,serving;8000000000000000,max,serving|2|9000000000000000|closed 50
+0000000000000000,max,serving;8000000000000000,max,serving|2|1000000000000000|serve
+# held: a reopened or cancelled range, serving only once the bucket holds it
+0000000000000000,8000000000000000,serving;8000000000000000,max,held|3|9000000000000000|closed 50
+0000000000000000,8000000000000000,serving;8000000000000000,max,held|3|1000000000000000|serve

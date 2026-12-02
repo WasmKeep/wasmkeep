@@ -1,0 +1,500 @@
+//! The shard side (ADR 0049): the tables, the birth, the check of a request,
+//! the change's state machine and the keeper, over seams (a database, the
+//! actor's surroundings, a store of rows) so that the same code runs on a
+//! node and in the module's model test.
+use super::change::{self, Side};
+use super::*;
+use crate::{Value, params};
+
+/// How long the source keeps a range closed before the seal, when stalled
+/// changes are reported, and when a change that does not converge gives up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Config {
+    /// The closed window's budget before the seal (ADR 0049, section 6):
+    /// 5 s by default, 1 to 30 s.
+    pub close_budget_ms: u64,
+    /// After this long past the end of the walk, `status` says `stalled`.
+    pub stall_after_ms: u64,
+    /// After this long past the end of the walk, the source cancels by
+    /// itself; 0 is never.
+    pub give_up_after_ms: u64,
+    /// A page's bounds: rows and bytes (one larger row travels alone).
+    pub page_rows: usize,
+    pub page_bytes: usize,
+    /// Rows deleted per alarm (the source's cleaning) or per `drop`.
+    pub clean_rows: u64,
+}
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            close_budget_ms: 5_000,
+            stall_after_ms: 300_000,
+            give_up_after_ms: 3_600_000,
+            page_rows: change::PAGE_ROWS,
+            page_bytes: change::PAGE_BYTES,
+            clean_rows: change::CLEAN_ROWS,
+        }
+    }
+}
+
+/// An actor's database. `flush` answers `ok` once every write committed
+/// before it is in the bucket; `exec_durable` is `exec` then that.
+pub trait Db {
+    fn exec(&mut self, sql: &str, params: &[Value]) -> Result<u64, String>;
+    fn exec_durable(&mut self, sql: &str, params: &[Value]) -> Result<u64, String>;
+    fn query(&mut self, sql: &str, params: &[Value]) -> Result<Vec<Vec<Value>>, String>;
+    fn flush(&mut self) -> Result<(), String>;
+}
+/// An actor's own address.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Me {
+    pub tenant: String,
+    pub class: String,
+    pub name: String,
+}
+/// What an event of a shard or a keeper reaches besides its database.
+pub trait Env: Db {
+    fn now_ms(&mut self) -> u64;
+    fn random(&mut self) -> [u8; 16];
+    fn alarm(&mut self) -> Option<u64>;
+    fn set_alarm(&mut self, at: Option<u64>);
+    fn me(&self) -> Me;
+    /// `POST /wasmkeep-shard/v1/<op>` to `class/name`.
+    fn call(&mut self, to: &str, op: &str, body: Vec<u8>) -> Result<(u16, Vec<u8>), String>;
+}
+/// The directory as the keeper uses it.
+pub trait Dir {
+    fn create(&mut self, directory: &str, target: &str) -> Result<Map, directory::Error>;
+    fn entries(&mut self, directory: &str) -> Result<Map, directory::Error>;
+    fn change(&mut self, directory: &str, c: &directory::Change) -> Result<Map, directory::Error>;
+}
+/// One row of the app, as it travels: its point, its key and what the store
+/// keeps of it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Row {
+    pub point: u64,
+    pub key: Vec<u8>,
+    pub data: Vec<u8>,
+}
+/// The rows of a sharded store (ADR 0049, section 10). The key-value store
+/// is the one shipped (`kv::MappedShard`).
+pub trait Store {
+    /// Rows with points in `[lo, hi)` after `after` (a point and a key),
+    /// in `(point, key)` order: at most `max_rows` and `max_bytes`, but at
+    /// least one row when there is one. The flag says whether more follow.
+    #[allow(clippy::too_many_arguments, reason = "one scan's bounds")]
+    fn rows_after(
+        &self,
+        db: &mut dyn Db,
+        lo: u64,
+        hi: Option<u64>,
+        after: Option<(u64, &[u8])>,
+        max_rows: usize,
+        max_bytes: usize,
+    ) -> Result<(Vec<Row>, bool), Error>;
+    /// The key's row, expired or not.
+    fn row(&self, db: &mut dyn Db, key: &[u8]) -> Result<Option<Row>, Error>;
+    /// Writes `rows` and removes `absent`, inside the caller's transaction.
+    fn apply(&self, db: &mut dyn Db, rows: &[Row], absent: &[Vec<u8>]) -> Result<(), Error>;
+    /// Deletes up to `limit` rows of `[lo, hi)`; returns how many.
+    fn delete_range(
+        &self,
+        db: &mut dyn Db,
+        lo: u64,
+        hi: Option<u64>,
+        limit: u64,
+    ) -> Result<u64, Error>;
+    /// What the last page carries besides rows (the key-value store's
+    /// version counter), and what the target does with it at the seal.
+    fn seal_data(&self, db: &mut dyn Db) -> Result<Vec<u8>, Error>;
+    fn apply_seal(&self, db: &mut dyn Db, data: &[u8]) -> Result<(), Error>;
+}
+
+/// The live surroundings: the host's storage, alarm, clock, randomness and
+/// calls.
+#[derive(Debug, Default)]
+pub struct Host;
+impl Db for Host {
+    fn exec(&mut self, sql: &str, params: &[Value]) -> Result<u64, String> {
+        crate::storage::exec(sql, params).map_err(|e| e.to_string())
+    }
+    fn exec_durable(&mut self, sql: &str, params: &[Value]) -> Result<u64, String> {
+        crate::storage::exec_durable(sql, params).map_err(|e| e.to_string())
+    }
+    fn query(&mut self, sql: &str, params: &[Value]) -> Result<Vec<Vec<Value>>, String> {
+        crate::storage::query(sql, params)
+            .map(|r| r.values)
+            .map_err(|e| e.to_string())
+    }
+    fn flush(&mut self) -> Result<(), String> {
+        crate::storage::flush().map_err(|e| e.to_string())
+    }
+}
+impl Env for Host {
+    fn now_ms(&mut self) -> u64 {
+        crate::now_ms()
+    }
+    fn random(&mut self) -> [u8; 16] {
+        let b = crate::wasi::random::random::get_random_bytes(16);
+        let mut out = [0; 16];
+        for (o, b) in out.iter_mut().zip(b) {
+            *o = b;
+        }
+        out
+    }
+    fn alarm(&mut self) -> Option<u64> {
+        crate::alarms::get_alarm()
+    }
+    fn set_alarm(&mut self, at: Option<u64>) {
+        match at {
+            Some(at) => crate::alarms::set_alarm(at),
+            None => crate::alarms::clear_alarm(),
+        }
+    }
+    fn me(&self) -> Me {
+        let a = crate::actors::self_address();
+        Me {
+            tenant: a.tenant,
+            class: a.class,
+            name: a.name,
+        }
+    }
+    fn call(&mut self, to: &str, op: &str, body: Vec<u8>) -> Result<(u16, Vec<u8>), String> {
+        wire::call(to, "POST", format!("{PREFIX}{op}"), vec![], body).map(|r| (r.status, r.body))
+    }
+}
+/// The live directory, through its client.
+#[derive(Debug, Default)]
+pub struct HostDir;
+impl Dir for HostDir {
+    fn create(&mut self, directory: &str, target: &str) -> Result<Map, directory::Error> {
+        directory::Client::new(directory).create(target, &[])
+    }
+    fn entries(&mut self, directory: &str) -> Result<Map, directory::Error> {
+        directory::Client::new(directory).entries()
+    }
+    fn change(&mut self, directory: &str, c: &directory::Change) -> Result<Map, directory::Error> {
+        directory::Client::new(directory).change(c)
+    }
+}
+
+pub(crate) fn sql(e: String) -> Error {
+    Error::Storage(e)
+}
+pub(crate) fn corrupt() -> Error {
+    Error::Storage("invalid shard state".into())
+}
+/// Runs `f` in one transaction, committed durably if asked.
+pub(crate) fn transaction<T>(
+    db: &mut dyn Db,
+    durable: bool,
+    f: impl FnOnce(&mut dyn Db) -> Result<T, Error>,
+) -> Result<T, Error> {
+    db.exec("BEGIN", &[]).map_err(sql)?;
+    let result = f(db).and_then(|t| {
+        if durable {
+            db.exec_durable("COMMIT", &[])
+        } else {
+            db.exec("COMMIT", &[])
+        }
+        .map_err(sql)?;
+        Ok(t)
+    });
+    if result.is_err() {
+        let _ = db.exec("ROLLBACK", &[]);
+    }
+    result
+}
+/// `storage.flush`: `Ok(true)` once in the bucket, `Ok(false)` while still
+/// uploading (the caller sets its alarm to now + 50 ms and stops).
+pub(crate) fn flush(db: &mut dyn Db) -> Result<bool, Error> {
+    match db.flush() {
+        Ok(()) => Ok(true),
+        Err(e) if e.contains("still uploading") => Ok(false),
+        Err(e) => Err(Error::Storage(e)),
+    }
+}
+pub(crate) fn int(v: Option<&Value>) -> Option<u64> {
+    v.and_then(Value::as_i64)
+        .and_then(|v| u64::try_from(v).ok())
+}
+pub(crate) fn i(v: u64) -> Value {
+    Value::Integer(i64::try_from(v).unwrap_or(i64::MAX))
+}
+pub(crate) fn blob(v: Option<&Value>) -> Option<Vec<u8>> {
+    match v {
+        Some(Value::Blob(b)) => Some(b.clone()),
+        _ => None,
+    }
+}
+pub(crate) fn text(v: Option<&Value>) -> Option<String> {
+    match v {
+        Some(Value::Text(s)) => Some(s.clone()),
+        _ => None,
+    }
+}
+pub(crate) fn pt(p: u64) -> Value {
+    Value::Blob(p.to_be_bytes().to_vec())
+}
+pub(crate) fn opt_pt(p: Option<u64>) -> Value {
+    p.map_or(Value::Null, pt)
+}
+pub(crate) fn point_of(v: Option<&Value>) -> Result<u64, Error> {
+    Ok(u64::from_be_bytes(
+        blob(v)
+            .ok_or_else(corrupt)?
+            .try_into()
+            .map_err(|_| corrupt())?,
+    ))
+}
+pub(crate) fn opt_point_of(v: Option<&Value>) -> Result<Option<u64>, Error> {
+    match v {
+        None | Some(Value::Null) => Ok(None),
+        v => point_of(v).map(Some),
+    }
+}
+
+/// Creates the tables, then writes the shard's first state if it has none:
+/// shard `0` owns `[0, 2^64)`, serving, at map version 1; any other shard
+/// owns nothing. The `born` row is written in the same transaction, so a
+/// later run (a new component version) never writes it again. Call from
+/// `on_init`.
+pub fn init_with(env: &mut impl Env) -> Result<(), Error> {
+    for stmt in [
+        "CREATE TABLE IF NOT EXISTS wasmkeep_shard_ranges (lo BLOB PRIMARY KEY CHECK (length(lo) = 8), hi BLOB CHECK (hi IS NULL OR length(hi) = 8), state TEXT NOT NULL, version INTEGER NOT NULL, held INTEGER NOT NULL DEFAULT 0)",
+        change::CHANGE_TABLE,
+        "CREATE TABLE IF NOT EXISTS wasmkeep_shard_delta (key BLOB PRIMARY KEY)",
+        "CREATE TABLE IF NOT EXISTS wasmkeep_shard_meta (id INTEGER PRIMARY KEY CHECK (id = 1), born INTEGER NOT NULL, version INTEGER NOT NULL, seen INTEGER NOT NULL DEFAULT 0, ended INTEGER NOT NULL DEFAULT 0, asks INTEGER NOT NULL DEFAULT 0)",
+        "CREATE TABLE IF NOT EXISTS wasmkeep_shard_outcome (request BLOB PRIMARY KEY, op INTEGER, result TEXT NOT NULL, at INTEGER NOT NULL)",
+    ] {
+        env.exec(stmt, &[]).map_err(sql)?;
+    }
+    let me = env.me();
+    let number = match Role::parse(&me.name)? {
+        Role::Shard { number, .. } => Some(number),
+        Role::Keeper { .. } => {
+            super::keeper::init(env)?;
+            None
+        }
+    };
+    let now = env.now_ms();
+    transaction(env, false, |db| {
+        let first = number == Some(0);
+        let born = db
+            .exec(
+                "INSERT OR IGNORE INTO wasmkeep_shard_meta (id, born, version) VALUES (1, ?1, ?2)",
+                &params![i64::try_from(now).unwrap_or(i64::MAX), i64::from(first)],
+            )
+            .map_err(sql)?;
+        if born == 1 && first {
+            db.exec(
+                "INSERT INTO wasmkeep_shard_ranges (lo, hi, state, version) VALUES (?1, NULL, 'serving', 1)",
+                &[pt(0)],
+            )
+            .map_err(sql)?;
+        }
+        Ok(())
+    })
+}
+/// [`init_with`] on the host.
+pub fn init() -> Result<(), Error> {
+    init_with(&mut Host)
+}
+
+/// The shard's ranges and map version, from its database.
+pub fn ranges_in(db: &mut dyn Db) -> Result<(Vec<Range>, u64), Error> {
+    let rows = db
+        .query(
+            "SELECT lo, hi, state, version, held FROM wasmkeep_shard_ranges ORDER BY lo",
+            &[],
+        )
+        .map_err(sql)?;
+    let mut ranges = Vec::new();
+    for r in &rows {
+        ranges.push(Range {
+            lo: point_of(r.first())?,
+            hi: opt_point_of(r.get(1))?,
+            state: text(r.get(2))
+                .as_deref()
+                .and_then(State::parse)
+                .ok_or_else(corrupt)?,
+            version: int(r.get(3)).ok_or_else(corrupt)?,
+            held: int(r.get(4)).ok_or_else(corrupt)? != 0,
+        });
+    }
+    let meta = db
+        .query("SELECT version FROM wasmkeep_shard_meta WHERE id = 1", &[])
+        .map_err(sql)?;
+    let version = int(meta.first().and_then(|r| r.first())).ok_or_else(corrupt)?;
+    Ok((ranges, version))
+}
+/// [`ranges_in`] on the host.
+pub fn ranges() -> Result<(Vec<Range>, u64), Error> {
+    ranges_in(&mut Host)
+}
+/// The check for one key's point, read from the database now: call it in
+/// the event that serves the request, before reading or writing the key.
+pub fn admit_in(db: &mut dyn Db, point: u64) -> Result<Answer, Error> {
+    let (ranges, version) = ranges_in(db)?;
+    Ok(check(&ranges, version, point))
+}
+/// [`admit_in`] on the host.
+pub fn admit(point: u64) -> Result<Answer, Error> {
+    admit_in(&mut Host, point)
+}
+/// The ranges this shard serves now, for a listing (a held range is not
+/// served).
+pub fn serving_in(db: &mut dyn Db) -> Result<Vec<(u64, Option<u64>)>, Error> {
+    Ok(ranges_in(db)?
+        .0
+        .into_iter()
+        .filter(|r| r.state == State::Serving && !r.held)
+        .map(|r| (r.lo, r.hi))
+        .collect())
+}
+/// [`serving_in`] on the host.
+pub fn serving() -> Result<Vec<(u64, Option<u64>)>, Error> {
+    serving_in(&mut Host)
+}
+/// The refusal to send for an answer, if it is one: `(status, body)`.
+pub fn refuse(answer: Answer) -> Option<(u16, Vec<u8>)> {
+    refusal(answer)
+}
+/// Whether a write of a key at `point` must also record the key in
+/// `delta`: a change is copying a range that holds it. Read in the write's
+/// own transaction.
+pub fn delta_needed(db: &mut dyn Db, point: u64) -> Result<bool, Error> {
+    let rows = db
+        .query(
+            "SELECT lo, hi FROM wasmkeep_shard_change WHERE id = 1 AND role = 'source' AND step = 'copying'",
+            &[],
+        )
+        .map_err(sql)?;
+    let Some(r) = rows.first() else {
+        return Ok(false);
+    };
+    let lo = point_of(r.first())?;
+    let hi = opt_point_of(r.get(1))?;
+    Ok(lo <= point && hi.is_none_or(|hi| point < hi))
+}
+/// Records `key` in `delta`, inside the write's transaction.
+pub fn record_delta(db: &mut dyn Db, key: &[u8]) -> Result<(), Error> {
+    db.exec(
+        "INSERT OR IGNORE INTO wasmkeep_shard_delta (key) VALUES (?1)",
+        &[Value::Blob(key.to_vec())],
+    )
+    .map_err(sql)?;
+    Ok(())
+}
+/// The rule for a lost alarm (ADR 0049, section 3): a request that finds a
+/// change this shard drives and no alarm pending sets the alarm to now.
+pub fn wake_if_lost(env: &mut impl Env) -> Result<(), Error> {
+    if env.alarm().is_some() {
+        return Ok(());
+    }
+    if let Some(row) = change::load(env)?
+        && row.side == Side::Source
+    {
+        let now = env.now_ms();
+        env.set_alarm(Some(now));
+    }
+    Ok(())
+}
+/// The change's part of the alarm: takes the steps that are due and returns
+/// when it wants the alarm next. The caller sets the alarm once, to the
+/// earliest of this and its own uses (the store's expiry).
+pub fn on_alarm_with<E: Env, S: Store>(
+    env: &mut E,
+    store: &S,
+    config: &Config,
+) -> Result<Option<u64>, Error> {
+    change::drive(env, store, config)
+}
+/// The shard's protocol calls that are not a store's: `start`, `cancel` and
+/// `status` (from an operator or the app) and `page`, `progress`, `open`,
+/// `drop`, `done` (from the source of a change). `caller` is the host's
+/// `x-wasmkeep-caller`. `None` if `op` is not one of them.
+pub fn serve_with<E: Env, S: Store>(
+    env: &mut E,
+    store: &S,
+    config: &Config,
+    caller: &str,
+    op: &str,
+    body: &[u8],
+) -> Option<(u16, Vec<u8>)> {
+    change::serve(env, store, config, caller, op, body)
+}
+/// The keeper's calls (`setup`, `begin`, `commit`, `end`, `status`), from an
+/// actor of the map whose name is the map's. `None` if `op` is not one.
+pub fn serve_keeper_with<E: Env, D: Dir>(
+    env: &mut E,
+    dir: &mut D,
+    caller: &str,
+    op: &str,
+    body: &[u8],
+) -> Option<(u16, Vec<u8>)> {
+    super::keeper::serve(env, dir, caller, op, body)
+}
+/// [`serve_keeper_with`] on the host.
+pub fn serve_keeper(caller: &str, op: &str, body: &[u8]) -> Option<(u16, Vec<u8>)> {
+    serve_keeper_with(&mut Host, &mut HostDir, caller, op, body)
+}
+
+/// Merges adjacent `serving` rows that are not held into one, inside the
+/// caller's transaction, so a shard's served space is one row per entry.
+pub(crate) fn coalesce(db: &mut dyn Db) -> Result<(), Error> {
+    let (ranges, _) = ranges_in(db)?;
+    let mut k = 0;
+    let mut rs = ranges;
+    while k + 1 < rs.len() {
+        let (a, b) = (&rs[k], &rs[k + 1]);
+        if a.state == State::Serving
+            && b.state == State::Serving
+            && !a.held
+            && !b.held
+            && a.hi == Some(b.lo)
+        {
+            let version = a.version.max(b.version);
+            db.exec(
+                "DELETE FROM wasmkeep_shard_ranges WHERE lo = ?1",
+                &[pt(b.lo)],
+            )
+            .map_err(sql)?;
+            db.exec(
+                "UPDATE wasmkeep_shard_ranges SET hi = ?1, version = ?2 WHERE lo = ?3",
+                &[opt_pt(b.hi), i(version), pt(a.lo)],
+            )
+            .map_err(sql)?;
+            rs[k].hi = b.hi;
+            rs[k].version = version;
+            rs.remove(k + 1);
+        } else {
+            k += 1;
+        }
+    }
+    Ok(())
+}
+/// Clears every held mark once the bucket holds what set it: the reopening
+/// or the cancel serves its range only from then on. `Ok(false)` while the
+/// flush is still uploading.
+pub(crate) fn release_held(db: &mut dyn Db) -> Result<bool, Error> {
+    let held = db
+        .query(
+            "SELECT count(*) FROM wasmkeep_shard_ranges WHERE held = 1",
+            &[],
+        )
+        .map_err(sql)?;
+    if int(held.first().and_then(|r| r.first())).unwrap_or(0) == 0 {
+        return Ok(true);
+    }
+    if !flush(db)? {
+        return Ok(false);
+    }
+    // Not coalesced here: a split's cut stays until its change ends.
+    db.exec(
+        "UPDATE wasmkeep_shard_ranges SET held = 0 WHERE held = 1",
+        &[],
+    )
+    .map_err(sql)?;
+    Ok(true)
+}
