@@ -61,7 +61,8 @@ pub(crate) struct Class {
     pub(crate) access: String,
     /// `expire-after-idle` (ADR 0028), in seconds; `None`: never.
     pub(crate) expire_after_idle: Option<u64>,
-    /// `writes` (ADR 0034): `strict` when the file says nothing.
+    /// `writes` (ADR 0034; `peer-held`, ADR 0046): `strict` when the file
+    /// says nothing.
     pub(crate) writes: wasmkeep_server::apps::Writes,
     /// `apart-from` (ADR 0043, section 2): the class whose actor of the
     /// same name this class's actor wakes apart from, or `-` for none
@@ -1138,12 +1139,13 @@ env = ".env.dev"
         for (line, want) in [
             ("writes = \"strict\"\n", Writes::Strict),
             ("writes = \"batched\"\n", Writes::Batched),
+            ("writes = \"peer-held\"\n", Writes::PeerHeld),
         ] {
             let p = parse_ok(&format!("{base}{line}"));
             assert_eq!(p.classes["carts"].writes, want, "{line}");
         }
         for (bad, why) in [
-            ("writes = \"gated\"\n", "strict, batched"),
+            ("writes = \"gated\"\n", "strict, batched, peer-held"),
             ("writes = true\n", "writes"),
         ] {
             let err = parse_err(&format!("{base}{bad}"));

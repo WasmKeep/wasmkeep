@@ -1422,26 +1422,34 @@ fn writes_flag_parses_a_class_and_a_mode() {
     }
 }
 
-/// `serve --writes CLASS=MODE` (ADR 0034): the batched classes of the ones
-/// given with `--actor`, refused for a class not served or with `--app`
-/// (a deployed version names its own).
+/// `serve --writes CLASS=MODE` (ADR 0034, ADR 0046): the batched and the
+/// `peer-held` classes of the ones given with `--actor`, refused for a
+/// class not served or with `--app` (a deployed version names its own).
 #[test]
 fn serve_writes_names_served_classes_only() {
-    use super::serve_batched;
+    use super::serve_writes;
     use wasmkeep_server::apps::Writes;
-    let served = ["t", "rooms"];
+    let served = ["t", "rooms", "counter"];
     let given = vec![
         ("rooms".to_owned(), Writes::Batched),
         ("t".to_owned(), Writes::Strict),
+        ("counter".to_owned(), Writes::Batched),
+        ("counter".to_owned(), Writes::PeerHeld),
     ];
-    let batched = serve_batched(&given, &served, false).unwrap();
+    let (batched, peer_held) = serve_writes(&given, &served, false).unwrap();
     assert_eq!(
         batched.into_iter().collect::<Vec<_>>(),
         vec!["rooms".to_owned()]
     );
-    assert!(serve_batched(&[("other".to_owned(), Writes::Batched)], &served, false).is_err());
-    assert!(serve_batched(&given, &served, true).is_err(), "with --app");
-    assert!(serve_batched(&[], &served, true).unwrap().is_empty());
+    assert_eq!(
+        peer_held.into_iter().collect::<Vec<_>>(),
+        vec!["counter".to_owned()],
+        "the last mode given wins"
+    );
+    assert!(serve_writes(&[("other".to_owned(), Writes::Batched)], &served, false).is_err());
+    assert!(serve_writes(&given, &served, true).is_err(), "with --app");
+    let (batched, peer_held) = serve_writes(&[], &served, true).unwrap();
+    assert!(batched.is_empty() && peer_held.is_empty());
 }
 
 // An operation handle must be accepted without selecting a new operation.

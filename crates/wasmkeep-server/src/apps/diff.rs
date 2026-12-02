@@ -83,6 +83,7 @@ impl Diff {
             requires: BTreeMap::new(),
             expire: BTreeMap::new(),
             batched: std::collections::BTreeSet::new(),
+            peer_held: std::collections::BTreeSet::new(),
             placing: Default::default(),
             limits: Default::default(),
         };
@@ -205,13 +206,15 @@ impl Diff {
             let mode = |m: &Manifest| {
                 if m.batched.contains(class) {
                     Writes::Batched
+                } else if m.peer_held.contains(class) {
+                    Writes::PeerHeld
                 } else {
                     Writes::Strict
                 }
             };
             let (wb, wa) = (mode(bm), mode(am));
             if class != FRONT
-                && (wb != wa || (wa == Writes::Batched && !bm.classes.contains_key(class)))
+                && (wb != wa || (wa != Writes::Strict && !bm.classes.contains_key(class)))
             {
                 diff.writes.push(if bm.classes.contains_key(class) {
                     format!("{class}: {} -> {}", wb.as_str(), wa.as_str())

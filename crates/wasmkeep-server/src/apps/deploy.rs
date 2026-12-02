@@ -422,14 +422,20 @@ impl AppRef {
         // How plain writes reach the bucket (ADR 0034): kept for the
         // classes still there unless the whole set is given, with the
         // changes applied. `strict` is the absence of a mode.
-        let mut batched: std::collections::BTreeSet<String> = match (keep_requires, &base) {
-            (true, Some((_, m, _))) => m
-                .batched
-                .iter()
-                .filter(|c| table.contains_key(*c))
-                .cloned()
-                .collect(),
-            _ => std::collections::BTreeSet::new(),
+        let kept_modes =
+            |set: &std::collections::BTreeSet<String>| -> std::collections::BTreeSet<String> {
+                if keep_requires {
+                    set.iter()
+                        .filter(|c| table.contains_key(*c))
+                        .cloned()
+                        .collect()
+                } else {
+                    std::collections::BTreeSet::new()
+                }
+            };
+        let (mut batched, mut peer_held) = match &base {
+            Some((_, m, _)) => (kept_modes(&m.batched), kept_modes(&m.peer_held)),
+            None => Default::default(),
         };
         for (class, writes) in changes.writes {
             if !table.contains_key(&class) {
@@ -438,12 +444,15 @@ impl AppRef {
                     "a mode of writes for a class this version does not have".into(),
                 ));
             }
+            batched.remove(&class);
+            peer_held.remove(&class);
             match writes {
-                Writes::Strict => {
-                    batched.remove(&class);
-                }
+                Writes::Strict => {}
                 Writes::Batched => {
                     batched.insert(class);
+                }
+                Writes::PeerHeld => {
+                    peer_held.insert(class);
                 }
             }
         }
@@ -487,6 +496,7 @@ impl AppRef {
             requires,
             expire,
             batched,
+            peer_held,
             placing,
             limits: changes.limits.clone().unwrap_or_else(|| {
                 base.as_ref()

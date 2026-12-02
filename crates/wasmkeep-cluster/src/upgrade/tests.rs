@@ -46,6 +46,87 @@ fn this_build_has_a_minor_version() {
     );
 }
 
+/// ADR 0046: a version with a `peer-held` class (manifest 9) is refused
+/// beside a live node without `witness` (named, whatever the floor), then
+/// below the floor, then on an app that writes version 1 records, each
+/// naming what to do; accepted once all three hold.
+#[test]
+fn a_peer_held_deploy_names_what_blocks_it() {
+    use crate::app_format::AppFormat;
+    let nine = manifest_format(9).unwrap();
+    assert_eq!(nine.since, PEER_HELD_SINCE);
+    assert_eq!(nine.since, v(0, 12));
+    let every = "take front ends flush rate_limits assets apart recorded-head";
+    let new = node("new", "0.12.0", "live", &format!("{every} witness"));
+    let old = node("old", "0.11.0", "live", every);
+    let quiet = node("quiet", "0.12.0", "live", every);
+    let rh = Ok(AppFormat::RecordedHead);
+    // Beside a 0.11 node: named before the floor, which cannot be 0.12.
+    let e = peer_held(Ok(Some(v(0, 11))), [&new, &old], rh.clone()).unwrap_err();
+    assert_eq!(
+        e,
+        PeerHeldBlocked::Nodes {
+            older: vec!["old (0.11.0)".into()],
+            quiet: vec![],
+        }
+    );
+    let text = e.to_string();
+    assert!(
+        text.contains("old (0.11.0)") && text.contains("Upgrade each to 0.12"),
+        "{text}"
+    );
+    // A node of this version without the word: no cluster listener, or
+    // the word withheld.
+    let e = peer_held(Ok(Some(v(0, 12))), [&new, &quiet], rh.clone()).unwrap_err();
+    let text = e.to_string();
+    assert!(
+        text.contains("quiet (0.12.0)")
+            && text.contains("cluster listener")
+            && text.contains("--no-witness"),
+        "{text}"
+    );
+    // Every node new, not finalized: the floor and the finalize.
+    for floor in [None, Some(v(0, 11))] {
+        let e = peer_held(Ok(floor), [&new], rh.clone()).unwrap_err();
+        assert!(
+            matches!(e, PeerHeldBlocked::Floor { needs, .. } if needs == v(0, 12)),
+            "{e}"
+        );
+        assert!(e.to_string().contains("cluster upgrade finalize"), "{e}");
+    }
+    // Finalized, version 1 records: `app format --enable`.
+    let e = peer_held(Ok(Some(v(0, 12))), [&new], Ok(AppFormat::Version1)).unwrap_err();
+    assert_eq!(e, PeerHeldBlocked::Version1);
+    assert!(
+        e.to_string().contains("wasmkeep app format --enable"),
+        "{e}"
+    );
+    let e = peer_held(
+        Ok(Some(v(0, 12))),
+        [&new],
+        Err(crate::app_format::Unknown { len: 3 }),
+    )
+    .unwrap_err();
+    assert_eq!(e, PeerHeldBlocked::FormatUnreadable { len: 3 });
+    // The rest of the gate: another word of manifest 9.
+    let apartless = node(
+        "apartless",
+        "0.12.0",
+        "live",
+        "take front ends flush rate_limits assets recorded-head witness",
+    );
+    assert!(matches!(
+        peer_held(Ok(Some(v(0, 12))), [&new, &apartless], rh.clone()),
+        Err(PeerHeldBlocked::Gate(Blocked::Nodes { word: "apart", .. }))
+    ));
+    assert!(matches!(
+        peer_held(Err(Unknown { len: 1 }), [&new], rh.clone()),
+        Err(PeerHeldBlocked::Gate(Blocked::FloorUnreadable { len: 1 }))
+    ));
+    assert_eq!(peer_held(Ok(Some(v(0, 12))), [&new], rh.clone()), Ok(()));
+    assert_eq!(peer_held(Ok(Some(v(0, 13))), [&new], rh), Ok(()));
+}
+
 /// ADR 0043, section 5: a node of N beside N-2, N-1, N, N+1 and N+2,
 /// another major version, and a version line that does not parse. Run for
 /// this build's version and for others, so the next version bump keeps it.
@@ -1583,8 +1664,8 @@ fn every_format_constant_has_a_row_in_the_gate_table() {
         "format constants with no row in wasmkeep_cluster::upgrade::FORMATS (ADR 0043, \
          section 2): {missing:#?}"
     );
-    // The manifest's writer formats its number: 1 to 8 are its decoder's.
-    for number in 1..=8 {
+    // The manifest's writer formats its number: 1 to 9 are its decoder's.
+    for number in 1..=9 {
         assert!(seen.contains(&format!("wasmkeep-manifest {number}")));
     }
     for row in FORMATS {

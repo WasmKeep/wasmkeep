@@ -13,7 +13,7 @@ use wasmkeep_server::{ActorConfig, ActorService, App, ClusterConfig, HttpCompone
 use crate::node_file::NodeFile;
 use crate::{
     ClusterPlaintext, DEPLOY_CHECK_EVERY, ServeArgs, check_layout, egress_policy, front_requests,
-    load_env, load_front_env, open_bucket, require_rooted, serve_app_rules, serve_batched,
+    load_env, load_front_env, open_bucket, require_rooted, serve_app_rules, serve_writes,
     stop_signal,
 };
 
@@ -263,6 +263,7 @@ async fn start_runtime(
     config.config = deployed.config;
     config.requires = deployed.requires;
     config.batched = deployed.batched;
+    config.peer_held = deployed.peer_held;
     config.placing = deployed.placing;
     config.limits = deployed.limits;
     config.assets = deployed.assets;
@@ -334,7 +335,7 @@ async fn start_runtime(
     .context("compiling the deployed classes")??;
     let served: Vec<&str> = classes.iter().map(|(c, _, _)| c.as_str()).collect();
     config.env = load_env(&args.env, &served, false)?;
-    serve_batched(&args.writes, &served, true)?;
+    serve_writes(&args.writes, &served, true)?;
     config.access = serve_app_rules(
         &args.access,
         &served,
@@ -381,6 +382,7 @@ async fn start_runtime(
     cluster.reads_secrets = !args.no_secrets;
     cluster.placement = !args.no_placement;
     cluster.rebalance = !args.no_rebalance;
+    cluster.withhold_witness = args.no_witness;
     cluster.app = format!("{tenant}/{name}");
     cluster.cluster_tls = args
         .cluster_advertise

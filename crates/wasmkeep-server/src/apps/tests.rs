@@ -16,6 +16,7 @@ fn two_classes() -> Manifest {
         requires: BTreeMap::new(),
         expire: BTreeMap::new(),
         batched: std::collections::BTreeSet::new(),
+        peer_held: std::collections::BTreeSet::new(),
         placing: Default::default(),
         limits: Default::default(),
     }
@@ -199,6 +200,7 @@ fn version_debug_shows_no_value() {
         requires: BTreeMap::new(),
         expire: BTreeMap::new(),
         batched: std::collections::BTreeSet::new(),
+        peer_held: std::collections::BTreeSet::new(),
         placing: Default::default(),
         limits: Default::default(),
         front: None,
@@ -618,15 +620,150 @@ async fn rate_limits_require_capable_readers() {
 
 #[test]
 fn modes_of_writes_parse_and_print() {
-    for w in [Writes::Strict, Writes::Batched] {
+    for w in [Writes::Strict, Writes::Batched, Writes::PeerHeld] {
         assert_eq!(Writes::parse(w.as_str()), Ok(w));
     }
+    assert_eq!(Writes::PeerHeld.as_str(), "peer-held");
     assert_eq!(Writes::default(), Writes::Strict);
     assert!(
         Writes::parse("gated")
             .unwrap_err()
-            .contains("strict, batched")
+            .contains("strict, batched, peer-held")
     );
+}
+
+/// ADR 0046: a `peer-held` class makes format 9 and reads back; without
+/// one the version keeps its format, bytes and id, whatever else it has.
+#[test]
+fn a_peer_held_class_makes_format_9_and_reads_back() {
+    let mut m = two_classes();
+    let before = (m.format(), m.version_id());
+    m.peer_held.insert("counter".into());
+    assert_eq!(m.format_number(), 9);
+    let text = m.format();
+    assert!(text.starts_with("wasmkeep-manifest 9\n"), "{text}");
+    assert!(text.ends_with("writes counter peer-held\n"), "{text}");
+    assert_ne!(m.version_id(), before.1);
+    assert_eq!(Manifest::parse(&text), Some(m.clone()));
+    // Beside every line formats 2 to 8 carry.
+    m.batched.insert("chat".into());
+    m.expire.insert("chat".into(), 7 * 86_400);
+    m.placing.apart.insert("chat".into(), "counter".into());
+    let text = m.format();
+    assert!(text.starts_with("wasmkeep-manifest 9\n"), "{text}");
+    assert_eq!(Manifest::parse(&text), Some(m.clone()));
+    let mut m = two_classes();
+    m.peer_held.insert("counter".into());
+    m.peer_held.clear();
+    assert_eq!((m.format(), m.version_id()), before);
+    // A version 8 manifest keeps its number and id.
+    let mut eight = two_classes();
+    eight.placing.spread.insert("chat".into(), true);
+    assert_eq!(eight.format_number(), 8);
+}
+
+#[test]
+fn peer_held_lines_are_refused_where_they_do_not_belong() {
+    let ok = "wasmkeep-manifest 9\nclass chat 11\nwrites chat peer-held\n";
+    assert!(Manifest::parse(ok).is_some());
+    for bad in [
+        // Below format 9.
+        "wasmkeep-manifest 8\nclass chat 11\nspread chat on\nwrites chat peer-held\n",
+        "wasmkeep-manifest 5\nclass chat 11\nwrites chat peer-held\n",
+        // Format 9 says it for a `peer-held` class.
+        "wasmkeep-manifest 9\nclass chat 11\n",
+        "wasmkeep-manifest 9\nclass chat 11\nwrites chat batched\n",
+        // Twice, both modes, an unknown class.
+        "wasmkeep-manifest 9\nclass chat 11\nwrites chat peer-held\nwrites chat peer-held\n",
+        "wasmkeep-manifest 9\nclass chat 11\nwrites chat peer-held\nwrites chat batched\n",
+        "wasmkeep-manifest 9\nclass chat 11\nwrites other peer-held\n",
+        "wasmkeep-manifest 10\nclass chat 11\nwrites chat peer-held\n",
+    ] {
+        assert_eq!(Manifest::parse(bad), None, "{bad}");
+    }
+}
+
+/// ADR 0046: a deploy of a `peer-held` class is refused beside a live
+/// node without `witness` (named, a 0.11 node and a 0.12 node that does
+/// not announce it alike), then below the floor at 0.12, then on an app
+/// that writes version 1 ownership records, each naming what to do; it
+/// is accepted once all three hold. The writer is a `wasmkeep` of 0.12.
+#[tokio::test]
+async fn format_9_names_the_node_the_floor_and_the_format() {
+    use wasmkeep_cluster::app_format::floor::{self, Minor};
+    let twelve = Minor {
+        major: 0,
+        minor: 12,
+    };
+    let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let app = AppRef::new(Arc::clone(&store), "", "default", "shop").as_version(twelve);
+    let mut m = two_classes();
+    m.peer_held.insert("counter".into());
+    let every = "take front handoff ends flush rate_limits assets blobs apart recorded-head";
+    let with = format!("{every} witness");
+    let set_floor = async |at: Minor| {
+        store
+            .put(
+                &"formats/default/shop/floor".into(),
+                floor::encode(at).into(),
+            )
+            .await
+            .unwrap();
+    };
+    set_floor(Minor {
+        major: 0,
+        minor: 11,
+    })
+    .await;
+    heartbeat_of(&store, "n", "0.12.0", &with).await;
+    // Beside a node of 0.11: named, though the floor blocks too.
+    heartbeat_of(&store, "old", "0.11.0", every).await;
+    let e = app.check_readers(&m).await.unwrap_err().to_string();
+    assert!(
+        e.contains("old (0.11.0)") && e.contains("Upgrade each to 0.12") && e.contains("witness"),
+        "{e}"
+    );
+    // A node of 0.12 without the word.
+    heartbeat_of(&store, "old", "0.12.0", every).await;
+    let e = app.check_readers(&m).await.unwrap_err().to_string();
+    assert!(
+        e.contains("old (0.12.0)") && e.contains("cluster listener") && e.contains("--no-witness"),
+        "{e}"
+    );
+    // Every node new: the floor and the finalize.
+    heartbeat_of(&store, "old", "0.12.0", &with).await;
+    let e = app.check_readers(&m).await.unwrap_err().to_string();
+    assert!(
+        e.contains("upgrade floor at 0.12, and it is 0.11")
+            && e.contains("cluster upgrade finalize"),
+        "{e}"
+    );
+    // Finalized, version 1 records: `app format --enable`.
+    set_floor(twelve).await;
+    let e = app.check_readers(&m).await.unwrap_err().to_string();
+    assert!(e.contains("wasmkeep app format --enable"), "{e}");
+    // Unreadable setting: refused.
+    store
+        .put(
+            &"formats/default/shop/recorded-head".into(),
+            b"junk".to_vec().into(),
+        )
+        .await
+        .unwrap();
+    let e = app.check_readers(&m).await.unwrap_err().to_string();
+    assert!(e.contains("unreadable"), "{e}");
+    store
+        .put(
+            &"formats/default/shop/recorded-head".into(),
+            wasmkeep_cluster::app_format::ENABLED_BODY.to_vec().into(),
+        )
+        .await
+        .unwrap();
+    app.check_readers(&m).await.unwrap();
+    // Without the line the version is not format 9: the wordless node
+    // reads it as before.
+    heartbeat_of(&store, "old", "0.12.0", every).await;
+    app.check_readers(&two_classes()).await.unwrap();
 }
 
 #[test]
@@ -713,6 +850,7 @@ fn a_front_makes_format_3_and_a_new_version() {
         requires: BTreeMap::new(),
         expire: BTreeMap::new(),
         batched: std::collections::BTreeSet::new(),
+        peer_held: std::collections::BTreeSet::new(),
         placing: Default::default(),
         limits: Default::default(),
     };

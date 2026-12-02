@@ -927,9 +927,11 @@ impl ActorState {
 
     /// A deploy changed the class's mode of writes: the hold switches at a
     /// `Flushed` barrier (ADR 0034, section 1). Strict to batched needs no
-    /// flush. Batched to strict flushes with one upload budget as its
-    /// deadline; past it the hold stays batched and tries again at the
-    /// next event; on a failure it is given up.
+    /// flush, nor does strict to `peer-held` or back (ADR 0046): the hold
+    /// keeps the level it acquired with, so the new mode's level starts at
+    /// the next hold. Batched to strict or `peer-held` flushes with one
+    /// upload budget as its deadline; past it the hold stays batched and
+    /// tries again at the next event; on a failure it is given up.
     pub(super) async fn switch_writes(&mut self) -> Result<(), String> {
         let want = self.class.writes;
         let Some(held) = self.held.as_mut() else {
@@ -940,7 +942,7 @@ impl ActorState {
         if held.writes() == want || held.peer_held() {
             return Ok(());
         }
-        if want == crate::apps::Writes::Batched {
+        if want == crate::apps::Writes::Batched || held.writes() != crate::apps::Writes::Batched {
             held.switch_writes(want, Barrier::Flushed);
             tracing::info!(app = %crate::logging::named(&self.app_name), actor = %crate::logging::actor(&self.address), writes = want.as_str(), "the hold now runs the class's new mode of writes");
             return Ok(());

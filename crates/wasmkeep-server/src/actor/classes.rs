@@ -155,14 +155,17 @@ pub(super) fn build_class(
     })
 }
 
-/// A class's mode of writes (ADR 0034, section 1): batched if the version
-/// says so, else strict.
+/// A class's mode of writes (ADR 0034, section 1): batched or
+/// `peer-held` (ADR 0046) if the version says so, else strict.
 pub(super) fn writes_of(
     batched: &std::collections::BTreeSet<String>,
+    peer_held: &std::collections::BTreeSet<String>,
     class: &str,
 ) -> crate::apps::Writes {
     if batched.contains(class) {
         crate::apps::Writes::Batched
+    } else if peer_held.contains(class) {
+        crate::apps::Writes::PeerHeld
     } else {
         crate::apps::Writes::Strict
     }
@@ -251,14 +254,17 @@ fn merge_values(
 
 #[cfg(test)]
 mod tests {
-    /// A class named batched runs batched (ADR 0034, section 15); never one
-    /// not named.
+    /// A class named batched runs batched (ADR 0034, section 15), one named
+    /// `peer-held` acknowledges on a witness (ADR 0046); never one not
+    /// named.
     #[test]
     fn only_a_named_class_runs_batched() {
         use crate::apps::Writes;
         let named: std::collections::BTreeSet<String> = ["rooms".to_owned()].into();
-        assert_eq!(super::writes_of(&named, "rooms"), Writes::Batched);
-        assert_eq!(super::writes_of(&named, "other"), Writes::Strict);
+        let held: std::collections::BTreeSet<String> = ["counter".to_owned()].into();
+        assert_eq!(super::writes_of(&named, &held, "rooms"), Writes::Batched);
+        assert_eq!(super::writes_of(&named, &held, "counter"), Writes::PeerHeld);
+        assert_eq!(super::writes_of(&named, &held, "other"), Writes::Strict);
     }
 
     /// A class's unset required values: how to set them, and how to stop

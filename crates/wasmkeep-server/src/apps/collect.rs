@@ -205,6 +205,7 @@ mod tests {
                 requires: BTreeMap::new(),
                 expire: BTreeMap::new(),
                 batched: std::collections::BTreeSet::new(),
+                peer_held: std::collections::BTreeSet::new(),
                 placing: Default::default(),
                 limits: Default::default(),
             };
@@ -363,6 +364,7 @@ mod tests {
             requires: BTreeMap::new(),
             expire: BTreeMap::new(),
             batched: std::collections::BTreeSet::new(),
+            peer_held: std::collections::BTreeSet::new(),
             placing: Default::default(),
             limits: Default::default(),
         };

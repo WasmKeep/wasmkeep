@@ -137,8 +137,9 @@ pub struct NodeInfo {
     /// It reads ownership records of version 3 and answers the witness
     /// calls (heartbeat line 11, `witness`, ADR 0046): a record that names
     /// a witness or carries a tail is written only while every live node
-    /// of the app announces it. Read, but announced by no node of this
-    /// version yet.
+    /// of the app announces it, and so is a version with a `peer-held`
+    /// class (manifest format 9). Announced by every node of 0.12 or later
+    /// with a cluster listener, unless its configuration withholds it.
     pub can_witness: bool,
     /// Durable store identity, independent of the capability gate.
     pub witness_store: Option<crate::witness::StoreId>,
@@ -770,7 +771,8 @@ impl<D: Directory, C: Clock> Membership<D, C> {
         self.witness.load(std::sync::atomic::Ordering::Acquire)
     }
 
-    /// Enable the capability only when the complete held-write feature is ready.
+    /// Announce `witness` or not (ADR 0046): the server announces it with a
+    /// cluster listener unless its configuration withholds it.
     pub fn set_witness_enabled(&self, enabled: bool) {
         self.witness
             .store(enabled, std::sync::atomic::Ordering::Release);

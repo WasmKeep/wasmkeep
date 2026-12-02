@@ -96,8 +96,14 @@ async fn fixture_with(switch: bool) -> Fixture {
             let (storage, cluster) = (factory_storage.clone(), Arc::clone(&factory_cluster));
             async move {
                 let mut s = state(address, residency, storage, cluster);
+                // The level is used only by a class marked `peer-held`.
+                let writes = if switch {
+                    crate::apps::Writes::PeerHeld
+                } else {
+                    crate::apps::Writes::Strict
+                };
                 s.class = Arc::new(ActorClass {
-                    writes: crate::apps::Writes::Strict,
+                    writes,
                     ..(*s.class).clone()
                 });
                 s.peer_level = switch.then(level);
@@ -140,7 +146,7 @@ async fn restored(s: &mut ActorState, bucket: Arc<PutFaults>) {
     );
     replica.use_store(bucket as Arc<dyn ObjectStore>);
     assert!(replica.start_peer_held(level()));
-    let mut held = Held::new(hold, crate::apps::Writes::Strict);
+    let mut held = Held::new(hold, crate::apps::Writes::PeerHeld);
     held.restored(Arc::new(tokio::sync::Mutex::new(replica)), true);
     s.held = Some(held);
     s.db = Some(db);

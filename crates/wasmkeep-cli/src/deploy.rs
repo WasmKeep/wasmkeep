@@ -131,8 +131,11 @@ pub(super) struct DeployArgs {
     pub(super) expire_after_idle: Vec<(String, Option<u64>)>,
 
     /// How a class's plain writes reach the bucket, as CLASS=MODE: `strict`
-    /// (each event's writes before the next event, the default) or
-    /// `batched` (several events to a segment, ADR 0034). Part of the version; classes not named keep
+    /// (each event's writes before the next event, the default), `batched`
+    /// (several events to a segment, ADR 0034) or `peer-held` (a write is
+    /// acknowledged once another node holds it, ADR 0046; needs the app's
+    /// upgrade floor at 0.12, every live node announcing `witness` and the
+    /// recorded-head format). Part of the version; classes not named keep
     /// theirs. Repeatable.
     #[arg(long = "writes", value_name = "CLASS=MODE", value_parser = parse_writes)]
     pub(super) writes: Vec<(String, wasmkeep_server::apps::Writes)>,

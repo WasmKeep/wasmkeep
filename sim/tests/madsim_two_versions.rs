@@ -20,12 +20,23 @@
 //! resolves it with the real `takeover::resolve` over witness bodies, or
 //! waits (and releases keeping it) while that node is down or refuses.
 //!
+//! The class uses the level only once a version marks it `peer-held`: the
+//! schedule deploys one (manifest format 9) through the real
+//! `upgrade::peer_held`, which refuses it beside a live node without
+//! `witness`, below the floor and on an app that writes version 1 records,
+//! and sometimes deploys the class back to strict. A node may still run
+//! the version before for a while (it follows the app's deploys).
+//!
 //! Invariants: a `0.11` node never meets a version 3 record while it can
 //! serve; no version 3 record is written while the gate is closed; a node
 //! whose gate is closed never rewrites a version 3 record without its
-//! pointer; no acknowledged write is missing from a served state. Mutation
-//! that must fail: a `0.12` node that opens its `Owners` without asking the
-//! gate, and one that sends a witness body without it.
+//! pointer; no manifest 9 is written while the floor is below `0.12` or a
+//! live node lacks the word, and none is current beside a live `0.11` node;
+//! no tenure names a witness unless its node runs a version that marks the
+//! class `peer-held`; no acknowledged write is missing from a served state.
+//! Mutations that must fail: a `0.12` node that opens its `Owners` without
+//! asking the gate, one that sends a witness body without it, and a deploy
+//! that writes manifest 9 without asking `upgrade::peer_held`.
 #![cfg(madsim)]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -186,6 +197,9 @@ enum Broken {
     CallGateIgnored,
     /// `Owners` trusts the gate as last read however long ago it was read.
     StaleGate,
+    /// A deploy of a `peer-held` class written without asking
+    /// `upgrade::peer_held`.
+    DeployGateIgnored,
 }
 
 struct Slot {
@@ -249,10 +263,12 @@ impl Slot {
         format!("{}-{}", self.id, self.instance)
     }
     fn words(&self) -> &'static str {
+        // The words a deploy of manifest 9 needs besides `witness`: every
+        // node of 0.11 announces them.
         if self.version >= NEW && !self.withheld {
-            "take front recorded-head genfloor witness"
+            "take front ends flush rate_limits assets apart recorded-head genfloor witness"
         } else {
-            "take front recorded-head genfloor"
+            "take front ends flush rate_limits assets apart recorded-head genfloor"
         }
     }
     fn info(&self, now: u64) -> NodeInfo {
@@ -283,6 +299,9 @@ struct Outcome {
     resolved: usize,
     waits: usize,
     acknowledged: usize,
+    deploys: usize,
+    deploys_refused: usize,
+    rollbacks: usize,
 }
 
 struct World {
@@ -299,6 +318,11 @@ struct World {
     acknowledged: BTreeSet<(u64, u64)>,
     /// Since when the gate has been closed (madsim clock), if it is.
     closed_since: Option<u64>,
+    /// The current version marks the class `peer-held` (manifest 9).
+    peer_held: bool,
+    /// A version that marked it has been current: a node that has not
+    /// followed a deploy back to strict may still run it.
+    ever_peer_held: bool,
 }
 
 /// The actor's name on a witness.
@@ -558,6 +582,11 @@ impl World {
     /// While a version 3 record exists, no node that cannot read it is
     /// live.
     fn check(&mut self) {
+        if self.peer_held && self.slots.iter().any(|s| s.live && s.version == OLD) {
+            self.out
+                .violation
+                .get_or_insert("manifest 9 current beside a live 0.11 node");
+        }
         let Some(body) = self.mem.body() else {
             return;
         };
@@ -625,6 +654,42 @@ impl World {
         self.track_gate();
     }
 
+    /// A deploy of the class as `peer-held` (manifest 9), through the real
+    /// refusal, on the app's recorded-head format: the invariant is stated
+    /// at the write, since a node that starts later with its word withheld
+    /// is legitimate (its gate closes, and the class acknowledges at the
+    /// bucket).
+    fn deploy_peer_held(&mut self) {
+        let live = self.live_infos(None);
+        let allowed = upgrade::peer_held(
+            Ok(self.floor),
+            live.iter(),
+            Ok(wasmkeep_cluster::app_format::AppFormat::RecordedHead),
+        )
+        .is_ok();
+        if !(allowed || self.broken == Broken::DeployGateIgnored) {
+            self.out.deploys_refused += 1;
+            return;
+        }
+        let wordless = live.iter().any(|n| !n.can_witness);
+        if floor::in_force(self.floor) < NEW || wordless {
+            self.out.violation.get_or_insert(
+                "manifest 9 written while the floor is below 0.12 or a live node lacks the word",
+            );
+        }
+        self.peer_held = true;
+        self.ever_peer_held = true;
+        self.out.deploys += 1;
+    }
+
+    /// The class deployed back to strict (any manifest reads it).
+    fn deploy_strict(&mut self) {
+        if self.peer_held {
+            self.peer_held = false;
+            self.out.rollbacks += 1;
+        }
+    }
+
     fn finalize(&mut self) {
         let now = SimClock.now_ms();
         let nodes: Vec<NodeInfo> = self.slots.iter().map(|s| s.info(now)).collect();
@@ -652,8 +717,19 @@ impl World {
         }
         // A class that uses the level reads the gate (at most every
         // TTL, as the node caches it); a strict one reads nothing more
-        // and uses the gate as last read.
-        let peer_class = rng.chance(60);
+        // and uses the gate as last read. The class uses it only on a node
+        // that runs a version marking it `peer-held`: most nodes follow a
+        // deploy at once, one may still run the version before.
+        let peer_class = if self.peer_held {
+            rng.chance(85)
+        } else {
+            self.ever_peer_held && rng.chance(15)
+        };
+        if peer_class && !self.ever_peer_held {
+            self.out
+                .violation
+                .get_or_insert("a class used the level with no peer-held version ever current");
+        }
         if version != OLD && peer_class {
             self.read_gate(i, false);
         }
@@ -909,6 +985,8 @@ fn simulate(seed: u64, broken: Broken) -> Outcome {
             chain: Vec::new(),
             acknowledged: BTreeSet::new(),
             closed_since: None,
+            peer_held: false,
+            ever_peer_held: false,
         };
         for s in &w.slots {
             mem.lease(s.id, &s.instance_name());
@@ -971,7 +1049,19 @@ fn simulate(seed: u64, broken: Broken) -> Outcome {
                         }
                     }
                 }
-                8 => w.finalize(),
+                // The finalize, or a deploy of the class: as `peer-held`
+                // (refused until the gate is open), or back to strict.
+                8 => match rng.below(4) {
+                    0 | 1 => w.finalize(),
+                    2 => w.deploy_peer_held(),
+                    _ => {
+                        if rng.chance(30) {
+                            w.deploy_strict();
+                        } else {
+                            w.deploy_peer_held();
+                        }
+                    }
+                },
                 // A crash and a restart on the same version; a node of
                 // 0.12 may come back with its word withheld (or given).
                 _ => {
@@ -997,7 +1087,20 @@ fn simulate(seed: u64, broken: Broken) -> Outcome {
                 assert!(w.start(i, NEW, false), "rolled up");
             }
         }
+        // Before the finalize, with every node new: refused on the floor.
+        if floor::in_force(w.floor) < NEW && !w.peer_held {
+            let refused = w.out.deploys_refused;
+            w.deploy_peer_held();
+            if w.broken == Broken::None && w.out.deploys_refused == refused {
+                w.out
+                    .violation
+                    .get_or_insert("manifest 9 accepted before the finalize");
+            }
+        }
         w.finalize();
+        // The deploy of the class, now that the floor allows it: accepted
+        // unless a live node withholds its word.
+        w.deploy_peer_held();
         // The next minor still speaks witness 1 beside 0.12. It can join
         // only after all 0.11 nodes have gone, through the real skew check.
         if w.floor == Some(NEW) && rng.chance(50) {
@@ -1012,6 +1115,20 @@ fn simulate(seed: u64, broken: Broken) -> Outcome {
             ));
         }
         for _ in 0..6 {
+            let i = rng.below(3) as usize;
+            w.serve(i, &mut rng).await;
+            w.check();
+        }
+        // The class deployed back to strict, then `peer-held` again: a node
+        // that has not followed yet still uses the level for a while.
+        if rng.chance(35) {
+            w.deploy_strict();
+            for _ in 0..3 {
+                let i = rng.below(3) as usize;
+                w.serve(i, &mut rng).await;
+                w.check();
+            }
+            w.deploy_peer_held();
             let i = rng.below(3) as usize;
             w.serve(i, &mut rng).await;
             w.check();
@@ -1062,9 +1179,13 @@ fn an_old_node_never_meets_a_version_3_record() {
     let (mut old, mut new, mut v3, mut tails, mut refused, mut finalized) = (0, 0, 0, 0, 0, 0);
     let (mut returns, mut downgrades, mut calls, mut old_refusals) = (0, 0, 0, 0);
     let (mut resolved, mut waits, mut acknowledged) = (0, 0, 0);
+    let (mut deploys, mut deploys_refused, mut rollbacks) = (0, 0, 0);
     for seed in 0..count {
         let out = simulate(seed, Broken::None);
         assert!(out.violation.is_none(), "seed {seed}: {out:?}");
+        deploys += out.deploys;
+        deploys_refused += out.deploys_refused;
+        rollbacks += out.rollbacks;
         old += out.served_old;
         new += out.served_new;
         v3 += out.v3_written;
@@ -1083,6 +1204,10 @@ fn an_old_node_never_meets_a_version_3_record() {
     assert!(downgrades > 0 && refused > 0);
     assert!(calls > 0 && old_refusals == count as usize * 3);
     assert!(resolved > 0 && acknowledged > 0);
+    assert!(deploys > 0 && deploys_refused > 0 && rollbacks > 0);
+    eprintln!(
+        "peer-held deploys: {deploys} accepted, {deploys_refused} refused, {rollbacks} back to strict"
+    );
     eprintln!("witness calls: {calls}; old body reader refusals: {old_refusals}");
     eprintln!(
         "{acknowledged} writes acknowledged, none lost; {resolved} tails resolved, {waits} takeovers waited for a store"
@@ -1137,6 +1262,26 @@ fn a_stale_gate_read_is_caught() {
     assert!(caught > 0, "StaleGate was never caught");
     eprintln!(
         "StaleGate: caught in {caught} seeds, first {}",
+        first.unwrap()
+    );
+}
+
+/// A deploy that writes manifest 9 without asking `upgrade::peer_held`:
+/// beside a live 0.11 node, or below the floor.
+#[test]
+fn a_deploy_that_skips_the_gate_is_caught() {
+    let mut caught = 0;
+    let mut first = None;
+    for seed in 0..seeds() {
+        let out = simulate(seed, Broken::DeployGateIgnored);
+        if out.violation.is_some_and(|v| v.contains("manifest 9")) {
+            first.get_or_insert(seed);
+            caught += 1;
+        }
+    }
+    assert!(caught > 0, "DeployGateIgnored was never caught");
+    eprintln!(
+        "DeployGateIgnored: caught in {caught} seeds, first {}",
         first.unwrap()
     );
 }
