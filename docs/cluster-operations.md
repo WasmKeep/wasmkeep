@@ -427,6 +427,13 @@ release's upgrading page says which apply
   keeps its uncompacted history until it next writes and rests for a
   window ([history in the bucket](cluster.md#history-in-the-bucket)); nothing
   to run.
+- **Writes held by a peer.** From 0.12, after the finalize, a class may
+  be deployed with `writes = "peer-held"`
+  ([what saved means](what-saved-means.md#opt-in-to-writes-held-by-a-peer)).
+  Before the finalize, or while a node lacks the `witness` word, the
+  deploy is refused naming the floor or the node. Every node of 0.12 with
+  a cluster listener announces the word; check `cluster status` shows
+  each live node with it before such a deploy.
 
 ## Draining a node
 
@@ -688,12 +695,25 @@ may have held. A record held by a live node is left alone, and so is one
 that changed while it was read; run the command again. The actor's next
 event serves what the bucket holds. It cannot be undone.
 
+**The `witness` word.** Every node of 0.12 or later with a cluster
+listener announces `witness`, opens its witness store under
+`<data_dir>/witness/` and answers the witness calls on its cluster port.
+A node without a cluster listener never does: the calls arrive on that
+port only. `serve --no-witness`, or `[process] witness = false` in a
+node file ([node file](reference/node-file.md)), withholds it: for a test,
+or to get the bucket's acknowledgement back for every `peer-held` class of
+the app without a deploy. Withholding it on one live node is enough, since
+the gate needs every live node. Drain the node first if it was a witness:
+a store that is not opened answers no seal, so a takeover that needs it
+waits until the word is back.
+
 **A node without the `witness` word.** A record that names a witness or
 carries an earlier one is written only while every live node of the app
 announces `witness` (and `recorded-head`): an older node cannot read it,
 and an older format would drop the pointer. So a node that starts without
-the word (its preview switched off, or a binary from before it) closes
-that gate for the whole app. Actors whose records carry a pointer are then
+the word (withheld, without a cluster listener, or a binary from before
+it) closes that gate for the whole app: every tenure is strict, and a
+`peer-held` class acknowledges at the bucket. Actors whose records carry a pointer are then
 refused at acquisition (503, retried), and the releases that must keep
 one stay pending, on every node: by design, nothing is written that
 forgets writes a witness may hold. The way out is either to give that

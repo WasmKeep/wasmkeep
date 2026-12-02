@@ -74,7 +74,7 @@ least one class.
 | `config` | optional | a file of `NAME=value` lines, plain configuration (stored in the bucket in the clear: never secrets) |
 | `requires` | optional | names that must be set (by the configuration, the app's secrets or a node's `--env`) before the class or front runs |
 | `expire-after-idle` | classes only | how long an actor of the class may stay idle before it is deleted: a whole number and one unit, `s`, `m`, `h` or `d` (`"7d"`, `"36h"`), at least `"1h"`; none by default (actors are kept). In a cluster only ([idle expiry](cluster-operations.md#idle-expiry)) |
-| `writes` | classes only | how the class's plain writes reach the bucket: `"strict"` (the default, every release's behaviour: an event's writes are uploaded before the next event starts) or `"batched"` (uploaded behind the events, several to a segment, [ADR 0034](adr/0034-batched-plain-writes.md)). Every `wasmkeep` build deploys and runs `"batched"`; nodes of 0.4.2 and earlier cannot run it, and a deploy holds it back while a live node lacks `flush`. The same as `deploy --writes CLASS=MODE`. `"strict"` written or not makes the same version, byte for byte |
+| `writes` | classes only | how the class's plain writes reach the bucket: `"strict"` (the default, every release's behaviour: an event's writes are uploaded before the next event starts) or `"batched"` (uploaded behind the events, several to a segment, [ADR 0034](adr/0034-batched-plain-writes.md)) or `"peer-held"` (a durable write is acknowledged once a second node holds it, the bucket's upload right behind, [what saved means](what-saved-means.md#opt-in-to-writes-held-by-a-peer); needs 0.12, below). Every `wasmkeep` build deploys and runs `"batched"`; nodes of 0.4.2 and earlier cannot run it, and a deploy holds it back while a live node lacks `flush`. The same as `deploy --writes CLASS=MODE`. `"strict"` written or not makes the same version, byte for byte |
 | `apart-from` | classes only | another class of the file: an actor of this class and the actor of the same name in that class wake on different nodes when they can (`fan/lobby` and `feed/lobby`), as the classes named `room` and `pusher` do without it ([placement](designing-for-hot-actors.md#place-a-large-rooms-pusher-on-another-node)). One entry is enough for a pair, and a class is in one pair at most. `false`: kept apart from no class, which turns the default off for a class named `room` or `pusher`. Not on a class with `spread = true`, nor naming one. Needs every node on 0.9 (below) |
 | `spread` | classes only | `true`: an actor of this class that a call or an alarm wakes goes to the node chosen for its own name among the live nodes, as the class named `edge` does beside `room` and `pusher` without it. `false` turns that default off. Not `true` on a class that is kept apart from another: a class takes one of the two rules. Needs every node on 0.9 (below) |
 | `build` | optional | a command for the system shell (`sh -c`, `cmd.exe` on Windows), run in the file's directory before `component` is read |
@@ -303,6 +303,20 @@ without these keys deploys as before, in the format a node of 0.8
 reads, so an app that uses the class names `room`, `pusher` and `edge`
 needs neither. No flag sets them: a deploy with flags keeps what the
 version has.
+
+**`writes = "peer-held"` needs 0.12 on every node, with its word.** A
+class with it makes the version manifest format 9, which nodes of 0.11
+cannot read. The deploy is refused, saying what to do, while a live node
+of the app does not announce `witness` (a node of 0.11, or one of 0.12
+without a cluster listener or started with `--no-witness`: each is
+named), then until the app's upgrade to 0.12 is finalized (`wasmkeep
+cluster upgrade finalize`), then while the app writes ownership records
+of version 1 (`wasmkeep app format --enable`, which needs the app's nodes
+stopped). A rollback to such a version and a whole-app restore that
+carries one are checked the same way. `wasmkeep dev` runs one node, which
+has no witness: the class acknowledges at the bucket there. A deploy that
+moves a class from `peer-held` to another mode takes effect at each
+actor's next tenure.
 
 **With flags.** Beside a file, `--actor`, `--access`, `--config`,
 `--requires`, `--expire-after-idle`, `--front`, `--no-front`,

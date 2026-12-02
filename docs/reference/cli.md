@@ -208,7 +208,8 @@ Usage: `wasmkeep serve [OPTIONS] [COMPONENT]`
 | `--no-alarms` |  | Never fire an actor's alarms on this node: no delivery, no sweep of the cluster's alarm index. |
 | `--no-placement` |  | Never send a wake-up of an actor nobody holds to a lighter node, nor receive one (ADR 0041): this process's node ids keep every actor they wake and do not announce `place`. |
 | `--no-rebalance` |  | Never move a spread actor (a big room's edge) to its home node after a node rejoins (ADR 0040, section 14): it stays where it woke until it wakes again. |
-| `--writes <CLASS=MODE>` |  | How a class given with --actor writes, as CLASS=MODE: `strict` (the default) or `batched` (ADR 0034: plain writes are uploaded behind the events). |
+| `--no-witness` |  | Withhold the capability word `witness` (ADR 0046): this node holds no other node's writes, and while it is live the app's tenures name no witness, so a `peer-held` class acknowledges at the bucket as a strict one does, and a deploy of one ... |
+| `--writes <CLASS=MODE>` |  | How a class given with --actor writes, as CLASS=MODE: `strict` (the default), `batched` (ADR 0034: plain writes are uploaded behind the events) or `peer-held` (ADR 0046: a write is acknowledged once another node holds it, when the app's ... |
 | `--max-unsent-age <MS>` | `500` | How long a committed write of a batched class may wait unsent behind the segment in flight, in milliseconds, before its actor stops starting events (ADR 0034, section 3): 100 to 5000 |
 | `--front-cpu-budget-ms <MS>` | `50` | The front's CPU time per request, in milliseconds (apart from --cpu-budget-ms, the actors'). |
 | `--secrets-key <FILE>` |  | The app's secrets key (`wasmkeep secrets new-key`), with `--app`: secrets set with `wasmkeep secrets` reach `env.get`, over the deployed configuration and under `--env` (ADR 0016). |
@@ -268,7 +269,7 @@ Usage: `wasmkeep deploy [OPTIONS] --bucket <BUCKET>`
 | `--rollback` |  | Go back to the version deployed before the current one, with its access rules, configuration and front |
 | `--allow-reopen` |  | Let a rollback make a class more open (refused otherwise) |
 | `--expire-after-idle <CLASS=DURATION>` |  | How long a class's actors may stay idle before they are deleted, as CLASS=DURATION (`7d`, `36h`, `90m`; at least 1h) (ADR 0028): in a cluster, an actor with no event for that long, no pending alarm and no open WebSocket is deleted. |
-| `--writes <CLASS=MODE>` |  | How a class's plain writes reach the bucket, as CLASS=MODE: `strict` (each event's writes before the next event, the default) or `batched` (several events to a segment, ADR 0034). |
+| `--writes <CLASS=MODE>` |  | How a class's plain writes reach the bucket, as CLASS=MODE: `strict` (each event's writes before the next event, the default), `batched` (several events to a segment, ADR 0034) or `peer-held` (a write is acknowledged once another node ... |
 | `--recreate` |  | Deploy to an app deleted with `wasmkeep app delete`: its tombstone is removed first, only if nothing else of it is left in the bucket |
 | `--version-retention-secs <SECS>` | `3600` | Seconds an old version stays in the bucket before this command may delete it (ADR 0012). |
 
@@ -609,8 +610,6 @@ Usage: `wasmkeep secrets list [OPTIONS] --bucket <BUCKET> --app <APP> --key <KEY
 | `--bucket <BUCKET>` |  | Bucket shared by the cluster: s3://BUCKET[/PREFIX] (credentials from the AWS_* environment variables) |
 | `--app <APP>` |  | The app, as TENANT/APP |
 | `--key <KEYS>` |  | The secrets key file. |
-| `--force` |  | Change the secrets even while a live node of the app does not read them from the bucket (it would serve them as unset) |
-| `--nodes-have-new-key` |  | With two keys, the first seals: say every node already has it when it is not the key the current set is sealed with (a node without it answers 503 for the app) |
 
 #### `wasmkeep secrets rotate-key`
 

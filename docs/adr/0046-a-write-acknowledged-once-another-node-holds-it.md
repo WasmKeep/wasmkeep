@@ -1,6 +1,8 @@
 # 0046. A write acknowledged once another node holds it
 
-- Status: accepted (2026-11-30), not built. **Measured first, designed
+- Status: accepted (2026-11-30), built in `0.12` (the first build of
+  section 3, as the amendments of 2026-12-01 cut it): a class opts in with
+  `writes = "peer-held"`. **Measured first, designed
   second.** Measured on 2026-11-28 (section 2): both conditions are met,
   and the answer is to build in `0.12`. Section 1 was written before the
   run. Statements marked
@@ -534,8 +536,8 @@ tail w 0123456789abcdef0123456789abcdef 42
 
 A tenure whose hold names a witness (and carries no tail) acknowledges
 on it. The witness is named in the record at acquisition (below, "The
-takeover, as built"); no class can ask for it yet, so only a test switch
-starts this level.
+takeover, as built"); only a class the version marks `peer-held` asks
+for it ("The gate opened, as built").
 
 - Each segment is queued for the bucket and appended to the witness, in
   order. The hold's uploader sends the queue's oldest segment, one at a
@@ -704,6 +706,71 @@ the tail without saying so. It is left for a later change.
 its oldest segment, writes that waited at the backlog's bounds,
 takeovers that waited by reason, tails resolved by how, and segments
 uploaded from a store.
+
+## The gate opened, as built
+
+**The opt-in** is the class's mode of writes, as section 3.5 and the first
+amendment say: `writes = "peer-held"` in the project file, `deploy
+--writes CLASS=peer-held`, or `serve --writes CLASS=peer-held` for a class
+given with `--actor`. A version with such a class is `wasmkeep-manifest
+9`: manifest 8's lines and `writes <class> peer-held`, written only for a
+version that has one, so every other version keeps its format, bytes and
+id. A class has one mode: a manifest that names a class both `batched`
+and `peer-held`, or a format 9 without a `peer-held` line, does not
+decode. Its row is `Gate(["witness", "apart", "assets", "rate_limits",
+"flush", "ends", "front"])`, since `0.12`.
+
+A deploy, a rollback or a whole-app restore that writes such a version is
+refused, in this order, each refusal naming what to do:
+
+1. a live node of the app that does not announce `witness`: a node of
+   `0.11` (upgrade it or stop it), or one of `0.12` without a cluster
+   listener or with the word withheld (start it with a listener and
+   without `--no-witness`, or stop it). The nodes come first because,
+   beside a node of `0.11`, the floor is always below `0.12` and would
+   hide the node that blocks;
+2. the app's floor below `0.12`: `wasmkeep cluster upgrade finalize`;
+3. the app writing ownership records of version 1, since a record that
+   names a witness is version 3 and needs the recorded head: `wasmkeep app
+   format --enable`;
+4. the rest of the row's gate.
+
+The rule is `wasmkeep_cluster::upgrade::peer_held`, which the deploy path
+and the two-versions simulation both call.
+
+**The level** is used only by a class the version marks `peer-held`; a
+strict class is strict, as before the build. A deploy that changes a
+class's mode takes effect at the actor's next tenure: a hold keeps the
+level it acquired with, and a hold moving between strict and `peer-held`
+switches its mode without a flush (batched to either flushes first, as
+batched to strict always has).
+
+**The word.** Every node of `0.12` with a cluster listener announces
+`witness`, opens its store under `<data_dir>/witness/` and answers the
+witness calls. A node without a listener never does: the calls arrive on
+the cluster port only, so it could not answer a seal. `serve
+--no-witness`, or `[process] witness = false` in a node file, withholds
+the word for a test or for an operator who wants the bucket's
+acknowledgement back without a deploy: while that node is live, the app's
+gate of `wasmkeep-owner 3` is closed, every tenure is strict, and a deploy
+of a `peer-held` class is refused naming it. A node that withholds the
+word does not open its store, so a takeover that needs its seal waits
+until the word is back: drain such a node before withholding it.
+
+**What a `0.11` node sees.** Nothing new. Before the finalize no tenure
+names a witness (the gate needs the floor at `0.12`), and no deploy of
+manifest 9 is accepted while one is live; after it, the floor stops a
+`0.11` binary before it reads a record or a manifest.
+
+**Tested.** `madsim_two_versions` deploys the class in its schedule,
+refused or accepted through the real rule, and sometimes back to strict,
+with a node that may still run the version before; a deploy that skips
+the rule is a mutation it catches. A cluster test over TLS deploys a
+`peer-held` class on an app finalized at `0.11`: refused naming the floor,
+accepted after the finalize, followed by the three nodes, and the owner
+killed under writes loses none. `scripts/mixed-version.sh` checks the
+refusals beside a `0.11` node and before the finalize, the deploy after
+it, and the returning `0.11` node stopping on the floor.
 
 ## Not settled
 
