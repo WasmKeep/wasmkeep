@@ -271,7 +271,8 @@ deploy, and Prometheus and Grafana on the same cluster;
 - Examples: [counter](examples/counter), [chat room](examples/chat-room) (WebSockets),
   [rate limiter](examples/rate-limiter) (alarms), [AI agent](examples/agent) (a model over
   HTTP, a reminder tool on an alarm), [jobs](examples/jobs) (the SDK's
-  [key-value and queue](docs/kv-and-queues.md) patterns, with its clients in every SDK), and
+  [key-value and queue](docs/kv-and-queues.md) patterns, with its clients in every SDK),
+  [sharded KV](examples/sharded-kv) (split and merge ranges under writes), and
   the counter, chat room and jobs app in TypeScript, Python, C, Zig and Go, the counter
   and chat room in D and MoonBit, a counter in C# and in standard Go,
   [workflows](examples/workflows) and [Watch](examples/watch), an uptime monitor (`examples/`)

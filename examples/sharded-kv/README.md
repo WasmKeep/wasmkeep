@@ -1,0 +1,150 @@
+# Sharded key-value store
+
+A Rust app using the shard map in [ADR 0049](../../docs/adr/0049-sharding-on-the-directory.md).
+The SDK moves ranges while clients keep writing. A shard serves only ranges
+its own database owns; a stale route receives a refusal and refreshes the map.
+
+| Class | Actors | Role |
+| --- | --- | --- |
+| [kv](kv) | `kv/users` | Keeper: one change at a time, grants and shard numbers |
+| [kv](kv) | `kv/users.0`, `kv/users.1`, … | `kv::MappedShard`: rows, ranges and the change's alarm |
+| [directory](directory) | `directory/shard:users` | Published map, owned by the keeper |
+| [app](app) | `app/main`, or any name | HTTP API, `MapClient` and operator calls |
+
+## Build and run on one node
+
+From the repository root:
+
+```bash
+(cd examples/sharded-kv/kv && cargo build --release --target wasm32-wasip2 --locked)
+(cd examples/sharded-kv/directory && cargo build --release --target wasm32-wasip2 --locked)
+(cd examples/sharded-kv/app && cargo build --release --target wasm32-wasip2 --locked)
+export ADMIN_TOKEN=$(openssl rand -hex 32)
+mkdir -p .wasmkeep/sharded-kv
+(umask 077; printf 'ADMIN_TOKEN=%s\n' "$ADMIN_TOKEN" > .wasmkeep/sharded-kv/app.env)
+cargo run -p wasmkeep-cli -- serve \
+  --actor kv=examples/sharded-kv/kv/target/wasm32-wasip2/release/sharded_kv_kv.wasm \
+  --actor directory=examples/sharded-kv/directory/target/wasm32-wasip2/release/sharded_kv_directory.wasm \
+  --actor app=examples/sharded-kv/app/target/wasm32-wasip2/release/sharded_kv_app.wasm \
+  --access kv=internal --access directory=internal \
+  --env app=.wasmkeep/sharded-kv/app.env --data-dir .wasmkeep/sharded-kv/one
+```
+
+In another terminal, set `ADMIN_TOKEN` to the same token and initialize the map:
+
+```bash
+A=http://localhost:8080/actor/app/main
+curl --fail-with-body -X POST -H "Authorization: Bearer $ADMIN_TOKEN" "$A/admin/setup"
+curl --fail-with-body -X PUT "$A/kv/greeting" --data-binary hello
+curl --fail-with-body "$A/kv/greeting"
+curl --fail-with-body "$A/kv?prefix=g"
+```
+
+`PUT /kv/<key>` returns the new version; `GET /kv/<key>` returns the value,
+or `404` when absent. Values are limited to 1 MiB. Keys in these URLs are
+literal path text (the app does not percent-decode). `GET /kv?prefix=P&after=K`
+returns at most 1,000 keys, one per line, sorted; use the last key as `after`
+for the next page. Use simple URL-safe keys for this example.
+
+All `/admin/` endpoints require `Authorization: Bearer <ADMIN_TOKEN>` and
+are disabled when the token is absent. The data API is public. Put your
+application's authentication in front of it before accepting private data.
+
+## Split under writes, then merge back
+
+Leave this writer running in a terminal. A failed or closed request is retried
+with the **same value**; only a successful PUT is counted as acknowledged.
+
+```bash
+A=http://localhost:8080/actor/app/writer
+for round in $(seq 1 200); do
+  for key in $(seq 0 31); do
+    until curl --fail --silent --show-error -X PUT "$A/kv/key-$key" \
+      --data-binary "round-$round" >/dev/null; do sleep 0.1; done
+  done
+done
+```
+
+In another terminal (with the same token):
+
+```bash
+A=http://localhost:8080/actor/app/operator
+curl --fail-with-body -X POST -H "Authorization: Bearer $ADMIN_TOKEN" \
+  "$A/admin/split?lo=0&at=9223372036854775808"
+curl --fail-with-body -H "Authorization: Bearer $ADMIN_TOKEN" "$A/admin/status"
+curl --fail-with-body -H "Authorization: Bearer $ADMIN_TOKEN" "$A/admin/map"
+# Repeat status until it says idle, then move the upper half back to its left neighbour.
+curl --fail-with-body -X POST -H "Authorization: Bearer $ADMIN_TOKEN" \
+  "$A/admin/merge?lo=9223372036854775808&keep=left"
+curl --fail-with-body -H "Authorization: Bearer $ADMIN_TOKEN" "$A/admin/status"
+curl --fail-with-body -H "Authorization: Bearer $ADMIN_TOKEN" "$A/admin/map"
+curl --fail-with-body "$A/kv?prefix=key-"
+```
+
+The split and merge return an operation number once granted, before completion.
+Poll status until `idle`; map prints `lo hi target`, with `max` meaning 2^64.
+`lo` and `at` are unsigned decimal hash points, not key strings. A merge takes
+`keep=left` or `keep=right`. Other ranges continue serving during the move.
+The moving range closes between fencing and activation; this API retries
+refusals for 500 ms, then returns `503`. A failed call can have applied, so
+retry PUT with the same value and inspect status before retrying an operator
+command whose answer was lost.
+
+The app uses `Route::Shape(1)`, deliberately stale after splitting. A refusal
+makes the SDK read the map and retry. `Route::Directory` is also available,
+but puts every request through one directory actor. PUT is durable by default;
+this example does not use local-only writes. Lists cover serving ranges once,
+but are not a snapshot across shards.
+
+## Run on three nodes
+
+Build as above. Use a fresh bucket/prefix for this demo and the same
+`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_REGION` and optional
+`AWS_ENDPOINT` on all nodes. For a local S3 service, also set
+`AWS_ALLOW_HTTP=true`; see [Running a cluster](../../docs/cluster.md).
+The following local-only demo starts three processes with separate data
+folders on one machine, sharing the bucket and token file:
+
+```bash
+cargo build -p wasmkeep-cli
+export SHARDED_KV_BUCKET=s3://your-demo-bucket/sharded-kv
+for n in 1 2 3; do
+  target/debug/wasmkeep serve \
+    --actor kv=examples/sharded-kv/kv/target/wasm32-wasip2/release/sharded_kv_kv.wasm \
+    --actor directory=examples/sharded-kv/directory/target/wasm32-wasip2/release/sharded_kv_directory.wasm \
+    --actor app=examples/sharded-kv/app/target/wasm32-wasip2/release/sharded_kv_app.wasm \
+    --access kv=internal --access directory=internal \
+    --env app=.wasmkeep/sharded-kv/app.env \
+    --data-dir ".wasmkeep/sharded-kv/node-$n" \
+    --listen "127.0.0.1:808$n" --node-id "sharded-$n" \
+    --advertise "http://127.0.0.1:808$n" --cluster-plaintext accept \
+    --bucket "$SHARDED_KV_BUCKET" >".wasmkeep/sharded-kv/node-$n.log" 2>&1 &
+  echo $! > ".wasmkeep/sharded-kv/node-$n.pid"
+done
+```
+
+Repeat setup, writes, split and merge above with ports 8081, 8082 or 8083.
+Use different app actor names for the writer and operator so they can run
+concurrently. Every node can route to every actor; three nodes do not imply
+three shards. For separate machines use reachable addresses and the
+[mutual TLS cluster listener](../../docs/cluster.md),
+not this loopback plaintext configuration. Stop the demo processes with
+`kill $(cat .wasmkeep/sharded-kv/node-*.pid)`.
+
+## Tests
+
+[sharded_kv.rs](../../crates/wasmkeep-server/tests/sharded_kv.rs) builds these
+three components and checks the HTTP API, internal access and operator token.
+[shard_cluster.rs](../../crates/wasmkeep-server/tests/shard_cluster.rs) reuses
+the existing shard guest and this app's API, with hooks only in the fixture.
+Eight cases pause inside P1 through P8, kill the source's node without a
+release, resume on a survivor, then merge back with the same cut. Concurrent
+writes use the mapped client; reads check the last acknowledged value, direct
+probes check exclusive serving, and the final list checks all keys once.
+Transport failures, closed ranges and the host error for an interrupted app
+event are retried with a deadline; missing keys and wrong values fail.
+The tests use an in-memory bucket and accelerated leases, not a real S3 soak.
+
+```bash
+cargo nextest run -j 4 -p wasmkeep-server --test sharded_kv --test shard_cluster
+```
