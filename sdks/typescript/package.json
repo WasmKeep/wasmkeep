@@ -25,7 +25,7 @@
   },
   "overrides": {
     "@bytecodealliance/jco-std": {
-      "minimatch": "11.0.7"
+      "minimatch": "11.0.8"
     }
   },
   "devDependencies": {
