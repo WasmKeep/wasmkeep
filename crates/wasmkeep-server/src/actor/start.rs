@@ -82,8 +82,11 @@ impl ActorService {
             Some(c) => Some(Cluster::new(c, &root)?),
             None => None,
         };
+        // The witness store is opened only on a node that announces the
+        // word (ADR 0046): a node without it never creates or reads it.
         let witness = cluster
             .as_ref()
+            .filter(|c| c.witness_preview())
             .map(|c| {
                 let witness = Arc::new(crate::cluster::witness::Witness::open(
                     &config.storage.data_dir,

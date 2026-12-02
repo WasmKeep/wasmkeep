@@ -117,8 +117,13 @@ impl Witness {
     pub(crate) fn empty(&self) -> bool {
         self.node
             .state
-            .try_lock()
-            .is_ok_and(|s| s.used.get(&self.app).copied().unwrap_or(0) == 0)
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .used
+            .get(&self.app)
+            .copied()
+            .unwrap_or(0)
+            == 0
     }
 
     pub(crate) fn set_draining(&self, draining: bool) {
@@ -147,8 +152,11 @@ impl Witness {
                 let empty = if whole_store {
                     self.node
                         .state
-                        .try_lock()
-                        .is_ok_and(|s| s.store.bytes() == 0)
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .store
+                        .bytes()
+                        == 0
                 } else {
                     self.empty()
                 };
@@ -481,11 +489,14 @@ enum Pending {
 }
 impl RealDisk {
     fn open(root: PathBuf) -> Result<Self, Error> {
-        let new = match fs::create_dir(&root) {
-            Ok(()) => true,
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => false,
+        // A directory left without its id by an interrupted first start
+        // is opened again: `Store::open` draws an id only over a directory
+        // with no files, and refuses one that holds files without an id.
+        match fs::create_dir(&root) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(_) => return Err(Error::Disk),
-        };
+        }
         let lock = OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -493,10 +504,6 @@ impl RealDisk {
             .open(root.join(".lock"))
             .map_err(|_| Error::Disk)?;
         lock.try_lock().map_err(|_| Error::Disk)?;
-        // An existing directory without its id is never silently reused.
-        if !new && !root.join("id").is_file() {
-            return Err(Error::Corrupt);
-        }
         Ok(Self {
             root,
             _lock: lock,
@@ -657,6 +664,19 @@ mod tests {
     }
 
     #[test]
+    fn a_store_directory_left_without_its_id_opens_again() {
+        let dir = tempfile::tempdir().unwrap();
+        // An earlier start died after creating the directory and its lock,
+        // before the id was written.
+        fs::create_dir(dir.path().join("witness")).unwrap();
+        fs::write(dir.path().join("witness").join(".lock"), b"").unwrap();
+        let w = Witness::open(dir.path(), "t/shop").unwrap();
+        let id = w.id();
+        drop(w);
+        assert_eq!(Witness::open(dir.path(), "t/shop").unwrap().id(), id);
+    }
+
+    #[test]
     fn a_replayed_append_writes_one_file_and_a_seal_survives_restart() {
         let dir = tempfile::tempdir().unwrap();
         let w = Witness::open(dir.path(), "t/shop").unwrap();
@@ -721,6 +741,17 @@ mod tests {
         fs::write(&id, b"wasmkeep-witness-store 2\nunknown").unwrap();
         assert!(Witness::open(dir.path(), "t/shop").is_err());
         assert_eq!(fs::read(&id).unwrap(), b"wasmkeep-witness-store 2\nunknown");
+        // A store that holds entries is never given a new id: without its
+        // id it refuses to open. (An empty one draws a new id, which no
+        // record names, so a taker asking for the old one waits.)
+        fs::remove_file(&id).unwrap();
+        let w = Witness::open(dir.path(), "t/shop").unwrap();
+        let fresh = w.id();
+        assert!(matches!(
+            w.apply(append(fresh, 1), None),
+            Ok(Message::Held { .. })
+        ));
+        drop(w);
         fs::remove_file(&id).unwrap();
         assert!(Witness::open(dir.path(), "t/shop").is_err());
         assert!(!id.exists());
