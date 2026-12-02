@@ -348,7 +348,10 @@ async fn a_node_of_0_11_sends_no_request_under_leases() {
     // The durable delete of y, then y again: a record exists, so no seed.
     let r = send(a.addr, "POST", "/actor/t/y/delete-durable", "").await;
     assert_eq!(r.status, 200, "{}", r.body);
-    let r = send(a.addr, "POST", "/actor/t/y/durable", "").await;
+    // The delete answers before its ownership is released in the
+    // background: until then the actor's next start is refused with a
+    // retry.
+    let r = send_runnable(a.addr, "POST", "/actor/t/y/durable", "").await;
     assert_eq!(r.status, 200, "{}", r.body);
 
     // A takes over: a stops, b acquires its actors from their records.

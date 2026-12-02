@@ -7,6 +7,12 @@ command line; its notes say what changed and how to move.
 The text under a version's heading is its GitHub release text
 (`.github/workflows/release.yml` copies it).
 
+## 0.12.0 (unreleased)
+
+In development; nothing is released from this section yet. Upgrading
+from 0.11.x: run `wasmkeep cluster upgrade finalize` while every node
+still runs 0.11.x, then move one node at a time.
+
 ## 0.11.0 (2026-12-01)
 
 **Nothing left behind by a restart, and aggregation trees: an idle
