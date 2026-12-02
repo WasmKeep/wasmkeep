@@ -7,6 +7,10 @@ use wasmkeep_sdk::kv::{self, Client, Error, Route};
 use wasmkeep_sdk::shard::{self, Admin};
 use wasmkeep_sdk::{Actor, actors, http, params, storage};
 
+#[path = "../../../../../examples/sharded-kv/app/src/api.rs"]
+mod api;
+mod matrix;
+
 struct Guest;
 
 fn err(e: impl std::fmt::Debug) -> String {
@@ -23,7 +27,7 @@ impl Actor for Guest {
     }
     fn on_alarm() -> Result<(), String> {
         if actors::self_address().class == "kv" {
-            kv::mapped::on_alarm().map_err(err)?;
+            kv::mapped::on_alarm_with(&mut matrix::Hook::new(), &matrix::config()).map_err(err)?;
         }
         Ok(())
     }
@@ -473,6 +477,12 @@ impl http::Guest for Guest {
     fn handle(r: http::IncomingRequest, o: http::ResponseOutparam) {
         let path = r.path_with_query().unwrap_or_default();
         let a = actors::self_address();
+        if path.starts_with("/matrix/") {
+            return matrix::handle(r, o);
+        }
+        if a.class == "app" {
+            return api::handle(r, o);
+        }
         let result = match (a.class.as_str(), path.strip_prefix("/test/")) {
             ("kv", Some(rest)) => match rest.strip_prefix("ranges/") {
                 Some(spec) => set_ranges(spec),

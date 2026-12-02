@@ -516,6 +516,9 @@ jobs:
             examples/jobs/kv
             examples/jobs/queue
             examples/jobs/app
+            examples/sharded-kv/kv
+            examples/sharded-kv/directory
+            examples/sharded-kv/app
             examples/workflows/orders
             examples/workflows/ledger
             examples/workflows/app
@@ -653,7 +656,7 @@ jobs:
           sdks/python/scripts/package.sh "$RUNNER_TEMP/python-package"
           cp "$RUNNER_TEMP/python-package/counter.wasm" examples/py-counter/counter.wasm
       - name: the counter contract and the chat suite, against every language
-        run: cargo nextest run -p wasmkeep-server --test languages --test chat --test jobs_langs --test workflows_ts --test workflows_langs --test fetch_langs --test db_langs --locked
+        run: cargo nextest run -p wasmkeep-server --test languages --test chat --test sharded_kv --test jobs_langs --test workflows_ts --test workflows_langs --test fetch_langs --test db_langs --locked
       # Alone, after the others: its default-budget tests keep the real 50 ms
       # CPU budget, which other language suites running beside them on the
       # runner's few cores push over.
@@ -707,6 +710,9 @@ jobs:
             examples/jobs/kv
             examples/jobs/queue
             examples/jobs/app
+            examples/sharded-kv/kv
+            examples/sharded-kv/directory
+            examples/sharded-kv/app
             examples/workflows/orders
             examples/workflows/ledger
             examples/workflows/app
