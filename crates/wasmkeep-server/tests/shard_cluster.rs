@@ -15,6 +15,7 @@ mod guests;
 
 struct Node {
     addr: SocketAddr,
+    service: ActorService,
     kill: Option<tokio::sync::oneshot::Sender<()>>,
     thread: Option<std::thread::JoinHandle<()>>,
     _data: tempfile::TempDir,
@@ -81,15 +82,16 @@ async fn node(id: &'static str, store: Arc<dyn ObjectStore>, wasm: Vec<u8>) -> N
                 },
                 std::future::pending(),
             ));
-            started.send(addr).ok().unwrap();
+            started.send((addr, service)).ok().unwrap();
             let _ = killed.await;
         });
         // No drain and no lease release: as on process death.
         rt.shutdown_timeout(Duration::from_secs(2));
     });
-    let addr = ready.await.unwrap();
+    let (addr, service) = ready.await.unwrap();
     Node {
         addr,
+        service,
         kill: Some(kill),
         thread: Some(thread),
         _data: data,
@@ -140,9 +142,12 @@ async fn a_split_resumes_on_another_node_after_its_node_dies() {
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let mut a = node("a", store.clone(), guest.clone()).await;
     let b = node("b", store.clone(), guest.clone()).await;
-    let _c = node("c", store.clone(), guest.clone()).await;
+    let c = node("c", store.clone(), guest.clone()).await;
     let (status, body) = command(a.addr, "start-split").await;
     assert_eq!((status, body.as_str()), (200, "ok"));
+    // The driver, the keeper, the directory and both shards woke on a.
+    assert!(a.service.resident() >= 5, "{} on a", a.service.resident());
+    assert_eq!((b.service.resident(), c.service.resident()), (0, 0));
     a.kill();
     // Node b takes the actors over once a's leases run out; until then the
     // command fails and is sent again.
@@ -150,6 +155,8 @@ async fn a_split_resumes_on_another_node_after_its_node_dies() {
     for _ in 0..30 {
         last = command(b.addr, "await-split").await;
         if last == (200, "ok".into()) {
+            // The change ended on b, from what a left in the bucket.
+            assert!(b.service.resident() >= 5, "{} on b", b.service.resident());
             return;
         }
         tokio::time::sleep(Duration::from_millis(500)).await;

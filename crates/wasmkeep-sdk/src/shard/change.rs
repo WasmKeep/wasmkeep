@@ -714,7 +714,7 @@ pub(crate) fn drive<E: Env, S: Store>(
         let mut page = None;
         let (mut fits, mut empty) = (false, false);
         if row.step == Step::Copying && row.have.is_some() && row.cursor == WALKED {
-            let p = delta_page(env, store)?;
+            let p = delta_page(env, store, config)?;
             fits = p.3;
             empty = p.0.is_empty() && p.1.is_empty();
             page = Some(p);
@@ -724,17 +724,17 @@ pub(crate) fn drive<E: Env, S: Store>(
             Action::Wait(t) => return Ok((t != u64::MAX).then_some(t)),
             Action::Begin => begin(env, &mut row, now),
             Action::Progress => progress(env, &mut row, now),
-            Action::Walk => walk(env, store, &mut row, now),
+            Action::Walk => walk(env, store, config, &mut row, now),
             Action::Delta => {
                 let (rows, absent, keys, _) = page.unwrap_or_default();
                 send_delta(env, &mut row, rows, absent, keys, 0, Vec::new(), now)
             }
             Action::Fence => fence(env, &mut row, now),
-            Action::Last => last(env, store, &mut row, now),
+            Action::Last => last(env, store, config, &mut row, now),
             Action::Reopen => reopen(env, &mut row, now),
             Action::Commit => commit(env, &mut row, now),
             Action::Open => open(env, &mut row, now),
-            Action::Clean => clean(env, store, &mut row, now),
+            Action::Clean => clean(env, store, config, &mut row, now),
             Action::Finish => finish(env, &mut row, now),
             Action::Cancel => cancel_now(env, &mut row, now, "cancelled").map(|()| Next::Continue),
             Action::Drop => drop_target(env, &mut row, now),
@@ -846,10 +846,15 @@ fn begin<E: Env>(env: &mut E, row: &mut ChangeRow, now: u64) -> Result<Next, Err
         _ => failed(env, row, now),
     }
 }
-fn adopt(row: &mut ChangeRow, p: &Progress) {
+/// Takes the target's progress as the source's; the walk's end is noted
+/// whichever answer brings it (a page's, or `progress` after a lost one).
+fn adopt(row: &mut ChangeRow, p: &Progress, now: u64) {
     row.have = Some(p.have);
     row.cursor = p.cursor.clone();
     row.last_id = p.last_id.clone();
+    if row.cursor == WALKED && row.walked.is_none() {
+        row.walked = Some(now);
+    }
 }
 /// Records the seal of the current round and makes it durable before
 /// anything depends on it (the commit, the refusal to cancel).
@@ -868,7 +873,7 @@ fn progress<E: Env>(env: &mut E, row: &mut ChangeRow, now: u64) -> Result<Next, 
     match env.call(&target, "progress", u64s(&[op_of(row)?])) {
         Ok((200, body)) => {
             let p = Progress::decode(&body)?;
-            adopt(row, &p);
+            adopt(row, &p, now);
             if row.step == Step::Closed && p.sealed == row.round {
                 return sealed(env, row, now);
             }
@@ -906,6 +911,7 @@ fn new_page(env: &mut impl Env, row: &ChangeRow) -> Result<Page, Error> {
 fn walk<E: Env, S: Store>(
     env: &mut E,
     store: &S,
+    config: &Config,
     row: &mut ChangeRow,
     now: u64,
 ) -> Result<Next, Error> {
@@ -918,8 +924,8 @@ fn walk<E: Env, S: Store>(
         row.lo,
         row.hi,
         after.as_ref().map(|(p, k)| (*p, k.as_slice())),
-        PAGE_ROWS,
-        PAGE_BYTES,
+        config.page_rows.clamp(1, PAGE_ROWS),
+        config.page_bytes,
     )?;
     let mut page = new_page(env, row)?;
     page.end = match (more, rows.last()) {
@@ -930,12 +936,9 @@ fn walk<E: Env, S: Store>(
     let Some(p) = send(env, row, &page) else {
         return failed(env, row, now);
     };
-    adopt(row, &p);
+    adopt(row, &p, now);
     if p.last_id == page.id {
         row.pages += 1;
-    }
-    if row.cursor == WALKED && row.walked.is_none() {
-        row.walked = Some(now);
     }
     succeeded(row);
     save(env, row)?;
@@ -944,11 +947,12 @@ fn walk<E: Env, S: Store>(
 /// A page of `delta`: each key with its current row or its absence. The
 /// flag says whether it took every key.
 type DeltaPage = (Vec<Row>, Vec<Vec<u8>>, Vec<Vec<u8>>, bool);
-fn delta_page(db: &mut dyn Db, store: &impl Store) -> Result<DeltaPage, Error> {
+fn delta_page(db: &mut dyn Db, store: &impl Store, config: &Config) -> Result<DeltaPage, Error> {
+    let (max_rows, max_bytes) = (config.page_rows.clamp(1, PAGE_ROWS), config.page_bytes);
     let keys = db
         .query(
             "SELECT key FROM wasmkeep_shard_delta ORDER BY key LIMIT ?1",
-            &[i(PAGE_ROWS as u64 + 1)],
+            &[i(max_rows as u64 + 1)],
         )
         .map_err(sql)?;
     let (mut rows, mut absent, mut taken) = (Vec::new(), Vec::new(), Vec::new());
@@ -957,7 +961,7 @@ fn delta_page(db: &mut dyn Db, store: &impl Store) -> Result<DeltaPage, Error> {
         let key = blob(k.first()).ok_or_else(corrupt)?;
         let row = store.row(db, &key)?;
         let n = key.len() + row.as_ref().map_or(0, |r| r.data.len());
-        if !taken.is_empty() && (taken.len() == PAGE_ROWS || size + n > PAGE_BYTES) {
+        if !taken.is_empty() && (taken.len() == max_rows || size + n > max_bytes) {
             return Ok((rows, absent, taken, false));
         }
         size += n;
@@ -993,7 +997,7 @@ fn send_delta<E: Env>(
     let Some(p) = send(env, row, &page) else {
         return failed(env, row, now);
     };
-    adopt(row, &p);
+    adopt(row, &p, now);
     if p.last_id == page.id {
         // A key leaves `delta` only on an answer naming the page that
         // carried it, in this event, where no write comes between.
@@ -1035,13 +1039,14 @@ fn fence<E: Env>(env: &mut E, row: &mut ChangeRow, now: u64) -> Result<Next, Err
 fn last<E: Env, S: Store>(
     env: &mut E,
     store: &S,
+    config: &Config,
     row: &mut ChangeRow,
     now: u64,
 ) -> Result<Next, Error> {
     if !flush(env)? {
         return uploading(now);
     }
-    let (rows, absent, keys, all) = delta_page(env, store)?;
+    let (rows, absent, keys, all) = delta_page(env, store, config)?;
     let (round, seal) = if all {
         (row.round, store.seal_data(env)?)
     } else {
@@ -1147,10 +1152,11 @@ fn open<E: Env>(env: &mut E, row: &mut ChangeRow, now: u64) -> Result<Next, Erro
 fn clean<E: Env, S: Store>(
     env: &mut E,
     store: &S,
+    config: &Config,
     row: &mut ChangeRow,
     _now: u64,
 ) -> Result<Next, Error> {
-    if store.delete_range(env, row.lo, row.hi, CLEAN_ROWS)? > 0 {
+    if store.delete_range(env, row.lo, row.hi, config.clean_rows.max(1))? > 0 {
         return Ok(Next::Yield);
     }
     let version = row.version.ok_or_else(corrupt)?;
@@ -1345,7 +1351,7 @@ pub(crate) fn serve<E: Env, S: Store>(
         "page" => page(env, store, caller, body),
         "progress" => target_progress(env, caller, body),
         "open" => target_open(env, caller, body),
-        "drop" => target_drop(env, store, caller, body),
+        "drop" => target_drop(env, store, config, caller, body),
         "done" => target_done(env, caller, body),
         _ => return None,
     };
@@ -1676,9 +1682,11 @@ fn target_open<E: Env>(env: &mut E, caller: &str, body: &[u8]) -> Result<(u16, V
 fn target_drop<E: Env, S: Store>(
     env: &mut E,
     store: &S,
+    config: &Config,
     caller: &str,
     body: &[u8],
 ) -> Result<(u16, Vec<u8>), Error> {
+    let batch = config.clean_rows.max(1);
     let op = one(body, 1)?[0];
     let row = match target_row(env, caller, op)? {
         Ok(Some(row)) => Some(row),
@@ -1690,7 +1698,7 @@ fn target_drop<E: Env, S: Store>(
         if row.step == Step::Open {
             return text_answer(409, "open: an opened range is never dropped");
         }
-        if store.delete_range(env, row.lo, row.hi, CLEAN_ROWS)? == CLEAN_ROWS {
+        if store.delete_range(env, row.lo, row.hi, batch)? == batch {
             return Ok((200, u64s(&[0])));
         }
     }

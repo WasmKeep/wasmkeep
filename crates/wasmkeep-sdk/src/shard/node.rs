@@ -18,6 +18,11 @@ pub struct Config {
     /// After this long past the end of the walk, the source cancels by
     /// itself; 0 is never.
     pub give_up_after_ms: u64,
+    /// A page's bounds: rows and bytes (one larger row travels alone).
+    pub page_rows: usize,
+    pub page_bytes: usize,
+    /// Rows deleted per alarm (the source's cleaning) or per `drop`.
+    pub clean_rows: u64,
 }
 impl Default for Config {
     fn default() -> Self {
@@ -25,6 +30,9 @@ impl Default for Config {
             close_budget_ms: 5_000,
             stall_after_ms: 300_000,
             give_up_after_ms: 3_600_000,
+            page_rows: change::PAGE_ROWS,
+            page_bytes: change::PAGE_BYTES,
+            clean_rows: change::CLEAN_ROWS,
         }
     }
 }

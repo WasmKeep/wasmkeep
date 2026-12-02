@@ -279,20 +279,36 @@ fn start_split() -> Result<(), String> {
     Ok(())
 }
 
-/// On another node, after the takeover: the split resumes and ends, and
-/// every write is where the map says.
+/// On another node, after the takeover: the split resumes and ends under
+/// writes, and every acknowledged write is where the map says.
 fn await_split() -> Result<(), String> {
     let admin = Admin::new("kv", "nodes");
     expect(call("kv/nodes.1", "POST", "/test/unblock")?.status, 200)?;
+    let stale = Client::on_map("kv", "nodes").route(Route::Snapshot(Map {
+        version: 1,
+        entries: vec![Entry {
+            lo: 0,
+            hi: None,
+            target: "kv/nodes.0".into(),
+            version: 1,
+            meta: vec![],
+        }],
+    }));
     let c = Client::on_map("kv", "nodes").route(Route::Shape(2));
-    for _ in 0..1500 {
-        let _ = c.get("c1");
+    let mut acked: Vec<String> = (0..60).map(|i| format!("c{i}")).collect();
+    for round in 0..1500 {
+        for (i, v) in acked.iter_mut().enumerate() {
+            let value = format!("r{round}");
+            let client = if i % 2 == 0 { &stale } else { &c };
+            client.put(format!("c{i}"), &value).map_err(err)?;
+            *v = value;
+        }
         if admin.status().map_err(err)?.keeper.current.is_none() {
             expect(admin.entries().map_err(err)?.entries.len(), 2)?;
-            for i in 0..60 {
+            for (i, v) in acked.iter().enumerate() {
                 expect(
                     c.get(format!("c{i}")).map_err(err)?.map(|e| e.value),
-                    Some(format!("c{i}").into_bytes()),
+                    Some(v.clone().into_bytes()),
                 )?;
             }
             expect(c.list("c", None, 1000).map_err(err)?.len(), 60)?;

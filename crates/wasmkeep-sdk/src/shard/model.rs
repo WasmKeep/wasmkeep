@@ -165,6 +165,8 @@ pub(super) struct World {
     f: RefCell<Faults>,
     late: RefCell<Vec<LateCall>>,
     config: Config,
+    /// Calls delivered, by `op` (and `drop more` for a drop with rows left).
+    calls: RefCell<BTreeMap<String, u64>>,
 }
 struct Ctx<'w> {
     w: &'w World,
@@ -201,6 +203,7 @@ impl World {
             }),
             late: RefCell::new(Vec::new()),
             config,
+            calls: RefCell::new(BTreeMap::new()),
         };
         for name in w.actors.keys() {
             let mut c = w.ctx(name, true);
@@ -277,6 +280,11 @@ impl World {
         self.finish(to);
         if dead {
             return Err("the callee died".into());
+        }
+        let mut calls = self.calls.borrow_mut();
+        *calls.entry(op.to_owned()).or_default() += 1;
+        if op == "drop" && r.as_ref().is_some_and(|r| r.0 == 200 && r.1 == [0; 8]) {
+            *calls.entry("drop more".into()).or_default() += 1;
         }
         r.ok_or_else(|| "404".into())
     }
@@ -617,7 +625,11 @@ impl Clients {
         let known = self.known.get_mut(&key).unwrap();
         if roll < 6 {
             self.n += 1;
-            let value = format!("v{}", self.n).into_bytes();
+            let mut value = format!("v{}", self.n).into_bytes();
+            if self.rng.chance(0.1) {
+                // Larger than a page: it travels alone.
+                value.resize(300, b'.');
+            }
             let r = w.client(
                 &target,
                 &key,
@@ -917,11 +929,16 @@ impl Run {
         settled(&self.w, &self.c, context);
     }
 }
+/// Small budgets, and pages of 3 rows or 100 bytes: a walk takes several
+/// pages, `delta` often does not fit one, and a large value is a page alone.
 fn small() -> Config {
     Config {
         close_budget_ms: 400,
         stall_after_ms: 5_000,
         give_up_after_ms: 60_000,
+        page_rows: 3,
+        page_bytes: 100,
+        clean_rows: 3,
     }
 }
 const HALF: u64 = 1 << 63;
@@ -1125,12 +1142,15 @@ fn a_late_seal_after_a_reopening_moves_nothing() {
         // The first last page is applied and its answer lost (or it runs
         // late); every call to the target then fails until the budget runs
         // out and the source reopens in the next round.
+        let reached = std::rc::Rc::new(Cell::new(false));
         r.w.f.borrow_mut().script = Some(Box::new({
             let mut seen_last = false;
             let mut blocked = 0;
+            let reached = reached.clone();
             move |_, to, op, body| {
                 if op == "page" && !seen_last && Page::decode(body).is_ok_and(|p| p.last > 0) {
                     seen_last = true;
+                    reached.set(true);
                     return if late { Fate::Late } else { Fate::LostAfter };
                 }
                 if seen_last && to == "kv/m.1" && blocked < 6 {
@@ -1140,13 +1160,17 @@ fn a_late_seal_after_a_reopening_moves_nothing() {
                 Fate::Deliver
             }
         }));
-        let _ = r.go(200, 2);
-        let row = r.w.change_row(&s);
+        let mut reopened = false;
+        for _ in 0..200 {
+            reopened |= r.w.change_row(&s).is_some_and(|c| c.reopenings > 0);
+            if r.go(1, 2) {
+                break;
+            }
+        }
+        assert!(reached.get(), "a last page was lost or late");
+        assert!(reopened, "the source reopened");
         r.finish(&format!("late seal (late={late})"));
         assert_eq!(r.w.map().entries.len(), 2);
-        let _ = row;
-        let reopened = node::ranges_in(&mut r.w.ctx(&s, true)).unwrap();
-        assert!(!reopened.0.is_empty());
     }
 }
 
@@ -1184,9 +1208,6 @@ fn sweep(kind: &str, who: &str, upload: f64) {
         }
         let _ = r.go(3_000, 1);
         let killed = r.w.f.borrow().kills > 0;
-        if std::env::var("SHARD_TRACE").is_ok() {
-            eprintln!("{kind} {who} {upload} k={k} killed={killed}");
-        }
         r.finish(&format!("{kind}: {who} killed at {k}, upload {upload}"));
         runs += 1;
         if !killed {
@@ -1239,6 +1260,7 @@ fn random_schedules() {
         .and_then(|s| s.parse().ok())
         .unwrap_or(200);
     let (mut kills, mut outcomes) = (0, BTreeMap::<String, u64>::new());
+    let (mut pages, mut drops_more) = (0, 0);
     for seed in 0..seeds {
         let mut r = Run::new(10_000 + seed, small());
         let mut rng = Rng::new(seed);
@@ -1311,9 +1333,14 @@ fn random_schedules() {
                 .or_default() += 1;
         }
         kills += r.w.f.borrow().kills;
+        let calls = r.w.calls.borrow();
+        pages += calls.get("page").copied().unwrap_or(0);
+        drops_more += calls.get("drop more").copied().unwrap_or(0);
     }
     // The schedules reach what they are for.
     let n = |k: &str| outcomes.get(k).copied().unwrap_or(0);
+    assert!(pages > seeds * 20, "{pages} pages");
+    assert!(drops_more > 0, "no drop left rows for a next call");
     assert!(kills >= seeds, "{kills} kills");
     assert!(n("done") >= seeds, "{outcomes:?}");
     assert!(n("merge done") >= seeds / 4, "{outcomes:?}");
@@ -1326,9 +1353,9 @@ fn random_schedules() {
 #[test]
 fn a_stalled_change_is_reported_then_gives_up() {
     let config = Config {
-        close_budget_ms: 400,
         stall_after_ms: 1_000,
         give_up_after_ms: 5_000,
+        ..small()
     };
     let mut r = Run::new(9, config);
     let s = split_half(&mut r);
@@ -1409,4 +1436,49 @@ fn a_key_leaves_delta_only_on_the_answer_naming_its_page() {
         r.finish(&format!("late delta page, seed {seed}"));
     }
     assert!(reached >= 6, "the late page landed first in {reached} runs");
+}
+
+#[test]
+fn a_lost_answer_ending_the_walk_still_counts_toward_giving_up() {
+    // The page that ends the walk is applied and its answer lost: the source
+    // learns the end from `progress`. No last page ever arrives after that.
+    let config = Config {
+        stall_after_ms: 1_000,
+        give_up_after_ms: 5_000,
+        ..small()
+    };
+    let mut r = Run::new(12, config);
+    let s = split_half(&mut r);
+    r.w.faults(true);
+    r.w.f.borrow_mut().script = Some(Box::new({
+        let mut lost_end = false;
+        move |_, _, op, body| {
+            let Some(p) = (op == "page").then(|| Page::decode(body).ok()).flatten() else {
+                return Fate::Deliver;
+            };
+            if p.end == WALKED && p.after != WALKED && !lost_end {
+                lost_end = true;
+                Fate::LostAfter
+            } else if p.after == WALKED {
+                Fate::LostBefore
+            } else {
+                Fate::Deliver
+            }
+        }
+    }));
+    let mut stalled = false;
+    for _ in 0..600 {
+        r.c.op(&r.w);
+        let _ = r.go(1, 0);
+        let (_, body) = r.w.deliver(DRIVER, &s, "status", &[]).unwrap();
+        let st = ShardStatus::decode(&body).unwrap();
+        stalled |= st.change.as_ref().is_some_and(|c| c.stalled);
+        if st.change.is_none() {
+            break;
+        }
+    }
+    assert!(stalled, "reported stalled");
+    assert!(r.w.change_row(&s).is_none(), "gave up");
+    r.finish("gave up after a lost end of walk");
+    assert_eq!(r.w.map().entries.len(), 1);
 }
