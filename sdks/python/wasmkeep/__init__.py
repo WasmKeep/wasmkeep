@@ -26,6 +26,7 @@ that must survive in `storage`, not on `self`.
 """
 
 import json as _json
+import sys as _sys
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 from .headers import Headers, HeadersInit, last_values, pairs_of, response_pairs
@@ -350,9 +351,13 @@ class Request:
         )
         self.path: str = incoming.path_with_query() or "/"
         # Every header in the order received, repeats included.
-        self.header_list: List[Tuple[str, str]] = [
-            (k, v.decode(errors="replace")) for k, v in incoming.headers().entries()
-        ]
+        fields = incoming.headers()
+        try:
+            self.header_list: List[Tuple[str, str]] = [
+                (k, v.decode(errors="replace")) for k, v in fields.entries()
+            ]
+        finally:
+            fields.__exit__(None, None, None)
         # By name; of a repeated header, the last value.
         self.headers: Dict[str, str] = last_values(self.header_list)
         # The same list, with `get`, `get_all` (every Set-Cookie), without case.
@@ -398,17 +403,22 @@ def json(value: Any, status: int = 200) -> Response:
 
 def _read_all(incoming) -> bytes:
     body = incoming.consume()
-    stream = body.stream()
-    chunks = []
-    while True:
+    try:
+        stream = body.stream()
         try:
-            chunks.append(stream.blocking_read(65536))
-        except Err as e:
-            if isinstance(e.value, StreamError_Closed):
-                break
-            raise
-    stream.__exit__(None, None, None)
-    return b"".join(chunks)
+            chunks = []
+            while True:
+                try:
+                    chunks.append(stream.blocking_read(65536))
+                except Err as e:
+                    if isinstance(e.value, StreamError_Closed):
+                        break
+                    raise
+            return b"".join(chunks)
+        finally:
+            stream.__exit__(None, None, None)
+    finally:
+        body.__exit__(None, None, None)
 
 
 def _response_fields(r: Response) -> List[Tuple[str, bytes]]:
@@ -426,14 +436,29 @@ def _respond(out, response: Any) -> None:
         r = Response(response)
     body = r.body.encode() if isinstance(r.body, str) else bytes(r.body)
     outgoing = OutgoingResponse(Fields.from_list(_response_fields(r)))
-    outgoing.set_status_code(r.status)
-    out_body = outgoing.body()
-    ResponseOutparam.set(out, Ok(outgoing))
-    stream = out_body.write()
-    for at in range(0, len(body), 4096):
-        stream.blocking_write_and_flush(body[at : at + 4096])
-    stream.__exit__(None, None, None)
-    OutgoingBody.finish(out_body, None)
+    sent = False
+    try:
+        outgoing.set_status_code(r.status)
+        out_body = outgoing.body()
+        finished = False
+        try:
+            # Both calls consume their owned resource, even on error.
+            sent = True
+            ResponseOutparam.set(out, Ok(outgoing))
+            stream = out_body.write()
+            try:
+                for at in range(0, len(body), 4096):
+                    stream.blocking_write_and_flush(body[at : at + 4096])
+            finally:
+                stream.__exit__(None, None, None)
+            finished = True
+            OutgoingBody.finish(out_body, None)
+        finally:
+            if not finished:
+                out_body.__exit__(None, None, None)
+    finally:
+        if not sent:
+            outgoing.__exit__(None, None, None)
 
 
 # ------------------------------------------------------------------ actor
@@ -505,10 +530,14 @@ class Actor:
         class IncomingHandler(_exports.IncomingHandler):
             def handle(self, request, response_out) -> None:
                 try:
-                    response = instance().fetch(Request(request))
-                except Exception as e:  # noqa: BLE001 - becomes a 500
-                    response = Response(f"{type(e).__name__}: {e}\n", 500)
-                _respond(response_out, response)
+                    try:
+                        response = instance().fetch(Request(request))
+                    except Exception as e:  # noqa: BLE001 - becomes a 500
+                        print(f"{type(e).__name__}: {e}", file=_sys.stderr)
+                        response = Response("actor error\n", 500)
+                    _respond(response_out, response)
+                finally:
+                    request.__exit__(None, None, None)
 
         return WitWorld, IncomingHandler
 

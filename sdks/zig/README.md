@@ -60,12 +60,17 @@ of 0.57 MB, measured with huge pages on).
 | `wk.setAlarm(ms)`, `wk.getAlarm()`, `wk.clearAlarm()` | The actor's single alarm, ms since the Unix epoch |
 | `wk.call(address, method, path, body)` | `CallResponse`: `status()`, `body()`, `deinit()`; `error.Call` |
 | `wk.send`, `wk.sendBinary`, `wk.broadcast`, `wk.close`, `wk.connectionCount`, `wk.connections` | WebSockets |
-| `req.method`, `req.path`, `req.body()`, `req.header("name")` | The request |
+| `req.method`, `req.path`, `req.readBody()`, `req.header("name")` | The request; `readBody` returns `error.Body` on failure (`lastError()` has the detail) |
 | `wk.reply(status, fmt, args)`, `wk.replyBytes(status, content_type, body)` | Responses |
 | `wk.env(name)` | The class's configuration value or secret (`deploy --config`, `secrets set`, `serve --env`; last wins; see [`env`](https://github.com/WasmKeep/wasmkeep/blob/main/docs/reference/api.md#interface-env)), or `null` |
 | `wk.selfAddress()` | This actor's `Address` (`tenant`, `class`, `name`) |
 | `wk.setHeader(&response, name, value)` | Adds a header to a response |
 | `wk.deleteSelf()`, `wk.nowMs()` | |
+
+Body reads cache either the complete body or a failure; they never return
+a failed stream's partial bytes. The compatibility helper `req.body()`
+panics on failure; use `try req.readBody()` to propagate it or `catch` to
+handle it explicitly.
 
 Not in the Zig SDK yet: outbound HTTP, one request or
 [several at once](https://github.com/WasmKeep/wasmkeep/blob/main/docs/languages.md#several-outbound-requests-at-once).

@@ -29,6 +29,9 @@ class FakeFields:
     def entries(self):
         return self._entries
 
+    def __exit__(self, *_):
+        pass
+
 
 class FakeIncoming:
     def __init__(self, entries):

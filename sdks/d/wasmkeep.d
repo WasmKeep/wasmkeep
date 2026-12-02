@@ -105,13 +105,13 @@ private void setError(const(char)[] kind, const(char)[] message) @trusted {
     if (errorLen) memcpy(errorBuf.ptr, message.ptr, errorLen);
 }
 
-/// The message of the last failed statement or call.
+/// The message of the last failed statement, call or body read.
 const(char)[] lastError() @trusted => errorBuf[0 .. errorLen];
 
 /// Its kind: an sql-error-kind ("syntax", "constraint", "bind",
 /// "multiple-statements", "quota-exceeded", "not-allowed", "internal") or
 /// a call-error case ("invalid-address", "reentrant", "too-large",
-/// "timeout", "failed").
+/// "timeout", "failed"), or "body" for request body reads.
 const(char)[] lastErrorKind() @trusted => errorKindName;
 
 private __gshared const(char)[] failure;
@@ -442,6 +442,7 @@ struct Request {
     const(Header)[] headers;
     private http.IncomingRequest handle;
     private bool bodyRead;
+    private bool bodyFailed;
     private const(ubyte)[] bodyBytes;
 
     /// The first value of header name (any case), or null.
@@ -450,13 +451,26 @@ struct Request {
         return null;
     }
 
-    /// The whole body, read on first use.
-    const(ubyte)[] body() @trusted {
+    /// The whole body, read on first use. False clears bytes and sets
+    /// lastError() (kind "body"); a failed read stays failed.
+    bool readBody(out const(ubyte)[] bytes) @trusted {
         if (!bodyRead) {
             bodyRead = true;
-            bodyBytes = readBody(handle);
+            bodyFailed = !wasmkeep.readBody(handle, bodyBytes);
         }
-        return bodyBytes;
+        if (bodyFailed) {
+            setError("body", "request body read failed");
+            return false;
+        }
+        bytes = bodyBytes;
+        return true;
+    }
+
+    /// Compatibility helper: traps on failure. Use readBody to handle it.
+    const(ubyte)[] body() @trusted {
+        const(ubyte)[] bytes;
+        if (!readBody(bytes)) assert(0, "request body read failed");
+        return bytes;
     }
 
     /// The body as text.
@@ -522,38 +536,56 @@ private bool equalFold(const(char)[] a, const(char)[] b) {
 
 private immutable string[9] methodNames = ["GET", "HEAD", "POST", "PUT", "DELETE", "CONNECT", "OPTIONS", "TRACE", "PATCH"];
 
-private const(ubyte)[] readBody(http.IncomingRequest req) @trusted {
+private bool readBody(http.IncomingRequest req, out const(ubyte)[] result) @trusted {
     auto consumed = req.borrow.consume();
-    if (consumed.isErr) return null;
+    if (consumed.isErr) return false;
     auto incoming = consumed.unwrap;
     auto opened = incoming.borrow.stream();
     if (opened.isErr) {
         incoming.witDrop;
-        return null;
+        return false;
     }
     auto stream = opened.unwrap;
     ubyte* buf = null;
     size_t len = 0;
+    bool ok = true;
     for (;;) {
         auto chunk = stream.borrow.blockingRead(65536);
         if (chunk.isErr) {
             auto e = chunk.unwrapErr;
+            ok = e.tag == streams.StreamError.Tag.closed;
             e.witDrop;
-            break; // closed: the body has ended
+            break;
         }
         auto bytes = chunk.unwrap;
         if (bytes.length) {
-            buf = cast(ubyte*) realloc(buf, len + bytes.length);
-            if (!buf) assert(0, "out of memory");
+            if (bytes.length > size_t.max - len) {
+                bytes.witFree;
+                ok = false;
+                break;
+            }
+            auto grown = cast(ubyte*) realloc(buf, len + bytes.length);
+            if (!grown) {
+                bytes.witFree;
+                ok = false;
+                break;
+            }
+            buf = grown;
             memcpy(buf + len, bytes.ptr, bytes.length);
             len += bytes.length;
         }
         bytes.witFree;
     }
     stream.witDrop;
+    if (!ok) {
+        incoming.witDrop;
+        free(buf);
+        return false;
+    }
     http.IncomingBody.finish(incoming).witDrop;
     if (buf) keep(buf);
-    return buf ? buf[0 .. len] : null;
+    result = buf ? buf[0 .. len] : null;
+    return true;
 }
 
 private Request incoming(http.IncomingRequest handle) @trusted {

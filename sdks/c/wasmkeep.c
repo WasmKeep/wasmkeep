@@ -340,14 +340,16 @@ void wk_call_response_free(wk_call_response *response) {
 typedef struct request_state {
   wasi_http_types_own_incoming_request_t handle;
   bool body_read;
+  const char *body_error;
   char *body;
   size_t body_len;
   wasi_http_types_list_tuple2_field_name_field_value_t headers;
   char *header_value; /* the last value wk_request_header returned */
 } request_state;
 
-wk_bytes wk_request_body(wk_request *req) {
+bool wk_request_body_read(wk_request *req, wk_bytes *out) {
   request_state *st = req->raw_;
+  *out = (wk_bytes){0};
   if (!st->body_read) {
     st->body_read = true;
     wasi_http_types_own_incoming_body_t body;
@@ -359,24 +361,51 @@ wk_bytes wk_request_body(wk_request *req) {
           wasi_io_streams_stream_error_t err;
           if (!wasi_io_streams_method_input_stream_blocking_read(wasi_io_streams_borrow_input_stream(stream), 65536,
                                                                  &chunk, &err)) {
+            if (err.tag != WASI_IO_STREAMS_STREAM_ERROR_CLOSED)
+              st->body_error = "request body read failed";
             release_stream_error(&err);
-            break; /* closed: the body has ended */
+            break;
+          }
+          if (chunk.len > SIZE_MAX - st->body_len - 1) {
+            st->body_error = "request body too large";
+            actor_list_u8_free(&chunk);
+            break;
           }
           char *grown = realloc(st->body, st->body_len + chunk.len + 1);
-          if (grown) {
-            st->body = grown;
-            memcpy(st->body + st->body_len, chunk.ptr, chunk.len);
-            st->body_len += chunk.len;
+          if (!grown) {
+            st->body_error = "request body allocation failed";
+            actor_list_u8_free(&chunk);
+            break;
           }
+          st->body = grown;
+          if (chunk.len) memcpy(st->body + st->body_len, chunk.ptr, chunk.len);
+          st->body_len += chunk.len;
           actor_list_u8_free(&chunk);
         }
         wasi_io_streams_input_stream_drop_own(stream);
+      } else {
+        st->body_error = "request body stream unavailable";
       }
       wasi_http_types_incoming_body_drop_own(body);
+    } else {
+      st->body_error = "request body unavailable";
     }
     if (st->body) st->body[st->body_len] = 0;
   }
-  wk_bytes out = {st->body ? st->body : "", st->body_len};
+  if (st->body_error) {
+    free(st->body);
+    st->body = NULL;
+    st->body_len = 0;
+    set_error("body", (const uint8_t *)st->body_error, strlen(st->body_error));
+    return false;
+  }
+  *out = (wk_bytes){st->body ? st->body : "", st->body_len};
+  return true;
+}
+
+wk_bytes wk_request_body(wk_request *req) {
+  wk_bytes out;
+  if (!wk_request_body_read(req, &out)) abort();
   return out;
 }
 

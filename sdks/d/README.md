@@ -83,7 +83,7 @@ CI builds with LDC 1.43.0, clang and wasi-libc from Ubuntu 24.04, and
 | `setAlarm(ms)`, `getAlarm(out ms)`, `clearAlarm()` | The actor's single alarm, ms since the Unix epoch |
 | `call(address, method, path, body, headers)` | Calls another actor (`class/name`): a `CallResponse` (`ok`, `status`, `body`, `headers`) |
 | `send`, `sendBinary`, `broadcast(text, except)`, `close`, `connections` | WebSockets |
-| `Request` | `method`, `path` (with the query), `headers`; `header(name)`, `body()`, `text()` |
+| `Request` | `method`, `path` (with the query), `headers`; `header(name)`, `readBody(out bytes)` (false on failure; `lastError()`, kind `body`), `body()`, `text()` |
 | `reply(status, fmt, ...)`, `replyText(status, text, type)`, `withHeader(r, name, value)` | Responses (`Response`: `status`, `contentType`, `body`, `headers`) |
 | `env(name)` | The class's configuration value or secret, or `null` |
 | `self()` | This actor's `Address` (`tenant`, `class_`, `name`) |
@@ -96,6 +96,10 @@ nothing needs freeing by hand, and nothing may be kept past the event
 without copying it (with `malloc`). `eventAlloc` and `eventCopy` give the
 app memory with the same lifetime. `replyText` does not copy its text: pass
 a literal or arena memory.
+
+Body reads cache either the complete body or a failure; they never return
+a failed stream's partial bytes. `body()` and `text()` trap on failure;
+use `readBody(out bytes)` to handle it explicitly.
 
 Not in the D SDK yet: outbound HTTP, one request or
 [several at once](https://github.com/WasmKeep/wasmkeep/blob/main/docs/languages.md#several-outbound-requests-at-once)

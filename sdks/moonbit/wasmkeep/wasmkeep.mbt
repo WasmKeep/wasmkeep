@@ -59,6 +59,27 @@ fn why(e : Error) -> String {
 }
 
 ///|
+// Logging is best-effort: a broken stderr must not prevent the generic 500.
+fn log_error(message : String) -> Unit {
+  let stream = @stderr.get_stderr()
+  let data = @utf8.encode(message + "\n")
+  let mut at = 0
+  while at < data.length() {
+    let end = if at + 4096 < data.length() { at + 4096 } else { data.length() }
+    match stream.blocking_write_and_flush(data[at:end].to_owned().to_fixedarray()) {
+      Ok(_) => ()
+      Err(LastOperationFailed(e)) => {
+        e.drop()
+        break
+      }
+      Err(Closed) => break
+    }
+    at = end
+  }
+  stream.drop()
+}
+
+///|
 #doc(hidden)
 pub fn dispatch_init(a : Actor) -> Result[Unit, String] {
   match a.init {
@@ -132,7 +153,10 @@ pub fn dispatch_fetch(a : Actor, handle : @http.IncomingRequest, out : @http.Res
     None => reply(404, "no fetch handler\n")
     Some(f) =>
       f(req) catch {
-        e => reply(500, why(e) + "\n")
+        e => {
+          log_error(why(e))
+          reply(500, "actor error\n")
+        }
       }
   }
   handle.drop()
@@ -465,7 +489,7 @@ pub struct Request {
   path : String
   headers : Array[(String, String)]
   priv handle : @http.IncomingRequest
-  priv mut cache : Bytes?
+  priv mut cache : Result[Bytes, String]?
 }
 
 ///|
@@ -481,21 +505,30 @@ pub fn Request::header(self : Request, name : String) -> String? {
 }
 
 ///|
-/// The whole body, read on first use.
-pub fn Request::body(self : Request) -> Bytes {
-  match self.cache {
-    Some(b) => b
+/// The whole body, read on first use. A broken stream raises Failure;
+/// subsequent reads raise the same failure, never return a partial body.
+pub fn Request::body(self : Request) -> Bytes raise {
+  let result = match self.cache {
+    Some(result) => result
     None => {
-      let b = read_body(self.handle)
-      self.cache = Some(b)
-      b
+      let result = try read_body(self.handle) catch {
+        e => Err(why(e))
+      } noraise {
+        b => Ok(b)
+      }
+      self.cache = Some(result)
+      result
     }
+  }
+  match result {
+    Ok(b) => b
+    Err(message) => fail(message)
   }
 }
 
 ///|
 /// The body as text (UTF-8, invalid sequences replaced).
-pub fn Request::text(self : Request) -> String {
+pub fn Request::text(self : Request) -> String raise {
   @utf8.decode_lossy(self.body())
 }
 
@@ -562,11 +595,11 @@ fn incoming(handle : @http.IncomingRequest) -> Request {
 }
 
 ///|
-fn read_body(handle : @http.IncomingRequest) -> Bytes {
-  guard handle.consume() is Ok(body) else { return b"" }
+fn read_body(handle : @http.IncomingRequest) -> Bytes raise {
+  guard handle.consume() is Ok(body) else { fail("request body unavailable") }
   guard body.stream() is Ok(stream) else {
     body.drop()
-    return b""
+    fail("request body stream unavailable")
   }
   let buf = Buffer()
   while true {
@@ -574,10 +607,13 @@ fn read_body(handle : @http.IncomingRequest) -> Bytes {
       Ok(chunk) => buf.write_bytes(Bytes::from_array(chunk[:]))
       // A broken body's error is released, or the host keeps it.
       Err(LastOperationFailed(e)) => {
+        let detail = e.to_debug_string()
         e.drop()
-        break
+        stream.drop()
+        body.drop()
+        fail("request body read failed: " + detail)
       }
-      Err(_) => break // closed: the body has ended
+      Err(Closed) => break // only normal closure completes the body
     }
   }
   stream.drop()
