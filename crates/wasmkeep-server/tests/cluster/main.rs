@@ -80,6 +80,8 @@ mod batched;
 mod blobs;
 #[path = "bucket.rs"]
 mod bucket;
+#[path = "channels.rs"]
+mod channels;
 #[path = "deletes.rs"]
 mod deletes;
 #[path = "deploys.rs"]

@@ -54,6 +54,7 @@
 //! - `GET /header?name=N`: the request's header N, or `none`
 //! - WebSockets: accepted (refused with "go away" when the path contains
 //!   `refuse`); text is echoed; `POST /ws-closed` counts close callbacks;
+//!   `POST /kick` closes every socket (4403, `revoked`);
 //!   `GET /opened`: the path of the last socket opened, or `none`
 //! - `POST /broadcast?text=T`: sends T to every connection it sees
 //! - `POST /memory`: adds 1 to a counter in the instance's memory (not
@@ -656,6 +657,15 @@ impl http::Guest for TestActor {
                         *c,
                         &wasmkeep_sdk::Message::Text(text.clone()),
                     );
+                }
+                conns.len().to_string()
+            }
+            // Closes every socket (4403, `revoked`), as an app revoking a
+            // user's grant does: how many.
+            (Method::Post, "/kick") => {
+                let conns = wasmkeep_sdk::websockets::connections();
+                for c in &conns {
+                    wasmkeep_sdk::websockets::close(*c, 4403, "revoked");
                 }
                 conns.len().to_string()
             }

@@ -112,7 +112,9 @@ use actors::{ActorAddress, CallError, Response};
 pub const CALLER_HEADER: &str = "x-wasmkeep-caller";
 
 /// The header the host sets on a request to the front that is a WebSocket
-/// upgrade (`websocket`); a client cannot send it (ADR 0027).
+/// upgrade (`websocket`), a channel socket's handshake (`channels`) or a
+/// channel's `sub` (`channel`); a client cannot send it (ADR 0027, ADR
+/// 0050).
 pub const UPGRADE_HEADER: &str = "x-wasmkeep-upgrade";
 /// The front's answer naming the class a WebSocket goes to.
 pub const HANDOFF_CLASS_HEADER: &str = "x-wasmkeep-handoff-class";
@@ -120,6 +122,12 @@ pub const HANDOFF_CLASS_HEADER: &str = "x-wasmkeep-handoff-class";
 pub const HANDOFF_NAME_HEADER: &str = "x-wasmkeep-handoff-name";
 /// The path and query the actor's `on-websocket-open` sees.
 pub const HANDOFF_PATH_HEADER: &str = "x-wasmkeep-handoff-path";
+/// The front's answer accepting a channel socket: `v1` (ADR 0050).
+pub const CHANNELS_HEADER: &str = "x-wasmkeep-channels";
+/// A path a channel socket's `sub` may name; one to eight times.
+pub const CHANNELS_PATH_HEADER: &str = "x-wasmkeep-channels-path";
+/// The handshake headers each `sub` shows the front again.
+pub const CHANNELS_KEEP_HEADER: &str = "x-wasmkeep-channels-keep";
 
 /// Whether `request`, received by the front, is a client's WebSocket
 /// upgrade, which the front may [`hand_off`] to an actor. The host says so;
@@ -150,6 +158,59 @@ pub fn hand_off(class: &str, name: &str, path: &str) -> Response {
             (HANDOFF_PATH_HEADER.into(), path.into()),
         ],
         body: b"websocket upgrade required\n".to_vec(),
+    }
+}
+
+/// Whether `request`, received by the front, is a channel's `sub` (ADR
+/// 0050): a request the host built for one channel of a channel socket,
+/// which the front decides on its own and may [`hand_off`] to an actor.
+/// [`is_websocket`] is false for it: hand a `sub` off only where you mean
+/// to.
+pub fn is_channel(request: &IncomingRequest) -> bool {
+    first_value(request, UPGRADE_HEADER).as_deref() == Some("channel")
+}
+
+/// Whether `request` is a client's handshake for a channel socket (ADR
+/// 0050), which the front may accept with [`accept_channels`].
+pub fn is_channel_handshake(request: &IncomingRequest) -> bool {
+    first_value(request, UPGRADE_HEADER).as_deref() == Some("channels")
+}
+
+/// The front's answer accepting a channel socket (ADR 0050): its `sub`s
+/// may name `paths` (one to eight: exact, or a prefix ending in `/*`, as
+/// rate-limit rules match), and each `sub` shows the front again the
+/// handshake headers named in `keep` (at most eight). Accepting authorises
+/// no actor: each `sub` comes back to the front, which decides it. Check
+/// the session and the `Origin` here, as for any socket a browser opens
+/// with cookies; a kept cookie must be checked again at each `sub`.
+/// Refuses (`400`) a request that is not a channel handshake.
+///
+/// # Panics
+///
+/// With no path, or more than eight paths or kept names.
+pub fn accept_channels(request: &IncomingRequest, paths: &[&str], keep: &[&str]) -> Response {
+    if !is_channel_handshake(request) {
+        return Response {
+            status: 400,
+            headers: vec![("content-type".into(), "text/plain; charset=utf-8".into())],
+            body: b"not a channel handshake\n".to_vec(),
+        };
+    }
+    assert!(
+        (1..=8).contains(&paths.len()) && keep.len() <= 8,
+        "one to eight paths and at most eight kept headers"
+    );
+    let mut headers = vec![(CHANNELS_HEADER.to_owned(), "v1".to_owned())];
+    for p in paths {
+        headers.push((CHANNELS_PATH_HEADER.to_owned(), (*p).to_owned()));
+    }
+    if !keep.is_empty() {
+        headers.push((CHANNELS_KEEP_HEADER.to_owned(), keep.join(", ")));
+    }
+    Response {
+        status: 200,
+        headers,
+        body: Vec::new(),
     }
 }
 

@@ -754,3 +754,82 @@ async fn a_channels_byte_share_bounds_its_actors_queue() {
     assert_eq!(r["s"], 503, "{r}");
     sessions_reach(&node, 1).await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn each_sub_is_charged_to_the_rate_limits_before_the_front_runs() {
+    let node = start(quick(), |config| {
+        config.limits = [(
+            "subs".to_owned(),
+            wasmkeep_server::apps::limits::Policy::parse("GET /sub/*", "ip", None, "1/h", 2)
+                .unwrap(),
+        )]
+        .into();
+    })
+    .await;
+    // The handshake is charged once, as the request it is (not a /sub/ path).
+    let mut ws = channel_socket(&node).await;
+    let mut seen = Vec::new();
+    for c in 1..=2 {
+        ctl(&mut ws, json!({"t":"sub","c":c,"p":format!("/sub/r{c}")})).await;
+        until(&mut ws, "open", c, &mut seen).await;
+    }
+    let fronts = || {
+        let page = wasmkeep_server::metrics::render(wasmkeep_server::metrics::Gauges::default());
+        page.lines()
+            .filter(|l| l.starts_with("wasmkeep_front_requests_total{"))
+            .filter_map(|l| l.rsplit(' ').next()?.parse::<u64>().ok())
+            .sum::<u64>()
+    };
+    let before = fronts();
+    ctl(&mut ws, json!({"t":"sub","c":3,"p":"/sub/r3"})).await;
+    let r = until(&mut ws, "refused", 3, &mut seen).await;
+    assert_eq!(r["s"], 429, "{r}");
+    assert!(r["a"].as_u64().unwrap() > 0, "{r}");
+    assert_eq!(fronts(), before, "the front did not run");
+    let page = wasmkeep_server::metrics::render(wasmkeep_server::metrics::Gauges::default());
+    assert!(
+        page.contains("wasmkeep_channel_subscribes_total{outcome=\"rate\"} 1"),
+        "{page}"
+    );
+}
+
+/// A revoked grant (ADR 0050, section 3): the app's actor closes the
+/// connections of a user it no longer admits, every one of them; those
+/// channels alone close, on each socket, and the others flow on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_revoked_grant_closes_that_actors_channels_alone() {
+    let node = start(quick(), |_| {}).await;
+    let mut first = channel_socket(&node).await;
+    let mut second = channel_socket(&node).await;
+    let mut seen = Vec::new();
+    ctl(&mut first, json!({"t":"sub","c":1,"p":"/sub/private"})).await;
+    ctl(&mut first, json!({"t":"sub","c":2,"p":"/sub/public"})).await;
+    ctl(&mut second, json!({"t":"sub","c":1,"p":"/sub/private"})).await;
+    until(&mut first, "open", 1, &mut seen).await;
+    until(&mut first, "open", 2, &mut seen).await;
+    until(&mut second, "open", 1, &mut seen).await;
+    let kicked = http(node.addr, "POST", "/actor/t/private/kick").await;
+    assert!(
+        kicked.contains("\r\n2\r\n") || kicked.contains("\n2\n"),
+        "{kicked}"
+    );
+    for ws in [&mut first, &mut second] {
+        let closed = until(ws, "closed", 1, &mut seen).await;
+        assert_eq!(
+            (closed["code"].as_u64(), closed["r"].as_str()),
+            (Some(4403), Some("revoked"))
+        );
+    }
+    data(&mut first, 2, "public").await;
+    loop {
+        match next(&mut first).await {
+            Frame::Data(2, _, d) => {
+                assert_eq!(d, b"public");
+                break;
+            }
+            Frame::Closed(..) => panic!("the socket closed"),
+            _ => {}
+        }
+    }
+    closes_reach(node.addr, "private", 2).await;
+}
