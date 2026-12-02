@@ -2,7 +2,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test code
 
-use wasmkeep_storage::{SqlErrorKind, SqlValue as V, StateDir, Storage, StorageConfig};
+use wasmkeep_storage::{ActorFiles, SqlErrorKind, SqlValue as V, StateDir, Storage, StorageConfig};
 
 fn storage(dir: &tempfile::TempDir) -> Storage {
     rooted(StorageConfig::new(dir.path()))
@@ -410,6 +410,163 @@ fn delete_removes_the_database() {
         db.query("SELECT * FROM t", &[]).unwrap_err().kind,
         SqlErrorKind::Syntax
     );
+}
+
+/// Every file a node keeps beside an actor's database, by its literal
+/// name: the database and its WAL and shared memory, the replica sidecar
+/// and its temporary file, the copy a restore set aside (with its WAL and
+/// shared memory), and a restore's temporary file. Spelled out here, not
+/// taken from the crate, so a renamed suffix fails a test: the server
+/// still writes these names from its own copies, and a server test that
+/// restores over a local file and then deletes it comes when those
+/// writers move into this crate.
+const BESIDE: [&str; 9] = [
+    "",
+    "-wal",
+    "-shm",
+    ".replica",
+    ".replica.tmp",
+    ".replaced",
+    ".replaced-wal",
+    ".replaced-shm",
+    ".restore",
+];
+
+fn with_suffix(path: &std::path::Path, suffix: &str) -> std::path::PathBuf {
+    let mut file = path.as_os_str().to_owned();
+    file.push(suffix);
+    file.into()
+}
+
+fn leave_every_file(s: &Storage, name: &str) -> std::path::PathBuf {
+    let path = {
+        let mut db = s.open("c", name).unwrap();
+        db.exec("CREATE TABLE t (x)", &[]).unwrap();
+        db.exec("INSERT INTO t VALUES (1)", &[]).unwrap();
+        db.path().to_owned()
+    };
+    for suffix in BESIDE {
+        let file = with_suffix(&path, suffix);
+        if !file.exists() {
+            std::fs::write(&file, "left").unwrap();
+        }
+    }
+    path
+}
+
+fn left_in(dir: &std::path::Path) -> Vec<std::ffi::OsString> {
+    let mut names: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn a_delete_leaves_no_file_of_the_actor_behind() {
+    for durable in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let s = storage(&dir);
+        let path = leave_every_file(&s, "a");
+        let actor_dir = path.parent().unwrap();
+        if durable {
+            s.delete_durably("c", "a").unwrap();
+        } else {
+            s.delete("c", "a").unwrap();
+        }
+        assert_eq!(left_in(actor_dir), Vec::<std::ffi::OsString>::new());
+    }
+}
+
+#[test]
+fn a_delete_leaves_files_of_other_actors_alone() {
+    // `a.db`'s database sits beside `a`'s as `a.db.db`: no file of one
+    // actor's set is another's database, whichever is deleted.
+    for (gone, kept) in [("a", "a.db"), ("a.db", "a"), ("a", "a.replaced")] {
+        let dir = tempfile::tempdir().unwrap();
+        let s = storage(&dir);
+        let path = leave_every_file(&s, gone);
+        let other = leave_every_file(&s, kept);
+        s.delete("c", gone).unwrap();
+        assert!(!path.exists(), "{gone}");
+        for suffix in BESIDE {
+            assert!(with_suffix(&other, suffix).exists(), "{kept}{suffix}");
+        }
+        let mut db = s.open("c", kept).unwrap();
+        assert_eq!(db.query("SELECT x FROM t", &[]).unwrap().values.len(), 1);
+    }
+}
+
+#[test]
+fn a_file_that_cannot_be_removed_stops_the_delete_before_the_database() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = storage(&dir);
+    let path = leave_every_file(&s, "a");
+    let tmp = with_suffix(&path, ".replica.tmp");
+    std::fs::remove_file(&tmp).unwrap();
+    std::fs::create_dir(&tmp).unwrap();
+    match s.delete("c", "a").unwrap_err() {
+        wasmkeep_storage::StorageError::Io { path: failed, .. } => assert_eq!(failed, tmp),
+        other => panic!("{other:?}"),
+    }
+    // What comes before it in the order went; the sidecar and the
+    // database, after it, are intact.
+    assert!(!with_suffix(&path, ".replaced").exists());
+    assert!(with_suffix(&path, ".replica").exists());
+    let mut db = s.open("c", "a").unwrap();
+    assert_eq!(db.query("SELECT x FROM t", &[]).unwrap().values.len(), 1);
+    drop(db);
+    // Once it can go, the next delete finishes the set.
+    std::fs::remove_dir(&tmp).unwrap();
+    s.delete("c", "a").unwrap();
+    assert_eq!(
+        left_in(path.parent().unwrap()),
+        Vec::<std::ffi::OsString>::new()
+    );
+}
+
+#[test]
+fn the_file_set_names_every_file_kept_beside_a_database() {
+    use wasmkeep_storage::files::DELETE_ORDER;
+    let mut named: Vec<_> = DELETE_ORDER.to_vec();
+    named.sort_unstable();
+    let mut beside = BESIDE.to_vec();
+    beside.sort_unstable();
+    assert_eq!(named, beside);
+    assert!(
+        DELETE_ORDER.iter().all(|s| !s.ends_with(".db")),
+        "a suffix ending in .db would name another actor's database"
+    );
+    // The database goes last, each WAL before its main file.
+    assert_eq!(DELETE_ORDER.last(), Some(&""));
+    let at = |s: &str| DELETE_ORDER.iter().position(|x| *x == s).unwrap();
+    assert!(at("-wal") < at("") && at("-shm") < at(""));
+    assert!(at(".replaced-wal") < at(".replaced") && at(".replaced-shm") < at(".replaced"));
+    assert!(at(".replica") < at(""));
+}
+
+#[test]
+fn a_sidecar_is_read_in_the_format_nodes_write() {
+    use wasmkeep_storage::files::sidecar::{self, Sidecar};
+    let dir = tempfile::tempdir().unwrap();
+    let files = ActorFiles::new(dir.path().join("a.db"));
+    assert_eq!(sidecar::read(&files), None);
+    std::fs::write(
+        dir.path().join("a.db.replica"),
+        format!("3 41 {}\n", u64::MAX),
+    )
+    .unwrap();
+    assert_eq!(
+        sidecar::read(&files),
+        Some(Sidecar {
+            generation: 3,
+            txid: 41,
+            checksum: u64::MAX,
+        })
+    );
+    std::fs::write(dir.path().join("a.db.replica"), "3 x 1\n").unwrap();
+    assert_eq!(sidecar::read(&files), None);
 }
 
 #[test]

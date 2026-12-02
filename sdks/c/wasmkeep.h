@@ -75,11 +75,11 @@ static inline wk_value wk_blob(const void *p, size_t n) { wk_value v = {WK_BLOB,
 
 /* ------------------------------------------------------------ storage */
 
-/* The last failure (SQL, call), NUL-terminated; "" if none. */
+/* The last failure (SQL, call, body read), NUL-terminated; "" if none. */
 const char *wk_error(void);
 /* SQL failures: syntax, constraint, bind, multiple-statements,
  * quota-exceeded, not-allowed, internal. Calls: invalid-address, reentrant,
- * too-large, timeout, failed. */
+ * too-large, timeout, failed. Request body reads: body. */
 const char *wk_error_kind(void);
 
 /* Runs a statement that returns no rows. Returns the rows changed, or -1
@@ -203,7 +203,12 @@ typedef struct wk_request {
   void *raw_;         /* private */
 } wk_request;
 
-/* The request body, read on first use. */
+/* The whole request body, read on first use. On failure returns false,
+ * clears out and sets wk_error() (kind "body"). A failed read stays failed;
+ * successful bytes live until the handler returns. */
+bool wk_request_body_read(wk_request *req, wk_bytes *out);
+/* Compatibility helper: traps on failure. Use wk_request_body_read to
+ * handle a broken stream or allocation failure without trapping. */
 wk_bytes wk_request_body(wk_request *req);
 /* A header's value (NUL-terminated), or NULL. Names are lowercase. */
 const char *wk_request_header(wk_request *req, const char *name);

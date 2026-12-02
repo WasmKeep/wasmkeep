@@ -502,14 +502,16 @@ Each actor's database follows it from node to node (ADR 0007):
 - When a node rebuilds a database from the bucket, the local file it
   replaces is kept as `<name>.db.replaced` rather than deleted. Only
   one generation is kept: a second replacement of the same actor's file
-  overwrites the first `.replaced` copy.
+  overwrites the first `.replaced` copy. Deleting the actor removes it
+  with the rest of the actor's local files, and the node logs a warning
+  naming it.
 
 **Joining a cluster with existing data:** the first node to touch an actor
 decides its history when the bucket is empty. Start the node that holds the
 existing databases first, and let it serve each actor once, before adding
 nodes. A database replaced by mistake can be recovered from `.replaced`,
-until a later replacement of that actor's file overwrites it, so copy it
-elsewhere before then.
+until a later replacement of that actor's file overwrites it or the actor
+is deleted, so copy it elsewhere before then.
 
 ## Try it locally
 

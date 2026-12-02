@@ -125,6 +125,23 @@ async fn counter_contract(lang: &str, wasm: &[u8]) {
     );
 }
 
+/// Uncaught SDK handler exceptions are logged, never sent to the caller.
+/// The Python and MoonBit fixtures throw a secret-bearing error here.
+async fn exception_contract(lang: &str, wasm: &[u8]) {
+    let data = tempfile::tempdir().unwrap();
+    let (addr, _service, _stop) = start(data.path(), wasm).await;
+    assert_eq!(
+        send(addr, "GET", "/actor/counter/a/__test_exception").await,
+        (500, "actor error".into()),
+        "{lang}: handler exception must not expose sdk-test-secret=do-not-expose"
+    );
+    assert_eq!(
+        send(addr, "GET", "/actor/counter/a").await,
+        (200, "0".into()),
+        "{lang}: handles another request after the exception"
+    );
+}
+
 /// A prebuilt component of another language, or `None` to skip.
 fn prebuilt(lang: &str, relative: &str) -> Option<Vec<u8>> {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -186,6 +203,7 @@ async fn zig() {
 #[tokio::test(flavor = "multi_thread")]
 async fn python() {
     if let Some(wasm) = prebuilt("py", "examples/py-counter/counter.wasm") {
+        exception_contract("python", &wasm).await;
         counter_contract("python", &wasm).await;
     }
 }
@@ -207,6 +225,7 @@ async fn d() {
 #[tokio::test(flavor = "multi_thread")]
 async fn moonbit() {
     if let Some(wasm) = prebuilt("moonbit", "examples/moonbit-counter/counter.wasm") {
+        exception_contract("moonbit", &wasm).await;
         counter_contract("moonbit", &wasm).await;
     }
 }

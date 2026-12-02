@@ -78,11 +78,15 @@ official installer does this, some distribution packages do not.
 | `set_alarm(ms)`, `get_alarm()`, `clear_alarm()` | The actor's single alarm, ms since the Unix epoch |
 | `call(address, verb~, path~, headers~, body~)` | Calls another actor (`class/name`): a `CallResponse` (`status`, `headers`, `body`); no answer raises `Failure("<case>: <detail>")` |
 | `send`, `send_binary`, `broadcast(text, except?)`, `close(conn, code~, reason~)`, `connections()` | WebSockets |
-| `Request` | `method_`, `path` (with the query), `headers`; `header(name)`, `body()`, `text()` |
+| `Request` | `method_`, `path` (with the query), `headers`; `header(name)`, `body()` and `text()` (raise `Failure` on a body read error) |
 | `reply(status, text)`, `reply_bytes(status, type, bytes)`, `Response::with_header` | Responses |
 | `env(name)` | The class's configuration value or secret, if set |
 | `self_address()` | This actor's `Address` (`tenant`, `class`, `name`) |
 | `delete_self()`, `now_ms()` | |
+
+Body reads cache either the complete body or a failure; they never return
+a failed stream's partial bytes. An uncaught `fetch` error is logged to
+stderr and returns HTTP 500 with the public body `actor error\n`.
 
 Not in the MoonBit SDK yet: outbound HTTP, one request or
 [several at once](https://github.com/WasmKeep/wasmkeep/blob/main/docs/languages.md#several-outbound-requests-at-once),

@@ -11,6 +11,9 @@ class Counter(Actor):
         storage.exec("INSERT OR IGNORE INTO counter (id, value) VALUES (1, 0)")
 
     def fetch(self, req):
+        # Failure-path fixture for the language conformance suite.
+        if req.path == "/__test_exception":
+            raise RuntimeError("sdk-test-secret=do-not-expose")
         if req.method == "GET":
             [row] = storage.query("SELECT value FROM counter WHERE id = 1")
         elif req.method == "POST":

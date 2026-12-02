@@ -13,6 +13,7 @@ mod db;
 mod error;
 #[cfg(feature = "fault-injection")]
 pub mod faults;
+pub mod files;
 mod guest_functions;
 mod local;
 pub mod ltx;
@@ -27,6 +28,7 @@ pub use db::{
     prepare_data_root,
 };
 pub use error::{SqlError, SqlErrorKind, StorageError};
+pub use files::ActorFiles;
 pub use local::local_is_at;
 pub use path::{decode_segment, encode_segment};
 pub use value::{Rows, SqlValue};

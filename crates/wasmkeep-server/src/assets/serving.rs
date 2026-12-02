@@ -5,73 +5,280 @@ use futures_util::TryStreamExt;
 use http_body_util::{BodyExt, StreamBody};
 use hyper::{Request, Response, StatusCode};
 use std::{collections::HashMap, path::PathBuf, sync::Arc};
-use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use wasmtime_wasi_http::p2::body::HyperOutgoingBody;
 
+/// Bucket downloads of contents to keep, at once, per process. One more answers 503.
+const FETCH_SLOTS: usize = 32;
+/// Contents larger than the disk budget verified in memory at once, per process.
+const STAGE_SLOTS: usize = 8;
+/// Largest content verified in memory when it cannot be kept on disk; larger is 503.
+const STAGE_MAX: u64 = 1024 * 1024;
+/// Longest a response may read a kept file: a reader making only occasional progress
+/// cannot pin an entry, and so the budget, for longer. A reader making none is closed
+/// by the connection's write timeout.
+// TODO: a per-app bound on concurrent asset responses, so one app's slow readers
+// cannot pin the whole process budget within this lifetime.
+const MAX_RESPONSE: std::time::Duration = std::time::Duration::from_secs(600);
+
 /// One disk budget and LRU for a process; keys include the app's directory.
+///
+/// Every byte on disk is counted before it is written: `bytes` for kept files,
+/// `reserved` for downloads in flight, and `bytes + reserved` never passes `limit`.
+/// A reservation belongs to one path (`fetching`) from before the download until the
+/// renamed file is admitted, and startup registration never deletes or admits a path
+/// a fetch owns. A file being read is pinned and never evicted, so no unlinked file is
+/// left open. A content larger than `limit` never touches the disk: up to
+/// [`STAGE_MAX`] it is verified whole in memory before a byte is sent, beyond it is 503.
 #[derive(Debug)]
 pub struct Cache {
     limit: u64,
+    stage_max: u64,
     #[cfg(test)]
     before_hash: Option<fn(&Cache)>,
+    /// Runs on the blocking thread before each write of a download.
+    #[cfg(test)]
+    before_write: Option<fn()>,
     inner: std::sync::Mutex<Entries>,
     fetch: std::sync::Mutex<HashMap<PathBuf, std::sync::Weak<tokio::sync::Mutex<()>>>>,
+    slots: Arc<tokio::sync::Semaphore>,
+    stages: Arc<tokio::sync::Semaphore>,
 }
 #[derive(Debug, Default)]
 struct Entries {
     files: HashMap<PathBuf, Entry>,
+    /// Least recently used first.
+    order: std::collections::BTreeMap<u64, PathBuf>,
+    /// Paths a reservation owns: a download, rename or admission in progress.
+    fetching: std::collections::HashSet<PathBuf>,
     registered: std::collections::HashSet<PathBuf>,
     tick: u64,
     bytes: u64,
+    reserved: u64,
 }
 #[derive(Debug)]
 struct Entry {
     size: u64,
     used: u64,
     labels: Arc<str>,
+    /// Cloned by each reader; an entry with readers is not evicted.
+    pin: Arc<()>,
+}
+impl Entries {
+    fn insert(&mut self, path: PathBuf, size: u64, labels: &Arc<str>) -> Arc<()> {
+        self.tick += 1;
+        let used = self.tick;
+        self.bytes += size;
+        self.order.insert(used, path.clone());
+        let pin = Arc::new(());
+        self.files.insert(
+            path,
+            Entry {
+                size,
+                used,
+                labels: labels.clone(),
+                pin: pin.clone(),
+            },
+        );
+        crate::metrics::asset_cache_add(labels, size);
+        pin
+    }
+}
+/// Why a content could not be served. The response stays a generic 503.
+#[derive(Debug)]
+enum FetchError {
+    /// No room in the budget, or no fetch slot, for now.
+    Busy,
+    /// Larger than the disk budget and than what is verified in memory.
+    Oversized,
+    /// The bucket could not give the content.
+    Unavailable(object_store::Error),
+    /// The bytes do not match the index's size or digest.
+    DigestMismatch,
+    /// The kept file's size differs from the index's.
+    SizeDiffers,
+    Disk(std::io::Error),
+    /// The download's task panicked; its reservation was released on unwind.
+    Panicked,
+}
+impl FetchError {
+    fn reason(&self) -> &'static str {
+        match self {
+            Self::Busy => "busy",
+            Self::Oversized => "oversized",
+            Self::Unavailable(_) => "unavailable",
+            Self::DigestMismatch => "digest_mismatch",
+            Self::SizeDiffers => "size_differs",
+            Self::Disk(_) => "disk",
+            Self::Panicked => "panicked",
+        }
+    }
+}
+impl std::fmt::Display for FetchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Busy => f.write_str("asset cache budget or fetch slots in use"),
+            Self::Oversized => {
+                f.write_str("content larger than --assets-cache-bytes and than an in-memory check")
+            }
+            Self::Unavailable(e) => write!(f, "bucket: {e}"),
+            Self::DigestMismatch => f.write_str("content does not match its digest"),
+            Self::SizeDiffers => f.write_str("cached content size differs from index"),
+            Self::Disk(e) => write!(f, "disk: {e}"),
+            Self::Panicked => f.write_str("download task panicked"),
+        }
+    }
+}
+/// Bytes counted in `reserved`, and ownership of `path`, until dropped or committed.
+/// It lives in the download's own task, which awaits every filesystem operation to
+/// completion: it is never dropped while a write still holds the file.
+struct Reservation {
+    cache: Arc<Cache>,
+    size: u64,
+    path: PathBuf,
+}
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        let mut entries = self.cache.lock();
+        entries.reserved -= self.size;
+        entries.fetching.remove(&self.path);
+    }
+}
+/// A content ready to serve.
+enum Opened {
+    /// A kept file, pinned while it is read.
+    File(tokio::fs::File, Arc<()>),
+    /// A content larger than the disk budget, verified whole in memory.
+    Staged(Bytes),
 }
 impl Cache {
     pub fn new(limit: u64) -> Arc<Self> {
+        Self::with_slots(limit, FETCH_SLOTS)
+    }
+    pub(crate) fn with_slots(limit: u64, slots: usize) -> Arc<Self> {
         Arc::new(Self {
             limit,
+            stage_max: STAGE_MAX,
             #[cfg(test)]
             before_hash: None,
+            #[cfg(test)]
+            before_write: None,
             inner: Default::default(),
             fetch: Default::default(),
+            slots: Arc::new(tokio::sync::Semaphore::new(slots)),
+            stages: Arc::new(tokio::sync::Semaphore::new(STAGE_SLOTS)),
         })
     }
+    fn lock(&self) -> std::sync::MutexGuard<'_, Entries> {
+        self.inner.lock().unwrap_or_else(|p| p.into_inner())
+    }
+    /// Evicts unpinned entries, least recently used first, until `needed` more bytes fit.
+    /// The unlink stays under the lock: a later fetch of the same digest cannot race it.
     fn evict(&self, entries: &mut Entries, needed: u64) -> std::io::Result<()> {
-        while entries.bytes.saturating_add(needed) > self.limit {
+        while entries
+            .bytes
+            .saturating_add(entries.reserved)
+            .saturating_add(needed)
+            > self.limit
+        {
             let Some(old) = entries
-                .files
-                .iter()
-                .min_by_key(|(_, e)| e.used)
-                .map(|(p, _)| p.clone())
+                .order
+                .values()
+                .find(|p| {
+                    entries
+                        .files
+                        .get(*p)
+                        .is_some_and(|e| Arc::strong_count(&e.pin) == 1)
+                })
+                .cloned()
             else {
                 break;
             };
-            match std::fs::remove_file(&old) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e),
-            }
+            remove_if_present(&old)?;
             let Some(entry) = entries.files.remove(&old) else {
                 continue;
             };
+            entries.order.remove(&entry.used);
             entries.bytes -= entry.size;
             crate::metrics::asset_cache_remove(&entry.labels, entry.size);
         }
         Ok(())
     }
+    fn fits(&self, entries: &Entries, size: u64) -> bool {
+        entries
+            .bytes
+            .saturating_add(entries.reserved)
+            .saturating_add(size)
+            <= self.limit
+    }
+    /// Counts `size` bytes for `path` before they are written; `None` when they do not fit.
+    fn reserve(
+        self: &Arc<Self>,
+        size: u64,
+        may_evict: bool,
+        path: &std::path::Path,
+    ) -> std::io::Result<Option<Reservation>> {
+        let mut entries = self.lock();
+        if may_evict {
+            // Evict only when it is enough: a refused fetch must not empty the cache.
+            let evictable: u64 = entries
+                .files
+                .values()
+                .filter(|e| Arc::strong_count(&e.pin) == 1)
+                .map(|e| e.size)
+                .sum();
+            if entries
+                .bytes
+                .saturating_add(entries.reserved)
+                .saturating_add(size)
+                .saturating_sub(evictable)
+                > self.limit
+            {
+                return Ok(None);
+            }
+            self.evict(&mut entries, size)?;
+        }
+        if !self.fits(&entries, size) {
+            return Ok(None);
+        }
+        entries.reserved += size;
+        entries.fetching.insert(path.to_path_buf());
+        Ok(Some(Reservation {
+            cache: self.clone(),
+            size,
+            path: path.to_path_buf(),
+        }))
+    }
+    /// Turns a reservation into the kept file at its path, and pins it for the caller.
+    fn commit(&self, mut reservation: Reservation, labels: &Arc<str>) -> Arc<()> {
+        let mut entries = self.lock();
+        let path = reservation.path.clone();
+        let pin = match entries.files.get(&path) {
+            Some(entry) => entry.pin.clone(),
+            None => {
+                entries.reserved -= reservation.size;
+                let size = std::mem::take(&mut reservation.size);
+                entries.insert(path, size, labels)
+            }
+        };
+        drop(entries);
+        // Releases the path; its bytes, if any are left, after the lock.
+        drop(reservation);
+        pin
+    }
+    /// Deletes `path` unless a fetch owns it or it is kept; under the lock, so neither
+    /// can begin in between.
+    fn remove_unowned(&self, path: &std::path::Path) -> std::io::Result<()> {
+        let entries = self.lock();
+        if entries.fetching.contains(path) || entries.files.contains_key(path) {
+            return Ok(());
+        }
+        remove_if_present(path)
+    }
     fn register(&self, dir: &std::path::Path, labels: &Arc<str>) -> std::io::Result<()> {
         use std::io::Read;
         std::fs::create_dir_all(dir)?;
-        let first_start = self
-            .inner
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .registered
-            .insert(dir.to_path_buf());
+        let first_start = self.lock().registered.insert(dir.to_path_buf());
         for file in std::fs::read_dir(dir)? {
             let file = file?;
             let name = file.file_name();
@@ -87,8 +294,8 @@ impl Cache {
             }
             let path = file.path();
             {
-                let entries = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-                if entries.files.contains_key(&path) {
+                let entries = self.lock();
+                if entries.files.contains_key(&path) || entries.fetching.contains(&path) {
                     continue;
                 }
             }
@@ -98,7 +305,7 @@ impl Cache {
                 Err(e) => return Err(e),
             };
             if !file.file_type()?.is_file() || meta.len() > self.limit {
-                std::fs::remove_file(path)?;
+                self.remove_unowned(&path)?;
                 continue;
             }
             #[cfg(test)]
@@ -120,57 +327,70 @@ impl Cache {
                 hash.update(&buf[..n]);
             }
             if format!("{:x}", hash.finalize()) != name {
-                std::fs::remove_file(path)?;
+                self.remove_unowned(&path)?;
                 continue;
             }
-            let mut entries = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-            // A concurrent fetch/register may already have admitted this digest.
-            if entries.files.contains_key(&path) || !path.is_file() {
+            let mut entries = self.lock();
+            // A fetch may own this path now (it renames over it and admits it itself),
+            // or a concurrent fetch/register may already have admitted it.
+            if entries.files.contains_key(&path)
+                || entries.fetching.contains(&path)
+                || !path.is_file()
+            {
                 continue;
             }
             self.evict(&mut entries, meta.len())?;
-            entries.tick += 1;
-            let used = entries.tick;
-            entries.bytes += meta.len();
-            entries.files.insert(
-                path,
-                Entry {
-                    size: meta.len(),
-                    used,
-                    labels: labels.clone(),
-                },
-            );
-            crate::metrics::asset_cache_add(labels, meta.len());
+            if !self.fits(&entries, meta.len()) {
+                // Downloads in flight or files being read hold the budget: drop this
+                // copy, still under the lock, so no fetch can take the path meanwhile.
+                remove_if_present(&path)?;
+                continue;
+            }
+            entries.insert(path, meta.len(), labels);
         }
         Ok(())
     }
-    async fn open(
+    /// A pinned kept entry for `path`, touched in the LRU.
+    fn hit(
         &self,
+        path: &std::path::Path,
+        content: &Content,
+    ) -> Result<Option<Arc<()>>, FetchError> {
+        let mut entries = self.lock();
+        entries.tick += 1;
+        let tick = entries.tick;
+        let Some(entry) = entries.files.get_mut(path) else {
+            return Ok(None);
+        };
+        if entry.size != content.size {
+            return Err(FetchError::SizeDiffers);
+        }
+        let (old, pin) = (std::mem::replace(&mut entry.used, tick), entry.pin.clone());
+        entries.order.remove(&old);
+        entries.order.insert(tick, path.to_path_buf());
+        Ok(Some(pin))
+    }
+    async fn open(
+        self: &Arc<Self>,
         state: &State,
         source: &Deployed,
         content: &Content,
         prefetch: bool,
-    ) -> Result<tokio::fs::File, String> {
-        let path = state.dir.join(&content.digest);
-        let cached = || -> Result<Option<std::fs::File>, String> {
-            let mut entries = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-            entries.tick += 1;
-            let tick = entries.tick;
-            if let Some(entry) = entries.files.get_mut(&path) {
-                if entry.size != content.size {
-                    return Err("cached content size differs from index".into());
-                }
-                entry.used = tick;
-                Ok(Some(std::fs::File::open(&path).map_err(|e| e.to_string())?))
+    ) -> Result<Opened, FetchError> {
+        if content.size > self.limit {
+            return if prefetch {
+                Err(FetchError::Busy)
             } else {
-                Ok(None)
-            }
-        };
-        // Hits do not acquire a download lock or wait for any bucket request.
-        if let Some(file) = cached()? {
-            return Ok(tokio::fs::File::from_std(file));
+                self.stage(state, source, content).await
+            };
         }
-        let fetch = {
+        let path = state.dir.join(&content.digest);
+        // Hits do not acquire a download lock or wait for any bucket request.
+        // The pin is taken under the lock, so the file can be opened outside it.
+        if let Some(pin) = self.hit(&path, content)? {
+            return open_pinned(&path, pin).await;
+        }
+        let fetch_lock = {
             let mut paths = self.fetch.lock().unwrap_or_else(|p| p.into_inner());
             paths.retain(|_, lock| lock.strong_count() != 0);
             paths
@@ -183,106 +403,190 @@ impl Cache {
                     lock
                 })
         };
-        let _fetch = fetch.lock().await;
+        // The download runs in its own task, which owns the digest's lock, the
+        // reservation and the file: a request that goes away leaves it to finish (and
+        // fill the cache), so nothing is released while a write still holds the file.
+        let fill = tokio::spawn({
+            let (cache, state, source, content) =
+                (self.clone(), state.clone(), source.clone(), content.clone());
+            async move {
+                let _fetch = fetch_lock.lock_owned().await;
+                cache.fill(&state, &source, &content, path, prefetch).await
+            }
+        });
+        fill.await.unwrap_or(Err(FetchError::Panicked))
+    }
+    /// The digest's download, under its fetch lock.
+    async fn fill(
+        self: &Arc<Self>,
+        state: &State,
+        source: &Deployed,
+        content: &Content,
+        path: PathBuf,
+        prefetch: bool,
+    ) -> Result<Opened, FetchError> {
         // The preceding fetch may have filled this path while we waited.
-        if let Some(file) = cached()? {
-            return Ok(tokio::fs::File::from_std(file));
+        if let Some(pin) = self.hit(&path, content)? {
+            return open_pinned(&path, pin).await;
         }
         tokio::fs::create_dir_all(&state.dir)
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(FetchError::Disk)?;
+        // The slot comes first: a request refused for lack of one evicts nothing.
+        let _slot = self
+            .slots
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| FetchError::Busy)?;
+        // Prefetch never evicts an entry to make room for a cold one.
+        let reservation = self
+            .reserve(content.size, !prefetch, &path)
+            .map_err(FetchError::Disk)?
+            .ok_or(FetchError::Busy)?;
         // A restart never trusts a cached object until its size and digest are checked.
-        let valid_disk = verify_disk(&path, content).await;
-        let file = if valid_disk {
-            tokio::fs::File::open(&path)
+        if verify_disk(&path, content).await {
+            let file = tokio::fs::File::open(&path)
                 .await
-                .map_err(|e| e.to_string())?
-        } else {
-            let temporary = tempfile::Builder::new()
-                .prefix(".fetch-")
-                .tempfile_in(&state.dir)
-                .map_err(|e| e.to_string())?;
-            let mut file =
-                tokio::fs::File::from_std(temporary.reopen().map_err(|e| e.to_string())?);
-            let result = async {
-                let object = source
-                    .app
-                    .asset_content(&content.digest)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                if object.meta.size != content.size {
-                    return Err("digest_mismatch".to_owned());
-                }
-                let mut stream = object.into_stream();
-                let mut hash = sha2::Sha256::new();
-                let mut size = 0u64;
-                while let Some(chunk) = stream.try_next().await.map_err(|e| e.to_string())? {
-                    size += chunk.len() as u64;
-                    if size > content.size {
-                        return Err("digest_mismatch".into());
-                    }
-                    hash.update(&chunk);
-                    file.write_all(&chunk).await.map_err(|e| e.to_string())?;
-                }
-                if size != content.size || format!("{:x}", hash.finalize()) != content.digest {
-                    return Err("digest_mismatch".into());
-                }
-                file.flush().await.map_err(|e| e.to_string())?;
-                Ok(())
-            }
-            .await;
-            if let Err(error) = result {
-                crate::metrics::asset_fetch(
-                    &state.labels,
-                    if error == "digest_mismatch" {
-                        "digest_mismatch"
-                    } else {
-                        "unavailable"
-                    },
-                );
-                return Err(error);
-            }
-            crate::metrics::asset_fetch(&state.labels, "ok");
-            file.rewind().await.map_err(|e| e.to_string())?;
-            if content.size > self.limit {
-                // An oversized object is verified and streamed from an unlinked temporary file.
-                // It never enters the retained cache or displaces its entries.
-                return Ok(file);
-            }
-            {
-                let mut entries = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-                if prefetch && entries.bytes.saturating_add(content.size) > self.limit {
-                    return Ok(file);
-                }
-                self.evict(&mut entries, content.size)
-                    .map_err(|e| e.to_string())?;
-                temporary.persist(&path).map_err(|e| e.to_string())?;
-            }
-            file
-        };
-        if content.size <= self.limit {
-            let mut entries = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-            // A runtime restarting beside this fetch may have registered the renamed file.
-            if entries.files.contains_key(&path) {
-                return Ok(file);
-            }
-            self.evict(&mut entries, content.size)
-                .map_err(|e| e.to_string())?;
-            entries.bytes += content.size;
-            let tick = entries.tick;
-            entries.files.insert(
-                path,
-                Entry {
-                    size: content.size,
-                    used: tick,
-                    labels: state.labels.clone(),
-                },
-            );
-            crate::metrics::asset_cache_add(&state.labels, content.size);
+                .map_err(FetchError::Disk)?;
+            let pin = self.commit(reservation, &state.labels);
+            return Ok(Opened::File(file, pin));
         }
-        Ok(file)
+        // Removed on any exit before the rename. Declared after the reservation, so it
+        // is unlinked first; the file is only ever written on a blocking thread awaited
+        // here, so it is closed before either is dropped.
+        let temporary = tempfile::Builder::new()
+            .prefix(".fetch-")
+            .tempfile_in(&state.dir)
+            .map_err(FetchError::Disk)?;
+        let mut file = temporary.reopen().map_err(FetchError::Disk)?;
+        let mut stream = fetch(state, source, content).await?.into_stream();
+        let result = async {
+            let mut hash = sha2::Sha256::new();
+            let mut size = 0u64;
+            while let Some(chunk) = stream.try_next().await.map_err(FetchError::Unavailable)? {
+                size += chunk.len() as u64;
+                if size > content.size {
+                    return Err(FetchError::DigestMismatch);
+                }
+                hash.update(&chunk);
+                #[cfg(test)]
+                let hook = self.before_write;
+                file = tokio::task::spawn_blocking(move || {
+                    use std::io::Write;
+                    #[cfg(test)]
+                    if let Some(hook) = hook {
+                        hook();
+                    }
+                    file.write_all(&chunk).map(|()| file)
+                })
+                .await
+                .map_err(|_| FetchError::Panicked)?
+                .map_err(FetchError::Disk)?;
+            }
+            if size != content.size || format!("{:x}", hash.finalize()) != content.digest {
+                return Err(FetchError::DigestMismatch);
+            }
+            tokio::task::spawn_blocking(move || {
+                use std::io::Seek;
+                file.rewind().map(|()| file)
+            })
+            .await
+            .map_err(|_| FetchError::Panicked)?
+            .map_err(FetchError::Disk)
+        }
+        .await;
+        // `fetch` counted its own failures; these are the download's.
+        crate::metrics::asset_fetch(
+            &state.labels,
+            match &result {
+                Ok(_) => "ok",
+                Err(FetchError::DigestMismatch) => "digest_mismatch",
+                Err(_) => "unavailable",
+            },
+        );
+        let file = result?;
+        // The reservation owns the path, so registration neither deletes nor admits it
+        // between the rename and the commit.
+        temporary
+            .persist(&path)
+            .map_err(|e| FetchError::Disk(e.error))?;
+        let pin = self.commit(reservation, &state.labels);
+        Ok(Opened::File(tokio::fs::File::from_std(file), pin))
+    }
+    /// A content larger than the disk budget, verified whole in memory before any byte
+    /// is sent; beyond [`STAGE_MAX`] it is refused.
+    async fn stage(
+        &self,
+        state: &State,
+        source: &Deployed,
+        content: &Content,
+    ) -> Result<Opened, FetchError> {
+        if content.size > self.stage_max {
+            return Err(FetchError::Oversized);
+        }
+        let _permit = self
+            .stages
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| FetchError::Busy)?;
+        let mut stream = fetch(state, source, content).await?.into_stream();
+        let result = async {
+            let mut bytes = Vec::with_capacity(content.size as usize);
+            while let Some(chunk) = stream.try_next().await.map_err(FetchError::Unavailable)? {
+                if bytes.len() as u64 + chunk.len() as u64 > content.size {
+                    return Err(FetchError::DigestMismatch);
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+            if bytes.len() as u64 != content.size || digest(&bytes) != content.digest {
+                return Err(FetchError::DigestMismatch);
+            }
+            Ok(Bytes::from(bytes))
+        }
+        .await;
+        crate::metrics::asset_fetch(
+            &state.labels,
+            match &result {
+                Ok(_) => "ok",
+                Err(FetchError::DigestMismatch) => "digest_mismatch",
+                Err(_) => "unavailable",
+            },
+        );
+        result.map(Opened::Staged)
     }
 }
+fn remove_if_present(path: &std::path::Path) -> std::io::Result<()> {
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+async fn open_pinned(path: &std::path::Path, pin: Arc<()>) -> Result<Opened, FetchError> {
+    let file = tokio::fs::File::open(path)
+        .await
+        .map_err(FetchError::Disk)?;
+    Ok(Opened::File(file, pin))
+}
+/// The bucket's object for `content`, its size checked against the index.
+async fn fetch(
+    state: &State,
+    source: &Deployed,
+    content: &Content,
+) -> Result<object_store::GetResult, FetchError> {
+    let object = match source.app.asset_content(&content.digest).await {
+        Ok(object) => object,
+        Err(e) => {
+            crate::metrics::asset_fetch(&state.labels, "unavailable");
+            return Err(FetchError::Unavailable(e));
+        }
+    };
+    if object.meta.size != content.size {
+        crate::metrics::asset_fetch(&state.labels, "digest_mismatch");
+        return Err(FetchError::DigestMismatch);
+    }
+    Ok(object)
+}
+type BodyError = wasmtime_wasi_http::p2::bindings::http::types::ErrorCode;
 async fn verify_disk(path: &std::path::Path, content: &Content) -> bool {
     let Ok(mut file) = tokio::fs::File::open(path).await else {
         return false;
@@ -321,6 +625,8 @@ pub struct State {
     dir: PathBuf,
     cache: Arc<Cache>,
     labels: Arc<str>,
+    /// Bounds the WARN lines a client can cause by asking for failing contents.
+    warns: Arc<crate::warn_limit::WarnLimit>,
 }
 impl State {
     pub fn new(
@@ -336,6 +642,7 @@ impl State {
             dir,
             cache,
             labels,
+            warns: crate::warn_limit::WarnLimit::new("asset fetch failed"),
         };
         if let Ok(bytes) = std::fs::read(state.record())
             && let Some((old, previous)) = read_record(&bytes)
@@ -418,10 +725,7 @@ impl State {
                 return;
             };
             for content in source.index.files.values().flat_map(File::contents) {
-                let full = {
-                    let entries = self.cache.inner.lock().unwrap_or_else(|p| p.into_inner());
-                    entries.bytes.saturating_add(content.size) > self.cache.limit
-                };
+                let full = !self.cache.fits(&self.cache.lock(), content.size);
                 if full {
                     continue;
                 }
@@ -688,43 +992,27 @@ impl State {
                 crate::metrics::asset_bytes(&self.labels, encoding, length);
             }
         } else {
-            let opened = self
-                .cache
-                .open(self, self.current.as_ref()?, content, false)
-                .await;
-            match opened {
-                Ok(mut file) => {
-                    if req.method() == hyper::Method::HEAD {
-                        crate::metrics::asset_request(&self.labels, outcome);
-                        return Some(response);
+            // A range of a content the disk cannot keep would download all of it for
+            // a part each time: refused, as is anything else not verified first.
+            let opened = if outcome == "partial" && content.size > self.cache.limit {
+                Err(FetchError::Oversized)
+            } else {
+                self.cache
+                    .open(self, self.current.as_ref()?, content, false)
+                    .await
+            };
+            let opened = match opened {
+                Ok(opened) => opened,
+                Err(error) => {
+                    if self.warns.allow(&self.labels, error.reason()) {
+                        tracing::warn!(
+                            app = %self.labels,
+                            digest = %content.digest,
+                            reason = error.reason(),
+                            %error,
+                            "asset fetch failed"
+                        );
                     }
-                    if file.seek(std::io::SeekFrom::Start(start)).await.is_err() {
-                        return Some(unavailable(&self.labels));
-                    }
-                    let stream = futures_util::stream::try_unfold(
-                        (file, length),
-                        |(mut file, left)| async move {
-                            if left == 0 {
-                                return Ok(None);
-                            }
-                            let mut buffer = vec![0u8; left.min(64 * 1024) as usize];
-                            let n = file.read(&mut buffer).await.map_err(|_| wasmtime_wasi_http::p2::bindings::http::types::ErrorCode::InternalError(None))?;
-                            if n == 0 {
-                                return Err(wasmtime_wasi_http::p2::bindings::http::types::ErrorCode::InternalError(None));
-                            }
-                            buffer.truncate(n);
-                            Ok(Some((
-                                hyper::body::Frame::data(Bytes::from(buffer)),
-                                (file, left - n as u64),
-                            )))
-                        },
-                    );
-                    *response.body_mut() =
-                        BodyExt::map_err(StreamBody::new(stream), wasmtime_wasi_http::Error::from)
-                            .boxed_unsync();
-                    crate::metrics::asset_bytes(&self.labels, encoding, length);
-                }
-                Err(_) => {
                     let mut res = unavailable(&self.labels);
                     if let Some(vary) = vary {
                         res.headers_mut().insert("vary", vary.parse().ok()?);
@@ -734,7 +1022,56 @@ impl State {
                     }
                     return Some(res);
                 }
+            };
+            if req.method() == hyper::Method::HEAD {
+                crate::metrics::asset_request(&self.labels, outcome);
+                return Some(response);
             }
+            match opened {
+                Opened::File(mut file, pin) => {
+                    if file.seek(std::io::SeekFrom::Start(start)).await.is_err() {
+                        return Some(unavailable(&self.labels));
+                    }
+                    // The pin travels with the body: the entry stays until the reader is
+                    // done, or until MAX_RESPONSE ends the response.
+                    let deadline = tokio::time::Instant::now() + MAX_RESPONSE;
+                    let stream = futures_util::stream::try_unfold(
+                        (file, length, pin),
+                        move |(mut file, left, pin)| async move {
+                            if left == 0 {
+                                return Ok(None);
+                            }
+                            if tokio::time::Instant::now() >= deadline {
+                                return Err(BodyError::ConnectionReadTimeout);
+                            }
+                            let mut buffer = vec![0u8; left.min(64 * 1024) as usize];
+                            let n = file
+                                .read(&mut buffer)
+                                .await
+                                .map_err(|_| BodyError::InternalError(None))?;
+                            if n == 0 {
+                                return Err(BodyError::InternalError(None));
+                            }
+                            buffer.truncate(n);
+                            Ok(Some((
+                                hyper::body::Frame::data(Bytes::from(buffer)),
+                                (file, left - n as u64, pin),
+                            )))
+                        },
+                    );
+                    *response.body_mut() =
+                        BodyExt::map_err(StreamBody::new(stream), wasmtime_wasi_http::Error::from)
+                            .boxed_unsync();
+                }
+                Opened::Staged(bytes) => {
+                    *response.body_mut() = http_body_util::Full::new(
+                        bytes.slice(start as usize..(start + length) as usize),
+                    )
+                    .map_err(|never| match never {})
+                    .boxed_unsync();
+                }
+            }
+            crate::metrics::asset_bytes(&self.labels, encoding, length);
         }
         crate::metrics::asset_request(&self.labels, outcome);
         Some(response)

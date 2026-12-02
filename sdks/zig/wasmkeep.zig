@@ -39,7 +39,7 @@ pub const version = "0.12.0";
 /// The C SDK (`wasmkeep.h`), translated.
 pub const c = @import("wasmkeep_c");
 
-pub const Error = error{ Sql, Call };
+pub const Error = error{ Sql, Call, Body };
 
 /// A blob parameter (a plain `[]const u8` binds as text).
 pub const Blob = struct { bytes: []const u8 };
@@ -75,13 +75,13 @@ fn toValues(params: anytype) Values(@TypeOf(params)) {
     return out;
 }
 
-/// The last failure's message (SQL or call).
+/// The last failure's message (SQL, call or body read).
 pub fn lastError() []const u8 {
     return std.mem.span(c.wk_error());
 }
 
 /// The last failure's kind: syntax, constraint, ... for SQL; timeout, ...
-/// for calls.
+/// for calls; body for request body reads.
 pub fn lastErrorKind() []const u8 {
     return std.mem.span(c.wk_error_kind());
 }
@@ -289,10 +289,16 @@ pub const Request = struct {
     /// With the query, relative to the actor.
     path: []const u8,
 
-    /// The body, read on first use.
-    pub fn body(self: *Request) []const u8 {
-        const b = c.wk_request_body(self.raw);
+    /// The whole body, read on first use. A failed read stays failed.
+    pub fn readBody(self: *Request) Error![]const u8 {
+        var b: c.wk_bytes = undefined;
+        if (!c.wk_request_body_read(self.raw, &b)) return error.Body;
         return b.ptr[0..b.len];
+    }
+
+    /// Compatibility helper: panics on failure. Use readBody to handle it.
+    pub fn body(self: *Request) []const u8 {
+        return self.readBody() catch @panic("request body read failed");
     }
 
     /// A header's value (names are lowercase); valid until the next call.

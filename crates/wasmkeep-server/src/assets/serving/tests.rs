@@ -245,7 +245,7 @@ async fn assets_cache_global_lru_integrity_and_restart() {
     restarted.initialize().unwrap();
     assert!(!state.dir.join(digest(b"brotli")).exists());
     assert_eq!(restarted.cache.inner.lock().unwrap().bytes, 0);
-    // Files larger than the retained cache budget still stream after verification.
+    // Files larger than the retained cache budget stream from the bucket, never kept.
     let res = response(&restarted, "GET", "/index.html", &[]).await;
     assert_eq!(
         res.into_body().collect().await.unwrap().to_bytes(),
@@ -757,4 +757,404 @@ async fn review_cold_get_does_not_block_other_paths_or_hits() {
         200
     );
     assert_eq!(store.gets.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+/// Holds every content GET of app `a` until a permit is added to `open`; with `split`,
+/// answers in 4-byte chunks.
+#[derive(Debug)]
+struct GatedStore {
+    inner: object_store::memory::InMemory,
+    gets: std::sync::atomic::AtomicUsize,
+    open: tokio::sync::Semaphore,
+    split: std::sync::atomic::AtomicBool,
+}
+impl std::fmt::Display for GatedStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "gated store")
+    }
+}
+#[async_trait::async_trait]
+impl ObjectStore for GatedStore {
+    async fn put_opts(
+        &self,
+        p: &object_store::path::Path,
+        b: PutPayload,
+        o: object_store::PutOptions,
+    ) -> object_store::Result<object_store::PutResult> {
+        self.inner.put_opts(p, b, o).await
+    }
+    async fn put_multipart_opts(
+        &self,
+        p: &object_store::path::Path,
+        o: object_store::PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        self.inner.put_multipart_opts(p, o).await
+    }
+    async fn get_opts(
+        &self,
+        p: &object_store::path::Path,
+        o: object_store::GetOptions,
+    ) -> object_store::Result<object_store::GetResult> {
+        if !o.head && p.as_ref().starts_with("apps/t/a/_assets/content/") {
+            self.gets.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.open.acquire().await.unwrap().forget();
+        }
+        let mut got = self.inner.get_opts(p, o).await?;
+        if self.split.load(std::sync::atomic::Ordering::SeqCst) {
+            let object_store::GetResultPayload::Stream(stream) = std::mem::replace(
+                &mut got.payload,
+                object_store::GetResultPayload::Stream(Box::pin(futures_util::stream::empty())),
+            ) else {
+                unreachable!("memory store streams")
+            };
+            let all: Vec<Bytes> = stream.try_collect().await?;
+            let chunks: Vec<object_store::Result<Bytes>> = all
+                .concat()
+                .chunks(4)
+                .map(|c| Ok(Bytes::copy_from_slice(c)))
+                .collect();
+            got.payload = object_store::GetResultPayload::Stream(Box::pin(
+                futures_util::stream::iter(chunks),
+            ));
+        }
+        Ok(got)
+    }
+    fn delete_stream(
+        &self,
+        p: futures_util::stream::BoxStream<'static, object_store::Result<object_store::path::Path>>,
+    ) -> futures_util::stream::BoxStream<'static, object_store::Result<object_store::path::Path>>
+    {
+        self.inner.delete_stream(p)
+    }
+    fn list(
+        &self,
+        p: Option<&object_store::path::Path>,
+    ) -> futures_util::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+    {
+        self.inner.list(p)
+    }
+    async fn list_with_delimiter(
+        &self,
+        p: Option<&object_store::path::Path>,
+    ) -> object_store::Result<object_store::ListResult> {
+        self.inner.list_with_delimiter(p).await
+    }
+    async fn copy_opts(
+        &self,
+        a: &object_store::path::Path,
+        b: &object_store::path::Path,
+        o: object_store::CopyOptions,
+    ) -> object_store::Result<()> {
+        self.inner.copy_opts(a, b, o).await
+    }
+}
+/// `state` reading from a gated copy of the fixture's contents.
+async fn gated(state: &mut State) -> Arc<GatedStore> {
+    let store = Arc::new(GatedStore {
+        inner: Default::default(),
+        gets: Default::default(),
+        open: tokio::sync::Semaphore::new(0),
+        split: Default::default(),
+    });
+    for bytes in [b"plain content".as_slice(), b"brotli", b"gzip"] {
+        store
+            .put(
+                &format!("apps/t/a/_assets/content/{}", digest(bytes)).into(),
+                bytes.to_vec().into(),
+            )
+            .await
+            .unwrap();
+    }
+    state.current.as_mut().unwrap().app = crate::apps::AppRef::new(store.clone(), "", "t", "a");
+    store
+}
+async fn gets_reach(store: &GatedStore, n: usize) {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while store.gets.load(std::sync::atomic::Ordering::SeqCst) < n {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("bucket GETs did not start");
+}
+/// Bytes of every file in `dir` but the index record, temporary files included.
+fn disk_bytes(dir: &std::path::Path) -> u64 {
+    let Ok(files) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    files
+        .map(|f| f.unwrap())
+        .filter(|f| f.file_name() != "indexes")
+        .map(|f| f.metadata().unwrap().len())
+        .sum()
+}
+async fn status_soon(state: &State, headers: &[(&str, &str)]) -> u16 {
+    tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        response(state, "GET", "/", headers),
+    )
+    .await
+    .expect("request waited instead of being answered")
+    .status()
+    .as_u16()
+}
+async fn body(res: Response<HyperOutgoingBody>) -> Bytes {
+    res.into_body().collect().await.unwrap().to_bytes()
+}
+
+#[tokio::test]
+async fn assets_concurrent_cold_fetches_stay_within_the_budget() {
+    let (_dir, mut state) = fixture("front").await;
+    let store = gated(&mut state).await;
+    state.cache = Cache::new(18);
+    let (a, b) = (state.clone(), state.clone());
+    let plain = tokio::spawn(async move { response(&a, "GET", "/", &[]).await });
+    let gzip =
+        tokio::spawn(async move { response(&b, "GET", "/", &[("accept-encoding", "gzip")]).await });
+    gets_reach(&store, 2).await;
+    // 13 + 4 bytes are in flight: 6 more would pass the 18-byte budget.
+    assert_eq!(status_soon(&state, &[("accept-encoding", "br")]).await, 503);
+    store.open.add_permits(2);
+    assert_eq!(
+        body(plain.await.unwrap()).await,
+        b"plain content".as_slice()
+    );
+    assert_eq!(body(gzip.await.unwrap()).await, b"gzip".as_slice());
+    assert_eq!(disk_bytes(&state.dir), 17);
+    assert_eq!(state.cache.inner.lock().unwrap().reserved, 0);
+    assert_eq!(store.gets.load(std::sync::atomic::Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn assets_fetches_in_flight_are_bounded() {
+    let (_dir, mut state) = fixture("front").await;
+    let store = gated(&mut state).await;
+    state.cache = Cache::with_slots(1024, 1);
+    let a = state.clone();
+    let plain = tokio::spawn(async move { response(&a, "GET", "/", &[]).await });
+    gets_reach(&store, 1).await;
+    assert_eq!(status_soon(&state, &[("accept-encoding", "br")]).await, 503);
+    store.open.add_permits(1);
+    assert_eq!(plain.await.unwrap().status(), 200);
+    store.open.add_permits(1);
+    assert_eq!(status_soon(&state, &[("accept-encoding", "br")]).await, 200);
+}
+
+/// `state` reading a correct-sized tampered "plain content", in 4-byte chunks.
+async fn tampered(state: &mut State) -> Arc<GatedStore> {
+    let store = gated(state).await;
+    store
+        .put(
+            &format!("apps/t/a/_assets/content/{}", digest(b"plain content")).into(),
+            b"wrong content".to_vec().into(),
+        )
+        .await
+        .unwrap();
+    store.split.store(true, std::sync::atomic::Ordering::SeqCst);
+    store.open.add_permits(100);
+    store
+}
+
+#[tokio::test]
+async fn assets_object_larger_than_the_budget_never_reaches_disk() {
+    let (_dir, mut state) = fixture("front").await;
+    let store = gated(&mut state).await;
+    state.cache = Cache::new(4);
+    let a = state.clone();
+    let plain = tokio::spawn(async move { response(&a, "GET", "/", &[]).await });
+    gets_reach(&store, 1).await;
+    assert!(
+        std::fs::read_dir(&state.dir).map_or(true, |d| d.count() == 0),
+        "a download of an oversized object left a file"
+    );
+    store.open.add_permits(1);
+    let res = plain.await.unwrap();
+    assert_eq!(res.status(), 200);
+    assert_eq!(body(res).await, b"plain content".as_slice());
+    assert_eq!(disk_bytes(&state.dir), 0);
+    assert_eq!(state.cache.inner.lock().unwrap().bytes, 0);
+    // A range of it would download all of it for a part: refused without a GET.
+    let res = response(&state, "GET", "/", &[("range", "bytes=6-8")]).await;
+    assert_eq!(res.status(), 503);
+    assert_eq!(store.gets.load(std::sync::atomic::Ordering::SeqCst), 1);
+    // Beyond what is verified in memory: refused without a GET.
+    Arc::get_mut(&mut state.cache).unwrap().stage_max = 12;
+    assert_eq!(status_soon(&state, &[]).await, 503);
+    assert_eq!(store.gets.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn assets_tampered_content_in_chunks_emits_no_byte() {
+    // Kept on disk (18 bytes) and verified in memory (4 bytes) alike.
+    for limit in [18, 4] {
+        let (_dir, mut state) = fixture("front").await;
+        tampered(&mut state).await;
+        state.cache = Cache::new(limit);
+        let res = response(&state, "GET", "/", &[]).await;
+        assert_eq!(res.status(), 503, "limit {limit}");
+        let sent = body(res).await;
+        assert!(
+            !sent
+                .windows(4)
+                .any(|w| b"wrong content".windows(4).any(|v| v == w)),
+            "content bytes escaped: {sent:?}"
+        );
+        assert_eq!(disk_bytes(&state.dir), 0);
+        let entries = state.cache.inner.lock().unwrap();
+        assert_eq!((entries.bytes, entries.reserved), (0, 0));
+        assert!(entries.fetching.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn assets_failed_fetch_releases_its_reservation() {
+    let (_dir, mut state) = fixture("front").await;
+    state.cache = Cache::new(13);
+    // A digest mismatch.
+    let tampered: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    tampered
+        .put(
+            &format!("apps/t/a/_assets/content/{}", digest(b"plain content")).into(),
+            b"wrong content".to_vec().into(),
+        )
+        .await
+        .unwrap();
+    let good = state.current.as_ref().unwrap().app.clone();
+    state.current.as_mut().unwrap().app = crate::apps::AppRef::new(tampered, "", "t", "a");
+    assert_eq!(status_soon(&state, &[]).await, 503);
+    assert_eq!(state.cache.inner.lock().unwrap().reserved, 0);
+    assert_eq!(disk_bytes(&state.dir), 0);
+    assert!(state.cache.inner.lock().unwrap().fetching.is_empty());
+    // The whole budget is free for the next fetch.
+    state.current.as_mut().unwrap().app = good;
+    let res = response(&state, "GET", "/", &[]).await;
+    assert_eq!(body(res).await, b"plain content".as_slice());
+    assert_eq!(state.cache.inner.lock().unwrap().bytes, 13);
+}
+
+static WRITE_ENTERED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static WRITE_RELEASED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+fn blocking_write() {
+    WRITE_ENTERED.store(true, std::sync::atomic::Ordering::SeqCst);
+    while !WRITE_RELEASED.load(std::sync::atomic::Ordering::SeqCst) {
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn assets_request_cancelled_during_a_blocked_write_keeps_its_reservation() {
+    let (_dir, mut state) = fixture("front").await;
+    let mut cache = Cache::new(13);
+    Arc::get_mut(&mut cache).unwrap().before_write = Some(blocking_write);
+    state.cache = cache;
+    let a = state.clone();
+    let cancelled = tokio::spawn(async move { response(&a, "GET", "/", &[]).await });
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !WRITE_ENTERED.load(std::sync::atomic::Ordering::SeqCst) {
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .expect("the write did not start");
+    cancelled.abort();
+    assert!(cancelled.await.unwrap_err().is_cancelled());
+    // The write still holds the file: its bytes stay counted, and the path owned.
+    {
+        let entries = state.cache.inner.lock().unwrap();
+        assert_eq!(entries.reserved, 13);
+        assert!(
+            entries
+                .fetching
+                .contains(&state.dir.join(digest(b"plain content")))
+        );
+    }
+    // Another fetch cannot use the bytes meanwhile.
+    assert_eq!(status_soon(&state, &[("accept-encoding", "br")]).await, 503);
+    WRITE_RELEASED.store(true, std::sync::atomic::Ordering::SeqCst);
+    // The download finishes on its own and fills the cache.
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while state.cache.inner.lock().unwrap().bytes != 13 {
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .expect("the cancelled download did not finish");
+    let entries = state.cache.inner.lock().unwrap();
+    assert_eq!(entries.reserved, 0);
+    assert!(entries.fetching.is_empty());
+    drop(entries);
+    assert_eq!(disk_bytes(&state.dir), 13);
+}
+
+#[tokio::test]
+async fn assets_download_that_panics_releases_its_reservation() {
+    let (_dir, mut state) = fixture("front").await;
+    let mut cache = Cache::new(13);
+    Arc::get_mut(&mut cache).unwrap().before_write = Some(|| panic!("write failed"));
+    state.cache = cache;
+    assert_eq!(status_soon(&state, &[]).await, 503);
+    let entries = state.cache.inner.lock().unwrap();
+    assert_eq!((entries.bytes, entries.reserved), (0, 0));
+    assert!(entries.fetching.is_empty());
+    drop(entries);
+    assert_eq!(disk_bytes(&state.dir), 0);
+}
+
+#[test]
+fn register_neither_deletes_nor_admits_a_path_a_fetch_owns() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(digest(b"plain content"));
+    let cache = Cache::new(13);
+    // A fetch reserved the path and renamed its verified file in; it has not committed.
+    let reservation = cache.reserve(13, true, &path).unwrap().unwrap();
+    std::fs::write(&path, b"plain content").unwrap();
+    // A restart beside it: with the budget held by the reservation, the file would not fit.
+    cache.register(dir.path(), &Arc::from("t")).unwrap();
+    assert!(path.exists(), "registration deleted a fetch's file");
+    assert!(cache.inner.lock().unwrap().files.is_empty());
+    // Corrupt bytes at an owned path are the fetch's to replace, not registration's.
+    std::fs::write(&path, b"wrong content").unwrap();
+    cache.register(dir.path(), &Arc::from("t")).unwrap();
+    assert!(path.exists());
+    std::fs::write(&path, b"plain content").unwrap();
+    cache.commit(reservation, &Arc::from("t"));
+    let entries = cache.inner.lock().unwrap();
+    assert_eq!((entries.bytes, entries.reserved), (13, 0));
+    assert!(entries.fetching.is_empty());
+}
+
+#[tokio::test]
+async fn assets_entry_being_read_is_not_evicted() {
+    let (_dir, mut state) = fixture("front").await;
+    state.cache = Cache::new(18);
+    let reading = response(&state, "GET", "/", &[]).await;
+    assert_eq!(reading.status(), 200);
+    // The open 13-byte file stays counted: 6 more bytes do not fit while it is read.
+    assert_eq!(status_soon(&state, &[("accept-encoding", "br")]).await, 503);
+    assert!(state.dir.join(digest(b"plain content")).exists());
+    assert_eq!(body(reading).await, b"plain content".as_slice());
+    assert_eq!(status_soon(&state, &[("accept-encoding", "br")]).await, 200);
+    assert!(!state.dir.join(digest(b"plain content")).exists());
+    assert_eq!(disk_bytes(&state.dir), 6);
+}
+
+#[tokio::test]
+async fn assets_refused_fetch_evicts_nothing() {
+    for cache in [Cache::with_slots(19, 1), Cache::new(18)] {
+        let (_dir, mut state) = fixture("front").await;
+        let store = gated(&mut state).await;
+        state.cache = cache;
+        store.open.add_permits(1);
+        let warm = response(&state, "GET", "/", &[("accept-encoding", "gzip")]).await;
+        assert_eq!(body(warm).await, b"gzip".as_slice());
+        let a = state.clone();
+        let plain = tokio::spawn(async move { response(&a, "GET", "/", &[]).await });
+        gets_reach(&store, 2).await;
+        // No slot, or no room once the 13 bytes in flight are counted: refused, and
+        // the warm entry stays.
+        assert_eq!(status_soon(&state, &[("accept-encoding", "br")]).await, 503);
+        assert!(state.dir.join(digest(b"gzip")).exists());
+        store.open.add_permits(1);
+        assert_eq!(plain.await.unwrap().status(), 200);
+    }
 }

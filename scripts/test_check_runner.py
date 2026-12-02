@@ -24,6 +24,8 @@ class Runner(unittest.TestCase):
             self.write('scripts/' + name, '#!/bin/sh\necho "' + name + '" >> "$CALLS"\n', executable=True)
         for name in ('test_check_benchmark_paths.py', 'test_check_runner.py'):
             self.write('scripts/' + name, '')
+        # A workflow for actionlint, when it is installed: --full lints them.
+        self.write('.github/workflows/ci.yml', 'name: CI\non: push\njobs:\n  a:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n')
         self.write('Cargo.toml', '[workspace.package]\nversion = "1.2.3"\nrust-version = "1.97"\n')
         self.write('crates/wasmkeep-server/Cargo.toml', '[package]\nname = "wasmkeep-server"\n')
         self.write('sim/Cargo.toml', '[package]\nname = "wasmkeep-sim"\n')
@@ -42,7 +44,10 @@ case "$name $*" in
   'rustup toolchain list') echo 1.97.0-x86_64-unknown-linux-gnu ;;
 esac
 '''
-        for name in ('cargo', 'rustup', 'rustc', 'mdbook', 'python3', 'go', 'npm'):
+        # The tools scripts/doctor.sh asks of --full's languages step, so the
+        # runner's tests pass on a machine without them (CI's script tests).
+        for name in ('cargo', 'rustup', 'rustc', 'mdbook', 'python3', 'go', 'npm', 'wasm-tools', 'wit-bindgen',
+                     'clang', 'node', 'tinygo', 'wit-bindgen-go', 'componentize-py', 'ldc2'):
             self.write('bin/' + name, stub, executable=True)
         self.env = {k: v for k, v in os.environ.items() if k != 'WASMKEEP_TEST_THREADS'}
         self.env.update(PATH=str(self.bin) + os.pathsep + os.environ['PATH'], CALLS=str(self.root / 'calls'))

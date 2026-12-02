@@ -16,6 +16,10 @@ fn migrate() -> Unit raise {
 
 ///|
 fn fetch(req : @wasmkeep.Request) -> @wasmkeep.Response raise {
+  // Failure-path fixture for the language conformance suite.
+  if req.path == "/__test_exception" {
+    fail("sdk-test-secret=do-not-expose")
+  }
   let sql = match req.method_ {
     "GET" => "SELECT value FROM counter WHERE id = 1"
     "POST" => "UPDATE counter SET value = value + 1 WHERE id = 1 RETURNING value"

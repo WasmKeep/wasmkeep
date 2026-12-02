@@ -67,7 +67,7 @@ wasmkeep serve --actor hits=actor.wasm
 | `wk_call(address, method, path, body, len, &resp)` | Calls another actor; `resp.status`, `resp.body`, then `wk_call_response_free` |
 | `wk_call_with_headers(address, method, path, headers, count, body, len, &resp)` | The same with request headers (`wk_header` name/value pairs) |
 | `wk_send`, `wk_send_n`, `wk_send_binary`, `wk_broadcast`, `wk_broadcast_n`, `wk_close`, `wk_connections` | WebSockets |
-| `wk_request_body(req)`, `wk_request_header(req, "name")` | The request (`req->method`, `req->path`) |
+| `wk_request_body_read(req, &body)`, `wk_request_header(req, "name")` | The request (`req->method`, `req->path`); body reads return false on failure (`wk_error()`, kind `body`) |
 | `wk_reply(status, fmt, ...)`, `wk_reply_copy`, `wk_reply_static` | Responses |
 | `wk_response_header(&r, name, value)` | Adds a header to a response (copied) |
 | `wk_fail(msg)` | Fails the current `init` or `alarm` event (an alarm is retried) |
@@ -79,6 +79,11 @@ Text and blobs read back are `wk_bytes` (pointer and length, not
 NUL-terminated; print with `"%.*s", (int)b.len, b.ptr`), valid until the rows
 or response holding them are freed. The parameter macros use the GNU `##`
 extension (clang and GCC); `wk_exec_v` and friends take an array instead.
+
+Body reads cache either the complete body or a failure; they never return
+a failed stream's partial bytes. The compatibility helper
+`wk_request_body(req)` aborts on failure. Use `wk_request_body_read` to
+handle stream and allocation errors explicitly.
 
 Not in the C SDK yet: outbound HTTP, one request or
 [several at once](../../docs/languages.md#several-outbound-requests-at-once).
@@ -109,6 +114,9 @@ The guide is [Key-value and queues](../../docs/kv-and-queues.md#c); the
 jobs app is [`examples/c-jobs`](../../examples/c-jobs). `test/run.sh` runs
 the native unit tests of the framing, codecs, shard hash, read cache,
 workflow status and clients with the host's C compiler.
+`bash test/run-http.sh` tests body reads against fake WASI imports, including
+broken streams, unavailable bodies, allocation failures and repeated reads.
+It needs `wit-bindgen` to generate the C declarations.
 
 ## Workflows
 

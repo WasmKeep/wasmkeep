@@ -279,7 +279,9 @@ impl Storage {
         })
     }
 
-    /// Removes an actor's database files. The database must not be open.
+    /// Removes an actor's local files: the database, its WAL and shared
+    /// memory, and every file kept beside it (see [`crate::files`]). The
+    /// database must not be open.
     pub fn delete(&self, class: &str, name: &str) -> Result<(), StorageError> {
         self.remove_files(class, name, false)
     }
@@ -300,30 +302,8 @@ impl Storage {
                 source: std::io::Error::other("injected failure"),
             });
         }
-        // The WAL first: a crash part way must never leave a WAL without
-        // its database, which SQLite would replay into a new one.
-        for suffix in ["-wal", "-shm", ""] {
-            let file = PathBuf::from(format!("{}{suffix}", path.display()));
-            match std::fs::remove_file(&file) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(source) => return Err(StorageError::Io { path: file, source }),
-            }
-        }
-        if sync && let Some(dir) = path.parent() {
-            match std::fs::File::open(dir).and_then(|d| d.sync_all()) {
-                Ok(()) => {}
-                // No directory: nothing was there to remove.
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(source) => {
-                    return Err(StorageError::Io {
-                        path: dir.to_owned(),
-                        source,
-                    });
-                }
-            }
-        }
-        Ok(())
+        // The whole set, the database last (see `files::DELETE_ORDER`).
+        crate::files::ActorFiles::new(path).delete(sync)
     }
 }
 

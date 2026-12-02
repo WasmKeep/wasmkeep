@@ -2,7 +2,8 @@
 # What the CI's "examples" and "languages" jobs run, locally (part of
 # `scripts/check.sh --full`):
 #   1. every Rust example: fmt, clippy, a release build for wasm32-wasip2,
-#      and its component checked against the world it claims;
+#      and its component checked against the world it claims (alone with
+#      --rust-examples: what the CI's "examples" job runs);
 #   2. the TypeScript SDK: its WIT and types in sync with the host, the type
 #      check and its tests;
 #   3. every example in another language built (TypeScript on both engines,
@@ -22,6 +23,14 @@ cd "$(dirname "$0")/.."
 # $LANGUAGES_SKIPPED (check.sh shows them as not run), and their tests
 # are left out. CI builds them all.
 skipped_list=${LANGUAGES_SKIPPED:-/dev/null}
+# WASMKEEP_TEST_THREADS=N caps every nextest run here, as in scripts/check.sh.
+threads=()
+if [ -n "${WASMKEEP_TEST_THREADS:-}" ]; then
+  case "$WASMKEEP_TEST_THREADS" in
+    *[!0-9]*|0*) echo 'WASMKEEP_TEST_THREADS must be a positive integer' >&2; exit 2 ;;
+  esac
+  threads=(--test-threads "$WASMKEEP_TEST_THREADS")
+fi
 tests='all()'
 skip_lang() { # name, the tests to leave out
   echo "skipped: $1"
@@ -53,20 +62,36 @@ rust_examples=(
   'todo-front/todos|todo_todos|actor'
   'todo-front/front|todo_front|front'
 )
+# One && chain: `set -e` is off inside a function called on the left of
+# `||`, so a failed command would not stop it otherwise.
+check_rust_example() { # directory, component's file name, world
+  local dir=$1 name=$2 world=$3 wasm
+  [ -n "$name" ] || name=$(tr - _ <<<"$dir")
+  wasm="target/wasm32-wasip2/release/$name.wasm"
+  cd "$root/examples/$dir" &&
+    cargo fmt --check &&
+    cargo clippy --release --target wasm32-wasip2 --locked "${quiet[@]}" -- -D warnings &&
+    cargo build --release --target wasm32-wasip2 --locked "${quiet[@]}" &&
+    wasm-tools validate "$wasm" &&
+    wasm-tools component wit "$wasm" >/dev/null &&
+    if [ -n "$world" ]; then wasm-tools component targets "$wit" --world "$world" "$wasm"; fi
+}
+# An example that fails does not stop the others; the run fails at the end.
+quiet=(--quiet)
+[ -z "${GITHUB_ACTIONS:-}" ] || quiet=()
+failed=()
 for entry in "${rust_examples[@]}"; do
   IFS='|' read -r dir name world <<<"$entry"
-  [ -n "$name" ] || name=$(tr - _ <<<"$dir")
-  echo "-- examples/$dir"
-  (
-    cd "examples/$dir"
-    cargo fmt --check
-    cargo clippy --release --target wasm32-wasip2 --locked --quiet -- -D warnings
-    cargo build --release --target wasm32-wasip2 --locked --quiet
-    wasm="target/wasm32-wasip2/release/$name.wasm"
-    wasm-tools validate "$wasm"
-    if [ -n "$world" ]; then wasm-tools component targets "$wit" --world "$world" "$wasm"; fi
-  )
+  if [ -n "${GITHUB_ACTIONS:-}" ]; then echo "::group::examples/$dir"; else echo "-- examples/$dir"; fi
+  (check_rust_example "$dir" "$name" "$world") || failed+=("$dir")
+  if [ -n "${GITHUB_ACTIONS:-}" ]; then echo '::endgroup::'; fi
 done
+if [ "${#failed[@]}" -gt 0 ]; then
+  printf 'examples/%s failed\n' "${failed[@]}" >&2
+  exit 1
+fi
+# The CI's "examples" job runs this much and no more.
+if [ "${1:-}" = --rust-examples ]; then echo 'every Rust example passed'; exit 0; fi
 
 echo '-- sdks/typescript'
 (
@@ -130,6 +155,6 @@ done
 
 echo '-- every language against the same tests'
 WASMKEEP_REQUIRE_LANGS=1 cargo nextest run -p wasmkeep-server --locked -E "$tests" \
-  --test languages --test chat --test jobs_langs --test workflows_ts --test workflows_langs --test fetch_langs --test db_langs --test big_room
+  --test languages --test chat --test jobs_langs --test workflows_ts --test workflows_langs --test fetch_langs --test db_langs --test big_room "${threads[@]}"
 echo '-- the todo front, in Rust and in TypeScript, and the projects wasmkeep new writes'
-WASMKEEP_REQUIRE_LANGS=1 cargo nextest run -p wasmkeep-cli --locked --test todo_front --test new_project
+WASMKEEP_REQUIRE_LANGS=1 cargo nextest run -p wasmkeep-cli --locked --test todo_front --test new_project "${threads[@]}"

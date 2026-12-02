@@ -1,7 +1,8 @@
 //! Local replica reuse without opening SQLite (which could checkpoint a WAL).
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
+use crate::files::{ActorFiles, WAL, sidecar};
 use crate::ltx::DbChecksum;
 use crate::wal::{WalCapture, db_page_size};
 
@@ -9,19 +10,10 @@ use crate::wal::{WalCapture, db_page_size};
 /// and a main file whose checksum matches that sidecar. The sidecar format
 /// is `generation txid checksum`. No SQLite connection is opened here.
 pub fn local_is_at(path: &Path, generation: u64, txid: u64) -> Option<DbChecksum> {
-    let mut sidecar = path.as_os_str().to_owned();
-    sidecar.push(".replica");
-    let text = std::fs::read_to_string(PathBuf::from(sidecar)).ok()?;
-    let mut parts = text.split_whitespace().map(|s| s.parse::<u64>().ok());
-    let (Some(Some(at_generation)), Some(Some(at_txid)), Some(Some(sum))) =
-        (parts.next(), parts.next(), parts.next())
-    else {
-        return None;
-    };
-    let mut wal = path.as_os_str().to_owned();
-    wal.push("-wal");
-    let wal_empty = std::fs::metadata(PathBuf::from(wal)).map_or(true, |m| m.len() == 0);
-    if (at_generation, at_txid) != (generation, txid) || !wal_empty {
+    let files = ActorFiles::new(path);
+    let at = sidecar::read(&files)?;
+    let wal_empty = std::fs::metadata(files.with(WAL)).map_or(true, |m| m.len() == 0);
+    if (at.generation, at.txid) != (generation, txid) || !wal_empty {
         return None;
     }
     let mut h = [0u8; 18];
@@ -30,5 +22,5 @@ pub fn local_is_at(path: &Path, generation: u64, txid: u64) -> Option<DbChecksum
         .map(|()| db_page_size(&h))
         .unwrap_or(4096);
     let found = WalCapture::start(path, page_size).ok()?.checksum();
-    (found.value() == sum).then_some(found)
+    (found.value() == at.checksum).then_some(found)
 }
