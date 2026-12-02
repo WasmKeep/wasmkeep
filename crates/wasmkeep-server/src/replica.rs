@@ -36,8 +36,11 @@ pub(crate) use batched::{
 #[cfg(test)]
 pub(crate) use batched::{Applied, UploadFailure};
 mod collect;
+mod peer;
+pub(crate) use peer::{PeerLevel, WitnessCalls, backlog_gauges};
 mod restore;
 mod snapshots;
+mod takeover;
 mod upload;
 pub(crate) use collect::*;
 pub(crate) use restore::*;
@@ -84,6 +87,12 @@ pub(crate) enum ReplicaError {
     /// returned by [`Replica::restore`].
     #[error("restore: {0}")]
     MissingLink(String),
+    /// The tail the hold's record carries was not resolved (ADR 0046, rule
+    /// 2): its witness's store did not answer, answered as another store,
+    /// or the bucket failed. Nothing restored, the tail kept; retryable
+    /// (503).
+    #[error("the actor waits for its witness: {0}")]
+    Witness(String),
 }
 
 /// `d` plus a uniform 0 to 20 percent (ADR 0035, section 3).
@@ -156,6 +165,10 @@ pub(crate) struct Replica {
     /// and the waiters (ADR 0034, sections 2 and 5). Idle in a strict
     /// class.
     batched: batched::Uploads,
+    /// The level of a tenure with a witness (ADR 0046): its backlog and
+    /// uploader. `None` in a strict tenure, which every tenure is until a
+    /// witness is named.
+    peer: Option<peer::Peer>,
     /// An upload attempt's base bound ([`UPLOAD_IDLE`]; shorter in tests).
     upload_idle: std::time::Duration,
 }
@@ -352,4 +365,4 @@ impl Replica {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

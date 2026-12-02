@@ -2,6 +2,7 @@
 
 mod batched;
 mod one_reader;
+mod peer;
 
 use std::collections::BTreeMap;
 
@@ -60,6 +61,7 @@ async fn replica(dir: &Path) -> Replica {
         in_flight: None,
         batched: super::batched::Uploads::default(),
         upload_idle: UPLOAD_IDLE,
+        peer: None,
     }
 }
 
@@ -191,7 +193,7 @@ impl ObjectStore for LapseOnWrite {
 /// without being applied, be applied and then hang (the reply lost),
 /// or be refused as existing without being applied (a bucket's 409 to
 /// a create racing an attempt still in flight).
-struct PutFaults {
+pub(crate) struct PutFaults {
     inner: InMemory,
     hang_next: std::sync::atomic::AtomicU32,
     land_then_hang_next: std::sync::atomic::AtomicU32,
@@ -219,8 +221,34 @@ struct PutFaults {
 }
 
 impl PutFaults {
+    /// A store whose segment uploads all land at once, until told
+    /// otherwise.
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(PutFaults {
+            inner: InMemory::new(),
+            hang_next: std::sync::atomic::AtomicU32::new(0),
+            land_then_hang_next: std::sync::atomic::AtomicU32::new(0),
+            refuse_next: std::sync::atomic::AtomicU32::new(0),
+            fail_next: std::sync::atomic::AtomicU32::new(0),
+            fail_get_next: std::sync::atomic::AtomicU32::new(0),
+            cut_get_next: std::sync::atomic::AtomicU32::new(0),
+            cut_bodies: Arc::default(),
+            call_at_put: std::sync::atomic::AtomicU32::new(0),
+            puts: std::sync::atomic::AtomicU32::new(0),
+            on_put: std::sync::Mutex::new(None),
+            gate_next: std::sync::atomic::AtomicU32::new(0),
+            gate: tokio::sync::Semaphore::new(0),
+        })
+    }
+
+    /// The next `n` segment uploads wait for [`Self::open_gate`]: a
+    /// bucket held still.
+    pub(crate) fn hold_segments(&self, n: u32) {
+        self.gate_next.store(n, std::sync::atomic::Ordering::SeqCst);
+    }
+
     /// Lets one gated segment upload go on and land.
-    fn open_gate(&self) {
+    pub(crate) fn open_gate(&self) {
         self.gate.add_permits(1);
     }
 }
@@ -377,21 +405,16 @@ async fn faulty_with(
     land_then_hang: u32,
     refuse: u32,
 ) -> (Replica, Arc<PutFaults>) {
-    let store = Arc::new(PutFaults {
-        inner: InMemory::new(),
-        hang_next: std::sync::atomic::AtomicU32::new(hang),
-        land_then_hang_next: std::sync::atomic::AtomicU32::new(land_then_hang),
-        refuse_next: std::sync::atomic::AtomicU32::new(refuse),
-        fail_next: std::sync::atomic::AtomicU32::new(0),
-        fail_get_next: std::sync::atomic::AtomicU32::new(0),
-        cut_get_next: std::sync::atomic::AtomicU32::new(0),
-        cut_bodies: Arc::default(),
-        call_at_put: std::sync::atomic::AtomicU32::new(0),
-        puts: std::sync::atomic::AtomicU32::new(0),
-        on_put: std::sync::Mutex::new(None),
-        gate_next: std::sync::atomic::AtomicU32::new(0),
-        gate: tokio::sync::Semaphore::new(0),
-    });
+    let store = PutFaults::new();
+    store
+        .hang_next
+        .store(hang, std::sync::atomic::Ordering::SeqCst);
+    store
+        .land_then_hang_next
+        .store(land_then_hang, std::sync::atomic::Ordering::SeqCst);
+    store
+        .refuse_next
+        .store(refuse, std::sync::atomic::Ordering::SeqCst);
     let mut r = replica(dir).await;
     r.store = Arc::clone(&store) as Arc<dyn ObjectStore>;
     r.upload_idle = std::time::Duration::from_millis(200);

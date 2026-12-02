@@ -1,13 +1,9 @@
-//! Inert protocol codec, unused until 0.12. The header is assembled here
-//! because no gate-table row may be added before integration. Golden test
-//! fixtures spell the complete header. No production module imports this file.
-//!
 //! Canonical framing: header, one-byte operation, 16-byte store id, then
 //! big-endian integers and length-prefixed strings/opaque segment bytes.
 //! Requests and replies have separate tags; no trailing bytes are accepted.
 use super::{Append, Error, Position, STORE_BYTES, StoreId, actor_valid};
 
-const HEADER: &[u8] = concat!("wasmkeep-witness", " 1\n").as_bytes();
+const HEADER: &[u8] = b"wasmkeep-witness 1\n";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Message {

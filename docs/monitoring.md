@@ -327,8 +327,18 @@ its first request.
 | `wasmkeep_runtime_schedule_lag_seconds` | histogram | A task sleeps 100 ms in a loop and records how much later than that it woke: the delay before the node's async runtime ran a ready task. Near zero on a healthy node. See [reading scheduling lag](#reading-scheduling-lag). |
 | `wasmkeep_batched_waits_total{reason}` | counter | Times a batched actor's next event waited at the end of the one before (the event-start rule), by `reason`: `age` (a commit waited unsent past `--max-unsent-age`), `bytes` (the next segment was full, an event was over the cap, or the WAL asked for a checkpoint) and `budget` (the node's budget of segments in flight was full). |
 | `wasmkeep_flush_seconds` | histogram | How long a batched `storage.flush` (or `exec-durable`'s flush) took, answered `ok` or not. |
+| `wasmkeep_witness_bytes` | gauge | Bytes held for other nodes on this process's witness disks, including orphaned apps (ADR 0046). The receiver is dormant until the node announces `witness`. |
+| `wasmkeep_witness_orphan_bytes` | gauge | Held bytes for apps no longer served here. They stay charged to the disk budget; no sweep removes them. |
+| `wasmkeep_witness_no_room_total` | counter | Appends refused because the node or app share has no room, or the witness is draining. |
+| `wasmkeep_witness_errors_total` | counter | Failed witness store operations, including a sealed generation, a wrong store id or a poisoned disk. |
+| `wasmkeep_witness_backlog_bytes` | gauge | The largest backlog of one actor held by this node: writes a witness acknowledged that the bucket does not hold yet (ADR 0046). At most 4 MiB per actor; a write past it waits for the bucket. |
+| `wasmkeep_witness_backlog_age_seconds` | gauge | The age of the oldest segment among this node's actors' backlogs. At most 2 s; a write past it waits for the bucket. Rising with the bytes gauge is a slow bucket. |
+| `wasmkeep_witness_backlog_waits_total` | counter | Writes the witness held that waited for the bucket because the backlog was at its bounds. Often is a hot actor or a slow bucket. |
+| `wasmkeep_witness_takeover_waits_total{reason}` | counter | Takeovers that did not restore because the record's tail could not be resolved, by `reason`: `no_answer` (the witness's node is down or unreachable), `other_store` (its node came back with another disk), `refused` (its store refused the seal), `bucket` (a listing or an upload failed), `not_a_chain`. The actor answers 503 until the store answers or an operator runs `wasmkeep actor accept-loss`. See [cluster operations](cluster-operations.md#an-actor-that-waits-for-its-witness). |
+| `wasmkeep_witness_tails_total{outcome}` | counter | Tails resolved before a restore: `uploaded` (the store sealed and what it held was uploaded) or `covered` (a later generation in the bucket proved it, the store not asked). |
+| `wasmkeep_witness_tail_segments_total` | counter | Segments a takeover uploaded from a witness's store. |
 | `wasmkeep_upload_budget_bytes_in_use` | gauge | Bytes of the node's 256 MiB budget of batched segments in flight in use now. |
-| `wasmkeep_budget_share_part` | gauge | Each app's equal part of a budget the process shares between its apps (`budget`: `uploads` in bytes, `restore_reads`, `restore_megabytes`), by tenant and app; half of it is a floor never lent to another app. |
+| `wasmkeep_budget_share_part` | gauge | Each app's equal part of a budget the process shares between its apps (`budget`: `uploads` and `witness` in bytes, `restore_reads`, `restore_megabytes`), by tenant and app; half of it is a floor never lent to another app. |
 | `wasmkeep_budget_share_in_use` | gauge | What each app holds now of a shared budget, by budget, tenant and app. |
 
 Not there yet: traps by reason

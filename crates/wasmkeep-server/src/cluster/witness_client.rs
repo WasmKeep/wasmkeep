@@ -1,0 +1,302 @@
+//! The sending side of the witness calls (ADR 0046): an owner's `append`
+//! and `landed`, and a takeover's `seal` and `landed`, sent to the
+//! witness's node on its cluster port as a signed call (`wasmkeep-call
+//! v4`, the body covered by its SHA-256, no header added to the signed
+//! set), or applied to this node's own store when it is the one named.
+//!
+//! Every answer must come from the store the caller named: another store
+//! id, an error answer, a refusal or no answer at all is no answer, never
+//! "nothing held" (the second amendment, the store id).
+
+use std::sync::{Arc, Weak};
+use std::time::Duration;
+
+use futures_util::future::BoxFuture;
+use http_body_util::BodyExt;
+use wasmkeep_cluster::recorded_head::Witness as Named;
+use wasmkeep_cluster::takeover::Silence;
+use wasmkeep_cluster::witness::{Answer, Append, Position, StoreId, codec::Message};
+
+use super::witness::PATH;
+use super::*;
+
+/// How long a takeover waits for a seal's or a landing's answer: the
+/// store syncs before it answers, and a takeover is not on a write's path.
+pub(crate) const SEAL_WAIT: Duration = Duration::from_secs(5);
+
+/// The largest answer read: a seal returns up to an actor's backlog bound.
+const ANSWER_LIMIT: usize = wasmkeep_cluster::witness::ACTOR_BYTES * 2 + 64 * 1024;
+
+/// The actor's name on a witness (ADR 0046): relative to the signed app,
+/// which the witness puts in front itself. Its class and its name as its
+/// keys encode it; a name whose encoding a witness does not take (one with
+/// `%` or a shortened one) is named by a digest of the name instead, after
+/// an `H`, which no plain encoding starts with (it writes no uppercase
+/// letter outside `%XX`). `None`: not even that is a valid name (an
+/// unusual class name), and the tenure names no witness.
+pub(crate) fn witness_actor(address: &ActorAddress) -> Option<String> {
+    let encoded = wasmkeep_storage::encode_segment(address.name());
+    let plain = format!("{}/{encoded}", address.class());
+    if wasmkeep_cluster::witness::actor_valid(&plain) {
+        return Some(plain);
+    }
+    use sha2::Digest as _;
+    let digest = sha2::Sha256::digest(address.name().as_bytes());
+    let hex: String = digest.iter().take(16).map(|b| format!("{b:02x}")).collect();
+    let hashed = format!("{}/H{hex}", address.class());
+    wasmkeep_cluster::witness::actor_valid(&hashed).then_some(hashed)
+}
+
+impl Cluster {
+    /// This node's own witness store, once it is open: a takeover by the
+    /// node its record names seals here, without a call.
+    pub(crate) fn set_local_witness(&self, witness: &Arc<super::witness::Witness>) {
+        let _ = self.local_witness.set(Arc::downgrade(witness));
+    }
+
+    /// One witness call to `node`, answered within `wait`: the answer, or
+    /// why there is none.
+    pub(crate) async fn witness_call(
+        &self,
+        node: &str,
+        message: Message,
+        wait: Duration,
+    ) -> Result<Message, String> {
+        let body = message.encode().map_err(|e| format!("encoding: {e:?}"))?;
+        if node == self.node_id {
+            let witness = self
+                .local_witness
+                .get()
+                .and_then(Weak::upgrade)
+                .ok_or("this node's witness store is not open")?;
+            return tokio::time::timeout(
+                wait,
+                tokio::task::spawn_blocking(move || {
+                    let message = Message::decode(&body).map_err(|e| format!("{e:?}"))?;
+                    witness.local(message)
+                }),
+            )
+            .await
+            .map_err(|_| "no answer in time".to_owned())?
+            .map_err(|e| e.to_string())?;
+        }
+        tokio::time::timeout(wait, self.witness_send(node, body))
+            .await
+            .map_err(|_| format!("node {node} did not answer in time"))?
+    }
+
+    async fn witness_send(&self, node: &str, body: Vec<u8>) -> Result<Message, String> {
+        let base = self
+            .address_of(node)
+            .ok_or_else(|| format!("node {node} is not reachable"))?;
+        // The witness answers on its cluster port only.
+        if !base.starts_with("https://") {
+            return Err(format!("node {node} publishes no cluster listener"));
+        }
+        self.check_tls_target(&base)
+            .map_err(|e| format!("node {node}: {e}"))?;
+        let body = bytes::Bytes::from(body);
+        let body_hash = body_sha256(&body);
+        let mut req = Request::builder()
+            .method(hyper::Method::POST)
+            .uri(format!("{}{PATH}", base.trim_end_matches('/')))
+            .body(http_body_util::Full::new(body))
+            .map_err(|e| e.to_string())?;
+        let secret = self.secret().await?.to_owned();
+        let method = req.method().clone();
+        let headers = req.headers_mut();
+        headers.insert(APP, self.app_header()?);
+        self.sign_call(headers, &secret, node, &method, PATH, &body_hash)?;
+        let call = self.clients().call.clone();
+        let response = call
+            .request(req)
+            .await
+            .map_err(|e| format!("node {node}: {e}"))?;
+        let response = self
+            .trusted_response(&base, node, response)
+            .ok_or_else(|| format!("node {node} is no longer trusted"))?;
+        if response.status() != StatusCode::OK {
+            return Err(format!("node {node} answered {}", response.status()));
+        }
+        let bytes = http_body_util::Limited::new(response.into_body(), ANSWER_LIMIT)
+            .collect()
+            .await
+            .map_err(|e| format!("node {node}: reading the answer: {e}"))?
+            .to_bytes();
+        Message::decode(&bytes)
+            .map_err(|e| format!("node {node}: an answer that does not decode: {e:?}"))
+    }
+
+    /// Asks `tail`'s store to seal `actor`'s tenure at its generation, at
+    /// the bucket's `head`.
+    pub(crate) async fn witness_seal(
+        &self,
+        tail: &wasmkeep_cluster::recorded_head::Tail,
+        actor: &str,
+        head: Position,
+    ) -> Result<wasmkeep_cluster::takeover::Sealed, Silence> {
+        let store = wasmkeep_cluster::takeover::store_of(tail);
+        let answer = self
+            .witness_call(
+                tail.node.as_str(),
+                Message::Seal {
+                    store,
+                    actor: actor.to_owned(),
+                    generation: tail.generation,
+                    head,
+                },
+                SEAL_WAIT,
+            )
+            .await
+            .map_err(Silence::NoAnswer)?;
+        match answer {
+            Message::Tail { store: s, entries } if s == store => {
+                Ok(wasmkeep_cluster::takeover::Sealed::Tail(entries))
+            }
+            // The store refuses a head behind what it knows landed (a
+            // listing behind the bucket): the caller lists again. It
+            // answers every refusal alike, so a store that keeps refusing
+            // is waited for as silent.
+            Message::Failed { store: s } if s == store => {
+                Ok(wasmkeep_cluster::takeover::Sealed::Behind)
+            }
+            other if answered_by(&other) != Some(store) => Err(Silence::OtherStore),
+            other => Err(Silence::Failed(format!("{other:?}"))),
+        }
+    }
+
+    /// Tells `node`'s store `store` that the bucket holds `actor`'s tenure
+    /// `generation` up to `at`.
+    pub(crate) async fn witness_landed(
+        &self,
+        node: &str,
+        store: StoreId,
+        actor: &str,
+        generation: u64,
+        at: Position,
+        wait: Duration,
+    ) -> Result<(), Silence> {
+        let answer = self
+            .witness_call(
+                node,
+                Message::Landed {
+                    store,
+                    actor: actor.to_owned(),
+                    generation,
+                    head: at,
+                },
+                wait,
+            )
+            .await
+            .map_err(Silence::NoAnswer)?;
+        match answer {
+            Message::LandedOk { store: s } if s == store => Ok(()),
+            other if answered_by(&other) != Some(store) => Err(Silence::OtherStore),
+            other => Err(Silence::Failed(format!("{other:?}"))),
+        }
+    }
+
+    /// The owner's calls to its witness, sent from this node.
+    pub(crate) fn witness_calls(self: &Arc<Self>) -> Arc<dyn crate::replica::WitnessCalls> {
+        Arc::new(NodeWitness(Arc::downgrade(self)))
+    }
+}
+
+/// The store an answer names.
+fn answered_by(message: &Message) -> Option<StoreId> {
+    match message {
+        Message::Held { store }
+        | Message::NoRoom { store }
+        | Message::LandedOk { store }
+        | Message::Tail { store, .. }
+        | Message::Failed { store } => Some(*store),
+        _ => None,
+    }
+}
+
+/// [`crate::replica::WitnessCalls`] over this node's cluster.
+#[derive(Debug)]
+struct NodeWitness(Weak<Cluster>);
+
+impl crate::replica::WitnessCalls for NodeWitness {
+    fn append(&self, witness: Named, append: Append) -> BoxFuture<'static, Result<Answer, String>> {
+        let cluster = self.0.clone();
+        Box::pin(async move {
+            let cluster = cluster.upgrade().ok_or("the node stopped")?;
+            let store = StoreId(witness.store.0);
+            let answer = cluster
+                .witness_call(
+                    witness.node.as_str(),
+                    Message::Append { store, append },
+                    wasmkeep_cluster::witness::ANSWER_WAIT,
+                )
+                .await?;
+            match answer {
+                Message::Held { store: s } if s == store => Ok(Answer::Held),
+                Message::NoRoom { store: s } if s == store => Ok(Answer::NoRoom),
+                other if answered_by(&other) != Some(store) => {
+                    Err("another store answered under the witness's node".into())
+                }
+                other => Err(format!("the witness answered {other:?}")),
+            }
+        })
+    }
+
+    fn landed(
+        &self,
+        witness: Named,
+        actor: String,
+        generation: u64,
+        at: Position,
+    ) -> BoxFuture<'static, Result<(), String>> {
+        let cluster = self.0.clone();
+        Box::pin(async move {
+            let cluster = cluster.upgrade().ok_or("the node stopped")?;
+            cluster
+                .witness_landed(
+                    witness.node.as_str(),
+                    StoreId(witness.store.0),
+                    &actor,
+                    generation,
+                    at,
+                    wasmkeep_cluster::witness::ANSWER_WAIT,
+                )
+                .await
+                .map_err(|e| e.to_string())
+        })
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_witness_name_is_relative_to_the_app_and_always_valid() {
+        let a = |class: &str, name: &str| ActorAddress::new("t", class, name).unwrap();
+        assert_eq!(
+            witness_actor(&a("counter", "alice")).as_deref(),
+            Some("counter/alice")
+        );
+        // Encoded as its keys are, `.` kept after the first byte.
+        assert_eq!(
+            witness_actor(&a("counter", "a.b-c_d")).as_deref(),
+            Some("counter/a.b-c_d")
+        );
+        // A name its keys percent-encode: a digest, stable, after `H`.
+        let upper = witness_actor(&a("counter", "Alice")).unwrap();
+        assert!(upper.starts_with("counter/H"), "{upper}");
+        assert_eq!(upper.len(), "counter/H".len() + 32);
+        assert_eq!(witness_actor(&a("counter", "Alice")).unwrap(), upper);
+        assert_ne!(witness_actor(&a("counter", "Bob")).unwrap(), upper);
+        for name in ["a/b", "é", ".hidden", &"x".repeat(400), "a b", "A%41"] {
+            // Only names an address takes.
+            let Ok(address) = ActorAddress::new("t", "counter", name) else {
+                continue;
+            };
+            let n = witness_actor(&address).unwrap();
+            assert!(wasmkeep_cluster::witness::actor_valid(&n), "{name}: {n}");
+        }
+    }
+}

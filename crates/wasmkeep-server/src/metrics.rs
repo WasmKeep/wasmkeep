@@ -447,6 +447,17 @@ fn join_labels(front: &str, labels: &str) -> String {
 /// Everything WasmKeep counts.
 #[derive(Debug, Default)]
 pub(crate) struct Metrics {
+    pub(crate) witness_errors: AtomicU64,
+    pub(crate) witness_no_room: AtomicU64,
+    /// Writes of a tenure with a witness that the witness held but that
+    /// waited for the bucket at the backlog's bounds (ADR 0046).
+    pub(crate) witness_backlog_waits: AtomicU64,
+    /// Takeovers that waited for a tail's store, by reason (ADR 0046).
+    pub(crate) witness_takeover_waits: Family<AtomicU64>,
+    /// Tails resolved, by how (`covered`, `uploaded`), and the segments a
+    /// takeover uploaded from a witness (ADR 0046).
+    pub(crate) witness_tails: Family<AtomicU64>,
+    pub(crate) witness_tail_segments: AtomicU64,
     /// Events run, by class, kind (`request`, `alarm`, `websocket`, `init`)
     /// and outcome (`ok`, `failed`); rendered with the node's tenant and app.
     pub(crate) events: Family<AtomicU64>,
@@ -1284,6 +1295,8 @@ impl Metrics {
             }
         };
         one(&m.cuts, "reason", &CUT_REASONS);
+        one(&m.witness_takeover_waits, "reason", &WITNESS_WAIT_REASONS);
+        one(&m.witness_tails, "outcome", &["covered", "uploaded"]);
         one(&m.forwards, "kind", &FORWARD_KINDS);
         one(&m.signatures_refused_full, "record", &SIGNATURE_RECORDS);
         one(&m.idle_snapshots, "outcome", &IDLE_SNAPSHOT_OUTCOMES);
@@ -1314,6 +1327,32 @@ impl Metrics {
 
 /// The process's metrics.
 pub(crate) static METRICS: LazyLock<Metrics> = LazyLock::new(Metrics::seeded);
+
+/// Why a takeover waited for a tail's store (ADR 0046).
+pub(crate) const WITNESS_WAIT_REASONS: [&str; 5] = [
+    "no_answer",
+    "other_store",
+    "refused",
+    "bucket",
+    "not_a_chain",
+];
+
+/// A takeover resolved a tail (ADR 0046): `outcome` `covered` (by a later
+/// generation, its store not asked) or `uploaded`, with `segments` uploaded
+/// from the store.
+pub(crate) fn witness_tail(outcome: &str, segments: usize) {
+    let m = &METRICS;
+    inc(&m.witness_tails.get(&[("outcome", outcome)]));
+    m.witness_tail_segments.fetch_add(
+        u64::try_from(segments).unwrap_or(u64::MAX),
+        Ordering::Relaxed,
+    );
+}
+
+/// A takeover waited for a tail's store (ADR 0046), for `reason`.
+pub(crate) fn witness_takeover_wait(reason: &str) {
+    inc(&METRICS.witness_takeover_waits.get(&[("reason", reason)]));
+}
 
 /// Adds one to a counter.
 /// One segment upload ended: its time (acknowledged ones only), the

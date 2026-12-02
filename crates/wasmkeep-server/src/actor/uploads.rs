@@ -43,7 +43,7 @@ pub(crate) static UPLOAD_SHARES: LazyLock<std::sync::Arc<crate::shares::Shares>>
 /// Room for a segment of `app` estimated at `estimated` bytes: its app's
 /// share first, then the node's budget, in the order captures asked.
 /// Cancel-safe: a dropped wait takes nothing.
-pub(super) async fn reserve_upload(
+pub(crate) async fn reserve_upload(
     app: &str,
     estimated: u64,
 ) -> Result<crate::replica::BudgetPermit, crate::replica::ReplicaError> {
@@ -753,6 +753,24 @@ impl ActorState {
             if matches!(snapshot, Snapshot::Settled) && !self.settle_flight(deadline).await {
                 return None;
             }
+            // A tenure with a witness (ADR 0046) is there once the bucket
+            // holds its backlog; a failed upload gives it up.
+            if self.peer_held()
+                && let Some(slot) = self.replica().cloned()
+            {
+                let drained = async { slot.lock().await.drain_backlog(deadline).await };
+                let drained = match deadline {
+                    Some(at) => tokio::time::timeout_at(at, drained)
+                        .await
+                        .unwrap_or(Ok(false)),
+                    None => drained.await,
+                };
+                match drained {
+                    Ok(true) => {}
+                    Ok(false) => return None,
+                    Err(_) => return Some(Barrier::GaveUp(Dropped::Failure)),
+                }
+            }
             return self.held.as_ref().map(Held::barrier);
         };
         // Every wait of the flush, the database work a cut event left
@@ -917,7 +935,9 @@ impl ActorState {
         let Some(held) = self.held.as_mut() else {
             return Ok(());
         };
-        if held.writes() == want {
+        // A tenure with a witness keeps its mode and its level until it
+        // ends (ADR 0046): a batched class does not use the level.
+        if held.writes() == want || held.peer_held() {
             return Ok(());
         }
         if want == crate::apps::Writes::Batched {

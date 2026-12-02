@@ -438,6 +438,81 @@ async fn owner_match_is_enforced_before_publication() {
     }
 }
 
+/// A record with a tail (version 3, ADR 0046) vouches for nothing: the
+/// witness may hold acknowledged writes above the listed head, so an
+/// export that requires the owner's match is refused even at a matching
+/// generation, and the recorded head of such a record never vouches.
+#[tokio::test]
+async fn a_record_with_a_tail_never_matches_the_owner() {
+    use wasmkeep_cluster::recorded_head::{NodeName, Position, RecordedHead, StoreId, Tail};
+    let f = Fixture::new().await;
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out");
+    let owner_key = StorePath::from(f.root.bucket_key(Family::Owners, "c/a%25%20b"));
+    let tail = Tail {
+        node: NodeName::new("w").unwrap(),
+        store: StoreId([5; 16]),
+        generation: 1,
+    };
+    let record = wasmkeep_cluster::node_lease::OwnerRecord {
+        generation: 1,
+        holder: None,
+        recorded: Some(RecordedHead {
+            tail: Some(tail),
+            ..RecordedHead::UNKNOWN
+        }),
+    };
+    f.store
+        .put(&owner_key, PutPayload::from(record.encode()))
+        .await
+        .unwrap();
+    let result = export_with_options(
+        &f.store,
+        &f.root,
+        &f.actor,
+        Point::Head,
+        &out,
+        Options {
+            max_bytes: 1 << 20,
+            tmpdir: Some(dir.path()),
+            require_owner_match: true,
+        },
+    )
+    .await;
+    assert!(matches!(result, Err(Error::OwnerMismatch)), "{result:?}");
+    assert!(!out.exists());
+    // One generation past a head it records exactly: without the tail it
+    // vouches, with it it does not.
+    let head = SegmentId {
+        generation: 4,
+        txid: 9,
+    };
+    let at_head = RecordedHead {
+        head: Position::Known {
+            generation: 4,
+            txid: 9,
+            checksum: 1,
+        },
+        set_at: 5,
+        completeness: wasmkeep_cluster::recorded_head::Completeness::Complete,
+        ..RecordedHead::UNKNOWN
+    };
+    let mut released = wasmkeep_cluster::node_lease::OwnerRecord {
+        generation: 5,
+        holder: None,
+        recorded: Some(at_head),
+    };
+    assert!(super::vouches_for(&released, head));
+    released.recorded = Some(RecordedHead {
+        tail: Some(Tail {
+            generation: 5,
+            ..tail
+        }),
+        ..at_head
+    });
+    assert!(!super::vouches_for(&released, head));
+}
+
 #[tokio::test]
 async fn short_bodies_retry_and_exhaust_as_read_errors() {
     let f = Fixture::new().await;

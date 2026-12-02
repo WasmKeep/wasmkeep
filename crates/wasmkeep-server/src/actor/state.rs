@@ -140,6 +140,11 @@ pub(super) struct ActorState {
     /// only such a hold takes an idle snapshot (ADR 0042, section 2), not
     /// one a maintenance job took (a delete's fence, a blob sweep).
     pub(super) event_hold: Option<u64>,
+    /// The witness a strict class's next tenure acknowledges on (ADR 0046),
+    /// named in the hold at acquisition. A test-only switch until a node
+    /// picks witnesses: no node sets it.
+    #[cfg(test)]
+    pub(super) peer_level: Option<crate::replica::PeerLevel>,
 }
 
 /// The database drops before its reservation, including on a blocking thread
@@ -296,6 +301,31 @@ impl ActorState {
             self.stepped = false;
             let idle = matches!(cause, DropCause::Idle | DropCause::Evicted);
             if self.batched_replica().is_none() {
+                // A tenure with a witness flushes its backlog first, as a
+                // batched hold does (ADR 0046): a hold that cannot is given
+                // up, and its release keeps the witness as a tail.
+                if self.peer_held() {
+                    let (deadline, stopping) = match cause {
+                        DropCause::Stop { flush: false, .. } => {
+                            self.drop_hold(Dropped::AppDeleted);
+                            return StepOutcome::Ready;
+                        }
+                        DropCause::Stop { deadline, .. } => (deadline, true),
+                        _ => (Some(self.upload_deadline().await), false),
+                    };
+                    match self.flush_to_barrier(deadline).await {
+                        Some(Barrier::Flushed) => {}
+                        Some(Barrier::GaveUp(reason)) => {
+                            self.drop_hold(reason);
+                            return StepOutcome::GaveUp;
+                        }
+                        None if stopping => {
+                            self.give_up_at_stop();
+                            return StepOutcome::GaveUp;
+                        }
+                        None => return StepOutcome::Keep,
+                    }
+                }
                 if let DropCause::Stop { deadline, flush } = cause {
                     // A snapshot uploading sends no request it has not
                     // started, and the one under way ends first.
@@ -889,10 +919,13 @@ impl ActorState {
                 "this node cannot open the app's secrets".into(),
             ));
         }
-        match LeaseHold::acquire_with(&cluster, &self.address, listed).await {
+        let peer_held = self.uses_witness(&cluster);
+        match LeaseHold::acquire_for(&cluster, &self.address, listed, peer_held).await {
             Ok(hold) => {
                 self.owner_hint = None;
                 let (view, generation) = (hold.view(), hold.generation().unwrap_or(0));
+                // Its level (ADR 0046) is fixed now, for the tenure.
+                let level = self.peer_level_for(&cluster, &view);
                 // The hold takes the class's mode now, and keeps it until
                 // a `Flushed` barrier (ADR 0034, section 1).
                 self.held = Some(Held::new(hold, self.class.writes));
@@ -921,9 +954,15 @@ impl ActorState {
                 )
                 .await
                 {
-                    Ok(replica) => {
+                    Ok(mut replica) => {
+                        let peer_held = level.is_some_and(|l| replica.start_peer_held(l));
+                        if !peer_held {
+                            // A record that names a witness this tenure does
+                            // not acknowledge on: nothing of it goes there.
+                            replica.bucket_acknowledged();
+                        }
                         if let Some(hold) = self.held.as_mut() {
-                            hold.restored(Arc::new(tokio::sync::Mutex::new(replica)));
+                            hold.restored(Arc::new(tokio::sync::Mutex::new(replica)), peer_held);
                         }
                         Ok(())
                     }
@@ -938,7 +977,8 @@ impl ActorState {
                             // recorded (ADR 0035, section 2): retryable.
                             crate::replica::ReplicaError::Bucket(_)
                             | crate::replica::ReplicaError::Late
-                            | crate::replica::ReplicaError::Visibility(_) => {
+                            | crate::replica::ReplicaError::Visibility(_)
+                            | crate::replica::ReplicaError::Witness(_) => {
                                 OwnershipError::Unavailable(e.to_string())
                             }
                             _ => OwnershipError::Broken(e.to_string()),
@@ -962,6 +1002,44 @@ impl ActorState {
                 Err(e)
             }
         }
+    }
+
+    /// Whether this actor's class acknowledges on a witness (ADR 0046): a
+    /// strict class, under the preview until a class can opt in by its
+    /// `writes` line. Its acquisitions then name a witness.
+    fn uses_witness(&self, cluster: &Cluster) -> bool {
+        self.class.writes == crate::apps::Writes::Strict && cluster.witness_preview()
+    }
+
+    /// The level a tenure just acquired acknowledges at (ADR 0046): on the
+    /// witness its record names, for a class that uses the level; `None`
+    /// for a strict tenure. A hold that carries a tail names none (rule 4).
+    /// A unit test may name one in the hold alone, with its own calls.
+    fn peer_level_for(
+        &self,
+        cluster: &Arc<Cluster>,
+        view: &crate::cluster::LeaseView,
+    ) -> Option<crate::replica::PeerLevel> {
+        #[cfg(test)]
+        if let Some(level) = self.peer_level.clone()
+            && self.class.writes == crate::apps::Writes::Strict
+            && view.name_witness(level.witness)
+        {
+            return Some(level);
+        }
+        if !self.uses_witness(cluster) {
+            return None;
+        }
+        let witness = view.peers().filter(|p| p.tail.is_none())?.witness?;
+        Some(crate::replica::PeerLevel {
+            witness,
+            calls: cluster.witness_calls(),
+        })
+    }
+
+    /// Whether this node's hold acknowledges on a witness (ADR 0046).
+    pub(super) fn peer_held(&self) -> bool {
+        self.held.as_ref().is_some_and(Held::peer_held)
     }
 
     /// Whether a request's sender has gone while it waited in this actor's
@@ -1212,6 +1290,9 @@ impl ActorState {
             return;
         };
         let mut replica = slot.lock().await;
+        // An upload of the backlog that failed since (ADR 0046) gives the
+        // actor up here, as a failed inline upload does.
+        replica.settle_peer();
         if replica.failed().is_none() {
             match with_db(&mut live.store, |db| db.take_changes()).await {
                 Ok(Ok(Some(changes))) => {

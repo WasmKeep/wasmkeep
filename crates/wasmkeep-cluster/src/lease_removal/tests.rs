@@ -201,6 +201,43 @@ async fn a_record_naming_the_node_keeps_its_lease() {
     assert_eq!(done.named, ["held", "free"]);
 }
 
+/// A record that names the node as the witness or the tail of acknowledged
+/// writes (ADR 0046) keeps its lease too: that actor's takeover waits for
+/// the node's store.
+#[tokio::test]
+async fn a_record_naming_the_node_as_its_witness_keeps_its_lease() {
+    use crate::recorded_head::{NodeName, RecordedHead, StoreId, Tail};
+    let b = bucket();
+    let now = now();
+    finalized(&b).await;
+    for id in ["w", "free"] {
+        put(
+            &b,
+            &format!("nodes/{id}"),
+            body("acme/shop", id, "0.12.0", "released", now - 2 * DAY),
+        )
+        .await;
+    }
+    let record = OwnerRecord {
+        holder: None,
+        generation: 3,
+        recorded: Some(RecordedHead {
+            tail: Some(Tail {
+                node: NodeName::new("w").unwrap(),
+                store: StoreId([7; 16]),
+                generation: 3,
+            }),
+            ..RecordedHead::UNKNOWN
+        }),
+    };
+    put(&b, "state/acme/shop/owners/c/x", record.encode()).await;
+    let mut r = Remover::new();
+    let done = round(&mut r, &b, now).await;
+    assert_eq!(done.removed, ["free"], "{done:?}");
+    assert_eq!(done.named, ["w"]);
+    assert!(present(&b, "nodes/w").await);
+}
+
 /// A mark older than the bound is a removal that did not finish: ended. A
 /// younger one may still have its delete in flight: left.
 #[tokio::test]

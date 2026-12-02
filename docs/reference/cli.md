@@ -521,6 +521,19 @@ Usage: `wasmkeep actor restore [OPTIONS] --bucket <BUCKET> <ACTOR>`
 | `--wait <WAIT>` | `60` | Seconds to wait for an outcome (maximum 3000); requests expire after 50 minutes |
 | `--no-wait` |  | Return immediately; the request remains live for 50 minutes |
 
+#### `wasmkeep actor accept-loss`
+
+Give up the writes a lost witness may still hold (ADR 0046): for an actor whose takeover waits because the node that may hold its last acknowledged writes is gone, write its ownership record one generation up, naming nobody, with no witness, no tail and no recorded head.
+
+Usage: `wasmkeep actor accept-loss [OPTIONS] --bucket <BUCKET> [ACTOR]`
+
+| Flag or argument | Default | Meaning |
+|---|---|---|
+| `[ACTOR]  The actor: CLASS/NAME with `--app`, or `default/CLASS/NAME` for the implicit app `default/default`. Or `--node` instead` | |  |
+| `--node <NODE>` |  | Every actor of the app whose record names this node as its witness or tail: after the node and the owners it witnessed were lost together |
+| `--app <APP>` |  | The actor's app, TENANT/APP; `default/default` when the actor is written `default/CLASS/NAME`, or with `--node` and no `--app` |
+| `--bucket <BUCKET>` |  | Bucket shared by the cluster: s3://BUCKET[/PREFIX] (credentials from the AWS_* environment variables) |
+
 #### `wasmkeep actor where`
 
 Show which node owns each actor, whether that node is live and since when (read from the actor's ownership record and the heartbeats; an actor with no owner is "not placed").

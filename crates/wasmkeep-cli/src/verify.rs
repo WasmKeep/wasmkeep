@@ -1787,6 +1787,13 @@ impl Run {
         if records_heads != Some(true) || !actor.problems.is_empty() {
             return actor;
         }
+        // A witness or a tail (version 3, ADR 0046): acknowledged writes up
+        // to the recorded head may still be on a witness, to be uploaded
+        // by the next hold before it restores. The bucket is not expected
+        // to hold the head yet, so it is not judged against it.
+        if record.carries() {
+            return actor;
+        }
         // ADR 0035, section 3, as a restore proves it.
         let floor = Requirement::of_record(&record);
         let proving: Vec<(SegmentId, Option<u64>)> = chain

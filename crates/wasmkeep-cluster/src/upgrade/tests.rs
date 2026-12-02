@@ -1660,7 +1660,7 @@ fn a_later_header_is_never_read_as_a_known_one() {
         if_head: None,
     };
     type Reads = fn(&[u8]) -> bool;
-    let cases: [(&str, Vec<u8>, Reads); 10] = [
+    let cases: [(&str, Vec<u8>, Reads); 11] = [
         (
             "wasmkeep-node-forgotten 1",
             crate::node_lease::encode_forgotten(42),
@@ -1678,6 +1678,12 @@ fn a_later_header_is_never_read_as_a_known_one() {
         (
             "wasmkeep-owner 2",
             b"wasmkeep-owner 2\n- -\n42\nhead 41 187 09abcdef01234567\nset-at 42\ncomplete\nidle-since -\n"
+                .to_vec(),
+            |b| OwnerRecord::decode(b).is_some(),
+        ),
+        (
+            "wasmkeep-owner 3",
+            b"wasmkeep-owner 3\nn i\n42\nunknown\nset-at 0\nlower-bound\nidle-since -\nwitness -\ntail w 0123456789abcdef0123456789abcdef 41\n"
                 .to_vec(),
             |b| OwnerRecord::decode(b).is_some(),
         ),
@@ -1889,4 +1895,60 @@ fn the_generation_floor_is_gated_on_the_floor_and_genfloor() {
         gate(row, Ok(Some(v(0, 10))), std::iter::empty::<&NodeInfo>()),
         Ok(())
     );
+}
+
+/// Ownership record version 3 (ADR 0046): written only once the app's
+/// floor is at 0.12 and every live node announces `witness` and
+/// `recorded-head`. Its gate decides whether a tenure may name a new
+/// witness; the record's own writer refuses to carry one otherwise.
+#[test]
+fn version_3_records_are_gated_on_the_floor_witness_and_recorded_head() {
+    let row = format("wasmkeep-owner 3").expect("version 3 has a row");
+    assert_eq!(row.since, v(0, 12));
+    assert_eq!(row.rule, Rule::Gate(&["witness", "recorded-head"]));
+    assert_eq!(row.name, crate::recorded_head::OWNER_HEADER_V3);
+    let new = node("a", "0.12.0", "live", "take witness recorded-head");
+    let no_witness = node("b", "0.12.0", "live", "take recorded-head");
+    let no_head = node("c", "0.12.0", "live", "take witness");
+    let old = node("d", "0.11.0", "live", "take recorded-head");
+    for floor in [Ok(None), Ok(Some(v(0, 11)))] {
+        assert!(matches!(
+            gate(row, floor, [&new]),
+            Err(Blocked::Floor { .. })
+        ));
+    }
+    assert!(matches!(
+        gate(row, Ok(Some(v(0, 12))), [&new, &old]),
+        Err(Blocked::OlderNodes { .. })
+    ));
+    assert!(matches!(
+        gate(row, Ok(Some(v(0, 12))), [&new, &no_witness]),
+        Err(Blocked::Nodes { word: "witness", ref nodes, .. }) if nodes == &["b".to_owned()]
+    ));
+    assert!(matches!(
+        gate(row, Ok(Some(v(0, 12))), [&new, &no_head]),
+        Err(Blocked::Nodes { word: "recorded-head", ref nodes, .. }) if nodes == &["c".to_owned()]
+    ));
+    assert!(matches!(
+        gate(row, Err(Unknown { len: 3 }), [&new]),
+        Err(Blocked::FloorUnreadable { len: 3 })
+    ));
+    assert_eq!(gate(row, Ok(Some(v(0, 12))), [&new]), Ok(()));
+}
+
+#[test]
+fn witness_calls_require_the_floor_and_every_live_nodes_word() {
+    let row = format("wasmkeep-witness 1").unwrap();
+    assert_eq!(row.rule, Rule::Gate(&["witness"]));
+    assert_eq!(row.since, v(0, 12));
+    let new = node("a", "0.12.0", "live", "witness");
+    let old = node("b", "0.11.0", "live", "take");
+    let blind = node("c", "0.12.0", "live", "take");
+    assert!(gate(row, Ok(Some(v(0, 11))), [&new]).is_err());
+    assert!(gate(row, Ok(Some(v(0, 12))), [&new, &old]).is_err());
+    assert!(gate(row, Ok(Some(v(0, 12))), [&new, &blind]).is_err());
+    assert_eq!(gate(row, Ok(Some(v(0, 12))), [&new]), Ok(()));
+    let local = format("wasmkeep-witness-store 1").unwrap();
+    assert_eq!(local.rule, Rule::Local);
+    assert_eq!(local.since, v(0, 12));
 }

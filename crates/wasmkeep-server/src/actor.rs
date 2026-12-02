@@ -86,7 +86,7 @@ use self::held::{Barrier, Dropped, Held};
 pub(crate) use self::routing::is_wasmkeep_header;
 pub(crate) use self::routing::{BodyBudget, refuse_batch};
 pub use self::uploads::hold_node_upload_budget;
-pub(crate) use self::uploads::{UPLOAD_SHARES, upload_budget_in_use};
+pub(crate) use self::uploads::{UPLOAD_SHARES, reserve_upload, upload_budget_in_use};
 
 /// `--max-unsent-age`'s default and bounds (ADR 0034, section 3).
 pub(crate) const DEFAULT_UNSENT_AGE: Duration = Duration::from_millis(500);
@@ -425,6 +425,7 @@ struct ServiceInner {
     /// Its app's shares of the process's budgets (ADR 0038, section 8),
     /// while it is served.
     _shares: Vec<crate::shares::Member>,
+    witness: Option<Arc<crate::cluster::witness::Witness>>,
     restoring: std::sync::Mutex<std::collections::HashMap<ActorAddress, usize>>,
     tenant: String,
     wall: Duration,
@@ -1065,7 +1066,16 @@ impl ActorService {
 
     /// Whether every actor has ended, its resources closed, within `limit`.
     pub async fn drained(&self, limit: Duration) -> bool {
-        self.inner.mailboxes.drained(limit).await
+        let deadline = tokio::time::Instant::now() + limit;
+        let actors = self.inner.mailboxes.drained(limit).await;
+        let witness = match &self.inner.witness {
+            Some(w) => {
+                w.drain(deadline.saturating_duration_since(tokio::time::Instant::now()))
+                    .await
+            }
+            None => true,
+        };
+        actors && witness
     }
 
     /// After [`Self::shutdown`]: its node id leaves its process, so the
@@ -1122,6 +1132,26 @@ impl ActorService {
         // takes no actor.
         if let Some(cluster) = &self.inner.cluster {
             cluster.failover.close();
+        }
+    }
+
+    /// The listener stays available for landed/seal during this bounded wait.
+    pub(crate) async fn drain_witness(&self, limit: Duration) -> bool {
+        match &self.inner.witness {
+            Some(w) => w.drain_store(limit).await,
+            None => true,
+        }
+    }
+
+    pub(crate) async fn witness(
+        &self,
+        req: hyper::Request<hyper::body::Incoming>,
+    ) -> hyper::Response<wasmtime_wasi_http::p2::body::HyperOutgoingBody> {
+        match (&self.inner.cluster, &self.inner.witness) {
+            (Some(cluster), Some(witness)) => {
+                cluster.witness_received(Arc::clone(witness), req).await
+            }
+            _ => crate::http::text_response(hyper::StatusCode::NOT_FOUND, "not found\n"),
         }
     }
 
@@ -1316,3 +1346,5 @@ mod admission_tests;
 mod batched_state_tests;
 #[cfg(test)]
 mod idle_state_tests;
+#[cfg(test)]
+mod peer_state_tests;

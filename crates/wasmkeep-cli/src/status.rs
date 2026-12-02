@@ -128,8 +128,14 @@ pub(crate) async fn records_naming(
                     Err(object_store::Error::NotFound { .. }) => continue,
                     Err(e) => return Err(format!("reading {}: {e}", meta.location)),
                 };
-                let names = wasmkeep_cluster::node_lease::OwnerRecord::decode(&body)
-                    .is_none_or(|r| r.holder.is_some_and(|(n, _)| n == node));
+                // As holder, or as the witness or tail of acknowledged
+                // writes (ADR 0046).
+                let names =
+                    wasmkeep_cluster::node_lease::OwnerRecord::decode(&body).is_none_or(|r| {
+                        wasmkeep_cluster::takeover::pointer(&r)
+                            .is_some_and(|(w, _, _)| w.as_str() == node)
+                            || r.holder.is_some_and(|(n, _)| n == node)
+                    });
                 if names {
                     named += 1;
                 }
@@ -211,7 +217,7 @@ pub(crate) async fn forget_on(
         let named = records_naming(store, prefix, node).await?;
         if named > 0 {
             return Err(format!(
-                "{node}'s released lease is kept: {named} ownership record(s) still name it, and it is what frees them. Each is taken over by the next request for its actor; run the command again later"
+                "{node}'s released lease is kept: {named} ownership record(s) still name it, as their holder (its lease is what frees them: each is taken over by the next request for its actor) or as the witness of acknowledged writes (each actor's takeover waits for that node's store; if the node is lost for good, `wasmkeep actor accept-loss --node {node}` gives them up). Run the command again later"
             ));
         }
     }

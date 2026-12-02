@@ -618,9 +618,10 @@ mod tests {
     }
 }
 
-/// What `actor export` says of a version 2 record's recorded head (ADR
+/// What `actor export` says of a version 2 or 3 record's recorded head (ADR
 /// 0035): the position a released owner froze, its stamp and whether it
-/// is complete; `None` for a version 1 record or none.
+/// is complete, and a version 3 record's witness or tail (ADR 0046);
+/// `None` for a version 1 record or none.
 pub(crate) fn recorded_line(
     recorded: Option<&wasmkeep_cluster::recorded_head::RecordedHead>,
 ) -> Option<String> {
@@ -640,9 +641,37 @@ pub(crate) fn recorded_line(
         Completeness::CompleteInherited => "complete (inherited)",
         Completeness::LowerBound => "a lower bound",
     };
+    let store = |s: &wasmkeep_cluster::recorded_head::StoreId| -> String {
+        s.0.iter().map(|b| format!("{b:02x}")).collect()
+    };
+    // Version 3 (ADR 0046): a pointer to acknowledged writes this listing
+    // may lack.
+    let (version, pointer) = match (&r.witness, &r.tail) {
+        (Some(w), _) => (
+            3,
+            format!(
+                " Its holder's witness is {} (store {}): writes acknowledged there may not be in \
+                 this listing yet.",
+                w.node.as_str(),
+                store(&w.store)
+            ),
+        ),
+        (None, Some(t)) => (
+            3,
+            format!(
+                " It carries a tail on {} (store {}, generation {}): writes acknowledged there may \
+                 not be in this listing until a hold resolves it, or `wasmkeep actor accept-loss` \
+                 gives them up.",
+                t.node.as_str(),
+                store(&t.store),
+                t.generation
+            ),
+        ),
+        (None, None) => (2, String::new()),
+    };
     Some(format!(
-        "Recorded head (wasmkeep-owner 2): {head}, set at generation {}, {phase}; a hint, \
-         not proof of what this listing holds.",
+        "Recorded head (wasmkeep-owner {version}): {head}, set at generation {}, {phase}; a \
+         hint, not proof of what this listing holds.{pointer}",
         r.set_at
     ))
 }
@@ -664,6 +693,8 @@ mod recorded_tests {
             set_at: 5,
             completeness: Completeness::Complete,
             idle_since_ms: None,
+            witness: None,
+            tail: None,
         }))
         .unwrap();
         assert!(
@@ -676,6 +707,25 @@ mod recorded_tests {
             recorded_line(Some(&RecordedHead::UNKNOWN))
                 .unwrap()
                 .contains("unknown")
+        );
+        assert!(line.contains("wasmkeep-owner 2"), "{line}");
+        // Version 3: labelled as such, with its pointer.
+        let tail = recorded_line(Some(&RecordedHead {
+            tail: Some(wasmkeep_cluster::recorded_head::Tail {
+                node: wasmkeep_cluster::recorded_head::NodeName::new("w").unwrap(),
+                store: wasmkeep_cluster::recorded_head::StoreId([0xab; 16]),
+                generation: 4,
+            }),
+            ..RecordedHead::UNKNOWN
+        }))
+        .unwrap();
+        assert!(
+            tail.contains("wasmkeep-owner 3")
+                && tail.contains("tail on w")
+                && tail.contains(&"ab".repeat(16))
+                && tail.contains("generation 4")
+                && tail.contains("accept-loss"),
+            "{tail}"
         );
     }
 }

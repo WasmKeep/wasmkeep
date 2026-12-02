@@ -340,6 +340,16 @@ pub const FORMATS: &[Format] = &[
         Rule::Gate(&["recorded-head"]),
         "a_later_header_is_never_read_as_a_known_one",
     ),
+    // Version 2 plus a witness or a tail (ADR 0046): written only for a
+    // record that carries one, so it needs the app's recorded head too.
+    // Its gate decides whether a tenure may name a new witness; a record
+    // that must carry one is written in it or not at all.
+    row(
+        "wasmkeep-owner 3",
+        m(0, 12),
+        Rule::Gate(&["witness", "recorded-head"]),
+        "a_later_header_is_never_read_as_a_known_one",
+    ),
     row(
         "wasmkeep-recorded-head 1",
         m(0, 5),
@@ -534,6 +544,18 @@ pub const FORMATS: &[Format] = &[
         m(0, 9),
         Rule::CliOnly,
         "a_run_with_a_floor_is_format_2_and_one_without_stays_format_1",
+    ),
+    row(
+        "wasmkeep-witness 1",
+        m(0, 12),
+        Rule::Gate(&["witness"]),
+        "witness_calls_require_the_floor_and_every_live_nodes_word",
+    ),
+    row(
+        "wasmkeep-witness-store 1",
+        m(0, 12),
+        Rule::Local,
+        "a_missing_or_unknown_store_id_is_never_replaced",
     ),
     // The node's own: the data directory's layout (ADR 0043, section 2's table): written
     // at start before any change to that layout. A later number refuses

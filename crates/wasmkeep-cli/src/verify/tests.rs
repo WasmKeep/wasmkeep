@@ -90,6 +90,8 @@ fn complete(txid: u64, fill: u8) -> RecordedHead {
         set_at: 1,
         completeness: Completeness::Complete,
         idle_since_ms: None,
+        witness: None,
+        tail: None,
     }
 }
 

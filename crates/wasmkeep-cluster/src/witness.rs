@@ -1,7 +1,26 @@
-//! ADR 0046's inert witness state machine. No node imports this module.
-//! Tests import it by path until the 0.12 integration and gates exist.
-//! The disk adapter owns atomic installation, file fsync and directory fsync;
-//! there is deliberately no filesystem or network adapter in this slice.
+//! The witness's store ([ADR 0046]): the durable state machine behind the
+//! three witness calls, over a serialized disk adapter ([`Disk`]).
+//!
+//! - [`Store::append`] holds one segment of an owner's tenure, answered
+//!   "held" only once its file and directory are synced; "no room" past
+//!   the store's bound; refused after a seal of that tenure.
+//! - [`Store::landed`] drops what the bucket now holds.
+//! - [`Store::seal`] fences a tenure for good (durable before it answers)
+//!   and returns what it holds above the head given.
+//! - The store's id is drawn once, when its directory is created, and is
+//!   never replaced in place: every call names the id it expects, so a node
+//!   back with an empty disk answers as another store, never "nothing held".
+//!   A failed sync poisons the store until it is reopened.
+//!
+//! A node keeps one store per data directory (`<data_dir>/witness/`) and
+//! answers the calls on its cluster port (the server's `cluster::witness`).
+//! Owners append and tell landings (the server's `replica::peer`); a takeover
+//! seals and uploads what it returns before it restores
+//! ([`crate::takeover::resolve`]). The simulations drive this same module
+//! over a crashable in-memory disk. [`codec`] is the body of the calls,
+//! `wasmkeep-witness 1`.
+//!
+//! [ADR 0046]: ../../../docs/adr/0046-a-write-acknowledged-once-another-node-holds-it.md
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -14,9 +33,7 @@ pub const STORE_BYTES: usize = 256 * 1024 * 1024;
 pub const BACKLOG_AGE: Duration = Duration::from_secs(2);
 pub const ANSWER_WAIT: Duration = Duration::from_secs(1);
 
-// Unused by nodes until 0.12. Keep the future local format out of the gate
-// scanner until the node adapter and its format-table row are introduced.
-const STORE_HEADER: &[u8] = concat!("wasmkeep-witness-store", " 1\n").as_bytes();
+const STORE_HEADER: &[u8] = b"wasmkeep-witness-store 1\n";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct StoreId(pub [u8; 16]);
@@ -262,11 +279,17 @@ impl<D: Disk> Store<D> {
     pub fn bytes(&self) -> usize {
         self.bytes
     }
+    /// Held entries, for the node adapter's byte accounting after restart.
+    pub fn entries(&self) -> impl Iterator<Item = &Append> {
+        self.tenures.values().flat_map(|t| t.entries.values())
+    }
+
     pub fn into_disk(self) -> D {
         self.disk
     }
 
-    fn ready(&self, expected: StoreId) -> Result<(), Error> {
+    /// Reject a wrong store identity or a poisoned disk before admission.
+    pub fn ready(&self, expected: StoreId) -> Result<(), Error> {
         if self.poisoned {
             Err(Error::Poisoned)
         } else if expected != self.id {

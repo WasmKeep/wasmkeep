@@ -761,6 +761,7 @@ fn main() -> anyhow::Result<()> {
         Command::Actor(ActorCommand::Delete(args)) => actor_delete(&args),
         Command::Actor(ActorCommand::Restore(args)) => actor_restore::run(&args),
         Command::Actor(ActorCommand::Where(args)) => actor_where::run(&args),
+        Command::Actor(ActorCommand::AcceptLoss(args)) => actor_accept_loss(&args),
         Command::App(AppCommand::Delete(args)) => app_delete::run(&args),
         Command::App(AppCommand::Format(args)) => app_format_cmd::run(&args),
         Command::Secrets(command) => secrets_cmd::run(command),

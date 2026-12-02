@@ -195,7 +195,7 @@ async fn restored_strict(s: &mut ActorState, event: bool) {
             .unwrap()
     );
     let mut held = Held::new(hold, crate::apps::Writes::Strict);
-    held.restored(Arc::new(tokio::sync::Mutex::new(replica)));
+    held.restored(Arc::new(tokio::sync::Mutex::new(replica)), false);
     s.held = Some(held);
     s.db = Some(db);
     if event {

@@ -804,6 +804,8 @@ mod tests {
             can_place: false,
             can_apart: false,
             can_genfloor: false,
+            can_witness: false,
+            witness_store: None,
             can_trace: false,
             process: None,
         }

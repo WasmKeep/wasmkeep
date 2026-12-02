@@ -33,6 +33,89 @@ pub(super) fn render_with(m: &Metrics, gauges: Gauges, identities: &[Identity]) 
         });
     };
 
+    let (held, orphaned) = crate::cluster::witness::gauges();
+    gauge(
+        &mut out,
+        "wasmkeep_witness_bytes",
+        "Bytes held for other nodes, including orphaned apps.",
+        held,
+    );
+    gauge(
+        &mut out,
+        "wasmkeep_witness_orphan_bytes",
+        "Held bytes for apps no longer served here; never swept.",
+        orphaned,
+    );
+    counter(
+        &mut out,
+        "wasmkeep_witness_no_room_total",
+        "Appends refused for capacity or drain.",
+        m.witness_no_room.load(Ordering::Relaxed),
+    );
+    counter(
+        &mut out,
+        "wasmkeep_witness_errors_total",
+        "Witness store operations that failed.",
+        m.witness_errors.load(Ordering::Relaxed),
+    );
+
+    let (backlog_bytes, backlog_age_ms) = crate::replica::backlog_gauges();
+    gauge(
+        &mut out,
+        "wasmkeep_witness_backlog_bytes",
+        "The largest backlog of one actor of this node: acknowledged on a witness, not in the bucket yet.",
+        backlog_bytes,
+    );
+    head(
+        &mut out,
+        "wasmkeep_witness_backlog_age_seconds",
+        "gauge",
+        "The age of the oldest segment of the largest-aged backlog of one actor of this node.",
+    );
+    let _ = writeln!(
+        out,
+        "wasmkeep_witness_backlog_age_seconds {:.3}",
+        backlog_age_ms as f64 / 1000.0
+    );
+    counter(
+        &mut out,
+        "wasmkeep_witness_backlog_waits_total",
+        "Writes the witness held that waited for the bucket at the backlog's bounds.",
+        m.witness_backlog_waits.load(Ordering::Relaxed),
+    );
+    head(
+        &mut out,
+        "wasmkeep_witness_takeover_waits_total",
+        "counter",
+        "Takeovers that waited for the store of a tail their record carries, by reason.",
+    );
+    m.witness_takeover_waits.each(|labels, v| {
+        let _ = writeln!(
+            out,
+            "wasmkeep_witness_takeover_waits_total{{{labels}}} {}",
+            v.load(Ordering::Relaxed)
+        );
+    });
+    head(
+        &mut out,
+        "wasmkeep_witness_tails_total",
+        "counter",
+        "Tails resolved before a restore, by outcome (covered by a later generation, or uploaded).",
+    );
+    m.witness_tails.each(|labels, v| {
+        let _ = writeln!(
+            out,
+            "wasmkeep_witness_tails_total{{{labels}}} {}",
+            v.load(Ordering::Relaxed)
+        );
+    });
+    counter(
+        &mut out,
+        "wasmkeep_witness_tail_segments_total",
+        "Segments a takeover uploaded from a witness's store.",
+        m.witness_tail_segments.load(Ordering::Relaxed),
+    );
+
     head(
         &mut out,
         "wasmkeep_info",
@@ -640,7 +723,7 @@ pub(super) fn render_with(m: &Metrics, gauges: Gauges, identities: &[Identity]) 
     for (name, help, part) in [
         (
             "wasmkeep_budget_share_part",
-            "Each app's equal part of a shared budget (uploads in bytes, restore reads, restore megabytes); half of it is a floor never lent.",
+            "Each app's equal part of a shared budget (uploads and witness in bytes, restore reads, restore megabytes); half of it is a floor never lent.",
             true,
         ),
         (
@@ -650,6 +733,12 @@ pub(super) fn render_with(m: &Metrics, gauges: Gauges, identities: &[Identity]) 
         ),
     ] {
         head(&mut out, name, "gauge", help);
+        crate::cluster::witness::each_share(|app, app_part, used| {
+            let (tenant, app) = app.split_once('/').unwrap_or((app, ""));
+            let labels = render_labels(&[("budget", "witness"), ("tenant", tenant), ("app", app)]);
+            let v = if part { app_part } else { used };
+            let _ = writeln!(out, "{name}{{{labels}}} {v}");
+        });
         for (budget, s) in shares {
             s.each(|app, app_part, used| {
                 let (tenant, app) = app.split_once('/').unwrap_or((app, ""));

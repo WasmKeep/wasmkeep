@@ -82,6 +82,20 @@ impl ActorService {
             Some(c) => Some(Cluster::new(c, &root)?),
             None => None,
         };
+        // The witness store is opened only on a node that announces the
+        // word (ADR 0046): a node without it never creates or reads it.
+        let witness = cluster
+            .as_ref()
+            .filter(|c| c.witness_preview())
+            .map(|c| {
+                let witness = Arc::new(crate::cluster::witness::Witness::open(
+                    &config.storage.data_dir,
+                    c.serves(),
+                )?);
+                c.witness_started(&witness);
+                Ok::<_, Error>(witness)
+            })
+            .transpose()?;
         let root = cluster.as_ref().map_or(root, |c| c.state_root().clone());
         // Log lines name this tenant's actors as this app's.
         crate::logging::register(root.tenant(), root.app());
@@ -245,6 +259,8 @@ impl ActorService {
                         collecting: Arc::default(),
                         stepped: false,
                         event_hold: None,
+                        #[cfg(test)]
+                        peer_level: None,
                         secrets_blocked,
                         moves: Arc::clone(&factory_moves),
                     })
@@ -341,6 +357,7 @@ impl ActorService {
                 app_labels,
                 app_name,
                 _shares: shares,
+                witness,
                 restoring: Default::default(),
                 tenant: config.tenant,
                 wall: config.wall_per_event,
