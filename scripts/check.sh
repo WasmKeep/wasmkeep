@@ -95,6 +95,44 @@ python3 -I scripts/check-versions.py
 step 'toolchain image pins'
 python3 -I scripts/check-toolchain.py
 
+# Keep the synchronous storage and actor runtime below the server's networking
+# and cluster layers. Check declared dependencies before feature unification.
+step 'crate layering'
+python3 -I - <<'PYTHON'
+from pathlib import Path
+import re
+import tomllib
+
+workspace = tomllib.loads(Path('Cargo.toml').read_text())['workspace']['dependencies']
+for crate in ('wasmkeep-runtime', 'wasmkeep-storage'):
+    root = Path('crates') / crate
+    manifest = tomllib.loads((root / 'Cargo.toml').read_text())
+    tables = [manifest, *manifest.get('target', {}).values()]
+    tokio_names = set()
+    for table in tables:
+        for section in ('dependencies', 'build-dependencies'):
+            for name, spec in table.get(section, {}).items():
+                spec = {'version': spec} if isinstance(spec, str) else spec
+                inherited = workspace.get(name, {}) if spec.get('workspace') else {}
+                inherited = {'version': inherited} if isinstance(inherited, str) else inherited
+                package = spec.get('package', inherited.get('package', name))
+                if package in ('hyper', 'hyper-util', 'wasmkeep-server', 'wasmkeep-cluster'):
+                    raise SystemExit(f'{crate}: forbidden dependency {package}')
+                if package == 'tokio':
+                    tokio_names.add(name)
+                    features = set(spec.get('features', [])) | set(inherited.get('features', []))
+                    if features & {'net', 'full'}:
+                        raise SystemExit(f'{crate}: tokio networking feature {features}')
+    for features in manifest.get('features', {}).values():
+        for feature in features:
+            dependency, _, enabled = feature.partition('/')
+            if dependency.rstrip('?') in tokio_names and enabled in ('net', 'full'):
+                raise SystemExit(f'{crate}: forbidden feature {feature}')
+    for source in (root / 'src').rglob('*.rs'):
+        if re.search(r'\btokio\s*::\s*net\b', source.read_text()):
+            raise SystemExit(f'{source}: tokio::net belongs in the server')
+PYTHON
+
 rust=false; everything=false; simulation=false; scripts=false; preflight=false
 workflows=false; room_harness=false
 packages=(); sdk_ts=false; sdk_py=false; sdk_go=false; sdk_c=false

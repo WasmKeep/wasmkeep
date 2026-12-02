@@ -31,7 +31,7 @@ fn runtime() -> Runtime {
 
 fn service(data: &Path, wasm: &[u8], idle: Duration) -> ActorService {
     let runtime = runtime();
-    let component = runtime.compile(wasm).unwrap();
+    let component = guests::compile(&runtime, wasm);
     let mut config = ActorConfig::new(data);
     config.mailbox.idle_timeout = idle;
     ActorService::new(
@@ -304,7 +304,7 @@ async fn more_than_a_thousand_actors_can_be_resident_at_once() {
     })
     .unwrap();
     let wasm = counter_wasm();
-    let component = runtime.compile(wasm).unwrap();
+    let component = guests::compile(&runtime, wasm);
     let mut config = ActorConfig::new(data.path());
     config.mailbox.idle_timeout = Duration::from_secs(600);
     let svc = ActorService::new(

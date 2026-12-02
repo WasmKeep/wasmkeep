@@ -1,6 +1,6 @@
 [package]
 name = "wasmkeep-cluster"
-description = "Leases, heartbeats, node discovery and request forwarding."
+description = "Bucket-backed leases, heartbeats, node discovery and coordination protocols."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

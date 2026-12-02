@@ -68,6 +68,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+mod support;
+
 const NODES: [&str; 3] = ["a", "b", "c"];
 /// Actors the clients write to, unless `WASMKEEP_SOAK_ACTORS` says.
 const ACTORS: usize = 60;
@@ -115,13 +117,6 @@ const READ_FOR: Duration = Duration::from_secs(30);
 /// How long a killed node stays down: longer than its alarms take to be
 /// delivered by the others, which is what is measured.
 const DOWN: Duration = Duration::from_secs(75);
-
-fn free_port() -> SocketAddr {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-}
 
 fn now_ms() -> u64 {
     u64::try_from(
@@ -183,7 +178,19 @@ impl Nodes {
                 bucket,
                 metrics,
                 children,
-            } => children[i] = Some(start(NODES[i], addr, metrics[i], dir, wasm, bucket)),
+            } => {
+                let log_path = dir.join(format!("{}.log", NODES[i]));
+                let offset = std::fs::metadata(&log_path).map_or(0, |m| m.len() as usize);
+                // Own the child before any readiness assertion can panic.
+                children[i] = Some(start(NODES[i], addr, metrics[i], dir, wasm, bucket));
+                let actual = support::listening_on_since(
+                    children[i].as_mut().unwrap(),
+                    &log_path,
+                    Duration::from_secs(60),
+                    offset,
+                );
+                assert_eq!(actual, addr, "the node listened on an unexpected address");
+            }
             Nodes::Remote { start, down, .. } => {
                 run(start, NODES[i]);
                 down[i] = false;
@@ -302,7 +309,7 @@ fn start(
         // measured here.
         .args(["--cluster-plaintext", "accept"])
         .args(["--metrics-listen", &metrics.to_string()])
-        .env("RUST_LOG", "wasmkeep_server=info")
+        .env("RUST_LOG", "wasmkeep=info,wasmkeep_server=info")
         .stdout(log.try_clone().unwrap())
         .stderr(log)
         .spawn()
@@ -533,12 +540,30 @@ fn three_nodes_against_a_real_bucket() {
         let Ok(bucket) = std::env::var("WASMKEEP_TEST_S3_BUCKET") else {
             panic!("WASMKEEP_SOAK_SECS needs WASMKEEP_TEST_S3_BUCKET (or WASMKEEP_SOAK_NODES)");
         };
-        let addrs: Vec<SocketAddr> = NODES.iter().map(|_| free_port()).collect();
+        // Keep all addresses distinct until each node is spawned. The child's
+        // own fresh log then proves it won any race after releasing its ports.
+        let reserved: Vec<_> = NODES
+            .iter()
+            .map(|_| {
+                (
+                    TcpListener::bind("127.0.0.1:0").unwrap(),
+                    TcpListener::bind("127.0.0.1:0").unwrap(),
+                )
+            })
+            .collect();
+        let addrs: Vec<_> = reserved
+            .iter()
+            .map(|(http, _)| http.local_addr().unwrap())
+            .collect();
+        let metrics = reserved
+            .iter()
+            .map(|(_, metrics)| metrics.local_addr().unwrap())
+            .collect();
         let mut nodes = Nodes::Local {
             dir: dir.clone(),
             wasm: test_actor_wasm(),
             bucket: format!("s3://{bucket}/soak-{}-{}", std::process::id(), now_ms()),
-            metrics: NODES.iter().map(|_| free_port()).collect(),
+            metrics,
             children: NODES.iter().map(|_| None).collect(),
         };
         if drill_enabled {
@@ -564,8 +589,9 @@ fn three_nodes_against_a_real_bucket() {
                 );
             }
         }
-        for (i, addr) in addrs.iter().enumerate() {
-            nodes.start(i, *addr);
+        for (i, ports) in reserved.into_iter().enumerate() {
+            drop(ports);
+            nodes.start(i, addrs[i]);
         }
         (addrs, nodes)
     };

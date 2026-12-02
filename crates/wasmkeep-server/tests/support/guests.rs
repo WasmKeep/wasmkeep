@@ -10,8 +10,23 @@ use wasmtime::component::Component;
 /// for wasm32-wasip2 and returns the component bytes.
 pub(crate) fn build_guest(dir: &str, name: &str) -> Vec<u8> {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(dir);
+    // Share one successful build across nextest's per-test processes. A new
+    // run always asks Cargo to check freshness, including SDK and WIT changes.
+    let cache = root.join("target/test-guests");
+    std::fs::create_dir_all(&cache).unwrap();
+    let lock = std::fs::File::create(cache.join(format!("{name}.lock"))).unwrap();
+    lock.lock().unwrap();
+    let stamp = cache.join(format!("{name}.run"));
+    let cached = cache.join(format!("{name}.wasm"));
+    let run = std::env::var("NEXTEST_RUN_ID").ok();
+    if let Some(run) = &run
+        && std::fs::read_to_string(&stamp).ok().as_ref() == Some(run)
+        && let Ok(bytes) = std::fs::read(&cached)
+    {
+        return bytes;
+    }
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
-    let status = Command::new(cargo)
+    let output = Command::new(cargo)
         .current_dir(&root)
         .args([
             "build",
@@ -21,11 +36,31 @@ pub(crate) fn build_guest(dir: &str, name: &str) -> Vec<u8> {
             "--locked",
             "--target",
             "wasm32-wasip2",
+            "--message-format=json-render-diagnostics",
         ])
-        .status()
+        .stderr(std::process::Stdio::inherit())
+        .output()
         .unwrap_or_else(|e| panic!("running cargo for {dir}: {e}"));
-    assert!(status.success(), "building {dir} failed");
-    std::fs::read(root.join(format!("target/wasm32-wasip2/release/{name}.wasm"))).unwrap()
+    assert!(output.status.success(), "building {dir} failed");
+    // Cargo reports the real artifact path, including CARGO_TARGET_DIR and
+    // target-dir in a Cargo config; never guess it from the guest's directory.
+    let artifact = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|message| {
+            message["reason"] == "compiler-artifact" && message["target"]["name"] == name
+        })
+        .flat_map(|message| message["filenames"].as_array().cloned().unwrap_or_default())
+        .filter_map(|file| file.as_str().map(PathBuf::from))
+        .find(|file| file.extension().is_some_and(|ext| ext == "wasm"))
+        .unwrap_or_else(|| panic!("Cargo reported no component for {dir} ({name})"));
+    let bytes = std::fs::read(artifact).unwrap();
+    if let Some(run) = run {
+        std::fs::write(cached, &bytes).unwrap();
+        std::fs::write(stamp, run).unwrap();
+    }
+    bytes
 }
 
 /// Compiles `wasm` through an on-disk cache shared by every test process

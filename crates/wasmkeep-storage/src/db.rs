@@ -200,18 +200,6 @@ impl Storage {
             })?;
         }
         let mut db = open_retrying(&path, &self.config)?;
-        match db.find_reserved() {
-            Ok(found) => db.reserved = found,
-            // Not a reason to keep the actor closed: the sandbox refuses
-            // what it would refuse anyway.
-            Err(e) if first_warning(&path, Warning::Failed) => tracing::warn!(
-                path = %path.display(),
-                error = %e,
-                "could not look for guest objects with the reserved _wasmkeep_ prefix"
-            ),
-            Err(_) => {}
-        }
-        warn_reserved(&path, &db.reserved);
         *self
             .open
             .lock()
@@ -310,58 +298,6 @@ impl Storage {
 /// Meta key holding `tenant/class/name`.
 const ADDRESS_KEY: &str = "address";
 
-/// What [`first_warning`] is asked about.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-enum Warning {
-    /// Guest objects with the reserved prefix were found.
-    Found,
-    /// Looking for them failed.
-    Failed,
-}
-
-/// Whether `what` is to be logged for the database at `path`: the first
-/// time in this process only, and for at most 10,000 files.
-fn first_warning(path: &Path, what: Warning) -> bool {
-    use std::collections::HashSet;
-    use std::sync::{Mutex, OnceLock};
-    const MAX_WARNED: usize = 10_000;
-    static WARNED: OnceLock<Mutex<HashSet<(PathBuf, Warning)>>> = OnceLock::new();
-    let mut warned = WARNED
-        .get_or_init(Default::default)
-        .lock()
-        .unwrap_or_else(|p| p.into_inner());
-    warned.len() < MAX_WARNED && warned.insert((path.to_owned(), what))
-}
-
-/// Logs, once per database file and process, the guest objects with the
-/// reserved prefix it holds: at most a few, each name shortened and
-/// escaped (a guest chose them).
-fn warn_reserved(path: &Path, found: &[ReservedObject]) {
-    if found.is_empty() || !first_warning(path, Warning::Found) {
-        return;
-    }
-    let names: Vec<String> = found
-        .iter()
-        .take(8)
-        .map(|o| {
-            let name: String = o.name.chars().take(64).collect();
-            let how = match o.uses {
-                ReservedUse::Named => "named",
-                ReservedUse::References => "naming a host table",
-            };
-            format!("{} {name:?} ({how})", o.kind)
-        })
-        .collect();
-    tracing::warn!(
-        path = %path.display(),
-        count = found.len(),
-        objects = %names.join(", "),
-        "the database holds guest objects that use the reserved _wasmkeep_ prefix (made \
-         before 0.8): kept as they are; the guest can change none of them, nor read a table \
-         so named"
-    );
-}
-
 /// `*.db` files at `<root>/<class>/`.
 fn db_files(root: &Path) -> Result<Vec<PathBuf>, StorageError> {
     let read = |dir: &Path| -> Result<Vec<PathBuf>, StorageError> {
@@ -455,8 +391,6 @@ pub struct ActorDb {
     failed_checkpoints: u64,
     batch_hold: Option<std::sync::Weak<()>>,
     segment_byte_cap: u64,
-    /// Guest objects found at open that use the reserved prefix.
-    reserved: Vec<ReservedObject>,
     /// Last, so it is released after the connection has closed.
     open_guard: Option<OpenGuard>,
 }
@@ -842,74 +776,8 @@ impl ActorDb {
             failed_checkpoints: 0,
             batch_hold: None,
             segment_byte_cap: crate::wal::DEFAULT_SEGMENT_BYTES,
-            reserved: Vec::new(),
             open_guard: None,
         })
-    }
-
-    /// Guest objects in the schema that use the reserved prefix: a guest
-    /// could give one a reserved name before 0.8 (a view, an index, a
-    /// trigger, or a table renamed onto one), or name a host table in its
-    /// definition (a foreign key to one). Found once, at open; at most
-    /// 64 are listed.
-    ///
-    /// They are left as they are: dropping one could lose the guest's rows
-    /// (a renamed table holds them) and renaming one changes the guest's
-    /// schema behind its back, both replicated as ordinary changes, while
-    /// refusing to open would take the actor down. The sandbox already
-    /// keeps them out of the guest's reach: no schema change may name one
-    /// (drop, alter, reindex, or a new object naming it), a reserved table
-    /// or view can be neither read nor written, and host statements run
-    /// none of its triggers or cascades. What still works for the guest is
-    /// an index or a trigger so named on a table of its own: the index is
-    /// used and the trigger fires. A table carrying such a trigger cannot
-    /// be dropped; one carrying only such an index can, and the index goes
-    /// with it.
-    #[must_use]
-    pub fn reserved_objects(&self) -> &[ReservedObject] {
-        &self.reserved
-    }
-
-    /// Reads [`Self::reserved_objects`] from the schema.
-    fn find_reserved(&mut self) -> Result<Vec<ReservedObject>, SqlError> {
-        let rows = self.internal(|conn| {
-            // Narrowed by SQLite, judged here as guest DDL is judged; no
-            // LIKE, where `_` is a wildcard.
-            let mut stmt = conn.prepare(
-                "SELECT type, name, sql FROM main.sqlite_schema \
-                 WHERE instr(lower(name), '_wasmkeep_') OR instr(lower(sql), '_wasmkeep_')",
-            )?;
-            // Classified row by row; only the kind, name and use are
-            // kept, of at most `MAX_RESERVED_KEPT` objects.
-            let mut found = Vec::new();
-            let mut rows = stmt.query([])?;
-            while let Some(r) = rows.next()? {
-                let kind: String = r.get(0)?;
-                let name: String = r.get(1)?;
-                if kind == "table" && HOST_TABLES.contains(&name.as_str()) {
-                    continue;
-                }
-                let uses = if is_reserved(&name) {
-                    ReservedUse::Named
-                } else if r
-                    .get_ref(2)?
-                    .as_str_or_null()
-                    .ok()
-                    .flatten()
-                    .is_some_and(names_reserved)
-                {
-                    ReservedUse::References
-                } else {
-                    continue;
-                };
-                found.push(ReservedObject { kind, name, uses });
-                if found.len() == MAX_RESERVED_KEPT {
-                    break;
-                }
-            }
-            Ok(found)
-        })?;
-        Ok(rows)
     }
 
     /// Starts capturing committed changes for replication: turns automatic
@@ -1871,15 +1739,7 @@ fn bind(params: &[SqlValue]) -> rusqlite::ParamsFromIter<Vec<rusqlite::types::Va
 /// Tables reserved for the host. Guests can neither read nor write them.
 const RESERVED_PREFIX: &str = "_wasmkeep_";
 
-/// Guest objects with the reserved prefix kept per database
-/// ([`ActorDb::reserved_objects`]); past it, the rest go unlisted.
-const MAX_RESERVED_KEPT: usize = 64;
-
-/// The host's own tables, made at the first open of every database.
-const HOST_TABLES: &[&str] = &["_wasmkeep_meta", "_wasmkeep_alarm"];
-
-/// A guest object in the schema that uses the reserved prefix
-/// ([`ActorDb::reserved_objects`]).
+/// A guest schema object that uses the reserved prefix.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReservedObject {
     /// `table`, `view`, `index` or `trigger`, as `sqlite_schema` says.

@@ -18,7 +18,6 @@ wasmkeep-server = { path = "crates/wasmkeep-server" }
 wasmkeep-wit = { path = "crates/wasmkeep-wit" }
 wasmkeep-storage = { path = "crates/wasmkeep-storage" }
 wasmkeep-cluster = { path = "crates/wasmkeep-cluster" }
-wasmkeep-sdk = { path = "crates/wasmkeep-sdk" }
 # Exact versions are pinned here; wasmtime stays on one version per milestone
 # (see ROADMAP.md) and is never bumped in a feature change.
 wasmtime = { version = "=50.0.3", default-features = false, features = [
@@ -51,7 +50,7 @@ webpki-roots = "=1.0.11"
 rustls-webpki = { version = "=0.103.16", default-features = false, features = ["alloc"] }
 # Thread CPU clock for the per-event CPU budget; already in the tree via wasmtime.
 rustix = { version = "=1.1.6", default-features = false, features = ["std", "time", "fs", "process"] }
-tokio = { version = "=1.54.1", features = ["rt", "net", "sync", "time", "macros"] }
+tokio = { version = "=1.54.1", features = ["rt", "sync", "time", "macros"] }
 opentelemetry = { version = "=0.33.1", default-features = false, features = ["trace"] }
 opentelemetry_sdk = { version = "=0.33.1", default-features = false, features = ["trace"] }
 opentelemetry-otlp = { version = "=0.33.1", default-features = false, features = ["http-proto", "reqwest-client", "trace"] }
@@ -67,12 +66,10 @@ serde_json = "=1.0.154"
 reqwest = { version = "=0.13.5", default-features = false, features = ["rustls"] }
 lz4_flex = { version = "=0.14.0", default-features = false, features = ["std", "safe-encode", "safe-decode", "checked-decode"] }
 tokio-tungstenite = { version = "=0.30.0", default-features = false, features = ["handshake"] }
-futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+futures-util = { version = "=0.3.34", default-features = false, features = ["sink", "std"] }
 rusqlite = { version = "=0.41.1", features = ["bundled", "functions", "hooks", "limits"] }
 # Parses the WIT package to generate the API reference (tests only); already in the tree via wasmtime.
 wit-parser = { version = "=0.262.0", default-features = false, features = ["std"] }
-wit-bindgen = { version = "=0.63.0", default-features = false, features = ["macros", "realloc"] }
-wasip2 = "=2.0.1"
 sha2 = "=0.10.9"
 # AEAD, HKDF and RNG for secrets sealed in the bucket (ADR 0016); already in the tree via rustls and rcgen.
 ring = "=0.17.14"
@@ -81,6 +78,9 @@ tempfile = "=3.27.0"
 wat = "=1.263.0"
 # Parses wasmkeep.toml (ADR 0026) with spans, without serde; already in the tree via madsim.
 toml = { version = "=0.9.12", default-features = false, features = ["std", "parse"] }
+
+async-trait = "=0.1.92"
+parquet = { version = "=60.2.0", default-features = false }
 
 [workspace.lints.rust]
 # `madsim` is set only when running the madsim simulation (sim/).

@@ -15,8 +15,8 @@ path = "src/main.rs"
 
 [dependencies]
 # All already workspace dependencies; tokio gains the multi-threaded
-# runtime and buffered I/O, both already in the tree through wasmtime-wasi.
-tokio = { workspace = true, features = ["rt-multi-thread", "io-util"] }
+# runtime, networking and buffered I/O, already in the server dependency tree.
+tokio = { workspace = true, features = ["rt-multi-thread", "net", "io-util"] }
 tokio-tungstenite.workspace = true
 futures-util.workspace = true
 clap.workspace = true
