@@ -90,6 +90,13 @@ Still a **pre-alpha pre-release**.
   floor instead of markers. A restore that still writes markers raises a
   generation floor it finds in the target to cover them.
 
+### Security
+
+- **The TypeScript SDK's build tools pin `minimatch` 11.0.7.** 11.0.1, reached
+  through `@bytecodealliance/jco-std`, compiles a long wildcard pattern in
+  quadratic time. Only the SDK's build step uses it; nothing a node or a
+  component runs is affected.
+
 ### Fixed
 
 - **Idle passes continue after bucket errors under their hold.** Unread
