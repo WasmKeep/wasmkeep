@@ -1189,6 +1189,15 @@ pub mod node {
         Ok(())
     }
 }
+/// The tree's split rule, for the shard module's tests (ADR 0049 shares it).
+#[cfg(test)]
+pub(crate) fn core_split_for_tests(
+    c: &Config,
+    tree: &str,
+    map: &Map,
+) -> Result<directory::Change, Error> {
+    core::split(c, tree, map)
+}
 #[cfg(test)]
 #[path = "aggregate/tests.rs"]
 mod tests;

@@ -33,6 +33,18 @@ Still a **pre-alpha pre-release**.
 
 ### Added
 
+- **Sharding on the directory, first stage, in the Rust SDK (preview).**
+  `shard` and `kv::Client::on_map(class, map)` with `kv::MappedShard`: a
+  shard serves a key only from a range its own database says it serves,
+  and otherwise refuses with `moved` (and its map version) or `closed`;
+  the client routes by `Route::Shape(n)`, `Route::Snapshot(map)` or
+  `Route::Directory`, reads the map again on a refusal and retries, and
+  reports `kv::Error::Closed` when the range stays refused. Splits and
+  merges are not built yet, so a map has one shard: `Admin::setup(n)` with
+  `n > 1` answers `NotBuilt`. Shared test vectors in
+  `crates/wasmkeep-sdk/src/shard/`
+  ([ADR 0049](docs/adr/0049-sharding-on-the-directory.md), K1).
+
 - **`cluster upgrade status` checks each app's per-actor markers before
   the upgrade** ([ADR 0045, section 6](docs/adr/0045-the-generation-floor-of-a-restored-app.md#as-built-in-011-2026-11-30)).
   It lists every app's markers, dormant apps included (every app with

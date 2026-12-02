@@ -1,0 +1,565 @@
+use super::*;
+use crate::directory::Entry;
+use std::collections::VecDeque;
+
+fn lines(s: &str) -> impl Iterator<Item = &str> {
+    s.lines().filter(|s| !s.is_empty() && !s.starts_with('#'))
+}
+fn hex_point(s: &str) -> u64 {
+    u64::from_str_radix(s, 16).unwrap()
+}
+fn parse_ranges(s: &str) -> Vec<Range> {
+    if s == "-" {
+        return vec![];
+    }
+    s.split(';')
+        .map(|r| {
+            let p: Vec<_> = r.split(',').collect();
+            Range {
+                lo: hex_point(p[0]),
+                hi: (p[1] != "max").then(|| hex_point(p[1])),
+                state: State::parse(p[2]).unwrap(),
+                version: 1,
+            }
+        })
+        .collect()
+}
+fn answer_text(a: Answer) -> String {
+    match a {
+        Answer::Serve => "serve".into(),
+        Answer::Moved(v) => format!("moved {v}"),
+        Answer::Closed(ms) => format!("closed {ms}"),
+    }
+}
+
+#[test]
+fn check_vectors() {
+    let mut seen = 0;
+    for line in lines(include_str!("check-vectors.txt")) {
+        let p: Vec<_> = line.split('|').collect();
+        let ranges = parse_ranges(p[0]);
+        let answer = check(&ranges, p[1].parse().unwrap(), hex_point(p[2]));
+        assert_eq!(answer_text(answer), p[3], "{line}");
+        seen += 1;
+    }
+    assert!(seen >= 15);
+}
+
+/// Builds the map `setup(n)` builds by applying its cuts as directory splits.
+fn shape_map(names: &Names, n: u64) -> Map {
+    let mut map = Map {
+        version: 1,
+        entries: vec![Entry {
+            lo: 0,
+            hi: None,
+            target: names.shard(0),
+            version: 1,
+            meta: vec![],
+        }],
+    };
+    for cut in shape_cuts(n).unwrap() {
+        let i = map.entries.iter().position(|e| e.lo == cut.lo).unwrap();
+        let hi = map.entries[i].hi;
+        map.version += 1;
+        map.entries[i].hi = Some(cut.at);
+        map.entries[i].version = map.version;
+        map.entries.insert(
+            i + 1,
+            Entry {
+                lo: cut.at,
+                hi,
+                target: names.shard(cut.shard),
+                version: map.version,
+                meta: vec![],
+            },
+        );
+    }
+    map
+}
+
+#[test]
+fn shape_vectors() {
+    let names = Names::new("kv", "users");
+    let mut routes = 0;
+    for line in lines(include_str!("shape-vectors.txt")) {
+        let p: Vec<_> = line.split('|').collect();
+        match p[0] {
+            "shape" => {
+                let n: u64 = p[1].parse().unwrap();
+                let cuts = shape_cuts(n)
+                    .unwrap()
+                    .iter()
+                    .map(|c| format!("{:016x},{:016x},{}", c.lo, c.at, c.shard))
+                    .collect::<Vec<_>>()
+                    .join(";");
+                assert_eq!(cuts, p[2], "cuts of {n}");
+                let map = shape_map(&names, n);
+                let entries = map
+                    .entries
+                    .iter()
+                    .map(|e| format!("{:016x}:{}", e.lo, names.shard_number(&e.target).unwrap()))
+                    .collect::<Vec<_>>()
+                    .join(";");
+                assert_eq!(entries, p[3], "entries of {n}");
+            }
+            "route" => {
+                let point = directory::point(&wire::unhex(p[1]).unwrap());
+                let n: u64 = p[2].parse().unwrap();
+                let want: u64 = p[3].parse().unwrap();
+                assert_eq!(shape_shard(n, point).unwrap(), want, "{line}");
+                routes += 1;
+            }
+            _ => panic!("bad vector {line}"),
+        }
+    }
+    assert!(routes >= 20);
+}
+
+#[test]
+fn shape_route_agrees_with_the_map_it_names() {
+    let names = Names::new("kv", "m");
+    let mut points = vec![0, 1, u64::MAX, 1 << 63, (1 << 63) - 1];
+    let mut x = 0x9e37_79b9_7f4a_7c15u64;
+    for _ in 0..400 {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        points.push(x);
+    }
+    for n in (1..=130).chain([255, 256, 257, 1000, 4095, 4096]) {
+        let map = shape_map(&names, n);
+        assert_eq!(map.entries.len() as u64, n);
+        // Every cut boundary and its neighbours, plus the random points.
+        let mut ps = points.clone();
+        for e in &map.entries {
+            ps.extend([e.lo, e.lo.wrapping_sub(1)]);
+        }
+        for p in ps {
+            let want = names.shard_number(&map.lookup(p).unwrap().target).unwrap();
+            assert_eq!(shape_shard(n, p).unwrap(), want, "n={n} p={p:016x}");
+        }
+    }
+    assert!(shape_shard(0, 0).is_err());
+    assert!(shape_shard(MAX_SHAPE + 1, 0).is_err());
+    assert!(shape_cuts(0).is_err());
+}
+
+#[test]
+fn shape_cuts_follow_the_tree_rule() {
+    // ADR 0047's setup splits by the same rule: the cuts must agree.
+    let c = crate::aggregate::Config::new();
+    for n in [1u64, 2, 3, 8, 70, 300] {
+        let mut map = Map {
+            version: 1,
+            entries: vec![Entry {
+                lo: 0,
+                hi: None,
+                target: "leaf/t.0".into(),
+                version: 1,
+                meta: vec![],
+            }],
+        };
+        let mut tree = Vec::new();
+        while (map.entries.len() as u64) < n {
+            let Ok(directory::Change::Split { lo, at, .. }) =
+                crate::aggregate::core_split_for_tests(&c, "t", &map)
+            else {
+                panic!("not a split")
+            };
+            let i = map.entries.iter().position(|e| e.lo == lo).unwrap();
+            let hi = map.entries[i].hi;
+            map.entries[i].hi = Some(at);
+            let shard = map.entries.len() as u64;
+            map.entries.insert(
+                i + 1,
+                Entry {
+                    lo: at,
+                    hi,
+                    target: format!("leaf/t.{shard}"),
+                    version: 1,
+                    meta: vec![],
+                },
+            );
+            map.version += 1;
+            tree.push(Cut { lo, at, shard });
+        }
+        assert_eq!(shape_cuts(n).unwrap(), tree, "n={n}");
+    }
+}
+
+#[test]
+fn coverage_once() {
+    assert!(covers_once(&[(0, None)]));
+    assert!(covers_once(&[(1 << 63, None), (0, Some(1 << 63))]));
+    assert!(!covers_once(&[]));
+    assert!(!covers_once(&[(0, Some(1 << 63))]), "a hole at the top");
+    assert!(!covers_once(&[(1, None)]), "a hole at the bottom");
+    assert!(
+        !covers_once(&[(0, Some(10)), (20, None)]),
+        "a hole in between"
+    );
+    assert!(
+        !covers_once(&[(0, None), (1 << 63, None)]),
+        "an overlap: the change was under way"
+    );
+    assert!(!covers_once(&[(0, Some(10)), (5, None)]));
+    assert!(!covers_once(&[(0, None), (0, None)]));
+}
+
+#[test]
+fn refusals_round_trip_and_a_conflict_is_not_one() {
+    for a in [Answer::Moved(0), Answer::Moved(7), Answer::Closed(50)] {
+        let (status, body) = refusal(a).unwrap();
+        assert_eq!(parse_refusal(status, &body), Some(a));
+    }
+    assert_eq!(refusal(Answer::Serve), None);
+    // A key-value conflict, or a host's own 503, is not a shard's refusal.
+    assert_eq!(parse_refusal(409, b"conflict\n"), None);
+    assert_eq!(parse_refusal(503, b"unavailable"), None);
+    let (_, moved) = refusal(Answer::Moved(3)).unwrap();
+    assert_eq!(
+        parse_refusal(503, &moved),
+        None,
+        "status and tag must agree"
+    );
+    let (_, closed) = refusal(Answer::Closed(3)).unwrap();
+    assert_eq!(parse_refusal(409, &closed), None);
+    let mut long = moved.clone();
+    long.push(0);
+    assert_eq!(parse_refusal(409, &long), None);
+}
+
+#[test]
+fn names_and_roles() {
+    let n = Names::new("kv", "users");
+    assert_eq!(n.shard(3), "kv/users.3");
+    assert_eq!(n.keeper(), "kv/users");
+    assert_eq!(n.directory(), "directory/shard:users");
+    assert_eq!(
+        n.clone().with_directory_class("dir").directory(),
+        "dir/shard:users"
+    );
+    assert_eq!(n.shard_number("kv/users.12"), Some(12));
+    for bad in [
+        "kv/users",
+        "kv/users.",
+        "kv/users.01",
+        "kv/users.-1",
+        "kv/users.1x",
+        "kv/other.1",
+        "kvx/users.1",
+        "other/users.1",
+        "kv/users.9223372036854775808",
+    ] {
+        assert_eq!(n.shard_number(bad), None, "{bad}");
+    }
+    assert!(n.validate().is_ok());
+    for (class, map) in [
+        ("kv", ""),
+        ("kv", "Users"),
+        ("kv", "a.b"),
+        ("", "m"),
+        ("a/b", "m"),
+    ] {
+        assert!(Names::new(class, map).validate().is_err(), "{class} {map}");
+    }
+    assert!(Names::new("kv", &"m".repeat(48)).validate().is_ok());
+    assert!(Names::new("kv", &"m".repeat(49)).validate().is_err());
+    assert_eq!(
+        Role::parse("users.0").unwrap(),
+        Role::Shard {
+            map: "users".into(),
+            number: 0
+        }
+    );
+    assert_eq!(
+        Role::parse("users").unwrap(),
+        Role::Keeper {
+            map: "users".into()
+        }
+    );
+    for bad in ["users.", "users.01", "Users.1", ".1", "", "a.b.c"] {
+        assert!(Role::parse(bad).is_err(), "{bad}");
+    }
+}
+
+/// A scripted [`Io`]: a clock that only moves when slept, and a directory
+/// that answers from a list of maps (the last one repeats).
+#[derive(Debug, Default)]
+struct Fake {
+    now: u64,
+    slept: Vec<u64>,
+    maps: VecDeque<Map>,
+    lookups: u64,
+    entries: u64,
+}
+impl Fake {
+    fn map(&mut self) -> Map {
+        if self.maps.len() > 1 {
+            self.maps.pop_front().unwrap()
+        } else {
+            self.maps[0].clone()
+        }
+    }
+}
+impl Io for Fake {
+    fn now_ms(&mut self) -> u64 {
+        self.now
+    }
+    fn sleep_ms(&mut self, ms: u64) {
+        self.slept.push(ms);
+        self.now += ms;
+    }
+    fn random(&mut self) -> u64 {
+        0
+    }
+    fn lookup(&mut self, point: u64) -> Result<(Entry, u64), directory::Error> {
+        self.lookups += 1;
+        let m = self.map();
+        Ok((m.lookup(point).unwrap().clone(), m.version))
+    }
+    fn entries(&mut self) -> Result<Map, directory::Error> {
+        self.entries += 1;
+        Ok(self.map())
+    }
+}
+fn one_entry(names: &Names, shard: u64, version: u64) -> Map {
+    Map {
+        version,
+        entries: vec![Entry {
+            lo: 0,
+            hi: None,
+            target: names.shard(shard),
+            version,
+            meta: vec![],
+        }],
+    }
+}
+type Script = VecDeque<(String, Reply<u32>)>;
+fn run(
+    route: Route,
+    io: &mut Fake,
+    point: u64,
+    script: Vec<(&str, Reply<u32>)>,
+) -> (Result<u32, Failure<String>>, Vec<String>) {
+    let names = Names::new("kv", "users");
+    let mut snapshot = match &route {
+        Route::Snapshot(m) => Some(m.clone()),
+        _ => None,
+    };
+    let mut script: Script = script.into_iter().map(|(t, r)| (t.into(), r)).collect();
+    let mut called = Vec::new();
+    let result = routed(&names, &route, &mut snapshot, point, 1000, io, |target| {
+        called.push(target.to_owned());
+        match script.pop_front() {
+            Some((want, reply)) => {
+                assert_eq!(target, want);
+                Ok(reply)
+            }
+            None => Ok(Reply::Refused(Answer::Closed(50))),
+        }
+    });
+    (result, called)
+}
+
+#[test]
+fn shape_route_is_one_call_when_right() {
+    let names = Names::new("kv", "users");
+    let mut io = Fake {
+        maps: [one_entry(&names, 0, 1)].into(),
+        ..Fake::default()
+    };
+    let p = u64::MAX;
+    let (r, called) = run(
+        Route::Shape(8),
+        &mut io,
+        p,
+        vec![("kv/users.7", Reply::Served(1))],
+    );
+    assert_eq!(r.unwrap(), 1);
+    assert_eq!(called, ["kv/users.7"]);
+    assert_eq!((io.lookups, io.entries), (0, 0));
+}
+
+#[test]
+fn shape_route_on_a_miss_looks_up_then_retries_at_once() {
+    let names = Names::new("kv", "users");
+    let mut io = Fake {
+        maps: [one_entry(&names, 0, 1)].into(),
+        ..Fake::default()
+    };
+    let (r, called) = run(
+        Route::Shape(8),
+        &mut io,
+        u64::MAX,
+        vec![
+            ("kv/users.7", Reply::Refused(Answer::Moved(0))),
+            ("kv/users.0", Reply::Served(2)),
+        ],
+    );
+    assert_eq!(r.unwrap(), 2);
+    assert_eq!(called.len(), 2, "three calls: shard, lookup, shard");
+    assert_eq!(io.lookups, 1);
+    assert!(io.slept.is_empty(), "a moved goes to the map at once");
+}
+
+#[test]
+fn a_moved_at_or_below_the_held_version_counts_as_closed() {
+    let names = Names::new("kv", "users");
+    let mut io = Fake {
+        maps: [one_entry(&names, 0, 5)].into(),
+        ..Fake::default()
+    };
+    // The snapshot is at version 5; the shard says moved at 4: not a stale
+    // map, so the caller waits instead of rereading at once.
+    let (r, _) = run(
+        Route::Snapshot(one_entry(&names, 0, 5)),
+        &mut io,
+        1,
+        vec![
+            ("kv/users.0", Reply::Refused(Answer::Moved(4))),
+            ("kv/users.0", Reply::Served(3)),
+        ],
+    );
+    assert_eq!(r.unwrap(), 3);
+    assert_eq!(io.slept.len(), 1);
+    assert_eq!(io.entries, 1, "one read per wait");
+}
+
+#[test]
+fn snapshot_route_refreshes_its_copy_on_a_miss() {
+    let names = Names::new("kv", "users");
+    let old = one_entry(&names, 0, 1);
+    let mut io = Fake {
+        maps: [one_entry(&names, 3, 4)].into(),
+        ..Fake::default()
+    };
+    let mut snapshot = Some(old.clone());
+    let route = Route::Snapshot(old);
+    let r: Result<u32, Failure<String>> =
+        routed(&names, &route, &mut snapshot, 9, 1000, &mut io, |t| {
+            Ok(if t == "kv/users.3" {
+                Reply::Served(4)
+            } else {
+                Reply::Refused(Answer::Moved(4))
+            })
+        });
+    assert_eq!(r.unwrap(), 4);
+    assert_eq!(snapshot.unwrap().version, 4, "the copy is replaced");
+    assert_eq!(io.entries, 1);
+}
+
+#[test]
+fn closed_is_waited_out_with_a_growing_wait_then_reported() {
+    let names = Names::new("kv", "users");
+    let mut io = Fake {
+        maps: [one_entry(&names, 0, 1)].into(),
+        ..Fake::default()
+    };
+    let (r, called) = run(Route::Shape(1), &mut io, 1, vec![]);
+    assert!(matches!(r, Err(Failure::Shard(Error::Closed))));
+    // 50 doubling to 800 (half plus jitter, at least the shard's 50 ms),
+    // cut at the 1,000 ms deadline.
+    assert_eq!(io.slept[..4], [50, 50, 100, 200]);
+    assert!(io.slept.iter().all(|s| *s <= 800));
+    assert_eq!(io.slept.iter().sum::<u64>(), 1000);
+    assert_eq!(called.len(), io.slept.len() + 1);
+    assert_eq!(io.lookups, io.slept.len() as u64, "one read per wait");
+}
+
+#[test]
+fn repeated_moved_never_spins_without_waiting() {
+    let names = Names::new("kv", "users");
+    let mut io = Fake {
+        maps: [one_entry(&names, 0, 1)].into(),
+        ..Fake::default()
+    };
+    let names2 = names.clone();
+    let mut snapshot = None;
+    let mut calls = 0;
+    let r: Result<u32, Failure<String>> = routed(
+        &names2,
+        &Route::Shape(4),
+        &mut snapshot,
+        u64::MAX,
+        1000,
+        &mut io,
+        |_| {
+            calls += 1;
+            // A shard that keeps claiming a newer map than the directory's.
+            Ok(Reply::Refused(Answer::Moved(99)))
+        },
+    );
+    assert!(matches!(r, Err(Failure::Shard(Error::Closed))));
+    // At most one immediate reread between two waits.
+    assert!(calls <= 2 * io.slept.len() + 2, "{calls} {:?}", io.slept);
+}
+
+#[test]
+fn directory_route_looks_up_first_and_waits_on_a_miss() {
+    let names = Names::new("kv", "users");
+    let mut io = Fake {
+        maps: [one_entry(&names, 2, 3)].into(),
+        ..Fake::default()
+    };
+    let (r, called) = run(
+        Route::Directory,
+        &mut io,
+        5,
+        vec![
+            ("kv/users.2", Reply::Refused(Answer::Moved(7))),
+            ("kv/users.2", Reply::Served(9)),
+        ],
+    );
+    assert_eq!(r.unwrap(), 9);
+    assert_eq!(called.len(), 2);
+    assert_eq!(io.lookups, 2);
+    assert_eq!(io.slept.len(), 1, "the same again after a wait");
+}
+
+#[test]
+fn an_attempt_error_is_never_retried() {
+    let names = Names::new("kv", "users");
+    let mut io = Fake {
+        maps: [one_entry(&names, 0, 1)].into(),
+        ..Fake::default()
+    };
+    let mut calls = 0;
+    let r: Result<u32, Failure<&str>> = routed(
+        &names,
+        &Route::Shape(1),
+        &mut None,
+        0,
+        1000,
+        &mut io,
+        |_| {
+            calls += 1;
+            Err("timed out")
+        },
+    );
+    assert!(matches!(r, Err(Failure::Attempt("timed out"))));
+    assert_eq!(calls, 1);
+}
+
+#[test]
+fn a_map_naming_another_class_or_map_is_refused() {
+    let foreign = Map {
+        version: 2,
+        entries: vec![Entry {
+            lo: 0,
+            hi: None,
+            target: "kv/orders.0".into(),
+            version: 2,
+            meta: vec![],
+        }],
+    };
+    let mut io = Fake {
+        maps: [foreign.clone()].into(),
+        ..Fake::default()
+    };
+    let (r, called) = run(Route::Snapshot(foreign), &mut io, 0, vec![]);
+    assert!(matches!(r, Err(Failure::Shard(Error::Invalid(_)))));
+    assert!(called.is_empty());
+    let (r, _) = run(Route::Directory, &mut io, 0, vec![]);
+    assert!(matches!(r, Err(Failure::Shard(Error::Invalid(_)))));
+}

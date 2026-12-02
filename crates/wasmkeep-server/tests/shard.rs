@@ -1,0 +1,128 @@
+//! ADR 0049, K1: the shard's ownership check, its durable ranges and the
+//! routed key-value client, with real guests on one node and a restart.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+use std::{net::SocketAddr, time::Duration};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+    sync::oneshot,
+};
+use wasmkeep_runtime::{Runtime, RuntimeConfig};
+use wasmkeep_server::{ActorConfig, ActorService};
+#[path = "support/guests.rs"]
+mod guests;
+
+struct Server {
+    addr: SocketAddr,
+    stop: oneshot::Sender<()>,
+    join: tokio::task::JoinHandle<()>,
+}
+impl Server {
+    async fn stop(self) {
+        self.stop.send(()).unwrap();
+        self.join.await.unwrap();
+    }
+}
+async fn start(data: &std::path::Path, guest: &[u8]) -> Server {
+    let runtime = Runtime::new(&RuntimeConfig {
+        max_instances: 64,
+        ..RuntimeConfig::default()
+    })
+    .unwrap();
+    let component = guests::compile(&runtime, guest);
+    let classes = ["kv", "directory", "driver"]
+        .into_iter()
+        .map(|name| (name.into(), component.clone(), guest.to_vec()))
+        .collect();
+    let mut config = ActorConfig::new(data);
+    for class in ["kv", "directory"] {
+        config
+            .access
+            .set(class, wasmkeep_server::access::Access::Internal);
+    }
+    let service = ActorService::new(runtime, config, classes).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stop, stopped) = oneshot::channel();
+    let join = tokio::spawn(async move {
+        wasmkeep_server::serve(listener, service, async {
+            let _ = stopped.await;
+        })
+        .await
+        .unwrap();
+    });
+    Server { addr, stop, join }
+}
+async fn request(addr: SocketAddr, path: &str, caller: Option<&str>) -> (u16, String) {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        let caller = caller.map_or(String::new(), |c| format!("x-wasmkeep-caller: {c}\r\n"));
+        stream
+            .write_all(
+                format!("GET {path} HTTP/1.1\r\nHost: t\r\n{caller}Connection: close\r\n\r\n")
+                    .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut raw = String::new();
+        stream.read_to_string(&mut raw).await.unwrap();
+        let (head, body) = raw.split_once("\r\n\r\n").unwrap();
+        let status = head.split_whitespace().nth(1).unwrap().parse().unwrap();
+        let mut body = body.to_owned();
+        if head
+            .to_ascii_lowercase()
+            .contains("transfer-encoding: chunked")
+        {
+            let mut input = body.as_str();
+            let mut output = String::new();
+            while let Some((size, rest)) = input.split_once("\r\n") {
+                let n = usize::from_str_radix(size, 16).unwrap();
+                if n == 0 {
+                    break;
+                }
+                output.push_str(&rest[..n]);
+                input = &rest[n + 2..];
+            }
+            body = output;
+        }
+        (status, body)
+    })
+    .await
+    .expect("HTTP timed out")
+}
+async fn command(addr: SocketAddr, cmd: &str) {
+    assert_eq!(
+        request(addr, &format!("/actor/driver/main/test/{cmd}"), None).await,
+        (200, "ok".into()),
+        "{cmd}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shards_serve_only_their_own_ranges_and_the_client_follows_the_map() {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter("wasmkeep_server=warn,wasmkeep_runtime=warn")
+        .with_test_writer()
+        .try_init();
+    let guest = guests::build_guest("../wasmkeep-sdk/tests/shard-guest", "shard_guest");
+    let data = tempfile::tempdir().unwrap();
+    let server = start(data.path(), &guest).await;
+    let addr = server.addr;
+    // Shards and the keeper are internal: no outside request reaches them,
+    // with or without a forged caller header.
+    for caller in [None, Some("default/driver/main")] {
+        let (status, _) =
+            request(addr, "/actor/kv/users.0/wasmkeep-shard/v1/kv/k/61", caller).await;
+        assert!(matches!(status, 403 | 404), "{status}");
+    }
+    command(addr, "born").await;
+    command(addr, "fixture-split").await;
+    command(addr, "two").await;
+    command(addr, "closed").await;
+    server.stop().await;
+
+    // The rows are read again at every wake: nothing is decided twice.
+    let server = start(data.path(), &guest).await;
+    command(server.addr, "after-restart").await;
+    server.stop().await;
+}
