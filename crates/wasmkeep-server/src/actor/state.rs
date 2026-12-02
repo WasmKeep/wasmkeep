@@ -959,7 +959,7 @@ impl ActorState {
                         if !peer_held {
                             // A record that names a witness this tenure does
                             // not acknowledge on: nothing of it goes there.
-                            replica.bucket_acknowledged();
+                            replica.bucket_acknowledged(None);
                         }
                         if let Some(hold) = self.held.as_mut() {
                             hold.restored(Arc::new(tokio::sync::Mutex::new(replica)), peer_held);

@@ -446,7 +446,7 @@ impl Replica {
         }
         // Acknowledged by the bucket with nothing on the witness: a
         // release names no witness (ADR 0046, rule 5).
-        self.bucket_acknowledged();
+        self.bucket_acknowledged(Some(segment.id));
         self.shipped(segment.id, changes.post_apply).await
     }
 

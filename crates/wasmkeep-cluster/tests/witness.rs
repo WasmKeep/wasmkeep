@@ -16,6 +16,10 @@ fn open(disk: MemoryDisk) -> Store<MemoryDisk> {
     Store::open(disk, ID, STORE_BYTES).unwrap()
 }
 
+fn encode(generation: u64, txid: u64) -> Vec<u8> {
+    format!("{generation:016x} {txid:016x}\n").into_bytes()
+}
+
 #[test]
 fn append_is_durable_idempotent_and_chain_checked() {
     let disk = MemoryDisk::default();
@@ -129,6 +133,9 @@ fn a_replaced_store_is_never_evidence_of_an_empty_tail() {
     );
 }
 
+/// A failed sync poisons the store until it is reopened. A failed stage
+/// (calls 1 and 4: the base's and the segment's writes) installs nothing:
+/// that append fails, and the store goes on.
 #[test]
 fn disk_failure_at_every_append_barrier_poisons_until_restart() {
     for after in [false, true] {
@@ -137,6 +144,11 @@ fn disk_failure_at_every_append_barrier_poisons_until_restart() {
             let mut s = open(disk.clone());
             disk.fail(call, after);
             assert_eq!(s.append(ID, append(1)), Err(Error::Disk));
+            if call == 1 || call == 4 {
+                assert_eq!(s.append(ID, append(1)), Ok(Answer::Held));
+                assert_eq!(s.seal(ID, ACTOR, 1, position(0)).unwrap(), vec![append(1)]);
+                continue;
+            }
             assert_eq!(s.append(ID, append(1)), Err(Error::Poisoned));
             assert_eq!(s.seal(ID, ACTOR, 1, position(0)), Err(Error::Poisoned));
             assert_eq!(s.landed(ID, ACTOR, 1, position(1)), Err(Error::Poisoned));
@@ -181,6 +193,13 @@ fn failed_seals_and_interrupted_deletion_recover_without_losing_tail() {
             s.append(ID, append(1)).unwrap();
             disk.fail(call, after);
             assert_eq!(s.seal(ID, ACTOR, 1, position(0)), Err(Error::Disk));
+            if call == 1 {
+                // The seal's mark was not staged: nothing installed, and
+                // the seal asked again fences the tenure.
+                assert_eq!(s.seal(ID, ACTOR, 1, position(0)).unwrap(), vec![append(1)]);
+                assert_eq!(s.append(ID, append(2)), Err(Error::Sealed));
+                continue;
+            }
             assert_eq!(s.append(ID, append(2)), Err(Error::Poisoned));
             drop(s);
             disk.crash();
@@ -219,11 +238,16 @@ fn malformed_disk_and_invalid_requests_fail_closed() {
     for (key, bytes) in [
         ("id", vec![1]),
         ("bad", vec![]),
-        ("a@0000000000000001/base", b"not a position".to_vec()),
         (
-            "a@0000000000000001/wal/0000000000000001-0000000000000001-0000000000000000.ltx",
+            "tenures/a@0000000000000001/base",
+            b"not a position".to_vec(),
+        ),
+        (
+            "tenures/a@0000000000000001/wal/0000000000000001-0000000000000001-0000000000000000.ltx",
             vec![1],
         ),
+        // A tenure outside the tenures' directory.
+        ("a@0000000000000001/base", encode(0, 0)),
     ] {
         let disk = MemoryDisk::default();
         drop(open(disk.clone()));
@@ -441,4 +465,176 @@ fn append_codec_matches_independent_golden_bytes() {
     };
     assert_eq!(message.encode().unwrap(), golden);
     assert_eq!(Message::decode(&golden).unwrap(), message);
+}
+
+fn segment(generation: u64, txid: u64, parent: Position, len: usize) -> Append {
+    Append {
+        actor: ACTOR.into(),
+        generation,
+        segment: Position { generation, txid },
+        parent,
+        bytes: vec![txid as u8; len],
+    }
+}
+
+/// The owner of generation 1 lapsed with segment 9 in flight; generation 2
+/// restored at (1, 8), appended (2, 9) and was lost before it landed; then
+/// (1, 9) landed late, and the chain a restore selects ends there. The
+/// seal at that head returns the tenure above its base, (1, 8). Before,
+/// it answered `Gap` (read as "behind") for ever.
+#[test]
+fn a_seal_at_a_late_segment_of_an_earlier_generation_returns_the_tenure() {
+    let late = Position {
+        generation: 1,
+        txid: 9,
+    };
+    let base = Position {
+        generation: 1,
+        txid: 8,
+    };
+    for mutated in [false, true] {
+        let disk = MemoryDisk::default();
+        let mut s = open(disk.clone());
+        if mutated {
+            s.mutate(Mutation::EarlierHeadIsBehind);
+        }
+        let first = segment(2, 9, base, 8);
+        let second = segment(2, 10, first.segment, 8);
+        s.append(ID, first.clone()).unwrap();
+        s.append(ID, second.clone()).unwrap();
+        let sealed = s.seal(ID, ACTOR, 2, late);
+        if mutated {
+            assert_eq!(sealed, Err(Error::Gap), "the seal as it was");
+            continue;
+        }
+        assert_eq!(sealed, Ok(vec![first.clone(), second.clone()]));
+        // Asked again, and after a restart: the same answer.
+        assert_eq!(
+            s.seal(ID, ACTOR, 2, late),
+            Ok(vec![first.clone(), second.clone()])
+        );
+        drop(s);
+        disk.crash();
+        let mut s = open(disk);
+        assert_eq!(
+            s.seal(ID, ACTOR, 2, late),
+            Ok(vec![first.clone(), second.clone()])
+        );
+        // Once a segment of the tenure is known landed, a head of an
+        // earlier generation is a listing behind the bucket.
+        s.landed(ID, ACTOR, 2, first.segment).unwrap();
+        assert_eq!(s.seal(ID, ACTOR, 2, late), Err(Error::Gap));
+        assert_eq!(
+            s.seal(ID, ACTOR, 2, first.segment),
+            Ok(vec![second.clone()])
+        );
+    }
+    // A taker sealed a tenure the store never saw, at the base, and
+    // stopped; the late segment landed after: the next seal answers again.
+    let mut s = open(MemoryDisk::default());
+    assert_eq!(s.seal(ID, ACTOR, 2, base), Ok(vec![]));
+    assert_eq!(s.seal(ID, ACTOR, 2, late), Ok(vec![]));
+}
+
+/// What the store holds of one tenure is bounded, so a seal's answer is
+/// always readable: a segment larger than an actor's backlog bound, or one
+/// past the tenure's bytes or segments, is "no room".
+#[test]
+fn the_largest_tail_fits_the_answer_limit() {
+    let mut s = open(MemoryDisk::default());
+    let mut parent = position(0);
+    let oversize = segment(1, 1, parent, ACTOR_BYTES + 1);
+    assert_eq!(s.append(ID, oversize), Ok(Answer::NoRoom));
+    let mut held = Vec::new();
+    for txid in 1.. {
+        let a = segment(1, txid, parent, ACTOR_BYTES);
+        match s.append(ID, a.clone()).unwrap() {
+            Answer::Held => {
+                parent = a.segment;
+                held.push(a);
+            }
+            Answer::NoRoom => break,
+        }
+    }
+    assert_eq!(held.len(), TENURE_BYTES / ACTOR_BYTES);
+    let tail = s.seal(ID, ACTOR, 1, position(0)).unwrap();
+    assert_eq!(tail, held);
+    let answer = Message::Tail {
+        store: ID,
+        entries: tail,
+    }
+    .encode()
+    .unwrap();
+    assert!(answer.len() <= codec::ANSWER_BYTES, "{}", answer.len());
+    // As many segments as a tenure takes, each one byte, under the
+    // longest name: the framing counts too.
+    let actor = format!(
+        "{}/{}/{}",
+        "c".repeat(200),
+        "n".repeat(200),
+        "m".repeat(110)
+    );
+    assert!(actor_valid(&actor));
+    let mut s = open(MemoryDisk::default());
+    let mut parent = position(0);
+    let mut held = Vec::new();
+    for txid in 1.. {
+        let a = Append {
+            actor: actor.clone(),
+            ..segment(1, txid, parent, 1)
+        };
+        match s.append(ID, a.clone()).unwrap() {
+            Answer::Held => {
+                parent = a.segment;
+                held.push(a);
+            }
+            Answer::NoRoom => break,
+        }
+    }
+    assert_eq!(held.len(), TENURE_ENTRIES);
+    let answer = Message::Tail {
+        store: ID,
+        entries: s.seal(ID, &actor, 1, position(0)).unwrap(),
+    }
+    .encode()
+    .unwrap();
+    assert!(answer.len() <= codec::ANSWER_BYTES, "{}", answer.len());
+    // The largest call is an append of the largest segment.
+    let request = Message::Append {
+        store: ID,
+        append: Append {
+            actor,
+            ..segment(1, 1, position(0), ACTOR_BYTES)
+        },
+    }
+    .encode()
+    .unwrap();
+    assert!(request.len() <= codec::REQUEST_BYTES);
+}
+
+/// Tenures live under their own directory: a tenant named like the store's
+/// own files is an actor like any other, and a name component longer than
+/// a file name can be is refused, not written.
+#[test]
+fn an_actor_never_meets_the_stores_own_files() {
+    let disk = MemoryDisk::default();
+    let mut s = open(disk.clone());
+    let mut a = append(1);
+    a.actor = "id/shop/counter/a".into();
+    assert_eq!(s.append(ID, a.clone()), Ok(Answer::Held));
+    assert!(
+        disk.0
+            .lock()
+            .unwrap()
+            .durable
+            .keys()
+            .all(|k| k == "id" || k.starts_with("tenures/")),
+    );
+    drop(s);
+    disk.crash();
+    let mut s = open(disk);
+    assert_eq!(s.seal(ID, "id/shop/counter/a", 1, position(0)), Ok(vec![a]));
+    let mut long = append(1);
+    long.actor = format!("t/shop/counter/{}", "x".repeat(COMPONENT_BYTES + 1));
+    assert_eq!(s.append(ID, long), Err(Error::Invalid));
 }

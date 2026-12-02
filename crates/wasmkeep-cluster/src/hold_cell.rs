@@ -42,8 +42,10 @@ pub struct Peers {
     /// told they landed. Its release then drops the tail (rule 3).
     pub tail_resolved: bool,
     /// The backlog on the witness was empty when the hold ended: its
-    /// release then drops the witness (rule 5). An acknowledgement on
-    /// the witness clears it.
+    /// release then drops the witness (rule 5). Set when the hold is
+    /// acquired naming a witness (nothing is on it yet) and whenever the
+    /// backlog empties; an acknowledgement on the witness
+    /// ([`acknowledge_on_witness`]) clears it, one by the bucket does not.
     pub drained: bool,
 }
 
@@ -125,10 +127,34 @@ pub fn acknowledge(
             return Err(Late);
         }
         hold.head.acknowledged = Some(position);
-        // A write acknowledged since the backlog was last seen empty may
-        // be on the witness only (ADR 0046, rule 5).
-        hold.head.peers.drained = false;
     }
+    Ok(())
+}
+
+/// [`acknowledge`] for a write the witness holds and the bucket may not
+/// (ADR 0046, rule 5): the hold is no longer drained, so its release keeps
+/// the witness as a tail until its backlog is seen empty again.
+pub fn acknowledge_on_witness(
+    cell: &Mutex<Option<Hold>>,
+    valid: impl FnOnce() -> bool,
+    advance: Option<Position>,
+) -> Result<(), Late> {
+    let mut guard = cell
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(hold) = guard.as_mut() else {
+        return Err(Late);
+    };
+    if !valid() {
+        return Err(Late);
+    }
+    if let Some(position) = advance {
+        if hold.head.acknowledged.is_none() {
+            return Err(Late);
+        }
+        hold.head.acknowledged = Some(position);
+    }
+    hold.head.peers.drained = false;
     Ok(())
 }
 
@@ -222,9 +248,9 @@ mod tests {
     }
 
     /// ADR 0046, rule 5: "drained" lasts only until the next write is
-    /// acknowledged; a check-only acknowledgement keeps it.
+    /// acknowledged on the witness; one acknowledged by the bucket keeps it.
     #[test]
-    fn an_acknowledgement_after_a_drain_undoes_it() {
+    fn an_acknowledgement_on_the_witness_after_a_drain_undoes_it() {
         use crate::recorded_head::{NodeName, StoreId, Witness};
         let c = cell();
         c.lock().unwrap().as_mut().unwrap().head.peers.witness = Some(Witness {
@@ -236,7 +262,13 @@ mod tests {
         acknowledge(&c, || true, None).unwrap();
         assert!(c.lock().unwrap().as_ref().unwrap().head.peers.drained);
         acknowledge(&c, || true, Some(at(1))).unwrap();
+        assert!(c.lock().unwrap().as_ref().unwrap().head.peers.drained);
+        acknowledge_on_witness(&c, || true, Some(at(2))).unwrap();
         assert!(!c.lock().unwrap().as_ref().unwrap().head.peers.drained);
+        drained(&c).unwrap();
+        acknowledge_on_witness(&c, || true, None).unwrap();
+        assert!(!c.lock().unwrap().as_ref().unwrap().head.peers.drained);
+        assert_eq!(acknowledge_on_witness(&c, || false, None), Err(Late));
         drained(&c).unwrap();
         let ended = end(&c).unwrap();
         assert!(ended.head.peers.drained);

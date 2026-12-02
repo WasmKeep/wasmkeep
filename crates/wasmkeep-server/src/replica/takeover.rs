@@ -4,7 +4,10 @@
 //!
 //! - The head sealed is the head of the chain a restore of the bucket would
 //!   select now. A chain that already holds a later generation covers the
-//!   tail (rule 6), and the store is not asked.
+//!   tail (rule 6), and the store is not asked. A head of an earlier
+//!   generation than the tail's (an earlier owner's late segment landed on
+//!   the position the tenure was restored from) gets the whole tenure back,
+//!   uploaded once its base is on the listed chain.
 //! - The tail's segments are uploaded under the keys their owner would have
 //!   used, create-only, while the hold is valid: an old owner's late upload
 //!   of the same segment is the same bytes under the same key, read back as
@@ -37,17 +40,11 @@ struct Calls<'a> {
 }
 
 impl TailCalls for Calls<'_> {
-    async fn head(&mut self) -> Result<wire::Position, String> {
+    async fn listing(&mut self) -> Result<Listing, String> {
         let listed = list_listed(&self.store, &self.prefix, Some(READ_IDLE))
             .await
             .map_err(|e| e.to_string())?;
-        let listing = Listing::from_keys(listed.iter().map(|(k, _)| k.as_str()));
-        let plan = plan_restore(&listing).map_err(|e| e.to_string())?;
-        let head = plan.head();
-        Ok(wire::Position {
-            generation: head.generation,
-            txid: head.txid,
-        })
+        Ok(Listing::from_keys(listed.iter().map(|(k, _)| k.as_str())))
     }
 
     async fn seal(&mut self, tail: &Tail, head: wire::Position) -> Result<Sealed, Silence> {

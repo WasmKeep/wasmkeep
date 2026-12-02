@@ -688,6 +688,29 @@ may have held. A record held by a live node is left alone, and so is one
 that changed while it was read; run the command again. The actor's next
 event serves what the bucket holds. It cannot be undone.
 
+**A node without the `witness` word.** A record that names a witness or
+carries an earlier one is written only while every live node of the app
+announces `witness` (and `recorded-head`): an older node cannot read it,
+and an older format would drop the pointer. So a node that starts without
+the word (its preview switched off, or a binary from before it) closes
+that gate for the whole app. Actors whose records carry a pointer are then
+refused at acquisition (503, retried), and the releases that must keep
+one stay pending, on every node: by design, nothing is written that
+forgets writes a witness may hold. The way out is either to give that
+node its word back (or stop it, so that every live node announces the
+word again), or to give the pointers up with `wasmkeep actor accept-loss`
+as above, which loses what those witnesses hold and the bucket does not.
+A gate read open is trusted for 10 s at most; then it is read again
+before such a record is written.
+
+**Draining a witness.** A node that drains stops taking new appends at
+once and keeps answering seals and landings. It reports `drained` once
+the store holds nothing more of the app, or after 30 s with bytes left
+(a landing that never reached it, for instance), and then logs those
+bytes and their tenures. Keep its data directory until their actors are
+next taken over (the takeover seals them there) or their loss is
+accepted.
+
 `wasmkeep cluster forget` and the removal of released node leases keep
 the lease of a node that a record names as its witness, as they keep the
 lease of a node that holds an actor. `wasmkeep actor export` labels such a

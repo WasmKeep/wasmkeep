@@ -41,9 +41,11 @@ use wasmkeep_cluster::hold_cell;
 use wasmkeep_cluster::lease::{Bucket, BucketError, Clock, LeaseConfig, Version};
 use wasmkeep_cluster::membership::NodeInfo;
 use wasmkeep_cluster::node_lease::{
-    AcquireError, Hold, Naming, NodeLeaseObject, NodeState, Owners, Released,
+    AcquireError, Hold, Naming, NodeLeaseObject, NodeState, Owners, OwnersFault, Released,
+    WITNESS_FORMAT_TTL_MS,
 };
 use wasmkeep_cluster::recorded_head::{self as rh, OWNER_HEADER_V3};
+use wasmkeep_cluster::replication::{self as rp, Listing, plan_restore};
 use wasmkeep_cluster::takeover;
 use wasmkeep_cluster::upgrade::{self, Finalize};
 use wasmkeep_sim::rng::Rng;
@@ -182,6 +184,8 @@ enum Broken {
     /// A `0.12` node opens version 3 without asking the gate.
     GateIgnored,
     CallGateIgnored,
+    /// `Owners` trusts the gate as last read however long ago it was read.
+    StaleGate,
 }
 
 struct Slot {
@@ -194,6 +198,8 @@ struct Slot {
     witness: Store<witness_disk::MemoryDisk>,
     /// The hold this process still has (its tenure not ended).
     hold: Option<Hold>,
+    /// When it last read the gate (as the node caches it).
+    gate_read: Option<u64>,
 }
 
 impl Slot {
@@ -291,6 +297,8 @@ struct World {
     chain: Vec<(u64, u64)>,
     /// Every write acknowledged so far, by any node.
     acknowledged: BTreeSet<(u64, u64)>,
+    /// Since when the gate has been closed (madsim clock), if it is.
+    closed_since: Option<u64>,
 }
 
 /// The actor's name on a witness.
@@ -302,9 +310,8 @@ struct Calls<'a> {
     world: &'a mut World,
 }
 impl takeover::TailCalls for Calls<'_> {
-    async fn head(&mut self) -> Result<Position, String> {
-        let (generation, txid) = self.world.chain.last().copied().unwrap_or((0, 0));
-        Ok(Position { generation, txid })
+    async fn listing(&mut self) -> Result<Listing, String> {
+        Ok(self.world.listing())
     }
     async fn seal(
         &mut self,
@@ -322,10 +329,8 @@ impl takeover::TailCalls for Calls<'_> {
         .unwrap();
         let slot = self.world.slot_of(tail.node.as_str())?;
         match self.world.slots[slot].receive_witness(&body) {
-            Ok(Message::Tail { store: s, entries }) if s == store => {
-                Ok(takeover::Sealed::Tail(entries))
-            }
-            other => Err(takeover::Silence::Failed(format!("{other:?}"))),
+            Ok(answer) => takeover::sealed(answer, store),
+            Err(()) => Err(takeover::Silence::Failed("refused".into())),
         }
     }
     async fn upload(&mut self, append: &Append) -> Result<(), String> {
@@ -350,7 +355,12 @@ impl takeover::TailCalls for Calls<'_> {
     }
 }
 
-fn owners(mem: &Mem, node: &str, instance: &str) -> Owners<Mem, SimClock> {
+fn owners(mem: &Mem, node: &str, instance: &str, broken: Broken) -> Owners<Mem, SimClock> {
+    let fault = if broken == Broken::StaleGate {
+        OwnersFault::FormatNeverStale
+    } else {
+        OwnersFault::None
+    };
     let o = Owners::new(
         mem.clone(),
         SimClock,
@@ -358,7 +368,8 @@ fn owners(mem: &Mem, node: &str, instance: &str) -> Owners<Mem, SimClock> {
         instance,
         "nodes/",
         LeaseConfig::default_safe(),
-    );
+    )
+    .with_fault(fault);
     o.set_recorded_head(true);
     o
 }
@@ -381,18 +392,69 @@ impl World {
         } else {
             self.objects.insert(key, (a.parent, a.bytes.clone()));
         }
-        loop {
-            let (generation, txid) = self.chain.last().copied().unwrap_or((0, 0));
-            let head = Position { generation, txid };
-            let Some(next) = self
+        // The chain the real planner selects.
+        self.chain = plan_restore(&self.listing())
+            .expect("one history")
+            .segments
+            .iter()
+            .map(|s| (s.generation, s.txid))
+            .collect();
+    }
+
+    /// A listing of the actor's history.
+    fn listing(&self) -> Listing {
+        Listing {
+            segments: self
                 .objects
                 .iter()
-                .find(|(k, (p, _))| *p == head && !self.chain.contains(k))
-                .map(|(k, _)| *k)
-            else {
-                break;
-            };
-            self.chain.push(next);
+                .map(|(&(generation, txid), (parent, _))| rp::Segment {
+                    id: rp::SegmentId { generation, txid },
+                    parent_generation: parent.generation,
+                })
+                .collect(),
+            snapshots: vec![],
+        }
+    }
+
+    /// Slot `i` reads the gate as a node does: at most every
+    /// [`WITNESS_FORMAT_TTL_MS`] unless `again`, and `Owners` follows it.
+    fn read_gate(&mut self, i: usize, again: bool) {
+        let now = SimClock.now_ms();
+        if !again
+            && self.slots[i]
+                .gate_read
+                .is_some_and(|at| now - at < WITNESS_FORMAT_TTL_MS)
+        {
+            return;
+        }
+        let open = self.broken == Broken::GateIgnored || self.gate_open();
+        self.slots[i].owners.set_witness_format(open);
+        self.slots[i].gate_read = Some(now);
+    }
+
+    /// The gate's state changed: when it closed, if it is closed.
+    fn track_gate(&mut self) {
+        let open = self.gate_open();
+        match (open, self.closed_since) {
+            (true, _) => self.closed_since = None,
+            (false, None) => self.closed_since = Some(SimClock.now_ms()),
+            (false, Some(_)) => {}
+        }
+    }
+
+    /// After a write of the record: a version 3 record is never written
+    /// once the gate has been closed for longer than a read of it stands.
+    fn check_written(&mut self, before: &Option<Vec<u8>>) {
+        let after = self.mem.body();
+        if &after != before
+            && after.as_deref().is_some_and(is_v3)
+            && self
+                .closed_since
+                .is_some_and(|c| SimClock.now_ms() - c >= WITNESS_FORMAT_TTL_MS)
+        {
+            self.out
+                .violation
+                .get_or_insert("a version 3 record written on a stale read of a closed gate");
         }
     }
 
@@ -527,15 +589,32 @@ impl World {
         slot.instance += 1;
         slot.live = true;
         slot.hold = None;
-        slot.owners = owners(&self.mem, slot.id, &slot.instance_name());
+        slot.owners = owners(&self.mem, slot.id, &slot.instance_name(), self.broken);
+        slot.gate_read = None;
         self.mem.lease(slot.id, &slot.instance_name());
+        self.track_gate();
         true
     }
 
     /// Slot `i` stops: cleanly (its hold released first) or not.
     async fn stop(&mut self, i: usize, clean: bool) {
         if clean && let Some(hold) = self.slots[i].hold.take() {
+            // As a node: a release that must keep a pointer reads the gate
+            // again if it reads closed (or stale) as last read.
+            if !self.slots[i].owners.witness_format()
+                && hold
+                    .head
+                    .peers
+                    .released_tail(hold.generation)
+                    .ok()
+                    .flatten()
+                    .is_some()
+            {
+                self.read_gate(i, false);
+            }
+            let before = self.mem.body();
             let _ = self.slots[i].owners.release(&hold).await;
+            self.check_written(&before);
         }
         let slot = &mut self.slots[i];
         slot.live = false;
@@ -543,6 +622,7 @@ impl World {
         // Its process is gone: what names it is free.
         self.mem
             .lease(slot.id, &format!("{}-stopped", slot.instance_name()));
+        self.track_gate();
     }
 
     fn finalize(&mut self) {
@@ -553,6 +633,7 @@ impl World {
             self.floor = Some(to);
             self.out.finalized = true;
         }
+        self.track_gate();
     }
 
     /// Slot `i` serves the actor: acquires, writes, ends its tenure.
@@ -568,9 +649,13 @@ impl World {
                     .get_or_insert("a 0.11 node met a version 3 record while it could serve");
                 return;
             }
-        } else {
-            let open = self.broken == Broken::GateIgnored || self.gate_open();
-            self.slots[i].owners.set_witness_format(open);
+        }
+        // A class that uses the level reads the gate (at most every
+        // TTL, as the node caches it); a strict one reads nothing more
+        // and uses the gate as last read.
+        let peer_class = rng.chance(60);
+        if version != OLD && peer_class {
+            self.read_gate(i, false);
         }
         let before = self.mem.body();
         let open = self.slots[i].owners.witness_format();
@@ -585,19 +670,27 @@ impl World {
             .map(|s| (s.id, s.witness.id()))
             .collect();
         let chosen = takeover::choose_witness("acme/counter/a", self.slots[i].id, candidates);
-        let acquired = self.slots[i]
+        let naming = Naming {
+            witness: chosen.filter(|_| peer_class),
+            drained_own: None,
+        };
+        let mut acquired = self.slots[i]
             .owners
-            .acquire_naming(
-                KEY,
-                || true,
-                async || Ok(1),
-                |_, _| Ok(None),
-                Naming {
-                    witness: chosen,
-                    drained_own: None,
-                },
-            )
+            .acquire_naming(KEY, || true, async || Ok(1), |_, _| Ok(None), naming)
             .await;
+        // Refused for a carried pointer with the gate looking closed: read
+        // again, at most once, and tried again (as the node does).
+        if matches!(acquired, Err(AcquireError::WitnessFormat)) && version != OLD {
+            self.read_gate(i, true);
+            if self.slots[i].owners.witness_format() {
+                acquired = self.slots[i]
+                    .owners
+                    .acquire_naming(KEY, || true, async || Ok(1), |_, _| Ok(None), naming)
+                    .await;
+            }
+        }
+        self.check_written(&before);
+        let open = open || self.slots[i].owners.witness_format();
         let after = self.mem.body();
         if after != before && after.as_deref().is_some_and(is_v3) && !open {
             self.out
@@ -639,7 +732,9 @@ impl World {
                     // the tail (rule 3).
                     self.out.waits += 1;
                     let hold = hold_cell::end(&cell).unwrap();
+                    let before = self.mem.body();
                     let released = self.slots[i].owners.release(&hold).await;
+                    self.check_written(&before);
                     if released == Released::Pending {
                         self.slots[i].hold = Some(hold);
                     }
@@ -703,7 +798,7 @@ impl World {
                 .then_some(())
             });
             if held.is_some() {
-                hold_cell::acknowledge(&cell, || true, None).unwrap();
+                hold_cell::acknowledge_on_witness(&cell, || true, None).unwrap();
                 backlog.push(append.clone());
             } else {
                 // Strict: what the witness held so far lands first.
@@ -766,6 +861,7 @@ impl World {
             }
             _ => self.slots[i].hold = Some(hold),
         }
+        self.check_written(&after);
         let written = self.mem.body();
         if written != after && written.as_deref().is_some_and(is_v3) && !open {
             self.out
@@ -792,7 +888,8 @@ fn simulate(seed: u64, broken: Broken) -> Outcome {
                 live: true,
                 withheld: false,
                 instance: 0,
-                owners: owners(&mem, id, &format!("{id}-0")),
+                owners: owners(&mem, id, &format!("{id}-0"), broken),
+                gate_read: None,
                 hold: None,
                 witness: Store::open(
                     witness_disk::MemoryDisk::default(),
@@ -811,6 +908,7 @@ fn simulate(seed: u64, broken: Broken) -> Outcome {
             objects: BTreeMap::new(),
             chain: Vec::new(),
             acknowledged: BTreeSet::new(),
+            closed_since: None,
         };
         for s in &w.slots {
             mem.lease(s.id, &s.instance_name());
@@ -831,7 +929,14 @@ fn simulate(seed: u64, broken: Broken) -> Outcome {
         }
         let steps = 20 + rng.below(30);
         for _ in 0..steps {
-            sleep(Duration::from_millis(1 + rng.below(20))).await;
+            // Now and then a long pause: a gate read goes stale.
+            let pause = if rng.chance(10) {
+                WITNESS_FORMAT_TTL_MS / 2 + rng.below(WITNESS_FORMAT_TTL_MS)
+            } else {
+                1 + rng.below(20)
+            };
+            sleep(Duration::from_millis(pause)).await;
+            w.track_gate();
             let i = rng.below(3) as usize;
             match rng.below(10) {
                 // Writes, most of the time.
@@ -878,6 +983,7 @@ fn simulate(seed: u64, broken: Broken) -> Outcome {
                     }
                 }
             }
+            w.track_gate();
             w.check();
             if w.out.violation.is_some() {
                 break;
@@ -909,6 +1015,30 @@ fn simulate(seed: u64, broken: Broken) -> Outcome {
             let i = rng.below(3) as usize;
             w.serve(i, &mut rng).await;
             w.check();
+        }
+        // A node restarts with its word withheld once the gate opened, and
+        // a long pause follows: every read of the gate is stale by then,
+        // and a record that must keep a pointer is not written on one.
+        if w.floor == Some(NEW) && rng.chance(60) {
+            let j = rng.below(3) as usize;
+            let version = w.slots[j].version;
+            w.stop(j, false).await;
+            assert!(w.start(j, version, true), "restart in place");
+            sleep(Duration::from_millis(
+                WITNESS_FORMAT_TTL_MS + rng.below(WITNESS_FORMAT_TTL_MS / 2),
+            ))
+            .await;
+            for _ in 0..4 {
+                let i = rng.below(3) as usize;
+                if rng.chance(60) {
+                    w.serve(i, &mut rng).await;
+                } else if i != j {
+                    let version = w.slots[i].version;
+                    w.stop(i, true).await;
+                    assert!(w.start(i, version, false), "restart in place");
+                }
+                w.check();
+            }
         }
         // An old node returning after the finalize is refused.
         let i = rng.below(3) as usize;
@@ -988,4 +1118,25 @@ fn sending_a_witness_body_before_the_gate_is_caught() {
     }
     assert!(caught > 0);
     eprintln!("CallGateIgnored: caught in {caught} seeds");
+}
+
+/// `Owners` that trusts the gate as last read however long ago: a release
+/// or a strict class's acquisition writes version 3 on a read of a gate
+/// that has been closed since for longer than a read stands.
+#[test]
+fn a_stale_gate_read_is_caught() {
+    let mut caught = 0;
+    let mut first = None;
+    for seed in 0..seeds() {
+        let out = simulate(seed, Broken::StaleGate);
+        if out.violation == Some("a version 3 record written on a stale read of a closed gate") {
+            first.get_or_insert(seed);
+            caught += 1;
+        }
+    }
+    assert!(caught > 0, "StaleGate was never caught");
+    eprintln!(
+        "StaleGate: caught in {caught} seeds, first {}",
+        first.unwrap()
+    );
 }

@@ -24,7 +24,7 @@ pub(super) use wasmkeep_cluster::holds::PendingEntry;
 use wasmkeep_cluster::holds::{Parked, Retried, Validity};
 use wasmkeep_cluster::local_heads::{LocalHeads, Requirement};
 use wasmkeep_cluster::node_lease::OwnerRecord;
-use wasmkeep_cluster::node_lease::{AcquireError, Hold, Naming, Released};
+use wasmkeep_cluster::node_lease::{AcquireError, Hold, Naming, Released, WITNESS_FORMAT_TTL_MS};
 use wasmkeep_cluster::recorded_head::Position;
 
 use super::*;
@@ -991,8 +991,9 @@ pub(crate) enum LeaseReturn {
 }
 
 /// How long the gate of `wasmkeep-owner 3` is trusted as last read
-/// ([`Cluster::witness_gate`]).
-const WITNESS_GATE_TTL: Duration = Duration::from_secs(10);
+/// ([`Cluster::witness_gate`]): as long as `Owners` lets a record that
+/// carries a pointer be written on that read ([`WITNESS_FORMAT_TTL_MS`]).
+const WITNESS_GATE_TTL: Duration = Duration::from_millis(WITNESS_FORMAT_TTL_MS);
 
 /// How long a release is tried before it is left to the background.
 const RELEASE_TRIES: Duration = Duration::from_secs(1);
@@ -1031,6 +1032,7 @@ impl LeaseHold {
         let cluster = Arc::clone(&self.cluster);
         drop(self); // finds no hold: sends nothing
         let _in_flight = InFlight::start(&cluster.pending.in_flight);
+        cluster.gate_for_release(&hold).await;
         let deadline = tokio::time::Instant::now() + RELEASE_TRIES;
         loop {
             // The last try ends by the deadline too.
@@ -1187,6 +1189,25 @@ impl Cluster {
         open
     }
 
+    /// Before a release that must keep a pointer (ADR 0046, rule 7): the
+    /// gate read again if it reads closed as last read, or that read is
+    /// older than [`WITNESS_FORMAT_TTL_MS`]: the release is then written in
+    /// version 3 or stays pending, never on a stale "open". A release that
+    /// keeps none reads nothing.
+    async fn gate_for_release(&self, hold: &Hold) {
+        if !self.owners.witness_format()
+            && hold
+                .head
+                .peers
+                .released_tail(hold.generation)
+                .ok()
+                .flatten()
+                .is_some()
+        {
+            self.witness_gate(false).await;
+        }
+    }
+
     /// [`Self::witness_gate`]'s read: `None` without an answer.
     async fn read_witness_gate(&self) -> Option<bool> {
         if !self.witness_enabled() || !self.owners.recorded_head() {
@@ -1283,6 +1304,13 @@ impl Cluster {
             .idle_since_ms
     }
 
+    /// The generation of `address`'s parked hold if its wake gives no tail
+    /// ([`Pending::parked_drained`]). Tests.
+    #[cfg(test)]
+    pub(crate) fn parked_drained_of(&self, address: &ActorAddress) -> Option<u64> {
+        self.pending.parked_drained(&self.owner_key(address))
+    }
+
     /// The ownership record of an actor (ADR 0020). The name is encoded
     /// like the database file name, so any actor name is a safe key.
     pub(crate) fn owner_key(&self, address: &ActorAddress) -> String {
@@ -1367,6 +1395,7 @@ impl Cluster {
     /// a hold registered after that (an acquisition asked before the
     /// lapse, its write landing after).
     async fn send_release(&self, hold: &Hold) -> Released {
+        self.gate_for_release(hold).await;
         let invalid = !self.node_lease_valid();
         let (sent, written) =
             tokio::time::timeout(self.release_attempt(), self.owners.release_written(hold))
@@ -1906,6 +1935,8 @@ impl LeaseView {
         match cell.as_mut() {
             Some(hold) if hold.head.peers.tail.is_none() => {
                 hold.head.peers.witness = Some(witness);
+                // As an acquisition naming it: nothing is on it yet.
+                hold.head.peers.drained = true;
                 true
             }
             _ => false,

@@ -160,7 +160,7 @@ or the other way round. It checks names only; types, labels and meanings are kep
 | `wasmkeep_flush_seconds` | histogram | none | How long a batched flush took. |
 | `wasmkeep_witness_bytes` | gauge | none | Bytes held for other nodes on this process's witness disks, including orphaned apps. |
 | `wasmkeep_witness_orphan_bytes` | gauge | none | Held bytes belonging to apps no longer served here. Counted only; no sweep. |
-| `wasmkeep_witness_no_room_total` | counter | none | Appends refused for capacity or while the witness drains. |
+| `wasmkeep_witness_no_room_total` | counter | none | Appends refused for capacity (the node, the app's share, the tenure or the replay record) or while the witness drains. |
 | `wasmkeep_witness_errors_total` | counter | none | Witness store operations that failed, including a wrong store id or a sealed generation. |
 | `wasmkeep_witness_backlog_bytes` | gauge | none | The largest backlog of one actor of this node (acknowledged on a witness, not in the bucket yet). |
 | `wasmkeep_witness_backlog_age_seconds` | gauge | none | The age of the oldest segment among this node's actors' backlogs. |

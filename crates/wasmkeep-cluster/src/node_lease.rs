@@ -2524,7 +2524,18 @@ pub enum OwnersFault {
     /// An acquisition writes no tail: it neither copies one nor turns a
     /// held record's witness into one.
     AcquireDropsTail,
+    /// A hold acquired naming a witness starts undrained: one that ends
+    /// before anything is acknowledged on it (its restore failed) releases
+    /// its witness as a tail.
+    NamedUndrained,
+    /// The gate as last read is trusted however long ago it was read.
+    FormatNeverStale,
 }
+
+/// How long the gate of `wasmkeep-owner 3`, as last read, may stand for
+/// it ([`Owners::set_witness_format`]): past this, a record that must carry
+/// a pointer is not written until the gate is read again.
+pub const WITNESS_FORMAT_TTL_MS: u64 = 10_000;
 
 /// Ownership records for one node.
 #[derive(Debug)]
@@ -2542,6 +2553,8 @@ pub struct Owners<B, C> {
     /// The gate of `wasmkeep-owner 3` is open for the app (ADR 0046):
     /// a record that carries a witness or a tail may be written.
     witness_format: std::sync::atomic::AtomicBool,
+    /// When (this process's clock, ms) the gate was last read open.
+    witness_format_at: std::sync::atomic::AtomicU64,
     /// A simulation's deliberate fault.
     #[cfg(madsim)]
     fault: OwnersFault,
@@ -2570,6 +2583,7 @@ impl<B: Bucket, C: Clock> Owners<B, C> {
             unresolved_wait_ms: UNRESOLVED_WAIT_MS,
             recorded_head: std::sync::atomic::AtomicBool::new(false),
             witness_format: std::sync::atomic::AtomicBool::new(false),
+            witness_format_at: std::sync::atomic::AtomicU64::new(0),
             reads: std::sync::Arc::default(),
             #[cfg(madsim)]
             fault: OwnersFault::None,
@@ -2703,16 +2717,29 @@ impl<B: Bucket, C: Clock> Owners<B, C> {
     /// gate; never inferred from a record seen. Closed, an acquisition of
     /// a record that carries a witness or a tail is refused
     /// ([`AcquireError::WitnessFormat`]) and a release that must keep one
-    /// stays pending: neither is written in an older version.
+    /// stays pending: neither is written in an older version. A read open
+    /// stands for [`WITNESS_FORMAT_TTL_MS`]; then the gate reads closed
+    /// until it is read again, so an "open" never goes stale unbounded.
     pub fn set_witness_format(&self, open: bool) {
+        self.witness_format_at
+            .store(self.clock.now_ms(), std::sync::atomic::Ordering::SeqCst);
         self.witness_format
             .store(open, std::sync::atomic::Ordering::SeqCst);
     }
 
-    /// Whether a record carrying a witness or a tail may be written.
+    /// Whether a record carrying a witness or a tail may be written: the
+    /// gate was read open within [`WITNESS_FORMAT_TTL_MS`].
     pub fn witness_format(&self) -> bool {
-        self.witness_format
-            .load(std::sync::atomic::Ordering::SeqCst)
+        let open = self
+            .witness_format
+            .load(std::sync::atomic::Ordering::SeqCst);
+        let at = self
+            .witness_format_at
+            .load(std::sync::atomic::Ordering::SeqCst);
+        let fresh = self.clock.now_ms().saturating_sub(at) < WITNESS_FORMAT_TTL_MS;
+        #[cfg(madsim)]
+        let fresh = fresh || self.fault == OwnersFault::FormatNeverStale;
+        open && fresh
     }
 
     /// The tail an acquisition over `before` writes ([`acquired_tail`]),
@@ -2822,7 +2849,11 @@ impl<B: Bucket, C: Clock> Owners<B, C> {
     }
 
     /// The hold an acquisition that wrote `attempted` at `generation` gives.
+    /// One that names a witness starts drained: nothing is on it yet, so a
+    /// hold that ends before it acknowledges anything there (its restore
+    /// failed) releases neither field (rule 5).
     fn hold_of(
+        &self,
         key: &str,
         version: Version,
         previous: Option<String>,
@@ -2842,10 +2873,21 @@ impl<B: Bucket, C: Clock> Owners<B, C> {
                 peers: crate::hold_cell::Peers {
                     witness: attempted.witness().copied(),
                     tail: attempted.tail().copied(),
+                    drained: attempted.witness().is_some() && self.named_drained(),
                     ..Default::default()
                 },
             },
         }
+    }
+
+    /// Whether a hold acquired naming a witness starts drained (the real
+    /// code), or not (a simulation's broken variant).
+    fn named_drained(&self) -> bool {
+        #[cfg(madsim)]
+        if self.fault == OwnersFault::NamedUndrained {
+            return false;
+        }
+        true
     }
 
     /// Acquires the record at `key` at generation + 1 if it names nobody,
@@ -2975,7 +3017,7 @@ impl<B: Bucket, C: Clock> Owners<B, C> {
             Err(_) => self.read_back(key, &attempted, before).await?,
         };
         debug_assert_eq!(attempted.generation, generation);
-        Ok(Self::hold_of(key, version, previous, inherited, &attempted))
+        Ok(self.hold_of(key, version, previous, inherited, &attempted))
     }
 
     /// Acquires the record at `key` for an idle expiry ([ADR 0028],
@@ -3055,7 +3097,7 @@ impl<B: Bucket, C: Clock> Owners<B, C> {
                     .await?
             }
         };
-        Ok(Self::hold_of(key, version, None, inherited, &attempted))
+        Ok(self.hold_of(key, version, None, inherited, &attempted))
     }
 
     /// After an acquisition's write failed, which may have landed (a reply
@@ -6858,6 +6900,58 @@ mod tests {
 
         fn named(a: &Owners<&Mem, At<'_>>, naming: Naming) -> Result<Hold, AcquireError> {
             run(a.acquire_naming("owners/x", || true, async || Ok(1), |_, _| Ok(None), naming))
+        }
+
+        /// The gate as last read stands for [`WITNESS_FORMAT_TTL_MS`]: past
+        /// it, a release that must keep a pointer stays pending and an
+        /// acquisition that must carry one is refused, until the gate is
+        /// read again. An "open" never goes stale without bound.
+        #[test]
+        fn the_gate_read_open_goes_stale() {
+            let mem = Mem::default();
+            let t = Cell::new(1_000);
+            let a = setup(&mem, &t);
+            assert!(a.witness_format());
+            mem.overwrite(
+                "owners/x",
+                Some(&record(None, 9, None, Some(tail(9))).encode()),
+            );
+            t.set(1_000 + WITNESS_FORMAT_TTL_MS - 1);
+            let hold = run(a.acquire("owners/x", || true, async || Ok(1))).unwrap();
+            t.set(1_000 + WITNESS_FORMAT_TTL_MS);
+            assert!(!a.witness_format(), "stale");
+            let before = bytes(&mem);
+            assert_eq!(run(a.release(&hold)), Released::Pending);
+            assert_eq!(bytes(&mem), before, "nothing written on a stale read");
+            a.set_witness_format(true);
+            assert_eq!(run(a.release(&hold)), Released::Released);
+            assert_eq!(read(&mem).tail(), Some(&tail(9)));
+            t.set(t.get() + WITNESS_FORMAT_TTL_MS);
+            assert!(matches!(
+                run(a.acquire("owners/x", || true, async || Ok(1))),
+                Err(AcquireError::WitnessFormat)
+            ));
+        }
+
+        /// A hold acquired naming a witness starts drained: ended before
+        /// anything is acknowledged there (its restore failed), its release
+        /// names neither field.
+        #[test]
+        fn a_hold_naming_a_witness_starts_drained() {
+            let mem = Mem::default();
+            let t = Cell::new(1_000);
+            let a = setup(&mem, &t);
+            let hold = named(
+                &a,
+                Naming {
+                    witness: Some(witness()),
+                    drained_own: None,
+                },
+            )
+            .unwrap();
+            assert!(hold.head.peers.drained);
+            assert_eq!(run(a.release(&hold)), Released::Released);
+            assert!(!read(&mem).carries());
         }
 
         /// Section 3.2 and rule 4: an acquisition whose new record carries

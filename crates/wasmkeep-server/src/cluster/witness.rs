@@ -13,13 +13,20 @@ use std::time::Duration;
 
 use http_body_util::BodyExt;
 use hyper::{Request, Response, StatusCode};
-use wasmkeep_cluster::witness::{Answer, Disk, Error, STORE_BYTES, Store, StoreId, codec::Message};
+use wasmkeep_cluster::witness::{
+    Answer, Disk, Error, STORE_BYTES, Store, StoreId,
+    codec::{Message, REQUEST_BYTES},
+};
 use wasmtime_wasi_http::p2::body::HyperOutgoingBody;
 
 use super::{APP, Cluster, SIGNATURE_WINDOW_MS, Signed, body_sha256, now_ms};
 
 pub(crate) const PATH: &str = "/_wasmkeep/witness";
-const BODY_LIMIT: usize = STORE_BYTES + 1024;
+/// The largest body of a call: an append of the largest segment a store
+/// takes.
+const BODY_LIMIT: usize = REQUEST_BYTES;
+/// How long a drain waits for what the store holds of this app before it
+/// reports drained all the same, naming what is left.
 const DRAIN_WAIT: Duration = Duration::from_secs(30);
 
 type Stores = BTreeMap<PathBuf, Weak<NodeStore>>;
@@ -48,6 +55,9 @@ pub(crate) struct Witness {
     node: Arc<NodeStore>,
     app: String,
     draining: std::sync::atomic::AtomicBool,
+    /// When the current drain first found the store holding this app's
+    /// bytes, and whether what was left was reported.
+    drain_waits: Mutex<Option<(tokio::time::Instant, bool)>>,
 }
 
 impl Witness {
@@ -102,6 +112,7 @@ impl Witness {
             node,
             app: app.to_owned(),
             draining: std::sync::atomic::AtomicBool::new(false),
+            drain_waits: Mutex::new(None),
         })
     }
 
@@ -129,6 +140,9 @@ impl Witness {
     pub(crate) fn set_draining(&self, draining: bool) {
         self.draining
             .store(draining, std::sync::atomic::Ordering::Release);
+        if !draining {
+            *self.drain_waits.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        }
     }
 
     /// Stop new appends, but keep landed and seal available to peers.
@@ -170,8 +184,50 @@ impl Witness {
         .is_ok()
     }
 
+    /// One pass of a node's drain: whether the store holds nothing more of
+    /// this app, without waiting. Bytes can stay behind for good (a
+    /// `landed` is best effort, and nothing sweeps a tenure the bucket
+    /// covers), so once the drain has found them for [`DRAIN_WAIT`] it
+    /// reports drained all the same, and says once what is left: their
+    /// tenures wait for a takeover that seals them, or for the loss to be
+    /// accepted, if their node is then removed.
     pub(crate) async fn drain_pass(&self) -> bool {
-        self.drain(DRAIN_WAIT).await
+        self.set_draining(true);
+        if self.empty() {
+            return true;
+        }
+        let mut waits = self.drain_waits.lock().unwrap_or_else(|p| p.into_inner());
+        let (since, reported) = waits.get_or_insert_with(|| (tokio::time::Instant::now(), false));
+        if since.elapsed() < DRAIN_WAIT {
+            return false;
+        }
+        if !*reported {
+            *reported = true;
+            let (bytes, tenures) = self.left();
+            tracing::warn!(app = %crate::logging::named(&self.app), bytes, tenures = %tenures, "the drain reports drained with bytes left on this node's witness store: writes the bucket may not hold yet (a takeover of their actors seals them here, so keep this node's data directory until they land or the loss is accepted)");
+        }
+        true
+    }
+
+    /// What the store holds of this app: its bytes, and its tenures as
+    /// `actor@generation`.
+    fn left(&self) -> (usize, String) {
+        let s = self.node.state.lock().unwrap_or_else(|p| p.into_inner());
+        let prefix = format!("{}/", self.app);
+        let mut tenures: Vec<String> = s
+            .store
+            .entries()
+            .filter(|a| a.actor.starts_with(&prefix))
+            .map(|a| format!("{}@{}", &a.actor[prefix.len()..], a.generation))
+            .collect();
+        tenures.dedup();
+        let more = tenures.len().saturating_sub(20);
+        tenures.truncate(20);
+        if more > 0 {
+            tenures.push(format!("and {more} more"));
+        }
+        let bytes = s.used.get(&self.app).copied().unwrap_or(0);
+        (bytes, tenures.join(" "))
     }
 
     /// A call this node makes to its own store: a takeover by the node a
@@ -202,11 +258,17 @@ impl Witness {
                 .then(|| s.receipts.get(&key))
                 .flatten()
                 .filter(|(instance, _)| *instance == cluster.instance);
+            // A full receipt cache keeps the level: "no room", and the
+            // owner's write waits for the bucket. Its signature is not
+            // spent, so nothing is answered twice.
             if matches!(message, Message::Append { .. })
                 && cached.is_none()
                 && s.receipts.len() >= super::signing::MAX_SEEN
             {
-                return Err(StatusCode::SERVICE_UNAVAILABLE);
+                crate::metrics::inc(&crate::metrics::METRICS.witness_no_room);
+                return Ok(Message::NoRoom {
+                    store: s.store.id(),
+                });
             }
             // Keep the ordinary start-floor and public-port burn checks.
             // Only Used, with a receipt from this very runtime, may reuse
@@ -757,18 +819,23 @@ mod tests {
         assert!(!id.exists());
     }
 
+    /// A failed installation (here a rename refused: a directory where the
+    /// base goes) poisons the store until it is reopened: it never answers
+    /// "held" after it.
     #[test]
     fn a_disk_failure_poisoning_the_store_never_answers_held() {
         let dir = tempfile::tempdir().unwrap();
         let w = Witness::open(dir.path(), "t/shop").unwrap();
-        // Prevent even the first durable base from being installed.
-        fs::write(dir.path().join("witness/t"), b"not a directory").unwrap();
+        let blocker = dir
+            .path()
+            .join("witness/tenures/t/shop/counter/a@0000000000000001/base");
+        fs::create_dir_all(blocker.join("in-the-way")).unwrap();
         let request = append(w.id(), 1);
         assert!(matches!(
             w.apply(request.clone(), None),
             Ok(Message::Failed { .. })
         ));
-        fs::remove_file(dir.path().join("witness/t")).unwrap();
+        fs::remove_dir_all(&blocker).unwrap();
         assert!(matches!(w.apply(request, None), Ok(Message::Failed { .. })));
         assert!(w.empty());
     }
@@ -838,6 +905,58 @@ mod tests {
         assert!(w.empty());
     }
 
+    /// A tenant named like the store's own file, and an actor's name the
+    /// disk cannot hold: refused for that call, never poisoning the store
+    /// that holds every other app's writes.
+    #[test]
+    fn one_bad_path_poisons_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let odd = Witness::open(dir.path(), "id/shop").unwrap();
+        let other = Witness::open(dir.path(), "t/shop").unwrap();
+        let id = odd.id();
+        assert_eq!(
+            odd.apply(append(id, 1), None),
+            Ok(Message::Held { store: id })
+        );
+        let mut long = append(id, 2);
+        if let Message::Append { append, .. } = &mut long {
+            append.actor = format!("counter/{}", "x".repeat(300));
+        }
+        assert!(matches!(
+            other.apply(long, None),
+            Ok(Message::Failed { .. })
+        ));
+        assert_eq!(
+            other.apply(append(id, 3), None),
+            Ok(Message::Held { store: id })
+        );
+        drop((odd, other));
+        let w = Witness::open(dir.path(), "id/shop").unwrap();
+        assert_eq!(w.node.state.lock().unwrap().store.bytes(), 64);
+    }
+
+    /// Bytes left on the store (a `landed` that never arrived) never keep a
+    /// drain from reporting: a pass does not wait for them, and once the
+    /// drain has waited its bound it reports, saying what is left.
+    #[tokio::test(start_paused = true)]
+    async fn a_drain_with_leftover_bytes_reports_once_bounded() {
+        let dir = tempfile::tempdir().unwrap();
+        let w = Witness::open(dir.path(), "t/shop").unwrap();
+        w.apply(append(w.id(), 1), None).unwrap();
+        let started = tokio::time::Instant::now();
+        assert!(!w.drain_pass().await);
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "a pass waited {:?}",
+            started.elapsed()
+        );
+        tokio::time::advance(DRAIN_WAIT + Duration::from_secs(1)).await;
+        let started = tokio::time::Instant::now();
+        assert!(w.drain_pass().await, "reported once its bound passed");
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(!w.empty(), "nothing swept");
+    }
+
     // Invoked only by the parent test, which kills this process between
     // writing a partial temporary segment and syncing/installing it.
     #[test]
@@ -858,7 +977,7 @@ mod tests {
         append.actor = "t/shop/counter/a".into();
         store.append(store.id(), append).unwrap();
         let mut disk = store.into_disk();
-        disk.stage("t/shop/counter/a@0000000000000001/wal/0000000000000002-0000000000000001-0000000000000001.ltx", b"torn").unwrap();
+        disk.stage("tenures/t/shop/counter/a@0000000000000001/wal/0000000000000002-0000000000000001-0000000000000001.ltx", b"torn").unwrap();
         fs::write(root.join("../ready"), b"ready").unwrap();
         loop {
             std::thread::park();

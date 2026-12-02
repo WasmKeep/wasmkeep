@@ -30,6 +30,19 @@ pub mod codec;
 
 pub const ACTOR_BYTES: usize = 4 * 1024 * 1024;
 pub const STORE_BYTES: usize = 256 * 1024 * 1024;
+/// What the store holds of one tenure at most: an append past either bound
+/// is answered "no room" (the owner's write then waits for the bucket, and
+/// the owner tells the store that segment landed before its next append).
+/// So a seal's answer is bounded ([`codec::ANSWER_BYTES`]).
+pub const TENURE_BYTES: usize = 2 * ACTOR_BYTES;
+pub const TENURE_ENTRIES: usize = 8192;
+/// The longest component of an actor's name on a store: a component is a
+/// directory or file name on its disk, with `@` and 16 hex digits after the
+/// last one, under the 255 bytes most file systems allow.
+pub const COMPONENT_BYTES: usize = 200;
+/// The directory of the tenures under the store's root: no actor's name can
+/// meet the store's own files (`id`), whatever its tenant is called.
+const TENURES: &str = "tenures/";
 pub const BACKLOG_AGE: Duration = Duration::from_secs(2);
 pub const ANSWER_WAIT: Duration = Duration::from_secs(1);
 
@@ -77,6 +90,7 @@ pub fn actor_valid(actor: &str) -> bool {
         && actor.len() <= 512
         && actor.split('/').all(|s| {
             !s.is_empty()
+                && s.len() <= COMPONENT_BYTES
                 && s != "."
                 && s != ".."
                 && s.bytes()
@@ -103,7 +117,10 @@ pub enum Error {
 /// or complete, never torn. Removal is likewise staged until directory sync.
 /// `files` includes committed installations only; temporary files are ignored.
 /// The adapter must retain the old inode until replacement is safe. An error
-/// may mean an operation landed; the store then refuses work until reopened.
+/// from `sync_file`, `sync_directory` or `remove` may mean an operation
+/// landed; the store then refuses work until reopened. An error from `stage`
+/// installs nothing (a key the disk cannot hold, a full disk): that call
+/// fails, and the store goes on.
 pub trait Disk {
     fn files(&mut self) -> Result<BTreeMap<String, Vec<u8>>, Error>;
     fn stage(&mut self, key: &str, bytes: &[u8]) -> Result<(), Error>;
@@ -131,6 +148,13 @@ impl Tenure {
         self.entries
             .last_key_value()
             .map_or(self.landed, |(_, a)| a.segment)
+    }
+
+    /// Whether one more segment of `len` bytes stays within what the store
+    /// holds of one tenure.
+    fn room(&self, len: usize) -> bool {
+        let held: usize = self.entries.values().map(|a| a.bytes.len()).sum();
+        self.entries.len() < TENURE_ENTRIES && held.saturating_add(len) <= TENURE_BYTES
     }
 }
 
@@ -304,10 +328,12 @@ impl<D: Disk> Store<D> {
         if self.mutation == Mutation::HeldBeforeSync && key.contains("/wal/") {
             return self.disk.stage(key, bytes);
         }
+        // A key the disk cannot stage installs nothing: that call fails, and
+        // the store, which may hold other actors' writes, goes on.
+        self.disk.stage(key, bytes)?;
         let result = self
             .disk
-            .stage(key, bytes)
-            .and_then(|()| self.disk.sync_file(key))
+            .sync_file(key)
             .and_then(|()| self.disk.sync_directory());
         if result.is_err() {
             self.poisoned = true;
@@ -343,8 +369,14 @@ impl<D: Disk> Store<D> {
             if a.parent != t.head() {
                 return Err(Error::Gap);
             }
+            let room = t.room(a.bytes.len());
+            #[cfg(test)]
+            let room = room || self.mutation == Mutation::NoTenureCap;
+            if !room {
+                return Ok(Answer::NoRoom);
+            }
         }
-        if a.bytes.len() > self.capacity.saturating_sub(self.bytes) {
+        if a.bytes.len() > ACTOR_BYTES || a.bytes.len() > self.capacity.saturating_sub(self.bytes) {
             return Ok(Answer::NoRoom);
         }
         let prefix = prefix(&a.actor, a.generation);
@@ -420,6 +452,15 @@ impl<D: Disk> Store<D> {
     /// Seal even an empty tenure: a delayed first append must be fenced too.
     /// `head` must be a verified point on this tenure's chain, not a listing
     /// maximum. The caller uploads the returned tail before restoring.
+    ///
+    /// A head of an earlier generation than the tenure's, while nothing of
+    /// the tenure is known landed, need not be its base: an earlier owner's
+    /// late segment can land on the position the tenure was restored from
+    /// after it, and the chain a restore selects then ends there. Everything
+    /// held is returned, the first segment naming the base as its parent;
+    /// the caller checks the base is on the listed chain before it uploads.
+    /// Once a segment of the tenure is known landed, a head of an earlier
+    /// generation is a listing behind the bucket ([`Error::Gap`]).
     pub fn seal(
         &mut self,
         expected: StoreId,
@@ -445,18 +486,24 @@ impl<D: Disk> Store<D> {
             );
         }
         let t = &self.tenures[&key];
-        if head != t.base
-            && head != t.landed
-            && t.entries.get(&head.txid).is_none_or(|a| a.segment != head)
-            && !(head.generation == generation && head.txid >= t.head().txid)
-        {
-            return Err(Error::Gap);
+        let earlier = head.generation < generation && t.landed == t.base;
+        #[cfg(test)]
+        let earlier = earlier && self.mutation != Mutation::EarlierHeadIsBehind;
+        if !earlier {
+            if head != t.base
+                && head != t.landed
+                && t.entries.get(&head.txid).is_none_or(|a| a.segment != head)
+                && !(head.generation == generation && head.txid >= t.head().txid)
+            {
+                return Err(Error::Gap);
+            }
+            // A caller behind an already retired head must refresh its bucket
+            // evidence. An empty answer would incorrectly authorize a stale restore.
+            if head.txid < t.landed.txid {
+                return Err(Error::Gap);
+            }
         }
-        // A caller behind an already retired head must refresh its bucket
-        // evidence. An empty answer would incorrectly authorize a stale restore.
-        if head.txid < t.landed.txid {
-            return Err(Error::Gap);
-        }
+        let above = if earlier { t.base.txid } else { head.txid };
         if !t.sealed {
             self.persist(&format!("{prefix}/sealed"), &[])?;
             if let Some(t) = self.tenures.get_mut(&key) {
@@ -465,19 +512,17 @@ impl<D: Disk> Store<D> {
         }
         Ok(self.tenures[&key]
             .entries
-            .range((
-                std::ops::Bound::Excluded(head.txid),
-                std::ops::Bound::Unbounded,
-            ))
+            .range((std::ops::Bound::Excluded(above), std::ops::Bound::Unbounded))
             .map(|(_, a)| a.clone())
             .collect())
     }
 }
 
 fn prefix(actor: &str, generation: u64) -> String {
-    format!("{actor}@{generation:016x}")
+    format!("{TENURES}{actor}@{generation:016x}")
 }
 fn split_key(key: &str) -> Result<(&str, u64, &str), Error> {
+    let key = key.strip_prefix(TENURES).ok_or(Error::Corrupt)?;
     let (actor, rest) = key.split_once('@').ok_or(Error::Corrupt)?;
     let (generation, suffix) = rest.split_once('/').ok_or(Error::Corrupt)?;
     let generation = hex(generation)?;
@@ -609,4 +654,9 @@ pub enum Mutation {
     None,
     AppendAfterSeal,
     HeldBeforeSync,
+    /// A head of an earlier generation is always behind (the seal before
+    /// a late segment of an earlier generation was handled).
+    EarlierHeadIsBehind,
+    /// A tenure is held without bound.
+    NoTenureCap,
 }
