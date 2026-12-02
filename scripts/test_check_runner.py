@@ -44,7 +44,10 @@ case "$name $*" in
   'rustup toolchain list') echo 1.97.0-x86_64-unknown-linux-gnu ;;
 esac
 '''
-        for name in ('cargo', 'rustup', 'rustc', 'mdbook', 'python3', 'go', 'npm'):
+        # The tools scripts/doctor.sh asks of --full's languages step, so the
+        # runner's tests pass on a machine without them (CI's script tests).
+        for name in ('cargo', 'rustup', 'rustc', 'mdbook', 'python3', 'go', 'npm', 'wasm-tools', 'wit-bindgen',
+                     'clang', 'node', 'tinygo', 'wit-bindgen-go', 'componentize-py', 'ldc2'):
             self.write('bin/' + name, stub, executable=True)
         self.env = {k: v for k, v in os.environ.items() if k != 'WASMKEEP_TEST_THREADS'}
         self.env.update(PATH=str(self.bin) + os.pathsep + os.environ['PATH'], CALLS=str(self.root / 'calls'))
