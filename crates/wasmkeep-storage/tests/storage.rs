@@ -415,7 +415,11 @@ fn delete_removes_the_database() {
 /// Every file a node keeps beside an actor's database, by its literal
 /// name: the database and its WAL and shared memory, the replica sidecar
 /// and its temporary file, the copy a restore set aside (with its WAL and
-/// shared memory), and a restore's temporary file.
+/// shared memory), and a restore's temporary file. Spelled out here, not
+/// taken from the crate, so a renamed suffix fails a test: the server
+/// still writes these names from its own copies, and a server test that
+/// restores over a local file and then deletes it comes when those
+/// writers move into this crate.
 const BESIDE: [&str; 9] = [
     "",
     "-wal",
@@ -428,17 +432,22 @@ const BESIDE: [&str; 9] = [
     ".restore",
 ];
 
-fn leave_every_file(s: &Storage) -> std::path::PathBuf {
+fn with_suffix(path: &std::path::Path, suffix: &str) -> std::path::PathBuf {
+    let mut file = path.as_os_str().to_owned();
+    file.push(suffix);
+    file.into()
+}
+
+fn leave_every_file(s: &Storage, name: &str) -> std::path::PathBuf {
     let path = {
-        let mut db = s.open("c", "a").unwrap();
+        let mut db = s.open("c", name).unwrap();
         db.exec("CREATE TABLE t (x)", &[]).unwrap();
         db.exec("INSERT INTO t VALUES (1)", &[]).unwrap();
         db.path().to_owned()
     };
     for suffix in BESIDE {
-        let mut file = path.as_os_str().to_owned();
-        file.push(suffix);
-        if !std::path::Path::new(&file).exists() {
+        let file = with_suffix(&path, suffix);
+        if !file.exists() {
             std::fs::write(&file, "left").unwrap();
         }
     }
@@ -446,10 +455,12 @@ fn leave_every_file(s: &Storage) -> std::path::PathBuf {
 }
 
 fn left_in(dir: &std::path::Path) -> Vec<std::ffi::OsString> {
-    std::fs::read_dir(dir)
+    let mut names: Vec<_> = std::fs::read_dir(dir)
         .unwrap()
         .map(|e| e.unwrap().file_name())
-        .collect()
+        .collect();
+    names.sort();
+    names
 }
 
 #[test]
@@ -457,7 +468,7 @@ fn a_delete_leaves_no_file_of_the_actor_behind() {
     for durable in [false, true] {
         let dir = tempfile::tempdir().unwrap();
         let s = storage(&dir);
-        let path = leave_every_file(&s);
+        let path = leave_every_file(&s, "a");
         let actor_dir = path.parent().unwrap();
         if durable {
             s.delete_durably("c", "a").unwrap();
@@ -470,92 +481,90 @@ fn a_delete_leaves_no_file_of_the_actor_behind() {
 
 #[test]
 fn a_delete_leaves_files_of_other_actors_alone() {
+    // `a.db`'s database sits beside `a`'s as `a.db.db`: no file of one
+    // actor's set is another's database, whichever is deleted.
+    for (gone, kept) in [("a", "a.db"), ("a.db", "a"), ("a", "a.replaced")] {
+        let dir = tempfile::tempdir().unwrap();
+        let s = storage(&dir);
+        let path = leave_every_file(&s, gone);
+        let other = leave_every_file(&s, kept);
+        s.delete("c", gone).unwrap();
+        assert!(!path.exists(), "{gone}");
+        for suffix in BESIDE {
+            assert!(with_suffix(&other, suffix).exists(), "{kept}{suffix}");
+        }
+        let mut db = s.open("c", kept).unwrap();
+        assert_eq!(db.query("SELECT x FROM t", &[]).unwrap().values.len(), 1);
+    }
+}
+
+#[test]
+fn a_file_that_cannot_be_removed_stops_the_delete_before_the_database() {
     let dir = tempfile::tempdir().unwrap();
     let s = storage(&dir);
-    let path = leave_every_file(&s);
-    // An actor whose name extends this one's is not part of its set.
-    let other = {
-        let mut db = s.open("c", "a.replaced").unwrap();
-        db.exec("CREATE TABLE t (x)", &[]).unwrap();
-        db.path().to_owned()
-    };
+    let path = leave_every_file(&s, "a");
+    let tmp = with_suffix(&path, ".replica.tmp");
+    std::fs::remove_file(&tmp).unwrap();
+    std::fs::create_dir(&tmp).unwrap();
+    match s.delete("c", "a").unwrap_err() {
+        wasmkeep_storage::StorageError::Io { path: failed, .. } => assert_eq!(failed, tmp),
+        other => panic!("{other:?}"),
+    }
+    // What comes before it in the order went; the sidecar and the
+    // database, after it, are intact.
+    assert!(!with_suffix(&path, ".replaced").exists());
+    assert!(with_suffix(&path, ".replica").exists());
+    let mut db = s.open("c", "a").unwrap();
+    assert_eq!(db.query("SELECT x FROM t", &[]).unwrap().values.len(), 1);
+    drop(db);
+    // Once it can go, the next delete finishes the set.
+    std::fs::remove_dir(&tmp).unwrap();
     s.delete("c", "a").unwrap();
-    assert!(other.exists());
-    assert!(!path.exists());
+    assert_eq!(
+        left_in(path.parent().unwrap()),
+        Vec::<std::ffi::OsString>::new()
+    );
 }
 
 #[test]
 fn the_file_set_names_every_file_kept_beside_a_database() {
-    use wasmkeep_storage::files::{DELETE_ORDER, with_suffix};
+    use wasmkeep_storage::files::DELETE_ORDER;
     let mut named: Vec<_> = DELETE_ORDER.to_vec();
     named.sort_unstable();
     let mut beside = BESIDE.to_vec();
     beside.sort_unstable();
     assert_eq!(named, beside);
+    assert!(
+        DELETE_ORDER.iter().all(|s| !s.ends_with(".db")),
+        "a suffix ending in .db would name another actor's database"
+    );
     // The database goes last, each WAL before its main file.
     assert_eq!(DELETE_ORDER.last(), Some(&""));
     let at = |s: &str| DELETE_ORDER.iter().position(|x| *x == s).unwrap();
     assert!(at("-wal") < at("") && at("-shm") < at(""));
     assert!(at(".replaced-wal") < at(".replaced") && at(".replaced-shm") < at(".replaced"));
     assert!(at(".replica") < at(""));
-    assert_eq!(
-        with_suffix(std::path::Path::new("/d/a.db"), ".replica"),
-        std::path::PathBuf::from("/d/a.db.replica")
-    );
 }
 
 #[test]
-fn set_aside_never_leaves_an_older_wal_beside_the_newer_copy() {
-    let dir = tempfile::tempdir().unwrap();
-    let files = ActorFiles::new(dir.path().join("a.db"));
-    let at = |suffix: &str| dir.path().join(format!("a.db{suffix}"));
-    // The first replacement sets aside a database with its WAL; its shared
-    // memory and sidecar go.
-    std::fs::write(at(""), "first").unwrap();
-    std::fs::write(at("-wal"), "first wal").unwrap();
-    std::fs::write(at("-shm"), "shm").unwrap();
-    std::fs::write(at(".replica"), "1 2 3\n").unwrap();
-    files.set_aside().unwrap();
-    assert_eq!(std::fs::read_to_string(at(".replaced")).unwrap(), "first");
-    assert_eq!(
-        std::fs::read_to_string(at(".replaced-wal")).unwrap(),
-        "first wal"
-    );
-    for gone in ["", "-wal", "-shm", ".replica"] {
-        assert!(!at(gone).exists(), "{gone}");
-    }
-    // The second sets aside one without a WAL: the first one's WAL must
-    // not stay next to it, or SQLite would apply it on open.
-    std::fs::write(at(""), "second").unwrap();
-    std::fs::write(at(".replaced-shm"), "stale").unwrap();
-    files.set_aside().unwrap();
-    assert_eq!(std::fs::read_to_string(at(".replaced")).unwrap(), "second");
-    assert!(!at(".replaced-wal").exists());
-    assert!(!at(".replaced-shm").exists());
-    // Nothing to set aside is not an error.
-    std::fs::remove_file(at(".replaced")).unwrap();
-    files.set_aside().unwrap();
-    assert_eq!(left_in(dir.path()), Vec::<std::ffi::OsString>::new());
-}
-
-#[test]
-fn a_sidecar_round_trips_in_the_format_nodes_write() {
+fn a_sidecar_is_read_in_the_format_nodes_write() {
     use wasmkeep_storage::files::sidecar::{self, Sidecar};
     let dir = tempfile::tempdir().unwrap();
     let files = ActorFiles::new(dir.path().join("a.db"));
     assert_eq!(sidecar::read(&files), None);
-    let at = Sidecar {
-        generation: 3,
-        txid: 41,
-        checksum: u64::MAX,
-    };
-    sidecar::write(&files, at).unwrap();
+    std::fs::write(
+        dir.path().join("a.db.replica"),
+        format!("3 41 {}\n", u64::MAX),
+    )
+    .unwrap();
     assert_eq!(
-        std::fs::read_to_string(dir.path().join("a.db.replica")).unwrap(),
-        format!("3 41 {}\n", u64::MAX)
+        sidecar::read(&files),
+        Some(Sidecar {
+            generation: 3,
+            txid: 41,
+            checksum: u64::MAX,
+        })
     );
-    assert!(!dir.path().join("a.db.replica.tmp").exists());
-    assert_eq!(sidecar::read(&files), Some(at));
     std::fs::write(dir.path().join("a.db.replica"), "3 x 1\n").unwrap();
     assert_eq!(sidecar::read(&files), None);
 }

@@ -6,8 +6,12 @@
 //! set aside (`.replaced`, `.replaced-wal`, `.replaced-shm`) and a
 //! restore's temporary file (`.restore`). [`ActorFiles`] knows them all,
 //! so a delete removes every one.
+//!
+//! The server still builds these names itself where it writes them (the
+//! sidecar, the copy set aside, the restore's temporary file); until those
+//! writers move here, the storage tests pin each name by its literal
+//! spelling.
 use std::ffi::OsString;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use crate::StorageError;
@@ -33,7 +37,10 @@ pub const RESTORE: &str = ".restore";
 /// and shared memory goes before its main file (SQLite would replay a WAL
 /// left without its database into a new one), the sidecar before the file
 /// it vouches for, and the database last: once it is gone the whole set
-/// is, and a delete cut short by a crash is finished by the next.
+/// is. A delete cut short (a crash, an error) leaves the files it had not
+/// reached; they stay until the same actor is deleted again on this node.
+/// No suffix ends in `.db`, so no file of the set is another actor's
+/// database.
 pub const DELETE_ORDER: [&str; 9] = [
     RESTORE,
     REPLACED_WAL,
@@ -52,13 +59,6 @@ pub fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
     let mut p: OsString = path.as_os_str().to_owned();
     p.push(suffix);
     PathBuf::from(p)
-}
-
-fn remove_if_present(path: &Path) -> std::io::Result<()> {
-    match std::fs::remove_file(path) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
-        _ => Ok(()),
-    }
 }
 
 /// One actor's local files, named after its database path.
@@ -84,12 +84,26 @@ impl ActorFiles {
     }
 
     /// Removes every file of the set, in [`DELETE_ORDER`]; an absent file
-    /// is not an error. With `sync`, the directory is fsynced once the
-    /// files are gone. The database must not be open.
+    /// is not an error. The first file that cannot be removed stops the
+    /// delete with its error, before the files after it in the order, so
+    /// the database is never removed while a file before it remains. With
+    /// `sync`, the directory is fsynced once the files are gone. The
+    /// database must not be open.
+    ///
+    /// A `.replaced` copy (data a restore replaced, possibly never in the
+    /// bucket) goes with the rest, with a warning naming it.
     pub fn delete(&self, sync: bool) -> Result<(), StorageError> {
         for suffix in DELETE_ORDER {
             let file = self.with(suffix);
-            remove_if_present(&file).map_err(|source| StorageError::Io { path: file, source })?;
+            match std::fs::remove_file(&file) {
+                Ok(()) if suffix == REPLACED => tracing::warn!(
+                    path = %file.display(),
+                    "the actor's delete removed the copy a restore had set aside"
+                ),
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(source) => return Err(StorageError::Io { path: file, source }),
+            }
         }
         if sync && let Some(dir) = self.db.parent() {
             match std::fs::File::open(dir).and_then(|d| d.sync_all()) {
@@ -106,34 +120,11 @@ impl ActorFiles {
         }
         Ok(())
     }
-
-    /// Moves a database the bucket is about to replace out of the way, as
-    /// `<db>.replaced` (with its WAL as `<db>.replaced-wal`), instead of
-    /// deleting it: it may hold data from before the node joined a
-    /// cluster. One generation of it is kept: the previous copy's WAL and
-    /// shared memory are removed first, so an older WAL never sits beside
-    /// a newer copy (SQLite would apply it when the copy is opened). The
-    /// database's shared memory and sidecar are removed.
-    pub fn set_aside(&self) -> std::io::Result<()> {
-        for gone in [REPLACED_WAL, REPLACED_SHM] {
-            remove_if_present(&self.with(gone))?;
-        }
-        for (from, to) in [("", REPLACED), (WAL, REPLACED_WAL)] {
-            match std::fs::rename(self.with(from), self.with(to)) {
-                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
-                _ => {}
-            }
-        }
-        for gone in [SHM, SIDECAR] {
-            remove_if_present(&self.with(gone))?;
-        }
-        Ok(())
-    }
 }
 
 /// The replica sidecar: which bucket position the local file is at.
 pub mod sidecar {
-    use super::{ActorFiles, SIDECAR, SIDECAR_TMP, Write};
+    use super::{ActorFiles, SIDECAR};
 
     /// A sidecar's content.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -160,16 +151,5 @@ pub mod sidecar {
             txid,
             checksum,
         })
-    }
-
-    /// Writes the sidecar: to its temporary file, fsynced, then renamed
-    /// over the sidecar, so a crash leaves the old one or the new one.
-    pub fn write(files: &ActorFiles, at: Sidecar) -> std::io::Result<()> {
-        let tmp = files.with(SIDECAR_TMP);
-        let mut f = std::fs::File::create(&tmp)?;
-        writeln!(f, "{} {} {}", at.generation, at.txid, at.checksum)?;
-        f.sync_all()?;
-        drop(f);
-        std::fs::rename(&tmp, files.with(SIDECAR))
     }
 }
