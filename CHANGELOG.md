@@ -39,11 +39,24 @@ Still a **pre-alpha pre-release**.
   and otherwise refuses with `moved` (and its map version) or `closed`;
   the client routes by `Route::Shape(n)`, `Route::Snapshot(map)` or
   `Route::Directory`, reads the map again on a refusal and retries, and
-  reports `kv::Error::Closed` when the range stays refused. Splits and
-  merges are not built yet, so a map has one shard: `Admin::setup(n)` with
-  `n > 1` answers `NotBuilt`. Shared test vectors in
-  `crates/wasmkeep-sdk/src/shard/`
+  reports `kv::Error::Closed` when the range stays refused. Shared test
+  vectors in `crates/wasmkeep-sdk/src/shard/`
   ([ADR 0049](docs/adr/0049-sharding-on-the-directory.md), K1).
+
+- **Splits and merges of a map while it serves (preview, Rust SDK).**
+  `Admin::split`, `Admin::merge`, `Admin::status`, `Admin::cancel`, and
+  `Admin::setup(n)` splitting until the map has `n` entries. A change is a
+  state machine in the source shard, driven by its alarm, every step
+  repeatable: the keeper's grant (one change per map at a time), a paged
+  copy applied exactly once by the target, every write of the moving range
+  and its `delta` entry in one transaction, the fence flushed before the
+  last page, the directory's change as the commit point, and the target
+  opened only after the seal and the commit. A change cancels before its
+  seal, reopens when its closed window outlasts its budget, and gives up
+  after an hour without converging. A deterministic model test kills each
+  shard and the keeper at every storage call and call; `check` and
+  `repair` after a restore are not built yet
+  ([ADR 0049](docs/adr/0049-sharding-on-the-directory.md), K2 and K3).
 
 - **`cluster upgrade status` checks each app's per-actor markers before
   the upgrade** ([ADR 0045, section 6](docs/adr/0045-the-generation-floor-of-a-restored-app.md#as-built-in-011-2026-11-30)).

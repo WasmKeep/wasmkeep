@@ -1,5 +1,7 @@
-//! ADR 0049, K1: the shard's ownership check, its durable ranges and the
-//! routed key-value client, with real guests on one node and a restart.
+//! ADR 0049: the shard's ownership check, its durable ranges, the routed
+//! key-value client and changes, with real guests on one node: a split under
+//! writes, a merge interrupted by a stop of the node and resumed after its
+//! restart, and `setup` through splits.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use std::{net::SocketAddr, time::Duration};
 use tokio::{
@@ -116,7 +118,7 @@ async fn shards_serve_only_their_own_ranges_and_the_client_follows_the_map() {
         assert!(matches!(status, 403 | 404), "{status}");
     }
     command(addr, "born").await;
-    command(addr, "fixture-split").await;
+    command(addr, "split").await;
     command(addr, "two").await;
     command(addr, "closed").await;
     server.stop().await;
@@ -124,5 +126,13 @@ async fn shards_serve_only_their_own_ranges_and_the_client_follows_the_map() {
     // The rows are read again at every wake: nothing is decided twice.
     let server = start(data.path(), &guest).await;
     command(server.addr, "after-restart").await;
+    // A merge granted, then the node stops inside it.
+    command(server.addr, "start-merge").await;
+    server.stop().await;
+
+    // The source's alarm resumes it from its recorded step.
+    let server = start(data.path(), &guest).await;
+    command(server.addr, "await-merged").await;
+    command(server.addr, "setup-shape").await;
     server.stop().await;
 }

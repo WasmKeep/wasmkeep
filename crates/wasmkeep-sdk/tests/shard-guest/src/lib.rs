@@ -1,8 +1,8 @@
-//! Test app for ADR 0049, K1: the key-value store on a map, its shards'
-//! check and the routed client, on a real node. Splits are not built yet:
-//! the `/test/` controls stand in for a finished one (they write the rows
-//! the protocol would, in the protocol's order), and are only in this guest.
-use wasmkeep_sdk::directory::{self, Change, Entry, Map};
+//! Test app for ADR 0049: the key-value store on a map, its shards' check,
+//! the routed client, and changes (a split under writes, a merge interrupted
+//! by a restart, `setup` through splits) on a real node. The `/test/ranges`
+//! control sets a shard's rows directly, for the refusal checks only.
+use wasmkeep_sdk::directory::{self, Entry, Map};
 use wasmkeep_sdk::kv::{self, Client, Error, Route};
 use wasmkeep_sdk::shard::{self, Admin};
 use wasmkeep_sdk::{Actor, actors, http, params, storage};
@@ -98,10 +98,6 @@ fn one_entry_map() -> Map {
 fn born() -> Result<(), String> {
     let admin = Admin::new("kv", "users");
     expect(admin.setup(1), Ok::<u64, shard::Error>(1))?;
-    expect(admin.setup(1), Ok::<u64, shard::Error>(1))?;
-    if !matches!(admin.setup(4), Err(shard::Error::NotBuilt(_))) {
-        return Err("setup(4) must say a split is needed".into());
-    }
     expect(admin.entries().map_err(err)?, one_entry_map())?;
     // Shard 0 owns everything; any other shard owns nothing.
     let (lo, hi) = (key(false, 0), key(true, 0));
@@ -113,17 +109,17 @@ fn born() -> Result<(), String> {
     // directory sends it to shard 0.
     let shape = map_client(Route::Shape(8));
     let v = shape.put("user:42", b"Ada").map_err(err)?;
-    expect(shape.get("user:42").map_err(err)?.map(|e| e.value), Some(b"Ada"))?;
+    expect(
+        shape.get("user:42").map_err(err)?.map(|e| e.value),
+        Some(b"Ada"),
+    )?;
     for route in [
         Route::Directory,
         Route::Snapshot(one_entry_map()),
         Route::Shape(1),
     ] {
         let c = map_client(route);
-        expect(
-            c.get("user:42").map_err(err)?.map(|e| e.version),
-            Some(v),
-        )?;
+        expect(c.get("user:42").map_err(err)?.map(|e| e.version), Some(v))?;
     }
     // A compare-and-set conflict is a conflict, not a refusal to retry.
     expect(
@@ -133,25 +129,202 @@ fn born() -> Result<(), String> {
     let v2 = shape
         .compare_and_set("user:42", Some(v), b"Ada L.")
         .map_err(err)?;
-    expect(shape.delete_if("user:42", v), Err::<bool, Error>(Error::Conflict))?;
-    expect(shape.list("user:", None, 10).map_err(err)?, vec![b"user:42".to_vec()])?;
+    expect(
+        shape.delete_if("user:42", v),
+        Err::<bool, Error>(Error::Conflict),
+    )?;
+    expect(
+        shape.list("user:", None, 10).map_err(err)?,
+        vec![b"user:42".to_vec()],
+    )?;
     expect(shape.delete_if("user:42", v2), Ok::<bool, Error>(true))?;
     expect(shape.get("user:42"), Ok::<Option<kv::Entry>, Error>(None))?;
     Ok(())
 }
 
-/// What a finished split of `[2^63, 2^64)` from shard 0 to shard 1 leaves,
-/// written in the protocol's order: the source's fence, the directory, the
-/// target's activation.
-fn fixture_split() -> Result<(), String> {
-    for (address, path) in [
-        ("kv/users.0", "/test/ranges/2/0,8000000000000000,serving"),
-        ("kv/users", "/test/split"),
-        ("kv/users.1", "/test/ranges/2/8000000000000000,max,serving"),
-    ] {
-        let r = call(address, "POST", path)?;
-        expect(r.status, 200)?;
+/// A split of `[2^63, 2^64)` from shard 0 to shard 1, under writes through
+/// a stale map and a shape: every acknowledged write is read back through
+/// every route once the change has ended.
+fn split_under_writes() -> Result<(), String> {
+    let admin = Admin::new("kv", "users");
+    let stale = map_client(Route::Snapshot(one_entry_map()));
+    let shape = map_client(Route::Shape(2));
+    let mut acked = std::collections::BTreeMap::new();
+    for i in 0..60 {
+        stale.put(format!("w{i}"), b"0").map_err(err)?;
+        acked.insert(i, "0".to_owned());
     }
+    let op = admin.split(0, HALF).map_err(err)?;
+    let mut rounds = 0;
+    loop {
+        rounds += 1;
+        for i in 0..60 {
+            let value = format!("{rounds}");
+            let client = if i % 2 == 0 { &stale } else { &shape };
+            client.put(format!("w{i}"), &value).map_err(err)?;
+            acked.insert(i, value);
+        }
+        let status = admin.status().map_err(err)?;
+        if status.keeper.current.is_none() {
+            break;
+        }
+        if rounds > 500 {
+            return Err(format!("the split did not end: {status:?}"));
+        }
+    }
+    let k = admin.status().map_err(err)?.keeper;
+    expect(k.last_ended, op)?;
+    expect(
+        k.changes.first().map(|g| g.state.clone()),
+        Some("ended".to_owned()),
+    )?;
+    let map = admin.entries().map_err(err)?;
+    expect(map.version, 2)?;
+    expect(map.entries.len(), 2)?;
+    for route in [
+        Route::Shape(2),
+        Route::Directory,
+        Route::Snapshot(one_entry_map()),
+    ] {
+        let c = map_client(route);
+        for (i, v) in &acked {
+            expect(
+                c.get(format!("w{i}")).map_err(err)?.map(|e| e.value),
+                Some(v.clone().into_bytes()),
+            )?;
+        }
+    }
+    // Each key is held by the shard the map names, refused by the other.
+    for i in 0..60 {
+        let k = format!("w{i}");
+        let upper = directory::point(k.as_bytes()) >= HALF;
+        expect(ask(u64::from(upper), &k)?, "200")?;
+        expect(ask(u64::from(!upper), &k)?, "moved 2")?;
+    }
+    Ok(())
+}
+
+/// Starts a merge of shard 1's range back into shard 0 while shard 0 answers
+/// no call of the change, and returns once the source is copying: the test
+/// stops the node right after, inside the change.
+fn start_merge() -> Result<(), String> {
+    expect(call("kv/users.0", "POST", "/test/block")?.status, 200)?;
+    let admin = Admin::new("kv", "users");
+    let op = admin.merge(HALF, directory::Keep::Left).map_err(err)?;
+    let status = admin.status().map_err(err)?;
+    expect(status.keeper.current.map(|g| g.op), Some(op))?;
+    let step = status.source.and_then(|s| s.change).map(|c| c.step);
+    if !matches!(step.as_deref(), Some("copying" | "closed")) {
+        return Err(format!("the merge is at {step:?}"));
+    }
+    Ok(())
+}
+
+/// After the restart, the merge resumes from the source's recorded step.
+fn await_merged() -> Result<(), String> {
+    let admin = Admin::new("kv", "users");
+    let step = admin
+        .status()
+        .map_err(err)?
+        .source
+        .and_then(|s| s.change)
+        .map(|c| c.step);
+    if !matches!(step.as_deref(), Some("copying" | "closed")) {
+        return Err(format!("the merge is at {step:?} after the restart"));
+    }
+    expect(call("kv/users.0", "POST", "/test/unblock")?.status, 200)?;
+    let c = map_client(Route::Shape(2));
+    for _ in 0..1500 {
+        // Requests also wake a change whose alarm was lost.
+        let _ = c.get("w1");
+        if admin.status().map_err(err)?.keeper.current.is_none() {
+            let map = admin.entries().map_err(err)?;
+            expect(map.entries.len(), 1)?;
+            expect(map.entries[0].target.as_str(), "kv/users.0")?;
+            for i in 0..60 {
+                expect(c.get(format!("w{i}")).map_err(err)?.is_some(), true)?;
+                expect(c.get(format!("k{i}")).map_err(err)?.is_some(), true)?;
+            }
+            let (lo, hi) = (key(false, 0), key(true, 0));
+            expect(ask(1, &hi)?, "moved 3")?;
+            expect(ask(1, &lo)?, "moved 3")?;
+            expect(c.list("w", None, 1000).map_err(err)?.len(), 60)?;
+            return Ok(());
+        }
+        wasmkeep_sdk::wasi::clocks::monotonic_clock::subscribe_duration(20_000_000).block();
+    }
+    Err("the merge did not end".into())
+}
+
+/// A split of a new map's upper half started while its target answers no
+/// call of the change: the cluster test kills the node right after.
+fn start_split() -> Result<(), String> {
+    let admin = Admin::new("kv", "nodes");
+    expect(admin.setup(1), Ok::<u64, shard::Error>(1))?;
+    let c = Client::on_map("kv", "nodes");
+    for i in 0..60 {
+        c.put(format!("c{i}"), format!("c{i}")).map_err(err)?;
+    }
+    expect(call("kv/nodes.1", "POST", "/test/block")?.status, 200)?;
+    admin.split(0, HALF).map_err(err)?;
+    let step = admin
+        .status()
+        .map_err(err)?
+        .source
+        .and_then(|s| s.change)
+        .map(|c| c.step);
+    if !matches!(step.as_deref(), Some("copying" | "closed")) {
+        return Err(format!("the split is at {step:?}"));
+    }
+    Ok(())
+}
+
+/// On another node, after the takeover: the split resumes and ends, and
+/// every write is where the map says.
+fn await_split() -> Result<(), String> {
+    let admin = Admin::new("kv", "nodes");
+    expect(call("kv/nodes.1", "POST", "/test/unblock")?.status, 200)?;
+    let c = Client::on_map("kv", "nodes").route(Route::Shape(2));
+    for _ in 0..1500 {
+        let _ = c.get("c1");
+        if admin.status().map_err(err)?.keeper.current.is_none() {
+            expect(admin.entries().map_err(err)?.entries.len(), 2)?;
+            for i in 0..60 {
+                expect(
+                    c.get(format!("c{i}")).map_err(err)?.map(|e| e.value),
+                    Some(format!("c{i}").into_bytes()),
+                )?;
+            }
+            expect(c.list("c", None, 1000).map_err(err)?.len(), 60)?;
+            return Ok(());
+        }
+        wasmkeep_sdk::wasi::clocks::monotonic_clock::subscribe_duration(20_000_000).block();
+    }
+    Err("the split did not end".into())
+}
+
+/// `setup(4)` on a new map splits until the map is `Shape(4)`'s.
+fn setup_shape() -> Result<(), String> {
+    let admin = Admin::new("kv", "fresh");
+    expect(admin.setup(4), Ok::<u64, shard::Error>(4))?;
+    let map = admin.entries().map_err(err)?;
+    let names: Vec<(u64, String)> = map
+        .entries
+        .iter()
+        .map(|e| (e.lo, e.target.clone()))
+        .collect();
+    let mut want = vec![(0, "kv/fresh.0".to_owned())];
+    for cut in shard::shape_cuts(4).map_err(err)? {
+        want.push((cut.at, format!("kv/fresh.{}", cut.shard)));
+    }
+    want.sort();
+    expect(names, want)?;
+    let c = Client::on_map("kv", "fresh").route(Route::Shape(4));
+    for i in 0..40 {
+        c.put(format!("s{i}"), b"x").map_err(err)?;
+    }
+    expect(c.list("s", None, 100).map_err(err)?.len(), 40)?;
+    expect(admin.setup(4), Ok::<u64, shard::Error>(4))?;
     Ok(())
 }
 
@@ -206,7 +379,10 @@ fn closed() -> Result<(), String> {
     let c = map_client(Route::Shape(2)).retry_for(300);
     expect(c.get(&hi), Err::<Option<kv::Entry>, Error>(Error::Closed))?;
     expect(c.put(&hi, b"x"), Err::<u64, Error>(Error::Closed))?;
-    expect(c.list("k", None, 10), Err::<Vec<Vec<u8>>, Error>(Error::Closed))?;
+    expect(
+        c.list("k", None, 10),
+        Err::<Vec<Vec<u8>>, Error>(Error::Closed),
+    )?;
     // A key of the other range is not refused.
     c.put(&lo, b"y").map_err(err)?;
     let r = call(
@@ -266,6 +442,17 @@ fn set_ranges(spec: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// A change's calls to a blocked shard: answered `503`, as a node that does
+/// not answer.
+fn blocked(path: &str) -> bool {
+    let protocol = ["page", "progress", "open", "drop", "done"]
+        .iter()
+        .any(|op| path == format!("/wasmkeep-shard/v1/{op}"));
+    protocol
+        && storage::query("SELECT 1 FROM sqlite_master WHERE name = 'test_block'", &[])
+            .is_ok_and(|r| !r.values.is_empty())
+}
+
 impl http::Guest for Guest {
     fn handle(r: http::IncomingRequest, o: http::ResponseOutparam) {
         let path = r.path_with_query().unwrap_or_default();
@@ -273,24 +460,32 @@ impl http::Guest for Guest {
         let result = match (a.class.as_str(), path.strip_prefix("/test/")) {
             ("kv", Some(rest)) => match rest.strip_prefix("ranges/") {
                 Some(spec) => set_ranges(spec),
-                None if rest == "split" => directory::Client::new("directory/shard:users")
-                    .change(&Change::Split {
-                        lo: 0,
-                        at: HALF,
-                        target: "kv/users.1".into(),
-                        meta: vec![],
-                        expect: 1,
-                        op: "fixture-split".into(),
-                    })
-                    .map(drop)
-                    .map_err(err),
+                None if rest == "block" => storage::exec_durable(
+                    "CREATE TABLE IF NOT EXISTS test_block (id INTEGER PRIMARY KEY)",
+                    &[],
+                )
+                .map(drop)
+                .map_err(err),
+                None if rest == "unblock" => {
+                    storage::exec_durable("DROP TABLE IF EXISTS test_block", &[])
+                        .map(drop)
+                        .map_err(err)
+                }
                 None => Err("unknown control".into()),
             },
+            ("kv", None) if blocked(&path) => {
+                return http::respond(o, 503, "text/plain", b"blocked by the test");
+            }
             ("kv", None) => return kv::mapped::handle(r, o),
             ("directory", _) => return directory::handler::handle(r, o),
             ("driver", Some(cmd)) => match cmd {
                 "born" => born(),
-                "fixture-split" => fixture_split(),
+                "split" => split_under_writes(),
+                "start-merge" => start_merge(),
+                "await-merged" => await_merged(),
+                "setup-shape" => setup_shape(),
+                "start-split" => start_split(),
+                "await-split" => await_split(),
                 "two" => two(),
                 "closed" => closed(),
                 "after-restart" => after_restart(),
