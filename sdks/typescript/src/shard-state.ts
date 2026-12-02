@@ -1,0 +1,426 @@
+/** Pure ownership rules, scheduling and v1 wire format (ADR 0049). */
+import { Reader, Writer, toBytes, toU64 } from './wire';
+import { MAX_ENTRIES, type Map, type Keep } from './directory-state';
+export const PREFIX = '/wasmkeep-shard/v1/';
+export const MAX_SHAPE = MAX_ENTRIES, CLOSED_DELAY_MS = 50n, RETRY_FOR_MS = 10000;
+export const PAGE_ROWS = 4096, PAGE_BYTES = 1 << 20, CLEAN_ROWS = 4096;
+export const WALKED = new Uint8Array([2]);
+export const U64_MAX = (1n << 64n) - 1n;
+export type ErrorKind = 'closed' | 'not-built' | 'busy' | 'refused' | 'forbidden' | 'conflict' | 'invalid' | 'storage' | 'call';
+export class ShardError extends Error {
+    constructor(readonly kind: ErrorKind, message = kind as string) { super(message); this.name = 'ShardError'; }
+}
+export function invalid(): never { throw new ShardError('invalid', 'invalid shard request or reply'); }
+export function corrupt(): never { throw new ShardError('storage', 'invalid shard state'); }
+export const eq = (a: Uint8Array, b: Uint8Array): boolean => a.length === b.length && a.every((v, i) => v === b[i]);
+export const sat = (n: bigint): bigint => n > U64_MAX ? U64_MAX : n < 0n ? 0n : n;
+export type State = 'serving' | 'closed' | 'incoming' | 'aside';
+export interface Range {
+    lo: bigint;
+    hi?: bigint;
+    state: State;
+    version: bigint;
+    held: boolean;
+}
+export type Bounds = [
+    bigint,
+    bigint | undefined
+];
+export type Answer = {
+    kind: 'serve';
+} | {
+    kind: 'moved';
+    version: bigint;
+} | {
+    kind: 'closed';
+    delayMs: bigint;
+};
+export function contains(lo: bigint, hi: bigint | undefined, p: bigint): boolean { return lo <= p && (hi === undefined || p < hi); }
+export function check(ranges: Range[], version: bigint, p: bigint): Answer {
+    const rs = ranges.filter(r => contains(r.lo, r.hi, p));
+    if (!rs.length || (rs.length === 1 && rs[0].state === 'aside'))
+        return { kind: 'moved', version };
+    if (rs.length === 1 && rs[0].state === 'serving' && !rs[0].held)
+        return { kind: 'serve' };
+    return { kind: 'closed', delayMs: CLOSED_DELAY_MS };
+}
+export function coversOnce(ranges: Bounds[]): boolean {
+    let next: bigint | undefined = 0n;
+    for (const [lo, hi] of ranges.slice().sort((a, b) => a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)) {
+        if (next !== lo || (hi !== undefined && hi <= lo))
+            return false;
+        next = hi;
+    }
+    return next === undefined;
+}
+export interface Reply {
+    status: number;
+    body: Uint8Array;
+}
+export function refusal(a: Answer): Reply | undefined {
+    if (a.kind === 'serve')
+        return undefined;
+    return { status: a.kind === 'moved' ? 409 : 503, body: new Writer().bytes(toBytes(a.kind)).u64(a.kind === 'moved' ? a.version : a.delayMs).finish() };
+}
+export function parseRefusal(status: number, body: Uint8Array): Answer | undefined {
+    const r = new Reader(body), tag = r.bytes(), n = r.u64();
+    if (!tag || n === undefined || !r.isEmpty())
+        return undefined;
+    if (status === 409 && eq(tag, toBytes('moved')))
+        return { kind: 'moved', version: n };
+    if (status === 503 && eq(tag, toBytes('closed')))
+        return { kind: 'closed', delayMs: n };
+    return undefined;
+}
+export function checkShape(n: bigint | number): bigint { const v = toU64(n); if (v < 1n || v > BigInt(MAX_SHAPE))
+    invalid(); return v; }
+export function shapeShard(n: bigint | number, p: bigint): bigint {
+    const count = checkShape(n);
+    toU64(p);
+    let owner = 0n;
+    for (let j = 0n; j < 63n; j++) {
+        const i = j === 0n ? 0n : p >> (64n - j), cut = (1n << j) + i;
+        if (cut >= count)
+            break;
+        if (((p >> (63n - j)) & 1n) === 1n)
+            owner = cut;
+    }
+    return owner;
+}
+export interface Cut {
+    lo: bigint;
+    at: bigint;
+    shard: bigint;
+}
+export function shapeCuts(n: bigint | number): Cut[] {
+    const count = checkShape(n), ranges: [
+        bigint,
+        bigint
+    ][] = [[0n, 1n << 64n]], cuts: Cut[] = [];
+    for (let shard = 1n; shard < count; shard++) {
+        let i = 0;
+        for (let k = 1; k < ranges.length; k++)
+            if (ranges[k][1] - ranges[k][0] > ranges[i][1] - ranges[i][0])
+                i = k;
+        const [lo, hi] = ranges[i], at = (lo + hi) / 2n;
+        ranges.splice(i, 1, [lo, at], [at, hi]);
+        cuts.push({ lo, at, shard });
+    }
+    return cuts;
+}
+export function widestCut(map: Map): [
+    bigint,
+    bigint
+] | undefined {
+    const width = (e: Map['entries'][number]) => (e.hi ?? 1n << 64n) - e.lo;
+    const e = map.entries.filter(e => width(e) >= 2n).sort((a, b) => width(a) === width(b) ? (a.lo < b.lo ? -1 : 1) : width(a) > width(b) ? -1 : 1)[0];
+    return e && [e.lo, (e.lo + (e.hi ?? 1n << 64n)) / 2n];
+}
+const mapOk = (s: string) => /^[a-z0-9_-]{1,48}$/.test(s);
+const classOk = (s: string) => !!s && toBytes(s).length <= 256 && !/[\/\x00-\x1f\x7f-\x9f]/.test(s);
+function parseNumber(s: string): bigint | undefined { if (!/^(0|[1-9][0-9]*)$/.test(s))
+    return; const n = BigInt(s); return n <= 0x7fffffffffffffffn ? n : undefined; }
+export class Names {
+    constructor(readonly className: string, readonly map: string, readonly directoryClass = 'directory') { }
+    withDirectoryClass(c: string): Names { return new Names(this.className, this.map, c); }
+    validate(): void { if (!mapOk(this.map) || !classOk(this.className) || !classOk(this.directoryClass))
+        invalid(); }
+    shard(n: bigint | number): string { return `${this.className}/${this.map}.${n}`; }
+    keeper(): string { return `${this.className}/${this.map}`; }
+    directory(): string { return `${this.directoryClass}/shard:${this.map}`; }
+    shardNumber(address: string): bigint | undefined { const prefix = `${this.keeper()}.`; return address.startsWith(prefix) ? parseNumber(address.slice(prefix.length)) : undefined; }
+}
+export type Role = {
+    kind: 'shard';
+    map: string;
+    number: bigint;
+} | {
+    kind: 'keeper';
+    map: string;
+};
+export function parseRole(name: string): Role {
+    const [map, ...rest] = name.split('.');
+    if (!mapOk(map))
+        invalid();
+    if (!rest.length)
+        return { kind: 'keeper', map };
+    const n = parseNumber(rest.join('.'));
+    if (n === undefined)
+        invalid();
+    return { kind: 'shard', map, number: n };
+}
+export type Route = {
+    kind: 'shape';
+    count: number | bigint;
+} | {
+    kind: 'snapshot';
+    map: Map;
+} | {
+    kind: 'directory';
+};
+export interface Config {
+    closeBudgetMs: bigint;
+    stallAfterMs: bigint;
+    giveUpAfterMs: bigint;
+    pageRows: number;
+    pageBytes: number;
+    cleanRows: number;
+}
+export const defaultConfig: Config = { closeBudgetMs: 5000n, stallAfterMs: 300000n, giveUpAfterMs: 3600000n, pageRows: PAGE_ROWS, pageBytes: PAGE_BYTES, cleanRows: CLEAN_ROWS };
+export type Kind = {
+    kind: 'split';
+    at: bigint;
+} | {
+    kind: 'merge';
+    keep: Keep;
+};
+export type Step = 'asked' | 'copying' | 'closed' | 'sealed' | 'committed' | 'cleaning' | 'finishing' | 'cancelling' | 'incoming' | 'open';
+export interface ChangeRow {
+    side: 'source' | 'target';
+    op?: bigint;
+    request: Uint8Array;
+    kind?: Kind;
+    entry: bigint;
+    lo: bigint;
+    hi?: bigint;
+    peer?: string;
+    step: Step;
+    round: bigint;
+    have?: bigint;
+    cursor: Uint8Array;
+    lastId: Uint8Array;
+    sealed: bigint;
+    walked?: bigint;
+    closedAt?: bigint;
+    fenceAfter: bigint;
+    fenceWait: bigint;
+    retryAt: bigint;
+    backoff: bigint;
+    version?: bigint;
+    cancel: boolean;
+    reopenings: bigint;
+    pages: bigint;
+    started: bigint;
+    closedMs: bigint;
+}
+export function newChange(side: ChangeRow['side'], step: Step, lo: bigint, hi: bigint | undefined, now: bigint): ChangeRow {
+    return { side, step, lo, hi, entry: lo, request: new Uint8Array(), round: 1n, cursor: new Uint8Array(), lastId: new Uint8Array(), sealed: 0n, fenceAfter: 0n, fenceWait: 0n, retryAt: 0n, backoff: 0n, cancel: false, reopenings: 0n, pages: 0n, started: now, closedMs: 0n };
+}
+export type Action = 'begin' | 'progress' | 'walk' | 'delta' | 'fence' | 'last' | 'reopen' | 'commit' | 'open' | 'clean' | 'finish' | 'cancel' | 'drop' | {
+    wait: bigint;
+};
+export function nextAction(r: ChangeRow, now: bigint, c: Config, fits: boolean, empty: boolean): Action {
+    if (now < r.retryAt)
+        return { wait: r.retryAt };
+    const giveUp = c.giveUpAfterMs > 0n ? sat((r.walked ?? r.started) + c.giveUpAfterMs) : undefined;
+    switch (r.step) {
+        case 'asked': return 'begin';
+        case 'copying':
+            if (r.cancel || (giveUp !== undefined && now >= giveUp))
+                return 'cancel';
+            if (r.have === undefined)
+                return 'progress';
+            if (!eq(r.cursor, WALKED))
+                return 'walk';
+            if (fits && now >= r.fenceAfter)
+                return 'fence';
+            if (empty)
+                return { wait: giveUp !== undefined && giveUp < r.fenceAfter ? giveUp : r.fenceAfter };
+            return 'delta';
+        case 'closed':
+            if (r.cancel)
+                return 'cancel';
+            if (r.closedAt !== undefined && now >= sat(r.closedAt + c.closeBudgetMs))
+                return 'reopen';
+            return r.have === undefined ? 'progress' : 'last';
+        case 'sealed': return 'commit';
+        case 'committed': return 'open';
+        case 'cleaning': return 'clean';
+        case 'finishing': return 'finish';
+        case 'cancelling': return 'drop';
+        default: return { wait: U64_MAX };
+    }
+}
+export function retry(r: ChangeRow, now: bigint): [
+    bigint,
+    bigint
+] {
+    const inside = ['closed', 'sealed', 'committed'].includes(r.step), max = inside ? 5000n : 60000n;
+    const b = r.backoff === 0n ? (inside ? 250n : 1000n) : r.backoff * 2n < max ? r.backoff * 2n : max;
+    return [sat(now + b), b];
+}
+export type PageDecision = 'apply' | 'skip' | 'refuse';
+export function pageDecision(have: bigint, cursor: Uint8Array, open: boolean, seq: bigint, after: Uint8Array): PageDecision {
+    return seq <= have ? 'skip' : !open && seq === have + 1n && eq(after, cursor) ? 'apply' : 'refuse';
+}
+export const num = (r: Reader): bigint => r.u64() ?? invalid();
+export const bytes = (r: Reader): Uint8Array => r.bytes() ?? invalid();
+export function text(r: Reader): string { try {
+    return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes(r));
+}
+catch {
+    return invalid();
+} }
+export function end(r: Reader): void { if (!r.isEmpty())
+    invalid(); }
+export function putHi(w: Writer, hi?: bigint): Writer { return w.u64(hi === undefined ? 0 : 1).u64(hi ?? 0n); }
+export function getHi(r: Reader, lo: bigint): bigint | undefined { const has = num(r), hi = num(r); if (has === 0n && hi === 0n)
+    return; if (has === 1n && hi > lo)
+    return hi; return invalid(); }
+export function u64s(...ns: bigint[]): Uint8Array { const w = new Writer(); for (const n of ns)
+    w.u64(n); return w.finish(); }
+export function one(body: Uint8Array, n = 1): bigint[] { const r = new Reader(body), ns = Array.from({ length: n }, () => num(r)); end(r); return ns; }
+export interface Ask {
+    lo: bigint;
+    hi?: bigint;
+    kind: Kind;
+}
+export function encodeAsk(a: Ask, w = new Writer()): Writer { putHi(w.u64(a.lo), a.hi); return a.kind.kind === 'split' ? w.u64(0).u64(a.kind.at) : w.u64(1).u64(a.kind.keep === 'right' ? 1 : 0); }
+export function decodeAsk(r: Reader): Ask {
+    const lo = num(r), hi = getHi(r, lo), kind = num(r), x = num(r);
+    if (kind === 0n && x > lo && (hi === undefined || x < hi))
+        return { lo, hi, kind: { kind: 'split', at: x } };
+    if (kind === 1n && x <= 1n)
+        return { lo, hi, kind: { kind: 'merge', keep: x === 0n ? 'left' : 'right' } };
+    return invalid();
+}
+export interface Row {
+    point: bigint;
+    key: Uint8Array;
+    data: Uint8Array;
+}
+export interface Page {
+    op: bigint;
+    lo: bigint;
+    hi?: bigint;
+    seq: bigint;
+    id: Uint8Array;
+    after: Uint8Array;
+    end: Uint8Array;
+    last: bigint;
+    seal: Uint8Array;
+    rows: Row[];
+    absent: Uint8Array[];
+}
+export function encodePage(p: Page): Uint8Array {
+    const w = putHi(new Writer().u64(p.op).u64(p.lo), p.hi).u64(p.seq).bytes(p.id).bytes(p.after).bytes(p.end).u64(p.last).bytes(p.seal).u64(p.rows.length);
+    for (const r of p.rows)
+        w.u64(r.point).bytes(r.key).bytes(r.data);
+    w.u64(p.absent.length);
+    for (const k of p.absent)
+        w.bytes(k);
+    return w.finish();
+}
+export function decodePage(body: Uint8Array): Page {
+    const r = new Reader(body), op = num(r), lo = num(r), hi = getHi(r, lo), seq = num(r), id = bytes(r), after = bytes(r), e = bytes(r), last = num(r), seal = bytes(r);
+    const n = num(r);
+    if (n > BigInt(PAGE_ROWS))
+        invalid();
+    const rows: Row[] = [];
+    for (let i = 0n; i < n; i++)
+        rows.push({ point: num(r), key: bytes(r), data: bytes(r) });
+    const m = num(r);
+    if (m > BigInt(PAGE_ROWS))
+        invalid();
+    const absent: Uint8Array[] = [];
+    for (let i = 0n; i < m; i++)
+        absent.push(bytes(r));
+    end(r);
+    return { op, lo, hi, seq, id, after, end: e, last, seal, rows, absent };
+}
+export interface Progress {
+    decision: PageDecision;
+    have: bigint;
+    cursor: Uint8Array;
+    lastId: Uint8Array;
+    sealed: bigint;
+}
+export function encodeProgress(p: Progress): Uint8Array { return new Writer().u64(p.decision === 'apply' ? 0 : p.decision === 'skip' ? 1 : 2).u64(p.have).bytes(p.cursor).bytes(p.lastId).u64(p.sealed).finish(); }
+export function decodeProgress(body: Uint8Array): Progress {
+    const r = new Reader(body), d = num(r);
+    if (d > 2n)
+        invalid();
+    const p: Progress = { decision: d === 0n ? 'apply' : d === 1n ? 'skip' : 'refuse', have: num(r), cursor: bytes(r), lastId: bytes(r), sealed: num(r) };
+    end(r);
+    return p;
+}
+export function walkCursor(point: bigint, key: Uint8Array): Uint8Array { const b = new Uint8Array(9 + key.length); b[0] = 1; b.set(u64s(point), 1); b.set(key, 9); return b; }
+export function parseCursor(c: Uint8Array): [
+    bigint,
+    Uint8Array
+] | undefined { if (!c.length)
+    return; if (c[0] !== 1 || c.length < 9)
+    invalid(); return [num(new Reader(c.slice(1, 9))), c.slice(9)]; }
+export interface ChangeStatus {
+    source: boolean;
+    op?: bigint;
+    request: Uint8Array;
+    step: string;
+    round: bigint;
+    lo: bigint;
+    hi?: bigint;
+    peer: string;
+    delta: bigint;
+    stalled: boolean;
+    closedMs: bigint;
+    reopenings: bigint;
+    pages: bigint;
+}
+export interface ShardStatus {
+    change?: ChangeStatus;
+    outcomes: [
+        Uint8Array,
+        bigint | undefined,
+        string
+    ][];
+}
+const opt = (n: bigint): bigint | undefined => n === 0n ? undefined : n - 1n;
+export function encodeShardStatus(s: ShardStatus): Uint8Array {
+    const w = new Writer().u64(s.change ? 1 : 0), c = s.change;
+    if (c) {
+        putHi(w.u64(c.source ? 1 : 0).u64(c.op === undefined ? 0n : c.op + 1n).bytes(c.request).bytes(toBytes(c.step)).u64(c.round).u64(c.lo), c.hi).bytes(toBytes(c.peer)).u64(c.delta).u64(c.stalled ? 1 : 0).u64(c.closedMs).u64(c.reopenings).u64(c.pages);
+    }
+    w.u64(s.outcomes.length);
+    for (const [r, o, result] of s.outcomes)
+        w.bytes(r).u64(o === undefined ? 0n : o + 1n).bytes(toBytes(result));
+    return w.finish();
+}
+export function decodeShardStatus(body: Uint8Array): ShardStatus {
+    const r = new Reader(body), has = num(r);
+    let change: ChangeStatus | undefined;
+    if (has === 1n) {
+        const source = num(r) === 1n, op = opt(num(r)), request = bytes(r), step = text(r), round = num(r), lo = num(r), hi = getHi(r, lo);
+        change = { source, op, request, step, round, lo, hi, peer: text(r), delta: num(r), stalled: num(r) === 1n, closedMs: num(r), reopenings: num(r), pages: num(r) };
+    }
+    else if (has !== 0n)
+        invalid();
+    const count = num(r);
+    if (count > 16n)
+        invalid();
+    const outcomes: ShardStatus['outcomes'] = [];
+    for (let i = 0n; i < count; i++)
+        outcomes.push([bytes(r), opt(num(r)), text(r)]);
+    end(r);
+    return { change, outcomes };
+}
+export interface Granted {
+    op: bigint;
+    source: string;
+    target: string;
+    state: string;
+    begun: bigint;
+    ended?: bigint;
+}
+export interface KeeperStatus {
+    current?: Granted;
+    lastEnded: bigint;
+    changes: Granted[];
+}
+function putGranted(w: Writer, g: Granted): void { w.u64(g.op).bytes(toBytes(g.source)).bytes(toBytes(g.target)).bytes(toBytes(g.state)).u64(g.begun).u64(g.ended === undefined ? 0n : g.ended + 1n); }
+function getGranted(r: Reader): Granted { return { op: num(r), source: text(r), target: text(r), state: text(r), begun: num(r), ended: opt(num(r)) }; }
+export function encodeKeeperStatus(s: KeeperStatus): Uint8Array { const w = new Writer().u64(s.current ? 1 : 0); if (s.current)
+    putGranted(w, s.current); w.u64(s.lastEnded).u64(s.changes.length); for (const g of s.changes)
+    putGranted(w, g); return w.finish(); }
+export function decodeKeeperStatus(body: Uint8Array): KeeperStatus { const r = new Reader(body), current = num(r) === 0n ? undefined : getGranted(r), lastEnded = num(r), n = num(r); if (n > 64n)
+    invalid(); const changes: Granted[] = []; for (let i = 0n; i < n; i++)
+    changes.push(getGranted(r)); end(r); return { current, lastEnded, changes }; }

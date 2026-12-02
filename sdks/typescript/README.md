@@ -81,6 +81,7 @@ after `npm ci` in `sdks/typescript`).
 | `json(value, status?)` | a JSON response |
 | `caller(req)` | who sent the request: `{ kind: "front" }`, `{ kind: "actor", address }` or `{ kind: "outside" }` (see [Writing a front](#writing-a-front)) |
 | `host(req)`, `scheme(req)`, `unavailable(err)` | the request's authority, `"https"` or `"http"`, and the answer to a failed call (see [Writing a front](#writing-a-front)) |
+| `kv.Client.onMap(class, map)` | reshardable KV: exact bigint versions, shape/snapshot/directory routes, `kv.defineMapped()` class and `shard.Admin` ([usage](../../docs/adr/0049-sharding-on-the-directory.md#10-the-api)) |
 | `new kv.Client(class, shards)` | key-value over Rust shard actors: `get`, `getFresh`, `put`, `putWith`, `compareAndSet`, `delete`, `deleteIf`, `list`, `withReadCache` |
 | `new queue.Client("class/name")` | a Rust queue actor: `send`, `sendDelayed`, `sendBatch`, `lease`, `ack`, `retry`, `settle`, `stats`, `deadLetters` |
 | `queue.isDelivery(req)`, `queue.handleDelivery(req, handle)` | answer a queue's push delivery, one outcome per message |
@@ -251,7 +252,7 @@ is a front over the `todos` class of
 `kv` and `queue` are the clients of the Rust SDK's key-value and queue
 patterns ([guide](https://github.com/WasmKeep/wasmkeep/blob/v0.12.0/docs/kv-and-queues.md#typescript),
 [ADR 0015](https://github.com/WasmKeep/wasmkeep/blob/v0.12.0/docs/adr/0015-kv-and-queues-as-sdk-patterns.md)). Only
-the client side is in TypeScript: the shard and queue classes are deployed
+the fixed-count client side is in TypeScript: the fixed-count shard and queue classes are deployed
 as the Rust components from [`examples/jobs`](https://github.com/WasmKeep/wasmkeep/tree/v0.12.0/examples/jobs)
 (`examples/jobs/kv` as class `kv`, `examples/jobs/queue` as class `queue`,
 which a release carries already built as `kv.wasm` and `queue.wasm`, or a
@@ -377,7 +378,8 @@ devDependencies (the SDK is checked with 5.9.3), and run
 
 In a clone of the repository, not from the installed package: `npm run sync` copies the WIT world from `crates/wasmkeep-wit` and regenerates
 `types/`; CI fails if they differ from the committed copies. `npm run check`
-type-checks the SDK and its tests. `npm test` runs the unit tests (the kv
+type-checks the SDK and its tests. `npm run build` also bundles all five public
+entries without emitting files (the package ships sources). `npm test` runs the unit tests (the kv
 and queue framing, the shard hash against values from the Rust SDK, and the
 clients against fake actors) with node's test runner, bundled by esbuild;
 no other dependency.

@@ -1,0 +1,300 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { World, HALF, KEEPER, Rng, type Fate } from './shard-model';
+import { loadChange, saveChange, rangesIn, admitIn, recordDelta, pt } from '../src/shard-node';
+import { decodePage, decodeProgress, encodeProgress, encodeAsk, decodeShardStatus, defaultConfig, u64s, type Ask } from '../src/shard-state';
+import { KvStore, keyRequest, listRequest, onAlarmWith } from '../src/kv-mapped';
+import { decodeListing } from '../src/kv-map-client';
+import { Writer, toBytes, hex } from '../src/wire';
+import { point } from '../src/directory-state';
+const split: Ask = { lo: 0n, hi: undefined, kind: { kind: 'split', at: HALF } };
+function prepare(kind: string, seed = 100): World {
+    const w = new World(seed);
+    if (kind !== 'split') {
+        w.start(split);
+        w.finish();
+    }
+    w.start(kind === 'split' ? split : kind === 'left' ? { lo: HALF, hi: undefined, kind: { kind: 'merge', keep: 'left' } } : { lo: 0n, hi: HALF, kind: { kind: 'merge', keep: 'right' } });
+    return w;
+}
+for (const kind of ['split', 'left', 'right'])
+    for (const side of ['source', 'target', 'keeper'])
+        for (const upload of [false, true])
+            test(`model kills every storage/call step: ${kind}, ${side}, upload=${upload}`, () => {
+                const who = side === 'keeper' ? KEEPER : (side === 'source') === (kind !== 'left') ? 'kv/m.0' : 'kv/m.1';
+                let kills = 0;
+                for (let k = 1;; k++) {
+                    const w = prepare(kind);
+                    w.killAt = [who, k];
+                    w.upload = upload;
+                    w.faults = true;
+                    try {
+                        for (let n = 0; n < 1500 && w.step(); n++) { /* one event, then the invariant */ }
+                        w.finish();
+                        if (!w.kills) {
+                            assert(kills > 10, `only ${kills} kills`);
+                            break;
+                        }
+                        kills++;
+                        assert(k < 1200, 'unbounded sweep');
+                    }
+                    finally {
+                        w.close();
+                    }
+                }
+                console.log(`${kind} ${side} upload=${upload}: ${kills} kill positions`);
+            });
+test('model deterministic random schedules: 24 seeds, splits and merges, late/lost/duplicate calls', () => {
+    let kills = 0, pages = 0;
+    for (let seed = 0; seed < 24; seed++) {
+        const w = new World(10000 + seed, 16), rng = new Rng(seed);
+        try {
+            w.randomFaults = true;
+            w.upload = seed % 3 === 0;
+            for (let c = 0; c < 4; c++) {
+                w.faults = false;
+                const entries = w.directory.map.entries;
+                const ask: Ask = entries.length === 1 ? { lo: 0n, hi: undefined, kind: { kind: 'split', at: HALF } } : rng.chance(.5) ? { lo: HALF, hi: undefined, kind: { kind: 'merge', keep: 'left' } } : { lo: 0n, hi: HALF, kind: { kind: 'merge', keep: 'right' } };
+                w.start(ask);
+                w.faults = true;
+                for (let i = 0; i < 150; i++) {
+                    if (!w.step())
+                        break;
+                    if (i % 3 === 0)
+                        w.put(toBytes('k' + (i % 16)), toBytes(`s${seed}c${c}i${i}`));
+                    if (i % 7 === 0 && w.late.length) {
+                        w.faults = false;
+                        w.drain();
+                        w.faults = true;
+                    }
+                }
+                w.finish();
+            }
+            kills += w.kills;
+            pages += w.calls.get('page') ?? 0;
+        }
+        finally {
+            w.close();
+        }
+    }
+    assert(kills >= 24, `${kills} kills`);
+    assert(pages > 24 * 20, `${pages} pages`);
+    console.log(`24 seeds: ${kills} kills, ${pages} pages`);
+});
+test('model cancellation, stale begin/cancel, and directory conflict after seal', () => {
+    for (const mode of ['asked', 'copying', 'closed', 'failed']) {
+        const w = new World();
+        try {
+            const source = w.start(split), request = loadChange(w.env(source))!.request;
+            if (mode === 'copying')
+                w.step();
+            if (mode === 'closed') {
+                w.script = (_f, _t, op) => op === 'page' || op === 'progress' ? 'deliver' : 'deliver';
+                let blocked = false;
+                w.script = (_f, _t, op, b) => { if (op === 'page' && decodePage(b).last > 0n && !blocked) {
+                    blocked = true;
+                    return 'before';
+                } return 'deliver'; };
+                for (let i = 0; i < 100 && loadChange(w.env(source))?.step !== 'closed'; i++)
+                    w.step();
+                assert.equal(loadChange(w.env(source))?.step, 'closed');
+            }
+            if (mode === 'failed')
+                w.script = (_f, _t, op) => op === 'commit' ? 'bump' : 'deliver';
+            else
+                assert.equal(w.deliver('driver/main', source, 'cancel', new Writer().u64(0).bytes(request).finish()).status, 200);
+            if (mode === 'failed')
+                while (w.step()) { /* run scripted directory refusal */ }
+            w.finish();
+            assert.equal(w.directory.map.entries.length, 1);
+            const status = decodeShardStatus(w.deliver('driver/main', source, 'status', new Uint8Array()).body);
+            assert.equal(status.outcomes[0][2], 'cancelled');
+            w.start(split);
+            assert.equal(w.deliver('driver/main', source, 'cancel', new Writer().u64(0).bytes(request).finish()).status, 409);
+            w.finish();
+        }
+        finally {
+            w.close();
+        }
+    }
+});
+test('model late seal, reopening and a held range refuses until its flush', () => {
+    const w = new World();
+    try {
+        const source = w.start(split);
+        let late = false;
+        w.script = (_f, _t, op, b) => { if (op === 'page' && decodePage(b).last > 0n && !late) {
+            late = true;
+            return 'late';
+        } return 'deliver'; };
+        for (let i = 0; i < 100 && !late; i++)
+            w.step();
+        assert(late);
+        w.now += 6000n;
+        w.uploading = true;
+        w.step();
+        const r = loadChange(w.env(source))!;
+        assert.equal(r.step, 'copying');
+        assert.equal(r.round, 2n);
+        assert.equal(admitIn(w.env(source), HALF).kind, 'closed');
+        w.uploading = false;
+        w.drain();
+        w.finish();
+        assert.equal(w.directory.map.entries.length, 2);
+    }
+    finally {
+        w.close();
+    }
+});
+test('model walk end learned from progress, stalled status and give-up', () => {
+    const w = new World();
+    try {
+        const source = w.start(split);
+        let lost = false;
+        w.script = (_f, _t, op, b) => { if (op === 'page' && decodePage(b).end[0] === 2 && !lost) {
+            lost = true;
+            return 'after';
+        } return 'deliver'; };
+        while (!lost)
+            w.step();
+        const before = loadChange(w.env(source))!;
+        assert.equal(before.walked, undefined);
+        // Hold the fence after progress learns the lost final walk page.
+        before.fenceAfter = w.now + 10000n;
+        saveChange(w.env(source), before);
+        w.step();
+        const row = loadChange(w.env(source))!;
+        assert(row.walked !== undefined);
+        assert.equal(row.step, 'copying');
+        w.config.stallAfterMs = 100n;
+        w.config.giveUpAfterMs = 200n;
+        w.now = row.walked! + 100n;
+        const status = decodeShardStatus(w.deliver('driver/main', source, 'status', new Uint8Array()).body);
+        assert.equal(status.change?.stalled, true);
+        w.now += 100n;
+        w.actors.get(source)!.alarm = w.now;
+        w.step();
+        w.finish();
+        assert.equal(w.directory.map.entries.length, 1);
+        assert.equal(decodeShardStatus(w.deliver('driver/main', source, 'status', new Uint8Array()).body).outcomes[0][2], 'cancelled');
+    }
+    finally {
+        w.close();
+    }
+});
+test('store page byte/row bounds, oversize singleton, cursor end and CAS/expiry/seal', () => {
+    const w = new World(100, 0);
+    try {
+        const env = w.env('kv/m.0');
+        for (let i = 0; i < 6; i++)
+            w.put(toBytes('p' + i), new Uint8Array(i === 1 ? 200 : 20));
+        let cursor: [
+            bigint,
+            Uint8Array
+        ] | undefined, total = 0, pages = 0;
+        for (;;) {
+            const [rows, more] = KvStore.rowsAfter(env, 0n, undefined, cursor, 2, 50);
+            assert(rows.length > 0 && rows.length <= 2);
+            total += rows.length;
+            pages++;
+            const size = rows.reduce((n, r) => n + r.key.length + r.data.length - 20, 0);
+            assert(size <= 50 || rows.length === 1);
+            cursor = [rows.at(-1)!.point, rows.at(-1)!.key];
+            if (!more)
+                break;
+        }
+        assert.equal(total, 6);
+        assert(pages >= 3);
+        assert.deepEqual(KvStore.rowsAfter(env, 0n, undefined, cursor, 2, 50), [[], false]);
+        const key = toBytes('ttl');
+        keyRequest(env, key, { kind: 'put', value: toBytes('x'), options: { ttlMs: 5n } });
+        w.now += 5n;
+        assert.equal(keyRequest(env, key, { kind: 'get' }).status, 404);
+        assert.equal(keyRequest(env, key, { kind: 'put', value: toBytes('y'), options: { expect: 'absent' } }).status, 200);
+        assert.throws(() => keyRequest(env, key, { kind: 'put', value: toBytes('z'), options: { expect: { version: 1n } } }));
+        const [ranges, keys] = decodeListing(listRequest(env, toBytes('p'), undefined, 100).body);
+        assert.equal(keys.length, 6);
+        assert.equal(ranges.length, 1);
+    }
+    finally {
+        w.close();
+    }
+});
+test('a delta key leaves only on the answer naming its page', () => {
+    const w = new World(111, 16);
+    try {
+        const source = w.start(split);
+        while (loadChange(w.env(source))?.cursor[0] !== 2)
+            w.step();
+        const moving = [...w.known.values()].filter(e => point(e.key) >= HALF).slice(0, 3);
+        assert.equal(moving.length, 3);
+        for (const e of moving)
+            w.put(e.key, toBytes('changed'));
+        const env = w.env(source), call = env.call;
+        env.call = (to, op, body) => {
+            const reply = call(to, op, body);
+            if (op === 'page' && reply.status === 200) {
+                const p = decodeProgress(reply.body);
+                p.lastId = new Uint8Array([99]);
+                return { ...reply, body: encodeProgress(p) };
+            }
+            return reply;
+        };
+        onAlarmWith(env, w.config);
+        assert.equal(w.env(source).query('SELECT count(*) FROM wasmkeep_shard_delta')[0][0], 3n);
+        w.step();
+        assert((w.env(source).query('SELECT count(*) FROM wasmkeep_shard_delta')[0][0] as bigint) < 3n);
+        w.finish();
+    }
+    finally {
+        w.close();
+    }
+});
+test('a grant and a copied value never outrun the source flush', () => {
+    const w = new World(123, 16);
+    try {
+        const source = w.start(split);
+        w.uploading = true;
+        w.step();
+        assert.equal(w.calls.get('begin') ?? 0, 0);
+        w.uploading = false;
+        w.step();
+        const key = [...w.known.values()].find(e => point(e.key) >= HALF)!.key;
+        keyRequest(w.env(source), key, { kind: 'put', value: toBytes('unuploaded'), options: { durable: false } });
+        const pages = w.calls.get('page');
+        w.uploading = true;
+        w.step();
+        assert.equal(w.calls.get('page'), pages);
+        w.restart(source);
+        w.uploading = false;
+        w.finish();
+    }
+    finally {
+        w.close();
+    }
+});
+test('keeper remembers busy and old requests; late pages cannot recreate an ended change', () => {
+    const w = new World();
+    try {
+        const source = w.start(split), request = loadChange(w.env(source))!.request;
+        w.step();
+        const begin = encodeAsk(split, new Writer().bytes(request)).finish();
+        const original = w.deliver(source, KEEPER, 'begin', begin);
+        assert.equal(original.status, 200);
+        const other = encodeAsk(split, new Writer().bytes(u64s(1n))).finish();
+        assert.equal(w.deliver('kv/m.2', KEEPER, 'begin', other).status, 409);
+        let page: Uint8Array | undefined;
+        w.script = (_f, _t, op, body) => { if (op === 'page')
+            page = body; return 'deliver'; };
+        while (w.step()) { /* let the last page arrive */ }
+        w.finish();
+        assert.equal(w.deliver(source, KEEPER, 'begin', begin).status, 200);
+        assert.equal(w.deliver('kv/m.2', KEEPER, 'begin', other).status, 409);
+        assert.equal(w.deliver(source, 'kv/m.1', 'page', page!).status, 409);
+        assert.equal(w.deliver('driver/main', KEEPER, 'begin', begin).status, 403);
+        assert.equal(loadChange(w.env('kv/m.1')), undefined);
+    }
+    finally {
+        w.close();
+    }
+});

@@ -588,8 +588,67 @@ the check, the change) and supplies a `Store`: the rows of a range
 after a cursor, applying a page, deleting a range. The key-value store
 is the `Store` shipped.
 
-**TypeScript** has the same client, admin and store, from the same
-vectors.
+**TypeScript** uses the same wire format and shared vectors. Deploy the
+mapped store as an internal `kv` class, alongside a `directory` class:
+
+```ts
+// kv.ts: shards and the keeper share this class.
+import { kv } from "@wasmkeep/sdk";
+export default kv.defineMapped();
+```
+
+```ts
+// directory.ts
+import { directory } from "@wasmkeep/sdk";
+export default directory.define();
+```
+
+In a caller's event (never at module initialization):
+
+```ts
+import { kv, shard } from "@wasmkeep/sdk";
+
+const admin = new shard.Admin("kv", "users");
+admin.setup(8); // repeat if ShardError.kind is "not-built"
+const users = kv.Client.onMap("kv", "users")
+  .route({ kind: "shape", count: 8 });
+const version = users.put("user:42", "Ada");
+const entry = users.get("user:42");
+users.compareAndSet("user:42", version, "Ada L.");
+
+// Behind the application's administration access rule:
+const op = admin.split(0n, 1n << 59n);
+const status = admin.status();
+admin.cancel(); // accepted only before the source has seen the seal
+// Once the change has ended, merge an entry into its left neighbour:
+// admin.merge(entryLo, "left");
+```
+
+The default route is `{ kind: "directory" }`. For a retained map use
+`.route({ kind: "snapshot", map: admin.entries() })`; a refusal refreshes
+that snapshot. `.retryFor(10000)` bounds the wait for ownership refusals.
+Only those refusals are retried: a failed write call can already have
+applied. Listings contact up to 16 shards at once and accept only ranges
+that cover the whole map exactly once; they are not a snapshot across
+shards.
+
+Mapped KV versions, expiry timestamps, range bounds and operation numbers
+are `bigint`, preserving Rust's exact `u64` values. Keys and values accept
+strings (UTF-8) or `Uint8Array`; returned values are `Uint8Array`.
+`MapPutOptions` supports `expect`, `ttlMs` and `durable`, and errors throw
+`KvError` (including `kind: "closed"`) or `ShardError` for admin calls.
+The fixed-count `new kv.Client("kv", 8)` API retains its number versions.
+
+Use `kv.defineMapped({ allow, config })` for a caller access rule and
+change settings, or delegate to `kv.mapped`. A custom row store implements
+`shard.Store` and uses `shard.node`, `shard.serveWith` and `shard.onAlarm`.
+The alarm's returned time must be combined with the application's own
+alarm uses. The supplied KV class already combines copying and expiry.
+
+The implemented Rust and TypeScript APIs include setup, split, merge,
+status and cancel. The restore-time `check` and `repair` described above
+are not implemented in either SDK; restoring a map still requires the
+[restore precautions](../deploy/backup-and-restore.md#a-sharded-key-value-store-not-supported-yet).
 
 Requests use the path prefix `wasmkeep-shard/v1/`, framed with the
 SDK's `wire` module. Both ends are built from one SDK version, as for

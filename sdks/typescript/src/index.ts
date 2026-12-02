@@ -39,6 +39,7 @@ import type { ActorRequest, ActorResponse } from "./request";
 /** A database kept by one actor (`db.define({ migrations })`,
  * `new db.Client("db/main")`); see ./db.ts. */
 export * as db from "./db";
+export * as shard from "./shard";
 export * as directory from "./directory";
 export * as aggregate from "./aggregate";
 export * as broadcast from "./broadcast";

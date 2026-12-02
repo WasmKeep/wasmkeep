@@ -21,6 +21,9 @@
  */
 
 import { call } from "./call";
+import { MapClient } from "./kv-map-client";
+export { MapClient, type MapEntry, type MapExpect, type MapPutOptions } from "./kv-map-client";
+export { defineMapped, mapped, KvStore, MAX_MAPPED_VALUE, type MappedOptions, type KeyOp } from "./kv-mapped";
 import {
   type Entry,
   type Expect,
@@ -62,6 +65,7 @@ export interface PutOptions {
 
 /** Why a KV operation failed, as `kind`:
  *
+ * - `closed`: a mapped range stayed refused for the retry interval;
  * - `conflict`: a conditional write found another version (or a key where
  *   it expected none);
  * - `key-too-long`: the key is longer than `MAX_KEY_LEN` bytes;
@@ -71,7 +75,7 @@ export interface PutOptions {
  *   write;
  * - `refused`: the shard answered with an unexpected `status`. */
 export class KvError extends Error {
-  readonly kind: "conflict" | "key-too-long" | "storage" | "call" | "refused";
+  readonly kind: "closed" | "conflict" | "key-too-long" | "storage" | "call" | "refused";
   /** The shard's status, for `refused`. */
   readonly status?: number;
   /** The detail: the call's error, or the shard's answer. */
@@ -79,7 +83,9 @@ export class KvError extends Error {
 
   constructor(kind: KvError["kind"], detail = "", status?: number) {
     super(
-      kind === "conflict"
+      kind === "closed"
+        ? "closed: the key range stayed unavailable"
+        : kind === "conflict"
         ? "conflict: the key changed"
         : kind === "key-too-long"
           ? `key longer than ${MAX_KEY_LEN} bytes`
@@ -113,6 +119,8 @@ const CACHE = new ReadCache(4096);
 
 /** Reaches the shards of one class. Cheap to create; keep one per class. */
 export class Client {
+  /** Reshardable map; deploy kv.defineMapped() and a directory class. */
+  static onMap(cls: string, map: string): MapClient { return new MapClient(cls, map); }
   readonly class: string;
   readonly shards: number;
   private cacheMs = 0;

@@ -41,6 +41,7 @@ const BLOBS = "wasmkeep:actor/blobs@0.2.0";
 for (const engine of ["quickjs", "starlingmonkey"]) {
   for (const [fixture, world] of [
     ["plain-actor.js", "actor"],
+    ["mapped-shard.ts", "actor"],
     ["plain-front.js", "front"],
   ]) {
     test(`${fixture} on ${engine} imports no blobs`, () => {
