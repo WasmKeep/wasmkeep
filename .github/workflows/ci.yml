@@ -133,6 +133,31 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - run: cargo fmt --all --check
 
+  script-tests:
+    # Every scripts/test_*.py, as `scripts/check.sh --full` runs them: a new
+    # test is picked up without editing this file. Seconds, no toolchain.
+    name: script tests
+    needs: draft
+    if: ${{ !cancelled() && (github.event.pull_request.draft != true || needs.draft.outputs.now != 'true') }}
+    timeout-minutes: 10
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+      - name: Run every scripts/test_*.py
+        run: |
+          failed=()
+          for test in scripts/test_*.py; do
+            echo "::group::$test"
+            python3 -I "$test" || failed+=("$test")
+            echo "::endgroup::"
+          done
+          if [ "${#failed[@]}" -gt 0 ]; then
+            printf '::error::%s failed\n' "${failed[@]}"
+            exit 1
+          fi
+
   benchmark-publication:
     name: benchmark publication paths
     needs: draft
@@ -143,22 +168,15 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
-      - run: python3 -I scripts/test_check_benchmark_paths.py
-      - run: python3 -I scripts/test_bench_ab.py
-      - run: python3 -I scripts/test_ci_changes.py
       - name: CHANGELOG.md has a section for the workspace version
         run: |
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
           [ -n "$(./scripts/release-notes.sh "$version")" ] \
             || { echo "::error::CHANGELOG.md has no section for $version"; exit 1; }
       - name: Every SDK manifest carries the workspace version
-        run: |
-          python3 -I scripts/test_check_versions.py
-          python3 -I scripts/check-versions.py
+        run: python3 -I scripts/check-versions.py
       - name: The toolchain image pins the tools this workflow installs
-        run: |
-          python3 -I scripts/test_check_toolchain.py
-          python3 -I scripts/check-toolchain.py
+        run: python3 -I scripts/check-toolchain.py
       - name: Check every introduced commit
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
@@ -272,7 +290,7 @@ jobs:
         run: npm ci
       - uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
         with:
-          tool: cargo-nextest
+          tool: cargo-nextest@0.9.151
       # Nightly and dispatched runs (the only ones this job has) run all of
       # the cluster suite's TLS copy; the `pr` profile (.config/nextest.toml)
       # is for a pull request run by hand.
@@ -299,7 +317,7 @@ jobs:
         run: npm ci
       - uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
         with:
-          tool: cargo-nextest
+          tool: cargo-nextest@0.9.151
       # Nightly and dispatched runs (the only ones this job has) run all of
       # the cluster suite's TLS copy; the `pr` profile (.config/nextest.toml)
       # is for a pull request run by hand.
@@ -332,7 +350,7 @@ jobs:
         run: npm ci
       - uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
         with:
-          tool: cargo-nextest
+          tool: cargo-nextest@0.9.151
       - run: cargo nextest run --workspace --locked --no-tests=pass --profile macos
 
   msrv:
@@ -416,46 +434,32 @@ jobs:
   s3:
     # MinIO no longer publishes container images, so this runs against
     # moto's S3 server, which enforces If-None-Match / If-Match like S3.
+    # scripts/s3-suites.sh is the one list of what runs against it (the
+    # same as `scripts/check.sh --s3`): it starts moto itself.
     name: leases on an S3 API (moto)
-    timeout-minutes: 25
+    timeout-minutes: 45
     needs: changes
     if: ${{ !cancelled() && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && needs.changes.result != 'skipped' && (needs.changes.result != 'success' || needs.changes.outputs.code != 'false') }}
     runs-on: ubuntu-latest
-    env:
-      AWS_ACCESS_KEY_ID: test
-      AWS_SECRET_ACCESS_KEY: test
-      AWS_REGION: us-east-1
-      AWS_ENDPOINT: http://127.0.0.1:5055
-      AWS_ALLOW_HTTP: "true"
-      WASMKEEP_TEST_S3_BUCKET: wasmkeep-test
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
+          # The restore drill builds the blob-actor and test-actor guests,
+          # each a Cargo workspace of its own.
+          workspaces: |
+            .
+            crates/wasmkeep-server/tests/guests/test-actor
+            crates/wasmkeep-server/tests/guests/blob-actor
       - uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
         with:
-          tool: cargo-nextest
-      - name: start the S3 server
+          tool: cargo-nextest@0.9.151
+      - name: install the S3 server
         run: |
           pip install --require-hashes --only-binary=:all: -r scripts/requirements/moto.txt
-          moto_server -p 5055 > moto.log 2>&1 &
-          for _ in $(seq 1 30); do
-            curl -sf -o /dev/null http://127.0.0.1:5055/moto-api/ && break
-            sleep 1
-          done
-          curl -sf -X PUT -H "Content-Length: 0" http://127.0.0.1:5055/wasmkeep-test
-      - run: cargo nextest run -p wasmkeep-cluster --test s3 --locked
-      - name: failover (kill the owner, production lease timings)
-        run: cargo nextest run -p wasmkeep-cli --test failover --locked --no-capture
-      - name: two nodes over the cluster listener (mutual TLS)
-        run: cargo nextest run -p wasmkeep-cli --test cluster_tls --locked
-      - name: cluster status against S3
-        run: cargo nextest run -p wasmkeep-cli --test cluster_status --locked
-      - name: deploy configuration against S3
-        run: cargo nextest run -p wasmkeep-cli --test deploy_config --locked
-      - name: cluster diagnose against S3 (bucket conformance)
-        run: cargo nextest run -p wasmkeep-cli --test cluster_diagnose --locked
+      - name: S3 suites and the backup-restore drill
+        run: ./scripts/s3-suites.sh
 
   ltx:
     name: LTX conformance (Go reference)
@@ -474,7 +478,7 @@ jobs:
           cache-dependency-path: conformance/ltx/go.sum
       - uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
         with:
-          tool: cargo-nextest
+          tool: cargo-nextest@0.9.151
       - name: we decode files the reference wrote, and write ours
         run: cargo nextest run -p wasmkeep-storage --test ltx_conformance --locked
       - name: the reference verifies the files we wrote
@@ -539,7 +543,7 @@ jobs:
             .github/workflows/ci.yml
       - uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
         with:
-          tool: cargo-nextest,wasm-tools@1.263.0,wit-bindgen-cli@0.63.0
+          tool: cargo-nextest@0.9.151,wasm-tools@1.263.0,wit-bindgen-cli@0.63.0
       - name: toolchains (C, Zig, Python)
         run: |
           sudo apt-get update -qq
@@ -679,8 +683,9 @@ jobs:
           path: target/book
 
   examples:
-    # One job for every Rust example, each its own Cargo workspace. An
-    # example that fails does not stop the others; the job fails at the end.
+    # One job for every Rust example, each its own Cargo workspace
+    # (scripts/languages.sh holds the list). An example that fails does not
+    # stop the others; the job fails at the end.
     name: examples
     timeout-minutes: 25
     needs: changes
@@ -713,55 +718,7 @@ jobs:
         with:
           tool: wasm-tools@1.263.0
       - name: Format, lint, build and validate each example
-        run: |
-          # Directory, WIT world ("-": a plain wasi:http component), then
-          # the component's file name when it is not the directory's.
-          examples='
-            hello             -
-            counter           actor
-            rate-limiter      actor
-            chat-room         actor
-            watch/monitor     actor  watch_monitor
-            watch/hub         actor  watch_hub
-            agent             actor
-            jobs/kv           actor  jobs_kv
-            jobs/queue        actor  jobs_queue
-            jobs/app          actor  jobs_app
-            workflows/orders  actor  workflows_orders
-            workflows/ledger  actor  workflows_ledger
-            workflows/app     actor  workflows_app
-            db/database       actor  db_database
-            db/app            actor  db_app
-            todo-front/todos  actor  todo_todos
-            todo-front/front  front  todo_front
-          '
-          # One && chain: `set -e` is off inside a function called on the
-          # left of `||`, so a failed command would not stop it otherwise.
-          check() {
-            local dir=$1 world=$2 wasm=target/wasm32-wasip2/release/${3:-${1//-/_}}.wasm
-            cd "$GITHUB_WORKSPACE/examples/$dir" &&
-              cargo fmt --check &&
-              cargo clippy --release --target wasm32-wasip2 --locked -- -D warnings &&
-              cargo build --release --target wasm32-wasip2 --locked &&
-              wasm-tools validate "$wasm" &&
-              wasm-tools component wit "$wasm" &&
-              if [ "$world" != - ]; then
-                wasm-tools component targets "$GITHUB_WORKSPACE/crates/wasmkeep-wit/wit" \
-                  --world "$world" "$wasm"
-              fi
-          }
-          failed=()
-          while read -r dir world wasm; do
-            [ -n "$dir" ] || continue
-            echo "::group::examples/$dir"
-            check "$dir" "$world" "$wasm" || failed+=("$dir")
-            echo "::endgroup::"
-          done <<<"$examples"
-          if [ "${#failed[@]}" -gt 0 ]; then
-            printf '::error::examples/%s failed\n' "${failed[@]}"
-            exit 1
-          fi
-          echo "every example passed"
+        run: ./scripts/languages.sh --rust-examples
       # The Rust SDK as a registry would receive it, and a consumer built
       # against the unpacked package. Nothing is published.
       - name: the Rust SDK packaged, then examples/counter against the unpacked crate

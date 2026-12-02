@@ -5,8 +5,8 @@
 # for CHECK_DEEP_SEEDS seeds (20,000 by default), one at a time, in release
 # mode at low priority (about half an hour at 20,000 on an 8-core desktop:
 # about 11 s of tests at 200 seeds), logging to target/deep/.
-# WASMKEEP_TEST_THREADS=N caps the threads of every nextest run here
-# (--test-threads N), for a loaded or small machine; unset, nextest picks.
+# WASMKEEP_TEST_THREADS=N caps the threads of every nextest run here, the
+# S3 suites and the languages included (--test-threads N), for a loaded or small machine; unset, nextest picks.
 # Whatever a run does not cover is listed at the end under "not run", so a
 # green run says what it skipped.
 # The guest SDKs' own unit tests (TypeScript, Python, Go, C) run when their files change (or with --full),
@@ -30,6 +30,8 @@ if [ -n "${WASMKEEP_TEST_THREADS:-}" ]; then
     *[!0-9]*|0*) echo 'WASMKEEP_TEST_THREADS must be a positive integer' >&2; exit 2 ;;
   esac
   threads=(--test-threads "$WASMKEEP_TEST_THREADS")
+  # The child runners (the S3 suites, the languages) read the same cap.
+  export WASMKEEP_TEST_THREADS
 fi
 not_run=()
 skip() { echo "skipped: $*"; not_run+=("$*"); }
