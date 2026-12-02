@@ -1,9 +1,23 @@
 //! Canonical framing: header, one-byte operation, 16-byte store id, then
 //! big-endian integers and length-prefixed strings/opaque segment bytes.
 //! Requests and replies have separate tags; no trailing bytes are accepted.
-use super::{Append, Error, Position, STORE_BYTES, StoreId, actor_valid};
+use super::{
+    ACTOR_BYTES, Append, Error, Position, StoreId, TENURE_BYTES, TENURE_ENTRIES, actor_valid,
+};
 
 const HEADER: &[u8] = b"wasmkeep-witness 1\n";
+/// The longest actor name.
+const ACTOR_NAME: usize = 512;
+/// One append's framing beside its bytes: the name's length and the name,
+/// the generation, two positions and the bytes' length.
+const ENTRY_FRAME: usize = 2 + ACTOR_NAME + 8 + 16 + 16 + 4;
+/// The largest body of a call: an append of the largest segment a store
+/// takes ([`ACTOR_BYTES`]). A `landed` or a `seal` is smaller.
+pub const REQUEST_BYTES: usize = HEADER.len() + 1 + 16 + ENTRY_FRAME + ACTOR_BYTES;
+/// The largest answer: a seal's tail, which holds at most what the store
+/// holds of one tenure ([`TENURE_BYTES`] in [`TENURE_ENTRIES`] segments).
+pub const ANSWER_BYTES: usize =
+    HEADER.len() + 1 + 16 + 4 + TENURE_BYTES + TENURE_ENTRIES * ENTRY_FRAME;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Message {
@@ -154,10 +168,13 @@ impl Message {
 }
 
 fn validate_tail(entries: &[Append]) -> Result<(), Error> {
+    if entries.len() > TENURE_ENTRIES {
+        return Err(Error::Invalid);
+    }
     let mut total = 0usize;
     for a in entries {
         total = total.checked_add(a.bytes.len()).ok_or(Error::Invalid)?;
-        if !a.valid() || total > STORE_BYTES {
+        if !a.valid() || total > TENURE_BYTES {
             return Err(Error::Invalid);
         }
     }
@@ -192,7 +209,7 @@ fn put_actor(out: &mut Vec<u8>, actor: &str) -> Result<(), Error> {
     Ok(())
 }
 fn put_append(out: &mut Vec<u8>, a: &Append) -> Result<(), Error> {
-    if !a.valid() || a.bytes.len() > STORE_BYTES {
+    if !a.valid() || a.bytes.len() > ACTOR_BYTES {
         return Err(Error::Invalid);
     }
     put_actor(out, &a.actor)?;
@@ -242,7 +259,7 @@ impl<'a> Reader<'a> {
         let segment = self.position()?;
         let parent = self.position()?;
         let len = self.u32()? as usize;
-        if len > STORE_BYTES {
+        if len > ACTOR_BYTES {
             return Err(Error::Invalid);
         }
         let a = Append {

@@ -19,8 +19,14 @@
 //!   error, ends the level for the tenure: every later write waits for the
 //!   bucket. "No room" keeps the level: that write waits, the next asks
 //!   again.
-//! - When the bucket holds a segment, the witness is told (`landed`), and
-//!   once the backlog is empty the hold is marked drained: its release then
+//! - When the bucket holds a segment the witness held, the witness is told
+//!   (`landed`) in the background, never at a write's expense (after the
+//!   level ended too, so that it drops what it held). One that reached the
+//!   bucket without the
+//!   witness ("no room", a segment larger than the backlog's bound, which
+//!   is never sent, a reset or a first snapshot) leaves the witness's head
+//!   behind: its landing is owed, and told before the next append.
+//! - Once the backlog is empty the hold is marked drained: its release then
 //!   names neither the witness nor a tail (rule 5). A hold that ends with a
 //!   backlog releases its witness as a tail at its own generation.
 //! - A failed upload stops the uploads for good: replication has failed,
@@ -238,7 +244,10 @@ impl Peer {
         };
         // Subscribed before anything can change: no landing is missed.
         let mut changes = self.shared.changed.subscribe();
-        let ended = {
+        // A segment the witness could never hold within the level is not
+        // sent: it waits for the bucket, as after "no room".
+        let fits = bytes.len() <= wire::ACTOR_BYTES;
+        let (ended, owed) = {
             let mut queue = self.shared.queue();
             if let Some(reason) = queue.stopped() {
                 return Err(ReplicaError::Bucket(reason.to_owned()));
@@ -256,17 +265,41 @@ impl Peer {
                     _permit: permit,
                 },
             );
-            queue.level_ended()
+            let ended = queue.level_ended();
+            let owed = if ended || !fits {
+                None
+            } else {
+                queue.take_owed()
+            };
+            (ended, owed)
         };
         self.shared.bump();
         let (reply, elapsed) = if ended {
             (WitnessReply::Pending, Duration::ZERO)
+        } else if !fits {
+            (WitnessReply::NoRoom, Duration::ZERO)
         } else {
             let asked = tokio::time::Instant::now();
-            let answer = tokio::time::timeout(
-                ANSWER_WAIT,
-                self.level.calls.append(self.level.witness, append),
-            )
+            let answer = tokio::time::timeout(ANSWER_WAIT, async {
+                // A segment that reached the bucket without the witness
+                // first: its head must be this append's parent.
+                if let Some(at) = owed {
+                    self.level
+                        .calls
+                        .landed(
+                            self.level.witness,
+                            self.actor.clone(),
+                            segment.id.generation,
+                            wire::Position {
+                                generation: segment.id.generation,
+                                txid: at,
+                            },
+                        )
+                        .await
+                        .map_err(|e| format!("telling it a segment landed: {e}"))?;
+                }
+                self.level.calls.append(self.level.witness, append).await
+            })
             .await;
             let reply = match answer {
                 Ok(Ok(Answer::Held)) => WitnessReply::Held,
@@ -376,15 +409,18 @@ async fn upload(
             Err(e) => Err(e.to_string()),
             Ok(()) => {
                 let mut queue = shared.queue();
+                // Told of a segment the witness held, in the background
+                // (after the level ended too: it holds the bytes until
+                // told); one it did not hold is owed before the next append.
                 match target.lease.landed(&mut queue, txid) {
-                    Some(Ok(landed)) => Ok(landed.acknowledged),
+                    Some(Ok(landed)) => Ok(landed.held),
                     Some(Err(_)) => Err(ReplicaError::Late.to_string()),
                     None => Err(format!("segment {txid} landed out of order")),
                 }
             }
         };
-        let at_landing = match outcome {
-            Ok(at_landing) => at_landing,
+        let tell = match outcome {
+            Ok(tell) => tell,
             Err(reason) => {
                 tracing::warn!(prefix = %crate::logging::text(&target.prefix), txid, %reason, "an upload of the backlog failed: replication stops, the witness keeps the backlog");
                 shared.queue().stop(reason);
@@ -392,32 +428,26 @@ async fn upload(
                 return;
             }
         };
-        // Best effort: a witness that misses it keeps the bytes until the
-        // next one, or until the store drops a tenure the bucket covers.
+        shared.bump();
+        if !tell {
+            continue;
+        }
+        // Best effort, in the background: a witness that misses it keeps
+        // the bytes until the next one, or until a takeover seals them.
         let told = level.calls.landed(
             level.witness,
             actor.clone(),
             generation,
             wire::Position { generation, txid },
         );
-        let told = async move {
+        tokio::spawn(async move {
             if let Ok(Err(e)) | Err(e) = tokio::time::timeout(ANSWER_WAIT, told)
                 .await
                 .map_err(|_| "no answer".to_owned())
             {
                 tracing::debug!(error = %crate::logging::text(&e), "telling the witness a segment landed failed");
             }
-        };
-        if at_landing {
-            // A segment the witness did not hold ("no room"): told before
-            // its write returns, so the next append follows the witness's
-            // head instead of leaving a gap it refuses.
-            told.await;
-            shared.bump();
-        } else {
-            shared.bump();
-            tokio::spawn(told);
-        }
+        });
     }
 }
 
@@ -452,13 +482,20 @@ impl Replica {
         self.store = store;
     }
 
-    /// After a write the bucket acknowledged: with the level, the hold is
-    /// drained if its backlog is empty; without it (a tenure whose record
-    /// names a witness it never started on), it is drained, since nothing
-    /// of it is on the witness (rule 5).
-    pub(crate) fn bucket_acknowledged(&self) {
+    /// After a write the bucket acknowledged alone, at `at` (a reset, a
+    /// first snapshot): with the level, the witness is owed that landing
+    /// before the next append, and the hold is drained if its backlog is
+    /// empty; without it (a tenure whose record names a witness it never
+    /// started on), it is drained, since nothing of it is on the witness
+    /// (rule 5).
+    pub(crate) fn bucket_acknowledged(&self, at: Option<SegmentId>) {
         match &self.peer {
-            Some(peer) => peer.drained_if_empty(&self.lease),
+            Some(peer) => {
+                if let Some(at) = at.filter(|a| a.generation == self.generation) {
+                    peer.shared.queue().bypassed(at.txid);
+                }
+                peer.drained_if_empty(&self.lease);
+            }
             None => self.lease.drained_strict(),
         }
     }

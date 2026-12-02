@@ -337,3 +337,111 @@ async fn an_acquisition_with_the_switch_names_the_witness_and_releases_clean() {
         assert!(!released.carries());
     }
 }
+
+/// A tenure that names its witness and whose restore fails before anything
+/// is acknowledged there: its release names neither field (the hold starts
+/// drained), so no taker waits for a witness that holds nothing. Before,
+/// the release kept the witness as a tail (here, in an app whose records
+/// cannot carry one, it stayed pending and the record kept naming this
+/// node).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hold_whose_restore_failed_releases_no_witness() {
+    let f = fixture_with(true).await;
+    // A first tenure, released: the actor has a record and a history.
+    f.mailboxes
+        .submit(&f.address, |s: &mut ActorState| {
+            Box::pin(async move {
+                s.ensure_owner().await.unwrap();
+                let db = s
+                    .residency
+                    .retain(s.storage.open(s.address.class(), s.address.name()).unwrap());
+                s.db = Some(s.start_replication(db).await.unwrap());
+            })
+        })
+        .await
+        .unwrap();
+    f.hibernate().await;
+    let released = |f: &Fixture| {
+        let f = (f.store.clone(), f.cluster.owner_key(&f.address));
+        async move {
+            let started = std::time::Instant::now();
+            loop {
+                let body = f.0.get(&object_store::path::Path::from(f.1.clone())).await;
+                let r = OwnerRecord::decode(&body.unwrap().bytes().await.unwrap()).unwrap();
+                if r.holder.is_none() {
+                    return r;
+                }
+                assert!(
+                    started.elapsed() < Duration::from_secs(5),
+                    "the release never landed: {r:?}"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+    };
+    let first = released(&f).await;
+    // A segment whose parent is missing: the next restore fails.
+    let key = format!(
+        "{}/wal/0000000000000009-{:016x}-{:016x}.ltx",
+        f.cluster.history_key(&f.address),
+        first.generation,
+        first.generation
+    );
+    f.store
+        .put(
+            &object_store::path::Path::from(key),
+            b"not a segment".to_vec().into(),
+        )
+        .await
+        .unwrap();
+    let acquired = f
+        .mailboxes
+        .submit(&f.address, |s: &mut ActorState| {
+            Box::pin(async move { s.ensure_owner().await })
+        })
+        .await
+        .unwrap();
+    assert!(
+        matches!(&acquired, Err(OwnershipError::Broken(_))),
+        "the restore fails: {acquired:?}"
+    );
+    let second = released(&f).await;
+    assert_eq!(second.generation, first.generation + 1);
+    assert!(!second.carries());
+}
+
+/// ADR 0046, a parked hold woken by its own process: the hold the wake
+/// takes as drained (so its acquisition names a witness again instead of
+/// carrying one as a tail) is one that names a witness and ended with
+/// nothing acknowledged there that the bucket lacks; one parked after an
+/// acknowledgement on its witness is not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_parked_hold_wakes_drained_only_with_an_empty_backlog() {
+    for acknowledged_on_witness in [false, true] {
+        let f = fixture().await;
+        let hold = LeaseHold::acquire(&f.cluster, &f.address).await.unwrap();
+        let generation = hold.generation().unwrap();
+        let view = hold.view();
+        assert!(view.name_witness(level().witness));
+        view.verify(rh::Position::Empty).unwrap();
+        if acknowledged_on_witness {
+            let mut queue = wasmkeep_cluster::backlog::Queue::new();
+            let at = rh::Position::Known {
+                generation,
+                txid: 1,
+                checksum: 7,
+            };
+            queue.push(1, at, 8, 0, ());
+            assert_eq!(
+                view.answered(&mut queue, 1, wire::WitnessReply::Held, Duration::ZERO, 0),
+                wire::Decision::PeerHeld
+            );
+        }
+        hold.park(&f.address);
+        assert_eq!(
+            f.cluster.parked_drained_of(&f.address),
+            (!acknowledged_on_witness).then_some(generation),
+            "acknowledged on the witness: {acknowledged_on_witness}"
+        );
+    }
+}

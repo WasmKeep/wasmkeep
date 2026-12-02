@@ -26,6 +26,8 @@ use crate::hold_cell::Late;
 use crate::lease::{Bucket, BucketError};
 use crate::node_lease::OwnerRecord;
 use crate::recorded_head::{NodeName, RecordedHead, StoreId as RecordStore, Tail, Witness};
+use crate::replication::{Listing, Segment, SegmentId, plan_restore};
+use crate::witness::codec::Message;
 use crate::witness::{Append, Position, StoreId};
 
 /// The witness of a tenure of the actor at `key` (its encoded address, as
@@ -104,11 +106,73 @@ impl std::fmt::Display for Silence {
     }
 }
 
+/// The head of the chain a restore of `listing` selects
+/// ([`plan_restore`]): `Position::default()` for an empty history.
+///
+/// # Errors
+/// The listing is not one restorable history.
+pub fn listed_head(listing: &Listing) -> Result<Position, String> {
+    let head = plan_restore(listing).map_err(|e| e.to_string())?.head();
+    Ok(Position {
+        generation: head.generation,
+        txid: head.txid,
+    })
+}
+
+/// What a store's answer to a seal means for a takeover, the store named
+/// `store` (the second amendment, the store id): its tail; "behind" for a
+/// refusal by that store (it refuses a head behind what it knows landed,
+/// and answers every refusal alike, so one that keeps refusing is waited
+/// for); anything from another store id is no answer.
+///
+/// # Errors
+/// The answer counts as none.
+pub fn sealed(answer: Message, store: StoreId) -> Result<Sealed, Silence> {
+    sealed_inner(answer, store, Fault::None)
+}
+
+/// [`sealed`] with a deliberate fault (simulation builds only).
+///
+/// # Errors
+/// As [`sealed`].
+#[cfg(madsim)]
+pub fn sealed_with(answer: Message, store: StoreId, fault: Fault) -> Result<Sealed, Silence> {
+    sealed_inner(answer, store, fault)
+}
+
+fn sealed_inner(answer: Message, store: StoreId, fault: Fault) -> Result<Sealed, Silence> {
+    let _ = fault;
+    match answer {
+        Message::Tail { store: s, entries } if s == store => Ok(Sealed::Tail(entries)),
+        #[cfg(madsim)]
+        Message::Failed { store: s } if s == store && fault == Fault::FailedAsEmpty => {
+            Ok(Sealed::Tail(Vec::new()))
+        }
+        Message::Failed { store: s } if s == store => Ok(Sealed::Behind),
+        other => match answered_by(&other) {
+            Some(s) if s != store => Err(Silence::OtherStore),
+            _ => Err(Silence::Failed(format!("{other:?}"))),
+        },
+    }
+}
+
+/// The store an answer names.
+pub fn answered_by(message: &Message) -> Option<StoreId> {
+    match message {
+        Message::Held { store }
+        | Message::NoRoom { store }
+        | Message::LandedOk { store }
+        | Message::Tail { store, .. }
+        | Message::Failed { store } => Some(*store),
+        _ => None,
+    }
+}
+
 /// What a resolution needs from its caller: the bucket and the store.
 pub trait TailCalls {
-    /// The head of the chain a restore would select now, from a fresh
-    /// listing of the actor's history (`Position::default()` for none).
-    fn head(&mut self) -> impl Future<Output = Result<Position, String>> + Send;
+    /// A fresh listing of the actor's history: the chain a restore would
+    /// select now is planned from it ([`listed_head`]).
+    fn listing(&mut self) -> impl Future<Output = Result<Listing, String>> + Send;
     /// Asks `tail`'s store to seal its generation at `head`.
     fn seal(
         &mut self,
@@ -195,6 +259,8 @@ pub enum Fault {
     CoveredAtItsGeneration,
     /// The store is told the tail landed before it is uploaded.
     LandedFirst,
+    /// A refusal by the named store is read as an empty tail.
+    FailedAsEmpty,
 }
 
 #[cfg(not(madsim))]
@@ -243,7 +309,8 @@ async fn resolve_inner<C: TailCalls + Send>(
 ) -> Result<Resolved, Unresolved> {
     let mut tries = 0;
     let (head, entries) = loop {
-        let head = calls.head().await.map_err(Unresolved::Bucket)?;
+        let listing = calls.listing().await.map_err(Unresolved::Bucket)?;
+        let head = listed_head(&listing).map_err(Unresolved::Bucket)?;
         #[cfg(madsim)]
         let covers = covered(tail, head)
             || (fault == Fault::CoveredAtItsGeneration && head.generation == tail.generation);
@@ -254,16 +321,19 @@ async fn resolve_inner<C: TailCalls + Send>(
             return Ok(Resolved::Covered { head });
         }
         match calls.seal(tail, head).await.map_err(Unresolved::Silent)? {
-            Sealed::Tail(entries) => break (head, entries),
-            Sealed::Behind => {
-                tries += 1;
-                if tries >= LISTINGS {
-                    return Err(Unresolved::Behind);
-                }
-            }
+            Sealed::Tail(entries) => match chain(tail, actor, &listing, head, &entries) {
+                Ok(()) => break (head, entries),
+                // Its base is not in this listing: one behind the bucket.
+                Err(Chain::Unlisted) => {}
+                Err(Chain::Broken(why)) => return Err(Unresolved::NotAChain(why)),
+            },
+            Sealed::Behind => {}
+        }
+        tries += 1;
+        if tries >= LISTINGS {
+            return Err(Unresolved::Behind);
         }
     };
-    chain(tail, actor, head, &entries).map_err(Unresolved::NotAChain)?;
     let top = entries.last().map_or(head, |a| a.segment);
     let mut landed = false;
     #[cfg(madsim)]
@@ -285,11 +355,73 @@ async fn resolve_inner<C: TailCalls + Send>(
     })
 }
 
+/// Why what a store returned is not uploaded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Chain {
+    /// Not one chain of the tail's generation on the listed history.
+    Broken(String),
+    /// Its base is not on a chain of this listing: list again.
+    Unlisted,
+}
+
 /// Whether `entries`, as a store returned them for `tail` sealed at
-/// `head`, are one chain on `head`: the actor's, of the tail's generation,
-/// each the child of the one before, the first the child of `head`.
-fn chain(tail: &Tail, actor: &str, head: Position, entries: &[Append]) -> Result<(), String> {
-    let mut parent = head;
+/// `head` (the head of `listing`), are one chain on that history: the
+/// actor's, of the tail's generation, each the child of the one before,
+/// the first the child of `head`, or, for a head of an earlier generation
+/// (an earlier owner's late segment landed on the tenure's base), of a
+/// base the restore selects once they are uploaded: a restore of `listing`
+/// with them added ends at the last of them.
+fn chain(
+    tail: &Tail,
+    actor: &str,
+    listing: &Listing,
+    head: Position,
+    entries: &[Append],
+) -> Result<(), Chain> {
+    let Some(first) = entries.first() else {
+        return Ok(());
+    };
+    let base = if first.parent != head && head.generation < tail.generation {
+        first.parent
+    } else {
+        head
+    };
+    linked(tail, actor, base, entries).map_err(Chain::Broken)?;
+    if base == head {
+        return Ok(());
+    }
+    let mut with = listing.clone();
+    with.segments.extend(entries.iter().map(|a| Segment {
+        id: SegmentId {
+            generation: a.segment.generation,
+            txid: a.segment.txid,
+        },
+        parent_generation: a.parent.generation,
+    }));
+    let top = entries.last().map_or(head, |a| a.segment);
+    match plan_restore(&with) {
+        Ok(plan)
+            if plan.head()
+                == (SegmentId {
+                    generation: top.generation,
+                    txid: top.txid,
+                }) =>
+        {
+            Ok(())
+        }
+        Ok(plan) => Err(Chain::Broken(format!(
+            "a restore with it would end at {:?}, not {top:?}",
+            plan.head()
+        ))),
+        Err(crate::replication::PlanError::Missing { .. }) => Err(Chain::Unlisted),
+        Err(e) => Err(Chain::Broken(e.to_string())),
+    }
+}
+
+/// Whether `entries` are the actor's, of the tail's generation, each the
+/// child of the one before, the first the child of `base`.
+fn linked(tail: &Tail, actor: &str, base: Position, entries: &[Append]) -> Result<(), String> {
+    let mut parent = base;
     for a in entries {
         if a.actor != actor
             || a.generation != tail.generation
@@ -498,24 +630,59 @@ mod tests {
     fn a_tail_is_one_chain_on_the_head() {
         let head = p(3, 7);
         let ok = [append(1, head), append(2, p(4, 1))];
-        assert_eq!(chain(&tail(4), "counter/a", head, &ok), Ok(()));
-        assert!(chain(&tail(4), "counter/a", p(3, 6), &ok).is_err());
+        let l = l(head);
+        assert_eq!(chain(&tail(4), "counter/a", &l, head, &ok), Ok(()));
+        assert!(chain(&tail(4), "counter/a", &l, p(4, 6), &ok).is_err());
         let gap = [append(1, head), append(3, p(4, 2))];
-        assert!(chain(&tail(4), "counter/a", head, &gap).is_err());
-        assert!(chain(&tail(5), "counter/a", head, &ok).is_err());
-        assert!(chain(&tail(4), "counter/b", head, &ok).is_err());
-        assert_eq!(chain(&tail(4), "counter/a", head, &[]), Ok(()));
+        assert!(chain(&tail(4), "counter/a", &l, head, &gap).is_err());
+        assert!(chain(&tail(5), "counter/a", &l, head, &ok).is_err());
+        assert!(chain(&tail(4), "counter/b", &l, head, &ok).is_err());
+        assert_eq!(chain(&tail(4), "counter/a", &l, head, &[]), Ok(()));
+    }
+
+    /// A listing whose restore ends at `at`: one snapshot there.
+    fn l(at: Position) -> Listing {
+        Listing {
+            segments: vec![],
+            snapshots: (at != Position::default())
+                .then_some(SegmentId {
+                    generation: at.generation,
+                    txid: at.txid,
+                })
+                .into_iter()
+                .collect(),
+        }
+    }
+
+    /// A listing of one chain of segments, `(generation, txid)` each the
+    /// child of the one before, from the empty database.
+    fn segments(chain: &[(u64, u64)]) -> Listing {
+        let mut parent = 0;
+        Listing {
+            segments: chain
+                .iter()
+                .map(|&(generation, txid)| {
+                    let s = Segment {
+                        id: SegmentId { generation, txid },
+                        parent_generation: parent,
+                    };
+                    parent = generation;
+                    s
+                })
+                .collect(),
+            snapshots: vec![],
+        }
     }
 
     /// Calls answered from fixed values, recording their order.
     struct Script {
-        head: Vec<Position>,
+        head: Vec<Listing>,
         seal: Vec<Result<Sealed, Silence>>,
         fail_upload: Option<usize>,
         log: Vec<String>,
     }
     impl TailCalls for Script {
-        async fn head(&mut self) -> Result<Position, String> {
+        async fn listing(&mut self) -> Result<Listing, String> {
             self.log.push("head".into());
             Ok(self.head.remove(0))
         }
@@ -545,7 +712,7 @@ mod tests {
     fn a_resolution_seals_uploads_in_order_tells_and_marks_last() {
         let head = p(3, 7);
         let mut s = Script {
-            head: vec![p(3, 6), head],
+            head: vec![l(p(3, 6)), l(head)],
             seal: vec![
                 Ok(Sealed::Behind),
                 Ok(Sealed::Tail(vec![append(1, head), append(2, p(4, 1))])),
@@ -578,7 +745,7 @@ mod tests {
     #[test]
     fn a_covered_tail_asks_nobody_and_failures_keep_it() {
         let mut s = Script {
-            head: vec![p(5, 1)],
+            head: vec![l(p(5, 1))],
             seal: vec![],
             fail_upload: None,
             log: vec![],
@@ -594,7 +761,7 @@ mod tests {
         let cases: Vec<(Script, Unresolved)> = vec![
             (
                 Script {
-                    head: vec![head],
+                    head: vec![l(head)],
                     seal: vec![Err(Silence::OtherStore)],
                     fail_upload: None,
                     log: vec![],
@@ -603,7 +770,7 @@ mod tests {
             ),
             (
                 Script {
-                    head: vec![head; 3],
+                    head: vec![l(head), l(head), l(head)],
                     seal: vec![Ok(Sealed::Behind), Ok(Sealed::Behind), Ok(Sealed::Behind)],
                     fail_upload: None,
                     log: vec![],
@@ -612,7 +779,7 @@ mod tests {
             ),
             (
                 Script {
-                    head: vec![head],
+                    head: vec![l(head)],
                     seal: vec![Ok(Sealed::Tail(vec![append(1, head), append(2, p(4, 1))]))],
                     fail_upload: Some(2),
                     log: vec![],
@@ -632,7 +799,7 @@ mod tests {
             );
         }
         let mut s = Script {
-            head: vec![head],
+            head: vec![l(head)],
             seal: vec![Ok(Sealed::Tail(vec![]))],
             fail_upload: None,
             log: vec![],
@@ -641,6 +808,118 @@ mod tests {
             block(resolve(&tail(4), "counter/a", &mut s, || Err(Late))),
             Err(Unresolved::Late)
         );
+    }
+
+    /// An earlier owner's late segment landed on the position the tenure was
+    /// restored from: the head is of an earlier generation, and what the
+    /// store returns builds on the base below it. Uploaded once the base is
+    /// on a listed chain; a listing without the base is listed again.
+    #[test]
+    fn a_tail_on_a_base_below_a_late_segment_of_an_earlier_generation() {
+        let tail = tail(2);
+        let entries = |actor: &str| {
+            vec![
+                Append {
+                    actor: actor.into(),
+                    generation: 2,
+                    segment: p(2, 9),
+                    parent: p(1, 8),
+                    bytes: vec![9],
+                },
+                Append {
+                    actor: actor.into(),
+                    generation: 2,
+                    segment: p(2, 10),
+                    parent: p(2, 9),
+                    bytes: vec![10],
+                },
+            ]
+        };
+        let full: Vec<(u64, u64)> = (1..=9).map(|t| (1, t)).collect();
+        let mut s = Script {
+            // First a listing that holds only a snapshot at the late
+            // segment: the base is not on it.
+            head: vec![l(p(1, 9)), segments(&full)],
+            seal: vec![
+                Ok(Sealed::Tail(entries("counter/a"))),
+                Ok(Sealed::Tail(entries("counter/a"))),
+            ],
+            fail_upload: None,
+            log: vec![],
+        };
+        let out = block(resolve(&tail, "counter/a", &mut s, || Ok(())));
+        assert_eq!(
+            out,
+            Ok(Resolved::Uploaded {
+                count: 2,
+                top: p(2, 10),
+                landed: true
+            })
+        );
+        assert_eq!(
+            s.log,
+            [
+                "head",
+                "seal 1:9",
+                "head",
+                "seal 1:9",
+                "upload 9",
+                "upload 10",
+                "landed 10"
+            ]
+        );
+        // A base the listed chain does not hold below a head of the tail's
+        // own generation is no chain.
+        let own = segments(&[(1, 1), (2, 2)]);
+        assert!(matches!(
+            chain(&tail, "counter/a", &own, p(2, 2), &entries("counter/a")),
+            Err(Chain::Broken(_))
+        ));
+        // Another actor's segments are no chain either.
+        let full = segments(&full);
+        assert!(matches!(
+            chain(&tail, "counter/a", &full, p(1, 9), &entries("counter/b")),
+            Err(Chain::Broken(_))
+        ));
+        assert_eq!(
+            chain(&tail, "counter/a", &full, p(1, 9), &entries("counter/a")),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn a_seal_answer_from_the_named_store_only() {
+        let store = StoreId([7; 16]);
+        let other = StoreId([8; 16]);
+        assert_eq!(
+            sealed(
+                Message::Tail {
+                    store,
+                    entries: vec![]
+                },
+                store
+            ),
+            Ok(Sealed::Tail(vec![]))
+        );
+        assert_eq!(sealed(Message::Failed { store }, store), Ok(Sealed::Behind));
+        assert_eq!(
+            sealed(Message::Failed { store: other }, store),
+            Err(Silence::OtherStore)
+        );
+        assert_eq!(
+            sealed(
+                Message::Tail {
+                    store: other,
+                    entries: vec![]
+                },
+                store
+            ),
+            Err(Silence::OtherStore)
+        );
+        assert!(matches!(
+            sealed(Message::Held { store }, store),
+            Err(Silence::Failed(_))
+        ));
     }
 
     /// A bucket of one record, for [`accept_loss`].

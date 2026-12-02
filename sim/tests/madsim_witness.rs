@@ -835,6 +835,14 @@ fn owners(mem: &Mem, node: &str, instance: &str, fault: OwnersFault) -> Owners<M
     o
 }
 
+/// `o`, the gate (open throughout here) just read again, as a node reads
+/// it before a write that must carry a pointer when its last read is older
+/// than [`wasmkeep_cluster::node_lease::WITNESS_FORMAT_TTL_MS`].
+fn fresh(o: &Owners<Mem, SimClock>) -> &Owners<Mem, SimClock> {
+    o.set_witness_format(true);
+    o
+}
+
 /// The witness of a tenure `owner` acquires: the real choice over the
 /// nodes that announce `witness` (here `w`, with store [`ID`], and the
 /// owner itself).
@@ -927,7 +935,7 @@ fn owners_simulate(seed: u64, fault: OwnersFault) -> OwnersOutcome {
                 false,
             );
             assert_eq!(decision, Decision::PeerHeld);
-            hold_cell::acknowledge(&cell, || true, None).unwrap();
+            hold_cell::acknowledge_on_witness(&cell, || true, None).unwrap();
             world.acknowledged.insert(n, append(n).bytes);
         }
         for n in 1..=uploaded {
@@ -977,7 +985,7 @@ fn owners_simulate(seed: u64, fault: OwnersFault) -> OwnersOutcome {
                     world.serve();
                 }
                 let held = hold_cell::end(&cell).unwrap();
-                assert_eq!(t.release(&held).await, Released::Released);
+                assert_eq!(fresh(&t).release(&held).await, Released::Released);
                 world.check_record();
                 assert!(
                     !mem.record().unwrap().carries() || fault != OwnersFault::None,
@@ -992,7 +1000,7 @@ fn owners_simulate(seed: u64, fault: OwnersFault) -> OwnersOutcome {
                 land_late(&mut world, &mut rng);
                 // Written later (ADR 0020: no release while invalid).
                 sleep(Duration::from_millis(rng.below(20))).await;
-                assert_eq!(a.release(&ended).await, Released::Released);
+                assert_eq!(fresh(&a).release(&ended).await, Released::Released);
                 world.check_record();
                 let released = mem.record().unwrap();
                 assert_eq!(released.holder, None);
@@ -1097,19 +1105,25 @@ enum PeerCase {
     SameProcess,
     /// An upload fails after its write was acknowledged on the witness.
     FailedUploadAfterAck,
+    /// A reset mid-tenure: on an empty backlog, its segment goes to the
+    /// bucket alone; the witness is owed its landing before the next
+    /// append, and the level goes on.
+    Reset,
 }
-const PEER_CASES: [PeerCase; 5] = [
+const PEER_CASES: [PeerCase; 6] = [
     PeerCase::CleanRelease,
     PeerCase::Park,
     PeerCase::Failed,
     PeerCase::SameProcess,
     PeerCase::FailedUploadAfterAck,
+    PeerCase::Reset,
 ];
 
 const COMPLETE_WITH_BACKLOG: &str =
     "a release named neither the witness nor a tail with acknowledged writes above the bucket";
 const FROZE_LESS: &str = "a release froze less than was acknowledged";
 const SERVED_SHORT: &str = "verified hold served without acknowledged tail";
+const GAP: &str = "the witness refused an append it was owed a landing for";
 
 #[derive(Debug, Default)]
 struct PeerOutcome {
@@ -1125,6 +1139,8 @@ struct PeerOutcome {
     clean_releases: usize,
     tails_released: usize,
     resolved: usize,
+    resets: usize,
+    owed_told: usize,
 }
 
 fn known(txid: u64) -> rh::Position {
@@ -1184,7 +1200,7 @@ fn peer_simulate(seed: u64, fault: Fault) -> PeerOutcome {
         // Where the bucket stops answering (the hold then ends with what
         // is left), and the upload that fails.
         let stall_at = match case {
-            PeerCase::CleanRelease | PeerCase::FailedUploadAfterAck => u64::MAX,
+            PeerCase::CleanRelease | PeerCase::FailedUploadAfterAck | PeerCase::Reset => u64::MAX,
             PeerCase::Park if rng.chance(50) => u64::MAX,
             _ => rng.below(count + 1),
         };
@@ -1220,15 +1236,19 @@ fn peer_simulate(seed: u64, fault: Fault) -> PeerOutcome {
                     if l.acknowledged {
                         out.acknowledged_at_landing += 1;
                     }
+                    // A segment it held is told when it can be (after the
+                    // level ended too); one it did not hold is owed before
+                    // the next append.
+                    if l.held && world.mem.rng.lock().unwrap().chance(70) {
+                        let _ = world.store.landed(ID, ACTOR, 1, position(txid));
+                    }
                 }
                 Some(Err(_)) => queue.stop("landed after the lease ran out"),
                 None => panic!("landed out of order"),
             }
-            // The witness is told; it may hold nothing of a tenure it
-            // answered no room for.
-            let _ = world.store.landed(ID, ACTOR, 1, position(txid));
             true
         };
+        let reset_at = (case == PeerCase::Reset).then(|| 1 + rng.below(count));
 
         'writes: for n in 1..=count {
             sleep(Duration::from_millis(rng.below(800))).await;
@@ -1238,9 +1258,44 @@ fn peer_simulate(seed: u64, fault: Fault) -> PeerOutcome {
             if lapse_at == Some(n) {
                 valid.set(false);
             }
+            if reset_at == Some(n) {
+                // A reset: the backlog flushed first, then its segment to
+                // the bucket alone, acknowledged there.
+                while upload(
+                    &mut world,
+                    &mut queue,
+                    &mut out,
+                    &mut fail_next_upload,
+                    &mut uploaded,
+                    valid.get(),
+                ) {}
+                if !queue.is_empty() || queue.stopped().is_some() {
+                    break;
+                }
+                assert!(world.upload(&append(n)), "uploads are in order");
+                uploaded += 1;
+                if hold_cell::acknowledge(&cell, || valid.get(), Some(known(n))).is_err() {
+                    out.invalid += 1;
+                    break;
+                }
+                queue.bypassed(n);
+                queue.drained_if_empty(&cell);
+                world.acknowledged.insert(n, append(n).bytes);
+                last_acknowledged = n;
+                out.resets += 1;
+                continue;
+            }
             let now = SimClock.now_ms();
             queue.push(n, known(n), weight, now, ());
             let ended = queue.level_ended();
+            // What the witness is owed goes first.
+            let told = match queue.take_owed().filter(|_| !ended) {
+                Some(t) => {
+                    out.owed_told += 1;
+                    world.store.landed(ID, ACTOR, 1, position(t)).is_ok()
+                }
+                None => true,
+            };
             let (reply, elapsed) = if ended {
                 (cw::WitnessReply::Pending, Duration::ZERO)
             } else {
@@ -1254,6 +1309,7 @@ fn peer_simulate(seed: u64, fault: Fault) -> PeerOutcome {
                         (cw::WitnessReply::Pending, Duration::from_millis(1_001))
                     }
                     1 => (cw::WitnessReply::Failed, Duration::from_millis(3)),
+                    _ if !told => (cw::WitnessReply::Failed, Duration::from_millis(3)),
                     _ => {
                         let ms = Duration::from_millis(rng.below(50));
                         match world.store.append(ID, append(n)) {
@@ -1261,6 +1317,10 @@ fn peer_simulate(seed: u64, fault: Fault) -> PeerOutcome {
                             Ok(Answer::NoRoom) => {
                                 out.no_room += 1;
                                 (cw::WitnessReply::NoRoom, ms)
+                            }
+                            Err(Error::Gap) => {
+                                out.violation.get_or_insert(GAP);
+                                (cw::WitnessReply::Failed, ms)
                             }
                             Err(_) => (cw::WitnessReply::Failed, ms),
                         }
@@ -1382,7 +1442,7 @@ fn peer_simulate(seed: u64, fault: Fault) -> PeerOutcome {
                     // No release while invalid (ADR 0020): written later.
                     sleep(Duration::from_millis(rng.below(50))).await;
                 }
-                assert_eq!(a.release(&ended).await, Released::Released);
+                assert_eq!(fresh(&a).release(&ended).await, Released::Released);
                 check(&world, &mut out);
                 let released = mem.record().unwrap();
                 if released.carries() {
@@ -1431,8 +1491,11 @@ fn every_end_of_a_hold_with_a_witness_keeps_what_was_acknowledged() {
         total.clean_releases += out.clean_releases;
         total.tails_released += out.tails_released;
         total.resolved += out.resolved;
+        total.resets += out.resets;
+        total.owed_told += out.owed_told;
     }
     assert_eq!(cases.len(), PEER_CASES.len());
+    assert!(total.resets > 0 && total.owed_told > 0, "{total:?}");
     assert!(total.acknowledged_on_witness > 0);
     assert!(total.acknowledged_at_landing > 0);
     assert!(total.above_bucket_at_end > 0);
@@ -1469,13 +1532,22 @@ fn a_head_advanced_at_landing_only_is_caught() {
     peer_caught(Fault::HeadAtLanding, FROZE_LESS);
 }
 
+/// The witness never told, before the next append, of a segment that
+/// reached the bucket without it (after "no room", or a reset): it refuses
+/// the append, and the level ends.
+#[test]
+fn an_owed_landing_never_told_is_caught() {
+    peer_caught(Fault::OwedDropped, GAP);
+}
+
 // ---------------------------------------------------------------------
 // The takeover: the real choice, resolution and acceptance of a loss.
 // ---------------------------------------------------------------------
 
 use std::sync::atomic::{AtomicBool, Ordering};
+use wasmkeep_cluster::replication::{self as rp, Listing, plan_restore};
 use wasmkeep_cluster::takeover::{
-    self, Fault as TakeoverFault, Loss, Resolved, Sealed, Silence, TailCalls, Unresolved,
+    self, Fault as TakeoverFault, Loss, Resolved, TailCalls, Unresolved,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -1503,8 +1575,32 @@ enum TakeCase {
     /// same process: drained, it names a witness again and carries no
     /// tail; with a backlog, rule 1.
     ParkedWake,
+    /// The owner of generation 1 lapsed with a segment in flight; the
+    /// owner of generation 2 restored below it, wrote on its witness and
+    /// was lost; the late segment lands, and the chain a restore selects
+    /// ends there. On some seeds a first taker seals and stops before the
+    /// late segment lands.
+    LateEarlierGeneration,
+    /// A taker resolves (the store told its tail landed), the store
+    /// restarts, and the taker stops before its restore.
+    RestartAfterLanded,
+    /// The owner writes segments of megabytes: the store holds what one
+    /// tenure may, answers "no room" past it (those writes go to the
+    /// bucket, and the store is told before the next append), and the
+    /// seal's answer stays readable.
+    LargeTenure,
+    /// The store is down; a taker waits and releases; the operator accepts
+    /// the loss while the next taker retries (the store back on some
+    /// seeds).
+    LossRacesRetry,
+    /// A hold names its witness and its restore fails before anything is
+    /// acknowledged there: its release names neither field.
+    ReleasedUnused,
+    /// The store's disk fails at the seal: it refuses (poisoned) until it
+    /// is reopened; the taker waits, and the next resolves.
+    PoisonedStore,
 }
-const TAKE_CASES: [TakeCase; 8] = [
+const TAKE_CASES: [TakeCase; 14] = [
     TakeCase::WitnessTakes,
     TakeCase::TwoTakers,
     TakeCase::LateUploads,
@@ -1513,7 +1609,56 @@ const TAKE_CASES: [TakeCase; 8] = [
     TakeCase::StopsMidUpload,
     TakeCase::CoveredBySuccessor,
     TakeCase::ParkedWake,
+    TakeCase::LateEarlierGeneration,
+    TakeCase::RestartAfterLanded,
+    TakeCase::LargeTenure,
+    TakeCase::LossRacesRetry,
+    TakeCase::ReleasedUnused,
+    TakeCase::PoisonedStore,
 ];
+
+/// A deliberately broken takeover, store or acquisition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mutant {
+    None,
+    /// A fault of the real resolution or of its reading of an answer.
+    Takeover(TakeoverFault),
+    /// The restore after a resolution takes its first listing, without
+    /// listing again until it reaches what the resolution saw.
+    NoReach,
+    /// The hold is marked resolved inside the resolution, before its
+    /// restore is verified.
+    ResolvedEarly,
+    /// The store's seal at a head of an earlier generation is always
+    /// "behind" (as before a late segment of an earlier generation was
+    /// handled).
+    EarlierHeadIsBehind,
+    /// The store holds a tenure without bound.
+    NoTenureCap,
+    /// A hold acquired naming a witness starts undrained.
+    NamedUndrained,
+}
+impl Mutant {
+    fn takeover(self) -> TakeoverFault {
+        match self {
+            Self::Takeover(f) => f,
+            _ => TakeoverFault::None,
+        }
+    }
+    fn store(self) -> Mutation {
+        match self {
+            Self::EarlierHeadIsBehind => Mutation::EarlierHeadIsBehind,
+            Self::NoTenureCap => Mutation::NoTenureCap,
+            _ => Mutation::None,
+        }
+    }
+    fn owners(self) -> OwnersFault {
+        match self {
+            Self::NamedUndrained => OwnersFault::NamedUndrained,
+            _ => OwnersFault::None,
+        }
+    }
+}
 
 #[derive(Debug, Default)]
 struct TakeOutcome {
@@ -1528,49 +1673,112 @@ struct TakeOutcome {
     losses_accepted: usize,
     drained_wakes: usize,
     complete_heads: usize,
+    lagged_listings: usize,
+    late_earlier: usize,
+    restarted_after_landed: usize,
+    no_room: usize,
+    raced_losses: usize,
+    unused_released: usize,
+    poisoned_waits: usize,
 }
 
-/// The bucket's actor history: every object, and the chain a restore
-/// selects from a listing of them (each the child of the one before, from
-/// the start, as far as the objects go).
+const POINTER_DROPPED: &str = "a record lost its pointer to acknowledged writes";
+const STUCK: &str = "a takeover cannot resolve a tail its store answers for";
+const ANSWER_TOO_LARGE: &str = "a seal's answer is larger than an answer is read";
+const UNUSED_POINTER: &str = "a hold that acknowledged nothing on its witness released a pointer";
+/// Listings a restore tries before it gives up (its hold then keeps its
+/// tail and releases).
+const RESTORE_LISTINGS: usize = 3;
+/// Takeovers tried, each after the last released, before an actor is
+/// judged stuck.
+const ATTEMPTS: usize = 8;
+
+fn now_ms() -> u64 {
+    SimClock.now_ms()
+}
+
+/// The bucket's actor history: every object, and when a listing first
+/// shows it. A takeover's uploads of a sealed tail may be listed late
+/// (each no earlier than the one before); the rest are listed at once.
 #[derive(Debug, Default)]
 struct History {
-    objects: BTreeMap<(u64, u64), (cw::Position, Vec<u8>)>,
-    chain: Vec<(u64, u64)>,
+    objects: BTreeMap<(u64, u64), (cw::Position, Vec<u8>, u64)>,
 }
 impl History {
-    fn head(&self) -> cw::Position {
-        let (generation, txid) = self.chain.last().copied().unwrap_or((0, 0));
-        cw::Position { generation, txid }
+    fn listing_at(&self, now: u64) -> Listing {
+        Listing {
+            segments: self
+                .objects
+                .iter()
+                .filter(|(_, (_, _, visible))| *visible <= now)
+                .map(|(&(generation, txid), (parent, _, _))| rp::Segment {
+                    id: rp::SegmentId { generation, txid },
+                    parent_generation: parent.generation,
+                })
+                .collect(),
+            snapshots: vec![],
+        }
+    }
+    /// The chain the real planner selects from `listing`, or none.
+    fn chain(listing: &Listing) -> Option<Vec<(u64, u64)>> {
+        plan_restore(listing)
+            .ok()
+            .map(|p| p.segments.iter().map(|s| (s.generation, s.txid)).collect())
+    }
+    /// Whether the chain a restore of everything uploaded selects holds
+    /// every one of `acknowledged`.
+    fn holds_all(&self, acknowledged: &BTreeSet<(u64, u64)>) -> bool {
+        let chain = Self::chain(&self.listing_at(u64::MAX)).unwrap_or_default();
+        acknowledged.iter().all(|k| chain.contains(k))
     }
     /// A create-only upload: the same bytes under a key already there are
-    /// ours. Then the chain follows the objects as far as they link.
-    fn upload(&mut self, segment: cw::Position, parent: cw::Position, bytes: &[u8]) {
+    /// ours.
+    fn upload(&mut self, segment: cw::Position, parent: cw::Position, bytes: &[u8], visible: u64) {
         let key = (segment.generation, segment.txid);
-        if let Some((_, found)) = self.objects.get(&key) {
+        if let Some((found_parent, found, _)) = self.objects.get(&key) {
             assert_eq!(found, bytes, "same bytes under the same key");
+            assert_eq!(found_parent, &parent);
         } else {
-            self.objects.insert(key, (parent, bytes.to_vec()));
+            self.objects.insert(key, (parent, bytes.to_vec(), visible));
         }
-        while let Some(next) = self
-            .objects
-            .iter()
-            .find(|(k, (p, _))| *p == self.head() && !self.chain.contains(k))
-            .map(|(k, _)| *k)
-        {
-            self.chain.push(next);
-        }
-    }
-    fn holds(&self, txid: u64) -> bool {
-        self.chain.contains(&(1, txid))
     }
 }
 
 struct TakeState {
     store: Store<MemoryDisk>,
+    disk: MemoryDisk,
     store_up: bool,
     history: History,
     rng: Rng,
+    /// How far behind a takeover's uploads a listing may be, in ms.
+    lag: u64,
+    last_visible: u64,
+    mutant: Mutant,
+}
+impl TakeState {
+    /// When a listing first shows a takeover's upload made now.
+    fn visible(&mut self) -> u64 {
+        let at = (now_ms() + self.rng.below(self.lag + 1)).max(self.last_visible);
+        self.last_visible = at;
+        at
+    }
+    /// An upload by an owner, listed at once.
+    fn upload(&mut self, a: &Append) {
+        let a = to_cw(a);
+        self.history.upload(a.segment, a.parent, &a.bytes, now_ms());
+    }
+    /// The store's node restarts: what its disk holds, reopened.
+    fn restart(&mut self) {
+        self.disk.crash();
+        let id = self.store.id();
+        self.store = open_store(self.disk.clone(), id, self.mutant);
+    }
+}
+
+fn open_store(disk: MemoryDisk, id: StoreId, mutant: Mutant) -> Store<MemoryDisk> {
+    let mut store = Store::open(disk, id, STORE_BYTES).unwrap();
+    store.mutate(mutant.store());
+    store
 }
 
 fn to_cw(a: &Append) -> cw::Append {
@@ -1596,9 +1804,24 @@ fn from_cw(p: cw::Position) -> Position {
     }
 }
 
+/// A segment of generation `generation` at `txid` on `parent`, `len`
+/// bytes (at least the position's own eight).
+fn seg(generation: u64, txid: u64, parent: Position, len: usize) -> Append {
+    let mut bytes = vec![generation as u8; len.max(9)];
+    bytes[1..9].copy_from_slice(&txid.to_be_bytes());
+    Append {
+        actor: ACTOR.into(),
+        generation,
+        segment: Position { generation, txid },
+        parent,
+        bytes,
+    }
+}
+
 /// One taker's view of the bucket and the store.
 struct Calls<'a> {
     state: &'a Mutex<TakeState>,
+    out: &'a Mutex<TakeOutcome>,
     /// Its hold may still act.
     valid: Arc<AtomicBool>,
     /// Uploads it makes before it stops (`None`: all).
@@ -1612,25 +1835,48 @@ impl Calls<'_> {
     }
 }
 impl TailCalls for Calls<'_> {
-    async fn head(&mut self) -> Result<cw::Position, String> {
+    async fn listing(&mut self) -> Result<Listing, String> {
         self.pause().await;
-        Ok(self.state.lock().unwrap().history.head())
+        Ok(self.state.lock().unwrap().history.listing_at(now_ms()))
     }
-    async fn seal(&mut self, tail: &rh::Tail, head: cw::Position) -> Result<Sealed, Silence> {
+    async fn seal(
+        &mut self,
+        tail: &rh::Tail,
+        head: cw::Position,
+    ) -> Result<takeover::Sealed, takeover::Silence> {
         self.pause().await;
         let mut s = self.state.lock().unwrap();
         if !s.store_up {
-            return Err(Silence::NoAnswer("down".into()));
+            return Err(takeover::Silence::NoAnswer("down".into()));
         }
-        match s
-            .store
-            .seal(StoreId(tail.store.0), ACTOR, tail.generation, from_cw(head))
-        {
-            Ok(entries) => Ok(Sealed::Tail(entries.iter().map(to_cw).collect())),
-            Err(Error::Gap) => Ok(Sealed::Behind),
-            Err(Error::WrongStore) => Err(Silence::OtherStore),
-            Err(e) => Err(Silence::Failed(format!("{e:?}"))),
+        // The store's answer, as its node sends it, and read as the
+        // takeover reads it.
+        let id = s.store.id();
+        let answer =
+            match s
+                .store
+                .seal(StoreId(tail.store.0), ACTOR, tail.generation, from_cw(head))
+            {
+                Ok(entries) => Message::Tail { store: id, entries },
+                Err(_) => Message::Failed { store: id },
+            };
+        let mutant = s.mutant;
+        drop(s);
+        // An answer the codec cannot frame is never sent (the node answers
+        // with an error), and one past the limit is never read.
+        let bytes = answer.encode().unwrap_or_default();
+        if bytes.is_empty() || bytes.len() > codec::ANSWER_BYTES {
+            self.out
+                .lock()
+                .unwrap()
+                .violation
+                .get_or_insert(ANSWER_TOO_LARGE);
+            return Err(takeover::Silence::NoAnswer(
+                "an answer too large to read".into(),
+            ));
         }
+        let answer = cw::codec::Message::decode(&bytes).unwrap();
+        takeover::sealed_with(answer, cw::StoreId(tail.store.0), mutant.takeover())
     }
     async fn upload(&mut self, a: &cw::Append) -> Result<(), String> {
         self.pause().await;
@@ -1640,50 +1886,51 @@ impl TailCalls for Calls<'_> {
         self.uploads += 1;
         // The PUT lands whatever the hold; the hold's validity is checked
         // after it, as `put_bounded` does.
-        self.state
-            .lock()
-            .unwrap()
-            .history
-            .upload(a.segment, a.parent, &a.bytes);
+        let mut s = self.state.lock().unwrap();
+        let visible = s.visible();
+        s.history.upload(a.segment, a.parent, &a.bytes, visible);
         if self.valid.load(Ordering::SeqCst) {
             Ok(())
         } else {
             Err("the hold lapsed".into())
         }
     }
-    async fn landed(&mut self, tail: &rh::Tail, at: cw::Position) -> Result<(), Silence> {
+    async fn landed(&mut self, tail: &rh::Tail, at: cw::Position) -> Result<(), takeover::Silence> {
         self.pause().await;
         let mut s = self.state.lock().unwrap();
         if !s.store_up {
-            return Err(Silence::NoAnswer("down".into()));
+            return Err(takeover::Silence::NoAnswer("down".into()));
         }
         s.store
             .landed(StoreId(tail.store.0), ACTOR, tail.generation, from_cw(at))
-            .map_err(|e| Silence::Failed(format!("{e:?}")))
+            .map_err(|e| takeover::Silence::Failed(format!("{e:?}")))
     }
 }
 
-/// A taker's hold resolves its tail with the real steps, and serves only
-/// once resolved, after listing what the resolution saw ([`takeover::reaches`]).
-#[allow(clippy::too_many_arguments)]
+/// A taker's hold resolves its tail with the real steps (checked, not
+/// marked: the node marks it resolved once its restore is verified), then
+/// restores from a new listing that must reach what the resolution saw
+/// ([`takeover::reaches`]); verified, it is marked resolved, and serves.
+/// A restore that never reaches it fails: the hold keeps its tail.
 async fn resolve_and_serve(
     state: &Mutex<TakeState>,
     cell: &Mutex<Option<Hold>>,
     valid: &Arc<AtomicBool>,
     stop_after: Option<usize>,
-    fault: TakeoverFault,
     out: &Mutex<TakeOutcome>,
-    acknowledged: &BTreeSet<u64>,
-    loss_accepted: bool,
+    acknowledged: &BTreeSet<(u64, u64)>,
+    loss_accepted: &AtomicBool,
 ) -> Result<(), Unresolved> {
     let peers = cell.lock().unwrap().as_ref().map(|h| h.head.peers);
     let Some(peers) = peers else {
         return Err(Unresolved::Late);
     };
+    let mutant = state.lock().unwrap().mutant;
     let mut reach = None;
     if let Some(tail) = peers.tail.filter(|_| !peers.tail_resolved) {
         let mut calls = Calls {
             state,
+            out,
             valid: Arc::clone(valid),
             stop_after,
             uploads: 0,
@@ -1693,8 +1940,14 @@ async fn resolve_and_serve(
             &tail,
             ACTOR,
             &mut calls,
-            || hold_cell::resolved(cell, || v.load(Ordering::SeqCst)),
-            fault,
+            || {
+                if mutant == Mutant::ResolvedEarly {
+                    hold_cell::resolved(cell, || v.load(Ordering::SeqCst))
+                } else {
+                    hold_cell::acknowledge(cell, || v.load(Ordering::SeqCst), None)
+                }
+            },
+            mutant.takeover(),
         )
         .await;
         match resolved {
@@ -1710,26 +1963,40 @@ async fn resolve_and_serve(
         }
     }
     // The restore lists after the uploads.
-    sleep(Duration::from_millis(1)).await;
-    let s = state.lock().unwrap();
-    if let Some(top) = reach {
-        assert!(
-            takeover::reaches(s.history.head(), top),
-            "the listing reaches what the resolution saw"
-        );
+    let mut restored = None;
+    for _ in 0..RESTORE_LISTINGS {
+        let ms = 1 + state.lock().unwrap().rng.below(3);
+        sleep(Duration::from_millis(ms)).await;
+        let listing = state.lock().unwrap().history.listing_at(now_ms());
+        let Some(chain) = History::chain(&listing) else {
+            continue;
+        };
+        let (generation, txid) = chain.last().copied().unwrap_or((0, 0));
+        let head = cw::Position { generation, txid };
+        if mutant == Mutant::NoReach || reach.is_none_or(|top| takeover::reaches(head, top)) {
+            restored = Some(chain);
+            break;
+        }
+        out.lock().unwrap().lagged_listings += 1;
     }
-    if !loss_accepted && acknowledged.iter().any(|n| !s.history.holds(*n)) {
+    let Some(chain) = restored else {
+        return Err(Unresolved::Behind);
+    };
+    let v = || valid.load(Ordering::SeqCst);
+    hold_cell::verify(cell, v, rh::Position::Empty).map_err(|_| Unresolved::Late)?;
+    hold_cell::resolved(cell, v).map_err(|_| Unresolved::Late)?;
+    if !loss_accepted.load(Ordering::SeqCst) && acknowledged.iter().any(|k| !chain.contains(k)) {
         out.lock().unwrap().violation.get_or_insert(SERVED_SHORT);
     }
     Ok(())
 }
 
-const POINTER_DROPPED: &str = "a record lost its pointer to acknowledged writes";
-const STUCK: &str = "a takeover cannot resolve a tail its store answers for";
-
 /// A taker's acquisition: rule 1 carries the tail, rule 4 names no witness.
 async fn take(o: &Owners<Mem, SimClock>) -> Hold {
-    let hold = o.acquire(KEY, || true, async || Ok(1)).await.unwrap();
+    let hold = fresh(o)
+        .acquire(KEY, || true, async || Ok(1))
+        .await
+        .unwrap();
     assert!(
         hold.head.peers.tail.is_some(),
         "rule 1: the tail is carried"
@@ -1738,30 +2005,152 @@ async fn take(o: &Owners<Mem, SimClock>) -> Hold {
     hold
 }
 
-fn take_simulate(seed: u64, fault: TakeoverFault) -> TakeOutcome {
+/// What one schedule shares.
+struct Take {
+    mem: Mem,
+    state: Arc<Mutex<TakeState>>,
+    out: Arc<Mutex<TakeOutcome>>,
+    acknowledged: BTreeSet<(u64, u64)>,
+    loss_accepted: Arc<AtomicBool>,
+}
+impl Take {
+    fn violation(&self, v: &'static str) {
+        self.out.lock().unwrap().violation.get_or_insert(v);
+    }
+    /// After every write of the record: while acknowledged writes are
+    /// missing from the bucket, it names the witness or keeps the tail.
+    fn check_record(&self) {
+        if self.loss_accepted.load(Ordering::SeqCst) {
+            return;
+        }
+        let holds = self
+            .state
+            .lock()
+            .unwrap()
+            .history
+            .holds_all(&self.acknowledged);
+        if !holds && !self.mem.record().is_some_and(|r| r.carries()) {
+            self.violation(POINTER_DROPPED);
+        }
+    }
+    /// The pause before the next takeover: as short as none, or past the
+    /// listings' lag.
+    async fn pause_after_wait(&self) {
+        let ms = {
+            let mut s = self.state.lock().unwrap();
+            let most = s.lag + 10;
+            s.rng.below(most)
+        };
+        sleep(Duration::from_millis(ms)).await;
+    }
+    /// Takeovers by `node`'s process `instance` until one serves: each
+    /// that cannot resolve or restore releases keeping its tail (rule 3),
+    /// and the next tries after the listings caught up. `Ok(generation)`
+    /// of the hold that served, which `release`s it; `Err` if none did.
+    async fn settle(
+        &self,
+        node: &str,
+        instance: &str,
+        release: bool,
+    ) -> Result<(u64, Owners<Mem, SimClock>, Mutex<Option<Hold>>), Unresolved> {
+        let t = owners(&self.mem, node, instance, OwnersFault::None);
+        let mut last = Unresolved::Late;
+        for _ in 0..ATTEMPTS {
+            let hold = match fresh(&t).acquire(KEY, || true, async || Ok(1)).await {
+                Ok(hold) => hold,
+                Err(_) => {
+                    // Another taker holds it, or its write raced ours.
+                    self.pause_after_wait().await;
+                    continue;
+                }
+            };
+            self.check_record();
+            assert_eq!(hold.head.peers.witness, None, "rule 4");
+            let generation = hold.generation;
+            let cell = Mutex::new(Some(hold));
+            let valid = Arc::new(AtomicBool::new(true));
+            match resolve_and_serve(
+                &self.state,
+                &cell,
+                &valid,
+                None,
+                &self.out,
+                &self.acknowledged,
+                &self.loss_accepted,
+            )
+            .await
+            {
+                Ok(()) => {
+                    if release {
+                        let held = hold_cell::end(&cell).unwrap();
+                        assert_eq!(fresh(&t).release(&held).await, Released::Released);
+                        self.check_record();
+                    }
+                    return Ok((generation, t, cell));
+                }
+                Err(e) => {
+                    self.out.lock().unwrap().waits += 1;
+                    let held = hold_cell::end(&cell).unwrap();
+                    assert_eq!(fresh(&t).release(&held).await, Released::Released);
+                    self.check_record();
+                    last = e;
+                    self.pause_after_wait().await;
+                }
+            }
+        }
+        Err(last)
+    }
+    /// [`Self::settle`], which must serve: a takeover that never resolves a
+    /// tail its store answers for is stuck (a violation for a mutant, a
+    /// failure of the real code).
+    async fn settled(&self, node: &str, instance: &str) -> bool {
+        match self.settle(node, instance, true).await {
+            Ok(_) => true,
+            Err(e) => {
+                let up = self.state.lock().unwrap().store_up;
+                if self.state.lock().unwrap().mutant == Mutant::None {
+                    assert!(!up, "stuck with the store up: {e:?}");
+                } else if up {
+                    self.violation(STUCK);
+                }
+                false
+            }
+        }
+    }
+}
+
+fn take_simulate(seed: u64, mutant: Mutant) -> TakeOutcome {
     Runtime::with_seed_and_config(seed, Default::default()).block_on(async move {
         START.with(|s| s.set(Some(madsim::time::Instant::now())));
         let case = TAKE_CASES[seed as usize % TAKE_CASES.len()];
         let mut rng = Rng::new(seed ^ 0x6046);
+        let lag = if rng.chance(75) { rng.below(80) } else { 0 };
         let mem = Mem::new(seed);
+        let disk = MemoryDisk::default();
         let state = Arc::new(Mutex::new(TakeState {
-            store: Store::open(MemoryDisk::default(), ID, STORE_BYTES).unwrap(),
+            store: open_store(disk.clone(), ID, mutant),
+            disk,
             store_up: true,
             history: History::default(),
             rng: Rng::new(seed ^ 0x7046),
+            lag,
+            last_visible: 0,
+            mutant,
         }));
-        let out = Arc::new(Mutex::new(TakeOutcome::default()));
-        let check_record = |mem: &Mem, acknowledged: &BTreeSet<u64>, state: &Mutex<TakeState>| {
-            let s = state.lock().unwrap();
-            if acknowledged.iter().any(|n| !s.history.holds(*n))
-                && !mem.record().is_some_and(|r| r.carries())
-            {
-                out.lock().unwrap().violation.get_or_insert(POINTER_DROPPED);
-            }
+        let mut x = Take {
+            mem: mem.clone(),
+            state: Arc::clone(&state),
+            out: Arc::new(Mutex::new(TakeOutcome::default())),
+            acknowledged: BTreeSet::new(),
+            loss_accepted: Arc::new(AtomicBool::new(false)),
         };
+        if case == TakeCase::LateEarlierGeneration {
+            late_earlier_generation(&mut x, &mut rng, mutant).await;
+            return std::mem::take(&mut *x.out.lock().unwrap());
+        }
 
         // The owner's tenure at generation 1, naming its witness.
-        let a = owners(&mem, "a", "i1", OwnersFault::None);
+        let a = owners(&mem, "a", "i1", mutant.owners());
         let hold = a
             .acquire_naming(
                 KEY,
@@ -1776,35 +2165,76 @@ fn take_simulate(seed: u64, fault: TakeoverFault) -> TakeOutcome {
             .await
             .unwrap();
         assert_eq!(hold.head.peers.witness, Some(witness_ref()));
+        if case == TakeCase::ReleasedUnused {
+            // Its restore failed: the hold ends and is released at once.
+            let ended = hold;
+            assert_eq!(fresh(&a).release(&ended).await, Released::Released);
+            if mem.record().unwrap().carries() {
+                x.violation(UNUSED_POINTER);
+            }
+            x.out.lock().unwrap().unused_released += 1;
+            return std::mem::take(&mut *x.out.lock().unwrap());
+        }
         let owner = Mutex::new(Some(hold));
-        let count = 2 + rng.below(8);
-        let mut acknowledged = BTreeSet::new();
+        let count = if case == TakeCase::LargeTenure {
+            5 + rng.below(2)
+        } else {
+            2 + rng.below(8)
+        };
+        let mut segs: BTreeMap<u64, Append> = BTreeMap::new();
+        // Segments already in the bucket (written strict after "no room").
+        let mut in_bucket = 0;
         for n in 1..=count {
             sleep(Duration::from_millis(1 + rng.below(3))).await;
-            let held = state.lock().unwrap().store.append(ID, append(n));
-            assert_eq!(held, Ok(Answer::Held));
-            hold_cell::acknowledge(&owner, || true, None).unwrap();
-            acknowledged.insert(n);
+            let len = if case == TakeCase::LargeTenure {
+                (3 << 20) + rng.below(1 << 20) as usize
+            } else {
+                8
+            };
+            let a = seg(1, n, position(n - 1), len);
+            segs.insert(n, a.clone());
+            let held = state.lock().unwrap().store.append(ID, a.clone());
+            match held {
+                Ok(Answer::Held) => {
+                    hold_cell::acknowledge_on_witness(&owner, || true, None).unwrap();
+                }
+                Ok(Answer::NoRoom) => {
+                    // Acknowledged at the bucket: what was held lands
+                    // first, in order, and the store is told (owed before
+                    // the next append).
+                    let mut s = state.lock().unwrap();
+                    for m in (in_bucket + 1)..=n {
+                        s.upload(&segs[&m]);
+                    }
+                    s.store.landed(ID, ACTOR, 1, position(n)).unwrap();
+                    in_bucket = n;
+                    x.out.lock().unwrap().no_room += 1;
+                }
+                other => panic!("append {n}: {other:?}"),
+            }
+            x.acknowledged.insert((1, n));
         }
         // The owner uploads some, in order; some more are in flight.
         let uploaded = if case == TakeCase::ParkedWake && rng.chance(60) {
             count
+        } else if case == TakeCase::LargeTenure {
+            in_bucket
         } else {
-            rng.below(count + 1)
+            in_bucket + rng.below(count - in_bucket + 1)
         };
-        for n in 1..=uploaded {
+        {
             let mut s = state.lock().unwrap();
-            let a = append(n);
-            s.history
-                .upload(to_cw(&a).segment, to_cw(&a).parent, &a.bytes);
-            s.store.landed(ID, ACTOR, 1, position(n)).unwrap();
+            for n in (in_bucket + 1)..=uploaded {
+                s.upload(&segs[&n]);
+                s.store.landed(ID, ACTOR, 1, position(n)).unwrap();
+            }
         }
         let late: Vec<u64> = ((uploaded + 1)..=count)
             .take(rng.below(count - uploaded + 1) as usize)
             .collect();
         {
-            let mut o = out.lock().unwrap();
-            o.acknowledged = acknowledged.len();
+            let mut o = x.out.lock().unwrap();
+            o.acknowledged = x.acknowledged.len();
             o.above_bucket = (count - uploaded) as usize;
         }
         if case == TakeCase::ParkedWake {
@@ -1831,37 +2261,38 @@ fn take_simulate(seed: u64, fault: TakeoverFault) -> TakeOutcome {
             assert_eq!(woken.head.peers.tail.is_none(), drained);
             assert_eq!(woken.head.peers.witness.is_some(), drained);
             if drained {
-                out.lock().unwrap().drained_wakes += 1;
+                x.out.lock().unwrap().drained_wakes += 1;
+            }
+            // A wake with a backlog: the writes still in flight land (in
+            // order, as the uploader sends them, one at a time); the same
+            // process resolves its own witness.
+            let landed = uploaded + rng.below(count - uploaded + 1);
+            for n in (uploaded + 1)..=landed {
+                state.lock().unwrap().upload(&segs[&n]);
             }
             let cell = Mutex::new(Some(woken));
             let valid = Arc::new(AtomicBool::new(true));
-            let late: Vec<u64> = ((uploaded + 1)..=count).collect();
-            // A wake with a backlog: the writes still in flight land
-            // whenever; the same process resolves its own witness.
-            for n in late {
-                if rng.chance(50) {
-                    let a = append(n);
-                    state.lock().unwrap().history.upload(
-                        to_cw(&a).segment,
-                        to_cw(&a).parent,
-                        &a.bytes,
-                    );
-                }
-            }
-            resolve_and_serve(
+            let served = resolve_and_serve(
                 &state,
                 &cell,
                 &valid,
                 None,
-                fault,
-                &out,
-                &acknowledged,
-                false,
+                &x.out,
+                &x.acknowledged,
+                &x.loss_accepted,
             )
-            .await
-            .unwrap();
-            check_record(&mem, &acknowledged, &state);
-            return std::mem::take(&mut *out.lock().unwrap());
+            .await;
+            if served.is_err() {
+                // Its restore was behind the listings: released keeping
+                // its tail, and woken again.
+                let held = hold_cell::end(&cell).unwrap();
+                assert_eq!(fresh(&a).release(&held).await, Released::Released);
+                x.check_record();
+                x.pause_after_wait().await;
+                x.settled("a", "i1").await;
+            }
+            x.check_record();
+            return std::mem::take(&mut *x.out.lock().unwrap());
         }
         // The owner stops: no release. Or, before a loss accepted on some
         // seeds, its hold ends verified with a backlog and its release is
@@ -1870,7 +2301,7 @@ fn take_simulate(seed: u64, fault: TakeoverFault) -> TakeOutcome {
         let complete_head = case == TakeCase::LossAccepted && rng.chance(50);
         if complete_head {
             hold_cell::verify(&owner, || true, rh::Position::Empty).unwrap();
-            hold_cell::acknowledge(
+            hold_cell::acknowledge_on_witness(
                 &owner,
                 || true,
                 Some(rh::Position::Known {
@@ -1881,14 +2312,14 @@ fn take_simulate(seed: u64, fault: TakeoverFault) -> TakeOutcome {
             )
             .unwrap();
             let ended = hold_cell::end(&owner).unwrap();
-            assert_eq!(a.release(&ended).await, Released::Released);
+            assert_eq!(fresh(&a).release(&ended).await, Released::Released);
             let released = mem.record().unwrap();
             assert!(released.tail().is_some());
             assert!(matches!(
                 released.recorded.unwrap().head,
                 rh::Position::Known { .. }
             ));
-            out.lock().unwrap().complete_heads += 1;
+            x.out.lock().unwrap().complete_heads += 1;
         } else {
             drop(hold_cell::end(&owner));
         }
@@ -1897,18 +2328,14 @@ fn take_simulate(seed: u64, fault: TakeoverFault) -> TakeOutcome {
         // before it (every other case, on some seeds).
         let mut landing = Some({
             let state = Arc::clone(&state);
-            let out = Arc::clone(&out);
+            let out = Arc::clone(&x.out);
             let spread = if case == TakeCase::LateUploads { 20 } else { 2 };
+            let late: Vec<Append> = late.iter().map(|n| segs[n].clone()).collect();
             madsim::task::spawn(async move {
-                for n in late {
+                for a in late {
                     let ms = state.lock().unwrap().rng.below(spread);
                     sleep(Duration::from_millis(ms)).await;
-                    let a = append(n);
-                    state.lock().unwrap().history.upload(
-                        to_cw(&a).segment,
-                        to_cw(&a).parent,
-                        &a.bytes,
-                    );
+                    state.lock().unwrap().upload(&a);
                     out.lock().unwrap().late_landed += 1;
                 }
             })
@@ -1920,278 +2347,299 @@ fn take_simulate(seed: u64, fault: TakeoverFault) -> TakeOutcome {
         }
 
         let taker = |node: &str, instance: &str| owners(&mem, node, instance, OwnersFault::None);
-        let mut loss_accepted = false;
-        // The final hold must resolve and serve; a broken variant that
-        // leaves it waiting on a store that answers is caught too.
-        let ok = |r: Result<(), Unresolved>| -> bool {
-            match r {
-                Ok(()) => true,
-                Err(e) if fault == TakeoverFault::None => panic!("{e:?}"),
-                Err(_) => {
-                    if state.lock().unwrap().store_up {
-                        out.lock().unwrap().violation.get_or_insert(STUCK);
-                    }
-                    false
-                }
+        match case {
+            TakeCase::ParkedWake | TakeCase::LateEarlierGeneration | TakeCase::ReleasedUnused => {
+                unreachable!("returned above")
             }
-        };
-        'run: {
-            match case {
-                TakeCase::ParkedWake => unreachable!("returned above"),
-                TakeCase::WitnessTakes | TakeCase::LateUploads => {
-                    let node = if case == TakeCase::WitnessTakes {
-                        "w"
-                    } else {
-                        "b"
-                    };
-                    let t = taker(node, "j1");
-                    let cell = Mutex::new(Some(take(&t).await));
-                    let valid = Arc::new(AtomicBool::new(true));
-                    if !ok(resolve_and_serve(
-                        &state,
-                        &cell,
-                        &valid,
-                        None,
-                        fault,
-                        &out,
-                        &acknowledged,
-                        false,
-                    )
-                    .await)
-                    {
-                        break 'run;
-                    }
-                    let held = hold_cell::end(&cell).unwrap();
-                    assert_eq!(t.release(&held).await, Released::Released);
+            TakeCase::WitnessTakes | TakeCase::LateUploads | TakeCase::LargeTenure => {
+                let node = if case == TakeCase::WitnessTakes {
+                    "w"
+                } else {
+                    "b"
+                };
+                if x.settled(node, "j1").await {
                     assert!(
-                        !mem.record().unwrap().carries(),
+                        mutant != Mutant::None || !mem.record().unwrap().carries(),
                         "a resolved hold releases neither"
                     );
                 }
-                TakeCase::TwoTakers => {
-                    let t1 = taker("b", "j1");
-                    let cell1 = Arc::new(Mutex::new(Some(take(&t1).await)));
-                    let valid1 = Arc::new(AtomicBool::new(true));
-                    let first = {
-                        let (state, cell1, valid1, out) = (
-                            Arc::clone(&state),
-                            Arc::clone(&cell1),
-                            Arc::clone(&valid1),
-                            Arc::clone(&out),
-                        );
-                        let acknowledged = acknowledged.clone();
-                        madsim::task::spawn(async move {
-                            resolve_and_serve(
-                                &state,
-                                &cell1,
-                                &valid1,
-                                None,
-                                fault,
-                                &out,
-                                &acknowledged,
-                                false,
-                            )
+            }
+            TakeCase::TwoTakers => {
+                let t1 = taker("b", "j1");
+                let cell1 = Arc::new(Mutex::new(Some(take(&t1).await)));
+                let valid1 = Arc::new(AtomicBool::new(true));
+                let first = {
+                    let (state, cell1, valid1, out, loss) = (
+                        Arc::clone(&state),
+                        Arc::clone(&cell1),
+                        Arc::clone(&valid1),
+                        Arc::clone(&x.out),
+                        Arc::clone(&x.loss_accepted),
+                    );
+                    let acknowledged = x.acknowledged.clone();
+                    madsim::task::spawn(async move {
+                        resolve_and_serve(&state, &cell1, &valid1, None, &out, &acknowledged, &loss)
                             .await
-                        })
-                    };
-                    // Its process is replaced while it resolves.
-                    sleep(Duration::from_millis(rng.below(6))).await;
-                    valid1.store(false, Ordering::SeqCst);
-                    mem.restarted("b", "j1-again");
-                    let t2 = taker("c", "k1");
-                    let cell2 = Mutex::new(Some(take(&t2).await));
-                    let valid2 = Arc::new(AtomicBool::new(true));
-                    out.lock().unwrap().concurrent += 1;
-                    if !ok(resolve_and_serve(
-                        &state,
-                        &cell2,
-                        &valid2,
-                        None,
-                        fault,
-                        &out,
-                        &acknowledged,
-                        false,
-                    )
-                    .await)
-                    {
-                        break 'run;
-                    }
-                    let _ = first.await.unwrap();
-                }
-                TakeCase::SilentThenBack | TakeCase::LossAccepted => {
-                    if case == TakeCase::SilentThenBack {
-                        state.lock().unwrap().store_up = false;
-                    } else {
-                        // The witness's node back with another disk.
+                    })
+                };
+                // Its process is replaced while it resolves.
+                sleep(Duration::from_millis(rng.below(6))).await;
+                valid1.store(false, Ordering::SeqCst);
+                mem.restarted("b", "j1-again");
+                x.out.lock().unwrap().concurrent += 1;
+                x.settled("c", "k1").await;
+                let _ = first.await.unwrap();
+            }
+            TakeCase::SilentThenBack | TakeCase::LossAccepted | TakeCase::PoisonedStore => {
+                match case {
+                    TakeCase::SilentThenBack => state.lock().unwrap().store_up = false,
+                    // The witness's node back with another disk.
+                    TakeCase::LossAccepted => {
                         state.lock().unwrap().store =
-                            Store::open(MemoryDisk::default(), OTHER_ID, STORE_BYTES).unwrap();
+                            open_store(MemoryDisk::default(), OTHER_ID, mutant)
                     }
-                    let t = taker("b", "j1");
-                    let cell = Mutex::new(Some(take(&t).await));
-                    let valid = Arc::new(AtomicBool::new(true));
-                    let waited = resolve_and_serve(
-                        &state,
-                        &cell,
-                        &valid,
-                        None,
-                        fault,
-                        &out,
-                        &acknowledged,
-                        false,
-                    )
-                    .await;
-                    if !matches!(waited, Err(Unresolved::Silent(_))) {
-                        assert!(fault != TakeoverFault::None, "{waited:?}");
-                        break 'run;
+                    // Its disk fails at the seal's mark (the file's sync).
+                    _ => state.lock().unwrap().disk.fail(2, false),
+                }
+                let t = taker("b", "j1");
+                let cell = Mutex::new(Some(take(&t).await));
+                let valid = Arc::new(AtomicBool::new(true));
+                let waited = resolve_and_serve(
+                    &state,
+                    &cell,
+                    &valid,
+                    None,
+                    &x.out,
+                    &x.acknowledged,
+                    &x.loss_accepted,
+                )
+                .await;
+                let expected = match case {
+                    TakeCase::PoisonedStore => matches!(waited, Err(Unresolved::Behind)),
+                    _ => matches!(waited, Err(Unresolved::Silent(_))),
+                };
+                if expected {
+                    x.out.lock().unwrap().waits += 1;
+                    if case == TakeCase::PoisonedStore {
+                        x.out.lock().unwrap().poisoned_waits += 1;
                     }
-                    out.lock().unwrap().waits += 1;
                     // Released keeping the tail (rule 3).
                     let held = hold_cell::end(&cell).unwrap();
-                    assert_eq!(t.release(&held).await, Released::Released);
+                    assert_eq!(fresh(&t).release(&held).await, Released::Released);
                     assert!(mem.record().unwrap().tail().is_some());
-                    check_record(&mem, &acknowledged, &state);
-                    if case == TakeCase::SilentThenBack {
-                        state.lock().unwrap().store_up = true;
-                    } else {
-                        // The operator accepts the loss.
-                        let before = mem.record().unwrap();
-                        let given =
-                            takeover::accept_loss(&mem, KEY, |_| true, async |_, _| Ok(true))
+                    x.check_record();
+                    match case {
+                        TakeCase::SilentThenBack => state.lock().unwrap().store_up = true,
+                        TakeCase::PoisonedStore => state.lock().unwrap().restart(),
+                        _ => {
+                            // The operator accepts the loss.
+                            let before = mem.record().unwrap();
+                            let given =
+                                takeover::accept_loss(&mem, KEY, |_| true, async |_, _| Ok(true))
+                                    .await
+                                    .unwrap();
+                            assert!(matches!(given, Loss::Accepted(_)), "{given:?}");
+                            let after = mem.record().unwrap();
+                            assert_eq!(after.holder, None);
+                            assert_eq!(after.generation, before.generation + 1);
+                            assert_eq!(after.recorded, Some(rh::RecordedHead::UNKNOWN));
+                            x.loss_accepted.store(true, Ordering::SeqCst);
+                            x.out.lock().unwrap().losses_accepted += 1;
+                            // No recorded head left to wait for (ADR 0035).
+                            let t = taker("c", "k0");
+                            let hold = fresh(&t)
+                                .acquire(KEY, || true, async || Ok(1))
                                 .await
                                 .unwrap();
-                        assert!(matches!(given, Loss::Accepted(_)), "{given:?}");
-                        let after = mem.record().unwrap();
-                        assert_eq!(after.holder, None);
-                        assert_eq!(after.generation, before.generation + 1);
-                        assert_eq!(after.recorded, Some(rh::RecordedHead::UNKNOWN));
-                        loss_accepted = true;
-                        out.lock().unwrap().losses_accepted += 1;
-                    }
-                    let t = taker("c", "k1");
-                    let hold = t.acquire(KEY, || true, async || Ok(1)).await.unwrap();
-                    assert_eq!(hold.head.peers.tail.is_none(), loss_accepted);
-                    // No recorded head left to wait for after a loss accepted (ADR 0035).
-                    if loss_accepted {
-                        assert!(
-                            hold.head
-                                .inherited
-                                .is_none_or(|r| !matches!(r.head, rh::Position::Known { .. })),
-                            "{:?}",
-                            hold.head.inherited
-                        );
-                    }
-                    let cell = Mutex::new(Some(hold));
-                    if !ok(resolve_and_serve(
-                        &state,
-                        &cell,
-                        &valid,
-                        None,
-                        fault,
-                        &out,
-                        &acknowledged,
-                        loss_accepted,
-                    )
-                    .await)
-                    {
-                        break 'run;
-                    }
-                }
-                TakeCase::StopsMidUpload => {
-                    let t = taker("b", "j1");
-                    let cell = Mutex::new(Some(take(&t).await));
-                    let valid = Arc::new(AtomicBool::new(true));
-                    let stop = rng.below(count - uploaded + 1) as usize;
-                    let stopped = resolve_and_serve(
-                        &state,
-                        &cell,
-                        &valid,
-                        Some(stop),
-                        fault,
-                        &out,
-                        &acknowledged,
-                        false,
-                    )
-                    .await;
-                    if stopped.is_err() {
-                        // It stops: no release.
-                        drop(hold_cell::end(&cell));
-                        mem.restarted("b", "j1-again");
-                        check_record(&mem, &acknowledged, &state);
-                        let t = taker("c", "k1");
-                        let cell = Mutex::new(Some(take(&t).await));
-                        if !ok(resolve_and_serve(
-                            &state,
-                            &cell,
-                            &valid,
-                            None,
-                            fault,
-                            &out,
-                            &acknowledged,
-                            false,
-                        )
-                        .await)
-                        {
-                            break 'run;
+                            assert!(hold.head.peers.tail.is_none());
+                            assert!(
+                                hold.head
+                                    .inherited
+                                    .is_none_or(|r| !matches!(r.head, rh::Position::Known { .. })),
+                                "{:?}",
+                                hold.head.inherited
+                            );
+                            assert_eq!(fresh(&t).release(&hold).await, Released::Released);
                         }
                     }
+                    x.settled("c", "k1").await;
+                } else {
+                    // A mutant served it, or answered otherwise.
+                    assert!(mutant != Mutant::None, "{waited:?}");
                 }
-                TakeCase::CoveredBySuccessor => {
-                    let t = taker("b", "j1");
-                    let held = take(&t).await;
-                    let generation = held.generation;
-                    let cell = Mutex::new(Some(held));
-                    let valid = Arc::new(AtomicBool::new(true));
-                    if !ok(resolve_and_serve(
-                        &state,
-                        &cell,
-                        &valid,
-                        None,
-                        fault,
-                        &out,
-                        &acknowledged,
-                        false,
-                    )
-                    .await)
-                    {
-                        break 'run;
-                    }
-                    // It writes at its own generation, then stops unreleased.
-                    {
-                        let mut s = state.lock().unwrap();
-                        let head = s.history.head();
-                        s.history.upload(
-                            cw::Position {
-                                generation,
-                                txid: head.txid + 1,
-                            },
-                            head,
-                            b"successor",
-                        );
-                    }
+            }
+            TakeCase::StopsMidUpload => {
+                let t = taker("b", "j1");
+                let cell = Mutex::new(Some(take(&t).await));
+                let valid = Arc::new(AtomicBool::new(true));
+                let stop = rng.below(count - uploaded + 1) as usize;
+                let stopped = resolve_and_serve(
+                    &state,
+                    &cell,
+                    &valid,
+                    Some(stop),
+                    &x.out,
+                    &x.acknowledged,
+                    &x.loss_accepted,
+                )
+                .await;
+                if stopped.is_err() {
+                    // It stops: no release.
                     drop(hold_cell::end(&cell));
                     mem.restarted("b", "j1-again");
-                    // Its witness's store is lost: rule 6 must not need it.
-                    state.lock().unwrap().store_up = false;
-                    let t = taker("c", "k1");
-                    let cell = Mutex::new(Some(take(&t).await));
-                    let before = out.lock().unwrap().covered;
-                    if !ok(resolve_and_serve(
-                        &state,
-                        &cell,
-                        &valid,
-                        None,
-                        fault,
-                        &out,
-                        &acknowledged,
-                        false,
-                    )
-                    .await)
-                    {
-                        break 'run;
-                    }
-                    assert!(
-                        fault != TakeoverFault::None || out.lock().unwrap().covered == before + 1
+                    x.check_record();
+                    x.settled("c", "k1").await;
+                }
+            }
+            TakeCase::RestartAfterLanded => {
+                // The taker resolves (the store is told its tail landed),
+                // the store restarts, and the taker stops before its
+                // restore.
+                let t = taker("b", "j1");
+                let cell = Mutex::new(Some(take(&t).await));
+                let tail = cell
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .and_then(|h| h.head.peers.tail)
+                    .unwrap();
+                let mut calls = Calls {
+                    state: &state,
+                    out: &x.out,
+                    valid: Arc::new(AtomicBool::new(true)),
+                    stop_after: None,
+                    uploads: 0,
+                };
+                let resolved = takeover::resolve_with(
+                    &tail,
+                    ACTOR,
+                    &mut calls,
+                    || hold_cell::acknowledge(&cell, || true, None),
+                    mutant.takeover(),
+                )
+                .await;
+                if resolved.is_ok() {
+                    x.out.lock().unwrap().restarted_after_landed += 1;
+                }
+                state.lock().unwrap().restart();
+                drop(hold_cell::end(&cell));
+                mem.restarted("b", "j1-again");
+                x.check_record();
+                x.settled("c", "k1").await;
+            }
+            TakeCase::LossRacesRetry => {
+                state.lock().unwrap().store_up = false;
+                let t = taker("b", "j1");
+                let cell = Mutex::new(Some(take(&t).await));
+                let valid = Arc::new(AtomicBool::new(true));
+                let waited = resolve_and_serve(
+                    &state,
+                    &cell,
+                    &valid,
+                    None,
+                    &x.out,
+                    &x.acknowledged,
+                    &x.loss_accepted,
+                )
+                .await;
+                if !matches!(waited, Err(Unresolved::Silent(_))) {
+                    // Only a mutant serves without its store.
+                    assert!(mutant != Mutant::None, "{waited:?}");
+                    return std::mem::take(&mut *x.out.lock().unwrap());
+                }
+                let held = hold_cell::end(&cell).unwrap();
+                assert_eq!(fresh(&t).release(&held).await, Released::Released);
+                x.check_record();
+                let back = rng.chance(50);
+                if back {
+                    state.lock().unwrap().store_up = true;
+                }
+                // The operator accepts the loss, again until it lands or
+                // the actor serves, while the next taker retries: the
+                // holder `c` is free only by the evidence an acquisition
+                // needs, which it never is while it runs.
+                let served = Arc::new(AtomicBool::new(false));
+                let operator = {
+                    let (mem, loss, served, out) = (
+                        mem.clone(),
+                        Arc::clone(&x.loss_accepted),
+                        Arc::clone(&served),
+                        Arc::clone(&x.out),
                     );
+                    let delay = rng.below(15);
+                    madsim::task::spawn(async move {
+                        sleep(Duration::from_millis(delay)).await;
+                        for _ in 0..20 {
+                            if served.load(Ordering::SeqCst) {
+                                return;
+                            }
+                            let given = takeover::accept_loss(
+                                &mem,
+                                KEY,
+                                |_| true,
+                                async |node, _| Ok(node != "c"),
+                            )
+                            .await
+                            .unwrap();
+                            if matches!(given, Loss::Accepted(_)) {
+                                loss.store(true, Ordering::SeqCst);
+                                out.lock().unwrap().losses_accepted += 1;
+                                return;
+                            }
+                            sleep(Duration::from_millis(3)).await;
+                        }
+                    })
+                };
+                x.out.lock().unwrap().raced_losses += 1;
+                let settled = x.settle("c", "k1", true).await;
+                served.store(settled.is_ok(), Ordering::SeqCst);
+                operator.await.unwrap();
+                if settled.is_err() {
+                    let loss = x.loss_accepted.load(Ordering::SeqCst);
+                    // Down for good and the loss not accepted: it waits.
+                    assert!(
+                        mutant != Mutant::None || !back,
+                        "never served (loss accepted {loss}): {:?}",
+                        settled.err()
+                    );
+                    if back && mutant != Mutant::None {
+                        x.violation(STUCK);
+                    }
+                }
+            }
+            TakeCase::CoveredBySuccessor => {
+                let Ok((generation, t, cell)) = x.settle("b", "j1", false).await else {
+                    if mutant == Mutant::None {
+                        panic!("the first taker never served");
+                    }
+                    x.violation(STUCK);
+                    return std::mem::take(&mut *x.out.lock().unwrap());
+                };
+                // It writes at its own generation, then stops unreleased.
+                {
+                    let mut s = state.lock().unwrap();
+                    let chain = History::chain(&s.history.listing_at(u64::MAX)).unwrap_or_default();
+                    let (g, txid) = chain.last().copied().unwrap_or((0, 0));
+                    let parent = Position {
+                        generation: g,
+                        txid,
+                    };
+                    let a = seg(generation, txid + 1, parent, 8);
+                    s.upload(&a);
+                    x.acknowledged.insert((generation, txid + 1));
+                }
+                drop(hold_cell::end(&cell));
+                drop(t);
+                mem.restarted("b", "j1-again");
+                // Its witness's store is lost: rule 6 must not need it.
+                state.lock().unwrap().store_up = false;
+                let before = x.out.lock().unwrap().covered;
+                if x.settle("c", "k1", true).await.is_err() {
+                    if mutant == Mutant::None {
+                        panic!("never covered");
+                    }
+                } else {
+                    assert!(mutant != Mutant::None || x.out.lock().unwrap().covered > before);
                 }
             }
         }
@@ -2200,11 +2648,128 @@ fn take_simulate(seed: u64, fault: TakeoverFault) -> TakeOutcome {
         }
         // Whatever ran, no record dropped a pointer while acknowledged
         // writes were missing (unless the loss was accepted).
-        if !loss_accepted {
-            check_record(&mem, &acknowledged, &state);
-        }
-        std::mem::take(&mut *out.lock().unwrap())
+        x.check_record();
+        std::mem::take(&mut *x.out.lock().unwrap())
     })
+}
+
+/// [`TakeCase::LateEarlierGeneration`].
+async fn late_earlier_generation(x: &mut Take, rng: &mut Rng, mutant: Mutant) {
+    let state = Arc::clone(&x.state);
+    // Generation 1, strict: its writes in the bucket, one more in flight.
+    let a0 = owners(&x.mem, "a0", "i0", OwnersFault::None);
+    let first = fresh(&a0)
+        .acquire(KEY, || true, async || Ok(1))
+        .await
+        .unwrap();
+    assert_eq!(first.generation, 1);
+    let k = 1 + rng.below(6);
+    {
+        let mut s = state.lock().unwrap();
+        for n in 1..=k {
+            s.upload(&seg(1, n, position(n - 1), 8));
+            x.acknowledged.insert((1, n));
+        }
+    }
+    let late = seg(1, k + 1, position(k), 8);
+    // It lapses, its upload still in flight.
+    drop(first);
+    x.mem.restarted("a0", "i0-again");
+    // Generation 2 restores at (1, k), names its witness and writes on it.
+    let a = owners(&x.mem, "a", "i1", mutant.owners());
+    let hold = a
+        .acquire_naming(
+            KEY,
+            || true,
+            async || Ok(1),
+            |_, _| Ok(None),
+            Naming {
+                witness: chosen_witness("a"),
+                drained_own: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(hold.generation, 2);
+    assert_eq!(hold.head.peers.witness, Some(witness_ref()));
+    let owner = Mutex::new(Some(hold));
+    let writes = rng.below(4);
+    let mut parent = position(k);
+    let mut held = Vec::new();
+    for t in (k + 1)..=(k + writes) {
+        let a2 = seg(2, t, parent, 8);
+        let answer = state.lock().unwrap().store.append(ID, a2.clone());
+        assert_eq!(answer, Ok(Answer::Held));
+        hold_cell::acknowledge_on_witness(&owner, || true, None).unwrap();
+        x.acknowledged.insert((2, t));
+        parent = a2.segment;
+        held.push(a2);
+    }
+    // Some of them landed, on some seeds.
+    let landed = if rng.chance(30) {
+        rng.below(held.len() as u64 + 1) as usize
+    } else {
+        0
+    };
+    {
+        let mut s = state.lock().unwrap();
+        for a2 in &held[..landed] {
+            s.upload(a2);
+            s.store.landed(ID, ACTOR, 2, a2.segment).unwrap();
+        }
+    }
+    {
+        let mut o = x.out.lock().unwrap();
+        o.acknowledged = x.acknowledged.len();
+        o.above_bucket = held.len() - landed;
+        o.late_earlier += 1;
+    }
+    // Its node is lost before the rest land.
+    drop(hold_cell::end(&owner));
+    x.mem.restarted("a", "i9");
+    // A first taker on some seeds seals and stops before uploading,
+    // before the late segment lands.
+    let late_first = rng.chance(50);
+    if !late_first {
+        let t = owners(&x.mem, "b", "j1", OwnersFault::None);
+        let cell = Mutex::new(Some(take(&t).await));
+        let valid = Arc::new(AtomicBool::new(true));
+        let _ = resolve_and_serve(
+            &state,
+            &cell,
+            &valid,
+            Some(0),
+            &x.out,
+            &x.acknowledged,
+            &x.loss_accepted,
+        )
+        .await;
+        drop(hold_cell::end(&cell));
+        x.mem.restarted("b", "j1-again");
+        x.check_record();
+    }
+    // The late segment lands, now or while the next taker resolves.
+    let landing = {
+        let state = Arc::clone(&state);
+        let out = Arc::clone(&x.out);
+        let delay = if late_first { 0 } else { rng.below(10) };
+        madsim::task::spawn(async move {
+            sleep(Duration::from_millis(delay)).await;
+            state.lock().unwrap().upload(&late);
+            out.lock().unwrap().late_landed += 1;
+        })
+    };
+    let landing = if late_first {
+        landing.await.unwrap();
+        None
+    } else {
+        Some(landing)
+    };
+    x.settled("c", "k1").await;
+    if let Some(landing) = landing {
+        landing.await.unwrap();
+    }
+    x.check_record();
 }
 
 #[test]
@@ -2213,7 +2778,7 @@ fn every_takeover_keeps_what_was_acknowledged_or_waits() {
     let mut cases = BTreeSet::new();
     let mut total = TakeOutcome::default();
     for seed in 0..count {
-        let out = take_simulate(seed, TakeoverFault::None);
+        let out = take_simulate(seed, Mutant::None);
         assert!(out.violation.is_none(), "seed {seed}: {out:?}");
         cases.insert(TAKE_CASES[seed as usize % TAKE_CASES.len()]);
         total.acknowledged += out.acknowledged;
@@ -2226,6 +2791,13 @@ fn every_takeover_keeps_what_was_acknowledged_or_waits() {
         total.losses_accepted += out.losses_accepted;
         total.drained_wakes += out.drained_wakes;
         total.complete_heads += out.complete_heads;
+        total.lagged_listings += out.lagged_listings;
+        total.late_earlier += out.late_earlier;
+        total.restarted_after_landed += out.restarted_after_landed;
+        total.no_room += out.no_room;
+        total.raced_losses += out.raced_losses;
+        total.unused_released += out.unused_released;
+        total.poisoned_waits += out.poisoned_waits;
     }
     assert_eq!(cases.len(), TAKE_CASES.len());
     assert!(
@@ -2236,24 +2808,31 @@ fn every_takeover_keeps_what_was_acknowledged_or_waits() {
             && total.concurrent > 0
             && total.losses_accepted > 0
             && total.drained_wakes > 0
-            && total.complete_heads > 0,
+            && total.complete_heads > 0
+            && total.lagged_listings > 0
+            && total.late_earlier > 0
+            && total.restarted_after_landed > 0
+            && total.no_room > 0
+            && total.raced_losses > 0
+            && total.unused_released > 0
+            && total.poisoned_waits > 0,
         "{total:?}"
     );
     eprintln!("takeovers: {count} seeds, {total:?}");
 }
 
-fn take_caught(fault: TakeoverFault, expected: &'static str) {
+fn take_caught(mutant: Mutant, expected: &'static str) {
     let mut first = None;
     let mut count = 0;
     for seed in 0..seeds() {
-        if take_simulate(seed, fault).violation == Some(expected) {
+        if take_simulate(seed, mutant).violation == Some(expected) {
             first.get_or_insert(seed);
             count += 1;
         }
     }
-    assert!(count > 0, "{fault:?} was never caught");
+    assert!(count > 0, "{mutant:?} was never caught");
     eprintln!(
-        "{fault:?}: {count}/{} seeds caught, first seed {}: {expected}",
+        "{mutant:?}: {count}/{} seeds caught, first seed {}: {expected}",
         seeds(),
         first.unwrap()
     );
@@ -2261,7 +2840,10 @@ fn take_caught(fault: TakeoverFault, expected: &'static str) {
 
 #[test]
 fn rule_6_at_the_tails_own_generation_is_caught() {
-    take_caught(TakeoverFault::CoveredAtItsGeneration, SERVED_SHORT);
+    take_caught(
+        Mutant::Takeover(TakeoverFault::CoveredAtItsGeneration),
+        SERVED_SHORT,
+    );
 }
 
 /// The store drops what it was told landed: a taker that stops before its
@@ -2270,5 +2852,48 @@ fn rule_6_at_the_tails_own_generation_is_caught() {
 /// the store not checked, serves short.
 #[test]
 fn telling_the_store_before_uploading_is_caught() {
-    take_caught(TakeoverFault::LandedFirst, STUCK);
+    take_caught(Mutant::Takeover(TakeoverFault::LandedFirst), STUCK);
+}
+
+/// A refusal by the named store (a poisoned disk) read as an empty tail.
+#[test]
+fn a_refusal_read_as_an_empty_tail_is_caught() {
+    take_caught(Mutant::Takeover(TakeoverFault::FailedAsEmpty), SERVED_SHORT);
+}
+
+/// A restore that does not list again until it reaches what the
+/// resolution uploaded serves a listing behind it.
+#[test]
+fn a_restore_that_does_not_reach_the_tail_is_caught() {
+    take_caught(Mutant::NoReach, SERVED_SHORT);
+}
+
+/// A hold marked resolved before its restore is verified: one whose
+/// restore then fails releases without its tail, and the next restores a
+/// listing behind the uploads.
+#[test]
+fn a_tail_marked_resolved_before_verify_is_caught() {
+    take_caught(Mutant::ResolvedEarly, SERVED_SHORT);
+}
+
+/// The store's seal as it was: a head of an earlier generation (a late
+/// segment of the generation the tenure restored from) is always behind,
+/// and the actor waits for ever.
+#[test]
+fn a_late_segment_of_an_earlier_generation_is_caught() {
+    take_caught(Mutant::EarlierHeadIsBehind, STUCK);
+}
+
+/// A store that holds a tenure without bound answers a seal no node can
+/// read.
+#[test]
+fn a_tenure_without_bound_is_caught() {
+    take_caught(Mutant::NoTenureCap, ANSWER_TOO_LARGE);
+}
+
+/// A hold acquired naming a witness that starts undrained releases a
+/// pointer when its restore fails.
+#[test]
+fn an_undrained_named_hold_is_caught() {
+    take_caught(Mutant::NamedUndrained, UNUSED_POINTER);
 }

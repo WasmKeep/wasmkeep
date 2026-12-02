@@ -24,7 +24,15 @@
 //!   release drops the witness (rule 5). Both under the queue's lock,
 //!   which every caller holds around these calls (the queue lock first,
 //!   then the hold cell's), so no acknowledgement slips between "empty"
-//!   and "drained".
+//!   and "drained";
+//! - a segment that reached the bucket without the witness holding it (it
+//!   answered "no room", the segment was too large to send, a reset or a
+//!   first snapshot went to the bucket alone) leaves the witness's head
+//!   behind the next append's parent: the witness is owed a `landed` at
+//!   that position, which the owner sends before its next append
+//!   ([`Queue::take_owed`]) while the level lasts. A landing of a segment
+//!   the witness held is told when it can be, at no write's expense, after
+//!   the level ended too.
 //!
 //! [ADR 0046]: ../../../docs/adr/0046-a-write-acknowledged-once-another-node-holds-it.md
 
@@ -51,6 +59,9 @@ pub enum Fault {
     /// The acknowledged head moves only when a segment lands, never at the
     /// witness's answer.
     HeadAtLanding,
+    /// The witness is never told, before the next append, of a segment
+    /// that reached the bucket without it.
+    OwedDropped,
 }
 
 /// One segment of the backlog.
@@ -73,6 +84,9 @@ pub struct Landed<T> {
     /// The segment was acknowledged at its landing (the witness had not
     /// answered for it, or not within the bounds).
     pub acknowledged: bool,
+    /// The witness answered "held" for it: it may be told of the landing
+    /// whenever (otherwise the landing is owed, [`Queue::take_owed`]).
+    pub held: bool,
     /// The backlog is empty now.
     pub empty: bool,
     /// What was queued with the segment.
@@ -89,6 +103,9 @@ pub struct Queue<T> {
     /// Segments that landed once the hold could no longer acknowledge
     /// them: their writes are never acknowledged.
     refused: std::collections::BTreeSet<u64>,
+    /// The newest segment that reached the bucket without the witness
+    /// holding it, not told yet.
+    owed: Option<u64>,
     #[cfg(madsim)]
     fault: Fault,
 }
@@ -108,6 +125,7 @@ impl<T> Queue<T> {
             owner: Owner::default(),
             stopped: None,
             refused: std::collections::BTreeSet::new(),
+            owed: None,
             #[cfg(madsim)]
             fault: Fault::None,
         }
@@ -270,7 +288,7 @@ impl<T> Queue<T> {
         let advance = Some(self.entries[i].position);
         #[cfg(madsim)]
         let advance = advance.filter(|_| self.fault != Fault::HeadAtLanding);
-        match hold_cell::acknowledge(cell, valid, advance) {
+        match hold_cell::acknowledge_on_witness(cell, valid, advance) {
             Ok(()) => {
                 self.entries[i].acknowledged = true;
                 #[cfg(madsim)]
@@ -303,6 +321,10 @@ impl<T> Queue<T> {
             return None;
         }
         let entry = self.entries.pop_front()?;
+        let held = entry.reply == Some(WitnessReply::Held);
+        if !held {
+            self.owe(txid);
+        }
         let at_landing = !entry.acknowledged;
         #[cfg(madsim)]
         let at_landing = at_landing || self.fault == Fault::HeadAtLanding;
@@ -321,9 +343,33 @@ impl<T> Queue<T> {
         }
         Some(acknowledged.map(|()| Landed {
             acknowledged: at_landing,
+            held,
             empty,
             payload: entry.payload,
         }))
+    }
+
+    /// Segment `txid` reached the bucket alone, acknowledged there with
+    /// nothing on the witness (a reset, a first snapshot): the witness is
+    /// owed its landing before the next append.
+    pub fn bypassed(&mut self, txid: u64) {
+        self.owe(txid);
+    }
+
+    fn owe(&mut self, txid: u64) {
+        if !self.owner.ended() {
+            self.owed = Some(self.owed.map_or(txid, |o| o.max(txid)));
+        }
+    }
+
+    /// The landing the witness is owed before the next append, taken: the
+    /// caller tells it (`landed` at this transaction of its generation)
+    /// before it sends the append, or ends the level if it cannot.
+    pub fn take_owed(&mut self) -> Option<u64> {
+        let owed = self.owed.take();
+        #[cfg(madsim)]
+        let owed = owed.filter(|_| self.fault != Fault::OwedDropped);
+        owed
     }
 
     /// Marks the hold drained if the backlog is empty: after a write

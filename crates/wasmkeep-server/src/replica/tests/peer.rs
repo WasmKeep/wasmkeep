@@ -62,6 +62,8 @@ struct Witness {
     mode: SyncMutex<Option<Mode>>,
     appends: std::sync::atomic::AtomicU32,
     landed: SyncMutex<Vec<u64>>,
+    /// `landed` never answers.
+    landed_silent: std::sync::atomic::AtomicBool,
     on_append: SyncMutex<Option<Box<dyn Fn() + Send + Sync>>>,
 }
 
@@ -124,6 +126,9 @@ impl WitnessCalls for Arc<Witness> {
     ) -> BoxFuture<'static, Result<(), String>> {
         let me = Arc::clone(self);
         Box::pin(async move {
+            if me.landed_silent.load(SeqCst) {
+                return std::future::pending().await;
+            }
             me.landed.lock().unwrap().push(at.txid);
             me.store
                 .lock()
@@ -451,6 +456,114 @@ async fn after_no_room_the_next_write_is_held_again() {
     assert_eq!(r.lease.acknowledged_head(), Some(at(3)));
     assert_eq!(wal_keys(&store).await.len(), 2, "held by the witness alone");
     assert_eq!(w.appends.load(SeqCst), 3);
+    store.open_gate();
+    assert!(r.drain_backlog(None).await.unwrap());
+}
+
+/// Once the level ended, every write is acknowledged at its landing and
+/// never waits for the witness: a witness that does not answer `landed`
+/// adds nothing to a write.
+#[tokio::test]
+async fn after_the_level_ends_a_write_never_waits_for_the_witness() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut r, store, w) = peer_held(dir.path(), LeaseView::always_valid(1)).await;
+    w.landed_silent.store(true, SeqCst);
+    w.set(Mode::Error);
+    for n in 0..3 {
+        let started = std::time::Instant::now();
+        r.ship(&step(n, 1)).await.unwrap();
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "write {n} waited {:?}",
+            started.elapsed()
+        );
+    }
+    assert_eq!(w.appends.load(SeqCst), 1, "the level ended at the first");
+    assert_eq!(wal_keys(&store).await.len(), 3);
+}
+
+/// What the witness held when the level ended is still told once it
+/// lands, so the witness does not keep it for good.
+#[tokio::test]
+async fn what_the_witness_held_when_the_level_ended_is_dropped_once_landed() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut r, store, w) = peer_held(dir.path(), LeaseView::always_valid(1)).await;
+    store.hold_segments(1);
+    r.ship(&step(0, 1)).await.unwrap();
+    assert!(w.held_bytes() > 0, "held by the witness alone");
+    w.set(Mode::Error);
+    let second = step(1, 1);
+    held_until(
+        r.ship(&second),
+        Duration::from_millis(300),
+        "acknowledged with the level ended and the bucket held",
+        || store.open_gate(),
+    )
+    .await
+    .unwrap();
+    assert!(r.drain_backlog(None).await.unwrap());
+    let started = std::time::Instant::now();
+    while w.held_bytes() > 0 {
+        assert!(started.elapsed() < PATIENCE, "the witness was never told");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// A reset goes to the bucket alone: the witness is told it landed before
+/// the next append, so the level goes on (the next write is held by the
+/// witness with the bucket held still).
+#[tokio::test]
+async fn a_reset_keeps_the_level() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut r, store, w) = peer_held(dir.path(), LeaseView::always_valid(1)).await;
+    r.ship(&step(0, 1)).await.unwrap();
+    let all = Changes {
+        pre_apply: DbChecksum::from_value(0),
+        ..step(1, 1)
+    };
+    tokio::time::timeout(PATIENCE, r.ship_reset(all))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(wal_keys(&store).await.len(), 2);
+    store.hold_segments(1);
+    tokio::time::timeout(Duration::from_secs(2), r.ship(&step(2, 1)))
+        .await
+        .expect("held by the witness, not waiting for the held bucket")
+        .unwrap();
+    assert_eq!(r.lease.acknowledged_head(), Some(at(3)));
+    assert_eq!(w.appends.load(SeqCst), 2);
+    assert_eq!(wal_keys(&store).await.len(), 2, "held by the witness alone");
+    store.open_gate();
+    assert!(r.drain_backlog(None).await.unwrap());
+}
+
+/// A segment larger than an actor's backlog bound is never sent to the
+/// witness, which could never hold it within the level: it waits for the
+/// bucket as after "no room", and the next write is held again.
+#[tokio::test]
+async fn a_segment_too_large_for_the_witness_waits_for_the_bucket() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut r, store, w) = peer_held(dir.path(), LeaseView::always_valid(1)).await;
+    r.ship(&step(0, 1)).await.unwrap();
+    assert_eq!(w.appends.load(SeqCst), 1);
+    // 4.5 MiB of pages that do not compress.
+    tokio::time::timeout(PATIENCE, r.ship(&step(1, 4_608)))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(w.appends.load(SeqCst), 1, "never sent to the witness");
+    assert_eq!(
+        wal_keys(&store).await.len(),
+        2,
+        "acknowledged at its landing"
+    );
+    store.hold_segments(1);
+    tokio::time::timeout(Duration::from_secs(2), r.ship(&step(2, 1)))
+        .await
+        .expect("held by the witness again")
+        .unwrap();
+    assert_eq!(w.appends.load(SeqCst), 2);
     store.open_gate();
     assert!(r.drain_backlog(None).await.unwrap());
 }

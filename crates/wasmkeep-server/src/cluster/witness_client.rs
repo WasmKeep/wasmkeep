@@ -14,7 +14,7 @@ use std::time::Duration;
 use futures_util::future::BoxFuture;
 use http_body_util::BodyExt;
 use wasmkeep_cluster::recorded_head::Witness as Named;
-use wasmkeep_cluster::takeover::Silence;
+use wasmkeep_cluster::takeover::{Silence, answered_by};
 use wasmkeep_cluster::witness::{Answer, Append, Position, StoreId, codec::Message};
 
 use super::witness::PATH;
@@ -24,8 +24,9 @@ use super::*;
 /// store syncs before it answers, and a takeover is not on a write's path.
 pub(crate) const SEAL_WAIT: Duration = Duration::from_secs(5);
 
-/// The largest answer read: a seal returns up to an actor's backlog bound.
-const ANSWER_LIMIT: usize = wasmkeep_cluster::witness::ACTOR_BYTES * 2 + 64 * 1024;
+/// The largest answer read: a seal returns at most what a store holds of
+/// one tenure, with its framing.
+const ANSWER_LIMIT: usize = wasmkeep_cluster::witness::codec::ANSWER_BYTES;
 
 /// The actor's name on a witness (ADR 0046): relative to the signed app,
 /// which the witness puts in front itself. Its class and its name as its
@@ -149,20 +150,9 @@ impl Cluster {
             )
             .await
             .map_err(Silence::NoAnswer)?;
-        match answer {
-            Message::Tail { store: s, entries } if s == store => {
-                Ok(wasmkeep_cluster::takeover::Sealed::Tail(entries))
-            }
-            // The store refuses a head behind what it knows landed (a
-            // listing behind the bucket): the caller lists again. It
-            // answers every refusal alike, so a store that keeps refusing
-            // is waited for as silent.
-            Message::Failed { store: s } if s == store => {
-                Ok(wasmkeep_cluster::takeover::Sealed::Behind)
-            }
-            other if answered_by(&other) != Some(store) => Err(Silence::OtherStore),
-            other => Err(Silence::Failed(format!("{other:?}"))),
-        }
+        // A refusal by that store reads as "behind": the caller lists
+        // again, and a store that keeps refusing is waited for as silent.
+        wasmkeep_cluster::takeover::sealed(answer, store)
     }
 
     /// Tells `node`'s store `store` that the bucket holds `actor`'s tenure
@@ -199,18 +189,6 @@ impl Cluster {
     /// The owner's calls to its witness, sent from this node.
     pub(crate) fn witness_calls(self: &Arc<Self>) -> Arc<dyn crate::replica::WitnessCalls> {
         Arc::new(NodeWitness(Arc::downgrade(self)))
-    }
-}
-
-/// The store an answer names.
-fn answered_by(message: &Message) -> Option<StoreId> {
-    match message {
-        Message::Held { store }
-        | Message::NoRoom { store }
-        | Message::LandedOk { store }
-        | Message::Tail { store, .. }
-        | Message::Failed { store } => Some(*store),
-        _ => None,
     }
 }
 
