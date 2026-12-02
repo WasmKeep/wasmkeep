@@ -256,6 +256,8 @@ impl ActorService {
                         collecting: Arc::default(),
                         stepped: false,
                         event_hold: None,
+                        #[cfg(test)]
+                        peer_level: None,
                         secrets_blocked,
                         moves: Arc::clone(&factory_moves),
                     })

@@ -1650,6 +1650,84 @@ impl LeaseView {
         hold_cell::acknowledge(&self.cell, || validity.valid_in(epoch), advance)
     }
 
+    /// The witness answered for segment `txid` of `backlog` (ADR 0046):
+    /// decided with the hold's validity read under its cell's lock, after
+    /// the round trip ([`Queue::answered`](wasmkeep_cluster::backlog::Queue::answered)).
+    /// The caller holds the backlog's lock, taken before the cell's.
+    pub(crate) fn answered<T>(
+        &self,
+        backlog: &mut wasmkeep_cluster::backlog::Queue<T>,
+        txid: u64,
+        reply: wasmkeep_cluster::witness::WitnessReply,
+        elapsed: Duration,
+        now_ms: u64,
+    ) -> wasmkeep_cluster::witness::Decision {
+        let (validity, epoch) = (&self.validity, self.epoch);
+        backlog.answered(
+            &self.cell,
+            || validity.valid_in(epoch),
+            txid,
+            reply,
+            elapsed,
+            now_ms,
+        )
+    }
+
+    /// Segment `txid` of `backlog` judged again after the backlog changed
+    /// ([`Queue::recheck`](wasmkeep_cluster::backlog::Queue::recheck)).
+    pub(crate) fn recheck<T>(
+        &self,
+        backlog: &mut wasmkeep_cluster::backlog::Queue<T>,
+        txid: u64,
+        now_ms: u64,
+    ) -> wasmkeep_cluster::witness::Decision {
+        let (validity, epoch) = (&self.validity, self.epoch);
+        backlog.recheck(&self.cell, || validity.valid_in(epoch), txid, now_ms)
+    }
+
+    /// The bucket holds segment `txid` of `backlog`, its oldest
+    /// ([`Queue::landed`](wasmkeep_cluster::backlog::Queue::landed)).
+    pub(crate) fn landed<T>(
+        &self,
+        backlog: &mut wasmkeep_cluster::backlog::Queue<T>,
+        txid: u64,
+    ) -> Option<Result<wasmkeep_cluster::backlog::Landed<T>, Late>> {
+        let (validity, epoch) = (&self.validity, self.epoch);
+        backlog.landed(&self.cell, || validity.valid_in(epoch), txid)
+    }
+
+    /// Marks the hold drained if `backlog` is empty (ADR 0046, rule 5).
+    pub(crate) fn drained_if_empty<T>(&self, backlog: &wasmkeep_cluster::backlog::Queue<T>) {
+        backlog.drained_if_empty(&self.cell);
+    }
+
+    /// Names `witness` as this hold's (ADR 0046, section 3.2), in the hold
+    /// only: a stand-in for the acquisition that writes it into the record,
+    /// so that tests can run a tenure with a witness before a node picks
+    /// one. Refused (false) for a hold that carries a tail (rule 4) or
+    /// that ended.
+    #[cfg(test)]
+    pub(crate) fn name_witness(&self, witness: wasmkeep_cluster::recorded_head::Witness) -> bool {
+        let mut cell = self.cell.lock().unwrap_or_else(|p| p.into_inner());
+        match cell.as_mut() {
+            Some(hold) if hold.head.peers.tail.is_none() => {
+                hold.head.peers.witness = Some(witness);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// The witness and the tail the hold carries (ADR 0046), while it
+    /// lives.
+    pub(crate) fn peers(&self) -> Option<hold_cell::Peers> {
+        self.cell
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .map(|h| h.head.peers)
+    }
+
     /// After a successful restore: the verified head, set under the cell's
     /// lock and validity check before activation.
     pub(crate) fn verify(&self, position: Position) -> Result<(), Late> {

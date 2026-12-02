@@ -666,6 +666,15 @@ impl ActorState {
         if self.batched_replica().is_some() {
             return;
         }
+        // A tenure with a witness (ADR 0046) retires it only once the
+        // bucket holds what replaced it: until then it stays, as an entry
+        // whose removal failed does.
+        if self.peer_held()
+            && let Some(slot) = self.replica().cloned()
+            && !slot.lock().await.backlog_empty()
+        {
+            return;
+        }
         let Some((cluster, generation)) = self.may_index().await else {
             return;
         };

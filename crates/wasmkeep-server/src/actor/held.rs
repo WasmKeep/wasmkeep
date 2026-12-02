@@ -80,6 +80,11 @@ pub(super) struct Held {
     /// A batched hold's capture token, while its database captures in
     /// batched mode. Dropped before the lease and the replica.
     capture: Option<CaptureHold>,
+    /// Whether this tenure acknowledges on a witness (ADR 0046): set when
+    /// it is restored, for the hold's life. Its writes may then be
+    /// acknowledged and not in the bucket, so it ends at a `Flushed`
+    /// barrier only with an empty backlog.
+    peer_held: bool,
 }
 
 impl Held {
@@ -91,6 +96,7 @@ impl Held {
             replica: None,
             writes,
             capture: None,
+            peer_held: false,
         }
     }
 
@@ -130,10 +136,23 @@ impl Held {
         true
     }
 
-    /// The actor restored under this hold: its replication from now on.
-    pub(super) fn restored(&mut self, replica: SharedReplica) {
+    /// The actor restored under this hold: its replication from now on,
+    /// acknowledging on a witness if `peer_held` (ADR 0046).
+    pub(super) fn restored(&mut self, replica: SharedReplica, peer_held: bool) {
         debug_assert!(self.replica.is_none(), "a hold restored twice");
         self.replica = Some(replica);
+        self.peer_held = peer_held;
+    }
+
+    /// Whether this tenure acknowledges on a witness (ADR 0046).
+    pub(super) fn peer_held(&self) -> bool {
+        self.peer_held
+    }
+
+    /// Whether every write of this hold is in the bucket once its event
+    /// ends: a strict class's, without a witness.
+    fn uploads_inline(&self) -> bool {
+        self.writes == Writes::Strict && !self.peer_held
     }
 
     /// The lease, to read (its validity, its expiry, its generation).
@@ -158,7 +177,7 @@ impl Held {
     /// nothing marked, in flight or to apply (a replica in use is not); the
     /// wait for it is `ActorState::flush_to_barrier`.
     pub(super) fn barrier_or(&self, reason: Dropped) -> Barrier {
-        if self.writes == Writes::Strict || self.pending() == Some(false) {
+        if self.uploads_inline() || self.pending() == Some(false) {
             Barrier::Flushed
         } else {
             Barrier::GaveUp(reason)
@@ -173,7 +192,12 @@ impl Held {
     /// `panic` without a step (the mailbox drops a panicked state outside
     /// it), `unbarriered` with one. A strict hold is always flushed.
     pub(super) fn barrier_at_drop(&self, stepped: bool, unmarked: Option<bool>) -> Barrier {
-        if self.writes == Writes::Strict {
+        if self.uploads_inline() {
+            return Barrier::Flushed;
+        }
+        // A tenure with a witness has nothing uncaptured: flushed once the
+        // bucket holds its backlog, whoever drops it.
+        if self.writes == Writes::Strict && self.pending() == Some(false) {
             return Barrier::Flushed;
         }
         if stepped && unmarked == Some(false) && self.pending() == Some(false) {

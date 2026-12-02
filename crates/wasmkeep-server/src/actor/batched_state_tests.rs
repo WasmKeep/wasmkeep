@@ -95,6 +95,7 @@ pub(super) fn state(
         collecting: Arc::default(),
         stepped: false,
         event_hold: None,
+        peer_level: None,
     }
 }
 
@@ -121,7 +122,7 @@ pub(super) async fn restored(s: &mut ActorState) {
             .unwrap()
     );
     let mut held = Held::new(hold, crate::apps::Writes::Batched);
-    held.restored(Arc::new(tokio::sync::Mutex::new(replica)));
+    held.restored(Arc::new(tokio::sync::Mutex::new(replica)), false);
     s.held = Some(held);
     s.db = Some(db);
     s.ensure_batched_capture().await.unwrap();

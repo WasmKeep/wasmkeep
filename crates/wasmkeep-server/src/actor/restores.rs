@@ -149,7 +149,7 @@ impl ActorState {
         if slot.lock().await.needs_snapshot() {
             return Restored::End("absent", "no such actor".into());
         }
-        if self.batched_replica().is_some() {
+        if self.batched_replica().is_some() || self.peer_held() {
             let deadline = self.upload_deadline().await;
             if self.flush_to_barrier(Some(deadline)).await != Some(Barrier::Flushed) {
                 self.abandon("restore flush did not reach Flushed");

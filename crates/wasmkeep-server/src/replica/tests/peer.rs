@@ -1,0 +1,456 @@
+//! A tenure with a witness (ADR 0046) on the real replica: the fault store
+//! as the bucket, the real witness store (over a disk in memory) behind a
+//! test double of the calls.
+
+use std::collections::BTreeMap;
+use std::sync::Mutex as SyncMutex;
+use std::sync::atomic::Ordering::SeqCst;
+use std::time::Duration;
+
+use futures_util::future::BoxFuture;
+use wasmkeep_cluster::recorded_head::{self as rh, Position};
+use wasmkeep_cluster::witness::{self as wire, Answer, Disk, STORE_BYTES, Store, StoreId};
+use wasmkeep_storage::ltx::DbChecksum;
+use wasmkeep_storage::wal::Changes;
+
+use super::{PutFaults, faulty};
+use crate::cluster::LeaseView;
+use crate::replica::{EMPTY, PeerLevel, Replica, ReplicaError, UPLOAD_IDLE, WitnessCalls};
+use std::sync::Arc;
+
+/// A disk that never fails: what the store's own tests cover is not
+/// repeated here.
+#[derive(Debug, Default)]
+struct Memory(BTreeMap<String, Vec<u8>>);
+impl Disk for Memory {
+    fn files(&mut self) -> Result<BTreeMap<String, Vec<u8>>, wire::Error> {
+        Ok(self.0.clone())
+    }
+    fn stage(&mut self, key: &str, bytes: &[u8]) -> Result<(), wire::Error> {
+        self.0.insert(key.into(), bytes.to_vec());
+        Ok(())
+    }
+    fn sync_file(&mut self, _: &str) -> Result<(), wire::Error> {
+        Ok(())
+    }
+    fn sync_directory(&mut self) -> Result<(), wire::Error> {
+        Ok(())
+    }
+    fn remove(&mut self, key: &str) -> Result<(), wire::Error> {
+        self.0.remove(key);
+        Ok(())
+    }
+}
+
+const STORE: StoreId = StoreId([7; 16]);
+
+/// How the double answers an append.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    /// The real store's answer.
+    Store,
+    NoRoom,
+    Error,
+    Silent,
+}
+
+/// The witness: the real store, answering as `mode` says; `on_append`
+/// runs before each answer (the lease lapsing during the round trip).
+#[derive(Default)]
+struct Witness {
+    store: SyncMutex<Option<Store<Memory>>>,
+    mode: SyncMutex<Option<Mode>>,
+    appends: std::sync::atomic::AtomicU32,
+    landed: SyncMutex<Vec<u64>>,
+    on_append: SyncMutex<Option<Box<dyn Fn() + Send + Sync>>>,
+}
+
+impl std::fmt::Debug for Witness {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Witness").finish_non_exhaustive()
+    }
+}
+
+impl Witness {
+    fn new() -> Arc<Self> {
+        let w = Self::default();
+        *w.store.lock().unwrap() =
+            Some(Store::open(Memory::default(), STORE, STORE_BYTES).unwrap());
+        *w.mode.lock().unwrap() = Some(Mode::Store);
+        Arc::new(w)
+    }
+    fn set(&self, mode: Mode) {
+        *self.mode.lock().unwrap() = Some(mode);
+    }
+    fn held_bytes(&self) -> usize {
+        self.store.lock().unwrap().as_ref().unwrap().bytes()
+    }
+}
+
+impl WitnessCalls for Arc<Witness> {
+    fn append(
+        &self,
+        _: rh::Witness,
+        a: wire::Append,
+    ) -> BoxFuture<'static, Result<Answer, String>> {
+        let me = Arc::clone(self);
+        Box::pin(async move {
+            me.appends.fetch_add(1, SeqCst);
+            if let Some(f) = me.on_append.lock().unwrap().as_ref() {
+                f();
+            }
+            let mode = me.mode.lock().unwrap().unwrap();
+            match mode {
+                Mode::Store => me
+                    .store
+                    .lock()
+                    .unwrap()
+                    .as_mut()
+                    .unwrap()
+                    .append(STORE, a)
+                    .map_err(|e| format!("{e:?}")),
+                Mode::NoRoom => Ok(Answer::NoRoom),
+                Mode::Error => Err("disk".into()),
+                Mode::Silent => std::future::pending().await,
+            }
+        })
+    }
+    fn landed(
+        &self,
+        _: rh::Witness,
+        actor: String,
+        generation: u64,
+        at: wire::Position,
+    ) -> BoxFuture<'static, Result<(), String>> {
+        let me = Arc::clone(self);
+        Box::pin(async move {
+            me.landed.lock().unwrap().push(at.txid);
+            me.store
+                .lock()
+                .unwrap()
+                .as_mut()
+                .unwrap()
+                .landed(STORE, &actor, generation, at)
+                .map_err(|e| format!("{e:?}"))
+        })
+    }
+}
+
+fn witness_ref() -> rh::Witness {
+    rh::Witness {
+        node: rh::NodeName::new("w").unwrap(),
+        store: rh::StoreId(STORE.0),
+    }
+}
+
+/// A replica at an empty history over the fault store, its hold naming
+/// the witness, with the level started. Uploads get the default bounds,
+/// so a bucket held still does not fail them within these tests.
+async fn peer_held(
+    dir: &std::path::Path,
+    view: LeaseView,
+) -> (Replica, Arc<PutFaults>, Arc<Witness>) {
+    let (mut r, store) = faulty(dir, 0, 0).await;
+    r.upload_idle = UPLOAD_IDLE;
+    r.head = EMPTY;
+    r.checksum = DbChecksum::from_value(0);
+    r.db_path = dir.join("a.db");
+    assert!(view.name_witness(witness_ref()));
+    r.lease = view;
+    let w = Witness::new();
+    let level = PeerLevel {
+        witness: witness_ref(),
+        calls: Arc::new(Arc::clone(&w)),
+    };
+    assert!(r.start_peer_held(level));
+    (r, store, w)
+}
+
+/// Changes after checksum `n`, to `n + 1`, of `kib` KiB in 64 KiB pages.
+fn step(n: u64, kib: u32) -> Changes {
+    let pages = kib.div_ceil(64).max(1);
+    Changes {
+        commit: pages,
+        page_size: 65_536,
+        pages: (1..=pages).map(|p| (p, noise(n, p))).collect(),
+        pre_apply: DbChecksum::from_value(n),
+        post_apply: DbChecksum::from_value(n + 1),
+    }
+}
+
+/// A page that does not compress: an LTX file is about its pages' size.
+fn noise(n: u64, page: u32) -> Vec<u8> {
+    let mut x = (n << 32 | u64::from(page)) | 1;
+    (0..65_536)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x as u8
+        })
+        .collect()
+}
+
+fn at(txid: u64) -> Position {
+    Position::Known {
+        generation: 1,
+        txid,
+        checksum: DbChecksum::from_value(txid).value(),
+    }
+}
+
+const PATIENCE: Duration = Duration::from_secs(25);
+
+/// Asserts `fut` does not finish within `wait` (a write held at a bound,
+/// a reset behind the backlog), then runs `release` and lets it finish.
+async fn held_until<F: std::future::Future>(
+    fut: F,
+    wait: Duration,
+    what: &str,
+    release: impl FnOnce(),
+) -> F::Output {
+    tokio::pin!(fut);
+    assert!(
+        tokio::time::timeout(wait, &mut fut).await.is_err(),
+        "{what}"
+    );
+    release();
+    tokio::time::timeout(PATIENCE, fut).await.unwrap()
+}
+
+/// The segments the bucket holds.
+async fn wal_keys(store: &PutFaults) -> Vec<String> {
+    use futures_util::StreamExt as _;
+    use object_store::ObjectStore as _;
+    store
+        .inner
+        .list(None)
+        .map(|m| m.unwrap().location.to_string())
+        .filter(|k| std::future::ready(k.contains("/wal/")))
+        .collect()
+        .await
+}
+
+/// The bucket held still: writes are acknowledged at the witness's
+/// answer, the head moving with them, until the backlog would pass 4 MiB;
+/// that write waits until a segment lands.
+#[tokio::test]
+async fn writes_are_acknowledged_with_the_bucket_stalled_until_4_mib() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut r, store, w) = peer_held(dir.path(), LeaseView::always_valid(1)).await;
+    store.gate_next.store(100, SeqCst);
+    // Four segments of 960 KiB: 3.75 MiB, within the bound.
+    for n in 0..4 {
+        tokio::time::timeout(PATIENCE, r.ship(&step(n, 960)))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(r.lease.acknowledged_head(), Some(at(n + 1)));
+    }
+    assert_eq!(r.head().txid, 4);
+    assert!(
+        wal_keys(&store).await.is_empty(),
+        "the bucket holds nothing yet"
+    );
+    assert!(w.held_bytes() > 3 << 20);
+    // The fifth would pass 4 MiB: it waits for the bucket.
+    // The oldest lands: back within the bound, acknowledged on the witness.
+    let fifth = step(4, 960);
+    held_until(
+        r.ship(&fifth),
+        Duration::from_millis(500),
+        "acknowledged past the bound",
+        || store.open_gate(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r.lease.acknowledged_head(), Some(at(5)));
+    // The rest land in order; the witness is told and drops them.
+    for _ in 0..4 {
+        store.open_gate();
+    }
+    assert!(
+        tokio::time::timeout(PATIENCE, r.drain_backlog(None))
+            .await
+            .unwrap()
+            .unwrap()
+    );
+    assert_eq!(wal_keys(&store).await.len(), 5);
+    let started = std::time::Instant::now();
+    while w.held_bytes() > 0 {
+        assert!(started.elapsed() < PATIENCE, "the witness was never told");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(r.nothing_pending());
+}
+
+/// The age of the backlog's oldest segment: past 2 s, a write waits.
+#[tokio::test]
+async fn a_backlog_older_than_2_s_holds_the_next_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut r, store, _w) = peer_held(dir.path(), LeaseView::always_valid(1)).await;
+    store.gate_next.store(100, SeqCst);
+    r.ship(&step(0, 1)).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(2_100)).await;
+    let second = step(1, 1);
+    held_until(
+        r.ship(&second),
+        Duration::from_millis(300),
+        "acknowledged with a backlog older than 2 s",
+        || store.open_gate(),
+    )
+    .await
+    .unwrap();
+}
+
+/// "No room" waits for the bucket and keeps the level; an error ends it,
+/// and the witness is asked nothing more in this tenure.
+#[tokio::test]
+async fn no_room_waits_for_the_bucket_and_an_error_ends_the_level() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut r, store, w) = peer_held(dir.path(), LeaseView::always_valid(1)).await;
+    w.set(Mode::NoRoom);
+    store.gate_next.store(1, SeqCst);
+    let first = step(0, 1);
+    held_until(
+        r.ship(&first),
+        Duration::from_millis(300),
+        "acknowledged on no room",
+        || store.open_gate(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        wal_keys(&store).await.len(),
+        1,
+        "acknowledged by the bucket"
+    );
+    w.set(Mode::Store);
+    r.ship(&step(1, 1)).await.unwrap();
+    assert_eq!(w.appends.load(SeqCst), 2, "the next write asked again");
+    w.set(Mode::Error);
+    r.ship(&step(2, 1)).await.unwrap();
+    w.set(Mode::Store);
+    r.ship(&step(3, 1)).await.unwrap();
+    assert_eq!(w.appends.load(SeqCst), 3, "the level ended");
+    assert!(r.drain_backlog(None).await.unwrap());
+    assert_eq!(wal_keys(&store).await.len(), 4);
+}
+
+/// A witness that does not answer within a second: that write waits for
+/// the bucket, and the level ends.
+#[tokio::test]
+async fn a_silent_witness_ends_the_level_after_a_second() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut r, store, w) = peer_held(dir.path(), LeaseView::always_valid(1)).await;
+    w.set(Mode::Silent);
+    let started = std::time::Instant::now();
+    r.ship(&step(0, 1)).await.unwrap();
+    assert!(started.elapsed() >= Duration::from_secs(1));
+    assert_eq!(wal_keys(&store).await.len(), 1);
+    r.ship(&step(1, 1)).await.unwrap();
+    assert_eq!(w.appends.load(SeqCst), 1);
+}
+
+/// The witness answered "held", but the lease ran out during the round
+/// trip: validity is read after the answer, under the hold cell's lock,
+/// so the write is not acknowledged.
+#[tokio::test]
+async fn an_answer_after_the_lease_ran_out_acknowledges_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let (view, validity) = LeaseView::lapsable(1);
+    let (mut r, store, w) = peer_held(dir.path(), view).await;
+    store.gate_next.store(100, SeqCst);
+    *w.on_append.lock().unwrap() = Some(Box::new(move || validity.invalidate()));
+    let shipped = r.ship(&step(0, 1)).await;
+    assert!(matches!(shipped, Err(ReplicaError::Late)), "{shipped:?}");
+    assert_eq!(r.lease.acknowledged_head(), Some(Position::Empty));
+    assert!(r.failed().is_some());
+    assert!(w.held_bytes() > 0, "the witness holds it all the same");
+}
+
+/// An upload that fails after its write was acknowledged: replication
+/// stops, the hold keeps its witness (as a tail at its release) and its
+/// head at what was acknowledged.
+#[tokio::test]
+async fn a_failed_upload_after_an_acknowledgement_keeps_the_witness() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut r, store, w) = peer_held(dir.path(), LeaseView::always_valid(1)).await;
+    r.upload_idle = Duration::from_millis(200);
+    // The level started under the default bounds: start it again with
+    // short ones, so the failure comes quickly.
+    r.peer = None;
+    let level = PeerLevel {
+        witness: witness_ref(),
+        calls: Arc::new(Arc::clone(&w)),
+    };
+    assert!(r.start_peer_held(level));
+    store.fail_next.store(100, SeqCst);
+    r.ship(&step(0, 1)).await.unwrap();
+    assert_eq!(r.lease.acknowledged_head(), Some(at(1)));
+    let drained = tokio::time::timeout(PATIENCE, r.drain_backlog(None))
+        .await
+        .unwrap();
+    assert!(drained.is_err(), "{drained:?}");
+    assert!(r.failed().is_some());
+    // Nothing more is shipped.
+    assert!(r.ship(&step(1, 1)).await.is_err());
+    let peers = r.lease.peers().unwrap();
+    assert!(!peers.drained, "the backlog is on the witness only");
+    assert!(peers.released_tail(1).unwrap().is_some());
+    assert!(w.held_bytes() > 0);
+}
+
+/// A reset and a snapshot run only on an empty backlog, and a drained
+/// tenure releases no witness.
+#[tokio::test]
+async fn a_reset_waits_for_the_backlog_and_drains_the_hold() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut r, store, _w) = peer_held(dir.path(), LeaseView::always_valid(1)).await;
+    assert!(r.lease.peers().unwrap().drained, "nothing queued yet");
+    store.gate_next.store(1, SeqCst);
+    r.ship(&step(0, 1)).await.unwrap();
+    assert!(!r.lease.peers().unwrap().drained);
+    assert!(!r.snapshot_due() || r.backlog_empty());
+    let all = Changes {
+        pre_apply: DbChecksum::from_value(0),
+        ..step(1, 1)
+    };
+    held_until(
+        r.ship_reset(all),
+        Duration::from_millis(300),
+        "a reset ahead of the backlog",
+        || store.open_gate(),
+    )
+    .await
+    .unwrap();
+    assert!(r.backlog_empty());
+    let peers = r.lease.peers().unwrap();
+    assert!(peers.drained);
+    assert_eq!(peers.released_tail(1), Ok(None));
+    assert_eq!(wal_keys(&store).await.len(), 2);
+}
+
+/// "No room" in a tenure the witness holds writes of: the next write is
+/// held again, not refused for the segment the witness never had.
+#[tokio::test]
+async fn after_no_room_the_next_write_is_held_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut r, store, w) = peer_held(dir.path(), LeaseView::always_valid(1)).await;
+    r.ship(&step(0, 1)).await.unwrap();
+    w.set(Mode::NoRoom);
+    r.ship(&step(1, 1)).await.unwrap();
+    assert_eq!(
+        wal_keys(&store).await.len(),
+        2,
+        "acknowledged at its landing"
+    );
+    w.set(Mode::Store);
+    store.hold_segments(1);
+    r.ship(&step(2, 1)).await.unwrap();
+    assert_eq!(r.lease.acknowledged_head(), Some(at(3)));
+    assert_eq!(wal_keys(&store).await.len(), 2, "held by the witness alone");
+    assert_eq!(w.appends.load(SeqCst), 3);
+    store.open_gate();
+    assert!(r.drain_backlog(None).await.unwrap());
+}

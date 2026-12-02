@@ -86,7 +86,7 @@ use self::held::{Barrier, Dropped, Held};
 pub(crate) use self::routing::is_wasmkeep_header;
 pub(crate) use self::routing::{BodyBudget, refuse_batch};
 pub use self::uploads::hold_node_upload_budget;
-pub(crate) use self::uploads::{UPLOAD_SHARES, upload_budget_in_use};
+pub(crate) use self::uploads::{UPLOAD_SHARES, reserve_upload, upload_budget_in_use};
 
 /// `--max-unsent-age`'s default and bounds (ADR 0034, section 3).
 pub(crate) const DEFAULT_UNSENT_AGE: Duration = Duration::from_millis(500);
@@ -1346,3 +1346,5 @@ mod admission_tests;
 mod batched_state_tests;
 #[cfg(test)]
 mod idle_state_tests;
+#[cfg(test)]
+mod peer_state_tests;

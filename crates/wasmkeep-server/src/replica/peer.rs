@@ -1,0 +1,478 @@
+//! The owner's side of a tenure with a witness ([ADR 0046]): a write
+//! acknowledged once another node holds it.
+//!
+//! A hold whose tenure names a witness, in a class that uses the level,
+//! ships each segment twice, in order: appended to the witness, and queued
+//! for the bucket, which its uploader task sends one at a time, as a
+//! strict hold would. The write is acknowledged at the witness's answer
+//! when the answer is "held", the backlog counting the segment is within
+//! 4 MiB and 2 s, and the hold is still valid, read under the hold cell's
+//! lock after the round trip; otherwise it waits until the backlog is back
+//! within the bounds or its own segment has landed, whichever comes first
+//! (that is the strict acknowledgement). The rules themselves are
+//! `wasmkeep_cluster::backlog`, which the simulation drives too.
+//!
+//! - The hold's acknowledged head, and so its recorded head (ADR 0035),
+//!   moves at the acknowledgement: at the witness's answer for a write the
+//!   witness holds.
+//! - A witness that does not answer within a second, or answers with an
+//!   error, ends the level for the tenure: every later write waits for the
+//!   bucket. "No room" keeps the level: that write waits, the next asks
+//!   again.
+//! - When the bucket holds a segment, the witness is told (`landed`), and
+//!   once the backlog is empty the hold is marked drained: its release then
+//!   names neither the witness nor a tail (rule 5). A hold that ends with a
+//!   backlog releases its witness as a tail at its own generation.
+//! - A failed upload stops the uploads for good: replication has failed,
+//!   the actor is given up, and the backlog stays on the witness for the
+//!   takeover to carry to the bucket.
+//! - `storage.flush`, a snapshot, a reset and `delete-self-durable` wait
+//!   for an empty backlog first ([`Replica::drain_backlog`]): their
+//!   meaning does not change.
+//!
+//! The witness's calls are behind [`WitnessCalls`]; the node's client
+//! comes with the takeover that picks a witness. Until then only tests
+//! name one.
+//!
+//! [ADR 0046]: ../../../../docs/adr/0046-a-write-acknowledged-once-another-node-holds-it.md
+
+use std::sync::Mutex as SyncMutex;
+use std::time::Duration;
+
+use futures_util::future::BoxFuture;
+use wasmkeep_cluster::backlog::Queue;
+use wasmkeep_cluster::recorded_head::Witness;
+use wasmkeep_cluster::witness::{self as wire, ANSWER_WAIT, Answer, Decision, WitnessReply};
+
+use super::*;
+
+/// The witness's two calls the owner makes (ADR 0046): `append` a segment,
+/// and tell it a position `landed` in the bucket. An `Err` is an error
+/// answer or no answer at all; the caller bounds each call by
+/// [`ANSWER_WAIT`].
+pub(crate) trait WitnessCalls: Send + Sync + std::fmt::Debug {
+    /// Asks `witness` to hold `append`.
+    fn append(
+        &self,
+        witness: Witness,
+        append: wire::Append,
+    ) -> BoxFuture<'static, Result<Answer, String>>;
+    /// Tells `witness` the bucket holds `actor`'s tenure `generation` up
+    /// to `at`.
+    fn landed(
+        &self,
+        witness: Witness,
+        actor: String,
+        generation: u64,
+        at: wire::Position,
+    ) -> BoxFuture<'static, Result<(), String>>;
+}
+
+/// A tenure's level (ADR 0046): its witness and the calls that reach it.
+/// Fixed for the hold, set when it is acquired.
+#[derive(Debug, Clone)]
+pub(crate) struct PeerLevel {
+    /// The witness the hold's record names.
+    pub(crate) witness: Witness,
+    /// How the owner reaches it.
+    pub(crate) calls: Arc<dyn WitnessCalls>,
+}
+
+/// What a segment of the backlog keeps until it lands: its key and bytes,
+/// and its charge on the node's upload budget.
+struct Queued {
+    key: String,
+    bytes: Vec<u8>,
+    _permit: BudgetPermit,
+}
+
+impl std::fmt::Debug for Queued {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Queued")
+            .field("key", &self.key)
+            .field("bytes", &self.bytes.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// What the replica and its uploader share.
+#[derive(Debug)]
+struct Shared {
+    /// Taken before the hold cell's lock, never across an await.
+    queue: SyncMutex<Queue<Queued>>,
+    /// Bumped at every change the waiters care for: a segment queued, one
+    /// landed, the uploads stopped.
+    changed: watch::Sender<u64>,
+    /// The origin of the backlog's clock.
+    base: tokio::time::Instant,
+}
+
+impl Shared {
+    fn queue(&self) -> std::sync::MutexGuard<'_, Queue<Queued>> {
+        self.queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn now_ms(&self) -> u64 {
+        u64::try_from(self.base.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    fn bump(&self) {
+        self.changed.send_modify(|n| *n = n.wrapping_add(1));
+    }
+}
+
+/// A replica's level: the backlog and its uploader task, which ends with
+/// it (no upload outlives the hold that started it).
+#[derive(Debug)]
+pub(super) struct Peer {
+    level: PeerLevel,
+    /// The actor as the witness names it: its history prefix.
+    actor: String,
+    shared: Arc<Shared>,
+    uploader: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Peer {
+    fn drop(&mut self) {
+        self.uploader.abort();
+    }
+}
+
+fn wire_position(id: SegmentId) -> wire::Position {
+    wire::Position {
+        generation: id.generation,
+        txid: id.txid,
+    }
+}
+
+impl Peer {
+    fn start(level: PeerLevel, actor: String, target: UploadTarget, generation: u64) -> Self {
+        let (changed, _) = watch::channel(0);
+        let shared = Arc::new(Shared {
+            queue: SyncMutex::new(Queue::new()),
+            changed,
+            base: tokio::time::Instant::now(),
+        });
+        let uploader = tokio::spawn(upload(
+            Arc::clone(&shared),
+            target,
+            level.clone(),
+            actor.clone(),
+            generation,
+        ));
+        Self {
+            level,
+            actor,
+            shared,
+            uploader,
+        }
+    }
+
+    /// Why the uploads stopped, if they did.
+    fn stopped(&self) -> Option<String> {
+        self.shared.queue().stopped().map(str::to_owned)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.shared.queue().is_empty()
+    }
+
+    /// Marks the hold drained if nothing is queued.
+    pub(super) fn drained_if_empty(&self, lease: &LeaseView) {
+        lease.drained_if_empty(&self.shared.queue());
+    }
+
+    /// Queues `segment`, asks the witness to hold it, and waits for its
+    /// acknowledgement: at the witness's answer, or at its landing.
+    async fn hold(
+        &self,
+        lease: &LeaseView,
+        segment: Segment,
+        key: String,
+        bytes: Vec<u8>,
+        position: Position,
+        permit: BudgetPermit,
+    ) -> Result<(), ReplicaError> {
+        let txid = segment.id.txid;
+        let append = wire::Append {
+            actor: self.actor.clone(),
+            generation: segment.id.generation,
+            segment: wire_position(segment.id),
+            parent: wire::Position {
+                generation: segment.parent_generation,
+                txid: txid.saturating_sub(1),
+            },
+            bytes: bytes.clone(),
+        };
+        // Subscribed before anything can change: no landing is missed.
+        let mut changes = self.shared.changed.subscribe();
+        let ended = {
+            let mut queue = self.shared.queue();
+            if let Some(reason) = queue.stopped() {
+                return Err(ReplicaError::Bucket(reason.to_owned()));
+            }
+            let len = bytes.len();
+            let now = self.shared.now_ms();
+            queue.push(
+                txid,
+                position,
+                len,
+                now,
+                Queued {
+                    key,
+                    bytes,
+                    _permit: permit,
+                },
+            );
+            queue.level_ended()
+        };
+        self.shared.bump();
+        let (reply, elapsed) = if ended {
+            (WitnessReply::Pending, Duration::ZERO)
+        } else {
+            let asked = tokio::time::Instant::now();
+            let answer = tokio::time::timeout(
+                ANSWER_WAIT,
+                self.level.calls.append(self.level.witness, append),
+            )
+            .await;
+            let reply = match answer {
+                Ok(Ok(Answer::Held)) => WitnessReply::Held,
+                Ok(Ok(Answer::NoRoom)) => WitnessReply::NoRoom,
+                Ok(Err(e)) => {
+                    tracing::warn!(actor = %crate::logging::text(&self.actor), witness = %self.level.witness.node.as_str(), error = %crate::logging::text(&e), "the witness answered with an error; writes wait for the bucket for the rest of this tenure");
+                    WitnessReply::Failed
+                }
+                Err(_) => {
+                    tracing::warn!(actor = %crate::logging::text(&self.actor), witness = %self.level.witness.node.as_str(), "the witness did not answer within a second; writes wait for the bucket for the rest of this tenure");
+                    WitnessReply::Pending
+                }
+            };
+            (reply, asked.elapsed())
+        };
+        let mut decision = {
+            let mut queue = self.shared.queue();
+            let now = self.shared.now_ms();
+            lease.answered(&mut queue, txid, reply, elapsed, now)
+        };
+        loop {
+            match decision {
+                Decision::PeerHeld | Decision::Bucket => return Ok(()),
+                Decision::Invalid => return Err(ReplicaError::Late),
+                Decision::Wait => {}
+            }
+            if let Some(reason) = self.stopped() {
+                return Err(ReplicaError::Bucket(reason));
+            }
+            if changes.changed().await.is_err() {
+                return Err(ReplicaError::Local("the backlog's uploader ended".into()));
+            }
+            decision = {
+                let mut queue = self.shared.queue();
+                let now = self.shared.now_ms();
+                lease.recheck(&mut queue, txid, now)
+            };
+        }
+    }
+
+    /// Waits, by `deadline`, for the bucket to hold every segment queued:
+    /// `Ok(true)` then, `Ok(false)` past the deadline, an error if the
+    /// uploads stopped.
+    async fn drain(&self, deadline: Option<tokio::time::Instant>) -> Result<bool, ReplicaError> {
+        let mut changes = self.shared.changed.subscribe();
+        loop {
+            {
+                let queue = self.shared.queue();
+                if let Some(reason) = queue.stopped() {
+                    return Err(ReplicaError::Bucket(reason.to_owned()));
+                }
+                if queue.is_empty() {
+                    return Ok(true);
+                }
+            }
+            let changed = match deadline {
+                Some(at) => match tokio::time::timeout_at(at, changes.changed()).await {
+                    Ok(changed) => changed,
+                    Err(_) => return Ok(false),
+                },
+                None => changes.changed().await,
+            };
+            if changed.is_err() {
+                return Err(ReplicaError::Local("the backlog's uploader ended".into()));
+            }
+        }
+    }
+}
+
+/// The uploader: the oldest segment of the backlog, one at a time, under
+/// the same bounds as a strict upload; on its landing the backlog drops it
+/// (acknowledging it if nothing did yet) and the witness is told. The
+/// first failure stops it for good.
+async fn upload(
+    shared: Arc<Shared>,
+    target: UploadTarget,
+    level: PeerLevel,
+    actor: String,
+    generation: u64,
+) {
+    let mut changes = shared.changed.subscribe();
+    loop {
+        let next = {
+            let queue = shared.queue();
+            if queue.stopped().is_some() {
+                return;
+            }
+            queue
+                .front()
+                .map(|(txid, q)| (txid, q.key.clone(), q.bytes.clone()))
+        };
+        let Some((txid, key, bytes)) = next else {
+            if changes.changed().await.is_err() {
+                return;
+            }
+            continue;
+        };
+        // A check, not an advance: the backlog decides what the landing
+        // acknowledges, under its own lock.
+        let sent = target.put_bounded(&key, bytes, "segment", None).await;
+        let outcome = match sent {
+            Err(e) => Err(e.to_string()),
+            Ok(()) => {
+                let mut queue = shared.queue();
+                match target.lease.landed(&mut queue, txid) {
+                    Some(Ok(landed)) => Ok(landed.acknowledged),
+                    Some(Err(_)) => Err(ReplicaError::Late.to_string()),
+                    None => Err(format!("segment {txid} landed out of order")),
+                }
+            }
+        };
+        let at_landing = match outcome {
+            Ok(at_landing) => at_landing,
+            Err(reason) => {
+                tracing::warn!(prefix = %crate::logging::text(&target.prefix), txid, %reason, "an upload of the backlog failed: replication stops, the witness keeps the backlog");
+                shared.queue().stop(reason);
+                shared.bump();
+                return;
+            }
+        };
+        // Best effort: a witness that misses it keeps the bytes until the
+        // next one, or until the store drops a tenure the bucket covers.
+        let told = level.calls.landed(
+            level.witness,
+            actor.clone(),
+            generation,
+            wire::Position { generation, txid },
+        );
+        let told = async move {
+            if let Ok(Err(e)) | Err(e) = tokio::time::timeout(ANSWER_WAIT, told)
+                .await
+                .map_err(|_| "no answer".to_owned())
+            {
+                tracing::debug!(error = %crate::logging::text(&e), "telling the witness a segment landed failed");
+            }
+        };
+        if at_landing {
+            // A segment the witness did not hold ("no room"): told before
+            // its write returns, so the next append follows the witness's
+            // head instead of leaving a gap it refuses.
+            told.await;
+            shared.bump();
+        } else {
+            shared.bump();
+            tokio::spawn(told);
+        }
+    }
+}
+
+impl Replica {
+    /// Starts the level for this hold (ADR 0046) with `level`'s witness:
+    /// right after the restore, before anything is shipped. Refused (and
+    /// the tenure stays strict) unless the hold names that witness and
+    /// carries no tail (rule 4), or if it was started already.
+    pub(crate) fn start_peer_held(&mut self, level: PeerLevel) -> bool {
+        let named = self
+            .lease
+            .peers()
+            .is_some_and(|p| p.tail.is_none() && p.witness == Some(level.witness));
+        if !named || self.peer.is_some() || self.in_flight.is_some() {
+            return false;
+        }
+        let actor = self.prefix.trim_end_matches('/').to_owned();
+        let peer = Peer::start(level, actor, self.target(), self.generation);
+        // Nothing queued yet: a release now names no witness.
+        peer.drained_if_empty(&self.lease);
+        self.peer = Some(peer);
+        true
+    }
+
+    /// Uploads to `store` from now on (tests: a bucket held still).
+    #[cfg(test)]
+    pub(crate) fn use_store(&mut self, store: Arc<dyn ObjectStore>) {
+        self.store = store;
+    }
+
+    /// Whether the bucket holds every write this hold acknowledged.
+    pub(crate) fn backlog_empty(&self) -> bool {
+        self.peer.as_ref().is_none_or(Peer::is_empty)
+    }
+
+    /// Takes a stop of the backlog's uploads into `failed`: the actor is
+    /// then given up at its next boundary.
+    pub(crate) fn settle_peer(&mut self) {
+        if let Some(reason) = self.peer.as_ref().and_then(Peer::stopped) {
+            self.fail(reason);
+        }
+    }
+
+    /// Waits, by `deadline`, for an empty backlog: `Ok(true)` with every
+    /// acknowledged write in the bucket (at once without a witness),
+    /// `Ok(false)` past the deadline, an error (replication stopped) if an
+    /// upload failed.
+    pub(crate) async fn drain_backlog(
+        &mut self,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<bool, ReplicaError> {
+        let Some(peer) = &self.peer else {
+            return Ok(true);
+        };
+        let drained = peer.drain(deadline).await;
+        if let Err(e) = &drained {
+            self.fail(e.to_string());
+        }
+        drained
+    }
+
+    /// [`Self::ship`] at this level: the segment queued for the bucket and
+    /// appended to the witness, acknowledged as the module says.
+    pub(super) async fn ship_peer(&mut self, changes: &Changes) -> Result<(), ReplicaError> {
+        let (segment, bytes) = self.segment_for(changes).await?;
+        let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        let permit = crate::actor::reserve_upload(&self.app, len).await?;
+        let position = position_of(segment.id, changes.post_apply);
+        // As an inline upload: failed until acknowledged, so a write cut
+        // half-way stops replication.
+        self.fail(INTERRUPTED);
+        self.in_flight = Some(segment.id);
+        let Some(peer) = &self.peer else {
+            return Err(ReplicaError::Local("no witness".into()));
+        };
+        let held = peer
+            .hold(
+                &self.lease,
+                segment,
+                segment_key(&segment),
+                bytes,
+                position,
+                permit,
+            )
+            .await;
+        self.in_flight = None;
+        if let Err(e) = held {
+            self.fail(e.to_string());
+            return Err(e);
+        }
+        self.shipped(segment.id, changes.post_apply).await
+    }
+}

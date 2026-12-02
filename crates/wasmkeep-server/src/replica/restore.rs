@@ -889,6 +889,7 @@ impl Replica {
             in_flight: None,
             batched: batched::Uploads::default(),
             upload_idle: UPLOAD_IDLE,
+            peer: None,
         };
         replica.batched.bytes_since_snapshot = history_bytes(&plan, &keys, &sizes);
         replica.resume_snapshot_wait();

@@ -357,10 +357,26 @@ enum ReadBack {
 }
 
 impl Replica {
-    /// Uploads one transaction. `Ok` means durable. Refuses changes that do
-    /// not follow the current head, and anything after a failure.
+    /// Uploads one transaction. `Ok` means durable: in the bucket, or, in
+    /// a tenure with a witness, held by the witness within the backlog's
+    /// bounds ([`super::peer`]). Refuses changes that do not follow the
+    /// current head, and anything after a failure.
     pub(crate) async fn ship(&mut self, changes: &Changes) -> Result<(), ReplicaError> {
+        if self.peer.is_some() {
+            return self.ship_peer(changes).await;
+        }
+        self.ship_inline(changes).await
+    }
+
+    /// The next segment for `changes`, and its bytes: refused after a
+    /// failure, beside a segment in flight, or when the changes do not
+    /// follow the head.
+    pub(super) async fn segment_for(
+        &mut self,
+        changes: &Changes,
+    ) -> Result<(Segment, Vec<u8>), ReplicaError> {
         self.finish_sidecar().await?;
+        self.settle_peer();
         if let Some(reason) = &self.failed {
             return Err(ReplicaError::Local(format!(
                 "replication stopped: {reason}"
@@ -392,6 +408,13 @@ impl Replica {
         let bytes = changes
             .to_ltx(segment.id.txid, segment.id.txid, crate::alarm::now_ms_i64())
             .map_err(|e| ReplicaError::Local(e.to_string()))?;
+        Ok((segment, bytes))
+    }
+
+    /// One transaction uploaded inline, acknowledged when the bucket
+    /// answers: a strict class's every write, and a reset.
+    async fn ship_inline(&mut self, changes: &Changes) -> Result<(), ReplicaError> {
+        let (segment, bytes) = self.segment_for(changes).await?;
         // Marked failed until the upload is known to have succeeded, so a
         // cancelled upload (the event was cut mid-way) stops replication;
         // and in flight until it ends, which a cancelled one never does.
@@ -410,9 +433,24 @@ impl Replica {
             self.fail(e.to_string());
             return Err(e);
         }
-        self.head = segment.id;
+        if let Some(peer) = &self.peer {
+            // Acknowledged by the bucket with nothing on the witness: a
+            // release names no witness (ADR 0046, rule 5).
+            peer.drained_if_empty(&self.lease);
+        }
+        self.shipped(segment.id, changes.post_apply).await
+    }
+
+    /// After `segment` was acknowledged: the head, the count towards the
+    /// next snapshot, the sidecar.
+    pub(super) async fn shipped(
+        &mut self,
+        segment: SegmentId,
+        post_apply: DbChecksum,
+    ) -> Result<(), ReplicaError> {
+        self.head = segment;
         self.since_snapshot += 1;
-        if let Err(e) = self.record(changes.post_apply).await {
+        if let Err(e) = self.record(post_apply).await {
             self.fail(e.to_string());
             return Err(e);
         }
@@ -444,11 +482,14 @@ impl Replica {
         if let Some(segment) = self.in_flight {
             return Err(self.refuse(format!("a reset while segment {segment:?} is in flight")));
         }
+        // In a tenure with a witness, only on an empty backlog, and in the
+        // bucket before it returns (ADR 0046): its meaning does not change.
+        self.drain_backlog(None).await?;
         let changes = Changes {
             pre_apply: self.checksum,
             ..all
         };
-        self.ship(&changes).await
+        self.ship_inline(&changes).await
     }
 
     /// The guard of [`Self::ship_snapshot`] (ADR 0034, section 7): a
@@ -476,6 +517,10 @@ impl Replica {
         self.settle_abandoned();
         if let Some(segment) = self.in_flight {
             return Err(self.refuse(format!("a snapshot while segment {segment:?} is in flight")));
+        }
+        // Its callers wait for an empty backlog first (ADR 0046).
+        if !self.backlog_empty() {
+            return Err(self.refuse("a snapshot with acknowledged writes not in the bucket".into()));
         }
         if kind != SnapshotKind::First && all.post_apply != self.checksum {
             return Err(self.refuse(format!(

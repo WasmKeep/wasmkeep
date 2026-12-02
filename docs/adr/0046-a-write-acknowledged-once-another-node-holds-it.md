@@ -526,6 +526,47 @@ tail w 0123456789abcdef0123456789abcdef 42
 - A whole-app restore replaces the records with the backup's state. It
   discards the pointer on purpose and says so for each actor.
 
+## The owner's side, as built
+
+A tenure whose hold names a witness (and carries no tail) acknowledges
+on it. No node names one yet: until the takeover that picks a witness
+is built, only tests start this level.
+
+- Each segment is queued for the bucket and appended to the witness, in
+  order. The hold's uploader sends the queue's oldest segment, one at a
+  time, under the bounds of a strict upload, and tells the witness when
+  it landed.
+- A write is acknowledged when the witness answered "held" within a
+  second, the backlog counting its segment is within 4 MiB and 2 s, and
+  the hold is still valid. Validity is read under the hold cell's lock
+  after the answer, never before the request. Otherwise the write waits
+  until the backlog is back within the bounds or its own segment has
+  landed (then it is acknowledged there, as a strict write is). A
+  landing that finds the hold no longer valid acknowledges nothing.
+- The hold's acknowledged head, and so the recorded head its release
+  freezes (ADR 0035), moves at the acknowledgement: at the witness's
+  answer for a write the witness holds.
+- When the backlog is empty the hold is marked drained, and any
+  acknowledgement on the witness clears the mark. A release names
+  neither field only from a drained hold (rule 5).
+- The rules live in `wasmkeep_cluster::backlog`, which the node and the
+  simulation both drive.
+
+What each end of such a hold does:
+
+| End of the hold | What it does |
+|---|---|
+| Clean stop, drain's hand-over, move, hibernation | flushes the backlog first (the `Flushed` barrier of ADR 0034, section 6), then releases with neither field |
+| Park (sockets open) | flushes first; a hold that cannot is given up and released instead of parked |
+| Past the flush's deadline | a clean stop gives the hold up; a hand-over or a move is busy and tried again; a hibernation keeps the actor resident |
+| A failed upload, a failed flush, a lapsed lease, a panic with a backlog | the hold is given up; its release, written once the node may write it (ADR 0020), keeps the witness as a tail at its generation, and the head it froze |
+| The same process acquiring again | rule 1: its own witness becomes the tail, resolved like any other |
+
+`storage.flush`, a snapshot, a reset and `delete-self-durable` wait for
+an empty backlog first, so they keep their meaning. A hold keeps its
+level until it ends: a deploy that changes its class's mode of writes
+takes effect at the next hold.
+
 ## Not settled
 
 1. Whether the estimate should be replaced by a prototype of the append

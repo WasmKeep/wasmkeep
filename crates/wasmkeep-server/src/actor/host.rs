@@ -283,8 +283,11 @@ impl ActorHost {
             }));
         }
         // The entry the upload replaced, now that the bucket has the change
-        // (R2), unless a newer owner wrote it (R3).
+        // (R2), unless a newer owner wrote it (R3). Acknowledged on a
+        // witness (ADR 0046), the bucket may not have it yet: the entry
+        // stays, as one whose removal failed does.
         if let Some((cluster, address, previous, generation)) = retired
+            && replica.backlog_empty()
             && alarm_index::may_delete(&previous, generation)
             && let Err(e) = cluster.delete_alarm_entry(&address, &previous).await
         {
@@ -373,6 +376,11 @@ impl ActorHost {
             }
         };
         if let Err(e) = shipped {
+            return Ok(Err(stopped(&e)));
+        }
+        // Its meaning does not change in a tenure with a witness (ADR
+        // 0046): the bucket holds every write committed before the call.
+        if let Err(e) = replica.drain_backlog(None).await {
             return Ok(Err(stopped(&e)));
         }
         if let Some((cluster, address, previous, generation)) = retired

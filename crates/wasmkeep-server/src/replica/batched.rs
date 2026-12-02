@@ -714,7 +714,7 @@ impl Replica {
     /// apply, nothing failed (ADR 0034, section 6). The database's own
     /// uncaptured commits are the caller's to check.
     pub(crate) fn nothing_pending(&self) -> bool {
-        self.batched.marked.is_empty() && self.uploader_idle()
+        self.batched.marked.is_empty() && self.uploader_idle() && self.backlog_empty()
     }
 
     /// One upload's budget at the byte cap: the longest a segment's upload

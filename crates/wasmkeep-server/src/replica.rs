@@ -36,6 +36,10 @@ pub(crate) use batched::{
 #[cfg(test)]
 pub(crate) use batched::{Applied, UploadFailure};
 mod collect;
+mod peer;
+pub(crate) use peer::PeerLevel;
+#[cfg(test)]
+pub(crate) use peer::WitnessCalls;
 mod restore;
 mod snapshots;
 mod upload;
@@ -156,6 +160,10 @@ pub(crate) struct Replica {
     /// and the waiters (ADR 0034, sections 2 and 5). Idle in a strict
     /// class.
     batched: batched::Uploads,
+    /// The level of a tenure with a witness (ADR 0046): its backlog and
+    /// uploader. `None` in a strict tenure, which every tenure is until a
+    /// witness is named.
+    peer: Option<peer::Peer>,
     /// An upload attempt's base bound ([`UPLOAD_IDLE`]; shorter in tests).
     upload_idle: std::time::Duration,
 }
@@ -352,4 +360,4 @@ impl Replica {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

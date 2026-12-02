@@ -1,0 +1,339 @@
+//! The ends of a hold that acknowledges on a witness (ADR 0046), on a real
+//! `ActorState`: a strict class, a witness that answers "held" at once,
+//! and a bucket held still for the hold's segments.
+//!
+//! - A clean stop flushes the backlog first, then releases: the record
+//!   names nobody.
+//! - A clean stop whose backlog does not land by its deadline gives the
+//!   hold up: no release that names neither the witness nor a tail is
+//!   written (this app writes version 1 records, which cannot carry a
+//!   tail, so the release stays pending and the record keeps naming this
+//!   node).
+//! - A hand-over (a drain) past its flush's deadline is busy, the hold
+//!   kept.
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test code
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use futures_util::future::BoxFuture;
+use object_store::{ObjectStore, ObjectStoreExt};
+use wasmkeep_cluster::node_lease::OwnerRecord;
+use wasmkeep_cluster::recorded_head as rh;
+use wasmkeep_cluster::state_root::StateRoot;
+use wasmkeep_cluster::witness::{self as wire, Answer};
+use wasmkeep_runtime::{BoxError, DropCause, MailboxConfig, Mailboxes, StepOutcome};
+use wasmkeep_storage::{Storage, StorageConfig};
+
+use super::batched_state_tests::{node, state};
+use super::*;
+use crate::replica::tests::PutFaults;
+use crate::replica::{PeerLevel, WitnessCalls};
+
+/// A witness that holds whatever it is asked to, at once.
+#[derive(Debug)]
+struct Holds;
+impl WitnessCalls for Holds {
+    fn append(
+        &self,
+        _: rh::Witness,
+        _: wire::Append,
+    ) -> BoxFuture<'static, Result<Answer, String>> {
+        Box::pin(async { Ok(Answer::Held) })
+    }
+    fn landed(
+        &self,
+        _: rh::Witness,
+        _: String,
+        _: u64,
+        _: wire::Position,
+    ) -> BoxFuture<'static, Result<(), String>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+fn level() -> PeerLevel {
+    PeerLevel {
+        witness: rh::Witness {
+            node: rh::NodeName::new("w").unwrap(),
+            store: rh::StoreId([7; 16]),
+        },
+        calls: Arc::new(Holds),
+    }
+}
+
+/// This node's cluster and a mailbox of states of a strict class (no step
+/// before the drop: each test runs its step itself), their segments
+/// uploaded to `bucket`.
+struct Fixture {
+    store: Arc<dyn ObjectStore>,
+    cluster: Arc<Cluster>,
+    mailboxes: Mailboxes<ActorState>,
+    bucket: Arc<PutFaults>,
+    address: ActorAddress,
+    _dir: tempfile::TempDir,
+}
+
+async fn fixture() -> Fixture {
+    fixture_with(false).await
+}
+
+/// [`fixture`], its states' tenures naming the witness at acquisition
+/// if `switch` (the test-only switch).
+async fn fixture_with(switch: bool) -> Fixture {
+    let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let cluster = node(&store).await;
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Storage::new(
+        StorageConfig::new(dir.path()),
+        crate::state_dir(&StateRoot::new("", "t", "default")),
+    );
+    let (factory_storage, factory_cluster) = (storage, Arc::clone(&cluster));
+    let mailboxes = Mailboxes::new_with_residency(
+        MailboxConfig::default(),
+        move |address: ActorAddress, residency| {
+            let (storage, cluster) = (factory_storage.clone(), Arc::clone(&factory_cluster));
+            async move {
+                let mut s = state(address, residency, storage, cluster);
+                s.class = Arc::new(ActorClass {
+                    writes: crate::apps::Writes::Strict,
+                    ..(*s.class).clone()
+                });
+                s.peer_level = switch.then(level);
+                Ok::<_, BoxError>(s)
+            }
+        },
+    );
+    Fixture {
+        store,
+        cluster,
+        mailboxes,
+        bucket: PutFaults::new(),
+        address: ActorAddress::new("t", "c", "p").unwrap(),
+        _dir: dir,
+    }
+}
+
+/// Restores `s` under a hold of this node whose tenure names the witness,
+/// its segments uploaded to `bucket`.
+async fn restored(s: &mut ActorState, bucket: Arc<PutFaults>) {
+    let cluster = s.cluster.clone().unwrap();
+    let hold = LeaseHold::acquire(&cluster, &s.address).await.unwrap();
+    let (view, generation) = (hold.view(), hold.generation().unwrap());
+    assert!(view.name_witness(level().witness));
+    let path = s.storage.db_path(s.address.class(), s.address.name());
+    let mut replica = Replica::restore(&cluster, &s.address, view, generation, path, 1 << 30)
+        .await
+        .unwrap();
+    let mut db = s
+        .residency
+        .retain(s.storage.open(s.address.class(), s.address.name()).unwrap());
+    db.exec("CREATE TABLE t(v)", &[]).unwrap();
+    db.start_capture().unwrap();
+    let all = db.snapshot().unwrap();
+    assert!(
+        replica
+            .ship_snapshot(&all, crate::replica::SnapshotKind::First)
+            .await
+            .unwrap()
+    );
+    replica.use_store(bucket as Arc<dyn ObjectStore>);
+    assert!(replica.start_peer_held(level()));
+    let mut held = Held::new(hold, crate::apps::Writes::Strict);
+    held.restored(Arc::new(tokio::sync::Mutex::new(replica)), true);
+    s.held = Some(held);
+    s.db = Some(db);
+}
+
+/// One write, acknowledged on the witness.
+async fn write(s: &mut ActorState) {
+    let db = s.db.as_mut().unwrap();
+    db.exec("INSERT INTO t VALUES (1)", &[]).unwrap();
+    let changes = db.take_changes().unwrap().unwrap();
+    let slot = s.replica().cloned().unwrap();
+    tokio::time::timeout(Duration::from_secs(5), slot.lock().await.ship(&changes))
+        .await
+        .expect("acknowledged with the bucket held still")
+        .unwrap();
+}
+
+impl Fixture {
+    async fn record(&self) -> OwnerRecord {
+        let key = object_store::path::Path::from(self.cluster.owner_key(&self.address));
+        let body = self.store.get(&key).await.unwrap().bytes().await.unwrap();
+        OwnerRecord::decode(&body).unwrap()
+    }
+
+    /// Drops the state and waits until this node no longer holds it.
+    async fn hibernate(&self) {
+        self.mailboxes.hibernate(&self.address);
+        let started = std::time::Instant::now();
+        while self.cluster.holds_here(&self.address) {
+            assert!(started.elapsed() < Duration::from_secs(5), "never ended");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_clean_stop_flushes_the_backlog_then_releases() {
+    let f = fixture().await;
+    let bucket = Arc::clone(&f.bucket);
+    let step = f
+        .mailboxes
+        .submit(&f.address, move |s: &mut ActorState| {
+            Box::pin(async move {
+                restored(s, Arc::clone(&bucket)).await;
+                assert!(s.peer_held());
+                bucket.hold_segments(1);
+                write(s).await;
+                assert_ne!(
+                    s.held.as_ref().unwrap().barrier_or(Dropped::Stop),
+                    Barrier::Flushed
+                );
+                let opener = tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    bucket.open_gate();
+                });
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+                let step = s
+                    .before_drop(DropCause::Stop {
+                        deadline: Some(deadline),
+                        flush: true,
+                    })
+                    .await;
+                opener.await.unwrap();
+                assert_eq!(
+                    s.held.as_ref().unwrap().barrier_or(Dropped::Stop),
+                    Barrier::Flushed
+                );
+                step
+            })
+        })
+        .await
+        .unwrap();
+    assert_eq!(step, StepOutcome::Ready);
+    f.hibernate().await;
+    let started = std::time::Instant::now();
+    let released = loop {
+        let r = f.record().await;
+        if r.holder.is_none() || started.elapsed() > Duration::from_secs(5) {
+            break r;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert_eq!(released.holder, None, "released once flushed");
+    assert!(!released.carries());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_clean_stop_past_its_deadline_writes_no_release_without_a_pointer() {
+    let f = fixture().await;
+    let bucket = Arc::clone(&f.bucket);
+    let (step, held) = f
+        .mailboxes
+        .submit(&f.address, move |s: &mut ActorState| {
+            Box::pin(async move {
+                restored(s, Arc::clone(&bucket)).await;
+                bucket.hold_segments(10);
+                write(s).await;
+                let deadline = tokio::time::Instant::now() + Duration::from_millis(300);
+                let step = s
+                    .before_drop(DropCause::Stop {
+                        deadline: Some(deadline),
+                        flush: true,
+                    })
+                    .await;
+                (step, s.held.is_some())
+            })
+        })
+        .await
+        .unwrap();
+    assert_eq!(step, StepOutcome::GaveUp);
+    assert!(!held, "given up at the stop");
+    f.hibernate().await;
+    // Its release must keep the witness as a tail; version 1 cannot carry
+    // one, so it is not written.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let r = f.record().await;
+    assert!(r.holder.is_some(), "a release without its pointer: {r:?}");
+}
+
+/// What a drain's hand-over and a move wait for: past its deadline with a
+/// backlog, busy, the hold kept; once the backlog lands, flushed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_flush_to_the_barrier_waits_for_the_backlog() {
+    let f = fixture().await;
+    let bucket = Arc::clone(&f.bucket);
+    let (first, held, second) = f
+        .mailboxes
+        .submit(&f.address, move |s: &mut ActorState| {
+            Box::pin(async move {
+                restored(s, Arc::clone(&bucket)).await;
+                bucket.hold_segments(10);
+                write(s).await;
+                let first = s
+                    .flush_to_barrier(Some(
+                        tokio::time::Instant::now() + Duration::from_millis(200),
+                    ))
+                    .await;
+                let held = s.held.as_ref().is_some_and(Held::is_valid);
+                bucket.open_gate();
+                let second = s
+                    .flush_to_barrier(Some(tokio::time::Instant::now() + Duration::from_secs(10)))
+                    .await;
+                (first, held, second)
+            })
+        })
+        .await
+        .unwrap();
+    assert_eq!(first, None, "flushed with the backlog not in the bucket");
+    assert!(held);
+    assert_eq!(second, Some(Barrier::Flushed));
+    f.hibernate().await;
+}
+
+/// The switch through the real acquisition: a tenure that names the
+/// witness, its first snapshot acknowledged by the bucket (nothing on the
+/// witness), releases with neither field; without the switch the tenure
+/// is strict.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_acquisition_with_the_switch_names_the_witness_and_releases_clean() {
+    for switch in [true, false] {
+        let f = fixture_with(switch).await;
+        let (peer_held, peers) = f
+            .mailboxes
+            .submit(&f.address, |s: &mut ActorState| {
+                Box::pin(async move {
+                    s.ensure_owner().await.unwrap();
+                    let db = s
+                        .residency
+                        .retain(s.storage.open(s.address.class(), s.address.name()).unwrap());
+                    let db = s.start_replication(db).await.unwrap();
+                    s.db = Some(db);
+                    let peers = s.held.as_ref().unwrap().lease().view().peers().unwrap();
+                    (s.peer_held(), peers)
+                })
+            })
+            .await
+            .unwrap();
+        assert_eq!(peer_held, switch);
+        assert_eq!(peers.witness, switch.then(|| level().witness));
+        assert!(
+            peers.released_tail(1).unwrap().is_none(),
+            "a first snapshot puts nothing on the witness: {peers:?}"
+        );
+        f.hibernate().await;
+        let started = std::time::Instant::now();
+        let released = loop {
+            let r = f.record().await;
+            if r.holder.is_none() || started.elapsed() > Duration::from_secs(5) {
+                break r;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        assert_eq!(released.holder, None, "switch {switch}");
+        assert!(!released.carries());
+    }
+}

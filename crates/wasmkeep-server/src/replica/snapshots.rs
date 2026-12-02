@@ -458,6 +458,9 @@ impl Replica {
         // (bounded by its one attempt): nothing labelled at an older head
         // lands after this one, or after the reset this one may follow.
         self.settle_periodic_upload().await;
+        // On the bucket's head only (ADR 0046): a tenure with a witness
+        // waits for its backlog first.
+        self.drain_backlog(None).await?;
         self.finish_sidecar().await?;
         let position = match kind {
             SnapshotKind::First => SegmentId {
@@ -523,6 +526,11 @@ impl Replica {
             }
             self.fail(e.to_string());
             return Err(e);
+        }
+        // Acknowledged by the bucket with nothing on the witness: a release
+        // names no witness (ADR 0046, rule 5).
+        if let Some(peer) = &self.peer {
+            peer.drained_if_empty(&self.lease);
         }
         self.head = position;
         self.needs_snapshot = false;
@@ -616,6 +624,9 @@ impl Replica {
     ) -> Result<PeriodicSnapshot, IdleSkip> {
         if let Err(e) = self.finish_sidecar().await {
             return Err(IdleSkip::Stopped(e.to_string()));
+        }
+        if !self.backlog_empty() {
+            return Err(IdleSkip::Uploading);
         }
         let bytes = u64::from(all.commit).saturating_mul(u64::from(all.page_size));
         self.idle_snapshot_wanted(bytes)?;
@@ -765,7 +776,10 @@ impl Replica {
     /// [`PERIODIC_SNAPSHOT_IDLES`] has the sums. A batched hold's upload
     /// runs off the mailbox ([`Self::start_periodic_snapshot`]).
     pub(crate) fn snapshot_due(&self) -> bool {
-        self.since_snapshot >= SNAPSHOT_EVERY.max(self.snapshot_retry_at)
+        // Taken only on the bucket's head (ADR 0046): with a backlog, at a
+        // later event.
+        self.backlog_empty()
+            && self.since_snapshot >= SNAPSHOT_EVERY.max(self.snapshot_retry_at)
             && (self.snapshot_failures == 0
                 || tokio::time::Instant::now() >= self.snapshot_retry_after)
     }

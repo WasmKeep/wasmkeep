@@ -37,6 +37,7 @@ mod version_tests {
 
 pub mod alarm_index;
 pub mod app_format;
+pub mod backlog;
 pub mod blob_sweep;
 pub mod bucket_check;
 pub mod control;
@@ -61,7 +62,6 @@ pub mod restore_fence;
 pub mod state_root;
 pub mod store;
 pub mod upgrade;
+pub mod witness;
 
 pub mod actor_restore;
-
-pub mod witness;
