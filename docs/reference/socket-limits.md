@@ -8,6 +8,8 @@
 | `--max-sockets-per-app N` | Node cap | Sessions belonging to this app; set below the node cap for per-app isolation. |
 | `--max-sockets-per-node N` | 50,000 | Sessions on this process, including sessions it relays to another owner. |
 | `--max-queued-bytes-per-node N` | 1 GiB | Bytes all of this process's sockets may hold queued toward their clients. |
+| `--max-channels-per-socket N` | 32 | Channels one channel socket may carry, pending and closing ones included; at most 256; 0 turns channels off ([ADR 0050](../adr/0050-channels-several-actors-over-one-websocket.md)). |
+| `--max-channel-bytes-per-socket N` | 16 MiB | Bytes one channel socket may hold queued toward its client, shared by its channels. |
 
 Zero refuses every WebSocket at that scope. These are concurrent session limits,
 not request rates. An upgrade over capacity receives HTTP 503 with
@@ -59,6 +61,31 @@ set below the effective node cap. The default remains the requested node cap
 (50,000 for embedders) for compatibility with single-app deployments; it
 does not isolate apps from one another. Choose app ceilings so one app cannot
 consume the whole node allowance.
+
+## Channels
+
+A channel socket ([ADR 0050](../adr/0050-channels-several-actors-over-one-websocket.md))
+is one more session of the node and of the app, as a relay is, and each of
+its channels is one more, from its subscribe until its cleanup is done
+(pending, open, cancelled and closing channels all count). A channel to an
+actor on this node is also an entry of the actor's sockets (it counts in
+`--max-sockets-per-actor`); one to an actor on another node costs a session
+there too, as every relay. So a client with *n* channels uses *n* + 1
+sessions on its node, where *n* sockets used *n*. A subscribe past a
+ceiling is refused with `503`.
+
+Per socket: `--max-channels-per-socket` channels (32), 4 subscribes in
+flight (each holds a front slot until the front answers), one channel per
+actor (`409`), and `--max-channel-bytes-per-socket` bytes (16 MiB) queued
+toward the client. Each channel has a reserved share of those bytes (16 MiB
+over 32: 512 KiB) that no other channel can take; past its share it takes
+from what no existing channel reserves, up to the socket's 4 MiB. A
+relayed channel's buffer on the socket's node holds at most 64 messages or
+2 MiB, and a channel whose buffer overflows is closed (1013, `slow`). The
+worst case for one channel socket at the defaults is 16 MiB queued toward
+the client, plus one message per channel that held nothing, and for each
+channel 64 KiB of its client's messages plus one. A socket with no
+channel for 30 s is closed.
 
 ## Queued bytes
 

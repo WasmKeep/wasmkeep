@@ -32,6 +32,10 @@ under `crates/`). Per-node and per-app limits are local to a node's process.
 | Actor | WebSockets | 1,000 | `wasmkeep-server/src/socket_limits.rs` (`per_actor`) |
 | App | WebSocket sessions, relays included | 50,000 (`--max-sockets-per-app`) | `socket_limits.rs` (`per_app`) |
 | Node | WebSocket sessions | 50,000 requested (`--max-sockets-per-node`), less the descriptor budget | `socket_limits.rs`, `fds.rs` |
+| Socket | Bytes queued toward the client | 256 messages or 4 MiB | `wasmkeep-server/src/websocket.rs` (`MAX_QUEUED_BYTES`) |
+| App, node | Bytes queued toward clients, all sockets | the app's share of the node's; 1 GiB (`--max-queued-bytes-per-node`) | `socket_limits.rs` (`DEFAULT_QUEUED_BYTES`, `queued_bytes_per_app`) |
+| Channel socket | Channels, subscribes in flight, bytes queued | 32 (`--max-channels-per-socket`, at most 256), 4, 16 MiB (`--max-channel-bytes-per-socket`) | `wasmkeep-server/src/channels.rs` (`ChannelLimits`) |
+| Channel socket | Control frames from the client | 64 at once, then 16 a second (1008 past it) | `wasmkeep-server/src/channels/socket.rs` (`CONTROL_*`) |
 | Guest | Host resources (handles) held at once | 4,096 | `wasmkeep-server/src/guest_tables.rs` (`MAX_GUEST_RESOURCES`) |
 | Guest | A `wasi:http` `fields`, and an outbound response's head or trailers | 64 KiB | `guest_tables.rs` (`MAX_GUEST_FIELDS_BYTES`) |
 | Guest | `actors.call` headers, path and headers, chain | 96, 62 KiB, 16 callers | `wasmkeep-server/src/actor/routing.rs` (`MAX_CALL_*`) |
@@ -431,6 +435,44 @@ publishes its pin. Trust is per node id, not per certificate:
 The apps share the process's crashes, engine and memory: per-app floors
 and ceilings protect against a noisy neighbour, not a hostile one. Put
 apps of different trust in different processes.
+
+## Channels
+
+A channel socket ([ADR 0050](adr/0050-channels-several-actors-over-one-websocket.md))
+carries many actors over one client connection, so its rules are worth
+stating:
+
+- **The front decides each channel.** Accepting a channel socket
+  authorises no actor. Each subscribe is checked in one order: its path
+  must be one the front's accept listed, and never under `/actor/` or
+  `/_wasmkeep/` (raw and resolved forms both tested); the socket's and the
+  node's ceilings; the app's rate limits, charged as a `GET` of the path
+  with the socket's peer; then the front, on a request the host builds.
+  Only the front's hand-off opens a channel. Each channel is its own
+  socket to its actor, opened as the front's (inside).
+- **Only named headers are shown again.** A subscribe's request carries
+  the path, the handshake's `Host` and `Origin`, and the headers the
+  front named in `x-wasmkeep-channels-keep`; no other header of the
+  client's, nor of a proxy's (a user it authenticated for the handshake's
+  path is not vouched for on another path). A rate-limit rule keyed on a
+  header reads the handshake's header of that name, which the host keeps
+  for that rule only.
+- **A kept credential ages.** A cookie valid at the handshake proves
+  nothing at a later subscribe: a front that keeps one must check the
+  session at each subscribe, and check `Origin` at the handshake. A
+  credential that must be fresh goes in the subscribe's query.
+- **A proxy's path rules do not see a channel's path.** The front's list
+  of paths is where an app states what one socket may reach: leave a path
+  a proxy closes out of it, or check it in the front.
+- **Ending a grant is the app's.** The host keeps no grant: a session
+  that expires does not close the channels it opened. The app revokes
+  through its actor, which closes the user's connections (every one of
+  them); a new deploy of the front tells every channel socket an older
+  front accepted to reconnect.
+- **The client cannot reach other channels.** Channel numbers are the
+  client's and never reach an actor; connection ids never reach the
+  client; a frame for a number the socket never subscribed closes the
+  socket, and a closed number's frames are dropped.
 
 ## Ingress rate limits
 

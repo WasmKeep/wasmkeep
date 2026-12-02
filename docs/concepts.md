@@ -115,6 +115,14 @@ node's actors with `actors.call`:
   socket that opens and closes. Sockets at `/actor/<class>/<name>` are
   outside, as before: an actor whose class is `internal` therefore knows
   every socket it has came through the front.
+- **Channels** ([ADR 0050](adr/0050-channels-several-actors-over-one-websocket.md),
+  see [WebSockets](#channels-several-actors-over-one-socket)). A
+  handshake offering the `wasmkeep.channels.v1` subprotocol reaches the
+  front marked `x-wasmkeep-upgrade: channels`; the front accepts it as a
+  channel socket (`accept_channels` / `acceptChannels`), and then decides
+  each channel the client subscribes, on a request the host marks
+  `x-wasmkeep-upgrade: channel` (`is_channel` / `isChannel`), by handing
+  it off as above.
 - **SDKs.** Rust (`wasmkeep_sdk::front`) and TypeScript
   (`@wasmkeep/sdk/front`, `wasmkeep-ts build --world front`) build fronts,
   with helpers: `caller()` (the front, an actor, or outside; actors use it
@@ -385,6 +393,60 @@ next message wakes it.
 - In a cluster, a client may connect to any node: the socket is relayed to
   the actor's node. If the actor moves, its sockets close with code 1012 and
   clients reconnect.
+- Bytes queued toward slow clients are also bounded per app and per node
+  (`--max-queued-bytes-per-node`, 1 GiB): past those, `send` reports
+  `backpressure` too ([queued bytes](reference/socket-limits.md#queued-bytes)).
+
+### Channels: several actors over one socket
+
+A client that follows five rooms and an inbox need not open six sockets
+([ADR 0050](adr/0050-channels-several-actors-over-one-websocket.md)). It
+offers the `wasmkeep.channels.v1` subprotocol on a path of the app; if the
+app's front accepts, that one socket carries many **channels**, each a
+subscription to one actor at one path. To the actor a channel is a socket
+like any other: the same events, the same `send`, `close` and
+`connections`, and it cannot tell the difference. Nothing is on by
+default: a front must accept channel sockets, and the browser client
+(`@wasmkeep/sdk/channels-client`) speaks the protocol.
+
+- **Each channel is decided by the front, and by nothing else.**
+  Accepting the socket authorises no actor; it says which paths the
+  socket's channels may name (`x-wasmkeep-channels-path`, one to eight,
+  exact or a prefix ending in `/*`) and which of the handshake's headers
+  the front wants to see again at each channel (`x-wasmkeep-channels-keep`,
+  none by default). A channel's path under `/actor/`, or outside that list
+  (dot segments and escapes resolved), is refused before any front runs.
+  Otherwise the front gets a `GET` of the path with the handshake's
+  `Host` and `Origin` and the kept headers only, and opens the channel by
+  handing it off. A kept cookie ages: check the session at each channel,
+  and check `Origin` at the handshake.
+- **A proxy's rules on WebSocket paths do not see a channel's path**: it
+  only sees the handshake. Leave a path a proxy closes out of the list,
+  or check it in the front.
+- **Each channel slows and closes alone.** Each has windows of its own in
+  both directions (bytes and messages): a client that stops taking one
+  channel stops that channel only, its actor gets `backpressure`, and
+  after 60 s with messages waiting and no credit the channel is closed
+  (1008, `stalled`). A close never waits for credit. An actor that closes
+  a channel (`websockets.close`, say to revoke a user's grant), a move or
+  a drain (1012) ends that channel and no other.
+- **Limits**: 32 channels per socket (`--max-channels-per-socket`, at most
+  256; 0 turns channels off on the node), 4 channel opens in flight per
+  socket, one channel per actor on a socket (a second gets `409`), each
+  channel one socket session of the node and of the app (the channel
+  socket one more), and 16 MiB queued toward the client per socket
+  (`--max-channel-bytes-per-socket`), with a reserved share for each
+  channel. A channel's open is charged to the app's rate limits as a
+  `GET` of its path.
+- **In a cluster**, a channel to an actor on another node is the relayed
+  hand-off that exists: one connection between the two nodes per such
+  channel. The channel socket stays on the node the client reached; when
+  that node drains or the front is redeployed, it tells the client
+  `going` and closes the socket 30 s later (1012), and the client moves
+  its channels to a new socket.
+- **Older nodes** do not select the protocol: the client then opens one
+  plain socket per actor (`plain(path)`) and does not try channels again
+  for five minutes.
 
 ## Clusters
 

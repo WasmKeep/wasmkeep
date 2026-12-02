@@ -96,6 +96,27 @@ readers hold the node's allowance: find the rooms whose edges close with
 4802, or raise the ceiling if memory allows
 ([queued bytes](reference/socket-limits.md#queued-bytes)).
 
+Channel sockets ([ADR 0050](adr/0050-channels-several-actors-over-one-websocket.md))
+show in `wasmkeep_channel_sockets` and `wasmkeep_channels{leg}` (`local`:
+the actor is on this node; `relayed`: one connection to its owner each).
+`wasmkeep_channel_subscribes_total{outcome}` says how subscribes end:
+`open`; `refused` (by the front or the actor); `path` (a path the socket
+may not name, refused before the front ran); `duplicate` (the socket
+already has a channel on that actor); `rate` (the app's rate limits);
+`capacity` (a socket, node or app ceiling); `unavailable` (draining, the
+actor or its owner unavailable); `cancelled` (the client unsubscribed
+before the open finished). `wasmkeep_channel_closes_total{reason}` counts
+open channels that ended: `client`, `actor`, `moved` (1012), `stalled` (no
+credit for 60 s with messages waiting), `credit` (the client sent past
+its window), `slow` (a relayed channel's buffer overflowed) and `socket`
+(the channel socket ended). A rising `stalled` or `slow` means clients that
+stop reading one channel; a rising `credit` a client library that does
+not respect its windows. `wasmkeep_channel_socket_closes_total{reason}`:
+`protocol` (a malformed frame), `control` (a flood of control frames),
+`idle`, `going` (a drain, a redeploy of the front, a stop) and
+`transport`. `wasmkeep_channel_handshakes_total{outcome}` with many `off`
+means clients offer channels to a node that has them turned off.
+
 The resident cap includes actors still closing their databases and blocking
 database work left by a cancelled event. An address without a mailbox
 (including a hibernated or failed-over actor) waits up to 250 ms for an idle

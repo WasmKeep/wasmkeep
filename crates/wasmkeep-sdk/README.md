@@ -292,6 +292,16 @@ The `front` module has:
   host strips the `x-wasmkeep-` range from every outbound HTTP answer
   (from 0.4.1), so an upstream's answer passed on cannot hand a socket
   off.
+- `is_channel_handshake(&request)`, `accept_channels(&request, paths,
+  keep)` and `is_channel(&request)`: channels, several actors over one
+  WebSocket (ADR 0050, from 0.12.0). `accept_channels` accepts a client's
+  channel socket: its channels may name `paths` (exact, or a prefix ending
+  in `/*`), and each shows the front again the handshake headers named in
+  `keep`. It authorises no actor: each channel then reaches the front as
+  a request `is_channel` is true for, and the front hands it off with
+  `hand_off` where it means to (`is_websocket` is false for it). Check the
+  session and `Origin` at the handshake, and a kept cookie again at each
+  channel.
 - `export_front!(Type)`: exports the request handler, and nothing else.
 
 Validate any name you take from a request before using it in an address:

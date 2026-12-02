@@ -32,6 +32,43 @@ still runs 0.11.x, then move one node at a time.
   witness = false`) withholds it. See
   [what saved means](docs/what-saved-means.md#opt-in-to-writes-held-by-a-peer)
   and [ADR 0046](docs/adr/0046-a-write-acknowledged-once-another-node-holds-it.md).
+- **Channels: several actors over one WebSocket
+  ([ADR 0050](docs/adr/0050-channels-several-actors-over-one-websocket.md)).**
+  A client offers the `wasmkeep.channels.v1` subprotocol on a path the
+  app's front accepts (`accept_channels` / `acceptChannels`, on a
+  handshake marked `x-wasmkeep-upgrade: channels`); the socket then
+  carries up to 32 channels, each a subscription to one actor. Each
+  channel is authorised on its own: its path must be one the front listed
+  and never under `/actor/`, it is charged to the app's rate limits, and
+  the front decides it on a request the host builds from the path,
+  `Host`, `Origin` and the headers the front named to keep, marked
+  `x-wasmkeep-upgrade: channel` (`is_channel` / `isChannel`). To the actor
+  a channel is an ordinary socket: no WIT change. Each channel has its own
+  windows in bytes and messages, closes alone when its client stops
+  reading (1008, `stalled`) or its actor closes it, and a channel to an
+  actor on another node is the relayed hand-off that exists. A drain of
+  the socket's node or a new deploy of the front tells the client `going`.
+  New flags (and node-file keys) `--max-channels-per-socket` (0 turns
+  channels off) and `--max-channel-bytes-per-socket`; six new metrics
+  (`wasmkeep_channel_*`). The browser client is
+  `@wasmkeep/sdk/channels-client`; it falls back to one plain socket per
+  actor for five minutes when a node does not select the protocol, so a
+  0.11 node is served as before. No capability word, manifest line or
+  format between nodes: nothing to finalize.
+
+### Security
+
+- **WebSocket queued bytes are bounded per app and per node.** Each
+  socket's queue was capped (4 MiB) but nothing bounded their sum: slow
+  readers could make a node hold 4 GiB for one actor, 195 GiB for an app
+  at its default socket ceiling. Queued bytes are now charged to the
+  socket, its app and the process (`--max-queued-bytes-per-node`, 1 GiB by
+  default; an app gets the share of its socket sessions); past any of
+  them an actor's `send` reports `backpressure`, as for one slow client.
+  New metrics `wasmkeep_socket_queued_bytes`,
+  `wasmkeep_socket_queued_bytes_limit` and
+  `wasmkeep_socket_queue_refused_total{scope}`
+  ([queued bytes](docs/reference/socket-limits.md#queued-bytes)).
 
 ## 0.11.0 (2026-12-01)
 
