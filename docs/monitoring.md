@@ -327,8 +327,12 @@ its first request.
 | `wasmkeep_runtime_schedule_lag_seconds` | histogram | A task sleeps 100 ms in a loop and records how much later than that it woke: the delay before the node's async runtime ran a ready task. Near zero on a healthy node. See [reading scheduling lag](#reading-scheduling-lag). |
 | `wasmkeep_batched_waits_total{reason}` | counter | Times a batched actor's next event waited at the end of the one before (the event-start rule), by `reason`: `age` (a commit waited unsent past `--max-unsent-age`), `bytes` (the next segment was full, an event was over the cap, or the WAL asked for a checkpoint) and `budget` (the node's budget of segments in flight was full). |
 | `wasmkeep_flush_seconds` | histogram | How long a batched `storage.flush` (or `exec-durable`'s flush) took, answered `ok` or not. |
+| `wasmkeep_witness_bytes` | gauge | Bytes held for other nodes on this process's witness disks, including orphaned apps (ADR 0046). The receiver is dormant until the node announces `witness`. |
+| `wasmkeep_witness_orphan_bytes` | gauge | Held bytes for apps no longer served here. They stay charged to the disk budget; no sweep removes them. |
+| `wasmkeep_witness_no_room_total` | counter | Appends refused because the node or app share has no room, or the witness is draining. |
+| `wasmkeep_witness_errors_total` | counter | Failed witness store operations, including a sealed generation, a wrong store id or a poisoned disk. |
 | `wasmkeep_upload_budget_bytes_in_use` | gauge | Bytes of the node's 256 MiB budget of batched segments in flight in use now. |
-| `wasmkeep_budget_share_part` | gauge | Each app's equal part of a budget the process shares between its apps (`budget`: `uploads` in bytes, `restore_reads`, `restore_megabytes`), by tenant and app; half of it is a floor never lent to another app. |
+| `wasmkeep_budget_share_part` | gauge | Each app's equal part of a budget the process shares between its apps (`budget`: `uploads` and `witness` in bytes, `restore_reads`, `restore_megabytes`), by tenant and app; half of it is a floor never lent to another app. |
 | `wasmkeep_budget_share_in_use` | gauge | What each app holds now of a shared budget, by budget, tenant and app. |
 
 Not there yet: traps by reason

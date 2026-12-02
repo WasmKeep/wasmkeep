@@ -447,6 +447,8 @@ fn join_labels(front: &str, labels: &str) -> String {
 /// Everything WasmKeep counts.
 #[derive(Debug, Default)]
 pub(crate) struct Metrics {
+    pub(crate) witness_errors: AtomicU64,
+    pub(crate) witness_no_room: AtomicU64,
     /// Events run, by class, kind (`request`, `alarm`, `websocket`, `init`)
     /// and outcome (`ok`, `failed`); rendered with the node's tenant and app.
     pub(crate) events: Family<AtomicU64>,

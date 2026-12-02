@@ -545,6 +545,18 @@ pub const FORMATS: &[Format] = &[
         Rule::CliOnly,
         "a_run_with_a_floor_is_format_2_and_one_without_stays_format_1",
     ),
+    row(
+        "wasmkeep-witness 1",
+        m(0, 12),
+        Rule::Gate(&["witness"]),
+        "witness_calls_require_the_floor_and_every_live_nodes_word",
+    ),
+    row(
+        "wasmkeep-witness-store 1",
+        m(0, 12),
+        Rule::Local,
+        "a_missing_or_unknown_store_id_is_never_replaced",
+    ),
     // The node's own: the data directory's layout (ADR 0043, section 2's table): written
     // at start before any change to that layout. A later number refuses
     // the start; a binary from before it does not read the file.

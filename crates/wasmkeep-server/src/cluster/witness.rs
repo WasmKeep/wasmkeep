@@ -1,0 +1,866 @@
+//! Receive-only witness (ADR 0046). The body is signed by wasmkeep-call v4;
+//! no header is added to its signed set. Wire actor names are relative to
+//! the signed app; the disk prefixes them with that app to isolate tenants.
+
+use std::collections::BTreeMap;
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock, Mutex, Weak};
+use std::time::Duration;
+
+use http_body_util::BodyExt;
+use hyper::{Request, Response, StatusCode};
+use wasmkeep_cluster::witness::{Answer, Disk, Error, STORE_BYTES, Store, StoreId, codec::Message};
+use wasmtime_wasi_http::p2::body::HyperOutgoingBody;
+
+use super::{APP, Cluster, SIGNATURE_WINDOW_MS, Signed, body_sha256, now_ms};
+
+pub(crate) const PATH: &str = "/_wasmkeep/witness";
+const BODY_LIMIT: usize = STORE_BYTES + 1024;
+const DRAIN_WAIT: Duration = Duration::from_secs(30);
+
+type Stores = BTreeMap<PathBuf, Weak<NodeStore>>;
+static STORES: LazyLock<Mutex<Stores>> = LazyLock::new(Mutex::default);
+
+/// One store per data directory, shared by its app runtimes. The OS lock
+/// excludes a second process even when both start over the same directory.
+#[derive(Debug)]
+pub(crate) struct NodeStore {
+    state: Mutex<State>,
+    changed: tokio::sync::Notify,
+}
+
+#[derive(Debug)]
+struct State {
+    store: Store<RealDisk>,
+    apps: BTreeMap<String, usize>,
+    used: BTreeMap<String, usize>,
+    receipts: BTreeMap<(u64, [u8; 32]), (String, Message)>,
+}
+
+/// An app's membership lasts as long as its runtime. Orphan bytes remain
+/// charged to the node after its last runtime leaves; nothing sweeps them.
+#[derive(Debug)]
+pub(crate) struct Witness {
+    node: Arc<NodeStore>,
+    app: String,
+    draining: std::sync::atomic::AtomicBool,
+}
+
+impl Witness {
+    pub(crate) fn open(data: &Path, app: &str) -> Result<Self, crate::Error> {
+        Self::open_inner(data, app).map_err(|e| {
+            crate::Error::Config(format!(
+                "cannot open witness store {}: {e:?}",
+                data.display()
+            ))
+        })
+    }
+
+    fn open_inner(data: &Path, app: &str) -> Result<Self, Error> {
+        let data = fs::canonicalize(data).map_err(|_| Error::Disk)?;
+        let root = data.join("witness");
+        let mut stores = STORES.lock().unwrap_or_else(|p| p.into_inner());
+        stores.retain(|_, v| v.strong_count() != 0);
+        let node = match stores.get(&root).and_then(Weak::upgrade) {
+            Some(node) => node,
+            None => {
+                let disk = RealDisk::open(root.clone())?;
+                let mut id = [0; 16];
+                ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut id)
+                    .map_err(|_| Error::Disk)?;
+                let store = Store::open(disk, StoreId(id), STORE_BYTES)?;
+                let mut used = BTreeMap::new();
+                for a in store.entries() {
+                    let app = app_of(&a.actor).ok_or(Error::Corrupt)?;
+                    *used.entry(app.to_owned()).or_default() += a.bytes.len();
+                }
+                let node = Arc::new(NodeStore {
+                    state: Mutex::new(State {
+                        store,
+                        apps: BTreeMap::new(),
+                        used,
+                        receipts: BTreeMap::new(),
+                    }),
+                    changed: tokio::sync::Notify::new(),
+                });
+                stores.insert(root, Arc::downgrade(&node));
+                node
+            }
+        };
+        *node
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .apps
+            .entry(app.to_owned())
+            .or_default() += 1;
+        Ok(Self {
+            node,
+            app: app.to_owned(),
+            draining: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+
+    pub(crate) fn id(&self) -> StoreId {
+        self.node
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .store
+            .id()
+    }
+
+    pub(crate) fn empty(&self) -> bool {
+        self.node
+            .state
+            .try_lock()
+            .is_ok_and(|s| s.used.get(&self.app).copied().unwrap_or(0) == 0)
+    }
+
+    pub(crate) fn set_draining(&self, draining: bool) {
+        self.draining
+            .store(draining, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Stop new appends, but keep landed and seal available to peers.
+    /// A deadline never deletes bytes or changes the durable store id.
+    pub(crate) async fn drain(&self, limit: Duration) -> bool {
+        self.wait_empty(limit, false).await
+    }
+
+    /// A process stop waits on the whole store, including unserved apps.
+    pub(crate) async fn drain_store(&self, limit: Duration) -> bool {
+        self.wait_empty(limit, true).await
+    }
+
+    async fn wait_empty(&self, limit: Duration, whole_store: bool) -> bool {
+        self.set_draining(true);
+        tokio::time::timeout(limit, async {
+            loop {
+                let changed = self.node.changed.notified();
+                tokio::pin!(changed);
+                changed.as_mut().enable();
+                let empty = if whole_store {
+                    self.node
+                        .state
+                        .try_lock()
+                        .is_ok_and(|s| s.store.bytes() == 0)
+                } else {
+                    self.empty()
+                };
+                if empty {
+                    return;
+                }
+                changed.await;
+            }
+        })
+        .await
+        .is_ok()
+    }
+
+    pub(crate) async fn drain_pass(&self) -> bool {
+        self.drain(DRAIN_WAIT).await
+    }
+
+    fn apply(
+        &self,
+        message: Message,
+        auth: Option<(&Cluster, &Signed)>,
+    ) -> Result<Message, StatusCode> {
+        let mut s = self.node.state.lock().unwrap_or_else(|p| p.into_inner());
+        let now = now_ms();
+        while s
+            .receipts
+            .first_key_value()
+            .is_some_and(|((ts, _), _)| ts.saturating_add(SIGNATURE_WINDOW_MS) < now)
+        {
+            s.receipts.pop_first();
+        }
+        if let Some((cluster, signed)) = auth {
+            let key = (signed.ts, signed.mac);
+            let cached = matches!(message, Message::Append { .. })
+                .then(|| s.receipts.get(&key))
+                .flatten()
+                .filter(|(instance, _)| *instance == cluster.instance);
+            if matches!(message, Message::Append { .. })
+                && cached.is_none()
+                && s.receipts.len() >= super::signing::MAX_SEEN
+            {
+                return Err(StatusCode::SERVICE_UNAVAILABLE);
+            }
+            // Keep the ordinary start-floor and public-port burn checks.
+            // Only Used, with a receipt from this very runtime, may reuse
+            // the original answer; no state transition runs a second time.
+            if let Some((_, reply)) = cached
+                && !cluster.seen_public.holds(&signed.mac, signed.ts)
+                && cluster.seen.peek(signed.mac, signed.ts, now) == super::signing::Spent::Used
+            {
+                return Ok(reply.clone());
+            }
+            cluster
+                .first_use(signed, false)
+                .map_err(|why| why.status())?;
+        }
+        let id = s.store.id();
+        let before = s.store.bytes();
+        let append = matches!(message, Message::Append { .. });
+        let result = match message {
+            Message::Append { store, mut append } => {
+                append.actor = format!("{}/{}", self.app, append.actor);
+                let replay = s.store.entries().any(|a| a == &append);
+                if let Err(error) = s.store.ready(store) {
+                    Err(error)
+                } else if !replay
+                    && (self.draining.load(std::sync::atomic::Ordering::Acquire)
+                        || !s.room(&self.app, append.bytes.len()))
+                {
+                    Ok(Message::NoRoom { store: id })
+                } else {
+                    s.store.append(store, append).map(|answer| match answer {
+                        Answer::Held => Message::Held { store: id },
+                        Answer::NoRoom => Message::NoRoom { store: id },
+                    })
+                }
+            }
+            Message::Landed {
+                store,
+                actor,
+                generation,
+                head,
+            } => s
+                .store
+                .landed(store, &format!("{}/{actor}", self.app), generation, head)
+                .map(|()| Message::LandedOk { store: id }),
+            Message::Seal {
+                store,
+                actor,
+                generation,
+                head,
+            } => s
+                .store
+                .seal(store, &format!("{}/{actor}", self.app), generation, head)
+                .map(|mut entries| {
+                    for a in &mut entries {
+                        a.actor = a.actor[self.app.len() + 1..].to_owned();
+                    }
+                    Message::Tail { store: id, entries }
+                }),
+            _ => return Err(StatusCode::BAD_REQUEST),
+        };
+        let after = s.store.bytes();
+        let used = s.used.entry(self.app.clone()).or_default();
+        *used = used
+            .saturating_add(after.saturating_sub(before))
+            .saturating_sub(before.saturating_sub(after));
+        let reply = result.unwrap_or_else(|_| {
+            crate::metrics::inc(&crate::metrics::METRICS.witness_errors);
+            Message::Failed { store: id }
+        });
+        if matches!(reply, Message::NoRoom { .. }) {
+            crate::metrics::inc(&crate::metrics::METRICS.witness_no_room);
+        }
+        if append && let Some((cluster, signed)) = auth {
+            // Same cap as the normal call replay record; a full receipt
+            // cache refuses new receipts rather than evicting a live one.
+            if s.receipts.len() < super::signing::MAX_SEEN {
+                s.receipts.insert(
+                    (signed.ts, signed.mac),
+                    (cluster.instance.clone(), reply.clone()),
+                );
+            }
+        }
+        drop(s);
+        self.node.changed.notify_waiters();
+        Ok(reply)
+    }
+}
+
+impl State {
+    fn room(&self, app: &str, bytes: usize) -> bool {
+        let part = STORE_BYTES / self.apps.len().max(1);
+        let floor = part / 2;
+        let reserved: usize = self
+            .apps
+            .keys()
+            .filter(|a| a.as_str() != app)
+            .map(|a| floor.saturating_sub(self.used.get(a).copied().unwrap_or(0)))
+            .sum();
+        // No waiter is parked: a refused append gets NoRoom immediately.
+        // Like uploads, idle shares can be borrowed, never their floors.
+        self.store
+            .bytes()
+            .checked_add(bytes)
+            .and_then(|n| n.checked_add(reserved))
+            .is_some_and(|n| n <= STORE_BYTES)
+    }
+}
+
+impl Drop for Witness {
+    fn drop(&mut self) {
+        let mut s = self.node.state.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(count) = s.apps.get_mut(&self.app) {
+            *count -= 1;
+            if *count == 0 {
+                s.apps.remove(&self.app);
+            }
+        }
+    }
+}
+
+fn app_of(actor: &str) -> Option<&str> {
+    let first = actor.find('/')?;
+    let second = actor[first + 1..].find('/')? + first + 1;
+    Some(&actor[..second])
+}
+
+/// Current held bytes and orphan bytes (apps no longer served here).
+/// No file is removed by sampling these gauges.
+pub(crate) fn gauges() -> (usize, usize) {
+    let stores = STORES.lock().unwrap_or_else(|p| p.into_inner());
+    let mut total = (0, 0);
+    for node in stores.values().filter_map(Weak::upgrade) {
+        let s = node.state.lock().unwrap_or_else(|p| p.into_inner());
+        total.0 += s.store.bytes();
+        total.1 += s
+            .used
+            .iter()
+            .filter(|(app, _)| !s.apps.contains_key(*app))
+            .map(|(_, bytes)| bytes)
+            .sum::<usize>();
+    }
+    total
+}
+
+/// Each served app's part and usage, using the same units as uploads.
+pub(crate) fn each_share(mut f: impl FnMut(&str, usize, usize)) {
+    let stores = STORES.lock().unwrap_or_else(|p| p.into_inner());
+    for node in stores.values().filter_map(Weak::upgrade) {
+        let s = node.state.lock().unwrap_or_else(|p| p.into_inner());
+        let part = STORE_BYTES / s.apps.len().max(1);
+        for app in s.apps.keys() {
+            f(app, part, s.used.get(app).copied().unwrap_or(0));
+        }
+    }
+}
+
+impl Cluster {
+    pub(crate) fn witness_started(&self, witness: &Witness) {
+        self.membership.set_witness_store(witness.id());
+    }
+
+    pub(crate) fn witness_enabled(&self) -> bool {
+        self.membership.witness_enabled()
+    }
+
+    fn witness_signed<B>(&self, req: &Request<B>) -> Result<Signed, StatusCode> {
+        if !self.witness_enabled() {
+            return Err(StatusCode::NOT_FOUND);
+        }
+        if req
+            .extensions()
+            .get::<crate::http::ArrivedOnClusterPort>()
+            .is_none()
+        {
+            return Err(StatusCode::NOT_FOUND);
+        }
+        if req.method() != hyper::Method::POST
+            || req.uri().query().is_some()
+            || req.headers().get(APP).and_then(|v| v.to_str().ok()) != Some(self.serves())
+        {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        // The existing cluster-port check requires a live sender of this
+        // app, and binds its identity to the unchanged v4 call signature.
+        let signed = self
+            .signed_hop(req)
+            .map_err(|_| StatusCode::FORBIDDEN)?
+            .ok_or(StatusCode::FORBIDDEN)?;
+        if signed
+            .sender
+            .as_deref()
+            .and_then(|sender| self.transport.live_app(sender))
+            .as_deref()
+            != Some(self.serves())
+        {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        Ok(signed)
+    }
+
+    pub(crate) async fn witness_received<B>(
+        self: &Arc<Self>,
+        witness: Arc<Witness>,
+        req: Request<B>,
+    ) -> Response<HyperOutgoingBody>
+    where
+        B: hyper::body::Body<Data = bytes::Bytes> + Send,
+        B::Error: std::error::Error + Send + Sync + 'static,
+    {
+        let signed = match self.witness_signed(&req) {
+            Ok(signed) => signed,
+            Err(StatusCode::NOT_FOUND) => {
+                return crate::http::text_response(StatusCode::NOT_FOUND, "not found\n");
+            }
+            Err(status) => return crate::http::text_response(status, "not a witness call\n"),
+        };
+        let body = match tokio::time::timeout(
+            Duration::from_secs(1),
+            http_body_util::Limited::new(req.into_body(), BODY_LIMIT).collect(),
+        )
+        .await
+        {
+            Ok(Ok(body)) => body.to_bytes(),
+            _ => {
+                return crate::http::text_response(
+                    StatusCode::BAD_REQUEST,
+                    "invalid witness body\n",
+                );
+            }
+        };
+        if signed.body != body_sha256(&body) {
+            return crate::http::text_response(
+                StatusCode::FORBIDDEN,
+                "body does not match signature\n",
+            );
+        }
+        let cluster = Arc::clone(self);
+        let result = tokio::task::spawn_blocking(move || {
+            let message = Message::decode(&body).map_err(|_| StatusCode::BAD_REQUEST)?;
+            witness
+                .apply(message, Some((&cluster, &signed)))?
+                .encode()
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+        })
+        .await;
+        match result {
+            Ok(Ok(bytes)) => Response::new(
+                http_body_util::Full::new(bytes::Bytes::from(bytes))
+                    .map_err(|never| match never {})
+                    .boxed_unsync(),
+            ),
+            Ok(Err(status)) => crate::http::text_response(status, "witness call refused\n"),
+            Err(_) => crate::http::text_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "witness task failed\n",
+            ),
+        }
+    }
+}
+
+/// Atomic replacement in the destination directory. Only committed names
+/// are read. Every parent is synced up through the data directory, so a
+/// newly created tenure and its wal directory survive with the file.
+#[derive(Debug)]
+struct RealDisk {
+    root: PathBuf,
+    _lock: File,
+    pending: Option<Pending>,
+}
+#[derive(Debug)]
+enum Pending {
+    Write {
+        key: PathBuf,
+        temp: PathBuf,
+        file: File,
+        synced: bool,
+    },
+    Remove(PathBuf),
+}
+impl RealDisk {
+    fn open(root: PathBuf) -> Result<Self, Error> {
+        let new = match fs::create_dir(&root) {
+            Ok(()) => true,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => false,
+            Err(_) => return Err(Error::Disk),
+        };
+        let lock = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(root.join(".lock"))
+            .map_err(|_| Error::Disk)?;
+        lock.try_lock().map_err(|_| Error::Disk)?;
+        // An existing directory without its id is never silently reused.
+        if !new && !root.join("id").is_file() {
+            return Err(Error::Corrupt);
+        }
+        Ok(Self {
+            root,
+            _lock: lock,
+            pending: None,
+        })
+    }
+
+    fn sync_parents(&self, key: &Path) -> Result<(), Error> {
+        let mut parent = key.parent();
+        while let Some(dir) = parent {
+            File::open(dir)
+                .and_then(|f| f.sync_all())
+                .map_err(|_| Error::Disk)?;
+            if Some(dir) == self.root.parent() {
+                break;
+            }
+            parent = dir.parent();
+        }
+        Ok(())
+    }
+}
+impl Disk for RealDisk {
+    fn files(&mut self) -> Result<BTreeMap<String, Vec<u8>>, Error> {
+        fn walk(root: &Path, dir: &Path, out: &mut BTreeMap<String, Vec<u8>>) -> Result<(), Error> {
+            for entry in fs::read_dir(dir).map_err(|_| Error::Disk)? {
+                let entry = entry.map_err(|_| Error::Disk)?;
+                let path = entry.path();
+                let name = entry.file_name();
+                let name = name.to_str().ok_or(Error::Corrupt)?;
+                let kind = entry.file_type().map_err(|_| Error::Disk)?;
+                if kind.is_file() && (name == ".pending" || (dir == root && name == ".lock")) {
+                    continue;
+                }
+                if kind.is_dir() {
+                    walk(root, &path, out)?;
+                } else if kind.is_file() {
+                    let key = path
+                        .strip_prefix(root)
+                        .map_err(|_| Error::Corrupt)?
+                        .to_str()
+                        .ok_or(Error::Corrupt)?
+                        .to_owned();
+                    out.insert(key, fs::read(&path).map_err(|_| Error::Disk)?);
+                } else {
+                    return Err(Error::Corrupt);
+                }
+            }
+            Ok(())
+        }
+        let mut out = BTreeMap::new();
+        walk(&self.root, &self.root, &mut out)?;
+        // A process can die after rename but before the directory fsync.
+        // Stabilize every complete installation found on recovery before
+        // a replay can answer Held from the recovered state.
+        for key in out.keys() {
+            self.sync_parents(&self.root.join(key))?;
+        }
+        Ok(out)
+    }
+    fn stage(&mut self, key: &str, bytes: &[u8]) -> Result<(), Error> {
+        if self.pending.is_some() {
+            return Err(Error::Disk);
+        }
+        let key = self.root.join(key);
+        let parent = key.parent().ok_or(Error::Invalid)?;
+        fs::create_dir_all(parent).map_err(|_| Error::Disk)?;
+        let temp = parent.join(".pending");
+        let mut file = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .open(&temp)
+            .map_err(|_| Error::Disk)?;
+        file.write_all(bytes).map_err(|_| Error::Disk)?;
+        self.pending = Some(Pending::Write {
+            key,
+            temp,
+            file,
+            synced: false,
+        });
+        Ok(())
+    }
+    fn sync_file(&mut self, key: &str) -> Result<(), Error> {
+        match &mut self.pending {
+            Some(Pending::Write {
+                key: target,
+                file,
+                synced,
+                ..
+            }) if *target == self.root.join(key) => {
+                file.sync_all().map_err(|_| Error::Disk)?;
+                *synced = true;
+                Ok(())
+            }
+            _ => Err(Error::Disk),
+        }
+    }
+    fn sync_directory(&mut self) -> Result<(), Error> {
+        let key = match self.pending.take().ok_or(Error::Disk)? {
+            Pending::Write {
+                key,
+                temp,
+                synced: true,
+                ..
+            } => {
+                fs::rename(temp, &key).map_err(|_| Error::Disk)?;
+                key
+            }
+            Pending::Remove(key) => {
+                fs::remove_file(&key).map_err(|_| Error::Disk)?;
+                key
+            }
+            _ => return Err(Error::Disk),
+        };
+        self.sync_parents(&key)
+    }
+    fn remove(&mut self, key: &str) -> Result<(), Error> {
+        if self.pending.is_some() {
+            return Err(Error::Disk);
+        }
+        self.pending = Some(Pending::Remove(self.root.join(key)));
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wasmkeep_cluster::witness::{Append, Position};
+
+    fn append(id: StoreId, byte: u8) -> Message {
+        Message::Append {
+            store: id,
+            append: Append {
+                actor: "counter/a".into(),
+                generation: 1,
+                segment: Position {
+                    generation: 1,
+                    txid: 1,
+                },
+                parent: Position::default(),
+                bytes: vec![byte; 32],
+            },
+        }
+    }
+    fn files(dir: &Path) -> Vec<PathBuf> {
+        let mut paths = Vec::new();
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                paths.extend(files(&path));
+            } else {
+                paths.push(path);
+            }
+        }
+        paths.sort();
+        paths
+    }
+
+    #[test]
+    fn a_replayed_append_writes_one_file_and_a_seal_survives_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let w = Witness::open(dir.path(), "t/shop").unwrap();
+        let id = w.id();
+        let request = append(id, 1);
+        assert_eq!(
+            w.apply(request.clone(), None),
+            Ok(Message::Held { store: id })
+        );
+        let before = files(dir.path());
+        assert_eq!(
+            w.apply(request.clone(), None),
+            Ok(Message::Held { store: id })
+        );
+        assert_eq!(files(dir.path()), before);
+        assert_eq!(
+            before
+                .iter()
+                .filter(|p| p.extension().is_some_and(|s| s == "ltx"))
+                .count(),
+            1
+        );
+        let seal = Message::Seal {
+            store: id,
+            actor: "counter/a".into(),
+            generation: 1,
+            head: Position::default(),
+        };
+        let tail = w.apply(seal.clone(), None).unwrap();
+        assert!(matches!(&tail, Message::Tail { entries, .. } if entries.len() == 1));
+        drop(w);
+        let w = Witness::open(dir.path(), "t/shop").unwrap();
+        assert_eq!(w.id(), id);
+        assert_eq!(w.apply(seal, None), Ok(tail));
+        assert_eq!(w.apply(request, None), Ok(Message::Failed { store: id }));
+        assert!(!w.empty());
+    }
+
+    #[test]
+    fn actor_directories_named_like_temporary_files_survive_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let w = Witness::open(dir.path(), "t/shop").unwrap();
+        let id = w.id();
+        for name in [".pending/a", ".lock/a"] {
+            let mut request = append(id, 1);
+            if let Message::Append { append, .. } = &mut request {
+                append.actor = name.into();
+            }
+            assert_eq!(w.apply(request, None), Ok(Message::Held { store: id }));
+        }
+        drop(w);
+        let w = Witness::open(dir.path(), "t/shop").unwrap();
+        assert_eq!(w.node.state.lock().unwrap().store.bytes(), 64);
+    }
+
+    #[test]
+    fn a_missing_or_unknown_store_id_is_never_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let w = Witness::open(dir.path(), "t/shop").unwrap();
+        drop(w);
+        let id = dir.path().join("witness/id");
+        fs::write(&id, b"wasmkeep-witness-store 2\nunknown").unwrap();
+        assert!(Witness::open(dir.path(), "t/shop").is_err());
+        assert_eq!(fs::read(&id).unwrap(), b"wasmkeep-witness-store 2\nunknown");
+        fs::remove_file(&id).unwrap();
+        assert!(Witness::open(dir.path(), "t/shop").is_err());
+        assert!(!id.exists());
+    }
+
+    #[test]
+    fn a_disk_failure_poisoning_the_store_never_answers_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let w = Witness::open(dir.path(), "t/shop").unwrap();
+        // Prevent even the first durable base from being installed.
+        fs::write(dir.path().join("witness/t"), b"not a directory").unwrap();
+        let request = append(w.id(), 1);
+        assert!(matches!(
+            w.apply(request.clone(), None),
+            Ok(Message::Failed { .. })
+        ));
+        fs::remove_file(dir.path().join("witness/t")).unwrap();
+        assert!(matches!(w.apply(request, None), Ok(Message::Failed { .. })));
+        assert!(w.empty());
+    }
+
+    #[test]
+    fn apps_have_shares_recovered_bytes_and_counted_orphans() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = Witness::open(dir.path(), "t/a").unwrap();
+        let b = Witness::open(dir.path(), "t/b").unwrap();
+        assert_eq!(a.id(), b.id());
+        {
+            let s = a.node.state.lock().unwrap();
+            assert!(s.room("t/a", STORE_BYTES * 3 / 4));
+            assert!(!s.room("t/a", STORE_BYTES * 3 / 4 + 1));
+            assert!(!s.room("t/a", STORE_BYTES + 1));
+        }
+        assert!(matches!(
+            a.apply(append(a.id(), 1), None),
+            Ok(Message::Held { .. })
+        ));
+        assert!(matches!(
+            b.apply(append(b.id(), 2), None),
+            Ok(Message::Held { .. })
+        ));
+        drop(a);
+        assert_eq!(gauges(), (64, 32));
+        drop(b);
+        let a = Witness::open(dir.path(), "t/a").unwrap();
+        assert_eq!(gauges(), (64, 32));
+        assert_eq!(a.node.state.lock().unwrap().used["t/a"], 32);
+    }
+
+    #[tokio::test]
+    async fn drain_is_bounded_and_landed_wakes_it_without_sweeping() {
+        let dir = tempfile::tempdir().unwrap();
+        let w = Arc::new(Witness::open(dir.path(), "t/shop").unwrap());
+        let id = w.id();
+        w.apply(append(id, 1), None).unwrap();
+        assert!(!w.drain(Duration::from_millis(10)).await);
+        assert!(!w.empty());
+        let mut new = append(id, 2);
+        if let Message::Append { append, .. } = &mut new {
+            append.actor = "counter/b".into();
+        }
+        assert_eq!(w.apply(new, None), Ok(Message::NoRoom { store: id }));
+        let wait = Arc::clone(&w);
+        let waiting = tokio::spawn(async move { wait.drain(Duration::from_secs(1)).await });
+        tokio::task::yield_now().await;
+        w.apply(
+            Message::Landed {
+                store: id,
+                actor: "counter/a".into(),
+                generation: 1,
+                head: Position {
+                    generation: 1,
+                    txid: 1,
+                },
+            },
+            None,
+        )
+        .unwrap();
+        assert!(waiting.await.unwrap());
+        assert!(w.empty());
+        drop(w);
+        let w = Witness::open(dir.path(), "t/shop").unwrap();
+        assert_eq!(w.id(), id);
+        assert!(w.empty());
+    }
+
+    // Invoked only by the parent test, which kills this process between
+    // writing a partial temporary segment and syncing/installing it.
+    #[test]
+    fn kill_writer() {
+        let Some(dir) = std::env::var_os("WASMKEEP_WITNESS_KILL_DIR") else {
+            return;
+        };
+        let root = PathBuf::from(dir).join("witness");
+        let mut store = Store::open(
+            RealDisk::open(root.clone()).unwrap(),
+            StoreId([3; 16]),
+            STORE_BYTES,
+        )
+        .unwrap();
+        let Message::Append { mut append, .. } = append(store.id(), 1) else {
+            unreachable!()
+        };
+        append.actor = "t/shop/counter/a".into();
+        store.append(store.id(), append).unwrap();
+        let mut disk = store.into_disk();
+        disk.stage("t/shop/counter/a@0000000000000001/wal/0000000000000002-0000000000000001-0000000000000001.ltx", b"torn").unwrap();
+        fs::write(root.join("../ready"), b"ready").unwrap();
+        loop {
+            std::thread::park();
+        }
+    }
+
+    #[test]
+    fn a_torn_file_after_a_kill_is_not_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "cluster::witness::tests::kill_writer",
+                "--test-threads",
+                "1",
+            ])
+            .env("WASMKEEP_WITNESS_KILL_DIR", dir.path())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !dir.path().join("ready").exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let ready = dir.path().join("ready").exists();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(ready, "child reached the partial write");
+        let w = Witness::open(dir.path(), "t/shop").unwrap();
+        assert_eq!(w.id(), StoreId([3; 16]));
+        let tail = w
+            .apply(
+                Message::Seal {
+                    store: w.id(),
+                    actor: "counter/a".into(),
+                    generation: 1,
+                    head: Position::default(),
+                },
+                None,
+            )
+            .unwrap();
+        assert!(
+            matches!(tail, Message::Tail { entries, .. } if entries.len() == 1 && entries[0].segment.txid == 1)
+        );
+        assert_eq!(w.node.state.lock().unwrap().store.bytes(), 32);
+    }
+}

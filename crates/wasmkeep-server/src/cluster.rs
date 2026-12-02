@@ -42,6 +42,7 @@ mod placing;
 mod process;
 mod signing;
 mod view;
+pub(crate) mod witness;
 pub(crate) use hello::HELLO_PATH;
 
 pub use failover_wait::failover_wait_default;

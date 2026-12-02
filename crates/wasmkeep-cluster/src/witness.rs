@@ -1,7 +1,4 @@
-//! ADR 0046's inert witness state machine. No node imports this module.
-//! Tests import it by path until the 0.12 integration and gates exist.
-//! The disk adapter owns atomic installation, file fsync and directory fsync;
-//! there is deliberately no filesystem or network adapter in this slice.
+//! ADR 0046: the durable witness state machine over a serialized disk adapter.
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -14,9 +11,7 @@ pub const STORE_BYTES: usize = 256 * 1024 * 1024;
 pub const BACKLOG_AGE: Duration = Duration::from_secs(2);
 pub const ANSWER_WAIT: Duration = Duration::from_secs(1);
 
-// Unused by nodes until 0.12. Keep the future local format out of the gate
-// scanner until the node adapter and its format-table row are introduced.
-const STORE_HEADER: &[u8] = concat!("wasmkeep-witness-store", " 1\n").as_bytes();
+const STORE_HEADER: &[u8] = b"wasmkeep-witness-store 1\n";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct StoreId(pub [u8; 16]);
@@ -262,11 +257,17 @@ impl<D: Disk> Store<D> {
     pub fn bytes(&self) -> usize {
         self.bytes
     }
+    /// Held entries, for the node adapter's byte accounting after restart.
+    pub fn entries(&self) -> impl Iterator<Item = &Append> {
+        self.tenures.values().flat_map(|t| t.entries.values())
+    }
+
     pub fn into_disk(self) -> D {
         self.disk
     }
 
-    fn ready(&self, expected: StoreId) -> Result<(), Error> {
+    /// Reject a wrong store identity or a poisoned disk before admission.
+    pub fn ready(&self, expected: StoreId) -> Result<(), Error> {
         if self.poisoned {
             Err(Error::Poisoned)
         } else if expected != self.id {

@@ -158,8 +158,12 @@ or the other way round. It checks names only; types, labels and meanings are kep
 | `wasmkeep_segment_upload_retries_total` | counter | none | PUTs of a segment sent again after an error, a stall or a race. |
 | `wasmkeep_segment_upload_failures_total` | counter | none | Segment uploads given up without an acknowledgement. |
 | `wasmkeep_flush_seconds` | histogram | none | How long a batched flush took. |
+| `wasmkeep_witness_bytes` | gauge | none | Bytes held for other nodes on this process's witness disks, including orphaned apps. |
+| `wasmkeep_witness_orphan_bytes` | gauge | none | Held bytes belonging to apps no longer served here. Counted only; no sweep. |
+| `wasmkeep_witness_no_room_total` | counter | none | Appends refused for capacity or while the witness drains. |
+| `wasmkeep_witness_errors_total` | counter | none | Witness store operations that failed, including a wrong store id or a sealed generation. |
 | `wasmkeep_upload_budget_bytes_in_use` | gauge | none | Bytes of the node's budget of segments in flight, in use now. |
-| `wasmkeep_budget_share_part` | gauge | `budget` (`uploads`, `restore_reads`, `restore_megabytes`), app | Each app's equal part of a shared budget; half of it is a floor never lent. |
+| `wasmkeep_budget_share_part` | gauge | `budget` (`uploads`, `witness`, `restore_reads`, `restore_megabytes`), app | Each app's equal part of a shared budget; half of it is a floor never lent. |
 | `wasmkeep_budget_share_in_use` | gauge | `budget`, app | What each app holds now of a shared budget. |
 | `wasmkeep_plain_events_dropped_total` | counter | `reason` (`stop`, `failure`, `lapse`, `lost_lease`, `panic`, `app_deleted`, `unbarriered`) | Events whose writes were committed but not acknowledged when a batched hold ended without a flush. |
 

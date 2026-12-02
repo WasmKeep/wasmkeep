@@ -43,6 +43,12 @@ use wasmkeep_cluster::recorded_head::{self as rh, OWNER_HEADER_V3};
 use wasmkeep_cluster::upgrade::{self, Finalize};
 use wasmkeep_sim::rng::Rng;
 
+pub use wasmkeep_cluster::witness;
+use witness::{Append, Position, Store, StoreId, codec::Message};
+#[allow(dead_code)]
+#[path = "support/witness.rs"]
+pub mod witness_disk;
+
 const APP: &str = "acme/shop";
 const KEY: &str = "owners/acme/shop/counter/a";
 const EPOCH_MS: u64 = 1_000_000;
@@ -174,6 +180,7 @@ enum Broken {
     None,
     /// A `0.12` node opens version 3 without asking the gate.
     GateIgnored,
+    CallGateIgnored,
 }
 
 struct Slot {
@@ -183,16 +190,59 @@ struct Slot {
     withheld: bool,
     instance: u32,
     owners: Owners<Mem, SimClock>,
+    witness: Store<witness_disk::MemoryDisk>,
     /// The hold this process still has (its tenure not ended).
     hold: Option<Hold>,
 }
 
 impl Slot {
+    /// A 0.11 binary has no witness route or body reader. Later nodes
+    /// use the real codec and store, but only while announcing the word.
+    fn receive_witness(&mut self, body: &[u8]) -> Result<Message, ()> {
+        if self.version < NEW || self.withheld {
+            return Err(());
+        }
+        let message = Message::decode(body).map_err(|_| ())?;
+        let reply = match message {
+            Message::Append { store, append } => {
+                match self.witness.append(store, append).map_err(|_| ())? {
+                    witness::Answer::Held => Message::Held { store },
+                    witness::Answer::NoRoom => Message::NoRoom { store },
+                }
+            }
+            Message::Seal {
+                store,
+                actor,
+                generation,
+                head,
+            } => Message::Tail {
+                store,
+                entries: self
+                    .witness
+                    .seal(store, &actor, generation, head)
+                    .map_err(|_| ())?,
+            },
+            Message::Landed {
+                store,
+                actor,
+                generation,
+                head,
+            } => {
+                self.witness
+                    .landed(store, &actor, generation, head)
+                    .map_err(|_| ())?;
+                Message::LandedOk { store }
+            }
+            _ => return Err(()),
+        };
+        Message::decode(&reply.encode().map_err(|_| ())?).map_err(|_| ())
+    }
+
     fn instance_name(&self) -> String {
         format!("{}-{}", self.id, self.instance)
     }
     fn words(&self) -> &'static str {
-        if self.version == NEW && !self.withheld {
+        if self.version >= NEW && !self.withheld {
             "take front recorded-head genfloor witness"
         } else {
             "take front recorded-head genfloor"
@@ -221,6 +271,8 @@ struct Outcome {
     finalized: bool,
     old_returns_refused: usize,
     downgrades: usize,
+    witness_calls: usize,
+    old_body_refusals: usize,
 }
 
 struct World {
@@ -259,6 +311,87 @@ impl World {
         let row = upgrade::format(OWNER_HEADER_V3).expect("version 3 has a row");
         let live = self.live_infos(None);
         upgrade::gate(row, Ok(self.floor), live.iter()).is_ok()
+    }
+
+    fn witness_calls(&mut self, writer: usize, generation: u64) {
+        let live = self.live_infos(None);
+        let gate = upgrade::gate(
+            upgrade::format("wasmkeep-witness 1").unwrap(),
+            Ok(self.floor),
+            live.iter(),
+        )
+        .is_ok();
+        let candidate = self.slots.iter().position(|s| {
+            s.live
+                && s.id != self.slots[writer].id
+                && (self.broken == Broken::CallGateIgnored || s.info(SimClock.now_ms()).can_witness)
+        });
+        if !(gate || self.broken == Broken::CallGateIgnored) {
+            return;
+        }
+        let Some(peer) = candidate else {
+            return;
+        };
+        if !gate || self.slots[peer].version < NEW || self.slots[peer].withheld {
+            self.out.violation.get_or_insert(
+                "a witness body sent with the gate closed or to a node without the word",
+            );
+            return;
+        }
+        let store = self.slots[peer].witness.id();
+        let actor = format!("counter/{}-{generation}", self.slots[writer].id);
+        let append = Append {
+            actor: actor.clone(),
+            generation,
+            segment: Position {
+                generation,
+                txid: 1,
+            },
+            parent: Position::default(),
+            bytes: vec![1, 2, 3],
+        };
+        let body = Message::Append {
+            store,
+            append: append.clone(),
+        }
+        .encode()
+        .unwrap();
+        assert_eq!(
+            self.slots[peer].receive_witness(&body),
+            Ok(Message::Held { store })
+        );
+        assert_eq!(
+            self.slots[peer].receive_witness(&body),
+            Ok(Message::Held { store })
+        );
+        let seal = Message::Seal {
+            store,
+            actor: actor.clone(),
+            generation,
+            head: Position::default(),
+        }
+        .encode()
+        .unwrap();
+        assert_eq!(
+            self.slots[peer].receive_witness(&seal),
+            Ok(Message::Tail {
+                store,
+                entries: vec![append.clone()]
+            })
+        );
+        let landed = Message::Landed {
+            store,
+            actor,
+            generation,
+            head: append.segment,
+        }
+        .encode()
+        .unwrap();
+        assert_eq!(
+            self.slots[peer].receive_witness(&landed),
+            Ok(Message::LandedOk { store })
+        );
+        self.out.witness_calls += 3;
     }
 
     /// While a version 3 record exists, no node that cannot read it is
@@ -363,6 +496,7 @@ impl World {
             Err(AcquireError::Held { .. }) => return,
             Err(e) => panic!("acquire: {e:?}"),
         };
+        self.witness_calls(i, hold.generation);
         if version == OLD {
             self.out.served_old += 1;
         } else {
@@ -463,6 +597,12 @@ fn simulate(seed: u64, broken: Broken) -> Outcome {
                 instance: 0,
                 owners: owners(&mem, id, &format!("{id}-0")),
                 hold: None,
+                witness: Store::open(
+                    witness_disk::MemoryDisk::default(),
+                    StoreId([9; 16]),
+                    witness::STORE_BYTES,
+                )
+                .unwrap(),
             })
             .collect();
         let mut w = World {
@@ -474,6 +614,20 @@ fn simulate(seed: u64, broken: Broken) -> Outcome {
         };
         for s in &w.slots {
             mem.lease(s.id, &s.instance_name());
+        }
+        // Body-reader probe only: never a send. Every old binary refuses
+        // even a valid body, because its route is unknown.
+        let probe = Message::Seal {
+            store: StoreId([9; 16]),
+            actor: "counter/probe".into(),
+            generation: 1,
+            head: Position::default(),
+        }
+        .encode()
+        .unwrap();
+        for slot in &mut w.slots {
+            assert!(slot.receive_witness(&probe).is_err());
+            w.out.old_body_refusals += 1;
         }
         let steps = 20 + rng.below(30);
         for _ in 0..steps {
@@ -538,6 +692,19 @@ fn simulate(seed: u64, broken: Broken) -> Outcome {
             }
         }
         w.finalize();
+        // The next minor still speaks witness 1 beside 0.12. It can join
+        // only after all 0.11 nodes have gone, through the real skew check.
+        if w.floor == Some(NEW) && rng.chance(50) {
+            w.stop(2, true).await;
+            assert!(w.start(
+                2,
+                Minor {
+                    major: 0,
+                    minor: 13
+                },
+                false
+            ));
+        }
         for _ in 0..6 {
             let i = rng.below(3) as usize;
             w.serve(i, &mut rng).await;
@@ -562,7 +729,7 @@ fn simulate(seed: u64, broken: Broken) -> Outcome {
 fn an_old_node_never_meets_a_version_3_record() {
     let count = seeds();
     let (mut old, mut new, mut v3, mut tails, mut refused, mut finalized) = (0, 0, 0, 0, 0, 0);
-    let (mut returns, mut downgrades) = (0, 0);
+    let (mut returns, mut downgrades, mut calls, mut old_refusals) = (0, 0, 0, 0);
     for seed in 0..count {
         let out = simulate(seed, Broken::None);
         assert!(out.violation.is_none(), "seed {seed}: {out:?}");
@@ -574,9 +741,13 @@ fn an_old_node_never_meets_a_version_3_record() {
         finalized += usize::from(out.finalized);
         returns += out.old_returns_refused;
         downgrades += out.downgrades;
+        calls += out.witness_calls;
+        old_refusals += out.old_body_refusals;
     }
     assert!(old > 0 && new > 0 && v3 > 0 && tails > 0 && finalized > 0 && returns > 0);
     assert!(downgrades > 0 && refused > 0);
+    assert!(calls > 0 && old_refusals == count as usize * 3);
+    eprintln!("witness calls: {calls}; old body reader refusals: {old_refusals}");
     eprintln!(
         "two versions: {count} seeds; served by 0.11 {old}, by 0.12 {new}; {v3} tenures named a witness, {tails} releases kept a tail; {refused} acquisitions refused with the gate closed; finalized in {finalized}; {downgrades} nodes back down before the finalize, {returns} old returns refused"
     );
@@ -598,4 +769,14 @@ fn a_gate_ignored_is_caught() {
         "GateIgnored: caught from seed {}: {caught:?}",
         first.unwrap()
     );
+}
+
+#[test]
+fn sending_a_witness_body_before_the_gate_is_caught() {
+    let mut caught = 0;
+    for seed in 0..seeds() {
+        caught += usize::from(simulate(seed, Broken::CallGateIgnored).violation.is_some());
+    }
+    assert!(caught > 0);
+    eprintln!("CallGateIgnored: caught in {caught} seeds");
 }

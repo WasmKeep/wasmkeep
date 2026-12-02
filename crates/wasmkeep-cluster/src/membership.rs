@@ -140,6 +140,8 @@ pub struct NodeInfo {
     /// of the app announces it. Read, but announced by no node of this
     /// version yet.
     pub can_witness: bool,
+    /// Durable store identity, independent of the capability gate.
+    pub witness_store: Option<crate::witness::StoreId>,
     /// It has tracing on, so every hop it sends carries a `traceparent` it
     /// set itself, or none (heartbeat line 11, `traces`, ADR 0044, section
     /// 4): only such a sender's sampled flag is followed. `false` from
@@ -380,7 +382,7 @@ impl NodeInfo {
                 words.push(format!("process={process}"));
             }
             if !words.is_empty() {
-                out.push_str(&words.join(" "));
+                out.push_str(&self.store_word(words).join(" "));
                 out.push('\n');
             }
         }
@@ -454,7 +456,7 @@ impl NodeInfo {
             pins.join(" "),
             self.drain.unwrap_or_default().as_str(),
             if self.reads_secrets { "secrets" } else { "" },
-            words.join(" "),
+            self.store_word(words).join(" "),
         );
         if let Some(load) = &self.load {
             out.push_str(&load.line());
@@ -507,6 +509,7 @@ impl NodeInfo {
             can_apart: words.can_apart,
             can_genfloor: words.can_genfloor,
             can_witness: words.can_witness,
+            witness_store: words.witness_store,
             can_trace: words.can_trace,
             process: words.process,
             instance: lease.instance,
@@ -517,6 +520,14 @@ impl NodeInfo {
 }
 
 impl NodeInfo {
+    fn store_word(&self, mut words: Vec<String>) -> Vec<String> {
+        if let Some(id) = self.witness_store {
+            let hex: String = id.0.iter().map(|b| format!("{b:02x}")).collect();
+            words.push(format!("witness-store={hex}"));
+        }
+        words
+    }
+
     /// The capability words this node announces on line 11, in order
     /// (`take`, `front`, `handoff`, `ends`, `flush`, `rate_limits`, `restore`,
     /// `actor-restore`, `recorded-head`, `multi-app`, `assets`, `blobs`,
@@ -587,6 +598,21 @@ impl NodeInfo {
             can_apart: words.contains(&"apart"),
             can_genfloor: words.contains(&"genfloor"),
             can_witness: words.contains(&"witness"),
+            witness_store: words.iter().find_map(|w| {
+                let value = w.strip_prefix("witness-store=")?;
+                if value.len() != 32
+                    || !value
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                {
+                    return None;
+                }
+                let mut id = [0; 16];
+                for (i, byte) in id.iter_mut().enumerate() {
+                    *byte = u8::from_str_radix(&value[i * 2..i * 2 + 2], 16).ok()?;
+                }
+                Some(crate::witness::StoreId(id))
+            }),
             can_trace: words.contains(&"traces"),
             process: words.iter().find_map(|w| {
                 let id = w.strip_prefix("process=")?;
@@ -692,6 +718,8 @@ pub struct Membership<D, C> {
     place: bool,
     /// Published on line 11 as `traces` (ADR 0044, section 4).
     traces: bool,
+    witness_store: std::sync::OnceLock<crate::witness::StoreId>,
+    witness: std::sync::atomic::AtomicBool,
     /// A heartbeat older than this (plus `max_skew_ms`) means the node is gone.
     ttl_ms: u64,
     max_skew_ms: u64,
@@ -725,9 +753,27 @@ impl<D: Directory, C: Clock> Membership<D, C> {
             load_source: std::sync::OnceLock::new(),
             place: false,
             traces: false,
+            witness_store: std::sync::OnceLock::new(),
+            witness: std::sync::atomic::AtomicBool::new(false),
             ttl_ms,
             max_skew_ms,
         })
+    }
+
+    /// Publish the store identity without announcing the witness capability.
+    pub fn set_witness_store(&self, id: crate::witness::StoreId) {
+        let _ = self.witness_store.set(id);
+    }
+
+    /// Whether this node announces the witness capability.
+    pub fn witness_enabled(&self) -> bool {
+        self.witness.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Enable the capability only when the complete held-write feature is ready.
+    pub fn set_witness_enabled(&self, enabled: bool) {
+        self.witness
+            .store(enabled, std::sync::atomic::Ordering::Release);
     }
 
     /// Whether line 10 says this node reads the app's secrets from the
@@ -894,7 +940,8 @@ impl<D: Directory, C: Clock> Membership<D, C> {
             can_genfloor: crate::app_format::floor::Minor::of_node_version(&self.version)
                 .is_some_and(|v| v >= crate::generation_floor::SINCE),
             // ADR 0046: announced once the whole feature is built.
-            can_witness: false,
+            can_witness: self.witness_enabled(),
+            witness_store: self.witness_store.get().copied(),
             can_trace: self.traces,
             process: self.process.clone(),
             instance: self.instance.clone(),
@@ -1253,6 +1300,7 @@ mod tests {
             can_apart: false,
             can_genfloor: false,
             can_witness: false,
+            witness_store: None,
             can_trace: false,
             process: None,
         };
@@ -1303,6 +1351,7 @@ mod tests {
             can_apart: false,
             can_genfloor: false,
             can_witness: false,
+            witness_store: None,
             can_trace: false,
             process: None,
         };
@@ -1389,6 +1438,7 @@ mod tests {
             can_apart: false,
             can_genfloor: false,
             can_witness: false,
+            witness_store: None,
             can_trace: false,
             process: None,
         }
@@ -1776,6 +1826,7 @@ mod tests {
             can_apart: false,
             can_genfloor: false,
             can_witness: false,
+            witness_store: None,
             can_trace: false,
             process: None,
         })
@@ -2341,6 +2392,7 @@ mod tests {
             can_apart: true,
             can_genfloor: true,
             can_witness: false,
+            witness_store: None,
             can_trace: false,
             ..loaded_node()
         };
@@ -2512,6 +2564,65 @@ mod tests {
         assert_eq!(
             ids(run(heartbeats_of(&&mem, &["a".to_owned(), "b".to_owned()])).unwrap()),
             ["a"]
+        );
+    }
+    #[test]
+    fn an_0_11_heartbeat_reader_ignores_the_appended_store_key() {
+        let mut node = tls_node();
+        node.load = Some(Load::default());
+        let old_body = format3(&node, NodeState::Live, "beef");
+        node.witness_store = Some(crate::witness::StoreId([0xab; 16]));
+        let body = format3(&node, NodeState::Live, "beef");
+        assert_eq!(
+            NodeInfo::decode(&body).unwrap().witness_store,
+            node.witness_store
+        );
+        assert!(!NodeInfo::decode(&body).unwrap().can_witness);
+        // Frozen 0.11 payload reader: the lease, eight fixed fields,
+        // its known capability words/keys, and the load line. It reads
+        // past every unknown word without interpreting it.
+        let old = |bytes: &[u8]| {
+            let lease = NodeLeaseObject::decode(bytes).unwrap();
+            let tail = std::str::from_utf8(crate::node_lease::tail(bytes)).unwrap();
+            let mut lines = tail.lines();
+            let fields: Vec<String> = lines.by_ref().take(8).map(str::to_owned).collect();
+            let words: Vec<String> = lines
+                .next()
+                .unwrap()
+                .split_whitespace()
+                .filter(|word| {
+                    matches!(
+                        *word,
+                        "take"
+                            | "front"
+                            | "handoff"
+                            | "ends"
+                            | "flush"
+                            | "rate_limits"
+                            | "assets"
+                            | "blobs"
+                            | "restore"
+                            | "actor-restore"
+                            | "recorded-head"
+                            | "multi-app"
+                            | "place"
+                            | "apart"
+                            | "genfloor"
+                            | "traces"
+                    ) || word.starts_with("process=")
+                })
+                .map(str::to_owned)
+                .collect();
+            let load = lines.next().and_then(Load::parse);
+            (lease, fields, words, load)
+        };
+        assert_eq!(old(&body), old(&old_body));
+        let bad = String::from_utf8(body)
+            .unwrap()
+            .replace(&"ab".repeat(16), "junk");
+        assert_eq!(
+            NodeInfo::decode(bad.as_bytes()).unwrap().witness_store,
+            None
         );
     }
 }

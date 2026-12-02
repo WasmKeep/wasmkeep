@@ -82,6 +82,17 @@ impl ActorService {
             Some(c) => Some(Cluster::new(c, &root)?),
             None => None,
         };
+        let witness = cluster
+            .as_ref()
+            .map(|c| {
+                let witness = Arc::new(crate::cluster::witness::Witness::open(
+                    &config.storage.data_dir,
+                    c.serves(),
+                )?);
+                c.witness_started(&witness);
+                Ok::<_, Error>(witness)
+            })
+            .transpose()?;
         let root = cluster.as_ref().map_or(root, |c| c.state_root().clone());
         // Log lines name this tenant's actors as this app's.
         crate::logging::register(root.tenant(), root.app());
@@ -341,6 +352,7 @@ impl ActorService {
                 app_labels,
                 app_name,
                 _shares: shares,
+                witness,
                 restoring: Default::default(),
                 tenant: config.tenant,
                 wall: config.wall_per_event,

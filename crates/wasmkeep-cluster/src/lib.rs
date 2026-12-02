@@ -63,3 +63,5 @@ pub mod store;
 pub mod upgrade;
 
 pub mod actor_restore;
+
+pub mod witness;
