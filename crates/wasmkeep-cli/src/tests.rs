@@ -623,6 +623,7 @@ fn a_move_target_that_cannot_take_it_gets_a_warning() {
         can_place: false,
         can_apart: false,
         can_genfloor: false,
+        can_witness: false,
         can_trace: false,
         process: None,
     };

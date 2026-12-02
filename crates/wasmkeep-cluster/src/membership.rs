@@ -134,6 +134,12 @@ pub struct NodeInfo {
     /// writes one is refused while a live node of the app lacks it.
     /// `false` from nodes that predate it.
     pub can_genfloor: bool,
+    /// It reads ownership records of version 3 and answers the witness
+    /// calls (heartbeat line 11, `witness`, ADR 0046): a record that names
+    /// a witness or carries a tail is written only while every live node
+    /// of the app announces it. Read, but announced by no node of this
+    /// version yet.
+    pub can_witness: bool,
     /// It has tracing on, so every hop it sends carries a `traceparent` it
     /// set itself, or none (heartbeat line 11, `traces`, ADR 0044, section
     /// 4): only such a sender's sampled flag is followed. `false` from
@@ -500,6 +506,7 @@ impl NodeInfo {
             can_place: words.can_place,
             can_apart: words.can_apart,
             can_genfloor: words.can_genfloor,
+            can_witness: words.can_witness,
             can_trace: words.can_trace,
             process: words.process,
             instance: lease.instance,
@@ -513,7 +520,7 @@ impl NodeInfo {
     /// The capability words this node announces on line 11, in order
     /// (`take`, `front`, `handoff`, `ends`, `flush`, `rate_limits`, `restore`,
     /// `actor-restore`, `recorded-head`, `multi-app`, `assets`, `blobs`,
-    /// `place`, `apart`, `genfloor`, `traces`). Readers ignore words they do not
+    /// `place`, `apart`, `genfloor`, `witness`, `traces`). Readers ignore words they do not
     /// know.
     pub fn capabilities(&self) -> impl Iterator<Item = &'static str> {
         [
@@ -532,6 +539,7 @@ impl NodeInfo {
             (self.can_place, "place"),
             (self.can_apart, "apart"),
             (self.can_genfloor, "genfloor"),
+            (self.can_witness, "witness"),
             (self.can_trace, "traces"),
         ]
         .into_iter()
@@ -578,6 +586,7 @@ impl NodeInfo {
             can_place: words.contains(&"place"),
             can_apart: words.contains(&"apart"),
             can_genfloor: words.contains(&"genfloor"),
+            can_witness: words.contains(&"witness"),
             can_trace: words.contains(&"traces"),
             process: words.iter().find_map(|w| {
                 let id = w.strip_prefix("process=")?;
@@ -884,6 +893,8 @@ impl<D: Directory, C: Clock> Membership<D, C> {
             // version does not parse, does not announce it.
             can_genfloor: crate::app_format::floor::Minor::of_node_version(&self.version)
                 .is_some_and(|v| v >= crate::generation_floor::SINCE),
+            // ADR 0046: announced once the whole feature is built.
+            can_witness: false,
             can_trace: self.traces,
             process: self.process.clone(),
             instance: self.instance.clone(),
@@ -1241,6 +1252,7 @@ mod tests {
             can_place: false,
             can_apart: false,
             can_genfloor: false,
+            can_witness: false,
             can_trace: false,
             process: None,
         };
@@ -1290,6 +1302,7 @@ mod tests {
             can_place: false,
             can_apart: false,
             can_genfloor: false,
+            can_witness: false,
             can_trace: false,
             process: None,
         };
@@ -1375,6 +1388,7 @@ mod tests {
             can_place: false,
             can_apart: false,
             can_genfloor: false,
+            can_witness: false,
             can_trace: false,
             process: None,
         }
@@ -1761,6 +1775,7 @@ mod tests {
             can_place: false,
             can_apart: false,
             can_genfloor: false,
+            can_witness: false,
             can_trace: false,
             process: None,
         })
@@ -2325,6 +2340,7 @@ mod tests {
             can_place: true,
             can_apart: true,
             can_genfloor: true,
+            can_witness: false,
             can_trace: false,
             ..loaded_node()
         };

@@ -2911,6 +2911,7 @@ fn node_lease_of(
         can_place: false,
         can_apart: false,
         can_genfloor: false,
+        can_witness: false,
         can_trace: false,
         process: None,
     };

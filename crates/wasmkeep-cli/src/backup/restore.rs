@@ -813,7 +813,18 @@ pub(super) async fn execute_settled(
                         actor_name(actor, "")?;
                         let body = history::get(target, &Key::parse(key(&state, &rel))?, None, META_MAX).await?;
                         let generation = if rel.starts_with("owners/") {
-                            OwnerRecord::decode(&body).map(|r| r.generation)
+                            let record = OwnerRecord::decode(&body);
+                            // The restore replaces the app's state, records
+                            // included: a witness or a tail (ADR 0046) is
+                            // discarded on purpose, with the writes it
+                            // pointed at, which the backup does not hold.
+                            if let Some(r) = record.as_ref().filter(|r| r.carries()) {
+                                eprintln!(
+                                    "WARNING: {actor}'s ownership record points at a witness ({}); the restore discards it, and any acknowledged writes the bucket did not hold yet.",
+                                    r.witness().map(|w| w.node).or(r.tail().map(|t| t.node)).map(|n| n.to_string()).unwrap_or_default()
+                                );
+                            }
+                            record.map(|r| r.generation)
                         } else {
                             decode_marker(&body).or_else(|| wasmkeep_cluster::lease::LeaseRecord::decode(&body).map(|r| r.generation))
                         }.context("invalid ownership/lease record")?;

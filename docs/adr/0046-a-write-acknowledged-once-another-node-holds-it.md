@@ -480,6 +480,52 @@ after two nodes are lost together every actor of that pair waits, not
 only those that had writes in the window; the command by node is what
 ends that wait.
 
+## Version 3 of the ownership record, as built
+
+The record of the second amendment is `wasmkeep-owner 3`: version 2's
+lines, then a `witness` line and a `tail` line, each `-` for none. A
+store id is 32 lowercase hex digits; a tail ends with its generation.
+A held record whose tail was left by an interrupted takeover at
+generation 42:
+
+```text
+wasmkeep-owner 3
+b 6f2a
+43
+head 41 187 09abcdef01234567
+set-at 42
+lower-bound
+idle-since -
+witness -
+tail w 0123456789abcdef0123456789abcdef 42
+```
+
+- It is written only for a record that carries a witness or a tail.
+  Every other record is written as version 1 or 2, byte for byte as
+  before. A version 3 record with neither field does not decode.
+- It is strict as version 2 is: the stored bytes must be exactly their
+  re-encoding. It never holds both fields (rule 4). A witness is only on
+  a held record, and never on the holder's own node. A tail's generation
+  is below a held record's and at most a released record's (rule 5).
+- Rules 1, 3, 5 and 7 live in the code that writes every record, so no
+  caller writes one that drops a pointer. An acquisition copies a tail,
+  or turns a held record's witness into one. A release keeps it unless
+  the hold resolved its tail or drained its backlog. A record that must
+  carry a field is written in version 3, or the acquisition is refused
+  and the release stays pending. It never falls back to version 2.
+- Version 3 is written only while its gate is open: the app's floor at
+  `0.12` or above, and every live node announcing `witness` and
+  `recorded-head`. A node of `0.11` reads a version 3 record as
+  corrupt, so the gate keeps one away from it.
+- Readers that judge a released record against the bucket do not take
+  a record with a pointer as proof that the bucket holds every
+  acknowledged write:
+  - an idle expiry and the idle sweep leave the actor alone;
+  - `verify` does not judge its recorded head against the history;
+  - an export with `--require-owner-match` refuses it.
+- A whole-app restore replaces the records with the backup's state. It
+  discards the pointer on purpose and says so for each actor.
+
 ## Not settled
 
 1. Whether the estimate should be replaced by a prototype of the append

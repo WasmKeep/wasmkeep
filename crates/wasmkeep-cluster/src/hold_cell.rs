@@ -13,15 +13,66 @@
 //! none). Ending ([`end`]) takes the hold, head included, out of the
 //! cell: what a release, a park or a pending release then carries.
 //!
-//! This slice changes no stored byte: the head travels with the hold but
-//! is not yet written to the ownership record.
+//! The hold also carries what [ADR 0046]'s second amendment asks of it
+//! ([`Peers`]): the witness of its tenure, the tail it acquired, whether
+//! it resolved that tail ([`resolved`]) and whether its backlog on the
+//! witness is empty ([`drained`]). Its release writes the record those
+//! say ([`crate::node_lease::Owners::release`]).
 //!
 //! [ADR 0035]: ../../../docs/adr/0035-a-recorded-head-on-hand-over.md
+//! [ADR 0046]: ../../../docs/adr/0046-a-write-acknowledged-once-another-node-holds-it.md
 
 use std::sync::Mutex;
 
 use crate::node_lease::Hold;
-use crate::recorded_head::Position;
+use crate::recorded_head::{Position, Tail, Witness};
+
+/// The witnesses a hold answers for (ADR 0046, second amendment). Every
+/// flag defaults to the side that keeps a pointer: a hold that says
+/// nothing releases its tail, and turns its witness into a tail.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Peers {
+    /// The witness of this tenure, as its record names it. None while
+    /// nothing picks one, and always none beside a tail (rule 4).
+    pub witness: Option<Witness>,
+    /// The tail its record carries (rule 1): resolved before the hold
+    /// restores (rule 2).
+    pub tail: Option<Tail>,
+    /// The tail was resolved: sealed, its writes uploaded and the store
+    /// told they landed. Its release then drops the tail (rule 3).
+    pub tail_resolved: bool,
+    /// The backlog on the witness was empty when the hold ended: its
+    /// release then drops the witness (rule 5). An acknowledgement on
+    /// the witness clears it.
+    pub drained: bool,
+}
+
+/// A hold that would keep both a tail and a witness, which no record can
+/// carry (ADR 0046, rule 4): its release is not written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BothKept;
+
+impl Peers {
+    /// The tail a release of this hold at `generation` keeps (rules 3
+    /// and 5): an unresolved tail unchanged, else a witness with a
+    /// backlog as a tail at the hold's own generation, else none.
+    ///
+    /// # Errors
+    /// [`BothKept`] if both would be kept, which no hold can be in (rule
+    /// 4): such a release is not written.
+    pub fn released_tail(&self, generation: u64) -> Result<Option<Tail>, BothKept> {
+        let tail = self.tail.filter(|_| !self.tail_resolved);
+        let witness = self.witness.filter(|_| !self.drained).map(|w| Tail {
+            node: w.node,
+            store: w.store,
+            generation,
+        });
+        match (tail, witness) {
+            (Some(_), Some(_)) => Err(BothKept),
+            (t, w) => Ok(t.or(w)),
+        }
+    }
+}
 
 /// What a hold knows of its database position.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -41,6 +92,8 @@ pub struct HoldHead {
     /// An idle origin carried from the record it acquired (Unix ms; ADR
     /// 0035, section 3), kept until a verified activation clears it.
     pub idle_since_ms: Option<u64>,
+    /// Its witness and tail (ADR 0046).
+    pub peers: Peers,
 }
 
 /// An upload completed when its hold could no longer acknowledge it: the
@@ -72,6 +125,9 @@ pub fn acknowledge(
             return Err(Late);
         }
         hold.head.acknowledged = Some(position);
+        // A write acknowledged since the backlog was last seen empty may
+        // be on the witness only (ADR 0046, rule 5).
+        hold.head.peers.drained = false;
     }
     Ok(())
 }
@@ -95,6 +151,41 @@ pub fn verify(
     hold.head.acknowledged = Some(position);
     // A verified activation starts a new idle period at its release.
     hold.head.idle_since_ms = None;
+    Ok(())
+}
+
+/// After the hold resolved its tail (ADR 0046, rule 2: sealed, uploaded,
+/// landed): marked under the same lock and validity check, so that its
+/// release drops the tail. Nothing to mark without a tail.
+pub fn resolved(cell: &Mutex<Option<Hold>>, valid: impl FnOnce() -> bool) -> Result<(), Late> {
+    let mut guard = cell
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(hold) = guard.as_mut() else {
+        return Err(Late);
+    };
+    if !valid() {
+        return Err(Late);
+    }
+    if hold.head.peers.tail.is_some() {
+        hold.head.peers.tail_resolved = true;
+    }
+    Ok(())
+}
+
+/// The hold's backlog on its witness is empty (ADR 0046, rule 5), under
+/// the same lock: until the next acknowledgement on the witness, its
+/// release drops the witness. Nothing to mark without a witness.
+pub fn drained(cell: &Mutex<Option<Hold>>) -> Result<(), Late> {
+    let mut guard = cell
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(hold) = guard.as_mut() else {
+        return Err(Late);
+    };
+    if hold.head.peers.witness.is_some() {
+        hold.head.peers.drained = true;
+    }
     Ok(())
 }
 
@@ -128,6 +219,32 @@ mod tests {
             txid,
             checksum: txid * 7,
         }
+    }
+
+    /// ADR 0046, rule 5: "drained" lasts only until the next write is
+    /// acknowledged; a check-only acknowledgement keeps it.
+    #[test]
+    fn an_acknowledgement_after_a_drain_undoes_it() {
+        use crate::recorded_head::{NodeName, StoreId, Witness};
+        let c = cell();
+        c.lock().unwrap().as_mut().unwrap().head.peers.witness = Some(Witness {
+            node: NodeName::new("w").unwrap(),
+            store: StoreId([1; 16]),
+        });
+        verify(&c, || true, Position::Empty).unwrap();
+        drained(&c).unwrap();
+        acknowledge(&c, || true, None).unwrap();
+        assert!(c.lock().unwrap().as_ref().unwrap().head.peers.drained);
+        acknowledge(&c, || true, Some(at(1))).unwrap();
+        assert!(!c.lock().unwrap().as_ref().unwrap().head.peers.drained);
+        drained(&c).unwrap();
+        let ended = end(&c).unwrap();
+        assert!(ended.head.peers.drained);
+        assert_eq!(ended.head.peers.released_tail(3), Ok(None));
+        // Without a witness there is nothing to drain.
+        let c = cell();
+        drained(&c).unwrap();
+        assert!(!end(&c).unwrap().head.peers.drained);
     }
 
     #[test]

@@ -265,6 +265,7 @@ impl<T> Parked<T> {
                 | AcquireError::LeaseInvalid
                 | AcquireError::Corrupt
                 | AcquireError::FormatMismatch
+                | AcquireError::WitnessFormat
                 | AcquireError::LocalHold
                 | AcquireError::Changed,
             ) => None,

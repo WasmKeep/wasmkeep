@@ -40,7 +40,7 @@ impl Requirement {
     /// The requirement a version 2 record carries; `None` for an unknown
     /// position (no evidence) or a version 1 record.
     pub fn of_record(record: &OwnerRecord) -> Option<Self> {
-        let r = record.recorded?;
+        let r = record.recorded.as_ref()?;
         (r.head != Position::Unknown).then_some(Self {
             head: r.head,
             set_at: r.set_at,
@@ -72,6 +72,8 @@ impl Requirement {
                     _ => Completeness::LowerBound,
                 },
                 idle_since_ms,
+                witness: None,
+                tail: None,
             },
         }
     }
