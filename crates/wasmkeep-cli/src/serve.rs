@@ -104,13 +104,19 @@ pub(super) struct ServeArgs {
     pub(super) history_retention_secs: u64,
 
     /// Never compact an idle actor's history (ADR 0042): no snapshot at
-    /// the head when an actor hibernates, and no idle pass a retention
-    /// window later. On by default;
+    /// the head when an actor hibernates, no idle pass a retention window
+    /// later, and no recovery sweep. On by default;
     /// `[process] idle-compaction = false` in a node file says the same.
+    /// App-wide: set it on every node serving the app, or on none; peers
+    /// still defer to an elected sweeper that has it set.
     #[arg(long)]
     pub(super) no_idle_compaction: bool,
 
-    /// Disable recovery of idle passes from the bucket (ADR 0042).
+    /// Disable recovery of lost first idle passes from ownership records
+    /// (ADR 0042). `[process] idle-sweep = false` says the same; also
+    /// disabled by `--no-idle-compaction`. App-wide: set it on every node
+    /// serving the app, or on none; peers still defer to an elected
+    /// sweeper that has it set.
     #[arg(long)]
     pub(super) no_idle_sweep: bool,
 

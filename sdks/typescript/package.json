@@ -1,6 +1,6 @@
 {
   "name": "@wasmkeep/sdk",
-  "version": "0.10.1",
+  "version": "0.11.0",
   "description": "Write WasmKeep actors in TypeScript or JavaScript.",
   "license": "Apache-2.0",
   "type": "module",
@@ -25,7 +25,7 @@
   },
   "overrides": {
     "@bytecodealliance/jco-std": {
-      "minimatch": "11.0.1"
+      "minimatch": "11.0.7"
     }
   },
   "devDependencies": {

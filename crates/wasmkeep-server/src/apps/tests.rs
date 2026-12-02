@@ -516,8 +516,11 @@ async fn format_8_needs_the_floor_and_apart_on_every_live_node() {
     heartbeat_of(&store, "old", "0.9.0", every).await;
     app.check_readers(&two_classes()).await.unwrap();
     // This build's own `wasmkeep`: accepted exactly when it is 0.9 or
-    // later, the version that introduced the format.
-    heartbeat_of(&store, "old", "0.9.0", &with).await;
+    // later, the version that introduced the format. The live nodes run
+    // this build's version too, so the writer is within one minor version
+    // of each (ADR 0043) whatever this build's minor version is.
+    heartbeat_of(&store, "n", crate::VERSION, &with).await;
+    heartbeat_of(&store, "old", crate::VERSION, &with).await;
     let own = AppRef::new(Arc::clone(&store), "", "default", "shop");
     let this = wasmkeep_cluster::upgrade::this_minor().unwrap();
     assert_eq!(own.check_readers(&m).await.is_ok(), this >= nine);
