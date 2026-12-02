@@ -2495,6 +2495,24 @@ pub fn acquired_tail(before: Option<&OwnerRecord>) -> Option<Tail> {
     }
 }
 
+/// What an acquisition may name besides the tail it must carry (ADR 0046,
+/// section 3.2 and rule 4), given by its caller: the witness chosen for
+/// the new tenure, and the generation of a parked hold of this process
+/// that ended drained.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Naming {
+    /// The witness the new tenure would acknowledge on: written only when
+    /// the new record carries no tail, the gate of `wasmkeep-owner 3` is
+    /// open and it is not this node.
+    pub witness: Option<crate::recorded_head::Witness>,
+    /// The generation of a hold of this process that ended with an empty
+    /// backlog and was parked unwritten (ADR 0024): a record that still
+    /// names this very process at exactly that generation, with its
+    /// witness and no tail, gives no tail. Nothing was acknowledged on
+    /// that witness that the bucket lacks.
+    pub drained_own: Option<u64>,
+}
+
 /// Deliberate faults in [`Owners`], for a simulation's broken variants
 /// only (simulation builds).
 #[cfg(madsim)]
@@ -2699,9 +2717,20 @@ impl<B: Bucket, C: Clock> Owners<B, C> {
 
     /// The tail an acquisition over `before` writes ([`acquired_tail`]),
     /// or in a simulation's broken variant, none.
-    fn carried_tail(&self, before: Option<&OwnerRecord>) -> Option<Tail> {
+    fn carried_tail(&self, before: Option<&OwnerRecord>, naming: &Naming) -> Option<Tail> {
         #[cfg(madsim)]
         if self.fault == OwnersFault::AcquireDropsTail {
+            return None;
+        }
+        // A parked hold of this process that ended drained, its record
+        // unwritten since: its witness holds nothing the bucket lacks.
+        if let (Some(g), Some(b)) = (naming.drained_own, before)
+            && b.generation == g
+            && b.tail().is_none()
+            && b.holder
+                .as_ref()
+                .is_some_and(|(n, i)| n == &self.node && i == &self.instance)
+        {
             return None;
         }
         acquired_tail(before)
@@ -2758,11 +2787,21 @@ impl<B: Bucket, C: Clock> Owners<B, C> {
         inherited: Option<Requirement>,
         before: Option<&OwnerRecord>,
         idle_origin_ms: Option<u64>,
+        naming: &Naming,
     ) -> Result<Option<RecordedHead>, AcquireError> {
-        let tail = self.carried_tail(before);
+        let tail = self.carried_tail(before, naming);
         if tail.is_some() && !(self.recorded_head() && self.witness_format()) {
             return Err(AcquireError::WitnessFormat);
         }
+        // Rule 4: a tenure that carries a tail names no witness; any other
+        // names the one chosen for it, if its version may be written and
+        // it is not this node (section 3.2).
+        let witness = naming.witness.filter(|w| {
+            tail.is_none()
+                && self.recorded_head()
+                && self.witness_format()
+                && w.node.as_str() != self.node
+        });
         Ok(self.recorded_head().then(|| {
             // A carried origin, else the one the caller judged (an expiry's
             // listed last-modified time): never a fresh one from a rewrite.
@@ -2776,6 +2815,7 @@ impl<B: Bucket, C: Clock> Owners<B, C> {
                 .or(idle_origin_ms);
             RecordedHead {
                 tail,
+                witness,
                 ..Requirement::stored(inherited, true, idle)
             }
         }))
@@ -2842,6 +2882,31 @@ impl<B: Bucket, C: Clock> Owners<B, C> {
             u64,
         ) -> Result<Option<(Requirement, u64)>, AcquireError>,
     ) -> Result<Hold, AcquireError> {
+        self.acquire_naming(
+            key,
+            lease_valid,
+            first_generation,
+            prepare,
+            Naming::default(),
+        )
+        .await
+    }
+
+    /// [`Self::acquire_prepared`], naming what `naming` gives (ADR 0046):
+    /// the new tenure's witness, written only beside no tail and while
+    /// the gate of `wasmkeep-owner 3` is open; and a drained parked hold
+    /// of this process, whose record then gives no tail.
+    pub async fn acquire_naming(
+        &self,
+        key: &str,
+        lease_valid: impl Fn() -> bool,
+        first_generation: impl AsyncFnOnce() -> Result<u64, AcquireError>,
+        prepare: impl FnOnce(
+            Option<&OwnerRecord>,
+            u64,
+        ) -> Result<Option<(Requirement, u64)>, AcquireError>,
+        naming: Naming,
+    ) -> Result<Hold, AcquireError> {
         let read = self
             .bucket
             .get(key)
@@ -2857,7 +2922,7 @@ impl<B: Bucket, C: Clock> Owners<B, C> {
                 if !lease_valid() {
                     return Err(AcquireError::LeaseInvalid);
                 }
-                attempted = self.mine(first, self.acquiring(inherited, None, None)?);
+                attempted = self.mine(first, self.acquiring(inherited, None, None, &naming)?);
                 let written = self.bucket.create(key, checked(&attempted)?).await;
                 (first, None, written)
             }
@@ -2894,7 +2959,10 @@ impl<B: Bucket, C: Clock> Owners<B, C> {
                 if !lease_valid() {
                     return Err(AcquireError::LeaseInvalid);
                 }
-                attempted = self.mine(generation, self.acquiring(inherited, Some(&record), None)?);
+                attempted = self.mine(
+                    generation,
+                    self.acquiring(inherited, Some(&record), None, &naming)?,
+                );
                 let written = self
                     .bucket
                     .replace(key, checked(&attempted)?, &version)
@@ -2974,7 +3042,7 @@ impl<B: Bucket, C: Clock> Owners<B, C> {
         }
         let attempted = self.mine(
             generation,
-            self.acquiring(inherited, Some(&record), idle_origin_ms)?,
+            self.acquiring(inherited, Some(&record), idle_origin_ms, &Naming::default())?,
         );
         let written = self
             .bucket
@@ -6786,6 +6854,112 @@ mod tests {
             let hold = run(a.acquire("owners/x", || true, async || Ok(1))).unwrap();
             assert_eq!(read(&mem).tail(), Some(&tail(9)));
             assert_eq!(hold.head.peers.tail, Some(tail(9)));
+        }
+
+        fn named(a: &Owners<&Mem, At<'_>>, naming: Naming) -> Result<Hold, AcquireError> {
+            run(a.acquire_naming("owners/x", || true, async || Ok(1), |_, _| Ok(None), naming))
+        }
+
+        /// Section 3.2 and rule 4: an acquisition whose new record carries
+        /// no tail names the witness chosen for it, in version 3, while
+        /// the gate is open; beside a tail, with the gate closed or for
+        /// this very node, it names none.
+        #[test]
+        fn an_acquisition_names_its_witness_only_beside_no_tail() {
+            let mem = Mem::default();
+            let t = Cell::new(1_000);
+            let a = setup(&mem, &t);
+            let naming = Naming {
+                witness: Some(witness()),
+                drained_own: None,
+            };
+            // An actor's first record.
+            let hold = named(&a, naming).unwrap();
+            assert_eq!(hold.head.peers.witness, Some(witness()));
+            assert_eq!(read(&mem).witness(), Some(&witness()));
+            assert!(bytes(&mem).starts_with(OWNER_HEADER_V3.as_bytes()));
+            // Released drained: neither field, and the next names it again.
+            let mut ended = hold;
+            ended.head.peers.drained = true;
+            assert_eq!(run(a.release(&ended)), Released::Released);
+            assert!(!read(&mem).carries());
+            let hold = named(&a, naming).unwrap();
+            assert_eq!(read(&mem).witness(), Some(&witness()));
+            // A freed held record with no pointer names one too.
+            drop(hold);
+            mem.overwrite(
+                "owners/x",
+                Some(&record(Some(("b", "old")), 9, None, None).encode()),
+            );
+            assert_eq!(
+                named(&a, naming).unwrap().head.peers.witness,
+                Some(witness())
+            );
+            // Beside a tail: none (rule 4).
+            mem.overwrite(
+                "owners/x",
+                Some(&record(None, 12, None, Some(tail(11))).encode()),
+            );
+            let hold = named(&a, naming).unwrap();
+            assert_eq!(hold.head.peers.witness, None);
+            assert_eq!(hold.head.peers.tail, Some(tail(11)));
+            assert_eq!(read(&mem).witness(), None);
+            // The gate closed: a strict tenure, in version 2.
+            mem.overwrite("owners/x", Some(&record(None, 20, None, None).encode()));
+            a.set_witness_format(false);
+            let hold = named(&a, naming).unwrap();
+            assert_eq!(hold.head.peers.witness, None);
+            assert!(bytes(&mem).starts_with(OWNER_HEADER_V2.as_bytes()));
+            a.set_witness_format(true);
+            // This node as its own witness: none.
+            mem.overwrite("owners/x", Some(&record(None, 30, None, None).encode()));
+            let own = Naming {
+                witness: Some(Witness {
+                    node: crate::recorded_head::NodeName::new("a").unwrap(),
+                    store: STORE,
+                }),
+                drained_own: None,
+            };
+            assert_eq!(named(&a, own).unwrap().head.peers.witness, None);
+            // An idle expiry names none.
+            mem.overwrite("owners/x", Some(&record(None, 40, None, None).encode()));
+            let v = run((&mem).get("owners/x")).unwrap().unwrap().1;
+            let hold = run(a.acquire_unchanged("owners/x", |x| x == &v, || true)).unwrap();
+            assert_eq!(hold.head.peers.witness, None);
+        }
+
+        /// A parked hold of this process that ended drained: a record that
+        /// still names this very process at exactly its generation gives no
+        /// tail, and the wake names a witness again. Any other record
+        /// follows rule 1.
+        #[test]
+        fn a_drained_parked_hold_wakes_with_a_witness() {
+            let mem = Mem::default();
+            let t = Cell::new(1_000);
+            let a = setup(&mem, &t);
+            let wake = |g| Naming {
+                witness: Some(witness()),
+                drained_own: Some(g),
+            };
+            mem.overwrite(
+                "owners/x",
+                Some(&record(Some(("a", "i1")), 6, Some(witness()), None).encode()),
+            );
+            let hold = named(&a, wake(6)).unwrap();
+            assert_eq!(hold.head.peers.tail, None);
+            assert_eq!(hold.head.peers.witness, Some(witness()));
+            assert_eq!(read(&mem).generation, 7);
+            // Another generation, another instance, or a tail there: rule 1.
+            for (holder, g, w, tl, at) in [
+                (("a", "i1"), 8, Some(witness()), None, 7),
+                (("b", "old"), 8, Some(witness()), None, 8),
+                (("a", "i1"), 8, None, Some(tail(5)), 8),
+            ] {
+                mem.overwrite("owners/x", Some(&record(Some(holder), g, w, tl).encode()));
+                let hold = named(&a, wake(at)).unwrap();
+                assert!(hold.head.peers.tail.is_some(), "{holder:?} {g} {at}");
+                assert_eq!(hold.head.peers.witness, None);
+            }
         }
 
         /// Rule 5's last sentence: this very process acquiring a record

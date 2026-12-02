@@ -745,6 +745,18 @@ impl Replica {
         // chain; a listing that does not show it is listed again, at most
         // ten times within the discovery deadline, then refused.
         let (floor, key) = lease.floor();
+        // ADR 0046, rule 2: a tail the record carries is resolved first;
+        // the restore must then list what the resolution saw.
+        let reach = match Self::resolve_tail(cluster, address, &lease).await {
+            Ok(reach) => reach,
+            Err(e) => {
+                if let (ReplicaError::Witness(_), Some(key)) = (&e, &key) {
+                    cluster.pending.witness_wait(key);
+                }
+                crate::metrics::inc(&crate::metrics::METRICS.restore_failures);
+                return Err(e);
+            }
+        };
         let deadline = tokio::time::Instant::now() + DISCOVERY;
         let mut attempt = 0;
         let started = std::time::Instant::now();
@@ -760,6 +772,7 @@ impl Replica {
                 db_path.clone(),
                 max_db_bytes,
                 floor.as_ref(),
+                reach,
             )
             .await;
             all_missing &= matches!(tried, Err(ReplicaError::MissingLink(_)));
@@ -798,6 +811,14 @@ impl Replica {
                 .lease
                 .verify(replica.verified_head())
                 .map_err(|_| ReplicaError::Late)?;
+            // ADR 0046, rule 3: its tail resolved and its restore verified,
+            // the hold's release drops the tail.
+            if reach.is_some() {
+                replica
+                    .lease
+                    .tail_resolved()
+                    .map_err(|_| ReplicaError::Late)?;
+            }
             Ok(replica)
         });
         if let (Ok(_), Some(key)) = (&restored, &key) {
@@ -809,6 +830,9 @@ impl Replica {
         restored
     }
 
+    // The two floors (ADR 0035's and the tail's reach, ADR 0046) are
+    // judged at different points of the listing's proof.
+    #[allow(clippy::too_many_arguments)]
     async fn restore_within(
         cluster: &Cluster,
         address: &ActorAddress,
@@ -817,6 +841,7 @@ impl Replica {
         db_path: PathBuf,
         max_db_bytes: u64,
         floor: Option<&Requirement>,
+        reach: Option<wasmkeep_cluster::witness::Position>,
     ) -> Result<Self, ReplicaError> {
         let store = Arc::clone(&cluster.store);
         let prefix = format!("{}/", cluster.history_key(address));
@@ -838,6 +863,21 @@ impl Replica {
             }
             e => ReplicaError::Restore(e.to_string()),
         })?;
+        // ADR 0046: a listing behind what the tail's resolution saw (its
+        // uploads, or the head that covered it) is listed again.
+        if let Some(top) = reach {
+            let head = plan.head();
+            let at = wasmkeep_cluster::witness::Position {
+                generation: head.generation,
+                txid: head.txid,
+            };
+            if !wasmkeep_cluster::takeover::reaches(at, top) {
+                return Err(ReplicaError::Visibility(format!(
+                    "the listing's chain ends at {head:?}, behind the witness's tail uploaded up \
+                     to {top:?}"
+                )));
+            }
+        }
         // ADR 0035, section 3: what the listing alone proves of the floor,
         // before any local file is used or changed.
         let chain: Vec<(SegmentId, Option<u64>)> = plan

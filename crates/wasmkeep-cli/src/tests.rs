@@ -2026,3 +2026,125 @@ fn an_announce_is_written_again_after_a_conflict() {
     assert_eq!(run(vec![unavailable()]).1, 1);
     assert_eq!(run(vec![conflict(), unavailable()]).1, 2);
 }
+
+/// `actor accept-loss --node` (ADR 0046): every record of the app whose
+/// witness or tail names the node is written one generation up, naming
+/// nobody, with neither field and no recorded head; a record held by a
+/// live holder, another node's pointer and a record with none are left
+/// alone.
+#[test]
+fn accept_loss_by_node_gives_up_only_that_nodes_pointers() {
+    use clap::Parser as _;
+    use object_store::{ObjectStore, ObjectStoreExt as _, memory::InMemory, path::Path};
+    use wasmkeep_cluster::node_lease::{NodeLeaseObject, NodeState, OwnerRecord};
+    use wasmkeep_cluster::recorded_head::{NodeName, RecordedHead, StoreId, Tail, Witness};
+    let store: std::sync::Arc<dyn ObjectStore> = std::sync::Arc::new(InMemory::new());
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let key = |name: &str| Path::from(format!("wk/state/acme/shop/owners/c/{name}"));
+    let witness = |node: &str| Witness {
+        node: NodeName::new(node).unwrap(),
+        store: StoreId([3; 16]),
+    };
+    let tail = |node: &str| Tail {
+        node: NodeName::new(node).unwrap(),
+        store: StoreId([3; 16]),
+        generation: 4,
+    };
+    let record = |holder: Option<(&str, &str)>, w: Option<Witness>, t: Option<Tail>| OwnerRecord {
+        holder: holder.map(|(n, i)| (n.to_owned(), i.to_owned())),
+        generation: 5,
+        recorded: Some(RecordedHead {
+            witness: w,
+            tail: t,
+            ..RecordedHead::UNKNOWN
+        }),
+    };
+    let records = [
+        ("released", record(None, None, Some(tail("n3")))),
+        (
+            "freed",
+            record(Some(("h1", "i1")), Some(witness("n3")), None),
+        ),
+        (
+            "live",
+            record(Some(("h2", "i1")), Some(witness("n3")), None),
+        ),
+        ("other", record(None, None, Some(tail("n4")))),
+        ("plain", record(None, None, None)),
+    ];
+    let now = super::status::now_ms();
+    rt.block_on(async {
+        for (name, r) in &records {
+            store.put(&key(name), r.encode().into()).await.unwrap();
+        }
+        // h1 runs another process now (its records are free); h2 is live.
+        for (node, instance) in [("h1", "i2"), ("h2", "i1")] {
+            let lease = NodeLeaseObject {
+                state: NodeState::Live,
+                instance: Some(instance.into()),
+                written_at_ms: now,
+            };
+            store
+                .put(
+                    &Path::from(format!("wk/nodes/{node}")),
+                    lease.encode().into(),
+                )
+                .await
+                .unwrap();
+        }
+    });
+    let super::Cli {
+        command: super::Command::Actor(super::ActorCommand::AcceptLoss(args)),
+        ..
+    } = super::Cli::try_parse_from([
+        "wasmkeep",
+        "actor",
+        "accept-loss",
+        "--app",
+        "acme/shop",
+        "--node",
+        "n3",
+        "--bucket",
+        "s3://b/wk",
+    ])
+    .unwrap()
+    else {
+        unreachable!()
+    };
+    let lines = rt
+        .block_on(super::accept_loss_on(&args, store.clone(), "wk"))
+        .unwrap();
+    let joined = lines.join("\n");
+    assert_eq!(lines.len(), 3, "{joined}");
+    assert!(
+        joined.contains("c/released: gave up the writes of generation 4 that n3"),
+        "{joined}"
+    );
+    assert!(
+        joined.contains("c/freed: gave up the writes of generation 5 that n3"),
+        "{joined}"
+    );
+    assert!(
+        joined.contains("c/live: left alone: its holder h2 is live"),
+        "{joined}"
+    );
+    let read = |name: &str| {
+        rt.block_on(async {
+            OwnerRecord::decode(&store.get(&key(name)).await.unwrap().bytes().await.unwrap())
+                .unwrap()
+        })
+    };
+    for name in ["released", "freed"] {
+        let r = read(name);
+        assert_eq!((r.holder.clone(), r.generation), (None, 6), "{name}");
+        assert_eq!(r.recorded, Some(RecordedHead::UNKNOWN), "{name}");
+    }
+    for (name, before) in &records[2..] {
+        assert_eq!(&read(name), before, "{name}");
+    }
+    // Run again: nothing left of n3's but the live holder's.
+    let again = rt
+        .block_on(super::accept_loss_on(&args, store.clone(), "wk"))
+        .unwrap();
+    assert_eq!(again.len(), 1, "{again:?}");
+}

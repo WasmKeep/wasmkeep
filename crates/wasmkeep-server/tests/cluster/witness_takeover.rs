@@ -1,0 +1,382 @@
+//! ADR 0046 on three real nodes: writes acknowledged once a witness holds
+//! them, and the takeover that resolves what the witness holds before it
+//! restores. Under the preview switch, every strict class acknowledges on a
+//! witness; the witness answers on the cluster port only, so these run in
+//! the copy of the suite over TLS (the plain copy returns at once).
+//!
+//! A node is "killed" by cutting it off from the bucket: it can no longer
+//! renew its lease, upload or publish its heartbeat, so the others take its
+//! actors over after its lease and grace, and drop it from their view.
+//!
+//! - The owner killed under writes, its uploads held: the next owner seals
+//!   the witness, uploads what it held and serves every acknowledged write.
+//! - The witness killed: writes go on (strict), none lost.
+//! - The taker killed between its acquisition and its upload: the record
+//!   keeps the tail, and the next taker (the witness itself, sealing its
+//!   own store) serves every acknowledged write.
+//! - The owner and the witness both killed: the actor answers 503 naming
+//!   its witness, then serves what the bucket holds once the loss is
+//!   accepted.
+
+use super::*;
+
+use object_store::path::Path as StorePath;
+use wasmkeep_cluster::node_lease::OwnerRecord;
+
+const PATH: &str = "/actor/t/x/durable";
+
+struct Trio {
+    nodes: Vec<Node>,
+    flaky: Vec<Arc<Flaky>>,
+    shared: Arc<dyn ObjectStore>,
+    _dirs: Vec<tempfile::TempDir>,
+}
+
+impl Trio {
+    fn index(&self, id: &str) -> usize {
+        ["a", "b", "c"].iter().position(|n| *n == id).unwrap()
+    }
+    fn node(&self, id: &str) -> &Node {
+        &self.nodes[self.index(id)]
+    }
+    /// Cuts `id` off from the bucket.
+    fn kill(&self, id: &str) {
+        self.flaky[self.index(id)]
+            .down
+            .store(true, Ordering::SeqCst);
+    }
+}
+
+/// Three nodes `a`, `b`, `c` of the implicit app, which writes the
+/// recorded-head format, each reaching the bucket through a `Flaky`, with
+/// the preview of writes held by a witness on and placement off.
+async fn trio() -> Trio {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter("wasmkeep_server=info")
+        .with_test_writer()
+        .try_init();
+    let shared: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    use object_store::ObjectStoreExt as _;
+    shared
+        .put(
+            &StorePath::from(wasmkeep_cluster::app_format::key("", "default", "default")),
+            wasmkeep_cluster::app_format::ENABLED_BODY.to_vec().into(),
+        )
+        .await
+        .unwrap();
+    let mut nodes = Vec::new();
+    let mut flaky = Vec::new();
+    let mut dirs = Vec::new();
+    for id in ["a", "b", "c"] {
+        let f = Arc::new(Flaky::new(
+            Arc::clone(&shared),
+            Arc::new(AtomicBool::new(false)),
+        ));
+        let store: Arc<dyn ObjectStore> = Arc::clone(&f) as Arc<dyn ObjectStore>;
+        let dir = tempfile::tempdir().unwrap();
+        let node = node_configured(
+            id,
+            dir.path(),
+            &store,
+            Duration::from_secs(30),
+            &["t"],
+            test_actor_wasm(),
+            Duration::from_secs(30),
+            "",
+            |config| {
+                no_placement(config);
+                config.cluster.as_mut().unwrap().witness_preview = true;
+            },
+        )
+        .await;
+        nodes.push(node);
+        flaky.push(f);
+        dirs.push(dir);
+    }
+    settle().await;
+    Trio {
+        nodes,
+        flaky,
+        shared,
+        _dirs: dirs,
+    }
+}
+
+/// The actor's ownership record.
+async fn record(store: &Arc<dyn ObjectStore>) -> Option<OwnerRecord> {
+    use object_store::ObjectStoreExt as _;
+    let key = StorePath::from(test_key(Family::Owners, "t/x"));
+    match store.get(&key).await {
+        Ok(r) => OwnerRecord::decode(&r.bytes().await.unwrap()),
+        Err(object_store::Error::NotFound { .. }) => None,
+        Err(e) => panic!("{e}"),
+    }
+}
+
+/// `x` acquired on `a`, its record naming a witness (`b` or `c`), with one
+/// write in the bucket: the witness and the third node.
+async fn owned_by_a(t: &Trio) -> (&'static str, &'static str) {
+    let r = send_reachable(t.node("a").addr, "POST", PATH, "").await;
+    assert_eq!(
+        (r.status, r.body.trim(), r.node.as_deref()),
+        (200, "1", Some("a")),
+        "{}",
+        r.body
+    );
+    let rec = record(&t.shared).await;
+    let w = rec
+        .as_ref()
+        .and_then(|r| r.witness())
+        .map(|w| w.node.as_str().to_owned())
+        .unwrap_or_else(|| panic!("the tenure named no witness: {rec:?}"));
+    if w == "b" { ("b", "c") } else { ("c", "b") }
+}
+
+/// Writes on `a` while its uploads are held: acknowledged on the witness.
+async fn backlog_on_a(t: &Trio, to: u32) {
+    t.flaky[0].hold_wal_puts.send_replace(true);
+    for expected in 2..=to {
+        let asked = std::time::Instant::now();
+        let r = send(t.node("a").addr, "POST", PATH, "").await;
+        assert_eq!(
+            (r.status, r.body.trim(), r.node.as_deref()),
+            (200, expected.to_string().as_str(), Some("a"))
+        );
+        assert!(
+            asked.elapsed() < Duration::from_secs(2),
+            "acknowledged on the witness, not the held bucket ({:?})",
+            asked.elapsed()
+        );
+    }
+    assert!(t.flaky[0].held_wal_puts.load(Ordering::SeqCst) > 0);
+}
+
+/// Polls `GET` on `node` until it serves `x` itself; its reply.
+async fn served_by(t: &Trio, node: &str, within: Duration) -> Reply {
+    let started = std::time::Instant::now();
+    loop {
+        let r = poll_get(t.node(node).addr, PATH).await;
+        if r.status == 200 && r.node.as_deref() == Some(node) {
+            return r;
+        }
+        assert!(
+            started.elapsed() < within,
+            "{node} never served x: {} {}",
+            r.status,
+            r.body
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_owner_killed_under_writes_loses_nothing_acknowledged() {
+    if !over_tls() {
+        return;
+    }
+    let t = trio().await;
+    let (_witness, other) = owned_by_a(&t).await;
+    backlog_on_a(&t, 4).await;
+    t.kill("a");
+    // The third node takes over: it seals the witness, uploads what it
+    // held, and only then restores.
+    let r = served_by(&t, other, Duration::from_secs(15)).await;
+    assert_eq!(r.body.trim(), "4", "every acknowledged write survived");
+    // Its tenure carried the tail and resolved it: released, the record
+    // keeps neither field.
+    let rec = record(&t.shared).await.unwrap();
+    assert_eq!(rec.holder.as_ref().map(|(n, _)| n.as_str()), Some(other));
+    assert_eq!(rec.witness(), None, "rule 4: the taker's tenure is strict");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_witness_killed_leaves_writes_strict_and_whole() {
+    if !over_tls() {
+        return;
+    }
+    let t = trio().await;
+    let (witness, other) = owned_by_a(&t).await;
+    t.kill(witness);
+    // Writes go on: the first may wait a second for the silent witness,
+    // then every one waits for the bucket.
+    for expected in 2..=5 {
+        let r = send(t.node("a").addr, "POST", PATH, "").await;
+        assert_eq!(
+            (r.status, r.body.trim(), r.node.as_deref()),
+            (200, expected.to_string().as_str(), Some("a"))
+        );
+    }
+    // The owner stops cleanly: its backlog is empty, so its release names
+    // neither field, and the third node serves every write.
+    let other_addr = t.node(other).addr;
+    let Trio {
+        mut nodes,
+        flaky: _flaky,
+        shared,
+        _dirs,
+    } = t;
+    stop_listening(nodes.remove(0)).await;
+    let rec = record(&shared).await.unwrap();
+    assert!(
+        !rec.carries(),
+        "a drained release names neither field: {rec:?}"
+    );
+    let started = std::time::Instant::now();
+    loop {
+        let r = poll_get(other_addr, PATH).await;
+        if r.status == 200 && r.node.as_deref() == Some(other) {
+            assert_eq!(r.body.trim(), "5", "every write survived");
+            break;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(15),
+            "{other} never served x: {} {}",
+            r.status,
+            r.body
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    drop(nodes);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_taker_killed_before_its_upload_keeps_the_tail() {
+    if !over_tls() {
+        return;
+    }
+    let t = trio().await;
+    let (witness, other) = owned_by_a(&t).await;
+    backlog_on_a(&t, 4).await;
+    t.kill("a");
+    // The third node takes over with its own uploads held: it acquires,
+    // seals the witness and stops before anything lands.
+    let taker = t.index(other);
+    t.flaky[taker].hold_wal_puts.send_replace(true);
+    // Requests to it, in the background: its resolution holds one.
+    let addr = t.node(other).addr;
+    let asking = tokio::spawn(async move {
+        loop {
+            let _ = poll_get(addr, PATH).await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    });
+    let started = std::time::Instant::now();
+    while t.flaky[taker].held_wal_puts.load(Ordering::SeqCst) == 0 {
+        assert!(
+            started.elapsed() < Duration::from_secs(15),
+            "the taker never started its uploads: {:?}",
+            record(&t.shared).await
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    asking.abort();
+    let rec = record(&t.shared).await.unwrap();
+    assert_eq!(rec.holder.as_ref().map(|(n, _)| n.as_str()), Some(other));
+    let tail = *rec
+        .tail()
+        .expect("rule 1: the taker's record carries the tail");
+    assert_eq!(tail.node.as_str(), witness);
+    t.kill(other);
+    // The witness takes over last: it seals its own store again and
+    // uploads what it holds.
+    let r = served_by(&t, witness, Duration::from_secs(15)).await;
+    assert_eq!(r.body.trim(), "4", "every acknowledged write survived");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn both_killed_the_actor_waits_until_the_loss_is_accepted() {
+    if !over_tls() {
+        return;
+    }
+    let t = trio().await;
+    let (witness, other) = owned_by_a(&t).await;
+    backlog_on_a(&t, 3).await;
+    t.kill(witness);
+    t.kill("a");
+    // The third node waits: it acquires, cannot reach the witness, and
+    // releases keeping the tail (503 meanwhile, never served).
+    let started = std::time::Instant::now();
+    loop {
+        let r = poll_get(t.node(other).addr, PATH).await;
+        // `a` may still serve until its lease runs out; never the taker.
+        assert!(
+            !(r.status == 200 && r.node.as_deref() == Some(other)),
+            "served without the witness: {}",
+            r.body
+        );
+        let rec = record(&t.shared).await.unwrap();
+        if r.status == 503 && rec.holder.is_none() && rec.generation >= 2 {
+            assert_eq!(
+                rec.tail().map(|t| t.node.as_str().to_owned()).as_deref(),
+                Some(witness),
+                "the record keeps the tail while it waits"
+            );
+            break;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(15),
+            "never waited for the witness: {} {} {rec:?}",
+            r.status,
+            r.body
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    // Still waiting, by the metric that names the reason.
+    let r = poll_get(t.node(other).addr, PATH).await;
+    assert_eq!(r.status, 503, "{}", r.body);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let metrics = listener.local_addr().unwrap();
+    tokio::spawn(wasmkeep_server::serve_metrics(
+        listener,
+        None,
+        std::future::pending(),
+    ));
+    let (_, page) = get_raw(metrics, "/metrics").await;
+    let waits: u64 = page
+        .lines()
+        .find_map(|l| {
+            l.strip_prefix("wasmkeep_witness_takeover_waits_total{reason=\"no_answer\"} ")
+        })
+        .unwrap_or_else(|| panic!("no witness waits in\n{page}"))
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(waits >= 1, "{waits}");
+    // The operator accepts the loss (what `wasmkeep actor accept-loss`
+    // writes): one generation up, naming nobody, neither field.
+    let bucket = wasmkeep_cluster::object_store::ObjectStoreBucket::new(Arc::clone(&t.shared), "");
+    let key = test_key(Family::Owners, "t/x");
+    let started = std::time::Instant::now();
+    loop {
+        let loss = wasmkeep_cluster::takeover::accept_loss(
+            &bucket,
+            &key,
+            |_| true,
+            async |_, _| Ok(false),
+        )
+        .await
+        .unwrap();
+        if matches!(loss, wasmkeep_cluster::takeover::Loss::Accepted(_)) {
+            break;
+        }
+        // The waiting taker's release may still be in flight.
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "the loss was never accepted: {loss:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let rec = record(&t.shared).await.unwrap();
+    assert!(!rec.carries());
+    assert_eq!(
+        rec.recorded,
+        Some(wasmkeep_cluster::recorded_head::RecordedHead::UNKNOWN)
+    );
+    // It serves what the bucket holds: the first write only.
+    let r = served_by(&t, other, Duration::from_secs(40)).await;
+    assert_eq!(
+        r.body.trim(),
+        "1",
+        "the writes held by both lost nodes are gone"
+    );
+}

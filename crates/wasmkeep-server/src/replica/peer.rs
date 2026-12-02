@@ -30,9 +30,12 @@
 //!   for an empty backlog first ([`Replica::drain_backlog`]): their
 //!   meaning does not change.
 //!
-//! The witness's calls are behind [`WitnessCalls`]; the node's client
-//! comes with the takeover that picks a witness. Until then only tests
-//! name one.
+//! The witness's calls are behind [`WitnessCalls`]: the node's client is
+//! `cluster::witness_client`, tests use doubles. The witness is named in
+//! the record at acquisition (`LeaseHold::acquire_for`), and the takeover
+//! that resolves a tail is `replica::takeover`. A tenure whose record names
+//! a witness it does not start on (the level refused) is strict, and
+//! drained at every acknowledgement ([`Replica::bucket_acknowledged`]).
 //!
 //! [ADR 0046]: ../../../../docs/adr/0046-a-write-acknowledged-once-another-node-holds-it.md
 
@@ -123,6 +126,29 @@ impl Shared {
     }
 }
 
+/// Every live backlog of this process, for the gauges.
+static BACKLOGS: SyncMutex<Vec<std::sync::Weak<Shared>>> = SyncMutex::new(Vec::new());
+
+/// The largest backlog of one actor in bytes, and the oldest segment's age
+/// in ms among them (ADR 0046's amendment: per node, the highest among its
+/// actors).
+pub(crate) fn backlog_gauges() -> (usize, u64) {
+    let mut all = BACKLOGS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    all.retain(|w| w.strong_count() > 0);
+    all.iter()
+        .filter_map(std::sync::Weak::upgrade)
+        .fold((0, 0), |(bytes, age), shared| {
+            let now = shared.now_ms();
+            let b = shared.queue().bounds(now);
+            (
+                bytes.max(b.bytes),
+                age.max(u64::try_from(b.oldest_age.as_millis()).unwrap_or(u64::MAX)),
+            )
+        })
+}
+
 /// A replica's level: the backlog and its uploader task, which ends with
 /// it (no upload outlives the hold that started it).
 #[derive(Debug)]
@@ -155,6 +181,10 @@ impl Peer {
             changed,
             base: tokio::time::Instant::now(),
         });
+        BACKLOGS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(Arc::downgrade(&shared));
         let uploader = tokio::spawn(upload(
             Arc::clone(&shared),
             target,
@@ -257,6 +287,11 @@ impl Peer {
             let now = self.shared.now_ms();
             lease.answered(&mut queue, txid, reply, elapsed, now)
         };
+        // Held by the witness, yet past the backlog's bounds: it waits for
+        // the bucket (the amendment's counted wait).
+        if reply == WitnessReply::Held && decision == Decision::Wait {
+            crate::metrics::inc(&crate::metrics::METRICS.witness_backlog_waits);
+        }
         loop {
             match decision {
                 Decision::PeerHeld | Decision::Bucket => return Ok(()),
@@ -399,7 +434,11 @@ impl Replica {
         if !named || self.peer.is_some() || self.in_flight.is_some() {
             return false;
         }
-        let actor = self.prefix.trim_end_matches('/').to_owned();
+        // Its name on the witness, relative to the app (the witness puts
+        // the signed app in front); none valid: a strict tenure.
+        let Some(actor) = crate::cluster::witness_actor(&self.address) else {
+            return false;
+        };
         let peer = Peer::start(level, actor, self.target(), self.generation);
         // Nothing queued yet: a release now names no witness.
         peer.drained_if_empty(&self.lease);
@@ -411,6 +450,17 @@ impl Replica {
     #[cfg(test)]
     pub(crate) fn use_store(&mut self, store: Arc<dyn ObjectStore>) {
         self.store = store;
+    }
+
+    /// After a write the bucket acknowledged: with the level, the hold is
+    /// drained if its backlog is empty; without it (a tenure whose record
+    /// names a witness it never started on), it is drained, since nothing
+    /// of it is on the witness (rule 5).
+    pub(crate) fn bucket_acknowledged(&self) {
+        match &self.peer {
+            Some(peer) => peer.drained_if_empty(&self.lease),
+            None => self.lease.drained_strict(),
+        }
     }
 
     /// Whether the bucket holds every write this hold acknowledged.

@@ -23,7 +23,8 @@
 //!   finalize: the lease read with its version; the gate of the mark
 //!   ([`crate::upgrade::forget_gate`]: the app's floor at `0.9` or later,
 //!   no live older node), once a round; no ownership record of any app
-//!   under the prefix naming the node, one scan for every due lease not
+//!   under the prefix naming the node (as its holder, or as its witness
+//!   or tail, ADR 0046), one scan for every due lease not
 //!   already cleared at its version; then the mark written `If-Match` on
 //!   that version and deleted ([`crate::node_lease::forget_released`]).
 //!   Two differences from the command: the gate is read before the
@@ -228,7 +229,8 @@ impl Named {
 }
 
 /// Which of `nodes` the ownership records of every app under the prefix
-/// name (`state/<tenant>/<app>/owners/...`), any instance: one listing per
+/// name (`state/<tenant>/<app>/owners/...`), any instance, as holder or as
+/// witness or tail (ADR 0046): one listing per
 /// tenant and per app, one read per record, as `cluster forget` reads
 /// them. A migration tombstone names nobody; a record that cannot be read
 /// may name any node.
@@ -250,6 +252,13 @@ async fn records_naming<B: Store>(
                     None => return Ok(Named::Any),
                     Some(OwnerObject::Tombstone { .. }) => {}
                     Some(OwnerObject::Record(record)) => {
+                        // Its witness or tail (ADR 0046): actors whose
+                        // takeover waits for that node's store keep it.
+                        if let Some((node, _, _)) = crate::takeover::pointer(&record)
+                            && nodes.contains(node.as_str())
+                        {
+                            named.insert(node.as_str().to_owned());
+                        }
                         if let Some((node, _)) = record.holder
                             && nodes.contains(&node)
                         {

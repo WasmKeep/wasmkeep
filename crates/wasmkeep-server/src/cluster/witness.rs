@@ -1,6 +1,8 @@
-//! Receive-only witness (ADR 0046). The body is signed by wasmkeep-call v4;
-//! no header is added to its signed set. Wire actor names are relative to
-//! the signed app; the disk prefixes them with that app to isolate tenants.
+//! The witness on a node (ADR 0046): its store and the receiving side of the
+//! three calls. The body is signed by wasmkeep-call v4; no header is added
+//! to its signed set. Wire actor names are relative to the signed app
+//! (`witness_client::witness_actor`); the disk prefixes them with that app
+//! to isolate tenants. The sending side is `witness_client`.
 
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
@@ -162,6 +164,14 @@ impl Witness {
 
     pub(crate) async fn drain_pass(&self) -> bool {
         self.drain(DRAIN_WAIT).await
+    }
+
+    /// A call this node makes to its own store: a takeover by the node a
+    /// record names as its witness seals here (ADR 0046, section 3.3). No
+    /// signature to check; the store id is checked as for any call.
+    pub(crate) fn local(&self, message: Message) -> Result<Message, String> {
+        self.apply(message, None)
+            .map_err(|status| format!("refused locally ({status})"))
     }
 
     fn apply(
@@ -346,8 +356,9 @@ pub(crate) fn each_share(mut f: impl FnMut(&str, usize, usize)) {
 }
 
 impl Cluster {
-    pub(crate) fn witness_started(&self, witness: &Witness) {
+    pub(crate) fn witness_started(&self, witness: &Arc<Witness>) {
         self.membership.set_witness_store(witness.id());
+        self.set_local_witness(witness);
     }
 
     pub(crate) fn witness_enabled(&self) -> bool {

@@ -10,18 +10,22 @@
 //! A `0.11` node reads ownership records of version 1 and 2 only (its
 //! decoder refuses version 3, which it would treat as corrupt) and
 //! announces no `witness`. A `0.12` node announces `witness` unless its
-//! configuration withholds it: this simulation is the stand-in for the
-//! slice that announces the word. A `0.12` node opens its `Owners` to
-//! version 3 only when the gate of `wasmkeep-owner 3` passes, and then names
-//! a witness for its tenure (the stand-in for that slice's acquisition);
-//! its tenure ends drained (neither field), with a backlog (a tail is
-//! released) or not at all (the record keeps naming the witness).
+//! configuration withholds it. A `0.12` node opens its `Owners` to version
+//! 3 only when the gate of `wasmkeep-owner 3` passes, and then names the
+//! witness of its tenure by the real choice (`takeover::choose_witness`)
+//! at its acquisition. Its writes go to that witness through the real
+//! codec and store, and land in a model bucket; its tenure ends drained
+//! (neither field), with a backlog (a tail is released) or not at all (the
+//! record keeps naming the witness). A hold whose record carries a tail
+//! resolves it with the real `takeover::resolve` over witness bodies, or
+//! waits (and releases keeping it) while that node is down or refuses.
 //!
 //! Invariants: a `0.11` node never meets a version 3 record while it can
 //! serve; no version 3 record is written while the gate is closed; a node
 //! whose gate is closed never rewrites a version 3 record without its
-//! pointer. Mutation that must fail: a `0.12` node that opens its `Owners`
-//! without asking the gate.
+//! pointer; no acknowledged write is missing from a served state. Mutation
+//! that must fail: a `0.12` node that opens its `Owners` without asking the
+//! gate, and one that sends a witness body without it.
 #![cfg(madsim)]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -33,13 +37,14 @@ use std::time::Duration;
 use madsim::runtime::Runtime;
 use madsim::time::sleep;
 use wasmkeep_cluster::app_format::floor::{self, Minor};
-use wasmkeep_cluster::hold_cell::{self, Peers};
+use wasmkeep_cluster::hold_cell;
 use wasmkeep_cluster::lease::{Bucket, BucketError, Clock, LeaseConfig, Version};
 use wasmkeep_cluster::membership::NodeInfo;
 use wasmkeep_cluster::node_lease::{
-    AcquireError, Hold, NodeLeaseObject, NodeState, OwnerRecord, Owners, Released,
+    AcquireError, Hold, Naming, NodeLeaseObject, NodeState, Owners, Released,
 };
 use wasmkeep_cluster::recorded_head::{self as rh, OWNER_HEADER_V3};
+use wasmkeep_cluster::takeover;
 use wasmkeep_cluster::upgrade::{self, Finalize};
 use wasmkeep_sim::rng::Rng;
 
@@ -104,10 +109,6 @@ impl Mem {
             .unwrap()
             .get(KEY)
             .map(|(b, _)| b.clone())
-    }
-    fn record(&self) -> Option<OwnerRecord> {
-        self.body()
-            .map(|b| OwnerRecord::decode(&b).expect("every record written decodes"))
     }
     /// `node`'s process `instance` holds its node lease: a record naming
     /// any other instance of it is free at once.
@@ -273,6 +274,9 @@ struct Outcome {
     downgrades: usize,
     witness_calls: usize,
     old_body_refusals: usize,
+    resolved: usize,
+    waits: usize,
+    acknowledged: usize,
 }
 
 struct World {
@@ -281,6 +285,69 @@ struct World {
     floor: Option<Minor>,
     broken: Broken,
     out: Outcome,
+    /// The bucket's history of the actor: every object, and the chain a
+    /// restore selects.
+    objects: BTreeMap<(u64, u64), (Position, Vec<u8>)>,
+    chain: Vec<(u64, u64)>,
+    /// Every write acknowledged so far, by any node.
+    acknowledged: BTreeSet<(u64, u64)>,
+}
+
+/// The actor's name on a witness.
+const ACTOR: &str = "counter/a";
+
+/// A resolution's view: the bucket and the witness calls, as bodies, to
+/// the node the tail names (no answer from a node that is not live).
+struct Calls<'a> {
+    world: &'a mut World,
+}
+impl takeover::TailCalls for Calls<'_> {
+    async fn head(&mut self) -> Result<Position, String> {
+        let (generation, txid) = self.world.chain.last().copied().unwrap_or((0, 0));
+        Ok(Position { generation, txid })
+    }
+    async fn seal(
+        &mut self,
+        tail: &rh::Tail,
+        head: Position,
+    ) -> Result<takeover::Sealed, takeover::Silence> {
+        let store = takeover::store_of(tail);
+        let body = Message::Seal {
+            store,
+            actor: ACTOR.into(),
+            generation: tail.generation,
+            head,
+        }
+        .encode()
+        .unwrap();
+        let slot = self.world.slot_of(tail.node.as_str())?;
+        match self.world.slots[slot].receive_witness(&body) {
+            Ok(Message::Tail { store: s, entries }) if s == store => {
+                Ok(takeover::Sealed::Tail(entries))
+            }
+            other => Err(takeover::Silence::Failed(format!("{other:?}"))),
+        }
+    }
+    async fn upload(&mut self, append: &Append) -> Result<(), String> {
+        self.world.upload(append);
+        Ok(())
+    }
+    async fn landed(&mut self, tail: &rh::Tail, at: Position) -> Result<(), takeover::Silence> {
+        let store = takeover::store_of(tail);
+        let body = Message::Landed {
+            store,
+            actor: ACTOR.into(),
+            generation: tail.generation,
+            head: at,
+        }
+        .encode()
+        .unwrap();
+        let slot = self.world.slot_of(tail.node.as_str())?;
+        self.world.slots[slot]
+            .receive_witness(&body)
+            .map(|_| ())
+            .map_err(|()| takeover::Silence::Failed("refused".into()))
+    }
 }
 
 fn owners(mem: &Mem, node: &str, instance: &str) -> Owners<Mem, SimClock> {
@@ -297,6 +364,38 @@ fn owners(mem: &Mem, node: &str, instance: &str) -> Owners<Mem, SimClock> {
 }
 
 impl World {
+    /// The live slot of node `id`.
+    fn slot_of(&self, id: &str) -> Result<usize, takeover::Silence> {
+        self.slots
+            .iter()
+            .position(|s| s.id == id && s.live)
+            .ok_or_else(|| takeover::Silence::NoAnswer(format!("{id} is not live")))
+    }
+
+    /// A create-only upload; the chain follows the objects as far as they
+    /// link.
+    fn upload(&mut self, a: &Append) {
+        let key = (a.segment.generation, a.segment.txid);
+        if let Some((_, found)) = self.objects.get(&key) {
+            assert_eq!(found, &a.bytes, "same bytes under the same key");
+        } else {
+            self.objects.insert(key, (a.parent, a.bytes.clone()));
+        }
+        loop {
+            let (generation, txid) = self.chain.last().copied().unwrap_or((0, 0));
+            let head = Position { generation, txid };
+            let Some(next) = self
+                .objects
+                .iter()
+                .find(|(k, (p, _))| *p == head && !self.chain.contains(k))
+                .map(|(k, _)| *k)
+            else {
+                break;
+            };
+            self.chain.push(next);
+        }
+    }
+
     fn live_infos(&self, but: Option<usize>) -> Vec<NodeInfo> {
         let now = SimClock.now_ms();
         self.slots
@@ -475,9 +574,29 @@ impl World {
         }
         let before = self.mem.body();
         let open = self.slots[i].owners.witness_format();
+        // The witness of the new tenure: the real choice over the live
+        // nodes that announce the word and publish a store, this one left
+        // out (written only beside no tail, with the gate open).
+        let now = SimClock.now_ms();
+        let candidates: Vec<(&'static str, witness::StoreId)> = self
+            .slots
+            .iter()
+            .filter(|s| s.live && s.info(now).can_witness)
+            .map(|s| (s.id, s.witness.id()))
+            .collect();
+        let chosen = takeover::choose_witness("acme/counter/a", self.slots[i].id, candidates);
         let acquired = self.slots[i]
             .owners
-            .acquire(KEY, || true, async || Ok(1))
+            .acquire_naming(
+                KEY,
+                || true,
+                async || Ok(1),
+                |_, _| Ok(None),
+                Naming {
+                    witness: chosen,
+                    drained_own: None,
+                },
+            )
             .await;
         let after = self.mem.body();
         if after != before && after.as_deref().is_some_and(is_v3) && !open {
@@ -485,7 +604,7 @@ impl World {
                 .violation
                 .get_or_insert("a version 3 record written with the gate closed");
         }
-        let mut hold = match acquired {
+        let hold = match acquired {
             Ok(hold) => hold,
             Err(AcquireError::WitnessFormat) => {
                 // Rule 7: refused, nothing written.
@@ -496,70 +615,147 @@ impl World {
             Err(AcquireError::Held { .. }) => return,
             Err(e) => panic!("acquire: {e:?}"),
         };
-        self.witness_calls(i, hold.generation);
+        let generation = hold.generation;
+        self.witness_calls(i, generation);
+        // The tail it carries is resolved before it serves, with the real
+        // steps over the real witness calls; that tenure names no witness
+        // of its own (rule 4).
+        let cell = Mutex::new(Some(hold));
+        let carried = cell
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|h| h.head.peers.tail);
+        if let Some(tail) = carried {
+            let resolved = takeover::resolve(&tail, ACTOR, &mut Calls { world: self }, || {
+                hold_cell::resolved(&cell, || true)
+            })
+            .await;
+            match resolved {
+                Ok(_) => self.out.resolved += 1,
+                Err(_) => {
+                    // Its store is not live, or refuses (its node withholds
+                    // the word): the takeover waits, and the release keeps
+                    // the tail (rule 3).
+                    self.out.waits += 1;
+                    let hold = hold_cell::end(&cell).unwrap();
+                    let released = self.slots[i].owners.release(&hold).await;
+                    if released == Released::Pending {
+                        self.slots[i].hold = Some(hold);
+                    }
+                    return;
+                }
+            }
+        }
+        // Served: every acknowledged write is in the bucket.
+        if self.acknowledged.iter().any(|k| !self.chain.contains(k)) {
+            self.out
+                .violation
+                .get_or_insert("an acknowledged write is missing from a served state");
+            return;
+        }
         if version == OLD {
             self.out.served_old += 1;
         } else {
             self.out.served_new += 1;
         }
-        // The tail it carries is resolved before it serves; that tenure
-        // names no witness of its own (rule 4).
-        let carried = hold.head.peers.tail.is_some();
-        if carried {
-            let cell = Mutex::new(Some(hold));
-            hold_cell::resolved(&cell, || true).unwrap();
-            hold = hold_cell::end(&cell).unwrap();
-        }
-        // A tenure names a witness only with the gate open: another live
-        // node that announces the word.
-        let witness = self
-            .slots
-            .iter()
-            .filter(|s| s.live && s.id != self.slots[i].id && s.version == NEW && !s.withheld)
-            .map(|s| s.id)
-            .next();
-        if open
-            && !carried
-            && let Some(node) = witness
-        {
-            let record = self.mem.record().unwrap();
-            let named = OwnerRecord {
-                recorded: Some(rh::RecordedHead {
-                    witness: Some(rh::Witness {
-                        node: rh::NodeName::new(node).unwrap(),
-                        store: rh::StoreId([9; 16]),
-                    }),
-                    ..record.recorded.unwrap()
-                }),
-                ..record
-            };
-            hold.version = self
-                .mem
-                .replace(KEY, named.encode(), &hold.version)
-                .await
-                .unwrap();
-            hold.head.peers = Peers {
-                witness: named.witness().copied(),
-                ..Peers::default()
-            };
+        let named = cell
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|h| h.head.peers.witness);
+        if named.is_some() {
             self.out.v3_written += 1;
         }
-        sleep(Duration::from_millis(1 + rng.below(5))).await;
-        match rng.below(3) {
-            0 => {
+        // Writes: on the witness when the tenure names one and it holds
+        // them, else at the bucket.
+        let writes = 1 + rng.below(4);
+        let mut backlog = Vec::new();
+        for _ in 0..writes {
+            sleep(Duration::from_millis(1 + rng.below(3))).await;
+            let (g, t) = self.chain.last().copied().unwrap_or((0, 0));
+            let parent = Position {
+                generation: g,
+                txid: t,
+            };
+            let parent = backlog.last().map_or(parent, |a: &Append| a.segment);
+            let append = Append {
+                actor: ACTOR.into(),
+                generation,
+                segment: Position {
+                    generation,
+                    txid: parent.txid + 1,
+                },
+                parent,
+                bytes: (parent.txid + 1).to_be_bytes().to_vec(),
+            };
+            let held = named.and_then(|w| {
+                let slot = self.slots.iter().position(|s| s.id == w.node.as_str())?;
+                let store = witness::StoreId(w.store.0);
+                let body = Message::Append {
+                    store,
+                    append: append.clone(),
+                }
+                .encode()
+                .unwrap();
+                (self.slots[slot].live
+                    && self.slots[slot].receive_witness(&body) == Ok(Message::Held { store }))
+                .then_some(())
+            });
+            if held.is_some() {
+                hold_cell::acknowledge(&cell, || true, None).unwrap();
+                backlog.push(append.clone());
+            } else {
+                // Strict: what the witness held so far lands first.
+                for a in std::mem::take(&mut backlog) {
+                    self.upload(&a);
+                }
+                self.upload(&append);
+            }
+            self.acknowledged
+                .insert((append.segment.generation, append.segment.txid));
+        }
+        // Some of the backlog lands now, in order, and the witness is told.
+        let landing = match rng.below(3) {
+            0 => backlog.len(),
+            _ => rng.below(backlog.len() as u64 + 1) as usize,
+        };
+        let rest = backlog.split_off(landing);
+        for a in &backlog {
+            self.upload(a);
+        }
+        if let (Some(w), Some(last)) = (named, backlog.last())
+            && let Some(slot) = self.slots.iter().position(|s| s.id == w.node.as_str())
+        {
+            let store = witness::StoreId(w.store.0);
+            let body = Message::Landed {
+                store,
+                actor: ACTOR.into(),
+                generation,
+                head: last.segment,
+            }
+            .encode()
+            .unwrap();
+            if self.slots[slot].live {
+                let _ = self.slots[slot].receive_witness(&body);
+            }
+        }
+        let hold = hold_cell::end(&cell).unwrap();
+        match (rng.below(3), rest.is_empty()) {
+            (0, true) => {
                 // Drained: neither field.
                 let cell = Mutex::new(Some(hold));
                 hold_cell::drained(&cell).unwrap();
                 let hold = hold_cell::end(&cell).unwrap();
-                assert_eq!(
-                    self.slots[i].owners.release(&hold).await,
-                    Released::Released
-                );
+                let released = self.slots[i].owners.release(&hold).await;
+                if released == Released::Pending {
+                    self.slots[i].hold = Some(hold);
+                }
             }
-            1 => {
+            (0 | 1, _) => {
                 // A backlog: a witness becomes a tail, if the gate is
                 // still open; else the release waits.
-                let kept = hold.head.peers.witness.is_some();
+                let kept = hold.head.peers.witness.is_some() && !rest.is_empty();
                 let released = self.slots[i].owners.release(&hold).await;
                 if released == Released::Released && kept {
                     self.out.tails_released += 1;
@@ -589,7 +785,8 @@ fn simulate(seed: u64, broken: Broken) -> Outcome {
         };
         let slots = ["n1", "n2", "n3"]
             .into_iter()
-            .map(|id| Slot {
+            .zip(1u8..)
+            .map(|(id, n)| Slot {
                 id,
                 version: OLD,
                 live: true,
@@ -599,7 +796,7 @@ fn simulate(seed: u64, broken: Broken) -> Outcome {
                 hold: None,
                 witness: Store::open(
                     witness_disk::MemoryDisk::default(),
-                    StoreId([9; 16]),
+                    StoreId([n; 16]),
                     witness::STORE_BYTES,
                 )
                 .unwrap(),
@@ -611,6 +808,9 @@ fn simulate(seed: u64, broken: Broken) -> Outcome {
             floor: Some(OLD),
             broken,
             out: Outcome::default(),
+            objects: BTreeMap::new(),
+            chain: Vec::new(),
+            acknowledged: BTreeSet::new(),
         };
         for s in &w.slots {
             mem.lease(s.id, &s.instance_name());
@@ -721,6 +921,7 @@ fn simulate(seed: u64, broken: Broken) -> Outcome {
             w.out.old_returns_refused += 1;
         }
         w.check();
+        w.out.acknowledged = w.acknowledged.len();
         w.out
     })
 }
@@ -730,6 +931,7 @@ fn an_old_node_never_meets_a_version_3_record() {
     let count = seeds();
     let (mut old, mut new, mut v3, mut tails, mut refused, mut finalized) = (0, 0, 0, 0, 0, 0);
     let (mut returns, mut downgrades, mut calls, mut old_refusals) = (0, 0, 0, 0);
+    let (mut resolved, mut waits, mut acknowledged) = (0, 0, 0);
     for seed in 0..count {
         let out = simulate(seed, Broken::None);
         assert!(out.violation.is_none(), "seed {seed}: {out:?}");
@@ -743,11 +945,18 @@ fn an_old_node_never_meets_a_version_3_record() {
         downgrades += out.downgrades;
         calls += out.witness_calls;
         old_refusals += out.old_body_refusals;
+        resolved += out.resolved;
+        waits += out.waits;
+        acknowledged += out.acknowledged;
     }
     assert!(old > 0 && new > 0 && v3 > 0 && tails > 0 && finalized > 0 && returns > 0);
     assert!(downgrades > 0 && refused > 0);
     assert!(calls > 0 && old_refusals == count as usize * 3);
+    assert!(resolved > 0 && acknowledged > 0);
     eprintln!("witness calls: {calls}; old body reader refusals: {old_refusals}");
+    eprintln!(
+        "{acknowledged} writes acknowledged, none lost; {resolved} tails resolved, {waits} takeovers waited for a store"
+    );
     eprintln!(
         "two versions: {count} seeds; served by 0.11 {old}, by 0.12 {new}; {v3} tenures named a witness, {tails} releases kept a tail; {refused} acquisitions refused with the gate closed; finalized in {finalized}; {downgrades} nodes back down before the finalize, {returns} old returns refused"
     );

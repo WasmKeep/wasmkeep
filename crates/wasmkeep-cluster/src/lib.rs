@@ -61,6 +61,7 @@ pub mod replication;
 pub mod restore_fence;
 pub mod state_root;
 pub mod store;
+pub mod takeover;
 pub mod upgrade;
 pub mod witness;
 

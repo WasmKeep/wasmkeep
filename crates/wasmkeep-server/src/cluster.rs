@@ -43,7 +43,9 @@ mod process;
 mod signing;
 mod view;
 pub(crate) mod witness;
+mod witness_client;
 pub(crate) use hello::HELLO_PATH;
+pub(crate) use witness_client::{SEAL_WAIT as WITNESS_SEAL_WAIT, witness_actor};
 
 pub use failover_wait::failover_wait_default;
 pub(crate) use failover_wait::{FailoverWait, Kept, Ticket, Waited};
@@ -245,6 +247,13 @@ pub struct ClusterConfig {
     /// The rebalance pass's settle delay, stay and moves in flight; `None`
     /// for the defaults of the heartbeat period. Tests shorten them.
     pub rebalance_settings: Option<wasmkeep_cluster::rebalance::Settings>,
+    /// A preview of writes held by a witness (ADR 0046), for tests until a
+    /// class can opt in by its `writes` line: with a cluster listener, the
+    /// node announces `witness`, and every strict class acknowledges on a
+    /// witness when the gate of `wasmkeep-owner 3` is open. Off by default
+    /// and not reachable from the command line.
+    #[doc(hidden)]
+    pub witness_preview: bool,
 }
 
 /// Plain HTTP between nodes, for a node with a cluster listener (ADR 0011).
@@ -321,6 +330,7 @@ impl ClusterConfig {
             placement: true,
             rebalance: true,
             rebalance_settings: None,
+            witness_preview: false,
         }
     }
 }
@@ -435,6 +445,13 @@ pub(crate) struct Cluster {
     refusal_logged: Mutex<HashMap<&'static str, u64>>,
     /// Actors' ownership records, as this process (ADR 0020).
     pub(crate) owners: Owners<ObjectStoreBucket, SystemClock>,
+    /// The preview of writes held by a witness ([`ClusterConfig::witness_preview`]).
+    witness_preview: bool,
+    /// When the gate of `wasmkeep-owner 3` was last read, and whether it
+    /// was open (ADR 0046): [`Owners::set_witness_format`] follows it.
+    witness_gate: Mutex<Option<(tokio::time::Instant, bool)>>,
+    /// This node's own witness store, once open.
+    local_witness: std::sync::OnceLock<std::sync::Weak<witness::Witness>>,
     /// Pending releases, unresolved acquires, live holds, locks per actor.
     pub(crate) pending: Pending,
     /// Ownership records a sweep judgement released with their idle origin
@@ -711,6 +728,11 @@ pub(crate) struct Peer {
     pub(crate) seen: Option<Seen>,
     /// The WasmKeep version its heartbeat names.
     pub(crate) version: String,
+    /// It reads `wasmkeep-owner 3` and answers the witness calls
+    /// (heartbeat line 11, `witness`, ADR 0046).
+    pub(crate) can_witness: bool,
+    /// Its witness store's id, from its heartbeat (ADR 0046).
+    pub(crate) witness_store: Option<wasmkeep_cluster::witness::StoreId>,
     /// Since when this node has seen it `serving` on line 9 without a
     /// break, on its own monotonic clock (a new process starts it again);
     /// `None` while it shows another state. The rebalance pass's settle
@@ -793,6 +815,8 @@ impl Peer {
                 at: tokio::time::Instant::now(),
             }),
             version: node.version.clone(),
+            can_witness: node.can_witness,
+            witness_store: node.witness_store,
             serving_since: (node.drain == Some(DrainState::Serving))
                 .then(tokio::time::Instant::now),
         })
@@ -952,6 +976,12 @@ impl Cluster {
         // 503 so that it signs again. A charged ingress proof only spares
         // a rate charge: it is refused from the start without the skew,
         // so forwards right after a start are never turned away for it.
+        // The preview of writes held by a witness (ADR 0046): the witness
+        // answers on the cluster port only, so only a node with one
+        // announces the word.
+        if config.witness_preview && transport.tls.is_some() {
+            membership.set_witness_enabled(true);
+        }
         let skew = config.lease.max_skew_ms();
         let cluster = Arc::new(Self {
             serves: serves.to_owned(),
@@ -973,6 +1003,9 @@ impl Cluster {
                 config.lease,
             )
             .with_reads(Arc::clone(&transport.lease_reads)),
+            witness_preview: config.witness_preview && transport.tls.is_some(),
+            witness_gate: Mutex::new(None),
+            local_witness: std::sync::OnceLock::new(),
             pending: Pending::default(),
             judged: std::sync::Mutex::default(),
             membership,

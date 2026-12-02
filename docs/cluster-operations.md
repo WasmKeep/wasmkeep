@@ -644,6 +644,55 @@ upgrade, a delete waits for an upgraded node to hold the actor or find it
 free. A delete cannot be undone, except from a bucket that keeps old
 versions ([backup and restore](deploy/backup-and-restore.md)).
 
+## An actor that waits for its witness
+
+A class whose writes are acknowledged once a second node holds them
+([ADR 0046](adr/0046-a-write-acknowledged-once-another-node-holds-it.md))
+names that node, its **witness**, in the actor's ownership record. When
+the owner stops uncleanly, the node that takes the actor over first asks
+the witness to seal what it holds of the old tenure, uploads it to the
+bucket, and only then restores. If the witness does not answer, or its
+node came back with another disk, the takeover **waits**: the actor
+answers 503 and its acquisitions back off for 1, 2, 4, 8, 16 then 30 s,
+as for a recorded head the bucket does not show yet. The node logs the
+actor, the witness and its store, and counts the wait in
+`wasmkeep_witness_takeover_waits_total{reason}`
+([monitoring](monitoring.md)). Nothing is restored without the writes
+the witness may hold.
+
+Bringing the witness's node back with its data directory ends the wait:
+its store keeps its id across restarts, and the next try resolves.
+
+If that node is lost for good, together with the owner it witnessed,
+the writes acknowledged on it and not yet in the bucket are gone (at most
+4 MiB and 2 s of each actor's writes). Give them up with:
+
+```bash
+wasmkeep actor accept-loss --app acme/shop cart/u-1842 --bucket s3://acme-wasmkeep/prod
+wasmkeep actor accept-loss --app acme/shop --node n3 --bucket s3://acme-wasmkeep/prod
+```
+
+The first names one actor (as for `actor move`). The second takes every
+actor of the app whose record names node `n3` as its witness, or as the
+witness of an earlier generation: a record names its witness even when
+nothing is waiting on it, so after two nodes are lost together every
+actor of that pair waits, not only those that wrote in the last seconds.
+
+For each record that names nobody, or whose holder is free by the same
+evidence a takeover needs (its node lease names another process, or
+ended more than a lease and its grace ago by this machine's clock and by
+the bucket's time for that lease), the command writes it one generation
+up, naming nobody, with no witness and no recorded head, and prints the
+actor, the node and store given up and the generation whose writes they
+may have held. A record held by a live node is left alone, and so is one
+that changed while it was read; run the command again. The actor's next
+event serves what the bucket holds. It cannot be undone.
+
+`wasmkeep cluster forget` and the removal of released node leases keep
+the lease of a node that a record names as its witness, as they keep the
+lease of a node that holds an actor. `wasmkeep actor export` labels such a
+record (`wasmkeep-owner 3`) with its witness or the tail it carries.
+
 ## Idle expiry
 
 A class may say how long its actors may stay idle before they are

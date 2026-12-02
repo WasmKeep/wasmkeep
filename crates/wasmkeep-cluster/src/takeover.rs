@@ -1,0 +1,756 @@
+//! The takeover of a write held by a witness ([ADR 0046], section 3 and its
+//! second amendment): who the witness of a tenure is, how a hold resolves
+//! the tail its record carries before it restores, and the operator's
+//! acceptance of a loss. The node and the simulations drive these same
+//! functions.
+//!
+//! - [`choose_witness`]: the rendezvous choice for the actor over the live
+//!   nodes that announce `witness` and publish their store's id, the owner
+//!   left out (section 3.2). None means a strict tenure.
+//! - [`resolve`]: rule 2. A tail already covered by the chain the restore
+//!   selects (a segment of a later generation, rule 6) is resolved without
+//!   asking its store. Otherwise the named store is asked to seal the
+//!   tail's generation at the head of that chain; what it returns above
+//!   that head is checked to be one chain, uploaded in order, and only then
+//!   is the store told it landed. The hold is marked resolved last, under
+//!   its cell's lock. Each step can be repeated: a seal asked twice answers
+//!   the same, and an upload puts the same bytes under the same key.
+//! - [`accept_loss`]: the operator's write that gives a pointer up, one
+//!   generation up, naming nobody, with neither field and no recorded head.
+//!
+//! [ADR 0046]: ../../../docs/adr/0046-a-write-acknowledged-once-another-node-holds-it.md
+
+use std::future::Future;
+
+use crate::hold_cell::Late;
+use crate::lease::{Bucket, BucketError};
+use crate::node_lease::OwnerRecord;
+use crate::recorded_head::{NodeName, RecordedHead, StoreId as RecordStore, Tail, Witness};
+use crate::witness::{Append, Position, StoreId};
+
+/// The witness of a tenure of the actor at `key` (its encoded address, as
+/// placement takes it) acquired by `owner`: the highest rendezvous weight
+/// among `candidates` (each a live node of the app that announces
+/// `witness`, with its store's id from its heartbeat), the owner left out.
+/// Equal to the second weight over every candidate when the owner is the
+/// first. `None`: no such node, a strict tenure.
+pub fn choose_witness<'a>(
+    key: &str,
+    owner: &str,
+    candidates: impl IntoIterator<Item = (&'a str, StoreId)>,
+) -> Option<Witness> {
+    let candidates: Vec<(&str, StoreId)> = candidates
+        .into_iter()
+        .filter(|(node, _)| *node != owner)
+        .collect();
+    let best = crate::placement::best(key, candidates.iter().map(|(n, _)| *n))?;
+    let (node, store) = candidates.iter().find(|(n, _)| *n == best)?;
+    Some(Witness {
+        node: NodeName::new(node)?,
+        store: RecordStore(store.0),
+    })
+}
+
+/// The store id of a record's pointer, as the witness's calls name it.
+pub fn store_of(tail: &Tail) -> StoreId {
+    StoreId(tail.store.0)
+}
+
+/// Whether the chain whose head is `head` already covers `tail` (rule 6):
+/// it holds a segment of a later generation, which was uploaded only by a
+/// hold that resolved the tail first (ADR 0035, section 3).
+pub fn covered(tail: &Tail, head: Position) -> bool {
+    head.generation > tail.generation
+}
+
+/// Whether a chain whose head is `head` reaches `top`: `top` itself or a
+/// later position in its generation, or any later generation. What a
+/// restore after a resolution must list before it restores, so that a
+/// listing behind the tail's uploads is listed again, not restored.
+pub fn reaches(head: Position, top: Position) -> bool {
+    head.generation > top.generation || (head.generation == top.generation && head.txid >= top.txid)
+}
+
+/// What a store answered a seal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Sealed {
+    /// Sealed: what it holds above the head, in order.
+    Tail(Vec<Append>),
+    /// The head given is behind what the store knows landed (a listing
+    /// behind the bucket): list again.
+    Behind,
+}
+
+/// Why a store's answer counts as no answer (section 3.3, the store id):
+/// the takeover waits, as for a silent witness.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Silence {
+    /// No answer in time, or the node is not reachable.
+    NoAnswer(String),
+    /// The store that answered has another id: its node came back with
+    /// another disk, and "nothing held" from it proves nothing.
+    OtherStore,
+    /// The store answered with an error (a poisoned disk, a refusal).
+    Failed(String),
+}
+
+impl std::fmt::Display for Silence {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NoAnswer(why) => write!(f, "no answer: {why}"),
+            Self::OtherStore => f.write_str("another store answered under that node"),
+            Self::Failed(why) => write!(f, "it answered with an error: {why}"),
+        }
+    }
+}
+
+/// What a resolution needs from its caller: the bucket and the store.
+pub trait TailCalls {
+    /// The head of the chain a restore would select now, from a fresh
+    /// listing of the actor's history (`Position::default()` for none).
+    fn head(&mut self) -> impl Future<Output = Result<Position, String>> + Send;
+    /// Asks `tail`'s store to seal its generation at `head`.
+    fn seal(
+        &mut self,
+        tail: &Tail,
+        head: Position,
+    ) -> impl Future<Output = Result<Sealed, Silence>> + Send;
+    /// Uploads one segment of the tail to the bucket, under the key its
+    /// owner would have used, create-only (an object already there with
+    /// the same bytes is this upload's).
+    fn upload(&mut self, append: &Append) -> impl Future<Output = Result<(), String>> + Send;
+    /// Tells `tail`'s store the bucket holds its generation up to `at`.
+    fn landed(
+        &mut self,
+        tail: &Tail,
+        at: Position,
+    ) -> impl Future<Output = Result<(), Silence>> + Send;
+}
+
+/// How a tail was resolved.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Resolved {
+    /// Covered by a later generation in the bucket (rule 6): the store was
+    /// not asked.
+    Covered {
+        /// The head of the chain that covers it: what the restore must
+        /// list ([`reaches`]).
+        head: Position,
+    },
+    /// Sealed, and what the store returned uploaded.
+    Uploaded {
+        /// Segments uploaded.
+        count: usize,
+        /// The position the restore must list before it restores
+        /// ([`reaches`]): the last segment uploaded, else the head sealed.
+        top: Position,
+        /// Whether the store was told they landed. Not required: the bucket
+        /// holds them; a store not told keeps their files until it is.
+        landed: bool,
+    },
+}
+
+/// Why a tail was not resolved. The hold keeps it, and its release keeps
+/// it in the record (rule 3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Unresolved {
+    /// The store did not answer, or its answer counts as none.
+    Silent(Silence),
+    /// The bucket failed a listing or an upload.
+    Bucket(String),
+    /// Every listing was behind what the store knows landed.
+    Behind,
+    /// What the store returned is not one chain on the bucket's head.
+    NotAChain(String),
+    /// The hold ended or lapsed before it was marked resolved.
+    Late,
+}
+
+impl std::fmt::Display for Unresolved {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Silent(s) => write!(f, "the witness's store: {s}"),
+            Self::Bucket(why) => write!(f, "the bucket: {why}"),
+            Self::Behind => f.write_str("every listing was behind what the store knows landed"),
+            Self::NotAChain(why) => write!(f, "the sealed tail is not one chain: {why}"),
+            Self::Late => f.write_str("the hold ended before its tail was resolved"),
+        }
+    }
+}
+
+/// Listings a resolution tries before it gives up on a store that says
+/// the bucket's head is behind.
+pub const LISTINGS: usize = 3;
+
+/// A deliberately broken resolution, for the simulations' mutation tests
+/// only (simulation builds).
+#[cfg(madsim)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Fault {
+    /// The real code.
+    #[default]
+    None,
+    /// Rule 6 judged at the tail's own generation as well: a chain that
+    /// ends in the tail's generation is taken as covering it.
+    CoveredAtItsGeneration,
+    /// The store is told the tail landed before it is uploaded.
+    LandedFirst,
+}
+
+#[cfg(not(madsim))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum Fault {
+    #[default]
+    None,
+}
+
+/// Resolves `tail` for the actor named `actor` on the witness (rule 2),
+/// then marks the hold resolved with `mark` (its cell's lock and validity
+/// check). See the module documentation.
+///
+/// # Errors
+/// Why it was not resolved: the hold keeps the tail.
+pub async fn resolve<C: TailCalls + Send>(
+    tail: &Tail,
+    actor: &str,
+    calls: &mut C,
+    mark: impl FnOnce() -> Result<(), Late> + Send,
+) -> Result<Resolved, Unresolved> {
+    resolve_inner(tail, actor, calls, mark, Fault::None).await
+}
+
+/// [`resolve`] with a deliberate fault (simulation builds only).
+///
+/// # Errors
+/// As [`resolve`].
+#[cfg(madsim)]
+pub async fn resolve_with<C: TailCalls + Send>(
+    tail: &Tail,
+    actor: &str,
+    calls: &mut C,
+    mark: impl FnOnce() -> Result<(), Late> + Send,
+    fault: Fault,
+) -> Result<Resolved, Unresolved> {
+    resolve_inner(tail, actor, calls, mark, fault).await
+}
+
+async fn resolve_inner<C: TailCalls + Send>(
+    tail: &Tail,
+    actor: &str,
+    calls: &mut C,
+    mark: impl FnOnce() -> Result<(), Late> + Send,
+    fault: Fault,
+) -> Result<Resolved, Unresolved> {
+    let mut tries = 0;
+    let (head, entries) = loop {
+        let head = calls.head().await.map_err(Unresolved::Bucket)?;
+        #[cfg(madsim)]
+        let covers = covered(tail, head)
+            || (fault == Fault::CoveredAtItsGeneration && head.generation == tail.generation);
+        #[cfg(not(madsim))]
+        let covers = covered(tail, head);
+        if covers {
+            mark().map_err(|_| Unresolved::Late)?;
+            return Ok(Resolved::Covered { head });
+        }
+        match calls.seal(tail, head).await.map_err(Unresolved::Silent)? {
+            Sealed::Tail(entries) => break (head, entries),
+            Sealed::Behind => {
+                tries += 1;
+                if tries >= LISTINGS {
+                    return Err(Unresolved::Behind);
+                }
+            }
+        }
+    };
+    chain(tail, actor, head, &entries).map_err(Unresolved::NotAChain)?;
+    let top = entries.last().map_or(head, |a| a.segment);
+    let mut landed = false;
+    #[cfg(madsim)]
+    if fault == Fault::LandedFirst && !entries.is_empty() {
+        landed = calls.landed(tail, top).await.is_ok();
+    }
+    for append in &entries {
+        calls.upload(append).await.map_err(Unresolved::Bucket)?;
+    }
+    if !entries.is_empty() && !landed {
+        landed = calls.landed(tail, top).await.is_ok();
+    }
+    let _ = fault;
+    mark().map_err(|_| Unresolved::Late)?;
+    Ok(Resolved::Uploaded {
+        count: entries.len(),
+        top,
+        landed,
+    })
+}
+
+/// Whether `entries`, as a store returned them for `tail` sealed at
+/// `head`, are one chain on `head`: the actor's, of the tail's generation,
+/// each the child of the one before, the first the child of `head`.
+fn chain(tail: &Tail, actor: &str, head: Position, entries: &[Append]) -> Result<(), String> {
+    let mut parent = head;
+    for a in entries {
+        if a.actor != actor
+            || a.generation != tail.generation
+            || a.segment.generation != a.generation
+        {
+            return Err(format!(
+                "a segment of {}@{} answered for {actor}@{}",
+                a.actor, a.generation, tail.generation
+            ));
+        }
+        if a.parent != parent {
+            return Err(format!(
+                "segment {:?} follows {:?}, not {parent:?}",
+                a.segment, a.parent
+            ));
+        }
+        parent = a.segment;
+    }
+    Ok(())
+}
+
+/// What a record's pointer gave up by [`accept_loss`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GivenUp {
+    /// The witness or tail's node.
+    pub node: NodeName,
+    /// Its store.
+    pub store: RecordStore,
+    /// The generation whose writes it may have held: a tail's, or the
+    /// generation of a record that named a witness.
+    pub generation: u64,
+    /// The generation the operator's record is written at.
+    pub written_at: u64,
+}
+
+/// What [`accept_loss`] did to one record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Loss {
+    /// Written: the record names nobody, one generation up, with neither
+    /// field and its recorded head unknown.
+    Accepted(GivenUp),
+    /// No record under the key.
+    Absent,
+    /// The record carries neither a witness nor a tail: nothing to give up.
+    NoPointer,
+    /// The record's pointer is not the one asked about.
+    NotNamed,
+    /// Its holder is not free by the evidence an acquisition needs.
+    Held {
+        /// The holder's node.
+        node: String,
+    },
+    /// The record cannot be decoded: left alone.
+    Corrupt,
+    /// The record changed between the read and the write: nothing written.
+    Changed,
+}
+
+/// The record an operator's acceptance of a loss writes over `record`
+/// (the second amendment, "Accepting a loss"): one generation up, naming
+/// nobody, with neither field and its recorded head (ADR 0035) unknown, so
+/// that no hold waits for a head the bucket never reaches (ADR 0035,
+/// section 3). `None` if `record` carries no pointer or is version 1.
+pub fn loss_accepted(record: &OwnerRecord) -> Option<OwnerRecord> {
+    if !record.carries() {
+        return None;
+    }
+    Some(OwnerRecord {
+        holder: None,
+        generation: record.generation.checked_add(1)?,
+        recorded: Some(RecordedHead::UNKNOWN),
+    })
+}
+
+/// The pointer `record` carries: its tail, or its witness at its own
+/// generation.
+pub fn pointer(record: &OwnerRecord) -> Option<(NodeName, RecordStore, u64)> {
+    if let Some(t) = record.tail() {
+        return Some((t.node, t.store, t.generation));
+    }
+    record
+        .witness()
+        .map(|w| (w.node, w.store, record.generation))
+}
+
+/// Gives up the pointer of the record at `key` (the second amendment,
+/// "Accepting a loss"): read, judged and written conditionally on the
+/// version read. `names` says whether its pointer is the one asked about;
+/// `holder_free(node, instance)` whether its holder is free by the
+/// evidence an acquisition needs (its node lease, read now).
+///
+/// # Errors
+/// The bucket did not answer: nothing known to be written.
+pub async fn accept_loss<B: Bucket>(
+    bucket: &B,
+    key: &str,
+    names: impl FnOnce(&OwnerRecord) -> bool,
+    holder_free: impl AsyncFnOnce(&str, &str) -> Result<bool, BucketError>,
+) -> Result<Loss, BucketError> {
+    let Some((body, version)) = bucket.get(key).await? else {
+        return Ok(Loss::Absent);
+    };
+    let Some(record) = OwnerRecord::decode(&body) else {
+        return Ok(Loss::Corrupt);
+    };
+    let (Some(written), Some((node, store, generation))) =
+        (loss_accepted(&record), pointer(&record))
+    else {
+        return Ok(Loss::NoPointer);
+    };
+    if !names(&record) {
+        return Ok(Loss::NotNamed);
+    }
+    if let Some((holder, instance)) = &record.holder
+        && !holder_free(holder, instance).await?
+    {
+        return Ok(Loss::Held {
+            node: holder.clone(),
+        });
+    }
+    match bucket.replace(key, written.encode(), &version).await {
+        Ok(_) => Ok(Loss::Accepted(GivenUp {
+            node,
+            store,
+            generation,
+            written_at: written.generation,
+        })),
+        Err(BucketError::Conflict) => Ok(Loss::Changed),
+        Err(e) => Err(e),
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::panic)]
+mod tests {
+    use super::*;
+    use crate::recorded_head::Position as Head;
+
+    fn tail(generation: u64) -> Tail {
+        Tail {
+            node: NodeName::new("w").unwrap(),
+            store: RecordStore([7; 16]),
+            generation,
+        }
+    }
+
+    fn p(generation: u64, txid: u64) -> Position {
+        Position { generation, txid }
+    }
+
+    fn append(txid: u64, parent: Position) -> Append {
+        Append {
+            actor: "counter/a".into(),
+            generation: 4,
+            segment: p(4, txid),
+            parent,
+            bytes: vec![txid as u8],
+        }
+    }
+
+    #[test]
+    fn the_witness_is_the_best_weight_with_the_owner_left_out() {
+        let nodes = [
+            ("a", StoreId([1; 16])),
+            ("b", StoreId([2; 16])),
+            ("c", StoreId([3; 16])),
+        ];
+        for key in ["c/x", "c/y", "c/z", "room/1"] {
+            let all = crate::placement::best(key, nodes.iter().map(|(n, _)| *n)).unwrap();
+            // The owner is the first weight: the witness is the second.
+            let w = choose_witness(key, all, nodes.iter().copied()).unwrap();
+            assert_ne!(w.node.as_str(), all);
+            let second =
+                crate::placement::best(key, nodes.iter().map(|(n, _)| *n).filter(|n| *n != all))
+                    .unwrap();
+            assert_eq!(w.node.as_str(), second);
+            let (_, store) = nodes.iter().find(|(n, _)| *n == second).unwrap();
+            assert_eq!(w.store.0, store.0);
+            // Another owner: the first weight is the witness.
+            let other = nodes.iter().map(|(n, _)| *n).find(|n| *n != all).unwrap();
+            assert_eq!(
+                choose_witness(key, other, nodes.iter().copied())
+                    .unwrap()
+                    .node
+                    .as_str(),
+                all
+            );
+        }
+        // Only the owner, or nobody: a strict tenure.
+        assert_eq!(choose_witness("c/x", "a", [("a", StoreId([1; 16]))]), None);
+        assert_eq!(choose_witness("c/x", "a", []), None);
+    }
+
+    #[test]
+    fn rule_6_and_reaching_the_top() {
+        assert!(covered(&tail(4), p(5, 1)));
+        assert!(!covered(&tail(4), p(4, 9)));
+        assert!(!covered(&tail(4), p(3, 9)));
+        assert!(reaches(p(4, 3), p(4, 3)));
+        assert!(reaches(p(5, 1), p(4, 3)));
+        assert!(!reaches(p(4, 2), p(4, 3)));
+        assert!(!reaches(p(3, 9), p(4, 3)));
+    }
+
+    #[test]
+    fn a_tail_is_one_chain_on_the_head() {
+        let head = p(3, 7);
+        let ok = [append(1, head), append(2, p(4, 1))];
+        assert_eq!(chain(&tail(4), "counter/a", head, &ok), Ok(()));
+        assert!(chain(&tail(4), "counter/a", p(3, 6), &ok).is_err());
+        let gap = [append(1, head), append(3, p(4, 2))];
+        assert!(chain(&tail(4), "counter/a", head, &gap).is_err());
+        assert!(chain(&tail(5), "counter/a", head, &ok).is_err());
+        assert!(chain(&tail(4), "counter/b", head, &ok).is_err());
+        assert_eq!(chain(&tail(4), "counter/a", head, &[]), Ok(()));
+    }
+
+    /// Calls answered from fixed values, recording their order.
+    struct Script {
+        head: Vec<Position>,
+        seal: Vec<Result<Sealed, Silence>>,
+        fail_upload: Option<usize>,
+        log: Vec<String>,
+    }
+    impl TailCalls for Script {
+        async fn head(&mut self) -> Result<Position, String> {
+            self.log.push("head".into());
+            Ok(self.head.remove(0))
+        }
+        async fn seal(&mut self, _: &Tail, head: Position) -> Result<Sealed, Silence> {
+            self.log
+                .push(format!("seal {}:{}", head.generation, head.txid));
+            self.seal.remove(0)
+        }
+        async fn upload(&mut self, a: &Append) -> Result<(), String> {
+            self.log.push(format!("upload {}", a.segment.txid));
+            if self.fail_upload == Some(a.segment.txid as usize) {
+                return Err("stopped".into());
+            }
+            Ok(())
+        }
+        async fn landed(&mut self, _: &Tail, at: Position) -> Result<(), Silence> {
+            self.log.push(format!("landed {}", at.txid));
+            Ok(())
+        }
+    }
+
+    fn block<F: Future>(f: F) -> F::Output {
+        futures_util::FutureExt::now_or_never(f).expect("no real waits")
+    }
+
+    #[test]
+    fn a_resolution_seals_uploads_in_order_tells_and_marks_last() {
+        let head = p(3, 7);
+        let mut s = Script {
+            head: vec![p(3, 6), head],
+            seal: vec![
+                Ok(Sealed::Behind),
+                Ok(Sealed::Tail(vec![append(1, head), append(2, p(4, 1))])),
+            ],
+            fail_upload: None,
+            log: vec![],
+        };
+        let mut marked = false;
+        let out = block(resolve(&tail(4), "counter/a", &mut s, || {
+            marked = true;
+            Ok(())
+        }));
+        assert_eq!(
+            out,
+            Ok(Resolved::Uploaded {
+                count: 2,
+                top: p(4, 2),
+                landed: true
+            })
+        );
+        assert!(marked);
+        assert_eq!(
+            s.log,
+            [
+                "head", "seal 3:6", "head", "seal 3:7", "upload 1", "upload 2", "landed 2"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_covered_tail_asks_nobody_and_failures_keep_it() {
+        let mut s = Script {
+            head: vec![p(5, 1)],
+            seal: vec![],
+            fail_upload: None,
+            log: vec![],
+        };
+        assert_eq!(
+            block(resolve(&tail(4), "counter/a", &mut s, || Ok(()))),
+            Ok(Resolved::Covered { head: p(5, 1) })
+        );
+        assert_eq!(s.log, ["head"]);
+        // Silent, behind three times, a failed upload, a lapse: unresolved,
+        // and the hold never marked.
+        let head = p(3, 7);
+        let cases: Vec<(Script, Unresolved)> = vec![
+            (
+                Script {
+                    head: vec![head],
+                    seal: vec![Err(Silence::OtherStore)],
+                    fail_upload: None,
+                    log: vec![],
+                },
+                Unresolved::Silent(Silence::OtherStore),
+            ),
+            (
+                Script {
+                    head: vec![head; 3],
+                    seal: vec![Ok(Sealed::Behind), Ok(Sealed::Behind), Ok(Sealed::Behind)],
+                    fail_upload: None,
+                    log: vec![],
+                },
+                Unresolved::Behind,
+            ),
+            (
+                Script {
+                    head: vec![head],
+                    seal: vec![Ok(Sealed::Tail(vec![append(1, head), append(2, p(4, 1))]))],
+                    fail_upload: Some(2),
+                    log: vec![],
+                },
+                Unresolved::Bucket("stopped".into()),
+            ),
+        ];
+        for (mut s, expected) in cases {
+            let out = block(resolve(&tail(4), "counter/a", &mut s, || {
+                panic!("marked unresolved")
+            }));
+            assert_eq!(out, Err(expected));
+            assert!(
+                !s.log.iter().any(|l| l.starts_with("landed")),
+                "{:?}",
+                s.log
+            );
+        }
+        let mut s = Script {
+            head: vec![head],
+            seal: vec![Ok(Sealed::Tail(vec![]))],
+            fail_upload: None,
+            log: vec![],
+        };
+        assert_eq!(
+            block(resolve(&tail(4), "counter/a", &mut s, || Err(Late))),
+            Err(Unresolved::Late)
+        );
+    }
+
+    /// A bucket of one record, for [`accept_loss`].
+    #[derive(Default)]
+    struct One(std::sync::Mutex<Option<(Vec<u8>, u64)>>);
+    impl Bucket for One {
+        async fn get(
+            &self,
+            _: &str,
+        ) -> Result<Option<(Vec<u8>, crate::lease::Version)>, BucketError> {
+            Ok(self
+                .0
+                .lock()
+                .unwrap()
+                .clone()
+                .map(|(b, v)| (b, crate::lease::Version(v.to_string()))))
+        }
+        async fn create(&self, _: &str, _: Vec<u8>) -> Result<crate::lease::Version, BucketError> {
+            unreachable!()
+        }
+        async fn replace(
+            &self,
+            _: &str,
+            body: Vec<u8>,
+            expected: &crate::lease::Version,
+        ) -> Result<crate::lease::Version, BucketError> {
+            let mut o = self.0.lock().unwrap();
+            let v = o.as_ref().map_or(0, |(_, v)| *v);
+            if v.to_string() != expected.0 {
+                return Err(BucketError::Conflict);
+            }
+            *o = Some((body, v + 1));
+            Ok(crate::lease::Version((v + 1).to_string()))
+        }
+    }
+
+    fn record(holder: Option<(&str, &str)>, witness: bool, tail_gen: Option<u64>) -> OwnerRecord {
+        OwnerRecord {
+            holder: holder.map(|(n, i)| (n.to_owned(), i.to_owned())),
+            generation: 6,
+            recorded: Some(RecordedHead {
+                head: Head::Known {
+                    generation: 5,
+                    txid: 3,
+                    checksum: 9,
+                },
+                set_at: 6,
+                completeness: crate::recorded_head::Completeness::LowerBound,
+                idle_since_ms: None,
+                witness: witness.then(|| Witness {
+                    node: NodeName::new("w").unwrap(),
+                    store: RecordStore([7; 16]),
+                }),
+                tail: tail_gen.map(tail),
+            }),
+        }
+    }
+
+    #[test]
+    fn accepting_a_loss_clears_both_fields_and_the_head_one_generation_up() {
+        for (r, generation) in [
+            (record(Some(("a", "i")), true, None), 6),
+            (record(None, false, Some(4)), 4),
+        ] {
+            let bucket = One(std::sync::Mutex::new(Some((r.encode(), 1))));
+            let out = block(accept_loss(&bucket, "k", |_| true, async |_, _| Ok(true))).unwrap();
+            assert_eq!(
+                out,
+                Loss::Accepted(GivenUp {
+                    node: NodeName::new("w").unwrap(),
+                    store: RecordStore([7; 16]),
+                    generation,
+                    written_at: 7,
+                })
+            );
+            let after = OwnerRecord::decode(&bucket.0.lock().unwrap().clone().unwrap().0).unwrap();
+            assert_eq!(after.holder, None);
+            assert_eq!(after.generation, 7);
+            assert_eq!(after.recorded, Some(RecordedHead::UNKNOWN));
+            assert!(!after.carries());
+            // Again: nothing left to give up.
+            assert_eq!(
+                block(accept_loss(&bucket, "k", |_| true, async |_, _| Ok(true))).unwrap(),
+                Loss::NoPointer
+            );
+        }
+        // A live holder is left alone; another node's pointer too.
+        let held = record(Some(("a", "i")), true, None);
+        let bucket = One(std::sync::Mutex::new(Some((held.encode(), 1))));
+        assert_eq!(
+            block(accept_loss(&bucket, "k", |_| true, async |_, _| Ok(false))).unwrap(),
+            Loss::Held { node: "a".into() }
+        );
+        assert_eq!(
+            block(accept_loss(&bucket, "k", |_| false, async |_, _| Ok(true))).unwrap(),
+            Loss::NotNamed
+        );
+        assert_eq!(
+            OwnerRecord::decode(&bucket.0.lock().unwrap().clone().unwrap().0),
+            Some(held)
+        );
+        assert_eq!(
+            block(accept_loss(
+                &One::default(),
+                "k",
+                |_| true,
+                async |_, _| Ok(true)
+            ))
+            .unwrap(),
+            Loss::Absent
+        );
+    }
+}

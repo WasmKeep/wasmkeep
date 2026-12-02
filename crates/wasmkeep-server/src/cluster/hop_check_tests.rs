@@ -57,6 +57,8 @@ async fn receiver(refuse: bool, secret: bool) -> Arc<Cluster> {
         traces: false,
         seen: None,
         version: String::new(),
+        can_witness: false,
+        witness_store: None,
         serving_since: None,
     };
     *c.peers.write().unwrap() = HashMap::from([

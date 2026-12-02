@@ -51,6 +51,17 @@ pub(super) struct UploadTarget {
 }
 
 impl UploadTarget {
+    /// Uploads to `store` under `prefix` while `lease` is valid, with the
+    /// base bound [`UPLOAD_IDLE`]: a takeover's uploads of a tail (ADR 0046).
+    pub(super) fn new(store: Arc<dyn ObjectStore>, prefix: String, lease: LeaseView) -> Self {
+        Self {
+            store,
+            prefix,
+            lease,
+            upload_idle: UPLOAD_IDLE,
+        }
+    }
+
     /// A periodic snapshot's upload: one conditional create (one call
     /// to the client, which may send it again after an error answer),
     /// given up after `bound` and not called again, then the
@@ -433,11 +444,9 @@ impl Replica {
             self.fail(e.to_string());
             return Err(e);
         }
-        if let Some(peer) = &self.peer {
-            // Acknowledged by the bucket with nothing on the witness: a
-            // release names no witness (ADR 0046, rule 5).
-            peer.drained_if_empty(&self.lease);
-        }
+        // Acknowledged by the bucket with nothing on the witness: a
+        // release names no witness (ADR 0046, rule 5).
+        self.bucket_acknowledged();
         self.shipped(segment.id, changes.post_apply).await
     }
 

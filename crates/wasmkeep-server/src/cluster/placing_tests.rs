@@ -47,6 +47,8 @@ fn peer(place: bool, seen: Option<Load>, written_at: u64) -> Peer {
             at: tokio::time::Instant::now(),
         }),
         version: String::new(),
+        can_witness: false,
+        witness_store: None,
         serving_since: None,
     }
 }

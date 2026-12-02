@@ -919,12 +919,13 @@ impl ActorState {
                 "this node cannot open the app's secrets".into(),
             ));
         }
-        match LeaseHold::acquire_with(&cluster, &self.address, listed).await {
+        let peer_held = self.uses_witness(&cluster);
+        match LeaseHold::acquire_for(&cluster, &self.address, listed, peer_held).await {
             Ok(hold) => {
                 self.owner_hint = None;
                 let (view, generation) = (hold.view(), hold.generation().unwrap_or(0));
                 // Its level (ADR 0046) is fixed now, for the tenure.
-                let level = self.peer_level_for(&view);
+                let level = self.peer_level_for(&cluster, &view);
                 // The hold takes the class's mode now, and keeps it until
                 // a `Flushed` barrier (ADR 0034, section 1).
                 self.held = Some(Held::new(hold, self.class.writes));
@@ -955,6 +956,11 @@ impl ActorState {
                 {
                     Ok(mut replica) => {
                         let peer_held = level.is_some_and(|l| replica.start_peer_held(l));
+                        if !peer_held {
+                            // A record that names a witness this tenure does
+                            // not acknowledge on: nothing of it goes there.
+                            replica.bucket_acknowledged();
+                        }
                         if let Some(hold) = self.held.as_mut() {
                             hold.restored(Arc::new(tokio::sync::Mutex::new(replica)), peer_held);
                         }
@@ -971,7 +977,8 @@ impl ActorState {
                             // recorded (ADR 0035, section 2): retryable.
                             crate::replica::ReplicaError::Bucket(_)
                             | crate::replica::ReplicaError::Late
-                            | crate::replica::ReplicaError::Visibility(_) => {
+                            | crate::replica::ReplicaError::Visibility(_)
+                            | crate::replica::ReplicaError::Witness(_) => {
                                 OwnershipError::Unavailable(e.to_string())
                             }
                             _ => OwnershipError::Broken(e.to_string()),
@@ -997,12 +1004,20 @@ impl ActorState {
         }
     }
 
-    /// The level a tenure just acquired acknowledges at (ADR 0046): on a
-    /// witness the hold names, for a strict class; `None` for a strict
-    /// tenure. A hold that carries a tail names none (rule 4). Until a node
-    /// picks witnesses only a test names one, here, in the hold alone.
+    /// Whether this actor's class acknowledges on a witness (ADR 0046): a
+    /// strict class, under the preview until a class can opt in by its
+    /// `writes` line. Its acquisitions then name a witness.
+    fn uses_witness(&self, cluster: &Cluster) -> bool {
+        self.class.writes == crate::apps::Writes::Strict && cluster.witness_preview()
+    }
+
+    /// The level a tenure just acquired acknowledges at (ADR 0046): on the
+    /// witness its record names, for a class that uses the level; `None`
+    /// for a strict tenure. A hold that carries a tail names none (rule 4).
+    /// A unit test may name one in the hold alone, with its own calls.
     fn peer_level_for(
         &self,
+        cluster: &Arc<Cluster>,
         view: &crate::cluster::LeaseView,
     ) -> Option<crate::replica::PeerLevel> {
         #[cfg(test)]
@@ -1012,8 +1027,14 @@ impl ActorState {
         {
             return Some(level);
         }
-        let _ = view;
-        None
+        if !self.uses_witness(cluster) {
+            return None;
+        }
+        let witness = view.peers().filter(|p| p.tail.is_none())?.witness?;
+        Some(crate::replica::PeerLevel {
+            witness,
+            calls: cluster.witness_calls(),
+        })
     }
 
     /// Whether this node's hold acknowledges on a witness (ADR 0046).

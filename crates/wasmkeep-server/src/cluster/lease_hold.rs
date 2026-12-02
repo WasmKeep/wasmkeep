@@ -24,7 +24,7 @@ pub(super) use wasmkeep_cluster::holds::PendingEntry;
 use wasmkeep_cluster::holds::{Parked, Retried, Validity};
 use wasmkeep_cluster::local_heads::{LocalHeads, Requirement};
 use wasmkeep_cluster::node_lease::OwnerRecord;
-use wasmkeep_cluster::node_lease::{AcquireError, Hold, Released};
+use wasmkeep_cluster::node_lease::{AcquireError, Hold, Naming, Released};
 use wasmkeep_cluster::recorded_head::Position;
 
 use super::*;
@@ -125,7 +125,17 @@ pub(crate) struct Pending {
     /// Per actor key, successive visibility refusals and until when the
     /// next cycle waits (ADR 0035, section 3). Kept until a verified
     /// activation or shutdown.
-    cooldowns: Mutex<HashMap<String, (u32, tokio::time::Instant)>>,
+    cooldowns: Mutex<HashMap<String, (u32, tokio::time::Instant, Cooldown)>>,
+}
+
+/// Why an actor's acquisitions wait ([`Pending::cooldown`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Cooldown {
+    /// Its recorded head was not visible in the bucket (ADR 0035).
+    Visibility,
+    /// Its witness's store did not answer, or answered as another store
+    /// (ADR 0046).
+    Witness,
 }
 
 /// Records the parked set's size moving from `before` to `after` in the
@@ -228,26 +238,38 @@ impl Pending {
 
     /// Whether `key` is cooling down after visibility refusals (ADR 0035,
     /// section 3): how long until its next cycle may start.
-    pub(crate) fn cooldown(&self, key: &str) -> Option<Duration> {
+    pub(crate) fn cooldown(&self, key: &str) -> Option<(Duration, Cooldown)> {
         let cooldowns = self.cooldowns.lock().unwrap_or_else(|p| p.into_inner());
-        let (_, until) = cooldowns.get(key)?;
+        let (_, until, why) = cooldowns.get(key)?;
         let left = until.saturating_duration_since(tokio::time::Instant::now());
-        (!left.is_zero()).then_some(left)
+        (!left.is_zero()).then_some((left, *why))
     }
 
     /// A visibility refusal of `key`: the next cycle waits 1, 2, 4, 8, 16,
     /// then 30 s, with up to 20 percent more.
     pub(crate) fn refused(&self, key: &str) {
+        self.cool_down(key, Cooldown::Visibility);
+    }
+
+    /// A takeover of `key` that waits for its witness's store (ADR 0046):
+    /// the same steps as a visibility refusal.
+    pub(crate) fn witness_wait(&self, key: &str) {
+        self.cool_down(key, Cooldown::Witness);
+    }
+
+    fn cool_down(&self, key: &str, why: Cooldown) {
         const STEPS: [u64; 6] = [1, 2, 4, 8, 16, 30];
         let mut cooldowns = self.cooldowns.lock().unwrap_or_else(|p| p.into_inner());
-        let entry = cooldowns
-            .entry(key.to_owned())
-            .or_insert((0, tokio::time::Instant::now()));
+        let entry =
+            cooldowns
+                .entry(key.to_owned())
+                .or_insert((0, tokio::time::Instant::now(), why));
         let step = STEPS[usize::try_from(entry.0)
             .unwrap_or(usize::MAX)
             .min(STEPS.len() - 1)];
         entry.0 = entry.0.saturating_add(1);
         entry.1 = tokio::time::Instant::now() + crate::replica::jittered(Duration::from_secs(step));
+        entry.2 = why;
     }
 
     /// Whether `key` was refused for visibility since its last verified
@@ -329,6 +351,20 @@ impl Pending {
         let dropped = parked.after_wake(key, acquired).is_some();
         parked_moved(before, parked.len());
         dropped
+    }
+
+    /// The generation of a parked hold of `key` that ended with its
+    /// witness's backlog empty (ADR 0046): its wake gives no tail.
+    fn parked_drained(&self, key: &str) -> Option<u64> {
+        self.parked()
+            .iter()
+            .find(|(h, _)| {
+                h.key == key
+                    && h.head.peers.drained
+                    && h.head.peers.witness.is_some()
+                    && h.head.peers.tail.is_none()
+            })
+            .map(|(h, _)| h.generation)
     }
 
     /// Takes the parked hold of `key` out (at `generation`, if given).
@@ -600,6 +636,20 @@ impl LeaseHold {
         address: &ActorAddress,
         listed: Option<(&str, u64)>,
     ) -> Result<Self, OwnershipError> {
+        Self::acquire_for(cluster, address, listed, false).await
+    }
+
+    /// [`Self::acquire_with`], for an actor whose class acknowledges on a
+    /// witness when `peer_held` (ADR 0046): an acquisition whose new
+    /// record carries no tail names the witness chosen for it
+    /// ([`Cluster::choose_witness`]) while the gate of `wasmkeep-owner 3`
+    /// is open. An idle expiry names none.
+    pub(crate) async fn acquire_for(
+        cluster: &Arc<Cluster>,
+        address: &ActorAddress,
+        listed: Option<(&str, u64)>,
+        peer_held: bool,
+    ) -> Result<Self, OwnershipError> {
         cluster.identity().await.map_err(OwnershipError::Refused)?;
         let key = cluster.owner_key(address);
         let lock = cluster.pending.lock_of(&key);
@@ -619,56 +669,91 @@ impl LeaseHold {
             return Err(OwnershipError::Refused(why.into()));
         }
         cluster.format_gate(epoch).await?;
-        if let Some(left) = cluster.pending.cooldown(&key) {
+        if let Some((left, why)) = cluster.pending.cooldown(&key) {
+            let what = match why {
+                Cooldown::Visibility => "the actor's recorded head was not visible in the bucket",
+                Cooldown::Witness => {
+                    "the actor waits for the witness that may hold its last acknowledged writes \
+                     (a node that stopped); `wasmkeep actor accept-loss` gives them up"
+                }
+            };
             return Err(OwnershipError::Unavailable(format!(
-                "the actor's recorded head was not visible in the bucket; retry in {} s",
+                "{what}; retry in {} s",
                 left.as_secs().max(1)
             )));
         }
-        // ADR 0035, section 2: after the authoritative read, before the
-        // write, this process's local evidence goes into the attempt.
-        let mut prepared = false;
-        let prepare = |record: Option<&OwnerRecord>, attempted: u64| {
-            prepared = true;
-            cluster.pending.prepare(
-                &key,
-                record,
-                attempted,
-                cluster.owners.node(),
-                cluster.owners.instance(),
-            )
+        // ADR 0046: the witness of the new tenure, for a class that
+        // acknowledges on one, while the gate of version 3 is open (read
+        // only for such a class: a strict one reads nothing more).
+        let witness = if peer_held && listed.is_none() && cluster.witness_gate(false).await {
+            cluster.choose_witness(address)
+        } else {
+            None
         };
-        let acquired = match listed {
-            None => {
-                cluster
-                    .owners
-                    .acquire_prepared(
-                        &key,
-                        || cluster.validity.valid_in(epoch),
-                        async || cluster.seed_generation(address).await,
-                        prepare,
-                    )
-                    .await
-            }
-            Some((listed, idle_origin_ms)) => {
-                cluster
-                    .owners
-                    .acquire_unchanged_prepared(
-                        &key,
-                        |v| same_version(&v.0, listed),
-                        Some(idle_origin_ms),
-                        || cluster.validity.valid_in(epoch),
-                        prepare,
-                    )
-                    .await
-            }
+        let naming = Naming {
+            witness,
+            drained_own: cluster.pending.parked_drained(&key),
         };
-        // A prepared acquisition's reservation ends now unless a hold
-        // inherits it (below) or its write is unresolved (the resolver
-        // ends it).
-        if prepared && !matches!(acquired, Ok(_) | Err(AcquireError::Unresolved { .. })) {
-            cluster.pending.acquisition_finished(&key);
-        }
+        // A record that carries a pointer, refused while the gate looked
+        // closed: the gate read again, at most once, and tried again.
+        let mut gate_read = false;
+        let acquired = loop {
+            // ADR 0035, section 2: after the authoritative read, before the
+            // write, this process's local evidence goes into the attempt.
+            let mut prepared = false;
+            let prepare = |record: Option<&OwnerRecord>, attempted: u64| {
+                prepared = true;
+                cluster.pending.prepare(
+                    &key,
+                    record,
+                    attempted,
+                    cluster.owners.node(),
+                    cluster.owners.instance(),
+                )
+            };
+            let acquired = match listed {
+                None => {
+                    cluster
+                        .owners
+                        .acquire_naming(
+                            &key,
+                            || cluster.validity.valid_in(epoch),
+                            async || cluster.seed_generation(address).await,
+                            prepare,
+                            naming,
+                        )
+                        .await
+                }
+                Some((listed, idle_origin_ms)) => {
+                    cluster
+                        .owners
+                        .acquire_unchanged_prepared(
+                            &key,
+                            |v| same_version(&v.0, listed),
+                            Some(idle_origin_ms),
+                            || cluster.validity.valid_in(epoch),
+                            prepare,
+                        )
+                        .await
+                }
+            };
+            // A prepared acquisition's reservation ends now unless a hold
+            // inherits it (below) or its write is unresolved (the resolver
+            // ends it).
+            if prepared && !matches!(acquired, Ok(_) | Err(AcquireError::Unresolved { .. })) {
+                cluster.pending.acquisition_finished(&key);
+            }
+            if matches!(acquired, Err(AcquireError::WitnessFormat))
+                && !gate_read
+                && listed.is_none()
+            {
+                gate_read = true;
+                if cluster.witness_gate(true).await {
+                    continue;
+                }
+            }
+            break acquired;
+        };
         // A parked hold of this actor (ADR 0024): dropped if this write may
         // have moved the record.
         if cluster.pending.after_wake(&key, &acquired) && acquired.is_ok() {
@@ -905,6 +990,10 @@ pub(crate) enum LeaseReturn {
     Pending,
 }
 
+/// How long the gate of `wasmkeep-owner 3` is trusted as last read
+/// ([`Cluster::witness_gate`]).
+const WITNESS_GATE_TTL: Duration = Duration::from_secs(10);
+
 /// How long a release is tried before it is left to the background.
 const RELEASE_TRIES: Duration = Duration::from_secs(1);
 
@@ -1066,6 +1155,93 @@ impl Cluster {
              support it ({}): stop or upgrade them",
             old.join(", ")
         )))
+    }
+
+    /// Whether this node runs the preview of writes held by a witness
+    /// ([`ClusterConfig::witness_preview`]).
+    pub(crate) fn witness_preview(&self) -> bool {
+        self.witness_preview
+    }
+
+    /// Whether the gate of `wasmkeep-owner 3` is open for this app (ADR
+    /// 0046, rule 7): this node announces `witness`, the app writes the
+    /// recorded-head format, its upgrade floor is at the row's version, and
+    /// every live node of it announces `witness` and `recorded-head`
+    /// ([`wasmkeep_cluster::upgrade::gate`]). Read at most every
+    /// [`WITNESS_GATE_TTL`] unless `again`; a read without an answer keeps
+    /// what was last read. [`Owners::set_witness_format`] follows it.
+    pub(crate) async fn witness_gate(&self, again: bool) -> bool {
+        let cached = *self.witness_gate.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some((at, open)) = cached
+            && !again
+            && at.elapsed() < WITNESS_GATE_TTL
+        {
+            return open;
+        }
+        let Some(open) = self.read_witness_gate().await else {
+            return self.owners.witness_format();
+        };
+        self.owners.set_witness_format(open);
+        *self.witness_gate.lock().unwrap_or_else(|p| p.into_inner()) =
+            Some((tokio::time::Instant::now(), open));
+        open
+    }
+
+    /// [`Self::witness_gate`]'s read: `None` without an answer.
+    async fn read_witness_gate(&self) -> Option<bool> {
+        if !self.witness_enabled() || !self.owners.recorded_head() {
+            return Some(false);
+        }
+        let floor = match self.read_floor().await {
+            FloorRead::Allowed(floor) => floor,
+            FloorRead::Refused(_) => return Some(false),
+            FloorRead::NoAnswer(_) => return None,
+        };
+        let listed = tokio::time::timeout(
+            self.lease_attempt,
+            wasmkeep_cluster::upgrade::list_nodes(&self.control_keys),
+        )
+        .await
+        .ok()?
+        .ok()?;
+        let now = now_ms();
+        let live = listed.nodes.iter().filter(|n| {
+            wasmkeep_cluster::membership::serves(n, &self.serves)
+                && wasmkeep_cluster::membership::is_live(n, now, self.heartbeat_horizon_ms)
+        });
+        let format = wasmkeep_cluster::upgrade::format("wasmkeep-owner 3")?;
+        Some(wasmkeep_cluster::upgrade::gate(format, Ok(floor), live).is_ok())
+    }
+
+    /// The witness of a tenure of `address` this node acquires (ADR 0046,
+    /// section 3.2): the rendezvous choice over the peers it may send to
+    /// that serve the app, announce `witness`, publish a store id and a
+    /// cluster listener, and are not draining or suspected, this node left
+    /// out. `None`: a strict tenure. Its name on the witness must be valid.
+    pub(crate) fn choose_witness(
+        &self,
+        address: &ActorAddress,
+    ) -> Option<wasmkeep_cluster::recorded_head::Witness> {
+        crate::cluster::witness_actor(address)?;
+        let eligible = self.eligible_peers();
+        let candidates: Vec<(String, wasmkeep_cluster::witness::StoreId)> = {
+            let peers = self.peers.read().unwrap_or_else(|p| p.into_inner());
+            eligible
+                .iter()
+                .filter_map(|id| {
+                    let p = peers.get(id)?;
+                    (p.can_witness && p.tls.is_some())
+                        .then_some(())
+                        .and(p.witness_store)
+                        .map(|store| (id.clone(), store))
+                })
+                .collect()
+        };
+        wasmkeep_cluster::takeover::choose_witness(
+            &encode_address(address),
+            &self.node_id,
+            candidates.iter().map(|(n, s)| (n.as_str(), *s)),
+        )
     }
 
     /// A sweep judgement released `address` carrying its idle origin: the
@@ -1468,6 +1644,18 @@ impl Cluster {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner()),
         );
+        // A release that must keep a pointer is written only in version 3
+        // (ADR 0046, rule 7): with the gate as last read closed, it is read
+        // again (bounded) before such a release is tried. Never for a
+        // release that keeps none, so no other app reads anything more.
+        if !self.owners.witness_format()
+            && entries.iter().any(|e| {
+                matches!(e, PendingEntry::Release(h)
+                    if h.head.peers.released_tail(h.generation).ok().flatten().is_some())
+            })
+        {
+            self.witness_gate(false).await;
+        }
         // Up to PENDING_CONCURRENCY entries at once: after a lapse a node
         // may hold thousands, and one at a time over a slow bucket a pass
         // would take minutes (a drain could not report drained meanwhile,
@@ -1696,6 +1884,12 @@ impl LeaseView {
         backlog.landed(&self.cell, || validity.valid_in(epoch), txid)
     }
 
+    /// Marks a hold that names a witness drained (ADR 0046, rule 5): one
+    /// whose tenure acknowledges at the bucket only, never on the witness.
+    pub(crate) fn drained_strict(&self) {
+        let _ = hold_cell::drained(&self.cell);
+    }
+
     /// Marks the hold drained if `backlog` is empty (ADR 0046, rule 5).
     pub(crate) fn drained_if_empty<T>(&self, backlog: &wasmkeep_cluster::backlog::Queue<T>) {
         backlog.drained_if_empty(&self.cell);
@@ -1716,6 +1910,13 @@ impl LeaseView {
             }
             _ => false,
         }
+    }
+
+    /// The hold resolved its tail (ADR 0046, rule 2): under its cell's lock
+    /// and validity check. Late once the hold ended or lapsed.
+    pub(crate) fn tail_resolved(&self) -> Result<(), Late> {
+        let (validity, epoch) = (&self.validity, self.epoch);
+        hold_cell::resolved(&self.cell, || validity.valid_in(epoch))
     }
 
     /// The witness and the tail the hold carries (ADR 0046), while it

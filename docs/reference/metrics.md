@@ -162,6 +162,12 @@ or the other way round. It checks names only; types, labels and meanings are kep
 | `wasmkeep_witness_orphan_bytes` | gauge | none | Held bytes belonging to apps no longer served here. Counted only; no sweep. |
 | `wasmkeep_witness_no_room_total` | counter | none | Appends refused for capacity or while the witness drains. |
 | `wasmkeep_witness_errors_total` | counter | none | Witness store operations that failed, including a wrong store id or a sealed generation. |
+| `wasmkeep_witness_backlog_bytes` | gauge | none | The largest backlog of one actor of this node (acknowledged on a witness, not in the bucket yet). |
+| `wasmkeep_witness_backlog_age_seconds` | gauge | none | The age of the oldest segment among this node's actors' backlogs. |
+| `wasmkeep_witness_backlog_waits_total` | counter | none | Writes a witness held that waited for the bucket at the backlog's bounds. |
+| `wasmkeep_witness_takeover_waits_total` | counter | `reason` (`no_answer`, `other_store`, `refused`, `bucket`, `not_a_chain`) | Takeovers that waited for the store of the tail their record carries. |
+| `wasmkeep_witness_tails_total` | counter | `outcome` (`covered`, `uploaded`) | Tails resolved before a restore. |
+| `wasmkeep_witness_tail_segments_total` | counter | none | Segments a takeover uploaded from a witness's store. |
 | `wasmkeep_upload_budget_bytes_in_use` | gauge | none | Bytes of the node's budget of segments in flight, in use now. |
 | `wasmkeep_budget_share_part` | gauge | `budget` (`uploads`, `witness`, `restore_reads`, `restore_megabytes`), app | Each app's equal part of a shared budget; half of it is a floor never lent. |
 | `wasmkeep_budget_share_in_use` | gauge | `budget`, app | What each app holds now of a shared budget. |

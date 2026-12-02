@@ -529,9 +529,7 @@ impl Replica {
         }
         // Acknowledged by the bucket with nothing on the witness: a release
         // names no witness (ADR 0046, rule 5).
-        if let Some(peer) = &self.peer {
-            peer.drained_if_empty(&self.lease);
-        }
+        self.bucket_acknowledged();
         self.head = position;
         self.needs_snapshot = false;
         self.snapshot_taken();

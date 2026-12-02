@@ -14,11 +14,18 @@
 //! real `wasmkeep_cluster::node_lease::Owners` and `hold_cell`, over an
 //! in-process bucket: a takeover that is itself interrupted, twice in a
 //! row; a release written with a backlog on the witness; and the same
-//! process acquiring its own actor again. Until a node picks witnesses,
-//! the owner's tenure names its witness through a stand-in write of the
-//! record, as that acquisition will. A hold whose record carries a tail
-//! seals the named store at the tail's generation, uploads what it returns
-//! and only then serves; every other hold serves the bucket.
+//! process acquiring its own actor again. The owner's tenure names its
+//! witness by the real choice and acquisition. A hold whose record carries
+//! a tail seals the named store at the tail's generation, uploads what it
+//! returns and only then serves; every other hold serves the bucket.
+//!
+//! The third part ([`peer_simulate`]) is the owner's side on the real
+//! backlog rules. The fourth ([`take_simulate`]) is the takeover on the
+//! real `wasmkeep_cluster::takeover`: the witness as the taker, two takers
+//! at once, the old owner's late uploads landing beside the taker's, a
+//! store silent then back, the loss accepted by the operator's write, a
+//! taker stopped half-way through its uploads, a tail covered by a later
+//! generation (rule 6), and a parked hold woken by its own process.
 //!
 //! All mutants run the same seed range as the safe implementation.
 #![cfg(madsim)]
@@ -593,10 +600,10 @@ fn another_store_empty_answer_is_caught() {
 
 use std::cell::Cell;
 use std::sync::{Arc, Mutex};
-use wasmkeep_cluster::hold_cell::{self, Peers};
+use wasmkeep_cluster::hold_cell;
 use wasmkeep_cluster::lease::{Bucket, BucketError, Clock, LeaseConfig, Version};
 use wasmkeep_cluster::node_lease::{
-    Hold, NodeLeaseObject, NodeState, OwnerRecord, Owners, OwnersFault, Released,
+    Hold, Naming, NodeLeaseObject, NodeState, OwnerRecord, Owners, OwnersFault, Released,
 };
 use wasmkeep_cluster::recorded_head as rh;
 
@@ -828,6 +835,21 @@ fn owners(mem: &Mem, node: &str, instance: &str, fault: OwnersFault) -> Owners<M
     o
 }
 
+/// The witness of a tenure `owner` acquires: the real choice over the
+/// nodes that announce `witness` (here `w`, with store [`ID`], and the
+/// owner itself).
+fn chosen_witness(owner: &str) -> Option<rh::Witness> {
+    wasmkeep_cluster::takeover::choose_witness(
+        "tenant/counter/a",
+        owner,
+        [(owner, cw_store(OTHER_ID)), ("w", cw_store(ID))],
+    )
+}
+
+fn cw_store(id: StoreId) -> wasmkeep_cluster::witness::StoreId {
+    wasmkeep_cluster::witness::StoreId(id.0)
+}
+
 fn witness_ref() -> rh::Witness {
     rh::Witness {
         node: rh::NodeName::new("w").unwrap(),
@@ -860,23 +882,24 @@ fn owners_simulate(seed: u64, fault: OwnersFault) -> OwnersOutcome {
         };
         let a = owners(&mem, "a", "i1", fault);
 
-        // The owner's tenure: acquired at generation 1, then naming its
-        // witness (a stand-in for the acquisition that will pick one).
-        let mut hold = acquire(&a, &mut world).await;
-        assert_eq!(hold.generation, 1);
-        assert_eq!(hold.head.peers, Peers::default());
-        let named = OwnerRecord {
-            recorded: Some(rh::RecordedHead {
-                witness: Some(witness_ref()),
-                ..mem.record().unwrap().recorded.unwrap()
-            }),
-            ..mem.record().unwrap()
-        };
-        hold.version = mem
-            .replace(KEY, named.encode(), &hold.version)
+        // The owner's tenure: acquired at generation 1, naming its witness
+        // in the record (the real choice and acquisition).
+        let hold = a
+            .acquire_naming(
+                KEY,
+                || true,
+                async || Ok(1),
+                |_, _| Ok(None),
+                Naming {
+                    witness: chosen_witness("a"),
+                    drained_own: None,
+                },
+            )
             .await
-            .unwrap();
-        hold.head.peers.witness = Some(witness_ref());
+            .expect("the record is free");
+        assert_eq!(hold.generation, 1);
+        assert_eq!(hold.head.peers.witness, Some(witness_ref()));
+        assert_eq!(mem.record().unwrap().witness(), Some(&witness_ref()));
         let cell = Mutex::new(Some(hold));
 
         // Writes: each appended to the witness, acknowledged at its answer;
@@ -1133,19 +1156,21 @@ fn peer_simulate(seed: u64, fault: Fault) -> PeerOutcome {
         };
         let mut out = PeerOutcome::default();
         let a = owners(&mem, "a", "i1", OwnersFault::None);
-        let mut hold = acquire(&a, &mut world).await;
-        let named = OwnerRecord {
-            recorded: Some(rh::RecordedHead {
-                witness: Some(witness_ref()),
-                ..mem.record().unwrap().recorded.unwrap()
-            }),
-            ..mem.record().unwrap()
-        };
-        hold.version = mem
-            .replace(KEY, named.encode(), &hold.version)
+        let hold = a
+            .acquire_naming(
+                KEY,
+                || true,
+                async || Ok(1),
+                |_, _| Ok(None),
+                Naming {
+                    witness: chosen_witness("a"),
+                    drained_own: None,
+                },
+            )
             .await
-            .unwrap();
-        hold.head.peers.witness = Some(witness_ref());
+            .expect("the record is free");
+        world.check_record();
+        assert_eq!(hold.head.peers.witness, Some(witness_ref()));
         let cell = Mutex::new(Some(hold));
         hold_cell::verify(&cell, || true, rh::Position::Empty).unwrap();
         let mut queue: Queue<()> = Queue::new().with_fault(fault);
@@ -1442,4 +1467,808 @@ fn a_complete_release_with_a_backlog_is_caught() {
 #[test]
 fn a_head_advanced_at_landing_only_is_caught() {
     peer_caught(Fault::HeadAtLanding, FROZE_LESS);
+}
+
+// ---------------------------------------------------------------------
+// The takeover: the real choice, resolution and acceptance of a loss.
+// ---------------------------------------------------------------------
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use wasmkeep_cluster::takeover::{
+    self, Fault as TakeoverFault, Loss, Resolved, Sealed, Silence, TailCalls, Unresolved,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum TakeCase {
+    /// The witness itself takes the actor over: it seals its own store.
+    WitnessTakes,
+    /// Two takers at once: the first's process is replaced while it
+    /// resolves, and the second resolves beside it.
+    TwoTakers,
+    /// The old owner's uploads in flight land while the taker resolves.
+    LateUploads,
+    /// The store does not answer: the taker waits and releases keeping the
+    /// tail; the store comes back and the next taker resolves.
+    SilentThenBack,
+    /// The owner and the store are both lost (the node back with another
+    /// disk): the takeover waits until an operator accepts the loss.
+    LossAccepted,
+    /// A taker stops half-way through uploading the sealed tail; the next
+    /// one resolves.
+    StopsMidUpload,
+    /// A taker resolves, serves and writes at its generation, then stops;
+    /// its store is lost, and the next taker is covered (rule 6).
+    CoveredBySuccessor,
+    /// The owner's hold is parked (its record unwritten) and woken by the
+    /// same process: drained, it names a witness again and carries no
+    /// tail; with a backlog, rule 1.
+    ParkedWake,
+}
+const TAKE_CASES: [TakeCase; 8] = [
+    TakeCase::WitnessTakes,
+    TakeCase::TwoTakers,
+    TakeCase::LateUploads,
+    TakeCase::SilentThenBack,
+    TakeCase::LossAccepted,
+    TakeCase::StopsMidUpload,
+    TakeCase::CoveredBySuccessor,
+    TakeCase::ParkedWake,
+];
+
+#[derive(Debug, Default)]
+struct TakeOutcome {
+    violation: Option<&'static str>,
+    acknowledged: usize,
+    above_bucket: usize,
+    uploaded: usize,
+    covered: usize,
+    waits: usize,
+    late_landed: usize,
+    concurrent: usize,
+    losses_accepted: usize,
+    drained_wakes: usize,
+    complete_heads: usize,
+}
+
+/// The bucket's actor history: every object, and the chain a restore
+/// selects from a listing of them (each the child of the one before, from
+/// the start, as far as the objects go).
+#[derive(Debug, Default)]
+struct History {
+    objects: BTreeMap<(u64, u64), (cw::Position, Vec<u8>)>,
+    chain: Vec<(u64, u64)>,
+}
+impl History {
+    fn head(&self) -> cw::Position {
+        let (generation, txid) = self.chain.last().copied().unwrap_or((0, 0));
+        cw::Position { generation, txid }
+    }
+    /// A create-only upload: the same bytes under a key already there are
+    /// ours. Then the chain follows the objects as far as they link.
+    fn upload(&mut self, segment: cw::Position, parent: cw::Position, bytes: &[u8]) {
+        let key = (segment.generation, segment.txid);
+        if let Some((_, found)) = self.objects.get(&key) {
+            assert_eq!(found, bytes, "same bytes under the same key");
+        } else {
+            self.objects.insert(key, (parent, bytes.to_vec()));
+        }
+        while let Some(next) = self
+            .objects
+            .iter()
+            .find(|(k, (p, _))| *p == self.head() && !self.chain.contains(k))
+            .map(|(k, _)| *k)
+        {
+            self.chain.push(next);
+        }
+    }
+    fn holds(&self, txid: u64) -> bool {
+        self.chain.contains(&(1, txid))
+    }
+}
+
+struct TakeState {
+    store: Store<MemoryDisk>,
+    store_up: bool,
+    history: History,
+    rng: Rng,
+}
+
+fn to_cw(a: &Append) -> cw::Append {
+    cw::Append {
+        actor: a.actor.clone(),
+        generation: a.generation,
+        segment: cw::Position {
+            generation: a.segment.generation,
+            txid: a.segment.txid,
+        },
+        parent: cw::Position {
+            generation: a.parent.generation,
+            txid: a.parent.txid,
+        },
+        bytes: a.bytes.clone(),
+    }
+}
+
+fn from_cw(p: cw::Position) -> Position {
+    Position {
+        generation: p.generation,
+        txid: p.txid,
+    }
+}
+
+/// One taker's view of the bucket and the store.
+struct Calls<'a> {
+    state: &'a Mutex<TakeState>,
+    /// Its hold may still act.
+    valid: Arc<AtomicBool>,
+    /// Uploads it makes before it stops (`None`: all).
+    stop_after: Option<usize>,
+    uploads: usize,
+}
+impl Calls<'_> {
+    async fn pause(&self) {
+        let ms = self.state.lock().unwrap().rng.below(4);
+        sleep(Duration::from_millis(ms)).await;
+    }
+}
+impl TailCalls for Calls<'_> {
+    async fn head(&mut self) -> Result<cw::Position, String> {
+        self.pause().await;
+        Ok(self.state.lock().unwrap().history.head())
+    }
+    async fn seal(&mut self, tail: &rh::Tail, head: cw::Position) -> Result<Sealed, Silence> {
+        self.pause().await;
+        let mut s = self.state.lock().unwrap();
+        if !s.store_up {
+            return Err(Silence::NoAnswer("down".into()));
+        }
+        match s
+            .store
+            .seal(StoreId(tail.store.0), ACTOR, tail.generation, from_cw(head))
+        {
+            Ok(entries) => Ok(Sealed::Tail(entries.iter().map(to_cw).collect())),
+            Err(Error::Gap) => Ok(Sealed::Behind),
+            Err(Error::WrongStore) => Err(Silence::OtherStore),
+            Err(e) => Err(Silence::Failed(format!("{e:?}"))),
+        }
+    }
+    async fn upload(&mut self, a: &cw::Append) -> Result<(), String> {
+        self.pause().await;
+        if self.stop_after.is_some_and(|n| self.uploads >= n) {
+            return Err("the taker stopped".into());
+        }
+        self.uploads += 1;
+        // The PUT lands whatever the hold; the hold's validity is checked
+        // after it, as `put_bounded` does.
+        self.state
+            .lock()
+            .unwrap()
+            .history
+            .upload(a.segment, a.parent, &a.bytes);
+        if self.valid.load(Ordering::SeqCst) {
+            Ok(())
+        } else {
+            Err("the hold lapsed".into())
+        }
+    }
+    async fn landed(&mut self, tail: &rh::Tail, at: cw::Position) -> Result<(), Silence> {
+        self.pause().await;
+        let mut s = self.state.lock().unwrap();
+        if !s.store_up {
+            return Err(Silence::NoAnswer("down".into()));
+        }
+        s.store
+            .landed(StoreId(tail.store.0), ACTOR, tail.generation, from_cw(at))
+            .map_err(|e| Silence::Failed(format!("{e:?}")))
+    }
+}
+
+/// A taker's hold resolves its tail with the real steps, and serves only
+/// once resolved, after listing what the resolution saw ([`takeover::reaches`]).
+#[allow(clippy::too_many_arguments)]
+async fn resolve_and_serve(
+    state: &Mutex<TakeState>,
+    cell: &Mutex<Option<Hold>>,
+    valid: &Arc<AtomicBool>,
+    stop_after: Option<usize>,
+    fault: TakeoverFault,
+    out: &Mutex<TakeOutcome>,
+    acknowledged: &BTreeSet<u64>,
+    loss_accepted: bool,
+) -> Result<(), Unresolved> {
+    let peers = cell.lock().unwrap().as_ref().map(|h| h.head.peers);
+    let Some(peers) = peers else {
+        return Err(Unresolved::Late);
+    };
+    let mut reach = None;
+    if let Some(tail) = peers.tail.filter(|_| !peers.tail_resolved) {
+        let mut calls = Calls {
+            state,
+            valid: Arc::clone(valid),
+            stop_after,
+            uploads: 0,
+        };
+        let v = Arc::clone(valid);
+        let resolved = takeover::resolve_with(
+            &tail,
+            ACTOR,
+            &mut calls,
+            || hold_cell::resolved(cell, || v.load(Ordering::SeqCst)),
+            fault,
+        )
+        .await;
+        match resolved {
+            Ok(Resolved::Covered { head }) => {
+                out.lock().unwrap().covered += 1;
+                reach = Some(head);
+            }
+            Ok(Resolved::Uploaded { count, top, .. }) => {
+                out.lock().unwrap().uploaded += count;
+                reach = Some(top);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    // The restore lists after the uploads.
+    sleep(Duration::from_millis(1)).await;
+    let s = state.lock().unwrap();
+    if let Some(top) = reach {
+        assert!(
+            takeover::reaches(s.history.head(), top),
+            "the listing reaches what the resolution saw"
+        );
+    }
+    if !loss_accepted && acknowledged.iter().any(|n| !s.history.holds(*n)) {
+        out.lock().unwrap().violation.get_or_insert(SERVED_SHORT);
+    }
+    Ok(())
+}
+
+const POINTER_DROPPED: &str = "a record lost its pointer to acknowledged writes";
+const STUCK: &str = "a takeover cannot resolve a tail its store answers for";
+
+/// A taker's acquisition: rule 1 carries the tail, rule 4 names no witness.
+async fn take(o: &Owners<Mem, SimClock>) -> Hold {
+    let hold = o.acquire(KEY, || true, async || Ok(1)).await.unwrap();
+    assert!(
+        hold.head.peers.tail.is_some(),
+        "rule 1: the tail is carried"
+    );
+    assert_eq!(hold.head.peers.witness, None, "rule 4");
+    hold
+}
+
+fn take_simulate(seed: u64, fault: TakeoverFault) -> TakeOutcome {
+    Runtime::with_seed_and_config(seed, Default::default()).block_on(async move {
+        START.with(|s| s.set(Some(madsim::time::Instant::now())));
+        let case = TAKE_CASES[seed as usize % TAKE_CASES.len()];
+        let mut rng = Rng::new(seed ^ 0x6046);
+        let mem = Mem::new(seed);
+        let state = Arc::new(Mutex::new(TakeState {
+            store: Store::open(MemoryDisk::default(), ID, STORE_BYTES).unwrap(),
+            store_up: true,
+            history: History::default(),
+            rng: Rng::new(seed ^ 0x7046),
+        }));
+        let out = Arc::new(Mutex::new(TakeOutcome::default()));
+        let check_record = |mem: &Mem, acknowledged: &BTreeSet<u64>, state: &Mutex<TakeState>| {
+            let s = state.lock().unwrap();
+            if acknowledged.iter().any(|n| !s.history.holds(*n))
+                && !mem.record().is_some_and(|r| r.carries())
+            {
+                out.lock().unwrap().violation.get_or_insert(POINTER_DROPPED);
+            }
+        };
+
+        // The owner's tenure at generation 1, naming its witness.
+        let a = owners(&mem, "a", "i1", OwnersFault::None);
+        let hold = a
+            .acquire_naming(
+                KEY,
+                || true,
+                async || Ok(1),
+                |_, _| Ok(None),
+                Naming {
+                    witness: chosen_witness("a"),
+                    drained_own: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(hold.head.peers.witness, Some(witness_ref()));
+        let owner = Mutex::new(Some(hold));
+        let count = 2 + rng.below(8);
+        let mut acknowledged = BTreeSet::new();
+        for n in 1..=count {
+            sleep(Duration::from_millis(1 + rng.below(3))).await;
+            let held = state.lock().unwrap().store.append(ID, append(n));
+            assert_eq!(held, Ok(Answer::Held));
+            hold_cell::acknowledge(&owner, || true, None).unwrap();
+            acknowledged.insert(n);
+        }
+        // The owner uploads some, in order; some more are in flight.
+        let uploaded = if case == TakeCase::ParkedWake && rng.chance(60) {
+            count
+        } else {
+            rng.below(count + 1)
+        };
+        for n in 1..=uploaded {
+            let mut s = state.lock().unwrap();
+            let a = append(n);
+            s.history
+                .upload(to_cw(&a).segment, to_cw(&a).parent, &a.bytes);
+            s.store.landed(ID, ACTOR, 1, position(n)).unwrap();
+        }
+        let late: Vec<u64> = ((uploaded + 1)..=count)
+            .take(rng.below(count - uploaded + 1) as usize)
+            .collect();
+        {
+            let mut o = out.lock().unwrap();
+            o.acknowledged = acknowledged.len();
+            o.above_bucket = (count - uploaded) as usize;
+        }
+        if case == TakeCase::ParkedWake {
+            // Drained once every write landed (as the uploader marks it),
+            // then parked: out of the cell, its record unwritten.
+            if uploaded == count {
+                hold_cell::drained(&owner).unwrap();
+            }
+            let parked = hold_cell::end(&owner).unwrap();
+            let drained = parked.head.peers.drained;
+            let woken = a
+                .acquire_naming(
+                    KEY,
+                    || true,
+                    async || Ok(1),
+                    |_, _| Ok(None),
+                    Naming {
+                        witness: chosen_witness("a"),
+                        drained_own: drained.then_some(parked.generation),
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(woken.head.peers.tail.is_none(), drained);
+            assert_eq!(woken.head.peers.witness.is_some(), drained);
+            if drained {
+                out.lock().unwrap().drained_wakes += 1;
+            }
+            let cell = Mutex::new(Some(woken));
+            let valid = Arc::new(AtomicBool::new(true));
+            let late: Vec<u64> = ((uploaded + 1)..=count).collect();
+            // A wake with a backlog: the writes still in flight land
+            // whenever; the same process resolves its own witness.
+            for n in late {
+                if rng.chance(50) {
+                    let a = append(n);
+                    state.lock().unwrap().history.upload(
+                        to_cw(&a).segment,
+                        to_cw(&a).parent,
+                        &a.bytes,
+                    );
+                }
+            }
+            resolve_and_serve(
+                &state,
+                &cell,
+                &valid,
+                None,
+                fault,
+                &out,
+                &acknowledged,
+                false,
+            )
+            .await
+            .unwrap();
+            check_record(&mem, &acknowledged, &state);
+            return std::mem::take(&mut *out.lock().unwrap());
+        }
+        // The owner stops: no release. Or, before a loss accepted on some
+        // seeds, its hold ends verified with a backlog and its release is
+        // written: a complete recorded head the bucket lacks, beside the
+        // tail (what accepting the loss must clear too).
+        let complete_head = case == TakeCase::LossAccepted && rng.chance(50);
+        if complete_head {
+            hold_cell::verify(&owner, || true, rh::Position::Empty).unwrap();
+            hold_cell::acknowledge(
+                &owner,
+                || true,
+                Some(rh::Position::Known {
+                    generation: 1,
+                    txid: count,
+                    checksum: count * 7,
+                }),
+            )
+            .unwrap();
+            let ended = hold_cell::end(&owner).unwrap();
+            assert_eq!(a.release(&ended).await, Released::Released);
+            let released = mem.record().unwrap();
+            assert!(released.tail().is_some());
+            assert!(matches!(
+                released.recorded.unwrap().head,
+                rh::Position::Known { .. }
+            ));
+            out.lock().unwrap().complete_heads += 1;
+        } else {
+            drop(hold_cell::end(&owner));
+        }
+        mem.restarted("a", "i9");
+        // Its late uploads land while what follows runs (LateUploads), or
+        // before it (every other case, on some seeds).
+        let mut landing = Some({
+            let state = Arc::clone(&state);
+            let out = Arc::clone(&out);
+            let spread = if case == TakeCase::LateUploads { 20 } else { 2 };
+            madsim::task::spawn(async move {
+                for n in late {
+                    let ms = state.lock().unwrap().rng.below(spread);
+                    sleep(Duration::from_millis(ms)).await;
+                    let a = append(n);
+                    state.lock().unwrap().history.upload(
+                        to_cw(&a).segment,
+                        to_cw(&a).parent,
+                        &a.bytes,
+                    );
+                    out.lock().unwrap().late_landed += 1;
+                }
+            })
+        });
+        if case != TakeCase::LateUploads
+            && let Some(landing) = landing.take()
+        {
+            landing.await.unwrap();
+        }
+
+        let taker = |node: &str, instance: &str| owners(&mem, node, instance, OwnersFault::None);
+        let mut loss_accepted = false;
+        // The final hold must resolve and serve; a broken variant that
+        // leaves it waiting on a store that answers is caught too.
+        let ok = |r: Result<(), Unresolved>| -> bool {
+            match r {
+                Ok(()) => true,
+                Err(e) if fault == TakeoverFault::None => panic!("{e:?}"),
+                Err(_) => {
+                    if state.lock().unwrap().store_up {
+                        out.lock().unwrap().violation.get_or_insert(STUCK);
+                    }
+                    false
+                }
+            }
+        };
+        'run: {
+            match case {
+                TakeCase::ParkedWake => unreachable!("returned above"),
+                TakeCase::WitnessTakes | TakeCase::LateUploads => {
+                    let node = if case == TakeCase::WitnessTakes {
+                        "w"
+                    } else {
+                        "b"
+                    };
+                    let t = taker(node, "j1");
+                    let cell = Mutex::new(Some(take(&t).await));
+                    let valid = Arc::new(AtomicBool::new(true));
+                    if !ok(resolve_and_serve(
+                        &state,
+                        &cell,
+                        &valid,
+                        None,
+                        fault,
+                        &out,
+                        &acknowledged,
+                        false,
+                    )
+                    .await)
+                    {
+                        break 'run;
+                    }
+                    let held = hold_cell::end(&cell).unwrap();
+                    assert_eq!(t.release(&held).await, Released::Released);
+                    assert!(
+                        !mem.record().unwrap().carries(),
+                        "a resolved hold releases neither"
+                    );
+                }
+                TakeCase::TwoTakers => {
+                    let t1 = taker("b", "j1");
+                    let cell1 = Arc::new(Mutex::new(Some(take(&t1).await)));
+                    let valid1 = Arc::new(AtomicBool::new(true));
+                    let first = {
+                        let (state, cell1, valid1, out) = (
+                            Arc::clone(&state),
+                            Arc::clone(&cell1),
+                            Arc::clone(&valid1),
+                            Arc::clone(&out),
+                        );
+                        let acknowledged = acknowledged.clone();
+                        madsim::task::spawn(async move {
+                            resolve_and_serve(
+                                &state,
+                                &cell1,
+                                &valid1,
+                                None,
+                                fault,
+                                &out,
+                                &acknowledged,
+                                false,
+                            )
+                            .await
+                        })
+                    };
+                    // Its process is replaced while it resolves.
+                    sleep(Duration::from_millis(rng.below(6))).await;
+                    valid1.store(false, Ordering::SeqCst);
+                    mem.restarted("b", "j1-again");
+                    let t2 = taker("c", "k1");
+                    let cell2 = Mutex::new(Some(take(&t2).await));
+                    let valid2 = Arc::new(AtomicBool::new(true));
+                    out.lock().unwrap().concurrent += 1;
+                    if !ok(resolve_and_serve(
+                        &state,
+                        &cell2,
+                        &valid2,
+                        None,
+                        fault,
+                        &out,
+                        &acknowledged,
+                        false,
+                    )
+                    .await)
+                    {
+                        break 'run;
+                    }
+                    let _ = first.await.unwrap();
+                }
+                TakeCase::SilentThenBack | TakeCase::LossAccepted => {
+                    if case == TakeCase::SilentThenBack {
+                        state.lock().unwrap().store_up = false;
+                    } else {
+                        // The witness's node back with another disk.
+                        state.lock().unwrap().store =
+                            Store::open(MemoryDisk::default(), OTHER_ID, STORE_BYTES).unwrap();
+                    }
+                    let t = taker("b", "j1");
+                    let cell = Mutex::new(Some(take(&t).await));
+                    let valid = Arc::new(AtomicBool::new(true));
+                    let waited = resolve_and_serve(
+                        &state,
+                        &cell,
+                        &valid,
+                        None,
+                        fault,
+                        &out,
+                        &acknowledged,
+                        false,
+                    )
+                    .await;
+                    if !matches!(waited, Err(Unresolved::Silent(_))) {
+                        assert!(fault != TakeoverFault::None, "{waited:?}");
+                        break 'run;
+                    }
+                    out.lock().unwrap().waits += 1;
+                    // Released keeping the tail (rule 3).
+                    let held = hold_cell::end(&cell).unwrap();
+                    assert_eq!(t.release(&held).await, Released::Released);
+                    assert!(mem.record().unwrap().tail().is_some());
+                    check_record(&mem, &acknowledged, &state);
+                    if case == TakeCase::SilentThenBack {
+                        state.lock().unwrap().store_up = true;
+                    } else {
+                        // The operator accepts the loss.
+                        let before = mem.record().unwrap();
+                        let given =
+                            takeover::accept_loss(&mem, KEY, |_| true, async |_, _| Ok(true))
+                                .await
+                                .unwrap();
+                        assert!(matches!(given, Loss::Accepted(_)), "{given:?}");
+                        let after = mem.record().unwrap();
+                        assert_eq!(after.holder, None);
+                        assert_eq!(after.generation, before.generation + 1);
+                        assert_eq!(after.recorded, Some(rh::RecordedHead::UNKNOWN));
+                        loss_accepted = true;
+                        out.lock().unwrap().losses_accepted += 1;
+                    }
+                    let t = taker("c", "k1");
+                    let hold = t.acquire(KEY, || true, async || Ok(1)).await.unwrap();
+                    assert_eq!(hold.head.peers.tail.is_none(), loss_accepted);
+                    // No recorded head left to wait for after a loss accepted (ADR 0035).
+                    if loss_accepted {
+                        assert!(
+                            hold.head
+                                .inherited
+                                .is_none_or(|r| !matches!(r.head, rh::Position::Known { .. })),
+                            "{:?}",
+                            hold.head.inherited
+                        );
+                    }
+                    let cell = Mutex::new(Some(hold));
+                    if !ok(resolve_and_serve(
+                        &state,
+                        &cell,
+                        &valid,
+                        None,
+                        fault,
+                        &out,
+                        &acknowledged,
+                        loss_accepted,
+                    )
+                    .await)
+                    {
+                        break 'run;
+                    }
+                }
+                TakeCase::StopsMidUpload => {
+                    let t = taker("b", "j1");
+                    let cell = Mutex::new(Some(take(&t).await));
+                    let valid = Arc::new(AtomicBool::new(true));
+                    let stop = rng.below(count - uploaded + 1) as usize;
+                    let stopped = resolve_and_serve(
+                        &state,
+                        &cell,
+                        &valid,
+                        Some(stop),
+                        fault,
+                        &out,
+                        &acknowledged,
+                        false,
+                    )
+                    .await;
+                    if stopped.is_err() {
+                        // It stops: no release.
+                        drop(hold_cell::end(&cell));
+                        mem.restarted("b", "j1-again");
+                        check_record(&mem, &acknowledged, &state);
+                        let t = taker("c", "k1");
+                        let cell = Mutex::new(Some(take(&t).await));
+                        if !ok(resolve_and_serve(
+                            &state,
+                            &cell,
+                            &valid,
+                            None,
+                            fault,
+                            &out,
+                            &acknowledged,
+                            false,
+                        )
+                        .await)
+                        {
+                            break 'run;
+                        }
+                    }
+                }
+                TakeCase::CoveredBySuccessor => {
+                    let t = taker("b", "j1");
+                    let held = take(&t).await;
+                    let generation = held.generation;
+                    let cell = Mutex::new(Some(held));
+                    let valid = Arc::new(AtomicBool::new(true));
+                    if !ok(resolve_and_serve(
+                        &state,
+                        &cell,
+                        &valid,
+                        None,
+                        fault,
+                        &out,
+                        &acknowledged,
+                        false,
+                    )
+                    .await)
+                    {
+                        break 'run;
+                    }
+                    // It writes at its own generation, then stops unreleased.
+                    {
+                        let mut s = state.lock().unwrap();
+                        let head = s.history.head();
+                        s.history.upload(
+                            cw::Position {
+                                generation,
+                                txid: head.txid + 1,
+                            },
+                            head,
+                            b"successor",
+                        );
+                    }
+                    drop(hold_cell::end(&cell));
+                    mem.restarted("b", "j1-again");
+                    // Its witness's store is lost: rule 6 must not need it.
+                    state.lock().unwrap().store_up = false;
+                    let t = taker("c", "k1");
+                    let cell = Mutex::new(Some(take(&t).await));
+                    let before = out.lock().unwrap().covered;
+                    if !ok(resolve_and_serve(
+                        &state,
+                        &cell,
+                        &valid,
+                        None,
+                        fault,
+                        &out,
+                        &acknowledged,
+                        false,
+                    )
+                    .await)
+                    {
+                        break 'run;
+                    }
+                    assert!(
+                        fault != TakeoverFault::None || out.lock().unwrap().covered == before + 1
+                    );
+                }
+            }
+        }
+        if let Some(landing) = landing {
+            landing.await.unwrap();
+        }
+        // Whatever ran, no record dropped a pointer while acknowledged
+        // writes were missing (unless the loss was accepted).
+        if !loss_accepted {
+            check_record(&mem, &acknowledged, &state);
+        }
+        std::mem::take(&mut *out.lock().unwrap())
+    })
+}
+
+#[test]
+fn every_takeover_keeps_what_was_acknowledged_or_waits() {
+    let count = seeds();
+    let mut cases = BTreeSet::new();
+    let mut total = TakeOutcome::default();
+    for seed in 0..count {
+        let out = take_simulate(seed, TakeoverFault::None);
+        assert!(out.violation.is_none(), "seed {seed}: {out:?}");
+        cases.insert(TAKE_CASES[seed as usize % TAKE_CASES.len()]);
+        total.acknowledged += out.acknowledged;
+        total.above_bucket += out.above_bucket;
+        total.uploaded += out.uploaded;
+        total.covered += out.covered;
+        total.waits += out.waits;
+        total.late_landed += out.late_landed;
+        total.concurrent += out.concurrent;
+        total.losses_accepted += out.losses_accepted;
+        total.drained_wakes += out.drained_wakes;
+        total.complete_heads += out.complete_heads;
+    }
+    assert_eq!(cases.len(), TAKE_CASES.len());
+    assert!(
+        total.uploaded > 0
+            && total.covered > 0
+            && total.waits > 0
+            && total.late_landed > 0
+            && total.concurrent > 0
+            && total.losses_accepted > 0
+            && total.drained_wakes > 0
+            && total.complete_heads > 0,
+        "{total:?}"
+    );
+    eprintln!("takeovers: {count} seeds, {total:?}");
+}
+
+fn take_caught(fault: TakeoverFault, expected: &'static str) {
+    let mut first = None;
+    let mut count = 0;
+    for seed in 0..seeds() {
+        if take_simulate(seed, fault).violation == Some(expected) {
+            first.get_or_insert(seed);
+            count += 1;
+        }
+    }
+    assert!(count > 0, "{fault:?} was never caught");
+    eprintln!(
+        "{fault:?}: {count}/{} seeds caught, first seed {}: {expected}",
+        seeds(),
+        first.unwrap()
+    );
+}
+
+#[test]
+fn rule_6_at_the_tails_own_generation_is_caught() {
+    take_caught(TakeoverFault::CoveredAtItsGeneration, SERVED_SHORT);
+}
+
+/// The store drops what it was told landed: a taker that stops before its
+/// uploads leaves the next one a store that refuses the bucket's head as
+/// behind (the store's own check), so the actor waits for ever, or, had
+/// the store not checked, serves short.
+#[test]
+fn telling_the_store_before_uploading_is_caught() {
+    take_caught(TakeoverFault::LandedFirst, STUCK);
 }

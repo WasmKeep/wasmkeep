@@ -42,6 +42,8 @@ pub(super) fn peer(app: &str) -> Peer {
         traces: false,
         seen: None,
         version: String::new(),
+        can_witness: false,
+        witness_store: None,
         serving_since: None,
     }
 }

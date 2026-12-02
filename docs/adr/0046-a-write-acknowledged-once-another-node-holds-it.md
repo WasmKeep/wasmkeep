@@ -529,8 +529,9 @@ tail w 0123456789abcdef0123456789abcdef 42
 ## The owner's side, as built
 
 A tenure whose hold names a witness (and carries no tail) acknowledges
-on it. No node names one yet: until the takeover that picks a witness
-is built, only tests start this level.
+on it. The witness is named in the record at acquisition (below, "The
+takeover, as built"); no class can ask for it yet, so only a test switch
+starts this level.
 
 - Each segment is queued for the bucket and appended to the witness, in
   order. The hold's uploader sends the queue's oldest segment, one at a
@@ -566,6 +567,105 @@ What each end of such a hold does:
 an empty backlog first, so they keep their meaning. A hold keeps its
 level until it ends: a deploy that changes its class's mode of writes
 takes effect at the next hold.
+
+## The takeover, as built
+
+**Who the witness is.** An acquisition whose new record carries no
+tail, for a class that uses the level, names a witness when the gate of
+`wasmkeep-owner 3` is open: the app writes the recorded-head format, its
+upgrade floor is at `0.12` or above, every live node of it announces
+`witness` and `recorded-head`, and so does this node. The witness is the
+highest rendezvous weight for the actor's address, the owner left out,
+among the peers the owner may send to that serve the app, announce
+`witness`, publish a store id in their heartbeat and a cluster listener,
+and are not draining or suspected: the second weight when the owner is
+the first. No such peer, or a closed gate, gives a strict tenure. An idle
+expiry names none. A record that names a witness the tenure does not
+start on (its level refused) is strict, and its hold is marked drained at
+every acknowledgement, since nothing of it is on the witness.
+
+The gate is read only for a class that uses the level, at most every
+10 s, and again when an acquisition is refused because the record
+carries a pointer and the gate looked closed; a strict class reads
+nothing more than before. A release that must keep a pointer reads it
+again, with the gate looking closed, before it is retried.
+
+**The actor's name on a witness** is relative to the signed app, which
+the witness puts in front of it: the actor's class and its name as its
+keys encode it, or, for a name whose encoding a witness does not take, an
+`H` and a digest of the name.
+
+**Resolving a tail** (rule 2), before the restore and before `verify`:
+
+1. List the actor's history; the head of the chain a restore would
+   select. A head of a later generation than the tail's covers it (rule
+   6): resolved, the store not asked.
+2. Ask the named store to seal the tail's generation at that head, on
+   its node's cluster port, or locally when this node is the store. An
+   answer from another store id, an error, a refusal or no answer within
+   5 s is no answer. A store that says the head is behind what it knows
+   landed is asked again after a new listing, three times at most.
+3. Check that what it returns is one chain on that head, of the tail's
+   generation; upload it in order, create-only, while the hold is valid
+   (the same bytes under the same key are this upload's, so an old
+   owner's late upload of a segment is harmless).
+4. Tell the store they landed (best effort: the bucket holds them; a
+   store not told keeps their files).
+5. Restore from a new listing that must reach the last segment
+   uploaded, or the covering head; a listing behind it is listed again,
+   never restored. Only once the restore is verified is the hold marked
+   resolved, under its cell's lock: a hold that resolved and could not
+   restore releases keeping its tail, and the next taker resolves again
+   (the store answers that a head behind what it was told landed is
+   behind, until the listing shows it).
+
+A tail that cannot be resolved (the store silent or another store, the
+bucket failing, a chain broken) releases the hold keeping the tail. The
+actor's acquisitions on that node then back off as the recorded-head
+visibility wait does (1, 2, 4, 8, 16, then 30 s), the request gets a 503,
+and the node logs the actor, the store's node and id and the generation,
+and counts the wait by reason. The node that is the store answers a
+takeover locally, so the witness taking the actor over seals its own
+store.
+
+**A parked hold** that ended with an empty backlog, woken by the same
+process while its record still names that process at exactly its
+generation, gives no tail: nothing was acknowledged on its witness that
+the bucket lacks, so the wake names a witness again instead of turning a
+drained witness into a tail. Any other record follows rule 1.
+
+**Accepting a loss** is `wasmkeep actor accept-loss`, by actor or by
+node (every record of the app whose witness or tail names that node,
+whatever its store id now). It takes a record that names nobody, or
+whose holder is free by the evidence an acquisition needs (judged on the
+operator's clock and, for an ended lease, on the bucket's time for its
+last write too), writes it one generation up, conditionally on the
+version read, naming nobody, with neither field and its recorded head
+unknown, so that no hold waits for a head the bucket never reaches. It
+prints each actor, the store and the generation given up.
+
+**Other writers and readers.** `wasmkeep cluster forget` and the removal
+of released node leases keep the lease of a node a record names as its
+witness or tail. `actor export` labels a version 3 record with its
+pointer. A whole-app restore discards pointers and says so (above).
+
+**Not built: a live restore that discards a tail.** The live restore of
+one actor (`wasmkeep actor restore`) runs on the actor's owner, after its
+takeover resolved any tail, so in the ordinary case nothing is discarded.
+While a takeover waits for its witness, the restore waits too: its
+request stays pending and is retried, and the command reports no outcome
+within its `--wait` (the request expires after 50 minutes). The way out
+is to accept the loss first, then restore. A restore that replaced the
+state over an unresolved tail would have to keep every other upload of
+that tenure from landing first: any segment of a later generation in the
+bucket resolves the tail for every later takeover (rule 6), so a tenure
+that uploaded one write and stopped before its reset would have given up
+the tail without saying so. It is left for a later change.
+
+**Metrics:** the largest backlog of one actor in bytes and the age of
+its oldest segment, writes that waited at the backlog's bounds,
+takeovers that waited by reason, tails resolved by how, and segments
+uploaded from a store.
 
 ## Not settled
 

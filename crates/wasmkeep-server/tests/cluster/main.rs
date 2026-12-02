@@ -149,6 +149,8 @@ mod upgrade;
 mod verify;
 #[path = "websockets.rs"]
 mod websockets;
+#[path = "witness_takeover.rs"]
+mod witness_takeover;
 #[path = "writes_deploys.rs"]
 mod writes_deploys;
 

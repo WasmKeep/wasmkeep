@@ -59,6 +59,63 @@ pub(super) fn render_with(m: &Metrics, gauges: Gauges, identities: &[Identity]) 
         m.witness_errors.load(Ordering::Relaxed),
     );
 
+    let (backlog_bytes, backlog_age_ms) = crate::replica::backlog_gauges();
+    gauge(
+        &mut out,
+        "wasmkeep_witness_backlog_bytes",
+        "The largest backlog of one actor of this node: acknowledged on a witness, not in the bucket yet.",
+        backlog_bytes,
+    );
+    head(
+        &mut out,
+        "wasmkeep_witness_backlog_age_seconds",
+        "gauge",
+        "The age of the oldest segment of the largest-aged backlog of one actor of this node.",
+    );
+    let _ = writeln!(
+        out,
+        "wasmkeep_witness_backlog_age_seconds {:.3}",
+        backlog_age_ms as f64 / 1000.0
+    );
+    counter(
+        &mut out,
+        "wasmkeep_witness_backlog_waits_total",
+        "Writes the witness held that waited for the bucket at the backlog's bounds.",
+        m.witness_backlog_waits.load(Ordering::Relaxed),
+    );
+    head(
+        &mut out,
+        "wasmkeep_witness_takeover_waits_total",
+        "counter",
+        "Takeovers that waited for the store of a tail their record carries, by reason.",
+    );
+    m.witness_takeover_waits.each(|labels, v| {
+        let _ = writeln!(
+            out,
+            "wasmkeep_witness_takeover_waits_total{{{labels}}} {}",
+            v.load(Ordering::Relaxed)
+        );
+    });
+    head(
+        &mut out,
+        "wasmkeep_witness_tails_total",
+        "counter",
+        "Tails resolved before a restore, by outcome (covered by a later generation, or uploaded).",
+    );
+    m.witness_tails.each(|labels, v| {
+        let _ = writeln!(
+            out,
+            "wasmkeep_witness_tails_total{{{labels}}} {}",
+            v.load(Ordering::Relaxed)
+        );
+    });
+    counter(
+        &mut out,
+        "wasmkeep_witness_tail_segments_total",
+        "Segments a takeover uploaded from a witness's store.",
+        m.witness_tail_segments.load(Ordering::Relaxed),
+    );
+
     head(
         &mut out,
         "wasmkeep_info",
