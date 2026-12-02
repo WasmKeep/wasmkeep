@@ -664,6 +664,8 @@ mod recorded_tests {
             set_at: 5,
             completeness: Completeness::Complete,
             idle_since_ms: None,
+            witness: None,
+            tail: None,
         }))
         .unwrap();
         assert!(

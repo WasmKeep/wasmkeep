@@ -733,6 +733,14 @@ impl LeaseHold {
                         .into(),
                 ))
             }
+            // ADR 0046, rule 7: a record that points at a witness, and the
+            // gate of its version closed. Never rewritten without it.
+            Err(AcquireError::WitnessFormat) => Err(OwnershipError::Unavailable(
+                "the ownership record carries a witness or a tail (wasmkeep-owner 3), and this \
+                 app may not write that version now (its upgrade floor, or a live node without \
+                 `witness`): not rewritten without it"
+                    .into(),
+            )),
             Err(AcquireError::Unavailable) => Err(OwnershipError::Unavailable(
                 "the bucket did not answer".into(),
             )),

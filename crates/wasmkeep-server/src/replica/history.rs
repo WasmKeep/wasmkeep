@@ -142,12 +142,15 @@ impl Default for Options<'_> {
 /// (ADR 0035), with its recorded head at exactly the listed head's
 /// generation and txid. What an idle pass (ADR 0042) or a wake that only
 /// read leaves: a hold that wrote nothing above the head. A version 1
-/// record carries no head, so it cannot.
+/// record carries no head, so it cannot. Nor can a record with a witness
+/// or a tail (version 3, ADR 0046): acknowledged writes may sit on a
+/// witness above the listed head.
 fn vouches_for(record: &wasmkeep_cluster::node_lease::OwnerRecord, head: SegmentId) -> bool {
     use wasmkeep_cluster::recorded_head::Position;
     record.holder.is_none()
+        && !record.carries()
         && head.generation.checked_add(1) == Some(record.generation)
-        && record.recorded.is_some_and(|r| {
+        && record.recorded.as_ref().is_some_and(|r| {
             matches!(r.head, Position::Known { generation, txid, .. }
                 if generation == head.generation && txid == head.txid)
         })
@@ -238,10 +241,14 @@ async fn export_mode(
                 let vouched = record
                     .as_ref()
                     .is_some_and(|r| vouches_for(r, result.listed_head));
+                // A witness or a tail (ADR 0046): the bucket may lack
+                // acknowledged writes, whatever the generations say.
+                let pointed = record.as_ref().is_some_and(|r| r.carries());
                 result.owner_recorded = record.and_then(|owner| owner.recorded);
                 if options.require_owner_match
-                    && result.owner_generation != Some(result.listed_head.generation)
-                    && !vouched
+                    && (pointed
+                        || (result.owner_generation != Some(result.listed_head.generation)
+                            && !vouched))
                 {
                     return Err(Error::OwnerMismatch);
                 }

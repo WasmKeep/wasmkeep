@@ -1,16 +1,26 @@
-//! ADR 0046 W2: one actor, owner, witness, model bucket and taker. Seeded
+//! ADR 0046: one actor, owner, witness, model bucket and taker. Seeded
 //! delivery schedules run on madsim time and drive the real inert store and
-//! codec, imported by path so no node library changes in this slice.
+//! codec, imported by path.
 //!
-//! The ownership and bucket models are deliberately small: verified holds
-//! require the named store and upload the sealed chain before serving. They
-//! are not the production Owners (W3) or the node integration (W4-W6).
-//! Every served state must contain all acknowledged bytes unless both the
-//! owner and store were lost and the model explicitly accepted that loss.
-//! Additional invariants check the acknowledgement's durable copy and seal
-//! fencing, even when the lease check independently prevents acknowledgement.
+//! The first part has a deliberately small ownership model: verified
+//! holds require the named store and upload the sealed chain before
+//! serving. Every served state must contain all acknowledged bytes unless
+//! both the owner and store were lost and the model explicitly accepted that
+//! loss. Additional invariants check the acknowledgement's durable copy and
+//! seal fencing, even when the lease check independently prevents
+//! acknowledgement.
 //!
-//! All five mutants run the same seed range as the safe implementation.
+//! The second part ([`owners_simulate`]) runs the ownership side on the
+//! real `wasmkeep_cluster::node_lease::Owners` and `hold_cell`, over an
+//! in-process bucket: a takeover that is itself interrupted, twice in a
+//! row; a release written with a backlog on the witness; and the same
+//! process acquiring its own actor again. Until a node picks witnesses,
+//! the owner's tenure names its witness through a stand-in write of the
+//! record, as that acquisition will. A hold whose record carries a tail
+//! seals the named store at the tail's generation, uploads what it returns
+//! and only then serves; every other hold serves the bucket.
+//!
+//! All mutants run the same seed range as the safe implementation.
 #![cfg(madsim)]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -574,5 +584,469 @@ fn another_store_empty_answer_is_caught() {
     caught(
         Broken::WrongStoreEmpty,
         "empty tail accepted from another store id",
+    );
+}
+
+// ---------------------------------------------------------------------
+// The real `Owners`.
+// ---------------------------------------------------------------------
+
+use std::cell::Cell;
+use std::sync::{Arc, Mutex};
+use wasmkeep_cluster::hold_cell::{self, Peers};
+use wasmkeep_cluster::lease::{Bucket, BucketError, Clock, LeaseConfig, Version};
+use wasmkeep_cluster::node_lease::{
+    Hold, NodeLeaseObject, NodeState, OwnerRecord, Owners, OwnersFault, Released,
+};
+use wasmkeep_cluster::recorded_head as rh;
+
+const KEY: &str = "owners/tenant/app/counter/a";
+const EPOCH_MS: u64 = 1_000_000;
+
+thread_local! {
+    static START: Cell<Option<madsim::time::Instant>> = const { Cell::new(None) };
+}
+
+#[derive(Clone, Copy)]
+struct SimClock;
+impl Clock for SimClock {
+    fn now_ms(&self) -> u64 {
+        let start = START.with(Cell::get).expect("started");
+        EPOCH_MS + u64::try_from(start.elapsed().as_millis()).unwrap_or(0)
+    }
+}
+
+/// Key -> (body, version).
+type Objects = Arc<Mutex<BTreeMap<String, (Vec<u8>, u64)>>>;
+
+/// An in-process bucket for records and node leases: each request takes
+/// 0..10 ms of madsim time.
+#[derive(Clone)]
+struct Mem {
+    objects: Objects,
+    rng: Arc<Mutex<Rng>>,
+}
+impl Mem {
+    fn new(seed: u64) -> Self {
+        Self {
+            objects: Arc::default(),
+            rng: Arc::new(Mutex::new(Rng::new(seed ^ 0x0346))),
+        }
+    }
+    async fn pause(&self) {
+        let ms = self.rng.lock().unwrap().below(10);
+        sleep(Duration::from_millis(ms)).await;
+    }
+    fn put(&self, key: &str, body: Vec<u8>) -> Version {
+        let mut o = self.objects.lock().unwrap();
+        let v = o.values().map(|(_, v)| *v).max().unwrap_or(0) + 1;
+        o.insert(key.to_owned(), (body, v));
+        Version(v.to_string())
+    }
+    fn record(&self) -> Option<OwnerRecord> {
+        self.objects
+            .lock()
+            .unwrap()
+            .get(KEY)
+            .map(|(b, _)| OwnerRecord::decode(b).expect("every record written decodes"))
+    }
+    /// `node`'s process is replaced (a restart under a new instance): every
+    /// record naming its old instance is free at once.
+    fn restarted(&self, node: &str, instance: &str) {
+        let body = NodeLeaseObject {
+            state: NodeState::Live,
+            instance: Some(instance.into()),
+            written_at_ms: SimClock.now_ms(),
+        }
+        .encode();
+        self.put(&format!("nodes/{node}"), body);
+    }
+}
+impl Bucket for Mem {
+    async fn get(&self, key: &str) -> Result<Option<(Vec<u8>, Version)>, BucketError> {
+        self.pause().await;
+        Ok(self
+            .objects
+            .lock()
+            .unwrap()
+            .get(key)
+            .map(|(b, v)| (b.clone(), Version(v.to_string()))))
+    }
+    async fn create(&self, key: &str, body: Vec<u8>) -> Result<Version, BucketError> {
+        self.pause().await;
+        if self.objects.lock().unwrap().contains_key(key) {
+            return Err(BucketError::Conflict);
+        }
+        Ok(self.put(key, body))
+    }
+    async fn replace(
+        &self,
+        key: &str,
+        body: Vec<u8>,
+        expected: &Version,
+    ) -> Result<Version, BucketError> {
+        self.pause().await;
+        let found = self
+            .objects
+            .lock()
+            .unwrap()
+            .get(key)
+            .map(|(_, v)| v.to_string());
+        if found.as_deref() != Some(expected.0.as_str()) {
+            return Err(BucketError::Conflict);
+        }
+        Ok(self.put(key, body))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum OwnersCase {
+    /// The owner stops; two takers in a row stop between their
+    /// acquisition and their upload; a third resolves.
+    TakersStop,
+    /// The owner's hold ends with a backlog on the witness (its uploads
+    /// failed), and its release is written later.
+    ReleaseWithBacklog,
+    /// The owner's hold ends drained, and it releases cleanly.
+    ReleaseDrained,
+    /// The same process acquires its own actor again.
+    SameProcess,
+}
+const OWNERS_CASES: [OwnersCase; 4] = [
+    OwnersCase::TakersStop,
+    OwnersCase::ReleaseWithBacklog,
+    OwnersCase::ReleaseDrained,
+    OwnersCase::SameProcess,
+];
+
+#[derive(Debug, Default)]
+struct OwnersOutcome {
+    violation: Option<&'static str>,
+    /// A record lost its pointer while acknowledged writes were missing
+    /// from the bucket (reported apart: the mutation must be caught by the
+    /// served state).
+    pointer_dropped: bool,
+    acknowledged: usize,
+    above_bucket: usize,
+    resolved: usize,
+    stopped_takers: usize,
+    tails_released: usize,
+}
+
+struct World {
+    mem: Mem,
+    store: Store<MemoryDisk>,
+    bucket: BTreeMap<u64, Vec<u8>>,
+    acknowledged: BTreeMap<u64, Vec<u8>>,
+    out: OwnersOutcome,
+}
+impl World {
+    fn head(&self) -> Position {
+        position(self.bucket.last_key_value().map_or(0, |(n, _)| *n))
+    }
+    fn upload(&mut self, a: &Append) -> bool {
+        if let Some(bytes) = self.bucket.get(&a.segment.txid) {
+            assert_eq!(bytes, &a.bytes, "same bytes under the same key");
+            return true;
+        }
+        if self.head() != a.parent {
+            return false;
+        }
+        self.bucket.insert(a.segment.txid, a.bytes.clone());
+        true
+    }
+    fn missing(&self) -> bool {
+        self.acknowledged
+            .keys()
+            .any(|n| !self.bucket.contains_key(n))
+    }
+    /// After every write of the record: while acknowledged writes are
+    /// missing from the bucket, it names the witness or keeps the tail.
+    fn check_record(&mut self) {
+        if self.missing() && !self.mem.record().is_some_and(|r| r.carries()) {
+            self.out.pointer_dropped = true;
+        }
+    }
+    fn serve(&mut self) {
+        if self.missing() {
+            self.out
+                .violation
+                .get_or_insert("verified hold served without acknowledged tail");
+        }
+    }
+    /// What a hold does before it restores (ADR 0046, rule 2): with a tail,
+    /// seal that store at the tail's generation, upload what it returns
+    /// above the bucket's head, tell it they landed, mark the hold
+    /// resolved. `upload_all`: false stops after the seal (the gap of the
+    /// amendment). Returns whether it resolved, or had nothing to resolve.
+    fn resolve(&mut self, cell: &Mutex<Option<Hold>>, upload_all: bool) -> bool {
+        let tail = cell
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|h| h.head.peers.tail);
+        let Some(tail) = tail else {
+            return true;
+        };
+        let store = StoreId(tail.store.0);
+        let entries = match self.store.seal(store, ACTOR, tail.generation, self.head()) {
+            Ok(entries) => entries,
+            Err(e) => panic!("seal refused: {e:?}"),
+        };
+        if !upload_all {
+            return false;
+        }
+        for a in entries {
+            if !self.upload(&a) {
+                self.out
+                    .violation
+                    .get_or_insert("sealed tail is not a contiguous chain");
+                return false;
+            }
+            self.store
+                .landed(store, ACTOR, tail.generation, a.segment)
+                .unwrap();
+        }
+        hold_cell::resolved(cell, || true).unwrap();
+        self.out.resolved += 1;
+        true
+    }
+}
+
+fn owners(mem: &Mem, node: &str, instance: &str, fault: OwnersFault) -> Owners<Mem, SimClock> {
+    let o = Owners::new(
+        mem.clone(),
+        SimClock,
+        node,
+        instance,
+        "nodes/",
+        LeaseConfig::default_safe(),
+    )
+    .with_fault(fault);
+    o.set_recorded_head(true);
+    o.set_witness_format(true);
+    o
+}
+
+fn witness_ref() -> rh::Witness {
+    rh::Witness {
+        node: rh::NodeName::new("w").unwrap(),
+        store: rh::StoreId(ID.0),
+    }
+}
+
+async fn acquire(o: &Owners<Mem, SimClock>, world: &mut World) -> Hold {
+    let hold = o
+        .acquire(KEY, || true, async || Ok(1))
+        .await
+        .expect("the record is free");
+    world.check_record();
+    hold
+}
+
+fn owners_simulate(seed: u64, fault: OwnersFault) -> OwnersOutcome {
+    Runtime::with_seed_and_config(seed, Default::default()).block_on(async move {
+        START.with(|s| s.set(Some(madsim::time::Instant::now())));
+        let case = OWNERS_CASES[seed as usize % OWNERS_CASES.len()];
+        let mut rng = Rng::new(seed ^ 0x3046);
+        let mem = Mem::new(seed);
+        let disk = MemoryDisk::default();
+        let mut world = World {
+            mem: mem.clone(),
+            store: Store::open(disk, ID, STORE_BYTES).unwrap(),
+            bucket: BTreeMap::new(),
+            acknowledged: BTreeMap::new(),
+            out: OwnersOutcome::default(),
+        };
+        let a = owners(&mem, "a", "i1", fault);
+
+        // The owner's tenure: acquired at generation 1, then naming its
+        // witness (a stand-in for the acquisition that will pick one).
+        let mut hold = acquire(&a, &mut world).await;
+        assert_eq!(hold.generation, 1);
+        assert_eq!(hold.head.peers, Peers::default());
+        let named = OwnerRecord {
+            recorded: Some(rh::RecordedHead {
+                witness: Some(witness_ref()),
+                ..mem.record().unwrap().recorded.unwrap()
+            }),
+            ..mem.record().unwrap()
+        };
+        hold.version = mem
+            .replace(KEY, named.encode(), &hold.version)
+            .await
+            .unwrap();
+        hold.head.peers.witness = Some(witness_ref());
+        let cell = Mutex::new(Some(hold));
+
+        // Writes: each appended to the witness, acknowledged at its answer;
+        // uploads in order, some of them before the hold ends.
+        let count = 2 + rng.below(8);
+        let uploaded = match case {
+            OwnersCase::ReleaseDrained => count,
+            OwnersCase::ReleaseWithBacklog => rng.below(count),
+            _ => rng.below(count + 1),
+        };
+        for n in 1..=count {
+            sleep(Duration::from_millis(1 + rng.below(5))).await;
+            let reply = match world.store.append(ID, append(n)) {
+                Ok(Answer::Held) => WitnessReply::Held,
+                other => panic!("append {n}: {other:?}"),
+            };
+            let decision = Owner::default().decide(
+                reply,
+                Duration::from_millis(1),
+                true,
+                Backlog {
+                    bytes: 8 * n as usize,
+                    oldest_age: Duration::ZERO,
+                },
+                false,
+            );
+            assert_eq!(decision, Decision::PeerHeld);
+            hold_cell::acknowledge(&cell, || true, None).unwrap();
+            world.acknowledged.insert(n, append(n).bytes);
+        }
+        for n in 1..=uploaded {
+            assert!(world.upload(&append(n)));
+            world.store.landed(ID, ACTOR, 1, position(n)).unwrap();
+        }
+        world.out.acknowledged = world.acknowledged.len();
+        world.out.above_bucket = (count - uploaded) as usize;
+        // Some of the owner's uploads were already sent: they land later,
+        // at any point of what follows.
+        let mut late: Vec<u64> = ((uploaded + 1)..=count)
+            .take(rng.below(count - uploaded + 1) as usize)
+            .collect();
+        late.reverse();
+        let mut land_late = |world: &mut World, rng: &mut Rng| {
+            if rng.chance(50)
+                && let Some(n) = late.pop()
+            {
+                assert!(world.upload(&append(n)));
+            }
+        };
+
+        match case {
+            OwnersCase::TakersStop => {
+                // The owner stops: no release.
+                drop(hold_cell::end(&cell));
+                mem.restarted("a", "i9");
+                land_late(&mut world, &mut rng);
+                // Two takers stop between their acquisition and their
+                // upload, one of them perhaps after its seal.
+                for (node, instance) in [("b", "j1"), ("c", "k1")] {
+                    let t = owners(&mem, node, instance, fault);
+                    let held = acquire(&t, &mut world).await;
+                    let cell = Mutex::new(Some(held));
+                    if rng.chance(50) {
+                        world.resolve(&cell, false);
+                    }
+                    drop(hold_cell::end(&cell));
+                    mem.restarted(node, &format!("{instance}-again"));
+                    world.out.stopped_takers += 1;
+                    land_late(&mut world, &mut rng);
+                }
+                let t = owners(&mem, "d", "l1", fault);
+                let held = acquire(&t, &mut world).await;
+                let cell = Mutex::new(Some(held));
+                if world.resolve(&cell, true) {
+                    world.serve();
+                }
+                let held = hold_cell::end(&cell).unwrap();
+                assert_eq!(t.release(&held).await, Released::Released);
+                world.check_record();
+                assert!(
+                    !mem.record().unwrap().carries() || fault != OwnersFault::None,
+                    "a resolved hold releases neither field"
+                );
+            }
+            OwnersCase::ReleaseWithBacklog | OwnersCase::ReleaseDrained => {
+                if case == OwnersCase::ReleaseDrained {
+                    hold_cell::drained(&cell).unwrap();
+                }
+                let ended = hold_cell::end(&cell).unwrap();
+                land_late(&mut world, &mut rng);
+                // Written later (ADR 0020: no release while invalid).
+                sleep(Duration::from_millis(rng.below(20))).await;
+                assert_eq!(a.release(&ended).await, Released::Released);
+                world.check_record();
+                let released = mem.record().unwrap();
+                assert_eq!(released.holder, None);
+                assert_eq!(released.witness(), None);
+                match case {
+                    OwnersCase::ReleaseDrained => assert!(!released.carries()),
+                    _ => {
+                        let tail = released.tail().expect("a backlog keeps a tail");
+                        assert_eq!((tail.generation, tail.node.as_str()), (1, "w"));
+                        world.out.tails_released += 1;
+                    }
+                }
+                land_late(&mut world, &mut rng);
+                let t = owners(&mem, "b", "j1", fault);
+                let held = acquire(&t, &mut world).await;
+                let cell = Mutex::new(Some(held));
+                if world.resolve(&cell, true) {
+                    world.serve();
+                }
+            }
+            OwnersCase::SameProcess => {
+                // The hold ended unreleased (its upload failed); the same
+                // process acquires its actor again.
+                drop(hold_cell::end(&cell));
+                land_late(&mut world, &mut rng);
+                let held = acquire(&a, &mut world).await;
+                assert_eq!(held.generation, 2);
+                assert_eq!(held.previous, None);
+                let cell = Mutex::new(Some(held));
+                if world.resolve(&cell, true) {
+                    world.serve();
+                }
+            }
+        }
+        world.out
+    })
+}
+
+#[test]
+fn the_real_owners_never_lose_a_pointer_to_acknowledged_writes() {
+    let count = seeds();
+    let mut cases = BTreeSet::new();
+    let (mut acknowledged, mut above, mut resolved, mut stopped, mut tails) = (0, 0, 0, 0, 0);
+    for seed in 0..count {
+        let out = owners_simulate(seed, OwnersFault::None);
+        assert!(out.violation.is_none(), "seed {seed}: {out:?}");
+        assert!(!out.pointer_dropped, "seed {seed}: {out:?}");
+        cases.insert(OWNERS_CASES[seed as usize % OWNERS_CASES.len()]);
+        acknowledged += out.acknowledged;
+        above += out.above_bucket;
+        resolved += out.resolved;
+        stopped += out.stopped_takers;
+        tails += out.tails_released;
+    }
+    assert_eq!(cases.len(), OWNERS_CASES.len());
+    assert!(acknowledged > 0 && above > 0 && resolved > 0 && stopped > 0 && tails > 0);
+    eprintln!(
+        "owners: {count} seeds, {acknowledged} acknowledgements, {above} above the bucket when the hold ended; {resolved} tails resolved, {stopped} takers stopped before their upload, {tails} releases kept a tail"
+    );
+}
+
+#[test]
+fn an_acquisition_that_does_not_copy_the_tail_is_caught() {
+    let expected = "verified hold served without acknowledged tail";
+    let mut first = None;
+    let mut count = 0;
+    for seed in 0..seeds() {
+        let out = owners_simulate(seed, OwnersFault::AcquireDropsTail);
+        if out.violation == Some(expected) {
+            first.get_or_insert(seed);
+            count += 1;
+        }
+    }
+    assert!(count > 0, "AcquireDropsTail was never caught");
+    eprintln!(
+        "AcquireDropsTail: {count}/{} seeds caught, first seed {}: {expected}",
+        seeds(),
+        first.unwrap()
     );
 }

@@ -32,7 +32,7 @@
 use crate::hold_cell::HoldHead;
 use crate::lease::{Bucket, BucketError, Clock, LeaseConfig, Version};
 use crate::local_heads::Requirement;
-use crate::recorded_head::{OWNER_HEADER_V2, RecordedHead};
+use crate::recorded_head::{OWNER_HEADER_V2, OWNER_HEADER_V3, RecordedHead, Tail};
 
 /// The node lease's format header.
 const NODE_HEADER: &str = "wasmkeep-node 3";
@@ -2215,23 +2215,26 @@ pub enum Route {
     Named,
 }
 
-/// An ownership record, in version 1 or 2 ([ADR 0035]).
+/// An ownership record, in version 1, 2 ([ADR 0035]) or 3 ([ADR 0046]).
 ///
 /// [ADR 0035]: ../../../docs/adr/0035-a-recorded-head-on-hand-over.md
+/// [ADR 0046]: ../../../docs/adr/0046-a-write-acknowledged-once-another-node-holds-it.md
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OwnerRecord {
     /// The node id and instance holding it, or nobody.
     pub holder: Option<(String, String)>,
     /// The generation of the last acquisition.
     pub generation: u64,
-    /// The recorded head of a version 2 record; `None`: version 1, which
-    /// carries no head evidence.
+    /// The recorded head of a version 2 or 3 record (with version 3's
+    /// witness and tail); `None`: version 1, which carries no head
+    /// evidence.
     pub recorded: Option<RecordedHead>,
 }
 
 impl OwnerRecord {
     /// The stored form: version 1 without a recorded head (byte for byte
-    /// what earlier releases wrote), version 2 with one.
+    /// what earlier releases wrote), version 2 with one, version 3 only
+    /// with a witness or a tail.
     pub fn encode(&self) -> Vec<u8> {
         let (id, instance) = self
             .holder
@@ -2240,25 +2243,48 @@ impl OwnerRecord {
         match &self.recorded {
             None => format!("{OWNER_HEADER}\n{id} {instance}\n{}\n", self.generation).into_bytes(),
             Some(recorded) => {
-                let mut out = format!("{OWNER_HEADER_V2}\n{id} {instance}\n{}\n", self.generation);
+                let header = if recorded.carries() {
+                    OWNER_HEADER_V3
+                } else {
+                    OWNER_HEADER_V2
+                };
+                let mut out = format!("{header}\n{id} {instance}\n{}\n", self.generation);
                 recorded.encode_lines(&mut out);
                 out.into_bytes()
             }
         }
     }
 
-    /// Parses a stored record of either version; `None` for anything else,
+    /// The witness this record names, if any (version 3).
+    pub fn witness(&self) -> Option<&crate::recorded_head::Witness> {
+        self.recorded.as_ref().and_then(|r| r.witness.as_ref())
+    }
+
+    /// The tail this record carries, if any (version 3).
+    pub fn tail(&self) -> Option<&Tail> {
+        self.recorded.as_ref().and_then(|r| r.tail.as_ref())
+    }
+
+    /// Whether this record carries a witness or a tail (version 3): a
+    /// pointer to acknowledged writes the bucket may lack.
+    pub fn carries(&self) -> bool {
+        self.recorded.as_ref().is_some_and(RecordedHead::carries)
+    }
+
+    /// Parses a stored record of any version; `None` for anything else,
     /// a migration tombstone ([`OwnerObject`]) and unknown versions
     /// included. Version 1 is read as it always was (its trailing lines
-    /// ignored); version 2 must be exactly its canonical form, with a
-    /// valid combination of fields.
+    /// ignored); versions 2 and 3 must be exactly their canonical form,
+    /// with a valid combination of fields (a version 3 record carries a
+    /// witness or a tail, and its witness is not its holder's node).
     pub fn decode(body: &[u8]) -> Option<Self> {
         let text = std::str::from_utf8(body).ok()?;
         let mut lines = text.lines();
         let header = lines.next()?;
-        let v2 = match header {
-            OWNER_HEADER => false,
-            OWNER_HEADER_V2 => true,
+        let (v2, v3) = match header {
+            OWNER_HEADER => (false, false),
+            OWNER_HEADER_V2 => (true, false),
+            OWNER_HEADER_V3 => (true, true),
             _ => return None,
         };
         let (id, instance) = lines.next()?.split_once(' ')?;
@@ -2275,8 +2301,14 @@ impl OwnerRecord {
             return None;
         }
         let generation = crate::recorded_head::number(lines.next()?)?;
-        let recorded = RecordedHead::decode_lines(lines)?;
+        let recorded = RecordedHead::decode_lines(lines, v3)?;
         if !recorded.valid_for(generation, holder.is_some()) {
+            return None;
+        }
+        // The witness is chosen leaving the owner's node out.
+        if let (Some(w), Some((node, _))) = (&recorded.witness, &holder)
+            && w.node.as_str() == node
+        {
             return None;
         }
         let record = Self {
@@ -2312,6 +2344,9 @@ fn checked(record: &OwnerRecord) -> Result<Vec<u8>, AcquireError> {
 /// migration tombstone ([`crate::legacy_layout::TOMBSTONE_HEADER`]), which
 /// is dispatched first and is never an unknown ownership version. Buckets
 /// a 0.8.x `cluster migrate` migrated keep their tombstones for good.
+// A record is decoded once per read and never kept in bulk: its inline
+// node names (version 3) are not worth a box on every reader's match.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OwnerObject {
     /// An ownership record.
@@ -2404,9 +2439,17 @@ pub enum AcquireError {
         node: String,
     },
     /// An idle expiry's acquisition ([`Owners::acquire_unchanged`]): the
-    /// record is not the one the listing showed, or names a holder. Nothing
-    /// written.
+    /// record is not the one the listing showed, names a holder, or
+    /// carries a witness or a tail (acknowledged writes the bucket may
+    /// lack: the actor is not expired before a hold resolves them).
+    /// Nothing written.
     Changed,
+    /// The record carries a witness or a tail (`wasmkeep-owner 3`, ADR
+    /// 0046), and this node may not write that version for the app: its
+    /// gate is closed (the floor, or a live node without the word).
+    /// Refused, nothing written: the record is never rewritten in an
+    /// older version that would drop the pointer (rule 7).
+    WitnessFormat,
 }
 
 /// What a release or a resolution did.
@@ -2433,6 +2476,38 @@ pub enum Released {
 /// [ADR 0020]: ../../../docs/adr/0020-one-lease-per-node.md
 pub const UNRESOLVED_WAIT_MS: u64 = 30_000;
 
+/// The tail an acquisition over `before` writes (ADR 0046, rule 1): the
+/// tail `before` carries, held or released, unchanged; else, over a held
+/// record that names a witness, that witness at `before`'s generation;
+/// else none. A record never drops a tail by being acquired.
+pub fn acquired_tail(before: Option<&OwnerRecord>) -> Option<Tail> {
+    let before = before?;
+    if let Some(tail) = before.tail() {
+        return Some(*tail);
+    }
+    match (&before.holder, before.witness()) {
+        (Some(_), Some(w)) => Some(Tail {
+            node: w.node,
+            store: w.store,
+            generation: before.generation,
+        }),
+        _ => None,
+    }
+}
+
+/// Deliberate faults in [`Owners`], for a simulation's broken variants
+/// only (simulation builds).
+#[cfg(madsim)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OwnersFault {
+    /// The real code.
+    #[default]
+    None,
+    /// An acquisition writes no tail: it neither copies one nor turns a
+    /// held record's witness into one.
+    AcquireDropsTail,
+}
+
 /// Ownership records for one node.
 #[derive(Debug)]
 pub struct Owners<B, C> {
@@ -2446,6 +2521,12 @@ pub struct Owners<B, C> {
     /// The app has enabled the recorded-head format (ADR 0035, section 5):
     /// acquisitions and releases write version 2.
     recorded_head: std::sync::atomic::AtomicBool,
+    /// The gate of `wasmkeep-owner 3` is open for the app (ADR 0046):
+    /// a record that carries a witness or a tail may be written.
+    witness_format: std::sync::atomic::AtomicBool,
+    /// A simulation's deliberate fault.
+    #[cfg(madsim)]
+    fault: OwnersFault,
     /// The newest node lease bodies the process has read.
     reads: std::sync::Arc<NewestReads>,
 }
@@ -2470,8 +2551,19 @@ impl<B: Bucket, C: Clock> Owners<B, C> {
             config,
             unresolved_wait_ms: UNRESOLVED_WAIT_MS,
             recorded_head: std::sync::atomic::AtomicBool::new(false),
+            witness_format: std::sync::atomic::AtomicBool::new(false),
             reads: std::sync::Arc::default(),
+            #[cfg(madsim)]
+            fault: OwnersFault::None,
         }
+    }
+
+    /// A simulation's broken variant (simulation builds only).
+    #[cfg(madsim)]
+    #[must_use]
+    pub fn with_fault(mut self, fault: OwnersFault) -> Self {
+        self.fault = fault;
+        self
     }
 
     /// Judges node leases against `reads`, the process's newest bodies
@@ -2587,6 +2679,34 @@ impl<B: Bucket, C: Clock> Owners<B, C> {
         self.recorded_head.load(std::sync::atomic::Ordering::SeqCst)
     }
 
+    /// Whether this app may write `wasmkeep-owner 3` now, as the gate of
+    /// its row ([`crate::upgrade::gate`]: the app's floor and its live
+    /// nodes' words) was last read. Only ever set by a reader of the
+    /// gate; never inferred from a record seen. Closed, an acquisition of
+    /// a record that carries a witness or a tail is refused
+    /// ([`AcquireError::WitnessFormat`]) and a release that must keep one
+    /// stays pending: neither is written in an older version.
+    pub fn set_witness_format(&self, open: bool) {
+        self.witness_format
+            .store(open, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Whether a record carrying a witness or a tail may be written.
+    pub fn witness_format(&self) -> bool {
+        self.witness_format
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// The tail an acquisition over `before` writes ([`acquired_tail`]),
+    /// or in a simulation's broken variant, none.
+    fn carried_tail(&self, before: Option<&OwnerRecord>) -> Option<Tail> {
+        #[cfg(madsim)]
+        if self.fault == OwnersFault::AcquireDropsTail {
+            return None;
+        }
+        acquired_tail(before)
+    }
+
     /// The record an acquisition at `generation` writes: version 1, or
     /// version 2 with the requirement it carries.
     fn mine(&self, generation: u64, recorded: Option<RecordedHead>) -> OwnerRecord {
@@ -2598,11 +2718,16 @@ impl<B: Bucket, C: Clock> Owners<B, C> {
     }
 
     /// What a record already there lets an acquisition do in this app's
-    /// format: a version 2 record is refused unless the app enabled it;
-    /// any record is read under the enabled format.
+    /// format: a version 2 or 3 record is refused unless the app enabled
+    /// the recorded head, and one that carries a witness or a tail unless
+    /// the gate of version 3 is open (ADR 0046, rule 7); any record is
+    /// read under the enabled format.
     fn format_allows(&self, record: &OwnerRecord) -> Result<(), AcquireError> {
         if record.recorded.is_some() && !self.recorded_head() {
             return Err(AcquireError::FormatMismatch);
+        }
+        if record.carries() && !self.witness_format() {
+            return Err(AcquireError::WitnessFormat);
         }
         Ok(())
     }
@@ -2624,14 +2749,21 @@ impl<B: Bucket, C: Clock> Owners<B, C> {
     }
 
     /// The version 2 fields of an acquisition carrying `inherited`, over
-    /// `before` (its idle origin carried), if the format is enabled.
+    /// `before` (its idle origin carried), if the format is enabled, with
+    /// the tail it must carry (ADR 0046, rule 1). A tail that cannot be
+    /// written (no recorded head, or the gate of version 3 closed)
+    /// refuses the acquisition: it is never dropped (rule 7).
     fn acquiring(
         &self,
         inherited: Option<Requirement>,
         before: Option<&OwnerRecord>,
         idle_origin_ms: Option<u64>,
-    ) -> Option<RecordedHead> {
-        self.recorded_head().then(|| {
+    ) -> Result<Option<RecordedHead>, AcquireError> {
+        let tail = self.carried_tail(before);
+        if tail.is_some() && !(self.recorded_head() && self.witness_format()) {
+            return Err(AcquireError::WitnessFormat);
+        }
+        Ok(self.recorded_head().then(|| {
             // A carried origin, else the one the caller judged (an expiry's
             // listed last-modified time): never a fresh one from a rewrite.
             // Carried only from a released record: a held one may belong to
@@ -2639,11 +2771,41 @@ impl<B: Bucket, C: Clock> Owners<B, C> {
             // release could clear the origin.
             let idle = before
                 .filter(|b| b.holder.is_none())
-                .and_then(|b| b.recorded)
+                .and_then(|b| b.recorded.as_ref())
                 .and_then(|r| r.idle_since_ms)
                 .or(idle_origin_ms);
-            Requirement::stored(inherited, true, idle)
-        })
+            RecordedHead {
+                tail,
+                ..Requirement::stored(inherited, true, idle)
+            }
+        }))
+    }
+
+    /// The hold an acquisition that wrote `attempted` at `generation` gives.
+    fn hold_of(
+        key: &str,
+        version: Version,
+        previous: Option<String>,
+        inherited: Option<Requirement>,
+        attempted: &OwnerRecord,
+    ) -> Hold {
+        Hold {
+            key: key.to_owned(),
+            generation: attempted.generation,
+            version,
+            previous,
+            head: HoldHead {
+                acknowledged: None,
+                inherited,
+                recorded: attempted.recorded.is_some(),
+                idle_since_ms: attempted.recorded.as_ref().and_then(|r| r.idle_since_ms),
+                peers: crate::hold_cell::Peers {
+                    witness: attempted.witness().copied(),
+                    tail: attempted.tail().copied(),
+                    ..Default::default()
+                },
+            },
+        }
     }
 
     /// Acquires the record at `key` at generation + 1 if it names nobody,
@@ -2695,7 +2857,7 @@ impl<B: Bucket, C: Clock> Owners<B, C> {
                 if !lease_valid() {
                     return Err(AcquireError::LeaseInvalid);
                 }
-                attempted = self.mine(first, self.acquiring(inherited, None, None));
+                attempted = self.mine(first, self.acquiring(inherited, None, None)?);
                 let written = self.bucket.create(key, checked(&attempted)?).await;
                 (first, None, written)
             }
@@ -2732,7 +2894,7 @@ impl<B: Bucket, C: Clock> Owners<B, C> {
                 if !lease_valid() {
                     return Err(AcquireError::LeaseInvalid);
                 }
-                attempted = self.mine(generation, self.acquiring(inherited, Some(&record), None));
+                attempted = self.mine(generation, self.acquiring(inherited, Some(&record), None)?);
                 let written = self
                     .bucket
                     .replace(key, checked(&attempted)?, &version)
@@ -2744,18 +2906,8 @@ impl<B: Bucket, C: Clock> Owners<B, C> {
             Ok(version) => version,
             Err(_) => self.read_back(key, &attempted, before).await?,
         };
-        Ok(Hold {
-            key: key.to_owned(),
-            generation,
-            version,
-            previous,
-            head: HoldHead {
-                acknowledged: None,
-                inherited,
-                recorded: attempted.recorded.is_some(),
-                idle_since_ms: attempted.recorded.and_then(|r| r.idle_since_ms),
-            },
-        })
+        debug_assert_eq!(attempted.generation, generation);
+        Ok(Self::hold_of(key, version, previous, inherited, &attempted))
     }
 
     /// Acquires the record at `key` for an idle expiry ([ADR 0028],
@@ -2806,7 +2958,10 @@ impl<B: Bucket, C: Clock> Owners<B, C> {
         };
         let record = OwnerRecord::decode(&body).ok_or(AcquireError::Corrupt)?;
         self.format_allows(&record)?;
-        if record.holder.is_some() || !unchanged(&version) {
+        // A witness or a tail points at acknowledged writes the bucket may
+        // lack: an expiry never takes such an actor; its next hold
+        // resolves them first (ADR 0046, rule 2).
+        if record.holder.is_some() || record.carries() || !unchanged(&version) {
             return Err(AcquireError::Changed);
         }
         let generation = record
@@ -2819,7 +2974,7 @@ impl<B: Bucket, C: Clock> Owners<B, C> {
         }
         let attempted = self.mine(
             generation,
-            self.acquiring(inherited, Some(&record), idle_origin_ms),
+            self.acquiring(inherited, Some(&record), idle_origin_ms)?,
         );
         let written = self
             .bucket
@@ -2832,18 +2987,7 @@ impl<B: Bucket, C: Clock> Owners<B, C> {
                     .await?
             }
         };
-        Ok(Hold {
-            key: key.to_owned(),
-            generation,
-            version,
-            previous: None,
-            head: HoldHead {
-                acknowledged: None,
-                inherited,
-                recorded: attempted.recorded.is_some(),
-                idle_since_ms: attempted.recorded.and_then(|r| r.idle_since_ms),
-            },
-        })
+        Ok(Self::hold_of(key, version, None, inherited, &attempted))
     }
 
     /// After an acquisition's write failed, which may have landed (a reply
@@ -2948,7 +3092,11 @@ impl<B: Bucket, C: Clock> Owners<B, C> {
     }
 
     /// Releases a hold: the record names nobody, generation kept, `If-Match`
-    /// on the hold's version only (never a version read later).
+    /// on the hold's version only (never a version read later). It keeps
+    /// what ADR 0046's rules 3 and 5 say ([`crate::hold_cell::Peers`]): an
+    /// unresolved tail, or a witness with a backlog as a tail at the
+    /// hold's generation. A release that must keep one and cannot be
+    /// written in version 3 stays [`Released::Pending`] (rule 7).
     pub async fn release(&self, hold: &Hold) -> Released {
         self.release_written(hold).await.0
     }
@@ -2958,22 +3106,33 @@ impl<B: Bucket, C: Clock> Owners<B, C> {
     /// what an idle pass (ADR 0042, section 3) remembers, to take the
     /// record later only if it is still that one.
     pub async fn release_written(&self, hold: &Hold) -> (Released, Option<Version>) {
-        let body = OwnerRecord {
+        // ADR 0035, section 1: a hold acquired in version 2 releases with
+        // what it froze (complete if verified, else what it inherited,
+        // stamp unchanged) and its carried idle origin.
+        let mut recorded = hold.head.recorded.then(|| {
+            Requirement::stored(Requirement::frozen(hold), false, hold.head.idle_since_ms)
+        });
+        // ADR 0046, rules 3, 5 and 7: the tail it keeps, in version 3 or
+        // not written at all.
+        let Ok(tail) = hold.head.peers.released_tail(hold.generation) else {
+            return (Released::Pending, None);
+        };
+        if let Some(tail) = tail {
+            match recorded.as_mut() {
+                Some(r) if self.witness_format() => r.tail = Some(tail),
+                _ => return (Released::Pending, None),
+            }
+        }
+        // Never a record no reader could decode (a permanent refusal of
+        // the actor), nor one that decodes to less: kept pending, nothing
+        // written.
+        let Ok(body) = checked(&OwnerRecord {
             holder: None,
             generation: hold.generation,
-            // ADR 0035, section 1: a hold acquired in version 2 releases
-            // with what it froze (complete if verified, else what it
-            // inherited, stamp unchanged) and its carried idle origin.
-            recorded: hold.head.recorded.then(|| {
-                Requirement::stored(Requirement::frozen(hold), false, hold.head.idle_since_ms)
-            }),
-        }
-        .encode();
-        // Never a record no reader could decode (a permanent refusal of
-        // the actor): kept pending, nothing written.
-        if OwnerRecord::decode(&body).is_none() {
+            recorded,
+        }) else {
             return (Released::Pending, None);
-        }
+        };
         match self.bucket.replace(&hold.key, body, &hold.version).await {
             Ok(version) => (Released::Released, Some(version)),
             Err(BucketError::Unavailable(_)) => (Released::Pending, None),
@@ -3121,7 +3280,18 @@ impl<B: Bucket, C: Clock> Owners<B, C> {
                             acknowledged: None,
                             inherited: Requirement::of_record(&r),
                             recorded: true,
-                            idle_since_ms: r.recorded.and_then(|x| x.idle_since_ms),
+                            idle_since_ms: r.recorded.as_ref().and_then(|x| x.idle_since_ms),
+                            // ADR 0046: what its bytes carried is kept, as
+                            // by any hold that says nothing (a tail, or its
+                            // witness as a tail at this generation): a hold
+                            // of this instance at this generation may have
+                            // acknowledged on that witness before it left
+                            // its cell.
+                            peers: crate::hold_cell::Peers {
+                                witness: r.witness().copied(),
+                                tail: r.tail().copied(),
+                                ..Default::default()
+                            },
                         },
                     };
                     self.release(&hold).await
@@ -5983,6 +6153,8 @@ mod tests {
             set_at: 5,
             completeness: Completeness::Complete,
             idle_since_ms: None,
+            witness: None,
+            tail: None,
         };
         let released = OwnerRecord {
             holder: None,
@@ -6502,6 +6674,386 @@ mod tests {
                 Ok(Forgot::Removed)
             );
             assert_eq!(b.get("nodes/a").await, Ok(None));
+        }
+    }
+
+    /// ADR 0046's second amendment, inside `Owners`. Fixtures: node
+    /// `b` is live as instance `i2`, so a record naming `b`/`old` is free
+    /// at once; `w` is a witness's node.
+    mod peers {
+        use super::*;
+        use crate::hold_cell::{self, Peers};
+        use crate::lease::tests::{At, Mem, run};
+        use crate::recorded_head::{StoreId, Witness};
+        use std::cell::Cell;
+        use std::sync::Mutex;
+
+        const STORE: StoreId = StoreId([7; 16]);
+
+        fn witness() -> Witness {
+            Witness {
+                node: crate::recorded_head::NodeName::new("w").unwrap(),
+                store: STORE,
+            }
+        }
+
+        fn tail(generation: u64) -> Tail {
+            Tail {
+                node: crate::recorded_head::NodeName::new("w").unwrap(),
+                store: STORE,
+                generation,
+            }
+        }
+
+        fn record(
+            holder: Option<(&str, &str)>,
+            generation: u64,
+            witness: Option<Witness>,
+            tail: Option<Tail>,
+        ) -> OwnerRecord {
+            OwnerRecord {
+                holder: holder.map(|(n, i)| (n.to_owned(), i.to_owned())),
+                generation,
+                recorded: Some(RecordedHead {
+                    witness,
+                    tail,
+                    ..RecordedHead::UNKNOWN
+                }),
+            }
+        }
+
+        fn read(mem: &Mem) -> OwnerRecord {
+            OwnerRecord::decode(&run(mem.get("owners/x")).unwrap().unwrap().0).unwrap()
+        }
+
+        fn bytes(mem: &Mem) -> Vec<u8> {
+            run(mem.get("owners/x")).unwrap().unwrap().0
+        }
+
+        /// `a`, with the recorded head and the gate of version 3 open,
+        /// beside a live `b` (instance `i2`).
+        fn setup<'a>(mem: &'a Mem, t: &'a Cell<u64>) -> Owners<&'a Mem, At<'a>> {
+            let mut lease = NodeLease::new(mem, At(t), "nodes/b", "i2", cfg());
+            run(lease.start(None)).unwrap();
+            let a = Owners::new(mem, At(t), "a", "i1", "nodes/", cfg());
+            a.set_recorded_head(true);
+            a.set_witness_format(true);
+            a
+        }
+
+        #[test]
+        fn acquiring_turns_a_held_witness_into_a_tail_and_copies_a_tail() {
+            let mem = Mem::default();
+            let t = Cell::new(1_000);
+            let a = setup(&mem, &t);
+            // Rule 1: a held record that names a witness, freed.
+            mem.overwrite(
+                "owners/x",
+                Some(&record(Some(("b", "old")), 4, Some(witness()), None).encode()),
+            );
+            let hold = run(a.acquire("owners/x", || true, async || Ok(1))).unwrap();
+            assert_eq!(hold.generation, 5);
+            assert_eq!(hold.previous.as_deref(), Some("b"));
+            assert_eq!(read(&mem).tail(), Some(&tail(4)));
+            assert_eq!(read(&mem).witness(), None);
+            assert_eq!(hold.head.peers.tail, Some(tail(4)));
+            assert_eq!(hold.head.peers.witness, None);
+            assert!(!hold.head.peers.tail_resolved);
+            // The taker stops before resolving, twice: each acquisition
+            // copies the tail unchanged, generation included.
+            for (holder, generation) in [(("b", "old"), 6), (("a", "i1"), 7)] {
+                let before = read(&mem);
+                mem.overwrite(
+                    "owners/x",
+                    Some(
+                        &OwnerRecord {
+                            holder: Some((holder.0.into(), holder.1.into())),
+                            ..before
+                        }
+                        .encode(),
+                    ),
+                );
+                let hold = run(a.acquire("owners/x", || true, async || Ok(1))).unwrap();
+                assert_eq!(hold.generation, generation);
+                assert_eq!(read(&mem).tail(), Some(&tail(4)));
+                assert_eq!(hold.head.peers.tail, Some(tail(4)));
+            }
+            // A released record that keeps a tail: copied too.
+            mem.overwrite(
+                "owners/x",
+                Some(&record(None, 9, None, Some(tail(9))).encode()),
+            );
+            let hold = run(a.acquire("owners/x", || true, async || Ok(1))).unwrap();
+            assert_eq!(read(&mem).tail(), Some(&tail(9)));
+            assert_eq!(hold.head.peers.tail, Some(tail(9)));
+        }
+
+        /// Rule 5's last sentence: this very process acquiring a record
+        /// that names it and a witness follows rule 1.
+        #[test]
+        fn the_same_process_acquiring_again_follows_rule_1() {
+            let mem = Mem::default();
+            let t = Cell::new(1_000);
+            let a = setup(&mem, &t);
+            mem.overwrite(
+                "owners/x",
+                Some(&record(Some(("a", "i1")), 4, Some(witness()), None).encode()),
+            );
+            let hold = run(a.acquire("owners/x", || true, async || Ok(1))).unwrap();
+            assert_eq!(hold.previous, None);
+            assert_eq!(read(&mem).tail(), Some(&tail(4)));
+        }
+
+        /// Rule 7: a record that must carry a pointer is written in
+        /// version 3 or not at all.
+        #[test]
+        fn a_pointer_is_never_dropped_by_a_closed_gate() {
+            for held in [false, true] {
+                let mem = Mem::default();
+                let t = Cell::new(1_000);
+                let a = setup(&mem, &t);
+                let r = if held {
+                    record(Some(("b", "old")), 4, Some(witness()), None)
+                } else {
+                    record(None, 4, None, Some(tail(3)))
+                };
+                mem.overwrite("owners/x", Some(&r.encode()));
+                a.set_witness_format(false);
+                assert_eq!(
+                    run(a.acquire("owners/x", || true, async || Ok(1))),
+                    Err(AcquireError::WitnessFormat)
+                );
+                a.set_recorded_head(false);
+                assert_eq!(
+                    run(a.acquire("owners/x", || true, async || Ok(1))),
+                    Err(AcquireError::FormatMismatch)
+                );
+                assert_eq!(bytes(&mem), r.encode(), "nothing written");
+            }
+        }
+
+        /// An idle expiry never takes a record that points at a witness.
+        #[test]
+        fn an_expiry_never_takes_a_record_with_a_pointer() {
+            let mem = Mem::default();
+            let t = Cell::new(1_000);
+            let a = setup(&mem, &t);
+            let r = record(None, 4, None, Some(tail(4)));
+            mem.overwrite("owners/x", Some(&r.encode()));
+            let (_, version) = run((&mem).get("owners/x")).unwrap().unwrap();
+            assert_eq!(
+                run(a.acquire_unchanged("owners/x", |v| v == &version, || true)),
+                Err(AcquireError::Changed)
+            );
+            assert_eq!(bytes(&mem), r.encode());
+        }
+
+        /// Rules 3 and 5 on release.
+        #[test]
+        fn a_release_keeps_a_pointer_until_the_hold_says_otherwise() {
+            let mem = Mem::default();
+            let t = Cell::new(1_000);
+            let a = setup(&mem, &t);
+            // A tail, unresolved: kept.
+            mem.overwrite(
+                "owners/x",
+                Some(&record(None, 4, None, Some(tail(3))).encode()),
+            );
+            let hold = run(a.acquire("owners/x", || true, async || Ok(1))).unwrap();
+            assert_eq!(run(a.release(&hold)), Released::Released);
+            assert_eq!(read(&mem).tail(), Some(&tail(3)));
+            assert_eq!(read(&mem).holder, None);
+            // Resolved: dropped, and the record is version 2 again.
+            let hold = run(a.acquire("owners/x", || true, async || Ok(1))).unwrap();
+            let cell = Mutex::new(Some(hold));
+            hold_cell::resolved(&cell, || true).unwrap();
+            let hold = hold_cell::end(&cell).unwrap();
+            assert_eq!(run(a.release(&hold)), Released::Released);
+            assert!(bytes(&mem).starts_with(b"wasmkeep-owner 2\n"));
+            assert!(!read(&mem).carries());
+            // Resolution refused on an invalid lease: kept.
+            mem.overwrite(
+                "owners/x",
+                Some(&record(None, 9, None, Some(tail(8))).encode()),
+            );
+            let hold = run(a.acquire("owners/x", || true, async || Ok(1))).unwrap();
+            let cell = Mutex::new(Some(hold));
+            assert_eq!(hold_cell::resolved(&cell, || false), Err(hold_cell::Late));
+            let hold = hold_cell::end(&cell).unwrap();
+            assert_eq!(run(a.release(&hold)), Released::Released);
+            assert_eq!(read(&mem).tail(), Some(&tail(8)));
+
+            // A tenure with a witness (named here by hand: nothing picks
+            // one yet), its backlog
+            // not drained: the release turns it into a tail at its own
+            // generation; drained, neither field.
+            for drained in [false, true] {
+                let mem = Mem::default();
+                let t = Cell::new(1_000);
+                let a = setup(&mem, &t);
+                mem.overwrite(
+                    "owners/x",
+                    Some(&record(Some(("a", "i1")), 6, Some(witness()), None).encode()),
+                );
+                let (_, version) = run((&mem).get("owners/x")).unwrap().unwrap();
+                let hold = Hold {
+                    key: "owners/x".into(),
+                    generation: 6,
+                    version,
+                    previous: None,
+                    head: HoldHead {
+                        recorded: true,
+                        peers: Peers {
+                            witness: Some(witness()),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                };
+                let cell = Mutex::new(Some(hold));
+                if drained {
+                    hold_cell::drained(&cell).unwrap();
+                }
+                let hold = hold_cell::end(&cell).unwrap();
+                // The gate closed meanwhile: not written in version 2.
+                if !drained {
+                    a.set_witness_format(false);
+                    assert_eq!(run(a.release(&hold)), Released::Pending);
+                    assert_eq!(read(&mem).holder.map(|h| h.0).as_deref(), Some("a"));
+                    a.set_witness_format(true);
+                }
+                assert_eq!(run(a.release(&hold)), Released::Released);
+                let after = read(&mem);
+                assert_eq!(after.holder, None);
+                assert_eq!(after.witness(), None);
+                assert_eq!(after.tail().copied(), (!drained).then(|| tail(6)));
+            }
+        }
+
+        /// A hold that would keep both a tail and a witness (which rule 4
+        /// forbids) writes nothing.
+        #[test]
+        fn a_release_that_would_need_a_list_is_never_written() {
+            let peers = Peers {
+                witness: Some(witness()),
+                tail: Some(tail(3)),
+                ..Default::default()
+            };
+            assert_eq!(peers.released_tail(5), Err(hold_cell::BothKept));
+            let resolved = Peers {
+                tail_resolved: true,
+                ..peers
+            };
+            assert_eq!(resolved.released_tail(5), Ok(Some(tail(5))));
+            let drained = Peers {
+                drained: true,
+                ..peers
+            };
+            assert_eq!(drained.released_tail(5), Ok(Some(tail(3))));
+            assert_eq!(Peers::default().released_tail(5), Ok(None));
+        }
+
+        /// The resolver of an unresolved acquire whose write landed keeps
+        /// the tail its bytes carried.
+        #[test]
+        fn a_resolution_keeps_the_tail_of_the_landed_attempt() {
+            let mem = Mem::default();
+            let t = Cell::new(1_000);
+            let a = setup(&mem, &t);
+            mem.overwrite(
+                "owners/x",
+                Some(&record(Some(("a", "i1")), 5, None, Some(tail(4))).encode()),
+            );
+            assert_eq!(
+                run(a.resolve("owners/x", 5, None, false)),
+                Released::Released
+            );
+            let after = read(&mem);
+            assert_eq!(after.holder, None);
+            assert_eq!(after.tail(), Some(&tail(4)));
+            // Its witness is kept as a tail at its generation: a hold at
+            // that generation may have acknowledged on it.
+            mem.overwrite(
+                "owners/x",
+                Some(&record(Some(("a", "i1")), 7, Some(witness()), None).encode()),
+            );
+            assert_eq!(
+                run(a.resolve("owners/x", 7, None, false)),
+                Released::Released
+            );
+            assert_eq!(read(&mem).tail(), Some(&tail(7)));
+            assert_eq!(read(&mem).witness(), None);
+            // The gate closed: nothing written.
+            mem.overwrite(
+                "owners/x",
+                Some(&record(Some(("a", "i1")), 9, None, Some(tail(4))).encode()),
+            );
+            a.set_witness_format(false);
+            assert_eq!(
+                run(a.resolve("owners/x", 9, None, false)),
+                Released::Pending
+            );
+            assert_eq!(read(&mem).generation, 9);
+            assert!(read(&mem).holder.is_some());
+        }
+
+        /// Opening the gate changes no byte where no pointer is involved:
+        /// version 1 and version 2 records are written exactly as before.
+        #[test]
+        fn records_without_a_pointer_keep_their_bytes() {
+            for (head, witness_format) in
+                [(false, false), (false, true), (true, false), (true, true)]
+            {
+                let mem = Mem::default();
+                let t = Cell::new(1_000);
+                let a = setup(&mem, &t);
+                a.set_recorded_head(head);
+                a.set_witness_format(witness_format);
+                let hold = run(a.acquire("owners/x", || true, async || Ok(3))).unwrap();
+                let acquired: &[u8] = if head {
+                    b"wasmkeep-owner 2\na i1\n3\nunknown\nset-at 0\nlower-bound\nidle-since -\n"
+                } else {
+                    b"wasmkeep-owner 1\na i1\n3\n"
+                };
+                assert_eq!(bytes(&mem), acquired);
+                assert_eq!(run(a.release(&hold)), Released::Released);
+                let released: &[u8] = if head {
+                    b"wasmkeep-owner 2\n- -\n3\nunknown\nset-at 0\nlower-bound\nidle-since -\n"
+                } else {
+                    b"wasmkeep-owner 1\n- -\n3\n"
+                };
+                assert_eq!(bytes(&mem), released);
+                // And over a version 1 or 2 record named by a stopped node.
+                mem.overwrite(
+                    "owners/x",
+                    Some(if head {
+                        b"wasmkeep-owner 2\nb old\n3\nunknown\nset-at 0\nlower-bound\nidle-since -\n"
+                    } else {
+                        b"wasmkeep-owner 1\nb old\n3\n"
+                    }),
+                );
+                let hold = run(a.acquire("owners/x", || true, async || Ok(1))).unwrap();
+                let taken: &[u8] = if head {
+                    b"wasmkeep-owner 2\na i1\n4\nunknown\nset-at 0\nlower-bound\nidle-since -\n"
+                } else {
+                    b"wasmkeep-owner 1\na i1\n4\n"
+                };
+                assert_eq!(bytes(&mem), taken);
+                assert_eq!(hold.head.peers, Peers::default());
+            }
+        }
+
+        #[test]
+        fn the_acquired_tail_follows_rule_1() {
+            assert_eq!(acquired_tail(None), None);
+            let held_witness = record(Some(("b", "i")), 4, Some(witness()), None);
+            assert_eq!(acquired_tail(Some(&held_witness)), Some(tail(4)));
+            let held_tail = record(Some(("b", "i")), 4, None, Some(tail(2)));
+            assert_eq!(acquired_tail(Some(&held_tail)), Some(tail(2)));
+            let released_tail = record(None, 4, None, Some(tail(4)));
+            assert_eq!(acquired_tail(Some(&released_tail)), Some(tail(4)));
+            let plain = record(Some(("b", "i")), 4, None, None);
+            assert_eq!(acquired_tail(Some(&plain)), None);
         }
     }
 }

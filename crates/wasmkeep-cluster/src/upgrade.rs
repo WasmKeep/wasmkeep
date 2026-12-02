@@ -340,6 +340,16 @@ pub const FORMATS: &[Format] = &[
         Rule::Gate(&["recorded-head"]),
         "a_later_header_is_never_read_as_a_known_one",
     ),
+    // Version 2 plus a witness or a tail (ADR 0046): written only for a
+    // record that carries one, so it needs the app's recorded head too.
+    // Its gate decides whether a tenure may name a new witness; a record
+    // that must carry one is written in it or not at all.
+    row(
+        "wasmkeep-owner 3",
+        m(0, 12),
+        Rule::Gate(&["witness", "recorded-head"]),
+        "a_later_header_is_never_read_as_a_known_one",
+    ),
     row(
         "wasmkeep-recorded-head 1",
         m(0, 5),

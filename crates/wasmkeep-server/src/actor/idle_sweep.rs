@@ -230,7 +230,10 @@ async fn judge(
     let Some(record) = OwnerRecord::decode(&body) else {
         return Ok(Judged::Remember("failed", meta.e_tag));
     };
-    if record.holder.is_some() {
+    // A witness or a tail (ADR 0046) points at acknowledged writes the
+    // bucket may lack: the history is not judged before a hold resolves
+    // them. Counted with the held records, which the same next hold ends.
+    if record.holder.is_some() || record.carries() {
         return Ok(Judged::Remember("held", meta.e_tag));
     }
     if released_ms.saturating_add(age) >= now {
@@ -495,6 +498,42 @@ pub(crate) mod tests {
         sweep.remember(key.clone(), Some("old".into()));
         sweep.round(&service.inner, &cluster, now).await;
         assert_eq!(cluster.idle_passes.len(), 1);
+    }
+
+    /// A released record that keeps a tail (version 3, ADR 0046) points at
+    /// acknowledged writes the bucket may lack: never queued, whatever its
+    /// history's age.
+    #[tokio::test]
+    async fn a_record_with_a_tail_is_never_queued() {
+        use wasmkeep_cluster::recorded_head::{NodeName, RecordedHead, StoreId, Tail};
+        let (_dir, _service, cluster) = fixture();
+        let key = released(&cluster, "tail").await;
+        let address = ActorAddress::new("default", "t", "tail").unwrap();
+        let now = now_ms() + 3_600_000;
+        let with_tail = OwnerRecord {
+            holder: None,
+            generation: 1,
+            recorded: Some(RecordedHead {
+                tail: Some(Tail {
+                    node: NodeName::new("w").unwrap(),
+                    store: StoreId([3; 16]),
+                    generation: 1,
+                }),
+                ..RecordedHead::UNKNOWN
+            }),
+        };
+        let location = Path::from(format!("{}{key}", cluster.state_root().prefix()));
+        cluster
+            .store
+            .put(&location, with_tail.encode().into())
+            .await
+            .unwrap();
+        assert!(matches!(
+            judge(&cluster, &location, &key, &address, now, 0, 0)
+                .await
+                .unwrap(),
+            Judged::Remember("held", _)
+        ));
     }
 
     #[tokio::test]
