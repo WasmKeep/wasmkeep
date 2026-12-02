@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # The mixed-version check (a gate before tagging a release, docs/releasing.md):
 # three nodes on this machine, against moto as the tutorials and the S3
-# suites run it, start on a published release (OLD_VERSION, v0.10.1 by
+# suites run it, start on a published release (OLD_VERSION, v0.11.0 by
 # default), then move one node at a time to the binary built from this
 # checkout (drain, stop, swap, start, wait for ready and `cluster status`).
 # After each step it checks, through every node: the durable counter keeps
@@ -52,9 +52,11 @@
 #   they report, and so from an old side of 0.10 or later only): before
 #   the first node is upgraded, the new CLI's `cluster
 #   upgrade status` names the app whose markers are not cleaned and exits
-#   with 1, and with 0 after `cluster markers clean`; at the end, node d
-#   of the new side refuses an uncleaned app (an app that ran on the old
-#   release, with a restore's marker left), naming the cleanup and
+#   with 1, and with 0 after `cluster markers clean` (from an old side of
+#   0.11, whose apps are born cleaned, it exits with 0 at once); at the
+#   end, node d of the new side refuses an uncleaned app (an app that ran
+#   on the old release, with a restore's marker left and, from 0.11, its
+#   generation floor removed), naming the cleanup and
 #   cleaning nothing, then serves it after the cleanup, the marker's actor
 #   above its number;
 # - CLI skew: the old CLI against the finalized cluster (`deploy`,
@@ -103,7 +105,7 @@
 # or more than one minor version below the new side).
 #
 # Usage: scripts/mixed-version.sh [OLD_VERSION]
-#   OLD_VERSION (argument or variable, default v0.10.1): the release the
+#   OLD_VERSION (argument or variable, default v0.11.0): the release the
 #   nodes start on. A version without a SHA-256 pinned below is refused
 #   unless OLD_SHA256 gives the hash of its Linux x86_64 archive (from the
 #   release's SHA256SUMS).
@@ -111,9 +113,10 @@
 #   to report, X.Y.Z (the test-only override above). Unset: this
 #   checkout's own version.
 #   MIXED_VERSION_OLDER_VERSION (v0.8.0 when OLD_VERSION is v0.8.1, v0.8.1
-#   when it is v0.9.x, else none): an older release, started once after
-#   the deploy of manifest 8 (next-minor mode): it must stop on the
-#   manifest. It needs a pinned SHA-256.
+#   when it is v0.9.x, v0.10.1 when it is v0.11.x, else none): an older
+#   release, started once after the finalize (next-minor mode): it must
+#   stop on manifest 8 while that is the gated format, else on the floor.
+#   It needs a pinned SHA-256.
 #   MIXED_VERSION_PORT_BASE (default 18100): client ports BASE+1..4,
 #   cluster ports BASE+11..14, metrics BASE+21..24 (the fourth: node d,
 #   of the side app), moto BASE+50, BASE+60 for the env file probe and
@@ -134,8 +137,9 @@ declare -A PINNED_SHA256=(
   [v0.9.2]=8305eae39a82ab08c5f17a5b237c7664d593ce78df2e618bdb4697a968b9e00d
   [v0.10.0]=d19fb2edb5209ddcbe4ff9cd06e3b1c98c884601e5b7ce9b8c121fc90bc1ef34
   [v0.10.1]=3318e487bb698616d621aad8ac6a906a36d2012b8eaaa6aa56067c93a005e7ce
+  [v0.11.0]=cdbd9c745696db0461622bf5938d967845d755f7cc259d529be8588eed53d0a8
 )
-OLD_VERSION=${1:-${OLD_VERSION:-v0.10.1}}
+OLD_VERSION=${1:-${OLD_VERSION:-v0.11.0}}
 [[ $OLD_VERSION =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "OLD_VERSION '$OLD_VERSION' is not vX.Y.Z" >&2; exit 2; }
 old_short=${OLD_VERSION#v}
 OLD_ASSET=wasmkeep-$old_short-x86_64-unknown-linux-gnu.tar.gz
@@ -291,12 +295,14 @@ minor_ge "$old_minor" 0.10 || {
     "v0.10.x" >&2; exit 2; }
 # A release older than the old one, for the returning node: 0.8.0 (it
 # reads no floor) beside v0.8.1, 0.8.1 (two minor versions below the new
-# side) beside v0.9.x. Each stops on the manifest it cannot read once
-# manifest 8 is current.
+# side) beside v0.9.x: each stops on the manifest it cannot read once
+# manifest 8 is current. Beside v0.11.x, 0.10.1 (two minor versions below
+# the new side), which reads manifest 8: it stops on the floor.
 older_bin=""; older_short=""
 case $OLD_VERSION in
   v0.8.1) older_default=v0.8.0 ;;
   v0.9.*) older_default=v0.8.1 ;;
+  v0.11.*) older_default=v0.10.1 ;;
   *) older_default="" ;;
 esac
 OLDER_VERSION=${MIXED_VERSION_OLDER_VERSION-$older_default}
@@ -1499,19 +1505,28 @@ if [ $markers_required = 1 ]; then
   # The check before the upgrade (ADR 0045, section 6, as built): the new
   # CLI's `cluster upgrade status` names the app whose markers are not
   # cleaned and exits with 1; after `cluster markers clean`, with every
-  # node on $old_short, it exits with 0.
+  # node on $old_short, it exits with 0. An app born on 0.11 or later has
+  # `markers none` from its first node: cleaned, and the status exits
+  # with 0 before any cleanup.
   begin markers-before-upgrade
-  run_cli markers-status-before new cluster upgrade status --bucket "$BUCKET" --json
-  st=$(jq -r --arg a "$APP" '.markers[] | select(.app == $a) | .state' "$run/markers-status-before.txt" 2>/dev/null)
-  if [ "$RC" = 1 ] && [ "$st" = "not cleaned" ]; then pass "new CLI cluster upgrade status before the upgrade: $APP not cleaned, exit 1"
-  else fail "new CLI cluster upgrade status before the upgrade: exit $RC, $APP '$st' (want not cleaned, exit 1): $OUT"; fi
-  run_cli markers-clean-before new cluster markers clean --bucket "$BUCKET" --app "$APP" --yes
-  [ "$RC" = 0 ] && pass "new CLI cluster markers clean on a cluster of $(versions): $OUT" \
-    || fail "new CLI cluster markers clean on a cluster of $(versions): exit $RC: $OUT"
-  run_cli markers-status-after new cluster upgrade status --bucket "$BUCKET" --json
-  st=$(jq -r --arg a "$APP" '.markers[] | select(.app == $a) | .state' "$run/markers-status-after.txt" 2>/dev/null)
-  if [ "$RC" = 0 ] && [ "$st" = cleaned ]; then pass "new CLI cluster upgrade status after the cleanup: $APP cleaned, exit 0"
-  else fail "new CLI cluster upgrade status after the cleanup: exit $RC, $APP '$st' (want cleaned, exit 0): $OUT"; fi
+  if minor_ge "$old_minor" 0.11; then
+    run_cli markers-status-before new cluster upgrade status --bucket "$BUCKET" --json
+    st=$(jq -r --arg a "$APP" '.markers[] | select(.app == $a) | .state' "$run/markers-status-before.txt" 2>/dev/null)
+    if [ "$RC" = 0 ] && [ "$st" = cleaned ]; then pass "new CLI cluster upgrade status before the upgrade: $APP, born on $old_short, cleaned, exit 0"
+    else fail "new CLI cluster upgrade status before the upgrade: exit $RC, $APP '$st' (want cleaned, exit 0): $OUT"; fi
+  else
+    run_cli markers-status-before new cluster upgrade status --bucket "$BUCKET" --json
+    st=$(jq -r --arg a "$APP" '.markers[] | select(.app == $a) | .state' "$run/markers-status-before.txt" 2>/dev/null)
+    if [ "$RC" = 1 ] && [ "$st" = "not cleaned" ]; then pass "new CLI cluster upgrade status before the upgrade: $APP not cleaned, exit 1"
+    else fail "new CLI cluster upgrade status before the upgrade: exit $RC, $APP '$st' (want not cleaned, exit 1): $OUT"; fi
+    run_cli markers-clean-before new cluster markers clean --bucket "$BUCKET" --app "$APP" --yes
+    [ "$RC" = 0 ] && pass "new CLI cluster markers clean on a cluster of $(versions): $OUT" \
+      || fail "new CLI cluster markers clean on a cluster of $(versions): exit $RC: $OUT"
+    run_cli markers-status-after new cluster upgrade status --bucket "$BUCKET" --json
+    st=$(jq -r --arg a "$APP" '.markers[] | select(.app == $a) | .state' "$run/markers-status-after.txt" 2>/dev/null)
+    if [ "$RC" = 0 ] && [ "$st" = cleaned ]; then pass "new CLI cluster upgrade status after the cleanup: $APP cleaned, exit 0"
+    else fail "new CLI cluster upgrade status after the cleanup: exit $RC, $APP '$st' (want cleaned, exit 0): $OUT"; fi
+  fi
 fi
 begin upgrade-a; swap a "$new_bin" || exit 1
 
@@ -1923,10 +1938,13 @@ if [ $gated = 1 ]; then
     retries
   fi
   # ADR 0043, section 8, 4, second half: a release that reads no floor
-  # (0.8.0), or two minor versions below the new side (0.8.1).
+  # (0.8.0), or two minor versions below the new side (0.8.1, 0.10.1).
+  # It stops on manifest 8 while that is the gated format (0.8.x), else
+  # on the floor.
   if [ -n "$older_bin" ]; then
     begin "returning-$older_short-format"
-    old_node_returns "after the gated deploy" manifest "$older_bin"
+    if [ $gate_manifest = 1 ]; then older_reason=manifest; else older_reason=floor; fi
+    old_node_returns "after the gated deploy" "$older_reason" "$older_bin"
     check_all
     retries
   else
@@ -2153,8 +2171,11 @@ if [ $markers_required = 1 ]; then
   # `wasmkeep cluster markers clean`, writes no live lease and cleans
   # nothing. The app ran on $old_short (an actor created there), and a
   # restore's marker, the only carrier of its actor's generation, is
-  # left in it. After the cleanup d serves it, and that actor starts
-  # above the removed marker's number.
+  # left in it. From an old side of 0.11 the app got `markers none` at
+  # its first node, so its generation floor is removed by hand: the app
+  # as a dormant one last served before its markers were cleaned. After
+  # the cleanup d serves it, and that actor starts above the removed
+  # marker's number.
   phase=markers
   begin markers-refused
   SIDE_APP=mv/marks
@@ -2168,6 +2189,7 @@ if [ $markers_required = 1 ]; then
   stop_node d
   s3 "state/$SIDE_APP/leases/t/gone" -X PUT --data-binary $'wasmkeep-lease 2\n41\n' >/dev/null \
     || fail "writing a restore's marker for $SIDE_APP's t/gone to moto failed"
+  if minor_ge "$old_minor" 0.11; then del_obj "state/$SIDE_APP/generation-floor"; fi
   run_cli marks-status new cluster upgrade status --bucket "$BUCKET" --app "$SIDE_APP" --json
   st=$(jq -r '.markers[0].state' "$run/marks-status.txt" 2>/dev/null)
   if [ "$RC" = 1 ] && [ "$st" = "not cleaned" ]; then pass "new CLI cluster upgrade status names $SIDE_APP not cleaned (exit 1)"
