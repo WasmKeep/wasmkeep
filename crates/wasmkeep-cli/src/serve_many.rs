@@ -95,8 +95,13 @@ pub(crate) fn serve_many(file: &NodeFile, base: &ServeArgs) -> anyhow::Result<()
             "descriptor admission estimate reduced requested limits; raise LimitNOFILE to admit more"
         );
     }
-    let socket_budget =
-        wasmkeep_server::SocketBudget::new(requested_sockets, effective.socket_sessions);
+    let socket_budget = wasmkeep_server::SocketBudget::with_queued_bytes(
+        requested_sockets,
+        effective.socket_sessions,
+        file.limits
+            .max_queued_bytes_per_node
+            .unwrap_or(wasmkeep_server::DEFAULT_QUEUED_BYTES),
+    );
     let cache = ComponentCache::new(runtime.clone(), &base.cache_dir)?;
     let rt = wasmkeep_cli::serving_runtime()?;
     let _entered = rt.enter();

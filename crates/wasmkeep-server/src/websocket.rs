@@ -4,7 +4,7 @@
 //! hibernating: each incoming message is delivered as an event that wakes it.
 
 use std::collections::{BTreeSet, HashMap};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -13,6 +13,8 @@ use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::protocol::{CloseFrame, WebSocketConfig};
 use wasmkeep_runtime::ActorAddress;
+
+use crate::socket_limits::{ByteBudget, QueuedBytes};
 
 /// Messages queued per connection before `send` reports backpressure.
 const SEND_QUEUE: usize = 256;
@@ -52,14 +54,14 @@ pub(crate) struct OutgoingQueue {
     data: mpsc::Receiver<Outgoing>,
     close: oneshot::Receiver<(u16, String)>,
     close_done: bool,
-    queued: Arc<AtomicUsize>,
+    queued: Arc<QueuedBytes>,
 }
 
 impl OutgoingQueue {
     fn discard(&mut self) {
         self.data.close();
         while let Ok(Outgoing::Message(msg)) = self.data.try_recv() {
-            self.queued.fetch_sub(queued_size(&msg), Ordering::AcqRel);
+            self.queued.release(queued_size(&msg));
         }
     }
 
@@ -109,11 +111,11 @@ impl Drop for OutgoingQueue {
 }
 
 /// Releases an in-flight frame's bytes even if the writer is aborted.
-pub(crate) struct WritingBytes(pub(crate) Arc<AtomicUsize>, pub(crate) usize);
+pub(crate) struct WritingBytes(pub(crate) Arc<QueuedBytes>, pub(crate) usize);
 
 impl Drop for WritingBytes {
     fn drop(&mut self) {
-        self.0.fetch_sub(self.1, Ordering::AcqRel);
+        self.0.release(self.1);
     }
 }
 
@@ -140,8 +142,9 @@ struct Conn {
     // retained until run_socket finishes delivering the guest close event.
     tx: Option<mpsc::Sender<Outgoing>>,
     close: Option<oneshot::Sender<(u16, String)>>,
-    /// Bytes queued and not yet written.
-    queued: Arc<AtomicUsize>,
+    /// Bytes queued and not yet written, charged to the socket, its app
+    /// and its process.
+    queued: Arc<QueuedBytes>,
     /// `on-websocket-open` accepted it: until then it is invisible to the
     /// actor's other events (no broadcast reaches a socket it may refuse).
     accepted: bool,
@@ -195,6 +198,9 @@ pub(crate) struct Sockets {
     pub(crate) limits: crate::SocketLimits,
     pub(crate) budget: Arc<crate::SocketBudget>,
     app_budget: Arc<crate::SocketBudget>,
+    /// The bytes this app's sockets may hold queued toward their clients
+    /// (beneath the process's, in [`Self::budget`]).
+    app_queued: Arc<ByteBudget>,
     registry: Mutex<Registry>,
     /// Told the actor whose last slot was freed ([`Self::on_vacated`]).
     vacated: std::sync::OnceLock<mpsc::UnboundedSender<ActorAddress>>,
@@ -204,7 +210,7 @@ pub(crate) struct Sockets {
 pub(crate) struct Opened {
     pub(crate) id: u64,
     pub(crate) outgoing: OutgoingQueue,
-    pub(crate) queued: Arc<AtomicUsize>,
+    pub(crate) queued: Arc<QueuedBytes>,
     /// Notified once the server closes it ([`Self::close_all`] and the like).
     pub(crate) closing: Arc<tokio::sync::Notify>,
 }
@@ -220,11 +226,13 @@ impl Default for Sockets {
 
 impl Sockets {
     pub(crate) fn new(limits: crate::SocketLimits, budget: Arc<crate::SocketBudget>) -> Self {
+        let app_queued = Arc::new(ByteBudget::new(limits.queued_bytes_in(&budget)));
         Self {
             next_id: AtomicU64::new(0),
             limits,
             budget,
             app_budget: crate::SocketBudget::new(limits.per_app, limits.per_app),
+            app_queued,
             registry: Mutex::default(),
             vacated: std::sync::OnceLock::new(),
         }
@@ -250,6 +258,12 @@ impl Sockets {
             n(self.budget.effective()),
             n(self.budget.in_use()),
         )
+    }
+
+    /// This app's queued-byte ceiling and what its sockets hold now.
+    #[cfg(test)]
+    pub(crate) fn app_queued(&self) -> &ByteBudget {
+        &self.app_queued
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Registry> {
@@ -286,7 +300,11 @@ impl Sockets {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
         let (tx, data) = mpsc::channel(SEND_QUEUE);
         let (close_tx, close) = oneshot::channel();
-        let queued = Arc::new(AtomicUsize::new(0));
+        let queued = Arc::new(QueuedBytes::new(
+            MAX_QUEUED_BYTES,
+            Arc::clone(&self.app_queued),
+            Arc::clone(&self.budget),
+        ));
         let closing = Arc::new(tokio::sync::Notify::new());
         registry
             .by_owner
@@ -395,13 +413,16 @@ impl Sockets {
             .ok_or(SendError::UnknownConnection)?;
         let tx = conn.tx.as_ref().ok_or(SendError::UnknownConnection)?;
         let size = queued_size(&msg);
-        let before = conn.queued.fetch_add(size, Ordering::AcqRel);
-        if before.saturating_add(size) > MAX_QUEUED_BYTES {
-            conn.queued.fetch_sub(size, Ordering::AcqRel);
+        // Past the socket's cap, its app's or its process's ceiling, the
+        // actor sees backpressure, as for a slow client: a slow reader
+        // cannot make the host hold memory without bound (the room's edge
+        // then sends `behind` and closes, ADR 0040).
+        if let Err(over) = conn.queued.charge(size) {
+            crate::metrics::socket_queue_refused(over);
             return Err(SendError::Backpressure);
         }
         tx.try_send(Outgoing::Message(msg)).map_err(|e| {
-            conn.queued.fetch_sub(size, Ordering::AcqRel);
+            conn.queued.release(size);
             match e {
                 mpsc::error::TrySendError::Full(_) => SendError::Backpressure,
                 mpsc::error::TrySendError::Closed(_) => SendError::UnknownConnection,
@@ -577,6 +598,7 @@ mod tests {
             crate::SocketLimits {
                 per_actor: 0,
                 per_app: 1,
+                queued_bytes_per_app: None,
             },
             Arc::clone(&shared),
         );
@@ -584,6 +606,7 @@ mod tests {
             crate::SocketLimits {
                 per_actor: 1,
                 per_app: 2,
+                queued_bytes_per_app: None,
             },
             Arc::clone(&shared),
         );
@@ -705,7 +728,7 @@ mod tests {
         assert!(matches!(conn.outgoing.recv().await,
             Some(Outgoing::Close(4802, reason)) if reason == "slow"));
         assert!(conn.outgoing.recv().await.is_none());
-        assert_eq!(conn.queued.load(Ordering::Acquire), 0);
+        assert_eq!(conn.queued.load(), 0);
         sockets.remove(conn.id);
         assert_eq!(sockets.len(), 0);
     }
@@ -728,9 +751,9 @@ mod tests {
         };
         let writing = WritingBytes(Arc::clone(&conn.queued), queued_size(&msg));
         drop(conn.outgoing);
-        assert_eq!(conn.queued.load(Ordering::Acquire), 4);
+        assert_eq!(conn.queued.load(), 4);
         drop(writing);
-        assert_eq!(conn.queued.load(Ordering::Acquire), 0);
+        assert_eq!(conn.queued.load(), 0);
     }
 
     #[test]
@@ -756,7 +779,7 @@ mod tests {
         ));
         // The writer took and wrote one: room again.
         assert!(matches!(conn.outgoing.try_recv(), Ok(Outgoing::Message(_))));
-        conn.queued.fetch_sub(big.len(), Ordering::AcqRel);
+        conn.queued.release(big.len());
         assert!(
             sockets
                 .send(&a, conn.id, WsMessage::binary(big), None)
@@ -767,6 +790,82 @@ mod tests {
             sockets.send(&actor("b"), conn.id, WsMessage::text("x"), None),
             Err(SendError::UnknownConnection)
         ));
+    }
+
+    /// Many slow readers cannot make an app, or the process, hold more
+    /// queued bytes than its ceiling: past it every `send` is refused with
+    /// backpressure, whatever socket or actor it is for, and what is held
+    /// never grows. Writing or closing gives the bytes back.
+    #[test]
+    fn queued_bytes_are_bounded_per_app_and_per_process() {
+        const MSG: usize = 1024;
+        let process = crate::SocketBudget::with_queued_bytes(10_000, 10_000, 64 * MSG);
+        let limits = |app: usize| crate::SocketLimits {
+            queued_bytes_per_app: Some(app),
+            ..Default::default()
+        };
+        let first = Sockets::new(limits(40 * MSG), Arc::clone(&process));
+        let second = Sockets::new(limits(40 * MSG), Arc::clone(&process));
+        assert_eq!(first.app_queued().cap(), 40 * MSG);
+        // Fifty slow readers on ten actors of the first app, each sent to
+        // until refused, and then some.
+        let mut conns = Vec::new();
+        for i in 0..50 {
+            let owner = actor(&format!("a{}", i % 10));
+            let conn = first.open(owner.clone()).unwrap();
+            first.accept(conn.id);
+            conns.push((owner, conn));
+        }
+        let mut sent = 0;
+        let mut refused = 0;
+        for round in 0..20 {
+            for (owner, conn) in &conns {
+                match first.send(owner, conn.id, WsMessage::binary(vec![round; MSG]), None) {
+                    Ok(()) => sent += 1,
+                    Err(SendError::Backpressure) => refused += 1,
+                    Err(SendError::UnknownConnection) => panic!("open"),
+                }
+                assert!(first.app_queued().in_use() <= 40 * MSG);
+            }
+        }
+        assert_eq!(sent, 40, "the app's ceiling, not 50 sockets of 4 MiB");
+        assert_eq!(refused, 50 * 20 - 40);
+        assert_eq!(process.queued_bytes().in_use(), 40 * MSG);
+        // The second app finds what the process has left, not its own 40.
+        let owner = actor("b");
+        let other = second.open(owner.clone()).unwrap();
+        second.accept(other.id);
+        let mut theirs = 0;
+        while second
+            .send(&owner, other.id, WsMessage::binary(vec![0; MSG]), None)
+            .is_ok()
+        {
+            theirs += 1;
+        }
+        assert_eq!(theirs, 24, "the process's ceiling is shared");
+        assert_eq!(process.queued_bytes().in_use(), 64 * MSG);
+        // A ping still goes: it holds no bytes.
+        assert!(
+            second
+                .send(&owner, other.id, WsMessage::Ping(bytes::Bytes::new()), None)
+                .is_ok()
+        );
+        // A writer that took one gives its bytes back...
+        let (owner0, conn0) = &mut conns[0];
+        let Ok(Outgoing::Message(msg)) = conn0.outgoing.try_recv() else {
+            panic!("queued")
+        };
+        drop(WritingBytes(Arc::clone(&conn0.queued), queued_size(&msg)));
+        assert_eq!(process.queued_bytes().in_use(), 63 * MSG);
+        // ...and so does a close, which discards what was queued.
+        first.close(owner0, conn0.id, 1000, "bye".into());
+        while conn0.outgoing.try_recv().is_ok() {}
+        // As does a socket that goes with its queue.
+        drop(conns);
+        assert_eq!(first.app_queued().in_use(), 0);
+        assert_eq!(process.queued_bytes().in_use(), 24 * MSG);
+        drop(other);
+        assert_eq!(process.queued_bytes().in_use(), 0);
     }
 
     #[test]

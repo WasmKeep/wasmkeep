@@ -93,11 +93,14 @@ Relative paths are read from the file's directory.
 IP addresses and `localhost`, see [monitoring](../monitoring.md#metrics)).
 `cluster` and `cluster-advertise` go together.
 
-`[limits]`: `max-sockets-per-node`, as `--max-sockets-per-node`, and
+`[limits]`: `max-sockets-per-node`, as `--max-sockets-per-node`,
+`max-queued-bytes-per-node`, as `--max-queued-bytes-per-node` (bytes all
+sockets may hold queued toward their clients, default 1 GiB, see
+[socket limits](socket-limits.md#queued-bytes)), and
 `sqlite-heap-bytes`, as `--sqlite-heap-bytes`: SQLite's heap for the whole
 process, temporary data included, in bytes (default 4 GiB, at least
 64 MiB; past it a statement that needs more fails with `quota-exceeded`,
-see [security](../security.md)). Both are the process's, shared by every
+see [security](../security.md)). All are the process's, shared by every
 app of the file.
 
 `[[app]]`, one per app:

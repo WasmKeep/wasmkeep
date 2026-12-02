@@ -1121,6 +1121,8 @@ impl ActorService {
                 .per_actor
                 .min(self.inner.sockets.limits.per_app)
                 .min(self.inner.sockets.budget.effective()),
+            socket_queued_bytes: self.inner.sockets.budget.queued_bytes().in_use(),
+            socket_queued_bytes_limit: self.inner.sockets.budget.queued_bytes().cap(),
             resident: self.resident(),
             websockets: self.websockets(),
             classes: self.class_names().len(),

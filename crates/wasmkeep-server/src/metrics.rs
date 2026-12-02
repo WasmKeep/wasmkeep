@@ -630,6 +630,10 @@ pub(crate) struct Metrics {
     /// their actor, by how it found out (`event`, `sweep`, `lease_lapse`,
     /// `drain`, `move`).
     pub(crate) websocket_owner_closes: Family<AtomicU64>,
+    /// Messages an actor's `send` was refused with backpressure because
+    /// a queued-byte ceiling was reached, by `scope` (`socket`, `app`,
+    /// `process`).
+    pub(crate) socket_queue_refused: Family<AtomicU64>,
     /// Actor deletes recorded, by `how` (ADR 0028).
     pub(crate) actor_deletes: Family<AtomicU64>,
     /// Actor deletes that failed to be recorded, by `how`.
@@ -783,6 +787,21 @@ pub(crate) fn owner_closes(reason: &str, n: usize) {
             .get(&[("reason", reason)])
             .fetch_add(u64::try_from(n).unwrap_or(u64::MAX), Ordering::Relaxed);
     }
+}
+
+/// `scope` of `wasmkeep_socket_queue_refused_total`.
+pub(crate) const QUEUE_SCOPES: [&str; 3] = ["socket", "app", "process"];
+
+/// Counts one message refused by a queued-byte ceiling
+/// ([`Metrics::socket_queue_refused`]).
+pub(crate) fn socket_queue_refused(over: crate::socket_limits::Over) {
+    use crate::socket_limits::Over;
+    let scope = match over {
+        Over::Socket => "socket",
+        Over::App => "app",
+        Over::Process => "process",
+    };
+    inc(&METRICS.socket_queue_refused.get(&[("scope", scope)]));
 }
 
 /// Counts an actor delete recorded, by `how` ([`DELETE_HOWS`]).
@@ -1310,6 +1329,7 @@ impl Metrics {
         );
         one(&m.lease_removals, "outcome", &LEASE_REMOVAL_OUTCOMES);
         one(&m.websocket_owner_closes, "reason", &OWNER_CLOSE_REASONS);
+        one(&m.socket_queue_refused, "scope", &QUEUE_SCOPES);
         one(&m.actor_deletes, "how", &DELETE_HOWS);
         one(&m.actor_delete_failures, "how", &DELETE_HOWS);
         one(&m.expiry_kept, "reason", &EXPIRY_KEPT_REASONS);
@@ -1409,6 +1429,10 @@ pub struct Gauges {
     pub socket_effective: usize,
     pub socket_actor_requested: usize,
     pub socket_actor_effective: usize,
+    /// Bytes the process's sockets hold queued toward their clients, and
+    /// the ceiling on them.
+    pub socket_queued_bytes: usize,
+    pub socket_queued_bytes_limit: usize,
     /// Actors resident in memory.
     pub resident: usize,
     /// Open WebSockets.

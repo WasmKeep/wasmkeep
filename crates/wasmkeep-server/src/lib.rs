@@ -40,7 +40,7 @@ pub mod traces;
 mod warn_limit;
 mod websocket;
 pub use guest_tables::{MAX_GUEST_FIELDS_BYTES, MAX_GUEST_RESOURCES};
-pub use socket_limits::{SocketBudget, SocketLimits};
+pub use socket_limits::{ByteBudget, DEFAULT_QUEUED_BYTES, SocketBudget, SocketLimits};
 pub use supervisor::{
     AppSpec, BuildRuntime, Listeners, Runtime, Supervisor, nodes_without_multi_app,
 };

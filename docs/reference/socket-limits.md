@@ -7,6 +7,7 @@
 | `--max-sockets-per-actor N` | 1,000 | Opening, active and closing sockets belonging to one actor on its owner. |
 | `--max-sockets-per-app N` | Node cap | Sessions belonging to this app; set below the node cap for per-app isolation. |
 | `--max-sockets-per-node N` | 50,000 | Sessions on this process, including sessions it relays to another owner. |
+| `--max-queued-bytes-per-node N` | 1 GiB | Bytes all of this process's sockets may hold queued toward their clients. |
 
 Zero refuses every WebSocket at that scope. These are concurrent session limits,
 not request rates. An upgrade over capacity receives HTTP 503 with
@@ -58,6 +59,36 @@ set below the effective node cap. The default remains the requested node cap
 (50,000 for embedders) for compatibility with single-app deployments; it
 does not isolate apps from one another. Choose app ceilings so one app cannot
 consume the whole node allowance.
+
+## Queued bytes
+
+What an actor sends on a socket waits in that socket's queue until the
+client reads it. Three ceilings bound those bytes, and a message that would
+pass any of them is refused: the actor's `send` returns `backpressure`, as
+it does for one slow client, and the message is not queued.
+
+| Scope | Default | Set by |
+| --- | --- | --- |
+| One socket | 256 messages or 4 MiB | fixed |
+| One app | its share of the process's bytes, in proportion to its socket sessions (`--max-sockets-per-app` of `--max-sockets-per-node`): the whole by default | `SocketLimits::queued_bytes_per_app` for embedders |
+| The process | 1 GiB | `--max-queued-bytes-per-node`, the node file's `max-queued-bytes-per-node` |
+
+Without the app and process ceilings, slow readers could make a node hold
+4 MiB each: 4 GiB for one actor at 1,000 sockets, 195 GiB for an app at
+50,000. With them, the node holds at most the process ceiling, and an app
+whose session ceiling is a quarter of the node's holds at most a quarter
+of the bytes. A full ceiling refuses every socket of that scope, a fast
+reader's included, until bytes are written or dropped: a room's edge then
+tells its slowest clients they are `behind` and closes them (4802,
+[ADR 0040](../adr/0040-directory-broadcast-groups-and-the-reconnecting-room.md)),
+which gives their bytes back. A close, a ping and an empty message are
+never refused. Bytes are given back when written, when a close discards
+the queue, and when the socket goes.
+
+`wasmkeep_socket_queued_bytes` and `wasmkeep_socket_queued_bytes_limit`
+show the process's bytes and ceiling;
+`wasmkeep_socket_queue_refused_total{scope}` counts the messages refused,
+by the ceiling that refused them (see [monitoring](../monitoring.md)).
 
 ## Tuning examples
 

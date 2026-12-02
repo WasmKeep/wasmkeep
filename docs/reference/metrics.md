@@ -52,6 +52,9 @@ or the other way round. It checks names only; types, labels and meanings are kep
 | `wasmkeep_socket_limit_effective` | gauge | none | Process socket sessions after descriptor budgeting. |
 | `wasmkeep_socket_actor_limit_requested` | gauge | none | Requested sockets per actor. |
 | `wasmkeep_socket_actor_limit_effective` | gauge | none | Sockets per actor, bounded by the app and process ceilings. |
+| `wasmkeep_socket_queued_bytes` | gauge | none | Bytes the process's sockets hold queued toward their clients. |
+| `wasmkeep_socket_queued_bytes_limit` | gauge | none | The process's ceiling on those bytes (`--max-queued-bytes-per-node`). |
+| `wasmkeep_socket_queue_refused_total` | counter | `scope` (`socket`, `app`, `process`) | Messages an actor's `send` was refused with backpressure because a queued-byte ceiling was reached. |
 | `wasmkeep_admission_refused_total` | counter | `reason` (`access`, `capacity`, `overloaded`, `unavailable`, `wrong_app`) | Requests, WebSocket upgrades and actor calls refused before their event ran. |
 | `wasmkeep_rate_limit_requests_total` | counter | `outcome` (`admitted`, `quota`, `capacity`, `invalid_key`) | Ingress admission decisions. |
 | `wasmkeep_rate_limit_active_keys` | gauge | none | Ingress client buckets retained on this process. |

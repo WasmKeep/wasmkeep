@@ -86,6 +86,16 @@ means the requested capacity cannot all be admitted. Capacity refusals count
 in `wasmkeep_admission_refused_total{reason="capacity"}`; a WebSocket upgrade over a
 socket limit returns 503 with `Retry-After: 5`. See [CLI options and tuning](reference/socket-limits.md).
 
+Bytes queued toward slow clients are bounded per socket (4 MiB), per app
+and per process (`--max-queued-bytes-per-node`, 1 GiB by default).
+`wasmkeep_socket_queued_bytes` against `wasmkeep_socket_queued_bytes_limit`
+shows how close the process is; past a ceiling an actor's `send` reports
+backpressure, counted in `wasmkeep_socket_queue_refused_total{scope}`
+(`socket`, `app`, `process`). A steady `app` or `process` rate means slow
+readers hold the node's allowance: find the rooms whose edges close with
+4802, or raise the ceiling if memory allows
+([queued bytes](reference/socket-limits.md#queued-bytes)).
+
 The resident cap includes actors still closing their databases and blocking
 database work left by a cancelled event. An address without a mailbox
 (including a hibernated or failed-over actor) waits up to 250 ms for an idle

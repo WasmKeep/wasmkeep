@@ -165,6 +165,16 @@ pub(super) fn render_with(m: &Metrics, gauges: Gauges, identities: &[Identity]) 
             "Sockets per actor bounded by app and process ceilings.",
             gauges.socket_actor_effective,
         ),
+        (
+            "wasmkeep_socket_queued_bytes",
+            "Bytes the process's sockets hold queued toward their clients.",
+            gauges.socket_queued_bytes,
+        ),
+        (
+            "wasmkeep_socket_queued_bytes_limit",
+            "The process's ceiling on bytes queued toward clients.",
+            gauges.socket_queued_bytes_limit,
+        ),
     ] {
         gauge(&mut out, name, help, value);
     }
@@ -579,6 +589,12 @@ pub(super) fn render_with(m: &Metrics, gauges: Gauges, identities: &[Identity]) 
         "wasmkeep_websocket_owner_closes_total",
         "WebSockets closed with 1012 because this node no longer owned their actor, by how it found out.",
         &m.websocket_owner_closes,
+    );
+    family(
+        &mut out,
+        "wasmkeep_socket_queue_refused_total",
+        "Messages refused with backpressure because a queued-byte ceiling was reached, by scope.",
+        &m.socket_queue_refused,
     );
     family(
         &mut out,

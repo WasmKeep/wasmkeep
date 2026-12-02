@@ -360,7 +360,7 @@ pub(super) struct Accepted {
     address: ActorAddress,
     id: u64,
     outgoing: crate::websocket::OutgoingQueue,
-    queued: Arc<std::sync::atomic::AtomicUsize>,
+    queued: Arc<crate::socket_limits::QueuedBytes>,
     closing: Arc<tokio::sync::Notify>,
     /// The close to send instead of serving it: the guest refused it, or
     /// the open event failed.
@@ -716,7 +716,6 @@ mod tests {
     use super::super::admission_tests::guests;
     use super::*;
     use futures_util::{SinkExt, StreamExt};
-    use std::sync::atomic::Ordering;
 
     #[tokio::test]
     async fn websocket_actor_close_reaches_nonreading_client_with_full_queue() {
@@ -751,7 +750,7 @@ mod tests {
             .unwrap();
         assert!(accepted.refusal.is_none());
         let queued = Arc::clone(&accepted.queued);
-        assert_eq!(queued.load(Ordering::Acquire), 256 * 4);
+        assert_eq!(queued.load(), 256 * 4);
         assert_eq!(service.inner.sockets.reserved_by(&address), 1);
 
         let inner = Arc::clone(&service.inner);
@@ -776,7 +775,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(queued.load(Ordering::Acquire), 0);
+        assert_eq!(queued.load(), 0);
         assert_eq!(service.inner.sockets.len(), 0);
         assert_eq!(service.inner.sockets.budget.in_use(), 0);
     }
