@@ -363,6 +363,12 @@ async fn start_runtime(
     config.min_resident = min_resident;
     config.socket_limits.per_actor = args.max_sockets_per_actor;
     config.socket_limits.per_app = args.max_sockets_per_app.unwrap_or(shared.requested_sockets);
+    if let Some(n) = args.max_channels_per_socket {
+        config.channels.per_socket = n;
+    }
+    if let Some(n) = args.max_channel_bytes_per_socket {
+        config.channels.bytes_per_socket = n;
+    }
     config.socket_budget = Arc::clone(&shared.socket_budget);
     // Its own max-front-requests, within the process's front reservations.
     let front_requests = args

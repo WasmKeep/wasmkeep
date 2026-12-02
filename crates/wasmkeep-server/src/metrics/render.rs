@@ -590,6 +590,50 @@ pub(super) fn render_with(m: &Metrics, gauges: Gauges, identities: &[Identity]) 
         "WebSockets closed with 1012 because this node no longer owned their actor, by how it found out.",
         &m.websocket_owner_closes,
     );
+    gauge(
+        &mut out,
+        "wasmkeep_channel_sockets",
+        "Channel sockets open now.",
+        m.channel_sockets.load(Ordering::Relaxed) as usize,
+    );
+    head(
+        &mut out,
+        "wasmkeep_channels",
+        "gauge",
+        "Channels open now, by leg.",
+    );
+    for leg in ["local", "relayed"] {
+        let _ = writeln!(
+            out,
+            "wasmkeep_channels{{{}}} {}",
+            render_labels(&[("leg", leg)]),
+            m.channels.get(&[("leg", leg)]).load(Ordering::Relaxed)
+        );
+    }
+    family(
+        &mut out,
+        "wasmkeep_channel_handshakes_total",
+        "Channel handshakes, by outcome.",
+        &m.channel_handshakes,
+    );
+    family(
+        &mut out,
+        "wasmkeep_channel_subscribes_total",
+        "Channel subscribes, by outcome.",
+        &m.channel_subscribes,
+    );
+    family(
+        &mut out,
+        "wasmkeep_channel_closes_total",
+        "Channels closed, by reason.",
+        &m.channel_closes,
+    );
+    family(
+        &mut out,
+        "wasmkeep_channel_socket_closes_total",
+        "Channel sockets closed, by reason.",
+        &m.channel_socket_closes,
+    );
     family(
         &mut out,
         "wasmkeep_socket_queue_refused_total",

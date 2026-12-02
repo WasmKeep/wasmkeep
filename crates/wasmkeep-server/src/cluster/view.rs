@@ -546,6 +546,12 @@ impl Cluster {
                 .contains(&self.node_id)
     }
 
+    /// Whether this draining node has actors left and no node to hand
+    /// them to (it keeps serving).
+    pub(crate) fn drain_stuck(&self) -> bool {
+        self.membership.drain_state() == DrainState::Stuck
+    }
+
     /// This node cannot open the app's current secrets (ADR 0016): it
     /// drains, and refuses events rather than claim when no peer can take
     /// them.

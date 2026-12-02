@@ -159,6 +159,18 @@ pub(crate) struct QueuedBytes {
     cap: usize,
     app: Arc<ByteBudget>,
     process: Arc<SocketBudget>,
+    /// A channel's part of its channel socket's allowance, when this
+    /// socket is a channel's local leg (ADR 0050, section 6).
+    share: Option<Arc<dyn ShareCharge>>,
+}
+
+/// One more allowance a socket's queued bytes are charged to: a channel's
+/// share of its channel socket's bytes.
+pub(crate) trait ShareCharge: Send + Sync + std::fmt::Debug {
+    /// Charges `n` bytes if they fit; false (nothing charged) otherwise.
+    fn charge(&self, n: usize) -> bool;
+    /// Releases `n` bytes charged by [`Self::charge`].
+    fn release(&self, n: usize);
 }
 
 /// Why bytes were not charged.
@@ -170,6 +182,8 @@ pub(crate) enum Over {
     App,
     /// The process's ceiling.
     Process,
+    /// The channel socket's allowance, past the channel's share.
+    Channel,
 }
 
 impl QueuedBytes {
@@ -179,7 +193,13 @@ impl QueuedBytes {
             cap,
             app,
             process,
+            share: None,
         }
+    }
+    /// [`Self::new`], also charged to `share`.
+    pub(crate) fn with_share(mut self, share: Option<Arc<dyn ShareCharge>>) -> Self {
+        self.share = share;
+        self
     }
     /// Bytes queued on this socket now.
     #[cfg(test)]
@@ -207,6 +227,14 @@ impl QueuedBytes {
             self.conn.fetch_sub(n, Ordering::AcqRel);
             return Err(Over::Process);
         }
+        if let Some(share) = &self.share
+            && !share.charge(n)
+        {
+            self.process.queued.release(n);
+            self.app.release(n);
+            self.conn.fetch_sub(n, Ordering::AcqRel);
+            return Err(Over::Channel);
+        }
         Ok(())
     }
     /// Releases `n` bytes charged by [`Self::charge`].
@@ -217,6 +245,9 @@ impl QueuedBytes {
         self.conn.fetch_sub(n, Ordering::AcqRel);
         self.app.release(n);
         self.process.queued.release(n);
+        if let Some(share) = &self.share {
+            share.release(n);
+        }
     }
 }
 
@@ -226,6 +257,9 @@ impl Drop for QueuedBytes {
         if left > 0 {
             self.app.release(left);
             self.process.queued.release(left);
+            if let Some(share) = &self.share {
+                share.release(left);
+            }
         }
     }
 }

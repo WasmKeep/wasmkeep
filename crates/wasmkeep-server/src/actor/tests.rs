@@ -191,7 +191,12 @@ async fn socket_registration_restore_gate_is_not_capacity() {
         .insert(address.clone(), 1);
     let result = service
         .inner
-        .accept_socket(address.clone(), "/".into(), crate::websocket::Opener::Front)
+        .accept_socket(
+            address.clone(),
+            "/".into(),
+            crate::websocket::Opener::Front,
+            None,
+        )
         .await;
     let error = match result {
         Err(error) => error,

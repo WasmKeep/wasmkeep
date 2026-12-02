@@ -1,0 +1,756 @@
+//! Channels on one node (ADR 0050): several actors over one WebSocket,
+//! each channel authorised by the front, flowing, slowing and closing on
+//! its own, within the socket's and the node's limits.
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test code
+
+use std::net::SocketAddr;
+use std::sync::OnceLock;
+use std::time::Duration;
+
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{Value, json};
+use tokio::net::TcpListener;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use wasmkeep_runtime::{Runtime, RuntimeConfig};
+use wasmkeep_server::{ActorConfig, ActorService, App, ChannelLimits, HttpComponent};
+
+#[path = "support/guests.rs"]
+mod guests;
+
+fn front_wasm() -> &'static [u8] {
+    static WASM: OnceLock<Vec<u8>> = OnceLock::new();
+    WASM.get_or_init(|| guests::build_guest("tests/guests/test-front", "test_front"))
+}
+
+fn actor_wasm() -> &'static [u8] {
+    static WASM: OnceLock<Vec<u8>> = OnceLock::new();
+    WASM.get_or_init(|| guests::build_guest("tests/guests/test-actor", "test_actor"))
+}
+
+struct Node {
+    addr: SocketAddr,
+    service: ActorService,
+    _data: tempfile::TempDir,
+    _stop: tokio::sync::oneshot::Sender<()>,
+}
+
+/// Short timings, so stalls and idles show within a test.
+fn quick() -> ChannelLimits {
+    ChannelLimits {
+        stalled: Duration::from_millis(600),
+        idle: Duration::from_secs(5),
+        check_every: Duration::from_millis(50),
+        ..ChannelLimits::default()
+    }
+}
+
+async fn start(channels: ChannelLimits, tweak: impl FnOnce(&mut ActorConfig)) -> Node {
+    let runtime = Runtime::new(&RuntimeConfig {
+        max_instances: 40,
+        ..RuntimeConfig::default()
+    })
+    .unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let front = HttpComponent::new(runtime.clone(), &guests::compile(&runtime, front_wasm()))
+        .unwrap()
+        .with_max_requests(wasmkeep_server::fds::default_front_requests(40));
+    let component = guests::compile(&runtime, actor_wasm());
+    let mut config = ActorConfig::new(data.path());
+    config.channels = channels;
+    tweak(&mut config);
+    let service = ActorService::new(
+        runtime.clone(),
+        config,
+        vec![("t".into(), component, actor_wasm().to_vec())],
+    )
+    .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    tokio::spawn(wasmkeep_server::serve(
+        listener,
+        App {
+            front: Some(front),
+            actors: Some(service.clone()),
+        },
+        async {
+            let _ = stopped.await;
+        },
+    ));
+    Node {
+        addr,
+        service,
+        _data: data,
+        _stop: stop,
+    }
+}
+
+type Ws =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+/// Opens a channel socket at `path`, offering the protocol, with `extra`
+/// headers. `Err` carries the status of a refused handshake.
+async fn connect(
+    addr: SocketAddr,
+    path: &str,
+    extra: &[(&str, &str)],
+) -> Result<(Ws, Option<String>), u16> {
+    let mut req = format!("ws://{addr}{path}").into_client_request().unwrap();
+    req.headers_mut().insert(
+        "sec-websocket-protocol",
+        "wasmkeep.channels.v1".parse().unwrap(),
+    );
+    req.headers_mut()
+        .insert("origin", "https://app.example".parse().unwrap());
+    for (k, v) in extra {
+        req.headers_mut().insert(
+            hyper::header::HeaderName::from_bytes(k.as_bytes()).unwrap(),
+            v.parse().unwrap(),
+        );
+    }
+    match tokio_tungstenite::connect_async(req).await {
+        Ok((ws, response)) => {
+            let protocol = response
+                .headers()
+                .get("sec-websocket-protocol")
+                .map(|v| v.to_str().unwrap().to_owned());
+            Ok((ws, protocol))
+        }
+        Err(tokio_tungstenite::tungstenite::Error::Http(r)) => Err(r.status().as_u16()),
+        Err(tokio_tungstenite::tungstenite::Error::Protocol(_)) => Err(101),
+        Err(e) => panic!("{e}"),
+    }
+}
+
+/// A channel socket at `/chan` that listed `/sub/*`, its `hello` read.
+async fn channel_socket(node: &Node) -> Ws {
+    let (mut ws, protocol) = connect(node.addr, "/chan", &[]).await.unwrap();
+    assert_eq!(protocol.as_deref(), Some("wasmkeep.channels.v1"));
+    let hello = next(&mut ws).await;
+    assert_eq!(hello.control()["t"], "hello");
+    ws
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum Frame {
+    Control(Value),
+    Data(u32, bool, Vec<u8>),
+    Closed(u16, String),
+}
+
+impl Frame {
+    fn control(&self) -> &Value {
+        match self {
+            Frame::Control(v) => v,
+            other => panic!("not a control frame: {other:?}"),
+        }
+    }
+}
+
+async fn next(ws: &mut Ws) -> Frame {
+    let f = next_within(ws, Duration::from_secs(10))
+        .await
+        .expect("a frame in time");
+    if std::env::var_os("CHANNEL_TRACE").is_some() {
+        eprintln!("<- {f:?}");
+    }
+    f
+}
+
+async fn next_within(ws: &mut Ws, wait: Duration) -> Option<Frame> {
+    loop {
+        let msg = match tokio::time::timeout(wait, ws.next()).await {
+            Err(_) => return None,
+            Ok(None) => return Some(Frame::Closed(1006, String::new())),
+            Ok(Some(Err(_))) => return Some(Frame::Closed(1006, String::new())),
+            Ok(Some(Ok(m))) => m,
+        };
+        return Some(match msg {
+            Message::Text(t) => Frame::Control(serde_json::from_str(&t).unwrap()),
+            Message::Binary(b) => {
+                let c = u32::from_be_bytes([b[1], b[2], b[3], b[4]]);
+                Frame::Data(c, b[0] == 1, b[5..].to_vec())
+            }
+            Message::Close(f) => Frame::Closed(
+                f.as_ref().map_or(1005, |f| u16::from(f.code)),
+                f.map(|f| f.reason.to_string()).unwrap_or_default(),
+            ),
+            _ => continue,
+        });
+    }
+}
+
+/// Reads until a control frame of type `t` for channel `c`, keeping the
+/// others it read.
+async fn until(ws: &mut Ws, t: &str, c: u32, seen: &mut Vec<Frame>) -> Value {
+    loop {
+        let f = next(ws).await;
+        if let Frame::Control(v) = &f
+            && v["t"] == t
+            && v["c"] == c
+        {
+            return v.clone();
+        }
+        if let Frame::Closed(..) = f {
+            panic!("socket closed waiting for {t} {c}: {f:?}; seen {seen:?}");
+        }
+        seen.push(f);
+    }
+}
+
+async fn ctl(ws: &mut Ws, v: Value) {
+    ws.send(Message::Text(v.to_string().into())).await.unwrap();
+}
+
+async fn data(ws: &mut Ws, c: u32, text: &str) {
+    let mut b = vec![1];
+    b.extend_from_slice(&c.to_be_bytes());
+    b.extend_from_slice(text.as_bytes());
+    ws.send(Message::Binary(b.into())).await.unwrap();
+}
+
+async fn http_get(addr: SocketAddr, path: &str) -> String {
+    http(addr, "GET", path).await
+}
+
+/// The close callbacks `t/<name>` saw reach `n` within a few seconds.
+async fn closes_reach(addr: SocketAddr, name: &str, n: u32) {
+    let mut raw = String::new();
+    for _ in 0..100 {
+        raw = http(addr, "POST", &format!("/actor/t/{name}/ws-closed")).await;
+        if raw.contains(&format!("\r\n{n}\n")) || raw.contains(&format!("\r\n{n}\r\n")) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("{name} never saw {n} closes: {raw}");
+}
+
+async fn http(addr: SocketAddr, method: &str, path: &str) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+    s.write_all(
+        format!(
+            "{method} {path} HTTP/1.1\r\nHost: t\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        )
+        .as_bytes(),
+    )
+    .await
+    .unwrap();
+    let mut raw = String::new();
+    s.read_to_string(&mut raw).await.unwrap();
+    raw
+}
+
+/// The socket sessions in use reach `n` within a few seconds.
+async fn sessions_reach(node: &Node, n: usize) {
+    for _ in 0..200 {
+        if node.service.socket_sessions() == n {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!(
+        "sessions {} never reached {n}",
+        node.service.socket_sessions()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_protocol_is_selected_only_when_the_front_accepts() {
+    let node = start(quick(), |_| {}).await;
+    // Accepted: 101 with the protocol, and `hello` first.
+    let (mut ws, protocol) = connect(node.addr, "/chan", &[]).await.unwrap();
+    assert_eq!(protocol.as_deref(), Some("wasmkeep.channels.v1"));
+    let hello = next(&mut ws).await;
+    assert_eq!(
+        hello.control(),
+        &json!({"t":"hello","v":1,"max":32,"pending":4,"w":65536,"m":16})
+    );
+    // A front that does not accept: its answer, no protocol.
+    assert_eq!(
+        connect(node.addr, "/chan?refuse", &[]).await.unwrap_err(),
+        403
+    );
+    // A front that answers anything else: the client's answer (a 200 is
+    // not a handshake a client takes).
+    assert!(connect(node.addr, "/other", &[]).await.is_err());
+    // A hand-off answered to a channel handshake is a broken answer.
+    assert_eq!(
+        connect(node.addr, "/chan?broken", &[]).await.unwrap_err(),
+        500
+    );
+    // A client's own mark or accept headers change nothing.
+    let (mut ws2, _) = connect(
+        node.addr,
+        "/chan",
+        &[
+            ("x-wasmkeep-upgrade", "channel"),
+            ("x-wasmkeep-channels", "v1"),
+        ],
+    )
+    .await
+    .unwrap();
+    assert_eq!(next(&mut ws2).await.control()["t"], "hello");
+    // Under `/actor/` the protocol is never selected: a plain socket, which
+    // a client that asked for the protocol fails, as a browser does.
+    assert_eq!(
+        connect(node.addr, "/actor/t/x/ws", &[]).await.unwrap_err(),
+        101
+    );
+    drop((ws, ws2));
+    sessions_reach(&node, 0).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn zero_channels_per_socket_turns_channels_off() {
+    let node = start(
+        ChannelLimits {
+            per_socket: 0,
+            ..quick()
+        },
+        |_| {},
+    )
+    .await;
+    // The front sees a plain upgrade, so `/chan` refuses it.
+    assert_eq!(connect(node.addr, "/chan", &[]).await.unwrap_err(), 404);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn two_channels_one_slow_the_other_keeps_flowing() {
+    let node = start(quick(), |_| {}).await;
+    let mut ws = channel_socket(&node).await;
+    let mut seen = Vec::new();
+    // Channel 1 takes one message and gives no credit; channel 2 is ample.
+    ctl(&mut ws, json!({"t":"sub","c":1,"p":"/sub/slow","m":1})).await;
+    ctl(&mut ws, json!({"t":"sub","c":2,"p":"/sub/fast"})).await;
+    until(&mut ws, "open", 1, &mut seen).await;
+    until(&mut ws, "open", 2, &mut seen).await;
+    // The slow channel's actor echoes more than the client takes.
+    for i in 0..10 {
+        data(&mut ws, 1, &format!("slow {i}")).await;
+    }
+    // The fast one flows meanwhile, message for message.
+    let mut slow_data = 0;
+    for i in 0..20 {
+        data(&mut ws, 2, &format!("fast {i}")).await;
+        loop {
+            match next(&mut ws).await {
+                Frame::Data(2, true, b) => {
+                    assert_eq!(b, format!("fast {i}").as_bytes());
+                    break;
+                }
+                Frame::Data(1, _, _) => slow_data += 1,
+                Frame::Control(v) if v["t"] == "credit" => {}
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+    }
+    // Channel 1 sent no more than its window (one message).
+    assert!(slow_data <= 1, "{slow_data}");
+    // After the stall limit, channel 1 alone closes, with its actor's close.
+    let closed = until(&mut ws, "closed", 1, &mut seen).await;
+    assert_eq!(closed["code"], 1008);
+    assert_eq!(closed["r"], "stalled");
+    data(&mut ws, 2, "still").await;
+    loop {
+        match next(&mut ws).await {
+            Frame::Data(2, _, b) => {
+                assert_eq!(b, b"still");
+                break;
+            }
+            Frame::Control(v) if v["t"] == "credit" => {}
+            Frame::Data(1, _, _) => panic!("data after closed"),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    // The slow channel's actor saw its close event.
+    closes_reach(node.addr, "slow", 1).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_actors_close_reaches_a_channel_without_credit_at_once() {
+    let node = start(quick(), |_| {}).await;
+    let mut ws = channel_socket(&node).await;
+    let mut seen = Vec::new();
+    // The actor fills its queue in its open event and closes (4802): the
+    // client has a window of one message and gives no credit.
+    ctl(
+        &mut ws,
+        json!({"t":"sub","c":3,"p":"/sub/full?to=%2Fslow-close","m":1}),
+    )
+    .await;
+    let closed = until(&mut ws, "closed", 3, &mut seen).await;
+    assert_eq!(
+        (closed["code"].as_u64(), closed["r"].as_str()),
+        (Some(4802), Some("slow"))
+    );
+    assert!(
+        seen.iter()
+            .filter(|f| matches!(f, Frame::Data(3, ..)))
+            .count()
+            <= 1
+    );
+    // Nothing for that number after its terminal frame.
+    assert!(
+        next_within(&mut ws, Duration::from_millis(300))
+            .await
+            .is_none()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn each_sub_is_decided_by_the_front_alone() {
+    let node = start(quick(), |_| {}).await;
+    let (mut ws, _) = connect(
+        node.addr,
+        "/chan?paths=/sub/*&keep=cookie",
+        &[
+            ("cookie", "session=1"),
+            ("authorization", "Bearer secret"),
+            ("x-proxy-user", "alice"),
+        ],
+    )
+    .await
+    .unwrap();
+    next(&mut ws).await;
+    let mut seen = Vec::new();
+    // Outside the listed paths, or under `/actor/`: refused before any
+    // front runs.
+    for (c, p) in [
+        (1, "/other"),
+        (2, "/actor/t/x/ws"),
+        (3, "/sub/../actor/t/x"),
+        (4, "/%61ctor/t/x"),
+    ] {
+        ctl(&mut ws, json!({"t":"sub","c":c,"p":p})).await;
+        let r = until(&mut ws, "refused", c, &mut seen).await;
+        assert_eq!(r["s"], 403, "{p}");
+    }
+    // The front refuses one sub with its status and Retry-After...
+    ctl(
+        &mut ws,
+        json!({"t":"sub","c":5,"p":"/sub/a?status=401&retry=7"}),
+    )
+    .await;
+    let r = until(&mut ws, "refused", 5, &mut seen).await;
+    assert_eq!((r["s"].as_u64(), r["a"].as_u64()), (Some(401), Some(7)));
+    // ...and admits the next one.
+    ctl(&mut ws, json!({"t":"sub","c":6,"p":"/sub/seen"})).await;
+    until(&mut ws, "open", 6, &mut seen).await;
+    // It saw the mark, `Host`, `Origin` and the kept cookie: nothing else
+    // of the client's, not its authorization nor a proxy's header.
+    let opened = http_get(node.addr, "/actor/t/seen/opened").await;
+    let path = opened
+        .lines()
+        .find(|l| l.contains("h="))
+        .unwrap_or_else(|| panic!("{opened}"))
+        .trim()
+        .to_owned();
+    assert!(path.contains("mark=channel"), "{path}");
+    let names = path.split("h=").nth(1).unwrap().replace("%2C", ",");
+    // (`Host` reaches a front as the request's authority, not a header.)
+    assert_eq!(names, "cookie,origin,x-wasmkeep-upgrade", "{path}");
+    // A plain upgrade with a forged mark is still a plain upgrade: the
+    // front sees `websocket` and refuses to hand it off.
+    let mut req = format!("ws://{}/sub/x", node.addr)
+        .into_client_request()
+        .unwrap();
+    req.headers_mut()
+        .insert("x-wasmkeep-upgrade", "channel".parse().unwrap());
+    match tokio_tungstenite::connect_async(req).await {
+        Err(tokio_tungstenite::tungstenite::Error::Http(r)) => assert_eq!(r.status(), 403),
+        other => panic!("{:?}", other.map(|_| ())),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_reaches_only_its_own_channel() {
+    let node = start(quick(), |_| {}).await;
+    let mut a = channel_socket(&node).await;
+    let mut b = channel_socket(&node).await;
+    let mut seen = Vec::new();
+    // The same numbers on two sockets, different actors.
+    ctl(&mut a, json!({"t":"sub","c":1,"p":"/sub/one"})).await;
+    ctl(&mut a, json!({"t":"sub","c":2,"p":"/sub/two"})).await;
+    ctl(&mut b, json!({"t":"sub","c":1,"p":"/sub/three"})).await;
+    until(&mut a, "open", 1, &mut seen).await;
+    until(&mut a, "open", 2, &mut seen).await;
+    until(&mut b, "open", 1, &mut seen).await;
+    data(&mut a, 2, "to two").await;
+    data(&mut b, 1, "to three").await;
+    let mut got = Vec::new();
+    while got.is_empty() {
+        if let Frame::Data(c, _, d) = next(&mut a).await {
+            got.push((c, d));
+        }
+    }
+    assert_eq!(got, vec![(2, b"to two".to_vec())]);
+    loop {
+        if let Frame::Data(c, _, d) = next(&mut b).await {
+            assert_eq!((c, d), (1, b"to three".to_vec()));
+            break;
+        }
+    }
+    // A text message shaped like a control frame, on a plain socket,
+    // reaches the actor as a message (it echoes it).
+    let (mut plain, _) =
+        tokio_tungstenite::connect_async(format!("ws://{}/actor/t/plain/ws", node.addr))
+            .await
+            .unwrap();
+    let shaped = r#"{"t":"sub","c":1,"p":"/sub/x"}"#;
+    plain.send(Message::Text(shaped.into())).await.unwrap();
+    loop {
+        if let Some(Ok(Message::Text(t))) = plain.next().await {
+            assert_eq!(t.as_str(), shaped);
+            break;
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_channel_per_actor_and_a_pending_channel_has_one_terminal_frame() {
+    let node = start(quick(), |_| {}).await;
+    let mut ws = channel_socket(&node).await;
+    let mut seen = Vec::new();
+    // Two subs whose paths resolve to one actor: one is 409.
+    ctl(&mut ws, json!({"t":"sub","c":1,"p":"/sub/same?x=1"})).await;
+    ctl(&mut ws, json!({"t":"sub","c":2,"p":"/sub/same?x=2"})).await;
+    let mut outcomes = Vec::new();
+    while outcomes.len() < 2 {
+        if let Frame::Control(v) = next(&mut ws).await
+            && (v["t"] == "open" || v["t"] == "refused")
+        {
+            outcomes.push(v);
+        }
+    }
+    assert_eq!(outcomes.iter().filter(|v| v["t"] == "open").count(), 1);
+    let refused = outcomes.iter().find(|v| v["t"] == "refused").unwrap();
+    assert_eq!(
+        (refused["s"].as_u64(), refused["a"].as_u64()),
+        (Some(409), Some(1))
+    );
+    // Unsub of a pending channel: `closed` 1000 at once, and nothing after
+    // it, not even when the actor accepts later.
+    ctl(&mut ws, json!({"t":"sub","c":3,"p":"/sub/late?delay=300"})).await;
+    ctl(&mut ws, json!({"t":"unsub","c":3})).await;
+    let closed = until(&mut ws, "closed", 3, &mut seen).await;
+    assert_eq!(closed["code"], 1000);
+    while let Some(f) = next_within(&mut ws, Duration::from_millis(800)).await {
+        if let Frame::Control(v) = &f {
+            assert_ne!(v["c"], 3, "a frame after the terminal one: {v}");
+        }
+    }
+    // The late actor accepted, then got its close event.
+    closes_reach(node.addr, "late", 1).await;
+    // Stale frames below the mark are dropped; a frame above it closes.
+    ctl(&mut ws, json!({"t":"credit","c":3,"n":10})).await;
+    ctl(&mut ws, json!({"t":"unsub","c":2})).await;
+    ctl(&mut ws, json!({"t":"credit","c":99,"n":10})).await;
+    loop {
+        match next(&mut ws).await {
+            Frame::Closed(code, _) => {
+                assert_eq!(code, 1002);
+                break;
+            }
+            Frame::Control(v) => assert_ne!(v["c"], 3),
+            Frame::Data(..) => {}
+        }
+    }
+    // Every session back: the socket's and each channel's.
+    sessions_reach(&node, 0).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn limits_per_socket_are_counted_as_the_record_says() {
+    let node = start(
+        ChannelLimits {
+            per_socket: 6,
+            ..quick()
+        },
+        |_| {},
+    )
+    .await;
+    let mut ws = channel_socket(&node).await;
+    // Six subs at once, each held 500 ms by the front: four in flight at
+    // most, the others refused 503 with a of 1.
+    for c in 1..=6 {
+        ctl(
+            &mut ws,
+            json!({"t":"sub","c":c,"p":format!("/sub/n{c}?delay=500")}),
+        )
+        .await;
+    }
+    let mut open = 0;
+    let mut refused = 0;
+    while open + refused < 6 {
+        if let Frame::Control(v) = next(&mut ws).await {
+            match v["t"].as_str() {
+                Some("open") => open += 1,
+                Some("refused") => {
+                    assert_eq!(
+                        (v["s"].as_u64(), v["a"].as_u64()),
+                        (Some(503), Some(1)),
+                        "{v}"
+                    );
+                    refused += 1;
+                }
+                _ => {}
+            }
+        }
+    }
+    assert_eq!((open, refused), (4, 2));
+    // Sessions: one for the socket and one per channel.
+    assert_eq!(node.service.socket_sessions(), 5);
+    // The channel count: pending and open count, up to 6.
+    let mut seen = Vec::new();
+    ctl(&mut ws, json!({"t":"sub","c":7,"p":"/sub/n7"})).await;
+    ctl(&mut ws, json!({"t":"sub","c":8,"p":"/sub/n8"})).await;
+    until(&mut ws, "open", 7, &mut seen).await;
+    until(&mut ws, "open", 8, &mut seen).await;
+    ctl(&mut ws, json!({"t":"sub","c":9,"p":"/sub/n9"})).await;
+    let r = until(&mut ws, "refused", 9, &mut seen).await;
+    assert_eq!(r["s"], 503);
+    // A flood of control frames closes the socket (1008, control).
+    for _ in 0..80 {
+        ctl(&mut ws, json!({"t":"nothing"})).await;
+    }
+    loop {
+        if let Frame::Closed(code, reason) = next(&mut ws).await {
+            assert_eq!((code, reason.as_str()), (1008, "control"));
+            break;
+        }
+    }
+    sessions_reach(&node, 0).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_past_its_window_loses_that_channel_only() {
+    let node = start(
+        ChannelLimits {
+            inbound_messages: 1,
+            ..quick()
+        },
+        |_| {},
+    )
+    .await;
+    let mut ws = channel_socket(&node).await;
+    let mut seen = Vec::new();
+    ctl(&mut ws, json!({"t":"sub","c":1,"p":"/sub/greedy"})).await;
+    ctl(&mut ws, json!({"t":"sub","c":2,"p":"/sub/polite"})).await;
+    until(&mut ws, "open", 1, &mut seen).await;
+    until(&mut ws, "open", 2, &mut seen).await;
+    // Empty messages cost one each: two before any credit is one too many.
+    for _ in 0..3 {
+        data(&mut ws, 1, "").await;
+    }
+    let closed = until(&mut ws, "closed", 1, &mut seen).await;
+    assert_eq!(
+        (closed["code"].as_u64(), closed["r"].as_str()),
+        (Some(1008), Some("credit"))
+    );
+    data(&mut ws, 2, "fine").await;
+    loop {
+        match next(&mut ws).await {
+            Frame::Data(2, _, d) => {
+                assert_eq!(d, b"fine");
+                break;
+            }
+            Frame::Closed(..) => panic!("the socket closed"),
+            _ => {}
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn malformed_frames_close_the_socket() {
+    let node = start(quick(), |_| {}).await;
+    for (frame, code) in [
+        (Message::Text("not json".into()), 1002),
+        (
+            Message::Text(r#"{"t":"sub","c":1,"p":"/sub/a","c":2}"#.into()),
+            1002,
+        ),
+        (Message::Binary(vec![0, 0, 0, 0].into()), 1002),
+        (Message::Binary(vec![1, 0, 0, 0, 9, 0xff].into()), 1007),
+    ] {
+        let mut ws = channel_socket(&node).await;
+        ws.send(frame).await.unwrap();
+        loop {
+            if let Frame::Closed(c, _) = next(&mut ws).await {
+                assert_eq!(c, code);
+                break;
+            }
+        }
+    }
+    // Data for a pending channel, and a sub not above the mark.
+    let mut ws = channel_socket(&node).await;
+    ctl(&mut ws, json!({"t":"sub","c":5,"p":"/sub/p?delay=500"})).await;
+    data(&mut ws, 5, "too soon").await;
+    loop {
+        if let Frame::Closed(c, _) = next(&mut ws).await {
+            assert_eq!(c, 1002);
+            break;
+        }
+    }
+    let mut ws = channel_socket(&node).await;
+    let mut seen = Vec::new();
+    ctl(&mut ws, json!({"t":"sub","c":5,"p":"/sub/q"})).await;
+    until(&mut ws, "open", 5, &mut seen).await;
+    ctl(&mut ws, json!({"t":"sub","c":4,"p":"/sub/r"})).await;
+    loop {
+        if let Frame::Closed(c, _) = next(&mut ws).await {
+            assert_eq!(c, 1002);
+            break;
+        }
+    }
+    sessions_reach(&node, 0).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_socket_with_no_channel_is_closed_as_idle() {
+    let node = start(
+        ChannelLimits {
+            idle: Duration::from_millis(300),
+            ..quick()
+        },
+        |_| {},
+    )
+    .await;
+    let mut ws = channel_socket(&node).await;
+    match next(&mut ws).await {
+        Frame::Closed(code, reason) => assert_eq!((code, reason.as_str()), (1000, "idle")),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_channels_byte_share_bounds_its_actors_queue() {
+    // 4 channels at most in 800 bytes: 200 reserved each. The actor's
+    // open sends 256 messages of 4 bytes and expects each to be queued:
+    // past its share and the unreserved rest (800 bytes in all for one
+    // channel) its `send` reports backpressure, earlier than the socket's
+    // own 256 messages, so that open fails.
+    let node = start(
+        ChannelLimits {
+            per_socket: 4,
+            bytes_per_socket: 800,
+            ..quick()
+        },
+        |_| {},
+    )
+    .await;
+    let mut ws = channel_socket(&node).await;
+    let mut seen = Vec::new();
+    ctl(
+        &mut ws,
+        json!({"t":"sub","c":1,"p":"/sub/bytes?to=%2Fslow-close","m":1}),
+    )
+    .await;
+    let r = until(&mut ws, "refused", 1, &mut seen).await;
+    // The actor's open trapped on its own assertion: the open failed (503).
+    assert_eq!(r["s"], 503, "{r}");
+    sessions_reach(&node, 1).await;
+}

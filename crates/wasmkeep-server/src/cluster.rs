@@ -1637,6 +1637,25 @@ impl Cluster {
             return unavailable("the actor's node is no longer trusted; retry\n");
         }
         let revoked = still.map(|s| crate::cluster_tls::until_untrusted(move || s()));
+        // A channel's relayed leg (ADR 0050, section 1): this node ends
+        // the relay itself, as the WebSocket client of the owner's socket,
+        // instead of copying bytes to a client connection.
+        if let Some(sub) = req
+            .extensions()
+            .get::<crate::channels::SubRequest>()
+            .map(|s| std::sync::Arc::clone(&s.0))
+        {
+            tokio::spawn(async move {
+                if let Ok(owner_side) = hyper::upgrade::on(response).await {
+                    let io = crate::cluster_tls::Revocable::new(
+                        hyper_util::rt::TokioIo::new(owner_side),
+                        revoked,
+                    );
+                    sub.give_relayed(Box::new(io), permit);
+                }
+            });
+            return text_response(StatusCode::SWITCHING_PROTOCOLS, "");
+        }
         tokio::spawn(async move {
             let _permit = permit;
             let (client, owner_side) =

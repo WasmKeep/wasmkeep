@@ -72,6 +72,21 @@ impl OutgoingQueue {
         Outgoing::Close(code, reason)
     }
 
+    /// Waits for the close slot alone, leaving the data queue as it is
+    /// until a close comes: then what is queued is discarded, as
+    /// [`Self::recv`] discards it. Never resolves if no close will come.
+    pub(crate) async fn close_requested(&mut self) -> (u16, String) {
+        if !self.close_done
+            && let Ok((code, reason)) = (&mut self.close).await
+        {
+            self.close_done = true;
+            self.discard();
+            return (code, reason);
+        }
+        self.close_done = true;
+        std::future::pending().await
+    }
+
     pub(crate) async fn recv(&mut self) -> Option<Outgoing> {
         if !self.close_done {
             tokio::select! {
@@ -294,17 +309,32 @@ impl Sockets {
     }
 
     /// [`Self::open`], for a socket `opener` opened.
+    #[cfg(test)]
     pub(crate) fn open_as(&self, owner: ActorAddress, opener: Opener) -> Result<Opened, OpenError> {
+        self.open_leg(owner, opener, None)
+    }
+
+    /// [`Self::open_as`], its queued bytes also charged to `share` (a
+    /// channel's local leg, ADR 0050).
+    pub(crate) fn open_leg(
+        &self,
+        owner: ActorAddress,
+        opener: Opener,
+        share: Option<Arc<dyn crate::socket_limits::ShareCharge>>,
+    ) -> Result<Opened, OpenError> {
         let mut registry = self.lock();
         self.room(&registry, &owner)?;
         let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
         let (tx, data) = mpsc::channel(SEND_QUEUE);
         let (close_tx, close) = oneshot::channel();
-        let queued = Arc::new(QueuedBytes::new(
-            MAX_QUEUED_BYTES,
-            Arc::clone(&self.app_queued),
-            Arc::clone(&self.budget),
-        ));
+        let queued = Arc::new(
+            QueuedBytes::new(
+                MAX_QUEUED_BYTES,
+                Arc::clone(&self.app_queued),
+                Arc::clone(&self.budget),
+            )
+            .with_share(share),
+        );
         let closing = Arc::new(tokio::sync::Notify::new());
         registry
             .by_owner
