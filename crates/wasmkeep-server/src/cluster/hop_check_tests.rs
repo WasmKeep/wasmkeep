@@ -621,3 +621,128 @@ async fn a_hop_is_followed_only_from_a_node_that_traces() {
     assert!(!refusing.traced_sender(&mut request(hop("no-sender")), Some(&on_a)));
     assert!(!refusing.traced_sender(&mut request(hop("sender-twice")), Some(&on_a)));
 }
+
+/// The witness path uses v4's ordinary body proof, app and sender binding.
+/// No caller can reach the disk until the receiver announces the word.
+#[tokio::test]
+async fn witness_calls_are_gated_signed_live_and_replay_the_same_receipt() {
+    use http_body_util::{BodyExt, Full};
+    use wasmkeep_cluster::witness::{Append, Position, codec::Message};
+    let b = receiver(false, true).await;
+    let dir = tempfile::tempdir().unwrap();
+    let w = Arc::new(witness::Witness::open(dir.path(), "t/default").unwrap());
+    b.witness_started(&w);
+    let id = w.id();
+    let message = Message::Append {
+        store: id,
+        append: Append {
+            actor: "c/a".into(),
+            generation: 1,
+            segment: Position {
+                generation: 1,
+                txid: 1,
+            },
+            parent: Position::default(),
+            bytes: b"segment".to_vec(),
+        },
+    };
+    let body = message.encode().unwrap();
+    let request = |sender: &str, nonce: &str, bytes: &[u8], cluster_port: bool| {
+        let mut req = Request::builder()
+            .method("POST")
+            .uri(witness::PATH)
+            .header(APP, "t/default")
+            .body(Full::new(bytes::Bytes::copy_from_slice(bytes)))
+            .unwrap();
+        let ts = now_ms() + 30_000;
+        let hash = body_sha256(&body);
+        let mac = signature(
+            SECRET,
+            ts,
+            nonce,
+            "b",
+            &hyper::Method::POST,
+            witness::PATH,
+            &hash,
+            req.headers(),
+        );
+        req.headers_mut().insert(
+            INTERNAL,
+            format!("v4 {ts} {nonce} {hash} {mac}").parse().unwrap(),
+        );
+        req.headers_mut().insert(
+            SENDER,
+            sender_value(SECRET, "internal", &mac, sender)
+                .parse()
+                .unwrap(),
+        );
+        if cluster_port {
+            req.extensions_mut()
+                .insert(ArrivedOnClusterPort(crate::http::ClusterPeer::for_test(
+                    [7; 32],
+                    Arc::new(crate::cluster_tls::pinning::PinSet::default()),
+                )));
+        }
+        req
+    };
+    let response = b
+        .witness_received(Arc::clone(&w), request("a", "01", &body, true))
+        .await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    assert!(w.empty());
+    b.membership.set_witness_enabled(true);
+    // Live trust is timestamped, not just the last peer-map snapshot.
+    let heartbeat = |node: &str, app: &str, at: u64| {
+        NodeInfo::decode(format!("wasmkeep-node 3\nlive beef\n{at}\n{node}\nhttp://{node}\n0.12.0\n{app}\n\n\nserving\n\nwitness\n").as_bytes()).unwrap()
+    };
+    let nodes = [
+        heartbeat("a", "t/default", now_ms()),
+        heartbeat("x", "t/other", now_ms()),
+    ];
+    b.transport.refresh_trust(&nodes, &nodes, 10_000);
+    for (sender, nonce, payload, port, status) in [
+        ("a", "02", body.as_slice(), false, StatusCode::NOT_FOUND),
+        (
+            "missing",
+            "03",
+            body.as_slice(),
+            true,
+            StatusCode::FORBIDDEN,
+        ),
+        ("x", "04", body.as_slice(), true, StatusCode::FORBIDDEN),
+        ("a", "05", &b"altered"[..], true, StatusCode::FORBIDDEN),
+    ] {
+        assert_eq!(
+            b.witness_received(Arc::clone(&w), request(sender, nonce, payload, port))
+                .await
+                .status(),
+            status
+        );
+        assert!(w.empty());
+    }
+    let first = request("a", "06", &body, true);
+    let headers = first.headers().clone();
+    let reply = b.witness_received(Arc::clone(&w), first).await;
+    assert_eq!(reply.status(), StatusCode::OK);
+    let reply = reply.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(Message::decode(&reply), Ok(Message::Held { store: id }));
+    let mut replay = request("a", "06", &body, true);
+    *replay.headers_mut() = headers;
+    let replay = b.witness_received(Arc::clone(&w), replay).await;
+    assert_eq!(replay.status(), StatusCode::OK);
+    assert_eq!(
+        replay.into_body().collect().await.unwrap().to_bytes(),
+        reply
+    );
+    assert_eq!(witness::gauges().0, b"segment".len());
+    // A stale peer-map entry does not keep a sender live.
+    let expired = [heartbeat("a", "t/default", now_ms() - 60_000)];
+    b.transport.refresh_trust(&[], &[], 0);
+    b.transport.refresh_trust(&expired, &expired, 1);
+    assert_eq!(
+        b.witness_received(w, request("a", "07", &body, true))
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+}

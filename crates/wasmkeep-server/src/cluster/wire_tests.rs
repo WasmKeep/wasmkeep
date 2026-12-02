@@ -784,3 +784,35 @@ const GOLDEN_CALL: &str = "POST /actor/room/a%20b/inner?x=1 HTTP/1.1\r\nx-guest:
 const GOLDEN_HELLO: &str = "POST /_wasmkeep/hello HTTP/1.1\r\nhost: node.wasmkeep.internal\r\nconnection: close\r\nx-wasmkeep-app: t/default\r\nx-wasmkeep-internal: v4 TS NONCE e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 MAC\r\nx-wasmkeep-sender: me SENDER-MAC\r\n\r\n";
 /// Both body types, the same bytes.
 const GOLDEN_FORWARD: &str = "POST /actor/room/a%20b/inner?q=1 HTTP/1.1\r\nhost: app.test\r\nx-client-id: alice\r\naccept: text/plain\r\nx-wasmkeep-app: t/default\r\nx-wasmkeep-caller: t/room/forged\r\ncontent-length: 7\r\nx-wasmkeep-forwarded: 1\r\nx-wasmkeep-admitted: v4 TS 000000000000000000000ffffc0000201 62a92262abe143250b1a5c93d6b447e0fc89c558c87f1bfbf119d57f0a538d81 MAC\r\nx-wasmkeep-sender: me SENDER-MAC\r\n\r\npayload";
+
+#[test]
+fn witness_bodies_use_the_unchanged_v4_signed_set() {
+    use wasmkeep_cluster::witness::{StoreId, codec::Message};
+    let body = Message::Seal {
+        store: StoreId([1; 16]),
+        actor: "counter/a".into(),
+        generation: 1,
+        head: Default::default(),
+    }
+    .encode()
+    .unwrap();
+    let hash = body_sha256(&body);
+    let mut headers = hyper::HeaderMap::new();
+    headers.insert(APP, "t/default".parse().unwrap());
+    let expected = format!(
+        "wasmkeep-call v4\n1700000000000\n0a1b\nw\nPOST\n/_wasmkeep/witness\n{hash}\nx-wasmkeep-app:t/default\n"
+    );
+    assert_eq!(
+        signature(
+            SECRET,
+            1_700_000_000_000,
+            "0a1b",
+            "w",
+            &hyper::Method::POST,
+            witness::PATH,
+            &hash,
+            &headers
+        ),
+        hmac_hex(SECRET, &expected)
+    );
+}

@@ -84,6 +84,10 @@ impl App {
             let get = matches!(*req.method(), hyper::Method::GET | hyper::Method::HEAD);
             return match req.uri().path() {
                 HEALTH_PATH if get => text_response(StatusCode::OK, "ok\n"),
+                crate::cluster::witness::PATH => match &self.actors {
+                    Some(actors) => actors.witness(req).await,
+                    None => text_response(StatusCode::NOT_FOUND, "not found\n"),
+                },
                 // A peer that just started (ADR 0011, amendment of
                 // 2026-11-14).
                 crate::cluster::HELLO_PATH => match &self.actors {
@@ -690,6 +694,7 @@ fn cluster_serves(path: &str) -> bool {
         || path == HEALTH_PATH
         || path == READY_PATH
         || path == crate::cluster::HELLO_PATH
+        || path == crate::cluster::witness::PATH
 }
 
 /// Serves the public `listener` and, if given, the cluster port, until
@@ -817,6 +822,17 @@ pub(crate) async fn serve_served(
         if let Some(actors) = &a.actors {
             actors.begin_shutdown();
         }
+    }
+    // Keep the cluster listener up while owners retire their held bytes.
+    // A timeout leaves those bytes on disk for the next process.
+    let witness_drains = futures_util::future::join_all(running.iter().filter_map(|a| {
+        a.actors
+            .as_ref()
+            .map(|actors| actors.drain_witness(SHUTDOWN_GRACE))
+    }))
+    .await;
+    if witness_drains.contains(&false) {
+        tracing::warn!("shutdown: witness drain timed out; held bytes remain on disk");
     }
     drop(listener);
     let _ = stop_tx.send(true);

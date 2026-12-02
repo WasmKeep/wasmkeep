@@ -216,6 +216,14 @@ pub(super) async fn drain_loop(service: std::sync::Weak<ServiceInner>, cluster: 
         if inner.mailboxes.is_closed() {
             return; // shutting down: the clean stop hands everything over
         }
+        if let Some(w) = &inner.witness {
+            w.set_draining(
+                cluster.draining()
+                    || inner
+                        .shutting_down
+                        .load(std::sync::atomic::Ordering::Acquire),
+            );
+        }
         // Draining or not: a draining node deletes the actors it holds.
         deletes::deletes_pass(&inner, &cluster, &deleting);
         restores::restores_pass(&inner, &cluster, &restoring);
@@ -277,8 +285,12 @@ pub(super) async fn drain_loop(service: std::sync::Weak<ServiceInner>, cluster: 
         // Drained only once no release is pending either: no record is left
         // naming this node while it no longer serves the actor (ADR 0020,
         // section 4).
+        let witness_empty = match &inner.witness {
+            Some(w) => w.drain_pass().await,
+            None => true,
+        };
         let state = match (left, any_peer) {
-            (0, _) if cluster.nothing_pending() => DrainState::Drained,
+            (0, _) if cluster.nothing_pending() && witness_empty => DrainState::Drained,
             (0, _) => DrainState::Draining,
             (_, true) => DrainState::Draining,
             (_, false) => DrainState::Stuck,

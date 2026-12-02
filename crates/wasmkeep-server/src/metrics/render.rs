@@ -33,6 +33,32 @@ pub(super) fn render_with(m: &Metrics, gauges: Gauges, identities: &[Identity]) 
         });
     };
 
+    let (held, orphaned) = crate::cluster::witness::gauges();
+    gauge(
+        &mut out,
+        "wasmkeep_witness_bytes",
+        "Bytes held for other nodes, including orphaned apps.",
+        held,
+    );
+    gauge(
+        &mut out,
+        "wasmkeep_witness_orphan_bytes",
+        "Held bytes for apps no longer served here; never swept.",
+        orphaned,
+    );
+    counter(
+        &mut out,
+        "wasmkeep_witness_no_room_total",
+        "Appends refused for capacity or drain.",
+        m.witness_no_room.load(Ordering::Relaxed),
+    );
+    counter(
+        &mut out,
+        "wasmkeep_witness_errors_total",
+        "Witness store operations that failed.",
+        m.witness_errors.load(Ordering::Relaxed),
+    );
+
     head(
         &mut out,
         "wasmkeep_info",
@@ -640,7 +666,7 @@ pub(super) fn render_with(m: &Metrics, gauges: Gauges, identities: &[Identity]) 
     for (name, help, part) in [
         (
             "wasmkeep_budget_share_part",
-            "Each app's equal part of a shared budget (uploads in bytes, restore reads, restore megabytes); half of it is a floor never lent.",
+            "Each app's equal part of a shared budget (uploads and witness in bytes, restore reads, restore megabytes); half of it is a floor never lent.",
             true,
         ),
         (
@@ -650,6 +676,12 @@ pub(super) fn render_with(m: &Metrics, gauges: Gauges, identities: &[Identity]) 
         ),
     ] {
         head(&mut out, name, "gauge", help);
+        crate::cluster::witness::each_share(|app, app_part, used| {
+            let (tenant, app) = app.split_once('/').unwrap_or((app, ""));
+            let labels = render_labels(&[("budget", "witness"), ("tenant", tenant), ("app", app)]);
+            let v = if part { app_part } else { used };
+            let _ = writeln!(out, "{name}{{{labels}}} {v}");
+        });
         for (budget, s) in shares {
             s.each(|app, app_part, used| {
                 let (tenant, app) = app.split_once('/').unwrap_or((app, ""));

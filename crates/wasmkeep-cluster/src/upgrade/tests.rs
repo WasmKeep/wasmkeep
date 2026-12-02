@@ -1935,3 +1935,20 @@ fn version_3_records_are_gated_on_the_floor_witness_and_recorded_head() {
     ));
     assert_eq!(gate(row, Ok(Some(v(0, 12))), [&new]), Ok(()));
 }
+
+#[test]
+fn witness_calls_require_the_floor_and_every_live_nodes_word() {
+    let row = format("wasmkeep-witness 1").unwrap();
+    assert_eq!(row.rule, Rule::Gate(&["witness"]));
+    assert_eq!(row.since, v(0, 12));
+    let new = node("a", "0.12.0", "live", "witness");
+    let old = node("b", "0.11.0", "live", "take");
+    let blind = node("c", "0.12.0", "live", "take");
+    assert!(gate(row, Ok(Some(v(0, 11))), [&new]).is_err());
+    assert!(gate(row, Ok(Some(v(0, 12))), [&new, &old]).is_err());
+    assert!(gate(row, Ok(Some(v(0, 12))), [&new, &blind]).is_err());
+    assert_eq!(gate(row, Ok(Some(v(0, 12))), [&new]), Ok(()));
+    let local = format("wasmkeep-witness-store 1").unwrap();
+    assert_eq!(local.rule, Rule::Local);
+    assert_eq!(local.since, v(0, 12));
+}
