@@ -32,6 +32,9 @@ impl http::Guest for MappedShard {
 }
 
 const KV: &str = "wasmkeep_shard_kv";
+/// The largest value a mapped shard stores: the call's 16 MiB cap less room
+/// for a page's framing, so that any row can move as a page of its own.
+pub const MAX_MAPPED_VALUE: usize = MAX_BODY - 64 * 1024;
 
 /// The key-value store's rows, as a change moves them: the value, its
 /// version and its expiry travel with the key.
@@ -355,6 +358,9 @@ pub mod mapped {
                 None => (404, b"no such key\n".to_vec()),
             }),
             KeyOp::Put { value, options } => {
+                if value.len() > MAX_MAPPED_VALUE {
+                    return Ok((413, b"value too large for a mapped shard\n".to_vec()));
+                }
                 let expires = options.ttl_ms.map(|t| now.saturating_add(t));
                 let (v, _) = write(
                     env,

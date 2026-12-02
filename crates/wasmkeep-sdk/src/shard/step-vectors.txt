@@ -16,6 +16,10 @@ copying,1,0,9,walked,1,90,-,0,0|100|1,0|cancel
 copying,2,0,9,walked,0,90,-,2000,0|100|1,0|delta
 copying,2,0,9,walked,0,90,-,2000,0|100|1,1|wait 2000
 copying,2,0,9,walked,0,90,-,2000,0|2000|1,1|fence
+# a walk that stops moving gives up an hour after its last progress (the
+# row's start, 0 in these vectors)
+copying,1,0,4,walk,0,-,-,0,0|3599999|0,1|walk
+copying,1,0,4,walk,0,-,-,0,0|3600000|0,1|cancel
 # gives up an hour after the walk ended, whatever the delta
 copying,1,0,9,walked,0,90,-,0,0|3600090|0,0|cancel
 copying,1,0,9,walked,0,90,-,0,0|3600089|0,0|delta

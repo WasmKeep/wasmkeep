@@ -127,6 +127,7 @@ pub struct ChangeRow {
     pub cancel: bool,
     pub reopenings: u64,
     pub pages: u64,
+    /// When the change was granted, then when the walk last moved.
     pub started: u64,
     pub closed_ms: u64,
 }
@@ -202,12 +203,13 @@ pub fn next_action(
     if now < row.retry_at {
         return Action::Wait(row.retry_at);
     }
-    let give_up = (config.give_up_after_ms > 0)
-        .then(|| {
-            row.walked
-                .map(|w| w.saturating_add(config.give_up_after_ms))
-        })
-        .flatten();
+    // Counted from the end of the walk, or, while the walk has not ended,
+    // from its last progress: a walk that stops moving gives up too.
+    let give_up = (config.give_up_after_ms > 0).then(|| {
+        row.walked
+            .unwrap_or(row.started)
+            .saturating_add(config.give_up_after_ms)
+    });
     match row.step {
         Step::Asked => Action::Begin,
         Step::Copying => {
@@ -781,6 +783,11 @@ fn op_of(row: &ChangeRow) -> Result<u64, Error> {
 /// P2: the grant. The same request is answered the same by the keeper, so a
 /// lost answer is asked again.
 fn begin<E: Env>(env: &mut E, row: &mut ChangeRow, now: u64) -> Result<Next, Error> {
+    // The keeper's grant must never outlive the row that asked for it: the
+    // `asked` row is in the bucket before the keeper hears of it.
+    if !flush(env)? {
+        return uploading(now);
+    }
     let kind = row.kind.ok_or_else(corrupt)?;
     let entry_hi = match kind {
         Kind::Split { .. } => row.hi,
@@ -804,6 +811,7 @@ fn begin<E: Env>(env: &mut E, row: &mut ChangeRow, now: u64) -> Result<Next, Err
             end(&r)?;
             row.op = Some(op);
             row.peer = Some(target);
+            row.started = now;
             succeeded(row);
             transaction(env, false, |db| {
                 if row.cancel {
@@ -939,6 +947,7 @@ fn walk<E: Env, S: Store>(
     adopt(row, &p, now);
     if p.last_id == page.id {
         row.pages += 1;
+        row.started = now;
     }
     succeeded(row);
     save(env, row)?;
@@ -1387,13 +1396,23 @@ fn start<E: Env>(env: &mut E, body: &[u8]) -> Result<(u16, Vec<u8>), Error> {
     let now = env.now_ms();
     let (lo, hi) = ask.moving();
     let mut row = ChangeRow::new(Side::Source, Step::Asked, lo, hi, now);
-    row.request = env.random().to_vec();
+    // The request is this shard's own counter, never reused: the keeper
+    // refuses a request at or below the last it saw from this shard.
+    env.exec(
+        "UPDATE wasmkeep_shard_meta SET asks = asks + 1 WHERE id = 1",
+        &[],
+    )
+    .map_err(sql)?;
+    let asks = env
+        .query("SELECT asks FROM wasmkeep_shard_meta WHERE id = 1", &[])
+        .map_err(sql)?;
+    row.request = int(asks.first().and_then(|r| r.first()))
+        .ok_or_else(corrupt)?
+        .to_be_bytes()
+        .to_vec();
     row.kind = Some(ask.kind);
     row.entry = ask.lo;
     row.hi = hi;
-    if let Kind::Split { .. } = ask.kind {
-        // `hi` is the entry's and the moving range's.
-    }
     save(env, &row)?;
     if !flush(env)? {
         // Committed: the alarm takes it from here once it is in the bucket.
@@ -1407,14 +1426,21 @@ fn start<E: Env>(env: &mut E, body: &[u8]) -> Result<(u16, Vec<u8>), Error> {
 }
 /// `cancel`: accepted until the source has seen the seal. Before the grant
 /// it is recorded and done once the keeper answers.
+/// `cancel` names the change: its `op` (0 before the grant) or the request
+/// `start` answered, so a cancel that runs late never cancels the next one.
 fn cancel<E: Env>(env: &mut E, body: &[u8]) -> Result<(u16, Vec<u8>), Error> {
-    if !body.is_empty() {
-        return Err(invalid());
-    }
+    let mut r = Reader::new(body);
+    let op = num(&mut r)?;
+    let request = bytes(&mut r)?;
+    end(&r)?;
     let now = env.now_ms();
     let Some(mut row) = load(env)? else {
         return text_answer(409, "no change in progress");
     };
+    let named = (op != 0 && row.op == Some(op)) || (!request.is_empty() && row.request == request);
+    if !named {
+        return text_answer(409, "stale: not the change in progress");
+    }
     if row.side != Side::Source {
         return text_answer(409, "this shard is the target of the change");
     }
@@ -1674,6 +1700,11 @@ fn target_open<E: Env>(env: &mut E, caller: &str, body: &[u8]) -> Result<(u16, V
     }
     if !flush(env)? {
         return text_answer(503, "not durable: still uploading");
+    }
+    // The moved rows' expiry is this shard's alarm from now on.
+    let now = env.now_ms();
+    if env.alarm().is_none_or(|t| t > now) {
+        env.set_alarm(Some(now));
     }
     text_answer(200, "open")
 }

@@ -1,21 +1,23 @@
 //! The keeper (ADR 0049, sections 1 and 5): it owns the directory's map, so
 //! it is the only actor that changes it, and it grants one change per map at
-//! a time. Every answer to `begin` is recorded by request id, refusals
-//! included, so a `begin` that runs late is answered as the first was.
+//! a time. A request is its shard's own counter: the keeper answers the
+//! last request of each shard as it first did, refusals included, and
+//! refuses any older one, so a `begin` that runs late never takes the lock.
 use super::change::{Ask, Kind};
 use super::node::{Db, Dir, Env, blob, corrupt, flush, i, int, sql, text, transaction};
 use super::*;
 use crate::Value;
 
-/// Grants kept for `status` and for repeated requests.
+/// Grants kept for `status` (and always each shard's last request).
 const KEPT: u64 = 256;
 /// Changes `status` lists.
 const LISTED: u64 = 64;
 
 pub(crate) fn init(db: &mut dyn Db) -> Result<(), Error> {
     for stmt in [
-        "CREATE TABLE IF NOT EXISTS wasmkeep_shard_keeper (id INTEGER PRIMARY KEY CHECK (id = 1), directory TEXT NOT NULL, next_shard INTEGER NOT NULL, next_op INTEGER NOT NULL, current BLOB, last_ended INTEGER NOT NULL)",
-        "CREATE TABLE IF NOT EXISTS wasmkeep_shard_grants (request BLOB PRIMARY KEY, caller TEXT NOT NULL, args BLOB NOT NULL, status INTEGER NOT NULL, answer BLOB NOT NULL, op INTEGER, state TEXT NOT NULL, change BLOB, target TEXT, version INTEGER, begun INTEGER NOT NULL, ended INTEGER)",
+        "CREATE TABLE IF NOT EXISTS wasmkeep_shard_keeper (id INTEGER PRIMARY KEY CHECK (id = 1), directory TEXT NOT NULL, next_shard INTEGER NOT NULL, next_op INTEGER NOT NULL, current INTEGER, last_ended INTEGER NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS wasmkeep_shard_grants (seq INTEGER PRIMARY KEY, request INTEGER NOT NULL, caller TEXT NOT NULL, args BLOB NOT NULL, status INTEGER NOT NULL, answer BLOB NOT NULL, op INTEGER, state TEXT NOT NULL, change BLOB, target TEXT, version INTEGER, begun INTEGER NOT NULL, ended INTEGER, UNIQUE (caller, request))",
+        "CREATE TABLE IF NOT EXISTS wasmkeep_shard_callers (caller TEXT PRIMARY KEY, last INTEGER NOT NULL)",
     ] {
         db.exec(stmt, &[]).map_err(sql)?;
     }
@@ -26,7 +28,8 @@ struct Keeper {
     directory: String,
     next_shard: u64,
     next_op: u64,
-    current: Option<Vec<u8>>,
+    /// The `seq` of the grant in progress.
+    current: Option<u64>,
     last_ended: u64,
 }
 fn load(db: &mut dyn Db) -> Result<Option<Keeper>, Error> {
@@ -43,7 +46,7 @@ fn load(db: &mut dyn Db) -> Result<Option<Keeper>, Error> {
         directory: text(r.first()).ok_or_else(corrupt)?,
         next_shard: int(r.get(1)).ok_or_else(corrupt)?,
         next_op: int(r.get(2)).ok_or_else(corrupt)?,
-        current: blob(r.get(3)),
+        current: int(r.get(3)),
         last_ended: int(r.get(4)).ok_or_else(corrupt)?,
     }))
 }
@@ -54,7 +57,7 @@ fn save(db: &mut dyn Db, k: &Keeper) -> Result<(), Error> {
             Value::Text(k.directory.clone()),
             i(k.next_shard),
             i(k.next_op),
-            k.current.clone().map_or(Value::Null, Value::Blob),
+            k.current.map_or(Value::Null, i),
             i(k.last_ended),
         ],
     )
@@ -62,7 +65,7 @@ fn save(db: &mut dyn Db, k: &Keeper) -> Result<(), Error> {
     Ok(())
 }
 struct Grant {
-    request: Vec<u8>,
+    seq: u64,
     caller: String,
     args: Vec<u8>,
     status: u16,
@@ -72,18 +75,18 @@ struct Grant {
     change: Option<directory::Change>,
     version: Option<u64>,
 }
-fn grant_where(db: &mut dyn Db, column: &str, key: Value) -> Result<Option<Grant>, Error> {
+fn grant_where(db: &mut dyn Db, filter: &str, key: &[Value]) -> Result<Option<Grant>, Error> {
     let rows = db
         .query(
-            &format!("SELECT request, caller, args, status, answer, op, state, change, version FROM wasmkeep_shard_grants WHERE {column} = ?1"),
-            &[key],
+            &format!("SELECT seq, caller, args, status, answer, op, state, change, version FROM wasmkeep_shard_grants WHERE {filter}"),
+            key,
         )
         .map_err(sql)?;
     let Some(r) = rows.first() else {
         return Ok(None);
     };
     Ok(Some(Grant {
-        request: blob(r.first()).ok_or_else(corrupt)?,
+        seq: int(r.first()).ok_or_else(corrupt)?,
         caller: text(r.get(1)).ok_or_else(corrupt)?,
         args: blob(r.get(2)).ok_or_else(corrupt)?,
         status: u16::try_from(int(r.get(3)).ok_or_else(corrupt)?).map_err(|_| corrupt())?,
@@ -330,8 +333,9 @@ fn plan(
         }
     }
 }
-/// P2 at the keeper. The same request from the same caller with the same
-/// arguments gets the recorded answer, whatever it was.
+/// P2 at the keeper. A shard's last request, asked again with the same
+/// arguments, gets the recorded answer, whatever it was; an older one is
+/// refused.
 fn begin<E: Env, D: Dir>(
     env: &mut E,
     dir: &mut D,
@@ -340,10 +344,8 @@ fn begin<E: Env, D: Dir>(
     body: &[u8],
 ) -> Result<(u16, Vec<u8>), Error> {
     let mut r = Reader::new(body);
-    let request = r.bytes().ok_or_else(invalid)?.to_vec();
-    if request.len() != 16 {
-        return Err(invalid());
-    }
+    let request = r.bytes().ok_or_else(invalid)?;
+    let request = u64::from_be_bytes(request.try_into().map_err(|_| invalid())?);
     let args = r.rest().to_vec();
     let ask = Ask::decode(&mut r)?;
     if !r.is_empty() {
@@ -352,8 +354,9 @@ fn begin<E: Env, D: Dir>(
     if names.shard_number(caller).is_none() {
         return Err(Error::Forbidden);
     }
-    if let Some(g) = grant_where(env, "request", Value::Blob(request.clone()))? {
-        if g.caller == caller && g.args == args {
+    let mine = [Value::Text(caller.into()), i(request)];
+    if let Some(g) = grant_where(env, "caller = ?1 AND request = ?2", &mine)? {
+        if g.args == args {
             return flushed(env, (g.status, g.answer));
         }
         return Ok(reply(
@@ -361,54 +364,75 @@ fn begin<E: Env, D: Dir>(
             "conflict: that request was made with other arguments",
         ));
     }
+    let last = env
+        .query(
+            "SELECT last FROM wasmkeep_shard_callers WHERE caller = ?1",
+            &[Value::Text(caller.into())],
+        )
+        .map_err(sql)?;
+    if int(last.first().and_then(|r| r.first())).is_some_and(|last| request <= last) {
+        return Ok(reply(409, "stale: an older request of this shard"));
+    }
     let Some(mut k) = load(env)? else {
         return Ok(reply(409, "refused: the map is not set up"));
     };
     let now = env.now_ms();
+    // Records the answer and the caller's last request; returns the `seq`.
     let record = |db: &mut dyn Db,
                   k: &Keeper,
                   status: u16,
                   answer: &[u8],
                   op: Option<u64>,
                   state: &str,
-                  change: Option<&directory::Change>|
-     -> Result<(), Error> {
-        let target = match change {
-            Some(directory::Change::Split { target, .. }) => Value::Text(target.clone()),
-            _ => Value::Null,
-        };
+                  change: Option<(&directory::Change, &str)>|
+     -> Result<u64, Error> {
         db.exec(
             "INSERT INTO wasmkeep_shard_grants (request, caller, args, status, answer, op, state, change, target, begun) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             &[
-                Value::Blob(request.clone()),
+                i(request),
                 Value::Text(caller.into()),
                 Value::Blob(args.clone()),
                 i(u64::from(status)),
                 Value::Blob(answer.to_vec()),
                 op.map_or(Value::Null, i),
                 Value::Text(state.into()),
-                change.map_or(Value::Null, |c| Value::Blob(encode_change(c))),
-                target,
+                change.map_or(Value::Null, |c| Value::Blob(encode_change(c.0))),
+                change.map_or(Value::Null, |c| Value::Text(c.1.into())),
                 i(now),
             ],
         )
         .map_err(sql)?;
         db.exec(
-            "DELETE FROM wasmkeep_shard_grants WHERE request NOT IN (SELECT request FROM wasmkeep_shard_grants ORDER BY begun DESC, op DESC LIMIT ?1) AND request IS NOT ?2",
-            &[i(KEPT), k.current.clone().map_or(Value::Null, Value::Blob)],
+            "INSERT OR REPLACE INTO wasmkeep_shard_callers (caller, last) VALUES (?1, ?2)",
+            &[Value::Text(caller.into()), i(request)],
         )
         .map_err(sql)?;
-        save(db, k)
+        let seq = db
+            .query(
+                "SELECT seq FROM wasmkeep_shard_grants WHERE caller = ?1 AND request = ?2",
+                &[Value::Text(caller.into()), i(request)],
+            )
+            .map_err(sql)?;
+        let seq = int(seq.first().and_then(|r| r.first())).ok_or_else(corrupt)?;
+        // Evicted by sequence, never the grant in progress or a shard's
+        // last request.
+        db.exec(
+            "DELETE FROM wasmkeep_shard_grants WHERE seq NOT IN (SELECT seq FROM wasmkeep_shard_grants ORDER BY seq DESC LIMIT ?1) AND seq IS NOT ?2 AND seq IS NOT ?3 AND NOT EXISTS (SELECT 1 FROM wasmkeep_shard_callers c WHERE c.caller = wasmkeep_shard_grants.caller AND c.last = wasmkeep_shard_grants.request)",
+            &[i(KEPT), k.current.map_or(Value::Null, i), i(seq)],
+        )
+        .map_err(sql)?;
+        save(db, k)?;
+        Ok(seq)
     };
-    if let Some(current) = &k.current {
-        let busy = grant_where(env, "request", Value::Blob(current.clone()))?
+    if let Some(current) = k.current {
+        let busy = grant_where(env, "seq = ?1", &[i(current)])?
             .and_then(|g| g.op)
             .map_or("busy".to_owned(), |op| {
                 format!("busy: op {op} is in progress")
             });
         let answer = format!("{busy}\n").into_bytes();
         transaction(env, false, |db| {
-            record(db, &k, 409, &answer, None, "refused", None)
+            record(db, &k, 409, &answer, None, "refused", None).map(drop)
         })?;
         return flushed(env, (409, answer));
     }
@@ -421,7 +445,7 @@ fn begin<E: Env, D: Dir>(
         Err(why) => {
             let answer = format!("refused: {why}\n").into_bytes();
             transaction(env, false, |db| {
-                record(db, &k, 409, &answer, None, "refused", None)
+                record(db, &k, 409, &answer, None, "refused", None).map(drop)
             })?;
             return flushed(env, (409, answer));
         }
@@ -434,18 +458,21 @@ fn begin<E: Env, D: Dir>(
     }
     k.next_op += 1;
     k.next_shard = next_shard;
-    k.current = Some(request.clone());
     let mut w = Writer::default();
     w.u64(op).bytes(target.as_bytes()).u64(map.version);
     let answer = w.finish();
     transaction(env, false, |db| {
-        record(db, &k, 200, &answer, Some(op), "granted", Some(&change))?;
-        db.exec(
-            "UPDATE wasmkeep_shard_grants SET target = ?1 WHERE request = ?2",
-            &[Value::Text(target.clone()), Value::Blob(request.clone())],
-        )
-        .map_err(sql)?;
-        Ok(())
+        let seq = record(
+            db,
+            &k,
+            200,
+            &answer,
+            Some(op),
+            "granted",
+            Some((&change, &target)),
+        )?;
+        k.current = Some(seq);
+        save(db, &k)
     })?;
     flushed(env, (200, answer))
 }
@@ -472,7 +499,7 @@ fn commit<E: Env, D: Dir>(
     body: &[u8],
 ) -> Result<(u16, Vec<u8>), Error> {
     let op = op_body(body)?;
-    let Some(g) = grant_where(env, "op", i(op))? else {
+    let Some(g) = grant_where(env, "op = ?1", &[i(op)])? else {
         return Ok(reply(409, "stale: no such change"));
     };
     if g.caller != caller {
@@ -489,7 +516,7 @@ fn commit<E: Env, D: Dir>(
     let Some(k) = load(env)? else {
         return Err(corrupt());
     };
-    if k.current.as_deref() != Some(g.request.as_slice()) {
+    if k.current != Some(g.seq) {
         return Ok(reply(409, "stale: not the change in progress"));
     }
     let change = g.change.ok_or_else(corrupt)?;
@@ -499,46 +526,47 @@ fn commit<E: Env, D: Dir>(
         Err(e) => return Ok(reply(503, &format!("the directory did not answer: {e}"))),
     };
     env.exec(
-        "UPDATE wasmkeep_shard_grants SET state = ?1, version = ?2 WHERE request = ?3",
+        "UPDATE wasmkeep_shard_grants SET state = ?1, version = ?2 WHERE seq = ?3",
         &[
             Value::Text(state.into()),
             version.map_or(Value::Null, i),
-            Value::Blob(g.request),
+            i(g.seq),
         ],
     )
     .map_err(sql)?;
     flushed(env, answer)
 }
 /// Releases the grant once committed, failed, or cancelled before any
-/// commit; the last ended `op` is answered `ok` again.
+/// commit. Any other `op` the keeper issued has ended already: `ok`.
 fn end_grant<E: Env>(env: &mut E, caller: &str, body: &[u8]) -> Result<(u16, Vec<u8>), Error> {
     let op = op_body(body)?;
     let Some(mut k) = load(env)? else {
         return Ok(reply(409, "stale: no such change"));
     };
-    let g = grant_where(env, "op", i(op))?;
-    match g {
-        Some(g) if g.caller == caller && g.state == "ended" => flushed(env, reply(200, "ended")),
-        Some(g)
-            if g.caller == caller
-                && k.current.as_deref() == Some(g.request.as_slice())
-                && matches!(g.state.as_str(), "granted" | "committed" | "failed") =>
-        {
+    let current = match k.current {
+        Some(seq) => grant_where(env, "seq = ?1", &[i(seq)])?,
+        None => None,
+    };
+    match current {
+        Some(g) if g.op == Some(op) => {
+            if g.caller != caller {
+                return Ok(reply(409, "stale: not the change's source"));
+            }
             let now = env.now_ms();
             k.current = None;
             k.last_ended = k.last_ended.max(op);
             transaction(env, false, |db| {
                 db.exec(
-                    "UPDATE wasmkeep_shard_grants SET state = 'ended', ended = ?1 WHERE request = ?2",
-                    &[i(now), Value::Blob(g.request.clone())],
+                    "UPDATE wasmkeep_shard_grants SET state = 'ended', ended = ?1 WHERE seq = ?2",
+                    &[i(now), i(g.seq)],
                 )
                 .map_err(sql)?;
                 save(db, &k)
             })?;
             flushed(env, reply(200, "ended"))
         }
-        _ if op == k.last_ended => flushed(env, reply(200, "ended")),
-        _ => Ok(reply(409, "stale: not the change in progress")),
+        _ if op > 0 && op < k.next_op => flushed(env, reply(200, "ended")),
+        _ => Ok(reply(409, "stale: the keeper never issued that op")),
     }
 }
 /// A change as the keeper lists it.
@@ -608,7 +636,7 @@ fn status<E: Env>(env: &mut E) -> Result<(u16, Vec<u8>), Error> {
     let k = load(env)?;
     let rows = env
         .query(
-            "SELECT op, caller, target, state, begun, ended, request FROM wasmkeep_shard_grants WHERE op IS NOT NULL ORDER BY op DESC LIMIT ?1",
+            "SELECT op, caller, target, state, begun, ended, seq FROM wasmkeep_shard_grants WHERE op IS NOT NULL ORDER BY op DESC LIMIT ?1",
             &[i(LISTED)],
         )
         .map_err(sql)?;
@@ -623,7 +651,10 @@ fn status<E: Env>(env: &mut E) -> Result<(u16, Vec<u8>), Error> {
             begun: int(r.get(4)).unwrap_or(0),
             ended: int(r.get(5)),
         };
-        if k.as_ref().and_then(|k| k.current.clone()) == blob(r.get(6)) {
+        if k.as_ref()
+            .and_then(|k| k.current)
+            .is_some_and(|c| Some(c) == int(r.get(6)))
+        {
             current = Some(g.clone());
         }
         changes.push(g);

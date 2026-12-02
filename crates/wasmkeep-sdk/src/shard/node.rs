@@ -264,7 +264,7 @@ pub fn init_with(env: &mut impl Env) -> Result<(), Error> {
         "CREATE TABLE IF NOT EXISTS wasmkeep_shard_ranges (lo BLOB PRIMARY KEY CHECK (length(lo) = 8), hi BLOB CHECK (hi IS NULL OR length(hi) = 8), state TEXT NOT NULL, version INTEGER NOT NULL, held INTEGER NOT NULL DEFAULT 0)",
         change::CHANGE_TABLE,
         "CREATE TABLE IF NOT EXISTS wasmkeep_shard_delta (key BLOB PRIMARY KEY)",
-        "CREATE TABLE IF NOT EXISTS wasmkeep_shard_meta (id INTEGER PRIMARY KEY CHECK (id = 1), born INTEGER NOT NULL, version INTEGER NOT NULL, seen INTEGER NOT NULL DEFAULT 0, ended INTEGER NOT NULL DEFAULT 0)",
+        "CREATE TABLE IF NOT EXISTS wasmkeep_shard_meta (id INTEGER PRIMARY KEY CHECK (id = 1), born INTEGER NOT NULL, version INTEGER NOT NULL, seen INTEGER NOT NULL DEFAULT 0, ended INTEGER NOT NULL DEFAULT 0, asks INTEGER NOT NULL DEFAULT 0)",
         "CREATE TABLE IF NOT EXISTS wasmkeep_shard_outcome (request BLOB PRIMARY KEY, op INTEGER, result TEXT NOT NULL, at INTEGER NOT NULL)",
     ] {
         env.exec(stmt, &[]).map_err(sql)?;

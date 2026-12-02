@@ -504,6 +504,19 @@ without the flag fires them later. The drill
 (`scripts/drills/backup-restore.sh`) starts its throwaway restored node this
 way. An alarm a request on that node sets is also left pending.
 
+### A sharded key-value store: not supported yet
+
+Restoring an app that holds a sharded key-value store (`kv::Client::on_map`,
+preview), or running `actor restore` on one of its shards, is **not
+supported yet**. A restore puts each actor back at its own moment, and a
+split or a merge that was under way can come back with two shards serving
+one range, or with a range's rows on a shard that no longer serves it
+([ADR 0049, section 9](../adr/0049-sharding-on-the-directory.md#9-a-restore-to-an-earlier-point)).
+The tools that make it safe (holding the map, `Admin::check` with an
+inventory of the shards, `Admin::repair`) come in a later version. Until
+then, restore such an app only to a point where no change was in progress,
+which the keeper's `status` lists.
+
 ## Inspect one actor
 
 ```bash

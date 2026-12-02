@@ -64,6 +64,8 @@ enum Fate {
     BumpThenDeliver,
     /// Every late call runs first, then this one.
     LateFirst,
+    /// Runs now, and again later: an exact duplicate.
+    Duplicate,
 }
 #[derive(Debug, Clone, Copy, Default)]
 struct Probs {
@@ -76,6 +78,7 @@ struct Probs {
     /// `storage.flush` answers `still uploading`.
     uploading: f64,
     alarm_lost: f64,
+    duplicate: f64,
 }
 type Script = Box<dyn FnMut(&str, &str, &str, &[u8]) -> Fate>;
 struct Faults {
@@ -93,6 +96,10 @@ type Snapshot = Vec<(String, Option<(String, Vec<Vec<Sv>>)>)>;
 struct Actor {
     conn: Connection,
     bucket: Snapshot,
+    /// Uploads so far: a write before an upload is in the bucket, unless a
+    /// takeover (counted in `restarts`) came between them.
+    uploads: u64,
+    restarts: u64,
     alarm: Option<u64>,
     dead: bool,
 }
@@ -165,6 +172,10 @@ pub(super) struct World {
     f: RefCell<Faults>,
     late: RefCell<Vec<LateCall>>,
     config: Config,
+    /// Directory changes that timed out at the keeper and run later.
+    dir_late: RefCell<Vec<directory::Change>>,
+    /// Late calls may stay pending from one change to the next.
+    carry_late: Cell<bool>,
     /// Calls delivered, by `op` (and `drop more` for a drop with rows left).
     calls: RefCell<BTreeMap<String, u64>>,
 }
@@ -183,6 +194,8 @@ impl World {
                 RefCell::new(Actor {
                     conn: Connection::open_in_memory().unwrap(),
                     bucket: Vec::new(),
+                    uploads: 0,
+                    restarts: 0,
                     alarm: None,
                     dead: false,
                 }),
@@ -204,6 +217,8 @@ impl World {
             late: RefCell::new(Vec::new()),
             config,
             calls: RefCell::new(BTreeMap::new()),
+            dir_late: RefCell::new(Vec::new()),
+            carry_late: Cell::new(false),
         };
         for name in w.actors.keys() {
             let mut c = w.ctx(name, true);
@@ -254,10 +269,16 @@ impl World {
         }
         a.conn = restore(&a.bucket);
         a.dead = false;
+        a.restarts += 1;
         let now = self.now.get();
         a.alarm = Some(a.alarm.map_or(now + 100, |t| t.min(now + 100)));
         drop(a);
         mapped::init_with(&mut self.ctx(name, true)).unwrap();
+    }
+    /// Kills an actor between events: it comes back from its bucket.
+    fn kill(&self, name: &str) {
+        self.actors[name].borrow_mut().dead = true;
+        self.finish(name);
     }
     fn deliver(
         &self,
@@ -348,8 +369,17 @@ impl World {
         rows.first()
             .is_some_and(|r| !matches!(r.first(), Some(Value::Null) | None))
     }
+    /// Runs a directory change that timed out at the keeper.
+    fn late_dir(&self, c: &directory::Change) {
+        let mut d = self.dir.borrow_mut();
+        let s = d.as_mut().unwrap();
+        if let Ok(next) = s.change(&MDir::owner(), c) {
+            *s = next;
+        }
+    }
     fn quiescent(&self) -> bool {
-        self.late.borrow().is_empty()
+        (self.carry_late.get() || self.late.borrow().is_empty())
+            && self.dir_late.borrow().is_empty()
             && !self.keeper_busy()
             && (0..SHARDS).all(|n| self.change_row(&shard(n)).is_none())
     }
@@ -372,6 +402,7 @@ impl Db for Ctx<'_> {
             let p = f.p.upload;
             if f.on && f.rng.chance(p) {
                 a.bucket = snapshot(&a.conn);
+                a.uploads += 1;
             }
         }
         Ok(n as u64)
@@ -409,11 +440,13 @@ impl Db for Ctx<'_> {
             if f.on && f.rng.chance(p) {
                 if f.rng.chance(up) {
                     a.bucket = snapshot(&a.conn);
+                    a.uploads += 1;
                 }
                 return Err("not durable: still uploading".into());
             }
         }
         a.bucket = snapshot(&a.conn);
+        a.uploads += 1;
         Ok(())
     }
 }
@@ -468,6 +501,8 @@ impl Env for Ctx<'_> {
                 let p = f.p;
                 fate = if f.rng.chance(p.lost_before) {
                     Fate::LostBefore
+                } else if f.rng.chance(p.duplicate) {
+                    Fate::Duplicate
                 } else if f.rng.chance(p.late) {
                     Fate::Late
                 } else if f.rng.chance(p.lost_after) {
@@ -496,6 +531,15 @@ impl Env for Ctx<'_> {
                 for (from, to, op, body) in late {
                     let _ = self.w.deliver(&from, &to, &op, &body);
                 }
+                self.w.deliver(&self.me, to, op, &body)
+            }
+            Fate::Duplicate => {
+                self.w.late.borrow_mut().push((
+                    self.me.clone(),
+                    to.into(),
+                    op.into(),
+                    body.clone(),
+                ));
                 self.w.deliver(&self.me, to, op, &body)
             }
             Fate::LostAfter => {
@@ -545,17 +589,22 @@ impl Dir for MDir<'_> {
     }
     fn change(&mut self, _: &str, c: &directory::Change) -> Result<Map, directory::Error> {
         self.tick()?;
-        let (lost_before, lost_after) = {
+        let (lost_before, lost_after, late) = {
             let mut f = self.w.f.borrow_mut();
             let p = f.p;
             let on = f.on;
             (
                 on && f.rng.chance(p.lost_before),
                 on && f.rng.chance(p.lost_after),
+                on && f.rng.chance(p.late),
             )
         };
         if lost_before {
             return Err(directory::Error::Call("lost".into()));
+        }
+        if late {
+            self.w.dir_late.borrow_mut().push(c.clone());
+            return Err(directory::Error::Call("timed out".into()));
         }
         let next = {
             let mut d = self.w.dir.borrow_mut();
@@ -571,17 +620,64 @@ impl Dir for MDir<'_> {
     }
 }
 
-/// What the clients know of each key: the last acknowledged value and the
-/// writes that may have applied since (their call failed).
+/// What the clients know of each key: the last acknowledged value, the
+/// writes that may have applied since (their call failed), and the values a
+/// loss could take the key back to: plain writes (and durable writes whose
+/// flush did not answer) are not in the bucket until their shard uploads
+/// after them (`plain`, with the shard's bucket generation then).
 #[derive(Debug, Default, Clone)]
 struct Known {
     acked: Option<Vec<u8>>,
     version: u64,
     maybe: Vec<Option<Vec<u8>>>,
+    history: Vec<Option<Vec<u8>>>,
+    plain: Option<(String, u64, u64)>,
 }
 impl Known {
     fn allows(&self, v: &Option<Vec<u8>>) -> bool {
-        *v == self.acked || self.maybe.contains(v)
+        *v == self.acked || self.maybe.contains(v) || self.history.contains(v)
+    }
+    /// Once the shard that took the last plain write has uploaded after
+    /// it, no loss can take the key back.
+    fn prune(&mut self, w: &World) {
+        if let Some((shard, at, restarts)) = &self.plain
+            && w.actors[shard].borrow().uploads > *at
+            && w.actors[shard].borrow().restarts == *restarts
+        {
+            self.history.clear();
+            self.plain = None;
+        }
+    }
+    fn durable(&mut self, value: Option<Vec<u8>>, version: Option<u64>) {
+        *self = Self {
+            acked: value,
+            version: version.unwrap_or(self.version),
+            ..Self::default()
+        };
+    }
+    fn not_yet_durable(&mut self, w: &World, shard: &str, value: Option<Vec<u8>>) {
+        let old = self.acked.take();
+        self.history.push(old);
+        self.history.append(&mut self.maybe);
+        self.acked = value;
+        self.version = 0;
+        let a = w.actors[shard].borrow();
+        self.plain = Some((shard.to_owned(), a.uploads, a.restarts));
+    }
+    /// A read: the key holds `v` now. A value lost since cannot come back.
+    fn read(&mut self, w: &World, shard: &str, v: Option<Vec<u8>>, key: &[u8]) {
+        if v == self.acked {
+            self.maybe.clear();
+        } else if self.maybe.contains(&v) {
+            self.not_yet_durable(w, shard, v);
+        } else if let Some(j) = self.history.iter().rposition(|h| *h == v) {
+            self.history.truncate(j);
+            self.acked = v;
+            self.maybe.clear();
+            self.version = 0;
+        } else {
+            panic!("read {v:?} for {key:?}, known {self:?}");
+        }
     }
 }
 struct Clients {
@@ -623,6 +719,7 @@ impl Clients {
         let target = map.lookup(directory::point(&key)).unwrap().target.clone();
         let roll = self.rng.below(10);
         let known = self.known.get_mut(&key).unwrap();
+        known.prune(w);
         if roll < 6 {
             self.n += 1;
             let mut value = format!("v{}", self.n).into_bytes();
@@ -630,27 +727,33 @@ impl Clients {
                 // Larger than a page: it travels alone.
                 value.resize(300, b'.');
             }
+            let durable = !self.rng.chance(0.3);
             let r = w.client(
                 &target,
                 &key,
                 KeyOp::Put {
                     value: value.clone(),
-                    options: PutOptions::default(),
+                    options: PutOptions {
+                        durable,
+                        ..PutOptions::default()
+                    },
                 },
             );
             match r {
                 Ok((200, body)) => {
                     let v = Reader::new(&body).u64().unwrap();
-                    assert!(
-                        v > known.version,
-                        "a version reused or gone back for {key:?}: {v} after {}",
-                        known.version
-                    );
-                    *known = Known {
-                        acked: Some(value),
-                        version: v,
-                        maybe: Vec::new(),
-                    };
+                    if known.history.is_empty() && known.plain.is_none() {
+                        assert!(
+                            v > known.version,
+                            "a version reused or gone back for {key:?}: {v} after {}",
+                            known.version
+                        );
+                    }
+                    if durable {
+                        known.durable(Some(value), Some(v));
+                    } else {
+                        known.not_yet_durable(w, &target, Some(value));
+                    }
                     self.acked += 1;
                 }
                 Ok((s, b)) if parse_refusal(s, &b).is_some() => {}
@@ -660,16 +763,12 @@ impl Clients {
             match w.client(&target, &key, KeyOp::Get) {
                 Ok((200, body)) => {
                     let e = crate::kv::decode_entry(&body).unwrap();
-                    assert!(
-                        known.allows(&Some(e.value.clone())),
-                        "read {:?} for {key:?}, known {known:?}",
-                        String::from_utf8_lossy(&e.value)
-                    );
-                    if Some(&e.value) == known.acked.as_ref() {
-                        assert_eq!(e.version, known.version);
+                    if Some(&e.value) == known.acked.as_ref() && known.version > 0 {
+                        assert_eq!(e.version, known.version, "{key:?}");
                     }
+                    known.read(w, &target, Some(e.value), &key);
                 }
-                Ok((404, _)) => assert!(known.allows(&None), "absent {key:?}, known {known:?}"),
+                Ok((404, _)) => known.read(w, &target, None, &key),
                 _ => {}
             }
         } else {
@@ -683,8 +782,7 @@ impl Clients {
             );
             match r {
                 Ok((200, _)) => {
-                    known.acked = None;
-                    known.maybe.clear();
+                    known.durable(None, None);
                     self.acked += 1;
                 }
                 Ok((s, b)) if parse_refusal(s, &b).is_some() => {}
@@ -697,6 +795,28 @@ impl Clients {
 /// After every event: at most one shard serves any point, read through the
 /// shards' own request path for the clients' keys and through the check at
 /// every boundary any shard holds.
+/// The `ranges` rows of a bucket's copy.
+fn bucket_ranges(s: &Snapshot) -> Vec<Range> {
+    let point = |v: &Sv| match v {
+        Sv::Blob(b) => Some(u64::from_be_bytes(b.as_slice().try_into().unwrap())),
+        _ => None,
+    };
+    s.iter()
+        .filter_map(|(_, data)| data.as_ref())
+        .filter(|(name, _)| name == "wasmkeep_shard_ranges")
+        .flat_map(|(_, rows)| rows.iter())
+        .map(|r| Range {
+            lo: point(&r[0]).unwrap(),
+            hi: point(&r[1]),
+            state: match &r[2] {
+                Sv::Text(t) => State::parse(t).unwrap(),
+                _ => panic!("state"),
+            },
+            version: 0,
+            held: matches!(r[4], Sv::Integer(1)),
+        })
+        .collect()
+}
 fn one_server(w: &World, c: &Clients, context: &str) {
     // The request path for a rotating eighth of the keys (all of them at the
     // end, in `settled`), the check at every boundary.
@@ -713,9 +833,17 @@ fn one_server(w: &World, c: &Clients, context: &str) {
             "{key:?} served by {serving:?} ({context})"
         );
     }
+    // Each shard's live rows and its bucket's: a takeover brings the bucket
+    // back, so neither may serve a point another shard's serves.
+    let both: Vec<(Vec<Range>, Vec<Range>)> = (0..SHARDS)
+        .map(|n| {
+            let live = node::ranges_in(&mut w.ctx(&shard(n), true)).unwrap().0;
+            (live, bucket_ranges(&w.actors[&shard(n)].borrow().bucket))
+        })
+        .collect();
     let mut points = Vec::new();
-    for n in 0..SHARDS {
-        for r in node::ranges_in(&mut w.ctx(&shard(n), true)).unwrap().0 {
+    for (live, bucket) in &both {
+        for r in live.iter().chain(bucket) {
             points.extend([r.lo, r.lo.wrapping_sub(1)]);
             if let Some(hi) = r.hi {
                 points.extend([hi, hi - 1]);
@@ -724,7 +852,10 @@ fn one_server(w: &World, c: &Clients, context: &str) {
     }
     for p in points {
         let serving: Vec<u64> = (0..SHARDS)
-            .filter(|n| node::admit_in(&mut w.ctx(&shard(*n), true), p).unwrap() == Answer::Serve)
+            .filter(|n| {
+                let (live, bucket) = &both[*n as usize];
+                check(live, 0, p) == Answer::Serve || check(bucket, 0, p) == Answer::Serve
+            })
             .collect();
         assert!(
             serving.len() <= 1,
@@ -853,8 +984,13 @@ impl Run {
             Err(String::from_utf8_lossy(&r.1).into())
         }
     }
+    /// Cancels the change `source` drives, naming it by its request.
     fn cancel(&mut self, source: &str) -> (u16, String) {
-        match self.w.deliver(DRIVER, source, "cancel", &[]) {
+        let row = self.w.change_row(source);
+        let mut b = Writer::default();
+        b.u64(row.as_ref().and_then(|r| r.op).unwrap_or(0))
+            .bytes(&row.map(|r| r.request).unwrap_or_default());
+        match self.w.deliver(DRIVER, source, "cancel", &b.finish()) {
             Ok((s, b)) => (s, String::from_utf8_lossy(&b).into()),
             Err(e) => (0, e),
         }
@@ -877,6 +1013,16 @@ impl Run {
                 (n > 0 && self.deliver_late && self.c.rng.chance(0.4))
                     .then(|| l.remove(self.c.rng.below(n) as usize))
             };
+            let dir_late = {
+                let mut l = self.w.dir_late.borrow_mut();
+                (!l.is_empty() && self.c.rng.chance(0.5)).then(|| l.remove(0))
+            };
+            if let Some(c) = dir_late {
+                self.trace.push("late directory change".into());
+                self.w.late_dir(&c);
+                one_server(&self.w, &self.c, "after a late directory change");
+                continue;
+            }
             if let Some((from, to, op, body)) = late {
                 self.trace.push(format!("late {op} {from} -> {to}"));
                 let _ = self.w.deliver(&from, &to, &op, &body);
@@ -1181,8 +1327,9 @@ fn sweep(kind: &str, who: &str, upload: f64) {
     let mut runs = 0;
     for k in 1.. {
         let mut r = match kind {
-            "split" => Run::new(100 + k, small()),
-            _ => two(100 + k),
+            // One seed for every `k`: runs differ only by the kill.
+            "split" => Run::new(100, small()),
+            _ => two(100),
         };
         match kind {
             "split" => drop(split_half(&mut r)),
@@ -1274,9 +1421,14 @@ fn random_schedules() {
                 upload: [0.0, 0.3, 1.0][(seed % 3) as usize],
                 uploading: 0.03,
                 alarm_lost: 0.02,
+                duplicate: 0.03,
             };
         }
+        // Late calls stay pending from one change into the next.
+        r.w.carry_late.set(true);
         for change in 0..4 {
+            // `start` itself under faults.
+            r.w.faults(true);
             let map = r.w.map();
             let started = if map.entries.len() > 1 && rng.chance(0.4) {
                 let i = 1 + rng.below(map.entries.len() as u64 - 1) as usize;
@@ -1299,8 +1451,10 @@ fn random_schedules() {
                 let rows = r.w.change_row(started.as_ref().unwrap());
                 matches!(rows.and_then(|c| c.kind), Some(Kind::Merge { .. }))
             };
-            let Ok(source) = started else { continue };
-            r.w.faults(true);
+            let Ok(source) = started else {
+                r.finish(&format!("seed {seed}, change {change} not started"));
+                continue;
+            };
             if rng.chance(0.1) {
                 r.w.f.borrow_mut().script = Some(Box::new({
                     let mut done = false;
@@ -1332,6 +1486,9 @@ fn random_schedules() {
                 .entry(format!("{}{what}", if merge { "merge " } else { "" }))
                 .or_default() += 1;
         }
+        // The late calls still pending arrive after the last change.
+        r.w.carry_late.set(false);
+        r.finish(&format!("seed {seed}, late calls drained"));
         kills += r.w.f.borrow().kills;
         let calls = r.w.calls.borrow();
         pages += calls.get("page").copied().unwrap_or(0);
@@ -1481,4 +1638,139 @@ fn a_lost_answer_ending_the_walk_still_counts_toward_giving_up() {
     assert!(r.w.change_row(&s).is_none(), "gave up");
     r.finish("gave up after a lost end of walk");
     assert_eq!(r.w.map().entries.len(), 1);
+}
+
+#[test]
+fn a_grant_never_outlives_the_row_that_asked_for_it() {
+    // `start` commits `asked` while its flush is still uploading; the alarm
+    // asks the keeper; the answer is lost; the source dies and comes back
+    // from its bucket. The keeper must not hold a grant nobody drives.
+    let mut r = Run::new(13, small());
+    r.w.faults(true);
+    r.w.f.borrow_mut().p.uploading = 1.0;
+    let started = r.start(0, Kind::Split { at: HALF });
+    assert!(started.unwrap_err().contains("still uploading"));
+    let s = shard(0);
+    r.w.f.borrow_mut().p.uploading = 0.0;
+    r.w.f.borrow_mut().script = Some(Box::new(|_, _, op, _| {
+        if op == "begin" {
+            Fate::LostAfter
+        } else {
+            Fate::Deliver
+        }
+    }));
+    r.w.fire(&s);
+    r.w.kill(&s);
+    r.finish("an orphan grant");
+    assert_eq!(r.w.map().entries.len(), 2, "the change went through");
+}
+
+#[test]
+fn nothing_leaves_the_source_that_the_bucket_does_not_hold() {
+    // After a reopening, `delta` pages flow. A plain write of the moving
+    // range goes out in one; then the source dies. Had the page left before
+    // the flush, the target would keep a write the source lost.
+    let mut reached = 0;
+    for seed in 0..8 {
+        let mut r = Run::new(300 + seed, small());
+        let s = split_half(&mut r);
+        r.w.faults(true);
+        let reopened = std::rc::Rc::new(Cell::new(false));
+        r.w.f.borrow_mut().script = Some(Box::new({
+            let reopened = reopened.clone();
+            move |_, _, op, body| match (op == "page").then(|| Page::decode(body).ok()).flatten() {
+                Some(p) if p.last > 0 && !reopened.get() => Fate::LostBefore,
+                _ => Fate::Deliver,
+            }
+        }));
+        for _ in 0..200 {
+            if r.w.change_row(&s).is_some_and(|c| c.reopenings > 0) {
+                reopened.set(true);
+                break;
+            }
+            let _ = r.go(1, 1);
+        }
+        if !reopened.get() {
+            r.finish("no reopening");
+            continue;
+        }
+        // A plain write of the moving range, acknowledged, not flushed.
+        // One not in `delta` yet: its entry is as new as the write.
+        let in_delta =
+            r.w.ctx(&s, true)
+                .query("SELECT key FROM wasmkeep_shard_delta", &[])
+                .unwrap();
+        let fresh = r.c.keys.iter().find(|k| {
+            directory::point(k) >= HALF
+                && !in_delta
+                    .iter()
+                    .any(|row| row[0] == Value::Blob((*k).clone()))
+        });
+        let Some(key) = fresh.cloned() else {
+            r.finish("every key in delta");
+            continue;
+        };
+        let value = format!("plain{seed}").into_bytes();
+        let put = KeyOp::Put {
+            value: value.clone(),
+            options: PutOptions {
+                durable: false,
+                ..PutOptions::default()
+            },
+        };
+        let a = r.w.client(&s, &key, put).unwrap();
+        if a.0 != 200 {
+            r.finish("refused");
+            continue;
+        }
+        r.c.known
+            .get_mut(&key)
+            .unwrap()
+            .not_yet_durable(&r.w, &s, Some(value));
+        let pages = r.w.calls.borrow().get("page").copied().unwrap_or(0);
+        r.w.fire(&s);
+        if r.w.calls.borrow().get("page").copied().unwrap_or(0) > pages {
+            reached += 1;
+        }
+        r.w.kill(&s);
+        // Its hold is released as its next alarm would, then it serves what
+        // its bucket holds: that is what stays.
+        assert!(node::release_held(&mut r.w.ctx(&s, true)).unwrap());
+        if let Ok((st, body)) = r.w.client(&s, &key, KeyOp::Get)
+            && parse_refusal(st, &body).is_none()
+        {
+            let v = (st == 200).then(|| crate::kv::decode_entry(&body).unwrap().value);
+            r.c.known.get_mut(&key).unwrap().read(&r.w, &s, v, &key);
+        }
+        r.finish(&format!("plain write in a delta page, seed {seed}"));
+    }
+    assert!(
+        reached >= 4,
+        "a delta page went after the write in {reached} runs"
+    );
+}
+
+#[test]
+fn a_late_cancel_never_cancels_the_next_change() {
+    let mut r = Run::new(14, small());
+    let s = split_half(&mut r);
+    r.w.fire(&s);
+    let first = r.w.change_row(&s).unwrap();
+    assert!(r.go(5_000, 1));
+    // The next change on the same shard: a cancel naming the first, by its
+    // request or its op, is refused; one naming this change is not.
+    r.start(0, Kind::Split { at: 1 << 62 }).unwrap();
+    r.w.fire(&s);
+    let second = r.w.change_row(&s).unwrap();
+    assert!(second.op.is_some() && second.op != first.op);
+    for (op, request) in [(0, first.request.clone()), (first.op.unwrap(), vec![])] {
+        let mut b = Writer::default();
+        b.u64(op).bytes(&request);
+        let (status, body) = r.w.deliver(DRIVER, &s, "cancel", &b.finish()).unwrap();
+        assert_eq!(status, 409, "{}", String::from_utf8_lossy(&body));
+    }
+    assert_eq!(r.w.change_row(&s).unwrap().step, Step::Copying);
+    assert_eq!(r.cancel(&s).0, 200);
+    r.finish("the second change cancelled");
+    assert_eq!(r.w.map().entries.len(), 2);
 }

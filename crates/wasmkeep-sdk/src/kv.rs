@@ -1275,7 +1275,7 @@ pub mod shard {
 
 #[path = "kv/mapped.rs"]
 mod on_map;
-pub use on_map::{KvStore, MappedShard, mapped};
+pub use on_map::{KvStore, MAX_MAPPED_VALUE, MappedShard, mapped};
 
 #[cfg(test)]
 mod tests {

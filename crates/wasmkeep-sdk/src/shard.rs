@@ -693,7 +693,9 @@ impl Admin {
         let Some(g) = self.keeper_status()?.current else {
             return Ok(false);
         };
-        let (status, body) = self.call(&g.source, "cancel", vec![])?;
+        let mut w = Writer::default();
+        w.u64(g.op).bytes(b"");
+        let (status, body) = self.call(&g.source, "cancel", w.finish())?;
         match status {
             200 => Ok(true),
             s => Err(answer_error(s, &body)),

@@ -54,9 +54,11 @@ Still a **pre-alpha pre-release**.
   opened only after the seal and the commit. A change cancels before its
   seal, reopens when its closed window outlasts its budget, and gives up
   after an hour without converging. A deterministic model test kills each
-  shard and the keeper at every storage call and call; `check` and
-  `repair` after a restore are not built yet
-  ([ADR 0049](docs/adr/0049-sharding-on-the-directory.md), K2 and K3).
+  shard and the keeper at every storage call and call. Restoring an app
+  with a sharded store is **not supported yet**: `check`, `repair` and
+  holding the map after a restore come later
+  ([Back up and restore](docs/deploy/backup-and-restore.md#a-sharded-key-value-store-not-supported-yet);
+  [ADR 0049](docs/adr/0049-sharding-on-the-directory.md), K2 and K3).
 
 - **`cluster upgrade status` checks each app's per-actor markers before
   the upgrade** ([ADR 0045, section 6](docs/adr/0045-the-generation-floor-of-a-restored-app.md#as-built-in-011-2026-11-30)).
