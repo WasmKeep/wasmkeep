@@ -44,7 +44,8 @@ unused-allowed-license = "allow"
 ignore = true
 
 [bans]
-multiple-versions = "allow"
+# Report newly introduced duplicates without blocking on existing transitive ones.
+multiple-versions = "warn"
 wildcards = "deny"
 allow-wildcard-paths = true
 

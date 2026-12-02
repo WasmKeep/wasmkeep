@@ -47,16 +47,16 @@ rcgen.workspace = true
 http-body-util.workspace = true
 bytes.workspace = true
 # block_in_place for a batched capture off an instance (ADR 0034); no new crate.
-tokio = { workspace = true, features = ["rt-multi-thread", "fs"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "net", "fs"] }
 tracing.workspace = true
 thiserror.workspace = true
 # The index of an actor's files on a node without a bucket (ADR 0030, section 2); already in the tree through wasmkeep-storage.
 rusqlite.workspace = true
 # Implementing object_store's async trait (the request-counting bucket); already in the tree through object_store.
-async-trait = "=0.1.92"
+async-trait.workspace = true
 
 [dev-dependencies]
-parquet = { version = "=60.2.0", default-features = false }
+parquet.workspace = true
 wasmkeep-cli = { path = "../wasmkeep-cli" }
 clap.workspace = true
 serde_json.workspace = true

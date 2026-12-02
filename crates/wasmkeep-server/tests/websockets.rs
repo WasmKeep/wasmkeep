@@ -60,6 +60,85 @@ async fn start_configured(
     (addr, dir, service)
 }
 
+/// Test transport that acknowledges when a local request has been polled
+/// through its synchronous mailbox submission. With no cluster and an already
+/// resident actor, the first pending await is the queued event's response.
+/// This lets tests order requests without guessing how long HTTP dispatch takes.
+async fn ordered_server(
+    service: ActorService,
+) -> (SocketAddr, tokio::sync::mpsc::UnboundedReceiver<String>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (queued, received) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        loop {
+            let (stream, _) = listener.accept().await.unwrap();
+            let service = service.clone();
+            let queued = queued.clone();
+            tokio::spawn(async move {
+                let handler = hyper::service::service_fn(
+                    move |mut req: hyper::Request<hyper::body::Incoming>| {
+                        let service = service.clone();
+                        let queued = queued.clone();
+                        async move {
+                            let path = req.uri().path_and_query().unwrap().as_str().to_owned();
+                            let tail = path.strip_prefix("/actor/t/").unwrap();
+                            let (actor, rest) = tail.split_once('/').unwrap_or((tail, ""));
+                            *req.uri_mut() = format!("/{rest}").parse().unwrap();
+                            let upgrade = req.headers().contains_key(hyper::header::UPGRADE);
+                            let response = async {
+                                if upgrade {
+                                    service.upgrade("t", actor, req).await
+                                } else {
+                                    service.handle("t", actor, req).await
+                                }
+                            };
+                            tokio::pin!(response);
+                            let response = match futures_util::poll!(&mut response) {
+                                std::task::Poll::Ready(response) => response,
+                                std::task::Poll::Pending => {
+                                    queued.send(path.clone()).unwrap();
+                                    response.await
+                                }
+                            };
+                            Ok::<_, std::convert::Infallible>(response)
+                        }
+                    },
+                );
+                // A client deliberately disappearing before 101 is normal here.
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(hyper_util::rt::TokioIo::new(stream), handler)
+                    .with_upgrades()
+                    .await;
+            });
+        }
+    });
+    (addr, received)
+}
+
+async fn queued(receiver: &mut tokio::sync::mpsc::UnboundedReceiver<String>, path: &str) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let seen = receiver.recv().await.expect("test server stopped");
+            if seen == path || (path.ends_with("/fetch") && seen.starts_with(&format!("{path}?"))) {
+                return;
+            }
+        }
+    })
+    .await
+    .expect("request did not reach the mailbox");
+}
+
+async fn registered(service: &ActorService, count: usize) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while service.websockets() != count {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the socket was never registered");
+}
+
 /// Runs a closure when dropped (also when a test panics).
 struct Defer<F: FnOnce()>(Option<F>);
 
@@ -285,20 +364,22 @@ async fn a_socket_is_open_when_the_upgrade_answers() {
 /// for the events ahead of it, and the socket sees what comes after.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_upgrade_answers_after_the_open_hook_ran() {
-    let (addr, _dir, _service) = start_with_limits(7, 256).await;
+    let (_, _dir, service) = start_with_limits(7, 256).await;
+    let (addr, mut events) = ordered_server(service.clone()).await;
     ready_actor(addr, "busy").await;
-    let sleep = tokio::spawn(post(addr, "/actor/t/busy/sleep?ms=500"));
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    let started = std::time::Instant::now();
-    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/actor/t/busy"))
-        .await
-        .unwrap();
-    let waited = started.elapsed();
-    assert!(
-        waited >= Duration::from_millis(300),
-        "the upgrade answered after {waited:?}, before the busy actor ran its open hook"
-    );
-    sleep.await.unwrap();
+    let (first_gate, first) = block_actor(addr, "busy").await;
+    let client = tokio::spawn(tokio_tungstenite::connect_async(format!(
+        "ws://{addr}/actor/t/busy"
+    )));
+    queued(&mut events, "/actor/t/busy").await;
+    let second = tokio::spawn(block_actor(addr, "busy"));
+    queued(&mut events, "/actor/t/busy/fetch").await;
+    release_actor(first_gate, first).await;
+    let (second_gate, second) = second.await.unwrap();
+    registered(&service, 1).await;
+    assert!(!client.is_finished(), "101 preceded the queued open hook");
+    release_actor(second_gate, second).await;
+    let (mut ws, _) = client.await.unwrap().unwrap();
     let sent = post(addr, "/actor/t/busy/broadcast?text=after").await;
     assert!(sent.contains("\r\n1\n"), "{sent:?}");
     let got = tokio::time::timeout(Duration::from_secs(5), ws.next())
@@ -312,30 +393,23 @@ async fn the_upgrade_answers_after_the_open_hook_ran() {
 /// socket gets its close event and its slot back.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_client_gone_before_the_open_hook_ran_is_closed_and_forgotten() {
-    let (addr, _dir, service) = start_with_limits(7, 256).await;
+    let (_, _dir, service) = start_with_limits(7, 256).await;
+    let (addr, mut events) = ordered_server(service.clone()).await;
     ready_actor(addr, "room").await;
-    // The upgrade's admission check waits behind a first blocked event,
-    // and a second one is queued behind that check, so the open hook
-    // itself waits behind the second.
+    // Admission queues before the second event; the open hook queues after it.
     let (first_gate, first) = block_actor(addr, "room").await;
     let client = tokio::spawn(tokio_tungstenite::connect_async(format!(
         "ws://{addr}/actor/t/room"
     )));
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    queued(&mut events, "/actor/t/room").await;
     let second = tokio::spawn(block_actor(addr, "room"));
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    queued(&mut events, "/actor/t/room/fetch").await;
     release_actor(first_gate, first).await;
     let (second_gate, second) = second.await.unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while service.websockets() == 0 {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .expect("the socket was never registered");
-    client.abort(); // hangs up before the 101
-    let _ = client.await;
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    registered(&service, 1).await;
+    assert!(!client.is_finished(), "101 preceded the queued open hook");
+    client.abort(); // drops the TCP stream before releasing the guest
+    assert!(client.await.unwrap_err().is_cancelled());
     release_actor(second_gate, second).await;
     one_close_callback(addr, &service).await;
     // A live socket now sees only itself.
@@ -351,23 +425,28 @@ async fn a_client_gone_before_the_open_hook_ran_is_closed_and_forgotten() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_socket_the_actor_refuses_never_sees_its_traffic() {
-    let (addr, _dir) = start().await;
-    // An accepted member.
+    let (_, _dir, service) = start_with_limits(7, 256).await;
+    let (addr, mut events) = ordered_server(service.clone()).await;
     let (mut member, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/actor/t/room"))
         .await
         .unwrap();
-    // The actor is busy; a broadcast queues behind; then a socket it will
-    // refuse connects, so it is registered while the broadcast runs.
-    let sleep = tokio::spawn(post(addr, "/actor/t/room/sleep?ms=600"));
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    let (first_gate, first) = block_actor(addr, "room").await;
+    let intruder = tokio::spawn(tokio_tungstenite::connect_async(format!(
+        "ws://{addr}/actor/t/room/refuse"
+    )));
+    queued(&mut events, "/actor/t/room/refuse").await;
+    let second = tokio::spawn(block_actor(addr, "room"));
+    queued(&mut events, "/actor/t/room/fetch").await;
     let broadcast = tokio::spawn(post(addr, "/actor/t/room/broadcast?text=secret"));
-    tokio::time::sleep(Duration::from_millis(150)).await;
-    let (mut intruder, _) =
-        tokio_tungstenite::connect_async(format!("ws://{addr}/actor/t/room/refuse"))
-            .await
-            .unwrap();
-    sleep.await.unwrap();
+    queued(&mut events, "/actor/t/room/broadcast?text=secret").await;
+    release_actor(first_gate, first).await;
+    let (second_gate, second) = second.await.unwrap();
+    // The pending socket is registered, and the broadcast is ahead of its
+    // open hook. It must remain invisible to that broadcast until accepted.
+    registered(&service, 2).await;
+    release_actor(second_gate, second).await;
     let sent = broadcast.await.unwrap();
+    let (mut intruder, _) = intruder.await.unwrap().unwrap();
     assert!(
         sent.ends_with("1\n") || sent.contains("\r\n1\n"),
         "the broadcast saw the pending socket: {sent}"

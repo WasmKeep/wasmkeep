@@ -32,14 +32,25 @@ pub fn picked_port() -> SocketAddr {
 /// info level on target `wasmkeep`), once it has. Panics, with the log,
 /// if the child exits first or nothing is logged within `limit`.
 pub fn listening_on(child: &mut Child, log: &Path, limit: Duration) -> SocketAddr {
+    listening_on_since(child, log, limit, 0)
+}
+
+/// Like [`listening_on`], but only trusts bytes appended by this start.
+/// `offset` is the log's length before spawning a process that appends to it.
+pub fn listening_on_since(
+    child: &mut Child,
+    log: &Path,
+    limit: Duration,
+    offset: usize,
+) -> SocketAddr {
     let started = Instant::now();
     loop {
         let text = std::fs::read_to_string(log).unwrap_or_default();
-        if let Some(addr) = logged_address(&text) {
-            return addr;
-        }
         if let Some(status) = child.try_wait().unwrap() {
             panic!("the server exited ({status}) before listening:\n{text}");
+        }
+        if let Some(addr) = text.get(offset..).and_then(logged_address) {
+            return addr;
         }
         assert!(
             started.elapsed() < limit,
@@ -94,7 +105,7 @@ pub fn start_dev(temp: tempfile::TempDir, dir: PathBuf, poll_ms: u64, limit: Dur
     let log_path = temp.path().join("dev.log");
     let log = std::fs::File::create(&log_path).unwrap();
     let poll = poll_ms.to_string();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_wasmkeep"))
+    let child = Command::new(env!("CARGO_BIN_EXE_wasmkeep"))
         .current_dir(&dir)
         .args(["dev", "--listen", "127.0.0.1:0", "--poll-ms", &poll])
         .stdout(log.try_clone().unwrap())
@@ -102,16 +113,16 @@ pub fn start_dev(temp: tempfile::TempDir, dir: PathBuf, poll_ms: u64, limit: Dur
         .stdin(Stdio::null())
         .spawn()
         .unwrap();
-    let addr = listening_on(&mut child, &log_path, limit);
-    let dev = Dev {
+    let mut dev = Dev {
         child,
-        addr,
+        addr: "127.0.0.1:0".parse().unwrap(),
         dir,
         log_path,
         _temp: temp,
     };
+    dev.addr = listening_on(&mut dev.child, &dev.log_path, limit);
     let started = Instant::now();
-    while request(addr, "GET", "/", "", "").is_none() {
+    while request(dev.addr, "GET", "/", "", "").is_none() {
         assert!(
             started.elapsed() < limit,
             "dev never answered: {}",
@@ -193,5 +204,58 @@ fn the_logged_address_is_read_colored_or_not() {
     assert_eq!(
         logged_address("metrics on http://127.0.0.1:1/metrics\n"),
         None
+    );
+}
+
+#[cfg(test)]
+fn idle_dev() -> Dev {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().to_owned();
+    let log_path = dir.join("dev.log");
+    std::fs::write(&log_path, "").unwrap();
+    Dev {
+        child: Command::new("sh")
+            .args(["-c", "read line"])
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap(),
+        addr: "127.0.0.1:0".parse().unwrap(),
+        dir,
+        log_path,
+        _temp: temp,
+    }
+}
+
+#[test]
+fn a_readiness_timeout_drops_and_reaps_the_dev_child() {
+    let mut dev = idle_dev();
+    let pid = rustix::process::Pid::from_raw(dev.child.id() as i32).unwrap();
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        listening_on(&mut dev.child, &dev.log_path, Duration::ZERO);
+    }));
+    assert!(result.is_err());
+    assert_eq!(
+        rustix::process::test_kill_process(pid),
+        Err(rustix::io::Errno::SRCH)
+    );
+}
+
+#[test]
+fn a_restart_cannot_reuse_an_old_listening_line() {
+    let mut dev = idle_dev();
+    let old = "INFO wasmkeep: listening on http://127.0.0.1:1\n";
+    std::fs::write(&dev.log_path, old).unwrap();
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        listening_on_since(&mut dev.child, &dev.log_path, Duration::ZERO, old.len());
+    }));
+    assert!(result.is_err(), "the previous start's address was accepted");
+    std::fs::write(
+        &dev.log_path,
+        format!("{old}INFO wasmkeep: listening on http://127.0.0.1:2\n"),
+    )
+    .unwrap();
+    assert_eq!(
+        listening_on_since(&mut dev.child, &dev.log_path, Duration::ZERO, old.len()),
+        "127.0.0.1:2".parse().unwrap(),
     );
 }

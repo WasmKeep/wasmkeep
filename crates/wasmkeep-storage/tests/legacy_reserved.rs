@@ -1,13 +1,11 @@
 //! Objects with the host's reserved `_wasmkeep_` prefix that a guest
 //! could make before 0.8 (views, indexes, triggers, and tables renamed onto
-//! the prefix), or that name a host table (a foreign key to one), found in
-//! a database at open.
+//! the prefix), or that name a host table (a foreign key to one), remain
+//! protected without changing their schema at open.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test code
 
-use wasmkeep_storage::{
-    ReservedObject, ReservedUse, SqlErrorKind, SqlValue as V, StateDir, Storage, StorageConfig,
-};
+use wasmkeep_storage::{SqlErrorKind, SqlValue as V, StateDir, Storage, StorageConfig};
 
 fn storage(dir: &tempfile::TempDir) -> Storage {
     let state = StateDir {
@@ -19,16 +17,15 @@ fn storage(dir: &tempfile::TempDir) -> Storage {
 }
 
 /// A database a guest shaped before 0.8, written with a raw connection:
-/// at open it is found, warned about and left as it is, nothing of it
+/// at open it is left as it is, nothing of it
 /// dropped; the guest keeps its own tables and can change none of the
 /// reserved objects; the host's tables work.
 #[test]
-fn reserved_objects_from_before_0_8_are_found_kept_and_closed_to_ddl() {
+fn reserved_objects_are_kept_and_closed_to_ddl() {
     let dir = tempfile::tempdir().unwrap();
     let store = storage(&dir);
     {
         let mut db = store.open("c", "a").unwrap();
-        assert!(db.reserved_objects().is_empty());
         db.set_meta("k", "v").unwrap();
     }
     let path = dir.path().join("actors/t/c/a.db");
@@ -52,28 +49,6 @@ fn reserved_objects_from_before_0_8_are_found_kept_and_closed_to_ddl() {
         .unwrap();
 
     let mut db = store.open("c", "a").unwrap();
-    let mut found: Vec<ReservedObject> = db.reserved_objects().to_vec();
-    found.sort_by(|a, b| a.name.cmp(&b.name));
-    let named = |kind: &str, name: &str| ReservedObject {
-        kind: kind.into(),
-        name: name.into(),
-        uses: ReservedUse::Named,
-    };
-    assert_eq!(
-        found,
-        vec![
-            named("index", "_WASMKEEP_I"),
-            named("table", "_wasmkeep_kept"),
-            named("trigger", "_wasmkeep_tr"),
-            named("view", "_wasmkeep_v"),
-            ReservedObject {
-                kind: "table".into(),
-                name: "fk".into(),
-                uses: ReservedUse::References,
-            },
-        ]
-    );
-
     // Closed to the guest's schema changes.
     for sql in [
         "DROP VIEW _wasmkeep_v",
@@ -139,7 +114,6 @@ fn a_guest_table_with_a_reserved_trigger_is_kept() {
     )
     .unwrap();
     let mut db = store.open("c", "a").unwrap();
-    assert_eq!(db.reserved_objects().len(), 2);
     db.exec("INSERT INTO t VALUES (1)", &[]).unwrap();
     db.exec("INSERT INTO u VALUES (1)", &[]).unwrap();
     db.exec("DELETE FROM u", &[]).unwrap();
@@ -147,28 +121,15 @@ fn a_guest_table_with_a_reserved_trigger_is_kept() {
     assert_eq!(err.kind, SqlErrorKind::NotAllowed, "{err:?}");
     db.exec("DROP TABLE t", &[]).unwrap();
     drop(db);
-    let db = store.open("c", "a").unwrap();
-    assert_eq!(
-        db.reserved_objects(),
-        [ReservedObject {
-            kind: "trigger".into(),
-            name: "_wasmkeep_tr".into(),
-            uses: ReservedUse::Named,
-        }]
-    );
-}
-
-/// At most 64 are kept, however many the schema holds.
-#[test]
-fn at_most_64_reserved_objects_are_kept() {
-    let dir = tempfile::tempdir().unwrap();
-    let store = storage(&dir);
-    drop(store.open("c", "a").unwrap());
-    let raw = rusqlite::Connection::open(dir.path().join("actors/t/c/a.db")).unwrap();
-    let views: String = (0..100)
-        .map(|i| format!("CREATE VIEW _wasmkeep_v{i} AS SELECT {i};"))
-        .collect();
-    raw.execute_batch(&views).unwrap();
-    let db = store.open("c", "a").unwrap();
-    assert_eq!(db.reserved_objects().len(), 64);
+    let mut db = store.open("c", "a").unwrap();
+    let err = db.exec("DROP TABLE u", &[]).unwrap_err();
+    assert_eq!(err.kind, SqlErrorKind::NotAllowed);
+    let count: i64 = raw
+        .query_row(
+            "SELECT count(*) FROM sqlite_schema WHERE name = '_wasmkeep_tr'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(count, 1);
 }

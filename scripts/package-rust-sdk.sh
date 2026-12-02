@@ -30,7 +30,7 @@ grep -qF "path = \"$package\"" "$work/counter/Cargo.toml" || {
 }
 # --locked: the package's own requirements accept the versions the example
 # is locked to.
-(cd "$work/counter" && cargo build --release --target wasm32-wasip2 --locked)
-wasm="$work/counter/target/wasm32-wasip2/release/counter.wasm"
+(cd "$work/counter" && cargo build --release --target wasm32-wasip2 --locked --target-dir "$work/target")
+wasm="$work/target/wasm32-wasip2/release/counter.wasm"
 [ -s "$wasm" ] || { echo 'the consumer build produced no component' >&2; exit 1; }
 echo "built $(wc -c < "$wasm") bytes against $package"
