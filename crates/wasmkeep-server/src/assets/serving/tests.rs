@@ -759,12 +759,14 @@ async fn review_cold_get_does_not_block_other_paths_or_hits() {
     assert_eq!(store.gets.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
 
-/// Holds every content GET of app `a` until a permit is added to `open`.
+/// Holds every content GET of app `a` until a permit is added to `open`; with `split`,
+/// answers in 4-byte chunks.
 #[derive(Debug)]
 struct GatedStore {
     inner: object_store::memory::InMemory,
     gets: std::sync::atomic::AtomicUsize,
     open: tokio::sync::Semaphore,
+    split: std::sync::atomic::AtomicBool,
 }
 impl std::fmt::Display for GatedStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -797,7 +799,25 @@ impl ObjectStore for GatedStore {
             self.gets.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             self.open.acquire().await.unwrap().forget();
         }
-        self.inner.get_opts(p, o).await
+        let mut got = self.inner.get_opts(p, o).await?;
+        if self.split.load(std::sync::atomic::Ordering::SeqCst) {
+            let object_store::GetResultPayload::Stream(stream) = std::mem::replace(
+                &mut got.payload,
+                object_store::GetResultPayload::Stream(Box::pin(futures_util::stream::empty())),
+            ) else {
+                unreachable!("memory store streams")
+            };
+            let all: Vec<Bytes> = stream.try_collect().await?;
+            let chunks: Vec<object_store::Result<Bytes>> = all
+                .concat()
+                .chunks(4)
+                .map(|c| Ok(Bytes::copy_from_slice(c)))
+                .collect();
+            got.payload = object_store::GetResultPayload::Stream(Box::pin(
+                futures_util::stream::iter(chunks),
+            ));
+        }
+        Ok(got)
     }
     fn delete_stream(
         &self,
@@ -834,6 +854,7 @@ async fn gated(state: &mut State) -> Arc<GatedStore> {
         inner: Default::default(),
         gets: Default::default(),
         open: tokio::sync::Semaphore::new(0),
+        split: Default::default(),
     });
     for bytes in [b"plain content".as_slice(), b"brotli", b"gzip"] {
         store
@@ -919,6 +940,21 @@ async fn assets_fetches_in_flight_are_bounded() {
     assert_eq!(status_soon(&state, &[("accept-encoding", "br")]).await, 200);
 }
 
+/// `state` reading a correct-sized tampered "plain content", in 4-byte chunks.
+async fn tampered(state: &mut State) -> Arc<GatedStore> {
+    let store = gated(state).await;
+    store
+        .put(
+            &format!("apps/t/a/_assets/content/{}", digest(b"plain content")).into(),
+            b"wrong content".to_vec().into(),
+        )
+        .await
+        .unwrap();
+    store.split.store(true, std::sync::atomic::Ordering::SeqCst);
+    store.open.add_permits(100);
+    store
+}
+
 #[tokio::test]
 async fn assets_object_larger_than_the_budget_never_reaches_disk() {
     let (_dir, mut state) = fixture("front").await;
@@ -927,7 +963,6 @@ async fn assets_object_larger_than_the_budget_never_reaches_disk() {
     let a = state.clone();
     let plain = tokio::spawn(async move { response(&a, "GET", "/", &[]).await });
     gets_reach(&store, 1).await;
-    assert_eq!(disk_bytes(&state.dir), 0);
     assert!(
         std::fs::read_dir(&state.dir).map_or(true, |d| d.count() == 0),
         "a download of an oversized object left a file"
@@ -938,23 +973,37 @@ async fn assets_object_larger_than_the_budget_never_reaches_disk() {
     assert_eq!(body(res).await, b"plain content".as_slice());
     assert_eq!(disk_bytes(&state.dir), 0);
     assert_eq!(state.cache.inner.lock().unwrap().bytes, 0);
-    // A range is cut from the verified stream.
-    store.open.add_permits(1);
+    // A range of it would download all of it for a part: refused without a GET.
     let res = response(&state, "GET", "/", &[("range", "bytes=6-8")]).await;
-    assert_eq!(res.status(), 206);
-    assert_eq!(body(res).await, b"con".as_slice());
-    // Correct-sized tampering never completes: the last bytes are held until the digest matches.
-    let tampered: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
-    tampered
-        .put(
-            &format!("apps/t/a/_assets/content/{}", digest(b"plain content")).into(),
-            b"wrong content".to_vec().into(),
-        )
-        .await
-        .unwrap();
-    state.current.as_mut().unwrap().app = crate::apps::AppRef::new(tampered, "", "t", "a");
-    let res = response(&state, "GET", "/", &[]).await;
-    assert!(res.into_body().collect().await.is_err());
+    assert_eq!(res.status(), 503);
+    assert_eq!(store.gets.load(std::sync::atomic::Ordering::SeqCst), 1);
+    // Beyond what is verified in memory: refused without a GET.
+    Arc::get_mut(&mut state.cache).unwrap().stage_max = 12;
+    assert_eq!(status_soon(&state, &[]).await, 503);
+    assert_eq!(store.gets.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn assets_tampered_content_in_chunks_emits_no_byte() {
+    // Kept on disk (18 bytes) and verified in memory (4 bytes) alike.
+    for limit in [18, 4] {
+        let (_dir, mut state) = fixture("front").await;
+        tampered(&mut state).await;
+        state.cache = Cache::new(limit);
+        let res = response(&state, "GET", "/", &[]).await;
+        assert_eq!(res.status(), 503, "limit {limit}");
+        let sent = body(res).await;
+        assert!(
+            !sent
+                .windows(4)
+                .any(|w| b"wrong content".windows(4).any(|v| v == w)),
+            "content bytes escaped: {sent:?}"
+        );
+        assert_eq!(disk_bytes(&state.dir), 0);
+        let entries = state.cache.inner.lock().unwrap();
+        assert_eq!((entries.bytes, entries.reserved), (0, 0));
+        assert!(entries.fetching.is_empty());
+    }
 }
 
 #[tokio::test]
@@ -975,20 +1024,103 @@ async fn assets_failed_fetch_releases_its_reservation() {
     assert_eq!(status_soon(&state, &[]).await, 503);
     assert_eq!(state.cache.inner.lock().unwrap().reserved, 0);
     assert_eq!(disk_bytes(&state.dir), 0);
-    // A request dropped mid-fetch.
-    let store = gated(&mut state).await;
-    let a = state.clone();
-    let cancelled = tokio::spawn(async move { response(&a, "GET", "/", &[]).await });
-    gets_reach(&store, 1).await;
-    cancelled.abort();
-    assert!(cancelled.await.unwrap_err().is_cancelled());
-    assert_eq!(state.cache.inner.lock().unwrap().reserved, 0);
-    assert_eq!(disk_bytes(&state.dir), 0);
+    assert!(state.cache.inner.lock().unwrap().fetching.is_empty());
     // The whole budget is free for the next fetch.
     state.current.as_mut().unwrap().app = good;
     let res = response(&state, "GET", "/", &[]).await;
     assert_eq!(body(res).await, b"plain content".as_slice());
     assert_eq!(state.cache.inner.lock().unwrap().bytes, 13);
+}
+
+static WRITE_ENTERED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static WRITE_RELEASED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+fn blocking_write() {
+    WRITE_ENTERED.store(true, std::sync::atomic::Ordering::SeqCst);
+    while !WRITE_RELEASED.load(std::sync::atomic::Ordering::SeqCst) {
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn assets_request_cancelled_during_a_blocked_write_keeps_its_reservation() {
+    let (_dir, mut state) = fixture("front").await;
+    let mut cache = Cache::new(13);
+    Arc::get_mut(&mut cache).unwrap().before_write = Some(blocking_write);
+    state.cache = cache;
+    let a = state.clone();
+    let cancelled = tokio::spawn(async move { response(&a, "GET", "/", &[]).await });
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !WRITE_ENTERED.load(std::sync::atomic::Ordering::SeqCst) {
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .expect("the write did not start");
+    cancelled.abort();
+    assert!(cancelled.await.unwrap_err().is_cancelled());
+    // The write still holds the file: its bytes stay counted, and the path owned.
+    {
+        let entries = state.cache.inner.lock().unwrap();
+        assert_eq!(entries.reserved, 13);
+        assert!(
+            entries
+                .fetching
+                .contains(&state.dir.join(digest(b"plain content")))
+        );
+    }
+    // Another fetch cannot use the bytes meanwhile.
+    assert_eq!(status_soon(&state, &[("accept-encoding", "br")]).await, 503);
+    WRITE_RELEASED.store(true, std::sync::atomic::Ordering::SeqCst);
+    // The download finishes on its own and fills the cache.
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while state.cache.inner.lock().unwrap().bytes != 13 {
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .expect("the cancelled download did not finish");
+    let entries = state.cache.inner.lock().unwrap();
+    assert_eq!(entries.reserved, 0);
+    assert!(entries.fetching.is_empty());
+    drop(entries);
+    assert_eq!(disk_bytes(&state.dir), 13);
+}
+
+#[tokio::test]
+async fn assets_download_that_panics_releases_its_reservation() {
+    let (_dir, mut state) = fixture("front").await;
+    let mut cache = Cache::new(13);
+    Arc::get_mut(&mut cache).unwrap().before_write = Some(|| panic!("write failed"));
+    state.cache = cache;
+    assert_eq!(status_soon(&state, &[]).await, 503);
+    let entries = state.cache.inner.lock().unwrap();
+    assert_eq!((entries.bytes, entries.reserved), (0, 0));
+    assert!(entries.fetching.is_empty());
+    drop(entries);
+    assert_eq!(disk_bytes(&state.dir), 0);
+}
+
+#[test]
+fn register_neither_deletes_nor_admits_a_path_a_fetch_owns() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(digest(b"plain content"));
+    let cache = Cache::new(13);
+    // A fetch reserved the path and renamed its verified file in; it has not committed.
+    let reservation = cache.reserve(13, true, &path).unwrap().unwrap();
+    std::fs::write(&path, b"plain content").unwrap();
+    // A restart beside it: with the budget held by the reservation, the file would not fit.
+    cache.register(dir.path(), &Arc::from("t")).unwrap();
+    assert!(path.exists(), "registration deleted a fetch's file");
+    assert!(cache.inner.lock().unwrap().files.is_empty());
+    // Corrupt bytes at an owned path are the fetch's to replace, not registration's.
+    std::fs::write(&path, b"wrong content").unwrap();
+    cache.register(dir.path(), &Arc::from("t")).unwrap();
+    assert!(path.exists());
+    std::fs::write(&path, b"plain content").unwrap();
+    cache.commit(reservation, &Arc::from("t"));
+    let entries = cache.inner.lock().unwrap();
+    assert_eq!((entries.bytes, entries.reserved), (13, 0));
+    assert!(entries.fetching.is_empty());
 }
 
 #[tokio::test]
