@@ -6,7 +6,9 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
+
+use crate::dev::fingerprint;
 
 use anyhow::Context as _;
 use wasmkeep_runtime::{Runtime, RuntimeConfig};
@@ -206,53 +208,10 @@ pub(crate) fn run(mut project: Project, options: Options) -> anyhow::Result<()> 
     })
 }
 
-/// Latest modification time and file count under some paths.
-type Fingerprint = (Option<SystemTime>, usize);
+type Fingerprint = u64;
 
-/// Latest modification time and file count under `paths` (files or
-/// directories, recursively): a cheap change detector.
-fn fingerprint<'a>(paths: impl IntoIterator<Item = &'a Path>) -> Fingerprint {
-    let mut latest = None;
-    let mut count = 0;
-    let mut stack: Vec<PathBuf> = paths.into_iter().map(Path::to_path_buf).collect();
-    while let Some(path) = stack.pop() {
-        let Ok(meta) = std::fs::metadata(&path) else {
-            continue;
-        };
-        if meta.is_dir() {
-            if let Ok(entries) = std::fs::read_dir(&path) {
-                stack.extend(entries.filter_map(Result::ok).map(|e| e.path()));
-            }
-        } else if let Ok(modified) = meta.modified() {
-            latest = latest.max(Some(modified));
-            count += 1;
-        }
-    }
-    (latest, count)
-}
-
-/// Includes every entry, so a rename or an edit to a non-newest file is visible.
-/// Symlink metadata is hashed but never traversed.
-fn asset_fingerprint(root: &Path) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut hash = std::collections::hash_map::DefaultHasher::new();
-    let mut pending = vec![root.to_path_buf()];
-    while let Some(path) = pending.pop() {
-        path.hash(&mut hash);
-        if let Ok(meta) = std::fs::symlink_metadata(&path) {
-            meta.len().hash(&mut hash);
-            meta.modified().ok().hash(&mut hash);
-            meta.is_symlink().hash(&mut hash);
-            if meta.is_dir()
-                && let Ok(entries) = std::fs::read_dir(&path)
-            {
-                let mut paths: Vec<_> = entries.filter_map(Result::ok).map(|e| e.path()).collect();
-                paths.sort();
-                pending.extend(paths);
-            }
-        }
-    }
-    hash.finish()
+fn asset_fingerprint(root: &Path) -> Fingerprint {
+    fingerprint([root])
 }
 
 /// What a reload reads: every component and configuration file. The local
@@ -429,6 +388,7 @@ async fn watch(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::SystemTime;
 
     /// Two items watching `a/` and `b/`, each with a build.
     fn two_items(dir: &Path) -> Project {
@@ -485,6 +445,20 @@ mod tests {
             Ok(())
         }));
         assert_eq!(ran.len(), 2, "nothing more changed: {ran:?}");
+    }
+
+    #[test]
+    fn a_rename_under_watch_rebuilds_only_its_item() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = two_items(dir.path());
+        let mut builds = Builds::new(&p);
+        std::fs::rename(dir.path().join("a/src"), dir.path().join("a/renamed")).unwrap();
+        let mut ran = Vec::new();
+        assert!(builds.poll(&p, |what, _| {
+            ran.push(what.to_owned());
+            Ok(())
+        }));
+        assert_eq!(ran, ["class a"]);
     }
 
     #[test]

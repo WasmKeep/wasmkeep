@@ -59,6 +59,33 @@ use diff::Settings;
 use follow::read_local_marker;
 use manifest::parse_config;
 
+/// Small control records and version manifests have separate budgets from
+/// component binaries and per-class configuration.
+const MAX_RECORD: usize = 64 * 1024;
+const MAX_MANIFEST: usize = 1024 * 1024;
+
+/// Collects at most `limit` bytes from the GET itself. `None` means too
+/// large; metadata is an early check, never a substitute for counting the
+/// stream. No separate HEAD can race with replacement of the object.
+pub(crate) async fn bounded_bytes(
+    object: object_store::GetResult,
+    limit: usize,
+) -> object_store::Result<Option<Vec<u8>>> {
+    use futures_util::TryStreamExt as _;
+    if object.meta.size > limit as u64 {
+        return Ok(None);
+    }
+    let mut bytes = Vec::new();
+    let mut stream = object.into_stream();
+    while let Some(chunk) = stream.try_next().await? {
+        if chunk.len() > limit - bytes.len() {
+            return Ok(None);
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(Some(bytes))
+}
+
 /// Why a deploy, rollback or update failed.
 #[derive(Debug, thiserror::Error)]
 pub enum DeployError {
@@ -611,8 +638,22 @@ impl AppRef {
                     e_tag: r.meta.e_tag.clone(),
                     version: r.meta.version.clone(),
                 };
-                let bytes = r.bytes().await.map_err(bucket)?;
-                Ok(Some((bytes.to_vec(), version)))
+                let bytes = if key.ends_with(".wasm") {
+                    r.bytes().await.map_err(bucket)?.to_vec()
+                } else {
+                    let limit = if key.ends_with("/manifest") {
+                        MAX_MANIFEST
+                    } else if key.ends_with(".config") {
+                        crate::env::MAX_FILE as usize
+                    } else {
+                        MAX_RECORD
+                    };
+                    bounded_bytes(r, limit)
+                        .await
+                        .map_err(bucket)?
+                        .ok_or_else(|| DeployError::Corrupt(format!("{key} (size)")))?
+                };
+                Ok(Some((bytes, version)))
             }
             Err(object_store::Error::NotFound { .. }) => Ok(None),
             Err(e) => Err(bucket(e)),
@@ -660,12 +701,6 @@ impl AppRef {
                 )))?;
         Manifest::parse(&String::from_utf8_lossy(&bytes))
             .ok_or_else(|| DeployError::Corrupt(format!("{version}/manifest")))
-    }
-
-    /// The component bytes of every class of a version, checked against the
-    /// manifest's digests.
-    pub async fn classes(&self, version: &str) -> Result<Vec<(String, Vec<u8>)>, DeployError> {
-        Ok(self.version(version).await?.classes)
     }
 
     /// Everything a node needs to run `version`: its components, rules and
@@ -765,18 +800,10 @@ impl AppRef {
                 }
                 e => bucket(e),
             })?;
-        if object.meta.size > crate::assets::MAX_INDEX as u64 {
-            return Err(DeployError::Corrupt(format!("{key} (size)")));
-        }
-        use futures_util::TryStreamExt;
-        let mut bytes = Vec::new();
-        let mut stream = object.into_stream();
-        while let Some(chunk) = stream.try_next().await.map_err(bucket)? {
-            if bytes.len().saturating_add(chunk.len()) > crate::assets::MAX_INDEX {
-                return Err(DeployError::Corrupt(format!("{key} (size)")));
-            }
-            bytes.extend_from_slice(&chunk);
-        }
+        let bytes = bounded_bytes(object, crate::assets::MAX_INDEX)
+            .await
+            .map_err(bucket)?
+            .ok_or_else(|| DeployError::Corrupt(format!("{key} (size)")))?;
         if crate::assets::digest(&bytes) != hash {
             return Err(DeployError::Corrupt(format!("{key} (digest)")));
         }
@@ -913,4 +940,80 @@ fn error_chain(e: &dyn std::error::Error) -> String {
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+#[cfg(test)]
+mod bounded_read_tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+    use object_store::memory::InMemory;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn metadata_and_stream_length_are_both_bounded() {
+        let store = InMemory::new();
+        let path = StorePath::from("object");
+        store.put(&path, vec![0; 4].into()).await.unwrap();
+        let result = store.get(&path).await.unwrap();
+        assert_eq!(bounded_bytes(result, 4).await.unwrap(), Some(vec![0; 4]));
+        let mut result = store.get(&path).await.unwrap();
+        result.payload =
+            object_store::GetResultPayload::Stream(Box::pin(futures_util::stream::pending()));
+        assert_eq!(bounded_bytes(result, 3).await.unwrap(), None);
+        let mut result = store.get(&path).await.unwrap();
+        // Underreported metadata cannot make the collector grow past its cap.
+        result.meta.size = 0;
+        let polled = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&polled);
+        result.payload = object_store::GetResultPayload::Stream(Box::pin(
+            futures_util::stream::poll_fn(move |_| {
+                let n = count.fetch_add(1, Ordering::SeqCst);
+                assert!(n < 2, "read beyond the chunk that crossed the cap");
+                std::task::Poll::Ready(Some(Ok(bytes::Bytes::from_static(b"abc"))))
+            }),
+        ));
+        assert_eq!(bounded_bytes(result, 4).await.unwrap(), None);
+        assert_eq!(polled.load(Ordering::SeqCst), 2);
+        let mut result = store.get(&path).await.unwrap();
+        result.payload =
+            object_store::GetResultPayload::Stream(Box::pin(futures_util::stream::once(async {
+                Err(object_store::Error::Generic {
+                    store: "test",
+                    source: std::io::Error::other("read failed").into(),
+                })
+            })));
+        assert!(bounded_bytes(result, 4).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn records_manifests_and_configs_have_independent_limits() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let app = AppRef::new(Arc::clone(&store), "", "t", "a");
+        for (key, limit) in [
+            ("current", MAX_RECORD),
+            ("restored", MAX_RECORD),
+            ("v/manifest", MAX_MANIFEST),
+            ("v/api.config", crate::env::MAX_FILE as usize),
+        ] {
+            store
+                .put(&app.path(key), vec![b'x'; limit].into())
+                .await
+                .unwrap();
+            assert_eq!(app.get(key).await.unwrap().unwrap().0.len(), limit);
+            store
+                .put(&app.path(key), vec![b'x'; limit + 1].into())
+                .await
+                .unwrap();
+            assert!(matches!(app.get(key).await, Err(DeployError::Corrupt(_))));
+        }
+        assert!(app.get("missing").await.unwrap().is_none());
+        store
+            .put(&app.path("v/api.wasm"), vec![0; MAX_MANIFEST + 1].into())
+            .await
+            .unwrap();
+        assert_eq!(
+            app.get("v/api.wasm").await.unwrap().unwrap().0.len(),
+            MAX_MANIFEST + 1
+        );
+    }
 }

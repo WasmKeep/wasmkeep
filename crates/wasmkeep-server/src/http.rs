@@ -1204,13 +1204,15 @@ pub(crate) async fn serve_metrics_of(
     let mut shutdown = std::pin::pin!(shutdown);
     // The page is served, so the scheduling probe runs for as long.
     let _lag = crate::metrics::LagProbe::start();
+    let mut connections = tokio::task::JoinSet::new();
     loop {
+        while connections.try_join_next().is_some() {}
         let slot = tokio::select! {
             slot = Arc::clone(&slots).acquire_owned() => match slot {
                 Ok(slot) => slot,
-                Err(_) => return Ok(()),
+                Err(_) => break,
             },
-            () = &mut shutdown => return Ok(()),
+            () = &mut shutdown => break,
         };
         let (stream, _) = tokio::select! {
             accepted = listener.accept() => match accepted {
@@ -1221,7 +1223,7 @@ pub(crate) async fn serve_metrics_of(
                     continue;
                 }
             },
-            () = &mut shutdown => return Ok(()),
+            () = &mut shutdown => break,
         };
         let (metered, names) = (metered.clone(), Arc::clone(&names));
         let service = service_fn(move |req: Request<Incoming>| {
@@ -1252,7 +1254,7 @@ pub(crate) async fn serve_metrics_of(
             }
         });
         let stream = stall::WriteIdle::new(stream, METRICS_WRITE_IDLE_TIMEOUT);
-        tokio::spawn(async move {
+        connections.spawn(async move {
             let _slot = slot;
             let conn = http1::Builder::new()
                 .timer(hyper_util::rt::TokioTimer::new())
@@ -1262,11 +1264,49 @@ pub(crate) async fn serve_metrics_of(
             let _ = tokio::time::timeout(METRICS_CONNECTION_LIMIT, conn).await;
         });
     }
+    connections.shutdown().await;
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn metrics_shutdown_closes_scrapers_and_releases_the_app_table() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let table = Arc::new(apps::AppTable::new(&[], 16));
+        let weak = Arc::downgrade(&table);
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(serve_metrics_of(
+            listener,
+            Metered::Table(table),
+            Arc::from([]),
+            async {
+                let _ = stopped.await;
+            },
+        ));
+        let mut scraper = tokio::net::TcpStream::connect(address).await.unwrap();
+        scraper
+            .write_all(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+        let mut byte = [0];
+        tokio::time::timeout(Duration::from_secs(5), scraper.read_exact(&mut byte))
+            .await
+            .unwrap()
+            .unwrap();
+        stop.send(()).unwrap();
+        task.await.unwrap().unwrap();
+        assert!(weak.upgrade().is_none(), "a scraper retained the app table");
+        tokio::time::timeout(Duration::from_secs(5), scraper.read_to_end(&mut Vec::new()))
+            .await
+            .unwrap()
+            .unwrap();
+        TcpListener::bind(address).await.unwrap();
+    }
 
     fn target(uri: &str) -> Option<Option<ActorTarget>> {
         ActorTarget::parse(&uri.parse().unwrap())

@@ -50,6 +50,12 @@ pub(crate) struct AppArgs {
     /// opens, the first one seals.
     #[arg(long = "key", required = true)]
     keys: Vec<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct MutationArgs {
+    #[command(flatten)]
+    common: AppArgs,
     /// Change the secrets even while a live node of the app does not read
     /// them from the bucket (it would serve them as unset).
     #[arg(long)]
@@ -64,7 +70,7 @@ pub(crate) struct AppArgs {
 #[derive(Debug, Args)]
 pub(crate) struct SetArgs {
     #[command(flatten)]
-    app: AppArgs,
+    app: MutationArgs,
     /// The class, with NAME (value from stdin).
     #[arg(long, requires = "name", conflicts_with_all = ["file", "front"])]
     class: Option<String>,
@@ -84,7 +90,7 @@ pub(crate) struct SetArgs {
 #[derive(Debug, Args)]
 pub(crate) struct UnsetArgs {
     #[command(flatten)]
-    app: AppArgs,
+    app: MutationArgs,
     /// The class.
     #[arg(long, required_unless_present = "front", conflicts_with = "front")]
     class: Option<String>,
@@ -284,13 +290,13 @@ fn refuse_front(
 
 /// Refuses a change while a node of the app would not see it, unless
 /// `--force`.
-fn check_nodes(args: &AppArgs) -> anyhow::Result<()> {
-    let (tenant, app) = &args.app;
-    check_writer(&args.bucket, tenant, app)?;
+fn check_nodes(args: &MutationArgs) -> anyhow::Result<()> {
+    let (tenant, app) = &args.common.app;
+    check_writer(&args.common.bucket, tenant, app)?;
     if args.force {
         return Ok(());
     }
-    let older = nodes_without_secrets(&args.bucket, tenant, app)?;
+    let older = nodes_without_secrets(&args.common.bucket, tenant, app)?;
     anyhow::ensure!(
         older.is_empty(),
         "live nodes of {tenant}/{app} do not read secrets from the bucket ({}): they would \
@@ -307,12 +313,8 @@ fn now_ms() -> u64 {
 }
 
 /// A value from stdin, less exactly one trailing `\n` or `\r\n`.
-pub(crate) fn value_from(mut input: impl std::io::Read) -> anyhow::Result<String> {
-    let mut bytes = Vec::new();
-    input.read_to_end(&mut bytes)?;
-    if bytes.len() > wasmkeep_server::secrets::MAX_PLAINTEXT {
-        anyhow::bail!("the value is too large");
-    }
+pub(crate) fn value_from(input: impl std::io::Read) -> anyhow::Result<String> {
+    let bytes = read_input(input).map_err(|e| anyhow::anyhow!("the value: {e}"))?;
     let mut value =
         String::from_utf8(bytes).map_err(|_| anyhow::anyhow!("the value is not UTF-8"))?;
     if value.ends_with("\r\n") {
@@ -323,9 +325,23 @@ pub(crate) fn value_from(mut input: impl std::io::Read) -> anyhow::Result<String
     Ok(value)
 }
 
+/// Read one byte past the limit to distinguish an exact fit from overflow,
+/// even for a pipe or a file that grows while it is read.
+fn read_input(input: impl std::io::Read) -> anyhow::Result<Vec<u8>> {
+    use std::io::Read as _;
+    let limit = wasmkeep_server::secrets::MAX_PLAINTEXT;
+    let mut bytes = Vec::new();
+    input.take(limit as u64 + 1).read_to_end(&mut bytes)?;
+    anyhow::ensure!(bytes.len() <= limit, "input is too large");
+    Ok(bytes)
+}
+
 fn read_set(path: &PathBuf) -> anyhow::Result<SecretSet> {
-    let bytes = std::fs::read(path).map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?;
-    SecretSet::decode(&bytes).map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))
+    let read = || -> anyhow::Result<SecretSet> {
+        let bytes = read_input(std::fs::File::open(path)?)?;
+        Ok(SecretSet::decode(&bytes)?)
+    };
+    read().map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))
 }
 
 /// After a change: delete what no node needs, best effort.
@@ -433,10 +449,10 @@ pub(crate) fn run(command: SecretsCommand) -> anyhow::Result<()> {
                 ),
             };
             check_nodes(&args.app)?;
-            let keys = load_keys(&args.app.keys)?;
-            let (tenant, app) = &args.app.app;
-            let lacking = nodes_without_front(&args.app.bucket, tenant, app)?;
-            let store = store_for(&args.app.bucket, tenant, app)?;
+            let keys = load_keys(&args.app.common.keys)?;
+            let (tenant, app) = &args.app.common.app;
+            let lacking = nodes_without_front(&args.app.common.bucket, tenant, app)?;
+            let store = store_for(&args.app.common.bucket, tenant, app)?;
             let seq = runtime()?.block_on(async {
                 first_key_is_current(&store, &keys, args.app.nodes_have_new_key).await?;
                 let seq = store
@@ -454,22 +470,22 @@ pub(crate) fn run(command: SecretsCommand) -> anyhow::Result<()> {
                 tidy(&store).await;
                 anyhow::Ok(seq)
             })?;
-            deleted_meanwhile(&args.app.bucket, tenant, app)?;
+            deleted_meanwhile(&args.app.common.bucket, tenant, app)?;
             let count: usize = changes.names().iter().map(|(_, n)| n.len()).sum();
             println!("Set {count} secret(s) for {tenant}/{app}: seq {seq}.");
             Ok(())
         }
         SecretsCommand::Unset(args) => {
             check_nodes(&args.app)?;
-            let keys = load_keys(&args.app.keys)?;
-            let (tenant, app) = &args.app.app;
+            let keys = load_keys(&args.app.common.keys)?;
+            let (tenant, app) = &args.app.common.app;
             let scope = match &args.class {
                 Some(class) => class.as_str(),
                 None => wasmkeep_server::secrets::FRONT_SCOPE,
             };
             // Removing adds no `_front` entry: no front check (ADR 0023);
             // removing the last one is the way out.
-            let store = store_for(&args.app.bucket, tenant, app)?;
+            let store = store_for(&args.app.common.bucket, tenant, app)?;
             let (seq, removed) = runtime()?.block_on(async {
                 first_key_is_current(&store, &keys, args.app.nodes_have_new_key).await?;
                 let mut removed = 0;
@@ -483,7 +499,7 @@ pub(crate) fn run(command: SecretsCommand) -> anyhow::Result<()> {
                 tidy(&store).await;
                 anyhow::Ok((seq, removed))
             })?;
-            deleted_meanwhile(&args.app.bucket, tenant, app)?;
+            deleted_meanwhile(&args.app.common.bucket, tenant, app)?;
             println!(
                 "Removed {removed} of {} name(s) from {scope}: seq {seq}.",
                 args.names.len(),
@@ -707,6 +723,88 @@ mod tests {
         // Already there: such a node opens nothing already; refusing would
         // only block a fix.
         assert!(refuse_front(true, &front, &old, "acme", "shop").is_ok());
+    }
+
+    #[test]
+    fn secret_inputs_stop_one_byte_after_the_limit() {
+        struct Endless(usize);
+        impl std::io::Read for Endless {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.0 += buf.len();
+                buf.fill(b'x');
+                Ok(buf.len())
+            }
+        }
+        let limit = wasmkeep_server::secrets::MAX_PLAINTEXT;
+        let mut input = Endless(0);
+        assert!(value_from(&mut input).is_err());
+        assert_eq!(input.0, limit + 1);
+        assert_eq!(
+            value_from(vec![b'x'; limit].as_slice()).unwrap().len(),
+            limit
+        );
+        assert!(value_from(&b"\xff"[..]).is_err());
+        let file = tempfile::NamedTempFile::new().unwrap();
+        file.as_file().set_len(limit as u64 + 1).unwrap();
+        let error = super::read_set(&file.path().to_owned()).unwrap_err();
+        assert!(error.to_string().contains("too large"));
+        std::fs::write(file.path(), b"api KEY 1\nv\n").unwrap();
+        assert_eq!(
+            super::read_set(&file.path().to_owned())
+                .unwrap()
+                .class("api")
+                .unwrap()["KEY"],
+            "v"
+        );
+    }
+
+    #[test]
+    fn secrets_list_has_no_mutation_flags() {
+        use clap::{CommandFactory as _, Parser as _};
+        let parse = |extra: &[&str]| {
+            crate::Cli::try_parse_from(
+                [
+                    "wasmkeep", "secrets", "list", "--bucket", "s3://b", "--app", "t/a", "--key",
+                    "k",
+                ]
+                .into_iter()
+                .chain(extra.iter().copied()),
+            )
+        };
+        assert!(parse(&[]).is_ok());
+        assert!(parse(&["--force"]).is_err());
+        assert!(parse(&["--nodes-have-new-key"]).is_err());
+        let mut command = crate::Cli::command();
+        let help = command
+            .find_subcommand_mut("secrets")
+            .unwrap()
+            .find_subcommand_mut("list")
+            .unwrap()
+            .render_long_help()
+            .to_string();
+        assert!(!help.contains("--force"));
+        assert!(!help.contains("--nodes-have-new-key"));
+        for action in ["set", "unset"] {
+            assert!(
+                crate::Cli::try_parse_from([
+                    "wasmkeep",
+                    "secrets",
+                    action,
+                    "--bucket",
+                    "s3://b",
+                    "--app",
+                    "t/a",
+                    "--key",
+                    "k",
+                    "--class",
+                    "api",
+                    "KEY",
+                    "--force",
+                    "--nodes-have-new-key"
+                ])
+                .is_ok()
+            );
+        }
     }
 
     #[test]
