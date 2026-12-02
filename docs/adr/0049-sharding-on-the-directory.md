@@ -1,0 +1,781 @@
+# 0049. Sharding with controlled resharding on the shared directory
+
+- Status: proposed (2026-12-02), not built. Statements marked
+  *(inferred)* were not read in the code; figures marked *(derived)*
+  are computed from measured ones, not measured.
+- Milestone: `0.12.0`, "Sharding with controlled resharding on the
+  shared directory".
+- Follows: [ADR 0040](0040-directory-broadcast-groups-and-the-reconnecting-room.md)
+  (the directory, section 2, and its open question 5),
+  [ADR 0047](0047-aggregation-trees-on-the-directory.md) (section 6,
+  the three routes, and "Sharding cannot route around it"),
+  [ADR 0015](0015-kv-and-queues-as-sdk-patterns.md) (`kv`, the first
+  user), [ADR 0034](0034-batched-plain-writes.md) (batched plain
+  writes, `storage.flush`),
+  [ADR 0046](0046-a-write-acknowledged-once-another-node-holds-it.md)
+  (`peer-held`), [ADR 0025](0025-calling-several-actors-at-once.md)
+  (`reentrant`, two chains that wait on each other) and
+  [ADR 0033](0033-data-access-export-and-online-backup.md) (restores).
+- Amends: nothing. **No WIT change, no host call, no host change, no
+  format row, no gate** ([section 12](#12-no-cluster-format-no-wit-change)).
+
+## Context
+
+`kv` spreads keys over a fixed number of shard actors, and its own
+docs say the limit: "the shard count is part of the data layout
+(changing it moves keys, so it needs a migration)". This record is that
+migration, made a protocol: a map of ranges in the directory, shards
+that own ranges, and a **change** (a split or a merge) that moves one
+range from one shard to another while the others keep serving.
+
+An aggregation tree could treat the directory as a hint, because any
+leaf is the right leaf (ADR 0047, section 6). A shard cannot. A request
+sent to the wrong shard must be refused, and "wrong" must not be
+decided from a copy of the map: a shard that restarts, or whose node
+was replaced, knows nothing but what its database holds.
+
+What the platform gives, and what this record works within:
+
+- Only the actor that created a map may change it
+  (`directory.rs`, `State::change`). A change is one durable
+  transaction, conditional on the map's version (`expect`), and the
+  directory remembers only the latest `op`: repeating it returns the
+  recorded result, and a `409` for it means it was not applied.
+- A front has no memory between requests (ADR 0040, open question 5).
+  A `lookup` per request puts every request through one actor.
+- An actor has one alarm, and `kv` already uses it for expiry.
+- An event has a wall of 30 s, and a call's deadline is that wall less
+  5 s. A call that timed out may still run later at the callee
+  *(inferred)*.
+- `storage.flush` returns `ok` once every write committed before it is
+  in the bucket, in every write mode. In a `peer-held` class
+  `exec-durable` returns earlier, at the witness's level (ADR 0046).
+  A durable call can answer `not durable: still uploading` and land
+  later (ADR 0034, section 4).
+- A durable write on three VPS takes 54 to 79 ms at p50 and 0.4 to 1 s
+  at p99 ([benchmarks](../benchmarks.md#three-nodes-against-a-real-bucket)).
+- A restore puts each actor back at its own moment; no consistency
+  across actors is promised (ADR 0033, section 4).
+
+## Decision
+
+One SDK module, in Rust (`wasmkeep_sdk::shard`) and then TypeScript
+(`shard` in `@wasmkeep/sdk`), with a sharded key-value store as its
+first user. The app deploys the shard's code as one `internal` class,
+beside a **directory** class. Nothing reshards by itself: a change is
+started by an operator or by the app.
+
+```text
+callers ──get, put──▶ shard ◀──page, open (from the source's alarm)── shard (source)
+   │                                                                     │
+   └──entries, lookup──▶ directory ◀──split, merge── keeper ◀──begin, commit, end
+```
+
+### 1. The map, the shards and the keeper
+
+A **map** has a name (1 to 48 bytes of `a-z`, `0-9`, `_`, `-`). Three
+kinds of actor carry it:
+
+| Role | Address | Holds |
+|---|---|---|
+| shard `n` | `<shard class>/<map>.<n>` | the rows of the ranges it owns, and those ranges |
+| keeper | `<shard class>/<map>` | which change is in progress, and the next shard number |
+| directory | `<directory class>/shard:<map>` | the published map (ADR 0040) |
+
+The role is read from the actor's own address, as in ADR 0047.
+
+**The keeper owns the directory's map**, because it creates it, and so
+it is the only actor that can call `split` or `merge`. It holds no
+rows of the app. It is also where "one change at a time per map" is
+recorded durably: `expect` alone would stop two commits, not two
+copies running at once.
+
+**A shard number is never used twice.** The keeper hands out the next
+one with each split. A shard that gave away its whole range stays as an
+actor that owns nothing and refuses everything.
+
+**Who serves at the start.** A shard writes its own first state when
+it has none *(inferred: `on-init` runs before an actor's first event)*:
+shard `0` records the range `[0, 2^64)` as
+`serving`; every other shard records no range. `setup` on the keeper
+creates the directory's map naming shard `0`. So the first map and the
+first shard agree without a call between them, and a shard with no
+range row refuses.
+
+The point of a key is the directory's `point` (ADR 0040), with its
+shared vectors.
+
+### 2. A shard serves only what its own database says
+
+**State**, in each shard's SQLite (tables prefixed `wasmkeep_shard_`):
+
+```sql
+CREATE TABLE ranges (lo BLOB PRIMARY KEY, hi BLOB,       -- 8 bytes big-endian; hi NULL is 2^64
+                     state TEXT NOT NULL,                -- serving | closed | incoming | aside
+                     version INTEGER NOT NULL);          -- the map version of its last change
+CREATE TABLE change (id INTEGER PRIMARY KEY CHECK (id = 1),
+                     op TEXT NOT NULL, role TEXT NOT NULL,   -- source | target
+                     lo BLOB, hi BLOB, peer TEXT, step TEXT NOT NULL,
+                     round INTEGER, have INTEGER, cursor BLOB, last_id BLOB,
+                     sealed INTEGER, closed_at INTEGER);
+CREATE TABLE delta  (key BLOB PRIMARY KEY);              -- source: keys written since the copy began
+-- plus one meta row: born, the map version of the last change, counters for stats
+```
+
+Rows of the app carry their point (the key-value table gains a `point`
+column and an index on `(point, key)`), so a range is a scan.
+
+**The check.** Every request for a key reads `ranges` in the same
+event, from the database, and is served only if the key's point lies
+in a range whose state is `serving`. Otherwise:
+
+| Answer | When | The caller |
+|---|---|---|
+| `409 moved`, with the shard's map version `N` | no range of this shard holds the point, or the range is `aside` | reads the map again and tries the shard it names |
+| `503 closed`, with a delay in ms | the range is `closed` or `incoming`: a change is moving it | waits, then tries again |
+
+Reads are refused like writes. Nothing is decided from memory, from
+the caller's map, or from a version the caller sends: a caller with any
+map, however old, reaches at most a refusal.
+
+**Every fact of the protocol is committed with `exec` and then made
+durable with `storage.flush`**, never with `exec-durable` alone, so
+that it means "in the bucket" in a strict, a batched and a `peer-held`
+class alike. A step that depends on a fact waits for the flush to
+answer `ok`. On `not durable: still uploading` the handler sets its
+alarm to `now + 50 ms` and does nothing else. A fact committed and not
+yet flushed takes effect locally at once when it makes the shard refuse
+(the fence). A fact that makes a shard serve is either held back until
+its flush (a reopening, section 6) or safe to lose (the activation:
+the source is already fenced in the bucket, so losing it restores a
+refusal, not a second server).
+
+### 3. Calls go one way
+
+| Who | Calls | In which event |
+|---|---|---|
+| a front, or an app's actor | a shard (its data, `start`, `cancel`, `status`); the keeper (`setup`, `status`); the directory (`lookup`, `entries`) | its own |
+| the **source** shard of the change in progress | the keeper (`begin`, `commit`, `end`); the target shard (`page`, `open`, `drop`, `progress`) | `on-alarm` only |
+| the keeper | the directory (`create`, `entries`, `split`, `merge`) | inside `setup`, `begin`, `commit` |
+| a target shard, the directory | nobody | |
+
+No handler of a shard makes a call. One handler does, the keeper's,
+and only to the directory, which calls nobody. A shard calls another
+shard only while it holds the keeper's grant, and there is one grant
+per map, so no two shards call each other at the same time. ADR 0025's
+two failures cannot be reached: no call enters an actor waiting in its
+own chain, and the order source, target, keeper, directory has no
+cycle *(inferred: an alarm's event starts a chain of its own)*.
+
+**One alarm, several uses.** A shard's `on-alarm` does what is due of
+each (the change's next step, the store's expiry), then sets the
+earliest next time. Any request to a shard that finds a `change` row
+and no alarm pending sets the alarm to now, so a change whose alarm was
+lost starts again at the next request.
+
+### 4. The invariant
+
+**For every key, at every moment, at most one shard serves it.** During
+a change the moving range is served by none for a time
+([section 6](#6-the-closed-window)): short when every node and the
+bucket answer, and not bounded by the protocol when they do not. That
+is unavailability, never two answers.
+
+Two durable facts carry it, in this order:
+
+1. **The source is fenced.** It commits the range as `closed` and
+   waits for `storage.flush` to answer `ok` **before the last delta
+   leaves**. From the commit on it refuses the range; from the flush on
+   a restarted source refuses it too, whatever the directory says.
+2. **The target is activated.** It commits the range as `serving` only
+   on the source's `open`, which the source sends only after the target
+   answered that it holds the last delta in the bucket (the **seal**)
+   and after the directory's `split` or `merge` succeeded at the
+   expected version.
+
+A crash between the two leaves the range `closed` on the source and
+`incoming` on the target: served by none, and resumed by the source's
+alarm from its recorded step.
+
+**The directory is not what keeps two shards apart.** It is the commit
+point for callers (where they are sent) and for the driver (after it,
+the change only goes forward). A caller sent to the wrong shard by a
+stale or a future map is refused by that shard's own rows.
+
+The invariant covers a kill of any node inside any step, a takeover, a
+stopped or slow bucket, a call that times out and runs later, and a
+caller holding any old map. It rests on the platform's rule that an
+actor has one holder at a time (ADR 0020): a node checks that it holds
+the actor before each event (`actor/state.rs`) and cuts a running
+guest call when its lease runs out (`actor/host.rs`). The module's
+tests keep a case for a call already sent that arrives after a
+hand-over. "No host change" holds on that guarantee and on the
+exclusion that follows. The invariant does not cover a restore to an
+earlier point, which rewinds durable facts
+([section 9](#9-a-restore-to-an-earlier-point)).
+
+### 5. A change, step by step
+
+A **split** moves the upper part `[at, hi)` of the source's range to a
+new shard. A **merge** moves a shard's whole range to the shard that
+owns the adjacent range, on either side. These are the two changes the
+directory has; moving a boundary is a split and then a merge.
+
+**Who starts it.** An operator's command or the app, through
+`Admin::split`, `Admin::merge` or `Admin::setup`, which send `start` to
+the source shard. There is no command in `wasmkeep-cli`: the app
+exposes the calls it wants behind its own access rule (the example has
+`POST admin/split`). Never the system. The keeper grants one change per
+map at a time and answers `409 busy`, naming the change in progress,
+to any other.
+
+**The state machine** is one row in the source shard (`change`), and
+every step is repeatable:
+
+| Step | What the source does, in `on-alarm` | Durable fact, and where |
+|---|---|---|
+| P1 intent | Records the change it was asked for, with a **request id** of 16 random bytes, and sets its alarm | `change(step = asked)`, source |
+| P2 grant | `begin(request, change)` to the keeper, which reads `entries()`, checks that the source owns the range, picks the target (the next shard number, or the neighbour), issues the `op` and records the grant. The source cuts its `ranges` row at `at` and from that commit on records every written key in `delta` | the grant with `op` and `expect`, keeper; `step = copying`, source |
+| P3 copy | One **page** per alarm to the target: first the range's rows in `(point, key)` order, then the keys in `delta` with their current row or their absence | each page, target |
+| P4 fence | When the walk is done and `delta` fits one page: commits the range `closed`, round `r`, and flushes | `closed`, source |
+| P5 seal | Sends the last page, marked `last = r`. The target applies it and records the seal | `sealed = r`, target |
+| P6 commit | `commit(op)` to the keeper, which calls the directory's `split` or `merge` with the recorded `expect` and `op` | the map, directory |
+| P7 open | `open(op, r, version)` to the target, which checks `sealed = r` and commits the range `serving` | `serving`, target |
+| P8 clean | Only after `open` answered that `serving` is flushed: deletes the moved rows, 4,096 per alarm, then the `ranges` row and `delta`; then `done(op)` to the target, which ends the `op` and deletes its `change` row; then `end(op)` to the keeper; then deletes its own `change` | the lock released, keeper |
+
+**P6 has one precondition, read from the source's database in the
+same event:** the range is `closed`, flushed, in round `r`, and the
+seal the source holds names round `r`. A seal of any other round moves
+nothing.
+
+**A write and its `delta` entry are one transaction.** While a change
+is copying, every put and every delete of a key in the moving range
+commits its row and its `delta` entry together, and is acknowledged,
+durably or not, only after that commit. The store's write path is
+changed for it; an entry added after the write would let a kill
+between the two lose an acknowledged write, copied in its old value.
+
+P4 to P7 run in one `on-alarm` when every call answers. The keeper's
+lock is released last, after the source holds nothing of the range, so
+no later change can bring rows into a range still being emptied.
+
+**The `op`** is a number the keeper issues with the grant, from a
+counter it flushes; it is never issued twice, and it is the `op` the
+directory sees. The request id of P1 is the source's; the `op` is the
+keeper's.
+
+**The keeper's calls**, each checked against the caller the host names
+(`x-wasmkeep-caller`):
+
+| Call | The keeper | Repeated | Otherwise |
+|---|---|---|---|
+| `begin(request, change)` | with no grant: checks the change against `entries()`, issues `op`, records `(request, caller, the change's arguments, op, expect, target)` and flushes | the same request from the same caller with the same arguments: the recorded answer | another request while a grant is held: `409 busy`; the same request with other arguments: `409` |
+| `commit(op)` | calls the directory with the recorded change, `expect` and `op`; records `committed` with the map version, or `failed` | the recorded answer | an `op` that is not the grant's, or a caller that is not its source: `409 stale` |
+| `end(op)` | releases the grant if it is `committed`, `failed`, or cancelled before any `commit`; records `op` as the last ended | the last ended `op`: `ok` | any other: `409 stale` |
+
+The keeper is one actor and makes one directory call at a time, for
+the grant it holds, so the directory's memory of one `op` is enough. A shard keeps the highest `op` it has ended. Every
+handler a source calls (`page`, `open`, `drop`, `progress`) refuses an
+`op` that is not its current change's, and any `op` at or below the
+highest it ended. The `incoming` row is created by the page numbered 1
+of an `op` above every one the shard has seen, for a range that
+overlaps none of its rows; `drop` ends the `op` even when no row is
+left. So a call from an ended change that runs late, a first page
+included, changes nothing.
+
+**A page** holds at most 1 MiB and 4,096 rows *(chosen, not
+measured)*, or one row alone when that row is larger: a value can be
+up to the call's 16 MB cap, as in `kv` today, and such a row travels
+as a page of its own. The fence needs a `delta` of one page; a `delta`
+holding one oversized row counts as one page.
+It carries `op`, a sequence number, 16 random bytes as its id, the
+cursor it starts after and the cursor it ends at. Three rules:
+
+- **Nothing leaves the source that the bucket does not hold.** The
+  source calls `storage.flush` before it builds a page, as ADR 0047
+  seals before it sends. Otherwise a batched source could lose a write
+  it had already copied, serve the older value, and see the lost write
+  come back when the target opens.
+- **The target applies a page exactly once, durably.** In one
+  transaction: `seq <= have` is skipped; `seq = have + 1` with the
+  expected starting cursor is applied (rows written or deleted, `have`,
+  `cursor` and `last_id` set); anything else is refused. It then
+  flushes, and answers `(have, cursor, last_id, sealed)`. The target is
+  the record of how far the copy got; the source keeps none it relies
+  on, and after a restart asks with `progress`.
+- **A key leaves `delta` only on an answer that names the page that
+  carried it** (`last_id` equal to the page's id), in the same event,
+  where no write can come between. A page that timed out and ran later
+  is applied in order like any other; the source then learns a
+  different `last_id`, removes nothing and continues from the target's
+  cursor. Sending a key's current row twice is harmless.
+
+Rows the target holds for an `incoming` range are never served, listed
+or counted.
+
+**Interrupted changes.** The source's alarm resumes every one of them;
+the handler returns `ok` and sets its own retry (250 ms doubling to
+5 s inside the closed window, 1 s doubling to 60 s outside).
+
+| Killed or lost | What is left | What happens |
+|---|---|---|
+| the source, P1 to P3 | the `change` row and, on the target, some pages | The source asks `progress` and goes on from the target's cursor. Writes the source lost were never sent |
+| the source, after the `closed` commit, before its flush | the range `serving` again on the restored source; nothing sealed | P3 goes on. The last delta never left |
+| the source, P4 to P5, flushed | `closed(r)` | It asks `progress`. `sealed = r`: on to P6. Otherwise it sends the last page again, or reopens ([section 6](#6-the-closed-window)) |
+| the source, P6 | `closed(r)`, sealed; the directory changed or not | `commit(op)` again: the directory answers the recorded result for a repeated `op` |
+| the source, P7 to P8 | `closed`, the target opened or not | `open` again (it changes nothing the second time), then P8 |
+| the target, any step | every page it answered is in the bucket | The source's call fails or times out and is retried. Before the seal the source may reopen; after it, it waits |
+| the target, after it committed `serving`, before its flush | `incoming`, sealed, on the restored target | `open` again. Plain writes the target took meanwhile are lost with its node, as ADR 0034 says of any batched actor; a write it made durable made `serving` durable with it |
+| the keeper | the grant is in the bucket | `begin`, `commit` and `end` are repeatable by `op` |
+| the directory, at P6 | the map before or after | as the source at P6 |
+
+**A commit the directory refuses.** The keeper sends a change only for
+the grant it holds, so its `op` is always the latest the directory saw.
+A `409` therefore means "not applied, and never will be at this
+`expect`". The keeper records the change as failed. This is the one
+case in which a sealed change is undone: the directory has answered
+that it does not hold it, the target was never opened, so the source
+reopens the range and cancels, and `drop` accepts a sealed range.
+Outside a restore it is not expected at all.
+
+**Cancel.** `cancel` is accepted by the source until it has seen the
+seal. In one transaction the source records the range `serving`, the
+round abandoned and the step `cancelling`; it flushes, and serves the
+range only after the flush answered `ok`. It then tells
+the target to `drop` (the target deletes the incoming rows, a page per
+call, then the range row), then `end`. After the seal a change is not
+cancelled by a caller: the directory may already hold it.
+
+**A change that does not converge.** Under writes to the moving range
+faster than the copy, `delta` never fits one page and the fence is
+never reached. After `stall_after` (5 min by default) past the end of
+the walk, `status` reports the change as `stalled`, with the size of
+`delta`. After `give_up_after` (1 h by default; 0 is never) the source
+cancels by itself and the keeper's grant is free again. A change
+therefore completes without an operator only while the copy outruns
+the writes; otherwise it ends cancelled, and says so.
+
+**`setup(n)`** creates the map and then runs splits one at a time, each
+the widest entry (the lowest `lo` among equals) at its midpoint, until
+the map has `n` entries. It uses the same protocol; an empty range
+copies in no page. The loop is the caller's: run again, it reads the
+map and continues. Ranges are equal for a power of two.
+
+### 6. The closed window
+
+**What a client sees.** For a key of the moving range: `503 closed`
+from the source from the fence on, and from the target until it opens.
+The client waits (50 ms doubling to 800 ms, with jitter), reads the map
+again at most once per wait, and tries again for up to `retry_for`
+(10 s by default); then the app gets `Closed`. A key of any other range
+is not refused. Requests to the source for the range it keeps wait in
+its mailbox while P4 to P7 run in one event.
+
+**An estimate, with every node and the bucket answering.** Four waits
+on the bucket: the source's flush of the fence, the target's flush of
+the last page, the directory's change, the target's flush of
+`serving`. In a strict class that is about **0.2 to 0.3 s when each
+wait is at its p50** *(derived from the figures in Context)*. In a
+batched class a flush can wait for up to three uploads (ADR 0034,
+section 4), so up to ten waits: 0.5 to 0.8 s *(derived)*. Add the
+calls, and the time the source's alarm waits behind its mailbox. No
+p99 is derived: a sum of each wait's p99 is not the window's p99, and
+the cells of section 11 measure it. The last delta is one page by
+rule, so the window does not grow with the range or with the write
+rate; one oversized row makes that page as large as the row.
+
+**The window has a budget, not a bound.**
+
+- **Before the seal: `close_budget`, 5 s by default (1 to 30 s).** If
+  the source has not seen the current round's seal that long after the
+  fence, it reopens. **One transaction** records the range `serving`,
+  the round `r + 1` and the step `copying`; the source flushes it, and
+  serves the range only after the flush answered `ok`. A kill at any
+  point therefore leaves either `closed` in round `r` or `copying` in
+  round `r + 1`, never `serving` with round `r` still current, and a
+  seal of round `r` that arrives or is found later meets P6's
+  precondition unmet. The next fence waits 1 s doubling to 60 s.
+  The budget is checked between steps, so it is not a bound: a flush
+  can take most of the event's wall (ADR 0034, section 4), a call that
+  does not answer holds the event until its deadline (25 s at the
+  default wall), the reopening's own flush must land, and a source
+  whose node died is first taken over.
+- **After the seal: the target's `open` ends it.** The source does not
+  reopen, because the directory may already name the target (a commit
+  the directory refuses is the exception, section 5). With everything
+  answering that is two waits on the bucket. Otherwise it lasts as long
+  as the slowest of: the takeover of the source, the keeper, the
+  directory or the target; the source's retry (at most 5 s apart); the
+  bucket.
+
+**Nothing bounds it when** the bucket does not answer (no shard makes
+anything durable then, and a strict class takes no write either), or a
+`peer-held` takeover waits for its witness (ADR 0046, section 3.4).
+
+`stats` on a shard reports each change's closed time, its reopenings
+and its pages.
+
+### 7. Callers and routes
+
+The client offers three routes. A wrong route costs calls, never
+correctness.
+
+| Route | Calls per request | On a miss | For |
+|---|---|---|---|
+| `Shape(n)`: the map `setup(n)` builds, computed from `n` alone | 1 | `lookup`, then the shard: 3 | a front: `n` is read with `env.get` |
+| `Snapshot(map)`: `Map::lookup` on a copy | 1 | `entries()`, then the shard: 3 | an actor that keeps the map in memory |
+| `Directory`: `lookup(point(key))` first | 2 | the same again after a wait | a caller with nothing to keep |
+
+**`Shape(n)` is the front's route.** A map built only by `setup` has a
+shape that is a function of its entry count: the order of the cuts and
+the numbers of the shards are fixed (shared vectors). A front reads the
+count from `env` and reaches the right shard in one call, as long as
+every split `setup` started also finished. Growing from
+`n` to `2n` with `setup` keeps the map inside that family; until the
+`env` value follows, requests for the ranges already cut cost three
+calls. A split or a merge made outside `setup` leaves the family for
+the ranges it touches: those cost three calls from a front, for good.
+So does a split of `setup` that was cancelled or refused: its shard
+number is used up, and the cuts after it name other shards than the
+shape predicts.
+
+**The directory is read on a miss, never per request**, on the first
+two routes. A miss is a refusal: `409 moved` sends the caller to the
+map at once; `503 closed` after the client's wait. A caller that holds
+a snapshot at or above the refusal's version treats `moved` as
+`closed`. So a change makes each caller read the map about once, and
+the client's wait keeps a closed window from turning into a burst of
+`lookup` calls.
+
+**The `Directory` route puts every request through the directory
+actor**, which takes one event at a time and loads the whole map for a
+lookup. It is correct and it is the slow route: its ceiling is one
+actor's, measured in [section 11](#11-the-workload-and-its-cells) and
+stated in the docs.
+
+### 8. The key-value store on a map
+
+`kv::Client::on_map(class, map)` is the fixed-count client's API over a
+map: `get`, `put`, `compare_and_set`, `delete`, `list`, the same
+options and errors, plus `Closed`. The shard class is
+`kv::MappedShard`. A fixed-count `kv` class is unchanged and is not a
+map: its shards have no `ranges` table, another hash and other names.
+
+- **Versions.** `kv` promises that a key's version is never reused
+  within a shard. Across a move it must hold per key: the last page
+  carries the source's version counter, and the target raises its own
+  to at least that at the seal. A compare-and-set on a version from
+  before the move still loses.
+- **Expiry.** `expires_at` moves with the row. An expired row is not
+  served on either side; each shard's alarm deletes its own.
+- **`list`** asks every shard (`call-many`, 16 at a time). Each answer
+  names the ranges it was served from. The client accepts a listing
+  only if those ranges cover the whole space once; with a hole or an
+  overlap (a change was under way) it waits and asks again. A listing
+  is not one moment across shards, as it is not across the fixed
+  shards today.
+- **No operation spans two keys**, as before.
+
+**What a batched shard may lose** is what ADR 0034 says of any batched
+actor, and a change adds nothing to it: a plain write
+(`PutOptions::local`) acknowledged and not yet in the bucket is lost
+with its node, before, during or after a change. A change never loses
+a write the bucket held, and never brings back a write the source
+lost, because of the flush before every page. `put` is durable by
+default, and a durable write that answered `ok` survives every case of
+section 5.
+
+**A shard's class may be `peer-held`.** Its writes then return at the
+witness's level, as the class asked. The protocol's own facts do not:
+they wait for `storage.flush`, which keeps its meaning there. A fence
+or an activation at the witness's level could be lost with two nodes,
+and that would be two servers, not a lost write. The cost is that a
+change in a `peer-held` class waits on the bucket at each step, as in a
+strict one. The directory's class stays strict: its change is
+committed with `exec-durable`.
+
+### 9. A restore to an earlier point
+
+A restore is the one event that can break the invariant. It puts each
+actor back at its own moment (ADR 0033), and no fact a guest can read
+tells a shard that it happened.
+
+- **With no change in progress around the chosen point**, every actor
+  of the map comes back agreeing, and nothing is to do. The keeper's
+  `status` lists the begin and end times of its last 64 changes, to
+  choose such a point.
+- **With a change half done at that point**, the source, the target,
+  the keeper and the directory can come back on different sides of a
+  step. Most combinations are states of section 5 and are resumed. Two
+  are not: both shards `serving` the range (the source from before its
+  fence, the target from after its activation), and a range whose rows
+  are split between a target ahead of its source and a source that no
+  longer has them.
+- **The same holds for `actor restore` of one shard**, which rewinds
+  one actor of a map that kept running.
+
+So after a restore that touched a map, **run `Admin::check` before the
+app takes requests**, in this order:
+
+1. **Hold the map.** The app is deployed with the `env` value
+   `WASMKEEP_SHARD_HOLD` naming the map *(inferred: an actor reads
+   `env` as a front does)*. While it is set, every shard of the map
+   answers `503 held` to requests for keys, and its `on-alarm` takes no
+   step of a change. `check` and `repair` are the only calls served.
+2. **Give `check` an inventory that the restore could not rewind.** The
+   restored directory and keeper can omit a shard that still serves (a
+   target activated after the point they came back to). So `check`
+   takes the highest shard number that exists, from a listing of the
+   shard class's actors in the bucket, not from the map. Shard numbers
+   are dense, so it visits every shard from `0` to that number.
+   Without that number, or when a shard in the sequence does not
+   answer, `check` reports what it found and **never answers "clean"**.
+3. `check` reports each range served by two shards, by none, held
+   `incoming`, or held by a shard the directory does not name.
+4. `repair`, then `check` again, then deploy without the hold.
+
+`Admin::repair` applies one rule: **the directory decides who serves,
+rows travel only by the protocol, and nothing is deleted outside it.**
+
+- A shard holding a range the directory gives to another, with rows in
+  it, is made the source of a move of that range to the shard the
+  directory names: the steps of section 5 without P6.
+- If both were `serving` and both took writes, no rule can choose
+  between them. The range of the shard the directory does not name
+  becomes `aside`: refused, kept, never deleted by the module, and
+  listed in the report for the operator to export.
+- An `incoming` range with no change in progress is **not dropped**:
+  it can be the only copy left, when the source finished its cleaning
+  and the target alone was put back. If it is sealed and the directory
+  names its shard, it is opened. Otherwise it becomes `aside`, kept and
+  reported, until a complete copy of the range is serving elsewhere and
+  the operator removes it.
+- A grant with no source is ended.
+
+One guard needs no operator: the source keeps the count of pages it
+removed keys for, and if the target answers a lower `have`, the target
+was put back behind the copy and the copy starts again from an empty
+target.
+
+### 10. The API
+
+**Rust**
+
+```rust
+use wasmkeep_sdk::kv::{Client, MappedShard};
+use wasmkeep_sdk::shard::{Admin, Keep, Route};
+
+// The shard class: shards and the keeper are the same code.
+wasmkeep_sdk::export!(MappedShard);
+
+// A caller (a front or an actor):
+let users = Client::on_map("kv", "users").route(Route::Shape(8));
+let version = users.put("user:42", b"Ada")?;
+let entry = users.get("user:42")?;
+
+// An operator's route, or the app's own decision:
+let admin = Admin::new("kv", "users");
+admin.setup(8)?;                         // create, then split to 8 entries
+let op = admin.split(lo, at)?;           // the entry at `lo` gives [at, hi) to a new shard
+let op = admin.merge(lo, Keep::Left)?;   // the entry at `lo` gives its range to the one before it
+let status = admin.status()?;            // the change in progress, its step, its closed time
+admin.cancel()?;
+let report = admin.check()?;
+```
+
+A class of the app's own delegates to `shard::node` (init, the alarm,
+the check, the change) and supplies a `Store`: the rows of a range
+after a cursor, applying a page, deleting a range. The key-value store
+is the `Store` shipped.
+
+**TypeScript** has the same client, admin and store, from the same
+vectors.
+
+Requests use the path prefix `wasmkeep-shard/v1/`, framed with the
+SDK's `wire` module. Both ends are built from one SDK version, as for
+`kv`.
+
+**Shared test vectors**, in `crates/wasmkeep-sdk/src/shard/`:
+
+| File | A line is | Checks |
+|---|---|---|
+| `check-vectors.txt` | a shard's ranges and a point, then the answer | serve, `moved`, `closed` |
+| `page-vectors.txt` | a target's `have` and cursor and a page, then what it does and answers | skip, apply, refuse, the seal |
+| `step-vectors.txt` | a source's `change` row, the answer it got and the clock, then the next step and alarm | section 5 as a pure function, reopening included |
+| `shape-vectors.txt` | an entry count, then the cuts in order and each range's shard; and a key, then the shard `Shape(n)` picks | `setup`, the route |
+
+### 11. The workload and its cells
+
+Written before any run. Three VPS, one node each (OVH VPS-2, 4 vCPU,
+8 GB) next to their bucket, one generator per machine sending through
+each node's front. A sharded key-value store, strict class, values of
+256 bytes, keys uniform over one million, half durable `put` and half
+`get`, no retry by the generator beyond the client's own. A **knee** is
+the highest step, of 120 s, at which 97 % of the offered requests are
+answered with p99 at or below 500 ms.
+
+| Cell | Shape | What runs | Target |
+|---|---|---|---|
+| M0 | 1 shard, `Shape(1)` | steps to the knee | none: the baseline, one actor |
+| M1 | 16 shards, `Shape(16)` | steps to the knee, then 900 s at half of it | knee at least 8 times M0's |
+| M2 | 16 shards, `Directory` | steps to the knee | none: reported beside M0 and M1. It is the route's ceiling, and with ADR 0047's T4 the measurement ADR 0040's open question 5 waits for |
+| M3 | M1 at half its knee; a shard holding about 100 MiB is split, then merged back | once each | no key lost, none doubled; every write acknowledged durable is readable at the end through every node; at no moment two shards answer for one key (each answer names its shard and range; a checker reads them). Reported: the closed window, pages per second, refusals, the callers' p99 during the copy |
+| M4 | M3, with the source's node killed inside each of P1 to P8, then the target's | sixteen runs each for the split and the merge | the same; the change completes without an operator (the copy outruns the writes at this rate) |
+| M5 | M4 in a batched class with plain writes | the same runs | durable writes as M3; plain writes short by at most ADR 0034's bound per kill, each reported; no value read after a later read saw it gone |
+| M6 | M3 in a `peer-held` class | if that level is built in the same release | none: reported |
+
+The 8 of M1 is a chosen threshold. The closed window has no target in
+this version: it is reported, against the derived figures of
+section 6.
+
+### 12. No cluster format, no WIT change
+
+The module uses, from `wasmkeep:actor@0.2.0` as it is: `storage.exec`,
+`storage.query`, `storage.flush`, and `storage.exec-durable` where
+the key-value store and the directory already use it; `alarms.set-alarm`,
+`alarms.get-alarm`; `actors.call`, `calls.call-many`,
+`actors.self-address`; the `x-wasmkeep-caller` header; `env.get` in a
+front; the wall clock and WASI's random bytes. The directory is used
+through its existing operations; `directory.rs` gains none.
+
+No stored format of the node changes, no gate and no capability word
+is added, and a rolling upgrade sees nothing. The module's tables and
+its wire are the SDK's, versioned by the path prefix.
+
+## The fork: does correctness need a host read path?
+
+**No.** Sharding ships as an SDK module, and a directory read that is
+not an event stays a question of speed.
+
+Correctness would need such a path only if a request had to be checked
+against the directory to be safe. It does not, in any case a caller can
+be in:
+
+- **A caller with an old map** reaches a shard that gave the range
+  away: `409 moved`, from that shard's rows.
+- **A caller with the new map, before the target opens,** reaches a
+  shard whose range is `incoming`: `503 closed`.
+- **A front with a count from `env`** that no longer matches the map
+  guesses a shard: served if that shard does own the point, refused if
+  not.
+- **A caller with no map** reads the directory, gets the map before or
+  after the change and never half (ADR 0040), and is then in one of the
+  cases above.
+
+In each, the answer comes from the one shard whose durable rows say it
+serves the point, or it is a refusal. The directory decides where
+callers are sent and when a change can no longer be undone; it is never
+what stops a second shard from answering.
+
+What the path would buy is speed, in one place: the `Directory` route,
+and a front in front of a map that has left the `setup` family. Both
+are bounded by one actor's lookups. That ceiling is cell M2, it is
+stated in the docs, and the read path is a later release's.
+
+## Consequences
+
+- A hot key space becomes many actors, each strongly consistent for
+  its keys, and its shard count can change while it serves.
+- A change refuses one range for a time that is short when everything
+  answers and has no bound when it does not. Before the seal it gives
+  up after a budget of 5 s and tries later; after it, it waits for the
+  target.
+- Every write to a range being copied also writes one `delta` row, in
+  the same transaction.
+- Copying costs the source one flush and one call per page, during
+  which it runs nothing else, and the target one durable write per
+  page.
+- Every request pays one read of a small table in its shard.
+- The app deploys the keeper with the shard class, and one more
+  directory actor per map.
+- A front is fast only on a map `setup` built. Elsewhere it pays three
+  calls for the changed ranges, or two for all.
+- A restore needs `check`, and sometimes `repair`.
+- A shard that gave everything away stays in the bucket as a small
+  database.
+
+## Alternatives
+
+- **A check against a cached copy of the map, with a version in every
+  request.** One less table. A restarted shard has no copy, and a copy
+  is what goes stale.
+- **The directory as the fence**: the target serves as soon as the map
+  names it. Then a source that has not yet heard still serves, and two
+  shards answer.
+- **The keeper drives the change**, pulling pages from the source and
+  pushing them to the target. One place for the state, but every row
+  crosses two calls, and the fence would be recorded away from the
+  shard that must refuse.
+- **No keeper: the map's ownership passed from source to source** with
+  the directory's `transfer`. Every change then starts with a shard
+  asking another to hand over, and shards call each other in both
+  directions.
+- **The target applies pages with plain writes and confirms later**, as
+  a tree's parent does (ADR 0047, section 3). Faster, and worth it for
+  a flow that never ends. A copy ends, and a durable page lets the
+  target be the only record of progress.
+- **Reads served by the source while the range is closed.** The rows
+  are still there. But a restarted source cannot know whether the
+  target has opened, and the window is one event of the source anyway.
+- **Waiting out the clock skew between the fence and the activation**,
+  so that a restore to a time could never bring back both. It adds the
+  skew bound to every closed window and does not cover a backup, whose
+  actors are copied at different moments.
+- **A lookup per request as the only route.** Section 7.
+
+## Docs to change when accepted
+
+A page for the pattern (what a map promises, the three routes, a
+change and its closed window, the restore rule),
+[Designing for hot actors](../designing-for-hot-actors.md),
+the key-value page and the API reference,
+[Back up and restore the bucket](../deploy/backup-and-restore.md) (run
+`check` after a restore), [benchmarks](../benchmarks.md) once the cells
+are run, the ROADMAP item. ADR 0040's open question 5 gains a pointer
+to M2.
+
+## Not settled
+
+1. **A restore a shard could see.** A value a guest can read that a
+   restore renews would let a shard refuse until checked, and would
+   make section 9 a rule of the module instead of a step for the
+   operator. It is a host fact, so not in this record.
+2. **A deadline per call.** The budget before the seal is exceeded
+   most by a call that does not answer, whose deadline the caller
+   cannot shorten.
+3. **Pacing the copy.** One page per alarm, with the source stopped for
+   each. Whether a gap between pages, or several pages per event, serves
+   callers better is for M3.
+4. **Slowing the writers of a range** whose `delta` never fits one
+   page, so that the change converges instead of stalling and giving
+   up (section 5).
+5. **Several changes at once** on ranges that share no shard.
+6. **A hint in the refusal** (the shard the range went to), so that a
+   front off the `setup` family pays two calls and not three.
+7. **Moving a fixed-count `kv` onto a map**, and ending a shard that
+   owns nothing.
+8. **The closed window's target**, once M3 and M4 have reported it.
+
+## Implementation stages
+
+Each stage includes its tests. The Rust module's vectors are the
+TypeScript port's specification.
+
+- **K1. The check and the routed client, Rust**, with a map that only
+  `setup` on an empty store has built. Proof: `check-vectors.txt`,
+  `shape-vectors.txt`, a one-node test with real guests.
+- **K2. Split.** Proof: `page-vectors.txt`, `step-vectors.txt`; a model
+  test over the pure state machine (source, target, keeper and
+  directory as states; a kill of each at every step, lost and late
+  answers, a reopening), checking after every step that no point is
+  `serving` on two shards and at the end that no key is lost or
+  doubled; interrupted-operation tests with real guests, as ADR 0040's
+  R4 has.
+- **K3. Merge, cancel, `check` and `repair`.** Proof: the same model
+  with merges; a test per row of section 9.
+- **K4. TypeScript**, from the vectors.
+- **K5. The example and the three-node test** with a node killed
+  inside each step; then the cells of section 11.
+
+A release may ship K1 and K2 without K3 and say so: a map that splits
+and does not yet merge.
