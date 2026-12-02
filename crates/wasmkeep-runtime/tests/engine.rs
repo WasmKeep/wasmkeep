@@ -270,3 +270,105 @@ fn an_older_readable_artefact_is_loaded_and_made_private() {
     );
     assert_eq!(meta.permissions().mode() & 0o777, 0o600);
 }
+
+#[test]
+fn invalid_runtime_settings_fail_before_building_a_pool() {
+    use std::time::Duration;
+    use wasmkeep_runtime::Error;
+    let cases = [
+        (
+            RuntimeConfig {
+                epoch_tick: Duration::ZERO,
+                ..RuntimeConfig::default()
+            },
+            "epoch_tick must be non-zero",
+        ),
+        (
+            RuntimeConfig {
+                epoch_tick: Duration::MAX,
+                ..RuntimeConfig::default()
+            },
+            "epoch_tick is too large",
+        ),
+        (
+            RuntimeConfig {
+                max_instances: 0,
+                ..RuntimeConfig::default()
+            },
+            "max_instances must be non-zero",
+        ),
+        (
+            RuntimeConfig {
+                core_instances_per_instance: 0,
+                ..RuntimeConfig::default()
+            },
+            "core_instances_per_instance must be non-zero",
+        ),
+        (
+            RuntimeConfig {
+                max_memory_bytes: 0,
+                ..RuntimeConfig::default()
+            },
+            "max_memory_bytes must be non-zero",
+        ),
+        (
+            RuntimeConfig {
+                max_instances: u32::MAX,
+                core_instances_per_instance: 2,
+                ..RuntimeConfig::default()
+            },
+            "total core instances exceeds u32::MAX",
+        ),
+    ];
+    for (config, expected) in cases {
+        assert!(
+            matches!(Runtime::new(&config), Err(Error::InvalidConfig(message)) if message == expected)
+        );
+    }
+}
+
+#[test]
+fn opening_the_cache_prunes_oversized_artifacts_and_stale_temps() {
+    use std::time::{Duration, SystemTime};
+    let dir = tempfile::tempdir().unwrap();
+    let huge = dir.path().join(format!("{:064x}.cwasm", 1));
+    std::fs::File::create(&huge)
+        .unwrap()
+        .set_len(1024 * 1024 * 1024 + 1)
+        .unwrap();
+    let stale = dir.path().join(".tmp-0000000000000001");
+    std::fs::File::create(&stale)
+        .unwrap()
+        .set_modified(SystemTime::now() - Duration::from_secs(2 * 24 * 60 * 60))
+        .unwrap();
+    let cache = ComponentCache::new(small_runtime(), dir.path()).unwrap();
+    assert!(!huge.exists());
+    assert!(!stale.exists());
+    assert!(cache.get_or_compile(&answer_wasm()).is_ok());
+}
+
+#[test]
+fn cache_misses_prune_without_invalidating_loaded_components() {
+    use std::time::{Duration, SystemTime};
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = small_runtime();
+    let cache = ComponentCache::new(runtime.clone(), dir.path()).unwrap();
+    let wasm = answer_wasm();
+    let loaded = cache.get_or_compile(&wasm).unwrap();
+    let path = cache.path_for(&wasm);
+    // Extend the cached file sparsely to the byte limit. A second artifact
+    // then evicts it; the component already loaded must remain executable.
+    let file = std::fs::File::options().write(true).open(&path).unwrap();
+    file.set_len(1024 * 1024 * 1024).unwrap();
+    file.set_modified(SystemTime::now() - Duration::from_secs(10))
+        .unwrap();
+    drop(file);
+    let other = wat::parse_str(ANSWER_WAT.replace("i32.const 42", "i32.const 7")).unwrap();
+    cache.get_or_compile(&other).unwrap();
+    assert!(!path.exists());
+    assert_eq!(call_run(&runtime, &loaded), 42);
+    assert_eq!(
+        call_run(&runtime, &cache.get_or_compile(&wasm).unwrap()),
+        42
+    );
+}

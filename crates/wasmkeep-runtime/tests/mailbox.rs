@@ -1137,3 +1137,131 @@ async fn a_waiting_admission_evicts_one_actor_however_often_it_is_woken() {
     mailboxes.close();
     assert!(mailboxes.drained(Duration::from_secs(2)).await);
 }
+
+#[tokio::test]
+async fn factory_panics_fail_only_the_current_event() {
+    for during_poll in [false, true] {
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&attempts);
+        let mailboxes = Mailboxes::new_with_residency(
+            MailboxConfig {
+                max_resident: 1,
+                ..MailboxConfig::default()
+            },
+            move |_, _| {
+                let first = count.fetch_add(1, Ordering::SeqCst) == 0;
+                assert!(!first || during_poll, "factory invocation panic");
+                async move {
+                    tokio::task::yield_now().await;
+                    assert!(!first, "factory polling panic");
+                    Ok::<_, BoxError>(0_u64)
+                }
+            },
+        );
+        let bad = mailboxes.submit(&addr("a"), |_| Box::pin(async {}));
+        let good = mailboxes.submit(&addr("a"), |s| {
+            Box::pin(async move {
+                *s += 1;
+                *s
+            })
+        });
+        assert!(matches!(bad.await, Err(MailboxError::Gone(_))));
+        assert_eq!(good.await.unwrap(), 1);
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        mailboxes
+            .submit_wait(&addr("b"), Duration::from_secs(2), |_| Box::pin(async {}))
+            .await
+            .unwrap();
+        mailboxes.close();
+        assert!(mailboxes.drained(Duration::from_secs(2)).await);
+        assert_eq!(mailboxes.resident(), 0);
+        assert_eq!(mailboxes.leaving(), 0);
+    }
+}
+
+#[tokio::test]
+async fn observer_panics_discard_state_and_keep_queued_work() {
+    use wasmkeep_runtime::JobTiming;
+    for on_finish in [false, true] {
+        let f = fixture(MailboxConfig {
+            max_resident: 1,
+            ..MailboxConfig::default()
+        });
+        let calls = AtomicUsize::new(0);
+        f.mailboxes.observe_jobs(move |_, _, timing| {
+            if matches!(timing, JobTiming::Finished { .. }) == on_finish {
+                assert_ne!(calls.fetch_add(1, Ordering::SeqCst), 0, "observer panic");
+            }
+        });
+        let first = f.mailboxes.submit(&addr("a"), increment);
+        let second = f.mailboxes.submit(&addr("a"), increment);
+        if on_finish {
+            // The job already sent its answer before Finished is observed.
+            assert_eq!(first.await.unwrap(), 1);
+        } else {
+            assert!(matches!(first.await, Err(MailboxError::Gone(_))));
+        }
+        assert_eq!(second.await.unwrap(), 1);
+        assert_eq!(f.created.load(Ordering::SeqCst), 2);
+        f.mailboxes.close();
+        assert!(f.mailboxes.drained(Duration::from_secs(2)).await);
+        assert_eq!(f.mailboxes.resident(), 0);
+        assert_eq!(f.live.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[tokio::test]
+async fn an_unwinding_actor_is_deregistered() {
+    struct PanickingDrop;
+    impl Drop for PanickingDrop {
+        fn drop(&mut self) {
+            panic!("state drop panic");
+        }
+    }
+    let mailboxes = Mailboxes::new_with_residency(
+        MailboxConfig {
+            max_resident: 1,
+            ..MailboxConfig::default()
+        },
+        |_, _| async { Ok::<_, BoxError>(PanickingDrop) },
+    );
+    let failed = mailboxes.submit(&addr("a"), |_| -> wasmkeep_runtime::BoxFuture<'_, ()> {
+        Box::pin(async {
+            panic!("job panic");
+        })
+    });
+    assert!(matches!(failed.await, Err(MailboxError::Gone(_))));
+    assert!(mailboxes.drained(Duration::from_secs(2)).await);
+    assert_eq!(mailboxes.resident(), 0);
+    assert_eq!(mailboxes.leaving(), 0);
+    mailboxes
+        .submit(&addr("a"), |_| Box::pin(async {}))
+        .await
+        .unwrap();
+    mailboxes.close();
+    assert!(mailboxes.drained(Duration::from_secs(2)).await);
+    assert_eq!(mailboxes.resident(), 0);
+}
+
+#[test]
+fn an_unpolled_actor_is_deregistered_when_its_executor_stops() {
+    let mailboxes = Mailboxes::new_with_residency(
+        MailboxConfig {
+            max_resident: 1,
+            ..MailboxConfig::default()
+        },
+        |_, _| async { Ok::<_, BoxError>(()) },
+    );
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        // Enqueue without ever yielding to the newly spawned actor task.
+        drop(mailboxes.submit(&addr("a"), |_| Box::pin(async {})));
+        assert_eq!(mailboxes.resident(), 1);
+    });
+    drop(runtime);
+    assert_eq!(mailboxes.resident(), 0);
+    assert_eq!(mailboxes.resident_share().residents, 0);
+}

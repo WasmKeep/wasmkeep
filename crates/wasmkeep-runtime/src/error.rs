@@ -1,8 +1,6 @@
 use std::path::PathBuf;
 
-/// Boxed source error, used to carry [`wasmtime::Error`], which does not
-/// implement [`std::error::Error`] itself.
-type BoxError = Box<dyn std::error::Error + Send + Sync + 'static>;
+use crate::BoxError;
 
 /// Errors returned by the runtime.
 #[derive(Debug, thiserror::Error)]
