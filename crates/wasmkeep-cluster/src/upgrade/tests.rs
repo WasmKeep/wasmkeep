@@ -1625,6 +1625,20 @@ fn every_format_constant_has_a_row_in_the_gate_table() {
     assert_eq!(names.len(), FORMATS.len(), "one row per format");
 }
 
+/// The data directory's marker is local: no floor and no word gate it,
+/// since no other node ever reads it, and the table says so.
+#[test]
+fn the_data_directory_marker_is_local_and_never_gated() {
+    let row = format("wasmkeep-data 1").expect("the marker has a row");
+    assert_eq!(row.rule, Rule::Local);
+    assert_eq!(row.since, v(0, 12));
+    let old = live("a", "0.11.0");
+    let unreadable = Err(Unknown { len: 3 });
+    for floor in [Ok(None), Ok(Some(v(0, 10))), unreadable] {
+        assert_eq!(gate(row, floor, [&old]), Ok(()));
+    }
+}
+
 /// The decoders of this crate, each given its own header with a later
 /// number: none reads it as the form it knows.
 #[test]

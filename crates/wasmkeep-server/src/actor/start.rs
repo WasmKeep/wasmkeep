@@ -68,6 +68,9 @@ impl ActorService {
         // node serves: deployed (`--app`), or the implicit app for classes
         // given on the command line (`default/default` for `serve --actor`).
         let root = state_root(&config)?;
+        // The data directory's marker first: a layout written by a later
+        // version refuses the start before anything reads it.
+        crate::local_layout::mark(&config.storage.data_dir)?;
         // The local databases of the layout before 0.4.0, moved once
         // before anything else touches the data directory.
         crate::local_layout::prepare(
