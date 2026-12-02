@@ -516,7 +516,11 @@ tail w 0123456789abcdef0123456789abcdef 42
 - Version 3 is written only while its gate is open: the app's floor at
   `0.12` or above, and every live node announcing `witness` and
   `recorded-head`. A node of `0.11` reads a version 3 record as
-  corrupt, so the gate keeps one away from it.
+  corrupt, so the gate keeps one away from it. A read of the gate that
+  found it open stands for 10 s; past that, a record that must carry a
+  field is not written until the gate is read again (an acquisition is
+  refused and read again once, a release reads it again first), so an
+  "open" never goes stale without bound.
 - Readers that judge a released record against the bucket do not take
   a record with a pointer as proof that the bucket holds every
   acknowledged write:
@@ -535,8 +539,15 @@ starts this level.
 
 - Each segment is queued for the bucket and appended to the witness, in
   order. The hold's uploader sends the queue's oldest segment, one at a
-  time, under the bounds of a strict upload, and tells the witness when
-  it landed.
+  time, under the bounds of a strict upload. When a segment the witness
+  held lands, the witness is told in the background, never at a write's
+  expense (once the level ended too, so that it drops what it held).
+- A segment larger than the backlog's 4 MiB bound is never sent to the
+  witness: it waits for the bucket, as after "no room". A segment that
+  reached the bucket without the witness holding it ("no room", too
+  large, a reset or a first snapshot) leaves the witness's head behind
+  the next append's parent, so the witness is told of that landing
+  before the next append; if it cannot be told, the level ends.
 - A write is acknowledged when the witness answered "held" within a
   second, the backlog counting its segment is within 4 MiB and 2 s, and
   the hold is still valid. Validity is read under the hold cell's lock
@@ -547,11 +558,28 @@ starts this level.
 - The hold's acknowledged head, and so the recorded head its release
   freezes (ADR 0035), moves at the acknowledgement: at the witness's
   answer for a write the witness holds.
-- When the backlog is empty the hold is marked drained, and any
-  acknowledgement on the witness clears the mark. A release names
-  neither field only from a drained hold (rule 5).
+- A hold acquired naming a witness starts drained (nothing is on it
+  yet), and is marked drained again whenever its backlog is empty. An
+  acknowledgement on the witness clears the mark; one by the bucket
+  alone does not. A release names neither field only from a drained hold
+  (rule 5), so a hold whose restore fails, or whose class acknowledges
+  at the bucket only, releases neither.
 - The rules live in `wasmkeep_cluster::backlog`, which the node and the
   simulation both drive.
+
+**The store** holds what it was asked to under `<data_dir>/witness/`: its
+id at the root, and each tenure in a directory of its own under
+`tenures/`, so no actor's name meets the store's own files whatever its
+tenant is called. A name's component is at most 200 bytes (the owner
+names a longer actor by a digest). It holds at most 8 MiB and 8192
+segments of one tenure, and answers "no room" past either, so a seal's
+answer is bounded (about 13 MiB with its framing) and every node reads
+it; a call's body is bounded by one append of 4 MiB. A failed sync or
+installation poisons the store until it is reopened; a file it cannot
+stage fails that call only. A full replay record answers "no room",
+which keeps the level. A draining node takes no new appends and reports
+drained once the store holds nothing more of the app, or after 30 s with
+bytes left, which it logs with their tenures.
 
 What each end of such a hold does:
 
@@ -586,9 +614,10 @@ every acknowledgement, since nothing of it is on the witness.
 
 The gate is read only for a class that uses the level, at most every
 10 s, and again when an acquisition is refused because the record
-carries a pointer and the gate looked closed; a strict class reads
-nothing more than before. A release that must keep a pointer reads it
-again, with the gate looking closed, before it is retried.
+carries a pointer and the gate looked closed (or was read more than 10 s
+ago); a strict class reads nothing more than before. A release that must
+keep a pointer reads it again first, with the gate looking closed or read
+more than 10 s ago.
 
 **The actor's name on a witness** is relative to the signed app, which
 the witness puts in front of it: the actor's class and its name as its
@@ -608,7 +637,16 @@ keys encode it, or, for a name whose encoding a witness does not take, an
 3. Check that what it returns is one chain on that head, of the tail's
    generation; upload it in order, create-only, while the hold is valid
    (the same bytes under the same key are this upload's, so an old
-   owner's late upload of a segment is harmless).
+   owner's late upload of a segment is harmless). A head of an earlier
+   generation than the tail's, while nothing of that tenure is known to
+   have landed, need not be the tenure's base: an earlier owner's late
+   segment can land on the position the tenure restored from after it,
+   and the chain a restore selects then ends there. The store returns
+   the whole tenure, its first segment naming the base, and it is
+   uploaded only if a restore of the same listing with it added ends at
+   its last segment; a listing without the base is listed again. Once a
+   segment of the tenure is known landed, such a head is a listing behind
+   the bucket.
 4. Tell the store they landed (best effort: the bucket holds them; a
    store not told keeps their files).
 5. Restore from a new listing that must reach the last segment
