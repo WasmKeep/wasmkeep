@@ -26,3 +26,6 @@
 # a point covered by two rows is never served, whatever their states
 0000000000000000,max,serving;8000000000000000,max,serving|2|9000000000000000|closed 50
 0000000000000000,max,serving;8000000000000000,max,serving|2|1000000000000000|serve
+# held: a reopened or cancelled range, serving only once the bucket holds it
+0000000000000000,8000000000000000,serving;8000000000000000,max,held|3|9000000000000000|closed 50
+0000000000000000,8000000000000000,serving;8000000000000000,max,held|3|1000000000000000|serve

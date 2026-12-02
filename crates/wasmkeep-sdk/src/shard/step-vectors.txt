@@ -1,0 +1,32 @@
+# ADR 0049, section 5: the source's next action, a pure function of its
+# change row, the clock and two facts of its delta (fits one page, empty).
+# The configuration is the default: close budget 5000 ms, give up 3600000 ms.
+# step,round,sealed,have,cursor,cancel,walked,closed_at,fence_after,retry_at|now|fits,empty|action
+# have "-" is unknown; cursor: start, walk (inside the walk), walked; times "-" are none.
+asked,1,0,-,start,0,-,-,0,0|100|0,1|begin
+asked,1,0,-,start,1,-,-,0,0|100|0,1|begin
+asked,1,0,-,start,0,-,-,0,500|100|0,1|wait 500
+copying,1,0,-,start,0,-,-,0,0|100|0,1|progress
+copying,1,0,0,start,0,-,-,0,0|100|0,1|walk
+copying,1,0,4,walk,0,-,-,0,0|100|0,1|walk
+copying,1,0,9,walked,0,90,-,0,0|100|1,0|fence
+copying,1,0,9,walked,0,90,-,0,0|100|1,1|fence
+copying,1,0,9,walked,0,90,-,0,0|100|0,0|delta
+copying,1,0,9,walked,1,90,-,0,0|100|1,0|cancel
+copying,2,0,9,walked,0,90,-,2000,0|100|1,0|delta
+copying,2,0,9,walked,0,90,-,2000,0|100|1,1|wait 2000
+copying,2,0,9,walked,0,90,-,2000,0|2000|1,1|fence
+# gives up an hour after the walk ended, whatever the delta
+copying,1,0,9,walked,0,90,-,0,0|3600090|0,0|cancel
+copying,1,0,9,walked,0,90,-,0,0|3600089|0,0|delta
+copying,2,0,9,walked,0,90,-,9999999,0|100|1,1|wait 3600090
+closed,1,0,9,walked,0,90,1000,0,0|1100|0,0|last
+closed,1,0,-,walked,0,90,1000,0,0|1100|0,0|progress
+closed,1,0,9,walked,0,90,1000,0,0|6000|0,0|reopen
+closed,1,0,9,walked,0,90,1000,0,0|5999|0,0|last
+closed,1,0,9,walked,0,90,1000,0,6500|6000|0,0|wait 6500
+sealed,1,1,9,walked,0,90,1000,0,0|99999|0,0|commit
+committed,1,1,9,walked,0,90,1000,0,0|99999|0,0|open
+cleaning,1,1,9,walked,0,90,-,0,0|99999|0,0|clean
+finishing,1,1,9,walked,0,90,-,0,0|99999|0,0|finish
+cancelling,2,0,9,walked,0,90,-,0,0|99999|0,0|drop

@@ -22,9 +22,19 @@
 //!
 //! Shard `0` is born owning `[0, 2^64)`; every other shard is born owning
 //! nothing. The keeper's `setup` creates the directory's map naming shard
-//! `0`. In this version nothing moves a range yet: splits and merges are the
-//! record's next stages, so a map has one entry and [`Admin::setup`] with
-//! more than one shard answers [`Error::NotBuilt`] once the map exists.
+//! `0`; [`Admin::setup`] then splits until the map has the asked number of
+//! entries.
+//!
+//! **A change** (a split or a merge, ADR 0049, section 5) moves one range
+//! from a source shard to a target while the other ranges keep serving. It
+//! is one row in the source's database, driven by the source's alarm, and
+//! every step is repeatable: the grant from the keeper (one change per map
+//! at a time), the paged copy, the fence (the range `closed`, flushed), the
+//! last page and its seal, the directory's change as the commit point, the
+//! target's activation, and the cleaning. Before the seal a change can be
+//! cancelled, and it reopens by itself when its closed window outlasts its
+//! budget. `check` and `repair` after a restore (section 9) are not in this
+//! version.
 //!
 //! The client offers three routes ([`Route`]); a wrong route costs calls,
 //! never correctness. The key-value store on a map
@@ -35,6 +45,7 @@
 use crate::directory::{self, Map};
 use crate::wire::{self, Reader, Writer};
 
+#[cfg_attr(not(feature = "actor"), allow(dead_code))]
 pub(crate) const PREFIX: &str = "/wasmkeep-shard/v1/";
 /// The largest `n` of [`Route::Shape`] and [`Admin::setup`]: the
 /// directory's entry limit.
@@ -55,9 +66,14 @@ pub enum Error {
     /// The point stayed refused (`closed`, or `moved` with no better map)
     /// for the whole retry time.
     Closed,
-    /// The map exists, but reaching the asked shape needs a split, which
-    /// this version does not have yet.
+    /// `setup` did not reach the asked shape in its time (a split was
+    /// still running or was refused); run it again to continue.
     NotBuilt(String),
+    /// The keeper holds a grant for another change, or the shard is in one.
+    Busy(String),
+    /// The change was refused (the caller does not own the entry, the
+    /// change is sealed, there is none to cancel).
+    Refused(String),
     Forbidden,
     Conflict,
     Invalid(String),
@@ -124,6 +140,9 @@ pub struct Range {
     pub state: State,
     /// The map version of the range's last change.
     pub version: u64,
+    /// A reopened or cancelled range, `serving` once the bucket holds that
+    /// fact: refused (`closed`) until then.
+    pub held: bool,
 }
 impl Range {
     pub fn contains(&self, point: u64) -> bool {
@@ -149,7 +168,8 @@ pub fn check(ranges: &[Range], version: u64, point: u64) -> Answer {
         (None, _) => Answer::Moved(version),
         (Some(_), Some(_)) => Answer::Closed(CLOSED_DELAY_MS),
         (Some(r), None) => match r.state {
-            State::Serving => Answer::Serve,
+            State::Serving if !r.held => Answer::Serve,
+            State::Serving => Answer::Closed(CLOSED_DELAY_MS),
             State::Aside => Answer::Moved(version),
             State::Closed | State::Incoming => Answer::Closed(CLOSED_DELAY_MS),
         },
@@ -500,41 +520,183 @@ impl Admin {
         self.names = self.names.with_directory_class(class);
         self
     }
-    /// Creates the map naming shard `0` (repeated, it changes nothing), and
-    /// returns its entry count. A map that needs splits to reach `n` entries
-    /// answers [`Error::NotBuilt`]: splits are not in this version.
+    fn call(&self, address: &str, op: &str, body: Vec<u8>) -> Result<(u16, Vec<u8>), Error> {
+        let r = wire::call(address, "POST", format!("{PREFIX}{op}"), vec![], body)
+            .map_err(Error::Call)?;
+        Ok((r.status, r.body))
+    }
+    /// Creates the map naming shard `0` (repeated, it changes nothing), then
+    /// splits one entry at a time, each the widest (the lowest `lo` among
+    /// equals) at its midpoint, until the map has `n` entries; returns the
+    /// entry count. The loop is the caller's: a split that does not finish
+    /// in this call's time answers [`Error::NotBuilt`], and running `setup`
+    /// again reads the map and continues.
+    #[cfg(feature = "actor")]
     pub fn setup(&self, n: u64) -> Result<u64, Error> {
         self.names.validate()?;
         check_shape(n)?;
         let mut w = Writer::default();
         w.u64(n).bytes(self.names.directory_class.as_bytes());
-        let r = wire::call(
-            &self.names.keeper(),
-            "POST",
-            format!("{PREFIX}setup"),
-            vec![],
-            w.finish(),
-        )
-        .map_err(Error::Call)?;
-        match r.status {
+        let (status, body) = self.call(&self.names.keeper(), "setup", w.finish())?;
+        let count = match status {
             200 => {
-                let mut r = Reader::new(&r.body);
+                let mut r = Reader::new(&body);
                 let count = r.u64().ok_or_else(invalid)?;
                 if !r.is_empty() {
                     return Err(invalid());
                 }
-                Ok(count)
+                count
             }
-            400 => Err(invalid()),
-            403 => Err(Error::Forbidden),
-            409 => Err(Error::Conflict),
-            501 => Err(Error::NotBuilt(
-                String::from_utf8_lossy(&r.body).trim().to_owned(),
-            )),
-            s => Err(Error::Call(format!(
-                "keeper answered {s}: {}",
-                String::from_utf8_lossy(&r.body)
-            ))),
+            s => return Err(answer_error(s, &body)),
+        };
+        let deadline = crate::now_ms().saturating_add(SETUP_FOR_MS);
+        let mut count = count;
+        while count < n {
+            // A change already running (this setup's own, from an earlier
+            // call) is waited for first.
+            let current = self.keeper_status()?.current;
+            if let Some(g) = current {
+                self.wait_until(g.op, deadline)?;
+            } else {
+                let map = self.entries()?;
+                let (lo, at) = widest_cut(&map).ok_or_else(invalid)?;
+                let op = self.split(lo, at)?;
+                self.wait_until(op, deadline)?;
+            }
+            count = self.entries()?.entries.len() as u64;
+            if crate::now_ms() >= deadline && count < n {
+                break;
+            }
+        }
+        if count < n {
+            return Err(Error::NotBuilt(format!(
+                "the map has {count} of {n} entries; run setup again"
+            )));
+        }
+        Ok(count)
+    }
+    /// Asks the shard serving the entry at `lo` to give `[at, hi)` to a new
+    /// shard; returns the keeper's `op` once the change is granted.
+    #[cfg(feature = "actor")]
+    pub fn split(&self, lo: u64, at: u64) -> Result<u64, Error> {
+        let map = self.entries()?;
+        let e = map
+            .entries
+            .iter()
+            .find(|e| e.lo == lo)
+            .ok_or_else(|| Error::Refused("the map has no entry at that lo".into()))?;
+        if at <= lo || e.hi.is_some_and(|hi| at >= hi) {
+            return Err(invalid());
+        }
+        let (source, hi) = (e.target.clone(), e.hi);
+        self.start(&source, lo, hi, change::Kind::Split { at })
+    }
+    /// Asks the shard serving the entry at `lo` to give its whole range to
+    /// its neighbour on `keep`'s side ([`Keep::Left`]: the entry before it);
+    /// returns the keeper's `op` once the change is granted.
+    #[cfg(feature = "actor")]
+    pub fn merge(&self, lo: u64, keep: directory::Keep) -> Result<u64, Error> {
+        let map = self.entries()?;
+        let e = map
+            .entries
+            .iter()
+            .find(|e| e.lo == lo)
+            .ok_or_else(|| Error::Refused("the map has no entry at that lo".into()))?;
+        let (source, hi) = (e.target.clone(), e.hi);
+        self.start(&source, lo, hi, change::Kind::Merge { keep })
+    }
+    #[cfg(feature = "actor")]
+    fn start(
+        &self,
+        source: &str,
+        lo: u64,
+        hi: Option<u64>,
+        kind: change::Kind,
+    ) -> Result<u64, Error> {
+        target_of(&self.names, source)?;
+        let mut w = Writer::default();
+        change::Ask { lo, hi, kind }.encode(&mut w);
+        let (status, body) = self.call(source, "start", w.finish())?;
+        if status != 200 {
+            return Err(answer_error(status, &body));
+        }
+        let mut r = Reader::new(&body);
+        let request = r.bytes().ok_or_else(invalid)?.to_vec();
+        let deadline = crate::now_ms().saturating_add(RETRY_FOR_MS);
+        loop {
+            let s = self.shard_status(source)?;
+            if let Some(c) = &s.change
+                && c.request == request
+                && let Some(op) = c.op
+            {
+                return Ok(op);
+            }
+            if let Some((_, op, result)) = s.outcomes.iter().find(|o| o.0 == request) {
+                return match op {
+                    Some(op) if result == "done" => Ok(*op),
+                    _ if result.starts_with("refused: busy") => Err(Error::Busy(result.clone())),
+                    _ => Err(Error::Refused(result.clone())),
+                };
+            }
+            if crate::now_ms() >= deadline {
+                return Err(Error::Call("the change was not granted in time".into()));
+            }
+            pause(20);
+        }
+    }
+    /// Waits until the change `op` has ended at the keeper, or `deadline`.
+    #[cfg(feature = "actor")]
+    fn wait_until(&self, op: u64, deadline: u64) -> Result<(), Error> {
+        loop {
+            let k = self.keeper_status()?;
+            if k.current.as_ref().is_none_or(|g| g.op != op) {
+                return Ok(());
+            }
+            if crate::now_ms() >= deadline {
+                return Ok(());
+            }
+            pause(20);
+        }
+    }
+    #[cfg(feature = "actor")]
+    fn keeper_status(&self) -> Result<KeeperStatus, Error> {
+        let (status, body) = self.call(&self.names.keeper(), "status", vec![])?;
+        if status != 200 {
+            return Err(answer_error(status, &body));
+        }
+        KeeperStatus::decode(&body)
+    }
+    #[cfg(feature = "actor")]
+    fn shard_status(&self, shard: &str) -> Result<ShardStatus, Error> {
+        let (status, body) = self.call(shard, "status", vec![])?;
+        if status != 200 {
+            return Err(answer_error(status, &body));
+        }
+        ShardStatus::decode(&body)
+    }
+    /// The keeper's view (the change in progress, the last 64 changes) and
+    /// the source's (its step, closed time, reopenings, `delta`, `stalled`).
+    #[cfg(feature = "actor")]
+    pub fn status(&self) -> Result<Status, Error> {
+        self.names.validate()?;
+        let keeper = self.keeper_status()?;
+        let source = match &keeper.current {
+            Some(g) => Some(self.shard_status(&g.source)?),
+            None => None,
+        };
+        Ok(Status { keeper, source })
+    }
+    /// Cancels the change in progress, if the source has not seen its seal;
+    /// `false` if there is none.
+    #[cfg(feature = "actor")]
+    pub fn cancel(&self) -> Result<bool, Error> {
+        let Some(g) = self.keeper_status()?.current else {
+            return Ok(false);
+        };
+        let (status, body) = self.call(&g.source, "cancel", vec![])?;
+        match status {
+            200 => Ok(true),
+            s => Err(answer_error(s, &body)),
         }
     }
     /// The published map.
@@ -544,184 +706,60 @@ impl Admin {
     }
 }
 
-/// The shard side: the tables, the birth, the check of a request and the
-/// keeper. For a store's own shard class; the key-value store's is
-/// `kv::MappedShard`.
 #[cfg(feature = "actor")]
-pub mod node {
-    use super::*;
-    use crate::{Value, params, storage};
+mod change;
+#[cfg(feature = "actor")]
+mod keeper;
+#[cfg(feature = "actor")]
+pub mod node;
+#[cfg(feature = "actor")]
+pub use change::{
+    Action, Ask, CLEAN_ROWS, ChangeRow, ChangeStatus, Kind, PAGE_BYTES, PAGE_ROWS, Page,
+    PageDecision, Progress, ShardStatus, Side, Step, WALKED, next_action, page_decision, retry,
+};
+#[cfg(feature = "actor")]
+pub use keeper::{Granted, KeeperStatus};
 
-    /// Creates the tables, then writes the shard's first state if it has
-    /// none: shard `0` owns `[0, 2^64)`, serving, at map version 1; any
-    /// other shard owns nothing. The `born` row is written in the same
-    /// transaction, so a later run (a new component version) never writes it
-    /// again. Call from `on_init`.
-    pub fn init() -> Result<(), Error> {
-        storage::exec(
-            "CREATE TABLE IF NOT EXISTS wasmkeep_shard_ranges (lo BLOB PRIMARY KEY CHECK (length(lo) = 8), hi BLOB CHECK (hi IS NULL OR length(hi) = 8), state TEXT NOT NULL, version INTEGER NOT NULL)",
-            &[],
-        )?;
-        storage::exec(
-            "CREATE TABLE IF NOT EXISTS wasmkeep_shard_change (id INTEGER PRIMARY KEY CHECK (id = 1), op TEXT NOT NULL, role TEXT NOT NULL, lo BLOB, hi BLOB, peer TEXT, step TEXT NOT NULL, round INTEGER, have INTEGER, cursor BLOB, last_id BLOB, sealed INTEGER, closed_at INTEGER)",
-            &[],
-        )?;
-        storage::exec(
-            "CREATE TABLE IF NOT EXISTS wasmkeep_shard_delta (key BLOB PRIMARY KEY)",
-            &[],
-        )?;
-        storage::exec(
-            "CREATE TABLE IF NOT EXISTS wasmkeep_shard_meta (id INTEGER PRIMARY KEY CHECK (id = 1), born INTEGER NOT NULL, version INTEGER NOT NULL)",
-            &[],
-        )?;
-        let me = crate::actors::self_address();
-        let number = match Role::parse(&me.name)? {
-            Role::Shard { number, .. } => Some(number),
-            Role::Keeper { .. } => None,
-        };
-        storage::exec("BEGIN", &[])?;
-        let result = (|| {
-            let first = number == Some(0);
-            let born = storage::exec(
-                "INSERT OR IGNORE INTO wasmkeep_shard_meta (id, born, version) VALUES (1, ?1, ?2)",
-                &params![
-                    i64::try_from(crate::now_ms()).unwrap_or(i64::MAX),
-                    i64::from(first)
-                ],
-            )?;
-            if born == 1 && first {
-                storage::exec(
-                    "INSERT INTO wasmkeep_shard_ranges (lo, hi, state, version) VALUES (?1, NULL, 'serving', 1)",
-                    &params![0u64.to_be_bytes().to_vec()],
-                )?;
-            }
-            storage::exec("COMMIT", &[])
-        })();
-        if result.is_err() {
-            let _ = storage::exec("ROLLBACK", &[]);
-        }
-        result?;
-        Ok(())
+/// How long one `setup` call splits before it answers `NotBuilt`.
+#[cfg(feature = "actor")]
+const SETUP_FOR_MS: u64 = 20_000;
+/// What [`Admin::status`] reports.
+#[cfg(feature = "actor")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Status {
+    pub keeper: KeeperStatus,
+    /// The source's status of the change in progress.
+    pub source: Option<ShardStatus>,
+}
+#[cfg(feature = "actor")]
+fn pause(ms: u64) {
+    crate::wasi::clocks::monotonic_clock::subscribe_duration(ms.saturating_mul(1_000_000)).block();
+}
+fn answer_error(status: u16, body: &[u8]) -> Error {
+    let text = String::from_utf8_lossy(body).trim().to_owned();
+    match status {
+        400 => Error::Invalid(text),
+        403 => Error::Forbidden,
+        409 if text.starts_with("busy") => Error::Busy(text),
+        409 if text.starts_with("conflict") => Error::Conflict,
+        409 => Error::Refused(text),
+        s => Error::Call(format!("answered {s}: {text}")),
     }
-    fn corrupt() -> Error {
-        Error::Storage("invalid shard state".into())
-    }
-    fn point_of(v: Option<&Value>) -> Result<u64, Error> {
-        Ok(u64::from_be_bytes(
-            v.and_then(Value::as_bytes)
-                .ok_or_else(corrupt)?
-                .try_into()
-                .map_err(|_| corrupt())?,
-        ))
-    }
-    /// The shard's ranges and map version, from its database.
-    pub fn ranges() -> Result<(Vec<Range>, u64), Error> {
-        let rows = storage::query(
-            "SELECT lo, hi, state, version FROM wasmkeep_shard_ranges ORDER BY lo",
-            &[],
-        )?;
-        let mut ranges = Vec::new();
-        for i in 0..rows.len() {
-            let hi = match rows.get(i, "hi") {
-                None | Some(Value::Null) => None,
-                v => Some(point_of(v)?),
-            };
-            ranges.push(Range {
-                lo: point_of(rows.get(i, "lo"))?,
-                hi,
-                state: rows
-                    .get(i, "state")
-                    .and_then(Value::as_str)
-                    .and_then(State::parse)
-                    .ok_or_else(corrupt)?,
-                version: rows
-                    .get(i, "version")
-                    .and_then(Value::as_i64)
-                    .and_then(|v| u64::try_from(v).ok())
-                    .ok_or_else(corrupt)?,
-            });
-        }
-        let meta = storage::query("SELECT version FROM wasmkeep_shard_meta WHERE id = 1", &[])?;
-        let version = meta
-            .get(0, "version")
-            .and_then(Value::as_i64)
-            .and_then(|v| u64::try_from(v).ok())
-            .ok_or_else(corrupt)?;
-        Ok((ranges, version))
-    }
-    /// The check for one key's point, read from the database now: call it in
-    /// the event that serves the request, before reading or writing the key.
-    pub fn admit(point: u64) -> Result<Answer, Error> {
-        let (ranges, version) = ranges()?;
-        Ok(check(&ranges, version, point))
-    }
-    /// The ranges this shard serves now, for a listing.
-    pub fn serving() -> Result<Vec<(u64, Option<u64>)>, Error> {
-        Ok(ranges()?
-            .0
-            .into_iter()
-            .filter(|r| r.state == State::Serving)
-            .map(|r| (r.lo, r.hi))
-            .collect())
-    }
-    /// The refusal to send for an answer, if it is one: `(status, body)`.
-    pub fn refuse(answer: Answer) -> Option<(u16, Vec<u8>)> {
-        refusal(answer)
-    }
-    /// The keeper's `setup`: creates the map naming shard `0` in the class's
-    /// directory. Its only call is to the directory, which calls nobody.
-    fn setup(class: &str, map: &str, body: &[u8]) -> Result<(u16, Vec<u8>), Error> {
-        let mut r = Reader::new(body);
-        let n = r.u64().ok_or_else(invalid)?;
-        let directory_class =
-            String::from_utf8(r.bytes().ok_or_else(invalid)?.to_vec()).map_err(|_| invalid())?;
-        if !r.is_empty() {
-            return Err(invalid());
-        }
-        check_shape(n)?;
-        let names = Names::new(class, map).with_directory_class(&directory_class);
-        names.validate()?;
-        let directory = directory::Client::new(names.directory());
-        let created = match directory.create(&names.shard(0), &[]) {
-            Ok(map) => map,
-            Err(directory::Error::Conflict(_)) => return Err(Error::Conflict),
-            Err(e) => return Err(e.into()),
-        };
-        let count = created.entries.len() as u64;
-        if count < n {
-            return Ok((
-                501,
-                format!(
-                    "the map has {count} entries; reaching {n} needs a split, which this version does not have\n"
-                )
-                .into_bytes(),
-            ));
-        }
-        let mut w = Writer::default();
-        w.u64(count);
-        Ok((200, w.finish()))
-    }
-    /// Serves the keeper's calls (`POST /wasmkeep-shard/v1/setup`) from an
-    /// actor of the map. `None` if the request is not one of them.
-    pub fn serve_keeper(op: &str, body: &[u8]) -> Option<(u16, Vec<u8>)> {
-        let me = crate::actors::self_address();
-        let Ok(Role::Keeper { map }) = Role::parse(&me.name) else {
-            return None;
-        };
-        let result = match op {
-            "setup" => setup(&me.class, &map, body),
-            _ => return None,
-        };
-        Some(match result {
-            Ok(r) => r,
-            Err(Error::Forbidden) => (403, b"forbidden\n".to_vec()),
-            Err(Error::Conflict) => (409, b"the map belongs to another actor\n".to_vec()),
-            Err(Error::Invalid(m)) => (400, format!("{m}\n").into_bytes()),
-            Err(e) => (500, format!("{e}\n").into_bytes()),
-        })
-    }
+}
+/// The next cut of `setup`'s rule on `map`: the widest entry (the lowest
+/// `lo` among equals) at its midpoint.
+pub fn widest_cut(map: &Map) -> Option<(u64, u64)> {
+    let width = |e: &directory::Entry| e.hi.map_or(1u128 << 64, u128::from) - u128::from(e.lo);
+    let e = map
+        .entries
+        .iter()
+        .filter(|e| width(e) >= 2)
+        .max_by(|a, b| width(a).cmp(&width(b)).then_with(|| b.lo.cmp(&a.lo)))?;
+    let hi = e.hi.map_or(1u128 << 64, u128::from);
+    Some((e.lo, u64::try_from((u128::from(e.lo) + hi) / 2).ok()?))
 }
 
 #[cfg(test)]
 #[path = "shard/tests.rs"]
 mod tests;
+

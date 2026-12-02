@@ -62,6 +62,11 @@ impl<'a> Reader<'a> {
     pub(crate) fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
+
+    /// What is left to read, without reading it.
+    pub(crate) fn rest(&self) -> &'a [u8] {
+        self.0
+    }
 }
 
 /// Lowercase hex, so any key fits in a path segment.

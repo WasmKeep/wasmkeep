@@ -704,7 +704,7 @@ fn encode_listing(ranges: &[(u64, Option<u64>)], keys: &[Vec<u8>]) -> Vec<u8> {
 }
 
 #[allow(clippy::type_complexity, reason = "a private wire shape")]
-fn decode_listing(buf: &[u8]) -> Option<(Vec<(u64, Option<u64>)>, Vec<Vec<u8>>)> {
+pub(crate) fn decode_listing(buf: &[u8]) -> Option<(Vec<(u64, Option<u64>)>, Vec<Vec<u8>>)> {
     let mut r = Reader::new(buf);
     let n = r.u64()?;
     if n > crate::directory::MAX_ENTRIES as u64 {
@@ -755,7 +755,7 @@ fn encode_entry(entry: &Entry) -> Vec<u8> {
     w.finish()
 }
 
-fn decode_entry(buf: &[u8]) -> Option<Entry> {
+pub(crate) fn decode_entry(buf: &[u8]) -> Option<Entry> {
     let mut r = Reader::new(buf);
     let version = r.u64()?;
     let expires_at = Some(r.u64()?).filter(|t| *t != 0);
@@ -911,52 +911,9 @@ pub mod shard {
         meta: "wasmkeep_kv_meta",
         mapped: false,
     };
-    pub(super) const MAPPED: Table = Table {
-        kv: "wasmkeep_shard_kv",
-        meta: "wasmkeep_shard_kv_meta",
-        mapped: true,
-    };
-
-    /// Creates a mapped shard's key-value tables (idempotent): the rows
-    /// carry their point (8 bytes big-endian), indexed with the key, so a
-    /// range is a scan.
-    pub(super) fn init_mapped() -> Result<(), SqlError> {
-        storage::exec(
-            "CREATE TABLE IF NOT EXISTS wasmkeep_shard_kv (
-                key BLOB PRIMARY KEY,
-                point BLOB NOT NULL CHECK (length(point) = 8),
-                value BLOB NOT NULL,
-                version INTEGER NOT NULL,
-                expires_at INTEGER
-            ) WITHOUT ROWID",
-            &[],
-        )?;
-        storage::exec(
-            "CREATE INDEX IF NOT EXISTS wasmkeep_shard_kv_point ON wasmkeep_shard_kv (point, key)",
-            &[],
-        )?;
-        storage::exec(
-            "CREATE INDEX IF NOT EXISTS wasmkeep_shard_kv_expiry ON wasmkeep_shard_kv (expires_at)
-             WHERE expires_at IS NOT NULL",
-            &[],
-        )?;
-        storage::exec(
-            "CREATE TABLE IF NOT EXISTS wasmkeep_shard_kv_meta (
-                id INTEGER PRIMARY KEY CHECK (id = 1),
-                seq INTEGER NOT NULL
-            )",
-            &[],
-        )?;
-        storage::exec(
-            "INSERT OR IGNORE INTO wasmkeep_shard_kv_meta (id, seq) VALUES (1, 0)",
-            &[],
-        )?;
-        Ok(())
-    }
-
     /// An SQL condition on `point` for rows inside `ranges` (none: false),
     /// its parameters numbered from `first`.
-    pub(super) fn in_ranges(ranges: &[(u64, Option<u64>)], first: usize) -> (String, Vec<Value>) {
+    pub(crate) fn in_ranges(ranges: &[(u64, Option<u64>)], first: usize) -> (String, Vec<Value>) {
         let mut parts = Vec::new();
         let mut params = Vec::new();
         for (lo, hi) in ranges {
@@ -1316,181 +1273,9 @@ pub mod shard {
     }
 }
 
-/// The shard class of a key-value store on a map (ADR 0049):
-/// `wasmkeep_sdk::export!(MappedShard)`. The map's shards and its keeper
-/// are actors of this one class. It answers only other actors, serves a key
-/// only from a range its own database says it serves, and uses the alarm to
-/// delete expired keys of the ranges it serves.
-#[derive(Debug)]
-pub struct MappedShard;
-
-impl crate::Actor for MappedShard {
-    fn on_init() -> Result<(), String> {
-        mapped::init().map_err(|e| e.to_string())
-    }
-
-    fn on_alarm() -> Result<(), String> {
-        mapped::on_alarm().map_err(|e| e.to_string())
-    }
-}
-
-impl http::Guest for MappedShard {
-    fn handle(request: IncomingRequest, out: ResponseOutparam) {
-        mapped::handle(request, out);
-    }
-}
-
-/// The mapped shard's side, for a class with code of its own; otherwise
-/// export [`MappedShard`].
-pub mod mapped {
-    use super::shard::{MAPPED, delete_in, get_in, init_mapped, list_in, purge_in, put_in};
-    use super::*;
-    use crate::shard::{Answer, node};
-
-    /// Creates the shard module's tables and the store's, and writes the
-    /// shard's first state if it has none. Call from `on_init`.
-    pub fn init() -> Result<(), Error> {
-        node::init().map_err(|e| Error::Storage(e.to_string()))?;
-        init_mapped()?;
-        Ok(())
-    }
-
-    fn shard_error(e: crate::shard::Error) -> Error {
-        Error::Storage(e.to_string())
-    }
-
-    /// Deletes expired keys of the ranges this shard serves (up to a batch)
-    /// and sets the alarm for the next such expiry. Rows of a range it does
-    /// not serve are left alone.
-    pub fn on_alarm() -> Result<(), Error> {
-        let serving = node::serving().map_err(shard_error)?;
-        purge_in(MAPPED, Some(&serving))
-    }
-
-    /// Serves the map's protocol: the keeper's calls on the keeper, the
-    /// store's on a shard. Requests from outside clients get `403`.
-    pub fn handle(request: IncomingRequest, out: ResponseOutparam) {
-        handle_allowing(request, out, |_| true);
-    }
-
-    /// Like [`handle`], also refusing (`403`) actors for which `allow`
-    /// returns `false`; it gets the caller's `tenant/class/name`.
-    pub fn handle_allowing(
-        request: IncomingRequest,
-        out: ResponseOutparam,
-        allow: impl Fn(&str) -> bool,
-    ) {
-        let (status, body) = match wire::caller(&request) {
-            Some(caller) if !caller.is_empty() && allow(&caller) => serve(&request),
-            _ => (403, b"only other actors may use this shard\n".to_vec()),
-        };
-        let content_type = if status == 200 {
-            "application/octet-stream"
-        } else {
-            "text/plain"
-        };
-        http::respond(out, status, content_type, &body);
-    }
-
-    fn serve(request: &IncomingRequest) -> (u16, Vec<u8>) {
-        let path = request.path_with_query().unwrap_or_default();
-        let Some(rest) = path.strip_prefix(crate::shard::PREFIX) else {
-            return (404, b"not a shard path\n".to_vec());
-        };
-        let me = crate::actors::self_address();
-        match crate::shard::Role::parse(&me.name) {
-            Ok(crate::shard::Role::Keeper { .. }) => {
-                if !matches!(request.method(), Method::Post) {
-                    return (405, b"use POST\n".to_vec());
-                }
-                let Some(body) = http::read_body(request, 64 * 1024) else {
-                    return (413, b"body too large\n".to_vec());
-                };
-                node::serve_keeper(rest, &body)
-                    .unwrap_or_else(|| (404, b"not a keeper call\n".to_vec()))
-            }
-            Ok(crate::shard::Role::Shard { .. }) => {
-                let result = serve_shard(request, rest);
-                match result {
-                    Ok(r) => r,
-                    Err(Error::Conflict) => (409, b"conflict\n".to_vec()),
-                    Err(Error::KeyTooLong) => (400, b"key too long\n".to_vec()),
-                    Err(e) => (500, format!("{e}\n").into_bytes()),
-                }
-            }
-            Err(_) => (404, b"not an actor of a map\n".to_vec()),
-        }
-    }
-
-    fn serve_shard(request: &IncomingRequest, rest: &str) -> Result<(u16, Vec<u8>), Error> {
-        let method = request.method();
-        if let Some(hex) = rest.strip_prefix("kv/k/") {
-            let Some(key) = wire::unhex(hex.split('?').next().unwrap_or_default()) else {
-                return Ok((400, b"key is not hex\n".to_vec()));
-            };
-            check_key(&key)?;
-            // The check, from this shard's rows, in this event: before the
-            // key is read or written.
-            let answer = node::admit(directory::point(&key)).map_err(shard_error)?;
-            if let Some(refusal) = node::refuse(answer) {
-                return Ok(refusal);
-            }
-            debug_assert_eq!(answer, Answer::Serve);
-            let headers = wire::request_headers(request);
-            let expect = match wire::header(&headers, EXPECT).map(Expect::decode) {
-                None => Expect::Any,
-                Some(Some(e)) => e,
-                Some(None) => return Ok((400, b"bad expect header\n".to_vec())),
-            };
-            let durable = wire::header(&headers, DURABLE) != Some("0");
-            return match method {
-                Method::Get => Ok(match get_in(MAPPED, &key)? {
-                    Some(e) => (200, encode_entry(&e)),
-                    None => (404, b"no such key\n".to_vec()),
-                }),
-                Method::Put => {
-                    let Some(value) = http::read_body(request, MAX_BODY) else {
-                        return Ok((413, b"value too large\n".to_vec()));
-                    };
-                    let ttl_ms = wire::header(&headers, TTL).and_then(|t| t.parse().ok());
-                    let options = PutOptions {
-                        expect,
-                        ttl_ms,
-                        durable,
-                    };
-                    let v = put_in(MAPPED, &key, &value, options)?;
-                    let mut w = Writer::default();
-                    w.u64(v);
-                    Ok((200, w.finish()))
-                }
-                Method::Delete => {
-                    let removed = delete_in(MAPPED, &key, expect, durable)?;
-                    let mut w = Writer::default();
-                    w.u64(u64::from(removed));
-                    Ok((200, w.finish()))
-                }
-                _ => Ok((405, b"use GET, PUT or DELETE\n".to_vec())),
-            };
-        }
-        if rest.starts_with("kv/list") && matches!(method, Method::Get) {
-            let prefix = wire::query_param(rest, "prefix").map_or(Some(Vec::new()), wire::unhex);
-            let after = wire::query_param(rest, "after").map(wire::unhex);
-            let limit = wire::query_param(rest, "limit")
-                .and_then(|l| l.parse().ok())
-                .unwrap_or(1000_u32);
-            let serving = node::serving().map_err(shard_error)?;
-            let keys = match (prefix, after) {
-                (Some(prefix), None) => list_in(MAPPED, &prefix, None, limit, Some(&serving))?,
-                (Some(prefix), Some(Some(after))) => {
-                    list_in(MAPPED, &prefix, Some(&after), limit, Some(&serving))?
-                }
-                _ => return Ok((400, b"prefix or after is not hex\n".to_vec())),
-            };
-            return Ok((200, encode_listing(&serving, &keys)));
-        }
-        Ok((404, b"not a shard path\n".to_vec()))
-    }
-}
+#[path = "kv/mapped.rs"]
+mod on_map;
+pub use on_map::{KvStore, MappedShard, mapped};
 
 #[cfg(test)]
 mod tests {

@@ -1,0 +1,1732 @@
+//! A change (ADR 0049, section 5): the source's state machine, one row in
+//! its database driven by its alarm, and the target's handlers. Every step
+//! is repeatable; the target is the record of how far the copy got.
+use super::node::{
+    Config, Db, Env, Row, Store, blob, corrupt, flush, i, int, opt_point_of, opt_pt, point_of, pt,
+    ranges_in, release_held, sql, text, transaction,
+};
+use super::*;
+use crate::Value;
+
+/// The `change` table. `op` is the keeper's and is unknown until the grant,
+/// so it may be null; `request` is the source's 16 random bytes.
+pub(crate) const CHANGE_TABLE: &str = "CREATE TABLE IF NOT EXISTS wasmkeep_shard_change (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    role TEXT NOT NULL, op INTEGER, request BLOB, kind TEXT, entry BLOB, at BLOB, keep TEXT,
+    lo BLOB NOT NULL, hi BLOB, peer TEXT, step TEXT NOT NULL,
+    round INTEGER NOT NULL, have INTEGER, cursor BLOB NOT NULL, last_id BLOB NOT NULL,
+    sealed INTEGER NOT NULL, walked INTEGER, closed_at INTEGER,
+    fence_after INTEGER NOT NULL, fence_wait INTEGER NOT NULL,
+    retry_at INTEGER NOT NULL, backoff INTEGER NOT NULL, version INTEGER,
+    cancel INTEGER NOT NULL, reopenings INTEGER NOT NULL, pages INTEGER NOT NULL,
+    started INTEGER NOT NULL, closed_ms INTEGER NOT NULL)";
+
+/// A page holds at most this many rows (or one larger row alone).
+pub const PAGE_ROWS: usize = 4096;
+/// A page holds at most this many bytes of keys and rows, or one row alone.
+pub const PAGE_BYTES: usize = 1 << 20;
+/// Rows the source deletes per alarm once the target has opened.
+pub const CLEAN_ROWS: u64 = 4096;
+/// The cursor of a finished walk; pages of `delta` start and end there.
+pub const WALKED: &[u8] = &[2];
+const OUTCOMES: u64 = 16;
+
+/// Which side of a change a shard is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Side {
+    Source,
+    Target,
+}
+/// A split moves `[at, hi)` of an entry to a new shard; a merge moves a
+/// whole entry to its neighbour (`keep` names which entry's shard stays, as
+/// the directory's merge does).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Split { at: u64 },
+    Merge { keep: directory::Keep },
+}
+/// The steps of a change. The source's: `asked` (P1), `copying` (P2, P3),
+/// `closed` (P4, P5), `sealed` (P6), `committed` (P7), `cleaning` and
+/// `finishing` (P8), `cancelling`. The target's: `incoming`, `open`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Step {
+    Asked,
+    Copying,
+    Closed,
+    Sealed,
+    Committed,
+    Cleaning,
+    Finishing,
+    Cancelling,
+    Incoming,
+    Open,
+}
+impl Step {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Asked => "asked",
+            Self::Copying => "copying",
+            Self::Closed => "closed",
+            Self::Sealed => "sealed",
+            Self::Committed => "committed",
+            Self::Cleaning => "cleaning",
+            Self::Finishing => "finishing",
+            Self::Cancelling => "cancelling",
+            Self::Incoming => "incoming",
+            Self::Open => "open",
+        }
+    }
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "asked" => Self::Asked,
+            "copying" => Self::Copying,
+            "closed" => Self::Closed,
+            "sealed" => Self::Sealed,
+            "committed" => Self::Committed,
+            "cleaning" => Self::Cleaning,
+            "finishing" => Self::Finishing,
+            "cancelling" => Self::Cancelling,
+            "incoming" => Self::Incoming,
+            "open" => Self::Open,
+            _ => return None,
+        })
+    }
+    /// Inside the closed window: retries are 250 ms doubling to 5 s.
+    fn in_window(self) -> bool {
+        matches!(self, Self::Closed | Self::Sealed | Self::Committed)
+    }
+}
+
+/// The `change` row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChangeRow {
+    pub side: Side,
+    pub op: Option<u64>,
+    pub request: Vec<u8>,
+    pub kind: Option<Kind>,
+    /// The entry's `lo` (the source's), and its `hi`.
+    pub entry: u64,
+    /// The moving range.
+    pub lo: u64,
+    pub hi: Option<u64>,
+    pub peer: Option<String>,
+    pub step: Step,
+    pub round: u64,
+    /// The target's `have`, as the source last learned it (`None`: ask).
+    pub have: Option<u64>,
+    pub cursor: Vec<u8>,
+    pub last_id: Vec<u8>,
+    pub sealed: u64,
+    pub walked: Option<u64>,
+    pub closed_at: Option<u64>,
+    pub fence_after: u64,
+    pub fence_wait: u64,
+    pub retry_at: u64,
+    pub backoff: u64,
+    pub version: Option<u64>,
+    pub cancel: bool,
+    pub reopenings: u64,
+    pub pages: u64,
+    pub started: u64,
+    pub closed_ms: u64,
+}
+impl ChangeRow {
+    fn new(side: Side, step: Step, lo: u64, hi: Option<u64>, now: u64) -> Self {
+        Self {
+            side,
+            op: None,
+            request: Vec::new(),
+            kind: None,
+            entry: lo,
+            lo,
+            hi,
+            peer: None,
+            step,
+            round: 1,
+            have: None,
+            cursor: Vec::new(),
+            last_id: Vec::new(),
+            sealed: 0,
+            walked: None,
+            closed_at: None,
+            fence_after: 0,
+            fence_wait: 0,
+            retry_at: 0,
+            backoff: 0,
+            version: None,
+            cancel: false,
+            reopenings: 0,
+            pages: 0,
+            started: now,
+            closed_ms: 0,
+        }
+    }
+}
+
+/// The source's next action (ADR 0049, section 5, as a pure function of
+/// its row, the clock and two facts of its `delta`: whether it fits one
+/// page and whether it is empty).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Action {
+    /// Nothing is due before this time.
+    Wait(u64),
+    Begin,
+    Progress,
+    Walk,
+    Delta,
+    Fence,
+    Last,
+    Reopen,
+    Commit,
+    Open,
+    Clean,
+    Finish,
+    Cancel,
+    Drop,
+}
+impl Action {
+    pub fn as_str(self) -> String {
+        match self {
+            Self::Wait(t) => format!("wait {t}"),
+            a => format!("{a:?}").to_lowercase(),
+        }
+    }
+}
+pub fn next_action(
+    row: &ChangeRow,
+    now: u64,
+    config: &Config,
+    fits: bool,
+    delta_empty: bool,
+) -> Action {
+    if now < row.retry_at {
+        return Action::Wait(row.retry_at);
+    }
+    let give_up = (config.give_up_after_ms > 0)
+        .then(|| {
+            row.walked
+                .map(|w| w.saturating_add(config.give_up_after_ms))
+        })
+        .flatten();
+    match row.step {
+        Step::Asked => Action::Begin,
+        Step::Copying => {
+            if row.cancel || give_up.is_some_and(|t| now >= t) {
+                Action::Cancel
+            } else if row.have.is_none() {
+                Action::Progress
+            } else if row.cursor != WALKED {
+                Action::Walk
+            } else if fits && now >= row.fence_after {
+                Action::Fence
+            } else if delta_empty {
+                Action::Wait(give_up.map_or(row.fence_after, |t| t.min(row.fence_after)))
+            } else {
+                Action::Delta
+            }
+        }
+        Step::Closed => {
+            if row.cancel {
+                Action::Cancel
+            } else if row
+                .closed_at
+                .is_some_and(|c| now >= c.saturating_add(config.close_budget_ms))
+            {
+                Action::Reopen
+            } else if row.have.is_none() {
+                Action::Progress
+            } else {
+                Action::Last
+            }
+        }
+        Step::Sealed => Action::Commit,
+        Step::Committed => Action::Open,
+        Step::Cleaning => Action::Clean,
+        Step::Finishing => Action::Finish,
+        Step::Cancelling => Action::Drop,
+        Step::Incoming | Step::Open => Action::Wait(u64::MAX),
+    }
+}
+/// The retry after a call that failed: 250 ms doubling to 5 s inside the
+/// closed window, 1 s doubling to 60 s outside. Returns `(retry_at,
+/// backoff)`.
+pub fn retry(row: &ChangeRow, now: u64) -> (u64, u64) {
+    let (first, max) = if row.step.in_window() {
+        (250, 5_000)
+    } else {
+        (1_000, 60_000)
+    };
+    let backoff = if row.backoff == 0 {
+        first
+    } else {
+        row.backoff.saturating_mul(2).min(max)
+    };
+    (now.saturating_add(backoff), backoff)
+}
+/// What a target does with a page (ADR 0049, section 5): `seq <= have` is
+/// skipped; `seq = have + 1` from the expected cursor is applied; anything
+/// else is refused. A range already opened applies nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PageDecision {
+    Skip,
+    Apply,
+    Refuse,
+}
+pub fn page_decision(have: u64, cursor: &[u8], open: bool, seq: u64, after: &[u8]) -> PageDecision {
+    if seq <= have {
+        PageDecision::Skip
+    } else if !open && seq == have + 1 && after == cursor {
+        PageDecision::Apply
+    } else {
+        PageDecision::Refuse
+    }
+}
+
+// The row in the database.
+fn kind_text(k: Option<Kind>) -> (Value, Value, Value) {
+    match k {
+        None => (Value::Null, Value::Null, Value::Null),
+        Some(Kind::Split { at }) => (Value::Text("split".into()), pt(at), Value::Null),
+        Some(Kind::Merge { keep }) => (
+            Value::Text("merge".into()),
+            Value::Null,
+            Value::Text(
+                if keep == directory::Keep::Left {
+                    "left"
+                } else {
+                    "right"
+                }
+                .into(),
+            ),
+        ),
+    }
+}
+pub(crate) fn load(db: &mut dyn Db) -> Result<Option<ChangeRow>, Error> {
+    let rows = db
+        .query(
+            "SELECT role, op, request, kind, entry, at, keep, lo, hi, peer, step, round, have, cursor, last_id, sealed, walked, closed_at, fence_after, fence_wait, retry_at, backoff, version, cancel, reopenings, pages, started, closed_ms FROM wasmkeep_shard_change WHERE id = 1",
+            &[],
+        )
+        .map_err(sql)?;
+    let Some(r) = rows.first() else {
+        return Ok(None);
+    };
+    let n = |k: usize| int(r.get(k));
+    let side = match text(r.first()).as_deref() {
+        Some("source") => Side::Source,
+        Some("target") => Side::Target,
+        _ => return Err(corrupt()),
+    };
+    let kind = match text(r.get(3)).as_deref() {
+        None => None,
+        Some("split") => Some(Kind::Split {
+            at: point_of(r.get(5))?,
+        }),
+        Some("merge") => Some(Kind::Merge {
+            keep: match text(r.get(6)).as_deref() {
+                Some("left") => directory::Keep::Left,
+                Some("right") => directory::Keep::Right,
+                _ => return Err(corrupt()),
+            },
+        }),
+        _ => return Err(corrupt()),
+    };
+    Ok(Some(ChangeRow {
+        side,
+        op: n(1),
+        request: blob(r.get(2)).unwrap_or_default(),
+        kind,
+        entry: opt_point_of(r.get(4))?.unwrap_or(0),
+        lo: point_of(r.get(7))?,
+        hi: opt_point_of(r.get(8))?,
+        peer: text(r.get(9)),
+        step: text(r.get(10))
+            .as_deref()
+            .and_then(Step::parse)
+            .ok_or_else(corrupt)?,
+        round: n(11).ok_or_else(corrupt)?,
+        have: n(12),
+        cursor: blob(r.get(13)).ok_or_else(corrupt)?,
+        last_id: blob(r.get(14)).ok_or_else(corrupt)?,
+        sealed: n(15).ok_or_else(corrupt)?,
+        walked: n(16),
+        closed_at: n(17),
+        fence_after: n(18).ok_or_else(corrupt)?,
+        fence_wait: n(19).ok_or_else(corrupt)?,
+        retry_at: n(20).ok_or_else(corrupt)?,
+        backoff: n(21).ok_or_else(corrupt)?,
+        version: n(22),
+        cancel: n(23).ok_or_else(corrupt)? != 0,
+        reopenings: n(24).ok_or_else(corrupt)?,
+        pages: n(25).ok_or_else(corrupt)?,
+        started: n(26).ok_or_else(corrupt)?,
+        closed_ms: n(27).ok_or_else(corrupt)?,
+    }))
+}
+fn save(db: &mut dyn Db, r: &ChangeRow) -> Result<(), Error> {
+    let (kind, at, keep) = kind_text(r.kind);
+    let opt = |v: Option<u64>| v.map_or(Value::Null, i);
+    db.exec(
+        "INSERT OR REPLACE INTO wasmkeep_shard_change (id, role, op, request, kind, entry, at, keep, lo, hi, peer, step, round, have, cursor, last_id, sealed, walked, closed_at, fence_after, fence_wait, retry_at, backoff, version, cancel, reopenings, pages, started, closed_ms) VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28)",
+        &[
+            Value::Text(if r.side == Side::Source { "source" } else { "target" }.into()),
+            opt(r.op),
+            Value::Blob(r.request.clone()),
+            kind,
+            pt(r.entry),
+            at,
+            keep,
+            pt(r.lo),
+            opt_pt(r.hi),
+            r.peer.clone().map_or(Value::Null, Value::Text),
+            Value::Text(r.step.as_str().into()),
+            i(r.round),
+            opt(r.have),
+            Value::Blob(r.cursor.clone()),
+            Value::Blob(r.last_id.clone()),
+            i(r.sealed),
+            opt(r.walked),
+            opt(r.closed_at),
+            i(r.fence_after),
+            i(r.fence_wait),
+            i(r.retry_at),
+            i(r.backoff),
+            opt(r.version),
+            i(u64::from(r.cancel)),
+            i(r.reopenings),
+            i(r.pages),
+            i(r.started),
+            i(r.closed_ms),
+        ],
+    )
+    .map_err(sql)?;
+    Ok(())
+}
+fn delete_row(db: &mut dyn Db) -> Result<(), Error> {
+    db.exec("DELETE FROM wasmkeep_shard_change WHERE id = 1", &[])
+        .map_err(sql)?;
+    Ok(())
+}
+/// The highest `op` this shard has seen and ended.
+fn meta(db: &mut dyn Db) -> Result<(u64, u64), Error> {
+    let rows = db
+        .query(
+            "SELECT seen, ended FROM wasmkeep_shard_meta WHERE id = 1",
+            &[],
+        )
+        .map_err(sql)?;
+    let r = rows.first().ok_or_else(corrupt)?;
+    Ok((
+        int(r.first()).ok_or_else(corrupt)?,
+        int(r.get(1)).ok_or_else(corrupt)?,
+    ))
+}
+fn set_ended(db: &mut dyn Db, op: u64) -> Result<(), Error> {
+    db.exec(
+        "UPDATE wasmkeep_shard_meta SET ended = max(ended, ?1), seen = max(seen, ?1) WHERE id = 1",
+        &[i(op)],
+    )
+    .map_err(sql)?;
+    Ok(())
+}
+fn outcome(
+    db: &mut dyn Db,
+    request: &[u8],
+    op: Option<u64>,
+    result: &str,
+    now: u64,
+) -> Result<(), Error> {
+    db.exec(
+        "INSERT OR REPLACE INTO wasmkeep_shard_outcome (request, op, result, at) VALUES (?1, ?2, ?3, ?4)",
+        &[
+            Value::Blob(request.to_vec()),
+            op.map_or(Value::Null, i),
+            Value::Text(result.into()),
+            i(now),
+        ],
+    )
+    .map_err(sql)?;
+    db.exec(
+        "DELETE FROM wasmkeep_shard_outcome WHERE request NOT IN (SELECT request FROM wasmkeep_shard_outcome ORDER BY at DESC LIMIT ?1)",
+        &[i(OUTCOMES)],
+    )
+    .map_err(sql)?;
+    Ok(())
+}
+fn set_range(db: &mut dyn Db, lo: u64, state: State, held: bool) -> Result<(), Error> {
+    let n = db
+        .exec(
+            "UPDATE wasmkeep_shard_ranges SET state = ?1, held = ?2 WHERE lo = ?3",
+            &[
+                Value::Text(state.as_str().into()),
+                i(u64::from(held)),
+                pt(lo),
+            ],
+        )
+        .map_err(sql)?;
+    if n == 1 { Ok(()) } else { Err(corrupt()) }
+}
+
+// The wire of a change.
+fn put_hi(w: &mut Writer, hi: Option<u64>) {
+    w.u64(u64::from(hi.is_some())).u64(hi.unwrap_or(0));
+}
+fn get_hi(r: &mut Reader<'_>, lo: u64) -> Result<Option<u64>, Error> {
+    match (r.u64(), r.u64()) {
+        (Some(0), Some(0)) => Ok(None),
+        (Some(1), Some(hi)) if hi > lo => Ok(Some(hi)),
+        _ => Err(invalid()),
+    }
+}
+fn num(r: &mut Reader<'_>) -> Result<u64, Error> {
+    r.u64().ok_or_else(invalid)
+}
+fn bytes(r: &mut Reader<'_>) -> Result<Vec<u8>, Error> {
+    r.bytes().map(<[u8]>::to_vec).ok_or_else(invalid)
+}
+fn end(r: &Reader<'_>) -> Result<(), Error> {
+    if r.is_empty() { Ok(()) } else { Err(invalid()) }
+}
+/// What a change asks: the entry `[lo, hi)` and the kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ask {
+    pub lo: u64,
+    pub hi: Option<u64>,
+    pub kind: Kind,
+}
+impl Ask {
+    pub(crate) fn encode(&self, w: &mut Writer) {
+        w.u64(self.lo);
+        put_hi(w, self.hi);
+        match self.kind {
+            Kind::Split { at } => w.u64(0).u64(at),
+            Kind::Merge { keep } => w.u64(1).u64(u64::from(keep == directory::Keep::Right)),
+        };
+    }
+    pub(crate) fn decode(r: &mut Reader<'_>) -> Result<Self, Error> {
+        let lo = num(r)?;
+        let hi = get_hi(r, lo)?;
+        let kind = match (num(r)?, num(r)?) {
+            (0, at) if at > lo && hi.is_none_or(|hi| at < hi) => Kind::Split { at },
+            (1, 0) => Kind::Merge {
+                keep: directory::Keep::Left,
+            },
+            (1, 1) => Kind::Merge {
+                keep: directory::Keep::Right,
+            },
+            _ => return Err(invalid()),
+        };
+        Ok(Self { lo, hi, kind })
+    }
+    /// The range that moves.
+    pub fn moving(&self) -> (u64, Option<u64>) {
+        match self.kind {
+            Kind::Split { at } => (at, self.hi),
+            Kind::Merge { .. } => (self.lo, self.hi),
+        }
+    }
+}
+/// A page from the source to the target.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Page {
+    pub op: u64,
+    pub lo: u64,
+    pub hi: Option<u64>,
+    pub seq: u64,
+    pub id: Vec<u8>,
+    pub after: Vec<u8>,
+    pub end: Vec<u8>,
+    /// The round this page seals, or 0.
+    pub last: u64,
+    pub seal: Vec<u8>,
+    pub rows: Vec<Row>,
+    pub absent: Vec<Vec<u8>>,
+}
+impl Page {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut w = Writer::default();
+        w.u64(self.op).u64(self.lo);
+        put_hi(&mut w, self.hi);
+        w.u64(self.seq)
+            .bytes(&self.id)
+            .bytes(&self.after)
+            .bytes(&self.end)
+            .u64(self.last)
+            .bytes(&self.seal)
+            .u64(self.rows.len() as u64);
+        for r in &self.rows {
+            w.u64(r.point).bytes(&r.key).bytes(&r.data);
+        }
+        w.u64(self.absent.len() as u64);
+        for k in &self.absent {
+            w.bytes(k);
+        }
+        w.finish()
+    }
+    pub fn decode(body: &[u8]) -> Result<Self, Error> {
+        let mut r = Reader::new(body);
+        let op = num(&mut r)?;
+        let lo = num(&mut r)?;
+        let hi = get_hi(&mut r, lo)?;
+        let seq = num(&mut r)?;
+        let id = bytes(&mut r)?;
+        let after = bytes(&mut r)?;
+        let end_ = bytes(&mut r)?;
+        let last = num(&mut r)?;
+        let seal = bytes(&mut r)?;
+        let n = num(&mut r)?;
+        if n > PAGE_ROWS as u64 {
+            return Err(invalid());
+        }
+        let mut rows = Vec::new();
+        for _ in 0..n {
+            rows.push(Row {
+                point: num(&mut r)?,
+                key: bytes(&mut r)?,
+                data: bytes(&mut r)?,
+            });
+        }
+        let n = num(&mut r)?;
+        if n > PAGE_ROWS as u64 {
+            return Err(invalid());
+        }
+        let mut absent = Vec::new();
+        for _ in 0..n {
+            absent.push(bytes(&mut r)?);
+        }
+        end(&r)?;
+        Ok(Self {
+            op,
+            lo,
+            hi,
+            seq,
+            id,
+            after,
+            end: end_,
+            last,
+            seal,
+            rows,
+            absent,
+        })
+    }
+}
+/// The target's answer to a page or `progress`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Progress {
+    pub decision: PageDecision,
+    pub have: u64,
+    pub cursor: Vec<u8>,
+    pub last_id: Vec<u8>,
+    pub sealed: u64,
+}
+impl Progress {
+    fn encode(&self) -> Vec<u8> {
+        let mut w = Writer::default();
+        w.u64(match self.decision {
+            PageDecision::Apply => 0,
+            PageDecision::Skip => 1,
+            PageDecision::Refuse => 2,
+        })
+        .u64(self.have)
+        .bytes(&self.cursor)
+        .bytes(&self.last_id)
+        .u64(self.sealed);
+        w.finish()
+    }
+    fn decode(body: &[u8]) -> Result<Self, Error> {
+        let mut r = Reader::new(body);
+        let decision = match num(&mut r)? {
+            0 => PageDecision::Apply,
+            1 => PageDecision::Skip,
+            2 => PageDecision::Refuse,
+            _ => return Err(invalid()),
+        };
+        let p = Self {
+            decision,
+            have: num(&mut r)?,
+            cursor: bytes(&mut r)?,
+            last_id: bytes(&mut r)?,
+            sealed: num(&mut r)?,
+        };
+        end(&r)?;
+        Ok(p)
+    }
+}
+fn u64s(values: &[u64]) -> Vec<u8> {
+    let mut w = Writer::default();
+    for v in values {
+        w.u64(*v);
+    }
+    w.finish()
+}
+fn walk_cursor(point: u64, key: &[u8]) -> Vec<u8> {
+    let mut c = vec![1];
+    c.extend_from_slice(&point.to_be_bytes());
+    c.extend_from_slice(key);
+    c
+}
+fn parse_cursor(c: &[u8]) -> Result<Option<(u64, &[u8])>, Error> {
+    match c.first() {
+        None => Ok(None),
+        Some(1) if c.len() >= 9 => Ok(Some((
+            u64::from_be_bytes(c[1..9].try_into().map_err(|_| invalid())?),
+            &c[9..],
+        ))),
+        _ => Err(invalid()),
+    }
+}
+
+/// The names of the map this shard is in, and its own `class/name`.
+fn names_of(env: &impl Env) -> Result<(Names, String), Error> {
+    let me = env.me();
+    match Role::parse(&me.name)? {
+        Role::Shard { map, .. } => Ok((
+            Names::new(&me.class, &map),
+            format!("{}/{}", me.class, me.name),
+        )),
+        Role::Keeper { .. } => Err(invalid()),
+    }
+}
+/// A caller that is a shard of this map, as `class/name`.
+fn shard_caller(env: &impl Env, names: &Names, caller: &str) -> Option<String> {
+    let rest = caller.strip_prefix(&format!("{}/", env.me().tenant))?;
+    names.shard_number(rest).map(|_| rest.to_owned())
+}
+
+/// What the source's alarm does in one event (ADR 0049, section 5): the
+/// steps that are due, one page at most, then the time it wants the alarm.
+pub(crate) fn drive<E: Env, S: Store>(
+    env: &mut E,
+    store: &S,
+    config: &Config,
+) -> Result<Option<u64>, Error> {
+    let now = env.now_ms();
+    if !release_held(env)? {
+        return Ok(Some(now + 50));
+    }
+    for _ in 0..32 {
+        let Some(mut row) = load(env)? else {
+            return Ok(None);
+        };
+        if row.side != Side::Source {
+            return Ok(None);
+        }
+        let mut page = None;
+        let (mut fits, mut empty) = (false, false);
+        if row.step == Step::Copying && row.have.is_some() && row.cursor == WALKED {
+            let p = delta_page(env, store)?;
+            fits = p.3;
+            empty = p.0.is_empty() && p.1.is_empty();
+            page = Some(p);
+        }
+        let action = next_action(&row, now, config, fits, empty);
+        let r = match action {
+            Action::Wait(t) => return Ok((t != u64::MAX).then_some(t)),
+            Action::Begin => begin(env, &mut row, now),
+            Action::Progress => progress(env, &mut row, now),
+            Action::Walk => walk(env, store, &mut row, now),
+            Action::Delta => {
+                let (rows, absent, keys, _) = page.unwrap_or_default();
+                send_delta(env, &mut row, rows, absent, keys, 0, Vec::new(), now)
+            }
+            Action::Fence => fence(env, &mut row, now),
+            Action::Last => last(env, store, &mut row, now),
+            Action::Reopen => reopen(env, &mut row, now),
+            Action::Commit => commit(env, &mut row, now),
+            Action::Open => open(env, &mut row, now),
+            Action::Clean => clean(env, store, &mut row, now),
+            Action::Finish => finish(env, &mut row, now),
+            Action::Cancel => cancel_now(env, &mut row, now, "cancelled").map(|()| Next::Continue),
+            Action::Drop => drop_target(env, &mut row, now),
+        }?;
+        match r {
+            Next::Continue => {}
+            Next::Yield => return Ok(Some(now)),
+            Next::Later(t) => return Ok(Some(t)),
+        }
+    }
+    Ok(Some(now))
+}
+enum Next {
+    Continue,
+    /// A page went: the next one at the next alarm.
+    Yield,
+    Later(u64),
+}
+fn failed(db: &mut dyn Db, row: &mut ChangeRow, now: u64) -> Result<Next, Error> {
+    let (at, backoff) = retry(row, now);
+    row.retry_at = at;
+    row.backoff = backoff;
+    row.have = None;
+    save(db, row)?;
+    Ok(Next::Later(at))
+}
+fn succeeded(row: &mut ChangeRow) {
+    row.retry_at = 0;
+    row.backoff = 0;
+}
+fn uploading(now: u64) -> Result<Next, Error> {
+    Ok(Next::Later(now + 50))
+}
+fn keeper_of(env: &impl Env) -> Result<String, Error> {
+    Ok(names_of(env)?.0.keeper())
+}
+fn peer(row: &ChangeRow) -> Result<String, Error> {
+    row.peer.clone().ok_or_else(corrupt)
+}
+fn op_of(row: &ChangeRow) -> Result<u64, Error> {
+    row.op.ok_or_else(corrupt)
+}
+
+/// P2: the grant. The same request is answered the same by the keeper, so a
+/// lost answer is asked again.
+fn begin<E: Env>(env: &mut E, row: &mut ChangeRow, now: u64) -> Result<Next, Error> {
+    let kind = row.kind.ok_or_else(corrupt)?;
+    let entry_hi = match kind {
+        Kind::Split { .. } => row.hi,
+        Kind::Merge { .. } => row.hi,
+    };
+    let ask = Ask {
+        lo: row.entry,
+        hi: entry_hi,
+        kind,
+    };
+    let mut w = Writer::default();
+    w.bytes(&row.request);
+    ask.encode(&mut w);
+    let keeper = keeper_of(env)?;
+    match env.call(&keeper, "begin", w.finish()) {
+        Ok((200, body)) => {
+            let mut r = Reader::new(&body);
+            let op = num(&mut r)?;
+            let target = String::from_utf8(bytes(&mut r)?).map_err(|_| invalid())?;
+            let _expect = num(&mut r)?;
+            end(&r)?;
+            row.op = Some(op);
+            row.peer = Some(target);
+            succeeded(row);
+            transaction(env, false, |db| {
+                if row.cancel {
+                    row.step = Step::Cancelling;
+                } else {
+                    if let Kind::Split { at } = kind {
+                        // The cut: from this commit on, writes of [at, hi)
+                        // record their keys in `delta`.
+                        let n = db
+                            .exec(
+                                "UPDATE wasmkeep_shard_ranges SET hi = ?1 WHERE lo = ?2 AND state = 'serving' AND held = 0 AND hi IS ?3",
+                                &[pt(at), pt(row.entry), opt_pt(row.hi)],
+                            )
+                            .map_err(sql)?;
+                        if n != 1 {
+                            return Err(corrupt());
+                        }
+                        db.exec(
+                            "INSERT INTO wasmkeep_shard_ranges (lo, hi, state, version) SELECT ?1, ?2, 'serving', version FROM wasmkeep_shard_ranges WHERE lo = ?3",
+                            &[pt(at), opt_pt(row.hi), pt(row.entry)],
+                        )
+                        .map_err(sql)?;
+                    }
+                    row.step = Step::Copying;
+                    row.have = None;
+                }
+                save(db, row)
+            })?;
+            Ok(Next::Continue)
+        }
+        Ok((409, body)) => {
+            let why = String::from_utf8_lossy(&body).trim().to_owned();
+            transaction(env, false, |db| {
+                delete_row(db)?;
+                outcome(db, &row.request, None, &format!("refused: {why}"), now)
+            })?;
+            let _ = flush(env)?;
+            Ok(Next::Continue)
+        }
+        _ => failed(env, row, now),
+    }
+}
+fn adopt(row: &mut ChangeRow, p: &Progress) {
+    row.have = Some(p.have);
+    row.cursor = p.cursor.clone();
+    row.last_id = p.last_id.clone();
+}
+/// Records the seal of the current round and makes it durable before
+/// anything depends on it (the commit, the refusal to cancel).
+fn sealed<E: Env>(env: &mut E, row: &mut ChangeRow, now: u64) -> Result<Next, Error> {
+    row.sealed = row.round;
+    row.step = Step::Sealed;
+    succeeded(row);
+    save(env, row)?;
+    if !flush(env)? {
+        return uploading(now);
+    }
+    Ok(Next::Continue)
+}
+fn progress<E: Env>(env: &mut E, row: &mut ChangeRow, now: u64) -> Result<Next, Error> {
+    let target = peer(row)?;
+    match env.call(&target, "progress", u64s(&[op_of(row)?])) {
+        Ok((200, body)) => {
+            let p = Progress::decode(&body)?;
+            adopt(row, &p);
+            if row.step == Step::Closed && p.sealed == row.round {
+                return sealed(env, row, now);
+            }
+            succeeded(row);
+            save(env, row)?;
+            Ok(Next::Continue)
+        }
+        _ => failed(env, row, now),
+    }
+}
+fn send<E: Env>(env: &mut E, row: &ChangeRow, page: &Page) -> Option<Progress> {
+    let target = row.peer.clone()?;
+    match env.call(&target, "page", page.encode()) {
+        Ok((200, body)) => Progress::decode(&body).ok(),
+        _ => None,
+    }
+}
+fn new_page(env: &mut impl Env, row: &ChangeRow) -> Result<Page, Error> {
+    Ok(Page {
+        op: op_of(row)?,
+        lo: row.lo,
+        hi: row.hi,
+        seq: row.have.ok_or_else(corrupt)? + 1,
+        id: env.random().to_vec(),
+        after: row.cursor.clone(),
+        end: Vec::new(),
+        last: 0,
+        seal: Vec::new(),
+        rows: Vec::new(),
+        absent: Vec::new(),
+    })
+}
+/// P3, the walk: the range's rows in `(point, key)` order. Nothing leaves
+/// that the bucket does not hold.
+fn walk<E: Env, S: Store>(
+    env: &mut E,
+    store: &S,
+    row: &mut ChangeRow,
+    now: u64,
+) -> Result<Next, Error> {
+    if !flush(env)? {
+        return uploading(now);
+    }
+    let after = parse_cursor(&row.cursor)?.map(|(p, k)| (p, k.to_vec()));
+    let (rows, more) = store.rows_after(
+        env,
+        row.lo,
+        row.hi,
+        after.as_ref().map(|(p, k)| (*p, k.as_slice())),
+        PAGE_ROWS,
+        PAGE_BYTES,
+    )?;
+    let mut page = new_page(env, row)?;
+    page.end = match (more, rows.last()) {
+        (true, Some(last)) => walk_cursor(last.point, &last.key),
+        _ => WALKED.to_vec(),
+    };
+    page.rows = rows;
+    let Some(p) = send(env, row, &page) else {
+        return failed(env, row, now);
+    };
+    adopt(row, &p);
+    if p.last_id == page.id {
+        row.pages += 1;
+    }
+    if row.cursor == WALKED && row.walked.is_none() {
+        row.walked = Some(now);
+    }
+    succeeded(row);
+    save(env, row)?;
+    Ok(Next::Yield)
+}
+/// A page of `delta`: each key with its current row or its absence. The
+/// flag says whether it took every key.
+type DeltaPage = (Vec<Row>, Vec<Vec<u8>>, Vec<Vec<u8>>, bool);
+fn delta_page(db: &mut dyn Db, store: &impl Store) -> Result<DeltaPage, Error> {
+    let keys = db
+        .query(
+            "SELECT key FROM wasmkeep_shard_delta ORDER BY key LIMIT ?1",
+            &[i(PAGE_ROWS as u64 + 1)],
+        )
+        .map_err(sql)?;
+    let (mut rows, mut absent, mut taken) = (Vec::new(), Vec::new(), Vec::new());
+    let mut size = 0usize;
+    for k in &keys {
+        let key = blob(k.first()).ok_or_else(corrupt)?;
+        let row = store.row(db, &key)?;
+        let n = key.len() + row.as_ref().map_or(0, |r| r.data.len());
+        if !taken.is_empty() && (taken.len() == PAGE_ROWS || size + n > PAGE_BYTES) {
+            return Ok((rows, absent, taken, false));
+        }
+        size += n;
+        match row {
+            Some(r) => rows.push(r),
+            None => absent.push(key.clone()),
+        }
+        taken.push(key);
+    }
+    Ok((rows, absent, taken, true))
+}
+#[allow(clippy::too_many_arguments, reason = "one page's parts")]
+fn send_delta<E: Env>(
+    env: &mut E,
+    row: &mut ChangeRow,
+    rows: Vec<Row>,
+    absent: Vec<Vec<u8>>,
+    keys: Vec<Vec<u8>>,
+    last: u64,
+    seal: Vec<u8>,
+    now: u64,
+) -> Result<Next, Error> {
+    if !flush(env)? {
+        return uploading(now);
+    }
+    let mut page = new_page(env, row)?;
+    page.after = WALKED.to_vec();
+    page.end = WALKED.to_vec();
+    page.rows = rows;
+    page.absent = absent;
+    page.last = last;
+    page.seal = seal;
+    let Some(p) = send(env, row, &page) else {
+        return failed(env, row, now);
+    };
+    adopt(row, &p);
+    if p.last_id == page.id {
+        // A key leaves `delta` only on an answer naming the page that
+        // carried it, in this event, where no write comes between.
+        row.pages += 1;
+        transaction(env, false, |db| {
+            for k in &keys {
+                db.exec(
+                    "DELETE FROM wasmkeep_shard_delta WHERE key = ?1",
+                    &[Value::Blob(k.clone())],
+                )
+                .map_err(sql)?;
+            }
+            Ok(())
+        })?;
+    }
+    if last > 0 && p.sealed == last && last == row.round {
+        return sealed(env, row, now);
+    }
+    succeeded(row);
+    save(env, row)?;
+    Ok(Next::Yield)
+}
+/// P4: the fence. Refused from the commit on; from the flush on a restarted
+/// source refuses it too.
+fn fence<E: Env>(env: &mut E, row: &mut ChangeRow, now: u64) -> Result<Next, Error> {
+    transaction(env, false, |db| {
+        set_range(db, row.lo, State::Closed, false)?;
+        row.step = Step::Closed;
+        row.closed_at = Some(now);
+        succeeded(row);
+        save(db, row)
+    })?;
+    if !flush(env)? {
+        return uploading(now);
+    }
+    Ok(Next::Continue)
+}
+/// P5: the last page, marked with the round.
+fn last<E: Env, S: Store>(
+    env: &mut E,
+    store: &S,
+    row: &mut ChangeRow,
+    now: u64,
+) -> Result<Next, Error> {
+    if !flush(env)? {
+        return uploading(now);
+    }
+    let (rows, absent, keys, all) = delta_page(env, store)?;
+    let (round, seal) = if all {
+        (row.round, store.seal_data(env)?)
+    } else {
+        (0, Vec::new())
+    };
+    send_delta(env, row, rows, absent, keys, round, seal, now)
+}
+/// Reopens before the seal, when the budget ran out: one transaction records
+/// the range serving but held, the next round and the step `copying`; the
+/// hold is released only once the bucket holds that transaction.
+fn reopen<E: Env>(env: &mut E, row: &mut ChangeRow, now: u64) -> Result<Next, Error> {
+    transaction(env, false, |db| {
+        set_range(db, row.lo, State::Serving, true)?;
+        row.round += 1;
+        row.sealed = 0;
+        row.step = Step::Copying;
+        row.have = None;
+        row.fence_wait = (row.fence_wait.saturating_mul(2)).clamp(1_000, 60_000);
+        row.fence_after = now.saturating_add(row.fence_wait);
+        row.reopenings += 1;
+        row.closed_ms += now.saturating_sub(row.closed_at.unwrap_or(now));
+        row.closed_at = None;
+        succeeded(row);
+        save(db, row)
+    })?;
+    if !release_held(env)? {
+        return uploading(now);
+    }
+    Ok(Next::Continue)
+}
+/// Cancels before the seal, in the same shape as a reopening: one
+/// transaction records the range serving but held, the round abandoned and
+/// the step `cancelling`; the hold is released once that is in the bucket.
+pub(crate) fn cancel_now(
+    db: &mut dyn Db,
+    row: &mut ChangeRow,
+    now: u64,
+    _why: &str,
+) -> Result<(), Error> {
+    transaction(db, false, |db| {
+        if matches!(row.step, Step::Closed | Step::Sealed) {
+            set_range(db, row.lo, State::Serving, true)?;
+            row.closed_ms += now.saturating_sub(row.closed_at.unwrap_or(now));
+            row.closed_at = None;
+        }
+        row.round += 1;
+        row.sealed = 0;
+        row.step = Step::Cancelling;
+        succeeded(row);
+        save(db, row)
+    })?;
+    if release_held(db)? {
+        let _ = flush(db)?;
+    }
+    Ok(())
+}
+/// P6: the commit point. Its precondition is read here: the range is
+/// closed in this round and the seal of this round is held, flushed.
+fn commit<E: Env>(env: &mut E, row: &mut ChangeRow, now: u64) -> Result<Next, Error> {
+    if row.sealed != row.round {
+        return Err(corrupt());
+    }
+    if !flush(env)? {
+        return uploading(now);
+    }
+    let keeper = keeper_of(env)?;
+    match env.call(&keeper, "commit", u64s(&[op_of(row)?])) {
+        Ok((200, body)) => {
+            let mut r = Reader::new(&body);
+            row.version = Some(num(&mut r)?);
+            end(&r)?;
+            row.step = Step::Committed;
+            succeeded(row);
+            save(env, row)?;
+            Ok(Next::Continue)
+        }
+        Ok((409, body)) if body.starts_with(b"failed") => {
+            // The directory refused at the expected version: it does not hold
+            // the change and never will, and the target was never opened.
+            cancel_now(env, row, now, "failed")?;
+            Ok(Next::Continue)
+        }
+        _ => failed(env, row, now),
+    }
+}
+/// P7: the target's activation, after the seal and the commit.
+fn open<E: Env>(env: &mut E, row: &mut ChangeRow, now: u64) -> Result<Next, Error> {
+    let target = peer(row)?;
+    let body = u64s(&[op_of(row)?, row.round, row.version.ok_or_else(corrupt)?]);
+    match env.call(&target, "open", body) {
+        Ok((200, _)) => {
+            row.step = Step::Cleaning;
+            row.closed_ms += now.saturating_sub(row.closed_at.unwrap_or(now));
+            row.closed_at = None;
+            succeeded(row);
+            save(env, row)?;
+            Ok(Next::Continue)
+        }
+        _ => failed(env, row, now),
+    }
+}
+/// P8: deletes the moved rows, a batch per alarm, then the range.
+fn clean<E: Env, S: Store>(
+    env: &mut E,
+    store: &S,
+    row: &mut ChangeRow,
+    _now: u64,
+) -> Result<Next, Error> {
+    if store.delete_range(env, row.lo, row.hi, CLEAN_ROWS)? > 0 {
+        return Ok(Next::Yield);
+    }
+    let version = row.version.ok_or_else(corrupt)?;
+    transaction(env, false, |db| {
+        db.exec(
+            "DELETE FROM wasmkeep_shard_ranges WHERE lo = ?1",
+            &[pt(row.lo)],
+        )
+        .map_err(sql)?;
+        db.exec("DELETE FROM wasmkeep_shard_delta", &[])
+            .map_err(sql)?;
+        db.exec(
+            "UPDATE wasmkeep_shard_meta SET version = max(version, ?1) WHERE id = 1",
+            &[i(version)],
+        )
+        .map_err(sql)?;
+        db.exec(
+            "UPDATE wasmkeep_shard_ranges SET version = max(version, ?1)",
+            &[i(version)],
+        )
+        .map_err(sql)?;
+        row.step = Step::Finishing;
+        save(db, row)
+    })?;
+    Ok(Next::Continue)
+}
+/// P8's end: `done` to the target, `end` to the keeper, then the row.
+fn finish<E: Env>(env: &mut E, row: &mut ChangeRow, now: u64) -> Result<Next, Error> {
+    // `done` and `end` end the change elsewhere: the source's own progress
+    // is in the bucket first, or a restarted source would ask a keeper that
+    // released the grant to commit it again.
+    if !flush(env)? {
+        return uploading(now);
+    }
+    let op = op_of(row)?;
+    let target = peer(row)?;
+    if !matches!(env.call(&target, "done", u64s(&[op])), Ok((200, _))) {
+        return failed(env, row, now);
+    }
+    let keeper = keeper_of(env)?;
+    if !matches!(env.call(&keeper, "end", u64s(&[op])), Ok((200, _))) {
+        return failed(env, row, now);
+    }
+    transaction(env, false, |db| {
+        delete_row(db)?;
+        set_ended(db, op)?;
+        outcome(db, &row.request, Some(op), "done", now)
+    })?;
+    let _ = flush(env)?;
+    Ok(Next::Continue)
+}
+/// A cancel's end: the target drops what it holds, a page per call, then
+/// the keeper's grant is released.
+fn drop_target<E: Env>(env: &mut E, row: &mut ChangeRow, now: u64) -> Result<Next, Error> {
+    if !flush(env)? {
+        return uploading(now);
+    }
+    let op = op_of(row)?;
+    let target = peer(row)?;
+    match env.call(&target, "drop", u64s(&[op])) {
+        Ok((200, body)) if body == u64s(&[1]) => {}
+        Ok((200, _)) => return Ok(Next::Yield),
+        _ => return failed(env, row, now),
+    }
+    let keeper = keeper_of(env)?;
+    if !matches!(env.call(&keeper, "end", u64s(&[op])), Ok((200, _))) {
+        return failed(env, row, now);
+    }
+    transaction(env, false, |db| {
+        delete_row(db)?;
+        db.exec("DELETE FROM wasmkeep_shard_delta", &[])
+            .map_err(sql)?;
+        set_ended(db, op)?;
+        super::node::coalesce(db)?;
+        outcome(db, &row.request, Some(op), "cancelled", now)
+    })?;
+    let _ = flush(env)?;
+    Ok(Next::Continue)
+}
+
+/// A change's state as `status` reports it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChangeStatus {
+    pub source: bool,
+    pub op: Option<u64>,
+    pub request: Vec<u8>,
+    pub step: String,
+    pub round: u64,
+    pub lo: u64,
+    pub hi: Option<u64>,
+    pub peer: String,
+    /// Keys written since the copy began and not yet sent.
+    pub delta: u64,
+    /// Past `stall_after` since the walk ended, still copying.
+    pub stalled: bool,
+    pub closed_ms: u64,
+    pub reopenings: u64,
+    pub pages: u64,
+}
+/// A shard's `status`: its change, if any, and its last outcomes
+/// (`request`, `op`, what happened).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ShardStatus {
+    pub change: Option<ChangeStatus>,
+    pub outcomes: Vec<(Vec<u8>, Option<u64>, String)>,
+}
+impl ShardStatus {
+    pub(crate) fn encode(&self) -> Vec<u8> {
+        let mut w = Writer::default();
+        match &self.change {
+            None => {
+                w.u64(0);
+            }
+            Some(c) => {
+                w.u64(1)
+                    .u64(u64::from(c.source))
+                    .u64(c.op.map_or(0, |o| o + 1))
+                    .bytes(&c.request)
+                    .bytes(c.step.as_bytes())
+                    .u64(c.round)
+                    .u64(c.lo);
+                put_hi(&mut w, c.hi);
+                w.bytes(c.peer.as_bytes())
+                    .u64(c.delta)
+                    .u64(u64::from(c.stalled))
+                    .u64(c.closed_ms)
+                    .u64(c.reopenings)
+                    .u64(c.pages);
+            }
+        }
+        w.u64(self.outcomes.len() as u64);
+        for (r, op, s) in &self.outcomes {
+            w.bytes(r).u64(op.map_or(0, |o| o + 1)).bytes(s.as_bytes());
+        }
+        w.finish()
+    }
+    pub(crate) fn decode(body: &[u8]) -> Result<Self, Error> {
+        let mut r = Reader::new(body);
+        let s = |r: &mut Reader<'_>| String::from_utf8(bytes(r)?).map_err(|_| invalid());
+        let opt = |v: u64| v.checked_sub(1);
+        let change = match num(&mut r)? {
+            0 => None,
+            1 => {
+                let source = num(&mut r)? == 1;
+                let op = opt(num(&mut r)?);
+                let request = bytes(&mut r)?;
+                let step = s(&mut r)?;
+                let round = num(&mut r)?;
+                let lo = num(&mut r)?;
+                let hi = get_hi(&mut r, lo)?;
+                Some(ChangeStatus {
+                    source,
+                    op,
+                    request,
+                    step,
+                    round,
+                    lo,
+                    hi,
+                    peer: s(&mut r)?,
+                    delta: num(&mut r)?,
+                    stalled: num(&mut r)? == 1,
+                    closed_ms: num(&mut r)?,
+                    reopenings: num(&mut r)?,
+                    pages: num(&mut r)?,
+                })
+            }
+            _ => return Err(invalid()),
+        };
+        let n = num(&mut r)?;
+        let mut outcomes = Vec::new();
+        for _ in 0..n.min(OUTCOMES) {
+            outcomes.push((bytes(&mut r)?, opt(num(&mut r)?), s(&mut r)?));
+        }
+        end(&r)?;
+        Ok(Self { change, outcomes })
+    }
+}
+
+/// Serves a shard's protocol calls; `None` if `op` is not one.
+pub(crate) fn serve<E: Env, S: Store>(
+    env: &mut E,
+    store: &S,
+    config: &Config,
+    caller: &str,
+    op: &str,
+    body: &[u8],
+) -> Option<(u16, Vec<u8>)> {
+    let result = match op {
+        "start" => start(env, body),
+        "cancel" => cancel(env, body),
+        "status" => status(env, config),
+        "page" => page(env, store, caller, body),
+        "progress" => target_progress(env, caller, body),
+        "open" => target_open(env, caller, body),
+        "drop" => target_drop(env, store, caller, body),
+        "done" => target_done(env, caller, body),
+        _ => return None,
+    };
+    Some(match result {
+        Ok(r) => r,
+        Err(Error::Invalid(m)) => (400, format!("{m}\n").into_bytes()),
+        Err(e) => (500, format!("{e}\n").into_bytes()),
+    })
+}
+fn text_answer(status: u16, s: &str) -> Result<(u16, Vec<u8>), Error> {
+    Ok((status, format!("{s}\n").into_bytes()))
+}
+/// P1: records the change asked for, with a request id, flushes it, and sets
+/// the alarm. Answers the request id.
+fn start<E: Env>(env: &mut E, body: &[u8]) -> Result<(u16, Vec<u8>), Error> {
+    let mut r = Reader::new(body);
+    let ask = Ask::decode(&mut r)?;
+    end(&r)?;
+    names_of(env)?;
+    if let Some(row) = load(env)? {
+        return text_answer(
+            409,
+            &format!("busy: a change is in progress (step {})", row.step.as_str()),
+        );
+    }
+    let (ranges, _) = ranges_in(env)?;
+    if !ranges
+        .iter()
+        .any(|r| r.state == State::Serving && !r.held && r.lo == ask.lo && r.hi == ask.hi)
+    {
+        return text_answer(409, "refused: this shard does not serve that entry");
+    }
+    let now = env.now_ms();
+    let (lo, hi) = ask.moving();
+    let mut row = ChangeRow::new(Side::Source, Step::Asked, lo, hi, now);
+    row.request = env.random().to_vec();
+    row.kind = Some(ask.kind);
+    row.entry = ask.lo;
+    row.hi = hi;
+    if let Kind::Split { .. } = ask.kind {
+        // `hi` is the entry's and the moving range's.
+    }
+    save(env, &row)?;
+    if !flush(env)? {
+        // Committed: the alarm takes it from here once it is in the bucket.
+        env.set_alarm(Some(now + 50));
+        return text_answer(503, "not durable: still uploading");
+    }
+    env.set_alarm(Some(now));
+    let mut w = Writer::default();
+    w.bytes(&row.request);
+    Ok((200, w.finish()))
+}
+/// `cancel`: accepted until the source has seen the seal. Before the grant
+/// it is recorded and done once the keeper answers.
+fn cancel<E: Env>(env: &mut E, body: &[u8]) -> Result<(u16, Vec<u8>), Error> {
+    if !body.is_empty() {
+        return Err(invalid());
+    }
+    let now = env.now_ms();
+    let Some(mut row) = load(env)? else {
+        return text_answer(409, "no change in progress");
+    };
+    if row.side != Side::Source {
+        return text_answer(409, "this shard is the target of the change");
+    }
+    match row.step {
+        Step::Asked => {
+            row.cancel = true;
+            save(env, &row)?;
+            let _ = flush(env)?;
+        }
+        Step::Copying | Step::Closed => cancel_now(env, &mut row, now, "cancelled")?,
+        Step::Cancelling => {}
+        _ => return text_answer(409, "sealed: the change can no longer be cancelled"),
+    }
+    env.set_alarm(Some(now));
+    text_answer(200, "cancelling")
+}
+fn status<E: Env>(env: &mut E, config: &Config) -> Result<(u16, Vec<u8>), Error> {
+    let now = env.now_ms();
+    let delta = int(env
+        .query("SELECT count(*) FROM wasmkeep_shard_delta", &[])
+        .map_err(sql)?
+        .first()
+        .and_then(|r| r.first()))
+    .unwrap_or(0);
+    let change = load(env)?.map(|row| ChangeStatus {
+        source: row.side == Side::Source,
+        op: row.op,
+        request: row.request.clone(),
+        step: row.step.as_str().into(),
+        round: row.round,
+        lo: row.lo,
+        hi: row.hi,
+        peer: row.peer.clone().unwrap_or_default(),
+        delta,
+        stalled: row.step == Step::Copying
+            && row
+                .walked
+                .is_some_and(|w| now >= w.saturating_add(config.stall_after_ms)),
+        closed_ms: row.closed_ms + row.closed_at.map_or(0, |c| now.saturating_sub(c)),
+        reopenings: row.reopenings,
+        pages: row.pages,
+    });
+    let rows = env
+        .query(
+            "SELECT request, op, result FROM wasmkeep_shard_outcome ORDER BY at DESC",
+            &[],
+        )
+        .map_err(sql)?;
+    let outcomes = rows
+        .iter()
+        .map(|r| {
+            (
+                blob(r.first()).unwrap_or_default(),
+                int(r.get(1)),
+                text(r.get(2)).unwrap_or_default(),
+            )
+        })
+        .collect();
+    Ok((200, ShardStatus { change, outcomes }.encode()))
+}
+
+/// The target's state, as a page or `progress` answers it, once flushed.
+fn state_answer<E: Env>(
+    env: &mut E,
+    row: &ChangeRow,
+    decision: PageDecision,
+) -> Result<(u16, Vec<u8>), Error> {
+    if !flush(env)? {
+        return text_answer(503, "not durable: still uploading");
+    }
+    Ok((
+        200,
+        Progress {
+            decision,
+            have: row.have.unwrap_or(0),
+            cursor: row.cursor.clone(),
+            last_id: row.last_id.clone(),
+            sealed: row.sealed,
+        }
+        .encode(),
+    ))
+}
+/// Applies a page exactly once, durably. The `incoming` row is created by
+/// page 1 of an `op` above every one this shard has seen, for a range that
+/// overlaps none of its rows.
+fn page<E: Env, S: Store>(
+    env: &mut E,
+    store: &S,
+    caller: &str,
+    body: &[u8],
+) -> Result<(u16, Vec<u8>), Error> {
+    let (names, _) = names_of(env)?;
+    let Some(from) = shard_caller(env, &names, caller) else {
+        return text_answer(403, "only a shard of this map may send pages");
+    };
+    let page = Page::decode(body)?;
+    let (seen, ended) = meta(env)?;
+    if page.op <= ended {
+        return text_answer(409, "stale: that change has ended here");
+    }
+    let now = env.now_ms();
+    let (mut row, creating) = match load(env)? {
+        None => {
+            let (ranges, _) = ranges_in(env)?;
+            let overlaps = ranges
+                .iter()
+                .any(|r| r.hi.is_none_or(|h| page.lo < h) && page.hi.is_none_or(|h| r.lo < h));
+            if page.seq != 1 || page.op <= seen || !page.after.is_empty() || overlaps {
+                return text_answer(409, "stale: not the first page of a new change");
+            }
+            let mut row = ChangeRow::new(Side::Target, Step::Incoming, page.lo, page.hi, now);
+            row.op = Some(page.op);
+            row.peer = Some(from.clone());
+            row.have = Some(0);
+            (row, true)
+        }
+        Some(row)
+            if row.side == Side::Target
+                && row.op == Some(page.op)
+                && row.peer.as_deref() == Some(&from)
+                && row.lo == page.lo
+                && row.hi == page.hi =>
+        {
+            (row, false)
+        }
+        Some(_) => return text_answer(409, "busy: another change holds this shard"),
+    };
+    let decision = page_decision(
+        row.have.unwrap_or(0),
+        &row.cursor,
+        row.step == Step::Open,
+        page.seq,
+        &page.after,
+    );
+    if decision != PageDecision::Apply {
+        return state_answer(env, &row, decision);
+    }
+    let inside = |p: u64| page.lo <= p && page.hi.is_none_or(|h| p < h);
+    if !page.rows.iter().all(|r| inside(r.point))
+        || !page.absent.iter().all(|k| inside(directory::point(k)))
+    {
+        return Err(Error::Invalid("a row outside the page's range".into()));
+    }
+    transaction(env, false, |db| {
+        if creating {
+            db.exec(
+                "INSERT INTO wasmkeep_shard_ranges (lo, hi, state, version) VALUES (?1, ?2, 'incoming', 0)",
+                &[pt(page.lo), opt_pt(page.hi)],
+            )
+            .map_err(sql)?;
+            db.exec(
+                "UPDATE wasmkeep_shard_meta SET seen = max(seen, ?1) WHERE id = 1",
+                &[i(page.op)],
+            )
+            .map_err(sql)?;
+        }
+        store.apply(db, &page.rows, &page.absent)?;
+        row.have = Some(page.seq);
+        row.cursor = page.end.clone();
+        row.last_id = page.id.clone();
+        row.sealed = page.last;
+        if page.last > 0 {
+            store.apply_seal(db, &page.seal)?;
+        }
+        save(db, &row)
+    })?;
+    state_answer(env, &row, PageDecision::Apply)
+}
+/// The target's row for a call from the source, or the refusal to send.
+#[allow(clippy::type_complexity, reason = "a row or an answer")]
+fn target_row<E: Env>(
+    env: &mut E,
+    caller: &str,
+    op: u64,
+) -> Result<Result<Option<ChangeRow>, (u16, Vec<u8>)>, Error> {
+    let (names, _) = names_of(env)?;
+    let Some(from) = shard_caller(env, &names, caller) else {
+        return Ok(Err((403, b"only a shard of this map\n".to_vec())));
+    };
+    let (_, ended) = meta(env)?;
+    if op <= ended {
+        return Ok(Ok(None));
+    }
+    match load(env)? {
+        Some(row)
+            if row.side == Side::Target
+                && row.op == Some(op)
+                && row.peer.as_deref() == Some(&from) =>
+        {
+            Ok(Ok(Some(row)))
+        }
+        Some(_) => Ok(Err((
+            409,
+            b"busy: another change holds this shard\n".to_vec(),
+        ))),
+        None => Ok(Err((404, Vec::new()))),
+    }
+}
+fn one(body: &[u8], n: usize) -> Result<Vec<u64>, Error> {
+    let mut r = Reader::new(body);
+    let v = (0..n).map(|_| num(&mut r)).collect::<Result<Vec<_>, _>>()?;
+    end(&r)?;
+    Ok(v)
+}
+fn target_progress<E: Env>(
+    env: &mut E,
+    caller: &str,
+    body: &[u8],
+) -> Result<(u16, Vec<u8>), Error> {
+    let op = one(body, 1)?[0];
+    match target_row(env, caller, op)? {
+        Ok(Some(row)) => state_answer(env, &row, PageDecision::Skip),
+        Ok(None) => text_answer(409, "stale: that change has ended here"),
+        // No page yet: nothing applied.
+        Err((404, _)) => {
+            let mut row = ChangeRow::new(Side::Target, Step::Incoming, 0, None, 0);
+            row.have = Some(0);
+            state_answer(env, &row, PageDecision::Skip)
+        }
+        Err(e) => Ok(e),
+    }
+}
+/// P7 at the target: checks the seal of the source's round and commits the
+/// range `serving`; answers once that is flushed.
+fn target_open<E: Env>(env: &mut E, caller: &str, body: &[u8]) -> Result<(u16, Vec<u8>), Error> {
+    let v = one(body, 3)?;
+    let (op, round, version) = (v[0], v[1], v[2]);
+    let mut row = match target_row(env, caller, op)? {
+        Ok(Some(row)) => row,
+        Ok(None) => return text_answer(409, "stale: that change has ended here"),
+        Err((404, _)) => return text_answer(409, "stale: no such change here"),
+        Err(e) => return Ok(e),
+    };
+    if row.step == Step::Incoming {
+        if row.sealed == 0 || row.sealed != round {
+            return text_answer(409, "not sealed in that round");
+        }
+        transaction(env, false, |db| {
+            let n = db
+                .exec(
+                    "UPDATE wasmkeep_shard_ranges SET state = 'serving', version = ?1, held = 0 WHERE lo = ?2 AND state = 'incoming'",
+                    &[i(version), pt(row.lo)],
+                )
+                .map_err(sql)?;
+            if n != 1 {
+                return Err(corrupt());
+            }
+            db.exec(
+                "UPDATE wasmkeep_shard_meta SET version = max(version, ?1) WHERE id = 1",
+                &[i(version)],
+            )
+            .map_err(sql)?;
+            super::node::coalesce(db)?;
+            row.step = Step::Open;
+            save(db, &row)
+        })?;
+    }
+    if !flush(env)? {
+        return text_answer(503, "not durable: still uploading");
+    }
+    text_answer(200, "open")
+}
+/// Drops what a cancelled change brought, a page per call; ends the `op`
+/// even when no row is left. Never drops an opened range.
+fn target_drop<E: Env, S: Store>(
+    env: &mut E,
+    store: &S,
+    caller: &str,
+    body: &[u8],
+) -> Result<(u16, Vec<u8>), Error> {
+    let op = one(body, 1)?[0];
+    let row = match target_row(env, caller, op)? {
+        Ok(Some(row)) => Some(row),
+        Ok(None) => return Ok((200, u64s(&[1]))),
+        Err((404, _)) => None,
+        Err(e) => return Ok(e),
+    };
+    if let Some(row) = &row {
+        if row.step == Step::Open {
+            return text_answer(409, "open: an opened range is never dropped");
+        }
+        if store.delete_range(env, row.lo, row.hi, CLEAN_ROWS)? == CLEAN_ROWS {
+            return Ok((200, u64s(&[0])));
+        }
+    }
+    transaction(env, false, |db| {
+        if let Some(row) = &row {
+            db.exec(
+                "DELETE FROM wasmkeep_shard_ranges WHERE lo = ?1 AND state = 'incoming'",
+                &[pt(row.lo)],
+            )
+            .map_err(sql)?;
+            delete_row(db)?;
+        }
+        set_ended(db, op)
+    })?;
+    if !flush(env)? {
+        return text_answer(503, "not durable: still uploading");
+    }
+    Ok((200, u64s(&[1])))
+}
+/// P8 at the target: the change is over.
+fn target_done<E: Env>(env: &mut E, caller: &str, body: &[u8]) -> Result<(u16, Vec<u8>), Error> {
+    let op = one(body, 1)?[0];
+    match target_row(env, caller, op)? {
+        Ok(Some(row)) if row.step == Step::Open => {
+            transaction(env, false, |db| {
+                delete_row(db)?;
+                set_ended(db, op)
+            })?;
+            if !flush(env)? {
+                return text_answer(503, "not durable: still uploading");
+            }
+            text_answer(200, "done")
+        }
+        Ok(Some(_)) => text_answer(409, "not open"),
+        Ok(None) => text_answer(200, "done"),
+        Err((404, _)) => text_answer(409, "stale: no such change here"),
+        Err(e) => Ok(e),
+    }
+}

@@ -15,11 +15,13 @@ fn parse_ranges(s: &str) -> Vec<Range> {
     s.split(';')
         .map(|r| {
             let p: Vec<_> = r.split(',').collect();
+            // `held`: serving, but not yet in the bucket (a reopening).
             Range {
                 lo: hex_point(p[0]),
                 hi: (p[1] != "max").then(|| hex_point(p[1])),
-                state: State::parse(p[2]).unwrap(),
+                state: State::parse(p[2]).unwrap_or(State::Serving),
                 version: 1,
+                held: p[2] == "held",
             }
         })
         .collect()
@@ -562,4 +564,132 @@ fn a_map_naming_another_class_or_map_is_refused() {
     assert!(called.is_empty());
     let (r, _) = run(Route::Directory, &mut io, 0, vec![]);
     assert!(matches!(r, Err(Failure::Shard(Error::Invalid(_)))));
+}
+
+fn cursor_text(s: &str) -> Vec<u8> {
+    match s {
+        "-" | "start" => vec![],
+        "walked" => WALKED.to_vec(),
+        "walk" => vec![1, 0, 0, 0, 0, 0, 0, 0, 9, b'k'],
+        hex => wire::unhex(hex).unwrap(),
+    }
+}
+
+#[test]
+fn page_vectors() {
+    let mut seen = 0;
+    for line in lines(include_str!("page-vectors.txt")) {
+        let p: Vec<_> = line.split('|').collect();
+        let d = page_decision(
+            p[0].parse().unwrap(),
+            &cursor_text(p[1]),
+            p[2] == "1",
+            p[3].parse().unwrap(),
+            &cursor_text(p[4]),
+        );
+        assert_eq!(format!("{d:?}").to_lowercase(), p[5], "{line}");
+        seen += 1;
+    }
+    assert!(seen >= 12);
+}
+
+#[test]
+fn step_vectors() {
+    let opt = |s: &str| (s != "-").then(|| s.parse::<u64>().unwrap());
+    let mut seen = 0;
+    for line in lines(include_str!("step-vectors.txt")) {
+        let p: Vec<_> = line.split('|').collect();
+        let f: Vec<_> = p[0].split(',').collect();
+        let row = ChangeRow {
+            side: Side::Source,
+            op: Some(1),
+            request: vec![0; 16],
+            kind: Some(Kind::Split { at: 1 << 63 }),
+            entry: 0,
+            lo: 1 << 63,
+            hi: None,
+            peer: Some("kv/m.1".into()),
+            step: Step::parse(f[0]).unwrap(),
+            round: f[1].parse().unwrap(),
+            sealed: f[2].parse().unwrap(),
+            have: opt(f[3]),
+            cursor: cursor_text(f[4]),
+            last_id: vec![],
+            cancel: f[5] == "1",
+            walked: opt(f[6]),
+            closed_at: opt(f[7]),
+            fence_after: f[8].parse().unwrap(),
+            fence_wait: 0,
+            retry_at: f[9].parse().unwrap(),
+            backoff: 0,
+            version: Some(2),
+            reopenings: 0,
+            pages: 0,
+            started: 0,
+            closed_ms: 0,
+        };
+        let facts: Vec<_> = p[2].split(',').collect();
+        let a = next_action(
+            &row,
+            p[1].parse().unwrap(),
+            &node::Config::default(),
+            facts[0] == "1",
+            facts[1] == "1",
+        );
+        assert_eq!(a.as_str(), p[3], "{line}");
+        seen += 1;
+    }
+    assert!(seen >= 20);
+}
+
+#[test]
+fn retries_double_to_their_bound() {
+    let mut row = ChangeRow {
+        side: Side::Source,
+        op: Some(1),
+        request: vec![],
+        kind: None,
+        entry: 0,
+        lo: 0,
+        hi: None,
+        peer: None,
+        step: Step::Copying,
+        round: 1,
+        have: None,
+        cursor: vec![],
+        last_id: vec![],
+        sealed: 0,
+        walked: None,
+        closed_at: None,
+        fence_after: 0,
+        fence_wait: 0,
+        retry_at: 0,
+        backoff: 0,
+        version: None,
+        cancel: false,
+        reopenings: 0,
+        pages: 0,
+        started: 0,
+        closed_ms: 0,
+    };
+    let mut seen = Vec::new();
+    for _ in 0..8 {
+        let (at, b) = retry(&row, 10);
+        assert_eq!(at, 10 + b);
+        row.backoff = b;
+        seen.push(b);
+    }
+    assert_eq!(
+        seen,
+        [1_000, 2_000, 4_000, 8_000, 16_000, 32_000, 60_000, 60_000]
+    );
+    row.step = Step::Closed;
+    row.backoff = 0;
+    let mut seen = Vec::new();
+    for _ in 0..7 {
+        let b = retry(&row, 0).1;
+        row.backoff = b;
+        seen.push(b);
+    }
+    assert_eq!(seen, [250, 500, 1_000, 2_000, 4_000, 5_000, 5_000]);
 }

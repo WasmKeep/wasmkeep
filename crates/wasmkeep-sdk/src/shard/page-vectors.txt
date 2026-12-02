@@ -1,0 +1,19 @@
+# ADR 0049, section 5: what a target does with a page.
+# have|cursor|open|seq|after|decision
+# cursor and after: "-" is empty (the walk's start), "walked" the end of the
+# walk (pages of delta), otherwise hex. decision: skip, apply, refuse.
+0|-|0|1|-|apply
+0|-|0|2|-|refuse
+0|-|0|1|01aa|refuse
+3|0100000000000000106b31|0|4|0100000000000000106b31|apply
+3|0100000000000000106b31|0|4|0100000000000000106b32|refuse
+3|0100000000000000106b31|0|3|0100000000000000106b31|skip
+3|0100000000000000106b31|0|1|-|skip
+3|0100000000000000106b31|0|5|0100000000000000106b31|refuse
+7|walked|0|8|walked|apply
+7|walked|0|8|-|refuse
+7|walked|0|7|walked|skip
+# an opened range applies nothing more; a page already applied is skipped
+7|walked|1|8|walked|refuse
+7|walked|1|7|walked|skip
+7|walked|1|2|-|skip

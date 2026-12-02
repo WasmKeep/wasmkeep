@@ -1,0 +1,647 @@
+//! The keeper (ADR 0049, sections 1 and 5): it owns the directory's map, so
+//! it is the only actor that changes it, and it grants one change per map at
+//! a time. Every answer to `begin` is recorded by request id, refusals
+//! included, so a `begin` that runs late is answered as the first was.
+use super::change::{Ask, Kind};
+use super::node::{Db, Dir, Env, blob, corrupt, flush, i, int, sql, text, transaction};
+use super::*;
+use crate::Value;
+
+/// Grants kept for `status` and for repeated requests.
+const KEPT: u64 = 256;
+/// Changes `status` lists.
+const LISTED: u64 = 64;
+
+pub(crate) fn init(db: &mut dyn Db) -> Result<(), Error> {
+    for stmt in [
+        "CREATE TABLE IF NOT EXISTS wasmkeep_shard_keeper (id INTEGER PRIMARY KEY CHECK (id = 1), directory TEXT NOT NULL, next_shard INTEGER NOT NULL, next_op INTEGER NOT NULL, current BLOB, last_ended INTEGER NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS wasmkeep_shard_grants (request BLOB PRIMARY KEY, caller TEXT NOT NULL, args BLOB NOT NULL, status INTEGER NOT NULL, answer BLOB NOT NULL, op INTEGER, state TEXT NOT NULL, change BLOB, target TEXT, version INTEGER, begun INTEGER NOT NULL, ended INTEGER)",
+    ] {
+        db.exec(stmt, &[]).map_err(sql)?;
+    }
+    Ok(())
+}
+
+struct Keeper {
+    directory: String,
+    next_shard: u64,
+    next_op: u64,
+    current: Option<Vec<u8>>,
+    last_ended: u64,
+}
+fn load(db: &mut dyn Db) -> Result<Option<Keeper>, Error> {
+    let rows = db
+        .query(
+            "SELECT directory, next_shard, next_op, current, last_ended FROM wasmkeep_shard_keeper WHERE id = 1",
+            &[],
+        )
+        .map_err(sql)?;
+    let Some(r) = rows.first() else {
+        return Ok(None);
+    };
+    Ok(Some(Keeper {
+        directory: text(r.first()).ok_or_else(corrupt)?,
+        next_shard: int(r.get(1)).ok_or_else(corrupt)?,
+        next_op: int(r.get(2)).ok_or_else(corrupt)?,
+        current: blob(r.get(3)),
+        last_ended: int(r.get(4)).ok_or_else(corrupt)?,
+    }))
+}
+fn save(db: &mut dyn Db, k: &Keeper) -> Result<(), Error> {
+    db.exec(
+        "INSERT OR REPLACE INTO wasmkeep_shard_keeper (id, directory, next_shard, next_op, current, last_ended) VALUES (1, ?1, ?2, ?3, ?4, ?5)",
+        &[
+            Value::Text(k.directory.clone()),
+            i(k.next_shard),
+            i(k.next_op),
+            k.current.clone().map_or(Value::Null, Value::Blob),
+            i(k.last_ended),
+        ],
+    )
+    .map_err(sql)?;
+    Ok(())
+}
+struct Grant {
+    request: Vec<u8>,
+    caller: String,
+    args: Vec<u8>,
+    status: u16,
+    answer: Vec<u8>,
+    op: Option<u64>,
+    state: String,
+    change: Option<directory::Change>,
+    version: Option<u64>,
+}
+fn grant_where(db: &mut dyn Db, column: &str, key: Value) -> Result<Option<Grant>, Error> {
+    let rows = db
+        .query(
+            &format!("SELECT request, caller, args, status, answer, op, state, change, version FROM wasmkeep_shard_grants WHERE {column} = ?1"),
+            &[key],
+        )
+        .map_err(sql)?;
+    let Some(r) = rows.first() else {
+        return Ok(None);
+    };
+    Ok(Some(Grant {
+        request: blob(r.first()).ok_or_else(corrupt)?,
+        caller: text(r.get(1)).ok_or_else(corrupt)?,
+        args: blob(r.get(2)).ok_or_else(corrupt)?,
+        status: u16::try_from(int(r.get(3)).ok_or_else(corrupt)?).map_err(|_| corrupt())?,
+        answer: blob(r.get(4)).ok_or_else(corrupt)?,
+        op: int(r.get(5)),
+        state: text(r.get(6)).ok_or_else(corrupt)?,
+        change: blob(r.get(7)).map(|b| decode_change(&b)).transpose()?,
+        version: int(r.get(8)),
+    }))
+}
+fn encode_change(c: &directory::Change) -> Vec<u8> {
+    let mut w = Writer::default();
+    match c {
+        directory::Change::Split {
+            lo,
+            at,
+            target,
+            expect,
+            op,
+            ..
+        } => {
+            w.u64(0)
+                .u64(*lo)
+                .u64(*at)
+                .bytes(target.as_bytes())
+                .u64(*expect)
+                .bytes(op.as_bytes());
+        }
+        directory::Change::Merge {
+            lo,
+            keep,
+            expect,
+            op,
+        } => {
+            w.u64(1)
+                .u64(*lo)
+                .u64(u64::from(*keep == directory::Keep::Right))
+                .bytes(b"")
+                .u64(*expect)
+                .bytes(op.as_bytes());
+        }
+    }
+    w.finish()
+}
+fn decode_change(b: &[u8]) -> Result<directory::Change, Error> {
+    let mut r = Reader::new(b);
+    let n = |r: &mut Reader<'_>| r.u64().ok_or_else(corrupt);
+    let s = |r: &mut Reader<'_>| {
+        String::from_utf8(r.bytes().ok_or_else(corrupt)?.to_vec()).map_err(|_| corrupt())
+    };
+    let kind = n(&mut r)?;
+    let lo = n(&mut r)?;
+    let x = n(&mut r)?;
+    let target = s(&mut r)?;
+    let expect = n(&mut r)?;
+    let op = s(&mut r)?;
+    Ok(if kind == 0 {
+        directory::Change::Split {
+            lo,
+            at: x,
+            target,
+            meta: Vec::new(),
+            expect,
+            op,
+        }
+    } else {
+        directory::Change::Merge {
+            lo,
+            keep: if x == 1 {
+                directory::Keep::Right
+            } else {
+                directory::Keep::Left
+            },
+            expect,
+            op,
+        }
+    })
+}
+fn reply(status: u16, s: &str) -> (u16, Vec<u8>) {
+    (status, format!("{s}\n").into_bytes())
+}
+/// Answers once the bucket holds what the answer rests on.
+fn flushed(db: &mut dyn Db, answer: (u16, Vec<u8>)) -> Result<(u16, Vec<u8>), Error> {
+    if flush(db)? {
+        Ok(answer)
+    } else {
+        Ok(reply(503, "not durable: still uploading"))
+    }
+}
+
+pub(crate) fn serve<E: Env, D: Dir>(
+    env: &mut E,
+    dir: &mut D,
+    caller: &str,
+    op: &str,
+    body: &[u8],
+) -> Option<(u16, Vec<u8>)> {
+    let me = env.me();
+    let Ok(Role::Keeper { map }) = Role::parse(&me.name) else {
+        return None;
+    };
+    let names = Names::new(&me.class, &map);
+    // The caller as `class/name` in this tenant.
+    let local = caller
+        .strip_prefix(&format!("{}/", me.tenant))
+        .unwrap_or("")
+        .to_owned();
+    let result = match op {
+        "setup" => setup(env, dir, &names, body),
+        "begin" => begin(env, dir, &names, &local, body),
+        "commit" => commit(env, dir, &local, body),
+        "end" => end_grant(env, &local, body),
+        "status" => status(env),
+        _ => return None,
+    };
+    Some(match result {
+        Ok(r) => r,
+        Err(Error::Forbidden) => reply(403, "forbidden"),
+        Err(Error::Conflict) => reply(409, "conflict: the map belongs to another actor"),
+        Err(Error::Invalid(m)) => reply(400, &m),
+        Err(e) => reply(500, &e.to_string()),
+    })
+}
+/// Creates the map naming shard `0` (repeated, it changes nothing) and
+/// records the directory's class; answers the entry count.
+fn setup<E: Env, D: Dir>(
+    env: &mut E,
+    dir: &mut D,
+    names: &Names,
+    body: &[u8],
+) -> Result<(u16, Vec<u8>), Error> {
+    let mut r = Reader::new(body);
+    let n = r.u64().ok_or_else(invalid)?;
+    let directory_class =
+        String::from_utf8(r.bytes().ok_or_else(invalid)?.to_vec()).map_err(|_| invalid())?;
+    if !r.is_empty() {
+        return Err(invalid());
+    }
+    check_shape(n)?;
+    let names = names.clone().with_directory_class(&directory_class);
+    names.validate()?;
+    if let Some(k) = load(env)?
+        && k.directory != names.directory()
+    {
+        return Err(Error::Invalid(format!(
+            "the map is published in {}",
+            k.directory
+        )));
+    }
+    let map = match dir.create(&names.directory(), &names.shard(0)) {
+        Ok(map) => map,
+        Err(directory::Error::Conflict(_)) => return Err(Error::Conflict),
+        Err(e) => return Err(e.into()),
+    };
+    if load(env)?.is_none() {
+        save(
+            env,
+            &Keeper {
+                directory: names.directory(),
+                next_shard: 1,
+                next_op: 1,
+                current: None,
+                last_ended: 0,
+            },
+        )?;
+    }
+    let mut w = Writer::default();
+    w.u64(map.entries.len() as u64);
+    flushed(env, (200, w.finish()))
+}
+/// Checks an asked change against the published map: the caller must own
+/// the entry. Returns the directory's change (without `op`), the target and
+/// the shard number it uses up, or why it is refused.
+fn plan(
+    names: &Names,
+    map: &Map,
+    caller: &str,
+    ask: &Ask,
+    next_shard: u64,
+) -> Result<(directory::Change, String, u64), String> {
+    let idx = map
+        .entries
+        .iter()
+        .position(|e| e.lo == ask.lo && e.hi == ask.hi)
+        .ok_or("the map has no such entry")?;
+    match ask.kind {
+        Kind::Split { at } => {
+            if map.entries[idx].target != caller {
+                return Err("the entry is not the caller's".into());
+            }
+            if map.entries.len() >= directory::MAX_ENTRIES {
+                return Err("the map is full".into());
+            }
+            let highest = map
+                .entries
+                .iter()
+                .filter_map(|e| names.shard_number(&e.target))
+                .max()
+                .unwrap_or(0);
+            let n = next_shard.max(highest + 1);
+            let target = names.shard(n);
+            Ok((
+                directory::Change::Split {
+                    lo: ask.lo,
+                    at,
+                    target: target.clone(),
+                    meta: Vec::new(),
+                    expect: map.version,
+                    op: String::new(),
+                },
+                target,
+                n + 1,
+            ))
+        }
+        Kind::Merge { keep } => {
+            // The caller gives its whole entry to its neighbour on `keep`'s
+            // side; the directory's merge names the right entry's `lo`.
+            let (right, target) = match keep {
+                directory::Keep::Left if idx > 0 => (idx, &map.entries[idx - 1]),
+                directory::Keep::Right if idx + 1 < map.entries.len() => {
+                    (idx + 1, &map.entries[idx + 1])
+                }
+                _ => return Err("the entry has no neighbour on that side".into()),
+            };
+            if map.entries[idx].target != caller {
+                return Err("the entry is not the caller's".into());
+            }
+            if target.target == caller {
+                return Err("both entries are the caller's".into());
+            }
+            Ok((
+                directory::Change::Merge {
+                    lo: map.entries[right].lo,
+                    keep: match keep {
+                        directory::Keep::Left => directory::Keep::Left,
+                        directory::Keep::Right => directory::Keep::Right,
+                    },
+                    expect: map.version,
+                    op: String::new(),
+                },
+                target.target.clone(),
+                next_shard,
+            ))
+        }
+    }
+}
+/// P2 at the keeper. The same request from the same caller with the same
+/// arguments gets the recorded answer, whatever it was.
+fn begin<E: Env, D: Dir>(
+    env: &mut E,
+    dir: &mut D,
+    names: &Names,
+    caller: &str,
+    body: &[u8],
+) -> Result<(u16, Vec<u8>), Error> {
+    let mut r = Reader::new(body);
+    let request = r.bytes().ok_or_else(invalid)?.to_vec();
+    if request.len() != 16 {
+        return Err(invalid());
+    }
+    let args = r.rest().to_vec();
+    let ask = Ask::decode(&mut r)?;
+    if !r.is_empty() {
+        return Err(invalid());
+    }
+    if names.shard_number(caller).is_none() {
+        return Err(Error::Forbidden);
+    }
+    if let Some(g) = grant_where(env, "request", Value::Blob(request.clone()))? {
+        if g.caller == caller && g.args == args {
+            return flushed(env, (g.status, g.answer));
+        }
+        return Ok(reply(
+            409,
+            "conflict: that request was made with other arguments",
+        ));
+    }
+    let Some(mut k) = load(env)? else {
+        return Ok(reply(409, "refused: the map is not set up"));
+    };
+    let now = env.now_ms();
+    let record = |db: &mut dyn Db,
+                  k: &Keeper,
+                  status: u16,
+                  answer: &[u8],
+                  op: Option<u64>,
+                  state: &str,
+                  change: Option<&directory::Change>|
+     -> Result<(), Error> {
+        let target = match change {
+            Some(directory::Change::Split { target, .. }) => Value::Text(target.clone()),
+            _ => Value::Null,
+        };
+        db.exec(
+            "INSERT INTO wasmkeep_shard_grants (request, caller, args, status, answer, op, state, change, target, begun) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            &[
+                Value::Blob(request.clone()),
+                Value::Text(caller.into()),
+                Value::Blob(args.clone()),
+                i(u64::from(status)),
+                Value::Blob(answer.to_vec()),
+                op.map_or(Value::Null, i),
+                Value::Text(state.into()),
+                change.map_or(Value::Null, |c| Value::Blob(encode_change(c))),
+                target,
+                i(now),
+            ],
+        )
+        .map_err(sql)?;
+        db.exec(
+            "DELETE FROM wasmkeep_shard_grants WHERE request NOT IN (SELECT request FROM wasmkeep_shard_grants ORDER BY begun DESC, op DESC LIMIT ?1) AND request IS NOT ?2",
+            &[i(KEPT), k.current.clone().map_or(Value::Null, Value::Blob)],
+        )
+        .map_err(sql)?;
+        save(db, k)
+    };
+    if let Some(current) = &k.current {
+        let busy = grant_where(env, "request", Value::Blob(current.clone()))?
+            .and_then(|g| g.op)
+            .map_or("busy".to_owned(), |op| {
+                format!("busy: op {op} is in progress")
+            });
+        let answer = format!("{busy}\n").into_bytes();
+        transaction(env, false, |db| {
+            record(db, &k, 409, &answer, None, "refused", None)
+        })?;
+        return flushed(env, (409, answer));
+    }
+    let map = match dir.entries(&k.directory) {
+        Ok(map) => map,
+        Err(e) => return Ok(reply(503, &format!("the directory did not answer: {e}"))),
+    };
+    let (mut change, target, next_shard) = match plan(names, &map, caller, &ask, k.next_shard) {
+        Ok(p) => p,
+        Err(why) => {
+            let answer = format!("refused: {why}\n").into_bytes();
+            transaction(env, false, |db| {
+                record(db, &k, 409, &answer, None, "refused", None)
+            })?;
+            return flushed(env, (409, answer));
+        }
+    };
+    let op = k.next_op;
+    match &mut change {
+        directory::Change::Split { op: o, .. } | directory::Change::Merge { op: o, .. } => {
+            *o = op.to_string();
+        }
+    }
+    k.next_op += 1;
+    k.next_shard = next_shard;
+    k.current = Some(request.clone());
+    let mut w = Writer::default();
+    w.u64(op).bytes(target.as_bytes()).u64(map.version);
+    let answer = w.finish();
+    transaction(env, false, |db| {
+        record(db, &k, 200, &answer, Some(op), "granted", Some(&change))?;
+        db.exec(
+            "UPDATE wasmkeep_shard_grants SET target = ?1 WHERE request = ?2",
+            &[Value::Text(target.clone()), Value::Blob(request.clone())],
+        )
+        .map_err(sql)?;
+        Ok(())
+    })?;
+    flushed(env, (200, answer))
+}
+fn op_body(body: &[u8]) -> Result<u64, Error> {
+    let mut r = Reader::new(body);
+    let op = r.u64().ok_or_else(invalid)?;
+    if !r.is_empty() {
+        return Err(invalid());
+    }
+    Ok(op)
+}
+fn version_answer(v: u64) -> (u16, Vec<u8>) {
+    let mut w = Writer::default();
+    w.u64(v);
+    (200, w.finish())
+}
+/// P6 at the keeper: the directory's change with the recorded `expect` and
+/// `op`. A `409` from the directory means "not applied, and never at this
+/// `expect`": the grant is recorded as failed.
+fn commit<E: Env, D: Dir>(
+    env: &mut E,
+    dir: &mut D,
+    caller: &str,
+    body: &[u8],
+) -> Result<(u16, Vec<u8>), Error> {
+    let op = op_body(body)?;
+    let Some(g) = grant_where(env, "op", i(op))? else {
+        return Ok(reply(409, "stale: no such change"));
+    };
+    if g.caller != caller {
+        return Ok(reply(409, "stale: not the change's source"));
+    }
+    match g.state.as_str() {
+        "committed" => {
+            return flushed(env, version_answer(g.version.ok_or_else(corrupt)?));
+        }
+        "failed" => return flushed(env, reply(409, "failed")),
+        "granted" => {}
+        _ => return Ok(reply(409, "stale: the change has ended")),
+    }
+    let Some(k) = load(env)? else {
+        return Err(corrupt());
+    };
+    if k.current.as_deref() != Some(g.request.as_slice()) {
+        return Ok(reply(409, "stale: not the change in progress"));
+    }
+    let change = g.change.ok_or_else(corrupt)?;
+    let (state, version, answer) = match dir.change(&k.directory, &change) {
+        Ok(map) => ("committed", Some(map.version), version_answer(map.version)),
+        Err(directory::Error::Conflict(_)) => ("failed", None, reply(409, "failed")),
+        Err(e) => return Ok(reply(503, &format!("the directory did not answer: {e}"))),
+    };
+    env.exec(
+        "UPDATE wasmkeep_shard_grants SET state = ?1, version = ?2 WHERE request = ?3",
+        &[
+            Value::Text(state.into()),
+            version.map_or(Value::Null, i),
+            Value::Blob(g.request),
+        ],
+    )
+    .map_err(sql)?;
+    flushed(env, answer)
+}
+/// Releases the grant once committed, failed, or cancelled before any
+/// commit; the last ended `op` is answered `ok` again.
+fn end_grant<E: Env>(env: &mut E, caller: &str, body: &[u8]) -> Result<(u16, Vec<u8>), Error> {
+    let op = op_body(body)?;
+    let Some(mut k) = load(env)? else {
+        return Ok(reply(409, "stale: no such change"));
+    };
+    let g = grant_where(env, "op", i(op))?;
+    match g {
+        Some(g) if g.caller == caller && g.state == "ended" => flushed(env, reply(200, "ended")),
+        Some(g)
+            if g.caller == caller
+                && k.current.as_deref() == Some(g.request.as_slice())
+                && matches!(g.state.as_str(), "granted" | "committed" | "failed") =>
+        {
+            let now = env.now_ms();
+            k.current = None;
+            k.last_ended = k.last_ended.max(op);
+            transaction(env, false, |db| {
+                db.exec(
+                    "UPDATE wasmkeep_shard_grants SET state = 'ended', ended = ?1 WHERE request = ?2",
+                    &[i(now), Value::Blob(g.request.clone())],
+                )
+                .map_err(sql)?;
+                save(db, &k)
+            })?;
+            flushed(env, reply(200, "ended"))
+        }
+        _ if op == k.last_ended => flushed(env, reply(200, "ended")),
+        _ => Ok(reply(409, "stale: not the change in progress")),
+    }
+}
+/// A change as the keeper lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Granted {
+    pub op: u64,
+    pub source: String,
+    pub target: String,
+    /// `granted`, `committed`, `failed` or `ended`.
+    pub state: String,
+    pub begun: u64,
+    pub ended: Option<u64>,
+}
+/// The keeper's `status`: the change in progress and the last changes, with
+/// their begin and end times (to choose a restore point, section 9).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct KeeperStatus {
+    pub current: Option<Granted>,
+    pub last_ended: u64,
+    pub changes: Vec<Granted>,
+}
+fn put_granted(w: &mut Writer, g: &Granted) {
+    w.u64(g.op)
+        .bytes(g.source.as_bytes())
+        .bytes(g.target.as_bytes())
+        .bytes(g.state.as_bytes())
+        .u64(g.begun)
+        .u64(g.ended.map_or(0, |e| e + 1));
+}
+fn get_granted(r: &mut Reader<'_>) -> Result<Granted, Error> {
+    let s = |r: &mut Reader<'_>| {
+        String::from_utf8(r.bytes().ok_or_else(invalid)?.to_vec()).map_err(|_| invalid())
+    };
+    Ok(Granted {
+        op: r.u64().ok_or_else(invalid)?,
+        source: s(r)?,
+        target: s(r)?,
+        state: s(r)?,
+        begun: r.u64().ok_or_else(invalid)?,
+        ended: r.u64().ok_or_else(invalid)?.checked_sub(1),
+    })
+}
+impl KeeperStatus {
+    pub(crate) fn decode(body: &[u8]) -> Result<Self, Error> {
+        let mut r = Reader::new(body);
+        let current = match r.u64().ok_or_else(invalid)? {
+            0 => None,
+            _ => Some(get_granted(&mut r)?),
+        };
+        let last_ended = r.u64().ok_or_else(invalid)?;
+        let n = r.u64().ok_or_else(invalid)?;
+        let mut changes = Vec::new();
+        for _ in 0..n.min(LISTED) {
+            changes.push(get_granted(&mut r)?);
+        }
+        if !r.is_empty() {
+            return Err(invalid());
+        }
+        Ok(Self {
+            current,
+            last_ended,
+            changes,
+        })
+    }
+}
+fn status<E: Env>(env: &mut E) -> Result<(u16, Vec<u8>), Error> {
+    let k = load(env)?;
+    let rows = env
+        .query(
+            "SELECT op, caller, target, state, begun, ended, request FROM wasmkeep_shard_grants WHERE op IS NOT NULL ORDER BY op DESC LIMIT ?1",
+            &[i(LISTED)],
+        )
+        .map_err(sql)?;
+    let mut current = None;
+    let mut changes = Vec::new();
+    for r in &rows {
+        let g = Granted {
+            op: int(r.first()).ok_or_else(corrupt)?,
+            source: text(r.get(1)).unwrap_or_default(),
+            target: text(r.get(2)).unwrap_or_default(),
+            state: text(r.get(3)).unwrap_or_default(),
+            begun: int(r.get(4)).unwrap_or(0),
+            ended: int(r.get(5)),
+        };
+        if k.as_ref().and_then(|k| k.current.clone()) == blob(r.get(6)) {
+            current = Some(g.clone());
+        }
+        changes.push(g);
+    }
+    let mut w = Writer::default();
+    match &current {
+        None => {
+            w.u64(0);
+        }
+        Some(g) => {
+            w.u64(1);
+            put_granted(&mut w, g);
+        }
+    }
+    w.u64(k.map_or(0, |k| k.last_ended));
+    w.u64(changes.len() as u64);
+    for g in &changes {
+        put_granted(&mut w, g);
+    }
+    Ok((200, w.finish()))
+}
