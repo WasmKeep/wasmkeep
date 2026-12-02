@@ -32,8 +32,26 @@ impl Runtime {
         if config.epoch_tick.is_zero() {
             return Err(Error::InvalidConfig("epoch_tick must be non-zero"));
         }
+        if config.epoch_tick.checked_mul(2).is_none() {
+            return Err(Error::InvalidConfig("epoch_tick is too large"));
+        }
+        if config.max_instances == 0 {
+            return Err(Error::InvalidConfig("max_instances must be non-zero"));
+        }
+        if config.core_instances_per_instance == 0 {
+            return Err(Error::InvalidConfig(
+                "core_instances_per_instance must be non-zero",
+            ));
+        }
+        if config.max_memory_bytes == 0 {
+            return Err(Error::InvalidConfig("max_memory_bytes must be non-zero"));
+        }
         let instances = config.max_instances;
-        let core_instances = instances.saturating_mul(config.core_instances_per_instance);
+        let core_instances = instances
+            .checked_mul(config.core_instances_per_instance)
+            .ok_or(Error::InvalidConfig(
+                "total core instances exceeds u32::MAX",
+            ))?;
 
         let mut pool = PoolingAllocationConfig::default();
         // Every resident actor's store keeps an async stack for reuse, so
@@ -110,14 +128,14 @@ impl Runtime {
     /// running longer than the CPU budget traps with
     /// [`CpuBudgetExceeded`](crate::CpuBudgetExceeded).
     pub fn new_store<T: 'static>(&self, data: T) -> Store<T> {
-        self.store(data, Execution::Sync)
+        self.store(data, self.cpu_budget, Execution::Sync).0
     }
 
     /// Like [`new_store`](Self::new_store), for stores driven with
     /// `*_async` calls: a running guest also yields to the executor on every
     /// epoch tick.
     pub fn new_async_store<T: 'static>(&self, data: T) -> Store<T> {
-        self.store(data, Execution::Async)
+        self.store(data, self.cpu_budget, Execution::Async).0
     }
 
     /// Like [`new_async_store`](Self::new_async_store), with its own CPU
@@ -134,9 +152,7 @@ impl Runtime {
         data: T,
         budget: Duration,
     ) -> (Store<T>, CpuMeter) {
-        let mut store = self.fuel_store(data);
-        let meter = cpu::install(&mut store, budget, self.epoch_tick, Execution::Async);
-        (store, meter)
+        self.store(data, budget, Execution::Async)
     }
 
     /// The CPU budget stores get by default.
@@ -148,30 +164,23 @@ impl Runtime {
     /// across events (an actor's): call [`CpuMeter::reset_event`] at the start of
     /// each event so every event gets the full budget.
     pub fn new_metered_async_store<T: 'static>(&self, data: T) -> (Store<T>, CpuMeter) {
-        let mut store = self.fuel_store(data);
-        let meter = cpu::install(
-            &mut store,
-            self.cpu_budget,
-            self.epoch_tick,
-            Execution::Async,
-        );
-        (store, meter)
+        self.store(data, self.cpu_budget, Execution::Async)
     }
 
     // u64::MAX per event is effectively unlimited: even 10^12 units/second
     // would take over 200 days to exhaust. Existing CPU and wall budgets
     // stop runaway events; no fuel-driven yields or fuel limits are installed.
-    fn fuel_store<T: 'static>(&self, data: T) -> Store<T> {
+    fn store<T: 'static>(
+        &self,
+        data: T,
+        budget: Duration,
+        execution: Execution,
+    ) -> (Store<T>, CpuMeter) {
         let mut store = Store::new(&self.engine, data);
         if self.measure_fuel {
             let _ = store.set_fuel(u64::MAX); // Enabled by this runtime.
         }
-        store
-    }
-
-    fn store<T: 'static>(&self, data: T, execution: Execution) -> Store<T> {
-        let mut store = self.fuel_store(data);
-        let _meter = cpu::install(&mut store, self.cpu_budget, self.epoch_tick, execution);
-        store
+        let meter = cpu::install(&mut store, budget, self.epoch_tick, execution);
+        (store, meter)
     }
 }

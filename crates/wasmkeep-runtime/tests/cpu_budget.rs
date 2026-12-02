@@ -196,7 +196,7 @@ fn reset_gives_a_reused_store_its_full_budget_again() {
         meter.used()
     );
 
-    meter.reset();
+    meter.reset_event(&mut store);
     assert!(
         meter.used() < Duration::from_millis(5),
         "{:?}",

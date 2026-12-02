@@ -1,20 +1,29 @@
 use std::hash::Hasher;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime};
 
 use sha2::{Digest, Sha256};
 use wasmtime::component::Component;
 
 use crate::{Error, Runtime};
 
+const MAX_CACHE_BYTES: u64 = 1024 * 1024 * 1024;
+const MAX_CACHE_ENTRIES: usize = 1024;
+const STALE_TEMP_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+
 /// On-disk cache of pre-compiled components, keyed by content.
 ///
 /// The key is SHA-256 over the engine's compatibility hash (Wasmtime version,
 /// target, compiler settings) and the component bytes, so a Wasmtime upgrade
 /// or a config change never loads an incompatible artifact; it misses and
-/// recompiles. The directory must be private to the node: anything in it is
+/// recompiles. At open and after a miss, the oldest written artifacts are
+/// pruned to at most 1 GiB and 1024 entries. An artifact larger than the byte
+/// limit is used without caching. Unlocked temporary files older than a day
+/// are removed too. Pruning is best effort; loaded components stay usable.
+/// The directory must be private to the node: anything in it is
 /// loaded as native code. So, on Unix, an entry is loaded only while the
 /// directory and the file belong to this process's user and neither its
 /// group nor others can write to them, checked on the handles it is read
@@ -27,6 +36,8 @@ pub struct ComponentCache {
     dir: PathBuf,
     /// Whether the directory's refusal has been logged.
     warned: Arc<AtomicBool>,
+    /// Serializes publication and pruning across clones.
+    maintenance: Arc<Mutex<()>>,
 }
 
 impl ComponentCache {
@@ -44,9 +55,11 @@ impl ComponentCache {
             runtime,
             dir,
             warned: Arc::default(),
+            maintenance: Arc::default(),
         };
-        if let Err(why) = checked::open_dir(&cache.dir) {
-            cache.warn_dir(&why);
+        match checked::open_dir(&cache.dir) {
+            Ok(dir) => cache.prune(&dir),
+            Err(why) => cache.warn_dir(&why),
         }
         checked::warn_ancestors(&cache.dir);
         Ok(cache)
@@ -98,7 +111,7 @@ impl ComponentCache {
         };
         let name = self.name_for(wasm);
         let path = self.dir.join(&name);
-        match checked::read_entry(&dir, &path, &name) {
+        match checked::read_entry(&dir, &name) {
             checked::Entry::Bytes(bytes) => {
                 if let Ok(component) = self.deserialize(&bytes) {
                     return Ok(component);
@@ -111,9 +124,21 @@ impl ComponentCache {
             ),
         }
         let artifact = self.runtime.precompile(wasm)?;
-        write_atomically(&self.dir, &path, &artifact, &mut temp_names())?;
+        {
+            let _maintenance = self.maintenance.lock().unwrap_or_else(|p| p.into_inner());
+            if artifact.len() as u64 <= MAX_CACHE_BYTES {
+                write_atomically(&self.dir, &path, &artifact, &mut temp_names())?;
+            }
+            self.prune(&dir);
+        }
         // What was just compiled, not the file: nothing to check again.
         self.deserialize(&artifact)
+    }
+
+    fn prune(&self, dir: &checked::Dir) {
+        if let Err(error) = prune(dir, SystemTime::now(), MAX_CACHE_BYTES, MAX_CACHE_ENTRIES) {
+            tracing::warn!(dir = %self.dir.display(), %error, "component cache pruning failed");
+        }
     }
 
     /// A component from an artifact's bytes.
@@ -219,7 +244,7 @@ mod checked {
         Ok(Dir(fd))
     }
 
-    pub(super) fn read_entry(dir: &Dir, _path: &Path, name: &str) -> Entry {
+    pub(super) fn read_entry(dir: &Dir, name: &str) -> Entry {
         // Never through a symlink; never blocking on a fifo.
         let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
         let fd = match rustix::fs::openat(&dir.0, name, flags, Mode::empty()) {
@@ -248,6 +273,33 @@ mod checked {
             Ok(_) => Entry::Bytes(bytes),
             Err(e) => Entry::Refused(format!("cannot be read ({e})")),
         }
+    }
+
+    pub(super) fn names(dir: &Dir) -> std::io::Result<Vec<String>> {
+        let mut names = Vec::new();
+        for entry in rustix::fs::Dir::read_from(&dir.0)? {
+            let entry = entry?;
+            if let Ok(name) = entry.file_name().to_str() {
+                names.push(name.to_owned());
+            }
+        }
+        Ok(names)
+    }
+
+    pub(super) fn prunable_file(dir: &Dir, name: &str) -> std::io::Result<std::fs::File> {
+        let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
+        let fd = rustix::fs::openat(&dir.0, name, flags, Mode::empty())?;
+        let stat = rustix::fs::fstat(&fd)?;
+        if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
+            return Err(std::io::Error::other("not a regular file"));
+        }
+        private(&stat).map_err(std::io::Error::other)?;
+        Ok(std::fs::File::from(fd))
+    }
+
+    pub(super) fn remove(dir: &Dir, name: &str) -> std::io::Result<()> {
+        rustix::fs::unlinkat(&dir.0, name, rustix::fs::AtFlags::empty())?;
+        Ok(())
     }
 
     /// The commands that make `dir` usable.
@@ -290,7 +342,7 @@ mod checked {
 mod checked {
     use std::path::{Path, PathBuf};
 
-    pub(super) struct Dir(#[allow(dead_code)] PathBuf);
+    pub(super) struct Dir(PathBuf);
 
     pub(super) enum Entry {
         Missing,
@@ -322,8 +374,9 @@ mod checked {
         Ok(Dir(path.to_owned()))
     }
 
-    pub(super) fn read_entry(_: &Dir, path: &Path, _name: &str) -> Entry {
-        let meta = match std::fs::symlink_metadata(path) {
+    pub(super) fn read_entry(dir: &Dir, name: &str) -> Entry {
+        let path = dir.0.join(name);
+        let meta = match std::fs::symlink_metadata(&path) {
             Ok(meta) => meta,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Entry::Missing,
             Err(e) => return Entry::Refused(format!("cannot be checked ({e})")),
@@ -334,10 +387,33 @@ mod checked {
         if let Err(why) = writable_by_others(&meta) {
             return Entry::Refused(why);
         }
-        match std::fs::read(path) {
+        match std::fs::read(&path) {
             Ok(bytes) => Entry::Bytes(bytes),
             Err(e) => Entry::Refused(format!("cannot be read ({e})")),
         }
+    }
+
+    pub(super) fn names(dir: &Dir) -> std::io::Result<Vec<String>> {
+        std::fs::read_dir(&dir.0)?
+            .filter_map(|entry| match entry {
+                Ok(entry) => entry.file_name().into_string().ok().map(Ok),
+                Err(error) => Some(Err(error)),
+            })
+            .collect()
+    }
+
+    pub(super) fn prunable_file(dir: &Dir, name: &str) -> std::io::Result<std::fs::File> {
+        let path = dir.0.join(name);
+        let meta = std::fs::symlink_metadata(&path)?;
+        if !meta.is_file() {
+            return Err(std::io::Error::other("not a regular file"));
+        }
+        writable_by_others(&meta).map_err(std::io::Error::other)?;
+        std::fs::File::open(path)
+    }
+
+    pub(super) fn remove(dir: &Dir, name: &str) -> std::io::Result<()> {
+        std::fs::remove_file(dir.0.join(name))
     }
 
     pub(super) fn fix(dir: &Path) -> String {
@@ -347,10 +423,72 @@ mod checked {
     pub(super) fn warn_ancestors(_: &Path) {}
 }
 
+/// Only names produced by this cache are candidates; unrelated files and
+/// non-regular entries are left alone. Removal uses the checked directory.
+fn prune(
+    dir: &checked::Dir,
+    now: SystemTime,
+    max_bytes: u64,
+    max_entries: usize,
+) -> std::io::Result<()> {
+    fn hex(s: &str, len: usize) -> bool {
+        s.len() == len
+            && s.bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    }
+    let mut artifacts = Vec::new();
+    let mut total = 0_u64;
+    for name in checked::names(dir)? {
+        let temporary = name.strip_prefix(".tmp-").is_some_and(|s| hex(s, 16));
+        let artifact = name.strip_suffix(".cwasm").is_some_and(|s| hex(s, 64));
+        if !temporary && !artifact {
+            continue;
+        }
+        let Ok(file) = checked::prunable_file(dir, &name) else {
+            continue;
+        };
+        let meta = file.metadata()?;
+        let modified = meta.modified()?;
+        if temporary {
+            // Every writer holds this lock until rename. A killed writer
+            // releases it, so even an old but active write is left alone.
+            if now
+                .duration_since(modified)
+                .is_ok_and(|age| age >= STALE_TEMP_AGE)
+                && file.try_lock().is_ok()
+            {
+                remove_if_present(dir, &name)?;
+            }
+        } else {
+            total = total.saturating_add(meta.len());
+            artifacts.push((modified, name, meta.len()));
+        }
+    }
+    artifacts.sort_unstable();
+    let mut count = artifacts.len();
+    for (_, name, size) in artifacts {
+        if total <= max_bytes && count <= max_entries {
+            break;
+        }
+        remove_if_present(dir, &name)?;
+        total = total.saturating_sub(size);
+        count -= 1;
+    }
+    Ok(())
+}
+
+fn remove_if_present(dir: &checked::Dir, name: &str) -> std::io::Result<()> {
+    match checked::remove(dir, name) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
+}
+
 /// Writes to a temp file in `dir`, then renames over `path`, so concurrent
 /// readers never see a partial artifact. The file is the owner's alone
 /// (0600 on Unix). The temp name is the first of `names` not taken: a
-/// file another process left there is neither reused nor removed.
+/// file another process left there is never reused. Pruning removes old,
+/// unlocked temp files separately.
 fn write_atomically(
     dir: &Path,
     path: &Path,
@@ -373,7 +511,8 @@ fn write_atomically(
         };
         // From here the temp file is this call's own: removed on failure.
         let written = file
-            .write_all(bytes)
+            .lock()
+            .and_then(|()| file.write_all(bytes))
             .and_then(|()| file.sync_all())
             .and_then(|()| std::fs::rename(&tmp, path));
         if let Err(e) = written {
@@ -433,7 +572,7 @@ mod tests {
     /// A temp file another process left (a killed start, a container
     /// whose pid is always 1) neither fails the write nor is touched.
     #[test]
-    fn a_stale_temp_file_is_left_alone() {
+    fn writing_does_not_reuse_an_existing_temp_file() {
         let dir = tempfile::tempdir().unwrap();
         let stale = dir.path().join(".tmp-taken");
         std::fs::write(&stale, b"someone else's").unwrap();
@@ -443,6 +582,113 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), b"artefact");
         assert_eq!(std::fs::read(&stale).unwrap(), b"someone else's");
         assert!(!dir.path().join(".tmp-free").exists());
+    }
+
+    fn artifact(dir: &Path, id: u8, bytes: u64, modified: SystemTime) -> PathBuf {
+        let path = dir.join(format!("{id:064x}.cwasm"));
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len(bytes).unwrap();
+        file.set_modified(modified).unwrap();
+        path
+    }
+
+    #[test]
+    fn pruning_bounds_bytes_and_entries_oldest_first() {
+        for (max_bytes, max_entries) in [(10, 10), (100, 1)] {
+            let dir = tempfile::tempdir().unwrap();
+            let now = SystemTime::now();
+            let old = artifact(dir.path(), 1, 6, now - Duration::from_secs(2));
+            let middle = artifact(dir.path(), 2, 6, now - Duration::from_secs(1));
+            let newest = artifact(dir.path(), 3, 6, now);
+            let checked = checked::open_dir(dir.path()).unwrap();
+            prune(&checked, now, max_bytes, max_entries).unwrap();
+            assert!(!old.exists());
+            assert!(!middle.exists());
+            assert!(newest.exists());
+            // An oversized artifact cannot defeat the byte bound.
+            let huge = artifact(dir.path(), 4, max_bytes + 1, now);
+            prune(&checked, now, max_bytes, max_entries).unwrap();
+            assert!(!huge.exists());
+        }
+    }
+
+    #[test]
+    fn pruning_removes_only_stale_unlocked_temporary_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = SystemTime::now();
+        let old = now - STALE_TEMP_AGE;
+        let stale = dir.path().join(".tmp-0000000000000001");
+        let active = dir.path().join(".tmp-0000000000000002");
+        let recent = dir.path().join(".tmp-0000000000000003");
+        let future = dir.path().join(".tmp-0000000000000004");
+        let unrelated = dir.path().join(".tmp-someone-elses");
+        for (path, modified) in [
+            (&stale, old),
+            (&active, old),
+            (&recent, now),
+            (&future, now + STALE_TEMP_AGE),
+            (&unrelated, old),
+        ] {
+            let file = std::fs::File::create(path).unwrap();
+            file.set_modified(modified).unwrap();
+        }
+        let writer = std::fs::File::options().write(true).open(&active).unwrap();
+        writer.lock().unwrap();
+        let checked = checked::open_dir(dir.path()).unwrap();
+        prune(&checked, now, 0, 0).unwrap();
+        assert!(!stale.exists());
+        assert!(active.exists());
+        assert!(recent.exists());
+        assert!(future.exists());
+        assert!(unrelated.exists());
+        drop(writer);
+        prune(&checked, now, 0, 0).unwrap();
+        assert!(!active.exists());
+    }
+
+    #[test]
+    fn pruning_leaves_unrelated_files_and_directories_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let unrelated = dir.path().join("backup.cwasm");
+        std::fs::write(&unrelated, b"unrelated").unwrap();
+        let nested = dir.path().join(format!("{:064x}.cwasm", 1));
+        std::fs::create_dir(&nested).unwrap();
+        let inside = artifact(&nested, 2, 1, SystemTime::now());
+        let checked = checked::open_dir(dir.path()).unwrap();
+        prune(&checked, SystemTime::now(), 0, 0).unwrap();
+        assert!(unrelated.exists());
+        assert!(inside.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pruning_does_not_follow_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let target = artifact(outside.path(), 1, 1, SystemTime::now());
+        let link = dir.path().join(format!("{:064x}.cwasm", 1));
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let checked = checked::open_dir(dir.path()).unwrap();
+        prune(&checked, SystemTime::now(), 0, 0).unwrap();
+        assert!(target.exists());
+        assert!(std::fs::symlink_metadata(link).unwrap().is_symlink());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn pruning_uses_the_checked_directory_after_a_path_is_replaced() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("cache");
+        create_private_dir(&path).unwrap();
+        let old = artifact(&path, 1, 1, SystemTime::now());
+        let checked = checked::open_dir(&path).unwrap();
+        let moved = root.path().join("moved");
+        std::fs::rename(&path, &moved).unwrap();
+        create_private_dir(&path).unwrap();
+        let replacement = artifact(&path, 1, 1, SystemTime::now());
+        prune(&checked, SystemTime::now(), 0, 0).unwrap();
+        assert!(!moved.join(old.file_name().unwrap()).exists());
+        assert!(replacement.exists());
     }
 
     #[test]

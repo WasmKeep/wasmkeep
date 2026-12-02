@@ -293,7 +293,8 @@ impl<S: Send + 'static> Mailboxes<S> {
 
     /// Installs a synchronous job observer once, before submitting work.
     /// Covers all submission APIs, including resident-only maintenance jobs.
-    /// Failed state creation reports Finished with no state. Observers must not panic.
+    /// Failed state creation reports Finished with no state. An observer panic
+    /// discards the state; subsequent queued jobs can create it again.
     /// Adds no allocation per job; disabled mailboxes read no timing clock.
     pub fn observe_jobs(
         &self,
@@ -640,7 +641,13 @@ impl<S: Send + 'static> Mailboxes<S> {
         let own = entry.clone();
         // Reserved before the task runs, so admission and `drained` cannot
         // miss an actor whose factory has not started yet.
-        tokio::spawn(run_actor(inner, address, own, rx, residency));
+        let registration = Registration {
+            inner,
+            address,
+            tx: own.tx.clone(),
+            residency,
+        };
+        tokio::spawn(run_actor(registration, own, rx));
         entry
     }
 }
@@ -874,31 +881,55 @@ fn lock<S>(inner: &Inner<S>) -> std::sync::MutexGuard<'_, Registry<S>> {
     inner.actors.lock().unwrap_or_else(|p| p.into_inner())
 }
 
-async fn run_actor<S: Send + 'static>(
+/// Removes only this task's registration, including when its future unwinds.
+struct Registration<S> {
     inner: Arc<Inner<S>>,
     address: ActorAddress,
+    tx: mpsc::Sender<Job<S>>,
+    // Released after Drop removes the registration, including before the first poll.
+    residency: Residency,
+}
+
+impl<S> Registration<S> {
+    fn remove(&self, actors: &mut Registry<S>) {
+        if actors
+            .get(&self.address)
+            .is_some_and(|e| e.tx.same_channel(&self.tx))
+        {
+            actors.remove(&self.address);
+        }
+    }
+}
+
+impl<S> Drop for Registration<S> {
+    fn drop(&mut self) {
+        self.remove(&mut lock(&self.inner));
+    }
+}
+
+async fn run_actor<S: Send + 'static>(
+    registration: Registration<S>,
     own: Entry<S>,
     mut rx: mpsc::Receiver<Job<S>>,
-    residency: Residency,
 ) {
-    // Bound first, so dropped last: after `state`, also on a panic.
-    let task_residency = residency;
+    // Locals (including state) drop before registration and its residency.
+    let inner = &registration.inner;
+    let address = &registration.address;
+    let task_residency = &registration.residency;
     let mut state: Option<S> = None;
     let mut closed = inner.closed.subscribe();
     'events: loop {
         let next = tokio::select! {
             // Queued events first: closing finishes them.
             biased;
-            job = rx.recv() => Ok(job),
+            Some(job) = rx.recv() => Ok(job),
             _ = tokio::time::sleep(inner.config.idle_timeout) => Err(false),
             _ = closed.wait_for(|c| *c) => Err(false),
             // Asked to make room: hibernate as if idle for long enough.
             () = own.activity.evict.notified() => Err(true),
         };
         let job = match next {
-            Ok(Some(job)) => job,
-            // Every sender is gone: nothing can reach this actor any more.
-            Ok(None) => return,
+            Ok(job) => job,
             Err(evicted) => 'drop: {
                 // The step before the drop (ADR 0034, section 6), with the
                 // actor still registered: an event that arrives during it
@@ -908,7 +939,7 @@ async fn run_actor<S: Send + 'static>(
                 let mut running = None;
                 let stepped = match (state.as_mut(), inner.step.as_deref()) {
                     (Some(s), Some(step)) => {
-                        let mut cause = drop_cause(&inner, evicted);
+                        let mut cause = drop_cause(inner, evicted);
                         running = Some(Stepping::new(&inner.stepping));
                         loop {
                             let stopping = matches!(cause, DropCause::Stop { .. });
@@ -916,24 +947,24 @@ async fn run_actor<S: Send + 'static>(
                             // Built inside the guard, so a panic while the
                             // step is called is contained too.
                             let stepping =
-                                CatchUnwind(Box::pin(async move { step(s, cause).await }));
+                                CatchUnwind(std::pin::pin!(async move { step(s, cause).await }));
                             tokio::select! {
                                 biased;
-                                job = rx.recv() => break Stepped::Job(job),
+                                Some(job) = rx.recv() => break Stepped::Job(job),
                                 outcome = stepping => match outcome {
                                     // Kept by a hibernation's step as a stop
                                     // began: the stop's step runs instead.
                                     Ok(StepOutcome::Keep)
                                         if !stopping && *inner.closed.borrow() =>
                                     {
-                                        cause = drop_cause(&inner, evicted);
+                                        cause = drop_cause(inner, evicted);
                                     }
                                     outcome => break Stepped::Done(outcome),
                                 },
                                 // A stop during a hibernation's step: the
                                 // step starts over with the stop's deadline.
                                 _ = closed.wait_for(|c| *c), if !stopping => {
-                                    cause = drop_cause(&inner, evicted);
+                                    cause = drop_cause(inner, evicted);
                                 }
                             }
                         }
@@ -941,7 +972,7 @@ async fn run_actor<S: Send + 'static>(
                     _ => Stepped::Done(Ok(StepOutcome::Ready)),
                 };
                 match stepped {
-                    Stepped::Job(Some(job)) => {
+                    Stepped::Job(job) => {
                         // As when a job races the drop below: an eviction
                         // stays pending until the queue is drained.
                         if evicted {
@@ -949,7 +980,6 @@ async fn run_actor<S: Send + 'static>(
                         }
                         break 'drop job;
                     }
-                    Stepped::Job(None) => return,
                     // Contained like a panicking event: the state goes.
                     Stepped::Done(Err(())) => state = None,
                     Stepped::Done(Ok(StepOutcome::Keep)) if !*inner.closed.borrow() => {
@@ -989,16 +1019,9 @@ async fn run_actor<S: Send + 'static>(
                 });
                 // Deregister under the lock that `enqueue` sends under, and
                 // only if nothing was queued meanwhile; otherwise keep going.
-                let mut actors = lock(&inner);
+                let mut actors = lock(inner);
                 if rx.is_empty() {
-                    // (`last` was set to busy by the eviction and is
-                    // refreshed below.)
-                    if actors
-                        .get(&address)
-                        .is_some_and(|e| e.tx.same_channel(&own.tx))
-                    {
-                        actors.remove(&address);
-                    }
+                    registration.remove(&mut actors);
                     drop(actors);
                     drop(running);
                     return;
@@ -1024,100 +1047,99 @@ async fn run_actor<S: Send + 'static>(
             .last
             .store(u64::MAX, std::sync::atomic::Ordering::Relaxed);
 
-        let observer = inner.observer.get();
-        let started = observer.map(|_| std::time::Instant::now());
-        let initializing = state.is_none();
-        if state.is_none() {
-            // A panicking event may have left work holding the old state's
-            // resources. Never build a second state under that same slot:
-            // wait for them a while (`release_wait`), then refuse.
-            if !task_residency.is_exclusive() {
-                let deadline = tokio::time::Instant::now() + inner.config.release_wait;
-                // A clone's release is not signalled (only the last one's):
-                // checked every few milliseconds, on this rare path only.
-                while !task_residency.is_exclusive() && tokio::time::Instant::now() < deadline {
-                    tokio::time::sleep_until(
-                        deadline.min(tokio::time::Instant::now() + Duration::from_millis(5)),
-                    )
-                    .await;
+        // Factory invocation, polling and timing observers are host code too.
+        // Contain their panics without losing events already in the queue.
+        let outcome = CatchUnwind(std::pin::pin!(async {
+            let observer = inner.observer.get();
+            let started = observer.map(|_| std::time::Instant::now());
+            let initializing = state.is_none();
+            if state.is_none() {
+                // A panicking event may have left work holding the old state's
+                // resources. Never build a second state under that same slot:
+                // wait for them a while (`release_wait`), then refuse.
+                if !task_residency.is_exclusive() {
+                    let deadline = tokio::time::Instant::now() + inner.config.release_wait;
+                    // A clone's release is not signalled (only the last one's):
+                    // checked every few milliseconds, on this rare path only.
+                    while !task_residency.is_exclusive() && tokio::time::Instant::now() < deadline {
+                        tokio::time::sleep_until(
+                            deadline.min(tokio::time::Instant::now() + Duration::from_millis(5)),
+                        )
+                        .await;
+                    }
                 }
-            }
-            if !task_residency.is_exclusive() {
-                job(Err(MailboxError::Capacity(address.clone()))).await;
-                if let (Some(observer), Some(started)) = (observer, started) {
-                    observer(
-                        &address,
-                        None,
-                        JobTiming::Finished {
-                            elapsed: started.elapsed(),
-                        },
-                    );
-                }
-                own.activity
-                    .last
-                    .store(clock_ms(), std::sync::atomic::Ordering::Relaxed);
-                inner.capacity_changed.notify_waiters();
-                continue;
-            }
-            match (inner.factory)(address.clone(), task_residency.clone()).await {
-                Ok(s) => state = Some(s),
-                Err(source) => {
-                    // This event fails with the cause; the next one retries.
-                    job(Err(MailboxError::Init {
-                        address: address.clone(),
-                        source,
-                    }))
-                    .await;
+                if !task_residency.is_exclusive() {
+                    job(Err(MailboxError::Capacity(address.clone()))).await;
                     if let (Some(observer), Some(started)) = (observer, started) {
                         observer(
-                            &address,
+                            address,
                             None,
                             JobTiming::Finished {
                                 elapsed: started.elapsed(),
                             },
                         );
                     }
-                    // A failed factory is idle too: another name may need
-                    // to evict it rather than wait for the idle timeout.
-                    own.activity
-                        .last
-                        .store(clock_ms(), std::sync::atomic::Ordering::Relaxed);
-                    inner.capacity_changed.notify_waiters();
-                    continue;
+                    return false;
+                }
+                match (inner.factory)(address.clone(), task_residency.clone()).await {
+                    Ok(s) => state = Some(s),
+                    Err(source) => {
+                        // This event fails with the cause; the next one retries.
+                        job(Err(MailboxError::Init {
+                            address: address.clone(),
+                            source,
+                        }))
+                        .await;
+                        if let (Some(observer), Some(started)) = (observer, started) {
+                            observer(
+                                address,
+                                None,
+                                JobTiming::Finished {
+                                    elapsed: started.elapsed(),
+                                },
+                            );
+                        }
+                        return false;
+                    }
                 }
             }
-        }
-        if let Some(s) = state.as_mut() {
-            // A panic in one event must not take the queue down with it:
-            // events already queued behind it would be lost. Contain it, drop
-            // the possibly inconsistent state, and keep serving. The caller
-            // of the panicking event sees `Gone` (its reply was dropped).
-            if let (Some(observer), Some(started)) = (observer, started) {
-                observer(
-                    &address,
-                    Some(s),
-                    JobTiming::Started {
-                        initialization: if initializing {
-                            started.elapsed()
-                        } else {
-                            Duration::ZERO
+            if let Some(s) = state.as_mut() {
+                // A panic in one event must not take the queue down with it:
+                // events already queued behind it would be lost. Contain it, drop
+                // the possibly inconsistent state, and keep serving. The caller
+                // of the panicking event sees `Gone` (its reply was dropped).
+                if let (Some(observer), Some(started)) = (observer, started) {
+                    observer(
+                        address,
+                        Some(s),
+                        JobTiming::Started {
+                            initialization: if initializing {
+                                started.elapsed()
+                            } else {
+                                Duration::ZERO
+                            },
                         },
-                    },
-                );
+                    );
+                }
+                let panicked = CatchUnwind(std::pin::pin!(async { job(Ok(s)).await }))
+                    .await
+                    .is_err();
+                if let (Some(observer), Some(started)) = (observer, started) {
+                    observer(
+                        address,
+                        Some(s),
+                        JobTiming::Finished {
+                            elapsed: started.elapsed(),
+                        },
+                    );
+                }
+                return panicked;
             }
-            let panicked = CatchUnwind(job(Ok(s))).await.is_err();
-            if let (Some(observer), Some(started)) = (observer, started) {
-                observer(
-                    &address,
-                    Some(s),
-                    JobTiming::Finished {
-                        elapsed: started.elapsed(),
-                    },
-                );
-            }
-            if panicked {
-                state = None;
-            }
+            false
+        }))
+        .await;
+        if !matches!(outcome, Ok(false)) {
+            drop(state.take());
         }
         own.activity
             .last
@@ -1128,8 +1150,8 @@ async fn run_actor<S: Send + 'static>(
 
 /// How the step before a drop ended.
 enum Stepped<S> {
-    /// An event arrived first (or every sender is gone).
-    Job(Option<Job<S>>),
+    /// An event arrived first. The task itself keeps a sender alive.
+    Job(Job<S>),
     /// The step's answer, or `Err` if it panicked.
     Done(Result<StepOutcome, ()>),
 }
@@ -1167,18 +1189,18 @@ impl Drop for Stepping<'_> {
     }
 }
 
-/// Runs a boxed future, turning a panic during any poll into `Err(())`.
-struct CatchUnwind<'a, T>(BoxFuture<'a, T>);
+/// Runs a pinned future, turning a panic during any poll into `Err(())`.
+struct CatchUnwind<F>(F);
 
-impl<T> Future for CatchUnwind<'_, T> {
-    type Output = Result<T, ()>;
+impl<F: Future + Unpin> Future for CatchUnwind<F> {
+    type Output = Result<F::Output, ()>;
 
     fn poll(
         self: Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Self::Output> {
         let fut = &mut self.get_mut().0;
-        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| fut.as_mut().poll(cx))) {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Pin::new(fut).poll(cx))) {
             Ok(poll) => poll.map(Ok),
             Err(_panic) => std::task::Poll::Ready(Err(())),
         }

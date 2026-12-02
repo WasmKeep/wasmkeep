@@ -33,23 +33,14 @@ impl ActorAddress {
         name: impl Into<String>,
     ) -> Result<Self, AddressError> {
         let (tenant, class, name) = (tenant.into(), class.into(), name.into());
-        validate_ident(&tenant, "tenant")?;
-        validate_ident(&class, "class")?;
+        validate_ident(&tenant, "tenant must match [a-z][a-z0-9-]{0,63}")?;
+        validate_ident(&class, "class must match [a-z][a-z0-9-]{0,63}")?;
         validate_name(&name)?;
         Ok(Self {
             tenant,
             class,
             name,
         })
-    }
-
-    /// Parses `tenant/class/name`.
-    pub fn parse(s: &str) -> Result<Self, AddressError> {
-        let mut parts = s.splitn(3, '/');
-        match (parts.next(), parts.next(), parts.next()) {
-            (Some(t), Some(c), Some(n)) => Self::new(t, c, n),
-            _ => Err(AddressError("expected tenant/class/name")),
-        }
     }
 
     /// The tenant.
@@ -84,14 +75,11 @@ pub fn is_identifier(s: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
 }
 
-fn validate_ident(s: &str, what: &'static str) -> Result<(), AddressError> {
+fn validate_ident(s: &str, message: &'static str) -> Result<(), AddressError> {
     if is_identifier(s) {
         Ok(())
     } else {
-        Err(AddressError(match what {
-            "tenant" => "tenant must match [a-z][a-z0-9-]{0,63}",
-            _ => "class must match [a-z][a-z0-9-]{0,63}",
-        }))
+        Err(AddressError(message))
     }
 }
 
@@ -115,8 +103,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_and_displays() {
-        let a = ActorAddress::parse("acme/chat/room-1").unwrap();
+    fn builds_and_displays() {
+        let a = ActorAddress::new("acme", "chat", "room-1").unwrap();
         assert_eq!(
             (a.tenant(), a.class(), a.name()),
             ("acme", "chat", "room-1")
@@ -147,12 +135,5 @@ mod tests {
             assert!(ActorAddress::new("t", bad, "n").is_err(), "{bad:?}");
         }
         assert!(ActorAddress::new("acme-2", "chat-room", "n").is_ok());
-    }
-
-    #[test]
-    fn parse_requires_three_parts() {
-        assert!(ActorAddress::parse("acme/chat").is_err());
-        // The name may not contain '/', so a fourth segment is rejected.
-        assert!(ActorAddress::parse("acme/chat/a/b").is_err());
     }
 }

@@ -116,7 +116,10 @@ impl Meter {
     }
 
     fn reset(&mut self) {
-        *self = Self::new(self.cap / 2);
+        self.used = Duration::ZERO;
+        self.running = None;
+        self.precise_next = false;
+        self.precise_rest = false;
     }
 
     fn enter_guest(&mut self, wall: Instant, cpu: impl FnOnce() -> Duration) {
@@ -175,14 +178,9 @@ pub struct CpuMeter {
 }
 
 impl CpuMeter {
-    /// Starts a new event: the full budget is available again.
-    pub fn reset(&self) {
-        self.meter.lock().unwrap_or_else(|p| p.into_inner()).reset();
-    }
-
     /// Starts a new event, resetting CPU accounting and the optional fuel meter.
     pub fn reset_event<T>(&self, store: &mut Store<T>) {
-        self.reset();
+        self.meter.lock().unwrap_or_else(|p| p.into_inner()).reset();
         if self.fuel_enabled {
             // Enabled on this store: setting fuel cannot fail.
             let _ = store.set_fuel(u64::MAX);
@@ -440,6 +438,14 @@ mod tests {
             }
         }
         assert_eq!(m.used, burned);
+    }
+
+    #[test]
+    fn reset_preserves_thresholds_even_when_the_cap_saturated() {
+        let mut meter = Meter::new(Duration::MAX);
+        let (cap, long) = (meter.cap, meter.long);
+        meter.reset();
+        assert_eq!((meter.cap, meter.long), (cap, long));
     }
 
     #[test]
