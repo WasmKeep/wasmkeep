@@ -24,6 +24,8 @@ class Runner(unittest.TestCase):
             self.write('scripts/' + name, '#!/bin/sh\necho "' + name + '" >> "$CALLS"\n', executable=True)
         for name in ('test_check_benchmark_paths.py', 'test_check_runner.py'):
             self.write('scripts/' + name, '')
+        # A workflow for actionlint, when it is installed: --full lints them.
+        self.write('.github/workflows/ci.yml', 'name: CI\non: push\njobs:\n  a:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n')
         self.write('Cargo.toml', '[workspace.package]\nversion = "1.2.3"\nrust-version = "1.97"\n')
         self.write('crates/wasmkeep-server/Cargo.toml', '[package]\nname = "wasmkeep-server"\n')
         self.write('sim/Cargo.toml', '[package]\nname = "wasmkeep-sim"\n')
