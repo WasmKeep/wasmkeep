@@ -763,3 +763,6 @@ pub fn widest_cut(map: &Map) -> Option<(u64, u64)> {
 #[path = "shard/tests.rs"]
 mod tests;
 
+#[cfg(test)]
+#[path = "shard/model.rs"]
+mod model;
