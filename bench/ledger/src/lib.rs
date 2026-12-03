@@ -1,8 +1,14 @@
-//! A ledger actor, for `bench/compare --cluster` only. Each actor name is
-//! its own ledger:
+//! A ledger actor, for the benchmarks only. Each actor name is its own
+//! ledger:
 //!
 //! - `POST ?t=<integer>` records the token and answers `ok`
 //! - `GET` returns every recorded token, one per line, in insertion order
+//! - `POST ACTOR/op?id=<operation id>` records the operation with the actor's
+//!   next sequence number in one durable write and answers the number; an
+//!   id already recorded answers its number and records nothing, so a
+//!   client may send it again
+//! - `GET ACTOR/export` returns every `seq id` pair, one per line, in sequence
+//!   order (`bench/ledger_check.py` reads it)
 //!
 //! A counter cannot show every lost write: its increments are
 //! interchangeable, so a write that applied without being acknowledged hides
@@ -21,13 +27,27 @@ impl Actor for Ledger {
             &[],
         )
         .map_err(|e| e.to_string())?;
+        storage::exec(
+            "CREATE TABLE IF NOT EXISTS ops (\
+             seq INTEGER NOT NULL UNIQUE, id TEXT NOT NULL UNIQUE)",
+            &[],
+        )
+        .map_err(|e| e.to_string())?;
         Ok(())
     }
 }
 
 impl http::Guest for Ledger {
     fn handle(request: IncomingRequest, out: ResponseOutparam) {
+        let target = request.path_with_query().unwrap_or_default();
+        let path = target
+            .split('?')
+            .next()
+            .unwrap_or_default()
+            .trim_end_matches('/');
         match request.method() {
+            Method::Get if last_segment(path) == "export" => export(out),
+            Method::Post if last_segment(path) == "op" => operation(&target, out),
             Method::Get => match storage::query("SELECT token FROM ledger ORDER BY rowid", &[]) {
                 Ok(rows) => {
                     let mut body = String::new();
@@ -55,6 +75,85 @@ impl http::Guest for Ledger {
             _ => http::respond(out, 405, "text/plain", b"use GET or POST\n"),
         }
     }
+}
+
+/// `GET ACTOR/export`: every `seq id` pair in sequence order.
+fn export(out: ResponseOutparam) {
+    match storage::query("SELECT seq, id FROM ops ORDER BY seq", &[]) {
+        Ok(rows) => {
+            let mut body = String::new();
+            for row in 0..rows.len() {
+                let seq = rows.get(row, "seq").and_then(|v| v.as_i64());
+                let id = rows.get(row, "id").and_then(|v| v.as_str());
+                if let (Some(seq), Some(id)) = (seq, id) {
+                    body.push_str(&format!("{seq} {id}\n"));
+                }
+            }
+            http::respond(out, 200, "text/plain", body.as_bytes());
+        }
+        Err(e) => http::respond(out, 500, "text/plain", format!("{e}\n").as_bytes()),
+    }
+}
+
+/// `POST ACTOR/op?id=<id>`: records the operation, answers its sequence number.
+fn operation(target: &str, out: ResponseOutparam) {
+    let Some(id) = query_param(target, "id").filter(|id| valid_id(id)) else {
+        http::respond(
+            out,
+            400,
+            "text/plain",
+            b"POST op?id=<1-128 of A-Za-z0-9._-:>\n",
+        );
+        return;
+    };
+    match record_operation(id) {
+        Ok(seq) => http::respond(out, 200, "text/plain", format!("{seq}\n").as_bytes()),
+        Err(e) => http::respond(out, 500, "text/plain", format!("{e}\n").as_bytes()),
+    }
+}
+
+/// Inserts `(next seq, id)` in one statement, durably. The next number is
+/// computed inside the statement, from the table as it stands. An id that is
+/// already there conflicts, and the update touches its row without changing
+/// it: the call still waits for durability, so an answer for an id whose
+/// first write was committed but not yet durable is not given early. A
+/// conflict takes no number, so the numbers have no hole.
+fn record_operation(id: &str) -> Result<i64, storage::SqlError> {
+    storage::exec_durable(
+        "INSERT INTO ops (seq, id) \
+         SELECT COALESCE(MAX(seq), 0) + 1, ?1 FROM ops WHERE true \
+         ON CONFLICT (id) DO UPDATE SET seq = seq",
+        &params![id],
+    )?;
+    let rows = storage::query("SELECT seq FROM ops WHERE id = ?1", &params![id])?;
+    rows.get(0, "seq")
+        .and_then(|v| v.as_i64())
+        .ok_or_else(|| storage::SqlError {
+            kind: wasmkeep_sdk::SqlErrorKind::Internal,
+            message: "operation not found after its write".into(),
+        })
+}
+
+/// The last segment of a path.
+fn last_segment(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or_default()
+}
+
+/// The value of query parameter `name`.
+fn query_param<'a>(path_with_query: &'a str, name: &str) -> Option<&'a str> {
+    let (_, query) = path_with_query.split_once('?')?;
+    query.split('&').find_map(|pair| {
+        let (key, value) = pair.split_once('=')?;
+        (key == name).then_some(value)
+    })
+}
+
+/// Ids are plain tokens, so they need no decoding and no escaping.
+fn valid_id(id: &str) -> bool {
+    (1..=128).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':'))
 }
 
 /// The `t` query parameter, if it is an integer.
