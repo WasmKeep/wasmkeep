@@ -760,7 +760,8 @@ until the word is back: drain such a node before withholding it.
 **What a `0.11` node sees.** Nothing new. Before the finalize no tenure
 names a witness (the gate needs the floor at `0.12`), and no deploy of
 manifest 9 is accepted while one is live; after it, the floor stops a
-`0.11` binary before it reads a record or a manifest.
+`0.11` binary before it serves: on the floor, or on manifest 9, which
+it cannot read, once that is current.
 
 **Tested.** `madsim_two_versions` deploys the class in its schedule,
 refused or accepted through the real rule, and sometimes back to strict,
@@ -770,7 +771,9 @@ the rule is a mutation it catches. A cluster test over TLS deploys a
 accepted after the finalize, followed by the three nodes, and the owner
 killed under writes loses none. `scripts/mixed-version.sh` checks the
 refusals beside a `0.11` node and before the finalize, the deploy after
-it, and the returning `0.11` node stopping on the floor.
+it, and the returning `0.11` node, which stops on the floor after the
+finalize and on manifest 9 once it is current (it reads the current
+manifest first), serving nothing either way.
 
 ## Not settled
 
