@@ -196,6 +196,7 @@ async fn socket_registration_restore_gate_is_not_capacity() {
             "/".into(),
             crate::websocket::Opener::Front,
             None,
+            None,
         )
         .await;
     let error = match result {

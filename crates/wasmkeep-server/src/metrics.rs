@@ -632,7 +632,8 @@ pub(crate) struct Metrics {
     pub(crate) websocket_owner_closes: Family<AtomicU64>,
     /// Messages an actor's `send` was refused with backpressure because
     /// a queued-byte ceiling was reached, by `scope` (`socket`, `app`,
-    /// `process`, `channel`: a channel socket's allowance).
+    /// `process`, `channel`: a channel socket's allowance, `client`: one
+    /// client address's share of its app's).
     pub(crate) socket_queue_refused: Family<AtomicU64>,
     /// Channel sockets open now (ADR 0050), a gauge.
     pub(crate) channel_sockets: AtomicU64,
@@ -815,8 +816,8 @@ pub(crate) const CHANNEL_SUBSCRIBE_OUTCOMES: [&str; 8] = [
     "cancelled",
 ];
 /// `reason` of `wasmkeep_channel_closes_total`.
-pub(crate) const CHANNEL_CLOSE_REASONS: [&str; 7] = [
-    "client", "actor", "moved", "stalled", "credit", "slow", "socket",
+pub(crate) const CHANNEL_CLOSE_REASONS: [&str; 8] = [
+    "client", "actor", "moved", "stalled", "credit", "slow", "budget", "socket",
 ];
 /// `reason` of `wasmkeep_channel_socket_closes_total`.
 pub(crate) const CHANNEL_SOCKET_CLOSE_REASONS: [&str; 5] =
@@ -882,7 +883,7 @@ impl Drop for ChannelGauge {
 }
 
 /// `scope` of `wasmkeep_socket_queue_refused_total`.
-pub(crate) const QUEUE_SCOPES: [&str; 4] = ["socket", "app", "process", "channel"];
+pub(crate) const QUEUE_SCOPES: [&str; 5] = ["socket", "client", "app", "process", "channel"];
 
 /// Counts one message refused by a queued-byte ceiling
 /// ([`Metrics::socket_queue_refused`]).
@@ -893,6 +894,7 @@ pub(crate) fn socket_queue_refused(over: crate::socket_limits::Over) {
         Over::App => "app",
         Over::Process => "process",
         Over::Channel => "channel",
+        Over::Client => "client",
     };
     inc(&METRICS.socket_queue_refused.get(&[("scope", scope)]));
 }

@@ -72,6 +72,11 @@ impl ByteBudget {
     pub fn in_use(&self) -> usize {
         self.used.load(Ordering::Acquire)
     }
+    /// Charges `n` bytes whatever the ceiling: an empty socket's one
+    /// message ([`QUEUE_FLOOR`]).
+    fn force(&self, n: usize) {
+        self.used.fetch_add(n, Ordering::AcqRel);
+    }
     /// Charges `n` bytes if they fit; false (nothing charged) otherwise.
     fn charge(&self, n: usize) -> bool {
         self.used
@@ -153,10 +158,68 @@ pub(crate) struct SessionPermit {
 /// the socket's own cap, its app's ceiling and its process's. Every byte
 /// charged is released exactly once: when written, when discarded, and at
 /// the latest when this is dropped, so no exit path can leak budget.
+/// The one message a socket holding nothing may always queue, beyond its
+/// client's, its app's and its process's ceilings (never beyond its own):
+/// a client pinning those ceilings cannot keep another socket from
+/// sending a message. The overshoot is at most this per socket session.
+pub const QUEUE_FLOOR: usize = 16 * 1024;
+
+/// The share of an app's queued bytes one client address may hold (an
+/// IPv4 address, or an IPv6 /64, as rate limits key them): an eighth.
+pub(crate) const CLIENT_SHARE: usize = 8;
+
+/// The queued-byte ceilings of an app's client addresses, each kept while
+/// a socket of that address holds it.
+#[derive(Debug)]
+pub(crate) struct ClientBudgets {
+    cap: usize,
+    map: std::sync::Mutex<(
+        std::collections::HashMap<std::net::IpAddr, std::sync::Weak<ByteBudget>>,
+        usize,
+    )>,
+}
+
+impl ClientBudgets {
+    pub(crate) fn new(cap: usize) -> Self {
+        Self {
+            cap,
+            map: std::sync::Mutex::default(),
+        }
+    }
+    /// The ceiling of `ip`'s address (its /64 for IPv6).
+    pub(crate) fn of(&self, ip: std::net::IpAddr) -> Arc<ByteBudget> {
+        let key = match ip {
+            std::net::IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+                Some(v4) => std::net::IpAddr::V4(v4),
+                None => std::net::IpAddr::V6(std::net::Ipv6Addr::from(
+                    u128::from(v6) & (u128::MAX << 64),
+                )),
+            },
+            v4 => v4,
+        };
+        let mut guard = self.map.lock().unwrap_or_else(|p| p.into_inner());
+        let (map, inserts) = &mut *guard;
+        if let Some(live) = map.get(&key).and_then(std::sync::Weak::upgrade) {
+            return live;
+        }
+        let budget = Arc::new(ByteBudget::new(self.cap));
+        map.insert(key, Arc::downgrade(&budget));
+        *inserts += 1;
+        // Addresses whose sockets are all gone are forgotten now and then.
+        if *inserts >= 1024 {
+            *inserts = 0;
+            map.retain(|_, w| w.strong_count() > 0);
+        }
+        budget
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct QueuedBytes {
     conn: AtomicUsize,
     cap: usize,
+    /// The ceiling of the socket's client address, if known.
+    client: Option<Arc<ByteBudget>>,
     app: Arc<ByteBudget>,
     process: Arc<SocketBudget>,
     /// A channel's part of its channel socket's allowance, when this
@@ -184,6 +247,8 @@ pub(crate) enum Over {
     Process,
     /// The channel socket's allowance, past the channel's share.
     Channel,
+    /// The ceiling of the socket's client address.
+    Client,
 }
 
 impl QueuedBytes {
@@ -191,10 +256,16 @@ impl QueuedBytes {
         Self {
             conn: AtomicUsize::new(0),
             cap,
+            client: None,
             app,
             process,
             share: None,
         }
+    }
+    /// [`Self::new`], also charged to its client address's ceiling.
+    pub(crate) fn with_client(mut self, client: Option<Arc<ByteBudget>>) -> Self {
+        self.client = client;
+        self
     }
     /// [`Self::new`], also charged to `share`.
     pub(crate) fn with_share(mut self, share: Option<Arc<dyn ShareCharge>>) -> Self {
@@ -222,26 +293,44 @@ impl QueuedBytes {
         if n == 0 {
             return Ok(());
         }
+        let mut was_empty = false;
         self.conn
             .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+                was_empty = used == 0;
                 used.checked_add(n)
                     .filter(|total| *total <= self.cap || (first && used == 0))
             })
             .map_err(|_| Over::Socket)?;
-        if !self.app.charge(n) {
-            self.conn.fetch_sub(n, Ordering::AcqRel);
-            return Err(Over::App);
-        }
-        if !self.process.queued.charge(n) {
-            self.app.release(n);
-            self.conn.fetch_sub(n, Ordering::AcqRel);
-            return Err(Over::Process);
+        // A socket holding nothing always queues one message of up to
+        // QUEUE_FLOOR bytes: charged to the shared ceilings, past them.
+        let floor = was_empty && n <= QUEUE_FLOOR;
+        let pools: [(&ByteBudget, Over); 3] = [
+            (self.client.as_deref().unwrap_or(&self.app), Over::Client),
+            (&self.app, Over::App),
+            (&self.process.queued, Over::Process),
+        ];
+        let pools = if self.client.is_some() {
+            &pools[..]
+        } else {
+            &pools[1..]
+        };
+        for (i, (pool, over)) in pools.iter().enumerate() {
+            if floor {
+                pool.force(n);
+            } else if !pool.charge(n) {
+                for (done, _) in &pools[..i] {
+                    done.release(n);
+                }
+                self.conn.fetch_sub(n, Ordering::AcqRel);
+                return Err(*over);
+            }
         }
         if let Some(share) = &self.share
             && !share.charge(n)
         {
-            self.process.queued.release(n);
-            self.app.release(n);
+            for (pool, _) in pools {
+                pool.release(n);
+            }
             self.conn.fetch_sub(n, Ordering::AcqRel);
             return Err(Over::Channel);
         }
@@ -253,6 +342,12 @@ impl QueuedBytes {
             return;
         }
         self.conn.fetch_sub(n, Ordering::AcqRel);
+        self.release_pools(n);
+    }
+    fn release_pools(&self, n: usize) {
+        if let Some(client) = &self.client {
+            client.release(n);
+        }
         self.app.release(n);
         self.process.queued.release(n);
         if let Some(share) = &self.share {
@@ -265,11 +360,7 @@ impl Drop for QueuedBytes {
     fn drop(&mut self) {
         let left = self.conn.swap(0, Ordering::AcqRel);
         if left > 0 {
-            self.app.release(left);
-            self.process.queued.release(left);
-            if let Some(share) = &self.share {
-                share.release(left);
-            }
+            self.release_pools(left);
         }
     }
 }
@@ -304,21 +395,23 @@ mod tests {
 
     #[test]
     fn queued_bytes_are_charged_to_the_socket_its_app_and_its_process() {
-        let (a, app, process) = queued(100, 150, 1_000);
-        let b = QueuedBytes::new(100, Arc::clone(&app), Arc::clone(&process));
-        assert_eq!(a.charge(100), Ok(()));
+        // Past the floor, which an empty socket may always queue.
+        const K: usize = QUEUE_FLOOR;
+        let (a, app, process) = queued(100 * K, 150 * K, 1_000 * K);
+        let b = QueuedBytes::new(100 * K, Arc::clone(&app), Arc::clone(&process));
+        assert_eq!(a.charge(100 * K), Ok(()));
         assert_eq!(a.charge(1), Err(Over::Socket));
         // The app's ceiling: b has room of its own, the app has 50 left.
-        assert_eq!(b.charge(60), Err(Over::App));
-        assert_eq!(b.charge(50), Ok(()));
-        assert_eq!(app.in_use(), 150);
-        assert_eq!(process.queued_bytes().in_use(), 150);
+        assert_eq!(b.charge(60 * K), Err(Over::App));
+        assert_eq!(b.charge(50 * K), Ok(()));
+        assert_eq!(app.in_use(), 150 * K);
+        assert_eq!(process.queued_bytes().in_use(), 150 * K);
         // A refusal charged nothing anywhere.
-        assert_eq!(b.load(), 50);
+        assert_eq!(b.load(), 50 * K);
         // Zero bytes always pass.
         assert_eq!(b.charge(0), Ok(()));
-        a.release(40);
-        assert_eq!((a.load(), app.in_use()), (60, 110));
+        a.release(40 * K);
+        assert_eq!((a.load(), app.in_use()), (60 * K, 110 * K));
         // A dropped socket gives back what it still held.
         drop(a);
         drop(b);
@@ -328,15 +421,34 @@ mod tests {
 
     #[test]
     fn the_process_ceiling_is_shared_by_every_app() {
-        let process = SocketBudget::with_queued_bytes(10, 10, 100);
-        let first = Arc::new(ByteBudget::new(100));
-        let second = Arc::new(ByteBudget::new(100));
-        let a = QueuedBytes::new(100, first, Arc::clone(&process));
-        let b = QueuedBytes::new(100, Arc::clone(&second), Arc::clone(&process));
-        assert_eq!(a.charge(80), Ok(()));
-        assert_eq!(b.charge(30), Err(Over::Process));
+        const K: usize = QUEUE_FLOOR;
+        let process = SocketBudget::with_queued_bytes(10, 10, 100 * K);
+        let first = Arc::new(ByteBudget::new(100 * K));
+        let second = Arc::new(ByteBudget::new(100 * K));
+        let a = QueuedBytes::new(100 * K, first, Arc::clone(&process));
+        let b = QueuedBytes::new(100 * K, Arc::clone(&second), Arc::clone(&process));
+        assert_eq!(a.charge(80 * K), Ok(()));
+        assert_eq!(b.charge(30 * K), Err(Over::Process));
         assert_eq!(second.in_use(), 0, "the app's charge is undone");
-        assert_eq!(b.charge(20), Ok(()));
+        assert_eq!(b.charge(20 * K), Ok(()));
+    }
+
+    /// An empty socket queues one message of up to the floor past every
+    /// shared ceiling, and nothing more until it holds nothing again.
+    #[test]
+    fn an_empty_socket_always_queues_one_small_message() {
+        let process = SocketBudget::with_queued_bytes(10, 10, 10);
+        let app = Arc::new(ByteBudget::new(10));
+        let full = QueuedBytes::new(1 << 20, Arc::clone(&app), Arc::clone(&process));
+        assert_eq!(full.charge(10), Ok(()));
+        let quiet = QueuedBytes::new(1 << 20, Arc::clone(&app), Arc::clone(&process));
+        assert_eq!(quiet.charge(QUEUE_FLOOR + 1), Err(Over::App));
+        assert_eq!(quiet.charge(QUEUE_FLOOR), Ok(()));
+        assert_eq!(quiet.charge(1), Err(Over::App));
+        quiet.release(QUEUE_FLOOR);
+        assert_eq!(app.in_use(), 10, "the overshoot is given back");
+        drop((full, quiet));
+        assert_eq!(process.queued_bytes().in_use(), 0);
     }
 
     #[test]

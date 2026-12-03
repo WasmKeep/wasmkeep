@@ -491,6 +491,26 @@ impl ActorService {
             .get::<crate::channels::SubRequest>()
             .map(|s| Arc::clone(&s.0));
         let leg = sub.as_ref().and_then(|s| s.take_local());
+        // Whose bytes these are: the client's address, from the channel
+        // socket, the forward's proof, or the connection.
+        let client = sub
+            .as_ref()
+            .and_then(|s| s.peer)
+            .map(|p| p.0.ip())
+            .or_else(|| {
+                self.inner
+                    .cluster
+                    .as_ref()
+                    .and_then(|c| c.admitted_client(&req))
+            })
+            .or_else(|| {
+                req.extensions()
+                    .get::<crate::http::ArrivedOnClusterPort>()
+                    .is_none()
+                    .then(|| req.extensions().get::<crate::http::PeerAddress>())
+                    .flatten()
+                    .map(|p| p.0.ip())
+            });
         let share = sub.map(|s| Arc::clone(&s.share) as Arc<dyn crate::socket_limits::ShareCharge>);
         let on_upgrade = hyper::upgrade::on(&mut req);
         // Open the socket before answering 101 (registered, `on-websocket-open`
@@ -508,7 +528,7 @@ impl ActorService {
         let context = crate::traces::current();
         tokio::spawn(async move {
             let permit = Arc::new(permit);
-            let accepting = inner.accept_socket(opening.clone(), path, opener, share);
+            let accepting = inner.accept_socket(opening.clone(), path, opener, share, client);
             let accepted = match crate::traces::scope(context, accepting).await {
                 Ok(accepted) => accepted,
                 Err(e) => {
@@ -644,8 +664,9 @@ impl ActorService {
         &self,
         cap: usize,
         share: Arc<dyn crate::socket_limits::ShareCharge>,
+        client: Option<std::net::IpAddr>,
     ) -> Arc<crate::socket_limits::QueuedBytes> {
-        self.inner.sockets.queue(cap, Some(share))
+        self.inner.sockets.queue(cap, Some(share), client)
     }
 
     pub(crate) fn websocket_close_wait(&self) -> Duration {

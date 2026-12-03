@@ -14,7 +14,7 @@ use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::protocol::{CloseFrame, WebSocketConfig};
 use wasmkeep_runtime::ActorAddress;
 
-use crate::socket_limits::{ByteBudget, QueuedBytes};
+use crate::socket_limits::{ByteBudget, ClientBudgets, QueuedBytes};
 
 /// Messages queued per connection before `send` reports backpressure.
 const SEND_QUEUE: usize = 256;
@@ -216,6 +216,8 @@ pub(crate) struct Sockets {
     /// The bytes this app's sockets may hold queued toward their clients
     /// (beneath the process's, in [`Self::budget`]).
     app_queued: Arc<ByteBudget>,
+    /// Each client address's share of [`Self::app_queued`].
+    clients: ClientBudgets,
     registry: Mutex<Registry>,
     /// Told the actor whose last slot was freed ([`Self::on_vacated`]).
     vacated: std::sync::OnceLock<mpsc::UnboundedSender<ActorAddress>>,
@@ -242,12 +244,14 @@ impl Default for Sockets {
 impl Sockets {
     pub(crate) fn new(limits: crate::SocketLimits, budget: Arc<crate::SocketBudget>) -> Self {
         let app_queued = Arc::new(ByteBudget::new(limits.queued_bytes_in(&budget)));
+        let clients = ClientBudgets::new(app_queued.cap() / crate::socket_limits::CLIENT_SHARE);
         Self {
             next_id: AtomicU64::new(0),
             limits,
             budget,
             app_budget: crate::SocketBudget::new(limits.per_app, limits.per_app),
             app_queued,
+            clients,
             registry: Mutex::default(),
             vacated: std::sync::OnceLock::new(),
         }
@@ -281,10 +285,12 @@ impl Sockets {
         &self,
         cap: usize,
         share: Option<Arc<dyn crate::socket_limits::ShareCharge>>,
+        client: Option<std::net::IpAddr>,
     ) -> Arc<QueuedBytes> {
         Arc::new(
             QueuedBytes::new(cap, Arc::clone(&self.app_queued), Arc::clone(&self.budget))
-                .with_share(share),
+                .with_share(share)
+                .with_client(client.map(|ip| self.clients.of(ip))),
         )
     }
 
@@ -324,7 +330,7 @@ impl Sockets {
     /// [`Self::open`], for a socket `opener` opened.
     #[cfg(test)]
     pub(crate) fn open_as(&self, owner: ActorAddress, opener: Opener) -> Result<Opened, OpenError> {
-        self.open_leg(owner, opener, None)
+        self.open_leg(owner, opener, None, None)
     }
 
     /// [`Self::open_as`], its queued bytes also charged to `share` (a
@@ -334,7 +340,9 @@ impl Sockets {
         owner: ActorAddress,
         opener: Opener,
         share: Option<Arc<dyn crate::socket_limits::ShareCharge>>,
+        client: Option<std::net::IpAddr>,
     ) -> Result<Opened, OpenError> {
+        let client = client.map(|ip| self.clients.of(ip));
         let mut registry = self.lock();
         self.room(&registry, &owner)?;
         let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
@@ -346,7 +354,8 @@ impl Sockets {
                 Arc::clone(&self.app_queued),
                 Arc::clone(&self.budget),
             )
-            .with_share(share),
+            .with_share(share)
+            .with_client(client),
         );
         let closing = Arc::new(tokio::sync::Notify::new());
         registry
@@ -841,7 +850,8 @@ mod tests {
     /// never grows. Writing or closing gives the bytes back.
     #[test]
     fn queued_bytes_are_bounded_per_app_and_per_process() {
-        const MSG: usize = 1024;
+        // Past the floor an empty socket may always queue.
+        const MSG: usize = crate::socket_limits::QUEUE_FLOOR + 1024;
         let process = crate::SocketBudget::with_queued_bytes(10_000, 10_000, 64 * MSG);
         let limits = |app: usize| crate::SocketLimits {
             queued_bytes_per_app: Some(app),
@@ -909,6 +919,102 @@ mod tests {
         assert_eq!(process.queued_bytes().in_use(), 24 * MSG);
         drop(other);
         assert_eq!(process.queued_bytes().in_use(), 0);
+    }
+
+    /// One client address cannot take its app's queued bytes from
+    /// another: it holds an eighth at most. And a socket holding nothing
+    /// may always queue one small message, even with every shared ceiling
+    /// reached by others.
+    #[test]
+    fn a_client_address_holds_its_share_and_an_empty_socket_one_message() {
+        const MSG: usize = crate::socket_limits::QUEUE_FLOOR + 1;
+        let process = crate::SocketBudget::with_queued_bytes(10_000, 10_000, 80 * MSG);
+        let sockets = Sockets::new(crate::SocketLimits::default(), Arc::clone(&process));
+        let greedy: std::net::IpAddr = "192.0.2.1".parse().unwrap();
+        let other: std::net::IpAddr = "192.0.2.2".parse().unwrap();
+        let open = |name: &str, ip| {
+            let conn = sockets
+                .open_leg(actor(name), Opener::Outside, None, Some(ip))
+                .unwrap();
+            sockets.accept(conn.id);
+            conn
+        };
+        // The greedy address: twenty sockets sent to until refused.
+        let mut held = Vec::new();
+        let mut sent = 0;
+        for i in 0..20 {
+            let conn = open(&format!("g{i}"), greedy);
+            while sockets
+                .send(
+                    &actor(&format!("g{i}")),
+                    conn.id,
+                    WsMessage::binary(vec![0; MSG]),
+                    None,
+                )
+                .is_ok()
+            {
+                sent += 1;
+            }
+            held.push(conn);
+        }
+        assert_eq!(sent, 10, "an eighth of the app's 80 messages");
+        // Another address is not held back.
+        let fair = open("fair", other);
+        for _ in 0..10 {
+            assert!(
+                sockets
+                    .send(
+                        &actor("fair"),
+                        fair.id,
+                        WsMessage::binary(vec![0; MSG]),
+                        None
+                    )
+                    .is_ok()
+            );
+        }
+        // Fill the app to its ceiling from many addresses...
+        let mut more = Vec::new();
+        for i in 0..20u8 {
+            let ip: std::net::IpAddr = format!("198.51.100.{i}").parse().unwrap();
+            let name = format!("m{i}");
+            let conn = open(&name, ip);
+            while sockets
+                .send(
+                    &actor(&name),
+                    conn.id,
+                    WsMessage::binary(vec![0; MSG]),
+                    None,
+                )
+                .is_ok()
+            {}
+            more.push(conn);
+        }
+        assert!(process.queued_bytes().in_use() >= 80 * MSG - MSG);
+        // ...and a socket holding nothing still sends one small message,
+        // one only, and nothing big.
+        let quiet = open("quiet", "203.0.113.9".parse().unwrap());
+        let small = WsMessage::binary(vec![0; crate::socket_limits::QUEUE_FLOOR]);
+        assert!(matches!(
+            sockets.send(
+                &actor("quiet"),
+                quiet.id,
+                WsMessage::binary(vec![0; MSG]),
+                None
+            ),
+            Err(SendError::Backpressure)
+        ));
+        assert!(
+            sockets
+                .send(&actor("quiet"), quiet.id, small.clone(), None)
+                .is_ok()
+        );
+        assert!(matches!(
+            sockets.send(&actor("quiet"), quiet.id, small, None),
+            Err(SendError::Backpressure)
+        ));
+        drop((held, fair, more, quiet));
+        assert_eq!(process.queued_bytes().in_use(), 0);
+        assert_eq!(sockets.app_queued().in_use(), 0);
     }
 
     #[test]

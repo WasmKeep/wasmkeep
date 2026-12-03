@@ -407,6 +407,7 @@ impl ServiceInner {
         path: String,
         opener: Opener,
         share: Option<Arc<dyn crate::socket_limits::ShareCharge>>,
+        client: Option<std::net::IpAddr>,
     ) -> Result<Accepted, crate::websocket::OpenError> {
         let opened = {
             // Serialize registration with the validated restore gate. An
@@ -422,7 +423,8 @@ impl ServiceInner {
             // waits while the actor has a socket reserved, and closes it
             // once accepted (`moving::close_sockets_and_wait`).
             self.rebalance.open_unless_closing(&address, || {
-                self.sockets.open_leg(address.clone(), opener, share)
+                self.sockets
+                    .open_leg(address.clone(), opener, share, client)
             })?
         };
         let id = opened.id;
@@ -908,7 +910,13 @@ mod tests {
         // and closes it. As in serving, the writer starts after the open hook.
         let accepted = service
             .inner
-            .accept_socket(address.clone(), "/slow-close".into(), Opener::Outside, None)
+            .accept_socket(
+                address.clone(),
+                "/slow-close".into(),
+                Opener::Outside,
+                None,
+                None,
+            )
             .await
             .unwrap();
         assert!(accepted.refusal.is_none());
@@ -967,7 +975,7 @@ mod tests {
         let ws = handshake.await.unwrap().unwrap();
         let accepted = service
             .inner
-            .accept_socket(address.clone(), "/echo".into(), Opener::Outside, None)
+            .accept_socket(address.clone(), "/echo".into(), Opener::Outside, None, None)
             .await
             .unwrap();
         assert!(accepted.refusal.is_none());

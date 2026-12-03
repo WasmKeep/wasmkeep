@@ -915,9 +915,11 @@ async fn open(shared: &Arc<Shared>, c: u32, path: &str, share: Arc<super::Channe
     match tokio::time::timeout(RELAY_ARRIVAL, relayed_rx).await {
         Ok(Ok(relayed)) => Opened::Leg(leg::relayed_leg(
             relayed,
-            shared
-                .actors
-                .channel_buffer(shared.limits.relay_buffer_bytes, share),
+            shared.actors.channel_buffer(
+                shared.limits.relay_buffer_bytes,
+                share,
+                shared.handshake.peer.map(|p| p.0.ip()),
+            ),
             shared.limits.relay_buffer_messages,
             shared.limits.inbound_messages as usize + 1,
             wake,
@@ -1067,7 +1069,15 @@ async fn carry(shared: &Arc<Shared>, c: u32, ctl: &Notify, mut leg: LegEnd) {
                 let (code, reason) = close.unwrap_or((1006, String::new()));
                 // What waits and the window covers now is sent first.
                 flush_covered(shared, c, ctl, &mut leg).await;
-                let metric = if code == 1012 { "moved" } else if code == 1013 && reason == "slow" && leg.relayed { "slow" } else { "actor" };
+                let metric = if code == 1012 {
+                    "moved"
+                } else if code == 1013 && leg.relayed && reason == "slow" {
+                    "slow"
+                } else if code == 1013 && leg.relayed && reason == "busy" {
+                    "budget"
+                } else {
+                    "actor"
+                };
                 crate::metrics::channel_close(metric);
                 {
                     let mut st = shared.lock();

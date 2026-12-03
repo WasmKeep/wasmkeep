@@ -25,6 +25,8 @@ struct Shared {
     guest_log: wasmkeep_server::GuestLog,
     socket_budget: Arc<wasmkeep_server::SocketBudget>,
     requested_sockets: usize,
+    /// How many apps the process serves.
+    apps: usize,
     /// The process's resident pool (ADR 0038, section 8).
     residents: Arc<wasmkeep_runtime::ResidentPool>,
     front_requests: usize,
@@ -140,6 +142,7 @@ pub(crate) fn serve_many(file: &NodeFile, base: &ServeArgs) -> anyhow::Result<()
         guest_log: wasmkeep_server::GuestLog::new(base.guest_log_rate),
         socket_budget,
         requested_sockets,
+        apps: file.apps.len(),
         residents: wasmkeep_runtime::ResidentPool::new(effective.resident_actors.max(1)),
         front_requests: front,
         max_connections: effective.public_connections,
@@ -363,6 +366,13 @@ async fn start_runtime(
     config.min_resident = min_resident;
     config.socket_limits.per_actor = args.max_sockets_per_actor;
     config.socket_limits.per_app = args.max_sockets_per_app.unwrap_or(shared.requested_sockets);
+    // Several apps with no socket ceiling of their own: each gets an equal
+    // part of the process's queued bytes, so one app's slow readers cannot
+    // take what the others need.
+    if args.max_sockets_per_app.is_none() && shared.apps > 1 {
+        config.socket_limits.queued_bytes_per_app =
+            Some(shared.socket_budget.queued_bytes().cap() / shared.apps);
+    }
     if let Some(n) = args.max_channels_per_socket {
         config.channels.per_socket = n;
     }

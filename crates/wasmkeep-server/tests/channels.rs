@@ -834,12 +834,13 @@ async fn a_revoked_grant_closes_that_actors_channels_alone() {
     closes_reach(node.addr, "private", 2).await;
 }
 
-/// Channels given no credit are bounded by the process's queued-byte
-/// ceiling (and so by the app's): past it their actors' sends are refused
-/// with backpressure, and what the node holds never grows past it.
+/// Channels given no credit are bounded by their client's share of the
+/// queued bytes (an eighth of the app's, the process's here): past it
+/// their actors' sends are refused with backpressure, and what the node
+/// holds never grows past it.
 #[tokio::test(flavor = "multi_thread")]
 async fn channels_without_credit_stay_within_the_queued_byte_budget() {
-    const LIMIT: usize = 64 * 1024;
+    const LIMIT: usize = 512 * 1024;
     let node = start(quick(), |config| {
         config.socket_budget =
             wasmkeep_server::SocketBudget::with_queued_bytes(50_000, 50_000, LIMIT);
@@ -855,9 +856,10 @@ async fn channels_without_credit_stay_within_the_queued_byte_budget() {
         .await;
         until(&mut ws, "open", c, &mut seen).await;
     }
-    // 8 channels x 16 echoes of 4 KiB: 512 KiB asked of a 64 KiB ceiling.
-    let chunk = "x".repeat(4096);
-    for _ in 0..16 {
+    // 8 channels x 3 echoes of 20 KiB (past the floor an empty socket may
+    // always queue): 480 KiB asked of the client's 64 KiB.
+    let chunk = "x".repeat(20 * 1024);
+    for _ in 0..3 {
         for c in 1..=8u32 {
             data(&mut ws, c, &chunk).await;
         }
@@ -867,44 +869,26 @@ async fn channels_without_credit_stay_within_the_queued_byte_budget() {
         let g = node.service.gauges();
         assert_eq!(g.socket_queued_bytes_limit, LIMIT);
         assert!(
-            g.socket_queued_bytes <= LIMIT,
-            "{} over {LIMIT}",
-            g.socket_queued_bytes
+            g.socket_queued_bytes <= LIMIT / 8,
+            "{} over {}",
+            g.socket_queued_bytes,
+            LIMIT / 8
         );
         peak = peak.max(g.socket_queued_bytes);
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
-    assert!(peak > LIMIT / 2, "the ceiling was reached: {peak}");
+    assert!(peak >= LIMIT / 16, "the share was reached: {peak}");
     let page = wasmkeep_server::metrics::render(node.service.gauges());
-    // The app's ceiling is the process's here (its share of sessions is the
-    // whole), and is charged first.
     let refused: u64 = page
         .lines()
-        .filter(|l| {
-            l.starts_with("wasmkeep_socket_queue_refused_total{scope=\"app\"}")
-                || l.starts_with("wasmkeep_socket_queue_refused_total{scope=\"process\"}")
-        })
-        .filter_map(|l| l.rsplit(' ').next()?.parse::<u64>().ok())
-        .sum();
+        .find(|l| l.starts_with("wasmkeep_socket_queue_refused_total{scope=\"client\"}"))
+        .and_then(|l| l.rsplit(' ').next()?.parse().ok())
+        .unwrap();
     assert!(refused > 0, "{page}");
     // The socket going gives every byte back.
     drop(ws);
     sessions_reach(&node, 0).await;
     assert_eq!(node.service.gauges().socket_queued_bytes, 0);
-}
-
-/// The close code `t/<name>`'s last close callback saw.
-async fn close_code(addr: SocketAddr, name: &str) -> String {
-    let raw = http(addr, "POST", &format!("/actor/t/{name}/ws-close-code")).await;
-    raw.split("\r\n\r\n")
-        .nth(1)
-        .unwrap_or("")
-        .lines()
-        .filter(|l| !l.is_empty())
-        .nth(1)
-        .unwrap_or("")
-        .trim()
-        .to_owned()
 }
 
 /// An `unsub` reaches a local leg's actor with the client's code, even
@@ -972,4 +956,124 @@ async fn a_gone_socket_does_not_wait_for_its_queued_messages() {
         "sessions held {:?} after the socket went",
         started.elapsed()
     );
+}
+
+/// A channel socket from `local` (an address of 127.0.0.0/8), its `hello`
+/// read.
+async fn channel_socket_from(node: &Node, local: &str) -> Ws {
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind(format!("{local}:0").parse().unwrap()).unwrap();
+    let tcp = socket.connect(node.addr).await.unwrap();
+    let mut req = format!("ws://{}/chan", node.addr)
+        .into_client_request()
+        .unwrap();
+    req.headers_mut().insert(
+        "sec-websocket-protocol",
+        "wasmkeep.channels.v1".parse().unwrap(),
+    );
+    let (mut ws, _) =
+        tokio_tungstenite::client_async(req, tokio_tungstenite::MaybeTlsStream::Plain(tcp))
+            .await
+            .unwrap();
+    assert_eq!(next(&mut ws).await.control()["t"], "hello");
+    ws
+}
+
+/// One client pinning its share of the queued bytes does not stop
+/// another client's sends: each client address holds an eighth of its
+/// app's bytes at most.
+#[tokio::test(flavor = "multi_thread")]
+async fn one_client_pinning_its_bytes_does_not_stop_another() {
+    const LIMIT: usize = 512 * 1024;
+    let node = start(quick(), |config| {
+        config.socket_budget =
+            wasmkeep_server::SocketBudget::with_queued_bytes(50_000, 50_000, LIMIT);
+    })
+    .await;
+    let mut greedy = channel_socket_from(&node, "127.0.0.1").await;
+    let mut seen = Vec::new();
+    let chunk = "x".repeat(20 * 1024);
+    for c in 1..=16u32 {
+        ctl(
+            &mut greedy,
+            json!({"t":"sub","c":c,"p":format!("/sub/g{c}"),"m":1}),
+        )
+        .await;
+        until(&mut greedy, "open", c, &mut seen).await;
+    }
+    // 16 channels x 3 echoes of 20 KiB, no credit: 960 KiB asked.
+    for _ in 0..3 {
+        for c in 1..=16u32 {
+            data(&mut greedy, c, &chunk).await;
+        }
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let pinned = node.service.gauges().socket_queued_bytes;
+    assert!(pinned <= LIMIT / 8 + 16 * 20 * 1024, "{pinned}");
+    // Another client's channel flows, big messages included.
+    let mut fair = channel_socket_from(&node, "127.0.0.2").await;
+    ctl(
+        &mut fair,
+        json!({"t":"sub","c":1,"p":"/sub/fair","w":4194304}),
+    )
+    .await;
+    until(&mut fair, "open", 1, &mut seen).await;
+    for i in 0..5 {
+        let text = format!("{i}{chunk}");
+        data(&mut fair, 1, &text).await;
+        loop {
+            match next(&mut fair).await {
+                Frame::Data(1, _, d) => {
+                    assert_eq!(d.len(), text.len());
+                    break;
+                }
+                Frame::Closed(..) => panic!("closed"),
+                _ => {}
+            }
+        }
+    }
+    drop((greedy, fair));
+    sessions_reach(&node, 0).await;
+}
+
+/// Messages of any size up to the limit go both ways on a channel.
+#[tokio::test(flavor = "multi_thread")]
+async fn large_messages_round_trip() {
+    let node = start(quick(), |_| {}).await;
+    let mut ws = channel_socket(&node).await;
+    let mut seen = Vec::new();
+    ctl(
+        &mut ws,
+        json!({"t":"sub","c":1,"p":"/sub/large","w":4194304}),
+    )
+    .await;
+    until(&mut ws, "open", 1, &mut seen).await;
+    for size in [100, 16_000, 17_000, 70_000, 1024 * 1024] {
+        let text = "y".repeat(size);
+        data(&mut ws, 1, &text).await;
+        loop {
+            match next(&mut ws).await {
+                Frame::Data(1, _, d) => {
+                    assert_eq!(d.len(), size);
+                    break;
+                }
+                Frame::Closed(c, r) => panic!("closed {c} {r} at {size}"),
+                _ => {}
+            }
+        }
+    }
+}
+
+/// The close code `t/<name>`'s last close callback saw.
+async fn close_code(addr: SocketAddr, name: &str) -> String {
+    let raw = http(addr, "POST", &format!("/actor/t/{name}/ws-close-code")).await;
+    raw.split("\r\n\r\n")
+        .nth(1)
+        .unwrap_or("")
+        .lines()
+        .filter(|l| !l.is_empty())
+        .nth(1)
+        .unwrap_or("")
+        .trim()
+        .to_owned()
 }

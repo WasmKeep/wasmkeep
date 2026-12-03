@@ -286,8 +286,24 @@ async fn run_relayed(
                     continue;
                 }
                 let size = msg.len();
-                if buffer.charge_first(size).is_err() {
-                    break slow(&mut stop);
+                match buffer.charge_first(size) {
+                    Ok(()) => {}
+                    // The channel's own buffer or share: its client is slow.
+                    Err(
+                        crate::socket_limits::Over::Socket | crate::socket_limits::Over::Channel,
+                    ) => {
+                        break slow(&mut stop);
+                    }
+                    // A ceiling shared with others (its client address's,
+                    // the app's, the process's): the node is short of
+                    // room, which says nothing of this client.
+                    Err(over) => {
+                        crate::metrics::socket_queue_refused(over);
+                        if let Some(stop) = stop.take() {
+                            let _ = stop.send((1013, "busy".into()));
+                        }
+                        break (1013, "busy".to_owned());
+                    }
                 }
                 let item = Item {
                     msg,
