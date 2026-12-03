@@ -149,10 +149,17 @@ impl Held {
         self.peer_held
     }
 
+    /// Whether the hold's writes are captured and cut as a strict class's
+    /// are: a strict class's, or a `peer-held` one's (ADR 0046), which
+    /// differs only in where its waits for a write end.
+    fn strict_shaped(&self) -> bool {
+        self.writes != Writes::Batched
+    }
+
     /// Whether every write of this hold is in the bucket once its event
-    /// ends: a strict class's, without a witness.
+    /// ends: a strict-shaped class's, without a witness.
     fn uploads_inline(&self) -> bool {
-        self.writes == Writes::Strict && !self.peer_held
+        self.strict_shaped() && !self.peer_held
     }
 
     /// The lease, to read (its validity, its expiry, its generation).
@@ -197,7 +204,7 @@ impl Held {
         }
         // A tenure with a witness has nothing uncaptured: flushed once the
         // bucket holds its backlog, whoever drops it.
-        if self.writes == Writes::Strict && self.pending() == Some(false) {
+        if self.strict_shaped() && self.pending() == Some(false) {
             return Barrier::Flushed;
         }
         if stepped && unmarked == Some(false) && self.pending() == Some(false) {
@@ -295,11 +302,12 @@ impl Held {
     }
 
     /// The events whose writes are committed and not acknowledged. A
-    /// strict hold acknowledges each event before the next starts: none.
+    /// strict-shaped hold acknowledges each event before the next starts
+    /// (at the bucket or on its witness): none.
     /// A batched one's replica counts them (marked and uncaptured, and in
     /// flight); one in use at the moment counts as one.
     fn unacknowledged(&self) -> u64 {
-        if self.writes == Writes::Strict {
+        if self.strict_shaped() {
             return 0;
         }
         match &self.replica {

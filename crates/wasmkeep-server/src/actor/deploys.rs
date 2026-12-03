@@ -111,13 +111,15 @@ impl ActorService {
             config,
             requires,
             &std::collections::BTreeSet::new(),
+            &std::collections::BTreeSet::new(),
             None,
             &std::collections::BTreeMap::new(),
         )
     }
 
     /// [`Self::apply_version_with`] with the classes whose writes are
-    /// batched (ADR 0034, section 1; every other class is strict) and the
+    /// batched (ADR 0034, section 1) or acknowledged on a witness
+    /// (`peer_held`, ADR 0046; every other class is strict) and the
     /// version's front (ADR 0023), swapped in with its classes under the
     /// same lock; `None` removes the node's front (requests outside
     /// `/actor/` answer 404). A front that does not link is refused like a
@@ -137,6 +139,7 @@ impl ActorService {
         config: &std::collections::BTreeMap<String, crate::env::Vars>,
         requires: &std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
         batched: &std::collections::BTreeSet<String>,
+        peer_held: &std::collections::BTreeSet<String>,
         front: Option<&crate::front::DeployedFront>,
         limits: &crate::apps::limits::Policies,
     ) -> Result<(), (String, Error)> {
@@ -148,6 +151,7 @@ impl ActorService {
             config,
             requires,
             batched,
+            peer_held,
             &wasmkeep_cluster::placement::Asked::default(),
             front,
             limits,
@@ -167,6 +171,7 @@ impl ActorService {
         config: &std::collections::BTreeMap<String, crate::env::Vars>,
         requires: &std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
         batched: &std::collections::BTreeSet<String>,
+        peer_held: &std::collections::BTreeSet<String>,
         placing: &wasmkeep_cluster::placement::Asked,
         front: Option<&crate::front::DeployedFront>,
         limits: &crate::apps::limits::Policies,
@@ -221,7 +226,7 @@ impl ActorService {
                 secrets.class(&name),
             );
             let required = Arc::new(requires.get(&name).cloned().unwrap_or_default());
-            let writes = writes_of(batched, &name);
+            let writes = writes_of(batched, peer_held, &name);
             let apart = placing.companion(&names, &name);
             let spread = placing.spreads(&names, &name);
             built.insert(
@@ -722,6 +727,7 @@ mod rate_review_tests {
                 Some(assets),
                 1,
                 &[],
+                &Default::default(),
                 &Default::default(),
                 &Default::default(),
                 &Default::default(),

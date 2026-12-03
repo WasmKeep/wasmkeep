@@ -271,6 +271,9 @@ pub struct Version {
     /// The classes whose writes are batched (ADR 0034; every other class
     /// is strict).
     pub batched: std::collections::BTreeSet<String>,
+    /// The classes whose writes are acknowledged once a witness holds them
+    /// (ADR 0046).
+    pub peer_held: std::collections::BTreeSet<String>,
     /// What the version asks of placement for its own class names (ADR
     /// 0043, section 2); empty, the built-in rules alone.
     pub placing: wasmkeep_cluster::placement::Asked,
@@ -383,6 +386,10 @@ pub struct Manifest {
     /// is written as absence, said or not, so a version of strict classes
     /// keeps its format, bytes and id.
     pub batched: std::collections::BTreeSet<String>,
+    /// Classes whose writes are acknowledged once a witness holds them
+    /// (`writes <class> peer-held`, ADR 0046): written in format 9 only,
+    /// so a version without one keeps its format, bytes and id.
+    pub peer_held: std::collections::BTreeSet<String>,
     /// What the version asks of placement for its own class names (ADR
     /// 0043, section 2): `apart <class> <other>` (`-` for none) and
     /// `spread <class> on|off`, written in format 8 only. A class without
@@ -429,6 +436,9 @@ impl Manifest {
         for class in &self.batched {
             out.push_str(&format!("writes {class} batched\n"));
         }
+        for class in &self.peer_held {
+            out.push_str(&format!("writes {class} peer-held\n"));
+        }
         for (name, policy) in &self.limits {
             out.push_str(&policy.line(name));
         }
@@ -453,8 +463,9 @@ impl Manifest {
         hex(&Sha256::digest(text.as_bytes()))[..16].to_owned()
     }
 
-    /// 8 with a per-class placement key (ADR 0043, section 2), the first
-    /// number behind the upgrade floor; 7 with static assets;
+    /// 9 with a `peer-held` class (ADR 0046); 8 with a per-class placement
+    /// key (ADR 0043, section 2), the first number behind the upgrade
+    /// floor; 7 with static assets;
     /// 6 with ingress policies (ADR 0036); 5 with a batched class (ADR
     /// 0034); 4 with an idle limit (ADR
     /// 0028); 3 with a front, or an explicit `open` rule (ADR 0023); else 1
@@ -462,7 +473,9 @@ impl Manifest {
     /// ADR 0013, kept as the minimal one), else 2.
     #[must_use]
     pub fn format_number(&self) -> u8 {
-        if !self.placing.is_empty() {
+        if !self.peer_held.is_empty() {
+            9
+        } else if !self.placing.is_empty() {
             8
         } else if self.assets.is_some() {
             7
@@ -502,6 +515,7 @@ impl Manifest {
             "wasmkeep-manifest 6" => 6,
             "wasmkeep-manifest 7" => 7,
             "wasmkeep-manifest 8" => 8,
+            "wasmkeep-manifest 9" => 9,
             _ => return None,
         };
         let mut manifest = Self {
@@ -514,6 +528,7 @@ impl Manifest {
             requires: BTreeMap::new(),
             expire: BTreeMap::new(),
             batched: std::collections::BTreeSet::new(),
+            peer_held: std::collections::BTreeSet::new(),
             placing: Default::default(),
             limits: Default::default(),
         };
@@ -592,6 +607,13 @@ impl Manifest {
                 {
                     manifest.batched.insert(n.to_owned());
                 }
+                // A class acknowledged on a witness (ADR 0046), once per
+                // class, never also batched.
+                (Some("writes"), Some(n), Some("peer-held"), None)
+                    if format >= 9 && !manifest.peer_held.contains(n) =>
+                {
+                    manifest.peer_held.insert(n.to_owned());
+                }
                 // A class kept apart from another's actor of the same name
                 // (ADR 0043, section 2), once per class: a class, or `-`.
                 (Some("apart"), Some(n), Some(o), None)
@@ -625,6 +647,16 @@ impl Manifest {
         if format == 8 && manifest.placing.is_empty() {
             return None;
         }
+        // Format 9 says it for a `peer-held` class, and a class has one
+        // mode of writes.
+        if format == 9 && manifest.peer_held.is_empty()
+            || manifest
+                .peer_held
+                .iter()
+                .any(|c| manifest.batched.contains(c))
+        {
+            return None;
+        }
         manifest
             .placing
             .check(|c| manifest.classes.contains_key(c))
@@ -636,6 +668,7 @@ impl Manifest {
         if !manifest.access.keys().all(known)
             || !manifest.expire.keys().all(known)
             || !manifest.batched.iter().all(known)
+            || !manifest.peer_held.iter().all(known)
             || !manifest.config.keys().all(scoped)
             || !manifest.requires.keys().all(scoped)
         {

@@ -247,13 +247,17 @@ pub struct ClusterConfig {
     /// The rebalance pass's settle delay, stay and moves in flight; `None`
     /// for the defaults of the heartbeat period. Tests shorten them.
     pub rebalance_settings: Option<wasmkeep_cluster::rebalance::Settings>,
-    /// A preview of writes held by a witness (ADR 0046), for tests until a
-    /// class can opt in by its `writes` line: with a cluster listener, the
-    /// node announces `witness`, and every strict class acknowledges on a
-    /// witness when the gate of `wasmkeep-owner 3` is open. Off by default
-    /// and not reachable from the command line.
-    #[doc(hidden)]
-    pub witness_preview: bool,
+    /// Withhold the capability word `witness` (ADR 0046): `serve
+    /// --no-witness` and `[process] witness = false`. A node with a cluster
+    /// listener announces it otherwise, opens its witness store and answers
+    /// the witness calls; one without a listener never does, since the
+    /// calls arrive on the cluster port only. While a live node of an app
+    /// withholds it, the app's gate of `wasmkeep-owner 3` is closed: no new
+    /// tenure names a witness (one already acknowledging on another node's
+    /// witness keeps it until it ends), and a deploy of a `peer-held` class
+    /// is refused naming the node. For tests, and for an operator rolling
+    /// the feature back (after deploying the class back to strict).
+    pub withhold_witness: bool,
 }
 
 /// Plain HTTP between nodes, for a node with a cluster listener (ADR 0011).
@@ -330,7 +334,7 @@ impl ClusterConfig {
             placement: true,
             rebalance: true,
             rebalance_settings: None,
-            witness_preview: false,
+            withhold_witness: false,
         }
     }
 }
@@ -445,8 +449,6 @@ pub(crate) struct Cluster {
     refusal_logged: Mutex<HashMap<&'static str, u64>>,
     /// Actors' ownership records, as this process (ADR 0020).
     pub(crate) owners: Owners<ObjectStoreBucket, SystemClock>,
-    /// The preview of writes held by a witness ([`ClusterConfig::witness_preview`]).
-    witness_preview: bool,
     /// When the gate of `wasmkeep-owner 3` was last read, and whether it
     /// was open (ADR 0046): [`Owners::set_witness_format`] follows it.
     witness_gate: Mutex<Option<(tokio::time::Instant, bool)>>,
@@ -976,10 +978,10 @@ impl Cluster {
         // 503 so that it signs again. A charged ingress proof only spares
         // a rate charge: it is refused from the start without the skew,
         // so forwards right after a start are never turned away for it.
-        // The preview of writes held by a witness (ADR 0046): the witness
-        // answers on the cluster port only, so only a node with one
-        // announces the word.
-        if config.witness_preview && transport.tls.is_some() {
+        // Writes held by a witness (ADR 0046): the witness answers on the
+        // cluster port only, so only a node with one announces the word,
+        // unless its configuration withholds it.
+        if !config.withhold_witness && transport.tls.is_some() {
             membership.set_witness_enabled(true);
         }
         let skew = config.lease.max_skew_ms();
@@ -1003,7 +1005,6 @@ impl Cluster {
                 config.lease,
             )
             .with_reads(Arc::clone(&transport.lease_reads)),
-            witness_preview: config.witness_preview && transport.tls.is_some(),
             witness_gate: Mutex::new(None),
             local_witness: std::sync::OnceLock::new(),
             pending: Pending::default(),

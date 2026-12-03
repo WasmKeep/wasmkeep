@@ -890,6 +890,35 @@ fn rebalance_is_a_process_switch_on_by_default() {
     assert!(!serve(&[]).unwrap().no_rebalance);
 }
 
+/// ADR 0046: `[process] witness = false` withholds the capability word
+/// `witness` for every app of the process, as `serve --no-witness` does;
+/// announced by default, and a value that is not a boolean is refused.
+#[test]
+fn witness_is_a_process_switch_on_by_default() {
+    let on = parse(&format!("{LISTEN}{}", app("acme/shop", "shop-1", "")), at()).unwrap();
+    assert_eq!(on.process.witness, None);
+    assert!(!through_file(&on).no_witness);
+    let off = parse(
+        &format!(
+            "[process]\nwitness = false\n{LISTEN}{}",
+            app("acme/shop", "shop-1", "")
+        ),
+        at(),
+    )
+    .unwrap();
+    assert_eq!(off.process.witness, Some(false));
+    let args = through_file(&off);
+    assert!(args.no_witness);
+    assert!(!args.no_rebalance, "rebalancing stays on");
+    let e = err(&format!(
+        "[process]\nwitness = 1\n{LISTEN}{}",
+        app("acme/shop", "shop-1", "")
+    ));
+    assert!(e.contains("witness"), "{e}");
+    assert!(serve(&["--no-witness"]).unwrap().no_witness);
+    assert!(!serve(&[]).unwrap().no_witness);
+}
+
 #[test]
 fn traces_node_file_settings_and_ratio_validation() {
     let text = "[process]\notlp-endpoint = 'http://localhost:4318'\ntrace-sample = 0.5\ntrace-trust-incoming = true\n[[app]]\nname = 'acme/shop'\n";

@@ -1159,12 +1159,6 @@ impl Cluster {
         )))
     }
 
-    /// Whether this node runs the preview of writes held by a witness
-    /// ([`ClusterConfig::witness_preview`]).
-    pub(crate) fn witness_preview(&self) -> bool {
-        self.witness_preview
-    }
-
     /// Whether the gate of `wasmkeep-owner 3` is open for this app (ADR
     /// 0046, rule 7): this node announces `witness`, the app writes the
     /// recorded-head format, its upgrade floor is at the row's version, and

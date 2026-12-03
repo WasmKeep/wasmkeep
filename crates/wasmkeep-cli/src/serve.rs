@@ -331,10 +331,21 @@ pub(super) struct ServeArgs {
     #[arg(long)]
     pub(super) no_rebalance: bool,
 
+    /// Withhold the capability word `witness` (ADR 0046): this node holds no
+    /// other node's writes, and while it is live no new tenure of the app
+    /// names a witness (a `peer-held` class's next tenures acknowledge at
+    /// the bucket), and a deploy of such a class is refused naming this node.
+    /// Without it, a node with a cluster listener announces the word; one
+    /// without a listener never does. `[process] witness = false` in a node
+    /// file says the same.
+    #[arg(long)]
+    pub(super) no_witness: bool,
+
     /// How a class given with --actor writes, as CLASS=MODE: `strict` (the
-    /// default) or `batched` (ADR 0034: plain writes are uploaded
-    /// behind the events). Not with --app: a deployed version names its classes' modes.
-    /// Repeatable.
+    /// default), `batched` (ADR 0034: plain writes are uploaded behind the
+    /// events) or `peer-held` (ADR 0046: a write is acknowledged once
+    /// another node holds it, when the app's gate is open). Not with --app:
+    /// a deployed version names its classes' modes. Repeatable.
     #[arg(long = "writes", value_name = "CLASS=MODE", value_parser = parse_writes)]
     pub(super) writes: Vec<(String, wasmkeep_server::apps::Writes)>,
 
@@ -735,6 +746,7 @@ pub(super) fn serve(mut args: ServeArgs) -> anyhow::Result<()> {
             config.config = deployed.config;
             config.requires = deployed.requires;
             config.batched = deployed.batched;
+            config.peer_held = deployed.peer_held;
             config.placing = deployed.placing;
             config.limits = deployed.limits;
             config.assets = deployed.assets;
@@ -811,10 +823,10 @@ pub(super) fn serve(mut args: ServeArgs) -> anyhow::Result<()> {
         match deployed_rules {
             None => {
                 config.access = access_rules(&args.access, &served)?;
-                config.batched = serve_batched(&args.writes, &served, false)?;
+                (config.batched, config.peer_held) = serve_writes(&args.writes, &served, false)?;
             }
             Some((marked, deployed)) => {
-                serve_batched(&args.writes, &served, true)?;
+                serve_writes(&args.writes, &served, true)?;
                 let (tenant, name) = args
                     .app
                     .as_ref()
@@ -857,6 +869,7 @@ pub(super) fn serve(mut args: ServeArgs) -> anyhow::Result<()> {
             cluster.reads_secrets = !args.no_secrets;
             cluster.placement = !args.no_placement;
             cluster.rebalance = !args.no_rebalance;
+            cluster.withhold_witness = args.no_witness;
             if let Some((tenant, name)) = &args.app {
                 cluster.app = format!("{tenant}/{name}");
             }

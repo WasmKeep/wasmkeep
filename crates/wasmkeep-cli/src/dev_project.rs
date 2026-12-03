@@ -83,15 +83,27 @@ fn rules(project: &Project) -> anyhow::Result<wasmkeep_server::AccessRules> {
     Ok(rules)
 }
 
-/// The classes whose writes the file makes batched (ADR 0034): on one node
-/// the mode changes nothing, and it is carried as a deploy carries it.
-fn batched(project: &Project) -> std::collections::BTreeSet<String> {
+/// The classes whose writes the file makes `mode` (batched, ADR 0034, or
+/// `peer-held`, ADR 0046): on one node the mode changes nothing (a single
+/// node has no witness), and it is carried as a deploy carries it.
+fn with_mode(
+    project: &Project,
+    mode: wasmkeep_server::apps::Writes,
+) -> std::collections::BTreeSet<String> {
     project
         .classes
         .iter()
-        .filter(|(_, c)| c.writes == wasmkeep_server::apps::Writes::Batched)
+        .filter(|(_, c)| c.writes == mode)
         .map(|(n, _)| n.clone())
         .collect()
+}
+
+fn batched(project: &Project) -> std::collections::BTreeSet<String> {
+    with_mode(project, wasmkeep_server::apps::Writes::Batched)
+}
+
+fn peer_held(project: &Project) -> std::collections::BTreeSet<String> {
+    with_mode(project, wasmkeep_server::apps::Writes::PeerHeld)
 }
 
 fn requires(project: &Project) -> BTreeMap<String, std::collections::BTreeSet<String>> {
@@ -134,6 +146,7 @@ pub(crate) fn run(mut project: Project, options: Options) -> anyhow::Result<()> 
     config.config = loaded.config.clone();
     config.requires = requires(&project);
     config.batched = batched(&project);
+    config.peer_held = peer_held(&project);
     config.limits = project.limits.clone();
     config.front = loaded.front.clone();
     config.local_assets = project
@@ -374,6 +387,7 @@ async fn watch(
             &loaded.config,
             &requires,
             &batched(&project),
+            &peer_held(&project),
             loaded.front.as_ref(),
             &project.limits,
         ) {

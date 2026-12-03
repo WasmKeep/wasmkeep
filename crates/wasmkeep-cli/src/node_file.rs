@@ -34,6 +34,10 @@ pub(crate) struct Process {
     /// actors being moved home for every app of the process, as `serve
     /// --no-rebalance` does; `None`: on (off anyway with placement).
     pub(crate) rebalance: Option<bool>,
+    /// `witness` (ADR 0046): `Some(false)` withholds the capability word
+    /// `witness` for every app of the process, as `serve --no-witness`
+    /// does; `None`: announced with a cluster listener.
+    pub(crate) witness: Option<bool>,
     /// `idle-compaction` (ADR 0042): `Some(false)` turns idle compaction
     /// off for every app of the process, as `serve --no-idle-compaction`
     /// does; `None`: on.
@@ -123,6 +127,7 @@ const PROCESS: &[&str] = &[
     "data-dir",
     "placement",
     "rebalance",
+    "witness",
     "idle-compaction",
     "idle-sweep",
     "lease-removal",
@@ -223,6 +228,9 @@ pub(crate) fn parse_any(text: &str, path: &Path) -> Result<NodeFile, String> {
         }
         if crate::project::get(t, "rebalance").is_some() {
             file.process.rebalance = Some(boolean(&src, t, "rebalance", "[process]")?);
+        }
+        if crate::project::get(t, "witness").is_some() {
+            file.process.witness = Some(boolean(&src, t, "witness", "[process]")?);
         }
         if crate::project::get(t, "idle-sweep").is_some() {
             file.process.idle_sweep = Some(boolean(&src, t, "idle-sweep", "[process]")?);
@@ -803,6 +811,7 @@ impl NodeFile {
                 data_dir: Some(args.data_dir.clone()),
                 placement: args.no_placement.then_some(false),
                 rebalance: args.no_rebalance.then_some(false),
+                witness: args.no_witness.then_some(false),
                 idle_compaction: args.no_idle_compaction.then_some(false),
                 idle_sweep: args.no_idle_sweep.then_some(false),
                 lease_removal: args.no_lease_removal.then_some(false),
@@ -910,6 +919,10 @@ impl NodeFile {
         // Rebalancing's switch (ADR 0040, section 14), the same way.
         if self.process.rebalance == Some(false) {
             args.no_rebalance = true;
+        }
+        // The witness word's (ADR 0046), the same way.
+        if self.process.witness == Some(false) {
+            args.no_witness = true;
         }
         // ADR 0042's switch, the same way.
         if self.process.idle_sweep == Some(false) {

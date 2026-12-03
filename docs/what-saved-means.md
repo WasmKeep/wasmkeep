@@ -3,7 +3,8 @@
 Decide what your caller may rely on before sending "saved". A successful
 SQL statement, a durable write and a response received by the client are
 different points. This guide describes today's behavior, including `flush` and batched plain writes, both under
-[ADR 0034](adr/0034-batched-plain-writes.md).
+[ADR 0034](adr/0034-batched-plain-writes.md), and writes held by a peer
+([ADR 0046](adr/0046-a-write-acknowledged-once-another-node-holds-it.md)).
 
 ## Choose the acknowledgement
 
@@ -268,6 +269,80 @@ What each call means in a batched class:
 
 In a strict class, plain `exec` loses at most the one event uploading
 when the node dies, and `exec-durable` is as before.
+
+## Opt in to writes held by a peer
+
+A class with `writes = "peer-held"` (or `deploy --writes CLASS=peer-held`)
+acknowledges a write once a second node of the cluster, the actor's
+**witness**, holds it fsynced, instead of once the bucket does. The owner
+still uploads every write to the bucket, in order, right behind; the
+witness drops what has landed. It shortens what a durable write waits for
+when the bucket is slower than a round trip between two nodes. It is a
+strict class in every other way: writes are captured and cut into
+segments as a strict class's are.
+
+A deploy of such a class is refused, saying what to do, until:
+
+- every live node of the app announces the `witness` word: it runs 0.12
+  or later, has a cluster listener (TLS), and does not withhold the word
+  (`serve --no-witness`). A node of 0.11 beside it is named;
+- the app's upgrade floor is 0.12: run `wasmkeep cluster upgrade finalize`
+  once every node runs 0.12;
+- the app writes ownership records with the recorded head: `wasmkeep app
+  format --enable` (it needs the app's nodes stopped).
+
+Each tenure names its witness when it acquires the actor: the node with
+the highest rendezvous weight for the actor among the live nodes that
+announce the word, the owner left out. A tenure with no such node is
+strict throughout.
+
+What each call means in a `peer-held` class:
+
+- `exec-durable`, and the upload of plain writes at an event's end: wait
+  for the witness, while it answers within a second and the actor's writes
+  not yet in the bucket stay within 4 MiB and 2 s. Past either bound, or
+  once the witness stops answering, they wait for the bucket as a strict
+  class's do; a tenure whose witness stopped answering stays strict until
+  it ends.
+- `storage.flush`: unchanged. It returns once the bucket holds every write
+  committed before the call. Use it when one write must be in the bucket
+  before you answer.
+- `delete-self-durable`, a snapshot and a reset wait until the bucket
+  holds every earlier write first.
+- A drain, a move, hibernation and a clean stop flush first and hand over
+  nothing owed to the witness.
+
+What it promises: **one node lost loses no acknowledged write.** The owner
+lost: the node that takes the actor over first seals what the witness
+holds, uploads it, and only then serves. The witness lost: the owner
+still uploads everything, and its later writes wait for the bucket.
+
+What it does not promise:
+
+- **The owner and its witness lost together**, before the upload lands,
+  lose the writes acknowledged in that window (at most 4 MiB and 2 s of
+  each actor's). The actor then waits (503) rather than serve without
+  them, until the witness's node returns with its data directory or an
+  operator gives them up with `wasmkeep actor accept-loss`
+  ([cluster operations](cluster-operations.md#an-actor-that-waits-for-its-witness)).
+- **Two failures in sequence** can stop an actor that owes nothing. A
+  record keeps naming its witness after the backlog emptied, and a record
+  left by an unclean stop keeps naming the earlier witness until the
+  actor's next clean release. If that witness's data directory is lost for
+  good (a replaced disk, a wiped node) and later the owner stops uncleanly,
+  the takeover waits for a store that never comes back, though the bucket
+  holds everything. `wasmkeep actor accept-loss --node <id>` ends that
+  wait, losing nothing in that case. Drain a node before you wipe its data
+  directory, and keep the directory of a node you replace until its
+  actors have been taken over.
+- A backup or an export taken while writes are held only by the witness
+  does not have them yet.
+- After a takeover from an unclean stop, the actor's tenure is strict
+  until its next clean release, and a witness that is drained or upgraded
+  turns the tenures that named it strict until they end.
+
+A batched class does not use the witness: its `exec-durable` and `flush`
+keep the bucket's acknowledgement.
 
 Use plain writes for state whose loss the application can repair, and
 durable operations for promises it must keep. For throughput changes

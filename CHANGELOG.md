@@ -13,6 +13,26 @@ In development; nothing is released from this section yet. Upgrading
 from 0.11.x: run `wasmkeep cluster upgrade finalize` while every node
 still runs 0.11.x, then move one node at a time.
 
+### Added
+
+- **Writes held by a peer (`writes = "peer-held"`).** A class may opt in
+  to acknowledging a durable write once a second node of the cluster, the
+  actor's witness, holds it fsynced, the bucket's upload right behind:
+  `writes = "peer-held"` in `wasmkeep.toml`, `deploy --writes
+  CLASS=peer-held`, or `serve --writes CLASS=peer-held` with `--actor`.
+  One node lost loses no acknowledged write; the owner and its witness
+  lost together lose at most 4 MiB and 2 s of each actor's writes, and
+  the actor then waits until the witness returns or `wasmkeep actor
+  accept-loss` gives them up. `storage.flush` still waits for the bucket.
+  The version is manifest format 9: its deploy is refused, naming what
+  to do, while a live node lacks the `witness` word, until the upgrade to
+  0.12 is finalized, and while the app writes ownership records of
+  version 1 (`wasmkeep app format --enable`). Every node of 0.12 with a
+  cluster listener announces `witness`; `serve --no-witness` (`[process]
+  witness = false`) withholds it. See
+  [what saved means](docs/what-saved-means.md#opt-in-to-writes-held-by-a-peer)
+  and [ADR 0046](docs/adr/0046-a-write-acknowledged-once-another-node-holds-it.md).
+
 ## 0.11.0 (2026-12-01)
 
 **Nothing left behind by a restart, and aggregation trees: an idle

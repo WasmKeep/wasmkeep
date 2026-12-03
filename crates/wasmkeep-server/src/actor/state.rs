@@ -1005,10 +1005,11 @@ impl ActorState {
     }
 
     /// Whether this actor's class acknowledges on a witness (ADR 0046): a
-    /// strict class, under the preview until a class can opt in by its
-    /// `writes` line. Its acquisitions then name a witness.
+    /// class the version marks `peer-held`, on a node that announces
+    /// `witness`. Its acquisitions then name a witness while the gate of
+    /// `wasmkeep-owner 3` is open; every other class is as before.
     fn uses_witness(&self, cluster: &Cluster) -> bool {
-        self.class.writes == crate::apps::Writes::Strict && cluster.witness_preview()
+        self.class.writes == crate::apps::Writes::PeerHeld && cluster.witness_enabled()
     }
 
     /// The level a tenure just acquired acknowledges at (ADR 0046): on the
@@ -1022,7 +1023,7 @@ impl ActorState {
     ) -> Option<crate::replica::PeerLevel> {
         #[cfg(test)]
         if let Some(level) = self.peer_level.clone()
-            && self.class.writes == crate::apps::Writes::Strict
+            && self.class.writes == crate::apps::Writes::PeerHeld
             && view.name_witness(level.witness)
         {
             return Some(level);

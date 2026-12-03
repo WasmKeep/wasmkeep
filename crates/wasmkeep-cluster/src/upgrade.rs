@@ -437,6 +437,24 @@ pub const FORMATS: &[Format] = &[
         Rule::Gate(&["apart", "assets", "rate_limits", "flush", "ends", "front"]),
         "manifests_with_unknown_or_inconsistent_lines_are_refused",
     ),
+    // A class whose writes are acknowledged once a witness holds them
+    // (`writes <class> peer-held`, ADR 0046). Written only for a version
+    // that has such a line; a deploy of it also needs the app on the
+    // recorded-head format ([`peer_held`]).
+    row(
+        "wasmkeep-manifest 9",
+        m(0, 12),
+        Rule::Gate(&[
+            "witness",
+            "apart",
+            "assets",
+            "rate_limits",
+            "flush",
+            "ends",
+            "front",
+        ]),
+        "manifests_with_unknown_or_inconsistent_lines_are_refused",
+    ),
     row(
         "current",
         m(0, 4),
@@ -573,7 +591,7 @@ pub fn format(name: &str) -> Option<&'static Format> {
     FORMATS.iter().find(|f| f.name == name)
 }
 
-/// The deploy manifest's row for format `number` (1 to 8 today).
+/// The deploy manifest's row for format `number` (1 to 9 today).
 pub fn manifest_format(number: u8) -> Option<&'static Format> {
     format(&format!("wasmkeep-manifest {number}"))
 }
@@ -627,6 +645,133 @@ pub enum Blocked {
         /// The record's length.
         len: usize,
     },
+}
+
+/// Why a version with a `peer-held` class may not be deployed now
+/// ([`peer_held`], ADR 0046). Each names what to do.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum PeerHeldBlocked {
+    /// Live nodes of the app do not announce `witness`: `older` run a
+    /// version before the word (each `id (version)`), `quiet` run one with
+    /// it but do not announce it (no cluster listener, or the word
+    /// withheld).
+    #[error("{}", peer_held_nodes(older, quiet))]
+    Nodes {
+        /// Below the word's version, each `id (version)`.
+        older: Vec<String>,
+        /// At or above it, without the word, each `id (version)`.
+        quiet: Vec<String>,
+    },
+    /// The app's floor is below the version of manifest 9.
+    #[error(
+        "a class with `writes = \"peer-held\"` (manifest format 9) needs the app's upgrade floor \
+         at {needs}, and it is {floor}: every live node runs {needs} or later, so run `wasmkeep \
+         cluster upgrade finalize`, then deploy again"
+    )]
+    Floor {
+        /// The version that introduced manifest 9.
+        needs: Minor,
+        /// The floor in force.
+        floor: Minor,
+    },
+    /// The app writes ownership records of version 1: a record that names
+    /// a witness is version 3, which needs the recorded head.
+    #[error(
+        "a class with `writes = \"peer-held\"` needs the app to write ownership records with the \
+         recorded head, and it writes version 1: stop the app's nodes, run `wasmkeep app format \
+         --enable`, start them, then deploy again"
+    )]
+    Version1,
+    /// The app's ownership-format setting is unreadable.
+    #[error(
+        "a class with `writes = \"peer-held\"` needs the app's ownership-format setting, and it \
+         is unreadable ({len} bytes); refusing to write"
+    )]
+    FormatUnreadable {
+        /// The setting's length.
+        len: usize,
+    },
+    /// The rest of manifest 9's gate (its other words, an unreadable floor).
+    #[error(transparent)]
+    Gate(#[from] Blocked),
+}
+
+/// [`PeerHeldBlocked::Nodes`]'s sentence.
+fn peer_held_nodes(older: &[String], quiet: &[String]) -> String {
+    let mut out =
+        "a class with `writes = \"peer-held\"` (manifest format 9) needs every live node \
+                   of the app to announce `witness`"
+            .to_owned();
+    if !older.is_empty() {
+        out.push_str(&format!(
+            "; older nodes without it: {}. Upgrade each to {} or later (or stop it)",
+            older.join(", "),
+            PEER_HELD_SINCE
+        ));
+    }
+    if !quiet.is_empty() {
+        out.push_str(&format!(
+            "; nodes that do not announce it: {}. Start each with a cluster listener (TLS) and \
+             without `--no-witness` (or stop it)",
+            quiet.join(", ")
+        ));
+    }
+    out.push_str(", then deploy again");
+    out
+}
+
+/// The version of manifest 9 and of the word `witness` (ADR 0046).
+pub const PEER_HELD_SINCE: Minor = m(0, 12);
+
+/// Whether a version with a `peer-held` class (manifest format 9, ADR
+/// 0046) may be deployed now, from the app's floor, its live nodes and its
+/// ownership-format setting as read. In this order, so that each refusal
+/// names what blocks first: every live node of the app announcing
+/// `witness` (a node of the version before is named, as is one that runs
+/// this version without the word), the floor at the version of manifest 9,
+/// the app on the recorded-head format, then the rest of the format's gate.
+///
+/// # Errors
+/// What blocks, and what to do.
+pub fn peer_held<'a>(
+    floor: Result<Option<Minor>, floor::Unknown>,
+    live: impl IntoIterator<Item = &'a NodeInfo> + Clone,
+    format: Result<crate::app_format::AppFormat, crate::app_format::Unknown>,
+) -> Result<(), PeerHeldBlocked> {
+    let row =
+        manifest_format(9).ok_or(PeerHeldBlocked::Gate(Blocked::FloorUnreadable { len: 0 }))?;
+    let (mut older, mut quiet) = (Vec::new(), Vec::new());
+    for n in live.clone() {
+        if n.announces("witness") {
+            continue;
+        }
+        let named = format!("{} ({})", n.id, n.version);
+        match Minor::of_node_version(&n.version) {
+            Some(v) if v >= row.since => quiet.push(named),
+            _ => older.push(named),
+        }
+    }
+    if !older.is_empty() || !quiet.is_empty() {
+        return Err(PeerHeldBlocked::Nodes { older, quiet });
+    }
+    let in_force = floor::in_force(
+        floor
+            .clone()
+            .map_err(|e| PeerHeldBlocked::Gate(Blocked::FloorUnreadable { len: e.len }))?,
+    );
+    if in_force < row.since {
+        return Err(PeerHeldBlocked::Floor {
+            needs: row.since,
+            floor: in_force,
+        });
+    }
+    match format {
+        Ok(crate::app_format::AppFormat::RecordedHead) => {}
+        Ok(crate::app_format::AppFormat::Version1) => return Err(PeerHeldBlocked::Version1),
+        Err(e) => return Err(PeerHeldBlocked::FormatUnreadable { len: e.len }),
+    }
+    gate(row, floor, live)?;
+    Ok(())
 }
 
 /// The ids of the nodes among `live` that do not announce every word of

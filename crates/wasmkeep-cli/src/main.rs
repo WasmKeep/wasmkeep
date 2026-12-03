@@ -459,33 +459,47 @@ fn parse_access(s: &str) -> Result<(String, String), String> {
 
 /// The `--access` rules, refusing one for a class that is not served (a
 /// typo would otherwise leave the class open).
-/// `serve --writes`: the batched classes among those `served` (given with
-/// --actor). Refused for a class not served, and with --app (`app`),
-/// whose version names its classes' modes.
-pub(crate) fn serve_batched(
+/// `serve --writes`: the batched classes and the `peer-held` ones (ADR
+/// 0046) among those `served` (given with --actor). Refused for a class
+/// not served, and with --app (`app`), whose version names its classes'
+/// modes.
+pub(crate) fn serve_writes(
     writes: &[(String, wasmkeep_server::apps::Writes)],
     served: &[&str],
     app: bool,
-) -> anyhow::Result<std::collections::BTreeSet<String>> {
+) -> anyhow::Result<(
+    std::collections::BTreeSet<String>,
+    std::collections::BTreeSet<String>,
+)> {
+    use wasmkeep_server::apps::Writes;
     anyhow::ensure!(
         writes.is_empty() || !app,
         "--writes cannot be used with --app: the deployed version names each class's mode \
          (wasmkeep deploy --writes CLASS=MODE)"
     );
-    let mut out = std::collections::BTreeSet::new();
+    let (mut batched, mut peer_held) = (
+        std::collections::BTreeSet::new(),
+        std::collections::BTreeSet::new(),
+    );
     for (class, mode) in writes {
         anyhow::ensure!(
             served.contains(&class.as_str()),
             "--writes {class}=...: no class {class} is served (classes: {})",
             served.join(", ")
         );
-        if *mode == wasmkeep_server::apps::Writes::Batched {
-            out.insert(class.clone());
-        } else {
-            out.remove(class);
+        batched.remove(class);
+        peer_held.remove(class);
+        match mode {
+            Writes::Strict => {}
+            Writes::Batched => {
+                batched.insert(class.clone());
+            }
+            Writes::PeerHeld => {
+                peer_held.insert(class.clone());
+            }
         }
     }
-    Ok(out)
+    Ok((batched, peer_held))
 }
 
 pub(crate) fn access_rules(

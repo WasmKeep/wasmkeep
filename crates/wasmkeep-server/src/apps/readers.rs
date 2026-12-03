@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use object_store::ObjectStore;
 use wasmkeep_cluster::app_format::floor::{self, Minor};
+use wasmkeep_cluster::app_format::{self, AppFormat};
 use wasmkeep_cluster::membership::NodeInfo;
 use wasmkeep_cluster::upgrade::{self, Blocked, Format};
 use wasmkeep_runtime::Runtime;
@@ -308,9 +309,12 @@ impl AppRef {
     /// Format 5 needs `flush` (ADR 0034), and every format inherits the
     /// words of those below it (4 needs `ends`, 3 needs `front`). Format 8
     /// is the first that also needs the floor: at 0.9 or above, with every
-    /// live node at 0.9 or later and announcing `apart`. Then
-    /// the writer itself: refused under a floor above this build's
-    /// version, or beside a live node outside its range.
+    /// live node at 0.9 or later and announcing `apart`. Format 9 (a
+    /// `peer-held` class, ADR 0046) needs every live node announcing
+    /// `witness`, the floor at 0.12 and the app on the recorded-head
+    /// format ([`upgrade::peer_held`]). Then the writer itself: refused
+    /// under a floor above this build's version, or beside a live node
+    /// outside its range.
     pub(super) async fn check_readers(&self, manifest: &Manifest) -> Result<(), DeployError> {
         self.check_readers_of(manifest, Deploy::Later).await
     }
@@ -353,21 +357,69 @@ impl AppRef {
             (Deploy::First, Ok(this)) => readers.as_first_deploy(this),
             _ => readers,
         };
-        self.judge(&readers, manifest, deploy)
+        let format = self.format_for(manifest).await?;
+        self.judge(&readers, manifest, deploy, format)
+    }
+
+    /// The app's ownership-format setting (ADR 0035, section 5), read only
+    /// for a manifest with a `peer-held` class (ADR 0046), which needs the
+    /// recorded-head format; `None` for every other manifest.
+    ///
+    /// # Errors
+    /// The bucket did not answer.
+    async fn format_for(
+        &self,
+        manifest: &Manifest,
+    ) -> Result<Option<Result<AppFormat, app_format::Unknown>>, DeployError> {
+        use wasmkeep_cluster::lease::Bucket as _;
+        if manifest.peer_held.is_empty() {
+            return Ok(None);
+        }
+        let keys = wasmkeep_cluster::object_store::ObjectStoreBucket::new(
+            Arc::clone(&self.store),
+            self.prefix.clone(),
+        );
+        let record = keys
+            .get(&app_format::key("", &self.tenant, &self.app))
+            .await
+            .map_err(bucket)?;
+        Ok(Some(app_format::decode(
+            record.as_ref().map(|(body, _)| body.as_slice()),
+        )))
     }
 
     /// The gate and the writer's check for `manifest`, on `readers` as
-    /// read (or as the write under way leaves them).
+    /// read (or as the write under way leaves them). `format` is the app's
+    /// ownership-format setting as [`Self::format_for`] read it.
     fn judge(
         &self,
         readers: &Readers,
         manifest: &Manifest,
         deploy: Deploy,
+        format: Option<Result<AppFormat, app_format::Unknown>>,
     ) -> Result<(), DeployError> {
         let number = manifest.format_number();
+        let app = self.name();
+        // A `peer-held` class (manifest format 9, ADR 0046): the live
+        // nodes without `witness` named first (beside a node of the
+        // version before, the floor is always below the format's), then
+        // the floor, then the app's ownership format, then the rest of the
+        // gate, each naming what to do.
+        if !manifest.peer_held.is_empty() {
+            let format = format.ok_or_else(|| {
+                DeployError::Refused(format!(
+                    "{app}: the app's ownership-format setting was not read"
+                ))
+            })?;
+            upgrade::peer_held(readers.floor().clone(), readers.live(), format)
+                .map_err(|e| DeployError::Refused(format!("{app}: {e}")))?;
+            return self
+                .this_minor()
+                .and_then(|this| readers.writer(this))
+                .map_err(|why| DeployError::Refused(format!("{app}: {why}")));
+        }
         let format = upgrade::manifest_format(number)
             .ok_or_else(|| DeployError::Refused(format!("manifest format {number} has no gate")))?;
-        let app = self.name();
         match readers.gate(format) {
             Ok(()) => {}
             Err(Blocked::Nodes { word, nodes, .. }) => {
@@ -384,7 +436,7 @@ impl AppRef {
                     "front" => DeployError::NodesWithoutFront { app, nodes },
                     // `rate_limits`, the word of format 6.
                     word => DeployError::Refused(format!(
-                        "manifest format 6 needs {word} on all live readers: {nodes}"
+                        "manifest format {number} needs {word} on all live readers: {nodes}"
                     )),
                 });
             }
@@ -556,7 +608,8 @@ impl AppRef {
             None => readers,
         };
         for manifest in manifests {
-            self.judge(&readers, manifest, Deploy::Restore)?;
+            let format = self.format_for(manifest).await?;
+            self.judge(&readers, manifest, Deploy::Restore, format)?;
         }
         readers.writer(this).map_err(refused)?;
         Ok(check)

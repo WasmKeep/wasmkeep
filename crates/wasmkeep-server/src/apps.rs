@@ -254,19 +254,25 @@ pub enum Writes {
     /// Opt in: plain writes are uploaded behind the events, one segment in
     /// flight per actor.
     Batched,
+    /// Opt in (ADR 0046): a strict class whose waits on the bucket for a
+    /// write become waits on another node, the witness, that holds it.
+    /// `storage.flush` still waits for the bucket. A tenure without a
+    /// witness is strict throughout.
+    PeerHeld,
 }
 
 impl Writes {
-    /// As the project file writes it: `strict` or `batched`.
+    /// As the project file writes it: `strict`, `batched` or `peer-held`.
     #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Strict => "strict",
             Self::Batched => "batched",
+            Self::PeerHeld => "peer-held",
         }
     }
 
-    /// `strict` or `batched`.
+    /// `strict`, `batched` or `peer-held`.
     ///
     /// # Errors
     /// Anything else, with what is accepted.
@@ -274,7 +280,10 @@ impl Writes {
         match s {
             "strict" => Ok(Self::Strict),
             "batched" => Ok(Self::Batched),
-            _ => Err(format!("{s:?} is not a mode of writes (strict, batched)")),
+            "peer-held" => Ok(Self::PeerHeld),
+            _ => Err(format!(
+                "{s:?} is not a mode of writes (strict, batched, peer-held)"
+            )),
         }
     }
 }
@@ -778,6 +787,7 @@ impl AppRef {
             requires,
             expire: manifest.expire.clone(),
             batched: manifest.batched.clone(),
+            peer_held: manifest.peer_held.clone(),
             placing: manifest.placing.clone(),
             limits: manifest.limits.clone(),
             front,

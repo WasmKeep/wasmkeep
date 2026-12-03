@@ -1,8 +1,8 @@
 //! ADR 0046 on three real nodes: writes acknowledged once a witness holds
 //! them, and the takeover that resolves what the witness holds before it
-//! restores. Under the preview switch, every strict class acknowledges on a
-//! witness; the witness answers on the cluster port only, so these run in
-//! the copy of the suite over TLS (the plain copy returns at once).
+//! restores. The class `t` is `peer-held`; the witness answers on the
+//! cluster port only, so these run in the copy of the suite over TLS (the
+//! plain copy returns at once).
 //!
 //! A node is "killed" by cutting it off from the bucket: it can no longer
 //! renew its lease, upload or publish its heartbeat, so the others take its
@@ -17,6 +17,9 @@
 //! - The owner and the witness both killed: the actor answers 503 naming
 //!   its witness, then serves what the bucket holds once the loss is
 //!   accepted.
+//! - The opt-in itself, on a deployed app: a deploy of a `peer-held` class
+//!   is refused until the upgrade is finalized, then accepted; the nodes
+//!   follow it, and the owner killed under writes loses nothing.
 
 use super::*;
 
@@ -49,8 +52,14 @@ impl Trio {
 
 /// Three nodes `a`, `b`, `c` of the implicit app, which writes the
 /// recorded-head format, each reaching the bucket through a `Flaky`, with
-/// the preview of writes held by a witness on and placement off.
+/// the class `t` marked `peer-held` and placement off.
 async fn trio() -> Trio {
+    trio_withholding(None).await
+}
+
+/// [`trio`], node `withheld` (if any) started with the word `witness`
+/// withheld (`serve --no-witness`).
+async fn trio_withholding(withheld: Option<&str>) -> Trio {
     let _ = tracing_subscriber::fmt()
         .with_env_filter("wasmkeep_server=info")
         .with_test_writer()
@@ -85,7 +94,8 @@ async fn trio() -> Trio {
             "",
             |config| {
                 no_placement(config);
-                config.cluster.as_mut().unwrap().witness_preview = true;
+                config.peer_held.insert("t".into());
+                config.cluster.as_mut().unwrap().withhold_witness = withheld == Some(id);
             },
         )
         .await;
@@ -104,8 +114,13 @@ async fn trio() -> Trio {
 
 /// The actor's ownership record.
 async fn record(store: &Arc<dyn ObjectStore>) -> Option<OwnerRecord> {
+    record_at(store, &test_key(Family::Owners, "t/x")).await
+}
+
+/// The ownership record at `key`.
+async fn record_at(store: &Arc<dyn ObjectStore>, key: &str) -> Option<OwnerRecord> {
     use object_store::ObjectStoreExt as _;
-    let key = StorePath::from(test_key(Family::Owners, "t/x"));
+    let key = StorePath::from(key);
     match store.get(&key).await {
         Ok(r) => OwnerRecord::decode(&r.bytes().await.unwrap()),
         Err(object_store::Error::NotFound { .. }) => None,
@@ -379,4 +394,230 @@ async fn both_killed_the_actor_waits_until_the_loss_is_accepted() {
         "1",
         "the writes held by both lost nodes are gone"
     );
+}
+
+/// Three nodes of the deployed app `default/shop`, as `serve --app` runs
+/// them (following the app every 200 ms), each reaching the bucket through
+/// a `Flaky`, placement off.
+async fn shop_trio(shared: &Arc<dyn ObjectStore>) -> Trio {
+    let app = AppRef::new(Arc::clone(shared), "", "default", "shop");
+    let mut nodes = Vec::new();
+    let mut flaky = Vec::new();
+    let mut dirs = Vec::new();
+    for id in ["a", "b", "c"] {
+        let f = Arc::new(Flaky::new(
+            Arc::clone(shared),
+            Arc::new(AtomicBool::new(false)),
+        ));
+        let store: Arc<dyn ObjectStore> = Arc::clone(&f) as Arc<dyn ObjectStore>;
+        let dir = tempfile::tempdir().unwrap();
+        let node = node_configured(
+            id,
+            dir.path(),
+            &store,
+            Duration::from_secs(30),
+            &["t"],
+            test_actor_wasm(),
+            Duration::from_secs(30),
+            "",
+            |config| {
+                no_placement(config);
+                config.app = "shop".into();
+                let cluster = config.cluster.as_mut().unwrap();
+                cluster.app = "default/shop".into();
+                cluster.follows_app = true;
+            },
+        )
+        .await;
+        let current = app.current().await.unwrap().unwrap();
+        node.service.set_deploy_seq(current.seq);
+        tokio::spawn(
+            app.clone()
+                .follow(node.service.clone(), Duration::from_millis(200)),
+        );
+        nodes.push(node);
+        flaky.push(f);
+        dirs.push(dir);
+    }
+    settle().await;
+    Trio {
+        nodes,
+        flaky,
+        shared: Arc::clone(shared),
+        _dirs: dirs,
+    }
+}
+
+/// ADR 0046, the gate opened: on an app finalized at the previous minor
+/// version, with every node of this build, a deploy of a `peer-held`
+/// class is refused naming the floor; after `cluster upgrade finalize` it
+/// is accepted (manifest format 9), the nodes follow it, the class's next
+/// tenure names a witness, and the owner killed under writes loses no
+/// acknowledged write. Without a cluster listener no node announces
+/// `witness`, and the deploy is refused naming each of them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_peer_held_class_deployed_after_the_finalize_loses_nothing() {
+    use object_store::ObjectStoreExt as _;
+    use wasmkeep_cluster::app_format::floor;
+    use wasmkeep_cluster::upgrade::{self, Finalize};
+    use wasmkeep_server::apps::{Changes, Writes};
+    let this = upgrade::this_minor().unwrap();
+    let before = this.previous().unwrap();
+    let shared: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    // The app as the upgrade before this one left it: finalized at the
+    // previous minor version, on the recorded-head format, its markers
+    // cleaned.
+    shared
+        .put(
+            &"formats/default/shop/floor".into(),
+            floor::encode(before).into(),
+        )
+        .await
+        .unwrap();
+    shared
+        .put(
+            &StorePath::from(wasmkeep_cluster::app_format::key("", "default", "shop")),
+            wasmkeep_cluster::app_format::ENABLED_BODY.to_vec().into(),
+        )
+        .await
+        .unwrap();
+    markers_cleaned(&shared, "default", "shop").await;
+    let rt = deploy_runtime();
+    let app = AppRef::new(Arc::clone(&shared), "", "default", "shop");
+    let strict = app
+        .deploy_changes(
+            &rt,
+            Changes {
+                classes: Some(vec![("t".to_owned(), test_actor_wasm().to_vec())]),
+                ..Changes::default()
+            },
+        )
+        .await
+        .unwrap();
+    let t = shop_trio(&shared).await;
+    let peer_held = || Changes {
+        writes: vec![("t".into(), Writes::PeerHeld)],
+        ..Changes::default()
+    };
+    let e = app.deploy_changes(&rt, peer_held()).await.unwrap_err();
+    if !over_tls() {
+        // No cluster listener: no node announces the word.
+        let e = e.to_string();
+        assert!(
+            ["a (", "b (", "c ("].iter().all(|n| e.contains(n)) && e.contains("cluster listener"),
+            "{e}"
+        );
+        return;
+    }
+    let e = e.to_string();
+    assert!(
+        e.contains(&format!("upgrade floor at {this}, and it is {before}"))
+            && e.contains("cluster upgrade finalize"),
+        "{e}"
+    );
+    assert_eq!(app.current().await.unwrap().unwrap(), strict.current);
+    // The finalize, as `wasmkeep cluster upgrade finalize --yes` writes it.
+    let bucket = wasmkeep_cluster::object_store::ObjectStoreBucket::new(Arc::clone(&shared), "");
+    let (now, horizon) = (now_ms(), super::upgrade::horizon());
+    assert_eq!(
+        upgrade::finalize_write(&bucket, "default", "shop", this, now, horizon).await,
+        Ok(Finalize::Raise(Some(before), this))
+    );
+    // Finalized, every node announcing the word, the gate open: a class
+    // still strict names no witness.
+    let path = "/actor/t/y/durable";
+    let r = send_reachable(t.node("a").addr, "POST", path, "").await;
+    assert_eq!((r.status, r.body.trim()), (200, "1"), "{}", r.body);
+    let key = StateRoot::new("", "default", "shop").key(Family::Owners, "t/y");
+    let rec = record_at(&shared, &key).await.unwrap();
+    assert_eq!(rec.witness(), None, "a strict class is strict: {rec:?}");
+    assert!(!rec.carries(), "{rec:?}");
+    let deployed = app.deploy_changes(&rt, peer_held()).await.unwrap();
+    assert_eq!(
+        app.manifest(&deployed.current.version)
+            .await
+            .unwrap()
+            .format_number(),
+        9
+    );
+    assert_eq!(
+        deployed.diff.writes,
+        vec!["t: strict -> peer-held".to_owned()]
+    );
+    let started = std::time::Instant::now();
+    while t
+        .nodes
+        .iter()
+        .any(|n| n.service.deploy_seq() < deployed.current.seq)
+    {
+        assert!(started.elapsed() < Duration::from_secs(10), "not followed");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    // The first write acquires on `a`, naming a witness.
+    let key = StateRoot::new("", "default", "shop").key(Family::Owners, "t/x");
+    let path = "/actor/t/x/durable";
+    let r = send_reachable(t.node("a").addr, "POST", path, "").await;
+    assert_eq!(
+        (r.status, r.body.trim(), r.node.as_deref()),
+        (200, "1", Some("a")),
+        "{}",
+        r.body
+    );
+    let rec = record_at(&shared, &key)
+        .await
+        .unwrap_or_else(|| panic!("no record at {key}"));
+    let witness = rec
+        .witness()
+        .map(|w| w.node.as_str().to_owned())
+        .unwrap_or_else(|| panic!("the tenure named no witness: {rec:?}"));
+    let other = if witness == "b" { "c" } else { "b" };
+    backlog_on_a(&t, 4).await;
+    t.kill("a");
+    let r = served_by(&t, other, Duration::from_secs(15)).await;
+    assert_eq!(r.body.trim(), "4", "every acknowledged write survived");
+}
+
+/// ADR 0046: a node started with the word withheld (`serve --no-witness`)
+/// announces no `witness` and opens no store, and while it is live the
+/// app's gate is closed: a `peer-held` class's tenure names no witness and
+/// acknowledges at the bucket.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_withheld_word_closes_the_gate() {
+    if !over_tls() {
+        return;
+    }
+    let t = trio_withholding(Some("c")).await;
+    use object_store::ObjectStoreExt as _;
+    let heartbeat = |id: &'static str| {
+        let shared = Arc::clone(&t.shared);
+        async move {
+            let body = shared
+                .get(&StorePath::from(format!("nodes/{id}")))
+                .await
+                .unwrap()
+                .bytes()
+                .await
+                .unwrap();
+            wasmkeep_cluster::membership::NodeInfo::decode(&body).unwrap()
+        }
+    };
+    assert!(heartbeat("a").await.can_witness);
+    let c = heartbeat("c").await;
+    assert!(!c.can_witness && c.witness_store.is_none(), "{c:?}");
+    assert!(
+        !t._dirs[2].path().join("witness").exists(),
+        "a node that withholds the word opens no store"
+    );
+    for expected in 1..=3 {
+        let r = send_reachable(t.node("a").addr, "POST", PATH, "").await;
+        assert_eq!(
+            (r.status, r.body.trim()),
+            (200, expected.to_string().as_str()),
+            "{}",
+            r.body
+        );
+    }
+    let rec = record(&t.shared).await.unwrap();
+    assert_eq!(rec.witness(), None, "the gate is closed: {rec:?}");
+    assert!(!rec.carries(), "{rec:?}");
 }

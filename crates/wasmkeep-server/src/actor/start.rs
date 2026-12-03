@@ -35,7 +35,7 @@ impl ActorService {
             );
             let rules = Arc::clone(&rules);
             let requires = Arc::new(config.requires.get(&name).cloned().unwrap_or_default());
-            let writes = writes_of(&config.batched, &name);
+            let writes = writes_of(&config.batched, &config.peer_held, &name);
             let apart = config.placing.companion(&names, &name);
             let spread = config.placing.spreads(&names, &name);
             map.insert(
@@ -86,7 +86,7 @@ impl ActorService {
         // word (ADR 0046): a node without it never creates or reads it.
         let witness = cluster
             .as_ref()
-            .filter(|c| c.witness_preview())
+            .filter(|c| c.witness_enabled())
             .map(|c| {
                 let witness = Arc::new(crate::cluster::witness::Witness::open(
                     &config.storage.data_dir,
