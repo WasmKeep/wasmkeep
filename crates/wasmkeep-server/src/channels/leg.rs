@@ -7,13 +7,14 @@
 //! WebSocket client. Either way the channel sees a [`LegEnd`].
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use futures_util::{SinkExt, StreamExt};
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 
-use crate::socket_limits::ShareCharge;
+use crate::socket_limits::QueuedBytes;
+use crate::websocket::WritingBytes;
 
 /// A connection a relayed leg ends: the owner's side of a relay.
 pub(crate) trait Io: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin {}
@@ -24,6 +25,14 @@ impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin> Io for T {}
 pub(crate) struct Relayed {
     pub(crate) io: Box<dyn Io>,
     pub(crate) permit: crate::socket_limits::SessionPermit,
+}
+
+/// A message toward the client, its bytes still charged (to the socket's
+/// queue, its app, its process and the channel's share) until the channel
+/// socket has written it.
+pub(crate) struct Item {
+    pub(crate) msg: WsMessage,
+    pub(crate) charge: WritingBytes,
 }
 
 /// What the client sends a leg.
@@ -70,7 +79,7 @@ impl Consumed {
 /// The host's side of a leg.
 pub(crate) struct LegServer {
     /// Messages toward the client.
-    pub(crate) data: mpsc::Sender<WsMessage>,
+    pub(crate) data: mpsc::Sender<Item>,
     /// The leg's close, with its code and reason (the actor's or the
     /// host's): sent at once, whatever the channel's credit.
     pub(crate) close: Option<oneshot::Sender<(u16, String)>>,
@@ -92,48 +101,13 @@ impl LegServer {
 
 /// The channel's side of a leg.
 pub(crate) struct LegEnd {
-    pub(crate) data: mpsc::Receiver<WsMessage>,
+    pub(crate) data: mpsc::Receiver<Item>,
     pub(crate) close: oneshot::Receiver<(u16, String)>,
     pub(crate) to_leg: mpsc::Sender<LegIn>,
     pub(crate) done: oneshot::Receiver<()>,
     pub(crate) consumed: Arc<Consumed>,
     /// Whether the leg is relayed (for the metric).
     pub(crate) relayed: bool,
-    /// Bytes a relayed leg holds read and not yet taken by the channel,
-    /// charged to its share: given back as the channel takes them.
-    pub(crate) buffered: Option<Arc<RelayBuffer>>,
-}
-
-/// A relayed leg's buffer: what was read from the owner and not yet
-/// written to the client.
-#[derive(Debug)]
-pub(crate) struct RelayBuffer {
-    bytes: AtomicUsize,
-    cap: usize,
-    share: Arc<super::ChannelShare>,
-}
-
-impl RelayBuffer {
-    /// Holds `n` bytes more; false when the buffer or the channel's part
-    /// of the socket's allowance is full.
-    fn hold(&self, n: usize) -> bool {
-        let held = self
-            .bytes
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |b| {
-                b.checked_add(n).filter(|t| *t <= self.cap || b == 0)
-            })
-            .is_ok();
-        if held && !self.share.charge(n) {
-            self.bytes.fetch_sub(n, Ordering::AcqRel);
-            return false;
-        }
-        held
-    }
-    /// The channel took `n` bytes.
-    pub(crate) fn taken(&self, n: usize) {
-        self.bytes.fetch_sub(n, Ordering::AcqRel);
-        self.share.release(n);
-    }
 }
 
 /// A leg's two sides. `toward_client` messages may wait between the leg
@@ -163,7 +137,6 @@ pub(crate) fn pair(
             done: done_rx,
             consumed,
             relayed: false,
-            buffered: None,
         },
     )
 }
@@ -175,30 +148,34 @@ pub(crate) fn pair(
 /// closed (1013, `slow`) and the owner sees a close.
 pub(crate) fn relayed_leg(
     relayed: Relayed,
-    share: Arc<super::ChannelShare>,
-    limits: &super::ChannelLimits,
+    buffer: Arc<QueuedBytes>,
+    messages: usize,
     from_client: usize,
     wake: Arc<Notify>,
-    close_wait: std::time::Duration,
+    timings: Timings,
 ) -> LegEnd {
     let consumed = Consumed::new(wake);
-    let (server, mut end) = pair(limits.relay_buffer_messages, from_client, consumed);
-    let buffer = Arc::new(RelayBuffer {
-        bytes: AtomicUsize::new(0),
-        cap: limits.relay_buffer_bytes,
-        share,
-    });
+    let (server, mut end) = pair(messages, from_client, consumed);
     end.relayed = true;
-    end.buffered = Some(Arc::clone(&buffer));
-    tokio::spawn(run_relayed(relayed, server, buffer, close_wait));
+    tokio::spawn(run_relayed(relayed, server, buffer, timings));
     end
+}
+
+/// A relayed leg's timings: how long it waits for the owner's close after
+/// its own, when it pings a silent owner, and how long it waits for the
+/// pong.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Timings {
+    pub(crate) close_wait: std::time::Duration,
+    pub(crate) ping_after: std::time::Duration,
+    pub(crate) pong_wait: std::time::Duration,
 }
 
 async fn run_relayed(
     relayed: Relayed,
     mut server: LegServer,
-    buffer: Arc<RelayBuffer>,
-    close_wait: std::time::Duration,
+    buffer: Arc<QueuedBytes>,
+    timings: Timings,
 ) {
     let Relayed { io, permit } = relayed;
     let _permit = permit;
@@ -215,7 +192,8 @@ async fn run_relayed(
     let mut from_client = std::mem::replace(&mut server.from_client, mpsc::channel(1).1);
     let consumed = Arc::clone(&server.consumed);
     let (stop_tx, mut stop_rx) = oneshot::channel::<(u16, String)>();
-    let writer = tokio::spawn(async move {
+    let (ping_tx, mut ping_rx) = mpsc::channel::<()>(1);
+    let mut writer = tokio::spawn(async move {
         loop {
             tokio::select! {
                 biased;
@@ -224,6 +202,11 @@ async fn run_relayed(
                         let _ = sink.send(crate::websocket::close_frame(code, reason)).await;
                     }
                     break;
+                }
+                Some(()) = ping_rx.recv() => {
+                    if sink.send(WsMessage::Ping(bytes::Bytes::new())).await.is_err() {
+                        break;
+                    }
                 }
                 next = from_client.recv() => match next {
                     Some(LegIn::Message(msg)) => {
@@ -235,47 +218,72 @@ async fn run_relayed(
                     }
                     Some(LegIn::Close(code, reason)) => {
                         let _ = sink.send(crate::websocket::close_frame(code, reason)).await;
-                        // The owner's close answers it; the reader sees it.
-                        return Some(());
+                        // The owner's close answers it, within the close wait.
+                        return;
                     }
                     // The channel socket went: the relay is cut, and the
-                    // owner delivers a client gone (1006).
+                    // owner delivers a client gone.
                     None => break,
                 },
             }
         }
         let _ = sink.close().await;
-        None
     });
     let mut stop = Some(stop_tx);
-    let mut client_closed = false;
+    // Set once the writer ended (the client's close sent, or the relay
+    // cut): the owner's close is waited for the close wait at most.
+    let mut closing: Option<tokio::time::Instant> = None;
+    let mut writer_ended = false;
+    let mut pinged = false;
+    let slow = |stop: &mut Option<oneshot::Sender<(u16, String)>>| {
+        if let Some(stop) = stop.take() {
+            let _ = stop.send((1013, "slow".into()));
+        }
+        (1013, "slow".to_owned())
+    };
     let (code, reason) = loop {
-        let next = if client_closed {
-            match tokio::time::timeout(close_wait, stream.next()).await {
-                Ok(next) => next,
-                Err(_) => break (1006, String::new()),
-            }
-        } else {
-            stream.next().await
+        // A silent owner is pinged, then given up (1006) if it stays
+        // silent: a dead owner never holds the channel.
+        let wait = match closing {
+            Some(at) => at.saturating_duration_since(tokio::time::Instant::now()),
+            None if pinged => timings.pong_wait,
+            None => timings.ping_after,
         };
+        let next = tokio::select! {
+            biased;
+            _ = &mut writer, if !writer_ended => {
+                writer_ended = true;
+                closing.get_or_insert_with(|| tokio::time::Instant::now() + timings.close_wait);
+                continue;
+            }
+            next = tokio::time::timeout(wait, stream.next()) => next,
+        };
+        let next = match next {
+            Ok(next) => next,
+            Err(_) if closing.is_some() || pinged => break (1006, String::new()),
+            Err(_) => {
+                pinged = true;
+                let _ = ping_tx.try_send(());
+                continue;
+            }
+        };
+        pinged = false;
         match next {
             Some(Ok(msg @ (WsMessage::Text(_) | WsMessage::Binary(_)))) => {
-                if client_closed {
+                if closing.is_some() {
                     continue;
                 }
                 let size = msg.len();
-                if !buffer.hold(size) {
-                    if let Some(stop) = stop.take() {
-                        let _ = stop.send((1013, "slow".into()));
-                    }
-                    break (1013, "slow".to_owned());
+                if buffer.charge_first(size).is_err() {
+                    break slow(&mut stop);
                 }
-                if server.data.try_send(msg).is_err() {
-                    buffer.taken(size);
-                    if let Some(stop) = stop.take() {
-                        let _ = stop.send((1013, "slow".into()));
-                    }
-                    break (1013, "slow".to_owned());
+                let item = Item {
+                    msg,
+                    charge: WritingBytes(Arc::clone(&buffer), size),
+                };
+                // A full buffer drops the item, and its charge with it.
+                if server.data.try_send(item).is_err() {
+                    break slow(&mut stop);
                 }
             }
             Some(Ok(WsMessage::Close(frame))) => {
@@ -288,13 +296,16 @@ async fn run_relayed(
             Some(Ok(_)) => {}
             Some(Err(_)) | None => break (1006, String::new()),
         }
-        if !client_closed && writer.is_finished() {
-            client_closed = true;
-        }
     };
     server.closed(code, reason);
     drop(stop);
-    let _ = writer.await;
+    if !writer_ended
+        && tokio::time::timeout(timings.close_wait, &mut writer)
+            .await
+            .is_err()
+    {
+        writer.abort();
+    }
     // `server` drops here: the leg's cleanup is done.
 }
 
@@ -310,21 +321,5 @@ mod tests {
         c.add(0);
         assert_eq!(c.take(), (10, 2));
         assert_eq!(c.take(), (0, 0));
-    }
-
-    #[test]
-    fn a_relay_buffer_holds_its_cap_and_one_message_when_empty() {
-        let socket = super::super::Allowance::new(1_000, 4);
-        let buffer = RelayBuffer {
-            bytes: AtomicUsize::new(0),
-            cap: 100,
-            share: socket.channel(),
-        };
-        assert!(buffer.hold(150), "one message when empty");
-        assert!(!buffer.hold(1));
-        buffer.taken(150);
-        assert!(buffer.hold(60));
-        assert!(buffer.hold(40));
-        assert!(!buffer.hold(1));
     }
 }

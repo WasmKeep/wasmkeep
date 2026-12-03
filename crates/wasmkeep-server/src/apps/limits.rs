@@ -117,20 +117,34 @@ impl Policy {
         })
     }
     pub(crate) fn matches(&self, method: &str, path: &str) -> bool {
+        self.matches_forms(method, path, false)
+    }
+    /// Whether every form of `path` (raw and resolved) matches: for a list
+    /// of what is allowed, where one form matching is not enough (a raw
+    /// `/rooms/../admin` must not pass as `/rooms/*`).
+    pub(crate) fn matches_every_form(&self, method: &str, path: &str) -> bool {
+        self.matches_forms(method, path, true)
+    }
+    fn matches_forms(&self, method: &str, path: &str, every: bool) -> bool {
         let paths = [match_path(path, false), match_path(path, true)];
         let rules = [match_path(&self.path, false), match_path(&self.path, true)];
+        let one = |path: &String| {
+            rules.iter().any(|rule| {
+                if self.prefix {
+                    path.starts_with(rule)
+                } else {
+                    path.trim_end_matches('/') == rule.trim_end_matches('/')
+                }
+            })
+        };
         self.method
             .as_deref()
             .is_none_or(|m| m == method || (m == "GET" && method == "HEAD"))
-            && paths.iter().any(|path| {
-                rules.iter().any(|rule| {
-                    if self.prefix {
-                        path.starts_with(rule)
-                    } else {
-                        path.trim_end_matches('/') == rule.trim_end_matches('/')
-                    }
-                })
-            })
+            && if every {
+                paths.iter().all(one)
+            } else {
+                paths.iter().any(one)
+            }
     }
     pub(crate) fn line(&self, name: &str) -> String {
         format!(

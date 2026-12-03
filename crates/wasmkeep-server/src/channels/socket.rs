@@ -160,8 +160,9 @@ struct Entry {
     in_messages: i64,
     to_leg: Option<tokio::sync::mpsc::Sender<LegIn>>,
     consumed: Option<Arc<leg::Consumed>>,
-    /// A data message the writer has not taken yet (at most one).
-    ready: Option<Vec<u8>>,
+    /// A data message the writer has not taken yet (at most one), its
+    /// bytes charged until written.
+    ready: Option<(Vec<u8>, crate::websocket::WritingBytes)>,
     /// The client's `unsub`, or the host's own close for the channel.
     ending: Option<(u16, String, &'static str)>,
     open_sent: bool,
@@ -277,6 +278,8 @@ async fn run<S>(
     let mut empty_since = Some(Instant::now());
     let mut going_at: Option<Instant> = None;
     let mut closing_since: Option<Instant> = None;
+    // Set once the writer ended on its own: its handle is not polled again.
+    let mut writer_ended = false;
     let mut tick = tokio::time::interval(limits.check_every);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
@@ -290,8 +293,9 @@ async fn run<S>(
         }
         let next = tokio::select! {
             biased;
-            _ = &mut writer => {
+            _ = &mut writer, if !writer_ended => {
                 // The socket could not be written (or closed): it ends.
+                writer_ended = true;
                 let mut st = shared.lock();
                 st.close_socket(1006, "", "transport", &shared.wake);
                 break;
@@ -405,7 +409,7 @@ async fn run<S>(
         ctl.notify_one();
     }
     shared.wake.notify_one();
-    if tokio::time::timeout(close_wait, &mut writer).await.is_err() {
+    if !writer_ended && tokio::time::timeout(close_wait, &mut writer).await.is_err() {
         writer.abort();
     }
 }
@@ -577,6 +581,9 @@ async fn write<S>(
 {
     loop {
         let wake = shared.wake.notified();
+        // Charges of the data messages written in this turn: released once
+        // they are flushed.
+        let mut written: Vec<crate::websocket::WritingBytes> = Vec::new();
         let (frames, close, done) = {
             let mut st = shared.lock();
             let mut frames: Vec<WsMessage> = Vec::new();
@@ -624,10 +631,11 @@ async fn write<S>(
             // One data message, the next channel in turn.
             while let Some(c) = st.ready.pop_front() {
                 if let Some(e) = st.channels.get_mut(&c)
-                    && let Some(data) = e.ready.take()
+                    && let Some((data, charge)) = e.ready.take()
                 {
                     e.ctl.notify_one();
                     frames.push(WsMessage::Binary(data.into()));
+                    written.push(charge);
                     break;
                 }
             }
@@ -645,6 +653,7 @@ async fn write<S>(
         if sink.flush().await.is_err() {
             return;
         }
+        drop(written);
         if let Some((code, reason)) = close {
             let _ = sink
                 .send(crate::websocket::close_frame(
@@ -713,6 +722,7 @@ async fn channel(shared: Arc<Shared>, c: u32, path: String, ctl: Arc<Notify>) {
             if cancelled {
                 crate::metrics::channel_subscribe("cancelled");
                 let _ = leg.to_leg.try_send(LegIn::Close(1000, "cancelled".into()));
+                drop_sender(&shared, c, &mut leg);
                 discard(&mut leg);
                 let _ = (&mut leg.done).await;
             } else {
@@ -852,11 +862,17 @@ async fn open(shared: &Arc<Shared>, c: u32, path: &str, share: Arc<super::Channe
     match tokio::time::timeout(RELAY_ARRIVAL, relayed_rx).await {
         Ok(Ok(relayed)) => Opened::Leg(leg::relayed_leg(
             relayed,
-            share,
-            &shared.limits,
+            shared
+                .actors
+                .channel_buffer(shared.limits.relay_buffer_bytes, share),
+            shared.limits.relay_buffer_messages,
             shared.limits.inbound_messages as usize + 1,
             wake,
-            shared.actors.websocket_close_wait(),
+            leg::Timings {
+                close_wait: shared.actors.websocket_close_wait(),
+                ping_after: shared.actors.websocket_ping_after(),
+                pong_wait: crate::websocket::PONG_WAIT,
+            },
         )),
         _ => refused(503, 1, "actor unavailable", "unavailable"),
     }
@@ -961,6 +977,7 @@ async fn carry(shared: &Arc<Shared>, c: u32, ctl: &Notify, mut leg: LegEnd) {
                 );
             }
             let _ = leg.to_leg.try_send(LegIn::Close(code, reason));
+            drop_sender(shared, c, &mut leg);
             discard(&mut leg);
             let _ = (&mut leg.done).await;
             return;
@@ -1015,9 +1032,9 @@ async fn carry(shared: &Arc<Shared>, c: u32, ctl: &Notify, mut leg: LegEnd) {
                 return;
             }
             () = ctl.notified() => {}
-            msg = leg.data.recv(), if can_take => {
-                if let Some(msg) = msg {
-                    take(shared, c, &leg, msg);
+            item = leg.data.recv(), if can_take => {
+                if let Some(item) = item {
+                    take(shared, c, item);
                 }
             }
             () = async {
@@ -1048,20 +1065,18 @@ fn drop_sender(shared: &Shared, c: u32, leg: &mut LegEnd) {
 }
 
 /// A message from the leg becomes the channel's ready data message.
-fn take(shared: &Shared, c: u32, leg: &LegEnd, msg: WsMessage) {
+fn take(shared: &Shared, c: u32, item: leg::Item) {
+    let leg::Item { msg, charge } = item;
     let (kind, payload) = match msg {
         WsMessage::Text(t) => (Kind::Text, bytes::Bytes::from(t)),
         WsMessage::Binary(b) => (Kind::Binary, b),
         _ => return,
     };
-    if let Some(buffer) = &leg.buffered {
-        buffer.taken(payload.len());
-    }
     let mut st = shared.lock();
     if let Some(e) = st.channels.get_mut(&c) {
         e.out_messages -= 1;
         e.out_bytes -= payload.len() as i64;
-        e.ready = Some(frame::encode_data(c, kind, &payload));
+        e.ready = Some((frame::encode_data(c, kind, &payload), charge));
         st.ready.push_back(c);
         shared.wake.notify_one();
     }
@@ -1092,7 +1107,7 @@ async fn flush_covered(shared: &Shared, c: u32, ctl: &Notify, leg: &mut LegEnd) 
             continue;
         }
         match leg.data.try_recv() {
-            Ok(msg) => take(shared, c, leg, msg),
+            Ok(item) => take(shared, c, item),
             Err(_) => break,
         }
     }
@@ -1103,9 +1118,6 @@ async fn flush_covered(shared: &Shared, c: u32, ctl: &Notify, leg: &mut LegEnd) 
 /// bytes given back) and the leg's sends stop, so its cleanup goes on.
 fn discard(leg: &mut LegEnd) {
     leg.data.close();
-    while let Ok(msg) = leg.data.try_recv() {
-        if let Some(buffer) = &leg.buffered {
-            buffer.taken(msg.len());
-        }
-    }
+    // Each item dropped gives its bytes back.
+    while leg.data.try_recv().is_ok() {}
 }

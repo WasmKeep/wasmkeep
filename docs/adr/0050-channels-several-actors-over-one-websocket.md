@@ -758,8 +758,25 @@ its answer and the open, under the socket's lock.
   its app and its process (`--max-queued-bytes-per-node`, 1 GiB; an app
   gets the share of its socket sessions), and past any of them `send`
   returns `backpressure`. A channel's share of its socket's allowance is a
-  fourth charge in the same place (`QueuedBytes`), and a relayed leg's
-  buffer is charged to that share too.
+  fourth charge in the same place (`QueuedBytes`). A relayed leg's buffer
+  is charged the same way (its own 2 MiB, the app, the process, the
+  share), and a message stays charged until the channel socket has
+  written it, local or relayed, so no channel byte escapes the ceilings.
+- The listed paths allow a `sub` only when both its raw and its resolved
+  form match (a raw path whose dot-dot segment leaves a listed prefix does
+  not pass for that prefix); a
+  closed path (`/actor/`, `/_wasmkeep/`) refuses it when either does.
+- A relayed leg pings a silent owner as a socket pings a silent client,
+  and gives the leg up (1006) when the owner stays silent, or does not
+  answer its close within the close wait: a dead owner never holds a
+  channel, its session or its hold on the actor.
+- When the channel socket goes, a relayed leg's connection is closed
+  (the owner sees a close frame, 1005, rather than a cut, 1006).
+- The client switches a room to the new generation when its new channel
+  is `open`, not when the room's own `ready` came and its history caught
+  up: the room's frames are the application's, inside data frames.
+- A channel's path may be a function, asked again at each subscribe, so
+  a room puts its position in the query (section 5, rule 5).
 - Not built in 0.12.0: the typed Rust client (the TypeScript client is the
   one library); a test against a real browser (test 11: the browser
   behaviour of a handshake without the selected protocol is covered by the

@@ -25,7 +25,7 @@ use std::time::Duration;
 
 use hyper::header::{HeaderMap, HeaderName, HeaderValue};
 
-pub(crate) use leg::{LegIn, LegServer};
+pub(crate) use leg::{Item, LegIn, LegServer};
 pub(crate) use socket::{Handshake, accept as accept_socket};
 
 /// What a handshake the front accepted leaves the socket.
@@ -202,7 +202,8 @@ impl Accept {
     /// Whether a `sub` may name `path` (a path and query) on this socket:
     /// never under `/actor/` or `/_wasmkeep/`, and only within a path the
     /// front listed. Both are tested on the raw and on the resolved form
-    /// (dot segments, escapes), as ADR 0036's rules match.
+    /// (dot segments, escapes), with ADR 0036's matcher: closed if either
+    /// form is closed, allowed only if both are allowed.
     pub(crate) fn may_name(&self, path: &str) -> bool {
         let path = path.split_once('?').map_or(path, |(p, _)| p);
         let closed = ["/actor", "/actor/*", "/_wasmkeep", "/_wasmkeep/*"]
@@ -213,7 +214,10 @@ impl Accept {
                 return false;
             }
         }
-        self.paths.iter().any(|rule| rule.matches("GET", path))
+        // Allowed only when the raw form and the resolved form both are.
+        self.paths
+            .iter()
+            .any(|rule| rule.matches_every_form("GET", path))
     }
 
     /// The handshake's headers the front named, as they came.

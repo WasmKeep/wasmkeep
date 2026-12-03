@@ -241,28 +241,39 @@ export interface ChannelClientOptions {
     onError?(error: unknown): void;
 }
 
+/** A channel's path, or a function giving it at each subscribe: a room
+ * puts its position in the query (ADR 0040, section 6, rule 5). */
+export type ChannelPath = string | (() => string);
+
 /** One channel the app holds, across sockets and generations. */
 export class Channel {
     /** Messages waiting for the server's window, oldest first. */
     private waiting: (string | Uint8Array)[] = [];
     /** @internal */ sub?: Sub;
     /** @internal */ plain?: WsLike;
+    /** @internal */ plainOpen = false;
     /** @internal */ k = 0;
     /** @internal */ ended = false;
     /** @internal */ timer?: unknown;
-    constructor(private client: ChannelClient, readonly path: string, /** @internal */ readonly handlers: ChannelHandlers, /** @internal */ readonly options: SubscribeOptions) {}
+    constructor(private client: ChannelClient, private where: ChannelPath, /** @internal */ readonly handlers: ChannelHandlers, /** @internal */ readonly options: SubscribeOptions) {}
+    /** The path the next subscribe names. */
+    get path(): string { return typeof this.where === "string" ? this.where : this.where(); }
     /** The generation of the socket the channel is open on, if open. */
     get generation(): number | undefined { return this.sub?.state === "open" ? this.sub.conn.gen : undefined; }
     /** Sends `data` (a string is a text message): at once when the server's
      * window allows, else when it gives credit. At most 1,024 wait. */
     send(data: string | Uint8Array) {
         if (this.ended) throw Error("channel closed");
-        if (this.plain) { this.plain.send(data); return; }
         if (this.waiting.length >= 1024) throw Error("too many messages waiting for the server's window");
         this.waiting.push(data);
         this.flush();
     }
     /** @internal */ flush() {
+        if (this.plain) {
+            // A plain socket takes messages once open, not before.
+            while (this.plainOpen && this.waiting.length) this.plain.send(this.waiting.shift()!);
+            return;
+        }
         const s = this.sub;
         if (!s || s.state !== "open") return;
         while (this.waiting.length && s.hostMessages > 0 && s.hostBytes > 0) {
@@ -273,8 +284,11 @@ export class Channel {
             s.conn.send(frame);
         }
     }
-    /** Ends the channel (an `unsub`, or the plain socket's close). */
+    /** Ends the channel (an `unsub`, or the plain socket's close). `code`
+     * is 1000 or 3000 to 4999, as a browser allows. */
     close(code = 1000, reason = "") {
+        if (code !== 1000 && (code < 3000 || code > 4999)) throw new RangeError("close code 1000 or 3000 to 4999");
+        if (utf8.encode(reason).length > MAX_REASON) throw new RangeError("a reason over 123 bytes");
         if (this.ended) return;
         this.ended = true;
         this.client.forget(this, code, reason);
@@ -335,7 +349,7 @@ export class ChannelClient {
     }
     /** Whether new channels use plain sockets now (the fallback). */
     get plain(): boolean { return this.clock.now() < this.fallbackUntil; }
-    subscribe(path: string, handlers: ChannelHandlers = {}, options: SubscribeOptions = {}): Channel {
+    subscribe(path: ChannelPath, handlers: ChannelHandlers = {}, options: SubscribeOptions = {}): Channel {
         if (this.stopped) throw Error("client closed");
         const ch = new Channel(this, path, handlers, options);
         this.channels.add(ch);
@@ -394,13 +408,15 @@ export class ChannelClient {
         if (ch.ended || ch.plain) return;
         const ws = this.socket(this.options.plain(ch.path));
         ch.plain = ws;
+        ch.plainOpen = false;
         const gen = 0;
         let opened = false;
-        ws.onopen = () => { opened = true; ch.k = 0; ch.handlers.onOpen?.(gen); ch.flush(); };
+        ws.onopen = () => { opened = true; ch.plainOpen = true; ch.k = 0; ch.handlers.onOpen?.(gen); ch.flush(); };
         ws.onmessage = e => ch.handlers.onMessage?.(typeof e.data === "string" ? e.data : new Uint8Array(e.data as ArrayBuffer), gen);
         ws.onclose = e => {
             if (ch.plain !== ws) return;
             ch.plain = undefined;
+            ch.plainOpen = false;
             // Plain sockets failing too: an outage, which proves nothing
             // about channels; the next attempt may try them again.
             if (!opened) this.fallbackUntil = 0;
@@ -443,7 +459,8 @@ export class ChannelClient {
         } catch (e) {
             this.options.onError?.(e);
             conn.dead = true;
-            conn.ws.close(e instanceof ChannelProtocolError ? e.code : 1002);
+            // A browser closes only with 1000 or 3000 to 4999: no code.
+            conn.ws.close();
             this.onClose(conn, 1006);
         }
     }

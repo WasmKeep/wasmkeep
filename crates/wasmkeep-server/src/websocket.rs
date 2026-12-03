@@ -275,6 +275,19 @@ impl Sockets {
         )
     }
 
+    /// Bytes charged to `cap`, this app's and the process's ceilings and
+    /// `share`: a relayed channel's buffer (ADR 0050).
+    pub(crate) fn queue(
+        &self,
+        cap: usize,
+        share: Option<Arc<dyn crate::socket_limits::ShareCharge>>,
+    ) -> Arc<QueuedBytes> {
+        Arc::new(
+            QueuedBytes::new(cap, Arc::clone(&self.app_queued), Arc::clone(&self.budget))
+                .with_share(share),
+        )
+    }
+
     /// This app's queued-byte ceiling and what its sockets hold now.
     #[cfg(test)]
     pub(crate) fn app_queued(&self) -> &ByteBudget {

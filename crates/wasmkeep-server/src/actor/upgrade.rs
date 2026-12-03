@@ -638,6 +638,16 @@ impl ActorService {
             .collect()
     }
 
+    /// Bytes a relayed channel's buffer holds, charged to `cap`, this app's
+    /// and the process's queued-byte ceilings and the channel's `share`.
+    pub(crate) fn channel_buffer(
+        &self,
+        cap: usize,
+        share: Arc<dyn crate::socket_limits::ShareCharge>,
+    ) -> Arc<crate::socket_limits::QueuedBytes> {
+        self.inner.sockets.queue(cap, Some(share))
+    }
+
     pub(crate) fn websocket_close_wait(&self) -> Duration {
         self.inner.close_wait
     }

@@ -106,11 +106,20 @@ class FakeSocket implements WsLike {
     onerror: (() => void) | null = null;
     sent: (string | Uint8Array)[] = [];
     closed?: number;
+    open = false;
     constructor(readonly url: string, readonly protocols?: string[]) {}
-    send(data: string | Uint8Array) { if (this.closed !== undefined) throw Error("closed"); this.sent.push(data); }
-    close(code = 1000) { this.closed = code; }
+    /** As a browser: nothing before open, nothing after close. */
+    send(data: string | Uint8Array) {
+        if (!this.open || this.closed !== undefined) throw Error("InvalidStateError");
+        this.sent.push(data);
+    }
+    /** As a browser: no code, 1000, or 3000 to 4999. */
+    close(code?: number) {
+        if (code !== undefined && code !== 1000 && (code < 3000 || code > 4999)) throw Error("InvalidAccessError");
+        this.closed = code ?? 1005;
+    }
     /** The server's side. */
-    accept(selected: string) { this.protocol = selected; this.onopen?.(); }
+    accept(selected: string) { this.protocol = selected; this.open = true; this.onopen?.(); }
     control(f: object) { this.onmessage?.({ data: JSON.stringify(f) }); }
     data(c: number, text: string) { this.onmessage?.({ data: encodeData(c, text).buffer }); }
     drop(code: number) { this.closed ??= code; this.onclose?.({ code, reason: "" }); }
@@ -288,6 +297,31 @@ test("a protocol error from the server closes the socket with its code", () => {
     client.subscribe("/a");
     sockets[0].accept(PROTOCOL);
     sockets[0].onmessage?.({ data: utf8.encode("not data").buffer.slice(0, 3) });
-    assert.equal(sockets[0].closed, 1002);
+    assert.equal(sockets[0].closed, 1005);
     assert.equal(errors.length, 1);
+});
+
+test("in the fallback a message waits for its plain socket to open", () => {
+    const { sockets, client } = harness();
+    const ch = client.subscribe("/rooms/a");
+    sockets[0].accept("");
+    ch.send("early");
+    assert.deepEqual(sockets[1].sent, []);
+    sockets[1].accept("");
+    assert.deepEqual(sockets[1].sent, ["early"]);
+    assert.throws(() => ch.close(1002), RangeError);
+});
+
+test("a path given as a function is asked again at each subscribe", () => {
+    const { clock, sockets, client } = harness();
+    let n = 0;
+    client.subscribe(() => `/rooms/a?n=${n}`);
+    const ws = sockets[0];
+    ws.accept(PROTOCOL);
+    ws.control(hello);
+    ws.control({ t: "open", c: 1 });
+    n = 42;
+    ws.control({ t: "closed", c: 1, code: 4802, r: "slow" });
+    clock.advance(1000);
+    assert.deepEqual(ws.frames().filter(f => f.t === "sub").map(f => f.p), ["/rooms/a?n=0", "/rooms/a?n=42"]);
 });

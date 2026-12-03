@@ -833,3 +833,62 @@ async fn a_revoked_grant_closes_that_actors_channels_alone() {
     }
     closes_reach(node.addr, "private", 2).await;
 }
+
+/// Channels given no credit are bounded by the process's queued-byte
+/// ceiling (and so by the app's): past it their actors' sends are refused
+/// with backpressure, and what the node holds never grows past it.
+#[tokio::test(flavor = "multi_thread")]
+async fn channels_without_credit_stay_within_the_queued_byte_budget() {
+    const LIMIT: usize = 64 * 1024;
+    let node = start(quick(), |config| {
+        config.socket_budget =
+            wasmkeep_server::SocketBudget::with_queued_bytes(50_000, 50_000, LIMIT);
+    })
+    .await;
+    let mut ws = channel_socket(&node).await;
+    let mut seen = Vec::new();
+    for c in 1..=8u32 {
+        ctl(
+            &mut ws,
+            json!({"t":"sub","c":c,"p":format!("/sub/q{c}"),"m":1}),
+        )
+        .await;
+        until(&mut ws, "open", c, &mut seen).await;
+    }
+    // 8 channels x 16 echoes of 4 KiB: 512 KiB asked of a 64 KiB ceiling.
+    let chunk = "x".repeat(4096);
+    for _ in 0..16 {
+        for c in 1..=8u32 {
+            data(&mut ws, c, &chunk).await;
+        }
+    }
+    let mut peak = 0;
+    for _ in 0..40 {
+        let g = node.service.gauges();
+        assert_eq!(g.socket_queued_bytes_limit, LIMIT);
+        assert!(
+            g.socket_queued_bytes <= LIMIT,
+            "{} over {LIMIT}",
+            g.socket_queued_bytes
+        );
+        peak = peak.max(g.socket_queued_bytes);
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(peak > LIMIT / 2, "the ceiling was reached: {peak}");
+    let page = wasmkeep_server::metrics::render(node.service.gauges());
+    // The app's ceiling is the process's here (its share of sessions is the
+    // whole), and is charged first.
+    let refused: u64 = page
+        .lines()
+        .filter(|l| {
+            l.starts_with("wasmkeep_socket_queue_refused_total{scope=\"app\"}")
+                || l.starts_with("wasmkeep_socket_queue_refused_total{scope=\"process\"}")
+        })
+        .filter_map(|l| l.rsplit(' ').next()?.parse::<u64>().ok())
+        .sum();
+    assert!(refused > 0, "{page}");
+    // The socket going gives every byte back.
+    drop(ws);
+    sessions_reach(&node, 0).await;
+    assert_eq!(node.service.gauges().socket_queued_bytes, 0);
+}

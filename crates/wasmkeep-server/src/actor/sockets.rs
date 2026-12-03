@@ -721,6 +721,7 @@ impl ServiceInner {
                     None => return,
                 };
                 let size = crate::websocket::queued_size(&msg);
+                // Still charged until the channel socket wrote it.
                 let bytes = crate::websocket::WritingBytes(Arc::clone(&queued), size);
                 // Handed to the channel when its window allows; a close
                 // meanwhile wins, and drops what waits.
@@ -732,11 +733,10 @@ impl ServiceInner {
                         return;
                     }
                     permit = data.reserve() => match permit {
-                        Ok(permit) => permit.send(msg),
+                        Ok(permit) => permit.send(crate::channels::Item { msg, charge: bytes }),
                         Err(_) => return,
                     },
                 }
-                drop(bytes);
             }
         });
         let _cancel_writer = CancelWriter(writer.abort_handle());

@@ -210,12 +210,22 @@ impl QueuedBytes {
     /// nothing. Zero bytes always pass: a ping or an empty message costs no
     /// memory to speak of, and must not be refused by a full budget.
     pub(crate) fn charge(&self, n: usize) -> Result<(), Over> {
+        self.charge_with(n, false)
+    }
+    /// [`Self::charge`], one message always passing the socket's own cap
+    /// when nothing is queued (the app's, the process's and the share's
+    /// still apply): a relayed channel's buffer (ADR 0050).
+    pub(crate) fn charge_first(&self, n: usize) -> Result<(), Over> {
+        self.charge_with(n, true)
+    }
+    fn charge_with(&self, n: usize, first: bool) -> Result<(), Over> {
         if n == 0 {
             return Ok(());
         }
         self.conn
             .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
-                used.checked_add(n).filter(|total| *total <= self.cap)
+                used.checked_add(n)
+                    .filter(|total| *total <= self.cap || (first && used == 0))
             })
             .map_err(|_| Over::Socket)?;
         if !self.app.charge(n) {

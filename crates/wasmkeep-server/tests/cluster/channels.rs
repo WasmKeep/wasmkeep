@@ -354,3 +354,32 @@ async fn the_sockets_node_drained_says_going_then_closes() {
     })
     .await;
 }
+
+/// The owner of a relayed channel stops: that channel ends (1012 from a
+/// clean stop, 1006 if the relay is cut first) and the other flows on;
+/// subscribed again, it opens once the actor is free.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_relayed_channels_owner_stopping_ends_that_channel_alone() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let dirs: Vec<_> = (0..2).map(|_| tempfile::tempdir().unwrap()).collect();
+    let a = channel_node("a", dirs[0].path(), &store).await;
+    let c = channel_node("c", dirs[1].path(), &store).await;
+    settle().await;
+    for (node, name) in [(&a, "remote"), (&c, "local")] {
+        let r = send(node.addr, "GET", &format!("/actor/t/{name}/opened"), "").await;
+        assert_eq!(r.status, 200, "{}", r.body);
+    }
+    let mut ws = channel_socket(c.addr).await;
+    let mut n = 0;
+    let remote = sub_open(&mut ws, &mut n, "remote").await;
+    let local = sub_open(&mut ws, &mut n, "local").await;
+    echo(&mut ws, remote, "one").await;
+    stop_listening(a).await;
+    let closed = until(&mut ws, "closed", remote).await;
+    let code = closed["code"].as_u64().unwrap();
+    assert!(code == 1012 || code == 1006, "{closed}");
+    echo(&mut ws, local, "still").await;
+    // Once a's lease on the actor runs out, c takes it.
+    let again = sub_open(&mut ws, &mut n, "remote").await;
+    echo(&mut ws, again, "back").await;
+}
