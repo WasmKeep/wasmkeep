@@ -1265,3 +1265,32 @@ fn an_unpolled_actor_is_deregistered_when_its_executor_stops() {
     assert_eq!(mailboxes.resident(), 0);
     assert_eq!(mailboxes.resident_share().residents, 0);
 }
+
+/// An event for an actor that is not resident, submitted while the tokio
+/// runtime shuts down (a socket closing as the process stops): tokio drops
+/// the new actor's task at once, inside its `spawn`, and the task's
+/// registration then removes itself from the registry. The registry lock
+/// was held across that `spawn`, so the drop waited on a lock its own
+/// thread held, and the runtime's shutdown waited on that thread forever.
+/// The event now fails, and nothing hangs.
+#[test]
+fn an_actor_spawned_while_the_runtime_shuts_down_does_not_deadlock() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let handle = rt.handle().clone();
+    let f = rt.block_on(async { fixture(MailboxConfig::default()) });
+    drop(rt);
+    let (done, finished) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _entered = handle.enter();
+        let answer = f.mailboxes.submit(&addr("cold"), increment);
+        let _ = done.send(f.mailboxes.resident());
+        drop(answer);
+    });
+    let resident = finished
+        .recv_timeout(Duration::from_secs(10))
+        .expect("submit deadlocked on the mailbox registry");
+    assert_eq!(resident, 0, "the dropped actor stayed registered");
+}
