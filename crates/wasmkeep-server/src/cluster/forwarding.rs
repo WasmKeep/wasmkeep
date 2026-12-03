@@ -384,6 +384,23 @@ impl Cluster {
         }
     }
 
+    /// The client address a forward's proof names, checked but not
+    /// spent: for charging a relayed socket's queued bytes to its client.
+    pub(crate) fn admitted_client<B>(&self, req: &Request<B>) -> Option<std::net::IpAddr> {
+        let (_, given) = self.admission_checked(req)?;
+        let encoded = given.split(' ').nth(2)?;
+        let encoded = match encoded.len() {
+            33 if encoded.starts_with('0') || encoded.starts_with('1') => &encoded[1..],
+            64 if encoded.starts_with('1') => &encoded[1..33],
+            _ => return None,
+        };
+        let ip = std::net::Ipv6Addr::from(u128::from_str_radix(encoded, 16).ok()?);
+        Some(
+            ip.to_ipv4_mapped()
+                .map_or(std::net::IpAddr::V6(ip), std::net::IpAddr::V4),
+        )
+    }
+
     pub(crate) fn admission_received<B>(
         &self,
         req: &Request<B>,

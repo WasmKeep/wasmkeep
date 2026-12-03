@@ -197,6 +197,9 @@ Usage: `wasmkeep serve [OPTIONS] [COMPONENT]`
 | `--max-sockets-per-actor <MAX_SOCKETS_PER_ACTOR>` | `1000` | Socket sessions per actor owner; zero refuses all WebSockets at this scope |
 | `--max-sockets-per-node <MAX_SOCKETS_PER_NODE>` |  | Process socket sessions, including relays; default 50,000, clamped to the FD budget. |
 | `--max-sockets-per-app <MAX_SOCKETS_PER_APP>` |  | App socket sessions; defaults to the node cap. |
+| `--max-queued-bytes-per-node <MAX_QUEUED_BYTES_PER_NODE>` |  | Bytes all of the process's WebSockets may hold queued toward their clients (default 1 GiB); past it an actor's `send` reports backpressure. |
+| `--max-channels-per-socket <MAX_CHANNELS_PER_SOCKET>` |  | Channels one channel socket may carry (ADR 0050), pending and closing ones included: default 32, at most 256. |
+| `--max-channel-bytes-per-socket <MAX_CHANNEL_BYTES_PER_SOCKET>` |  | Bytes one channel socket may hold queued toward its client, shared by its channels, each with a reserved share: default 16 MiB |
 | `--env <CLASS=FILE>` |  | Configuration and secrets for a class, as CLASS=FILE: `NAME=value` lines its actors read with `env.get` (see docs/concepts.md). |
 | `--front-env <FILE>` |  | The front's configuration and secrets on this node: `NAME=value` lines it reads with `env.get`, as --env gives a class's. |
 | `--max-front-requests <N>` |  | Front requests running at once on this node; past it, 503 with `Retry-After: 1`. |

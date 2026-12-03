@@ -240,6 +240,45 @@ if (req.path.startsWith("/rooms/") && isWebSocket(req)) {
 }
 ```
 
+Channels (ADR 0050, from 0.12.0) carry several actors over one socket.
+The front accepts the socket with `acceptChannels(req, paths, keep)` when
+`isChannelHandshake(req)`, then decides each channel, which reaches it as
+a request `isChannel(req)` is true for (`isWebSocket` is false for it):
+
+```ts
+if (req.path === "/channels" && isChannelHandshake(req)) {
+  if (!signedIn(req) || !allowedOrigin(req)) return { status: 401 };
+  return acceptChannels(req, ["/rooms/*", "/inbox"], ["cookie"]);
+}
+if (req.path.startsWith("/rooms/") && isChannel(req)) {
+  const user = signedIn(req); // the kept cookie, checked again now
+  if (!user) return { status: 401 };
+  return handOff("room", roomName, `/ws?user=${encodeURIComponent(user)}`);
+}
+```
+
+In the browser, `@wasmkeep/sdk/channels-client` speaks the protocol: one
+`ChannelClient` per page, one `subscribe(path, handlers)` per channel. Each
+channel has its own windows and credit, closes and subscribes again on its
+own (`4801`, `4802`, `1012`, `1013` and a lost socket resubscribe, with
+the room's delays), moves to a new socket after `going` (every callback
+carries the socket's generation), and falls back to one plain socket per
+channel at `plain(path)` for five minutes when the node does not select
+the protocol:
+
+```ts
+import { ChannelClient } from "@wasmkeep/sdk/channels-client";
+const client = new ChannelClient({
+  url: "wss://app.example/channels",
+  plain: path => `wss://app.example${path}`,
+});
+const lobby = client.subscribe("/rooms/lobby", {
+  onMessage: (data, generation) => render(data),
+  onRefused: (status, reason) => console.warn(status, reason),
+});
+lobby.send("hello");
+```
+
 A front's `fetch` that throws answers a generic 500, and the error goes to
 the log. Validate any name taken from a request before using it in an
 address: each new name is a new actor with its own database.

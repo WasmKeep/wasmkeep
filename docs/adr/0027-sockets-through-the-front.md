@@ -4,6 +4,13 @@
   adversarial review (a socket event never creates the actor; a signed
   request with the mark is never a call; a hand-off not sent says nothing
   of the peer)
+- Amended 2026-12-02 (0.12.0) by
+  [ADR 0050](0050-channels-several-actors-over-one-websocket.md): a node
+  that holds a channel socket ends a channel's relayed hand-off itself, as
+  the WebSocket client of the owner's socket, instead of copying bytes
+  ("The relaying node only copies bytes" no longer holds for it); a
+  channel is opened as a hand-off is, the channel in place of the
+  client's connection.
 - Date: 2026-11-14
 - Release: [0.4.1](../../ROADMAP.md#m4-operating-a-cluster)
 - Follows: [ADR 0023](0023-the-front.md) ("The WebSocket hand-off: not

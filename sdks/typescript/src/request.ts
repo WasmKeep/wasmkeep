@@ -139,6 +139,41 @@ export function isWebSocket(req: ActorRequest): boolean {
   return first(req, "x-wasmkeep-upgrade") === "websocket";
 }
 
+/** Whether `req`, received by the front, is a channel's `sub` (ADR 0050):
+ * a request the host built for one channel of a channel socket, which the
+ * front decides on its own and may hand to an actor with `handOff`. Hand
+ * a `sub` off only where you mean to: `isWebSocket` is false for it. */
+export function isChannel(req: ActorRequest): boolean {
+  return first(req, "x-wasmkeep-upgrade") === "channel";
+}
+
+/** Whether `req` is a client's handshake for a channel socket (ADR 0050),
+ * which the front may accept with `acceptChannels`. */
+export function isChannelHandshake(req: ActorRequest): boolean {
+  return first(req, "x-wasmkeep-upgrade") === "channels";
+}
+
+/** The front's answer accepting a channel socket (ADR 0050): its `sub`s
+ * may name `paths` (one to eight: exact, or a prefix ending in `/*`, as
+ * rate-limit rules match), and each `sub` shows the front again the
+ * handshake headers named in `keep` (at most eight; none by default).
+ * Accepting authorises no actor: each `sub` comes to the front, which
+ * decides it. Check the session and the `Origin` here, as for any socket
+ * a browser opens with cookies; a kept cookie must be checked again at
+ * each `sub`. Refuses (`400`) a request that is not a channel handshake. */
+export function acceptChannels(req: ActorRequest, paths: string[], keep: string[] = []): ActorResponse {
+  if (!isChannelHandshake(req)) {
+    return { status: 400, body: "not a channel handshake\n" };
+  }
+  if (paths.length < 1 || paths.length > 8 || keep.length > 8) {
+    throw new RangeError("one to eight paths and at most eight kept headers");
+  }
+  const headerList: [string, string][] = [["x-wasmkeep-channels", "v1"]];
+  for (const p of paths) headerList.push(["x-wasmkeep-channels-path", p]);
+  if (keep.length) headerList.push(["x-wasmkeep-channels-keep", keep.join(", ")]);
+  return { status: 200, headerList, body: "" };
+}
+
 /** Percent-encodes every byte of the UTF-8 text but ASCII letters, digits
  * and `-._~`, as the host encodes names in `x-wasmkeep-caller`. */
 export function encodeName(name: string): string {

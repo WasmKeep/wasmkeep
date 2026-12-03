@@ -52,6 +52,15 @@ or the other way round. It checks names only; types, labels and meanings are kep
 | `wasmkeep_socket_limit_effective` | gauge | none | Process socket sessions after descriptor budgeting. |
 | `wasmkeep_socket_actor_limit_requested` | gauge | none | Requested sockets per actor. |
 | `wasmkeep_socket_actor_limit_effective` | gauge | none | Sockets per actor, bounded by the app and process ceilings. |
+| `wasmkeep_socket_queued_bytes` | gauge | none | Bytes the process's sockets hold queued toward their clients. |
+| `wasmkeep_socket_queued_bytes_limit` | gauge | none | The process's ceiling on those bytes (`--max-queued-bytes-per-node`). |
+| `wasmkeep_socket_queue_refused_total` | counter | `scope` (`socket`, `client`, `app`, `process`, `channel`) | Messages an actor's `send` was refused with backpressure because a queued-byte ceiling was reached (`client`: one client address's share; `channel`: a channel socket's allowance). |
+| `wasmkeep_channel_sockets` | gauge | none | Channel sockets open now (ADR 0050). |
+| `wasmkeep_channels` | gauge | `leg` (`local`, `relayed`) | Channels open now: to an actor on this node, or relayed to its owner. |
+| `wasmkeep_channel_handshakes_total` | counter | `outcome` (`accepted`, `refused`, `off`, `draining`) | Handshakes offering channels: accepted by the front, refused by it, offered to a node with channels off, refused by a draining node. |
+| `wasmkeep_channel_subscribes_total` | counter | `outcome` (`open`, `refused`, `path`, `duplicate`, `rate`, `capacity`, `unavailable`, `cancelled`) | Channel subscribes, by how they ended. |
+| `wasmkeep_channel_closes_total` | counter | `reason` (`client`, `actor`, `moved`, `stalled`, `credit`, `slow`, `budget`, `socket`) | Open channels closed (`budget`: a relayed channel's buffer met a shared queued-byte ceiling). |
+| `wasmkeep_channel_socket_closes_total` | counter | `reason` (`protocol`, `control`, `idle`, `going`, `transport`) | Channel sockets closed. |
 | `wasmkeep_admission_refused_total` | counter | `reason` (`access`, `capacity`, `overloaded`, `unavailable`, `wrong_app`) | Requests, WebSocket upgrades and actor calls refused before their event ran. |
 | `wasmkeep_rate_limit_requests_total` | counter | `outcome` (`admitted`, `quota`, `capacity`, `invalid_key`) | Ingress admission decisions. |
 | `wasmkeep_rate_limit_active_keys` | gauge | none | Ingress client buckets retained on this process. |

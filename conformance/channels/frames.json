@@ -1,0 +1,877 @@
+{
+ "about": "Channel frames (ADR 0050, section 2): each input and the outcome a reader must give. dir is who reads it: client (the server parses what a client sends), server (a client library parses what the server sends), both. expect compares only the keys it states: close (the code the socket closes with), ignored, frame (the parsed fields; a count absent is 0 for credit) or data (channel, kind, length of the rest). A generated input is before + unit*repeat + after (text) or head followed by zeros bytes (binary, hex head).",
+ "cases": [
+  {
+   "name": "sub minimal",
+   "dir": "client",
+   "kind": "text",
+   "input": "{\"t\":\"sub\",\"c\":1,\"p\":\"/r\"}",
+   "expect": {
+    "frame": {
+     "t": "sub",
+     "c": 1,
+     "p": "/r"
+    }
+   }
+  },
+  {
+   "name": "sub with windows",
+   "dir": "client",
+   "kind": "text",
+   "input": "{\"t\":\"sub\",\"c\":7,\"p\":\"/rooms/a?x=1\",\"w\":65536,\"m\":32}",
+   "expect": {
+    "frame": {
+     "t": "sub",
+     "c": 7,
+     "w": 65536,
+     "m": 32
+    }
+   }
+  },
+  {
+   "name": "sub at the highest channel",
+   "dir": "client",
+   "kind": "text",
+   "input": "{\"t\":\"sub\",\"c\":4294967295,\"p\":\"/r\"}",
+   "expect": {
+    "frame": {
+     "c": 4294967295
+    }
+   }
+  },
+  {
+   "name": "whitespace around tokens",
+   "dir": "client",
+   "kind": "text",
+   "input": " {\n \"t\" : \"sub\" ,\t\"c\":2 , \"p\":\"/r\" } ",
+   "expect": {
+    "frame": {
+     "t": "sub",
+     "c": 2
+    }
+   }
+  },
+  {
+   "name": "unsub with code and reason",
+   "dir": "client",
+   "kind": "text",
+   "input": "{\"t\":\"unsub\",\"c\":3,\"code\":4000,\"r\":\"bye\"}",
+   "expect": {
+    "frame": {
+     "t": "unsub",
+     "code": 4000,
+     "r": "bye"
+    }
+   }
+  },
+  {
+   "name": "unsub with 1000",
+   "dir": "client",
+   "kind": "text",
+   "input": "{\"t\":\"unsub\",\"c\":3,\"code\":1000}",
+   "expect": {
+    "frame": {
+     "t": "unsub",
+     "code": 1000
+    }
+   }
+  },
+  {
+   "name": "unsub bare",
+   "dir": "client",
+   "kind": "text",
+   "input": "{\"t\":\"unsub\",\"c\":3}",
+   "expect": {
+    "frame": {
+     "t": "unsub",
+     "c": 3
+    }
+   }
+  },
+  {
+   "name": "credit both",
+   "dir": "client",
+   "kind": "text",
+   "input": "{\"t\":\"credit\",\"c\":1,\"n\":4194304,\"m\":256}",
+   "expect": {
+    "frame": {
+     "t": "credit",
+     "n": 4194304,
+     "m": 256
+    }
+   }
+  },
+  {
+   "name": "credit bytes only",
+   "dir": "client",
+   "kind": "text",
+   "input": "{\"t\":\"credit\",\"c\":1,\"n\":10}",
+   "expect": {
+    "frame": {
+     "t": "credit",
+     "n": 10,
+     "m": 0
+    }
+   }
+  },
+  {
+   "name": "unknown type is ignored",
+   "dir": "client",
+   "kind": "text",
+   "input": "{\"t\":\"later\",\"c\":1}",
+   "expect": {
+    "ignored": true
+   }
+  },
+  {
+   "name": "unknown key is ignored",
+   "dir": "client",
+   "kind": "text",
+   "input": "{\"t\":\"sub\",\"c\":1,\"p\":\"/r\",\"z\":\"y\"}",
+   "expect": {
+    "frame": {
+     "t": "sub"
+    }
+   }
+  },
+  {
+   "name": "escaped reason",
+   "dir": "client",
+   "kind": "text",
+   "input": "{\"t\":\"unsub\",\"c\":1,\"r\":\"\\u00e9\\n\"}",
+   "expect": {
+    "frame": {
+     "r": "é\n"
+    }
+   }
+  },
+  {
+   "name": "surrogate pair",
+   "dir": "client",
+   "kind": "text",
+   "input": "{\"t\":\"unsub\",\"c\":1,\"r\":\"\\ud83d\\ude00\"}",
+   "expect": {
+    "frame": {
+     "r": "😀"
+    }
+   }
+  },
+  {
+   "name": "reason at 123 bytes",
+   "dir": "client",
+   "kind": "text",
+   "input": "{\"t\":\"unsub\",\"c\":1,\"r\":\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"}",
+   "expect": {
+    "frame": {
+     "t": "unsub"
+    }
+   }
+  },
+  {
+   "name": "not JSON",
+   "dir": "both",
+   "kind": "text",
+   "input": "hello",
+   "expect": {
+    "close": 1002
+   }
+  },
+  {
+   "name": "an array",
+   "dir": "both",
+   "kind": "text",
+   "input": "[1,2]",
+   "expect": {
+    "close": 1002
+   }
+  },
+  {
+   "name": "a string",
+   "dir": "both",
+   "kind": "text",
+   "input": "\"sub\"",
+   "expect": {
+    "close": 1002
+   }
+  },
+  {
+   "name": "two objects",
+   "dir": "both",
+   "kind": "text",
+   "input": "{\"t\":\"x\"}{\"t\":\"y\"}",
+   "expect": {
+    "close": 1002
+   }
+  },
+  {
+   "name": "trailing comma",
+   "dir": "both",
+   "kind": "text",
+   "input": "{\"t\":\"sub\",\"c\":1,}",
+   "expect": {
+    "close": 1002
+   }
+  },
+  {
+   "name": "nested object",
+   "dir": "both",
+   "kind": "text",
+   "input": "{\"t\":\"sub\",\"c\":1,\"p\":{\"a\":1}}",
+   "expect": {
+    "close": 1002
+   }
+  },
+  {
+   "name": "nested array",
+   "dir": "both",
+   "kind": "text",
+   "input": "{\"t\":\"sub\",\"c\":[1]}",
+   "expect": {
+    "close": 1002
+   }
+  },
+  {
+   "name": "boolean value",
+   "dir": "both",
+   "kind": "text",
+   "input": "{\"t\":\"sub\",\"c\":true}",
+   "expect": {
+    "close": 1002
+   }
+  },
+  {
+   "name": "null value",
+   "dir": "both",
+   "kind": "text",
+   "input": "{\"t\":\"sub\",\"c\":null}",
+   "expect": {
+    "close": 1002
+   }
+  },
+  {
+   "name": "repeated key",
+   "dir": "both",
+   "kind": "text",
+   "input": "{\"t\":\"sub\",\"c\":1,\"c\":2,\"p\":\"/r\"}",
+   "expect": {
+    "close": 1002
+   }
+  },
+  {
+   "name": "repeated t",
+   "dir": "both",
+   "kind": "text",
+   "input": "{\"t\":\"later\",\"t\":\"sub\"}",
+   "expect": {
+    "close": 1002
+   }
+  },
+  {
+   "name": "nine keys",
+   "dir": "both",
+   "kind": "text",
+   "input": "{\"t\":\"x\",\"a\":1,\"b\":1,\"c\":1,\"d\":1,\"e\":1,\"f\":1,\"g\":1,\"h\":1}",
+   "expect": {
+    "close": 1002
+   }
+  },
+  {
+   "name": "eight keys",
+   "dir": "client",
+   "kind": "text",
+   "input": "{\"t\":\"x\",\"a\":1,\"b\":1,\"c\":1,\"d\":1,\"e\":1,\"f\":1,\"g\":1}",
+   "expect": {
+    "ignored": true
+   }
+  },
+  {
+   "name": "no t",
+   "dir": "both",
+   "kind": "text",
+   "input": "{\"c\":1}",
+   "expect": {
+    "close": 1002
+   }
+  },
+  {
+   "name": "t a number",
+   "dir": "both",
+   "kind": "text",
+   "input": "{\"t\":1}",
+   "expect": {
+    "close": 1002
+   }
+  },
+  {
+   "name": "empty object",
+   "dir": "both",
+   "kind": "text",
+   "input": "{}",
+   "expect": {
+    "close": 1002
+   }
+  },
+  {
+   "name": "raw control character in string",
+   "dir": "both",
+   "kind": "text",
+   "input": "{\"t\":\"unsub\",\"c\":1,\"r\":\"a\tb\"}",
+   "expect": {
+    "close": 1002
+   }
+  },
+  {
+   "name": "bad escape",
+   "dir": "both",
+   "kind": "text",
+   "input": "{\"t\":\"unsub\",\"c\":1,\"r\":\"\\x\"}",
+   "expect": {
+    "close": 1002
+   }
+  },
+  {
+   "name": "lone surrogate",
+   "dir": "both",
+   "kind": "text",
+   "input": "{\"t\":\"unsub\",\"c\":1,\"r\":\"\\ud83d\"}",
+   "expect": {
+    "close": 1002
+   }
+  },
+  {
+   "name": "escape with a sign",
+   "dir": "both",
+   "kind": "text",
+   "input": "{\"t\":\"unsub\",\"c\":1,\"r\":\"\\u+041\"}",
+   "expect": {
+    "close": 1002
+   }
+  },
+  {
+   "name": "over 16384 bytes",
+   "dir": "both",
+   "kind": "text",
+   "input": {
+    "before": "{\"t\":\"x\",\"r\":\"",
+    "unit": "a",
+    "repeat": 16400,
+    "after": "\"}"
+   },
+   "expect": {
+    "close": 1002
+   }
+  },
+  {
+   "name": "16384 bytes exactly",
+   "dir": "client",
+   "kind": "text",
+   "input": {
+    "before": "{\"t\":\"x\",\"r\":\"",
+    "unit": "a",
+    "repeat": 16368,
+    "after": "\"}"
+   },
+   "expect": {
+    "ignored": true
+   }
+  },
+  {
+   "name": "fraction",
+   "dir": "both",
+   "kind": "text",
+   "input": "{\"t\":\"sub\",\"c\":1.0,\"p\":\"/r\"}",
+   "expect": {
+    "close": 1002
+   }
+  },
+  {
+   "name": "exponent",
+   "dir": "both",
+   "kind": "text",
+   "input": "{\"t\":\"sub\",\"c\":1e2,\"p\":\"/r\"}",
+   "expect": {
+    "close": 1002
+   }
+  },
+  {
+   "name": "leading zero",
+   "dir": "both",
+   "kind": "text",
+   "input": "{\"t\":\"sub\",\"c\":01,\"p\":\"/r\"}",
+   "expect": {
+    "close": 1002
+   }
+  },
+  {
+   "name": "negative channel",
+   "dir": "client",
+   "kind": "text",
+   "input": "{\"t\":\"sub\",\"c\":-1,\"p\":\"/r\"}",
+   "expect": {
+    "close": 1002
+   }
+  },
+  {
+   "name": "channel zero",
+   "dir": "client",
+   "kind": "text",
+   "input": "{\"t\":\"sub\",\"c\":0,\"p\":\"/r\"}",
+   "expect": {
+    "close": 1002
+   }
+  },
+  {
+   "name": "channel past u32",
+   "dir": "client",
+   "kind": "text",
+   "input": "{\"t\":\"sub\",\"c\":4294967296,\"p\":\"/r\"}",
+   "expect": {
+    "close": 1002
+   }
+  },
+  {
+   "name": "a huge number",
+   "dir": "both",
+   "kind": "text",
+   "input": "{\"t\":\"sub\",\"c\":123456789012345678901234567890123456789,\"p\":\"/r\"}",
+   "expect": {
+    "close": 1002
+   }
+  },
+  {
+   "name": "channel as string",
+   "dir": "client",
+   "kind": "text",
+   "input": "{\"t\":\"sub\",\"c\":\"1\",\"p\":\"/r\"}",
+   "expect": {
+    "close": 1002
+   }
+  },
+  {
+   "name": "window zero",
+   "dir": "client",
+   "kind": "text",
+   "input": "{\"t\":\"sub\",\"c\":1,\"p\":\"/r\",\"w\":0}",
+   "expect": {
+    "close": 1002
+   }
+  },
+  {
+   "name": "window past 4 MiB",
+   "dir": "client",
+   "kind": "text",
+   "input": "{\"t\":\"sub\",\"c\":1,\"p\":\"/r\",\"w\":4194305}",
+   "expect": {
+    "close": 1002
+   }
+  },
+  {
+   "name": "messages past 256",
+   "dir": "client",
+   "kind": "text",
+   "input": "{\"t\":\"sub\",\"c\":1,\"p\":\"/r\",\"m\":257}",
+   "expect": {
+    "close": 1002
+   }
+  },
+  {
+   "name": "credit of nothing",
+   "dir": "client",
+   "kind": "text",
+   "input": "{\"t\":\"credit\",\"c\":1}",
+   "expect": {
+    "close": 1002
+   }
+  },
+  {
+   "name": "credit bytes zero",
+   "dir": "client",
+   "kind": "text",
+   "input": "{\"t\":\"credit\",\"c\":1,\"n\":0,\"m\":1}",
+   "expect": {
+    "close": 1002
+   }
+  },
+  {
+   "name": "credit past 4 MiB",
+   "dir": "client",
+   "kind": "text",
+   "input": "{\"t\":\"credit\",\"c\":1,\"n\":4194305}",
+   "expect": {
+    "close": 1002
+   }
+  },
+  {
+   "name": "close code 1001",
+   "dir": "client",
+   "kind": "text",
+   "input": "{\"t\":\"unsub\",\"c\":1,\"code\":1001}",
+   "expect": {
+    "close": 1002
+   }
+  },
+  {
+   "name": "close code 2999",
+   "dir": "client",
+   "kind": "text",
+   "input": "{\"t\":\"unsub\",\"c\":1,\"code\":2999}",
+   "expect": {
+    "close": 1002
+   }
+  },
+  {
+   "name": "close code 5000",
+   "dir": "client",
+   "kind": "text",
+   "input": "{\"t\":\"unsub\",\"c\":1,\"code\":5000}",
+   "expect": {
+    "close": 1002
+   }
+  },
+  {
+   "name": "reason over 123 bytes",
+   "dir": "client",
+   "kind": "text",
+   "input": "{\"t\":\"unsub\",\"c\":1,\"r\":\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"}",
+   "expect": {
+    "close": 1002
+   }
+  },
+  {
+   "name": "unsub without c",
+   "dir": "client",
+   "kind": "text",
+   "input": "{\"t\":\"unsub\"}",
+   "expect": {
+    "close": 1002
+   }
+  },
+  {
+   "name": "sub without p",
+   "dir": "client",
+   "kind": "text",
+   "input": "{\"t\":\"sub\",\"c\":1}",
+   "expect": {
+    "close": 1002
+   }
+  },
+  {
+   "name": "p relative",
+   "dir": "client",
+   "kind": "text",
+   "input": "{\"t\":\"sub\",\"c\":1,\"p\":\"rooms\"}",
+   "expect": {
+    "close": 1002
+   }
+  },
+  {
+   "name": "p with fragment",
+   "dir": "client",
+   "kind": "text",
+   "input": "{\"t\":\"sub\",\"c\":1,\"p\":\"/r#x\"}",
+   "expect": {
+    "close": 1002
+   }
+  },
+  {
+   "name": "p with space",
+   "dir": "client",
+   "kind": "text",
+   "input": "{\"t\":\"sub\",\"c\":1,\"p\":\"/r x\"}",
+   "expect": {
+    "close": 1002
+   }
+  },
+  {
+   "name": "p absolute URL",
+   "dir": "client",
+   "kind": "text",
+   "input": "{\"t\":\"sub\",\"c\":1,\"p\":\"http://h/r\"}",
+   "expect": {
+    "close": 1002
+   }
+  },
+  {
+   "name": "p over 8192 bytes",
+   "dir": "client",
+   "kind": "text",
+   "input": {
+    "before": "{\"t\":\"sub\",\"c\":1,\"p\":\"/",
+    "unit": "a",
+    "repeat": 8192,
+    "after": "\"}"
+   },
+   "expect": {
+    "close": 1002
+   }
+  },
+  {
+   "name": "p at 8192 bytes",
+   "dir": "client",
+   "kind": "text",
+   "input": {
+    "before": "{\"t\":\"sub\",\"c\":1,\"p\":\"/",
+    "unit": "a",
+    "repeat": 8191,
+    "after": "\"}"
+   },
+   "expect": {
+    "frame": {
+     "t": "sub"
+    }
+   }
+  },
+  {
+   "name": "p a number",
+   "dir": "client",
+   "kind": "text",
+   "input": "{\"t\":\"sub\",\"c\":1,\"p\":5}",
+   "expect": {
+    "close": 1002
+   }
+  },
+  {
+   "name": "binary data",
+   "dir": "both",
+   "kind": "binary",
+   "input": "0000000007ff00",
+   "expect": {
+    "data": {
+     "c": 7,
+     "kind": "binary",
+     "len": 2
+    }
+   }
+  },
+  {
+   "name": "text data",
+   "dir": "both",
+   "kind": "binary",
+   "input": "0100000001c3a9",
+   "expect": {
+    "data": {
+     "c": 1,
+     "kind": "text",
+     "len": 2
+    }
+   }
+  },
+  {
+   "name": "empty message",
+   "dir": "both",
+   "kind": "binary",
+   "input": "0000000002",
+   "expect": {
+    "data": {
+     "c": 2,
+     "kind": "binary",
+     "len": 0
+    }
+   }
+  },
+  {
+   "name": "shorter than header",
+   "dir": "both",
+   "kind": "binary",
+   "input": "00000000",
+   "expect": {
+    "close": 1002
+   }
+  },
+  {
+   "name": "empty binary",
+   "dir": "both",
+   "kind": "binary",
+   "input": "",
+   "expect": {
+    "close": 1002
+   }
+  },
+  {
+   "name": "unknown kind",
+   "dir": "both",
+   "kind": "binary",
+   "input": "0200000001",
+   "expect": {
+    "close": 1002
+   }
+  },
+  {
+   "name": "channel zero data",
+   "dir": "both",
+   "kind": "binary",
+   "input": "0000000000ab",
+   "expect": {
+    "close": 1002
+   }
+  },
+  {
+   "name": "text not utf8",
+   "dir": "both",
+   "kind": "binary",
+   "input": "01000000016161ff",
+   "expect": {
+    "close": 1007
+   }
+  },
+  {
+   "name": "text overlong utf8",
+   "dir": "both",
+   "kind": "binary",
+   "input": "0100000001c080",
+   "expect": {
+    "close": 1007
+   }
+  },
+  {
+   "name": "data over 1 MiB",
+   "dir": "both",
+   "kind": "binary",
+   "input": {
+    "head": "0000000001",
+    "zeros": 1048577
+   },
+   "expect": {
+    "close": 1009
+   }
+  },
+  {
+   "name": "data at 1 MiB",
+   "dir": "both",
+   "kind": "binary",
+   "input": {
+    "head": "0000000001",
+    "zeros": 1048576
+   },
+   "expect": {
+    "data": {
+     "c": 1,
+     "len": 1048576
+    }
+   }
+  },
+  {
+   "name": "hello",
+   "dir": "server",
+   "kind": "text",
+   "input": "{\"t\":\"hello\",\"v\":1,\"max\":32,\"pending\":4,\"w\":65536,\"m\":16}",
+   "expect": {
+    "frame": {
+     "t": "hello",
+     "max": 32,
+     "pending": 4,
+     "w": 65536,
+     "m": 16
+    }
+   }
+  },
+  {
+   "name": "open",
+   "dir": "server",
+   "kind": "text",
+   "input": "{\"t\":\"open\",\"c\":7}",
+   "expect": {
+    "frame": {
+     "t": "open",
+     "c": 7
+    }
+   }
+  },
+  {
+   "name": "refused",
+   "dir": "server",
+   "kind": "text",
+   "input": "{\"t\":\"refused\",\"c\":7,\"s\":403,\"a\":0,\"r\":\"no\"}",
+   "expect": {
+    "frame": {
+     "t": "refused",
+     "s": 403,
+     "a": 0,
+     "r": "no"
+    }
+   }
+  },
+  {
+   "name": "closed",
+   "dir": "server",
+   "kind": "text",
+   "input": "{\"t\":\"closed\",\"c\":7,\"code\":1012,\"r\":\"moved\"}",
+   "expect": {
+    "frame": {
+     "t": "closed",
+     "code": 1012
+    }
+   }
+  },
+  {
+   "name": "server credit",
+   "dir": "server",
+   "kind": "text",
+   "input": "{\"t\":\"credit\",\"c\":7,\"m\":16}",
+   "expect": {
+    "frame": {
+     "t": "credit",
+     "n": 0,
+     "m": 16
+    }
+   }
+  },
+  {
+   "name": "going",
+   "dir": "server",
+   "kind": "text",
+   "input": "{\"t\":\"going\",\"d\":30}",
+   "expect": {
+    "frame": {
+     "t": "going",
+     "d": 30
+    }
+   }
+  },
+  {
+   "name": "server unknown type",
+   "dir": "server",
+   "kind": "text",
+   "input": "{\"t\":\"later\"}",
+   "expect": {
+    "ignored": true
+   }
+  },
+  {
+   "name": "open without c",
+   "dir": "server",
+   "kind": "text",
+   "input": "{\"t\":\"open\"}",
+   "expect": {
+    "close": 1002
+   }
+  },
+  {
+   "name": "refused status out of range",
+   "dir": "server",
+   "kind": "text",
+   "input": "{\"t\":\"refused\",\"c\":7,\"s\":99,\"a\":0,\"r\":\"\"}",
+   "expect": {
+    "close": 1002
+   }
+  },
+  {
+   "name": "closed code out of range",
+   "dir": "server",
+   "kind": "text",
+   "input": "{\"t\":\"closed\",\"c\":7,\"code\":70000,\"r\":\"\"}",
+   "expect": {
+    "close": 1002
+   }
+  },
+  {
+   "name": "hello max over 256",
+   "dir": "server",
+   "kind": "text",
+   "input": "{\"t\":\"hello\",\"v\":1,\"max\":257,\"pending\":4,\"w\":65536,\"m\":16}",
+   "expect": {
+    "close": 1002
+   }
+  }
+ ]
+}

@@ -58,6 +58,7 @@ pub(super) struct ServeArgs {
     #[arg(long, value_name = "FILE", requires = "bucket", conflicts_with_all = [
         "app", "actors", "component", "node_id", "advertise", "listen", "cluster_listen",
         "cluster_advertise", "metrics_listen", "metrics_hosts", "max_sockets_per_node", "max_sockets_per_app",
+        "max_queued_bytes_per_node", "max_channels_per_socket", "max_channel_bytes_per_socket",
         "sqlite_heap_bytes",
         "data_dir", "secrets_keys", "no_secrets", "env", "front_env", "access",
         "allow_outbound", "allow_outbound_port", "outbound_ca", "max_front_requests",
@@ -252,6 +253,21 @@ pub(super) struct ServeArgs {
     /// cap for per-app isolation. Zero refuses all WebSockets for the app.
     #[arg(long)]
     pub(super) max_sockets_per_app: Option<usize>,
+    /// Bytes all of the process's WebSockets may hold queued toward their
+    /// clients (default 1 GiB); past it an actor's `send` reports
+    /// backpressure. Each app gets a share in proportion to its socket
+    /// sessions; each socket keeps its own 4 MiB cap.
+    #[arg(long)]
+    pub(super) max_queued_bytes_per_node: Option<usize>,
+    /// Channels one channel socket may carry (ADR 0050), pending and
+    /// closing ones included: default 32, at most 256. Zero turns channels
+    /// off on this node: the subprotocol is selected for nobody.
+    #[arg(long, value_parser = parse_channels_per_socket)]
+    pub(super) max_channels_per_socket: Option<usize>,
+    /// Bytes one channel socket may hold queued toward its client, shared
+    /// by its channels, each with a reserved share: default 16 MiB.
+    #[arg(long)]
+    pub(super) max_channel_bytes_per_socket: Option<usize>,
 
     /// Configuration and secrets for a class, as CLASS=FILE: `NAME=value`
     /// lines its actors read with `env.get` (see docs/concepts.md). Keep the
@@ -620,8 +636,12 @@ pub(super) fn serve(mut args: ServeArgs) -> anyhow::Result<()> {
     let max_connections = effective.public_connections;
     let resident_cap = effective.resident_actors;
     let cluster_connections = effective.cluster_connections;
-    let socket_budget =
-        wasmkeep_server::SocketBudget::new(requested_sockets, effective.socket_sessions);
+    let socket_budget = wasmkeep_server::SocketBudget::with_queued_bytes(
+        requested_sockets,
+        effective.socket_sessions,
+        args.max_queued_bytes_per_node
+            .unwrap_or(wasmkeep_server::DEFAULT_QUEUED_BYTES),
+    );
     let cache = ComponentCache::new(runtime.clone(), &args.cache_dir)?;
     let load = |path: &PathBuf| -> anyhow::Result<(wasmtime::component::Component, Vec<u8>)> {
         let wasm = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
@@ -844,6 +864,12 @@ pub(super) fn serve(mut args: ServeArgs) -> anyhow::Result<()> {
         config.socket_limits.per_actor = args.max_sockets_per_actor;
         config.socket_limits.per_app = args.max_sockets_per_app.unwrap_or(requested_sockets);
         config.socket_budget = std::sync::Arc::clone(&socket_budget);
+        if let Some(n) = args.max_channels_per_socket {
+            config.channels.per_socket = n;
+        }
+        if let Some(n) = args.max_channel_bytes_per_socket {
+            config.channels.bytes_per_socket = n;
+        }
         config.max_front_requests = Some(front_requests);
         config.no_alarms = args.no_alarms;
         config.max_unsent_age = std::time::Duration::from_millis(args.max_unsent_age_ms);
@@ -1075,4 +1101,16 @@ fn trace_ratio(value: &str) -> Result<f64, String> {
     } else {
         Err("trace-sample must be between 0 and 1".into())
     }
+}
+
+/// `--max-channels-per-socket`: 0 to 256.
+fn parse_channels_per_socket(s: &str) -> Result<usize, String> {
+    let n: usize = s.parse().map_err(|e| format!("{e}"))?;
+    if n > wasmkeep_server::MAX_CHANNELS_PER_SOCKET {
+        return Err(format!(
+            "at most {} channels per socket",
+            wasmkeep_server::MAX_CHANNELS_PER_SOCKET
+        ));
+    }
+    Ok(n)
 }

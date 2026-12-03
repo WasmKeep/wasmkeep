@@ -192,6 +192,15 @@ impl ActorService {
             .await
     }
 
+    /// The session an upgrade holds: a channel's, reserved at its `sub`
+    /// (ADR 0050, section 6), or one reserved now.
+    fn session_for<B>(&self, req: &Request<B>) -> Option<crate::socket_limits::SessionPermit> {
+        match req.extensions().get::<crate::channels::SubRequest>() {
+            Some(sub) => sub.0.take_permit(),
+            None => self.inner.sockets.reserve(),
+        }
+    }
+
     /// Opens a socket on `class/name` for `opener`, here or on its owner.
     async fn open_socket<B: Send + 'static>(
         &self,
@@ -287,7 +296,7 @@ impl ActorService {
                     Held::Answer(response) => return response,
                     Held::Forward => {}
                 }
-                let Some(permit) = self.inner.sockets.reserve() else {
+                let Some(permit) = self.session_for(&req) else {
                     crate::metrics::refused(crate::metrics::Refusal::Capacity);
                     return crate::cluster::unavailable("socket capacity exhausted; retry\n");
                 };
@@ -397,7 +406,7 @@ impl ActorService {
                             Held::Answer(response) => return response,
                             Held::Forward => {}
                         }
-                        let Some(permit) = self.inner.sockets.reserve() else {
+                        let Some(permit) = self.session_for(&req) else {
                             crate::metrics::refused(crate::metrics::Refusal::Capacity);
                             return crate::cluster::unavailable(
                                 "socket capacity exhausted; retry\n",
@@ -416,7 +425,7 @@ impl ActorService {
                         // of an older version) says nothing of the peer.
                         let sent = !crate::cluster::never_forward(&req)
                             && (opener == Opener::Outside || cluster.can_handoff(&peer));
-                        let Some(permit) = self.inner.sockets.reserve() else {
+                        let Some(permit) = self.session_for(&req) else {
                             crate::metrics::refused(crate::metrics::Refusal::Capacity);
                             return crate::cluster::unavailable(
                                 "socket capacity exhausted; retry\n",
@@ -454,7 +463,7 @@ impl ActorService {
             );
             return r;
         }
-        let Some(permit) = self.inner.sockets.reserve() else {
+        let Some(permit) = self.session_for(&req) else {
             crate::metrics::refused(crate::metrics::Refusal::Capacity);
             return crate::cluster::unavailable("socket capacity exhausted; retry\n");
         };
@@ -475,6 +484,34 @@ impl ActorService {
             });
         // Resolves once the 101 is sent, or fails if this request ends any
         // other way (dropped by a client hanging up, or answered 503).
+        // A channel's leg (ADR 0050): the channel in place of the client's
+        // connection, and its share of the channel socket's bytes.
+        let sub = req
+            .extensions()
+            .get::<crate::channels::SubRequest>()
+            .map(|s| Arc::clone(&s.0));
+        let leg = sub.as_ref().and_then(|s| s.take_local());
+        // Whose bytes these are: the client's address, from the channel
+        // socket, the forward's proof, or the connection.
+        let client = sub
+            .as_ref()
+            .and_then(|s| s.peer)
+            .map(|p| p.0.ip())
+            .or_else(|| {
+                self.inner
+                    .cluster
+                    .as_ref()
+                    .and_then(|c| c.admitted_client(&req))
+            })
+            .or_else(|| {
+                req.extensions()
+                    .get::<crate::http::ArrivedOnClusterPort>()
+                    .is_none()
+                    .then(|| req.extensions().get::<crate::http::PeerAddress>())
+                    .flatten()
+                    .map(|p| p.0.ip())
+            });
+        let share = sub.map(|s| Arc::clone(&s.share) as Arc<dyn crate::socket_limits::ShareCharge>);
         let on_upgrade = hyper::upgrade::on(&mut req);
         // Open the socket before answering 101 (registered, `on-websocket-open`
         // run), so the actor's next event sees it. One task owns the socket
@@ -491,7 +528,7 @@ impl ActorService {
         let context = crate::traces::current();
         tokio::spawn(async move {
             let permit = Arc::new(permit);
-            let accepting = inner.accept_socket(opening.clone(), path, opener);
+            let accepting = inner.accept_socket(opening.clone(), path, opener, share, client);
             let accepted = match crate::traces::scope(context, accepting).await {
                 Ok(accepted) => accepted,
                 Err(e) => {
@@ -509,6 +546,10 @@ impl ActorService {
                 return;
             }
             let _ = opened_tx.send(Ok(()));
+            if let Some(leg) = leg {
+                inner.run_leg(accepted, leg, permit).await;
+                return;
+            }
             let upgraded = match on_upgrade.await {
                 Ok(u) => u,
                 Err(e) => {
@@ -568,6 +609,74 @@ impl ActorService {
             headers.insert("sec-websocket-accept", v);
         }
         response
+    }
+}
+
+/// What a channel socket asks of the service (ADR 0050).
+impl ActorService {
+    /// This node's channel limits and timings.
+    pub(crate) fn channel_limits(&self) -> crate::ChannelLimits {
+        self.inner.channels
+    }
+
+    /// One socket session of the node and of the app (ADR 0037).
+    pub(crate) fn reserve_session(&self) -> Option<crate::socket_limits::SessionPermit> {
+        self.inner.sockets.reserve()
+    }
+
+    /// Whether this node drains and has a peer to hand over to: it takes
+    /// no new channel socket nor channel, and tells its sockets `going`.
+    /// A node `stuck` with no peer keeps serving.
+    pub(crate) fn channels_draining(&self) -> bool {
+        self.inner
+            .cluster
+            .as_ref()
+            .is_some_and(|c| c.draining() && !c.drain_stuck())
+    }
+
+    /// Whether the node is stopping.
+    pub(crate) fn stopping(&self) -> bool {
+        self.inner
+            .shutting_down
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Which deploy of the front serves now: changes with a deploy of the
+    /// front, not with a change of its secrets.
+    /// Held by the socket, so its address cannot be freed and reused by a
+    /// later deploy while compared.
+    pub(crate) fn front_deploy(&self) -> Option<Arc<crate::env::Vars>> {
+        super::classes::read_lock(&self.inner.front)
+            .as_ref()
+            .map(|v| Arc::clone(&v.config))
+    }
+
+    /// The header names the app's rate-limit rules key on.
+    pub(crate) fn rate_limit_headers(&self) -> Vec<hyper::header::HeaderName> {
+        super::classes::read_lock(&self.inner.limits)
+            .values()
+            .filter_map(|p| p.header.as_deref())
+            .filter_map(|h| hyper::header::HeaderName::from_bytes(h.as_bytes()).ok())
+            .collect()
+    }
+
+    /// Bytes a relayed channel's buffer holds, charged to `cap`, this app's
+    /// and the process's queued-byte ceilings and the channel's `share`.
+    pub(crate) fn channel_buffer(
+        &self,
+        cap: usize,
+        share: Arc<dyn crate::socket_limits::ShareCharge>,
+        client: Option<std::net::IpAddr>,
+    ) -> Arc<crate::socket_limits::QueuedBytes> {
+        self.inner.sockets.queue(cap, Some(share), client)
+    }
+
+    pub(crate) fn websocket_close_wait(&self) -> Duration {
+        self.inner.close_wait
+    }
+
+    pub(crate) fn websocket_ping_after(&self) -> Duration {
+        self.inner.ping_after
     }
 }
 

@@ -262,6 +262,9 @@ pub struct ActorConfig {
     /// frame before it is dropped: 5 s. Until then it delivers nothing and
     /// keeps its slot. Tests shorten it.
     pub websocket_close_wait: Duration,
+    /// Channels per socket, their byte allowance and timings (ADR 0050).
+    /// `per_socket` zero turns channels off on the node.
+    pub channels: crate::ChannelLimits,
 }
 
 impl std::fmt::Debug for ActorConfig {
@@ -311,6 +314,7 @@ impl std::fmt::Debug for ActorConfig {
             blob_count_every,
             websocket_ping_after,
             websocket_close_wait,
+            channels,
         } = self;
         let names = |vars: &crate::env::Vars| vars.keys().cloned().collect::<Vec<_>>();
         let config: std::collections::BTreeMap<_, _> = config
@@ -363,6 +367,7 @@ impl std::fmt::Debug for ActorConfig {
             .field("blob_count_every", blob_count_every)
             .field("websocket_ping_after", websocket_ping_after)
             .field("websocket_close_wait", websocket_close_wait)
+            .field("channels", channels)
             .finish()
     }
 }
@@ -413,6 +418,7 @@ impl ActorConfig {
             blob_count_every: Duration::from_secs(60 * 60),
             websocket_ping_after: crate::websocket::PING_AFTER,
             websocket_close_wait: crate::websocket::CLOSE_WAIT,
+            channels: crate::ChannelLimits::default(),
         }
     }
 }
@@ -440,6 +446,8 @@ struct ServiceInner {
     /// [`ActorConfig::websocket_close_wait`].
     ping_after: Duration,
     close_wait: Duration,
+    /// [`ActorConfig::channels`].
+    channels: crate::ChannelLimits,
     classes: Classes,
     /// Kept so new class versions can be linked (`replace_class`).
     linker: Linker<ActorHost>,
@@ -1121,6 +1129,8 @@ impl ActorService {
                 .per_actor
                 .min(self.inner.sockets.limits.per_app)
                 .min(self.inner.sockets.budget.effective()),
+            socket_queued_bytes: self.inner.sockets.budget.queued_bytes().in_use(),
+            socket_queued_bytes_limit: self.inner.sockets.budget.queued_bytes().cap(),
             resident: self.resident(),
             websockets: self.websockets(),
             classes: self.class_names().len(),

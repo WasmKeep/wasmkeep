@@ -364,6 +364,7 @@ impl ActorService {
                 sockets: Arc::clone(&sockets),
                 ping_after: config.websocket_ping_after,
                 close_wait: config.websocket_close_wait,
+                channels: config.channels,
                 classes,
                 mailboxes,
                 alarms: alarms.clone(),

@@ -360,7 +360,7 @@ pub(super) struct Accepted {
     address: ActorAddress,
     id: u64,
     outgoing: crate::websocket::OutgoingQueue,
-    queued: Arc<std::sync::atomic::AtomicUsize>,
+    queued: Arc<crate::socket_limits::QueuedBytes>,
     closing: Arc<tokio::sync::Notify>,
     /// The close to send instead of serving it: the guest refused it, or
     /// the open event failed.
@@ -406,6 +406,8 @@ impl ServiceInner {
         address: ActorAddress,
         path: String,
         opener: Opener,
+        share: Option<Arc<dyn crate::socket_limits::ShareCharge>>,
+        client: Option<std::net::IpAddr>,
     ) -> Result<Accepted, crate::websocket::OpenError> {
         let opened = {
             // Serialize registration with the validated restore gate. An
@@ -420,8 +422,10 @@ impl ServiceInner {
             // pending then, it is not among the first it closes: the move
             // waits while the actor has a socket reserved, and closes it
             // once accepted (`moving::close_sockets_and_wait`).
-            self.rebalance
-                .open_unless_closing(&address, || self.sockets.open_as(address.clone(), opener))?
+            self.rebalance.open_unless_closing(&address, || {
+                self.sockets
+                    .open_leg(address.clone(), opener, share, client)
+            })?
         };
         let id = opened.id;
         let registration = Arc::new(Registration {
@@ -671,6 +675,167 @@ impl ServiceInner {
         self.sockets.remove(id);
     }
 
+    /// Owns one channel's local leg (ADR 0050, section 1), accepted by
+    /// [`Self::accept_socket`] as any socket is: [`Self::run_socket`] with
+    /// the channel in place of a transport. What the actor queued goes to
+    /// the channel, which takes it as its window allows; the leg's close
+    /// goes beside it at once, whatever the window. Each client message
+    /// is one event, in order, and its window is given back once the
+    /// event ran. Pings and the close wait are the channel socket's.
+    pub(super) async fn run_leg(
+        self: Arc<Self>,
+        accepted: Accepted,
+        leg: crate::channels::LegServer,
+        permit: Arc<crate::socket_limits::SessionPermit>,
+    ) {
+        let Accepted {
+            registration,
+            address,
+            id,
+            mut outgoing,
+            queued,
+            closing,
+            refusal,
+            ..
+        } = accepted;
+        let crate::channels::LegServer {
+            data,
+            close,
+            mut from_client,
+            mut client_close,
+            consumed,
+            ..
+        } = leg;
+        // The rest of `leg` (its done mark) drops when this returns.
+        let mut leg_close = close;
+        let writer_registration = Arc::clone(&registration);
+        let writer_permit = Arc::clone(&permit);
+        let (closed_tx, closed_rx) = tokio::sync::oneshot::channel::<(u16, String)>();
+        let mut writer = tokio::spawn(async move {
+            let _permit = writer_permit;
+            let _registration = writer_registration;
+            loop {
+                let msg = match outgoing.recv().await {
+                    Some(Outgoing::Message(m)) => m,
+                    Some(Outgoing::Close(code, reason)) => {
+                        let _ = closed_tx.send((code, reason));
+                        return;
+                    }
+                    None => return,
+                };
+                let size = crate::websocket::queued_size(&msg);
+                // Still charged until the channel socket wrote it.
+                let bytes = crate::websocket::WritingBytes(Arc::clone(&queued), size);
+                // Handed to the channel when its window allows; a close
+                // meanwhile wins, and drops what waits.
+                tokio::select! {
+                    biased;
+                    (code, reason) = outgoing.close_requested() => {
+                        drop(bytes);
+                        let _ = closed_tx.send((code, reason));
+                        return;
+                    }
+                    permit = data.reserve() => match permit {
+                        Ok(permit) => permit.send(crate::channels::Item { msg, charge: bytes }),
+                        Err(_) => return,
+                    },
+                }
+            }
+        });
+        let _cancel_writer = CancelWriter(writer.abort_handle());
+        let mut closed_rx = closed_rx;
+        let say_closed = |leg_close: &mut Option<tokio::sync::oneshot::Sender<(u16, String)>>,
+                          code: u16,
+                          reason: String| {
+            if let Some(tx) = leg_close.take() {
+                let _ = tx.send((code, reason));
+            }
+        };
+
+        if let Some((code, reason)) = refusal {
+            say_closed(&mut leg_close, code, truncate_reason(reason));
+            self.sockets.remove(id);
+            return;
+        }
+
+        let (mut code, mut reason) = (1006_u16, String::new());
+        loop {
+            tokio::select! {
+                biased;
+                // The actor or the host closed it: the channel is told at
+                // once, and the close event below has the same code.
+                close = &mut closed_rx => {
+                    match close {
+                        Ok((c, r)) => {
+                            (code, reason) = (c, truncate_reason(r));
+                            say_closed(&mut leg_close, code, reason.clone());
+                        }
+                        // The writer ended without a close of its own: the
+                        // channel stopped taking messages because the
+                        // client closed it or went. Its code, if any.
+                        Err(_) => {
+                            if let Ok((c, r)) = (&mut client_close).await {
+                                (code, reason) = (c, r);
+                            }
+                        }
+                    }
+                    break;
+                }
+                // The client's close, or the client gone (1006): what it
+                // queued is not delivered.
+                close = &mut client_close => {
+                    if let Ok((c, r)) = close {
+                        (code, reason) = (c, r);
+                    }
+                    break;
+                }
+                () = closing.notified() => {
+                    // Its close is on the way to the writer.
+                    continue;
+                }
+                next = from_client.recv() => match next {
+                    Some(crate::channels::LegIn::Message(msg)) => {
+                        let size = msg.len();
+                        let msg = match msg {
+                            WsMessage::Text(t) => WsMessageWit::Text(t.to_string()),
+                            WsMessage::Binary(b) => WsMessageWit::Binary(b.to_vec()),
+                            _ => continue,
+                        };
+                        let delivered = self
+                            .mailboxes
+                            .submit_wait_timed(&address, self.wall, move |s: &mut ActorState, waited| {
+                                s.record_mailbox_wait(waited);
+                                Box::pin(s.ws_message(id, msg))
+                            })
+                            .await;
+                        consumed.add(size);
+                        if let Err(error) = delivered {
+                            let c = if matches!(error, MailboxError::Capacity(_)) {
+                                1013
+                            } else {
+                                1011
+                            };
+                            self.sockets
+                                .close(&address, id, c, "actor unavailable".into());
+                        }
+                    }
+                    // The channel socket went: a client gone.
+                    None => break,
+                }
+            }
+        }
+        self.sockets.begin_close(id);
+        if tokio::time::timeout(self.wall, &mut writer).await.is_err() {
+            writer.abort();
+            let _ = writer.await;
+        }
+        // A close from the actor after the client's: the client's code
+        // stands, as on a socket.
+        drop(leg_close);
+        self.deliver_close(&address, id, code, reason).await;
+        self.sockets.remove(id);
+    }
+
     /// Delivers `on-websocket-close`, waiting for capacity as long as it
     /// takes: a close the actor never sees would leave its state wrong.
     async fn deliver_close(&self, address: &ActorAddress, id: u64, code: u16, reason: String) {
@@ -716,7 +881,6 @@ mod tests {
     use super::super::admission_tests::guests;
     use super::*;
     use futures_util::{SinkExt, StreamExt};
-    use std::sync::atomic::Ordering;
 
     #[tokio::test]
     async fn websocket_actor_close_reaches_nonreading_client_with_full_queue() {
@@ -746,12 +910,18 @@ mod tests {
         // and closes it. As in serving, the writer starts after the open hook.
         let accepted = service
             .inner
-            .accept_socket(address.clone(), "/slow-close".into(), Opener::Outside)
+            .accept_socket(
+                address.clone(),
+                "/slow-close".into(),
+                Opener::Outside,
+                None,
+                None,
+            )
             .await
             .unwrap();
         assert!(accepted.refusal.is_none());
         let queued = Arc::clone(&accepted.queued);
-        assert_eq!(queued.load(Ordering::Acquire), 256 * 4);
+        assert_eq!(queued.load(), 256 * 4);
         assert_eq!(service.inner.sockets.reserved_by(&address), 1);
 
         let inner = Arc::clone(&service.inner);
@@ -776,7 +946,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(queued.load(Ordering::Acquire), 0);
+        assert_eq!(queued.load(), 0);
         assert_eq!(service.inner.sockets.len(), 0);
         assert_eq!(service.inner.sockets.budget.in_use(), 0);
     }
@@ -805,7 +975,7 @@ mod tests {
         let ws = handshake.await.unwrap().unwrap();
         let accepted = service
             .inner
-            .accept_socket(address.clone(), "/echo".into(), Opener::Outside)
+            .accept_socket(address.clone(), "/echo".into(), Opener::Outside, None, None)
             .await
             .unwrap();
         assert!(accepted.refusal.is_none());

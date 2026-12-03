@@ -630,6 +630,23 @@ pub(crate) struct Metrics {
     /// their actor, by how it found out (`event`, `sweep`, `lease_lapse`,
     /// `drain`, `move`).
     pub(crate) websocket_owner_closes: Family<AtomicU64>,
+    /// Messages an actor's `send` was refused with backpressure because
+    /// a queued-byte ceiling was reached, by `scope` (`socket`, `app`,
+    /// `process`, `channel`: a channel socket's allowance, `client`: one
+    /// client address's share of its app's).
+    pub(crate) socket_queue_refused: Family<AtomicU64>,
+    /// Channel sockets open now (ADR 0050), a gauge.
+    pub(crate) channel_sockets: AtomicU64,
+    /// Channels open now, by `leg` (`local`, `relayed`), a gauge.
+    pub(crate) channels: Family<AtomicU64>,
+    /// Channel handshakes, by `outcome` ([`CHANNEL_HANDSHAKE_OUTCOMES`]).
+    pub(crate) channel_handshakes: Family<AtomicU64>,
+    /// Channel subscribes, by `outcome` ([`CHANNEL_SUBSCRIBE_OUTCOMES`]).
+    pub(crate) channel_subscribes: Family<AtomicU64>,
+    /// Channels closed, by `reason` ([`CHANNEL_CLOSE_REASONS`]).
+    pub(crate) channel_closes: Family<AtomicU64>,
+    /// Channel sockets closed, by `reason` ([`CHANNEL_SOCKET_CLOSE_REASONS`]).
+    pub(crate) channel_socket_closes: Family<AtomicU64>,
     /// Actor deletes recorded, by `how` (ADR 0028).
     pub(crate) actor_deletes: Family<AtomicU64>,
     /// Actor deletes that failed to be recorded, by `how`.
@@ -783,6 +800,103 @@ pub(crate) fn owner_closes(reason: &str, n: usize) {
             .get(&[("reason", reason)])
             .fetch_add(u64::try_from(n).unwrap_or(u64::MAX), Ordering::Relaxed);
     }
+}
+
+/// `outcome` of `wasmkeep_channel_handshakes_total`.
+pub(crate) const CHANNEL_HANDSHAKE_OUTCOMES: [&str; 4] = ["accepted", "refused", "off", "draining"];
+/// `outcome` of `wasmkeep_channel_subscribes_total`.
+pub(crate) const CHANNEL_SUBSCRIBE_OUTCOMES: [&str; 8] = [
+    "open",
+    "refused",
+    "path",
+    "duplicate",
+    "rate",
+    "capacity",
+    "unavailable",
+    "cancelled",
+];
+/// `reason` of `wasmkeep_channel_closes_total`.
+pub(crate) const CHANNEL_CLOSE_REASONS: [&str; 8] = [
+    "client", "actor", "moved", "stalled", "credit", "slow", "budget", "socket",
+];
+/// `reason` of `wasmkeep_channel_socket_closes_total`.
+pub(crate) const CHANNEL_SOCKET_CLOSE_REASONS: [&str; 5] =
+    ["protocol", "control", "idle", "going", "transport"];
+
+/// Counts a channel handshake, by `outcome`.
+pub(crate) fn channel_handshake(outcome: &str) {
+    inc(&METRICS.channel_handshakes.get(&[("outcome", outcome)]));
+}
+
+/// Counts a channel subscribe, by `outcome`.
+pub(crate) fn channel_subscribe(outcome: &str) {
+    inc(&METRICS.channel_subscribes.get(&[("outcome", outcome)]));
+}
+
+/// Counts a channel closed, by `reason`.
+pub(crate) fn channel_close(reason: &str) {
+    inc(&METRICS.channel_closes.get(&[("reason", reason)]));
+}
+
+/// Counts a channel socket closed, by `reason`.
+pub(crate) fn channel_socket_close(reason: &str) {
+    inc(&METRICS.channel_socket_closes.get(&[("reason", reason)]));
+}
+
+/// Holds one in `wasmkeep_channel_sockets` while it lives.
+pub(crate) struct ChannelSocketGauge;
+
+impl ChannelSocketGauge {
+    pub(crate) fn new() -> Self {
+        METRICS.channel_sockets.fetch_add(1, Ordering::Relaxed);
+        Self
+    }
+}
+
+impl Drop for ChannelSocketGauge {
+    fn drop(&mut self) {
+        METRICS.channel_sockets.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Holds one in `wasmkeep_channels{leg}` while it lives.
+pub(crate) struct ChannelGauge(&'static str);
+
+impl ChannelGauge {
+    pub(crate) fn new(relayed: bool) -> Self {
+        let leg = if relayed { "relayed" } else { "local" };
+        METRICS
+            .channels
+            .get(&[("leg", leg)])
+            .fetch_add(1, Ordering::Relaxed);
+        Self(leg)
+    }
+}
+
+impl Drop for ChannelGauge {
+    fn drop(&mut self) {
+        METRICS
+            .channels
+            .get(&[("leg", self.0)])
+            .fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// `scope` of `wasmkeep_socket_queue_refused_total`.
+pub(crate) const QUEUE_SCOPES: [&str; 5] = ["socket", "client", "app", "process", "channel"];
+
+/// Counts one message refused by a queued-byte ceiling
+/// ([`Metrics::socket_queue_refused`]).
+pub(crate) fn socket_queue_refused(over: crate::socket_limits::Over) {
+    use crate::socket_limits::Over;
+    let scope = match over {
+        Over::Socket => "socket",
+        Over::App => "app",
+        Over::Process => "process",
+        Over::Channel => "channel",
+        Over::Client => "client",
+    };
+    inc(&METRICS.socket_queue_refused.get(&[("scope", scope)]));
 }
 
 /// Counts an actor delete recorded, by `how` ([`DELETE_HOWS`]).
@@ -1310,6 +1424,24 @@ impl Metrics {
         );
         one(&m.lease_removals, "outcome", &LEASE_REMOVAL_OUTCOMES);
         one(&m.websocket_owner_closes, "reason", &OWNER_CLOSE_REASONS);
+        one(&m.socket_queue_refused, "scope", &QUEUE_SCOPES);
+        one(&m.channels, "leg", &["local", "relayed"]);
+        one(
+            &m.channel_handshakes,
+            "outcome",
+            &CHANNEL_HANDSHAKE_OUTCOMES,
+        );
+        one(
+            &m.channel_subscribes,
+            "outcome",
+            &CHANNEL_SUBSCRIBE_OUTCOMES,
+        );
+        one(&m.channel_closes, "reason", &CHANNEL_CLOSE_REASONS);
+        one(
+            &m.channel_socket_closes,
+            "reason",
+            &CHANNEL_SOCKET_CLOSE_REASONS,
+        );
         one(&m.actor_deletes, "how", &DELETE_HOWS);
         one(&m.actor_delete_failures, "how", &DELETE_HOWS);
         one(&m.expiry_kept, "reason", &EXPIRY_KEPT_REASONS);
@@ -1409,6 +1541,10 @@ pub struct Gauges {
     pub socket_effective: usize,
     pub socket_actor_requested: usize,
     pub socket_actor_effective: usize,
+    /// Bytes the process's sockets hold queued toward their clients, and
+    /// the ceiling on them.
+    pub socket_queued_bytes: usize,
+    pub socket_queued_bytes_limit: usize,
     /// Actors resident in memory.
     pub resident: usize,
     /// Open WebSockets.

@@ -285,6 +285,79 @@ impl wasip2::exports::http::incoming_handler::Guest for Front {
             respond(out, status, &[], &String::from_utf8_lossy(&body));
             return;
         }
+        // Channels (ADR 0050): `/chan...` accepts a channel socket when the
+        // host marked the handshake `channels`, listing `paths` (default
+        // `/sub/*`) and keeping `keep`; `/sub/<name>` hands a `sub` to
+        // `t/<name>` (or `class`) at `to`, or by default at a path that
+        // says the mark and the header names the front saw; `status`
+        // refuses it instead, with `retry` as its Retry-After.
+        let entries = request.headers().entries();
+        let mark = entries
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("x-wasmkeep-upgrade"))
+            .map(|(_, v)| String::from_utf8_lossy(v).into_owned())
+            .unwrap_or_default();
+        if path.starts_with("/chan") {
+            if mark != "channels" {
+                respond(out, 404, &[], "not a channel handshake");
+                return;
+            }
+            let paths = param(query, "paths").unwrap_or_else(|| "/sub/*".into());
+            let keep = param(query, "keep").unwrap_or_default();
+            let mut headers: Vec<(&str, &str)> = vec![("x-wasmkeep-channels", "v1")];
+            for p in paths.split(',') {
+                headers.push(("x-wasmkeep-channels-path", p));
+            }
+            if !keep.is_empty() {
+                headers.push(("x-wasmkeep-channels-keep", keep.as_str()));
+            }
+            if param(query, "broken").is_some() {
+                headers.push(("x-wasmkeep-handoff-class", "t"));
+            }
+            if param(query, "refuse").is_some() {
+                respond(out, 403, &[], "no channels for you");
+                return;
+            }
+            respond(out, 200, &headers, "");
+            return;
+        }
+        if let Some(name) = path.strip_prefix("/sub/") {
+            if mark != "channel" {
+                respond(out, 403, &[], "not a channel");
+                return;
+            }
+            if let Some(ms) = param(query, "delay").and_then(|v| v.parse().ok()) {
+                sleep_ms(ms);
+            }
+            if let Some(status) = param(query, "status").and_then(|v| v.parse().ok()) {
+                let retry = param(query, "retry").unwrap_or_default();
+                let headers: Vec<(&str, &str)> = if retry.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![("retry-after", retry.as_str())]
+                };
+                respond(out, status, &headers, "refused by the front");
+                return;
+            }
+            let mut names: Vec<String> = entries
+                .iter()
+                .map(|(k, _)| k.to_ascii_lowercase())
+                .filter(|k| k != "traceparent" && k != "tracestate")
+                .collect();
+            names.sort();
+            names.dedup();
+            let target = param(query, "to")
+                .unwrap_or_else(|| format!("/ws?mark={mark}&h={}", encode(&names.join(","))));
+            let class = param(query, "class").unwrap_or_else(|| "t".into());
+            let name = encode(name);
+            let headers = [
+                ("x-wasmkeep-handoff-class", class.as_str()),
+                ("x-wasmkeep-handoff-name", name.as_str()),
+                ("x-wasmkeep-handoff-path", target.as_str()),
+            ];
+            respond(out, 426, &headers, "websocket upgrade required\n");
+            return;
+        }
         match path {
             "/call" => {
                 if let Some(ms) = param(query, "delay").and_then(|v| v.parse().ok()) {

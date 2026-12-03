@@ -31,6 +31,12 @@
   off a split at `edge_cap`; the pusher keeps those counts in its own
   storage, so they survive its hibernation
   ([section 7](#7-joining-and-how-edges-are-created-found-and-drained)).
+- Amended 2026-12-02 (0.12.0) by
+  [ADR 0050](0050-channels-several-actors-over-one-websocket.md), section
+  5: over a channel socket, section 6's rules 4 and 5 are kept per
+  channel (the room's keepalive, the join path and position, the
+  reconnect counter), the socket's liveness and its own reconnect counter
+  once per socket.
 - Date: 2026-11-17
 - Milestone: [Next](../../ROADMAP.md#next), `0.6.0`, "One directory for
   the scaling patterns"

@@ -25,6 +25,8 @@ struct Shared {
     guest_log: wasmkeep_server::GuestLog,
     socket_budget: Arc<wasmkeep_server::SocketBudget>,
     requested_sockets: usize,
+    /// How many apps the process serves.
+    apps: usize,
     /// The process's resident pool (ADR 0038, section 8).
     residents: Arc<wasmkeep_runtime::ResidentPool>,
     front_requests: usize,
@@ -95,8 +97,13 @@ pub(crate) fn serve_many(file: &NodeFile, base: &ServeArgs) -> anyhow::Result<()
             "descriptor admission estimate reduced requested limits; raise LimitNOFILE to admit more"
         );
     }
-    let socket_budget =
-        wasmkeep_server::SocketBudget::new(requested_sockets, effective.socket_sessions);
+    let socket_budget = wasmkeep_server::SocketBudget::with_queued_bytes(
+        requested_sockets,
+        effective.socket_sessions,
+        file.limits
+            .max_queued_bytes_per_node
+            .unwrap_or(wasmkeep_server::DEFAULT_QUEUED_BYTES),
+    );
     let cache = ComponentCache::new(runtime.clone(), &base.cache_dir)?;
     let rt = wasmkeep_cli::serving_runtime()?;
     let _entered = rt.enter();
@@ -135,6 +142,7 @@ pub(crate) fn serve_many(file: &NodeFile, base: &ServeArgs) -> anyhow::Result<()
         guest_log: wasmkeep_server::GuestLog::new(base.guest_log_rate),
         socket_budget,
         requested_sockets,
+        apps: file.apps.len(),
         residents: wasmkeep_runtime::ResidentPool::new(effective.resident_actors.max(1)),
         front_requests: front,
         max_connections: effective.public_connections,
@@ -358,6 +366,19 @@ async fn start_runtime(
     config.min_resident = min_resident;
     config.socket_limits.per_actor = args.max_sockets_per_actor;
     config.socket_limits.per_app = args.max_sockets_per_app.unwrap_or(shared.requested_sockets);
+    // Several apps with no socket ceiling of their own: each gets an equal
+    // part of the process's queued bytes, so one app's slow readers cannot
+    // take what the others need.
+    if args.max_sockets_per_app.is_none() && shared.apps > 1 {
+        config.socket_limits.queued_bytes_per_app =
+            Some(shared.socket_budget.queued_bytes().cap() / shared.apps);
+    }
+    if let Some(n) = args.max_channels_per_socket {
+        config.channels.per_socket = n;
+    }
+    if let Some(n) = args.max_channel_bytes_per_socket {
+        config.channels.bytes_per_socket = n;
+    }
     config.socket_budget = Arc::clone(&shared.socket_budget);
     // Its own max-front-requests, within the process's front reservations.
     let front_requests = args

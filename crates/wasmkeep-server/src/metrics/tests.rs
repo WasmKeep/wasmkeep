@@ -85,6 +85,8 @@ fn a_process_of_several_apps_sums_their_gauges() {
         socket_effective: 90,
         socket_actor_requested: 10,
         socket_actor_effective: 10,
+        socket_queued_bytes: 5,
+        socket_queued_bytes_limit: 50,
         resident,
         websockets,
         classes: 2,

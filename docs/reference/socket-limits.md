@@ -7,6 +7,9 @@
 | `--max-sockets-per-actor N` | 1,000 | Opening, active and closing sockets belonging to one actor on its owner. |
 | `--max-sockets-per-app N` | Node cap | Sessions belonging to this app; set below the node cap for per-app isolation. |
 | `--max-sockets-per-node N` | 50,000 | Sessions on this process, including sessions it relays to another owner. |
+| `--max-queued-bytes-per-node N` | 1 GiB | Bytes all of this process's sockets may hold queued toward their clients. |
+| `--max-channels-per-socket N` | 32 | Channels one channel socket may carry, pending and closing ones included; at most 256; 0 turns channels off ([ADR 0050](../adr/0050-channels-several-actors-over-one-websocket.md)). |
+| `--max-channel-bytes-per-socket N` | 16 MiB | Bytes one channel socket may hold queued toward its client, shared by its channels. |
 
 Zero refuses every WebSocket at that scope. These are concurrent session limits,
 not request rates. An upgrade over capacity receives HTTP 503 with
@@ -58,6 +61,75 @@ set below the effective node cap. The default remains the requested node cap
 (50,000 for embedders) for compatibility with single-app deployments; it
 does not isolate apps from one another. Choose app ceilings so one app cannot
 consume the whole node allowance.
+
+## Channels
+
+A channel socket ([ADR 0050](../adr/0050-channels-several-actors-over-one-websocket.md))
+is one more session of the node and of the app, as a relay is, and each of
+its channels is one more, from its subscribe until its cleanup is done
+(pending, open, cancelled and closing channels all count). A channel to an
+actor on this node is also an entry of the actor's sockets (it counts in
+`--max-sockets-per-actor`); one to an actor on another node costs a session
+there too, as every relay. So a client with *n* channels uses *n* + 1
+sessions on its node, where *n* sockets used *n*: one client connection
+can hold up to 33 sessions at the defaults (and run 4 fronts at once for
+its subscribes), where a plain socket holds one. Lower
+`--max-channels-per-socket` if that matters more than saving
+connections. A subscribe past a ceiling is refused with `503`.
+
+Per socket: `--max-channels-per-socket` channels (32), 4 subscribes in
+flight (each holds a front slot until the front answers), one channel per
+actor (`409`), and `--max-channel-bytes-per-socket` bytes (16 MiB) queued
+toward the client. Each channel has a reserved share of those bytes (16 MiB
+over 32: 512 KiB) that no other channel can take; past its share it takes
+from what no existing channel reserves, up to the socket's 4 MiB. A
+relayed channel's buffer on the socket's node holds at most 64 messages or
+2 MiB, and a channel whose buffer overflows is closed (1013, `slow`). The
+worst case for one channel socket at the defaults is 16 MiB queued toward
+the client, plus one message per channel that held nothing, and for each
+channel 64 KiB of its client's messages plus one. A socket with no
+channel for 30 s is closed.
+
+## Queued bytes
+
+What an actor sends on a socket waits in that socket's queue until the
+client reads it. Four ceilings bound those bytes, and a message that would
+pass any of them is refused: the actor's `send` returns `backpressure`, as
+it does for one slow client, and the message is not queued.
+
+| Scope | Default | Set by |
+| --- | --- | --- |
+| One socket | 256 messages or 4 MiB | fixed |
+| One client address (IPv4, or an IPv6 64-bit prefix) | an eighth of its app's bytes | fixed |
+| One app | its share of the process's bytes, in proportion to its socket sessions (`--max-sockets-per-app` of `--max-sockets-per-node`): the whole for one app, an equal part each when a process serves several apps with no socket ceiling of their own | `SocketLimits::queued_bytes_per_app` for embedders |
+| The process | 1 GiB | `--max-queued-bytes-per-node`, the node file's `max-queued-bytes-per-node` |
+
+Without the app and process ceilings, slow readers could make a node hold
+4 MiB each: 4 GiB for one actor at 1,000 sockets, 195 GiB for an app at
+50,000. With them, the node holds at most the process ceiling, and an app
+whose session ceiling is a quarter of the node's holds at most a quarter
+of the bytes. A full ceiling refuses every socket of that scope, a fast
+reader's included, until bytes are written or dropped: a room's edge then
+tells its slowest clients they are `behind` and closes them (4802,
+[ADR 0040](../adr/0040-directory-broadcast-groups-and-the-reconnecting-room.md)),
+which gives their bytes back. A close, a ping and an empty message are
+never refused. Bytes are given back when written, when a close discards
+the queue, and when the socket goes.
+
+So that one client cannot pin those ceilings for every other one, a client
+address holds at most an eighth of its app's bytes (clients behind one
+proxy share an address, as for rate limits), and a socket holding nothing
+may always queue one message of up to 16 KiB past the client's, the app's
+and the process's ceilings: a pinned node still sends each socket a
+room's frame. The ceilings can be overshot by at most 16 KiB per session
+that way. A socket's address is its connection's; a socket relayed by
+another node is charged to the client address that node vouched for; a
+channel to the address of its channel socket.
+
+`wasmkeep_socket_queued_bytes` and `wasmkeep_socket_queued_bytes_limit`
+show the process's bytes and ceiling;
+`wasmkeep_socket_queue_refused_total{scope}` counts the messages refused,
+by the ceiling that refused them (see [monitoring](../monitoring.md)).
 
 ## Tuning examples
 

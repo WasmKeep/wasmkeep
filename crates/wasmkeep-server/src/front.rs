@@ -766,11 +766,15 @@ impl HttpComponent {
     }
 
     /// Handles one request, its calls reaching `actors`.
-    pub(crate) async fn serve(
+    pub(crate) async fn serve<B>(
         &self,
-        mut req: Request<Incoming>,
+        mut req: Request<B>,
         actors: Option<&ActorService>,
-    ) -> Response<HyperOutgoingBody> {
+    ) -> Response<HyperOutgoingBody>
+    where
+        B: hyper::body::Body<Data = bytes::Bytes> + Send + 'static,
+        B::Error: Into<wasmtime_wasi_http::Error>,
+    {
         let started = Instant::now();
         // Counted under the front's app (ADR 0038, section 9).
         let app = front_app(actors);
@@ -801,13 +805,36 @@ impl HttpComponent {
         };
         let slot = Slot::new(permit, share);
         strip_wasmkeep_headers(req.headers_mut());
+        // A channel's `sub` (ADR 0050): a request the host built, never a
+        // client's (the extension cannot come from the wire).
+        let sub = req.extensions_mut().remove::<crate::channels::SubRequest>();
         // A WebSocket upgrade: kept aside, for a hand-off (ADR 0027), and
         // marked for the front after the strip, so only the host sets it.
-        let upgrade = Upgrade::take(&mut req);
-        if upgrade.is_some() {
+        let mut upgrade = match sub {
+            Some(_) => None,
+            None => Upgrade::take(&mut req),
+        };
+        // A client's handshake offering channels, on a node that has them
+        // on: the front may accept it as a channel socket (ADR 0050).
+        let offered = upgrade
+            .as_ref()
+            .is_some_and(|u| crate::channels::offered(&u.headers));
+        let channels = offered && actors.is_some_and(|a| a.channel_limits().on());
+        if offered && !channels {
+            crate::metrics::channel_handshake("off");
+        }
+        let peer = req.extensions().get::<crate::http::PeerAddress>().copied();
+        let mark = if sub.is_some() {
+            Some("channel")
+        } else if channels {
+            Some("channels")
+        } else {
+            upgrade.as_ref().map(|_| "websocket")
+        };
+        if let Some(mark) = mark {
             req.headers_mut().insert(
                 crate::cluster::UPGRADE_MARK,
-                hyper::header::HeaderValue::from_static("websocket"),
+                hyper::header::HeaderValue::from_static(mark),
             );
         }
         let head = req.method() == hyper::Method::HEAD;
@@ -831,8 +858,142 @@ impl HttpComponent {
                     observe();
                     return internal_error();
                 }
+                // A `sub`'s answer: the front's hand-off opens the
+                // channel's leg; any other answer refuses it, its status
+                // and `Retry-After` kept, its body not read.
+                if let Some(sub) = sub {
+                    let handoff = HandOff::read(response.headers());
+                    running.abort.silence();
+                    drop(running);
+                    observe();
+                    return match (handoff, actors) {
+                        (Ok(Some(to)), Some(actors)) => {
+                            outcome(&app, "handoff");
+                            // One channel per actor on a socket, claimed
+                            // before anything is opened.
+                            if !sub.0.claim(&to.class, &to.name) {
+                                let mut r = text_response(
+                                    StatusCode::CONFLICT,
+                                    "the socket has a channel on this actor\n",
+                                );
+                                r.headers_mut().insert(
+                                    hyper::header::RETRY_AFTER,
+                                    hyper::header::HeaderValue::from_static("1"),
+                                );
+                                return r;
+                            }
+                            let Ok(mut leg) = Request::builder()
+                                .method(hyper::Method::GET)
+                                .uri(&to.path)
+                                .body(())
+                            else {
+                                return internal_error();
+                            };
+                            *leg.headers_mut() = sub.0.headers.clone();
+                            if let Some(peer) = sub.0.peer {
+                                leg.extensions_mut().insert(peer);
+                            }
+                            if sub.0.charged {
+                                leg.extensions_mut().insert(crate::cluster::IngressCharged);
+                            }
+                            leg.extensions_mut().insert(sub);
+                            actors.hand_off(&to.class, &to.name, leg).await
+                        }
+                        (Ok(Some(_)), None) => {
+                            text_response(StatusCode::NOT_FOUND, "no such actor class\n")
+                        }
+                        (Err(why), _) => {
+                            if self.warns.allow(&app, "no_response") {
+                                crate::traces::warn!(
+                                    reason = why,
+                                    "front answered a broken hand-off"
+                                );
+                            }
+                            outcome(&app, "no_response");
+                            internal_error()
+                        }
+                        (Ok(None), _) => {
+                            outcome(&app, "ok");
+                            let mut r = text_response(response.status(), "");
+                            if let Some(a) = response.headers().get(hyper::header::RETRY_AFTER) {
+                                r.headers_mut()
+                                    .insert(hyper::header::RETRY_AFTER, a.clone());
+                            }
+                            r
+                        }
+                    };
+                }
+                // A handshake marked `channels`: the front's accept makes it
+                // a channel socket; a hand-off is a broken answer; anything
+                // else is the client's answer, with no protocol selected.
+                if channels && let Some(actors) = actors {
+                    let handoff = HandOff::read(response.headers());
+                    let accept = crate::channels::Accept::read(response.headers());
+                    match (handoff, accept) {
+                        (Ok(None), Ok(None)) => crate::metrics::channel_handshake("refused"),
+                        (Ok(None), Ok(Some(accept))) => {
+                            running.abort.silence();
+                            drop(running);
+                            observe();
+                            // A draining node takes no new channel socket
+                            // (ADR 0050, section 8): only where the front
+                            // would have accepted one.
+                            if actors.channels_draining() {
+                                outcome(&app, "ok");
+                                crate::metrics::channel_handshake("draining");
+                                let mut r = unavailable("node draining; reconnect\n");
+                                r.headers_mut().insert(
+                                    hyper::header::RETRY_AFTER,
+                                    hyper::header::HeaderValue::from_static("1"),
+                                );
+                                return r;
+                            }
+                            outcome(&app, "handoff");
+                            let Some(upgrade) = upgrade.take() else {
+                                return internal_error();
+                            };
+                            let Some(key) = upgrade
+                                .headers
+                                .get(hyper::header::SEC_WEBSOCKET_KEY)
+                                .cloned()
+                            else {
+                                return internal_error();
+                            };
+                            let handshake = crate::channels::socket_handshake(
+                                &upgrade.headers,
+                                accept,
+                                peer,
+                                actors,
+                            );
+                            return crate::channels::accept_socket(
+                                &key,
+                                upgrade.on_upgrade,
+                                self.clone(),
+                                actors.clone(),
+                                handshake,
+                            );
+                        }
+                        (handoff, accept) => {
+                            let why = handoff
+                                .err()
+                                .or(accept.err())
+                                .unwrap_or("a hand-off answered to a channel handshake");
+                            if self.warns.allow(&app, "no_response") {
+                                crate::traces::warn!(
+                                    reason = why,
+                                    "front answered a broken channel accept"
+                                );
+                            }
+                            running.abort.silence();
+                            drop(running);
+                            outcome(&app, "no_response");
+                            observe();
+                            return internal_error();
+                        }
+                    }
+                }
                 // Honoured only on an upgrade the host marked.
-                if let Some(upgrade) = upgrade {
+                if let Some(upgrade) = upgrade.filter(|_| !channels) {
                     match HandOff::read(response.headers()) {
                         Ok(None) => {}
                         Ok(Some(to)) => {
@@ -933,13 +1094,17 @@ impl HttpComponent {
         }
     }
 
-    async fn try_handle(
+    async fn try_handle<B>(
         &self,
-        req: Request<Incoming>,
+        req: Request<B>,
         actors: Option<&ActorService>,
         slot: Slot,
         version: Arc<FrontVersion>,
-    ) -> wasmtime::Result<(Response<HyperOutgoingBody>, Running)> {
+    ) -> wasmtime::Result<(Response<HyperOutgoingBody>, Running)>
+    where
+        B: hyper::body::Body<Data = bytes::Bytes> + Send + 'static,
+        B::Error: Into<wasmtime_wasi_http::Error>,
+    {
         let mut req = req;
         let mut trace = crate::traces::Span::child("front");
         trace.inject(&mut req);

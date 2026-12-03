@@ -1,13 +1,13 @@
 # 0050. Channels: several actors over one WebSocket
 
-- Status: proposed (2026-12-02), not built; revised after an adversarial
+- Status: accepted (2026-12-02), built in 0.12.0 (see
+  [As built](#as-built)); revised after an adversarial
   review (the app accepts each channel socket and names what a `sub` may
   reach; no `sub` under `/actor/`; a browser's fallback is a second
   connection; message counts beside bytes; closes and pings never wait
   for credit; a pending channel has one terminal answer; channel numbers
   kept as one high-water mark; the wire's validation)
-- Milestone: `0.12.0` for this record. The build follows in `0.12.0` or
-  in the release after it; the [roadmap](../../ROADMAP.md) says which.
+- Milestone: `0.12.0`, the record and the build.
 - Follows: [ADR 0003](0003-websockets-wit-v0.2.md) (sockets owned by the
   host), [ADR 0024](0024-socket-home.md) (socket home),
   [ADR 0027](0027-sockets-through-the-front.md) (the hand-off; "one
@@ -684,6 +684,136 @@ it changes with a deploy of the front and nothing else.
 - A caller per socket readable by the actor (still as ADR 0027 left it).
 - A byte allowance per node for channel sockets, beside the one per
   socket.
+
+## As built
+
+Built in 0.12.0 as decided above, with these choices where the record left
+room, and these departures.
+
+**Where the code is.** The frame and its validation are
+`channels/frame.rs`; the socket (reader, writer, table and mark, held
+actors, windows, each channel's task) is `channels/socket.rs`; the legs are
+`channels/leg.rs` and `actor/sockets.rs` (`run_leg`); the front's two marks
+and the virtual upgrade are in `front.rs` (`serve`, now generic over the
+request body). Authorisation is one function, `open` in
+`channels/socket.rs`, in the order of section 3: the listed path (and
+never `/actor/` nor `/_wasmkeep/`, raw and resolved, with the rate-limit
+rules' own matcher), the channel's session, the rate limits (`admit_ingress`,
+the request the host builds for the path, with the socket's peer and the
+headers the rules name), then the front. The shared file of malformed
+inputs is `conformance/channels/frames.json`; the server and the
+TypeScript client run every case of it.
+
+**The leg.** A `sub`'s request carries one extension the wire cannot set
+(`SubRequest`): the channel's session, its share of the socket's bytes,
+the host's own WebSocket handshake headers, the host's side of a local
+leg and the place a relayed leg's connection goes. The front's hand-off
+goes through the hand-off's own routing (`hand_off`, `open_socket`) with
+nothing copied: where `open_socket` would wait for the client's upgrade
+it runs `run_leg` over the channel instead (a local leg: a registry entry
+with its own id, opener `Front`, queue, close slot and `deleted` flag);
+where it relays, `forward_upgrade` gives the owner's connection to the
+channel, which ends it as the WebSocket client, instead of joining a
+client connection. `run_socket`, `accept_socket`'s registration, socket
+home, the ownership record and the park path are unchanged. The front
+claims the actor for the channel (one per actor, `409` with `a` 1) between
+its answer and the open, under the socket's lock.
+
+**Departures and choices.**
+
+- A local leg's close discards what its registry queue held, as a plain
+  socket's close does; only a message already handed to the channel (one
+  at most) goes before `closed` when the window covers it. Section 4 asked
+  for every queued message the window covers.
+- An `unsub` of an open channel gets `closed` (with the client's code) at
+  once; the channel is then *closing* until its close event ran, and its
+  place, session and hold on the actor stay taken until then.
+- A credit's `n` and `m` are each optional (absent is 0); a credit naming
+  neither closes the socket. The host leaves a count of zero out of its
+  own credits.
+- `refused` after the front's own answer carries its status and
+  `Retry-After` and an empty `r`; after the host's (a hand-off refused) the
+  first line of the host's text. The front's request counts as `handoff`
+  in `wasmkeep_front_requests_total` when it accepts a channel socket or
+  hands a `sub` off.
+- The headers a rate-limit rule keys on are those of the rules when the
+  front accepted the socket; a rule added later and keyed on another
+  header finds none there (`400`, as for any request without its key).
+- `Host` reaches the front's `wasi:http` request as its authority, not a
+  header.
+- `going`: a socket checks every second (`ChannelLimits::check_every`) for
+  a drain (not when `stuck`), a new deploy of the front (its deployed
+  configuration, so a change of the front's secrets alone does not count)
+  and a stop. A stop closes the socket with 1012 at once.
+- A channel whose window is spent looks at its leg's queue every eighth of
+  the stall limit, since nothing else wakes it when the actor queues more.
+- The socket's own liveness is the plain socket's: a ping after 25 s of
+  silence, closed (1001) after 30 s more. A socket that cannot be written
+  for 60 s ends as a plain socket does, by the connection's write-idle
+  limit.
+- **A budget per process and per app for every socket's queued bytes** was
+  added in the same release, against "`socket_limits.rs` needs no new
+  counter" and the "Not decided here" item on a per-node allowance: every
+  socket's queued bytes are charged, all or nothing, to the socket (4 MiB),
+  its app and its process (`--max-queued-bytes-per-node`, 1 GiB; an app
+  gets the share of its socket sessions), and past any of them `send`
+  returns `backpressure`. A channel's share of its socket's allowance is a
+  fourth charge in the same place (`QueuedBytes`). A relayed leg's buffer
+  is charged the same way (its own 2 MiB, the app, the process, the
+  share), and a message stays charged until the channel socket has
+  written it, local or relayed, so no channel byte escapes the ceilings.
+  After a security review two more rules were added, so that one client
+  cannot pin those shared ceilings for everyone: each client address (an
+  IPv4 address or an IPv6 64-bit prefix; a relayed socket's from the forward's
+  checked proof, a channel's from its channel socket) holds at most an
+  eighth of its app's bytes; and a socket holding nothing may always queue
+  one message of up to 16 KiB past the shared ceilings (at most that much
+  over them per session). A relayed channel whose buffer meets a shared
+  ceiling closes with 1013 and reason `busy` (metric reason `budget`),
+  not `slow`, which stays for the channel's own buffer. A process serving
+  several apps gives each an equal part of its bytes unless the app has a
+  socket ceiling of its own.
+- Section 4 says outbound "there is no queue to grow". There is one: the
+  refusals of subscribes that never got a place in the table (draining,
+  the table full, four in flight, a path the socket may not name) are
+  control frames too, and a client reading slowly could keep adding them.
+  The control frames a socket owes are bounded at three per channel plus
+  64, and past that the socket is closed (1008, `control`). A channel's
+  terminal frame drops a data message the writer has not taken yet, so
+  nothing follows it; a leg's close first waits for the last message it
+  covers to go out.
+- The client's close reaches a leg in a slot of its own, beside its
+  messages: an `unsub`'s code reaches the actor even when the queue is
+  full or the leg's writer waits for the window, and the messages still
+  queued are not delivered once the client closed or went.
+- One client connection can hold up to 33 sessions (the socket and 32
+  channels) and run 4 fronts at once, where a plain socket holds one.
+  `--max-channels-per-socket` lowers both; the per-address byte share
+  bounds what those sessions queue.
+- A `sub`'s path with a backslash, an empty segment, or an escaped slash
+  or backslash is refused before any front runs.
+- The listed paths allow a `sub` only when both its raw and its resolved
+  form match (a raw path whose dot-dot segment leaves a listed prefix does
+  not pass for that prefix); a
+  closed path (`/actor/`, `/_wasmkeep/`) refuses it when either does.
+- A relayed leg pings a silent owner as a socket pings a silent client,
+  and gives the leg up (1006) when the owner stays silent, or does not
+  answer its close within the close wait: a dead owner never holds a
+  channel, its session or its hold on the actor.
+- When the channel socket goes, a relayed leg's connection is closed
+  (the owner sees a close frame, 1005, rather than a cut, 1006).
+- The client switches a room to the new generation when its new channel
+  is `open`, not when the room's own `ready` came and its history caught
+  up: the room's frames are the application's, inside data frames.
+- A channel's path may be a function, asked again at each subscribe, so
+  a room puts its position in the query (section 5, rule 5).
+- Not built in 0.12.0: the typed Rust client (the TypeScript client is the
+  one library); a test against a real browser (test 11: the browser
+  behaviour of a handshake without the selected protocol is covered by the
+  TypeScript client's tests with a socket that reports no protocol, and an
+  older node by a node with channels off); a test of `going` after a
+  redeploy of the front. The socket home simulation is not extended: no
+  ownership record or hand-off record changed.
 
 ## Implementation (to build)
 
