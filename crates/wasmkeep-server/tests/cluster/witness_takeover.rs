@@ -54,6 +54,12 @@ impl Trio {
 /// recorded-head format, each reaching the bucket through a `Flaky`, with
 /// the class `t` marked `peer-held` and placement off.
 async fn trio() -> Trio {
+    trio_withholding(None).await
+}
+
+/// [`trio`], node `withheld` (if any) started with the word `witness`
+/// withheld (`serve --no-witness`).
+async fn trio_withholding(withheld: Option<&str>) -> Trio {
     let _ = tracing_subscriber::fmt()
         .with_env_filter("wasmkeep_server=info")
         .with_test_writer()
@@ -89,6 +95,7 @@ async fn trio() -> Trio {
             |config| {
                 no_placement(config);
                 config.peer_held.insert("t".into());
+                config.cluster.as_mut().unwrap().withhold_witness = withheld == Some(id);
             },
         )
         .await;
@@ -516,6 +523,15 @@ async fn a_peer_held_class_deployed_after_the_finalize_loses_nothing() {
         upgrade::finalize_write(&bucket, "default", "shop", this, now, horizon).await,
         Ok(Finalize::Raise(Some(before), this))
     );
+    // Finalized, every node announcing the word, the gate open: a class
+    // still strict names no witness.
+    let path = "/actor/t/y/durable";
+    let r = send_reachable(t.node("a").addr, "POST", path, "").await;
+    assert_eq!((r.status, r.body.trim()), (200, "1"), "{}", r.body);
+    let key = StateRoot::new("", "default", "shop").key(Family::Owners, "t/y");
+    let rec = record_at(&shared, &key).await.unwrap();
+    assert_eq!(rec.witness(), None, "a strict class is strict: {rec:?}");
+    assert!(!rec.carries(), "{rec:?}");
     let deployed = app.deploy_changes(&rt, peer_held()).await.unwrap();
     assert_eq!(
         app.manifest(&deployed.current.version)
@@ -559,4 +575,49 @@ async fn a_peer_held_class_deployed_after_the_finalize_loses_nothing() {
     t.kill("a");
     let r = served_by(&t, other, Duration::from_secs(15)).await;
     assert_eq!(r.body.trim(), "4", "every acknowledged write survived");
+}
+
+/// ADR 0046: a node started with the word withheld (`serve --no-witness`)
+/// announces no `witness` and opens no store, and while it is live the
+/// app's gate is closed: a `peer-held` class's tenure names no witness and
+/// acknowledges at the bucket.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_withheld_word_closes_the_gate() {
+    if !over_tls() {
+        return;
+    }
+    let t = trio_withholding(Some("c")).await;
+    use object_store::ObjectStoreExt as _;
+    let heartbeat = |id: &'static str| {
+        let shared = Arc::clone(&t.shared);
+        async move {
+            let body = shared
+                .get(&StorePath::from(format!("nodes/{id}")))
+                .await
+                .unwrap()
+                .bytes()
+                .await
+                .unwrap();
+            wasmkeep_cluster::membership::NodeInfo::decode(&body).unwrap()
+        }
+    };
+    assert!(heartbeat("a").await.can_witness);
+    let c = heartbeat("c").await;
+    assert!(!c.can_witness && c.witness_store.is_none(), "{c:?}");
+    assert!(
+        !t._dirs[2].path().join("witness").exists(),
+        "a node that withholds the word opens no store"
+    );
+    for expected in 1..=3 {
+        let r = send_reachable(t.node("a").addr, "POST", PATH, "").await;
+        assert_eq!(
+            (r.status, r.body.trim()),
+            (200, expected.to_string().as_str()),
+            "{}",
+            r.body
+        );
+    }
+    let rec = record(&t.shared).await.unwrap();
+    assert_eq!(rec.witness(), None, "the gate is closed: {rec:?}");
+    assert!(!rec.carries(), "{rec:?}");
 }

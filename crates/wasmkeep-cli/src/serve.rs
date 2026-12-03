@@ -332,9 +332,9 @@ pub(super) struct ServeArgs {
     pub(super) no_rebalance: bool,
 
     /// Withhold the capability word `witness` (ADR 0046): this node holds no
-    /// other node's writes, and while it is live the app's tenures name no
-    /// witness, so a `peer-held` class acknowledges at the bucket as a
-    /// strict one does, and a deploy of one is refused naming this node.
+    /// other node's writes, and while it is live no new tenure of the app
+    /// names a witness (a `peer-held` class's next tenures acknowledge at
+    /// the bucket), and a deploy of such a class is refused naming this node.
     /// Without it, a node with a cluster listener announces the word; one
     /// without a listener never does. `[process] witness = false` in a node
     /// file says the same.

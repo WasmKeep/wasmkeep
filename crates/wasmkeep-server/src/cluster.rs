@@ -252,11 +252,11 @@ pub struct ClusterConfig {
     /// listener announces it otherwise, opens its witness store and answers
     /// the witness calls; one without a listener never does, since the
     /// calls arrive on the cluster port only. While a live node of an app
-    /// withholds it, the app's gate of `wasmkeep-owner 3` is closed: no
-    /// tenure names a witness, every `peer-held` class acknowledges at the
-    /// bucket as a strict one does, and a deploy of a `peer-held` class is
-    /// refused naming the node. For tests, and for an operator who wants
-    /// the bucket's acknowledgement back without a deploy.
+    /// withholds it, the app's gate of `wasmkeep-owner 3` is closed: no new
+    /// tenure names a witness (one already acknowledging on another node's
+    /// witness keeps it until it ends), and a deploy of a `peer-held` class
+    /// is refused naming the node. For tests, and for an operator rolling
+    /// the feature back (after deploying the class back to strict).
     pub withhold_witness: bool,
 }
 

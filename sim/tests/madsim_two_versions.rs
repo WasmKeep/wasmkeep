@@ -32,8 +32,7 @@
 //! whose gate is closed never rewrites a version 3 record without its
 //! pointer; no manifest 9 is written while the floor is below `0.12` or a
 //! live node lacks the word, and none is current beside a live `0.11` node;
-//! no tenure names a witness unless its node runs a version that marks the
-//! class `peer-held`; no acknowledged write is missing from a served state.
+//! no acknowledged write is missing from a served state.
 //! Mutations that must fail: a `0.12` node that opens its `Owners` without
 //! asking the gate, one that sends a witness body without it, and a deploy
 //! that writes manifest 9 without asking `upgrade::peer_held`.
@@ -725,11 +724,6 @@ impl World {
         } else {
             self.ever_peer_held && rng.chance(15)
         };
-        if peer_class && !self.ever_peer_held {
-            self.out
-                .violation
-                .get_or_insert("a class used the level with no peer-held version ever current");
-        }
         if version != OLD && peer_class {
             self.read_gate(i, false);
         }
