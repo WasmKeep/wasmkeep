@@ -110,7 +110,7 @@ are designs, not available capabilities. -->
 - [0029 A database client as an SDK pattern (accepted)](adr/0029-a-database-client-as-an-sdk-pattern.md)
 - [0030 Files and static assets](adr/0030-files-and-static-assets.md)
 - [0031 Google Cloud Storage and Azure Blob buckets (proposed)](adr/0031-google-cloud-storage-and-azure-blob-buckets.md)
-- [0032 External databases and brokers (proposed)](adr/0032-external-databases-and-brokers.md)
+- [0032 External databases and brokers (accepted)](adr/0032-external-databases-and-brokers.md)
 - [0033 Data access, export and online backup](adr/0033-data-access-export-and-online-backup.md)
 - [0034 Batched plain writes](adr/0034-batched-plain-writes.md)
 - [0035 A recorded head on hand-over](adr/0035-a-recorded-head-on-hand-over.md)

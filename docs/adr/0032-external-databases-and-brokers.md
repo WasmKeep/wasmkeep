@@ -1,18 +1,34 @@
 # 0032. External databases and brokers
 
-- Status: proposed (2026-11-14). On paper only: nothing here is built.
-- Date: 2026-11-14
-- Milestone: [Later, on demand](../../ROADMAP.md#later-on-demand) (since
-  0.4.2); it is written now to answer whether outbound HTTP is enough
-  before anyone builds on the answer.
+- Status: accepted (2026-12-02), not built. Proposed on 2026-11-14;
+  accepted after the adversarial review of its security and failure
+  sections, whose findings are applied in this text. The points the
+  build must settle first are listed under
+  [Build questions](#build-questions).
+- Date: 2026-11-14, revised 2026-12-02
+- Milestone: `0.13.0` for the PostgreSQL connector, `0.14.0` for Redis
+  and Valkey, `0.15.0` for MySQL and NATS (see
+  [Next](../../ROADMAP.md#next) in ROADMAP.md). The record was written
+  for 0.4.2, to answer whether outbound HTTP is enough before anyone
+  built on the answer.
 - Follows: [ADR 0016](0016-secrets-in-the-bucket.md) (secrets),
   [ADR 0021](0021-the-app-model.md) (the app is the unit),
   [ADR 0023](0023-the-front.md) (the front),
   [ADR 0025](0025-calling-several-actors-at-once.md) (deadlines inside an
-  event), [ADR 0026](0026-the-project-file.md) (the project file) and
+  event), [ADR 0026](0026-the-project-file.md) (the project file),
   [ADR 0029](0029-a-database-client-as-an-sdk-pattern.md) (a database kept
-  by one actor).
-- Would amend: ADR 0016 (a secrets scope for connections), ADR 0026 (a
+  by one actor),
+  [ADR 0033](0033-data-access-export-and-online-backup.md) (backups and
+  restores),
+  [ADR 0036](0036-per-node-ingress-rate-limits.md) (ingress rate limits),
+  [ADR 0037](0037-socket-session-admission.md) (the descriptor budget),
+  [ADR 0038](0038-several-apps-per-process.md) (several apps in one
+  process),
+  [ADR 0043](0043-rolling-upgrades.md) (the floor and the gate table),
+  [ADR 0044](0044-traces.md) (traces) and
+  [ADR 0046](0046-a-write-acknowledged-once-another-node-holds-it.md)
+  (`peer-held` classes).
+- Amends: ADR 0016 (a secrets scope for connections), ADR 0026 (a
   `[connections]` table), and the `actor` and `front` worlds (a new
   imported package).
 
@@ -176,7 +192,7 @@ classes = ["orders", "_front"]  # who may use it; "_front" is the front
 pool = 5                        # connections per node, default 5
 max-rows = 10000                # optional, at most the default (section 8)
 max-bytes = 8388608             # optional, at most the default (section 8)
-transaction-timeout-ms = 5000   # optional, at most 10000 (section 6)
+# transaction-timeout-ms = 5000 # with transactions across calls (section 6), not before
 
 [connections.cache]
 kind = "redis"
@@ -184,9 +200,18 @@ classes = ["sessions"]
 ```
 
 - `kind` and `classes` are required; the other keys are optional, and
-  any other key is refused, as everywhere in the file. A binding name has
-  the grammar of class names. A class or `_front` listed that the file
-  does not define is refused.
+  any other key is refused, as everywhere in the file. A binding name is
+  `[a-z][a-z0-9_]{0,31}`: no `-`, because the name is also a secret's
+  name and the left side of a `NAME=URL` line. An app has at most 8
+  bindings. A class or `_front` listed that the file does not define is
+  refused, and so is an empty `classes`.
+- **In the manifest**, one line per binding, bindings in name order,
+  classes in name order, every field always written:
+  `connection <binding> <kind> <pool> <max-rows> <max-bytes> <class,...>`.
+  A line the reader cannot parse, a binding named twice, or a class the
+  manifest does not define makes the manifest unreadable, as for every
+  other line. `transaction-timeout-ms` is not in the first build's file
+  or manifest; it arrives with its slice.
 
 - **The file holds no host and no credential.** ADR 0026 keeps values
   and anything specific to one environment out of the file; staging and
@@ -209,7 +234,7 @@ classes = ["sessions"]
   not listed gets `not-allowed` on every call to the binding, so a
   compromised or careless class cannot reach a database it was not given.
   It does not decide *where* a binding connects. That is decided by
-  whoever can set the app's secrets, within the node's egress policy
+  whoever can set the app's secrets, within the node's connection allowlist
   (section 9), which is the operator's ceiling. An allowlist of hosts in
   the file would be environment-specific and would only check what the
   same people already control; it is left out (Not decided here).
@@ -220,7 +245,11 @@ classes = ["sessions"]
   server's user, like `--env` files), and `[dev] connections = ".connections.local"`
   for `wasmkeep dev` (`NAME=URL` lines, kept out of version control like
   `[dev] env`). A node value wins over the sealed one by name, as `--env`
-  does over secrets.
+  does over secrets. In a node file with several apps (ADR 0038),
+  `connection` is a key of the app's table, never of the process: a URL
+  given to one app is not visible to another. The `[dev] connections`
+  file is never collected as an asset or sent by `deploy`, as for
+  `[dev] env`.
 - **A binding without a URL** fails its calls with
   `not-allowed("connection main has no URL")`, and is reported once in
   the log, like a missing required name (ADR 0016). `requires` does not
@@ -235,7 +264,19 @@ change while connectors are young (arrays, composite types, streamed
 rows), and a 0.x package of its own can break without touching the
 actor package that every built component imports. Adding the imports to
 the worlds changes nothing for a component that does not use them
-([versions](../languages.md#versions)). All five WIT copies carry it.
+([versions](../languages.md#versions)). Every copy of the WIT carries
+it.
+
+**What `0.1.0` holds.** `0.1.0` is exactly the interface `types` and the
+interface `postgres` with `value`, `column`, `rows`, `statement`,
+`outcome`, `sql-error`, `error`, `options`, `query`, `exec` and `batch`.
+The `transaction` resource, `begin` and the `redis` interface shown
+below are drafts: they are not in the package until their slice is
+built. Each later slice adds an interface, never a function to a shipped
+one, and brings its own capability word (`connect-redis`,
+`connect-pg-tx`, …), gated like `connect` (section 15). The first build
+accepts `kind = "postgres"` only; another kind in the project file is
+refused at deploy with the release that will carry it.
 
 #### PostgreSQL
 
@@ -250,19 +291,21 @@ interface types {
         /// that controls the transaction outside `transaction`, a
         /// blocking Redis command).
         not-allowed(string),
-        /// No connection could be had in time, or the server refused it
-        /// (unreachable, TLS, authentication). Nothing was sent: safe to
-        /// retry.
+        /// No byte of this call can have reached the server: no
+        /// connection in time, the connect refused (unreachable, TLS,
+        /// authentication), the node too busy, or the node no longer
+        /// holds this actor. Safe to retry.
         unavailable(string),
-        /// The call did not finish before its deadline. A read may be
-        /// retried; a write may have happened.
+        /// The deadline passed after the call was sent. Whatever the
+        /// statement does may have happened, and may still happen.
         timeout,
-        /// The connection broke after a write or a commit was sent: it
-        /// may have been kept.
+        /// The connection broke when a byte of the call may already
+        /// have left. Whatever the statement does may have happened.
         unknown-outcome(string),
         /// The request or the answer passed a limit (section 8). A request
-        /// over a limit is not sent; an answer over one cancels its
-        /// statement.
+        /// over a limit is not sent. An answer over a limit: in `batch`,
+        /// nothing is kept; in `query`, the statement ran and what it
+        /// changed may have been kept, only its rows are lost.
         too-large,
     }
 }
@@ -469,18 +512,34 @@ for one reply.
   margin ADR 0025 keeps for answering. A call started with less than that
   margin left fails with `timeout` at once.
 - **Calls run one at a time** within an event, as outbound requests do
-  without the SDK's batch helper. `call-many`-style batches across
-  bindings are not provided; `pipeline` and `batch` are the batches.
+  without the SDK's batch helper: the guest is blocked in one host call
+  at a time, which ADR 0048 keeps in both worlds. `call-many`-style
+  batches across bindings are not provided; `pipeline` and `batch` are
+  the batches.
 - **An event stopped** (wall clock, CPU, trap) cancels its call: a
   Postgres `CancelRequest` for the running statement, and the connection
-  is closed rather than returned to the pool. Its transaction is rolled
-  back by the server when the connection closes.
-- **An actor's call is refused with `not-allowed` unless the node holds
-  the actor** (ADR 0020), checked when the call starts. That is the same
-  check the blob writes of the files design make, and the same limit:
-  **it is not fencing.** A node whose hold lapses during a call finishes
-  it, and the external database has no way to know. Section 10 says what
-  that means for writes. A front has no hold and is not checked.
+  is closed rather than returned to the pool. The cancel is best effort:
+  it has no acknowledgement, and closing the socket does not by itself
+  stop a statement the server is running (section 7). An open
+  transaction is rolled back by the server once it notices the
+  connection closed.
+- **An actor's call is refused with `unavailable("not held")` unless the
+  node holds the actor** (ADR 0020), checked when the call starts; a node
+  that has stopped replicating an actor refuses that actor's connector
+  calls the same way, as it refuses its outbound requests. It is
+  `unavailable` and not `not-allowed` because the next owner would serve
+  the call. **It is not fencing.** A node whose hold lapses during a
+  call finishes it, and the external database has no way to know.
+  Section 10 says what that means for writes. A front has no hold and is
+  not checked.
+- **A move or a drain** (ADRs 0014, 0017) waits for the running event
+  like any other, so a call or a transaction never crosses to another
+  node: it ends with its event, on the node that began it. After a
+  takeover, the old node's event can still run until its own deadline
+  (no fencing, section 10). A transaction it holds keeps its row locks
+  until the host's limit or, if the node is frozen, until the server's
+  own timeouts end it (section 7), and the new owner's statements wait
+  behind them for that long.
 
 ### 6. Transactions across calls (slice 3)
 
@@ -517,14 +576,73 @@ HTTP. A pool of 5 per node could be held by five slow events. So:
 - **One pool per node, per app, per binding.** Connections are opened on
   first use, at most `pool` at once (default 5, at most the node's
   `--max-connections-per-binding`, default 32), and closed after 60 s
-  idle, so a quiet cluster holds none. The total a database sees is up
-  to **nodes × `pool`** per binding; the guide says so, and points at
-  PgBouncer or the provider's pooler (Neon's, Supavisor) when that is
-  too many.
-- **Checkout waits** for a free connection within the call's timeout;
-  past it, `unavailable("pool busy")`. A failure to connect is
-  `unavailable`, nothing having been sent, and is not retried by the
-  host.
+  idle, so a quiet cluster holds none. A binding's pool is the app's
+  alone: no connection, pool or URL is ever shared between two apps,
+  even when their bindings have the same name and the same URL.
+- **What the database sees.** The connections the nodes hold open for
+  calls are at most **nodes × `pool`** per binding. That is not a bound
+  on the database's backends. A statement the host gave up on can go on
+  running after its connection is closed, and the cancel has no
+  acknowledgement; during a rotation the old and the new pool overlap
+  (below), so up to 2 × nodes × `pool`; and a node the cluster no longer
+  counts (partitioned, frozen) may still hold its connections. The
+  server-side timeouts and the `closing` state below shorten those
+  windows; they do not close them. **A hard ceiling is admission control
+  at the database or in front of it**: the role's `CONNECTION LIMIT`, or
+  a pooler's limit (PgBouncer, Neon's, Supavisor). The guide says so,
+  and says to size the limit above 2 × nodes × `pool`.
+- **The server enforces timeouts too, as a safeguard.** Every connection
+  is opened with `statement_timeout` set to the node's largest call
+  timeout plus one second, and `idle_in_transaction_session_timeout` to
+  the transaction limit, as startup parameters, so `DISCARD ALL` returns
+  to them. What they are: `statement_timeout` aborts a statement, not
+  the session; `idle_in_transaction_session_timeout` measures
+  inactivity, not a transaction's whole life. So a node that stops
+  (killed, frozen, partitioned) leaves no single statement running past
+  the first and no transaction idle past the second, and nothing more is
+  promised. A guest can change both for the rest of its own call with
+  `set_config`. That is **not refused**: a check of the SQL text cannot
+  see it (as for session state, below), so it is documented as the app's
+  own risk, the reset after the call undoes it for the next caller, and
+  the ceiling above is what holds regardless. Through a pooler that
+  refuses startup parameters, the operator sets both on the database
+  role; the guide says so.
+- **A slot is freed when the server is likely done, not when the host
+  gives up.** After a timeout or a stopped event the host sends the
+  cancel, closes the connection, and keeps the slot counted as `closing`
+  until the cancel connection has been answered or `statement_timeout`
+  has passed, whichever is first. It keeps a node from opening a new
+  connection for every statement it abandons; it is accounting, not
+  proof that the backend is gone.
+- **No class takes the whole pool.** When a binding lists more than one
+  class, each class (the front is one) may hold at most `pool − 1`
+  connections at once. A call waits for a connection at most 1 s, or its
+  own timeout if shorter, and at most 4 × `pool` calls wait per binding;
+  past either it fails with `unavailable("pool busy")`. A front that
+  calls a connector should carry an ingress rate limit (ADR 0036), since
+  it is reachable without credentials; the guide says so.
+- **The host never sends a statement twice.** A connection is checked
+  when it leaves the pool only by its state (not closed, no unread
+  bytes). A failure is `unavailable` only when no byte of the call can
+  have left the node (no connection, the connect failed); once a byte
+  may have left, a transport failure is `unknown-outcome`. A retry is
+  always the guest's decision.
+- **After a failed connect** the binding waits before the next attempt
+  (100 ms doubling to 10 s, reset by a success), and one attempt at a
+  time runs per binding while it is failing. Calls in between fail at
+  once with `unavailable`. An authentication failure is logged once per
+  change of URL, not per call.
+- **`batch` commits only after its answers fit.** The host sends
+  `BEGIN`, the statements and a sync, reads every outcome under the
+  caps, and only then sends `COMMIT`. Over a cap or on any error it
+  sends nothing more and closes the connection, so the server rolls
+  back. `query` and `exec` are single statements in their own implicit
+  transaction: an answer over a cap does not undo them, and whether the
+  server committed before the host saw the cap passed is not something
+  the host controls, so what the statement changed may have been kept.
+  A statement whose rows must not be lost with its write goes in a
+  `batch` of one, which is the way to ask for a rollback on an
+  oversized answer.
 - **A connection is reset before reuse**: for Postgres, `DISCARD ALL`
   (which also releases session advisory locks) before it returns to the
   pool, after every call. A check of the SQL text cannot tell which calls
@@ -536,10 +654,30 @@ HTTP. A pool of 5 per node could be held by five slow events. So:
   the session, since `SELECT`, `CLIENT` and `HELLO` are refused. A connection whose call failed in a
   way that leaves it unknown (a timeout, a cancel, a protocol error) is
   closed, never reused.
-- **A secrets change** that changes a binding's URL builds a new pool;
-  the old one finishes the calls it is running and closes. A deploy that
-  changes `pool` or `classes` takes effect at the next event, as access
-  rules do.
+- **A secrets change** that changes a binding's URL builds a new pool.
+  The old one takes no new call, closes its idle connections at once,
+  finishes the calls it is running and closes; until then the two pools
+  overlap. A change that leaves the URL the same touches nothing.
+  Removing the URL closes the pool the same way, and calls then fail
+  with `not-allowed`. Nodes follow secrets a few seconds apart
+  (ADR 0016), so both credentials must be valid during a rotation:
+  create the new role or password, set the URL, wait until
+  `wasmkeep_connect_connects_total` shows every node on it, then revoke
+  the old one. A node that cannot read the bucket keeps the URL it has.
+  A URL from a node file changes only at restart. A restore that brings
+  back the app's secrets (ADR 0033) brings back the URL of that time. A
+  deploy that changes `pool` or `classes` takes effect at the next
+  event, as access rules do.
+- **When a binding goes away.** A node that sees the app's tombstone
+  (ADR 0028) stops taking events, cancels the calls in flight as a
+  stopped event does (they end as `unknown-outcome` or `timeout`) and
+  closes every pool of the app before it stops being live. A deploy
+  without the binding closes its pool once the events started under the
+  previous version have ended. A class removed from `classes` is refused
+  from its next call, including inside a running event. Deleting an app
+  deletes its sealed URL with its other secrets and touches nothing in
+  the external database. An app recreated under the same name starts
+  with no URL.
 - **Reads can be stale** to the actor's own state, and to each other
   across connections: a read on one connection does not see a write
   still in flight on another. Replicas and read-your-writes across
@@ -551,7 +689,7 @@ Per call, enforced by the host while it reads the answer:
 
 | Limit | Default | Over it |
 | --- | --- | --- |
-| Rows in an answer | 10,000 | `too-large`; the statement is cancelled and the connection closed |
+| Rows in an answer | 10,000 | `too-large`; the host stops reading, sends the cancel and closes the connection (what is kept: section 7) |
 | Bytes in an answer | 8 MiB | The same |
 | Request (SQL, parameters, commands) | 4 MiB | `too-large`, nothing sent |
 | Statements in a `batch`, commands in a `pipeline` or `atomic` | 100 | `too-large`, nothing sent |
@@ -564,38 +702,83 @@ answer within what one call to an actor carries (16 MB). Decoding rows is
 host work not charged to any CPU budget, as for outbound HTTP; the caps
 are what bound it.
 
+The calls-in-flight budget is the connectors' own, separate from
+outbound HTTP's, and a call counts from the moment it asks for a
+connection until its answer is read. In a process that runs several apps
+it is divided as ADR 0038 divides every shared budget: each app has an
+equal part, half of it a floor never lent. Pool connections count in the
+descriptor budget of ADR 0037: bindings × `--max-connections-per-binding`
+per app, reserved at start.
+
 ### 9. Security
 
-- **The node's egress policy applies to every connection.** The host
-  parses the URL, resolves the name itself, keeps only the addresses
-  outbound HTTP may reach (public ones, plus the operator's
-  `--allow-outbound` ranges), and connects to the checked address, as
-  `egress.rs` does today. A database on the private network therefore
-  needs the operator to open its range, which is the point: whoever sets
-  the app's secrets cannot point a binding at the node's metadata
-  endpoint or another node. The blocked-ports list of outbound HTTP does
-  not apply (it guards against an HTTP request driving another
-  protocol's server; a connector speaks its own protocol), so
-  `--allow-outbound-port` is not needed for 5432 or 6379.
+- **The host parses the URL itself, with a closed grammar, and the
+  driver never sees it.** `postgres://` or `postgresql://`, one user, one
+  password, exactly one host (a name or an IP literal), an optional port,
+  one database, and only these parameters: `sslmode` (`disable`,
+  `require`, `verify-ca`, `verify-full`; all but `disable` mean
+  `verify-full`), `application_name`, `connect_timeout`. Anything else is
+  refused when the secret is set and again when the node opens it:
+  several hosts, `host` or `hostaddr` as a parameter, a path as host (a
+  Unix socket), `options`, `sslrootcert`, `sslcert`, `sslkey`, `service`,
+  `passfile`, `target_session_attrs`, an unknown parameter, or a NUL or
+  control character in any part after percent-decoding. The refusal
+  names the binding and the reason, never a part of the URL. The driver
+  receives the user, password and database as values and a socket the
+  host connected, never a host name and never the string. The cancel
+  request of section 5 is a second connection: it goes to the address
+  the first one was checked for, with the same TLS and the same name,
+  and is not resolved again.
+- **Connections have their own allowlist.** A connector reaches public
+  addresses, and the private ones the operator names with
+  `--allow-connection RANGE[:PORT]` (per app in the node file).
+  `--allow-outbound` is not consulted: opening the database's subnet
+  does not open it to guests' HTTP requests, and an HTTP range does not
+  become reachable by a binding. The host resolves the name itself,
+  keeps the allowed addresses and connects to the checked one, on every
+  connect including reconnects, as `egress.rs` does for HTTP. The
+  blocked-ports list of outbound HTTP applies to connectors too (no
+  default port of a supported kind is on it); `--allow-outbound-port`
+  lifts it as for HTTP. Whoever sets the app's secrets therefore cannot
+  point a binding at the node's metadata endpoint, at another node, or
+  at a mail relay.
 - **TLS is verified by default**, against the host name in the URL and
   the built-in roots plus `--outbound-ca`. Whatever the URL asks, a
   weaker mode (`sslmode=require`, `prefer`, `allow`) is treated as
   `verify-full`. Plain TCP (`sslmode=disable`, `redis://`, `nats://`
   without TLS) is accepted only to an address inside an
-  `--allow-outbound` range: a private network the operator opened, never
-  the internet.
-- **Credentials stay in the node.** The URL is opened only by the
-  connector; it is not in `env.get`, the logs (which name the binding and
-  the host, never the user or password), the metrics or an error message.
-  Errors from the server are passed on as they come; an error raised
-  while connecting is reduced to its kind (refused, TLS, authentication)
-  and the host, so no part of the URL reaches the guest.
+  `--allow-connection` range: a private network the operator opened,
+  never the internet. On a plain connection the host answers only
+  SCRAM-SHA-256: a server that asks for a cleartext or MD5 password is
+  refused (`unavailable`), so the password is never given to whatever
+  answers at that address. Over verified TLS, cleartext and SCRAM are
+  accepted.
+- **The password stays in the node.** The URL is opened only by the
+  connector. It is not in `env.get`, in any log line, metric, trace
+  attribute (ADR 0044: a connector span carries the binding, the kind,
+  the outcome and the duration, never SQL, a parameter or a server
+  message), error, `wasmkeep secrets` output or export. A backup copies
+  the sealed set, never the key (ADR 0033). An error while connecting
+  reaches the guest as `unavailable` with one fixed text, whatever the
+  cause, so a binding cannot be used to learn which internal names and
+  ports answer. The cause (refused by policy, TLS, authentication) and
+  the host go to the operator's log and to
+  `wasmkeep_connect_connects_total` only. The guest can still learn what
+  SQL tells any client: its user, the database name and the server's
+  address. A SQL error's message and detail go to the guest as the
+  server sent them and are never logged by the host, since they quote
+  row values. Metrics carry a `binding` label only for bindings the
+  deployed version declares; a call naming any other is counted under
+  one fixed label.
 - **SQL comes from code, never from a client**, as in ADR 0029: the
   connector runs what the guest sends, with the database user's rights.
-  Give each binding a database user with only the rights its classes need.
+  Give each binding a database user of its own, with only the rights its
+  classes need and without `pg_signal_backend`: a role can end its own
+  other sessions with `pg_terminate_backend`, which turns other callers'
+  calls of the same binding into `unknown-outcome`.
 - **Anyone who can deploy the app** can use its bindings from any listed
   class, and change which classes are listed. Anyone who can set its
-  secrets can point a binding anywhere the egress policy allows. Neither
+  secrets can point a binding anywhere the connection allowlist permits. Neither
   can read a URL back with `wasmkeep secrets` (values are never printed).
 
 ### 10. Failure model
@@ -625,16 +808,32 @@ These are the semantics to state plainly in the guide:
   on another node (section 5). For writes where that matters, the
   database must decide: a version column compared in the `UPDATE`, or a
   row the actor owns written only with the key of the event.
-- **Unknown outcomes are real.** `timeout` on a write and
-  `unknown-outcome` mean the write may have been kept. Retry only with an
-  idempotency key.
+- **The actor's state can go back; the database does not.** After a
+  whole-app or single-actor restore (ADR 0033), and in a `peer-held`
+  class after a double failure the operator accepted with
+  `actor accept-loss` (ADR 0046), the actor restarts from an earlier
+  state while every external write it made since then stays. Three rules
+  follow. An idempotency key must not come from a counter in the actor's
+  database, which would be issued again for a different write and
+  silently dropped by `ON CONFLICT DO NOTHING`: derive it from the
+  caller's request, or generate it randomly and store it with the
+  intent. The database must keep keys at least as long as the oldest
+  backup that may be restored. And in a `peer-held` class the intent is
+  recorded with `exec-durable` followed by `storage.flush` before the
+  send when the external write must never be ahead of the bucket;
+  without the flush the pattern holds through one failure, not two.
+- **Unknown outcomes are real.** `timeout`, `unknown-outcome` and, for a
+  single `query`, `too-large` on the answer mean that what the statement
+  changes may have been kept. The host never sends a statement again
+  (section 7). Retry only with an idempotency key.
 - **Reads can be stale** relative to the actor's own state: the actor's
   SQLite and the external database are two systems, with no snapshot
   across them.
 
 The pattern the guide teaches for a write that must follow the actor's
-state: record the intent in the actor's SQLite with `exec-durable`, with
-its key, in the event that decides it; send it from `on-alarm`, keyed;
+state: record the intent in the actor's SQLite with `exec-durable` (and
+`storage.flush` in a `peer-held` class, above), with its key, in the
+event that decides it; send it from `on-alarm`, keyed;
 mark it sent. A failure anywhere repeats a keyed send, never loses one.
 
 ### 11. Metrics
@@ -646,11 +845,15 @@ With `tenant` and `app`, like the other series of an app's work:
   `timeout`, `unknown_outcome`, `too_large`.
 - `wasmkeep_connect_call_seconds{binding,kind}`: a histogram, checkout
   included.
-- `wasmkeep_connect_pool_connections{binding,state}`: `idle`, `in_use`.
+- `wasmkeep_connect_pool_connections{binding,state}`: `idle`, `in_use`,
+  `closing` (section 7).
 - `wasmkeep_connect_pool_wait_seconds{binding}`: time waiting for a
   connection.
 - `wasmkeep_connect_connects_total{binding,outcome}`: `ok`, `refused`
-  (egress policy), `tls`, `auth`, `failed`.
+  (the connection allowlist), `tls`, `auth`, `failed`.
+
+A `binding` label is one the deployed version declares, or one fixed
+label for every other name a guest passes (section 9).
 
 ### 12. Where the code goes
 
@@ -660,9 +863,10 @@ for outbound HTTP; the connectors live in `wasmkeep-server`
 (`connect/`, beside `egress.rs`), since `wasmkeep-runtime` never imports
 `tokio::net`. The pool is the node's, shared by every instance of the
 app. Driver crates (`tokio-postgres`, a Redis client, a MySQL client, a
-NATS client) are new dependencies, each justified in its PR; the egress
-policy decides the address before the driver connects, so the driver is
-given a connected, checked socket rather than a host name.
+NATS client) are new dependencies, each justified in its PR; the
+connection allowlist decides the address before the driver connects, so
+the driver is given a connected, checked socket rather than a host name
+(section 9).
 
 ### 13. SDKs
 
@@ -709,17 +913,45 @@ both otherwise.
 
 ### 15. Compatibility
 
-- **A capability word, `connect`.** Nodes announce it in their
-  heartbeat once they understand `[connections]` and the `_connection`
-  scope. A secrets write whose resulting set has a `_connection` entry,
-  and a deploy whose version has `[connections]` (a new manifest line,
-  `connection <binding> <kind> <pool> <class,...>`), are refused while a
-  live node of the app does not announce it. There is no `--force`: as
-  ADR 0023 found for `_front`, one entry an older node cannot check makes
-  it fail to open the whole set, refuse every event and drain.
-- **The package is additive.** A component built before imports nothing
-  from `wasmkeep:connect` and links as it did; one that imports it is
-  refused by an older node at link time, as any unknown import is.
+- **A capability word, `connect`, and the floor of the version that
+  introduces it.** A node announces `connect` in its heartbeat once it
+  reads manifest 10, opens a secrets set with a `_connection` scope and
+  links `wasmkeep:connect`. Three things are written only when the app's
+  upgrade floor (ADR 0043) is at that version *and* every live node of
+  the app announces the word: a version whose manifest has a
+  `connection` line (manifest 10, a row of the gate table); a secrets
+  set that gains its first `_connection` entry (a row of the gate table
+  too, named for the scope, since the set has no header of its own); and
+  a version in which a component imports `wasmkeep:connect` (below). The
+  floor is what keeps out a node of the previous version that starts
+  after the write: without it such a node reads a set it cannot open,
+  refuses every event and drains.
+- **Manifest 10's words depend on its content.** It needs `connect` and
+  the words of manifest 8. It needs `witness` only if the version also
+  has a `writes <class> peer-held` line, as manifest 9 does. A node run
+  without the witness capability therefore does not block a version that
+  has connections and no `peer-held` class. The check is a function of
+  the manifest, as the `peer-held` check is, not a fixed list on the
+  row.
+- **The secrets check, exactly.** `secrets set`, `set --file`, `unset`
+  and `reset` refuse a resulting set with a `_connection` entry when the
+  set before had none and the floor or a live node lacks the word. Every
+  live node counts, including one run without the app's secrets, since
+  it still has to read manifest 10. There is no `--force`: as ADR 0023
+  found for `_front`, one entry an older node cannot check makes it fail
+  to open the whole set, refuse every event and drain. A set that
+  already has an entry is not refused, as for `_front`: refusing would
+  only block a repair. A whole-app restore that brings such a set, or
+  manifest 10, passes the same check.
+- **The import is gated at deploy.** A component that imports nothing
+  from `wasmkeep:connect` links as before. A deploy in which any class
+  or the front imports an interface of the package is refused while the
+  floor or a live node lacks `connect`, whether or not the version
+  declares a connection: the import check that covers `storage.flush`
+  and the files interface learns this package. An older node is never
+  left to discover the import at link time.
+- **Later interfaces bring their own words** (section 4), each gated the
+  same way.
 
 ## Consequences
 
@@ -727,18 +959,24 @@ both otherwise.
   later MySQL and NATS, from any SDK that binds the interface, with no
   credential in its code and one pool per node instead of one connection
   per actor.
-- The operator's egress policy stays the ceiling for every connection:
-  opening a private database means opening its range.
+- The operator's connection allowlist is the ceiling for every
+  connection: opening a private database means naming its range with
+  `--allow-connection`, which opens nothing to guests' HTTP requests.
 - The guide states what WasmKeep does not do for those writes: no
   durability of its own, no transaction with the actor's state, at least
   once, no fencing. Apps write keyed, idempotent external writes, and
   the SDK patterns (alarms, workflows) are how they retry.
-- A new secrets scope and a new manifest line are compatibility points,
-  gated by the capability word `connect` (section 15).
+- A new secrets scope, a new manifest line and a new import are
+  compatibility points, gated by the floor and the capability word
+  `connect` (section 15).
 - Driver dependencies enter `wasmkeep-server`, one per protocol, each
   with its own release cadence and security advisories to follow.
-- A database sees up to nodes × `pool` connections per binding, and the
-  guide must say it.
+- The nodes hold at most nodes × `pool` connections per binding for
+  calls, twice that during a rotation, and the database can run more
+  backends than that for a while (section 7). A hard ceiling is the
+  database's or a pooler's, and the guide must say it.
+- A single statement whose answer passes a cap, or whose connection
+  breaks, may have been kept; only `batch` promises all or nothing.
 
 ## Alternatives
 
@@ -798,8 +1036,6 @@ both otherwise.
   simple get, set and compare-and-swap.
 - **Kafka, AMQP, MongoDB** and other protocols: by demand, as connectors
   or as sockets (section 14).
-- **Limits per app** when several apps share nodes (0.5.0): pools and
-  calls in flight then need a share per app.
 - Redis Cluster and Sentinel, Postgres read replicas, and failover
   between several URLs of one binding.
 
@@ -817,17 +1053,35 @@ both otherwise.
   statement; `BEGIN`, `SET`, `LISTEN` refused; the row and byte caps
   cancel the statement; a timeout cancels it (`pg_stat_activity` shows
   it gone); `SET LOCAL` does not leak to the next caller; a session
-  advisory lock taken in a call is gone at the next one.
+  advisory lock taken in a call is gone at the next one (against
+  PostgreSQL directly: behind a transaction-mode pooler the reset
+  reaches the pooler's connection, and the test means nothing).
+  `too-large` on a single `INSERT … RETURNING` reports the row as
+  possibly kept, and the same statement in a `batch` of one leaves no
+  row; a `query` on a connection the server closed is never run twice;
+  after a timeout, the slot is `closing` and the backend is gone within
+  `statement_timeout`; a call that lifts `statement_timeout` with
+  `set_config` does not change it for the next caller.
 - **Redis** (`tests/connect_redis.rs`): a command, a pipeline with an
   error in the middle, `atomic`, a nested reply (`XRANGE`) rebuilt by both
   SDKs, every refused command.
 - **Pools**: reuse within the cap, `pool busy` past it, idle close,
-  a new pool after a secrets change while calls run on the old one.
+  a new pool after a secrets change while calls run on the old one; one
+  class cannot hold the whole pool of a binding it shares; the backoff
+  after a failed connect; two apps with the same binding name and URL
+  never share a connection; the pools closed on an app's tombstone.
 - **Policy**: a URL to `127.0.0.1` or `169.254.169.254` refused; a
-  private address allowed only with `--allow-outbound`; `sslmode=disable`
-  to a public address refused; a certificate for another name refused;
-  `--outbound-ca` trusted; a class not listed refused; the URL in no log
-  line, metric or error (a test greps them for the password).
+  private address allowed only with `--allow-connection`, and not with
+  `--allow-outbound`; a range opened for connections not reachable by
+  outbound HTTP; a blocked port refused; a URL with `?host=`,
+  `?hostaddr=`, two hosts, a socket path, `options` or an unknown
+  parameter refused; the cancel connecting to the checked address;
+  `sslmode=disable` to a public address refused; a cleartext or MD5
+  password request on a plain connection refused; a certificate for
+  another name refused; `--outbound-ca` trusted; a class not listed
+  refused; one error text for every connect failure; the URL in no log
+  line, metric, trace or error (a test greps them for the password and
+  the user).
 - **Failures**: a proxy in the test that cuts the connection after the
   commit is sent (`unknown-outcome`), before the statement (`unavailable`),
   and stalls (`timeout`); the database down at the first call.
@@ -835,19 +1089,71 @@ both otherwise.
   event run again on another node, and the keyed write landing once.
 - **SDKs**: Rust and TypeScript against the same fixtures; the examples
   `examples/pg` and `examples/ts-pg` built in CI.
-- **No `sim/` case**: nothing in leases, replication or deploys changes.
-  The hold check reads the hold as blobs will, and the failure model is
-  that of outbound HTTP.
+- **Simulation**: the two-versions simulation gains a node of the
+  previous version that refuses manifest 10; cases: a connections
+  deploy, a deploy of a component importing the package, and a
+  `_connection` secrets write refused beside it and before the
+  finalize, accepted after; a node without the witness capability not
+  blocking a version with connections and no `peer-held` class. The
+  connector's calls add no `sim/` case: nothing in leases or replication
+  changes, and the failure model is that of outbound HTTP.
+
+## Build questions
+
+Not design questions: points the text leaves to the build, each to be
+answered in the pull request that first touches it, before the code
+that depends on it.
+
+For the bindings, the scope and the word:
+
+1. The gate-table rows: manifest 10 with its content-dependent words,
+   and the row for the `_connection` scope, which has no header.
+2. Whether the URL grammar is checked at `secrets set`, which needs one
+   parser shared by the CLI and the server.
+3. The refusal text for a `kind` the build does not carry yet.
+4. `--allow-connection` and `connection` in the node file with several
+   apps, and what `wasmkeep dev` allows by default (a local database
+   over plain TCP).
+
+For the package and the pool:
+
+1. **Result format.** `tokio-postgres` asks for binary results, so
+   `other(oid, text)` and "types without a case travel as their text
+   form" cannot come from its row API as it is. Either the connector
+   drives the protocol crate itself with text results for those
+   columns, or `other` carries the raw bytes; the WIT is fixed after
+   this answer, not before.
+2. **Parameter types.** Unnamed statements need a type per parameter:
+   the OID sent for each `value` case, `null` included, and `text`
+   declared as `text` so that `$1::inet` is a cast.
+3. **Where the caps are enforced**: under the driver's row decoding, so
+   that 8 MiB bounds what the node buffered and not only what it
+   decoded.
+4. **TLS for the driver**: an adapter over the node's rustls
+   configuration, as new code or a new dependency, justified either
+   way.
+5. **SCRAM only on a plain connection**: whether the driver can refuse
+   a cleartext or MD5 request, or the connector must read the
+   authentication request itself.
+6. **Startup parameters through poolers**: which of them accept
+   `statement_timeout` and `idle_in_transaction_session_timeout` at
+   startup, and the fallback when one does not.
+7. The `closing` state: how the slot learns that the cancel connection
+   was answered.
+8. The calls-in-flight budget's division per app, in the code that
+   divides the other shared budgets.
 
 ## Plan
 
 | Slice | Size |
 | --- | --- |
 | This record | S |
-| `[connections]`, the `_connection` secrets scope, the capability word | M |
-| WIT `wasmkeep:connect`, Postgres `query`, `exec`, `batch`, the pool, the egress check, metrics, Rust and TypeScript SDKs, CI services | L |
+| Adversarial review of the security and failure sections (done, 2026-12-02) | S |
+| `[connections]`, the `_connection` secrets scope, the capability word, the import gate | M |
+| WIT `wasmkeep:connect`, Postgres `query`, `exec`, `batch`, the pool, the connection allowlist, metrics | L |
+| Rust and TypeScript SDK functions, the examples, the guide | M |
+| CI services, `check.sh --connect` | S |
 | Redis and Valkey | M |
 | Postgres transactions across calls | M |
 | MySQL | M |
 | NATS publish and request | M |
-| Adversarial review of the security and failure sections | S |
