@@ -627,7 +627,7 @@ mod tests {
             },
             contents: std::collections::BTreeMap::from([(hash, b"abc".to_vec())]),
         };
-        let runtime = Runtime::new(&wasmkeep_runtime::RuntimeConfig::default()).unwrap();
+        let runtime = crate::test_runtime();
         let deployed = app
             .deploy_changes(
                 &runtime,

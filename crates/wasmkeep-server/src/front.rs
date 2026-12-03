@@ -1595,7 +1595,7 @@ mod tests {
 
     #[tokio::test]
     async fn activation_deadline_bounds_front_validation() {
-        let runtime = Runtime::new(&wasmkeep_runtime::RuntimeConfig::default()).unwrap();
+        let runtime = crate::test_runtime();
         let wasm = wat::parse_str(include_str!("../tests/support/activation.wat")).unwrap();
         let component = runtime.compile(&wasm).unwrap();
         let mut front = HttpComponent::new(runtime, &component).unwrap();
@@ -1614,7 +1614,7 @@ mod tests {
     /// would not run it at all (503).
     #[tokio::test]
     async fn the_start_check_waits_for_required_values() {
-        let runtime = Runtime::new(&wasmkeep_runtime::RuntimeConfig::default()).unwrap();
+        let runtime = crate::test_runtime();
         let wasm = wat::parse_str(TRAPPING_FRONT).unwrap();
         let component = runtime.compile(&wasm).unwrap();
         let front = HttpComponent::new(runtime, &component).unwrap();
@@ -1659,7 +1659,7 @@ mod tests {
                 Ok(())
             }
         }
-        let runtime = Runtime::new(&wasmkeep_runtime::RuntimeConfig::default()).unwrap();
+        let runtime = crate::test_runtime();
         let wasm = wat::parse_str(TRAPPING_FRONT).unwrap();
         let component = runtime.compile(&wasm).unwrap();
         let front = HttpComponent::new(runtime, &component).unwrap();

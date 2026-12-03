@@ -885,7 +885,7 @@ mod tests {
     #[tokio::test]
     async fn websocket_actor_close_reaches_nonreading_client_with_full_queue() {
         let wasm = guests::build_guest("tests/guests/test-actor", "test_actor");
-        let runtime = wasmkeep_runtime::Runtime::new(&Default::default()).unwrap();
+        let runtime = crate::test_runtime();
         let component = guests::compile(&runtime, &wasm);
         let dir = tempfile::tempdir().unwrap();
         let service = ActorService::new(
@@ -954,7 +954,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_socket_whose_writes_stall_is_closed_while_its_client_keeps_sending() {
         let wasm = guests::build_guest("tests/guests/test-actor", "test_actor");
-        let runtime = wasmkeep_runtime::Runtime::new(&Default::default()).unwrap();
+        let runtime = crate::test_runtime();
         let component = guests::compile(&runtime, &wasm);
         let dir = tempfile::tempdir().unwrap();
         let service = ActorService::new(
