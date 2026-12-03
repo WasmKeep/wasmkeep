@@ -37,7 +37,7 @@ pub(crate) use batched::{
 pub(crate) use batched::{Applied, UploadFailure};
 mod collect;
 mod peer;
-pub(crate) use peer::{PeerLevel, WitnessCalls, backlog_gauges};
+pub(crate) use peer::{PeerLevel, TenureMark, WitnessCalls, backlog_gauges, tenure_gauges};
 mod restore;
 mod snapshots;
 mod takeover;

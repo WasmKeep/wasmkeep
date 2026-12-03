@@ -57,7 +57,42 @@ impl Cluster {
 
     /// One witness call to `node`, answered within `wait`: the answer, or
     /// why there is none.
+    ///
+    /// Timed into `wasmkeep_witness_call_seconds` when answered, and a
+    /// `witness` span inside a sampled trace: its call, the store's node
+    /// and the answer's kind, never the segment's bytes.
     pub(crate) async fn witness_call(
+        &self,
+        node: &str,
+        message: Message,
+        wait: Duration,
+    ) -> Result<Message, String> {
+        let call = super::witness::call_of(&message);
+        let mut span = crate::traces::witness(
+            call.map_or("other", |c| crate::metrics::WITNESS_CALLS[c as usize]),
+            node,
+        );
+        let started = std::time::Instant::now();
+        let answer = self.witness_call_untimed(node, message, wait).await;
+        if let (Ok(_), Some(call)) = (&answer, call) {
+            crate::metrics::witness_round_trip(call, started.elapsed());
+        }
+        if span.recording() {
+            span.attribute(
+                "outcome",
+                match &answer {
+                    Ok(Message::Held { .. }) => "held",
+                    Ok(Message::NoRoom { .. }) => "no_room",
+                    Ok(Message::LandedOk { .. } | Message::Tail { .. }) => "ok",
+                    Ok(_) => "failed",
+                    Err(_) => "no_answer",
+                },
+            );
+        }
+        answer
+    }
+
+    async fn witness_call_untimed(
         &self,
         node: &str,
         message: Message,

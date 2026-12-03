@@ -32,6 +32,17 @@ still runs 0.11.x, then move one node at a time.
   witness = false`) withholds it. See
   [what saved means](docs/what-saved-means.md#opt-in-to-writes-held-by-a-peer)
   and [ADR 0046](docs/adr/0046-a-write-acknowledged-once-another-node-holds-it.md).
+- **Watching writes held by a peer.** `wasmkeep_witness_tenures{class,
+  level, reason}` counts the resident tenures of `peer-held` classes that
+  acknowledge on a witness (`level="peer"`) or at the bucket
+  (`level="strict"`, with why); `wasmkeep_witness_calls_total{call,
+  answer}` counts what a witness store answered;
+  `wasmkeep_witness_call_seconds{call}` and
+  `wasmkeep_witness_fsync_seconds` time each call's round trip and the
+  store's fsyncs. A takeover that sealed a tail logs a line before its
+  uploads and counts `wasmkeep_witness_tails_started_total`. Inside a
+  sampled trace, each witness call has a `witness` span. See
+  [monitoring](docs/monitoring.md).
 - **Channels: several actors over one WebSocket
   ([ADR 0050](docs/adr/0050-channels-several-actors-over-one-websocket.md)).**
   A client offers the `wasmkeep.channels.v1` subprotocol on a path the

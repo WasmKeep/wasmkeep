@@ -115,6 +115,58 @@ pub(super) fn render_with(m: &Metrics, gauges: Gauges, identities: &[Identity]) 
         "Segments a takeover uploaded from a witness's store.",
         m.witness_tail_segments.load(Ordering::Relaxed),
     );
+    counter(
+        &mut out,
+        "wasmkeep_witness_tails_started_total",
+        "Takeovers that sealed a tail's store and start uploading what it returned.",
+        m.witness_tails_started.load(Ordering::Relaxed),
+    );
+    head(
+        &mut out,
+        "wasmkeep_witness_tenures",
+        "gauge",
+        "Resident tenures of peer-held classes held here, by level: peer (acknowledging on a witness) or strict, with why.",
+    );
+    for (labels, n) in crate::replica::tenure_gauges() {
+        let _ = writeln!(out, "wasmkeep_witness_tenures{{{labels}}} {n}");
+    }
+    head(
+        &mut out,
+        "wasmkeep_witness_calls_total",
+        "counter",
+        "Witness calls this node's store answered, by call and answer.",
+    );
+    for (call, answers) in WITNESS_CALLS.iter().zip(&m.witness_calls) {
+        for (answer, v) in WITNESS_ANSWERS.iter().zip(answers) {
+            let _ = writeln!(
+                out,
+                "wasmkeep_witness_calls_total{{{}}} {}",
+                render_labels(&[("call", call), ("answer", answer)]),
+                v.load(Ordering::Relaxed)
+            );
+        }
+    }
+    head(
+        &mut out,
+        "wasmkeep_witness_call_seconds",
+        "histogram",
+        "The round trip of a witness call this node made, until its answer; calls not answered are not observed.",
+    );
+    for (call, h) in WITNESS_CALLS.iter().zip(&m.witness_call_seconds) {
+        h.render(
+            &mut out,
+            "wasmkeep_witness_call_seconds",
+            &render_labels(&[("call", call)]),
+        );
+    }
+    head(
+        &mut out,
+        "wasmkeep_witness_fsync_seconds",
+        "histogram",
+        "The time this node's witness store spent in fsyncs for one call that wrote anything.",
+    );
+    m.witness_fsync_seconds
+        .render(&mut out, "wasmkeep_witness_fsync_seconds", "");
 
     head(
         &mut out,

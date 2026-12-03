@@ -20,6 +20,12 @@
 //! - The opt-in itself, on a deployed app: a deploy of a `peer-held` class
 //!   is refused until the upgrade is finalized, then accepted; the nodes
 //!   follow it, and the owner killed under writes loses nothing.
+//!
+//! The observability the level adds is read on the way: the tenure gauge
+//! (at the level, then strict once the witness is killed), and the line
+//! and counter of a takeover that sealed a tail and starts its uploads.
+//! The three nodes share one process, so the metrics page is theirs
+//! together.
 
 use super::*;
 
@@ -57,12 +63,80 @@ async fn trio() -> Trio {
     trio_withholding(None).await
 }
 
+/// Every log line of this process's nodes, kept for the assertions on the
+/// takeover's line, and printed as the test writer would.
+static LOGS: std::sync::Mutex<Vec<u8>> = std::sync::Mutex::new(Vec::new());
+
+/// The writer of [`LOGS`].
+struct Logs;
+
+impl std::io::Write for Logs {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        LOGS.lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .extend_from_slice(buf);
+        eprint!("{}", String::from_utf8_lossy(buf));
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The lines logged so far that contain every one of `parts`.
+fn logged(parts: &[&str]) -> Vec<String> {
+    let logs = LOGS.lock().unwrap_or_else(|p| p.into_inner());
+    String::from_utf8_lossy(&logs)
+        .lines()
+        .filter(|l| parts.iter().all(|p| l.contains(p)))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// What a takeover that sealed a tail logs before its uploads.
+const TAIL_STARTED: &str = "sealed the actor's tail on its witness";
+
+/// This process's metrics page.
+async fn metrics_page() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(wasmkeep_server::serve_metrics(
+        listener,
+        None,
+        std::future::pending(),
+    ));
+    get_raw(addr, "/metrics").await.1
+}
+
+/// The value of the series `series` (its name and labels) on `page`.
+fn value(page: &str, series: &str) -> u64 {
+    page.lines()
+        .find_map(|l| l.strip_prefix(series)?.strip_prefix(' '))
+        .unwrap_or_else(|| panic!("no {series} in\n{page}"))
+        .trim()
+        .parse()
+        .unwrap()
+}
+
+/// The tenures of the class `t` at the level, and those strict because
+/// the level ended, on `page`.
+fn tenures(page: &str) -> (u64, u64) {
+    let series = |rest: &str| {
+        format!("wasmkeep_witness_tenures{{tenant=\"default\",app=\"default\",class=\"t\",{rest}}}")
+    };
+    (
+        value(page, &series("level=\"peer\"")),
+        value(page, &series("level=\"strict\",reason=\"ended\"")),
+    )
+}
+
 /// [`trio`], node `withheld` (if any) started with the word `witness`
 /// withheld (`serve --no-witness`).
 async fn trio_withholding(withheld: Option<&str>) -> Trio {
     let _ = tracing_subscriber::fmt()
         .with_env_filter("wasmkeep_server=info")
-        .with_test_writer()
+        .with_writer(|| Logs)
+        .with_ansi(false)
         .try_init();
     let shared: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     use object_store::ObjectStoreExt as _;
@@ -202,6 +276,31 @@ async fn the_owner_killed_under_writes_loses_nothing_acknowledged() {
     let rec = record(&t.shared).await.unwrap();
     assert_eq!(rec.holder.as_ref().map(|(n, _)| n.as_str()), Some(other));
     assert_eq!(rec.witness(), None, "rule 4: the taker's tenure is strict");
+    // The takeover said so before its uploads: the actor, the tail's
+    // generation (the first tenure's), its store's node, and what it
+    // sealed; counted once, and resolved.
+    let lines = logged(&[TAIL_STARTED, "actor=t/x", "generation=1 "]);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(
+        lines[0].contains(&format!("witness={_witness}")) && lines[0].contains("segments=3"),
+        "{}",
+        lines[0]
+    );
+    let page = metrics_page().await;
+    assert_eq!(value(&page, "wasmkeep_witness_tails_started_total"), 1);
+    assert_eq!(
+        value(&page, "wasmkeep_witness_tails_total{outcome=\"uploaded\"}"),
+        1
+    );
+    // The taker's tenure is strict because it carried the tail.
+    assert_eq!(
+        value(
+            &page,
+            "wasmkeep_witness_tenures{tenant=\"default\",app=\"default\",class=\"t\",level=\"strict\",reason=\"tail\"}"
+        ),
+        1,
+        "{page}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -211,16 +310,31 @@ async fn the_witness_killed_leaves_writes_strict_and_whole() {
     }
     let t = trio().await;
     let (witness, other) = owned_by_a(&t).await;
+    // The tenure acknowledges at the level.
+    assert_eq!(tenures(&metrics_page().await), (1, 0));
     t.kill(witness);
-    // Writes go on: the first may wait a second for the silent witness,
-    // then every one waits for the bucket.
-    for expected in 2..=5 {
+    // Writes go on: once the witness fails or goes silent, every one waits
+    // for the bucket, and the tenure counts as strict.
+    let mut expected = 2;
+    let started = std::time::Instant::now();
+    loop {
         let r = send(t.node("a").addr, "POST", PATH, "").await;
         assert_eq!(
             (r.status, r.body.trim(), r.node.as_deref()),
             (200, expected.to_string().as_str(), Some("a"))
         );
+        expected += 1;
+        if expected > 5 && tenures(&metrics_page().await) == (0, 1) {
+            break;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(60),
+            "the tenure never turned strict: {:?}",
+            tenures(&metrics_page().await)
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
     }
+    let expected = expected - 1;
     // The owner stops cleanly: its backlog is empty, so its release names
     // neither field, and the third node serves every write.
     let other_addr = t.node(other).addr;
@@ -240,7 +354,7 @@ async fn the_witness_killed_leaves_writes_strict_and_whole() {
     loop {
         let r = poll_get(other_addr, PATH).await;
         if r.status == 200 && r.node.as_deref() == Some(other) {
-            assert_eq!(r.body.trim(), "5", "every write survived");
+            assert_eq!(r.body.trim(), expected.to_string(), "every write survived");
             break;
         }
         assert!(
@@ -291,6 +405,15 @@ async fn the_taker_killed_before_its_upload_keeps_the_tail() {
         .tail()
         .expect("rule 1: the taker's record carries the tail");
     assert_eq!(tail.node.as_str(), witness);
+    // Provable from the logs and the counters: a takeover sealed the tail
+    // and started its uploads, and none resolved it.
+    assert_eq!(logged(&[TAIL_STARTED, "actor=t/x"]).len(), 1);
+    let page = metrics_page().await;
+    assert_eq!(value(&page, "wasmkeep_witness_tails_started_total"), 1);
+    assert_eq!(
+        value(&page, "wasmkeep_witness_tails_total{outcome=\"uploaded\"}"),
+        0
+    );
     t.kill(other);
     // The witness takes over last: it seals its own store again and
     // uploads what it holds.

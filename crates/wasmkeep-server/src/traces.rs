@@ -255,7 +255,7 @@ impl Span {
         let span = if context.sampled {
             let kind = match name {
                 "request" => opentelemetry::trace::SpanKind::Server,
-                "bucket" | "hop" => opentelemetry::trace::SpanKind::Client,
+                "bucket" | "hop" | "witness" => opentelemetry::trace::SpanKind::Client,
                 _ => opentelemetry::trace::SpanKind::Internal,
             };
             let span = t
@@ -596,6 +596,23 @@ pub(crate) fn bucket(operation: &'static str, key: &str) -> Span {
     span.attribute("operation", operation);
     // An allowlist, never a raw key or a user-controlled label.
     span.attribute("family", key_family(key));
+    span
+}
+
+/// The `witness` span of one witness call (ADR 0046) made inside a
+/// sampled trace (an owner's append, a takeover's seal): the call, the
+/// store's node, and the answer's kind as its outcome. Calls outside one (a
+/// landing told in the background) make no span. Nothing of the call's
+/// body is recorded.
+pub(crate) fn witness(call: &'static str, node: &str) -> Span {
+    let parent = current().filter(|c| c.sampled);
+    if parent.is_none() {
+        return Span::new(None, "witness", None);
+    }
+    let mut span = Span::new(TRACING.get(), "witness", parent);
+    span.attribute("call", call);
+    span.attribute("node", node.to_owned());
+    span.attribute(OUTCOME, "no_answer");
     span
 }
 

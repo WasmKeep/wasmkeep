@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, Weak};
 use std::time::Duration;
 
@@ -46,6 +47,9 @@ struct State {
     apps: BTreeMap<String, usize>,
     used: BTreeMap<String, usize>,
     receipts: BTreeMap<(u64, [u8; 32]), (String, Message)>,
+    /// Nanoseconds the disk spent in fsyncs since it was last read: one
+    /// call's, read under this state's lock after it.
+    fsync_ns: Arc<AtomicU64>,
 }
 
 /// An app's membership lasts as long as its runtime. Orphan bytes remain
@@ -78,7 +82,8 @@ impl Witness {
         let node = match stores.get(&root).and_then(Weak::upgrade) {
             Some(node) => node,
             None => {
-                let disk = RealDisk::open(root.clone())?;
+                let fsync_ns = Arc::new(AtomicU64::new(0));
+                let disk = RealDisk::open(root.clone(), Arc::clone(&fsync_ns))?;
                 let mut id = [0; 16];
                 ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut id)
                     .map_err(|_| Error::Disk)?;
@@ -94,6 +99,7 @@ impl Witness {
                         apps: BTreeMap::new(),
                         used,
                         receipts: BTreeMap::new(),
+                        fsync_ns,
                     }),
                     changed: tokio::sync::Notify::new(),
                 });
@@ -243,6 +249,13 @@ impl Witness {
         message: Message,
         auth: Option<(&Cluster, &Signed)>,
     ) -> Result<Message, StatusCode> {
+        use crate::metrics::{WitnessAnswer, witness_answered};
+        let call = call_of(&message);
+        let answered = |answer| {
+            if let Some(call) = call {
+                witness_answered(call, answer);
+            }
+        };
         let mut s = self.node.state.lock().unwrap_or_else(|p| p.into_inner());
         let now = now_ms();
         while s
@@ -266,6 +279,7 @@ impl Witness {
                 && s.receipts.len() >= super::signing::MAX_SEEN
             {
                 crate::metrics::inc(&crate::metrics::METRICS.witness_no_room);
+                answered(WitnessAnswer::NoRoom);
                 return Ok(Message::NoRoom {
                     store: s.store.id(),
                 });
@@ -277,14 +291,18 @@ impl Witness {
                 && !cluster.seen_public.holds(&signed.mac, signed.ts)
                 && cluster.seen.peek(signed.mac, signed.ts, now) == super::signing::Spent::Used
             {
+                answered(answer_of(&Ok(reply.clone())));
                 return Ok(reply.clone());
             }
-            cluster
-                .first_use(signed, false)
-                .map_err(|why| why.status())?;
+            if let Err(why) = cluster.first_use(signed, false) {
+                answered(WitnessAnswer::Refused);
+                return Err(why.status());
+            }
         }
         let id = s.store.id();
         let before = s.store.bytes();
+        // Left by the store's opening or an earlier call: not this call's.
+        s.fsync_ns.store(0, Ordering::Relaxed);
         let append = matches!(message, Message::Append { .. });
         let result = match message {
             Message::Append { store, mut append } => {
@@ -334,6 +352,15 @@ impl Witness {
         *used = used
             .saturating_add(after.saturating_sub(before))
             .saturating_sub(before.saturating_sub(after));
+        if call.is_some() {
+            answered(answer_of(&result));
+        }
+        let fsync = s.fsync_ns.swap(0, Ordering::Relaxed);
+        if fsync > 0 {
+            crate::metrics::METRICS
+                .witness_fsync_seconds
+                .observe(Duration::from_nanos(fsync));
+        }
         let reply = result.unwrap_or_else(|_| {
             crate::metrics::inc(&crate::metrics::METRICS.witness_errors);
             Message::Failed { store: id }
@@ -385,6 +412,38 @@ impl Drop for Witness {
             if *count == 0 {
                 s.apps.remove(&self.app);
             }
+        }
+    }
+}
+
+/// The call a message asks, for `wasmkeep_witness_calls_total`.
+pub(crate) fn call_of(message: &Message) -> Option<crate::metrics::WitnessCall> {
+    use crate::metrics::WitnessCall;
+    match message {
+        Message::Append { .. } => Some(WitnessCall::Append),
+        Message::Landed { .. } => Some(WitnessCall::Landed),
+        Message::Seal { .. } => Some(WitnessCall::Seal),
+        _ => None,
+    }
+}
+
+/// How the store answered, for `wasmkeep_witness_calls_total`: before an
+/// error is flattened into `Failed`, so that "behind" (`Error::Gap`: an
+/// append whose parent is not the tenure's head, a seal at a head behind
+/// what the store knows landed) and a refusal stay apart from a disk that
+/// failed.
+fn answer_of(result: &Result<Message, Error>) -> crate::metrics::WitnessAnswer {
+    use crate::metrics::WitnessAnswer;
+    match result {
+        Ok(Message::Held { .. }) => WitnessAnswer::Held,
+        Ok(Message::NoRoom { .. }) => WitnessAnswer::NoRoom,
+        Ok(Message::LandedOk { .. } | Message::Tail { .. }) => WitnessAnswer::Ok,
+        Ok(Message::Failed { .. }) | Err(Error::Disk | Error::Poisoned | Error::Corrupt) => {
+            WitnessAnswer::Failed
+        }
+        Err(Error::Gap) => WitnessAnswer::Behind,
+        Ok(_) | Err(Error::Invalid | Error::WrongStore | Error::Sealed | Error::Conflict) => {
+            WitnessAnswer::Refused
         }
     }
 }
@@ -538,6 +597,9 @@ struct RealDisk {
     root: PathBuf,
     _lock: File,
     pending: Option<Pending>,
+    /// Nanoseconds spent in fsyncs (a file's, then its installation's and
+    /// its parents'), added up until the store's state reads them.
+    fsync_ns: Arc<AtomicU64>,
 }
 #[derive(Debug)]
 enum Pending {
@@ -550,7 +612,7 @@ enum Pending {
     Remove(PathBuf),
 }
 impl RealDisk {
-    fn open(root: PathBuf) -> Result<Self, Error> {
+    fn open(root: PathBuf, fsync_ns: Arc<AtomicU64>) -> Result<Self, Error> {
         // A directory left without its id by an interrupted first start
         // is opened again: `Store::open` draws an id only over a directory
         // with no files, and refuses one that holds files without an id.
@@ -570,6 +632,7 @@ impl RealDisk {
             root,
             _lock: lock,
             pending: None,
+            fsync_ns,
         })
     }
 
@@ -649,6 +712,31 @@ impl Disk for RealDisk {
         Ok(())
     }
     fn sync_file(&mut self, key: &str) -> Result<(), Error> {
+        let started = std::time::Instant::now();
+        let synced = self.sync_file_timed(key);
+        self.synced_for(started);
+        synced
+    }
+    fn sync_directory(&mut self) -> Result<(), Error> {
+        let started = std::time::Instant::now();
+        let synced = self.sync_directory_timed();
+        self.synced_for(started);
+        synced
+    }
+    fn remove(&mut self, key: &str) -> Result<(), Error> {
+        if self.pending.is_some() {
+            return Err(Error::Disk);
+        }
+        self.pending = Some(Pending::Remove(self.root.join(key)));
+        Ok(())
+    }
+}
+impl RealDisk {
+    fn synced_for(&self, started: std::time::Instant) {
+        let ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        self.fsync_ns.fetch_add(ns, Ordering::Relaxed);
+    }
+    fn sync_file_timed(&mut self, key: &str) -> Result<(), Error> {
         match &mut self.pending {
             Some(Pending::Write {
                 key: target,
@@ -663,7 +751,7 @@ impl Disk for RealDisk {
             _ => Err(Error::Disk),
         }
     }
-    fn sync_directory(&mut self) -> Result<(), Error> {
+    fn sync_directory_timed(&mut self) -> Result<(), Error> {
         let key = match self.pending.take().ok_or(Error::Disk)? {
             Pending::Write {
                 key,
@@ -681,13 +769,6 @@ impl Disk for RealDisk {
             _ => return Err(Error::Disk),
         };
         self.sync_parents(&key)
-    }
-    fn remove(&mut self, key: &str) -> Result<(), Error> {
-        if self.pending.is_some() {
-            return Err(Error::Disk);
-        }
-        self.pending = Some(Pending::Remove(self.root.join(key)));
-        Ok(())
     }
 }
 
@@ -723,6 +804,108 @@ mod tests {
         }
         paths.sort();
         paths
+    }
+
+    /// `wasmkeep_witness_calls_total` counts each answer by call and kind,
+    /// and `wasmkeep_witness_fsync_seconds` observes each call that wrote.
+    #[test]
+    fn answers_are_counted_by_call_and_kind_and_fsyncs_are_timed() {
+        use crate::metrics::{METRICS, WitnessAnswer as A, WitnessCall as C};
+        let count =
+            |c: C, a: A| METRICS.witness_calls[c as usize][a as usize].load(Ordering::Relaxed);
+        let dir = tempfile::tempdir().unwrap();
+        let w = Witness::open(dir.path(), "t/shop").unwrap();
+        let id = w.id();
+        let before = [
+            count(C::Append, A::Held),
+            count(C::Append, A::Behind),
+            count(C::Append, A::Refused),
+            count(C::Landed, A::Ok),
+            count(C::Seal, A::Ok),
+            count(C::Seal, A::Behind),
+        ];
+        let fsyncs = METRICS.witness_fsync_seconds.count();
+        assert_eq!(
+            w.apply(append(id, 1), None),
+            Ok(Message::Held { store: id })
+        );
+        assert!(
+            METRICS.witness_fsync_seconds.count() > fsyncs,
+            "a held append synced"
+        );
+        // Not the child of the tenure's head: behind.
+        let Message::Append {
+            append: mut append_gap,
+            ..
+        } = append(id, 2)
+        else {
+            unreachable!()
+        };
+        append_gap.segment.txid = 5;
+        append_gap.parent = Position {
+            generation: 1,
+            txid: 4,
+        };
+        assert_eq!(
+            w.apply(
+                Message::Append {
+                    store: id,
+                    append: append_gap
+                },
+                None
+            ),
+            Ok(Message::Failed { store: id })
+        );
+        // Another store's id: refused.
+        assert_eq!(
+            w.apply(append(StoreId([9; 16]), 1), None),
+            Ok(Message::Failed { store: id })
+        );
+        let at = Position {
+            generation: 1,
+            txid: 1,
+        };
+        assert_eq!(
+            w.apply(
+                Message::Landed {
+                    store: id,
+                    actor: "counter/a".into(),
+                    generation: 1,
+                    head: at,
+                },
+                None
+            ),
+            Ok(Message::LandedOk { store: id })
+        );
+        let seal = |head| Message::Seal {
+            store: id,
+            actor: "counter/a".into(),
+            generation: 1,
+            head,
+        };
+        // A head behind what the store knows landed: behind.
+        assert_eq!(
+            w.apply(seal(Position::default()), None),
+            Ok(Message::Failed { store: id })
+        );
+        assert!(matches!(w.apply(seal(at), None), Ok(Message::Tail { .. })));
+        let after = [
+            count(C::Append, A::Held),
+            count(C::Append, A::Behind),
+            count(C::Append, A::Refused),
+            count(C::Landed, A::Ok),
+            count(C::Seal, A::Ok),
+            count(C::Seal, A::Behind),
+        ];
+        for (i, (b, a)) in before.iter().zip(after).enumerate() {
+            assert!(a > *b, "series {i} did not move: {before:?} {after:?}");
+        }
+        let page = crate::metrics::render(crate::metrics::Gauges::default());
+        assert!(
+            page.contains("wasmkeep_witness_calls_total{call=\"seal\",answer=\"behind\"} "),
+            "{page}"
+        );
+        assert!(page.contains("wasmkeep_witness_fsync_seconds_bucket{le=\"0.032\"} "));
     }
 
     #[test]
@@ -966,7 +1149,7 @@ mod tests {
         };
         let root = PathBuf::from(dir).join("witness");
         let mut store = Store::open(
-            RealDisk::open(root.clone()).unwrap(),
+            RealDisk::open(root.clone(), Arc::default()).unwrap(),
             StoreId([3; 16]),
             STORE_BYTES,
         )

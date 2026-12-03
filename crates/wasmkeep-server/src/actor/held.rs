@@ -85,6 +85,9 @@ pub(super) struct Held {
     /// acknowledged and not in the bucket, so it ends at a `Flushed`
     /// barrier only with an empty backlog.
     peer_held: bool,
+    /// The tenure as `wasmkeep_witness_tenures` counts it (ADR 0046), once
+    /// restored: dropped with the hold.
+    tenure: Option<std::sync::Arc<crate::replica::TenureMark>>,
 }
 
 impl Held {
@@ -97,6 +100,7 @@ impl Held {
             writes,
             capture: None,
             peer_held: false,
+            tenure: None,
         }
     }
 
@@ -133,7 +137,16 @@ impl Held {
             return false;
         }
         self.writes = writes;
+        if let Some(tenure) = &self.tenure {
+            tenure.set_peer_held(writes == Writes::PeerHeld);
+        }
         true
+    }
+
+    /// Counts this tenure in `wasmkeep_witness_tenures` for as long as the
+    /// hold lives.
+    pub(super) fn count_tenure(&mut self, mark: std::sync::Arc<crate::replica::TenureMark>) {
+        self.tenure = Some(mark);
     }
 
     /// The actor restored under this hold: its replication from now on,
