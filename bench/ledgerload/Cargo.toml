@@ -1,0 +1,24 @@
+[package]
+name = "wasmkeep-ledgerload"
+description = "Load generator for the ledger guest (bench/ledger): logs every operation id sent and acknowledged, survives node restarts."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "ledgerload"
+path = "src/main.rs"
+
+[dependencies]
+# All already workspace dependencies. Plain HTTP/1.1 over a TCP socket, one
+# connection per request, so a node that dies costs one request and nothing
+# else.
+tokio = { workspace = true, features = ["rt-multi-thread", "net", "io-util", "fs"] }
+clap.workspace = true
+
+[lints]
+workspace = true

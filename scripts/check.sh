@@ -134,13 +134,13 @@ for crate in ('wasmkeep-runtime', 'wasmkeep-storage'):
 PYTHON
 
 rust=false; everything=false; simulation=false; scripts=false; preflight=false
-workflows=false; room_harness=false
+workflows=false; room_harness=false; ledger_check=false
 packages=(); sdk_ts=false; sdk_py=false; sdk_go=false; sdk_c=false
 for path in "${changed[@]}"; do
   case "$path" in
     Cargo.toml|Cargo.lock|rust-toolchain.toml|.cargo/*|examples/*|sdks/*|wit/*|crates/wasmkeep-wit/*)
       rust=true; everything=true ;;
-    crates/*/*|bench/compare/*|bench/roomload/*)
+    crates/*/*|bench/compare/*|bench/roomload/*|bench/ledgerload/*)
       rust=true
       dir=$(cut -d/ -f1-2 <<<"$path")
       if [ ! -f "$dir/Cargo.toml" ]; then everything=true; continue; fi
@@ -161,6 +161,7 @@ for path in "${changed[@]}"; do
     sdks/c/*) sdk_c=true ;;
   esac
   case "$path" in bench/*.sh) preflight=true ;; esac
+  case "$path" in bench/ledger_check.py|bench/test_ledger_check.py) ledger_check=true ;; esac
   case "$path" in bench/*.mjs|bench/test/*|sdks/typescript/src/room-*) room_harness=true ;; esac
   if [[ "$path" == *.sh && -f "$path" ]]; then bash -n "$path"; fi
 done
@@ -183,6 +184,11 @@ fi
 if $full || $scripts; then
   step 'script tests'
   for test in scripts/test_*.py; do python3 -I "$test"; done
+fi
+# The ledger checker's own test, on synthetic logs.
+if $full || $ledger_check; then
+  step 'ledger checker test'
+  python3 -I bench/test_ledger_check.py
 fi
 # The room harness's own tests (bench/test) run against a mocked transport,
 # with the TypeScript SDK's esbuild; the real-node smoke stays
