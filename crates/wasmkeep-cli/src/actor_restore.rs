@@ -299,7 +299,7 @@ mod tests {
             no_wait: true,
         };
         let old = Path::from("nodes/old");
-        store.put(&old, b"wasmkeep-node 2\nold\nhttp://old\n0.4.2\n0\nt/a\n\n\nserving\n\ntake ends restore\n".to_vec().into()).await.unwrap();
+        store.put(&old, b"wasmkeep-node 3\nlive test\n0\nold\nhttp://old\n0.4.2\nt/a\n\n\nserving\n\ntake ends restore\n".to_vec().into()).await.unwrap();
         let refused = execute(
             &args,
             store.clone(),

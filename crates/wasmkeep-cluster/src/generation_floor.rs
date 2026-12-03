@@ -21,8 +21,6 @@
 use crate::app_format::floor::Minor;
 use crate::lease::{Bucket, BucketError, Clock, LeaseConfig, LeaseRecord, Version};
 use crate::node_lease::decode_marker;
-#[cfg(test)]
-use crate::node_lease::encode_marker;
 use crate::state_root::{Family, StateRoot};
 
 /// The object's first line.
@@ -1086,7 +1084,7 @@ mod tests {
             let lk = "state/t/a/leases/c/x";
             let open = async || Ok(true);
             // State and no floor: refused, nothing written.
-            crate::store::Store::put(&b, lk, encode_marker(50))
+            crate::store::Store::put(&b, lk, b"wasmkeep-lease 2\n50\n".to_vec())
                 .await
                 .unwrap();
             assert_eq!(
@@ -1104,7 +1102,11 @@ mod tests {
             raise(&b, &fk, floor(0, Markers::None)).await.unwrap();
             assert_eq!(seed(&b, &r, 3, open).await, Ok(8), "the floor above");
             assert_eq!(seed(&b, &r, 20, open).await, Ok(20), "the keys above");
-            assert_eq!(body(&b, lk).await.unwrap(), encode_marker(50), "left");
+            assert_eq!(
+                body(&b, lk).await.unwrap(),
+                b"wasmkeep-lease 2\n50\n".to_vec(),
+                "left"
+            );
             crate::store::Store::put(&b, &fk, b"junk".to_vec())
                 .await
                 .unwrap();
@@ -1286,7 +1288,7 @@ mod tests {
             use crate::store::Store as _;
             let b = NoDeletes(bucket());
             let r = root();
-            b.put("state/t/a/leases/c/only", encode_marker(9))
+            b.put("state/t/a/leases/c/only", b"wasmkeep-lease 2\n9\n".to_vec())
                 .await
                 .unwrap();
             let plan = plan_clean(&b, &r, &At(0), &config()).await.unwrap();
@@ -1294,7 +1296,7 @@ mod tests {
             assert_eq!(read(&b, &key(&r)).await.unwrap().0, floor(9, Markers::Kept));
             assert_eq!(
                 body(&b.0, "state/t/a/leases/c/only").await.unwrap(),
-                encode_marker(9)
+                b"wasmkeep-lease 2\n9\n".to_vec()
             );
         }
 
@@ -1307,22 +1309,28 @@ mod tests {
             let b = bucket();
             let r = root();
             let clock = At(100_000);
-            b.put("state/t/a/leases/c/carried", encode_marker(4))
-                .await
-                .unwrap();
+            b.put(
+                "state/t/a/leases/c/carried",
+                b"wasmkeep-lease 2\n4\n".to_vec(),
+            )
+            .await
+            .unwrap();
             b.put(
                 "state/t/a/owners/c/carried",
                 b"wasmkeep-owner 1\n- -\n4\n".to_vec(),
             )
             .await
             .unwrap();
-            b.put("state/t/a/leases/c/only", encode_marker(9))
+            b.put("state/t/a/leases/c/only", b"wasmkeep-lease 2\n9\n".to_vec())
                 .await
                 .unwrap();
             // A name the key escapes (`bg:lobby`), carried by its record.
-            b.put("state/t/a/leases/c/bg%3Alobby", encode_marker(2))
-                .await
-                .unwrap();
+            b.put(
+                "state/t/a/leases/c/bg%3Alobby",
+                b"wasmkeep-lease 2\n2\n".to_vec(),
+            )
+            .await
+            .unwrap();
             b.put(
                 "state/t/a/owners/c/bg%3Alobby",
                 b"wasmkeep-owner 1\n- -\n3\n".to_vec(),

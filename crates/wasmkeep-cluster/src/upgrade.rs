@@ -143,8 +143,7 @@ pub fn floor_from_below(
 ///   id is how it goes.
 ///
 /// A lease whose version line does not parse counts as older than any
-/// version. A heartbeat from before node leases is not counted: the
-/// start guard judges it, and it will stop decoding (section 6). The
+/// version. Unreadable objects are watched by the skew check. The
 /// caller leaves out the leases of an earlier incarnation of the app
 /// (deleted, then created again): they say nothing of this one.
 ///
@@ -310,18 +309,6 @@ pub const GENERATION_FLOOR: Format = row(
 pub const FORMATS: &[Format] = &[
     // The heartbeat and the node lease: they carry the gates.
     row(
-        "wasmkeep-node 1",
-        m(0, 1),
-        Rule::ReadOnly,
-        "a_later_header_is_never_read_as_a_known_one",
-    ),
-    row(
-        "wasmkeep-node 2",
-        m(0, 1),
-        Rule::ReadOnly,
-        "a_later_header_is_never_read_as_a_known_one",
-    ),
-    row(
         "wasmkeep-node 3",
         m(0, 1),
         Rule::Frozen,
@@ -363,14 +350,12 @@ pub const FORMATS: &[Format] = &[
         "the_floor_is_absent_exact_or_refused",
     ),
     // The per-actor lease marker: no node reads or writes it from 0.11
-    // (ADR 0045, section 6, as built). A whole-app restore below the
-    // floor 0.10 still writes it byte for byte, as 0.9 does, and the CLI
-    // reads it (`cluster markers clean`, `cluster verify`, the restore's
-    // collection).
+    // (ADR 0045, section 6, as built). The CLI still reads it for
+    // `cluster markers clean`, `cluster verify`, and restore seeds.
     row(
         "wasmkeep-lease 2",
         m(0, 1),
-        Rule::Frozen,
+        Rule::ReadOnly,
         "a_later_header_is_never_read_as_a_known_one",
     ),
     // An app's generation floor (ADR 0045): written by a restore and by
@@ -1233,8 +1218,7 @@ pub enum FinalizeRefusal {
         "nodes older than {target} are not live, but their lease was never released, nor \
          fenced for longer than a lease's ttl plus grace: {nodes}. A stale lease is not proof \
          of a stop (the node may be cut off or slow, and \
-         still act): run `wasmkeep cluster fence <id>` for each ({ids}), then finalize. For a \
-         heartbeat from before node leases, stop the node and use `wasmkeep cluster forget <id>`"
+         still act): run `wasmkeep cluster fence <id>` for each ({ids}), then finalize"
     )]
     OlderNotStopped {
         /// The version that asked.
@@ -1987,8 +1971,7 @@ pub async fn born_finalized(
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Older {
     /// Those that are live or not stopped for sure: a lease still `live`
-    /// (stale or not), one fenced too recently, or a heartbeat from
-    /// before node leases.
+    /// (stale or not), or one fenced too recently.
     pub not_stopped: Option<String>,
     /// Those stopped for sure (`released`, or fenced for long enough):
     /// under the floor they cannot come back on their version.

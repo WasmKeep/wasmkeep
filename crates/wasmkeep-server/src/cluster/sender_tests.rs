@@ -510,7 +510,7 @@ async fn an_answer_is_trusted_only_while_its_destination_node_id_is() {
     let k = TlsIdentity::generate("p", "p.test").unwrap();
     let n = |id: &str, written: u64| {
         let mut n = NodeInfo::decode(
-            format!("wasmkeep-node 2\n{written}\n{id}\nhttp://x\n0\nt/default\nhttps://p.test:7443\n\nserving\n")
+            format!("wasmkeep-node 3\nlive test\n{written}\n{id}\nhttp://x\n0\nt/default\nhttps://p.test:7443\n\nserving\n")
                 .as_bytes(),
         )
         .unwrap();
@@ -560,7 +560,7 @@ async fn a_sender_a_sibling_runtime_listed_is_live() {
     // Blog's runtime lists a new shop node before shop's runtime does.
     let mut fresh = NodeInfo::decode(
         format!(
-            "wasmkeep-node 2\n{}\nshop-2\nhttp://x\n0\nt/shop\n\n\nserving\n",
+            "wasmkeep-node 3\nlive test\n{}\nshop-2\nhttp://x\n0\nt/shop\n\n\nserving\n",
             now_ms()
         )
         .as_bytes(),

@@ -361,7 +361,7 @@ fn heartbeats(store: &Arc<dyn ObjectStore>, pin: String, alive: Arc<AtomicBool>)
                 .unwrap()
                 .as_millis();
             let body = format!(
-                "wasmkeep-node 2\nx\nhttp://127.0.0.1:9\n0.0.0\n{now}\ndefault/default\nhttps://127.0.0.1:9\n{pin}\n"
+                "wasmkeep-node 3\nlive test\n{now}\nx\nhttp://127.0.0.1:9\n0.0.0\ndefault/default\nhttps://127.0.0.1:9\n{pin}\n"
             );
             store
                 .put(&StorePath::from("nodes/x"), body.into_bytes().into())

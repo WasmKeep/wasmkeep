@@ -298,17 +298,9 @@ fn a_skipped_minor_version_is_refused_by_the_leases_left() {
         "{why}"
     );
 
-    // A version line that does not parse is older than any version. A
-    // heartbeat from before node leases is the start guard's: not counted,
-    // for or against.
+    // A version line that does not parse is older than any version.
     let why = check(nine, "a", &[stopped("x", "nine")]).unwrap_err();
     assert!(why.contains("cannot read (`nine`"), "{why}");
-    let before = NodeInfo::decode(b"wasmkeep-node 2\nx\nhttp://x\n0.8.1\n5\nacme/shop\n").unwrap();
-    assert_eq!(before.lease, None);
-    assert!(check(nine, "a", std::slice::from_ref(&before)).is_ok());
-    assert!(check(nine, "a", &[before.clone(), stopped("b", "0.8.1")]).is_ok());
-    assert!(check(nine, "a", &[before, stopped("b", "0.7.4")]).is_err());
-
     // With a floor record, the floor answers; and so it does above 0.9,
     // where no record already refuses (`floor_from_below`).
     assert!(skipped_minor(Some(nine), nine, "d", &old).is_ok());
@@ -739,19 +731,6 @@ fn finalize_is_refused_for_each_precondition() {
         ),
         Ok(Finalize::Raise(None, v(0, 9)))
     );
-    // A stale heartbeat from before node leases cannot be fenced: it
-    // blocks too, and the message says what to do.
-    let mut old_format = NodeInfo::decode(
-        format!(
-            "wasmkeep-node 2\nold\nhttp://old\n0.3.9\n{}\nacme/shop\n",
-            NOW - 3_600_000
-        )
-        .as_bytes(),
-    )
-    .unwrap();
-    old_format.app = "acme/shop".to_owned();
-    let refused = check(v(0, 9), Ok(None), &[a9.clone(), old_format]).unwrap_err();
-    assert!(refused.to_string().contains("cluster forget"), "{refused}");
     // The floor above this CLI, and an unreadable one.
     assert_eq!(
         check(v(0, 9), Ok(Some(v(0, 10))), &both),
@@ -1502,8 +1481,8 @@ mod bucket {
         // Never lowered.
         assert_eq!(raise(v(0, 8)).await, Ok(()));
         assert_eq!(floor_of(&b).await, Some(v(0, 9)));
-        // An older node of the app that started meanwhile, and one whose
-        // heartbeat is from before node leases: neither stopped for sure.
+        // An older node that started meanwhile is not stopped for sure.
+        // A retired header does not decode and is left to the skew check.
         put(&b, "late", "0.9.2", "live").await;
         b.put_body(
             "nodes/old",
@@ -1515,7 +1494,7 @@ mod bucket {
         let found = older(v(0, 10)).await;
         let named = found.not_stopped.unwrap();
         assert!(
-            named.contains("late (0.9.2)") && named.contains("old (0.7.0)"),
+            named.contains("late (0.9.2)") && !named.contains("old (0.7.0)"),
             "{named}"
         );
         assert_eq!(found.stopped.as_deref(), Some("gone (0.8.1)"));
@@ -1725,7 +1704,7 @@ fn the_data_directory_marker_is_local_and_never_gated() {
 #[test]
 fn a_later_header_is_never_read_as_a_known_one() {
     use crate::actor_restore::Request;
-    use crate::node_lease::{NodeLeaseObject, OwnerRecord, decode_marker, encode_marker};
+    use crate::node_lease::{NodeLeaseObject, OwnerRecord, decode_marker};
     /// `body` with the number on its first line replaced by `to`.
     fn renumbered(body: &[u8], to: &str) -> Vec<u8> {
         let text = std::str::from_utf8(body).unwrap();
@@ -1768,7 +1747,7 @@ fn a_later_header_is_never_read_as_a_known_one() {
                 .to_vec(),
             |b| OwnerRecord::decode(b).is_some(),
         ),
-        ("wasmkeep-lease 2", encode_marker(4), |b| {
+        ("wasmkeep-lease 2", b"wasmkeep-lease 2\n4\n".to_vec(), |b| {
             decode_marker(b).is_some()
         }),
         ("wasmkeep-lease 1", b"wasmkeep-lease 1\na\n9\n0\n".to_vec(), |b| {

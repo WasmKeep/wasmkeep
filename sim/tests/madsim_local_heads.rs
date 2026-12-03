@@ -963,7 +963,7 @@ async fn format_lifecycle(seed: u64, erase_format: bool, allow_v1: bool) -> bool
         let enabled = app_format::decode(body.as_deref()).unwrap() == AppFormat::RecordedHead;
         let restarted = owners(&mem, "new", enabled);
         let marker = 100 + seed;
-        let marker_bytes = wasmkeep_cluster::node_lease::encode_marker(marker);
+        let marker_bytes = format!("wasmkeep-lease 2\n{marker}\n").into_bytes();
         let marker = wasmkeep_cluster::node_lease::decode_marker(&marker_bytes).unwrap();
         let fresh = restarted
             .acquire(KEY, || true, async || Ok(marker + 1))

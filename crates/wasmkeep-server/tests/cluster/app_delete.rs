@@ -288,10 +288,9 @@ async fn recreate_is_refused_while_data_is_left() {
         )
         .await
         .unwrap();
-    // A heartbeat in the format before node leases, as a node of 0.3
-    // writes it: no capability words.
+    // A node lease with no capability words: it ignores delete fences.
     let old = format!(
-        "wasmkeep-node 2\nn\nhttp://127.0.0.1:9\n0.3.0\n{}\ndefault/other\n",
+        "wasmkeep-node 3\nlive test\n{0}\nn\nhttp://127.0.0.1:9\n0.3.0\ndefault/other\n",
         now_ms()
     );
     store

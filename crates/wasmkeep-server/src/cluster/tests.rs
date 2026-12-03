@@ -566,30 +566,14 @@ async fn a_fresh_fenced_node_lease_is_watched_like_a_live_heartbeat() {
 }
 
 #[tokio::test]
-async fn an_expired_heartbeat_is_watched_until_its_leases_lapse() {
-    // The heartbeat horizon is 0.4 s here, plus the lease's ttl and grace
-    // (1.2 s): a heartbeat written 0.1 s ago keeps the check waiting until
-    // it is 1.6 s old (its process may still renew per-actor leases).
-    let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
-    old_heartbeat(&store, Duration::from_millis(100)).await;
-    let started = std::time::Instant::now();
-    fast_node("a", &store).identity().await.unwrap();
-    assert!(
-        started.elapsed() >= Duration::from_millis(1_450),
-        "{:?}",
-        started.elapsed()
-    );
-    // Older than that: the wait every start makes, ttl plus grace (ADR
-    // 0020), and no more.
-    let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
-    old_heartbeat(&store, Duration::from_secs(10)).await;
-    let started = std::time::Instant::now();
-    fast_node("a", &store).identity().await.unwrap();
-    let took = started.elapsed();
-    assert!(
-        (Duration::from_millis(1_200)..Duration::from_millis(1_450)).contains(&took),
-        "{took:?}"
-    );
+async fn a_retired_heartbeat_under_our_id_is_watched_without_trusting_its_date() {
+    for age in [Duration::from_millis(100), Duration::from_secs(10)] {
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        old_heartbeat(&store, age).await;
+        let started = std::time::Instant::now();
+        fast_node("a", &store).identity().await.unwrap();
+        assert!(started.elapsed() >= Duration::from_millis(1_200));
+    }
 }
 
 #[tokio::test]
@@ -1121,7 +1105,7 @@ async fn connection_pools_are_dropped_when_an_address_changes_hands() {
         let store = Arc::clone(&store);
         async move {
             let body = format!(
-                "wasmkeep-node 2\nb\nhttp://b\n0\n{}\nt/\nhttps://b.test:7443\n{}\n",
+                "wasmkeep-node 3\nlive test\n{0}\nb\nhttp://b\n0\nt/\nhttps://b.test:7443\n{1}\n",
                 now_ms(),
                 format!("{pin:02x}").repeat(32)
             );
@@ -1715,7 +1699,10 @@ async fn a_replaced_node_lease_stops_the_node() {
         ("fenced", "this node was fenced"),
         ("deleted", "this node's lease object was deleted"),
         ("twin", "another process runs with this node id"),
-        ("old", "an older version of WasmKeep runs with this node id"),
+        (
+            "old",
+            "this node's lease object holds something this version cannot read",
+        ),
         (
             "forgotten",
             "this node's lease is being removed by cluster forget",
@@ -1903,8 +1890,8 @@ async fn a_forget_that_ends_between_two_reads_of_the_start_check_lets_the_start_
     ] {
         let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
         if what == "old format" {
-            // The heartbeat from before node leases names a version below
-            // this one, so the app has a registered node: with no floor
+            // The unreadable object could belong to this app, so it
+            // counts as registered: with no floor
             // record (read as 0.8) a node of 0.10 or later is refused by
             // the floor from below before its start check. The app as the
             // upgrade before this one left it, finalized at the previous
@@ -3132,6 +3119,21 @@ async fn a_hold_from_before_a_lapse_is_never_valid_again() {
 /// Node `z`'s heartbeat in the format from before node leases, written at
 /// `at`.
 async fn old_format_heartbeat(store: &Arc<dyn ObjectStore>, at: u64) {
+    // An unreadable peer counts as registered for the floor check too.
+    // Finalize the app so this test reaches the skew observation window.
+    use wasmkeep_cluster::app_format::floor;
+    let previous = wasmkeep_cluster::upgrade::this_minor()
+        .unwrap()
+        .previous()
+        .unwrap();
+    store
+        .put(
+            &StorePath::from(floor::key("", "t", "default")),
+            floor::encode(previous).into(),
+        )
+        .await
+        .unwrap();
+
     let body = format!("wasmkeep-node 2\nz\nhttp://z\n0.0.0\n{at}\nt/\n");
     store
         .put(&StorePath::from("nodes/z"), body.into_bytes().into())
@@ -3139,64 +3141,32 @@ async fn old_format_heartbeat(store: &Arc<dyn ObjectStore>, at: u64) {
         .unwrap();
 }
 
-/// ADR 0020, section 6: a new node waits while an old-format heartbeat is
-/// younger than its horizon plus a lease's ttl and grace (0.4 + 1.2 s
-/// here): its node may still renew per-actor leases. A stale one does not
-/// hold the start beyond the start check's own wait.
+/// Retired headers use the same skew check as every unreadable object:
+/// a leftover is watched for ttl plus grace, independent of its date.
 #[tokio::test]
-async fn the_start_guard_waits_for_a_recent_old_format_heartbeat() {
-    let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
-    old_format_heartbeat(&store, now_ms()).await;
-    let started = std::time::Instant::now();
-    fast_node("a", &store).identity().await.unwrap();
-    assert!(
-        started.elapsed() >= Duration::from_millis(1_500),
-        "{:?}",
-        started.elapsed()
-    );
-
-    let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
-    old_format_heartbeat(&store, now_ms() - 10_000).await;
-    let started = std::time::Instant::now();
-    fast_node("a", &store).identity().await.unwrap();
-    assert!(
-        started.elapsed() < Duration::from_millis(1_450),
-        "{:?}",
-        started.elapsed()
-    );
+async fn retired_heartbeats_are_watched_as_unreadable_objects() {
+    for at in [1, now_ms(), now_ms() + 3_600_000] {
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        old_format_heartbeat(&store, at).await;
+        let started = std::time::Instant::now();
+        fast_node("a", &store).identity().await.unwrap();
+        assert!(started.elapsed() >= Duration::from_millis(1_100));
+    }
 }
 
-/// An old-format heartbeat rewritten while the new node starts: an old
-/// version runs, and the new node does not start.
 #[tokio::test]
-async fn the_start_guard_refuses_while_an_old_version_runs() {
+async fn a_retired_heartbeat_rewritten_during_start_is_refused_by_skew() {
     let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
-    old_format_heartbeat(&store, now_ms()).await;
+    old_format_heartbeat(&store, 1).await;
     let a = fast_node("a", &store);
     tokio::time::sleep(Duration::from_millis(300)).await;
-    old_format_heartbeat(&store, now_ms()).await;
+    old_format_heartbeat(&store, 2).await;
     let why = a.identity().await.unwrap_err();
-    assert!(why.contains("from before node leases"), "{why}");
     assert!(
-        store.head(&StorePath::from("nodes/a")).await.is_err(),
-        "the refused node wrote its lease"
+        why.contains("written while this node started") && why.contains("nodes/z"),
+        "{why}"
     );
-}
-
-/// One dated ahead of this clock lapses on this node's own count: its
-/// horizon plus ttl and grace plus the allowed skew (1.7 s here) after it
-/// was first read, not whenever its date passes.
-#[tokio::test]
-async fn an_old_format_heartbeat_from_the_future_lapses_on_this_node_s_count() {
-    let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
-    old_format_heartbeat(&store, now_ms() + 3_600_000).await;
-    let started = std::time::Instant::now();
-    fast_node("a", &store).identity().await.unwrap();
-    let took = started.elapsed();
-    assert!(
-        (Duration::from_millis(1_600)..Duration::from_secs(3)).contains(&took),
-        "{took:?}"
-    );
+    assert!(store.head(&StorePath::from("nodes/a")).await.is_err());
 }
 
 /// ADR 0020, section 1: a fence over the process the start check first read
@@ -3230,8 +3200,7 @@ async fn a_fence_over_the_first_read_process_shortens_the_start_check() {
     assert!(took < Duration::from_millis(800), "{took:?}");
 
     // Live, written just now and left unchanged: the start check's own
-    // wait, ttl plus grace from its first read (1.2 s), not the age rule's
-    // horizon plus ttl and grace (1.6 s) that old formats keep.
+    // wait, ttl plus grace from its first read (1.2 s).
     let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
     let fresh = format!(
         "wasmkeep-node 3\nlive beef\n{}\na\nhttp://old\n0.0.0\nt/\n\n\nserving\n\ntake\n",
@@ -3296,42 +3265,6 @@ async fn the_start_check_shortcut_keeps_its_bound() {
             "{state}: {took:?}"
         );
     }
-}
-
-/// While running, an old-format heartbeat is reported as an old version
-/// running when rewritten between listings (even with an old date), or
-/// dated ahead until the guard's wait passed on this node's count; a
-/// stale, unchanged one is a retired node's.
-#[tokio::test]
-async fn an_old_version_running_is_told_from_a_retired_one() {
-    let a = node("a");
-    let logged = || {
-        let mut l = a.refusal_logged.lock().unwrap();
-        l.remove("old version running").is_some()
-    };
-    let old = |at: u64| {
-        let body = format!("wasmkeep-node 2\nz\nhttp://z\n0.0.0\n{at}\nt/\n");
-        let mut n = NodeInfo::decode(body.as_bytes()).unwrap();
-        n.written_at_ms = at;
-        n
-    };
-    let stale = now_ms() - 600_000;
-    a.note_old_versions(&[old(stale)]);
-    assert!(!logged(), "a retired node's heartbeat reported as running");
-    a.note_old_versions(&[old(stale + 1)]);
-    assert!(logged(), "a rewritten one not reported");
-    a.note_old_versions(&[old(stale + 1)]);
-    assert!(!logged());
-
-    // Dated ahead: running for the guard's wait from when first seen (a
-    // default node: 10 s horizon, 15 s, 1 s of skew), here just seen.
-    let ahead = now_ms() + 3_600_000;
-    a.note_old_versions(&[old(ahead)]);
-    assert!(logged());
-    *a.old_heartbeats.lock().unwrap().get_mut("z").unwrap() =
-        (ahead, tokio::time::Instant::now() - Duration::from_secs(30));
-    a.note_old_versions(&[old(ahead)]);
-    assert!(!logged(), "dated ahead and reported past the guard's wait");
 }
 
 /// A live node lease dated ahead of this clock by more than the allowed
@@ -5780,7 +5713,7 @@ fn quiet_tls_node(store: &Arc<SlowNodeReads>, skew_ms: u64) -> Arc<Cluster> {
 /// `https://<id>.test:7443` with the pin `pin` repeated.
 async fn publish_tls(store: &SlowNodeReads, id: &str, at: u64, pin: u8) {
     let body = format!(
-        "wasmkeep-node 2\n{id}\nhttp://{id}\n0\n{at}\nt/\nhttps://{id}.test:7443\n{}\n",
+        "wasmkeep-node 3\nlive test\n{at}\n{id}\nhttp://{id}\n0\nt/\nhttps://{id}.test:7443\n{0}\n",
         format!("{pin:02x}").repeat(32)
     );
     store
@@ -6350,7 +6283,7 @@ async fn a_siblings_read_of_this_nodes_predecessor_is_not_a_twin() {
 /// process's first write replaced the predecessor `cafe` written at `at`:
 /// copies of that writer's past are not a twin (its `released` or `fenced`
 /// body, an earlier one), everything else is (a later body of it, another
-/// instance, a body in the old format or naming no instance).
+/// instance, or a body naming no instance).
 #[tokio::test]
 async fn only_the_replaced_writers_past_is_not_a_twin() {
     let store = Arc::new(SlowNodeReads::default());
@@ -6384,11 +6317,6 @@ async fn only_the_replaced_writers_past_is_not_a_twin() {
         (
             "no instance",
             node_lease_body("a", "fenced", "-", at - 500),
-            true,
-        ),
-        (
-            "the old format",
-            format!("wasmkeep-node 2\na\nhttp://a\n0\n{}\nt/\n", at - 500),
             true,
         ),
     ];

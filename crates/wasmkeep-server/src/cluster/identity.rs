@@ -69,12 +69,6 @@ pub(crate) enum Stopped {
     Released,
     /// This node's lease object was deleted.
     Deleted,
-    /// A heartbeat in the old format under this node id: an older
-    /// version writes it.
-    OldVersion,
-    /// A node of a version from before node leases runs in this cluster
-    /// (the start guard).
-    OlderNode,
     /// Something this version cannot read under this node id.
     Unreadable,
     /// The mark of a `wasmkeep cluster forget` under this node id, which
@@ -92,8 +86,6 @@ impl Stopped {
             Self::Fenced => "this node was fenced",
             Self::Released => "this node's lease was released by another process",
             Self::Deleted => "this node's lease object was deleted",
-            Self::OldVersion => "an older version of WasmKeep runs with this node id",
-            Self::OlderNode => "a node of an older WasmKeep version runs in this cluster",
             Self::Unreadable => "this node's lease object holds something this version cannot read",
             Self::Forgotten => "this node's lease is being removed by cluster forget",
             Self::NotHeld => "this node holds no lease",
@@ -108,7 +100,6 @@ impl Stopped {
             LostCause::Released => Self::Released,
             LostCause::OtherProcess => Self::Twin,
             LostCause::Deleted => Self::Deleted,
-            LostCause::OldVersion => Self::OldVersion,
             LostCause::Unreadable => Self::Unreadable,
             LostCause::Forgotten => Self::Forgotten,
             LostCause::NotHeld => Self::NotHeld,
@@ -252,7 +243,7 @@ impl Cluster {
         }
         // The same verdict the next lease write's re-read would give.
         let stopped = match listed.lease {
-            None => Stopped::OldVersion,
+            None => Stopped::Unreadable,
             Some(NodeState::Live) => Stopped::Twin,
             Some(NodeState::Released) => Stopped::Released,
             Some(NodeState::Fenced) => Stopped::Fenced,
@@ -619,8 +610,8 @@ impl Cluster {
 
     /// The live nodes of this app in `listed` that this node must not run
     /// beside (ADR 0043, section 5), as one sentence naming each; `None`
-    /// if it may. This node's own id is left out, and so is a heartbeat
-    /// from before node leases: the start guard waits for it or refuses.
+    /// if it may. This node's own id is left out; unreadable objects
+    /// are watched for changes before the start is allowed.
     fn skewed(&self, listed: &wasmkeep_cluster::upgrade::Listed) -> Option<String> {
         let served = format!("{}/{}", self.root.tenant(), self.root.app());
         let now = now_ms();
@@ -796,73 +787,6 @@ impl Cluster {
         })
     }
 
-    /// Waits while any heartbeat in a format from before node leases
-    /// (headers 1 and 2) is recent: its node may still hold per-actor
-    /// leases, which it renews on a task of its own, so only one older than
-    /// its horizon plus a lease's ttl and grace proves it stopped (ADR
-    /// 0020, section 6). One whose `written_at` is ahead of this clock lapses
-    /// that long plus the allowed skew after this node first read it (its
-    /// clock cannot hold the cluster forever), with a warning. One that is
-    /// rewritten meanwhile means an old version runs: `Err` with why, and
-    /// the node does not start. Listed every half period; a failed listing
-    /// proves nothing and is listed again.
-    pub(super) async fn start_guard(&self) -> Result<(), String> {
-        let period = self.heartbeat_every;
-        let wait = self
-            .heartbeat_horizon_ms
-            .saturating_add(u64::try_from(self.alarm_overdue.as_millis()).unwrap_or(u64::MAX));
-        let ahead_wait =
-            Duration::from_millis(wait.saturating_add(self.lease_config.max_skew_ms()));
-        // Per old heartbeat: its `written_at`, when first seen ahead.
-        let mut seen: HashMap<String, (u64, Option<tokio::time::Instant>)> = HashMap::new();
-        let mut logged = false;
-        loop {
-            let nodes = match self.membership.heartbeats().await {
-                Ok(nodes) => nodes,
-                Err(e) => {
-                    tracing::warn!(error = %e, "listing the heartbeats failed; retrying before starting");
-                    tokio::time::sleep(period / 2).await;
-                    continue;
-                }
-            };
-            let now = now_ms();
-            let mut left = Duration::ZERO;
-            for n in nodes.iter().filter(|n| n.lease.is_none()) {
-                let first = seen.get(&n.id).map(|(at, _)| *at);
-                if first.is_some_and(|at| at != n.written_at_ms) {
-                    return Err(format!(
-                        "node {} runs a WasmKeep version from before node leases (its heartbeat \
-                         `nodes/{}` in the old format was rewritten while this node started): \
-                         stop every node of the older version before starting this one (ADR 0020)",
-                        n.id, n.id
-                    ));
-                }
-                let entry = seen.entry(n.id.clone()).or_insert((n.written_at_ms, None));
-                let this_left = if n.written_at_ms > now {
-                    let since = *entry.1.get_or_insert_with(|| {
-                        tracing::warn!(object = %format!("nodes/{}", n.id), "an old-format heartbeat is dated ahead of this clock; it lapses on this node's own count");
-                        tokio::time::Instant::now()
-                    });
-                    ahead_wait.saturating_sub(since.elapsed())
-                } else {
-                    Duration::from_millis(n.written_at_ms.saturating_add(wait).saturating_sub(now))
-                };
-                left = left.max(this_left);
-            }
-            if left.is_zero() {
-                return Ok(());
-            }
-            if !logged {
-                tracing::info!(
-                    wait_ms = u64::try_from(left.as_millis()).unwrap_or(u64::MAX),
-                    "a heartbeat in the old format is recent: waiting until its node's leases lapsed (ADR 0020)"
-                );
-                logged = true;
-            }
-            tokio::time::sleep(period / 2).await;
-        }
-    }
-
     /// [`Self::check_identity_once`], begun again whenever a released
     /// lease it was watching is gone, or it meets the mark of a `wasmkeep
     /// cluster forget` under this node id (ADR 0043):
@@ -951,11 +875,9 @@ impl Cluster {
     /// process rewrites it: taken. A `fenced` or `released` object, or such
     /// a write over the process first read, is not another process: that
     /// one lapsed once the object's kept `written_at` is ttl plus grace old
-    /// on this clock, and the check goes on then. A heartbeat in a format
-    /// from before node leases, or one this version cannot read, keeps the
-    /// age rule: watched until it is older than its horizon plus ttl and
-    /// grace, since its process may renew per-actor leases on a task of its
-    /// own. Unchanged through a successful read at the end: the predecessor
+    /// on this clock, and the check goes on then. An unreadable object is
+    /// watched for the whole ttl plus grace without trusting its fields.
+    /// Unchanged through a successful read at the end: the predecessor
     /// stopped, and this one goes on. Failed reads are retried and never
     /// count as unchanged; nothing is claimed meanwhile.
     ///
@@ -1047,21 +969,7 @@ impl Cluster {
                 }
                 // Fenced or released: no write of that process can land any
                 // more; it lapsed once its kept `written_at` is that old.
-                Some(i) if i.lease.is_some() => deadline = lapsed_at(i.written_at_ms),
-                // An old format: its process may still renew per-actor
-                // leases on a task of its own, so only a heartbeat older than
-                // its horizon plus ttl and grace proves they lapsed.
-                Some(i) => {
-                    first_instance.clone_from(&i.instance);
-                    let old_enough = i
-                        .written_at_ms
-                        .saturating_add(self.heartbeat_horizon_ms)
-                        .saturating_add(ttl_grace);
-                    deadline = deadline.max(
-                        tokio::time::Instant::now()
-                            + Duration::from_millis(old_enough.saturating_sub(now_ms())),
-                    );
-                }
+                Some(i) => deadline = lapsed_at(i.written_at_ms),
                 // A format this version cannot read: watched for the whole
                 // wait (at least until it would have stopped being live, had
                 // it been one).

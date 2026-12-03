@@ -1653,7 +1653,7 @@ fn a_process_is_drained_through_every_node_id_it_runs() {
     );
     let n = |id: &str, process: Option<&str>, at: u64| {
         let mut n = wasmkeep_cluster::membership::NodeInfo::decode(
-            format!("wasmkeep-node 2\n{at}\n{id}\nhttp://x\n0\nacme/shop\n").as_bytes(),
+            format!("wasmkeep-node 3\nlive test\n{at}\n{id}\nhttp://x\n0\nacme/shop\n").as_bytes(),
         )
         .unwrap();
         n.id = id.to_owned();

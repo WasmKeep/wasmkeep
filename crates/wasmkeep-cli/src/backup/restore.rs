@@ -7,10 +7,40 @@
 use super::*;
 use object_store::ObjectStoreExt;
 use std::time::Duration;
-use wasmkeep_cluster::node_lease::{OwnerRecord, decode_marker, encode_marker};
+use wasmkeep_cluster::node_lease::{OwnerRecord, decode_marker};
 use wasmkeep_server::apps;
 fn now_ms() -> anyhow::Result<u64> {
     Ok(u64::try_from(super::now_ms()?)?)
+}
+
+// A registered app below 0.10 must be finalized and cleaned before the
+// restore replaces its state. A node-less app retains check_restore's
+// first-deploy floor rule, including a backup with no upgrade floor.
+async fn require_generation_floor(
+    app: &apps::AppRef,
+    target: &Store,
+    prefix: &str,
+    name: &str,
+) -> anyhow::Result<()> {
+    let readers = app.readers().await?;
+    let floor = readers
+        .floor()
+        .as_ref()
+        .map_err(|why| anyhow::anyhow!("{name}: {why}"))?;
+    if wasmkeep_cluster::app_format::floor::in_force(*floor)
+        < wasmkeep_cluster::generation_floor::SINCE
+    {
+        let keys =
+            wasmkeep_cluster::object_store::ObjectStoreBucket::new(Arc::clone(target), prefix);
+        let registered = wasmkeep_cluster::upgrade::list_nodes(&keys)
+            .await
+            .map_err(|why| anyhow::anyhow!("listing registered nodes: {why:?}"))?;
+        ensure!(
+            !registered.registered(name, ""),
+            "{name}: the target's upgrade floor is below 0.10 and it has registered nodes; finalize at 0.10 or later with `wasmkeep cluster upgrade finalize`, then run `wasmkeep cluster markers clean`, before restoring; nothing was written"
+        );
+    }
+    Ok(())
 }
 
 pub(super) async fn same_or_create(
@@ -672,8 +702,9 @@ pub(super) async fn execute_settled(
         && journal["run"] != id;
     let binding = json!({"run":id,"root":digest(&root),"from":args.from,"bucket":args.bucket,
         "app":name,"in_place":args.in_place,"deploy":format!("{choice:?}")});
-    // The app's own nodes first: "stop them" comes before what the gate
-    // would say of them.
+    // Refuse the retired marker-write path before any target mutation;
+    // then check the app's nodes before the manifest gates.
+    require_generation_floor(&gated, target, tp, &name).await?;
     nodes(args, target, tp).await?;
     let floor_note = |check: &apps::RestoreCheck| -> Option<String> {
         let floor = check.raise?;
@@ -708,6 +739,7 @@ pub(super) async fn execute_settled(
     let (lock_version, lock_nonce) = acquire_lock(target, &lock, &binding).await?;
     let result = async {
         nodes(args, target, tp).await?;
+        require_generation_floor(&gated, target, tp, &name).await?;
         gated.check_restore(archived_floor, &manifests).await?;
         ensure!(optional(target, &fence).await? == existing, "restore changed while acquiring lock; retry");
         if existing.is_none() {
@@ -867,14 +899,10 @@ pub(super) async fn execute_settled(
             ensure!(gated.check_restore(archived_floor, &manifests).await?.raise.is_none(),
                 "the upgrade floor of {name} changed while it was written; run the restore again");
         }
-        // The form the generation floors take (ADR 0045, section 3), on the
-        // floor the target now has, before anything is cleared: the app's
-        // one object at 0.10, markers below; anything else refuses here.
-        let generation_floor = match gated.readers().await?.gate(&wasmkeep_cluster::upgrade::GENERATION_FLOOR) {
-            Ok(()) => true,
-            Err(wasmkeep_cluster::upgrade::Blocked::Floor { .. }) => false,
-            Err(blocked) => anyhow::bail!("{name}: {blocked}; nothing of the app's state was cleared or written"),
-        };
+        // No per-actor markers are written: every restore uses the app's
+        // generation floor, including a resumed restore begun by 0.11.
+        gated.readers().await?.gate(&wasmkeep_cluster::upgrade::GENERATION_FLOOR)
+            .map_err(|blocked| anyhow::anyhow!("{name}: {blocked}; run `wasmkeep cluster upgrade finalize`, then `wasmkeep cluster markers clean`; nothing of the app's state was cleared or written"))?;
         if journal["phase"] == "clear" {
             nodes(args, target, tp).await?;
             if journal["undoing"] == true {
@@ -910,60 +938,34 @@ pub(super) async fn execute_settled(
             }
         }
         // Then all generation floors, including actors absent from the run:
-        // the app's one object once its upgrade floor is 0.10 (ADR 0045,
-        // section 3), one marker per actor below, byte for byte as 0.9.
+        // one object for the app (ADR 0045, section 3).
         let seeds = journal["seeds"].as_object().context("missing seeds")?;
-        if generation_floor {
-                let mut collected = 0u64;
-                for seed in seeds.values() {
-                    collected = collected.max(seed.as_u64().context("invalid seed")?);
-                }
-                // In place every seed carries its one already; into another
-                // prefix it is added here. The target's own floor was read
-                // as collected.
-                if !args.in_place {
-                    collected = collected.checked_add(1).context("generation exhausted")?;
-                }
-                if !journal["generation_floor"].is_null() {
-                    let kept = journal["generation_floor"].as_u64().context("invalid generation floor in the journal")?;
-                    collected = collected.max(kept.checked_add(1).context("generation exhausted")?);
-                }
-                use wasmkeep_cluster::generation_floor::{self as gf, GenerationFloor, Markers};
-                // Read again on every run, a resume included.
-                let markers = if list_bounded(target, &format!("{state}leases/")).await?.is_empty() {
-                    Markers::None
-                } else {
-                    Markers::Kept
-                };
-                let keys = wasmkeep_cluster::object_store::ObjectStoreBucket::new(Arc::clone(target), tp);
-                let floor_key = gf::key(&wasmkeep_cluster::state_root::StateRoot::new("", &args.app.0, &args.app.1));
-                gf::raise(&keys, &floor_key, GenerationFloor { generation: collected, markers })
-                    .await
-                    .map_err(|e| anyhow::anyhow!("{name}: {e}"))?;
-        } else {
-            let mut collected = 0u64;
-            for (name, seed) in seeds {
-                let seed = seed.as_u64().context("invalid seed")?;
-                collected = collected.max(seed);
-                same_or_create(target, &key(&state, &format!("leases/{name}")),
-                    encode_marker(seed)).await?;
-            }
-            // A generation floor someone left in the target meanwhile (a
-            // node of a later version gives an app that holds nothing one,
-            // `markers none`, and a floor raised since the restore chose
-            // markers lets it): raised to cover every marker written, so a
-            // reader that ignores markers under it still seeds above them
-            // (ADR 0045, as built in 0.11). None is created here.
-            use wasmkeep_cluster::generation_floor::{self as gf, GenerationFloor, Markers};
-            let keys = wasmkeep_cluster::object_store::ObjectStoreBucket::new(Arc::clone(target), tp);
-            let floor_key = gf::key(&wasmkeep_cluster::state_root::StateRoot::new("", &args.app.0, &args.app.1));
-            let (_, version) = gf::read(&keys, &floor_key).await.map_err(|e| anyhow::anyhow!("{name}: {e}"))?;
-            if version.is_some() {
-                gf::raise(&keys, &floor_key, GenerationFloor { generation: collected, markers: Markers::Kept })
-                    .await
-                    .map_err(|e| anyhow::anyhow!("{name}: {e}"))?;
-            }
+        let mut collected = 0u64;
+        for seed in seeds.values() {
+            collected = collected.max(seed.as_u64().context("invalid seed")?);
         }
+        // In place every seed carries its one already; into another
+        // prefix it is added here. The target's own floor was read
+        // as collected.
+        if !args.in_place {
+            collected = collected.checked_add(1).context("generation exhausted")?;
+        }
+        if !journal["generation_floor"].is_null() {
+            let kept = journal["generation_floor"].as_u64().context("invalid generation floor in the journal")?;
+            collected = collected.max(kept.checked_add(1).context("generation exhausted")?);
+        }
+        use wasmkeep_cluster::generation_floor::{self as gf, GenerationFloor, Markers};
+        // Read again on every run, a resume included.
+        let markers = if list_bounded(target, &format!("{state}leases/")).await?.is_empty() {
+            Markers::None
+        } else {
+            Markers::Kept
+        };
+        let keys = wasmkeep_cluster::object_store::ObjectStoreBucket::new(Arc::clone(target), tp);
+        let floor_key = gf::key(&wasmkeep_cluster::state_root::StateRoot::new("", &args.app.0, &args.app.1));
+        gf::raise(&keys, &floor_key, GenerationFloor { generation: collected, markers })
+            .await
+            .map_err(|e| anyhow::anyhow!("{name}: {e}"))?;
         // Then the alarm index derived from the verified committed databases.
         for path in &run.actors {
             let actor = disk_actor(path)?;

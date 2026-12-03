@@ -1082,7 +1082,6 @@ impl Cluster {
         // Against every heartbeat, live or not: a twin whose clock lags
         // may look stale.
         self.check_twin(all);
-        self.note_old_versions(all);
         self.note_future_leases(all);
         // The view and the trust judge each heartbeat by its `written_at`,
         // or by when the process first read it if that is earlier (a clock
@@ -1443,53 +1442,6 @@ impl Cluster {
              one never goes stale, so it is never fenced, and a fenced or released one keeps its \
              actors until that date; fix the clock that is wrong (theirs, or this node's if it \
              is behind; `wasmkeep cluster status` from another machine tells)"
-        );
-    }
-
-    /// Logs, at most once a minute, a heartbeat in a format from before
-    /// node leases that shows an old version running alongside this one,
-    /// which ADR 0020 forbids (it frees nothing, and its per-actor leases
-    /// are refused here): rewritten since the previous listing, or recent by
-    /// the start guard's test (one dated ahead of this clock lapses on this
-    /// node's own count from when it was first seen). A stale one is a
-    /// retired node's and is left to `cluster status`.
-    pub(super) fn note_old_versions(&self, all: &[NodeInfo]) {
-        let now = now_ms();
-        let wait = self
-            .heartbeat_horizon_ms
-            .saturating_add(u64::try_from(self.alarm_overdue.as_millis()).unwrap_or(u64::MAX));
-        let ahead_wait =
-            Duration::from_millis(wait.saturating_add(self.lease_config.max_skew_ms()));
-        let mut seen = self
-            .old_heartbeats
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        seen.retain(|id, _| all.iter().any(|n| n.lease.is_none() && n.id == *id));
-        let mut running = Vec::new();
-        for n in all.iter().filter(|n| n.lease.is_none()) {
-            let first = seen
-                .entry(n.id.clone())
-                .or_insert((n.written_at_ms, tokio::time::Instant::now()));
-            let rewritten = first.0 != n.written_at_ms;
-            if rewritten {
-                *first = (n.written_at_ms, tokio::time::Instant::now());
-            }
-            let recent = if n.written_at_ms > now {
-                first.1.elapsed() < ahead_wait
-            } else {
-                n.written_at_ms.saturating_add(wait) > now
-            };
-            if rewritten || recent {
-                running.push(n.id.as_str());
-            }
-        }
-        drop(seen);
-        if running.is_empty() || !self.refusal_log_due("old version running", now) {
-            return;
-        }
-        tracing::error!(
-            nodes = %running.join(", "),
-            "a node of a WasmKeep version from before node leases runs on this bucket: stop it (ADR 0020)"
         );
     }
 

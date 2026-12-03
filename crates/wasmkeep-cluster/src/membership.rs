@@ -343,95 +343,18 @@ pub fn validate_node_id(id: &str) -> Result<(), InvalidNodeId> {
 impl NodeInfo {
     #[cfg(test)]
     fn encode(&self) -> Vec<u8> {
-        let mut out = format!(
-            "wasmkeep-node 2\n{}\n{}\n{}\n{}\n{}\n",
-            self.id, self.address, self.version, self.written_at_ms, self.app
-        );
-        // Lines 7 and 8 (cluster address, pins) are written empty without
-        // TLS, so line 9 is line 9 on every node. Readers drop an empty or
-        // malformed line 7 or 8, and older ones read no further than 8: to
-        // them the heartbeat reads exactly as before.
-        if self.cluster_address.is_some() || !self.tls_pins.is_empty() || self.drain.is_some() {
-            out.push_str(self.cluster_address.as_deref().unwrap_or(""));
-            out.push('\n');
-            let pins: Vec<String> = self.tls_pins.iter().map(hex).collect();
-            out.push_str(&pins.join(" "));
-            out.push('\n');
+        NodeLeaseObject {
+            state: self.lease.unwrap_or(NodeState::Live),
+            instance: self.instance.clone().or_else(|| Some("test".into())),
+            written_at_ms: self.written_at_ms,
         }
-        if let Some(state) = self.drain {
-            out.push_str(state.as_str());
-            out.push('\n');
-            // Line 10 is written (empty if need be) when line 11 follows,
-            // so line 11 stays line 11.
-            if self.reads_secrets
-                || self.capabilities().next().is_some()
-                || self.instance.is_some()
-                || self.process.is_some()
-            {
-                out.push_str(if self.reads_secrets {
-                    "secrets\n"
-                } else {
-                    "\n"
-                });
-            }
-            // Line 11: capability words, then the process's token.
-            let mut words: Vec<String> = self.capabilities().map(str::to_owned).collect();
-            if let Some(instance) = &self.instance {
-                words.push(format!("instance={instance}"));
-            }
-            if let Some(process) = &self.process {
-                words.push(format!("process={process}"));
-            }
-            if !words.is_empty() {
-                out.push_str(&self.store_word(words).join(" "));
-                out.push('\n');
-            }
-        }
-        out.into_bytes()
+        .encode_with(&self.payload())
     }
 
-    /// Format 2 adds the app; format 1 (older nodes) has none. Lines 7 and
-    /// 8 (cluster address, pins) are optional; malformed ones are dropped,
-    /// never trusted. Line 9 (drain state) is optional too; a node without
-    /// a readable one is treated as predating it. Format 3 is the node
-    /// lease (ADR 0020): its three lease lines, then these fields.
+    /// The node lease and heartbeat payload (format 3). Retired heartbeat
+    /// formats are unreadable objects, watched by the version-skew check.
     pub fn decode(body: &[u8]) -> Option<Self> {
-        let text = std::str::from_utf8(body).ok()?;
-        let mut lines = text.lines();
-        let format = match lines.next()? {
-            "wasmkeep-node 1" => 1,
-            "wasmkeep-node 2" => 2,
-            "wasmkeep-node 3" => return Self::decode_lease(body),
-            _ => return None,
-        };
-        Some(Self {
-            id: lines.next()?.to_owned(),
-            address: lines.next()?.to_owned(),
-            version: lines.next()?.to_owned(),
-            written_at_ms: lines.next()?.parse().ok()?,
-            app: if format >= 2 {
-                lines.next()?.to_owned()
-            } else {
-                String::new()
-            },
-            cluster_address: if format >= 2 {
-                lines.next().and_then(cluster_address)
-            } else {
-                None
-            },
-            tls_pins: if format >= 2 {
-                lines.next().map(pins).unwrap_or_default()
-            } else {
-                Vec::new()
-            },
-            drain: if format >= 2 {
-                lines.next().and_then(DrainState::parse)
-            } else {
-                None
-            },
-            reads_secrets: format >= 2 && lines.next() == Some("secrets"),
-            ..Self::words(if format >= 2 { lines.next() } else { None })
-        })
+        Self::decode_lease(body)
     }
 
     /// The heartbeat's fields as format 3 carries them after the node
@@ -1281,7 +1204,7 @@ mod tests {
             app: String::new(),
             cluster_address: None,
             tls_pins: Vec::new(),
-            drain: None,
+            drain: Some(DrainState::Serving),
             reads_secrets: false,
             can_take: false,
             can_front: false,
@@ -1293,8 +1216,8 @@ mod tests {
             can_blobs: false,
             can_restore: false,
             can_actor_restore: false,
-            instance: None,
-            lease: None,
+            instance: Some("test".into()),
+            lease: Some(NodeState::Live),
             load: None,
             can_recorded_head: false,
             can_multi_app: false,
@@ -1323,91 +1246,13 @@ mod tests {
     }
 
     #[test]
-    fn heartbeats_carry_the_app_and_old_ones_still_read() {
-        let info = NodeInfo {
-            id: "a".into(),
-            address: "x:1".into(),
-            version: "1".into(),
-            written_at_ms: 5,
-            app: "acme/shop".into(),
-            cluster_address: None,
-            tls_pins: Vec::new(),
-            drain: None,
-            reads_secrets: false,
-            can_take: false,
-            can_front: false,
-            can_handoff: false,
-            can_end: false,
-            can_flush: false,
-            can_rate_limits: false,
-            can_assets: false,
-            can_blobs: false,
-            can_restore: false,
-            can_actor_restore: false,
-            instance: None,
-            lease: None,
-            load: None,
-            can_recorded_head: false,
-            can_multi_app: false,
-            can_place: false,
-            can_apart: false,
-            can_genfloor: false,
-            can_witness: false,
-            witness_store: None,
-            can_trace: false,
-            process: None,
-        };
-        assert_eq!(NodeInfo::decode(&info.encode()), Some(info));
-        let old = b"wasmkeep-node 1\na\nx:1\n0.1\n5\n";
-        assert_eq!(NodeInfo::decode(old).unwrap().app, "");
-    }
-
-    #[test]
-    fn heartbeats_carry_the_process_token_next_to_the_capabilities() {
-        let mut info = tls_node();
-        info.drain = Some(DrainState::Serving);
-        info.can_take = true;
-        info.instance = Some("0f1e2d3c4b5a6978".into());
-        let body = info.encode();
-        assert!(String::from_utf8_lossy(&body).ends_with("\ntake instance=0f1e2d3c4b5a6978\n"));
-        assert_eq!(NodeInfo::decode(&body), Some(info.clone()));
-        // A token alone, without `take`.
-        info.can_take = false;
-        assert_eq!(NodeInfo::decode(&info.encode()), Some(info.clone()));
-        // A line 11 from before the token, and malformed tokens: none.
-        for line in [
-            "take",
-            "take instance=",
-            "take instance=XYZ",
-            &format!("take instance={}", "a".repeat(65)),
+    fn retired_heartbeat_headers_do_not_decode() {
+        for body in [
+            b"wasmkeep-node 1\na\nhttp://a\n0.1.0\n5\n".as_slice(),
+            b"wasmkeep-node 2\na\nhttp://a\n0.3.0\n5\nt/a\n".as_slice(),
         ] {
-            let body =
-                format!("wasmkeep-node 2\na\nhttp://x\n1\n5\nacme/shop\n\n\nserving\n\n{line}\n");
-            let read = NodeInfo::decode(body.as_bytes()).unwrap();
-            assert_eq!((read.can_take, read.instance), (true, None), "{line}");
+            assert_eq!(NodeInfo::decode(body), None);
         }
-    }
-
-    /// Today's decoder before the TLS lines, frozen: what an older node runs.
-    fn decode_before_tls(body: &[u8]) -> Option<(String, String, String, u64, String)> {
-        let text = std::str::from_utf8(body).ok()?;
-        let mut lines = text.lines();
-        let format = match lines.next()? {
-            "wasmkeep-node 1" => 1,
-            "wasmkeep-node 2" => 2,
-            _ => return None,
-        };
-        Some((
-            lines.next()?.to_owned(),
-            lines.next()?.to_owned(),
-            lines.next()?.to_owned(),
-            lines.next()?.parse().ok()?,
-            if format >= 2 {
-                lines.next()?.to_owned()
-            } else {
-                String::new()
-            },
-        ))
     }
 
     fn tls_node() -> NodeInfo {
@@ -1419,7 +1264,7 @@ mod tests {
             app: "acme/shop".into(),
             cluster_address: Some("https://10.0.0.1:8443".into()),
             tls_pins: vec![[0xab; 32], [0x01; 32]],
-            drain: None,
+            drain: Some(DrainState::Serving),
             reads_secrets: false,
             can_take: false,
             can_front: false,
@@ -1431,8 +1276,8 @@ mod tests {
             can_blobs: false,
             can_restore: false,
             can_actor_restore: false,
-            instance: None,
-            lease: None,
+            instance: Some("test".into()),
+            lease: Some(NodeState::Live),
             load: None,
             can_recorded_head: false,
             can_multi_app: false,
@@ -1443,106 +1288,6 @@ mod tests {
             witness_store: None,
             can_trace: false,
             process: None,
-        }
-    }
-
-    #[test]
-    fn heartbeats_carry_the_cluster_listener_and_older_nodes_still_read_them() {
-        let info = tls_node();
-        let body = info.encode();
-        assert_eq!(NodeInfo::decode(&body), Some(info.clone()));
-        // An older node reads the same id, address, version and app.
-        assert_eq!(
-            decode_before_tls(&body),
-            Some((
-                "a".into(),
-                "http://10.0.0.1:8080".into(),
-                "1".into(),
-                5,
-                "acme/shop".into()
-            ))
-        );
-        // Without TLS, the heartbeat is byte for byte what it was.
-        let plain = NodeInfo {
-            cluster_address: None,
-            tls_pins: Vec::new(),
-            ..info
-        };
-        assert_eq!(
-            plain.encode(),
-            b"wasmkeep-node 2\na\nhttp://10.0.0.1:8080\n1\n5\nacme/shop\n".to_vec()
-        );
-    }
-
-    /// The decoder before line 9, frozen: what a node from before ADR 0014
-    /// runs. It reads at most 8 lines.
-    fn decode_before_drain(body: &[u8]) -> Option<(String, Option<String>, usize)> {
-        let text = std::str::from_utf8(body).ok()?;
-        let mut lines = text.lines();
-        let format = match lines.next()? {
-            "wasmkeep-node 1" => 1,
-            "wasmkeep-node 2" => 2,
-            _ => return None,
-        };
-        let _id = lines.next()?;
-        let _address = lines.next()?;
-        let _version = lines.next()?;
-        let _written: u64 = lines.next()?.parse().ok()?;
-        let app = if format >= 2 {
-            lines.next()?.to_owned()
-        } else {
-            String::new()
-        };
-        let address = if format >= 2 {
-            lines.next().and_then(cluster_address)
-        } else {
-            None
-        };
-        let pins = if format >= 2 {
-            lines.next().map(pins).unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-        Some((app, address, pins.len()))
-    }
-
-    #[test]
-    fn heartbeats_carry_the_drain_state_and_older_nodes_still_read_them() {
-        let plain = NodeInfo {
-            cluster_address: None,
-            tls_pins: Vec::new(),
-            drain: Some(DrainState::Draining),
-            ..tls_node()
-        };
-        let body = plain.encode();
-        // Lines 7 and 8 empty, so the state is on line 9.
-        assert_eq!(
-            body,
-            b"wasmkeep-node 2\na\nhttp://10.0.0.1:8080\n1\n5\nacme/shop\n\n\ndraining\n".to_vec()
-        );
-        assert_eq!(NodeInfo::decode(&body), Some(plain));
-        // A node from before: same app, still no cluster listener.
-        assert_eq!(
-            decode_before_drain(&body),
-            Some(("acme/shop".into(), None, 0))
-        );
-
-        for state in [
-            DrainState::Serving,
-            DrainState::Draining,
-            DrainState::Drained,
-            DrainState::Stuck,
-        ] {
-            let tls = NodeInfo {
-                drain: Some(state),
-                ..tls_node()
-            };
-            let body = tls.encode();
-            assert_eq!(NodeInfo::decode(&body), Some(tls));
-            assert_eq!(
-                decode_before_drain(&body),
-                Some(("acme/shop".into(), Some("https://10.0.0.1:8443".into()), 2))
-            );
         }
     }
 
@@ -1556,12 +1301,8 @@ mod tests {
             ..tls_node()
         };
         let body = node.encode();
-        assert!(body.ends_with(b"\n\n\nserving\nsecrets\n"), "{body:?}");
+        assert!(body.ends_with(b"\n\n\nserving\nsecrets\n\n"), "{body:?}");
         assert_eq!(NodeInfo::decode(&body), Some(node.clone()));
-        assert_eq!(
-            decode_before_drain(&body),
-            Some(("acme/shop".into(), None, 0))
-        );
         // Without line 10 (a node from before ADR 0016).
         let older = NodeInfo {
             reads_secrets: false,
@@ -1587,7 +1328,7 @@ mod tests {
             can_front: false,
             can_handoff: false,
             can_end: false,
-            instance: None,
+            instance: Some("test".into()),
             ..tls_node()
         };
         let body = node.encode();
@@ -1595,10 +1336,6 @@ mod tests {
         assert!(body.ends_with(b"\n\n\nserving\n\ntake\n"), "{body:?}");
         let read = NodeInfo::decode(&body).unwrap();
         assert!(read.can_take && !read.reads_secrets);
-        assert_eq!(
-            decode_before_drain(&body),
-            Some(("acme/shop".into(), None, 0))
-        );
         // A list of words: `take` among others counts.
         let words = String::from_utf8(body)
             .unwrap()
@@ -1609,7 +1346,7 @@ mod tests {
             can_front: false,
             can_handoff: false,
             can_end: false,
-            instance: None,
+            instance: Some("test".into()),
             ..node
         };
         assert!(!NodeInfo::decode(&none.encode()).unwrap().can_take);
@@ -1617,13 +1354,12 @@ mod tests {
 
     #[test]
     fn a_heartbeat_without_a_readable_drain_line_predates_draining() {
-        let base = "wasmkeep-node 2\na\nhttp://x:1\n1\n5\nt/\n";
+        let base = "wasmkeep-node 3\nlive test\n5\na\nhttp://x:1\n1\nt/\n";
         for body in [
             base.to_owned(),
             format!("{base}\n\n"),
             format!("{base}\n\nleaving\n"),
             format!("{base}\n\nDraining\n"),
-            "wasmkeep-node 1\na\nx:1\n0.1\n5\n".to_owned(),
         ] {
             let info = NodeInfo::decode(body.as_bytes()).unwrap();
             assert_eq!(info.drain, None, "{body:?}");
@@ -1650,7 +1386,7 @@ mod tests {
 
     #[test]
     fn malformed_tls_lines_are_dropped() {
-        let base = "wasmkeep-node 2\na\nhttp://x:1\n1\n5\nt/\n";
+        let base = "wasmkeep-node 3\nlive test\n5\na\nhttp://x:1\n1\nt/\n";
         let pin = "ab".repeat(32);
         let cases = [
             // (line 7, line 8, address kept, pins kept)
@@ -1729,8 +1465,6 @@ mod tests {
         assert_eq!(o.instance.as_deref(), Some("beef"));
         assert_eq!(o.written_at_ms, node.written_at_ms);
         assert_eq!(crate::node_lease::tail(&body), &node.payload()[..]);
-        // Formats 1 and 2 carry no lease state.
-        assert_eq!(NodeInfo::decode(&tls_node().encode()).unwrap().lease, None);
     }
 
     #[test]
@@ -1770,7 +1504,7 @@ mod tests {
             "nodes/b".into(),
             NodeLeaseObject {
                 state: NodeState::Fenced,
-                instance: None,
+                instance: Some("test".into()),
                 written_at_ms: 900,
             }
             .encode(),
@@ -2194,11 +1928,6 @@ mod tests {
         let read = NodeInfo::decode(body.as_bytes()).unwrap();
         assert!(read.can_take);
         assert_eq!(read.load, None);
-        // Formats 1 and 2 never carry it.
-        assert_eq!(
-            NodeInfo::decode(&loaded_node().encode()).unwrap().load,
-            None
-        );
     }
 
     #[test]

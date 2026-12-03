@@ -138,7 +138,7 @@ async fn older_node_heartbeat(store: &Arc<dyn ObjectStore>, id: &str, app: &str)
     // At this build's version: only its words are older (a writer
     // refuses beside a live node more than one minor version away).
     let body = format!(
-        "wasmkeep-node 2\n{id}\nhttp://10.0.0.9:8080\n{}\n{}\n{app}\n\n\nserving\nsecrets\ntake\n",
+        "wasmkeep-node 3\nlive test\n{1}\n{id}\nhttp://10.0.0.9:8080\n{0}\n{app}\n\n\nserving\nsecrets\ntake\n",
         wasmkeep_server::VERSION,
         now_ms()
     );
@@ -630,7 +630,7 @@ async fn nodes_without_the_front_word_hold_front_deploys_back() {
     store
         .put(
             &"nodes/gone".into(),
-            "wasmkeep-node 2\ngone\nhttp://10.0.0.8:8080\n0.3.9\n1\ndefault/shop\n\n\nserving\nsecrets\ntake\n"
+            "wasmkeep-node 3\nlive test\n1\ngone\nhttp://10.0.0.8:8080\n0.3.9\ndefault/shop\n\n\nserving\nsecrets\ntake\n"
                 .as_bytes()
                 .to_vec()
                 .into(),
@@ -648,7 +648,7 @@ async fn nodes_without_the_front_word_hold_front_deploys_back() {
         .put(
             &"nodes/plain".into(),
             format!(
-                "wasmkeep-node 2\nplain\nhttp://10.0.0.7:8080\n{}\n{}\ndefault/shop\n\n\nserving\n\ntake\n",
+                "wasmkeep-node 3\nlive test\n{1}\nplain\nhttp://10.0.0.7:8080\n{0}\ndefault/shop\n\n\nserving\n\ntake\n",
                 wasmkeep_server::VERSION,
                 now_ms()
             )
@@ -724,7 +724,7 @@ async fn nodes_without_the_front_word_hold_front_deploys_back() {
         .put(
             &"nodes/old".into(),
             format!(
-                "wasmkeep-node 2\nold\nhttp://10.0.0.9:8080\n{}\n{}\ndefault/shop\n\n\nserving\nsecrets\ntake front blobs\n",
+                "wasmkeep-node 3\nlive test\n{1}\nold\nhttp://10.0.0.9:8080\n{0}\ndefault/shop\n\n\nserving\nsecrets\ntake front blobs\n",
                 wasmkeep_server::VERSION,
                 now_ms()
             )

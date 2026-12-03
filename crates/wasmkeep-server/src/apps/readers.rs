@@ -527,8 +527,8 @@ impl AppRef {
         // A target with no registered node and no floor record, or one
         // below 0.10 (a deleted app's left under `formats/`, its nodes
         // forgotten), restored from a backup below 0.10 (or one with no
-        // floor): its floor is set as a first deploy would create it, so
-        // that the restore
+        // floor): its floor is set as a first deploy would create it,
+        // but at least 0.10 for a CLI of 0.10 or later, so that the restore
         // writes the app's generation floor, not markers that no node of
         // this version reads (ADR 0045, as built in 0.11). Without it the
         // app could be started by no node: below 0.10 none gives it a
@@ -547,11 +547,16 @@ impl AppRef {
                     .await
                     .map_err(bucket)?
                     .registered(&app, "");
-                match upgrade::deploy_floor(this, readers.live_on_prefix()) {
-                    Some(new) if to < since && new >= since && !registered => {
-                        upgrade::RestoreFloor::Raise(new)
-                    }
-                    _ => plan,
+                if to < since && this >= since && !registered {
+                    // Older nodes serving other apps can lower the first-
+                    // deploy choice, but cannot make this restore write
+                    // retired markers. This app's floor shuts them out.
+                    let new = upgrade::deploy_floor(this, readers.live_on_prefix())
+                        .unwrap_or(this)
+                        .max(since);
+                    upgrade::RestoreFloor::Raise(new)
+                } else {
+                    plan
                 }
             }
             _ => plan,
@@ -593,8 +598,7 @@ impl AppRef {
                          older nodes of the app are registered and not stopped for sure: \
                          {nodes}. A stale lease is not proof of a stop (the node may be cut \
                          off or slow, and still act). Stop each, run `wasmkeep cluster fence \
-                         <id>` for it (for a heartbeat from before node leases, `wasmkeep \
-                         cluster forget <id>`), then restore again. Nothing was written"
+                         <id>` for it, then restore again. Nothing was written"
                     )));
                 }
                 check.left_behind = older.stopped;
@@ -661,7 +665,6 @@ impl AppRef {
                  nodes of the app that are live or not stopped for sure: {nodes}. The floor \
                  stays, and the restore wrote nothing after it. Such a node cannot come back \
                  on its old version: stop each, run `wasmkeep cluster fence <id>` for it \
-                 (for a heartbeat from before node leases, `wasmkeep cluster forget <id>`), \
                  then run the restore again"
             ))),
         }
