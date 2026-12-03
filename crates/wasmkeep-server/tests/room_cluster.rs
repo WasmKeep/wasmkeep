@@ -683,6 +683,12 @@ async fn room_cluster_pusher_node_dies_mid_round() {
         let _ = stop.send(());
         task.await.unwrap();
     }
+    // The nodes stop first: the edges still run the clients' close events
+    // after the clients stop, and a metrics page rendered while one is
+    // recorded reads its buckets before its count. The page then shows
+    // one more event than any finite bucket holds, and the event looks
+    // past every bound (on a loaded machine, an edge's websocket event).
+    drop((a, c));
     // No event trapped and every room event (pulls, publishes, history)
     // stayed under the fuel the 50 ms budget is calibrated for.
     fuel::assert_ceiling(500_000_000);
