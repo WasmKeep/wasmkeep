@@ -51,8 +51,7 @@ they change places if a user's need or a measurement says so.
      on disk: an estimated 32 ms at p99 against the bucket's 731 ms in
      that measurement. `storage.flush` still means "in the bucket".
      Classes with batched writes are unchanged, and a class can opt in
-     only after the upgrade to `0.12` is finalized. Built; the fleet
-     measurement of the counter cell with its class opted in closes it.
+     only after the upgrade to `0.12` is finalized. Built.
    - Sharding with controlled resharding on the shared directory (L),
      in Rust and TypeScript, a sharded key-value store first, as an SDK
      module with no change to the host. An operator or the app starts

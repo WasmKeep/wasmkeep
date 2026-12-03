@@ -700,20 +700,23 @@ listener announces `witness`, opens its witness store under
 `<data_dir>/witness/` and answers the witness calls on its cluster port.
 A node without a cluster listener never does: the calls arrive on that
 port only. `serve --no-witness`, or `[process] witness = false` in a
-node file ([node file](reference/node-file.md)), withholds it: for a test,
-or to get the bucket's acknowledgement back for every `peer-held` class of
-the app without a deploy. Withholding it on one live node is enough, since
-the gate needs every live node. Drain the node first if it was a witness:
-a store that is not opened answers no seal, so a takeover that needs it
-waits until the word is back.
+node file ([node file](reference/node-file.md)), withholds it, for a test
+or to roll the feature back. Withholding it on one live node is enough to
+close the gate, since the gate needs every live node: no new tenure names a
+witness, while a tenure already acknowledging on another node's witness
+keeps it until it ends. A node that withholds the word does not open its
+store, so it answers no seal: a takeover that needs it waits until the
+word is back. To roll back, deploy the class back to strict first, let its
+actors be released cleanly (a drain, a move or idle hibernation), drain
+the node, then restart it with the word withheld.
 
 **A node without the `witness` word.** A record that names a witness or
 carries an earlier one is written only while every live node of the app
 announces `witness` (and `recorded-head`): an older node cannot read it,
 and an older format would drop the pointer. So a node that starts without
 the word (withheld, without a cluster listener, or a binary from before
-it) closes that gate for the whole app: every tenure is strict, and a
-`peer-held` class acknowledges at the bucket. Actors whose records carry a pointer are then
+it) closes that gate for the whole app: no new tenure names a witness,
+and a `peer-held` class's next tenures acknowledge at the bucket. Actors whose records carry a pointer are then
 refused at acquisition (503, retried), and the releases that must keep
 one stay pending, on every node: by design, nothing is written that
 forgets writes a witness may hold. The way out is either to give that

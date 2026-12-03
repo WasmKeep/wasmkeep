@@ -751,11 +751,15 @@ witness calls. A node without a listener never does: the calls arrive on
 the cluster port only, so it could not answer a seal. `serve
 --no-witness`, or `[process] witness = false` in a node file, withholds
 the word for a test or for an operator who wants the bucket's
-acknowledgement back without a deploy: while that node is live, the app's
-gate of `wasmkeep-owner 3` is closed, every tenure is strict, and a deploy
-of a `peer-held` class is refused naming it. A node that withholds the
-word does not open its store, so a takeover that needs its seal waits
-until the word is back: drain such a node before withholding it.
+acknowledgement back: while that node is live, the app's gate of
+`wasmkeep-owner 3` is closed, so no new tenure names a witness (a tenure
+already acknowledging on another node's witness keeps its level until it
+ends), and a deploy of a `peer-held` class is refused naming it. A node
+that withholds the word does not open its store, so a takeover that needs
+its seal waits until the word is back, and records keep naming a witness
+until their actor's next clean release: to roll back, deploy the class
+back to strict, let its actors be released cleanly, drain the node, then
+withhold the word.
 
 **What a `0.11` node sees.** Nothing new. Before the finalize no tenure
 names a witness (the gate needs the floor at `0.12`), and no deploy of
