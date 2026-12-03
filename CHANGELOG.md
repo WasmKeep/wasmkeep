@@ -62,9 +62,13 @@ still runs 0.11.x, then move one node at a time.
   socket's queue was capped (4 MiB) but nothing bounded their sum: slow
   readers could make a node hold 4 GiB for one actor, 195 GiB for an app
   at its default socket ceiling. Queued bytes are now charged to the
-  socket, its app and the process (`--max-queued-bytes-per-node`, 1 GiB by
-  default; an app gets the share of its socket sessions); past any of
-  them an actor's `send` reports `backpressure`, as for one slow client.
+  socket, its client address (an eighth of the app's), its app and the
+  process (`--max-queued-bytes-per-node`, 1 GiB by default; an app gets
+  the share of its socket sessions, an equal part each when a process
+  serves several apps); past any of them an actor's `send` reports
+  `backpressure`, as for one slow client. A socket holding nothing may
+  always queue one message of up to 16 KiB, so one client pinning the
+  shared ceilings cannot stop another's sends.
   New metrics `wasmkeep_socket_queued_bytes`,
   `wasmkeep_socket_queued_bytes_limit` and
   `wasmkeep_socket_queue_refused_total{scope}`

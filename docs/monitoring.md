@@ -91,7 +91,9 @@ and per process (`--max-queued-bytes-per-node`, 1 GiB by default).
 `wasmkeep_socket_queued_bytes` against `wasmkeep_socket_queued_bytes_limit`
 shows how close the process is; past a ceiling an actor's `send` reports
 backpressure, counted in `wasmkeep_socket_queue_refused_total{scope}`
-(`socket`, `app`, `process`). A steady `app` or `process` rate means slow
+(`socket`, `client`, `app`, `process`, `channel`). A steady `client` rate
+means one address reads slowly on many sockets (each address holds an
+eighth of its app's bytes); a steady `app` or `process` rate means slow
 readers hold the node's allowance: find the rooms whose edges close with
 4802, or raise the ceiling if memory allows
 ([queued bytes](reference/socket-limits.md#queued-bytes)).
@@ -108,8 +110,10 @@ actor or its owner unavailable); `cancelled` (the client unsubscribed
 before the open finished). `wasmkeep_channel_closes_total{reason}` counts
 open channels that ended: `client`, `actor`, `moved` (1012), `stalled` (no
 credit for 60 s with messages waiting), `credit` (the client sent past
-its window), `slow` (a relayed channel's buffer overflowed) and `socket`
-(the channel socket ended). A rising `stalled` or `slow` means clients that
+its window), `slow` (a relayed channel's buffer overflowed), `budget` (a
+relayed channel's buffer met a shared queued-byte ceiling: the node is
+short of room, not the client slow) and `socket` (the channel socket
+ended). A rising `stalled` or `slow` means clients that
 stop reading one channel; a rising `credit` a client library that does
 not respect its windows. `wasmkeep_channel_socket_closes_total{reason}`:
 `protocol` (a malformed frame), `control` (a flood of control frames),

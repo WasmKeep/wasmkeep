@@ -762,6 +762,36 @@ its answer and the open, under the socket's lock.
   is charged the same way (its own 2 MiB, the app, the process, the
   share), and a message stays charged until the channel socket has
   written it, local or relayed, so no channel byte escapes the ceilings.
+  After a security review two more rules were added, so that one client
+  cannot pin those shared ceilings for everyone: each client address (an
+  IPv4 address or an IPv6 64-bit prefix; a relayed socket's from the forward's
+  checked proof, a channel's from its channel socket) holds at most an
+  eighth of its app's bytes; and a socket holding nothing may always queue
+  one message of up to 16 KiB past the shared ceilings (at most that much
+  over them per session). A relayed channel whose buffer meets a shared
+  ceiling closes with 1013 and reason `busy` (metric reason `budget`),
+  not `slow`, which stays for the channel's own buffer. A process serving
+  several apps gives each an equal part of its bytes unless the app has a
+  socket ceiling of its own.
+- Section 4 says outbound "there is no queue to grow". There is one: the
+  refusals of subscribes that never got a place in the table (draining,
+  the table full, four in flight, a path the socket may not name) are
+  control frames too, and a client reading slowly could keep adding them.
+  The control frames a socket owes are bounded at three per channel plus
+  64, and past that the socket is closed (1008, `control`). A channel's
+  terminal frame drops a data message the writer has not taken yet, so
+  nothing follows it; a leg's close first waits for the last message it
+  covers to go out.
+- The client's close reaches a leg in a slot of its own, beside its
+  messages: an `unsub`'s code reaches the actor even when the queue is
+  full or the leg's writer waits for the window, and the messages still
+  queued are not delivered once the client closed or went.
+- One client connection can hold up to 33 sessions (the socket and 32
+  channels) and run 4 fronts at once, where a plain socket holds one.
+  `--max-channels-per-socket` lowers both; the per-address byte share
+  bounds what those sessions queue.
+- A `sub`'s path with a backslash, an empty segment, or an escaped slash
+  or backslash is refused before any front runs.
 - The listed paths allow a `sub` only when both its raw and its resolved
   form match (a raw path whose dot-dot segment leaves a listed prefix does
   not pass for that prefix); a

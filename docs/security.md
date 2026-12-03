@@ -33,6 +33,7 @@ under `crates/`). Per-node and per-app limits are local to a node's process.
 | App | WebSocket sessions, relays included | 50,000 (`--max-sockets-per-app`) | `socket_limits.rs` (`per_app`) |
 | Node | WebSocket sessions | 50,000 requested (`--max-sockets-per-node`), less the descriptor budget | `socket_limits.rs`, `fds.rs` |
 | Socket | Bytes queued toward the client | 256 messages or 4 MiB | `wasmkeep-server/src/websocket.rs` (`MAX_QUEUED_BYTES`) |
+| Client address | Bytes queued toward its sockets | an eighth of its app's; an empty socket may always queue one message of up to 16 KiB past the shared ceilings | `socket_limits.rs` (`CLIENT_SHARE`, `QUEUE_FLOOR`) |
 | App, node | Bytes queued toward clients, all sockets | the app's share of the node's; 1 GiB (`--max-queued-bytes-per-node`) | `socket_limits.rs` (`DEFAULT_QUEUED_BYTES`, `queued_bytes_per_app`) |
 | Channel socket | Channels, subscribes in flight, bytes queued | 32 (`--max-channels-per-socket`, at most 256), 4, 16 MiB (`--max-channel-bytes-per-socket`) | `wasmkeep-server/src/channels.rs` (`ChannelLimits`) |
 | Channel socket | Control frames from the client | 64 at once, then 16 a second (1008 past it) | `wasmkeep-server/src/channels/socket.rs` (`CONTROL_*`) |
@@ -469,6 +470,13 @@ stating:
   through its actor, which closes the user's connections (every one of
   them); a new deploy of the front tells every channel socket an older
   front accepted to reconnect.
+- **One connection, many sessions.** A channel socket holds a session for
+  itself and one per channel (33 at the defaults) and may run 4 fronts at
+  once for its subscribes, where a plain socket holds one session.
+  `--max-channels-per-socket` lowers both. What those sessions queue is
+  bounded by the client address's share of the app's bytes (an eighth),
+  and the control frames a socket owes its client are bounded too (past
+  them the socket is closed, 1008).
 - **The client cannot reach other channels.** Channel numbers are the
   client's and never reach an actor; connection ids never reach the
   client; a frame for a number the socket never subscribed closes the
