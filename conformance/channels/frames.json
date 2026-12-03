@@ -339,6 +339,15 @@
    }
   },
   {
+   "name": "escape with a sign",
+   "dir": "both",
+   "kind": "text",
+   "input": "{\"t\":\"unsub\",\"c\":1,\"r\":\"\\u+041\"}",
+   "expect": {
+    "close": 1002
+   }
+  },
+  {
    "name": "over 16384 bytes",
    "dir": "both",
    "kind": "text",

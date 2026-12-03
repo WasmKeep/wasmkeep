@@ -824,15 +824,6 @@ impl HttpComponent {
             crate::metrics::channel_handshake("off");
         }
         let peer = req.extensions().get::<crate::http::PeerAddress>().copied();
-        if channels && actors.is_some_and(ActorService::channels_draining) {
-            crate::metrics::channel_handshake("draining");
-            let mut r = unavailable("node draining; reconnect\n");
-            r.headers_mut().insert(
-                hyper::header::RETRY_AFTER,
-                hyper::header::HeaderValue::from_static("1"),
-            );
-            return r;
-        }
         let mark = if sub.is_some() {
             Some("channel")
         } else if channels {
@@ -943,8 +934,21 @@ impl HttpComponent {
                         (Ok(None), Ok(Some(accept))) => {
                             running.abort.silence();
                             drop(running);
-                            outcome(&app, "handoff");
                             observe();
+                            // A draining node takes no new channel socket
+                            // (ADR 0050, section 8): only where the front
+                            // would have accepted one.
+                            if actors.channels_draining() {
+                                outcome(&app, "ok");
+                                crate::metrics::channel_handshake("draining");
+                                let mut r = unavailable("node draining; reconnect\n");
+                                r.headers_mut().insert(
+                                    hyper::header::RETRY_AFTER,
+                                    hyper::header::HeaderValue::from_static("1"),
+                                );
+                                return r;
+                            }
+                            outcome(&app, "handoff");
                             let Some(upgrade) = upgrade.take() else {
                                 return internal_error();
                             };

@@ -224,6 +224,8 @@ fn normalize_path(path: &str, resolve: bool) -> String {
         while i < bytes.len() {
             if bytes[i] == b'%'
                 && let Some(hex) = segment.get(i + 1..i + 3)
+                // Two hex digits, never a sign (`from_str_radix` takes `+`).
+                && hex.bytes().all(|b| b.is_ascii_hexdigit())
                 && let Ok(b) = u8::from_str_radix(hex, 16)
             {
                 if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
@@ -270,6 +272,11 @@ pub fn validate(policies: &Policies) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn an_escape_is_two_hex_digits_never_a_sign() {
+        assert_eq!(normalize_path("/a%+41", false), "/a%+41");
+        assert_eq!(normalize_path("/a%41", false), "/aA");
+    }
     #[test]
     fn fix3_actor_boundary_and_raw_front_paths() {
         let p = Policy::parse("POST /actor/chat/*", "ip", None, "1/h", 1).unwrap();

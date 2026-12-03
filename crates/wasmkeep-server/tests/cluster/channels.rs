@@ -344,6 +344,19 @@ async fn the_sockets_node_drained_says_going_then_closes() {
         Err(tokio_tungstenite::tungstenite::Error::Http(r)) => assert_eq!(r.status(), 503),
         other => panic!("{:?}", other.map(|_| ())),
     }
+    // A path whose front never accepts channels gets the front's answer,
+    // not the draining node's 503: the refusal is for channel sockets.
+    let mut req = format!("ws://{}/other", b.addr)
+        .into_client_request()
+        .unwrap();
+    req.headers_mut().insert(
+        "sec-websocket-protocol",
+        "wasmkeep.channels.v1".parse().unwrap(),
+    );
+    match tokio_tungstenite::connect_async(req).await {
+        Err(tokio_tungstenite::tungstenite::Error::Http(r)) => assert_eq!(r.status(), 200),
+        other => panic!("{:?}", other.map(|_| ())),
+    }
     // The relayed leg's actor saw its close.
     eventually("the kept actor saw its close event", async || {
         send(a.addr, "POST", "/actor/t/kept/ws-closed", "")

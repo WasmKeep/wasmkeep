@@ -206,6 +206,17 @@ impl Accept {
     /// form is closed, allowed only if both are allowed.
     pub(crate) fn may_name(&self, path: &str) -> bool {
         let path = path.split_once('?').map_or(path, |(p, _)| p);
+        // Forms a front, a proxy or a file server may read otherwise than
+        // the matcher: a backslash, an empty segment, an escaped slash or
+        // backslash. Never needed by a path an app lists.
+        let lower = path.to_ascii_lowercase();
+        if path.contains('\\')
+            || path.contains("//")
+            || lower.contains("%2f")
+            || lower.contains("%5c")
+        {
+            return false;
+        }
         let closed = ["/actor", "/actor/*", "/_wasmkeep", "/_wasmkeep/*"]
             .iter()
             .filter_map(|p| crate::apps::limits::Policy::parse(p, "ip", None, "1/s", 1).ok());
@@ -436,6 +447,13 @@ mod tests {
             "/rooms/../other",
             "/rooms/%2e%2e/other",
             "/rooms/./../actor/t/x",
+            // Forms a front or a proxy may read otherwise.
+            "/rooms/a\\b",
+            "/rooms//a",
+            "/rooms/a%2fb",
+            "/rooms/a%2Fb",
+            "/rooms/a%5cb",
+            "/rooms/a%5C..%5Cb",
         ] {
             assert!(!a.may_name(no), "{no}");
         }

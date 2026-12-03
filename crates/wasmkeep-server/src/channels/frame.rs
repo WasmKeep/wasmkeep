@@ -448,6 +448,10 @@ impl Parser<'_> {
     fn hex4(&mut self) -> Option<u32> {
         let s = self.bytes.get(self.at..self.at + 4)?;
         self.at += 4;
+        // Four hex digits, never a sign (`from_str_radix` takes `+`).
+        if !s.iter().all(u8::is_ascii_hexdigit) {
+            return None;
+        }
         u32::from_str_radix(std::str::from_utf8(s).ok()?, 16).ok()
     }
 }

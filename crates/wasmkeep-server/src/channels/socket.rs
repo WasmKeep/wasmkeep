@@ -51,7 +51,7 @@ pub(crate) struct Handshake {
     pub(crate) peer: Option<crate::http::PeerAddress>,
     /// The front's deployed configuration when it accepted: a new deploy
     /// tells the socket `going`, so the new front accepts it again.
-    pub(crate) front_deploy: Option<usize>,
+    pub(crate) front_deploy: Option<Arc<crate::env::Vars>>,
 }
 
 impl Handshake {
@@ -416,7 +416,10 @@ async fn run<S>(
                 }
                 if !st.going
                     && (shared.actors.channels_draining()
-                        || shared.actors.front_deploy() != shared.handshake.front_deploy)
+                        || !same_deploy(
+                            shared.actors.front_deploy().as_ref(),
+                            shared.handshake.front_deploy.as_ref(),
+                        ))
                 {
                     st.going = true;
                     let d = u32::try_from(limits.going.as_secs()).unwrap_or(u32::MAX);
@@ -518,6 +521,15 @@ async fn run<S>(
     shared.wake.notify_one();
     if !writer_ended && tokio::time::timeout(close_wait, &mut writer).await.is_err() {
         writer.abort();
+    }
+}
+
+/// Whether two reads of the front's deploy are the same deploy.
+fn same_deploy(a: Option<&Arc<crate::env::Vars>>, b: Option<&Arc<crate::env::Vars>>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+        (None, None) => true,
+        _ => false,
     }
 }
 

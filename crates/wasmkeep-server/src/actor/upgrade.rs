@@ -643,10 +643,12 @@ impl ActorService {
 
     /// Which deploy of the front serves now: changes with a deploy of the
     /// front, not with a change of its secrets.
-    pub(crate) fn front_deploy(&self) -> Option<usize> {
+    /// Held by the socket, so its address cannot be freed and reused by a
+    /// later deploy while compared.
+    pub(crate) fn front_deploy(&self) -> Option<Arc<crate::env::Vars>> {
         super::classes::read_lock(&self.inner.front)
             .as_ref()
-            .map(|v| Arc::as_ptr(&v.config) as usize)
+            .map(|v| Arc::clone(&v.config))
     }
 
     /// The header names the app's rate-limit rules key on.

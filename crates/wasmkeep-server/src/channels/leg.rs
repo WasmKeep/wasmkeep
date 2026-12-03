@@ -256,6 +256,11 @@ async fn run_relayed(
     let (code, reason) = loop {
         // A silent owner is pinged, then given up (1006) if it stays
         // silent: a dead owner never holds the channel.
+        // The close wait is over: an owner that keeps sending (a frame
+        // always ready) must not keep the leg past it.
+        if closing.is_some_and(|at| tokio::time::Instant::now() >= at) {
+            break (1006, String::new());
+        }
         let wait = match closing {
             Some(at) => at.saturating_duration_since(tokio::time::Instant::now()),
             None if pinged => timings.pong_wait,
@@ -340,6 +345,78 @@ async fn run_relayed(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An owner that never answers the leg's close, and keeps sending, is
+    /// given up once the close wait is over.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_owner_that_ignores_the_close_is_given_up_in_time() {
+        let (ours, theirs) = tokio::io::duplex(1 << 16);
+        let process = crate::SocketBudget::new(10, 10);
+        let app = crate::SocketBudget::new(10, 10);
+        let permit = crate::socket_limits::SessionPermit {
+            _process: process.reserve().unwrap(),
+            _app: app.reserve().unwrap(),
+        };
+        let buffer = Arc::new(QueuedBytes::new(
+            1 << 30,
+            Arc::new(crate::socket_limits::ByteBudget::new(1 << 30)),
+            crate::SocketBudget::new(10, 10),
+        ));
+        let wake = Arc::new(Notify::new());
+        let mut end = relayed_leg(
+            Relayed {
+                io: Box::new(ours),
+                permit,
+            },
+            buffer,
+            1 << 20,
+            17,
+            wake,
+            Timings {
+                close_wait: std::time::Duration::from_millis(200),
+                ping_after: std::time::Duration::from_secs(25),
+                pong_wait: std::time::Duration::from_secs(30),
+            },
+        );
+        // The channel takes everything, as fast as it comes.
+        let mut data = std::mem::replace(&mut end.data, mpsc::channel(1).1);
+        let taking = tokio::spawn(async move { while data.recv().await.is_some() {} });
+        // The owner floods and never closes.
+        let owner = tokio::spawn(async move {
+            let mut ws = tokio_tungstenite::WebSocketStream::from_raw_socket(
+                theirs,
+                tokio_tungstenite::tungstenite::protocol::Role::Server,
+                None,
+            )
+            .await;
+            loop {
+                // Never reads, so never answers the close (the WebSocket
+                // layer answers a close as it reads it).
+                if ws.send(WsMessage::text("spam")).await.is_err() {
+                    break;
+                }
+            }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        if let Err(e) = end.close_leg.take().unwrap().send((4000, "bye".into())) {
+            panic!(
+                "the leg ended before its close ({e:?}): {:?}",
+                end.close.try_recv()
+            );
+        }
+        let started = std::time::Instant::now();
+        tokio::time::timeout(std::time::Duration::from_secs(5), &mut end.done)
+            .await
+            .expect("the leg ended")
+            .ok();
+        taking.abort();
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
+        owner.abort();
+    }
 
     #[test]
     fn consumed_counts_add_up_and_wake() {
