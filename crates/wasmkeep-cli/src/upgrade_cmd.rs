@@ -317,7 +317,7 @@ fn live_text(node: &upgrade::NodeVersion) -> &'static str {
         (false, Some(NodeState::Released)) => "no (released)",
         (false, Some(NodeState::Fenced)) => "no (fenced)",
         (false, Some(NodeState::Live)) => "no (stale, not fenced)",
-        (false, None) => "no (old format)",
+        (false, None) => "no",
     }
 }
 
@@ -379,9 +379,7 @@ pub(crate) fn app_json(app: &AppUpgrade) -> Value {
                 "version": n.version,
                 "minor": n.minor.map(|m| m.to_string()),
                 "live": n.live,
-                // Its node lease's state; null for a heartbeat from
-                // before node leases. Only `released` and `fenced` prove
-                // a stop.
+                // Only `released` and `fenced` prove a stop.
                 "lease": n.lease.map(wasmkeep_cluster::node_lease::NodeState::as_str),
             }))
             .collect::<Vec<_>>(),

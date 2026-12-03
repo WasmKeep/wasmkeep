@@ -332,7 +332,7 @@ Usage: `wasmkeep cluster fence [OPTIONS] --bucket <BUCKET> <NODE>`
 
 #### `wasmkeep cluster forget`
 
-Remove a retired node's heartbeat in the format from before node leases, or a released node lease no ownership record names, once it is older than 25 s (its horizon plus a lease's ttl and grace).
+Remove an unreadable node object by key, after stopping its writer, or a released node lease older than 25 s (its horizon plus a lease's ttl and grace).
 
 Usage: `wasmkeep cluster forget [OPTIONS] --bucket <BUCKET> <NODE>`
 

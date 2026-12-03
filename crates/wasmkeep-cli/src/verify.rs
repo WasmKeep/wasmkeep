@@ -240,8 +240,6 @@ pub struct Report {
     pub apps: Vec<AppReport>,
     /// Node leases that decode.
     pub nodes: u64,
-    /// Heartbeats in a format from before node leases.
-    pub nodes_old_format: u64,
     /// What an operator should know that is neither a problem with what
     /// the bucket holds nor something left unread: it changes neither
     /// the verdict nor the exit code. Today: a `cluster forget` that did
@@ -358,7 +356,7 @@ impl Report {
             "sample": self.sample,
             "actor": self.actor,
             "apps": apps,
-            "nodes": {"leases": self.nodes, "old_format": self.nodes_old_format},
+            "nodes": {"leases": self.nodes},
             "notes": self.notes,
             "problems": problems,
             "problems_total": self.problems_total,
@@ -506,16 +504,7 @@ impl Report {
             }
         }
         if self.actor.is_none() {
-            let _ = writeln!(
-                out,
-                "nodes: {} leases{}",
-                self.nodes,
-                if self.nodes_old_format > 0 {
-                    format!(", {} heartbeats in an older format", self.nodes_old_format)
-                } else {
-                    String::new()
-                }
-            );
+            let _ = writeln!(out, "nodes: {} leases", self.nodes);
         }
         for note in &self.notes {
             let _ = writeln!(out, "note: {note}");
@@ -978,7 +967,7 @@ impl Run {
         if options.actor.is_none() {
             self.nodes(report).await?;
             anyhow::ensure!(
-                !report.apps.is_empty() || report.nodes + report.nodes_old_format > 0,
+                !report.apps.is_empty() || report.nodes > 0,
                 "nothing of a cluster is under this bucket prefix: no app and no node"
             );
         }
@@ -2133,8 +2122,8 @@ impl Run {
         }
     }
 
-    /// The node leases: each decodes. Counts in `report` how many do, and
-    /// how many heartbeats are in an older format. The mark a `cluster
+    /// The node leases: each decodes. Counts in `report` how many do.
+    /// The mark a `cluster
     /// forget` leaves at `nodes/<id>` (ADR 0043) is not a node and not a
     /// problem; one older than `cluster status` allows is a note, in the
     /// same words: its command did not finish.
@@ -2148,11 +2137,11 @@ impl Run {
                 let body = match self.get(&meta.location, None, MAX_RECORD).await {
                     Ok(body) => body,
                     // Forgotten since it was listed.
-                    Err(history::Error::Missing(_)) => return Ok((0, 0, None, None)),
+                    Err(history::Error::Missing(_)) => return Ok((0, None, None)),
                     Err(e) => {
                         let key = meta.location.as_ref();
                         let p = failed(key, "node", e.to_string(), lost(&e));
-                        return Ok((0, 0, Some(p), None));
+                        return Ok((0, Some(p), None));
                     }
                 };
                 if let Some(at_ms) = wasmkeep_cluster::node_lease::forgotten(&body) {
@@ -2164,25 +2153,22 @@ impl Run {
                             meta.location
                         )
                     });
-                    return Ok((0, 0, None, note));
+                    return Ok((0, None, note));
                 }
                 Ok::<_, anyhow::Error>(if NodeLeaseObject::decode(&body).is_some() {
-                    (1, 0, None, None)
-                } else if wasmkeep_cluster::membership::NodeInfo::decode(&body).is_some() {
-                    (0, 1, None, None)
+                    (1, None, None)
                 } else {
                     let p = problem(
                         meta.location.as_ref(),
                         "node",
                         "does not decode as a node lease or a heartbeat",
                     );
-                    (0, 0, Some(p), None)
+                    (0, Some(p), None)
                 })
             })
             .try_buffer_unordered(CONCURRENCY);
-        while let Some((lease, older, found, note)) = checks.try_next().await? {
+        while let Some((lease, found, note)) = checks.try_next().await? {
             report.nodes += lease;
-            report.nodes_old_format += older;
             self.add(found);
             report.notes.extend(note);
         }

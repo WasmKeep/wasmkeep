@@ -642,16 +642,16 @@ async fn a_twin_of_an_older_version_is_found_too() {
     let why = tokio::time::timeout(Duration::from_secs(5), a.service.node_id_lost())
         .await
         .expect("the older twin was never noticed");
-    // Whichever finds it first (the listing or the next lease write's
-    // re-read), the same verdict.
+    // The retired header is unreadable; the failed lease write detects
+    // its replacement even though heartbeat listings omit it.
     assert!(
-        why.starts_with("an older version of WasmKeep runs with this node id: "),
+        why.starts_with("this node's lease object holds something this version cannot read: "),
         "{why}"
     );
     assert!(why.contains("the other goes on"), "{why}");
     assert_eq!(
         a.service.not_ready(),
-        Some("an older version of WasmKeep runs with this node id")
+        Some("this node's lease object holds something this version cannot read")
     );
 }
 

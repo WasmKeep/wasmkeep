@@ -606,9 +606,6 @@ pub(crate) struct Cluster {
     lease_stop: tokio::sync::watch::Sender<bool>,
     /// Set once the lease task has ended, whatever the way.
     lease_done: tokio::sync::watch::Sender<bool>,
-    /// Old-format heartbeats seen by the listing: `written_at`, and when
-    /// that body was first seen (see [`Cluster::note_old_versions`]).
-    old_heartbeats: Mutex<HashMap<String, (u64, tokio::time::Instant)>>,
     /// When another node's lease may be fenced (ADR 0020, section 2).
     fence_watch: Mutex<wasmkeep_cluster::node_lease::FenceWatch>,
     /// Nodes the listing found due for a fence, for the fence task
@@ -1088,7 +1085,6 @@ impl Cluster {
             lapse_hook: std::sync::OnceLock::new(),
             lease_stop: tokio::sync::watch::Sender::new(false),
             lease_done: tokio::sync::watch::Sender::new(false),
-            old_heartbeats: Mutex::new(HashMap::new()),
             fence_watch: Mutex::new(wasmkeep_cluster::node_lease::FenceWatch::new(
                 &config.lease,
                 u64::try_from(lease_attempt(&config.lease).as_millis()).unwrap_or(u64::MAX),

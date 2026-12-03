@@ -65,9 +65,9 @@ pub(super) enum ClusterCommand {
     /// machine gone), writes a fence so the node's actors are freed 15 s
     /// from now.
     Fence(NodeArgs),
-    /// Remove a retired node's heartbeat in the format from before node
-    /// leases, or a released node lease no ownership record names, once it
-    /// is older than 25 s (its horizon plus a lease's ttl and grace).
+    /// Remove an unreadable node object by key, after stopping its writer,
+    /// or a released node lease older than 25 s (its horizon plus a lease's
+    /// ttl and grace). No ownership record may name the node.
     /// Refuses a recent one (that node may still run), a released lease a
     /// record still names (it is what frees that record), and a live or
     /// fenced node lease (never deleted: fence a live one instead). Once
@@ -340,8 +340,8 @@ pub(super) fn cluster_fence(args: &NodeArgs) -> anyhow::Result<()> {
             args.node,
             args.node
         ),
-        OperatorFence::OldFormat => anyhow::bail!(
-            "{}'s heartbeat is in the format from before node leases: that node would not read a fence. Stop it; once its heartbeat is stale, `wasmkeep cluster forget {}` removes it",
+        OperatorFence::Unreadable => anyhow::bail!(
+            "nodes/{} does not decode as a node lease: no fence written. Stop any process writing this key; `wasmkeep cluster forget {}` removes the unreadable object",
             args.node,
             args.node
         ),
@@ -572,7 +572,7 @@ mod fence_tests {
             let reported = match outcome {
                 OperatorFence::Fenced { written_at_ms, .. }
                 | OperatorFence::NotLive { written_at_ms, .. } => written_at_ms,
-                OperatorFence::OldFormat | OperatorFence::Forgotten => unreachable!(),
+                OperatorFence::Unreadable | OperatorFence::Forgotten => unreachable!(),
             };
             assert_eq!(reported, at, "{key}");
         }

@@ -15,19 +15,6 @@
 # From 0.9.0 it is the proof of ADR 0043 (section 8), and goes on:
 # - back and forward: one node returns to the old release and goes up
 #   again, with the same checks, before anything is finalized;
-# - the gate, on the format the new minor version brings: deploy manifest
-#   8 (a wasmkeep.toml with `apart-from` and `spread`) beside v0.8.1, and
-#   `cluster markers clean` (the generation floor, ADR 0045) beside v0.9.x.
-#   It is refused while a node of the old release is live, and `cluster
-#   upgrade finalize` is refused naming that node; with every node new it
-#   is still refused, naming the floor; after `cluster upgrade finalize`
-#   it is accepted. The deploy with the keys is accepted after the
-#   finalize either way, and placement follows the keys;
-# - the returning old node: after the finalize a node of the old release
-#   started again stops itself on the upgrade floor, which it names. Once
-#   manifest 8 is current, a node that cannot read it (0.8.1, and 0.8.0
-#   or 0.8.1 as the older release below) stops on the manifest. None
-#   answers a request, and the counter goes on through the others;
 # - tracing (ADR 0044): two new nodes export to a collector this script
 #   runs, with --trace-sample 0. A client's `traceparent ...-01` forwarded
 #   by a node of the old release is not followed; through a new node that
@@ -46,29 +33,15 @@
 #   writes). The returning old node stops on the floor after the
 #   finalize, and on manifest 9 once it is current (it reads the current
 #   manifest before the floor), as the older release does;
-# - the generation floor (ADR 0045, from a new side of 0.10): an actor
-#   created by a new node before the finalize has a marker, byte for byte
-#   0.9's, and an old node takes it over; one created by an old node is
-#   taken over by a new one after the finalize above its marker; a node
-#   that served through the finalize creates an actor with no marker, and
-#   after `cluster markers clean` one above a removed marker's number,
-#   with `cluster verify` counting no marker left;
 # - released node leases removed (ADR 0020, amendment of 2026-11-27,
 #   from a new side of 0.10): beside a node of the old release, the
 #   lowest-id new node removes a lease released two days before, and
 #   keeps one released a minute before;
-# - markers cleaned first (ADR 0045, section 6, as built in 0.11; in both
-#   modes, since this checkout's nodes read no marker whatever version
-#   they report, and so from an old side of 0.10 or later only): before
-#   the first node is upgraded, the new CLI's `cluster
-#   upgrade status` names the app whose markers are not cleaned and exits
-#   with 1, and with 0 after `cluster markers clean` (from an old side of
-#   0.11, whose apps are born cleaned, it exits with 0 at once); at the
-#   end, node d of the new side refuses an uncleaned app (an app that ran
-#   on the old release, with a restore's marker left and, from 0.11, its
-#   generation floor removed), naming the cleanup and
-#   cleaning nothing, then serves it after the cleanup, the marker's actor
-#   above its number;
+# - removal cases: a leftover format-2 heartbeat across the first new
+#   node's start, with both versions serving, and forget deleting it by
+#   key; restore below floor 0.10 into a registered app refuses without
+#   writes; a dormant uncleaned app refuses the new node, then serves
+#   after the new CLI's `cluster markers clean`, above the marker's seed;
 # - CLI skew: the old CLI against the finalized cluster (`deploy`,
 #   `secrets set`, `cluster status`, `cluster drain`, `backup create`):
 #   each works and is read rightly, or is refused and changes nothing;
@@ -81,10 +54,10 @@
 #   old release then stops on that app's floor.
 #
 # Two modes, by the two binaries' minor versions:
-# - the next minor version (0.10 beside v0.9.x): everything above. A new
+# - the next minor version (0.12 beside v0.11.x): everything above. A new
 #   side two minor versions or more ahead is refused: a cluster is
 #   upgraded one minor version at a time;
-# - the same minor version (a patch release: 0.9.1 beside v0.9.0): the
+# - the same minor version (a patch release: 0.11.1 beside v0.11.0): the
 #   upgrade under load, the four paths below, one node back and up again,
 #   and both CLIs on the mixed cluster. Nothing is gated between two
 #   patches of one minor version, so the gate, the returning old node, the
@@ -94,10 +67,10 @@
 # The new side's version. A gated format is written only by a `wasmkeep`
 # of the next minor version, and a build of this checkout reports the
 # workspace version, which the release's pull request bumps. Until then,
-# MIXED_VERSION_NEW_VERSION=0.10.0 builds the new side with the test-only
+# MIXED_VERSION_NEW_VERSION=0.12.0 builds the new side with the test-only
 # feature `test-version` of wasmkeep-cluster and WASMKEEP_TEST_VERSION
 # (see its build.rs), into its own target directory: it reports
-# `0.10.0+test.<commit>`. Without the variable the plain release build is
+# `0.12.0+test.<commit>`. Without the variable the plain release build is
 # used and nothing is overridden: the next-minor mode once the workspace
 # version is ahead of OLD_VERSION, the same-minor mode otherwise.
 #
@@ -122,8 +95,8 @@
 #   MIXED_VERSION_NEW_VERSION (unset): the version the new side is built
 #   to report, X.Y.Z (the test-only override above). Unset: this
 #   checkout's own version.
-#   MIXED_VERSION_OLDER_VERSION (v0.8.0 when OLD_VERSION is v0.8.1, v0.8.1
-#   when it is v0.9.x, v0.10.1 when it is v0.11.x, else none): an older
+#   MIXED_VERSION_OLDER_VERSION (v0.10.1 when OLD_VERSION is v0.11.x,
+#   else none): an older
 #   release, started once after the finalize (next-minor mode): it must
 #   stop on the gated manifest it cannot read (8 beside v0.8.x, 9 beside
 #   v0.11.x), else on the floor.
@@ -141,12 +114,6 @@ root=$PWD
 # The SHA-256 of each known release's wasmkeep-<v>-x86_64-unknown-linux-gnu.tar.gz,
 # as its SHA256SUMS asset lists it. Add the next release here.
 declare -A PINNED_SHA256=(
-  [v0.7.0]=3dda0dfebc23428fff34779515b83bae38327923ffb7755b7a3c97872e5b469b
-  [v0.8.0]=966f254da08c68b0ffc5d41018b61aebe188b078d2819a764e6935abaa0a5c0e
-  [v0.8.1]=88f7a35dd5e96306f5ef51c0987d9cf7d3f55b7601fb5e8fa8b43a77e6bdf6ac
-  [v0.9.0]=b2a5b38c82f5ef3d6a59c26bd6460610c4dc684305b0a9ec73be3db294311240
-  [v0.9.2]=8305eae39a82ab08c5f17a5b237c7664d593ce78df2e618bdb4697a968b9e00d
-  [v0.10.0]=d19fb2edb5209ddcbe4ff9cd06e3b1c98c884601e5b7ce9b8c121fc90bc1ef34
   [v0.10.1]=3318e487bb698616d621aad8ac6a906a36d2012b8eaaa6aa56067c93a005e7ce
   [v0.11.0]=cdbd9c745696db0461622bf5938d967845d755f7cc259d529be8588eed53d0a8
 )
@@ -281,18 +248,11 @@ if [ $gated = 1 ]; then
     echo "the new side is $new_minor, not the minor version after $old_minor ($old_next):" \
       "a cluster is upgraded one minor version at a time" >&2; exit 2; }
 fi
-# What the upgrade gates (ADR 0043, section 2), by the minor version that
-# introduced it: deploy manifest 8 (`apart-from` and `spread`) from 0.9,
-# and the generation floor (ADR 0045: `cluster markers clean`, and no
-# per-actor marker for a new actor) from 0.10. A format the old release
-# already writes is not gated between the two: the gate phase checks the
-# one the new side brings.
+# Gate the format introduced by the new minor version.
 gate_manifest=0
-genfloor=0
 gate_peer_held=0
 if [ $gated = 1 ]; then
   minor_ge "$old_minor" 0.9 || gate_manifest=1
-  [ "$new_minor" != 0.10 ] || genfloor=1
   # Writes held by a peer (ADR 0046, manifest 9): from 0.12.
   if minor_ge "$new_minor" 0.12 && ! minor_ge "$old_minor" 0.12; then gate_peer_held=1; fi
 fi
@@ -300,22 +260,16 @@ fi
 # report (ADR 0045, section 6, as built in 0.11): they refuse an app whose
 # markers are not cleaned, so `cluster markers clean` runs before the first
 # node is upgraded, as `cluster upgrade status` says, and an uncleaned app
-# is refused at the end. That needs the old side at 0.10 or later (the
-# cleanup needs the floor 0.10), in either mode.
+# is refused at the end. The supported old side is 0.11 or later.
 markers_required=1
-minor_ge "$old_minor" 0.10 || {
+minor_ge "$old_minor" 0.11 || {
   echo "the old side is $old_minor: this checkout's nodes read no per-actor marker and start" \
     "only on an app whose markers were cleaned, which needs the floor 0.10. Start from" \
-    "v0.10.x" >&2; exit 2; }
-# A release older than the old one, for the returning node: 0.8.0 (it
-# reads no floor) beside v0.8.1, 0.8.1 (two minor versions below the new
-# side) beside v0.9.x: each stops on the manifest it cannot read once
-# manifest 8 is current. Beside v0.11.x, 0.10.1 (two minor versions below
-# the new side), which reads manifest 8: it stops on the floor.
+    "v0.11.x" >&2; exit 2; }
+# v0.10.1 remains the older release beside v0.11.x: after the finalize
+# it must stop on the floor before any gated manifest is deployed.
 older_bin=""; older_short=""
 case $OLD_VERSION in
-  v0.8.1) older_default=v0.8.0 ;;
-  v0.9.*) older_default=v0.8.1 ;;
   v0.11.*) older_default=v0.10.1 ;;
   *) older_default="" ;;
 esac
@@ -537,9 +491,6 @@ s3() { # s3 KEY [curl args...]
 }
 # A bucket object as moto holds it, or nothing.
 s3obj() { s3 "$1" 2>/dev/null || true; }
-# Test-actor NAME's per-actor marker, and its ownership record's generation.
-marker_of() { s3obj "state/$APP/leases/t/$1"; }
-owner_gen() { s3obj "state/$APP/owners/t/$1" | sed -n 3p; }
 holder() { # holder CLASS/NAME: the node owning it, - for none, ? when unknown
   new actor where --app "$APP" --bucket "$BUCKET" --json "$1" 2>/dev/null \
     | jq -r '.[0].owner // "-"' 2>/dev/null || echo "?"
@@ -607,6 +558,7 @@ words() { status_json | jq -r --arg n "$1" '.nodes[] | select(.id == $n and .liv
 # finalized: the old CLI is then judged in its own step): three live, each
 # node serving on the version it runs.
 status_clis="new old"
+retired_heartbeat_present=0
 check_status() {
   local cli out
   for cli in $status_clis; do
@@ -615,7 +567,11 @@ check_status() {
     local live who
     who="$( [ "$cli" = new ] && echo "new CLI" || echo "$old_short CLI")"
     live=$(printf '%s\n' "$out" | grep -Eo '^[0-9]+ of [0-9]+ nodes live' || true)
-    if [ "$live" = "3 of 3 nodes live" ]; then pass "cluster status ($who): $live"
+    local expected="3 of 3 nodes live"
+    if [ "$cli" = old ] && [ "$old_minor" = 0.11 ] && [ "$retired_heartbeat_present" = 1 ]; then
+      expected="3 of 4 nodes live"
+    fi
+    if [ "$live" = "$expected" ]; then pass "cluster status ($who): $live"
     else fail "cluster status ($who): '${live:-no summary}'"; fi
     for n in "${NODES[@]}"; do
       local line v
@@ -1247,26 +1203,6 @@ strict_only() { # strict_only WHEN
   if [ "$n" -gt 0 ] && [ -z "$bad" ]; then pass "only strict writes $1: none of the $n ownership records of class t listed (a listing's first page) names a witness"
   else fail "ownership records of class t $1: $n read, version 3 (a witness) in:${bad:- none}"; fi
 }
-# The per-actor lease markers `cluster verify` counts in the app.
-markers_left() {
-  (new cluster verify --bucket "$BUCKET" --app "$APP" --json 2>/dev/null || true) \
-    | jq -r '.apps[0].lease_markers' 2>/dev/null || true
-}
-# The gate of 0.10 (ADR 0045, section 4): `cluster markers clean`, which
-# must be refused, naming the floor and `cluster upgrade finalize`, and
-# remove no marker: its message in OUT.
-markers_refused() { # markers_refused NAME
-  local before after
-  before=$(markers_left)
-  run_cli "$1" new cluster markers clean --bucket "$BUCKET" --app "$APP" --yes
-  after=$(markers_left)
-  if [ "$RC" != 0 ] && [[ $before =~ ^[1-9][0-9]*$ ]] && [ "$after" = "$before" ] \
-    && [[ $OUT == *"upgrade floor is $old_minor"* ]] && [[ $OUT == *"cluster upgrade finalize"* ]]; then
-    pass "cluster markers clean is refused on a cluster of $(versions), naming the floor $old_minor and \`cluster upgrade finalize\`; $after markers left: $OUT"
-  else
-    fail "cluster markers clean on a cluster of $(versions): exit $RC, markers '$before' -> '$after' (want refused on the floor $old_minor, none removed): $OUT"
-  fi
-}
 # feed/NAME then fan/NAME, each woken by a request through node R: where
 # each ran, in FEED_ON and FAN_ON.
 pair_wake() { # pair_wake NAME R
@@ -1554,33 +1490,37 @@ done
 # ---------------------------------------------------------------- 1..3 upgrade
 phase=upgrade
 if [ $markers_required = 1 ]; then
-  # The check before the upgrade (ADR 0045, section 6, as built): the new
-  # CLI's `cluster upgrade status` names the app whose markers are not
-  # cleaned and exits with 1; after `cluster markers clean`, with every
-  # node on $old_short, it exits with 0. An app born on 0.11 or later has
-  # `markers none` from its first node: cleaned, and the status exits
-  # with 0 before any cleanup.
+  # Apps born on the supported previous release are already cleaned.
   begin markers-before-upgrade
-  if minor_ge "$old_minor" 0.11; then
-    run_cli markers-status-before new cluster upgrade status --bucket "$BUCKET" --json
-    st=$(jq -r --arg a "$APP" '.markers[] | select(.app == $a) | .state' "$run/markers-status-before.txt" 2>/dev/null)
-    if [ "$RC" = 0 ] && [ "$st" = cleaned ]; then pass "new CLI cluster upgrade status before the upgrade: $APP, born on $old_short, cleaned, exit 0"
-    else fail "new CLI cluster upgrade status before the upgrade: exit $RC, $APP '$st' (want cleaned, exit 0): $OUT"; fi
-  else
-    run_cli markers-status-before new cluster upgrade status --bucket "$BUCKET" --json
-    st=$(jq -r --arg a "$APP" '.markers[] | select(.app == $a) | .state' "$run/markers-status-before.txt" 2>/dev/null)
-    if [ "$RC" = 1 ] && [ "$st" = "not cleaned" ]; then pass "new CLI cluster upgrade status before the upgrade: $APP not cleaned, exit 1"
-    else fail "new CLI cluster upgrade status before the upgrade: exit $RC, $APP '$st' (want not cleaned, exit 1): $OUT"; fi
-    run_cli markers-clean-before new cluster markers clean --bucket "$BUCKET" --app "$APP" --yes
-    [ "$RC" = 0 ] && pass "new CLI cluster markers clean on a cluster of $(versions): $OUT" \
-      || fail "new CLI cluster markers clean on a cluster of $(versions): exit $RC: $OUT"
-    run_cli markers-status-after new cluster upgrade status --bucket "$BUCKET" --json
-    st=$(jq -r --arg a "$APP" '.markers[] | select(.app == $a) | .state' "$run/markers-status-after.txt" 2>/dev/null)
-    if [ "$RC" = 0 ] && [ "$st" = cleaned ]; then pass "new CLI cluster upgrade status after the cleanup: $APP cleaned, exit 0"
-    else fail "new CLI cluster upgrade status after the cleanup: exit $RC, $APP '$st' (want cleaned, exit 0): $OUT"; fi
-  fi
+  run_cli markers-status-before new cluster upgrade status --bucket "$BUCKET" --json
+  st=$(jq -r --arg a "$APP" '.markers[] | select(.app == $a) | .state' "$run/markers-status-before.txt" 2>/dev/null)
+  if [ "$RC" = 0 ] && [ "$st" = cleaned ]; then pass "new CLI cluster upgrade status before the upgrade: $APP, born on $old_short, cleaned, exit 0"
+  else fail "new CLI cluster upgrade status before the upgrade: exit $RC, $APP '$st' (want cleaned, exit 0): $OUT"; fi
 fi
+# A leftover pre-lease heartbeat must not keep either supported version
+# from serving. Leave it across the first 0.12 start to exercise the skew
+# check's unreadable-object wait, then delete it by key with the new CLI.
+begin retired-heartbeat
+retired_heartbeat_present=1
+s3 nodes/retired -X PUT --data-binary $'wasmkeep-node 2\nretired\nhttp://retired\n0.3.0\n1\nmv/test\n' >/dev/null \
+  || fail "writing the retired heartbeat failed"
 begin upgrade-a; swap a "$new_bin" || exit 1
+
+begin retired-heartbeat-forget
+for n in a b c; do
+  if wait_ready "$n" 30; then pass "node $n ($(label "${bin[$n]}")) serves beside the leftover heartbeat"; fi
+done
+check_counter
+run_cli retired-fence new cluster fence retired --bucket "$BUCKET"
+if [ "$RC" != 0 ] && [[ $OUT == *"does not decode"* ]] && [ -n "$(s3obj nodes/retired)" ]; then
+  pass "fence refuses the unreadable heartbeat and keeps it: $OUT"
+else fail "fence of the retired heartbeat: exit $RC: $OUT"; fi
+run_cli retired-forget new cluster forget retired --bucket "$BUCKET"
+if [ "$RC" = 0 ] && [[ $OUT == *"unreadable object nodes/retired"* ]] && [ -z "$(s3obj nodes/retired)" ]; then
+  pass "forget removes the retired heartbeat by its key: $OUT"
+else fail "forget of the retired heartbeat: exit $RC: $OUT"; fi
+retired_heartbeat_present=0
+check_status
 
 # Both CLIs on the mixed cluster (a new; b, c old). The new CLI deploys the
 # pusher from this checkout's SDK, every other room class from the old
@@ -1614,6 +1554,29 @@ else fail "new CLI backup create on a cluster of $(versions): exit $RC: $OUT"; f
 backup_by old old backup-old-mixed
 if [ "$RC" = 0 ]; then pass "$old_short CLI backup create on a cluster of $(versions): $(tail -n 1 "$run/backup-old-mixed.txt")"
 else fail "$old_short CLI backup create on a cluster of $(versions): exit $RC: $OUT"; fi
+begin restore-below-generation-floor
+restore_prefix=restore-scratch
+s3 "$restore_prefix/formats/$APP/floor" -X PUT --data-binary $'wasmkeep-floor 1\n0.9\n' >/dev/null \
+  || fail "writing the restore target's floor failed"
+restore_node=$(printf 'wasmkeep-node 3\nreleased restore-old\n%s\nrestore-old\nhttp://restore-old\n%s\n%s\n\n\nserving\n\nrestore genfloor\n' "$(($(now_ms) - 60000))" "$old_label" "$APP")
+s3 "$restore_prefix/nodes/restore-old" -X PUT --data-binary "$restore_node" >/dev/null \
+  || fail "writing the restore target's registered node failed"
+run_cli restore-below-floor new backup restore --from "$BACKUP/old" --app "$APP" --bucket "$BUCKET/$restore_prefix"
+# Archive verification precedes the refusal; inspect its complete output.
+OUT=$(tail -n 1 "$run/restore-below-floor.txt")
+if [ "$RC" != 0 ] && grep -q 'registered nodes' "$run/restore-below-floor.txt" \
+  && grep -q 'wasmkeep cluster upgrade finalize' "$run/restore-below-floor.txt" \
+  && grep -q 'wasmkeep cluster markers clean' "$run/restore-below-floor.txt"; then
+  pass "restore below floor 0.10 with a registered node refuses, naming finalize and cleanup: $OUT"
+else fail "restore below floor 0.10: exit $RC: $OUT"; fi
+restore_keys=$(s3 "?list-type=2&prefix=$restore_prefix/" | grep -o '<Key>[^<]*</Key>' | wc -l)
+if [ "$restore_keys" = 2 ] && [ "$(s3obj "$restore_prefix/formats/$APP/floor" | tail -1)" = 0.9 ] \
+  && [ "$(s3obj "$restore_prefix/nodes/restore-old")" = "$restore_node" ]; then
+  pass "the refused restore kept exactly the target's floor and registered node, with no writes"
+else fail "the refused restore changed the target ($restore_keys keys)"; fi
+del_obj "$restore_prefix/nodes/restore-old"
+del_obj "$restore_prefix/formats/$APP/floor"
+
 sleep 8
 for n in "${NODES[@]}"; do
   req_retry 20 GET "$n" "/actor/t/at-$n/env?name=MV_CONFIG"
@@ -1741,11 +1704,6 @@ if [ $gated = 1 ]; then
     if [[ $OUT == *"needs every node at $new_minor"* ]] && [[ $OUT == *"upgrade floor is $old_minor"* ]]; then
       pass "the refusal is the floor's: the format needs every node at $new_minor, and the floor is $old_minor"
     else fail "the refusal is not the floor's (needs every node at $new_minor, upgrade floor is $old_minor): $OUT"; fi
-  elif [ $genfloor = 1 ]; then
-    # Every actor created so far has its marker, beside a node that
-    # writes and reads them.
-    markers_refused markers-clean-mixed
-    case $OUT in *"c ($old_label"*) gate_names="the refusal of \`cluster markers clean\`" ;; esac
   fi
   if [ $gate_peer_held = 1 ]; then
     # Manifest 9 beside the old node: refused, naming it (not the floor,
@@ -1768,24 +1726,6 @@ if [ $gated = 1 ]; then
   up=$(upgrade_state)
   if [[ $up == "mixed|$old_minor|"* ]]; then pass "cluster upgrade status: mixed, floor $old_minor ($up)"
   else fail "cluster upgrade status on a cluster of $(versions): '$up' (want mixed, floor $old_minor)"; fi
-
-  if [ $genfloor = 1 ]; then
-    # ADR 0045, section 5: before the finalize a new node writes what 0.9
-    # does, and an old node takes the actor over; an actor the old node
-    # creates is kept for the line after the finalize.
-    begin genfloor-before-finalize
-    if pin_actor gf-new a; then
-      m=$(marker_of gf-new)
-      if [[ $m == "wasmkeep-lease 2"$'\n'* ]]; then pass "t/gf-new, created by a ($new_label) before the finalize, has 0.9's marker ($(echo "$m" | tr '\n' ' '))"
-      else fail "t/gf-new, created by a before the finalize, has no 0.9 marker: '$m'"; fi
-      g=$(owner_gen gf-new)
-      if pin_actor gf-new c && [ "$(owner_gen gf-new)" -gt "${g:-0}" ]; then pass "c ($old_label) takes t/gf-new over, at generation $(owner_gen gf-new)"
-      else fail "c ($old_label) did not take t/gf-new over (generation ${g:-?} -> $(owner_gen gf-new))"; fi
-    fi
-    if pin_actor gf-old c && [ -n "$(marker_of gf-old)" ]; then pass "t/gf-old, created by c ($old_label), has a marker"
-    else fail "t/gf-old, created by c ($old_label): no marker ($(marker_of gf-old))"; fi
-    retries
-  fi
 
   # ---------------------------------------------------------------- tracing, one old node live
   # ADR 0044, section 4 and "Not settled", 11: a node follows the sampled
@@ -1893,8 +1833,6 @@ if [ $gated = 1 ]; then
       && [[ $OUT == *"cluster upgrade finalize"* ]]; then
       pass "with every node new the refusal names the floor ($old_minor) and \`cluster upgrade finalize\`"
     else fail "with every node new the refusal does not name the floor $old_minor and finalize: $OUT"; fi
-  elif [ $genfloor = 1 ]; then
-    markers_refused markers-clean-unfinalized
   fi
   if [ $gate_peer_held = 1 ]; then
     held_refused deploy-held-unfinalized
@@ -1928,35 +1866,6 @@ if [ $gated = 1 ]; then
   else fail "cluster upgrade status after the finalize: '$up' (want one version, floor $new_minor)"; fi
   # The old CLI is judged in its own step from here on.
   status_clis=new
-
-  if [ $genfloor = 1 ] && [ $finalized = 1 ]; then
-    # ADR 0045, sections 2 and 4, on nodes that served through the
-    # finalize: no marker for a new actor; one created by 0.9 taken over
-    # above its marker; after the cleanup, an actor whose marker was the
-    # only carrier of its generation starts above it.
-    begin genfloor-after-finalize
-    old_marker=$(marker_of gf-old | sed -n 2p)
-    if pin_actor gf-old a && [ "$(owner_gen gf-old)" -gt "${old_marker:-0}" ]; then pass "a takes t/gf-old (created by $old_short) over at generation $(owner_gen gf-old), above its marker's ${old_marker:-?}"
-    else fail "t/gf-old after the finalize: generation $(owner_gen gf-old), its marker ${old_marker:-?}"; fi
-    if pin_actor gf-after a && [ -z "$(marker_of gf-after)" ]; then pass "t/gf-after, created by a after the finalize, has no marker"
-    else fail "t/gf-after, created after the finalize: marker '$(marker_of gf-after)'"; fi
-    # A restore's marker, the only carrier of its actor's generation.
-    s3 "state/$APP/leases/t/gf-seeded" -X PUT --data-binary $'wasmkeep-lease 2\n41\n' >/dev/null \
-      || fail "writing a restore's marker for t/gf-seeded to moto failed"
-    run_cli markers-clean new cluster markers clean --bucket "$BUCKET" --app "$APP" --yes
-    if [ "$RC" = 0 ] && [ -z "$(marker_of gf-seeded)" ] && [ -z "$(marker_of gf-new)" ]; then pass "cluster markers clean (exit 0): $OUT"
-    else fail "cluster markers clean: exit $RC, gf-seeded's marker '$(marker_of gf-seeded)': $OUT"; fi
-    left=$( (new cluster verify --bucket "$BUCKET" --app "$APP" --json 2>/dev/null || true) | jq -r '.apps[0].lease_markers' 2>/dev/null || true)
-    if [ "$left" = 0 ]; then pass "cluster verify counts no lease marker left"
-    else fail "cluster verify after the cleanup: lease markers left '$left'"; fi
-    if pin_actor gf-seeded a && [ "$(owner_gen gf-seeded)" -gt 41 ]; then pass "t/gf-seeded starts at generation $(owner_gen gf-seeded), above its removed marker's 41"
-    else fail "t/gf-seeded after the cleanup: generation '$(owner_gen gf-seeded)', not above 41"; fi
-    check_all
-    retries
-  elif [ $genfloor = 1 ]; then
-    begin genfloor-after-finalize
-    fail "the generation floor's checks after the finalize were not run: the upgrade was not finalized"
-  fi
 
   # The floor is raised and nothing behind it is written yet: a node of the
   # old release reads every manifest, and must stop on the floor alone.
@@ -2300,7 +2209,7 @@ if [ $markers_required = 1 ]; then
   stop_node d
   s3 "state/$SIDE_APP/leases/t/gone" -X PUT --data-binary $'wasmkeep-lease 2\n41\n' >/dev/null \
     || fail "writing a restore's marker for $SIDE_APP's t/gone to moto failed"
-  if minor_ge "$old_minor" 0.11; then del_obj "state/$SIDE_APP/generation-floor"; fi
+  del_obj "state/$SIDE_APP/generation-floor"
   run_cli marks-status new cluster upgrade status --bucket "$BUCKET" --app "$SIDE_APP" --json
   st=$(jq -r '.markers[0].state' "$run/marks-status.txt" 2>/dev/null)
   if [ "$RC" = 1 ] && [ "$st" = "not cleaned" ]; then pass "new CLI cluster upgrade status names $SIDE_APP not cleaned (exit 1)"

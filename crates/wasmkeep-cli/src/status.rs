@@ -39,8 +39,8 @@ impl wasmkeep_cluster::lease::Clock for Wall {
 /// What `wasmkeep cluster forget` may delete, once checked.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Forgettable {
-    /// A heartbeat in the format from before node leases.
-    OldFormat,
+    /// An object that cannot be read as a node lease or heartbeat.
+    Unreadable,
     /// A `released` node lease: deleted only if no ownership record names
     /// its node ([`records_naming`]).
     Released,
@@ -48,19 +48,25 @@ pub(crate) enum Forgettable {
 
 /// Whether `wasmkeep cluster forget` may delete a heartbeat object with this
 /// body at `now_ms`, older than its horizon plus a lease's ttl and grace
-/// (the defaults, 25 s): one in the format from before node leases (a
-/// retired node's), or a `released` node lease (ADR 0020, amendment of
+/// (the defaults, 25 s): a `released` node lease (ADR 0020, amendment of
 /// 2026-11-20: its instance never writes again; deleted only if no record
 /// names its node). A `live` one is never deleted (fence it to revoke the
 /// node), nor a `fenced` one: its process did not stop cleanly, so records
 /// likely still name it, and the fence is the evidence that frees them and
-/// that ends that instance. A recent one may still run.
+/// that ends that instance. A recent one may still run. An unreadable object
+/// can be removed by key after its writer is stopped; the caller checks
+/// ownership records and rereads it immediately before the delete.
 pub(crate) fn may_forget(body: &[u8], now_ms: u64) -> Result<Forgettable, String> {
     let Some(info) = NodeInfo::decode(body) else {
-        return Err("this heartbeat is in a format this version cannot read: left alone".into());
+        // A lease without a heartbeat payload (notably a created fence)
+        // is still evidence that must be kept.
+        if wasmkeep_cluster::node_lease::NodeLeaseObject::decode(body).is_some() {
+            return Err("this node lease has no readable heartbeat payload: left alone".into());
+        }
+        return Ok(Forgettable::Unreadable);
     };
     let what = match info.lease {
-        None => Forgettable::OldFormat,
+        None => return Err("this heartbeat has no node lease: left alone".into()),
         Some(NodeState::Released) => Forgettable::Released,
         Some(NodeState::Live) => {
             return Err(format!(
@@ -155,8 +161,8 @@ pub(crate) async fn records_naming(
 /// this command, by a write conditioned on the version that was checked,
 /// and the mark is deleted: a process that started under that id
 /// meanwhile makes that write fail, and one that reads the mark waits for
-/// it to be gone. Before the finalize, and for a heartbeat from before
-/// node leases, the object is read again and deleted, as before 0.9, and
+/// it to be gone. Before the finalize, and for an unreadable object,
+/// the object is read again and deleted, as before 0.9, and
 /// the answer says so. A mark an earlier run left is deleted.
 pub(crate) async fn forget_on(
     store: &Arc<dyn ObjectStore>,
@@ -210,14 +216,14 @@ pub(crate) async fn forget_on(
         };
     }
     let what = may_forget(&body, now_ms)?;
-    if what == Forgettable::Released {
-        // No new record can name it: only its own process writes records
-        // naming it, and that process released. A new process under the
-        // id would replace the object first, which the read below sees.
+    {
+        // Keep any object named by an ownership record, including an
+        // unreadable one whose app is unknown. A new process under the
+        // id replaces the object first; the reread checks its version.
         let named = records_naming(store, prefix, node).await?;
         if named > 0 {
             return Err(format!(
-                "{node}'s released lease is kept: {named} ownership record(s) still name it, as their holder (its lease is what frees them: each is taken over by the next request for its actor) or as the witness of acknowledged writes (each actor's takeover waits for that node's store; if the node is lost for good, `wasmkeep actor accept-loss --node {node}` gives them up). Run the command again later"
+                "{node}'s object is kept: {named} ownership record(s) still name it, as their holder (its lease is what frees them: each is taken over by the next request for its actor) or as the witness of acknowledged writes (each actor's takeover waits for that node's store; if the node is lost for good, `wasmkeep actor accept-loss --node {node}` gives them up). Run the command again later"
             ));
         }
     }
@@ -265,9 +271,8 @@ pub(crate) async fn forget_on(
     let again = bucket
         .get(&key)
         .await
-        .map_err(|e| format!("reading {key}: {e:?}"))?
-        .map(|(b, _)| b);
-    if again.as_deref() != Some(body.as_slice()) {
+        .map_err(|e| format!("reading {key}: {e:?}"))?;
+    if again.as_ref() != Some(&(body.clone(), version)) {
         return Err(changed());
     }
     bucket
@@ -275,7 +280,9 @@ pub(crate) async fn forget_on(
         .await
         .map_err(|e| format!("deleting {key}: {e:?}"))?;
     Ok(match what {
-        Forgettable::OldFormat => format!("Removed {node}'s retired heartbeat."),
+        Forgettable::Unreadable => {
+            format!("Removed unreadable object {key} (no ownership record names {node}).")
+        }
         Forgettable::Released => format!("Removed {node}'s released node lease.{unmarked}"),
     })
 }
@@ -664,24 +671,6 @@ impl Report {
         (ids(tls), ids(plain))
     }
 
-    /// Nodes whose heartbeat is in a format from before node leases and
-    /// recent by the start guard's test (its horizon plus a lease's ttl and
-    /// grace, the defaults: one read cannot know a cluster's own timings),
-    /// or dated ahead of this clock (one read cannot tell how long it has
-    /// been): an old version may still run there (ADR 0020).
-    fn old_format_running(&self) -> Vec<&str> {
-        let lease = wasmkeep_cluster::lease::LeaseConfig::default_safe();
-        let window = self
-            .horizon_ms
-            .saturating_add(lease.ttl_ms())
-            .saturating_add(lease.grace_ms());
-        self.nodes
-            .iter()
-            .filter(|n| n.info.lease.is_none() && n.age_ms < window)
-            .map(|n| n.info.id.as_str())
-            .collect()
-    }
-
     /// What an operator should look at, one line each.
     pub(crate) fn warnings(&self) -> Vec<String> {
         let mut out = Vec::new();
@@ -741,14 +730,6 @@ impl Report {
                     if without.len() == 1 { "does" } else { "do" }
                 ));
             }
-        }
-        let old = self.old_format_running();
-        if !old.is_empty() {
-            out.push(format!(
-                "an older WasmKeep version runs: {} still write heartbeats in the format from \
-                 before node leases; stop them, new nodes refuse to run alongside (ADR 0020)",
-                old.join(", ")
-            ));
         }
         // Beyond the skew nodes allow each other (the default timings).
         let skew = wasmkeep_server::LeaseConfig::default_safe().max_skew_ms();
@@ -985,9 +966,7 @@ impl Report {
                     [
                         n.info.id.clone(),
                         match (n.live, n.info.lease) {
-                            // A heartbeat from before node leases (ADR 0020).
-                            (true, None) => "yes (old format)".to_owned(),
-                            (false, None) => "no (retired, old format)".to_owned(),
+                            (false, None) => "no".to_owned(),
                             (true, _) => "yes".to_owned(),
                             // Not live whatever its age (ADR 0020).
                             (false, Some(s @ (NodeState::Fenced | NodeState::Released))) => {
@@ -1447,64 +1426,34 @@ mod tests {
         assert_eq!(by_id("a"), 0);
     }
 
-    /// ADR 0020, section 6: a heartbeat in the format from before node
-    /// leases is an old version running while recent (flagged), a retired
-    /// node's once stale (shown, not flagged).
     #[test]
-    fn an_old_format_heartbeat_is_flagged_while_recent() {
-        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-        block_on(async {
-            beat(&store, "a", NOW, false, "acme/shop").await;
-            // The same version as `a`: only the format is old, so the
-            // format is the one warning.
-            let version = wasmkeep_cluster::VERSION.to_owned();
-            let old = |at: u64| {
-                format!("wasmkeep-node 2\nb\nhttp://b:8080\n{version}\n{at}\nacme/shop\n")
-            };
-            put(&store, "demo/nodes/b", &old(NOW - 1_000)).await;
-            put(
-                &store,
-                "demo/nodes/c",
-                &old(NOW - 60_000).replace("\nb\n", "\nc\n"),
-            )
-            .await;
-        });
-        let r = report(store);
-        let text = r.to_text();
-        assert!(text.contains("yes (old format)"), "{text}");
-        assert!(text.contains("no (retired, old format)"), "{text}");
-        let warnings = r.warnings();
-        // The old binary also lacks `recorded-head` beside a (current) a
-        // that announces it: both said (ADR 0035).
-        assert_eq!(warnings.len(), 2, "{warnings:?}");
-        assert!(
-            warnings[0].starts_with("acme/shop: live nodes differ on the recorded-head")
-                && warnings[0].contains(": b does not support it"),
-            "{warnings:?}"
-        );
-        assert!(
-            warnings[1].contains("an older WasmKeep version runs: b "),
-            "{warnings:?}"
-        );
+    fn unreadable_objects_can_be_forgotten_but_fences_cannot() {
+        for body in [
+            b"wasmkeep-node 2\nb\nhttp://b\n0.3.0\n1\nt/a\n".as_slice(),
+            b"junk",
+        ] {
+            assert_eq!(may_forget(body, NOW), Ok(Forgettable::Unreadable));
+        }
+        assert!(may_forget(b"wasmkeep-node 3\nfenced -\n1\n", NOW).is_err());
     }
 
-    #[test]
-    fn only_a_stale_old_format_heartbeat_may_be_forgotten() {
-        let old = |at: u64| format!("wasmkeep-node 2\nb\nhttp://b\n0.0.0\n{at}\nt/\n");
-        assert_eq!(
-            may_forget(old(NOW - 60_000).as_bytes(), NOW),
-            Ok(Forgettable::OldFormat)
+    #[tokio::test]
+    async fn forget_deletes_a_retired_heartbeat_by_its_key() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        put(
+            &store,
+            "demo/nodes/retired",
+            "wasmkeep-node 2\nuntrusted-payload-id\nhttp://old\n0.3.0\n1\nt/a\n",
+        )
+        .await;
+        let done = forget_on(&store, "demo", "retired", NOW).await.unwrap();
+        assert!(done.contains("unreadable object nodes/retired"), "{done}");
+        assert!(
+            store
+                .head(&StorePath::from("demo/nodes/retired"))
+                .await
+                .is_err()
         );
-        let recent = may_forget(old(NOW - 1_000).as_bytes(), NOW).unwrap_err();
-        assert!(recent.contains("may still run"), "{recent}");
-        assert!(may_forget(old(NOW + 5_000).as_bytes(), NOW).is_err());
-        let lease = format!(
-            "wasmkeep-node 3\nfenced beef\n{}\nb\nhttp://b\n0.0.0\nt/\n",
-            NOW - 600_000
-        );
-        let why = may_forget(lease.as_bytes(), NOW).unwrap_err();
-        assert!(why.contains("never deleted"), "{why}");
-        assert!(may_forget(b"junk", NOW).is_err());
     }
 
     /// A `released` node lease ([ADR 0020](../../docs/adr/0020-one-lease-per-node.md),

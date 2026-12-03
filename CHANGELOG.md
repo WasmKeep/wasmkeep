@@ -74,6 +74,23 @@ still runs 0.11.x, then move one node at a time.
   `wasmkeep_socket_queue_refused_total{scope}`
   ([queued bytes](docs/reference/socket-limits.md#queued-bytes)).
 
+### Removed
+
+- **Whole-app restore's per-actor marker writer below upgrade floor
+  0.10** (last carried by 0.11.x). A target below 0.10 with registered
+  nodes is refused before writes, naming the finalize and `wasmkeep
+  cluster markers clean`. New or node-less targets still get the app's
+  generation floor. Restore and verify keep reading old markers to
+  preserve their generations; the cleanup command stays.
+- **Heartbeat formats `wasmkeep-node 1` and `2` and their separate start
+  guard** (last carried by 0.11.x). A 0.11 node writes format 3. Leftovers
+  are unreadable objects handled by the skew check; `cluster forget`
+  can remove them by key, and `cluster fence` refuses them with that
+  remedy. See [upgrading to 0.12](docs/deploy/upgrading-to-0.12.md).
+- The mixed-version script's 0.10-side generation-floor legs and release
+  hashes below v0.10.1. Its previous release is v0.11.0; v0.10.1 stays as
+  the older release checked for refusal on the floor.
+
 ## 0.11.0 (2026-12-01)
 
 **Nothing left behind by a restart, and aggregation trees: an idle

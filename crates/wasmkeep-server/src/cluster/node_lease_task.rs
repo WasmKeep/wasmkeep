@@ -278,14 +278,9 @@ impl Cluster {
             return false;
         }
         loop {
-            // The start guard and the start check run together (ADR 0020,
-            // section 6): a new node serves about 15 s after it starts when
-            // the old nodes stopped at least 10 s before.
-            let (guard, versions, checked) = tokio::join!(
-                self.start_guard(),
-                self.version_guard(floor),
-                self.check_identity()
-            );
+            // The skew and identity checks watch unreadable objects too.
+            let (versions, checked) =
+                tokio::join!(self.version_guard(floor), self.check_identity());
             // A live node this version cannot run beside (ADR 0043,
             // section 5): this node writes no lease.
             let listed = match versions {
@@ -295,10 +290,6 @@ impl Cluster {
                     self.identity.send_replace(Identity::VersionSkew(why));
                     return false;
                 }
-            };
-            let checked = match guard {
-                Ok(()) => checked,
-                Err(why) => (Stopped::OlderNode.identity(&why), None, None),
             };
             let expected = match checked {
                 (Identity::Unique, expected, replaced) => {
@@ -465,14 +456,6 @@ impl Cluster {
                 "the object was removed; this process stops, and a restart writes it again"
             }
             Stopped::Released => "another process stopped cleanly under this id",
-            Stopped::OldVersion => {
-                "a process of a version from before node leases writes this id's heartbeat; this \
-                 one stops and the other goes on: stop it, or give this node an id of its own \
-                 (ADR 0020)"
-            }
-            Stopped::OlderNode => {
-                "stop every node of the older version before starting this one (ADR 0020)"
-            }
             Stopped::NotHeld => "this process held no lease to write",
             Stopped::Forgotten => {
                 "`wasmkeep cluster forget` replaced it with its mark; this process stops, and \

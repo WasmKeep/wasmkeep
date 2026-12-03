@@ -1401,9 +1401,6 @@ pub enum LostCause {
     OtherProcess,
     /// The object is gone.
     Deleted,
-    /// A heartbeat in a format from before node leases: an older version
-    /// runs with this node id.
-    OldVersion,
     /// Something this version cannot read.
     Unreadable,
     /// The mark of a `wasmkeep cluster forget` ([`forgotten`]): the
@@ -1430,11 +1427,6 @@ impl LostCause {
                 NodeState::Released => Self::Released,
                 NodeState::Live => Self::OtherProcess,
             },
-            None if body.starts_with(b"wasmkeep-node 1\n")
-                || body.starts_with(b"wasmkeep-node 2\n") =>
-            {
-                Self::OldVersion
-            }
             None => Self::Unreadable,
         }
     }
@@ -1804,9 +1796,9 @@ pub enum OperatorFence {
         /// Its kept `written_at`.
         written_at_ms: u64,
     },
-    /// A heartbeat in a format from before node leases: refused (its node
-    /// would not read a fence; `cluster forget` removes a retired one).
-    OldFormat,
+    /// An unreadable object: refused; stop its writer before using
+    /// `cluster forget` to remove it by key.
+    Unreadable,
     /// The mark of a `cluster forget` that did not finish ([`forgotten`]):
     /// refused, since only that command writes over its mark. The lease
     /// it replaced was released, so nothing is held under that id.
@@ -1996,7 +1988,7 @@ where
                     return Ok(OperatorFence::Forgotten);
                 }
                 let Some(o) = NodeLeaseObject::decode(&body) else {
-                    return Ok(OperatorFence::OldFormat);
+                    return Ok(OperatorFence::Unreadable);
                 };
                 if o.state != NodeState::Live {
                     return Ok(OperatorFence::NotLive {
@@ -2185,14 +2177,8 @@ impl FenceWatch {
 /// (`leases/<tenant>/<class>/<name>`) at its first acquisition under node
 /// leases (ADR 0020, section 6), until 0.10. No node reads or writes it
 /// from 0.11 on: `wasmkeep cluster markers clean` folds and deletes those
-/// left (ADR 0045), and a whole-app restore below the upgrade floor 0.10
-/// still writes it.
+/// left (ADR 0045). Restore and verify still read its generation.
 pub const MARKER_HEADER: &str = "wasmkeep-lease 2";
-
-/// A marker carrying `generation`, the seed of the actor's first record.
-pub fn encode_marker(generation: u64) -> Vec<u8> {
-    format!("{MARKER_HEADER}\n{generation}\n").into_bytes()
-}
 
 /// The generation a marker carries; `None` if `body` is not one.
 pub fn decode_marker(body: &[u8]) -> Option<u64> {
@@ -3488,7 +3474,7 @@ mod tests {
             (None, LostCause::Deleted),
             (
                 Some(b"wasmkeep-node 2\na\nhttp://a\n0.0.0\n1\nt/\n"),
-                LostCause::OldVersion,
+                LostCause::Unreadable,
             ),
             (Some(b"garbage"), LostCause::Unreadable),
         ];
@@ -3765,7 +3751,7 @@ mod tests {
                 "nodes/c",
                 FenceCreate::by_client(1_000)
             )),
-            Ok(OperatorFence::OldFormat)
+            Ok(OperatorFence::Unreadable)
         );
     }
 

@@ -1116,7 +1116,7 @@ async fn actor_restore_unexecutable_request_does_not_block_websocket() {
     .await;
     super::deletes::write(a.addr, "gate", 1).await;
     let stage = actor_restore_stage(&store, "gate").await;
-    store.put(&Key::from("nodes/old"), b"wasmkeep-node 2\nold\nhttp://old\n0.4.2\n0\ndefault/default\n\n\nserving\n\ntake ends restore\n".to_vec().into()).await.unwrap();
+    store.put(&Key::from("nodes/old"), b"wasmkeep-node 3\nlive test\n0\nold\nhttp://old\n0.4.2\ndefault/default\n\n\nserving\n\ntake ends restore\n".to_vec().into()).await.unwrap();
     let key = actor_restore_submit(&store, "gate", "7777777777777777", &stage).await;
     tokio::time::sleep(Duration::from_secs(2)).await;
     assert!(store.head(&Key::from(format!("{key}.done"))).await.is_err());
@@ -1634,8 +1634,13 @@ async fn restore_of_a_gated_deploy_goes_through_the_gate_and_carries_the_floor()
         .await
         .unwrap();
     assert_eq!(check.shut_out, ["old (default/default, 0.8.1)"]);
-    restore(&target, Some(NINE)).await.unwrap();
-    assert_eq!(floor_of(&target).await, Some(floor::encode(NINE)));
+    restore(&target, Some(wasmkeep_cluster::generation_floor::SINCE))
+        .await
+        .unwrap();
+    assert_eq!(
+        floor_of(&target).await,
+        Some(floor::encode(wasmkeep_cluster::generation_floor::SINCE))
+    );
     let restored = AppRef::new(Arc::clone(&target), "", "default", "shop");
     assert_eq!(
         restored.current().await.unwrap().unwrap().version,
@@ -1650,7 +1655,7 @@ async fn restore_of_a_gated_deploy_goes_through_the_gate_and_carries_the_floor()
         .unwrap();
     let why = old.service.node_id_checked().await.unwrap_err();
     assert!(
-        why.contains("finalized at 0.9") && why.contains("older than the floor"),
+        why.contains("finalized at 0.10") && why.contains("older than the floor"),
         "{why}"
     );
     assert!(
@@ -1663,44 +1668,14 @@ async fn restore_of_a_gated_deploy_goes_through_the_gate_and_carries_the_floor()
     old_follow.abort();
     drop(old);
 
-    // The restore below 0.10 wrote markers: a node of this tree refuses
-    // the app whatever it reports (ADR 0045, as built in 0.11), naming
-    // the finalize to 0.10, then the cleanup.
-    let refused_dir = tempfile::tempdir().unwrap();
-    let (refused, refused_follow) =
-        app_node_following_as("new", refused_dir.path(), &target, Some("0.9.0"))
-            .await
-            .unwrap();
-    let why = refused.service.node_id_checked().await.unwrap_err();
+    // The restore into this node-less app writes a generation floor even
+    // though the backup came from 0.9. No marker cleanup is needed.
     assert!(
-        why.contains("finish the upgrade to 0.10 first") && why.contains("markers clean"),
-        "{why}"
+        keys_of(&target)
+            .await
+            .iter()
+            .all(|key| !key.starts_with("state/default/shop/leases/"))
     );
-    refused_follow.abort();
-    drop(refused);
-    // Finalized at 0.10 and cleaned: a node serves the restored state.
-    let bucket = wasmkeep_cluster::object_store::ObjectStoreBucket::new(Arc::clone(&target), "");
-    floor::raise(&bucket, FLOOR, wasmkeep_cluster::generation_floor::SINCE)
-        .await
-        .unwrap();
-    let root = StateRoot::new("", "default", "shop");
-    struct Now;
-    impl wasmkeep_cluster::lease::Clock for Now {
-        fn now_ms(&self) -> u64 {
-            now_ms()
-        }
-    }
-    let plan = wasmkeep_cluster::generation_floor::plan_clean(
-        &bucket,
-        &root,
-        &Now,
-        &LeaseConfig::default_safe(),
-    )
-    .await
-    .unwrap();
-    wasmkeep_cluster::generation_floor::clean(&bucket, &root, &plan)
-        .await
-        .unwrap();
     let new_dir = tempfile::tempdir().unwrap();
     let (new, new_follow) = app_node_following_as("new", new_dir.path(), &target, Some("0.10.0"))
         .await

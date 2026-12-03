@@ -446,7 +446,7 @@ fn placement_lines_are_refused_where_they_do_not_belong() {
 /// these words.
 async fn heartbeat_of(store: &Arc<dyn ObjectStore>, id: &str, version: &str, words: &str) {
     let body = format!(
-        "wasmkeep-node 2\n{id}\nhttp://10.0.0.9:8080\n{version}\n{}\ndefault/shop\n\n\nserving\nsecrets\n{words}\n",
+        "wasmkeep-node 3\nlive test\n{}\n{id}\nhttp://10.0.0.9:8080\n{version}\ndefault/shop\n\n\nserving\nsecrets\n{words}\n",
         crate::alarm::now_ms_i64()
     );
     store
@@ -533,9 +533,9 @@ async fn format_8_needs_the_floor_and_apart_on_every_live_node() {
 /// one minor version away, ADR 0043).
 pub(super) async fn heartbeat(store: &Arc<dyn ObjectStore>, id: &str, words: &str) {
     let body = format!(
-        "wasmkeep-node 2\n{id}\nhttp://10.0.0.9:8080\n{}\n{}\ndefault/shop\n\n\nserving\nsecrets\n{words}\n",
-        crate::VERSION,
-        crate::alarm::now_ms_i64()
+        "wasmkeep-node 3\nlive test\n{}\n{id}\nhttp://10.0.0.9:8080\n{}\ndefault/shop\n\n\nserving\nsecrets\n{words}\n",
+        crate::alarm::now_ms_i64(),
+        crate::VERSION
     );
     store
         .put(

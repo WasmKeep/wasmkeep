@@ -116,7 +116,7 @@ async fn whole_bucket() -> Store {
     put(
         &store,
         &root.bucket_key(Family::Leases, "c/a"),
-        wasmkeep_cluster::node_lease::encode_marker(0),
+        b"wasmkeep-lease 2\n0\n".to_vec(),
     )
     .await;
     let entry = alarm_index::Entry::owned(1_000, 1, "ab").unwrap();
@@ -192,7 +192,7 @@ async fn a_whole_bucket_under_a_prefix_passes_and_is_counted() {
     assert_eq!((a.history_objects, a.alarms, a.lease_markers), (4, 1, 1));
     assert_eq!((a.files, a.file_bytes, a.sweep_records), (1, 5, 1));
     assert_eq!(a.usage.as_ref().map(|u| (u.1, u.2)), Some((5, 1)));
-    assert_eq!((shallow.nodes, shallow.nodes_old_format), (1, 0));
+    assert_eq!(shallow.nodes, 1);
     // The record, the node lease, the count and the sweep record.
     assert_eq!(shallow.objects_read, 4, "{}", shallow.to_text());
     let deep = check(&store, true).await;
@@ -378,7 +378,7 @@ async fn what_lags_or_is_left_alone_is_not_a_problem() {
     let root = root();
     let state = format!("p/q/{}", root.bucket());
     // A count that lags, a file under another epoch, keys nothing of
-    // WasmKeep wrote, a heartbeat from before node leases, an alarm of an
+    // WasmKeep wrote, an alarm of an
     // actor that has only its record yet, a tombstone at an ownership key.
     put(
         &store,
@@ -395,12 +395,6 @@ async fn what_lags_or_is_left_alone_is_not_a_problem() {
     put(&store, &format!("{state}blobs/readme"), vec![1]).await;
     put(&store, &format!("{state}blob-sweeps/readme"), vec![1]).await;
     put(&store, &format!("{state}alarms/readme"), vec![1]).await;
-    put(
-        &store,
-        "p/q/nodes/old",
-        b"wasmkeep-node 2\nold\nhttp://10.0.0.1:1\n0.3.0\n5\nacme/shop\n".to_vec(),
-    )
-    .await;
     put(
         &store,
         &root.bucket_key(Family::Owners, "c/new"),
@@ -426,7 +420,7 @@ async fn what_lags_or_is_left_alone_is_not_a_problem() {
     assert_eq!((a.files, a.files_elsewhere), (1, 2), "{a:?}");
     assert_eq!((a.alarms, a.alarms_skipped, a.records), (2, 1, 3), "{a:?}");
     assert_eq!(a.usage.as_ref().map(|u| u.2), Some(40));
-    assert_eq!((report.nodes, report.nodes_old_format), (1, 1));
+    assert_eq!(report.nodes, 1);
 }
 
 #[tokio::test]
@@ -1107,11 +1101,7 @@ async fn a_forget_mark_is_not_a_node_and_an_old_one_is_a_note() {
     put(&store, "p/q/nodes/gone", encode_forgotten(now)).await;
     let report = check(&store, false).await;
     assert!(report.whole(), "{}", report.to_text());
-    assert_eq!(
-        (report.nodes, report.nodes_old_format),
-        (before.nodes, before.nodes_old_format),
-        "not counted as a node"
-    );
+    assert_eq!(report.nodes, before.nodes, "not counted as a node");
     assert!(report.notes.is_empty(), "{:?}", report.notes);
 
     let old = now - FORGET_UNFINISHED_MS - 1_000;
@@ -1191,4 +1181,25 @@ async fn a_generation_floor_is_read_and_markers_under_none_are_redundant() {
     put(&store, &key, b"junk".to_vec()).await;
     let report = check(&store, false).await;
     assert_eq!(only(&report), (key.as_str(), "ownership"));
+}
+
+#[tokio::test]
+async fn retired_heartbeats_are_reported_as_unreadable() {
+    let store = whole_bucket().await;
+    put(
+        &store,
+        "p/q/nodes/old",
+        b"wasmkeep-node 2\nold\nhttp://old\n0.3.0\n1\nacme/shop\n".to_vec(),
+    )
+    .await;
+    let report = check(&store, false).await;
+    assert_eq!(report.exit_code(), 1);
+    assert!(
+        report
+            .problems
+            .iter()
+            .any(|p| p.key == "p/q/nodes/old" && p.detail.contains("does not decode")),
+        "{}",
+        report.to_text()
+    );
 }

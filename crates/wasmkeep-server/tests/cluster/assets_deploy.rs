@@ -8,7 +8,7 @@ async fn assets_deploy_is_refused_by_a_live_pre_serving_node() {
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let app = AppRef::new(store.clone(), "", "default", "shop");
     let heartbeat = format!(
-        "wasmkeep-node 2\nold\nhttp://127.0.0.1:8080\n0.6.0\n{}\ndefault/shop\n\n\nserving\nsecrets\nfront ends flush rate_limits\n",
+        "wasmkeep-node 3\nlive test\n{0}\nold\nhttp://127.0.0.1:8080\n0.6.0\ndefault/shop\n\n\nserving\nsecrets\nfront ends flush rate_limits\n",
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
