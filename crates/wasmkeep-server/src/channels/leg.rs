@@ -35,13 +35,12 @@ pub(crate) struct Item {
     pub(crate) charge: WritingBytes,
 }
 
-/// What the client sends a leg.
+/// What the client sends a leg. Its close goes beside the messages, in
+/// [`LegEnd::close_leg`], so it never waits behind them nor is lost when
+/// their queue is full.
 #[derive(Debug)]
 pub(crate) enum LegIn {
     Message(WsMessage),
-    /// The client's close (an `unsub`, a cancel, a host close on the
-    /// channel's behalf).
-    Close(u16, String),
 }
 
 /// The client's messages a leg has passed on: the window the host gives
@@ -83,8 +82,12 @@ pub(crate) struct LegServer {
     /// The leg's close, with its code and reason (the actor's or the
     /// host's): sent at once, whatever the channel's credit.
     pub(crate) close: Option<oneshot::Sender<(u16, String)>>,
-    /// The client's messages and close.
+    /// The client's messages.
     pub(crate) from_client: mpsc::Receiver<LegIn>,
+    /// The client's close (an `unsub`, a cancel, the host closing the
+    /// channel): its code. Dropped unsent: the client is gone (1006).
+    /// Either way the messages still queued are not delivered.
+    pub(crate) client_close: oneshot::Receiver<(u16, String)>,
     pub(crate) consumed: Arc<Consumed>,
     /// Dropped last, when the leg's cleanup is done.
     _done: oneshot::Sender<()>,
@@ -104,6 +107,8 @@ pub(crate) struct LegEnd {
     pub(crate) data: mpsc::Receiver<Item>,
     pub(crate) close: oneshot::Receiver<(u16, String)>,
     pub(crate) to_leg: mpsc::Sender<LegIn>,
+    /// The client's close, sent once; dropped when the client is gone.
+    pub(crate) close_leg: Option<oneshot::Sender<(u16, String)>>,
     pub(crate) done: oneshot::Receiver<()>,
     pub(crate) consumed: Arc<Consumed>,
     /// Whether the leg is relayed (for the metric).
@@ -122,11 +127,13 @@ pub(crate) fn pair(
     let (close_tx, close_rx) = oneshot::channel();
     let (in_tx, in_rx) = mpsc::channel(from_client.max(1));
     let (done_tx, done_rx) = oneshot::channel();
+    let (client_close_tx, client_close_rx) = oneshot::channel();
     (
         LegServer {
             data: data_tx,
             close: Some(close_tx),
             from_client: in_rx,
+            client_close: client_close_rx,
             consumed: Arc::clone(&consumed),
             _done: done_tx,
         },
@@ -134,6 +141,7 @@ pub(crate) fn pair(
             data: data_rx,
             close: close_rx,
             to_leg: in_tx,
+            close_leg: Some(client_close_tx),
             done: done_rx,
             consumed,
             relayed: false,
@@ -190,6 +198,7 @@ async fn run_relayed(
     // window comes back once each is written (the relay gives no word of
     // the owner's mailbox).
     let mut from_client = std::mem::replace(&mut server.from_client, mpsc::channel(1).1);
+    let mut client_close = std::mem::replace(&mut server.client_close, oneshot::channel().1);
     let consumed = Arc::clone(&server.consumed);
     let (stop_tx, mut stop_rx) = oneshot::channel::<(u16, String)>();
     let (ping_tx, mut ping_rx) = mpsc::channel::<()>(1);
@@ -203,6 +212,16 @@ async fn run_relayed(
                     }
                     break;
                 }
+                close = &mut client_close => match close {
+                    Ok((code, reason)) => {
+                        let _ = sink.send(crate::websocket::close_frame(code, reason)).await;
+                        // The owner's close answers it, within the close wait.
+                        return;
+                    }
+                    // The channel socket went: the relay is cut, and the
+                    // owner delivers a client gone.
+                    Err(_) => break,
+                },
                 Some(()) = ping_rx.recv() => {
                     if sink.send(WsMessage::Ping(bytes::Bytes::new())).await.is_err() {
                         break;
@@ -216,13 +235,6 @@ async fn run_relayed(
                         }
                         consumed.add(size);
                     }
-                    Some(LegIn::Close(code, reason)) => {
-                        let _ = sink.send(crate::websocket::close_frame(code, reason)).await;
-                        // The owner's close answers it, within the close wait.
-                        return;
-                    }
-                    // The channel socket went: the relay is cut, and the
-                    // owner delivers a client gone.
                     None => break,
                 },
             }

@@ -892,3 +892,84 @@ async fn channels_without_credit_stay_within_the_queued_byte_budget() {
     sessions_reach(&node, 0).await;
     assert_eq!(node.service.gauges().socket_queued_bytes, 0);
 }
+
+/// The close code `t/<name>`'s last close callback saw.
+async fn close_code(addr: SocketAddr, name: &str) -> String {
+    let raw = http(addr, "POST", &format!("/actor/t/{name}/ws-close-code")).await;
+    raw.split("\r\n\r\n")
+        .nth(1)
+        .unwrap_or("")
+        .lines()
+        .filter(|l| !l.is_empty())
+        .nth(1)
+        .unwrap_or("")
+        .trim()
+        .to_owned()
+}
+
+/// An `unsub` reaches a local leg's actor with the client's code, even
+/// when the leg's writer is waiting for the channel's window.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unsub_reaches_the_actor_with_the_clients_code() {
+    let node = start(quick(), |_| {}).await;
+    let mut ws = channel_socket(&node).await;
+    let mut seen = Vec::new();
+    for round in 1..=6u32 {
+        let name = format!("coded{round}");
+        ctl(
+            &mut ws,
+            json!({"t":"sub","c":round,"p":format!("/sub/{name}"),"m":1}),
+        )
+        .await;
+        until(&mut ws, "open", round, &mut seen).await;
+        // Echoes past the window: one taken, one waiting, one in the
+        // leg's writer.
+        for i in 0..4 {
+            data(&mut ws, round, &format!("m{i}")).await;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        ctl(
+            &mut ws,
+            json!({"t":"unsub","c":round,"code":4321,"r":"bye"}),
+        )
+        .await;
+        until(&mut ws, "closed", round, &mut seen).await;
+        closes_reach(node.addr, &name, 1).await;
+        assert_eq!(close_code(node.addr, &name).await, "4321", "round {round}");
+    }
+}
+
+/// A channel socket gone with many client messages queued for a busy
+/// actor gives its sessions back at once, not after each queued event.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_gone_socket_does_not_wait_for_its_queued_messages() {
+    let node = start(quick(), |_| {}).await;
+    let mut ws = channel_socket(&node).await;
+    let mut seen = Vec::new();
+    ctl(&mut ws, json!({"t":"sub","c":1,"p":"/sub/busy"})).await;
+    until(&mut ws, "open", 1, &mut seen).await;
+    // Each event takes 300 ms: the first echo comes after that.
+    let t0 = std::time::Instant::now();
+    data(&mut ws, 1, "sleep:300").await;
+    loop {
+        if let Frame::Data(1, _, d) = next(&mut ws).await {
+            assert_eq!(d, b"sleep:300");
+            break;
+        }
+    }
+    assert!(t0.elapsed() >= Duration::from_millis(300));
+    // Silent slow events: nothing the actor sends ends its leg early.
+    for _ in 0..12 {
+        data(&mut ws, 1, "hush:300").await;
+    }
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    drop(ws);
+    let started = std::time::Instant::now();
+    sessions_reach(&node, 0).await;
+    closes_reach(node.addr, "busy", 1).await;
+    assert!(
+        started.elapsed() < Duration::from_millis(1500),
+        "sessions held {:?} after the socket went",
+        started.elapsed()
+    );
+}

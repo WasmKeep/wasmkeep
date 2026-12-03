@@ -139,6 +139,15 @@ pub(crate) fn accept(
     response
 }
 
+/// One turn of the writer.
+struct Batch {
+    frames: Vec<WsMessage>,
+    /// The charges of the data messages in `frames`, released once flushed.
+    written: Vec<crate::websocket::WritingBytes>,
+    close: Option<(u16, String)>,
+    done: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Phase {
     Pending,
@@ -188,6 +197,18 @@ struct State {
     ping: bool,
     /// The socket went: every channel ends without a frame.
     gone: bool,
+    /// The most control frames the host may owe the client: three per
+    /// channel and a few more ([`control_cap`]); `None` at the protocol's
+    /// ceiling of channels.
+    control_cap: Option<usize>,
+}
+
+/// The control frames a socket of `channels` channels may owe its client:
+/// one `open`, one terminal frame and one credit per channel, `hello` and
+/// `going`, and room for refusals of subscribes that never got a place
+/// (each one sent before the next is read is the norm).
+fn control_cap(channels: usize) -> usize {
+    3 * channels + 64
 }
 
 struct Shared {
@@ -209,7 +230,17 @@ impl Shared {
 
 impl State {
     fn control(&mut self, frame: ServerFrame, wake: &Notify) {
-        if self.gone {
+        if self.gone || self.close.is_some() {
+            return;
+        }
+        // A client that reads too slowly to take what it is owed (while it
+        // keeps sending subscribes the host refuses) cannot grow this
+        // queue: past its bound the socket is closed.
+        let cap = self
+            .control_cap
+            .unwrap_or_else(|| control_cap(crate::MAX_CHANNELS_PER_SOCKET));
+        if self.control.len() >= cap {
+            self.close_socket(1008, "control", "control", wake);
             return;
         }
         self.control.push_back(frame.to_json());
@@ -222,7 +253,80 @@ impl State {
             && !e.terminal_sent
         {
             e.terminal_sent = true;
+            // The terminal frame is the channel's last: a data message the
+            // writer has not taken yet is dropped (its bytes given back),
+            // since control frames go first in the writer's turn.
+            if e.ready.take().is_some() {
+                self.ready.retain(|r| *r != c);
+            }
             self.control(frame, wake);
+        }
+    }
+
+    /// The writer's next turn: at most [`CONTROL_TURN`] control frames (a
+    /// ping, the queue, then credits), then one data message of the next
+    /// channel in turn.
+    fn batch(&mut self, wake: &Notify) -> Batch {
+        let mut frames: Vec<WsMessage> = Vec::new();
+        let mut written = Vec::new();
+        if std::mem::take(&mut self.ping) {
+            frames.push(WsMessage::Ping(bytes::Bytes::new()));
+        }
+        while frames.len() < CONTROL_TURN
+            && let Some(text) = self.control.pop_front()
+        {
+            frames.push(WsMessage::Text(text.into()));
+        }
+        // The window given back for the client's messages: one credit per
+        // channel, its counts added since the last.
+        if frames.len() < CONTROL_TURN {
+            let mut credits = Vec::new();
+            for (c, e) in self.channels.iter_mut() {
+                if credits.len() + frames.len() >= CONTROL_TURN {
+                    wake.notify_one();
+                    break;
+                }
+                let Some(consumed) = &e.consumed else {
+                    continue;
+                };
+                let (n, m) = consumed.take();
+                if n == 0 && m == 0 {
+                    continue;
+                }
+                let n = u32::try_from(n)
+                    .unwrap_or(u32::MAX)
+                    .min(frame::MAX_WINDOW_BYTES);
+                let m = u32::try_from(m)
+                    .unwrap_or(u32::MAX)
+                    .min(frame::MAX_WINDOW_MESSAGES);
+                e.in_bytes = (e.in_bytes + i64::from(n)).min(i64::from(frame::MAX_WINDOW_BYTES));
+                e.in_messages =
+                    (e.in_messages + i64::from(m)).min(i64::from(frame::MAX_WINDOW_MESSAGES));
+                if !e.terminal_sent && e.phase == Phase::Open && e.ending.is_none() {
+                    credits.push(ServerFrame::Credit { c: *c, n, m }.to_json());
+                }
+            }
+            frames.extend(credits.into_iter().map(|t| WsMessage::Text(t.into())));
+        }
+        // One data message, the next channel in turn.
+        while let Some(c) = self.ready.pop_front() {
+            if let Some(e) = self.channels.get_mut(&c)
+                && let Some((data, charge)) = e.ready.take()
+            {
+                e.ctl.notify_one();
+                frames.push(WsMessage::Binary(data.into()));
+                written.push(charge);
+                break;
+            }
+        }
+        if !self.control.is_empty() || !self.ready.is_empty() {
+            wake.notify_one();
+        }
+        Batch {
+            frames,
+            written,
+            close: self.close.clone(),
+            done: self.gone,
         }
     }
 
@@ -249,7 +353,10 @@ async fn run<S>(
     let _permit = permit;
     let limits = actors.channel_limits();
     let shared = Arc::new(Shared {
-        state: Mutex::new(State::default()),
+        state: Mutex::new(State {
+            control_cap: Some(control_cap(limits.max())),
+            ..State::default()
+        }),
         wake: Arc::new(Notify::new()),
         limits,
         allowance: super::Allowance::new(limits.bytes_per_socket, limits.max()),
@@ -583,68 +690,12 @@ async fn write<S>(
         let wake = shared.wake.notified();
         // Charges of the data messages written in this turn: released once
         // they are flushed.
-        let mut written: Vec<crate::websocket::WritingBytes> = Vec::new();
-        let (frames, close, done) = {
-            let mut st = shared.lock();
-            let mut frames: Vec<WsMessage> = Vec::new();
-            if std::mem::take(&mut st.ping) {
-                frames.push(WsMessage::Ping(bytes::Bytes::new()));
-            }
-            while frames.len() < CONTROL_TURN
-                && let Some(text) = st.control.pop_front()
-            {
-                frames.push(WsMessage::Text(text.into()));
-            }
-            // The window given back for the client's messages: one
-            // credit per channel, its counts added since the last.
-            if frames.len() < CONTROL_TURN {
-                let wake = Arc::clone(&shared.wake);
-                let mut credits = Vec::new();
-                for (c, e) in st.channels.iter_mut() {
-                    if credits.len() + frames.len() >= CONTROL_TURN {
-                        wake.notify_one();
-                        break;
-                    }
-                    let Some(consumed) = &e.consumed else {
-                        continue;
-                    };
-                    let (n, m) = consumed.take();
-                    if n == 0 && m == 0 {
-                        continue;
-                    }
-                    let n = u32::try_from(n)
-                        .unwrap_or(u32::MAX)
-                        .min(frame::MAX_WINDOW_BYTES);
-                    let m = u32::try_from(m)
-                        .unwrap_or(u32::MAX)
-                        .min(frame::MAX_WINDOW_MESSAGES);
-                    e.in_bytes =
-                        (e.in_bytes + i64::from(n)).min(i64::from(frame::MAX_WINDOW_BYTES));
-                    e.in_messages =
-                        (e.in_messages + i64::from(m)).min(i64::from(frame::MAX_WINDOW_MESSAGES));
-                    if !e.terminal_sent && e.phase == Phase::Open && e.ending.is_none() {
-                        credits.push(ServerFrame::Credit { c: *c, n, m }.to_json());
-                    }
-                }
-                frames.extend(credits.into_iter().map(|t| WsMessage::Text(t.into())));
-            }
-            // One data message, the next channel in turn.
-            while let Some(c) = st.ready.pop_front() {
-                if let Some(e) = st.channels.get_mut(&c)
-                    && let Some((data, charge)) = e.ready.take()
-                {
-                    e.ctl.notify_one();
-                    frames.push(WsMessage::Binary(data.into()));
-                    written.push(charge);
-                    break;
-                }
-            }
-            let more = !st.control.is_empty() || !st.ready.is_empty();
-            if more {
-                shared.wake.notify_one();
-            }
-            (frames, st.close.clone(), st.gone)
-        };
+        let Batch {
+            frames,
+            written,
+            close,
+            done,
+        } = shared.lock().batch(&shared.wake);
         for f in frames {
             if sink.feed(f).await.is_err() {
                 return;
@@ -721,7 +772,9 @@ async fn channel(shared: Arc<Shared>, c: u32, path: String, ctl: Arc<Notify>) {
             let _gauge = crate::metrics::ChannelGauge::new(leg.relayed);
             if cancelled {
                 crate::metrics::channel_subscribe("cancelled");
-                let _ = leg.to_leg.try_send(LegIn::Close(1000, "cancelled".into()));
+                if let Some(close) = leg.close_leg.take() {
+                    let _ = close.send((1000, "cancelled".into()));
+                }
                 drop_sender(&shared, c, &mut leg);
                 discard(&mut leg);
                 let _ = (&mut leg.done).await;
@@ -976,7 +1029,9 @@ async fn carry(shared: &Arc<Shared>, c: u32, ctl: &Notify, mut leg: LegEnd) {
                     &shared.wake,
                 );
             }
-            let _ = leg.to_leg.try_send(LegIn::Close(code, reason));
+            if let Some(close) = leg.close_leg.take() {
+                let _ = close.send((code, reason));
+            }
             drop_sender(shared, c, &mut leg);
             discard(&mut leg);
             let _ = (&mut leg.done).await;
@@ -1062,6 +1117,8 @@ fn drop_sender(shared: &Shared, c: u32, leg: &mut LegEnd) {
     }
     let (dead, _) = tokio::sync::mpsc::channel(1);
     leg.to_leg = dead;
+    // The client gone: the leg closes as a client gone (1006) at once.
+    leg.close_leg = None;
 }
 
 /// A message from the leg becomes the channel's ready data message.
@@ -1111,6 +1168,17 @@ async fn flush_covered(shared: &Shared, c: u32, ctl: &Notify, leg: &mut LegEnd) 
             Err(_) => break,
         }
     }
+    // The last message taken goes out before `closed` is queued.
+    loop {
+        let waiting = {
+            let st = shared.lock();
+            !st.gone && st.channels.get(&c).is_some_and(|e| e.ready.is_some())
+        };
+        if !waiting {
+            break;
+        }
+        ctl.notified().await;
+    }
     discard(leg);
 }
 
@@ -1120,4 +1188,108 @@ fn discard(leg: &mut LegEnd) {
     leg.data.close();
     // Each item dropped gives its bytes back.
     while leg.data.try_recv().is_ok() {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry() -> Entry {
+        Entry {
+            phase: Phase::Open,
+            ctl: Arc::new(Notify::new()),
+            out_bytes: 1000,
+            out_messages: 10,
+            in_bytes: 1000,
+            in_messages: 10,
+            to_leg: None,
+            consumed: None,
+            ready: None,
+            ending: None,
+            open_sent: true,
+            terminal_sent: false,
+            held: None,
+        }
+    }
+
+    fn charge(
+        n: usize,
+    ) -> (
+        crate::websocket::WritingBytes,
+        Arc<crate::socket_limits::QueuedBytes>,
+    ) {
+        let process = crate::SocketBudget::new(10, 10);
+        let app = Arc::new(crate::socket_limits::ByteBudget::new(1 << 20));
+        let q = Arc::new(crate::socket_limits::QueuedBytes::new(
+            1 << 20,
+            app,
+            process,
+        ));
+        q.charge(n).unwrap();
+        (crate::websocket::WritingBytes(Arc::clone(&q), n), q)
+    }
+
+    /// A client that reads slowly while it keeps the host refusing its
+    /// subscribes cannot grow the control frames the host owes it: past a
+    /// bound the socket is closed (1008, `control`).
+    #[test]
+    fn the_control_frames_owed_are_bounded() {
+        let wake = Notify::new();
+        let mut st = State::default();
+        for c in 1..=10_000u32 {
+            st.control(
+                ServerFrame::Refused {
+                    c,
+                    s: 403,
+                    a: 0,
+                    r: "path not allowed on this socket".into(),
+                },
+                &wake,
+            );
+        }
+        assert!(
+            st.control.len() <= 3 * crate::MAX_CHANNELS_PER_SOCKET + 64,
+            "{} frames owed",
+            st.control.len()
+        );
+        assert_eq!(st.close, Some((1008, "control".to_owned())));
+    }
+
+    /// No data frame follows a channel's terminal frame: what the writer
+    /// had not taken when the terminal frame was queued is dropped, its
+    /// bytes given back.
+    #[test]
+    fn no_data_follows_a_terminal_frame() {
+        let wake = Notify::new();
+        let mut st = State::default();
+        st.channels.insert(7, entry());
+        let (bytes, queued) = charge(5);
+        st.channels.get_mut(&7).unwrap().ready =
+            Some((frame::encode_data(7, Kind::Text, b"late!"), bytes));
+        st.ready.push_back(7);
+        st.terminal(
+            7,
+            ServerFrame::Closed {
+                c: 7,
+                code: 1000,
+                r: String::new(),
+            },
+            &wake,
+        );
+        let mut sent = Vec::new();
+        for _ in 0..3 {
+            sent.extend(st.batch(&wake).frames);
+        }
+        let closed_at = sent
+            .iter()
+            .position(|m| matches!(m, WsMessage::Text(t) if t.contains("closed")))
+            .expect("closed sent");
+        assert!(
+            !sent[closed_at..]
+                .iter()
+                .any(|m| matches!(m, WsMessage::Binary(_))),
+            "data after closed: {sent:?}"
+        );
+        assert_eq!(queued.load(), 0, "its bytes given back");
+    }
 }

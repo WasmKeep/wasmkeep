@@ -54,7 +54,9 @@
 //! - `GET /header?name=N`: the request's header N, or `none`
 //! - WebSockets: accepted (refused with "go away" when the path contains
 //!   `refuse`); text is echoed; `POST /ws-closed` counts close callbacks;
-//!   `POST /kick` closes every socket (4403, `revoked`);
+//!   `POST /kick` closes every socket (4403, `revoked`); `POST
+//!   /ws-close-code`: the code of the last close callback; a message
+//!   `sleep:N` takes N ms before its echo, `hush:N` the same, not echoed;
 //!   `GET /opened`: the path of the last socket opened, or `none`
 //! - `POST /broadcast?text=T`: sends T to every connection it sees
 //! - `POST /memory`: adds 1 to a counter in the instance's memory (not
@@ -188,11 +190,28 @@ impl Actor for TestActor {
     }
 
     fn on_websocket_message(conn: u64, msg: wasmkeep_sdk::Message) {
+        // `sleep:N`: a slow event of N ms, echoed after; `hush:N`: the
+        // same, not echoed.
+        if let wasmkeep_sdk::Message::Text(t) = &msg {
+            let (ms, echo) = match (t.strip_prefix("sleep:"), t.strip_prefix("hush:")) {
+                (Some(n), _) => (n.parse::<u64>().ok(), true),
+                (_, Some(n)) => (n.parse::<u64>().ok(), false),
+                _ => (None, true),
+            };
+            if let Some(ms) = ms {
+                wasmkeep_sdk::wasi::clocks::monotonic_clock::subscribe_duration(ms * 1_000_000)
+                    .block();
+            }
+            if !echo {
+                return;
+            }
+        }
         let _ = wasmkeep_sdk::websockets::send(conn, &msg);
     }
 
-    fn on_websocket_close(_conn: u64, _code: u16, _reason: String) {
+    fn on_websocket_close(_conn: u64, code: u16, _reason: String) {
         set("ws_closed", get("ws_closed") + 1);
+        set("ws_close_code", i64::from(code));
     }
 
     fn on_alarm() -> Result<(), String> {
@@ -670,6 +689,7 @@ impl http::Guest for TestActor {
                 conns.len().to_string()
             }
             (Method::Post, "/ws-closed") => get("ws_closed").to_string(),
+            (Method::Post, "/ws-close-code") => get("ws_close_code").to_string(),
             (Method::Post, "/sleep") => {
                 let ns = u64::try_from(num("ms")).unwrap_or(0) * 1_000_000;
                 wasmkeep_sdk::wasi::clocks::monotonic_clock::subscribe_duration(ns).block();

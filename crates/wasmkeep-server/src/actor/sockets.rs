@@ -700,6 +700,7 @@ impl ServiceInner {
             data,
             close,
             mut from_client,
+            mut client_close,
             consumed,
             ..
         } = leg;
@@ -762,9 +763,27 @@ impl ServiceInner {
                 // The actor or the host closed it: the channel is told at
                 // once, and the close event below has the same code.
                 close = &mut closed_rx => {
+                    match close {
+                        Ok((c, r)) => {
+                            (code, reason) = (c, truncate_reason(r));
+                            say_closed(&mut leg_close, code, reason.clone());
+                        }
+                        // The writer ended without a close of its own: the
+                        // channel stopped taking messages because the
+                        // client closed it or went. Its code, if any.
+                        Err(_) => {
+                            if let Ok((c, r)) = (&mut client_close).await {
+                                (code, reason) = (c, r);
+                            }
+                        }
+                    }
+                    break;
+                }
+                // The client's close, or the client gone (1006): what it
+                // queued is not delivered.
+                close = &mut client_close => {
                     if let Ok((c, r)) = close {
-                        (code, reason) = (c, truncate_reason(r));
-                        say_closed(&mut leg_close, code, reason.clone());
+                        (code, reason) = (c, r);
                     }
                     break;
                 }
@@ -797,10 +816,6 @@ impl ServiceInner {
                             self.sockets
                                 .close(&address, id, c, "actor unavailable".into());
                         }
-                    }
-                    Some(crate::channels::LegIn::Close(c, r)) => {
-                        (code, reason) = (c, r);
-                        break;
                     }
                     // The channel socket went: a client gone.
                     None => break,
