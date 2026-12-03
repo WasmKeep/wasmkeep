@@ -36,6 +36,16 @@
 #   step each new node's rebalance pass is paused while a node of the
 #   old release runs a minor version apart, and its moves and
 #   the cold sockets its edges' homes took (old homes included) are noted;
+# - writes held by a peer (ADR 0046, from a new side of 0.12): the app is
+#   switched to the recorded-head format before its first node starts. A
+#   deploy of a class with `writes = "peer-held"` (manifest 9) is refused
+#   beside a node of the old release, naming it; with every node new it is
+#   refused naming the floor; after `cluster upgrade finalize` it is
+#   accepted, and a new tenure of that class names a witness. Until then
+#   no ownership record the old node could meet names one (only strict
+#   writes). The returning old node stops on the floor after the
+#   finalize, and on manifest 9 once it is current (it reads the current
+#   manifest before the floor), as the older release does;
 # - the generation floor (ADR 0045, from a new side of 0.10): an actor
 #   created by a new node before the finalize has a marker, byte for byte
 #   0.9's, and an old node takes it over; one created by an old node is
@@ -115,7 +125,8 @@
 #   MIXED_VERSION_OLDER_VERSION (v0.8.0 when OLD_VERSION is v0.8.1, v0.8.1
 #   when it is v0.9.x, v0.10.1 when it is v0.11.x, else none): an older
 #   release, started once after the finalize (next-minor mode): it must
-#   stop on manifest 8 while that is the gated format, else on the floor.
+#   stop on the gated manifest it cannot read (8 beside v0.8.x, 9 beside
+#   v0.11.x), else on the floor.
 #   It needs a pinned SHA-256.
 #   MIXED_VERSION_PORT_BASE (default 18100): client ports BASE+1..4,
 #   cluster ports BASE+11..14, metrics BASE+21..24 (the fourth: node d,
@@ -278,9 +289,12 @@ fi
 # one the new side brings.
 gate_manifest=0
 genfloor=0
+gate_peer_held=0
 if [ $gated = 1 ]; then
   minor_ge "$old_minor" 0.9 || gate_manifest=1
   [ "$new_minor" != 0.10 ] || genfloor=1
+  # Writes held by a peer (ADR 0046, manifest 9): from 0.12.
+  if minor_ge "$new_minor" 0.12 && ! minor_ge "$old_minor" 0.12; then gate_peer_held=1; fi
 fi
 # This checkout's nodes read no per-actor marker, whatever version they
 # report (ADR 0045, section 6, as built in 0.11): they refuse an app whose
@@ -1141,9 +1155,10 @@ drain_room() { # drain_room ID
 # is removed), without the keys, or with them: `fan` kept apart from
 # `feed`, and `leaf` spread. With the keys the version is manifest format
 # 8, the first format behind the upgrade floor (ADR 0043, section 2).
-project_file() { # project_file DIR KEYS (0 or 1)
-  local apart="" spread=""
+project_file() { # project_file DIR KEYS (0 or 1) [HELD (0 or 1)]
+  local apart="" spread="" held=""
   [ "$2" = 0 ] || { apart='apart-from = "feed"'; spread='spread = true'; }
+  [ "${3:-0}" = 0 ] || held='writes = "peer-held"'
   mkdir -p "$1"
   cat > "$1/wasmkeep.toml" <<EOF
 [app]
@@ -1157,6 +1172,7 @@ component = "$old_front"
 component = "$test_actor"
 access = "open"
 config = "$run/etc/t.config"
+$held
 
 [classes.feed]
 component = "$test_actor"
@@ -1202,6 +1218,34 @@ gated_refused() { # gated_refused NAME
   else
     fail "a deploy with apart-from and spread on a cluster of $(versions): exit $RC, current '$before' -> '$after': $OUT"
   fi
+}
+# A deploy of the file with `writes = "peer-held"` on the counter's class
+# (manifest 9, ADR 0046), which must be refused and change nothing: its
+# message in OUT.
+held_refused() { # held_refused NAME
+  local before after
+  before=$(current)
+  run_cli "$1" new deploy --project "$run/project/held" --bucket "$BUCKET" --yes
+  after=$(current)
+  if [ "$RC" != 0 ] && [ -n "$before" ] && [ "$after" = "$before" ]; then
+    pass "a deploy with writes = \"peer-held\" is refused on a cluster of $(versions), nothing deployed: $OUT"
+  else
+    fail "a deploy with writes = \"peer-held\" on a cluster of $(versions): exit $RC, current '$before' -> '$after': $OUT"
+  fi
+}
+# Only strict writes so far (ADR 0046): no ownership record of the counter
+# class names a witness, nor carries one (version 3), so a node of the old
+# release meets none.
+strict_only() { # strict_only WHEN
+  local key head bad="" n=0
+  for key in $(s3 "?list-type=2&prefix=state/$APP/owners/t/" 2>/dev/null \
+    | grep -o '<Key>[^<]*</Key>' | sed 's/<Key>\(.*\)<\/Key>/\1/'); do
+    n=$((n + 1))
+    head=$(s3obj "$key" | head -1)
+    [ "$head" != "wasmkeep-owner 3" ] || bad="$bad ${key##*/}"
+  done
+  if [ "$n" -gt 0 ] && [ -z "$bad" ]; then pass "only strict writes $1: none of the $n ownership records of class t listed (a listing's first page) names a witness"
+  else fail "ownership records of class t $1: $n read, version 3 (a witness) in:${bad:- none}"; fi
 }
 # The per-actor lease markers `cluster verify` counts in the app.
 markers_left() {
@@ -1457,6 +1501,14 @@ printf 'sealed-value\n' | old secrets set --app "$APP" --bucket "$BUCKET" \
   --key "$run/etc/secrets.key" --class t MV_SECRET >/dev/null 2>&1 \
   || { echo "secrets set failed" >&2; exit 1; }
 
+# Writes held by a peer need the app on the recorded-head format (ADR 0035,
+# section 5): switched on now, while no node of the app has run.
+if [ $gate_peer_held = 1 ]; then
+  if old app format --app "$APP" --bucket "$BUCKET" --enable > "$run/app-format.txt" 2>&1; then
+    pass "the app switched to the recorded-head format before its first node: $(tail -n 1 "$run/app-format.txt")"
+  else fail "app format --enable before the first node: $(tail -n 3 "$run/app-format.txt" | tr '\n' ' ')"; fi
+fi
+
 begin "start-$old_short"
 for n in "${NODES[@]}"; do start_node "$n" "$old_bin"; done
 for n in "${NODES[@]}"; do wait_ready "$n" 90 || { tail -n 20 "$run/$n.log"; exit 1; }; done
@@ -1673,6 +1725,7 @@ if [ $gated = 1 ]; then
   begin "gate-beside-$old_short"
   project_file "$run/project/plain" 0
   project_file "$run/project/keys" 1
+  project_file "$run/project/held" 1 1
   # The file without the keys is the app as it is: accepted beside the old
   # node, in a format it reads.
   run_cli deploy-file-plain new deploy --project "$run/project/plain" --bucket "$BUCKET" --yes
@@ -1693,6 +1746,16 @@ if [ $gated = 1 ]; then
     # writes and reads them.
     markers_refused markers-clean-mixed
     case $OUT in *"c ($old_label"*) gate_names="the refusal of \`cluster markers clean\`" ;; esac
+  fi
+  if [ $gate_peer_held = 1 ]; then
+    # Manifest 9 beside the old node: refused, naming it (not the floor,
+    # which is always below 0.12 beside it) and the word it lacks.
+    held_refused deploy-held-mixed
+    if [[ $OUT == *"c ($old_label"* ]] && [[ $OUT == *"witness"* ]]; then
+      pass "the peer-held deploy's refusal names node c ($old_label) and the word \`witness\`"
+      gate_names=${gate_names:+$gate_names and }"the peer-held deploy's refusal"
+    else fail "the peer-held deploy's refusal beside c ($old_label) does not name it and \`witness\`: $OUT"; fi
+    strict_only "beside a live $old_short node"
   fi
   # What the refusal sends the operator to: refused too, naming the node.
   run_cli finalize-mixed new cluster upgrade finalize --bucket "$BUCKET" --app "$APP" --yes
@@ -1833,6 +1896,13 @@ if [ $gated = 1 ]; then
   elif [ $genfloor = 1 ]; then
     markers_refused markers-clean-unfinalized
   fi
+  if [ $gate_peer_held = 1 ]; then
+    held_refused deploy-held-unfinalized
+    if [[ $OUT == *"upgrade floor at $new_minor, and it is $old_minor"* ]] && [[ $OUT == *"cluster upgrade finalize"* ]]; then
+      pass "with every node new the peer-held deploy's refusal names the floor ($old_minor) and \`cluster upgrade finalize\`"
+    else fail "with every node new the peer-held deploy's refusal does not name the floor $old_minor and finalize: $OUT"; fi
+    strict_only "before the finalize"
+  fi
   # Without the keys a fan wakes beside its feed: the control of what the
   # keys change.
   beside=""
@@ -1926,6 +1996,46 @@ if [ $gated = 1 ]; then
   check_all
   retries
 
+  # ---------------------------------------------------------------- writes held by a peer
+  # ADR 0046: after the finalize, the counter's class deployed `peer-held`
+  # (manifest 9) is accepted; a new tenure of it names a witness, and the
+  # counter keeps every acknowledged write.
+  if [ $gate_peer_held = 1 ]; then
+    phase=gate
+    begin peer-held-deploy
+    before=$(current)
+    run_cli deploy-held new deploy --project "$run/project/held" --bucket "$BUCKET" --yes
+    after=$(current)
+    if [ $finalized = 1 ] && [ "$RC" = 0 ] && [ "${after#* }" = 9 ] && [ "$after" != "$before" ]; then
+      pass "after the finalize the peer-held deploy is accepted, in manifest format 9: $(tail -n 1 "$run/deploy-held.txt")"
+    else fail "the peer-held deploy after the finalize: exit $RC, current '$before' -> '$after': $OUT"; fi
+    note "the plan of the peer-held deploy: $(grep -v '^ *$' "$run/deploy-held.txt" | head -12 | tr '\n' '|' | cut -c1-600)"
+    sleep 8
+    named=""
+    for k in 1 2 3; do
+      req_retry 20 POST a "/actor/t/held-$k/durable"
+      rec=$(s3obj "state/$APP/owners/t/held-$k")
+      w=$(printf '%s\n' "$rec" | sed -n 's/^witness \([^ -][^ ]*\) .*/\1/p')
+      if [ "$RS" = 200 ] && [ "$(printf '%s\n' "$rec" | head -1)" = "wasmkeep-owner 3" ] && [ -n "$w" ]; then
+        named="t/held-$k on ${RNODE}, witness $w"; break
+      fi
+      note "t/held-$k: $RS '$RB' on ${RNODE}; its record: $(printf '%s' "$rec" | tr '\n' ' ')"
+    done
+    if [ -n "$named" ]; then pass "a new tenure of the peer-held class names a witness: $named"
+    else fail "no new tenure of the peer-held class named a witness in 3 actors"; fi
+    note "witness metrics: $(for n in "${NODES[@]}"; do printf '%s ' "$n:$(metric "$n" wasmkeep_witness_bytes)B"; done)"
+    check_all
+    retries
+    phase="old-node"
+    begin "returning-$old_short-peer-held"
+    # A node of 0.11 reads the current manifest before the floor: with
+    # manifest 9 current it stops on the manifest, never serving (it was
+    # shown above to stop on the floor before the deploy).
+    old_node_returns "after the peer-held deploy" manifest
+    check_all
+    retries
+  fi
+
   # ---------------------------------------------------------------- the returning old node, again
   # The gated format is written: the same, on a manifest it cannot read.
   # A node of v0.9.x reads manifest 8, and was shown above to stop on the
@@ -1939,11 +2049,11 @@ if [ $gated = 1 ]; then
   fi
   # ADR 0043, section 8, 4, second half: a release that reads no floor
   # (0.8.0), or two minor versions below the new side (0.8.1, 0.10.1).
-  # It stops on manifest 8 while that is the gated format (0.8.x), else
-  # on the floor.
+  # It stops on manifest 8 while that is the gated format (0.8.x), on
+  # manifest 9 once that is current (beside v0.11.x), else on the floor.
   if [ -n "$older_bin" ]; then
     begin "returning-$older_short-format"
-    if [ $gate_manifest = 1 ]; then older_reason=manifest; else older_reason=floor; fi
+    if [ $gate_manifest = 1 ] || [ $gate_peer_held = 1 ]; then older_reason=manifest; else older_reason=floor; fi
     old_node_returns "after the gated deploy" "$older_reason" "$older_bin"
     check_all
     retries
@@ -2005,7 +2115,8 @@ if [ $gated = 1 ]; then
     backup_by old new backup-old-floor
     archive_list new "$run/archive-new-after.txt"
     archive_diff "$run/archive-new-before.txt" "$run/archive-new-after.txt"
-    if old_cli_refused "backup create (the new CLI's archive)" "$older_cli"; then
+    # With manifest 9 current (from 0.12), the old CLI cannot read it.
+    if old_cli_refused "backup create (the new CLI's archive)" "invalid deploy manifest|$older_cli"; then
       if [ "$GONE" = 0 ] && [ "$COMPLETED" = 0 ]; then pass "the refused backup completed no run in that archive and touched nothing there"
       else fail "the refused backup left that archive with $GONE objects removed or rewritten, $COMPLETED \`complete\` or \`latest\`"; fi
     elif [ "$RC" = 0 ] && [ "$COMPLETED" -gt 0 ]; then
