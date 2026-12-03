@@ -1517,7 +1517,7 @@ pub(crate) enum WitnessCall {
 /// `no_room`, `behind` (the position given does not follow what the store
 /// holds or knows landed), `failed` (the disk failed or is poisoned) and
 /// `refused` (a wrong store id, a sealed generation, an invalid or
-/// conflicting call, or a signature refused).
+/// conflicting call, or a replayed signature).
 pub(crate) const WITNESS_ANSWERS: [&str; 6] =
     ["held", "ok", "no_room", "behind", "failed", "refused"];
 

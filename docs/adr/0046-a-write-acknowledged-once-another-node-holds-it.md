@@ -707,8 +707,8 @@ its oldest segment, writes that waited at the backlog's bounds,
 takeovers that waited by reason, tails resolved by how, and segments
 uploaded from a store.
 
-**Observability for the release, as built.** What a release check needs
-to judge the level on live nodes ([monitoring](../monitoring.md)):
+**Observability, as built.** What shows the level at work on live nodes
+([monitoring](../monitoring.md)):
 
 - `wasmkeep_witness_tenures{class, level, reason}`: the resident tenures
   of each `peer-held` class at the level (`peer`) or strict, with why

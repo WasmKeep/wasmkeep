@@ -591,11 +591,16 @@ impl Replica {
             backlog: self.peer.as_ref().map(|p| Arc::downgrade(&p.shared)),
             strict,
         });
-        TENURES
+        let mut all = TENURES
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .0
-            .push(Arc::downgrade(&mark));
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Pruned here too, amortized, so that a node never scraped keeps
+        // only its live tenures and a bounded slack.
+        if all.0.len() == all.0.capacity() {
+            all.0.retain(|w| w.strong_count() > 0);
+        }
+        all.0.push(Arc::downgrade(&mark));
+        drop(all);
         mark
     }
 

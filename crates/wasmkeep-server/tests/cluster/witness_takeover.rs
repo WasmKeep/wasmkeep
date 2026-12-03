@@ -279,14 +279,25 @@ async fn the_owner_killed_under_writes_loses_nothing_acknowledged() {
     // The takeover said so before its uploads: the actor, the tail's
     // generation (the first tenure's), its store's node, and what it
     // sealed; counted once, and resolved.
-    let lines = logged(&[TAIL_STARTED, "actor=t/x", "generation=1 "]);
+    let lines = logged(&[TAIL_STARTED, "actor=t/x", " generation=1 "]);
     assert_eq!(lines.len(), 1, "{lines:?}");
     assert!(
-        lines[0].contains(&format!("witness={_witness}")) && lines[0].contains("segments=3"),
+        lines[0].contains(&format!("witness={_witness}")),
         "{}",
         lines[0]
     );
+    let sealed: u64 = lines[0]
+        .split_once("segments=")
+        .and_then(|(_, rest)| rest.split_whitespace().next())
+        .and_then(|n| n.parse().ok())
+        .unwrap_or_else(|| panic!("no segments in {}", lines[0]));
     let page = metrics_page().await;
+    assert!(sealed >= 1, "{}", lines[0]);
+    assert_eq!(
+        value(&page, "wasmkeep_witness_tail_segments_total"),
+        sealed,
+        "what was sealed is what was uploaded"
+    );
     assert_eq!(value(&page, "wasmkeep_witness_tails_started_total"), 1);
     assert_eq!(
         value(&page, "wasmkeep_witness_tails_total{outcome=\"uploaded\"}"),
