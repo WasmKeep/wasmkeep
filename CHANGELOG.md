@@ -108,6 +108,10 @@ still runs 0.11.x, then move one node at a time.
   ([the example](examples/sharded-kv/README.md),
   [the guide](docs/kv-and-queues.md#a-store-on-a-map-preview)).
 
+### Fixed
+
+- A server stopping while sockets closed could hang: an actor started during shutdown deadlocked on the actor registry. A new actor's task is now spawned after the registry lock is released.
+
 ### Security
 
 - **WebSocket queued bytes are bounded per app and per node.** Each
