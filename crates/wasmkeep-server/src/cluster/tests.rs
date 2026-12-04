@@ -482,6 +482,27 @@ fn fast_node(id: &str, store: &Arc<dyn ObjectStore>) -> Arc<Cluster> {
     Cluster::new(&config, &StateRoot::new("", "t", "default")).unwrap()
 }
 
+/// A [`fast_node`] whose lease outlasts a stalled runtime, for tests of
+/// replication that hold an actor across several uploads or a restore's
+/// listings and are not about lease timing. With `fast_node`'s 1 s lease
+/// the hold stops acting 800 ms after the last renewal (ttl less safety),
+/// so a test thread that does not run its renewal task for about 700 ms
+/// (a busy runner, or synchronous SQLite work on this current-thread
+/// runtime) makes the next upload or listing `Late`, which is the product
+/// refusing correctly, not what such a test checks. Here that takes about
+/// 3.7 s; the price is the start check's wait of ttl plus grace (4.2 s).
+fn stall_tolerant_node(id: &str, store: &Arc<dyn ObjectStore>) -> Arc<Cluster> {
+    let mut config = ClusterConfig::new(
+        id,
+        format!("http://{id}-{}", random_hex(4).unwrap()),
+        Arc::clone(store),
+    );
+    config.heartbeat = Duration::from_millis(100);
+    config.lease = LeaseConfig::new(4_000, 200, 200, 100).unwrap();
+    config.after_removal_wait = Some(Duration::from_millis(2_500));
+    Cluster::new(&config, &StateRoot::new("", "t", "default")).unwrap()
+}
+
 #[tokio::test]
 async fn a_second_process_with_a_live_node_id_takes_no_lease() {
     let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
@@ -4654,8 +4675,9 @@ async fn a_lagging_listing_cannot_hide_a_recorded_head() {
         )
         .await
         .unwrap();
-    let a = fast_node("a", &store);
-    let b = fast_node("b", &store);
+    // The restore below re-lists for up to 15 s under one hold.
+    let a = stall_tolerant_node("a", &store);
+    let b = stall_tolerant_node("b", &store);
     for n in [&a, &b] {
         n.identity().await.unwrap();
         wait_lease_valid(n).await;
@@ -5145,7 +5167,7 @@ async fn a_conflicting_local_file_is_set_aside_and_downloaded() {
         )
         .await
         .unwrap();
-    let a = fast_node("a", &store);
+    let a = stall_tolerant_node("a", &store);
     a.identity().await.unwrap();
     wait_lease_valid(&a).await;
     let x = ActorAddress::new("t", "c", "x").unwrap();
