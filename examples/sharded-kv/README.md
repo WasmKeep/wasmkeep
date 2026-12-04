@@ -82,7 +82,10 @@ curl --fail-with-body "$A/kv?prefix=key-"
 ```
 
 The split and merge return an operation number once granted, before completion.
-Poll status until `idle`; map prints `lo hi target`, with `max` meaning 2^64.
+Status prints `op=N source=SHARD step=STEP target=SHARD` while a change runs
+(the step is the source's, section 5 of the ADR) and `idle last_ended=N` once
+it has ended. Poll status until `idle`; map prints `lo hi target`, with `max`
+meaning 2^64.
 `lo` and `at` are unsigned decimal hash points, not key strings. A merge takes
 `keep=left` or `keep=right`. Other ranges continue serving during the move.
 The moving range closes between fencing and activation; this API retries
@@ -143,8 +146,16 @@ writes use the mapped client; reads check the last acknowledged value, direct
 probes check exclusive serving, and the final list checks all keys once.
 Transport failures, closed ranges and the host error for an interrupted app
 event are retried with a deadline; missing keys and wrong values fail.
+[shard_target.rs](../../crates/wasmkeep-server/tests/cluster/shard_target.rs),
+in the cluster suite (and again over mutual TLS), kills the **target's** node
+at the same eight cuts instead, once in a split and once in a merge: the
+source, keeper and directory run on another node, the source is held at the
+cut, the target's node is killed, and the source goes on while it is dead.
 The tests use an in-memory bucket and accelerated leases, not a real S3 soak.
+[bench/shardload](../../bench/shardload/README.md) writes to this example
+under load and checks it through every node.
 
 ```bash
 cargo nextest run -j 4 -p wasmkeep-server --test sharded_kv --test shard_cluster
+cargo nextest run -j 4 -p wasmkeep-server --test cluster --test cluster_over_tls -E 'test(/shard_target::/)'
 ```

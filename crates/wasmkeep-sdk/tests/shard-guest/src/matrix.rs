@@ -1,6 +1,8 @@
 //! Deterministic P1..P8 cuts in the real SDK, through its public Env seam.
 //! Only fixture tables are written here. The source is suspended inside
-//! the event, after a real flush or successful call, until its node dies.
+//! the event, after a real flush or successful call, until its node dies;
+//! a cut armed with `/release` instead waits until the observer releases
+//! its mark, so the source goes on after another node (the target's) dies.
 use wasmkeep_sdk::{
     Value, actors, env, http, params,
     shard::{
@@ -20,14 +22,24 @@ pub fn config() -> Config {
 pub struct Hook {
     host: Host,
     cut: String,
+    /// Resume when the observer releases the mark, instead of never.
+    release: bool,
 }
 impl Hook {
     pub fn new() -> Self {
-        let cut = storage::query("SELECT step FROM test_cut WHERE fired = 0", &[])
+        let armed = storage::query("SELECT step FROM test_cut WHERE fired = 0", &[])
             .ok()
             .and_then(|r| r.values.first()?.first()?.as_str().map(str::to_owned))
             .unwrap_or_default();
-        Self { host: Host, cut }
+        let (cut, release) = match armed.split_once('/') {
+            Some((step, "release")) => (step.to_owned(), true),
+            _ => (armed, false),
+        };
+        Self {
+            host: Host,
+            cut,
+            release,
+        }
     }
     fn hit(&mut self, step: &str) -> Result<(), String> {
         if self.cut.is_empty() || self.cut != step {
@@ -48,7 +60,7 @@ impl Hook {
                 method: "POST".into(),
                 path: "/matrix/seen".into(),
                 headers: vec![],
-                body: mark.into_bytes(),
+                body: mark.clone().into_bytes(),
             },
         )
         .map_err(|e| e.to_string())?;
@@ -56,7 +68,26 @@ impl Hook {
             return Err("observer did not record the cut".into());
         }
         loop {
-            wasmkeep_sdk::wasi::clocks::monotonic_clock::subscribe_duration(1_000_000_000).block();
+            if self.release {
+                let r = actors::call(
+                    "driver/observer",
+                    &actors::Request {
+                        method: "GET".into(),
+                        path: "/matrix/released".into(),
+                        headers: vec![],
+                        body: vec![],
+                    },
+                );
+                if r.is_ok_and(|r| r.status == 200 && r.body == mark.as_bytes()) {
+                    return Ok(());
+                }
+            }
+            let wait = if self.release {
+                50_000_000
+            } else {
+                1_000_000_000
+            };
+            wasmkeep_sdk::wasi::clocks::monotonic_clock::subscribe_duration(wait).block();
         }
     }
 }
@@ -166,6 +197,45 @@ fn run(r: &http::IncomingRequest) -> Result<(u16, Vec<u8>), String> {
                 .to_vec(),
         ));
     }
+    // The mark a released cut may resume from (POST sets it).
+    if path == "/matrix/released" && me.class == "driver" {
+        storage::exec(
+            "CREATE TABLE IF NOT EXISTS test_released (id INTEGER PRIMARY KEY, mark TEXT)",
+            &[],
+        )
+        .map_err(|e| e.to_string())?;
+        if matches!(r.method(), http::Method::Post) {
+            let mark = String::from_utf8(http::read_body(r, 1024).ok_or("body")?)
+                .map_err(|e| e.to_string())?;
+            storage::exec_durable(
+                "INSERT OR REPLACE INTO test_released VALUES (1, ?1)",
+                &params![mark],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        let rows =
+            storage::query("SELECT mark FROM test_released", &[]).map_err(|e| e.to_string())?;
+        return Ok((
+            200,
+            rows.values
+                .first()
+                .and_then(|r| r.first())
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .as_bytes()
+                .to_vec(),
+        ));
+    }
+    // Which node this actor runs on (waking it here when it runs nowhere).
+    if path == "/matrix/node" {
+        return Ok((200, env::get("NODE").unwrap_or_default().into_bytes()));
+    }
+    // `/matrix/node-of/ADDRESS`: which node runs another actor, asked from
+    // this one (so an actor that runs nowhere wakes on this node).
+    if let Some(address) = path.strip_prefix("/matrix/node-of/") {
+        let reply = call(address, "/matrix/node", vec![])?;
+        return Ok((reply.status, reply.body));
+    }
     if let Some(step) = path.strip_prefix("/matrix/arm/") {
         storage::exec(
             "CREATE TABLE IF NOT EXISTS test_cut (step TEXT, fired INTEGER)",
@@ -178,6 +248,7 @@ fn run(r: &http::IncomingRequest) -> Result<(u16, Vec<u8>), String> {
         return Ok((200, env::get("NODE").unwrap_or_default().into_bytes()));
     }
     if let Some(spec) = path.strip_prefix("/matrix/prepare/") {
+        // `SOURCE/STEP`, or `SOURCE/STEP/release` for a cut that resumes.
         let (source, step) = spec.split_once('/').ok_or("source/step")?;
         let reply = call(
             &format!("kv/users.{source}"),

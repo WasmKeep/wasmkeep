@@ -44,12 +44,13 @@ fn route(r: &IncomingRequest) -> Result<(u16, Vec<u8>), String> {
                 let s = admin.status().map_err(|e| e.to_string())?;
                 text(match s.keeper.current {
                     Some(g) => format!(
-                        "op={} source={} step={}\n",
+                        "op={} source={} step={} target={}\n",
                         g.op,
                         g.source,
                         s.source
                             .and_then(|s| s.change)
-                            .map_or("unknown".into(), |c| c.step)
+                            .map_or("unknown".into(), |c| c.step),
+                        g.target
                     ),
                     None => format!("idle last_ended={}\n", s.keeper.last_ended),
                 })
