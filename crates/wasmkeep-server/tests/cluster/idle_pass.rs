@@ -766,6 +766,8 @@ async fn no_pass_is_queued_with_idle_compaction_off() {
 /// held back `delay_list_ms` (counted in `lists` once they start), and an
 /// app marker written as an ownership record naming a holder is written,
 /// once armed (the pass's acquisition: between its two marker reads).
+/// While `refuse_history_deletes` is set, deletes of history objects fail
+/// (other deletes go through).
 #[derive(Debug)]
 struct Hooked {
     inner: Arc<dyn ObjectStore>,
@@ -781,6 +783,7 @@ struct Hooked {
     fail_lists: std::sync::atomic::AtomicU32,
     owner_gets: std::sync::atomic::AtomicU32,
     owner_lists: std::sync::atomic::AtomicU32,
+    refuse_history_deletes: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Hooked {
@@ -797,6 +800,7 @@ impl Hooked {
             fail_lists: Default::default(),
             owner_gets: Default::default(),
             owner_lists: Default::default(),
+            refuse_history_deletes: Default::default(),
         })
     }
 }
@@ -884,6 +888,19 @@ impl ObjectStore for Hooked {
         >,
     ) -> futures_util::stream::BoxStream<'static, object_store::Result<object_store::path::Path>>
     {
+        use futures_util::StreamExt as _;
+        let refuse = Arc::clone(&self.refuse_history_deletes);
+        let locations = locations
+            .map(move |location| match location {
+                Ok(path) if refuse.load(Ordering::SeqCst) && path.as_ref().contains("/actors/") => {
+                    Err(object_store::Error::Generic {
+                        store: "test",
+                        source: format!("deletes refused: {path}").into(),
+                    })
+                }
+                other => other,
+            })
+            .boxed();
         self.inner.delete_stream(locations)
     }
 
@@ -944,6 +961,36 @@ impl ObjectStore for Hooked {
     }
 }
 
+/// Runs `setup` with `hooked` refusing deletes of history. Each hold that
+/// wrote collects below its idle snapshot before its release (ADR 0042,
+/// "Collection under the same hold"), deleting what is older than the
+/// window by then. With a window of 500 ms, what that leaves for the pass
+/// is only what a slow setup has not yet aged past it (on a loaded runner,
+/// nothing: the snapshot and its segment), and a test of what the pass
+/// does or refuses to delete would prove nothing. Refused, the writers'
+/// collections fail (logged; the next snapshot tries again) and leave the
+/// whole history to the pass, however long the setup took.
+async fn refusing_history_deletes<T>(hooked: &Hooked, setup: impl AsyncFnOnce() -> T) -> T {
+    hooked.refuse_history_deletes.store(true, Ordering::SeqCst);
+    let out = setup().await;
+    hooked.refuse_history_deletes.store(false, Ordering::SeqCst);
+    out
+}
+
+/// Waits until `node`'s last release that wrote, at `generation`, is
+/// remembered for a pass (its release landed, so the writer's own
+/// collection before it ended): the passes queued.
+async fn released_at(node: &Node, generation: u64) -> Vec<(String, u64)> {
+    eventually("the writer's release is remembered", async || {
+        node.service
+            .idle_passes_queued()
+            .iter()
+            .any(|(_, g)| *g == generation)
+    })
+    .await;
+    node.service.idle_passes_queued()
+}
+
 /// A node `a` on `hooked`, an actor written over two generations and
 /// hibernated, its pass remembered, the window passed: what the M2 and
 /// mid-pass tests start from. Returns the node and the keys before.
@@ -956,11 +1003,15 @@ async fn rested(
     let store: Arc<dyn ObjectStore> = Arc::clone(hooked) as Arc<dyn ObjectStore>;
     let a = compacting("a", dir, &store, retention).await;
     settle().await;
-    writes(&a, name, 0, 3).await;
-    hibernated(&a).await;
-    writes(&a, name, 3, 3).await;
-    hibernated(&a).await;
-    assert_eq!(a.service.idle_passes_queued().len(), 1);
+    let released = refusing_history_deletes(hooked, async || {
+        writes(&a, name, 0, 3).await;
+        hibernated(&a).await;
+        writes(&a, name, 3, 3).await;
+        hibernated(&a).await;
+        released_at(&a, 2).await
+    })
+    .await;
+    assert_eq!(released.len(), 1);
     let before = actor_keys(&hooked.inner, name).await;
     assert!(before.len() > 2, "{before:?}");
     tokio::time::sleep(retention + Duration::from_millis(200)).await;
@@ -1280,13 +1331,21 @@ async fn sweep_after_restart_inside_window_finishes_without_an_event() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn two_sweepers_queue_one_done_and_one_changed() {
-    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let hooked = Hooked::new(Arc::new(InMemory::new()));
+    let store: Arc<dyn ObjectStore> = Arc::clone(&hooked) as Arc<dyn ObjectStore>;
     let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let a = compacting("a", da.path(), &store, Duration::from_millis(500)).await;
     let b = compacting("b", db.path(), &store, Duration::from_millis(500)).await;
     settle().await;
-    writes(&a, "two", 0, 4).await;
-    hibernated(&a).await;
+    // A sweep queues only a history with something to collect: the
+    // writer's own collection must leave it some, however slow the setup.
+    refusing_history_deletes(&hooked, async || {
+        writes(&a, "two", 0, 4).await;
+        hibernated(&a).await;
+        released_at(&a, 1).await
+    })
+    .await;
+    assert!(actor_keys(&hooked.inner, "two").await.len() > 2);
     tokio::time::sleep(Duration::from_millis(700)).await;
     a.service.idle_sweep_at(sweep_now()).await;
     b.service.idle_sweep_at(sweep_now()).await;
