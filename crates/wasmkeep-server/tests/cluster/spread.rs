@@ -656,6 +656,10 @@ async fn an_edge_away_from_home_moves_there_unless_rebalancing_is_off() {
 /// rebalance, but only once the actor has stayed `stay` after its take.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_operators_move_off_home_is_undone_after_the_stay() {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter("warn,wasmkeep_server::actor=debug")
+        .with_test_writer()
+        .try_init();
     let stay = Duration::from_secs(3);
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
@@ -677,13 +681,24 @@ async fn an_operators_move_off_home_is_undone_after_the_stay() {
         Duration::from_secs(5),
     )
     .await;
-    request_move_of(&store, "edge", &edge, "c").await;
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while holder(&store, "edge", &edge).await.as_deref() != Some("c") {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the operator's move never landed"
-        );
+    let request = request_move_of(&store, "edge", &edge, "c").await;
+    let asked = std::time::Instant::now();
+    loop {
+        let at = holder(&store, "edge", &edge).await;
+        if at.as_deref() == Some("c") {
+            break;
+        }
+        if asked.elapsed() >= Duration::from_secs(10) {
+            use object_store::ObjectStoreExt as _;
+            let listed = store.head(&request).await.is_ok();
+            panic!(
+                "the operator's move never landed in {:?}: on {at:?}, request listed {listed}, \
+                 moved {}, busy {}",
+                asked.elapsed(),
+                metric(MOVED),
+                metric(BUSY)
+            );
+        }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     let moved = std::time::Instant::now();

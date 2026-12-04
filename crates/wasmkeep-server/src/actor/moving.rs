@@ -845,8 +845,16 @@ pub(super) async fn move_resident(
     // off if the move is no longer wanted: the node drains (its hand-over
     // moves the actor), the target can no longer take it, or an operator's
     // request was withdrawn.
-    let Pinned::Held(pin) = pin_held(inner, address).await else {
-        return (MoveEnd::Busy, 0);
+    let pin = match pin_held(inner, address).await {
+        Pinned::Held(pin) => pin,
+        Pinned::NotHeld => {
+            tracing::debug!(app = %crate::logging::app(address), actor = %crate::logging::actor(address), %target, "move: the actor holds no valid lease here; tried again later");
+            return (MoveEnd::Busy, 0);
+        }
+        Pinned::Gone => {
+            tracing::debug!(app = %crate::logging::app(address), actor = %crate::logging::actor(address), %target, "move: the actor is not resident, or busy past the wait; tried again later");
+            return (MoveEnd::Busy, 0);
+        }
     };
     let rebalance = key.starts_with("rebalance/");
     let wanted = || {
@@ -861,6 +869,7 @@ pub(super) async fn move_resident(
     let (closed, ended) =
         close_sockets_and_wait(inner, address, &keep, SOCKETS_CLOSE_WAIT, wanted).await;
     if ended == Closes::CalledOff {
+        tracing::debug!(app = %crate::logging::app(address), actor = %crate::logging::actor(address), %target, closed, "move: called off while its sockets closed");
         return (MoveEnd::Busy, closed);
     }
     let (to, active_job, job_keep) = (target.to_owned(), Arc::clone(active), Arc::clone(&keep));
