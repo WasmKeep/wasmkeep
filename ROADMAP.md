@@ -72,8 +72,8 @@ they change places if a user's need or a measurement says so.
      `0.11.x` as the last version that carries them. `wasmkeep cluster
      markers clean` stays. Built.
    - Still to do before the release: the rolling upgrade from `0.11`,
-     one node at a time under load. The two speed fixes planned for this
-     release are not built.
+     one node at a time under load. No speed fix (at most two were
+     planned, each with a before and an after) is in the release so far.
    - Not in this release: components built for WASI 0.3. The readiness
      check of [ADR 0048](docs/adr/0048-wasi-0-3-beside-0-2.md) did not
      pass (Wasmtime's 0.3 support is still marked experimental); it is
