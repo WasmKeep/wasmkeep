@@ -678,13 +678,18 @@ async fn an_older_node_joining_makes_several_apps_not_ready_and_actors_keep_serv
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let d = tempfile::tempdir().unwrap();
     let p = process(&store, d.path(), &SHOP_BLOG).await;
-    eventually("ready", async || {
-        to(p.public, "shop.test", "GET", "/_wasmkeep/ready", "")
-            .await
-            .status
-            == 200
-    })
-    .await;
+    // Both runtimes ready first: each waits its own heartbeat period and a
+    // half after it publishes its identity (ADR 0011), and a blog runtime
+    // still in that wait is not ready for that reason, not the one below.
+    for host in ["shop.test", "blog.test"] {
+        eventually("ready", async || {
+            to(p.public, host, "GET", "/_wasmkeep/ready", "")
+                .await
+                .status
+                == 200
+        })
+        .await;
+    }
     let r = to_reachable(p.public, "shop.test", "POST", "/actor/counter/alice").await;
     assert_eq!(r.status, 200);
     // An older node, writing its heartbeat as one does.

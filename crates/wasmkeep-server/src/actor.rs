@@ -517,6 +517,11 @@ struct ServiceInner {
     /// Set once the app's tombstone was seen and this node stopped serving
     /// it (ADR 0028, section 5).
     app_deleted: tokio::sync::watch::Sender<bool>,
+    /// Set as soon as the app's tombstone is seen, before the stop that
+    /// [`Self::app_deleted`] waits for: node links are refused from then
+    /// on (ADR 0030, section 4). The stop releases the node lease, after
+    /// which `app delete` removes the app's files, well before it ends.
+    tombstone_seen: std::sync::atomic::AtomicBool,
     /// The app's files (ADR 0030), in the bucket or on this node's disk.
     blobs: Arc<crate::blobs::Blobs>,
 }
@@ -839,7 +844,11 @@ impl ActorService {
         &self,
         req: hyper::Request<hyper::body::Incoming>,
     ) -> Response<HyperOutgoingBody> {
-        let deleted = *self.inner.app_deleted.borrow();
+        let deleted = self
+            .inner
+            .tombstone_seen
+            .load(std::sync::atomic::Ordering::SeqCst)
+            || *self.inner.app_deleted.borrow();
         crate::blobs::serve::serve(&self.inner.blobs, deleted, req).await
     }
 
@@ -978,6 +987,9 @@ impl ActorService {
             return;
         }
         tracing::error!("the app was deleted (wasmkeep app delete): this node stops serving it");
+        self.inner
+            .tombstone_seen
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         if let Some(c) = &self.inner.cluster {
             c.app_tombstoned();
         }

@@ -97,6 +97,16 @@ filter = 'binary(=sharded_kv)'
 slow-timeout = { period = "60s", terminate-after = 5 }
 
 [[profile.default.overrides]]
+# The aggregation tree test builds its guest (about 20 s on a cold runner),
+# then folds 2,000 adds spread over up to 70 leaves into the root, one
+# 200 ms flush per leaf at a time: about 20 s on a quiet workstation, 85 s
+# with three copies sharing one core, and past two minutes once in the
+# whole suite on a four-vCPU runner. Its waits fail when a total stops
+# moving for 30 s; ended after four minutes if it hangs.
+filter = 'binary(=aggregate) & test(=aggregation_tree_real_node_and_persisted_outbox_restart)'
+slow-timeout = { period = "60s", terminate-after = 4 }
+
+[[profile.default.overrides]]
 # `wasmkeep new`: each test builds a generated project from cold (a fresh
 # target directory, release builds with LTO), then serves it.
 filter = 'binary(new_project)'
