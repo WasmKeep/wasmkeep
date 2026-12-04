@@ -135,13 +135,13 @@ PYTHON
 
 rust=false; everything=false; simulation=false; scripts=false; preflight=false
 workflows=false; room_harness=false; ledger_check=false; channels_check=false
-channels_room=false
+channels_room=false; shard_check=false
 packages=(); sdk_ts=false; sdk_py=false; sdk_go=false; sdk_c=false
 for path in "${changed[@]}"; do
   case "$path" in
     Cargo.toml|Cargo.lock|rust-toolchain.toml|.cargo/*|examples/*|sdks/*|wit/*|crates/wasmkeep-wit/*)
       rust=true; everything=true ;;
-    crates/*/*|bench/compare/*|bench/roomload/*|bench/ledgerload/*)
+    crates/*/*|bench/compare/*|bench/roomload/*|bench/ledgerload/*|bench/shardload/*)
       rust=true
       dir=$(cut -d/ -f1-2 <<<"$path")
       if [ ! -f "$dir/Cargo.toml" ]; then everything=true; continue; fi
@@ -164,6 +164,7 @@ for path in "${changed[@]}"; do
   case "$path" in bench/*.sh) preflight=true ;; esac
   case "$path" in bench/ledger_check.py|bench/test_ledger_check.py) ledger_check=true ;; esac
   case "$path" in bench/channels_check.py|bench/test_channels_check.py) channels_check=true ;; esac
+  case "$path" in bench/shardcheck.py|bench/test_shardcheck.py) shard_check=true ;; esac
   case "$path" in bench/*.mjs|bench/test/*|bench/channelsload/*|sdks/typescript/src/room-*|sdks/typescript/src/channels-client.ts) room_harness=true ;; esac
   case "$path" in bench/channels-room/*) channels_room=true ;; esac
   if [[ "$path" == *.sh && -f "$path" ]]; then bash -n "$path"; fi
@@ -192,6 +193,11 @@ fi
 if $full || $ledger_check; then
   step 'ledger checker test'
   python3 -I bench/test_ledger_check.py
+fi
+# The sharded store's checker test, on synthetic logs and a fake node.
+if $full || $shard_check; then
+  step 'shard checker test'
+  python3 -I bench/test_shardcheck.py
 fi
 # The channels checker's own test, on synthetic generator files.
 if $full || $channels_check; then

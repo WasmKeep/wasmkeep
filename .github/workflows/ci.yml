@@ -134,8 +134,9 @@ jobs:
       - run: cargo fmt --all --check
 
   script-tests:
-    # Every scripts/test_*.py, as `scripts/check.sh --full` runs them: a new
-    # test is picked up without editing this file. Seconds, no toolchain.
+    # Every scripts/test_*.py and bench/test_*.py (the bench checkers' own
+    # tests), as `scripts/check.sh --full` runs them: a new test is picked up
+    # without editing this file. Seconds, no toolchain.
     name: script tests
     needs: draft
     if: ${{ !cancelled() && (github.event.pull_request.draft != true || needs.draft.outputs.now != 'true') }}
@@ -145,10 +146,10 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
-      - name: Run every scripts/test_*.py
+      - name: Run every scripts/test_*.py and bench/test_*.py
         run: |
           failed=()
-          for test in scripts/test_*.py; do
+          for test in scripts/test_*.py bench/test_*.py; do
             echo "::group::$test"
             python3 -I "$test" || failed+=("$test")
             echo "::endgroup::"

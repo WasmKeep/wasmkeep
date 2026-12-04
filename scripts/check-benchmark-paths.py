@@ -88,6 +88,11 @@ REVIEWED_PATHS = {
     "bench/channels-room/src/pusher.ts": {"/stats"},
     "bench/channels-room/test/api.test.mjs": {"/channels", "/r/"},
     "bench/test/channels-load.test.mjs": {"/r/"},
+    # The sharded key-value example's routes, in shardload's own tests.
+    "bench/shardload/src/main.rs": {
+        "/actor/app/", "/actor/app/w0/kv/k1", "/admin/status",
+        "/actor/app/status/admin/status",
+    },
     "bench/celld/cluster.js": {"/ledger/", "/ledger/{name}"},
     "bench/workerd/config.capnp": {"/workerd/workerd.capnp"},
     "bench/workerd/counter.js": {"/counter/", "/counter/{name}"},

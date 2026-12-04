@@ -1,0 +1,25 @@
+[package]
+name = "wasmkeep-shardload"
+description = "Load generator for the sharded key-value example (examples/sharded-kv): a per-key send/ack log, and a poller of the change in progress."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "shardload"
+path = "src/main.rs"
+
+[dependencies]
+# All already workspace dependencies. Plain HTTP/1.1 over a TCP socket, one
+# connection per request, so a node that dies costs one request and nothing
+# else; serde_json writes the log lines.
+tokio = { workspace = true, features = ["rt-multi-thread", "net", "io-util"] }
+clap.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true
