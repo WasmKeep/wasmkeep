@@ -978,6 +978,15 @@ async fn a_call_refused_at_the_handshake_is_sent_again_once_the_caller_is_live()
     // hyper reports `client error (SendRequest)`, and does not retry. `a`
     // never read the request, so `b` may send it again once its heartbeat
     // is live there; it must not fail the call.
+    // Shown only when it fails: where b's call was held when it ran into
+    // the event's call deadline (seen once on a hosted runner: `timeout`
+    // after about 26 s; a cluster send is bounded only by the 30 s forward
+    // timeout, past that deadline, so a send with neither answer nor error
+    // would look like this).
+    let _ = tracing_subscriber::fmt()
+        .with_test_writer()
+        .with_env_filter("wasmkeep_server=debug,hyper_util=trace")
+        .try_init();
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let a = node("a", da.path(), &store).await;
