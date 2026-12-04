@@ -183,8 +183,16 @@ async fn next_within(ws: &mut Ws, wait: Duration) -> Option<Frame> {
 }
 
 /// Reads until a control frame of type `t` for channel `c`, keeping the
-/// others it read.
+/// others it read. One already kept (read while waiting for another, as
+/// channels open concurrently and in no set order) is taken from `seen`
+/// first.
 async fn until(ws: &mut Ws, t: &str, c: u32, seen: &mut Vec<Frame>) -> Value {
+    if let Some(i) = seen
+        .iter()
+        .position(|f| matches!(f, Frame::Control(v) if v["t"] == t && v["c"] == c))
+    {
+        return seen.remove(i).control().clone();
+    }
     loop {
         let f = next(ws).await;
         if let Frame::Control(v) = &f
@@ -471,14 +479,17 @@ async fn a_message_reaches_only_its_own_channel() {
     let node = start(quick(), |_| {}).await;
     let mut a = channel_socket(&node).await;
     let mut b = channel_socket(&node).await;
-    let mut seen = Vec::new();
-    // The same numbers on two sockets, different actors.
-    ctl(&mut a, json!({"t":"sub","c":1,"p":"/sub/one"})).await;
+    // What each socket read past the frame it waited for.
+    let (mut seen_a, mut seen_b) = (Vec::new(), Vec::new());
+    // The same numbers on two sockets, different actors. Subs open
+    // concurrently: the front holds the first, so its `open` comes after
+    // the second's.
+    ctl(&mut a, json!({"t":"sub","c":1,"p":"/sub/one?delay=300"})).await;
     ctl(&mut a, json!({"t":"sub","c":2,"p":"/sub/two"})).await;
     ctl(&mut b, json!({"t":"sub","c":1,"p":"/sub/three"})).await;
-    until(&mut a, "open", 1, &mut seen).await;
-    until(&mut a, "open", 2, &mut seen).await;
-    until(&mut b, "open", 1, &mut seen).await;
+    until(&mut a, "open", 1, &mut seen_a).await;
+    until(&mut a, "open", 2, &mut seen_a).await;
+    until(&mut b, "open", 1, &mut seen_b).await;
     data(&mut a, 2, "to two").await;
     data(&mut b, 1, "to three").await;
     let mut got = Vec::new();
@@ -642,8 +653,12 @@ async fn a_client_past_its_window_loses_that_channel_only() {
     ctl(&mut ws, json!({"t":"sub","c":2,"p":"/sub/polite"})).await;
     until(&mut ws, "open", 1, &mut seen).await;
     until(&mut ws, "open", 2, &mut seen).await;
-    // Empty messages cost one each: two before any credit is one too many.
-    for _ in 0..3 {
+    // Messages cost one each: two before any credit is one too many. The
+    // window comes back once the actor has handled a message, so the first
+    // holds it (`hush:N`, not echoed) and no credit can return before the
+    // next ones arrive.
+    data(&mut ws, 1, "hush:3000").await;
+    for _ in 0..2 {
         data(&mut ws, 1, "").await;
     }
     let closed = until(&mut ws, "closed", 1, &mut seen).await;
@@ -801,20 +816,23 @@ async fn a_revoked_grant_closes_that_actors_channels_alone() {
     let node = start(quick(), |_| {}).await;
     let mut first = channel_socket(&node).await;
     let mut second = channel_socket(&node).await;
-    let mut seen = Vec::new();
+    let (mut seen_first, mut seen_second) = (Vec::new(), Vec::new());
     ctl(&mut first, json!({"t":"sub","c":1,"p":"/sub/private"})).await;
     ctl(&mut first, json!({"t":"sub","c":2,"p":"/sub/public"})).await;
     ctl(&mut second, json!({"t":"sub","c":1,"p":"/sub/private"})).await;
-    until(&mut first, "open", 1, &mut seen).await;
-    until(&mut first, "open", 2, &mut seen).await;
-    until(&mut second, "open", 1, &mut seen).await;
+    until(&mut first, "open", 1, &mut seen_first).await;
+    until(&mut first, "open", 2, &mut seen_first).await;
+    until(&mut second, "open", 1, &mut seen_second).await;
     let kicked = http(node.addr, "POST", "/actor/t/private/kick").await;
     assert!(
         kicked.contains("\r\n2\r\n") || kicked.contains("\n2\n"),
         "{kicked}"
     );
-    for ws in [&mut first, &mut second] {
-        let closed = until(ws, "closed", 1, &mut seen).await;
+    for (ws, seen) in [
+        (&mut first, &mut seen_first),
+        (&mut second, &mut seen_second),
+    ] {
+        let closed = until(ws, "closed", 1, seen).await;
         assert_eq!(
             (closed["code"].as_u64(), closed["r"].as_str()),
             (Some(4403), Some("revoked"))
@@ -1017,7 +1035,7 @@ async fn one_client_pinning_its_bytes_does_not_stop_another() {
         json!({"t":"sub","c":1,"p":"/sub/fair","w":4194304}),
     )
     .await;
-    until(&mut fair, "open", 1, &mut seen).await;
+    until(&mut fair, "open", 1, &mut Vec::new()).await;
     for i in 0..5 {
         let text = format!("{i}{chunk}");
         data(&mut fair, 1, &text).await;

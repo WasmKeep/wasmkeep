@@ -481,10 +481,13 @@ fn secrets_round_trip_through_the_bucket() {
         let minor: u64 = parts.next().unwrap().parse().unwrap();
         (major, minor)
     };
+    // Heartbeat format 3 (the only one read since ADR 0043) with an empty
+    // `secrets` line: lease lines, then id, address, version, app, cluster
+    // address, pins, drain state, `secrets`, capability words.
     let old_beat = format!(
-        "wasmkeep-node 2\nold\nhttp://old:8080\n{major}.{}.0\n{}\nacme/shop\n\n\nserving\n",
-        minor.saturating_sub(1),
-        now_ms()
+        "wasmkeep-node 3\nlive i-old\n{}\nold\nhttp://old:8080\n{major}.{}.0\nacme/shop\n\n\nserving\n\ntake\n",
+        now_ms(),
+        minor.saturating_sub(1)
     );
     let beat_key = Path::from(format!("{prefix}/nodes/old"));
     beat_rt

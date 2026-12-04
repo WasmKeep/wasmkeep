@@ -4,7 +4,8 @@ declare module 'wasmkeep:actor/storage@0.2.0' {
    * Runs a statement that returns no rows; returns the number of rows
    * changed. Returns once the write is committed to the local database.
    * Its upload follows: when the event ends in a class with strict writes
-   * (the default), behind later events in one with batched writes.
+   * (the default) or `peer-held` ones, behind later events in one with
+   * batched writes.
    */
   export function exec(sql: string, params: Array<Value>): bigint;
   /**
@@ -18,7 +19,13 @@ declare module 'wasmkeep:actor/storage@0.2.0' {
    * but not known to be durable: fail the request. In a class with strict
    * writes replication then stopped, and the actor is restored from the
    * bucket by its next event. In one with batched writes it is `exec`
-   * then `flush`, and its `internal` means what `flush`'s does.
+   * then `flush`, and its `internal` means what `flush`'s does. In one
+   * with `peer-held` writes it returns once another node of the cluster
+   * (the tenure's witness) holds the write fsynced, the bucket's upload
+   * following; a tenure without a witness, or whose witness stopped
+   * answering, waits for the bucket as a strict class does. Such a write
+   * is lost only if this node and the witness are both lost before its
+   * upload lands.
    */
   export function execDurable(sql: string, params: Array<Value>): bigint;
   /**
@@ -54,7 +61,9 @@ declare module 'wasmkeep:actor/storage@0.2.0' {
    * means the wait ran out while the upload went on: the writes stay
    * committed here, later events see them, and they usually become
    * durable soon after. Any other `internal` means replication stopped:
-   * the actor's state is then whatever the bucket holds.
+   * the actor's state is then whatever the bucket holds. Its meaning does
+   * not change in a class with `peer-held` writes: it waits for the
+   * bucket, which is how such a class asks for the bucket by name.
    */
   export function flush(): void;
   export type Value = import('wasmkeep:actor/types@0.2.0').Value;
