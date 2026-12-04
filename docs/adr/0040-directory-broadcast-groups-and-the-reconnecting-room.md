@@ -40,8 +40,10 @@
 - Amended 2026-12-04 (0.12.0): a move, and a drain's hand-over, keep
   waiting for the sockets they closed while those still finish closing,
   giving up only once none did for the close wait plus 5 s, so each
-  client is closed once per move
-  ([section 14](#14-edges-spread-over-the-nodes-amended-2026-11-22)).
+  client is closed once per move; the actor stays resident while one of
+  its sockets is closing, the wait is called off when the move is no
+  longer wanted or the node undrained, and each hand-over runs in its own
+  task ([section 14](#14-edges-spread-over-the-nodes-amended-2026-11-22)).
 - Date: 2026-11-17
 - Milestone: [Next](../../ROADMAP.md#next), `0.6.0`, "One directory for
   the scaling patterns"
@@ -1277,7 +1279,17 @@ actor's mailbox, which on a loaded node can take longer than any fixed
 bound: the move gives up only once no socket finished closing for the
 close wait plus 5 s. Giving up earlier would drop the mark while the
 closes still finish, let the clients just closed reopen their sockets
-there, and have the next attempt close them a second time. A move
+there, and have the next attempt close them a second time. Meanwhile
+the actor is not dropped at its idle timeout or evicted while one of its
+sockets is closing: dropped, it would release its hold (a closing socket
+does not park it), and that socket's close event would find no lease,
+or the move's target holding the actor. The wait is called off, the
+attempt ending as a busy one, once the move is no longer wanted (the node
+drains, the target can no longer take actors, an operator's request is
+withdrawn) or, for a hand-over, once the node no longer drains. A drain
+hands each actor over in a task of its own, 16 at a time, so one whose
+sockets take long to close holds up neither the others nor the drain's
+pass; the node is not `drained` while one is under way. A move
 ends:
 
 - `moved`, or `taken_elsewhere` (another node took it in the gap): done;
@@ -1389,9 +1401,14 @@ each client closed at most twice (without the mark the drain stays
 `draining` and the move never lands at 1 ms, and clients are closed three
 times at the random wait); an operator's move, and a drain, of an edge
 with 30 clients that reconnect at once and one client that never answers
-the close (its slot kept for an 8 s close wait) close each of the 30
-once (before the wait for closing sockets went on while they finished,
-both gave up at 5 s and closed them twice). `madsim_node_lease` has the rebalance move and
+the close (its slot kept for an 8 s close wait, past a 3 s idle timeout)
+close each of the 30 exactly once, every client connected again to the
+target, and the silent socket's close event runs on the old node (before
+the wait for closing sockets went on while they finished, both gave up
+at 5 s and closed them twice; without the actor kept resident, it is
+dropped at its idle timeout and that close event is lost); unit tests
+check that closes that keep finishing extend the wait past one bound, a
+last socket that never closes ends it, and a call-off ends it at once. `madsim_node_lease` has the rebalance move and
 the cold socket's take among its events, and one holder at a time holds
 through them. Not tested here: a peer a minor version apart in a cluster
 test (the unit tests and the mixed-version check cover it), and what a
