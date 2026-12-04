@@ -1129,7 +1129,10 @@ async fn batched_pusher_crash(count: usize) {
     }
     caught_up(&clients, head).await;
     // From now on the pusher's segments stay in flight: a publish's round
-    // still delivers, then its unsent writes age and its events stop.
+    // still delivers, and so does any pusher event until one ends with
+    // its oldest unsent write older than `--max-unsent-age` (500 ms): the
+    // event-start rule then holds the next event back for good (ADR 0034,
+    // section 3).
     hold.store(true, Ordering::SeqCst);
     head = publish(a.addr, room, false).await;
     caught_up(&clients, head).await;
@@ -1138,14 +1141,31 @@ async fn batched_pusher_crash(count: usize) {
         held.load(Ordering::SeqCst) > 0,
         "no pusher segment was held"
     );
-    let (status, n) = get(a.addr, "/r6/publish-unpoked?room=quiet").await;
-    assert_eq!(status, 200, "{n}");
-    let head: u64 = n.parse().unwrap();
-    tokio::time::sleep(Duration::from_millis(1000)).await;
-    // Delivered early, the scenario did not hold: say how (a client that
-    // reconnected caught up through history; b's node lease or the
-    // pusher's hold lapsed and the pusher woke elsewhere, which the
-    // warnings show).
+    // A publish whose poke is lost, still undelivered a second later. The
+    // pusher may not have run an event since its writes aged: its safety
+    // round (5 s after a delivery) or a client's join, whose poke reaches
+    // it, then runs a round that delivers this publish, and only the next
+    // event is held back. A later unpoked publish then stays undelivered:
+    // that one is the publish the crash must not lose.
+    let mut attempt = 0;
+    let head: u64 = loop {
+        let (status, n) = get(a.addr, "/r6/publish-unpoked?room=quiet").await;
+        assert_eq!(status, 200, "{n}");
+        let head = n.parse().unwrap();
+        tokio::time::sleep(Duration::from_millis(1000)).await;
+        attempt += 1;
+        if attempt == 3
+            || clients
+                .iter()
+                .all(|(p, _, _)| p.last.load(Ordering::SeqCst) < head)
+        {
+            break head;
+        }
+        eprintln!("unpoked publish {head} delivered by a pusher event on b (attempt {attempt})");
+    };
+    // Delivered early three times, the scenario did not hold: say how (b's
+    // node lease or the pusher's hold lapsed and the pusher woke
+    // elsewhere, which the warnings show).
     assert!(
         clients
             .iter()
