@@ -1,0 +1,92 @@
+name: Repeat
+
+# Runs one package's tests (or one test binary) N times on fresh runners, by
+# hand, to measure how often a test fails before a release. Each run is its
+# own job, so one run's load never reaches another; a failed run is reported,
+# never retried.
+on:
+  workflow_dispatch:
+    inputs:
+      package:
+        description: Cargo package
+        default: wasmkeep-server
+        required: true
+      test:
+        description: Test binary (empty for the whole package)
+        default: ""
+        required: false
+      runs:
+        description: How many runs (1 to 32)
+        default: "16"
+        required: true
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      runs: ${{ steps.plan.outputs.runs }}
+    steps:
+      - id: plan
+        env:
+          RUNS: ${{ inputs.runs }}
+        run: |
+          if ! [[ "$RUNS" =~ ^[0-9]+$ ]] || (( RUNS < 1 || RUNS > 32 )); then
+            echo "::error::runs must be 1 to 32"
+            exit 1
+          fi
+          echo "runs=$(seq -s, 1 "$RUNS" | sed 's/^/[/;s/$/]/')" >> "$GITHUB_OUTPUT"
+
+  run:
+    name: run ${{ matrix.run }}
+    needs: plan
+    timeout-minutes: 90
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        run: ${{ fromJSON(needs.plan.outputs.runs) }}
+    services:
+      postgres:
+        image: postgres:18.4
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: feed-test
+          POSTGRES_DB: feed_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d feed_test"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      WASMKEEP_TEST_POSTGRES_URL: postgres://postgres:feed-test@localhost:5432/feed_test
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: sdks/typescript/package-lock.json
+      - name: TypeScript SDK dependencies (fronts built by server tests)
+        working-directory: sdks/typescript
+        run: npm ci
+      - uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
+        with:
+          tool: cargo-nextest@0.9.151
+      - name: Tests
+        env:
+          PACKAGE: ${{ inputs.package }}
+          TEST: ${{ inputs.test }}
+        run: |
+          args=(-p "$PACKAGE" --locked --no-fail-fast)
+          [[ -n "$TEST" ]] && args+=(--test "$TEST")
+          cargo nextest run "${args[@]}"
