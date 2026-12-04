@@ -48,7 +48,23 @@ async fn compacting(
 /// `count` durable writes to `t/<name>` on `node`, from `from` + 1.
 async fn writes(node: &Node, name: &str, from: u64, count: u64) {
     for n in from + 1..=from + count {
-        let r = send(node.addr, "POST", &format!("/actor/t/{name}/durable"), "").await;
+        let mut r = send(node.addr, "POST", &format!("/actor/t/{name}/durable"), "").await;
+        // A node at its resident limit (14 here) waits 250 ms for a
+        // hibernating actor's slot, then refuses a new name before any
+        // event runs (503, `Retry-After: 1`), as a loaded machine's slow
+        // releases make it do when many names are written in a row. Only
+        // that refusal is sent again; the count below still catches a
+        // write that ran twice or not at all.
+        for _ in 0..10 {
+            if r.status != 503
+                || r.retry_after.as_deref() != Some("1")
+                || r.body.trim() != "actor capacity unavailable"
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            r = send(node.addr, "POST", &format!("/actor/t/{name}/durable"), "").await;
+        }
         assert_eq!(
             (r.status, r.body.trim()),
             (200, n.to_string().as_str()),
