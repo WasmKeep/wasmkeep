@@ -1274,6 +1274,89 @@ async fn a_move_or_drain_waits_for_a_slow_close_and_closes_each_socket_once() {
     }
 }
 
+/// A drain's hand-over called off while a socket it closed is still
+/// closing leaves that socket's slot keeping the actor resident (ADR 0040,
+/// section 14): an edge on c with one client that never answers a close
+/// frame (close wait 10 s, idle timeout 3 s). c drains, the hand-over
+/// closes the socket, c is undrained a moment later (the wait is called
+/// off), and past the idle timeout the edge is still held on c. c drains
+/// again before the close wait ends: the slot goes at the close wait, its
+/// close event runs on c under the hold, and the edge is handed over. Had
+/// the actor been dropped at its idle timeout, its hold released, that
+/// close event would find no lease on the draining node and be lost.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hand_over_called_off_leaves_its_closing_socket_keeping_the_actor() {
+    const CLOSE_WAIT: Duration = Duration::from_secs(10);
+    const IDLE: Duration = Duration::from_secs(3);
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let [a, b, c] = three(&store, &dirs, |_, config| {
+        no_rebalance(config);
+        config.websocket_close_wait = CLOSE_WAIT;
+        config.mailbox.idle_timeout = IDLE;
+    })
+    .await;
+    let edge = edge_on("c", &[]);
+    let durable = format!("/actor/edge/{edge}/durable");
+    let r = send_reachable(c.addr, "POST", &durable, "").await;
+    assert_eq!(
+        (r.status, r.node.as_deref()),
+        (200, Some("c")),
+        "{}",
+        r.body
+    );
+    // Never read, so never answers the close.
+    let (silent, _) =
+        tokio_tungstenite::connect_async(format!("ws://{}/actor/edge/{edge}", c.addr))
+            .await
+            .unwrap();
+    // Resident on c, not parked, when the drain starts.
+    let r = send_reachable(c.addr, "POST", &durable, "").await;
+    assert_eq!(r.status, 200, "{}", r.body);
+
+    drain(&store, "c").await;
+    wait_drain_line(&store, "c", "draining").await;
+    let closed = std::time::Instant::now();
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    undrain(&store, "c").await;
+    wait_drain_line(&store, "c", "serving").await;
+    // Past the idle timeout, well before the close wait.
+    tokio::time::sleep(IDLE + Duration::from_millis(1500)).await;
+    assert!(
+        closed.elapsed() < CLOSE_WAIT - Duration::from_secs(2),
+        "too slow to judge: {:?}",
+        closed.elapsed()
+    );
+    assert_eq!(c.service.websockets(), 1, "the slot went early");
+    assert_eq!(
+        holder(&store, "edge", &edge).await.as_deref(),
+        Some("c"),
+        "dropped at its idle timeout while its socket closes"
+    );
+    drain(&store, "c").await;
+    let started = std::time::Instant::now();
+    loop {
+        let at = holder(&store, "edge", &edge).await;
+        if at.as_deref() != Some("c") && c.service.websockets() == 0 {
+            break;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "still on c after {:?}: {at:?}, {} sockets",
+            started.elapsed(),
+            c.service.websockets()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let r = send_reachable(b.addr, "POST", &format!("/actor/edge/{edge}/ws-closed"), "").await;
+    assert_eq!(
+        (r.status, r.body.trim()),
+        (200, "1"),
+        "the closing socket's event ran on c"
+    );
+    drop((silent, a, b, c));
+}
+
 /// The first edge name whose home over `all` is `home` and over `rest`
 /// is `then`.
 fn edge_homed(all: &[&str], home: &str, rest: &[&str], then: &str) -> String {

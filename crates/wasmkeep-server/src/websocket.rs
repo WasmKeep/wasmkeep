@@ -169,7 +169,14 @@ struct Conn {
     /// Its actor was deleted while it was accepted or closing: its close
     /// event is not delivered, so it cannot create the actor again.
     deleted: bool,
+    /// Held while it is closing, until its slot is removed: what a move or
+    /// a drain's hand-over closing it keeps alive (its actor's resident
+    /// pin, ADR 0040, section 14).
+    keep: Option<Keep>,
 }
+
+/// What a closing socket's slot keeps alive until it is removed.
+pub(crate) type Keep = Arc<dyn std::any::Any + Send + Sync>;
 
 /// Why `send` failed.
 pub(crate) enum SendError {
@@ -374,6 +381,7 @@ impl Sockets {
                 accepted: false,
                 closing: Arc::clone(&closing),
                 deleted: false,
+                keep: None,
             },
         );
         Ok(Opened {
@@ -615,6 +623,42 @@ impl Sockets {
             .unwrap_or_default()
     }
 
+    /// Closes `owner`'s accepted connections with `code` (as [`Self::close`]
+    /// does), and has every one of its connections that is closing, these
+    /// and those closing already, keep `keep` until its slot is removed
+    /// (replacing what one kept). All under one lock. How many it closed,
+    /// and how many slots `owner` still reserves.
+    pub(crate) fn close_accepted_keeping(
+        &self,
+        owner: &ActorAddress,
+        code: u16,
+        reason: &str,
+        keep: &Keep,
+    ) -> (usize, usize) {
+        let mut replaced = Vec::new();
+        let counts = {
+            let mut registry = self.lock();
+            let Registry { conns, by_owner } = &mut *registry;
+            let ids = by_owner.get(owner);
+            let mut closed = 0;
+            for id in ids.into_iter().flatten() {
+                let Some(conn) = conns.get_mut(id) else {
+                    continue;
+                };
+                if conn.accepted && Self::close_conn(conn, code, reason) {
+                    closed += 1;
+                }
+                if conn.tx.is_none() {
+                    replaced.extend(conn.keep.replace(Arc::clone(keep)));
+                }
+            }
+            (closed, ids.map_or(0, BTreeSet::len))
+        };
+        // Dropped with the lock released.
+        drop(replaced);
+        counts
+    }
+
     /// `owner`'s reserved slots, closing ones included: 0 once every close
     /// event has run.
     pub(crate) fn reserved_by(&self, owner: &ActorAddress) -> usize {
@@ -782,6 +826,47 @@ mod tests {
         assert!(conn.outgoing.recv().await.is_none());
         assert_eq!(conn.queued.load(), 0);
         sockets.remove(conn.id);
+        assert_eq!(sockets.len(), 0);
+    }
+
+    #[test]
+    fn a_closing_slot_keeps_what_it_was_given_until_it_is_removed() {
+        let sockets = Sockets::default();
+        let owner = actor("keeping");
+        let (open, closing, pending) = (
+            sockets.open(owner.clone()).unwrap(),
+            sockets.open(owner.clone()).unwrap(),
+            sockets.open(owner.clone()).unwrap(),
+        );
+        sockets.accept(open.id);
+        sockets.accept(closing.id);
+        sockets.close(&owner, closing.id, 1000, "bye".into());
+        let first: Keep = Arc::new(());
+        // `open` is closed now; `closing` already was; `pending` (not
+        // accepted) stays open and keeps nothing.
+        assert_eq!(
+            sockets.close_accepted_keeping(&owner, 1012, "moving", &first),
+            (1, 3)
+        );
+        assert_eq!(
+            Arc::strong_count(&first),
+            3,
+            "kept by the two closing slots"
+        );
+        assert!(sockets.has_open(&owner), "the pending one is still open");
+        // A later attempt replaces it: never fewer holders meanwhile.
+        let second: Keep = Arc::new(());
+        assert_eq!(
+            sockets.close_accepted_keeping(&owner, 1012, "moving", &second),
+            (0, 3)
+        );
+        assert_eq!(Arc::strong_count(&first), 1, "replaced");
+        assert_eq!(Arc::strong_count(&second), 3);
+        sockets.remove(open.id);
+        assert_eq!(Arc::strong_count(&second), 2, "dropped with its slot");
+        sockets.remove(closing.id);
+        assert_eq!(Arc::strong_count(&second), 1);
+        sockets.remove(pending.id);
         assert_eq!(sockets.len(), 0);
     }
 

@@ -136,3 +136,142 @@ async fn a_pools_waiter_goes_on_to_another_members_actor() {
     assert!(is_live(&a_live, "old"), "the pinned one evicted");
     assert!(!is_live(&b_live, "new"));
 }
+
+/// A caller waiting for the slot of the one resident, pinned and idle.
+async fn waiter_parked(m: &Mailboxes<Live>) -> tokio::task::JoinHandle<std::time::Instant> {
+    let waiter = {
+        let m = m.clone();
+        tokio::spawn(async move {
+            m.submit_wait(&addr("b"), Duration::from_secs(10), touch)
+                .await
+                .expect("a slot before the limit");
+            std::time::Instant::now()
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !waiter.is_finished(),
+        "admitted while the only resident is pinned"
+    );
+    waiter
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_last_pin_going_wakes_a_waiter_parked_in_its_set() {
+    // The idle timeout is past the waiter's limit: only the pin's drop can
+    // wake it in time.
+    let (m, live) = mailboxes(Duration::from_secs(60), 1);
+    m.submit(&addr("a"), touch).await.unwrap();
+    let pin = m.pin(&addr("a")).expect("resident");
+    let waiter = waiter_parked(&m).await;
+    let unpinned = std::time::Instant::now();
+    drop(pin);
+    let admitted = tokio::time::timeout(Duration::from_secs(5), waiter)
+        .await
+        .expect("woken by the pin's drop")
+        .unwrap();
+    assert!(admitted - unpinned < Duration::from_secs(1));
+    assert!(!is_live(&live, "a") && is_live(&live, "b"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_last_pin_going_wakes_a_waiter_parked_in_another_member_of_the_pool() {
+    let pool = ResidentPool::new(1);
+    let (a, a_live) = mailboxes(Duration::from_secs(60), 16);
+    let (b, b_live) = mailboxes(Duration::from_secs(60), 16);
+    a.join_pool(&pool, Some(0));
+    b.join_pool(&pool, Some(0));
+    a.submit(&addr("a"), touch).await.unwrap();
+    let pin = a.pin(&addr("a")).expect("resident");
+    let waiter = waiter_parked(&b).await;
+    let unpinned = std::time::Instant::now();
+    drop(pin);
+    let admitted = tokio::time::timeout(Duration::from_secs(5), waiter)
+        .await
+        .expect("woken by the pin's drop")
+        .unwrap();
+    assert!(admitted - unpinned < Duration::from_secs(1));
+    assert!(!is_live(&a_live, "a") && is_live(&b_live, "b"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_the_last_of_two_pins_going_lets_the_actor_be_evicted() {
+    let (m, live) = mailboxes(Duration::from_secs(60), 1);
+    m.submit(&addr("a"), touch).await.unwrap();
+    let (first, second) = (m.pin(&addr("a")).unwrap(), m.pin(&addr("a")).unwrap());
+    let waiter = waiter_parked(&m).await;
+    drop(first);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!waiter.is_finished(), "admitted with a pin still held");
+    assert!(is_live(&live, "a"));
+    drop(second);
+    tokio::time::timeout(Duration::from_secs(5), waiter)
+        .await
+        .expect("woken by the last pin's drop")
+        .unwrap();
+    assert!(!is_live(&live, "a"));
+}
+
+/// The actor's task does not run between these calls (one thread): an
+/// event, the eviction and the hibernation all land before it sees any.
+/// It runs the event first, and the two wake-ups of its `evict` coalesce
+/// into one: the hibernation must not be taken for the eviction.
+#[tokio::test(flavor = "current_thread")]
+async fn a_hibernation_asked_with_an_eviction_is_kept_until_the_pin_goes() {
+    let (m, live) = mailboxes(Duration::from_secs(60), 1);
+    m.submit(&addr("a"), touch).await.unwrap();
+    let event = m.submit_if_resident(&addr("a"), touch);
+    // Queued at once: the full set evicts "a" (idle, not pinned yet).
+    let waiter = m.submit_wait(&addr("b"), Duration::from_millis(300), touch);
+    m.hibernate(&addr("a"));
+    let pin = m.pin(&addr("a")).expect("resident");
+    event.await.unwrap();
+    assert!(waiter.await.is_err(), "admitted while pinned");
+    assert!(is_live(&live, "a"));
+    drop(pin);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!is_live(&live, "a"), "the hibernation was lost");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hibernation_asked_while_pinned_runs_when_the_last_pin_goes() {
+    let (m, live) = mailboxes(Duration::from_secs(60), 16);
+    m.submit(&addr("a"), touch).await.unwrap();
+    let pin = m.pin(&addr("a")).expect("resident");
+    m.hibernate(&addr("a"));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(is_live(&live, "a"), "dropped while pinned");
+    drop(pin);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!is_live(&live, "a"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_closed_set_pins_nothing_and_its_stop_drops_a_pinned_actor() {
+    let (m, live) = mailboxes(Duration::from_secs(60), 16);
+    m.submit(&addr("a"), touch).await.unwrap();
+    m.submit(&addr("b"), touch).await.unwrap();
+    let pin = m.pin(&addr("a")).expect("resident");
+    m.close();
+    assert!(m.pin(&addr("b")).is_none(), "pinned after the close");
+    assert!(
+        m.drained(Duration::from_secs(5)).await,
+        "a pinned actor kept"
+    );
+    assert!(live.lock().unwrap().is_empty());
+    drop(pin);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_waiter_does_not_spin_while_the_only_idle_actor_is_pinned() {
+    let (m, _live) = mailboxes(Duration::from_secs(60), 1);
+    m.submit(&addr("a"), touch).await.unwrap();
+    let _pin = m.pin(&addr("a")).expect("resident");
+    let before = m.tries();
+    let waited = m
+        .submit_wait(&addr("b"), Duration::from_millis(500), touch)
+        .await;
+    assert!(waited.is_err());
+    let tries = m.tries() - before;
+    assert!(tries <= 3, "{tries} tries in 500 ms");
+}

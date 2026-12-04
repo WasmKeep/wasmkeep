@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::*;
 use crate::cluster::{HOLDER, LeaseReturn, TakeAnswer, parse_take};
+use crate::websocket::Keep;
 use wasmkeep_cluster::control::MoveIntent;
 
 /// How long a move may stay under way before it gives up.
@@ -236,6 +237,7 @@ impl ActorState {
         key: String,
         token: u64,
         active: Active,
+        keep: Keep,
     ) -> MoveOut {
         let current = active
             .lock()
@@ -246,10 +248,13 @@ impl ActorState {
             return MoveOut::Kept;
         }
         if self.sockets.reserved_by(&self.address) > 0 {
-            for conn in self.sockets.of(&self.address, None) {
-                self.sockets
-                    .close(&self.address, conn, 1012, "actor moving; reconnect".into());
-            }
+            // Each keeps the actor pinned until its slot goes.
+            self.sockets.close_accepted_keeping(
+                &self.address,
+                1012,
+                "actor moving; reconnect",
+                &keep,
+            );
             return MoveOut::Busy;
         }
         if !self.held.as_ref().is_some_and(Held::is_valid) {
@@ -712,12 +717,14 @@ pub(super) enum Closes {
 /// wanted. Giving up earlier, while they still finish, would end the
 /// attempt `busy` and drop its closing mark: the clients it just closed
 /// would reopen their sockets here, and the next attempt would close them
-/// a second time. The caller holds the actor pinned resident meanwhile
-/// ([`pin_held`]), so a close event arriving late still runs here, with
-/// the hold. How many it closed, and how the wait ended.
+/// a second time. Every slot closing during the wait is handed `keep`, the
+/// actor's resident pin ([`pin_held`]), until it is removed: however the
+/// wait ends, a close event arriving late still runs here, with the hold.
+/// How many it closed, and how the wait ended.
 pub(super) async fn close_sockets_and_wait(
     inner: &ServiceInner,
     address: &ActorAddress,
+    keep: &Keep,
     stall: Duration,
     go_on: impl Fn() -> bool,
 ) -> (u64, Closes) {
@@ -725,13 +732,14 @@ pub(super) async fn close_sockets_and_wait(
     let ended = wait_for_closes(
         inner.close_wait.saturating_add(stall),
         || {
-            for conn in inner.sockets.of(address, None) {
-                inner
-                    .sockets
-                    .close(address, conn, 1012, "actor moving; reconnect".into());
-                closed = closed.saturating_add(1);
-            }
-            inner.sockets.reserved_by(address)
+            let (now, reserved) = inner.sockets.close_accepted_keeping(
+                address,
+                1012,
+                "actor moving; reconnect",
+                keep,
+            );
+            closed = closed.saturating_add(u64::try_from(now).unwrap_or(u64::MAX));
+            reserved
         },
         go_on,
     )
@@ -739,14 +747,15 @@ pub(super) async fn close_sockets_and_wait(
     (closed, ended)
 }
 
-/// Pins `address` resident for a move's or a drain's hand-over, from
-/// before it closes the sockets until its job is queued (ADR 0040, section
-/// 14): while the wait for the sockets runs, no event may arrive, and the
-/// idle timeout or an eviction would drop the state, release its hold (a
-/// closing socket does not park it), and leave a late close event no lease
-/// to run under, or the move's target holding the actor. The pin keeps it,
-/// its events still running; the drop path, evictions and the pool are
-/// unchanged once it goes. A job then checks the actor holds its lease on
+/// Pins `address` resident for a move's or a drain's hand-over (ADR 0040,
+/// section 14): from here until every socket slot closing during the
+/// attempt is removed, the idle timeout or an eviction would drop the
+/// state, release its hold (a closing socket does not park it), and leave
+/// a late close event no lease to run under, or the move's target holding
+/// the actor. The pin keeps it, its events still running: the attempt
+/// holds it until its job is queued, each closing slot until it is
+/// removed (`Sockets::close_accepted_keeping`). The drop path, evictions
+/// and the pool are unchanged once it goes. A job then checks the actor holds its lease on
 /// its state (it cancels a drop step already under way); a lapsed or lost
 /// hold is dropped there, as the move's or the hand-over's job would. On
 /// anything but [`Pinned::Held`], nothing was closed.
@@ -769,7 +778,7 @@ pub(super) async fn pin_held(inner: &ServiceInner, address: &ActorAddress) -> Pi
             })
         });
     match tokio::time::timeout(MOVE_WAIT, held).await {
-        Ok(Ok(true)) => Pinned::Held(pin),
+        Ok(Ok(true)) => Pinned::Held(Arc::new(pin)),
         Ok(Ok(false)) => Pinned::NotHeld,
         Ok(Err(_)) | Err(_) => Pinned::Gone,
     }
@@ -777,8 +786,9 @@ pub(super) async fn pin_held(inner: &ServiceInner, address: &ActorAddress) -> Pi
 
 /// What [`pin_held`] found.
 pub(super) enum Pinned {
-    /// Resident and held: pinned until this is dropped.
-    Held(wasmkeep_runtime::ResidentPin),
+    /// Resident and held: pinned until this, and every closing socket slot
+    /// given a clone of it, is dropped.
+    Held(Arc<wasmkeep_runtime::ResidentPin>),
     /// Resident, holding no valid lease (a lapsed hold was dropped).
     NotHeld,
     /// Not resident, or busy past the move's wait.
@@ -843,18 +853,24 @@ pub(super) async fn move_resident(
             && cluster.can_take(target)
             && (rebalance || cluster.moves().iter().any(|m| m.key() == key))
     };
-    let (closed, ended) = close_sockets_and_wait(inner, address, SOCKETS_CLOSE_WAIT, wanted).await;
+    // Every socket slot closing during the attempt keeps the pin until it
+    // is removed, so its close event runs on this state, under the hold,
+    // however the attempt ends (ADR 0040, section 14).
+    let keep: Keep = pin;
+    let (closed, ended) =
+        close_sockets_and_wait(inner, address, &keep, SOCKETS_CLOSE_WAIT, wanted).await;
     if ended == Closes::CalledOff {
         return (MoveEnd::Busy, closed);
     }
-    let (to, active_job) = (target.to_owned(), Arc::clone(active));
+    let (to, active_job, job_keep) = (target.to_owned(), Arc::clone(active), Arc::clone(&keep));
     let job = inner
         .mailboxes
         .submit_if_resident(address, move |state: &mut ActorState| {
-            Box::pin(state.move_out(to, key, token, active_job))
+            Box::pin(state.move_out(to, key, token, active_job, job_keep))
         });
-    // Queued: the job keeps the actor from its idle timeout from here.
-    drop(pin);
+    // Queued: the job keeps the actor from its idle timeout from here, the
+    // closing slots until they go.
+    drop(keep);
     let outcome = match tokio::time::timeout(MOVE_WAIT, job).await {
         Ok(Ok(outcome)) => outcome,
         // Busy past the wait, or gone. This attempt is abandoned (its token
@@ -982,5 +998,81 @@ mod close_wait_tests {
             "{:?}",
             start.elapsed()
         );
+    }
+}
+
+#[cfg(test)]
+mod closing_slot_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test code
+
+    use super::*;
+    use crate::actor::batched_state_tests::{node, state};
+    use wasmkeep_cluster::state_root::StateRoot;
+    use wasmkeep_storage::{Storage, StorageConfig};
+
+    /// A move job that finds a socket still reserved closes the accepted
+    /// ones and ends busy; each slot closing keeps the actor's pin, so the
+    /// actor outlives its idle timeout after the attempt let its own pin
+    /// go, until that slot is removed (its close event delivered), and is
+    /// then dropped at its idle timeout as usual.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_socket_the_move_job_closes_keeps_its_actor_resident_until_its_slot_goes() {
+        let store: Arc<dyn object_store::ObjectStore> =
+            Arc::new(object_store::memory::InMemory::new());
+        let cluster = node(&store).await;
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::new(
+            StorageConfig::new(dir.path()),
+            crate::state_dir(&StateRoot::new("", "t", "default")),
+        );
+        let mailboxes: Mailboxes<ActorState> = Mailboxes::new_with_residency(
+            wasmkeep_runtime::MailboxConfig {
+                idle_timeout: Duration::from_millis(300),
+                ..wasmkeep_runtime::MailboxConfig::default()
+            },
+            move |address: ActorAddress, residency| {
+                let (storage, cluster) = (storage.clone(), Arc::clone(&cluster));
+                async move {
+                    Ok::<_, wasmkeep_runtime::BoxError>(state(address, residency, storage, cluster))
+                }
+            },
+        );
+        let address = ActorAddress::new("t", "edge", "e1").unwrap();
+        let sockets = mailboxes
+            .submit(&address, |s: &mut ActorState| {
+                Box::pin(async move { Arc::clone(&s.sockets) })
+            })
+            .await
+            .unwrap();
+        let conn = sockets.open(address.clone()).unwrap();
+        sockets.accept(conn.id);
+        let keep: Keep = Arc::new(mailboxes.pin(&address).expect("resident"));
+        let active: Active = Arc::default();
+        active.lock().unwrap().insert("k".into(), 7);
+        let (job_keep, job_active) = (Arc::clone(&keep), Arc::clone(&active));
+        let out = mailboxes
+            .submit_if_resident(&address, move |s: &mut ActorState| {
+                Box::pin(s.move_out("b".into(), "k".into(), 7, job_active, job_keep))
+            })
+            .await
+            .unwrap();
+        assert!(matches!(out, MoveOut::Busy), "{out:?}");
+        assert!(!sockets.has_open(&address), "closed by the job");
+        // The attempt lets its own pin go; the closing slot keeps one.
+        drop(keep);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(
+            mailboxes.contains(&address),
+            "dropped at its idle timeout while its socket closes"
+        );
+        sockets.remove(conn.id);
+        let started = std::time::Instant::now();
+        while mailboxes.contains(&address) {
+            assert!(
+                started.elapsed() < Duration::from_secs(3),
+                "kept once its slot went"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 }

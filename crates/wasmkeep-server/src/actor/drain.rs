@@ -18,6 +18,7 @@ use std::collections::HashMap;
 
 use super::*;
 use crate::cluster::{LeaseReturn, parse_alarm_handoff};
+use crate::websocket::Keep;
 use wasmkeep_cluster::membership::DrainState;
 
 /// Actors handed over at once.
@@ -84,7 +85,7 @@ impl ActorState {
     }
 
     /// Runs in the actor's mailbox, after every event queued before it.
-    pub(super) async fn hand_over(&mut self) -> HandOver {
+    pub(super) async fn hand_over(&mut self, keep: Keep) -> HandOver {
         let Some(cluster) = self.cluster.clone() else {
             return HandOver::Kept;
         };
@@ -96,10 +97,13 @@ impl ActorState {
         // client has not answered the close yet: its close event would run
         // after the release and find no lease.
         if self.sockets.reserved_by(&self.address) > 0 {
-            for conn in self.sockets.of(&self.address, None) {
-                self.sockets
-                    .close(&self.address, conn, 1012, "actor moving; reconnect".into());
-            }
+            // Each keeps the actor pinned until its slot goes.
+            self.sockets.close_accepted_keeping(
+                &self.address,
+                1012,
+                "actor moving; reconnect",
+                &keep,
+            );
             return HandOver::Busy;
         }
         if !self.held.as_ref().is_some_and(Held::is_valid) {
@@ -408,21 +412,26 @@ async fn hand_over_one(inner: Arc<ServiceInner>, cluster: Arc<Cluster>, address:
     // Sockets close first, so their close events run here, each with its
     // upload, before the lease goes. The job checks again. Called off if
     // the node is no longer draining: the actor stays, as the job would
-    // keep it.
+    // keep it. Every slot closing meanwhile keeps the pin until it goes.
+    let keep: Keep = pin;
     let (_, ended) =
-        moving::close_sockets_and_wait(&inner, &address, SOCKETS_CLOSE_WAIT, || cluster.draining())
-            .await;
+        moving::close_sockets_and_wait(&inner, &address, &keep, SOCKETS_CLOSE_WAIT, || {
+            cluster.draining()
+        })
+        .await;
     if ended == moving::Closes::CalledOff {
         return;
     }
     // Only to a mailbox that is still here: never creates one.
+    let job_keep = Arc::clone(&keep);
     let job = inner
         .mailboxes
-        .submit_if_resident(&address, |state: &mut ActorState| {
-            Box::pin(state.hand_over())
+        .submit_if_resident(&address, move |state: &mut ActorState| {
+            Box::pin(state.hand_over(job_keep))
         });
-    // Queued: the job keeps the actor from its idle timeout from here.
-    drop(pin);
+    // Queued: the job keeps the actor from its idle timeout from here, the
+    // closing slots until they go.
+    drop(keep);
     let outcome = match tokio::time::timeout(HAND_OVER_WAIT, job).await {
         Ok(Ok(outcome)) => outcome,
         // Busy past the wait, or the mailbox went away.
