@@ -33,10 +33,12 @@ const DRAIN_WAIT: Duration = Duration::from_secs(30);
 /// or a drain that waits: the age past which its owner's backlog stops
 /// acknowledging (so a write on a live hold waits for its own landing),
 /// plus the time the owner takes to tell that landing. A tenure quiet for
-/// longer has no owner landing it here now (killed, cut off, its last
-/// `landed` lost, or held before this process): its bytes stay on disk for
-/// a takeover that needs them to seal, and waiting is unlikely to see them
-/// go.
+/// longer is usually one no owner is landing here now (killed, cut off, its
+/// last `landed` lost, or held before this process), though a live owner
+/// may still be waiting on a slow upload; either way its bytes stay on disk
+/// under the same store id for a takeover that needs them to seal. Safety
+/// rests on that, not on the guess: a stop that does not wait removes
+/// nothing.
 const QUIET: Duration = BACKLOG_AGE.saturating_add(ANSWER_WAIT);
 
 type Stores = BTreeMap<PathBuf, Weak<NodeStore>>;
