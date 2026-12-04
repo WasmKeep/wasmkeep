@@ -89,13 +89,35 @@ async fn ingress_limits_reject_before_front_body_or_direct_actor_work() {
     let rollback = app.rollback(false).await.unwrap();
     runs_deploy(&node.service, rollback.current.seq).await;
     assert_eq!(send(node.addr, "GET", "/anything", "").await.status, 429);
-    node.service.set_deploy_behind(true);
-    assert_eq!(
-        send(node.addr, "GET", "/actor/t/never/durable", "")
-            .await
-            .status,
-        503
-    );
+    // A node that cannot apply the deployed version refuses before charging,
+    // even a client whose budget is spent. The node's own follow loop marks
+    // it behind (setting the flag here would race the loop, which clears it
+    // after every successful check).
+    store
+        .put(
+            &"apps/default/shop/unknown/manifest".into(),
+            "wasmkeep-manifest 8\n".as_bytes().to_vec().into(),
+        )
+        .await
+        .unwrap();
+    store
+        .put(
+            &"apps/default/shop/current".into(),
+            format!("unknown {} 3\n", rollback.current.seq + 1)
+                .into_bytes()
+                .into(),
+        )
+        .await
+        .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while node.service.not_ready() != Some("cannot apply the deployed version") {
+        assert!(std::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    for path in ["/actor/t/never/durable", "/anything"] {
+        let r = send(node.addr, "GET", path, "").await;
+        assert_eq!(r.status, 503, "{}", r.body);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
