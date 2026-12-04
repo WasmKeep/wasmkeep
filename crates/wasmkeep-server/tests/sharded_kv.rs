@@ -155,5 +155,9 @@ async fn example_http_api_splits_and_merges() {
     assert_eq!(r.status(), 200);
     assert_eq!(r.text().await.unwrap(), "k11\nk12\nk13\nk14\nk15\n");
     stop.send(()).unwrap();
-    server.await.unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(30), server)
+        .await
+        .expect("the server did not stop")
+        .unwrap()
+        .unwrap();
 }

@@ -84,6 +84,19 @@ filter = 'binary(=big_room) & test(=typescript_big_room_starlingmonkey)'
 slow-timeout = { period = "60s", terminate-after = 10 }
 
 [[profile.default.overrides]]
+# The sharded-kv example test builds its three guests (kv, directory, app)
+# first, one after another, each a Cargo workspace of its own built cold in
+# release with LTO; the splits and merges it then runs take seconds. In CI,
+# while the rest of the crate's tests build their own guests on four vCPUs,
+# each build took 41 to 52 s: the whole test 68 to 113 s when it passed, and
+# ended at two minutes with the third guest still compiling when it did not.
+# A split or merge that stops is still caught by the test's own 30 s
+# deadline, and every request by the client's 30 s timeout; ended after five
+# minutes if the test hangs anywhere else.
+filter = 'binary(=sharded_kv)'
+slow-timeout = { period = "60s", terminate-after = 5 }
+
+[[profile.default.overrides]]
 # `wasmkeep new`: each test builds a generated project from cold (a fresh
 # target directory, release builds with LTO), then serves it.
 filter = 'binary(new_project)'
