@@ -52,9 +52,12 @@ impl http::Guest for Front {
                     headers: vec![],
                     body: vec![],
                 },
-            )
-            .unwrap();
-            http::respond_with(out, &r);
+            );
+            // A call that fails is answered 503 with its error, not a trap.
+            match r {
+                Ok(r) => http::respond_with(out, &r),
+                Err(e) => http::respond(out, 503, "text/plain", format!("{e:?}").as_bytes()),
+            }
             return;
         }
         // room_scaling: how long a split holds off a merge (the pusher's hysteresis).

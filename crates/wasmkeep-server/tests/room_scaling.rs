@@ -308,7 +308,7 @@ async fn relay_client(
             let ready =
                 tokio::select! {_=&mut stop=>{let _=ws.close(None).await;return;},f=ws.next()=>f};
             if matches!(ready,Some(Ok(Message::Text(ref t))) if t.contains("ready")) {
-                let (status, h) = get(addr, &format!("/r5/history?n={n}")).await;
+                let (status, h) = through_front(addr, &format!("/r5/history?n={n}")).await;
                 assert_eq!(status, 200, "history: {h}");
                 let mut cursor = n;
                 for n in h
@@ -334,7 +334,7 @@ async fn relay_client(
                             };
                             if gap {
                                 let (status, h) =
-                                    get(addr, &format!("/r5/history?n={cursor}")).await;
+                                    through_front(addr, &format!("/r5/history?n={cursor}")).await;
                                 assert_eq!(status, 200, "history: {h}");
                                 for n in h
                                     .split(',')
@@ -355,10 +355,30 @@ async fn relay_client(
         tokio::select! {_=&mut stop=>return,_=tokio::time::sleep(Duration::from_millis(100))=>{}}
     }
 }
+/// `path` through the front, sent again while the front refuses it as busy.
+/// With 64 instances the front has 7 slots, and a quarter of them, one
+/// call, may wait on one actor (ADR 0023): a join's poke of the pusher, or
+/// its call to the room, already waiting makes a status read or a publish
+/// fail at once, before anything runs. Any other answer is returned.
+async fn through_front(addr: SocketAddr, path: &str) -> (u16, String) {
+    let mut answer = get(addr, path).await;
+    for _ in 0..50 {
+        let (status, body) = &answer;
+        let busy = *status == 503
+            && (body.contains("front busy: too many front requests waiting on this actor")
+                || body.contains("front busy: too many front calls waiting on this node"));
+        if !busy {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        answer = get(addr, path).await;
+    }
+    answer
+}
 /// A publish through the front (`/r5/publish`): its position, or a
 /// failure naming what the front answered instead.
 async fn relay_publish(addr: SocketAddr) -> u64 {
-    let (status, body) = get(addr, "/r5/publish").await;
+    let (status, body) = through_front(addr, "/r5/publish").await;
     match (status, body.parse()) {
         (200, Ok(n)) => n,
         _ => panic!("publish answered {status}: {body:?}"),
@@ -367,7 +387,7 @@ async fn relay_publish(addr: SocketAddr) -> u64 {
 /// The relay pusher's counts (`/r5/state`), or a failure naming what it
 /// answered instead.
 async fn relay_state(addr: SocketAddr) -> Vec<usize> {
-    let (status, body) = get(addr, "/r5/state").await;
+    let (status, body) = through_front(addr, "/r5/state").await;
     let counts: Result<Vec<usize>, _> = body.split(',').map(str::parse).collect();
     match (status, counts) {
         (200, Ok(counts)) => counts,
