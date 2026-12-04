@@ -325,3 +325,34 @@ test("a path given as a function is asked again at each subscribe", () => {
     clock.advance(1000);
     assert.deepEqual(ws.frames().filter(f => f.t === "sub").map(f => f.p), ["/rooms/a?n=0", "/rooms/a?n=42"]);
 });
+
+test("a node going down: each channel is subscribed once on the next socket", () => {
+    const { clock, sockets, client } = harness();
+    client.subscribe("/a");
+    client.subscribe("/b");
+    sockets[0].accept(PROTOCOL);
+    sockets[0].control(hello);
+    sockets[0].control({ t: "open", c: 1 });
+    sockets[0].control({ t: "open", c: 2 });
+    // The node stops: its channels close with 1012, one after the other,
+    // then the socket.
+    sockets[0].control({ t: "closed", c: 1, code: 1012, r: "node shutting down" });
+    clock.advance(600);
+    sockets[0].control({ t: "closed", c: 2, code: 1012, r: "node shutting down" });
+    sockets[0].drop(1012);
+    // /a's delay runs out first, while the node is still down: its
+    // handshake fails, both channels try plain sockets, which fail too.
+    clock.advance(400);
+    sockets.at(-1)!.onerror?.();
+    for (const s of sockets.slice(2)) s.drop(1006);
+    // The node is back.
+    clock.advance(500);
+    const ws = sockets.at(-1)!;
+    assert.deepEqual(ws.protocols, [PROTOCOL]);
+    ws.accept(PROTOCOL);
+    ws.control(hello);
+    ws.control({ t: "open", c: 1 });
+    ws.control({ t: "open", c: 2 });
+    clock.advance(60000);
+    assert.deepEqual(ws.frames().filter(f => f.t === "sub").map(f => f.p), ["/a", "/b"], "one sub per channel");
+});

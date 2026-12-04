@@ -367,8 +367,12 @@ export class ChannelClient {
     /** Puts `ch` on the current socket (opening one) or on a plain socket. */
     private place(ch: Channel) {
         if (ch.ended || this.stopped) return;
+        // Placed now: a delay still running for it would place it twice.
+        if (ch.timer !== undefined) { this.clock.clear(ch.timer); ch.timer = undefined; }
         if (this.plain) return this.openPlain(ch);
         const conn = this.conn ?? this.connect();
+        // Already pending or open on this socket.
+        if (ch.sub?.conn === conn) return;
         if (!conn.queue.includes(ch)) conn.queue.push(ch);
         this.pump(conn);
     }
@@ -434,6 +438,7 @@ export class ChannelClient {
             return;
         }
         const delay = wait + backoff(ch.k++, this.random, code === 1013 ? 4802 : code);
+        if (ch.timer !== undefined) this.clock.clear(ch.timer);
         ch.timer = this.clock.set(() => { ch.timer = undefined; this.place(ch); }, delay);
     }
     /** Subscribes what waits on `conn`, `hello.pending` at a time. */
