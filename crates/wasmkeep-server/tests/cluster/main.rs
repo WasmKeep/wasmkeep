@@ -1805,6 +1805,17 @@ const DRAIN_LINE_BACKSTOP: Duration = Duration::from_secs(60);
 /// and the first write after the stall still has the old line: that is
 /// not the node being late.
 async fn wait_drain_line(store: &Arc<dyn ObjectStore>, id: &str, want: &str) {
+    wait_drain_line_within(store, id, want, DRAIN_LINE_WRITES).await;
+}
+
+/// [`wait_drain_line`] within `max_writes` of the node's heartbeat writes,
+/// for a drain whose hand-overs run many events first.
+async fn wait_drain_line_within(
+    store: &Arc<dyn ObjectStore>,
+    id: &str,
+    want: &str,
+    max_writes: usize,
+) {
     use object_store::ObjectStoreExt as _;
     let key = object_store::path::Path::from(format!("nodes/{id}"));
     let started = std::time::Instant::now();
@@ -1828,7 +1839,7 @@ async fn wait_drain_line(store: &Arc<dyn ObjectStore>, id: &str, want: &str) {
             last = Some(body);
         }
         assert!(
-            writes < DRAIN_LINE_WRITES && started.elapsed() < DRAIN_LINE_BACKSTOP,
+            writes < max_writes && started.elapsed() < DRAIN_LINE_BACKSTOP,
             "{id}'s drain line never read {want:?}: {:?} after {writes} heartbeat writes in {:?}; \
              last heartbeat: {:?}",
             last.as_deref().and_then(drain_line),
