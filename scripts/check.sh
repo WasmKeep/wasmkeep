@@ -134,7 +134,8 @@ for crate in ('wasmkeep-runtime', 'wasmkeep-storage'):
 PYTHON
 
 rust=false; everything=false; simulation=false; scripts=false; preflight=false
-workflows=false; room_harness=false; ledger_check=false
+workflows=false; room_harness=false; ledger_check=false; channels_check=false
+channels_room=false
 packages=(); sdk_ts=false; sdk_py=false; sdk_go=false; sdk_c=false
 for path in "${changed[@]}"; do
   case "$path" in
@@ -162,7 +163,9 @@ for path in "${changed[@]}"; do
   esac
   case "$path" in bench/*.sh) preflight=true ;; esac
   case "$path" in bench/ledger_check.py|bench/test_ledger_check.py) ledger_check=true ;; esac
-  case "$path" in bench/*.mjs|bench/test/*|sdks/typescript/src/room-*) room_harness=true ;; esac
+  case "$path" in bench/channels_check.py|bench/test_channels_check.py) channels_check=true ;; esac
+  case "$path" in bench/*.mjs|bench/test/*|bench/channelsload/*|sdks/typescript/src/room-*|sdks/typescript/src/channels-client.ts) room_harness=true ;; esac
+  case "$path" in bench/channels-room/*) channels_room=true ;; esac
   if [[ "$path" == *.sh && -f "$path" ]]; then bash -n "$path"; fi
 done
 
@@ -189,6 +192,16 @@ fi
 if $full || $ledger_check; then
   step 'ledger checker test'
   python3 -I bench/test_ledger_check.py
+fi
+# The channels checker's own test, on synthetic generator files.
+if $full || $channels_check; then
+  step 'channels checker test'
+  python3 -I bench/test_channels_check.py
+fi
+# The channels bench app's routing tests (its build is CI's, with the examples).
+if $full || $channels_room; then
+  if [ -d sdks/typescript/node_modules ]; then step 'channels bench app tests'; node --test bench/channels-room/test/*.test.mjs
+  else skip 'the channels bench app tests (run npm ci in sdks/typescript)'; fi
 fi
 # The room harness's own tests (bench/test) run against a mocked transport,
 # with the TypeScript SDK's esbuild; the real-node smoke stays
