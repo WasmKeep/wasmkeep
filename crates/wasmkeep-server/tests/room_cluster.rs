@@ -1061,6 +1061,10 @@ async fn split_named(addr: SocketAddr, room: &'static str, head: &mut u64) {
     }
 }
 async fn batched_pusher_crash(count: usize) {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter("wasmkeep_server=warn,wasmkeep_cluster=warn")
+        .with_test_writer()
+        .try_init();
     let wasm = guests::build_guest("tests/guests/room-scaling", "room_scaling_guest");
     let front = guests::build_guest("tests/guests/room-scaling-front", "room_scaling_front");
     let shared: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
@@ -1073,7 +1077,7 @@ async fn batched_pusher_crash(count: usize) {
     });
     let a = node_with("a", shared.clone(), wasm.clone(), front.clone(), true).await;
     let mut b = node_with("b", b_store, wasm.clone(), front.clone(), true).await;
-    let _c = node_with("c", shared.clone(), wasm, front, true).await;
+    let c = node_with("c", shared.clone(), wasm, front, true).await;
     let room = "quiet";
     tokio::time::sleep(Duration::from_millis(500)).await;
     get(a.addr, "/r6/map?room=quiet").await;
@@ -1138,11 +1142,28 @@ async fn batched_pusher_crash(count: usize) {
     assert_eq!(status, 200, "{n}");
     let head: u64 = n.parse().unwrap();
     tokio::time::sleep(Duration::from_millis(1000)).await;
+    // Delivered early, the scenario did not hold: say how (a client that
+    // reconnected caught up through history; b's node lease or the
+    // pusher's hold lapsed and the pusher woke elsewhere, which the
+    // warnings show).
     assert!(
         clients
             .iter()
             .all(|(p, _, _)| p.last.load(Ordering::SeqCst) < head),
-        "delivered before the crash: the test proves nothing"
+        "delivered before the crash: the test proves nothing. (last, reconnects) at {head}: \
+         {:?}, {} pusher segments held, b's node lease valid: {}, residents a/b/c: {}/{}/{}",
+        clients
+            .iter()
+            .map(|(p, _, _)| (
+                p.last.load(Ordering::SeqCst),
+                p.reconnects.load(Ordering::SeqCst)
+            ))
+            .collect::<Vec<_>>(),
+        held.load(Ordering::SeqCst),
+        b.service.lease_valid_now(),
+        a.service.resident(),
+        b.service.resident(),
+        c.service.resident(),
     );
     b.kill();
     // No publish from here on.

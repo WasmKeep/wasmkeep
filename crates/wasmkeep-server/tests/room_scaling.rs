@@ -355,6 +355,25 @@ async fn relay_client(
         tokio::select! {_=&mut stop=>return,_=tokio::time::sleep(Duration::from_millis(100))=>{}}
     }
 }
+/// A publish through the front (`/r5/publish`): its position, or a
+/// failure naming what the front answered instead.
+async fn relay_publish(addr: SocketAddr) -> u64 {
+    let (status, body) = get(addr, "/r5/publish").await;
+    match (status, body.parse()) {
+        (200, Ok(n)) => n,
+        _ => panic!("publish answered {status}: {body:?}"),
+    }
+}
+/// The relay pusher's counts (`/r5/state`), or a failure naming what it
+/// answered instead.
+async fn relay_state(addr: SocketAddr) -> Vec<usize> {
+    let (status, body) = get(addr, "/r5/state").await;
+    let counts: Result<Vec<usize>, _> = body.split(',').map(str::parse).collect();
+    match (status, counts) {
+        (200, Ok(counts)) => counts,
+        _ => panic!("state answered {status}: {body:?}"),
+    }
+}
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn room_relays_grow_deliver_and_retire() {
     let wasm = guests::build_guest("tests/guests/room-scaling", "room_scaling_guest");
@@ -432,10 +451,8 @@ async fn room_relays_grow_deliver_and_retire() {
             get(addr, "/r5/state").await.1
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
-        let (_, n) = get(addr, "/r5/publish").await;
-        head = n.parse().unwrap();
-        let (_, state) = get(addr, "/r5/state").await;
-        let counts: Vec<usize> = state.split(',').map(|s| s.parse().unwrap()).collect();
+        head = relay_publish(addr).await;
+        let counts = relay_state(addr).await;
         if counts[0] > 16
             && counts[1] > 0
             && counts[2] == 0
@@ -449,8 +466,7 @@ async fn room_relays_grow_deliver_and_retire() {
     // Prove contiguous live delivery to every client after the layer is active.
     for _ in 0..5 {
         tokio::time::sleep(Duration::from_millis(100)).await;
-        let (_, n) = get(addr, "/r5/publish").await;
-        head = n.parse().unwrap();
+        head = relay_publish(addr).await;
     }
     let deadline = Instant::now() + Duration::from_secs(10);
     while clients
@@ -479,11 +495,9 @@ async fn room_relays_grow_deliver_and_retire() {
             "retirement deadline: {}",
             get(addr, "/r5/state").await.1
         );
-        let (_, n) = get(addr, "/r5/publish").await;
-        head = n.parse().unwrap();
+        head = relay_publish(addr).await;
         tokio::time::sleep(Duration::from_millis(100)).await;
-        let (_, state) = get(addr, "/r5/state").await;
-        let counts: Vec<usize> = state.split(',').map(|s| s.parse().unwrap()).collect();
+        let counts = relay_state(addr).await;
         if counts[0] <= 12 && counts[1] == 0 && counts[2] == 0 {
             break;
         }
