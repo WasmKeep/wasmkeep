@@ -31,7 +31,7 @@ fn changes(body: &[u8]) -> Changes {
     }
 }
 fn runtime() -> Runtime {
-    Runtime::new(&wasmkeep_runtime::RuntimeConfig::default()).unwrap()
+    crate::test_runtime()
 }
 async fn keys(store: &Arc<dyn ObjectStore>) -> Vec<object_store::ObjectMeta> {
     store.list(None).try_collect().await.unwrap()

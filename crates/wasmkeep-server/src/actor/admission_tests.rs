@@ -174,7 +174,6 @@ async fn an_alarm_refused_for_capacity_retries_after_a_gated_blocker() {
     use std::sync::OnceLock;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
-    use wasmkeep_runtime::{Runtime, RuntimeConfig};
 
     async fn request(addr: SocketAddr, method: &str, actor_path: &str) -> (u16, String) {
         let mut stream = TcpStream::connect(addr).await.unwrap();
@@ -201,7 +200,7 @@ async fn an_alarm_refused_for_capacity_retries_after_a_gated_blocker() {
     static WASM: OnceLock<Vec<u8>> = OnceLock::new();
     let wasm = WASM.get_or_init(|| guests::build_guest("tests/guests/test-actor", "test_actor"));
     let data = tempfile::tempdir().unwrap();
-    let runtime = Runtime::new(&RuntimeConfig::default()).unwrap();
+    let runtime = crate::test_runtime();
     let component = runtime.compile(wasm).unwrap();
     let mut config = ActorConfig::new(data.path());
     config.mailbox.max_resident = 1;
@@ -322,10 +321,9 @@ async fn an_alarm_refused_for_capacity_retries_after_a_gated_blocker() {
 
 #[tokio::test]
 async fn an_actor_of_another_tenant_never_starts() {
-    use wasmkeep_runtime::{Runtime, RuntimeConfig};
     let wasm = guests::build_guest("tests/guests/test-actor", "test_actor");
     let data = tempfile::tempdir().unwrap();
-    let runtime = Runtime::new(&RuntimeConfig::default()).unwrap();
+    let runtime = crate::test_runtime();
     let component = runtime.compile(&wasm).unwrap();
     let service = ActorService::new(
         runtime,
@@ -369,10 +367,9 @@ async fn an_actor_of_another_tenant_never_starts() {
 /// holding `queue_capacity` events, the class requiring `requires`.
 fn call_service(data: &std::path::Path, queue_capacity: usize, requires: &[&str]) -> ActorService {
     use std::sync::OnceLock;
-    use wasmkeep_runtime::{Runtime, RuntimeConfig};
     static WASM: OnceLock<Vec<u8>> = OnceLock::new();
     let wasm = WASM.get_or_init(|| guests::build_guest("tests/guests/test-actor", "test_actor"));
-    let runtime = Runtime::new(&RuntimeConfig::default()).unwrap();
+    let runtime = crate::test_runtime();
     let component = runtime.compile(wasm).unwrap();
     let mut config = ActorConfig::new(data);
     config.mailbox.queue_capacity = queue_capacity;
@@ -701,9 +698,8 @@ async fn batched_capture_is_enabled_after_a_cancelled_database_step() {
 
 async fn activation_deadline(lease_lapse: bool) {
     use super::*;
-    use wasmkeep_runtime::{Runtime, RuntimeConfig};
     let data = tempfile::tempdir().unwrap();
-    let runtime = Runtime::new(&RuntimeConfig::default()).unwrap();
+    let runtime = crate::test_runtime();
     let wasm = wat::parse_str(include_str!("../../tests/support/activation.wat")).unwrap();
     let component = runtime.compile(&wasm).unwrap();
     let pre = actor_linker(&runtime)
@@ -838,9 +834,8 @@ async fn activation_deadline_lease_lapse_frees_mailbox_and_slot() {
 #[tokio::test]
 async fn activation_deadline_drains_write_before_releasing_hold() {
     use super::*;
-    use wasmkeep_runtime::{Runtime, RuntimeConfig};
     let data = tempfile::tempdir().unwrap();
-    let runtime = Runtime::new(&RuntimeConfig::default()).unwrap();
+    let runtime = crate::test_runtime();
     let component = runtime
         .compile(
             &wat::parse_str(

@@ -108,3 +108,18 @@ pub fn local_app_dir(data_dir: &std::path::Path, tenant: &str, app: &str) -> std
 
 /// Lease-free verified actor exports (ADR 0033).
 pub use replica::history;
+
+/// The runtime unit tests build (issue #374). The default pools slots for
+/// 1,000 instances, a large virtual reservation per engine: about two dozen
+/// unit tests each build one, and nextest runs them in parallel processes,
+/// so a runner could fail to map the pool ("failed to create memory pool
+/// mapping"). 64 instances leave room for every unit test's residents (57
+/// after the front's tenth).
+#[cfg(test)]
+pub(crate) fn test_runtime() -> wasmkeep_runtime::Runtime {
+    wasmkeep_runtime::Runtime::new(&wasmkeep_runtime::RuntimeConfig {
+        max_instances: 64,
+        ..wasmkeep_runtime::RuntimeConfig::default()
+    })
+    .expect("test runtime")
+}

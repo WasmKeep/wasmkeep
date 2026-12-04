@@ -322,8 +322,7 @@ pub(crate) mod tests {
             "tests/guests/test-actor",
             "test_actor",
         );
-        let runtime =
-            wasmkeep_runtime::Runtime::new(&wasmkeep_runtime::RuntimeConfig::default()).unwrap();
+        let runtime = crate::test_runtime();
         let component = runtime.compile(&wasm).unwrap();
         let mut config = ActorConfig::new(dir.path());
         cluster.history_retention = Duration::from_secs(60);

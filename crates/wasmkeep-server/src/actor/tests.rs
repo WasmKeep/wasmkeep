@@ -5,8 +5,7 @@ use super::*;
 #[tokio::test]
 async fn a_call_past_the_chain_cap_is_refused() {
     let dir = tempfile::tempdir().unwrap();
-    let runtime =
-        wasmkeep_runtime::Runtime::new(&wasmkeep_runtime::RuntimeConfig::default()).unwrap();
+    let runtime = crate::test_runtime();
     let service = ActorService::new(runtime, ActorConfig::new(dir.path()), vec![]).unwrap();
     let address = |i: usize| ActorAddress::new("default", "a", format!("n{i}")).unwrap();
     let request = || CallRequest {
@@ -179,8 +178,7 @@ fn a_call_with_too_many_or_too_large_headers_is_refused() {
 #[tokio::test]
 async fn socket_registration_restore_gate_is_not_capacity() {
     let dir = tempfile::tempdir().unwrap();
-    let runtime =
-        wasmkeep_runtime::Runtime::new(&wasmkeep_runtime::RuntimeConfig::default()).unwrap();
+    let runtime = crate::test_runtime();
     let service = ActorService::new(runtime, ActorConfig::new(dir.path()), vec![]).unwrap();
     let address = ActorAddress::new("default", "t", "late").unwrap();
     service
@@ -221,8 +219,7 @@ async fn socket_registration_restore_gate_is_not_capacity() {
 #[tokio::test]
 async fn an_event_a_stopping_node_never_ran_is_marked_not_run() {
     let dir = tempfile::tempdir().unwrap();
-    let runtime =
-        wasmkeep_runtime::Runtime::new(&wasmkeep_runtime::RuntimeConfig::default()).unwrap();
+    let runtime = crate::test_runtime();
     let service = ActorService::new(runtime, ActorConfig::new(dir.path()), vec![]).unwrap();
     service.inner.mailboxes.close();
     let address = ActorAddress::new("default", "t", "late").unwrap();

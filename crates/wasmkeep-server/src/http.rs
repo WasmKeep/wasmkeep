@@ -1956,12 +1956,7 @@ mod cluster_port_tests {
             "assets".into(),
             crate::apps::limits::Policy::parse("/*", "ip", None, "1/h", 1).unwrap(),
         );
-        let service = ActorService::new(
-            wasmkeep_runtime::Runtime::new(&Default::default()).unwrap(),
-            config,
-            vec![],
-        )
-        .unwrap();
+        let service = ActorService::new(crate::test_runtime(), config, vec![]).unwrap();
         let server = Identity::generate("b", "b.test").unwrap();
         let peer = Identity::generate("a", "a.test").unwrap();
         let mut run = start_app(

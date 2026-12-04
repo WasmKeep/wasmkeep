@@ -10,7 +10,7 @@ use std::time::Duration;
 use object_store::ObjectStore;
 use wasmkeep_cluster::lease::LeaseConfig;
 use wasmkeep_cluster::state_root::StateRoot;
-use wasmkeep_runtime::{BoxError, MailboxConfig, Mailboxes, Runtime, RuntimeConfig};
+use wasmkeep_runtime::{BoxError, MailboxConfig, Mailboxes};
 use wasmkeep_storage::{Storage, StorageConfig};
 
 use super::*;
@@ -38,7 +38,7 @@ pub(super) fn state(
     storage: Storage,
     cluster: Arc<Cluster>,
 ) -> ActorState {
-    let runtime = Runtime::new(&RuntimeConfig::default()).unwrap();
+    let runtime = crate::test_runtime();
     let component = runtime
         .compile(&wat::parse_str("(component)").unwrap())
         .unwrap();

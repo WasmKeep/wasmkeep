@@ -193,12 +193,7 @@ async fn start_with_asset(size: usize, limits: ServeLimits) -> std::net::SocketA
         previous: None,
         app: crate::apps::AppRef::new(store, "", "default", "default"),
     });
-    let service = ActorService::new(
-        wasmkeep_runtime::Runtime::new(&Default::default()).unwrap(),
-        config,
-        vec![],
-    )
-    .unwrap();
+    let service = ActorService::new(crate::test_runtime(), config, vec![]).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(serve_with(

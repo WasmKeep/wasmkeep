@@ -695,12 +695,8 @@ mod rate_review_tests {
     #[tokio::test]
     async fn assets_snapshot_precedes_a_policy_free_version_switch() {
         let dir = tempfile::tempdir().unwrap();
-        let service = ActorService::new(
-            Runtime::new(&Default::default()).unwrap(),
-            ActorConfig::new(dir.path()),
-            vec![],
-        )
-        .unwrap();
+        let service =
+            ActorService::new(crate::test_runtime(), ActorConfig::new(dir.path()), vec![]).unwrap();
         let mut req = hyper::Request::get("/missing").body(()).unwrap();
         assert!(service.prepare_ingress(&mut req).is_none());
         let captured = req
@@ -754,12 +750,8 @@ mod rate_review_tests {
     #[tokio::test]
     async fn review_no_policy_skips_admission_and_front_snapshot() {
         let dir = tempfile::tempdir().unwrap();
-        let service = ActorService::new(
-            Runtime::new(&Default::default()).unwrap(),
-            ActorConfig::new(dir.path()),
-            vec![],
-        )
-        .unwrap();
+        let service =
+            ActorService::new(crate::test_runtime(), ActorConfig::new(dir.path()), vec![]).unwrap();
         service.set_secrets_blocked(true);
         service.set_deploy_behind(true);
         let mut req = hyper::Request::get("/missing").body(()).unwrap();

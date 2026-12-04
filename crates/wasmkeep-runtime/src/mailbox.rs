@@ -621,17 +621,25 @@ impl<S: Send + 'static> Mailboxes<S> {
             }
             return Err((MailboxError::Capacity(address.clone()), job));
         };
-        let entry = self.spawn_actor(address.clone(), residency);
+        let (entry, task) = self.new_actor(address.clone(), residency);
         // A fresh queue has room for at least one job.
         let sent = entry
             .tx
             .try_send(job)
             .map_err(|error| (MailboxError::Gone(address.clone()), error.into_inner()));
         actors.insert(address.clone(), entry);
+        // Spawned with the registry unlocked: a runtime shutting down drops
+        // the task inside `spawn`, and its registration then takes the
+        // registry's lock to remove itself (and the job queued above, with
+        // its caller's answer, drops with it).
+        drop(actors);
+        task.spawn();
         sent
     }
 
-    fn spawn_actor(&self, address: ActorAddress, residency: Residency) -> Entry<S> {
+    /// An actor's registry entry and the task that runs it, not spawned
+    /// yet.
+    fn new_actor(&self, address: ActorAddress, residency: Residency) -> (Entry<S>, ActorTask<S>) {
         let (tx, rx) = mpsc::channel(self.inner.config.queue_capacity.max(1));
         let inner = Arc::clone(&self.inner);
         let entry = Entry {
@@ -647,8 +655,27 @@ impl<S: Send + 'static> Mailboxes<S> {
             tx: own.tx.clone(),
             residency,
         };
-        tokio::spawn(run_actor(registration, own, rx));
-        entry
+        (
+            entry,
+            ActorTask {
+                registration,
+                own,
+                rx,
+            },
+        )
+    }
+}
+
+/// An actor's task before it is spawned ([`Mailboxes::new_actor`]).
+struct ActorTask<S> {
+    registration: Registration<S>,
+    own: Entry<S>,
+    rx: mpsc::Receiver<Job<S>>,
+}
+
+impl<S: Send + 'static> ActorTask<S> {
+    fn spawn(self) {
+        tokio::spawn(run_actor(self.registration, self.own, self.rx));
     }
 }
 

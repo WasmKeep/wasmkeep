@@ -213,8 +213,7 @@ async fn fresh_deploy_blocks_stale_killed_deploy_does_not() {
     s.pause.store(true, Ordering::SeqCst);
     let ad = a.clone();
     let deploy = tokio::spawn(async move {
-        let runtime =
-            wasmkeep_runtime::Runtime::new(&wasmkeep_runtime::RuntimeConfig::default()).unwrap();
+        let runtime = crate::test_runtime();
         ad.deploy_changes(
             &runtime,
             Changes {
@@ -306,8 +305,7 @@ async fn collection_first_forces_deploy_to_wait_then_reupload() {
         .unwrap();
     let ad = a.clone();
     let deploy = tokio::spawn(async move {
-        let runtime =
-            wasmkeep_runtime::Runtime::new(&wasmkeep_runtime::RuntimeConfig::default()).unwrap();
+        let runtime = crate::test_runtime();
         ad.deploy_changes(
             &runtime,
             Changes {
@@ -348,8 +346,7 @@ async fn deploy_first_collector_deletes_nothing() {
     s.pause.store(true, Ordering::SeqCst);
     let ad = a.clone();
     let deploy = tokio::spawn(async move {
-        let runtime =
-            wasmkeep_runtime::Runtime::new(&wasmkeep_runtime::RuntimeConfig::default()).unwrap();
+        let runtime = crate::test_runtime();
         ad.deploy_changes(
             &runtime,
             Changes {
@@ -409,8 +406,7 @@ async fn unused_index_deleted_but_invalid_referenced_index_stops_collection() {
 #[tokio::test]
 async fn rollback_missing_index_refused_without_switching_current() {
     let (s, a) = setup();
-    let runtime =
-        wasmkeep_runtime::Runtime::new(&wasmkeep_runtime::RuntimeConfig::default()).unwrap();
+    let runtime = crate::test_runtime();
     let first = a
         .deploy_changes(
             &runtime,
@@ -447,8 +443,7 @@ async fn rollback_missing_index_refused_without_switching_current() {
 #[tokio::test]
 async fn assets_are_collected_after_their_last_version_is_collected() {
     let (s, a) = setup();
-    let runtime =
-        wasmkeep_runtime::Runtime::new(&wasmkeep_runtime::RuntimeConfig::default()).unwrap();
+    let runtime = crate::test_runtime();
     let first = a
         .deploy_changes(
             &runtime,
@@ -510,8 +505,7 @@ async fn review_s3_head_list_metadata_and_stale_marker() {
 async fn review_marker_cleanup_failure_is_success_and_collection_explains_skip() {
     let (s, a) = setup();
     s.fail_marker_delete.store(true, Ordering::SeqCst);
-    let runtime =
-        wasmkeep_runtime::Runtime::new(&wasmkeep_runtime::RuntimeConfig::default()).unwrap();
+    let runtime = crate::test_runtime();
     let deployed = a
         .deploy_changes(
             &runtime,
