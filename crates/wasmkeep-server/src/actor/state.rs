@@ -300,6 +300,17 @@ impl ActorState {
             let _timed = self.timing.work(super::timing::Work::Hibernate);
             self.stepped = false;
             let idle = matches!(cause, DropCause::Idle | DropCause::Evicted);
+            // A socket still closing (a move or a drain's hand-over waits
+            // for it, or its client has not answered the close yet): its
+            // close event runs on this state, with the hold. Dropped now,
+            // the hold would be released (a closing socket is not open, so
+            // nothing parks it), and the event would find no lease to run
+            // under; a move's target could even take the actor first. Kept
+            // until the next idle timeout: the slot goes within the close
+            // wait.
+            if idle && self.sockets.closing(&self.address) {
+                return StepOutcome::Keep;
+            }
             if self.batched_replica().is_none() {
                 // A tenure with a witness flushes its backlog first, as a
                 // batched hold does (ADR 0046): a hold that cannot is given

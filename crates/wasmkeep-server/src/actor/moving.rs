@@ -687,6 +687,18 @@ async fn look_at_awaiting(inner: &ServiceInner, cluster: &Cluster, awaiting: &Aw
     .await;
 }
 
+/// How a wait for an actor's closing sockets ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Closes {
+    /// No socket of the actor is reserved any more.
+    Done,
+    /// None finished closing for the close wait plus the stall bound.
+    Stalled,
+    /// Called off: the node no longer drains, or the move is no longer
+    /// wanted. The attempt ends as it would have, without its job.
+    CalledOff,
+}
+
 /// Closes `address`'s sockets with 1012 and waits until none is left
 /// reserved (ADR 0040, section 14), closing each tick the ones accepted
 /// since: a socket registered just before the closing mark is still
@@ -695,34 +707,62 @@ async fn look_at_awaiting(inner: &ServiceInner, cluster: &Cluster, awaiting: &Aw
 /// the close (or the node's close wait drops it) and its close event has
 /// run, one at a time in the actor's mailbox: a crowd's close events can
 /// take longer than any fixed bound on a loaded node. So it gives up only
-/// once no slot was freed for the close wait plus `stall`. Giving up
-/// earlier, while they still finish, would end the attempt `busy` and drop
-/// its closing mark: the clients it just closed would reopen their
-/// sockets here, and the next attempt would close them a second time. How
-/// many it closed.
+/// once no slot was freed for the close wait plus `stall`
+/// ([`wait_for_closes`]), or once `go_on` says the attempt is no longer
+/// wanted. Giving up earlier, while they still finish, would end the
+/// attempt `busy` and drop its closing mark: the clients it just closed
+/// would reopen their sockets here, and the next attempt would close them
+/// a second time. Meanwhile the actor stays resident: its state is not
+/// dropped while one of its sockets is closing (`before_drop`), so a close
+/// event arriving late still runs here, with the hold. How many it closed,
+/// and how the wait ended.
 pub(super) async fn close_sockets_and_wait(
     inner: &ServiceInner,
     address: &ActorAddress,
     stall: Duration,
-) -> u64 {
-    let limit = inner.close_wait.saturating_add(stall);
+    go_on: impl Fn() -> bool,
+) -> (u64, Closes) {
     let mut closed = 0u64;
+    let ended = wait_for_closes(
+        inner.close_wait.saturating_add(stall),
+        || {
+            for conn in inner.sockets.of(address, None) {
+                inner
+                    .sockets
+                    .close(address, conn, 1012, "actor moving; reconnect".into());
+                closed = closed.saturating_add(1);
+            }
+            inner.sockets.reserved_by(address)
+        },
+        go_on,
+    )
+    .await;
+    (closed, ended)
+}
+
+/// The loop of [`close_sockets_and_wait`]: every 20 ms, `tick` closes what
+/// was accepted since and says how many sockets are still reserved. Ends
+/// once none is, once `go_on` is false, or once the count has not fallen
+/// below its lowest for `limit`. Finite: each new lowest is smaller, so
+/// with N sockets it waits at most N + 1 times `limit`.
+async fn wait_for_closes(
+    limit: Duration,
+    mut tick: impl FnMut() -> usize,
+    go_on: impl Fn() -> bool,
+) -> Closes {
     let (mut fewest, mut freed_at) = (usize::MAX, tokio::time::Instant::now());
     loop {
-        for conn in inner.sockets.of(address, None) {
-            inner
-                .sockets
-                .close(address, conn, 1012, "actor moving; reconnect".into());
-            closed = closed.saturating_add(1);
-        }
-        let reserved = inner.sockets.reserved_by(address);
+        let reserved = tick();
         if reserved == 0 {
-            return closed;
+            return Closes::Done;
+        }
+        if !go_on() {
+            return Closes::CalledOff;
         }
         if reserved < fewest {
             (fewest, freed_at) = (reserved, tokio::time::Instant::now());
         } else if freed_at.elapsed() >= limit {
-            return closed;
+            return Closes::Stalled;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
@@ -745,8 +785,20 @@ pub(super) async fn move_resident(
     // reopening a socket the move job would find. Once released, the move
     // is recorded and upgrades here are relayed to the target.
     let closing = inner.rebalance.mark_closing(address);
-    // Sockets first: their close events run here, with the lease.
-    let closed = close_sockets_and_wait(inner, address, SOCKETS_CLOSE_WAIT).await;
+    // Sockets first: their close events run here, with the lease. Called
+    // off if the move is no longer wanted: the node drains (its hand-over
+    // moves the actor), the target can no longer take it, or an operator's
+    // request was withdrawn.
+    let rebalance = key.starts_with("rebalance/");
+    let wanted = || {
+        !cluster.draining()
+            && cluster.can_take(target)
+            && (rebalance || cluster.moves().iter().any(|m| m.key() == key))
+    };
+    let (closed, ended) = close_sockets_and_wait(inner, address, SOCKETS_CLOSE_WAIT, wanted).await;
+    if ended == Closes::CalledOff {
+        return (MoveEnd::Busy, closed);
+    }
     let (to, active_job) = (target.to_owned(), Arc::clone(active));
     let job = inner
         .mailboxes
@@ -816,4 +868,69 @@ pub(super) async fn move_resident(
     }
     tracing::info!(app = %crate::logging::app(address), actor = %crate::logging::actor(address), %target, "moved");
     (MoveEnd::Moved, closed)
+}
+
+#[cfg(test)]
+mod close_wait_tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    const LIMIT: Duration = Duration::from_secs(10);
+
+    /// Reserved sockets that fall by one at each of `at` (from the start).
+    fn falling(
+        start: tokio::time::Instant,
+        from: usize,
+        at: Vec<Duration>,
+    ) -> impl FnMut() -> usize {
+        move || from - at.iter().filter(|t| start.elapsed() >= **t).count()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn closes_that_keep_finishing_extend_the_wait_past_one_limit() {
+        let start = tokio::time::Instant::now();
+        // Each release a little before the limit since the last: 36 s in all.
+        let at: Vec<_> = (1..=4).map(|k| Duration::from_secs(9 * k)).collect();
+        let ended = wait_for_closes(LIMIT, falling(start, 4, at), || true).await;
+        assert_eq!(ended, Closes::Done);
+        assert!(
+            start.elapsed() >= Duration::from_secs(36),
+            "{:?}",
+            start.elapsed()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_last_socket_that_never_closes_ends_the_wait_one_limit_after_the_last_release() {
+        let start = tokio::time::Instant::now();
+        let at = vec![Duration::from_secs(9), Duration::from_secs(18)];
+        let ended = wait_for_closes(LIMIT, falling(start, 3, at), || true).await;
+        assert_eq!(ended, Closes::Stalled);
+        let took = start.elapsed();
+        assert!(
+            took >= Duration::from_secs(28) && took < Duration::from_secs(29),
+            "{took:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_wait_no_longer_wanted_is_called_off_at_once() {
+        let start = tokio::time::Instant::now();
+        let ticks = AtomicUsize::new(0);
+        let ended = wait_for_closes(
+            LIMIT,
+            || {
+                ticks.fetch_add(1, Ordering::Relaxed);
+                5
+            },
+            || start.elapsed() < Duration::from_secs(1),
+        )
+        .await;
+        assert_eq!(ended, Closes::CalledOff);
+        assert!(
+            start.elapsed() < Duration::from_millis(1100),
+            "{:?}",
+            start.elapsed()
+        );
+    }
 }

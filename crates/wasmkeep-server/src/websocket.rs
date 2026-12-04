@@ -440,6 +440,16 @@ impl Sockets {
         })
     }
 
+    /// Whether one of `owner`'s connections is closing: its slot is still
+    /// reserved, its close event not delivered yet.
+    pub(crate) fn closing(&self, owner: &ActorAddress) -> bool {
+        let registry = self.lock();
+        registry.by_owner.get(owner).is_some_and(|ids| {
+            ids.iter()
+                .any(|id| registry.conns.get(id).is_some_and(|c| c.tx.is_none()))
+        })
+    }
+
     /// Hides a closing connection until its close event has been delivered.
     pub(crate) fn begin_close(&self, id: u64) {
         if let Some(conn) = self.lock().conns.get_mut(&id) {
