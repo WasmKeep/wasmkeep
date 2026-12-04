@@ -22,8 +22,9 @@ use wasmkeep_cluster::membership::DrainState;
 
 /// Actors handed over at once.
 const DRAIN_PARALLEL: usize = 16;
-/// How long a hand-over waits for an actor's sockets to finish closing
-/// (their close events run on this node) before going on.
+/// How long a hand-over waits, past the node's close wait, with none of an
+/// actor's closed sockets finishing its close (their close events run on
+/// this node), before going on (`moving::close_sockets_and_wait`).
 const SOCKETS_CLOSE_WAIT: Duration = Duration::from_secs(5);
 /// How long a hand-over waits for the events queued before it. A hot or
 /// long event past this is left resident and tried again on a later pass;

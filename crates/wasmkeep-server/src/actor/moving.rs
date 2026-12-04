@@ -21,7 +21,9 @@ use wasmkeep_cluster::control::MoveIntent;
 const MOVE_DEADLINE: Duration = Duration::from_secs(30);
 /// Moves run at once per node.
 const MOVES_PARALLEL: usize = 16;
-/// How long the owner waits for an actor's sockets to finish closing.
+/// How long the owner waits, past the node's close wait, with none of an
+/// actor's closed sockets finishing its close, before the move goes on
+/// (`close_sockets_and_wait`).
 const SOCKETS_CLOSE_WAIT: Duration = Duration::from_secs(5);
 /// How long the owner waits for the events queued before the move job.
 const MOVE_WAIT: Duration = Duration::from_secs(30);
@@ -685,18 +687,27 @@ async fn look_at_awaiting(inner: &ServiceInner, cluster: &Cluster, awaiting: &Aw
     .await;
 }
 
-/// Closes `address`'s sockets with 1012 and waits, up to `wait`, until
-/// none is left reserved, closing each tick the ones accepted since: a
-/// socket registered just before the closing mark is still pending when
-/// the first ones close (not listed yet), and is closed once it is
-/// accepted. How many it closed.
+/// Closes `address`'s sockets with 1012 and waits until none is left
+/// reserved (ADR 0040, section 14), closing each tick the ones accepted
+/// since: a socket registered just before the closing mark is still
+/// pending when the first ones close (not listed yet), and is closed once
+/// it is accepted. A closed socket keeps its slot until its client answers
+/// the close (or the node's close wait drops it) and its close event has
+/// run, one at a time in the actor's mailbox: a crowd's close events can
+/// take longer than any fixed bound on a loaded node. So it gives up only
+/// once no slot was freed for the close wait plus `stall`. Giving up
+/// earlier, while they still finish, would end the attempt `busy` and drop
+/// its closing mark: the clients it just closed would reopen their
+/// sockets here, and the next attempt would close them a second time. How
+/// many it closed.
 pub(super) async fn close_sockets_and_wait(
     inner: &ServiceInner,
     address: &ActorAddress,
-    wait: Duration,
+    stall: Duration,
 ) -> u64 {
+    let limit = inner.close_wait.saturating_add(stall);
     let mut closed = 0u64;
-    let started = tokio::time::Instant::now();
+    let (mut fewest, mut freed_at) = (usize::MAX, tokio::time::Instant::now());
     loop {
         for conn in inner.sockets.of(address, None) {
             inner
@@ -704,7 +715,13 @@ pub(super) async fn close_sockets_and_wait(
                 .close(address, conn, 1012, "actor moving; reconnect".into());
             closed = closed.saturating_add(1);
         }
-        if inner.sockets.reserved_by(address) == 0 || started.elapsed() >= wait {
+        let reserved = inner.sockets.reserved_by(address);
+        if reserved == 0 {
+            return closed;
+        }
+        if reserved < fewest {
+            (fewest, freed_at) = (reserved, tokio::time::Instant::now());
+        } else if freed_at.elapsed() >= limit {
             return closed;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;

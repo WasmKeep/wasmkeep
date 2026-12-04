@@ -1264,7 +1264,14 @@ its lock, so an upgrade that passed the first check just before the mark
 is either refused, or registered before the move closes the sockets. A
 socket registered then may still be pending (not yet accepted), so the
 first close does not list it; the move keeps waiting while any socket of
-the actor is reserved, and closes each one as it is accepted. A move
+the actor is reserved, and closes each one as it is accepted. A closed
+socket stays reserved until its client answers the close (or the close
+wait drops it) and its close event has run, one at a time in the
+actor's mailbox, which on a loaded node can take longer than any fixed
+bound: the move gives up only once no socket finished closing for the
+close wait plus 5 s. Giving up earlier would drop the mark while the
+closes still finish, let the clients just closed reopen their sockets
+there, and have the next attempt close them a second time. A move
 ends:
 
 - `moved`, or `taken_elsewhere` (another node took it in the gap): done;
@@ -1374,7 +1381,11 @@ drain, and an operator's move, of two edges with 30 clients each that
 reconnect after 1 ms or after a random wait below 2 s end within 15 s,
 each client closed at most twice (without the mark the drain stays
 `draining` and the move never lands at 1 ms, and clients are closed three
-times at the random wait). `madsim_node_lease` has the rebalance move and
+times at the random wait); an operator's move, and a drain, of an edge
+with 30 clients that reconnect at once and one client that never answers
+the close (its slot kept for an 8 s close wait) close each of the 30
+once (before the wait for closing sockets went on while they finished,
+both gave up at 5 s and closed them twice). `madsim_node_lease` has the rebalance move and
 the cold socket's take among its events, and one holder at a time holds
 through them. Not tested here: a peer a minor version apart in a cluster
 test (the unit tests and the mixed-version check cover it), and what a
