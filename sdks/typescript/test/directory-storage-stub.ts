@@ -24,7 +24,9 @@ function result(v: unknown): Value {
         return { tag: "real", val: v };
     if (typeof v === "string")
         return { tag: "text", val: v };
-    return { tag: "blob", val: v as Uint8Array };
+    // A copy: node:sqlite in Node 22 reads an empty BLOB into an array
+    // with no backing data, which binds as NULL if written back.
+    return { tag: "blob", val: new Uint8Array(v as Uint8Array) };
 }
 export function exec(sql: string, params: Value[]): bigint { return BigInt(db.prepare(sql).run(...params.map(param)).changes); }
 export function execDurable(sql: string, params: Value[]): bigint {

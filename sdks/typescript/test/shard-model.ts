@@ -22,7 +22,11 @@ interface Table {
 }
 type Snapshot = Table[];
 const ident = (s: string) => '"' + s.replaceAll('"', '""') + '"';
-function query(db: DatabaseSync, sql: string, params: Value[] = []): Value[][] { const s = db.prepare(sql); s.setReadBigInts(true); const names = s.columns().map(c => c.name); return s.all(...params).map(r => names.map(n => r[n] as Value)); }
+// node:sqlite in Node 22 hands back an empty BLOB as a Uint8Array with no
+// backing data, and binding that array again stores NULL. The host (rusqlite)
+// returns an empty BLOB as empty bytes, so blobs read here are copied.
+const own = (v: unknown): Value => (v instanceof Uint8Array ? new Uint8Array(v) : v) as Value;
+function query(db: DatabaseSync, sql: string, params: Value[] = []): Value[][] { const s = db.prepare(sql); s.setReadBigInts(true); const names = s.columns().map(c => c.name); return s.all(...params).map(r => names.map(n => own(r[n]))); }
 function snapshot(db: DatabaseSync): Snapshot {
     return query(db, "SELECT name, sql FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name").map(r => ({ name: r[0] as string, sql: r[1] as string, rows: query(db, 'SELECT * FROM ' + ident(r[0] as string)) }));
 }

@@ -1294,6 +1294,20 @@ const ELSEWHERE: &str =
 const HOME_FAILED: &str =
     r#"wasmkeep_placement_spread_total{tenant="default",app="default",outcome="home_failed"}"#;
 
+/// How many of a's heartbeat writes its drain may take in
+/// [`a_rejoined_home_takes_its_crowded_edges_at_the_first_try`]. The
+/// drain closes 240 sockets, and each close event runs on a, one at a
+/// time per edge, before the hand-over (that is what `drained` waits for).
+/// Meanwhile the 240 clients reconnect every millisecond, ignoring the
+/// `Retry-After: 1` of the `503` they get: thousands of relayed upgrades a
+/// second, all in this one process. With the CPU to spare the drain takes
+/// a fraction of a second; held to one core it took about 5 s, its
+/// reserved sockets falling steadily (some 15 close events a second per
+/// edge, no socket left open), and once past the 50 writes
+/// [`DRAIN_LINE_WRITES`] allows. Heartbeats keep their pace under that
+/// load, the close events do not: the bound is the CPU, not a stuck drain.
+const CROWDED_DRAIN_WRITES: usize = 300;
+
 /// A rolling upgrade's step under a crowd (ADR 0040, section 14,
 /// amendment of 2026-11-28): edges whose home is a, each with clients
 /// connected through b and through c that reconnect at once; a drains, is
@@ -1340,7 +1354,7 @@ async fn a_rejoined_home_takes_its_crowded_edges_at_the_first_try() {
     wait_connected(&connected, want, "at first").await;
 
     drain(&store, "a").await;
-    wait_drain_line(&store, "a", "drained").await;
+    wait_drain_line_within(&store, "a", "drained", CROWDED_DRAIN_WRITES).await;
     wait_connected(&connected, want, "after the drain").await;
     stop_listening(nodes.remove(0)).await;
     undrain(&store, "a").await;
