@@ -881,8 +881,23 @@ async fn channels_without_credit_stay_within_the_queued_byte_budget() {
             data(&mut ws, c, &chunk).await;
         }
     }
+    let refused = || {
+        let page = wasmkeep_server::metrics::render(node.service.gauges());
+        let refused: u64 = page
+            .lines()
+            .find(|l| l.starts_with("wasmkeep_socket_queue_refused_total{scope=\"client\"}"))
+            .and_then(|l| l.rsplit(' ').next()?.parse().ok())
+            .unwrap();
+        (refused, page)
+    };
+    // Sampled for a second at least, and until the share was reached and a
+    // send refused: the echoes are 24 actor events, which a loaded machine
+    // runs more slowly than that second (one 20 KiB echo queued in it).
+    // Every sample is held to the bound.
     let mut peak = 0;
-    for _ in 0..40 {
+    let started = std::time::Instant::now();
+    let mut samples = 0;
+    loop {
         let g = node.service.gauges();
         assert_eq!(g.socket_queued_bytes_limit, LIMIT);
         assert!(
@@ -892,15 +907,17 @@ async fn channels_without_credit_stay_within_the_queued_byte_budget() {
             LIMIT / 8
         );
         peak = peak.max(g.socket_queued_bytes);
+        samples += 1;
+        if samples >= 40 && peak >= LIMIT / 16 && refused().0 > 0 {
+            break;
+        }
+        if started.elapsed() > Duration::from_secs(10) {
+            break;
+        }
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     assert!(peak >= LIMIT / 16, "the share was reached: {peak}");
-    let page = wasmkeep_server::metrics::render(node.service.gauges());
-    let refused: u64 = page
-        .lines()
-        .find(|l| l.starts_with("wasmkeep_socket_queue_refused_total{scope=\"client\"}"))
-        .and_then(|l| l.rsplit(' ').next()?.parse().ok())
-        .unwrap();
+    let (refused, page) = refused();
     assert!(refused > 0, "{page}");
     // The socket going gives every byte back.
     drop(ws);
