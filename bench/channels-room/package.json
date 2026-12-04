@@ -1,0 +1,10 @@
+{
+  "name": "wasmkeep-bench-channels-room",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "build": "npm test && node build.mjs"
+  },
+  "dependencies": { "@wasmkeep/sdk": "file:../../sdks/typescript" }
+}

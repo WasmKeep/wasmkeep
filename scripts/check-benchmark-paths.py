@@ -77,6 +77,17 @@ REVIEWED_PATHS = {
         "/actor/ledger/{name}", "/ledger/{name}",
     },
     "bench/room/src/lib.rs": {"/actor/room/{name}"},
+    # The channels bench app's HTTP routes (bench/channels-room/README.md).
+    "bench/channels-room/README.md": {
+        "/channels", "/r/*", "/r/R/join?name=U", "/r/R/publish?name=P",
+        "/r/R/history?name=U", "/r/R/stats?name=U", "/r/R/revoke?name=U",
+    },
+    "bench/channels-room/src/api.ts": {"/channels", "/r/*"},
+    "bench/channels-room/src/edge.ts": {"/bench/revoke"},
+    "bench/channels-room/src/front.ts": {"/bench/revoke", "/stats"},
+    "bench/channels-room/src/pusher.ts": {"/stats"},
+    "bench/channels-room/test/api.test.mjs": {"/channels", "/r/"},
+    "bench/test/channels-load.test.mjs": {"/r/"},
     "bench/celld/cluster.js": {"/ledger/", "/ledger/{name}"},
     "bench/workerd/config.capnp": {"/workerd/workerd.capnp"},
     "bench/workerd/counter.js": {"/counter/", "/counter/{name}"},
