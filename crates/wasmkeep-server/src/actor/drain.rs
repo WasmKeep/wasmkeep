@@ -84,6 +84,15 @@ impl ActorState {
         target
     }
 
+    /// The hand-over job: [`Self::hand_over`], then, whichever way it
+    /// ended, `keep` (the actor's resident pin) handed to its slots if one
+    /// of them is closing or pending (`Sockets::keep_closing`).
+    pub(super) async fn hand_over_job(&mut self, keep: Keep) -> HandOver {
+        let out = self.hand_over(Arc::clone(&keep)).await;
+        self.sockets.keep_closing(&self.address, &keep);
+        out
+    }
+
     /// Runs in the actor's mailbox, after every event queued before it.
     pub(super) async fn hand_over(&mut self, keep: Keep) -> HandOver {
         let Some(cluster) = self.cluster.clone() else {
@@ -427,10 +436,10 @@ async fn hand_over_one(inner: Arc<ServiceInner>, cluster: Arc<Cluster>, address:
     let job = inner
         .mailboxes
         .submit_if_resident(&address, move |state: &mut ActorState| {
-            Box::pin(state.hand_over(job_keep))
+            Box::pin(state.hand_over_job(job_keep))
         });
-    // Queued: the job keeps the actor from its idle timeout from here, the
-    // closing slots until they go.
+    // Queued: the job holds the pin until it ends, and leaves it to the
+    // slots still closing or pending.
     drop(keep);
     let outcome = match tokio::time::timeout(HAND_OVER_WAIT, job).await {
         Ok(Ok(outcome)) => outcome,

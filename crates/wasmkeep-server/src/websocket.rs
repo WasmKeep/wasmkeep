@@ -698,6 +698,31 @@ impl Sockets {
         counts
     }
 
+    /// Has `owner`'s slots keep `keep` (replacing what they kept) if one of
+    /// them is closing or not yet accepted; otherwise does nothing. A move
+    /// or a hand-over job calls it whichever way it ends: a socket accepted
+    /// after the attempt's last look (its keep dropped then) and closed by
+    /// an event queued before the job still keeps it.
+    pub(crate) fn keep_closing(&self, owner: &ActorAddress, keep: &Keep) {
+        let replaced = {
+            let mut registry = self.lock();
+            let busy = registry.by_owner.get(owner).is_some_and(|ids| {
+                ids.iter().any(|id| {
+                    registry
+                        .conns
+                        .get(id)
+                        .is_some_and(|c| c.tx.is_none() || !c.accepted)
+                })
+            });
+            if !busy {
+                return;
+            }
+            registry.keeps.insert(owner.clone(), Arc::clone(keep))
+        };
+        // Dropped with the lock released.
+        drop(replaced);
+    }
+
     /// `owner`'s reserved slots, closing ones included: 0 once every close
     /// event has run.
     pub(crate) fn reserved_by(&self, owner: &ActorAddress) -> usize {

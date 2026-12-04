@@ -1288,8 +1288,11 @@ actor that was closing during the attempt has been removed, neither the
 actor's idle timeout nor an eviction drops its state: only a stop, a
 panic or a lapsed lease does. The actor is pinned resident, its events
 still running, an admission evicting another actor instead and waiting
-callers woken when the last pin goes. The attempt holds the pin only
-until its job is queued; the actor's socket slots hold it from the
+callers woken when the last pin goes. The attempt holds the pin until
+its job is queued, and the job from then until it ends, when it hands it
+to the actor's slots if one of them is closing or pending (a socket
+accepted after the attempt's last look and closed by an event queued
+before the job included); the actor's socket slots hold it from the
 attempt's first close (the move hands it to them each time it closes or
 looks, its job included) for as long as one of them is closing or not
 yet accepted, whichever way the attempt ends (its job keeping the actor,

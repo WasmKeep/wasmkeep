@@ -321,3 +321,61 @@ async fn a_hibernation_whose_step_an_event_cancels_is_kept_for_the_last_pin() {
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(!is_live(&live, "a"), "the hibernation was lost");
 }
+
+/// A hibernation asked of a state that an event's panic then drops is done
+/// with it: the replacement state the next event builds is not dropped by
+/// that old request when the last pin goes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hibernation_asked_of_a_state_a_panic_dropped_does_not_drop_its_replacement() {
+    let live: Names = Arc::default();
+    let l = Arc::clone(&live);
+    let (open, gate) = tokio::sync::watch::channel(false);
+    let m = Mailboxes::new_with_step(
+        MailboxConfig {
+            idle_timeout: Duration::from_secs(60),
+            ..MailboxConfig::default()
+        },
+        move |address: ActorAddress, _residency| {
+            let l = Arc::clone(&l);
+            async move {
+                l.lock().unwrap().push(address.name().to_owned());
+                Ok::<_, BoxError>(Live(l, address.name().to_owned()))
+            }
+        },
+        move |_: &mut Live,
+              _cause|
+              -> wasmkeep_runtime::BoxFuture<'_, wasmkeep_runtime::StepOutcome> {
+            let mut gate = gate.clone();
+            Box::pin(async move {
+                let _ = gate.wait_for(|open| *open).await;
+                wasmkeep_runtime::StepOutcome::Ready
+            })
+        },
+    );
+    m.submit(&addr("a"), touch).await.unwrap();
+    m.hibernate(&addr("a"));
+    // In its step now, which waits for the gate.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let pin = m.pin(&addr("a")).expect("resident");
+    // An event cancels the step, then panics: its state is dropped.
+    let panicked = m
+        .submit_if_resident(
+            &addr("a"),
+            |_: &mut Live| -> wasmkeep_runtime::BoxFuture<'_, ()> {
+                Box::pin(async { panic!("an event that panics") })
+            },
+        )
+        .await;
+    assert!(panicked.is_err());
+    assert!(!is_live(&live, "a"), "the panicked state kept");
+    open.send_replace(true);
+    // The next event builds a new state.
+    m.submit(&addr("a"), touch).await.unwrap();
+    assert!(is_live(&live, "a"));
+    drop(pin);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        is_live(&live, "a"),
+        "dropped by the old state's hibernation"
+    );
+}

@@ -1282,7 +1282,12 @@ async fn run_actor<S: Send + 'static>(
             false
         }))
         .await;
-        if !matches!(outcome, Ok(false)) {
+        if !matches!(outcome, Ok(false)) && state.is_some() {
+            // A hibernation asked of the state that goes is done with it:
+            // never carried over to the one the next event builds.
+            own.activity
+                .hibernate
+                .store(false, std::sync::atomic::Ordering::SeqCst);
             drop(state.take());
         }
         own.activity

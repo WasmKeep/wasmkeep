@@ -229,6 +229,25 @@ impl ActorState {
         read.map_err(|e| e.to_string())
     }
 
+    /// The move job: [`Self::move_out`], then, whichever way it ended,
+    /// `keep` (the actor's resident pin) handed to its slots if one of them
+    /// is closing or pending (`Sockets::keep_closing`). The job holds the
+    /// pin from its queueing to here, so it cannot lapse in between.
+    async fn move_job(
+        &mut self,
+        target: String,
+        key: String,
+        token: u64,
+        active: Active,
+        keep: Keep,
+    ) -> MoveOut {
+        let out = self
+            .move_out(target, key, token, active, Arc::clone(&keep))
+            .await;
+        self.sockets.keep_closing(&self.address, &keep);
+        out
+    }
+
     /// The owner's move job: after the queued events, record the move and
     /// release the lease (the drain's hand-over steps).
     async fn move_out(
@@ -876,10 +895,10 @@ pub(super) async fn move_resident(
     let job = inner
         .mailboxes
         .submit_if_resident(address, move |state: &mut ActorState| {
-            Box::pin(state.move_out(to, key, token, active_job, job_keep))
+            Box::pin(state.move_job(to, key, token, active_job, job_keep))
         });
-    // Queued: the job keeps the actor from its idle timeout from here, the
-    // closing slots until they go.
+    // Queued: the job holds the pin until it ends, and leaves it to the
+    // slots still closing or pending.
     drop(keep);
     let outcome = match tokio::time::timeout(MOVE_WAIT, job).await {
         Ok(Ok(outcome)) => outcome,
@@ -1083,6 +1102,19 @@ mod closing_slot_tests {
                 .unwrap()
         }
 
+        /// The move job, as `move_resident` queues it.
+        async fn move_job(&self, token: u64, keep: &Keep) -> MoveOut {
+            let active: Active = Arc::default();
+            active.lock().unwrap().insert("k".into(), 7);
+            let job_keep = Arc::clone(keep);
+            self.mailboxes
+                .submit_if_resident(&self.address, move |s: &mut ActorState| {
+                    Box::pin(s.move_job("b".into(), "k".into(), token, active, job_keep))
+                })
+                .await
+                .unwrap()
+        }
+
         /// Resident past several idle timeouts, then gone once `slot` is
         /// removed.
         async fn kept_until_removed(&self, slot: u64) {
@@ -1160,6 +1192,31 @@ mod closing_slot_tests {
         drop(keep);
         f.sockets
             .close(&f.address, pending.id, 4000, "refused".into());
+        f.kept_until_removed(pending.id).await;
+    }
+
+    /// A socket pending at the wait's last look is accepted before the job
+    /// runs (its keep dropped then: an open socket keeps nothing), and an
+    /// event queued before the job closes it with an ordinary close; the job
+    /// then ends early (`Kept`, its token expired). The job, which held the
+    /// pin since its queueing, leaves it to that closing slot: the actor
+    /// stays resident until the slot goes.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_socket_accepted_then_closed_before_the_job_keeps_the_pin_the_job_leaves() {
+        let f = fixture().await;
+        let pending = f.sockets.open(f.address.clone()).unwrap();
+        let keep = f.keep();
+        assert_eq!(
+            f.sockets
+                .close_accepted_keeping(&f.address, 1012, "moving", &keep),
+            (0, 1)
+        );
+        f.sockets.accept(pending.id);
+        f.sockets
+            .close(&f.address, pending.id, 1000, "an event closed it".into());
+        let out = f.move_job(8, &keep).await;
+        assert!(matches!(out, MoveOut::Kept), "{out:?}");
+        drop(keep);
         f.kept_until_removed(pending.id).await;
     }
 }
