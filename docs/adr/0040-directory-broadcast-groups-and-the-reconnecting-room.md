@@ -37,6 +37,11 @@
   channel (the room's keepalive, the join path and position, the
   reconnect counter), the socket's liveness and its own reconnect counter
   once per socket.
+- Amended 2026-12-04 (0.12.0): a move, and a drain's hand-over, keep
+  waiting for the sockets they closed while those still finish closing,
+  giving up only once none did for the close wait plus 5 s, so each
+  client is closed once per move
+  ([section 14](#14-edges-spread-over-the-nodes-amended-2026-11-22)).
 - Date: 2026-11-17
 - Milestone: [Next](../../ROADMAP.md#next), `0.6.0`, "One directory for
   the scaling patterns"
@@ -1264,7 +1269,8 @@ its lock, so an upgrade that passed the first check just before the mark
 is either refused, or registered before the move closes the sockets. A
 socket registered then may still be pending (not yet accepted), so the
 first close does not list it; the move keeps waiting while any socket of
-the actor is reserved, and closes each one as it is accepted. A closed
+the actor is reserved, and closes each one as it is accepted
+(amendment of 2026-12-04; it used to give up after 5 s). A closed
 socket stays reserved until its client answers the close (or the close
 wait drops it) and its close event has run, one at a time in the
 actor's mailbox, which on a loaded node can take longer than any fixed
