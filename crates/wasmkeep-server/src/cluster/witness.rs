@@ -15,7 +15,7 @@ use std::time::Duration;
 use http_body_util::BodyExt;
 use hyper::{Request, Response, StatusCode};
 use wasmkeep_cluster::witness::{
-    Answer, Disk, Error, STORE_BYTES, Store, StoreId,
+    ANSWER_WAIT, Answer, BACKLOG_AGE, Disk, Error, STORE_BYTES, Store, StoreId,
     codec::{Message, REQUEST_BYTES},
 };
 use wasmtime_wasi_http::p2::body::HyperOutgoingBody;
@@ -29,6 +29,15 @@ const BODY_LIMIT: usize = REQUEST_BYTES;
 /// How long a drain waits for what the store holds of this app before it
 /// reports drained all the same, naming what is left.
 const DRAIN_WAIT: Duration = Duration::from_secs(30);
+/// How long after its last call a tenure still counts as live for a stop
+/// or a drain that waits: the age past which its owner's backlog stops
+/// acknowledging (so a write on a live hold waits for its own landing),
+/// plus the time the owner takes to tell that landing. A tenure quiet for
+/// longer has no owner landing it here now (killed, cut off, its last
+/// `landed` lost, or held before this process): its bytes stay on disk for
+/// a takeover that needs them to seal, and waiting is unlikely to see them
+/// go.
+const QUIET: Duration = BACKLOG_AGE.saturating_add(ANSWER_WAIT);
 
 type Stores = BTreeMap<PathBuf, Weak<NodeStore>>;
 static STORES: LazyLock<Mutex<Stores>> = LazyLock::new(Mutex::default);
@@ -39,6 +48,9 @@ static STORES: LazyLock<Mutex<Stores>> = LazyLock::new(Mutex::default);
 pub(crate) struct NodeStore {
     state: Mutex<State>,
     changed: tokio::sync::Notify,
+    /// Whether a process stop said which bytes it did not wait for: each
+    /// app's runtime waits on the same store, and one line says it.
+    unwaited_told: std::sync::atomic::AtomicBool,
 }
 
 #[derive(Debug)]
@@ -47,6 +59,9 @@ struct State {
     apps: BTreeMap<String, usize>,
     used: BTreeMap<String, usize>,
     receipts: BTreeMap<(u64, [u8; 32]), (String, Message)>,
+    /// When each tenure (its prefixed actor and generation) last had a call
+    /// in this process, kept for [`QUIET`]: what a waiting drain waits for.
+    calls: BTreeMap<(String, u64), tokio::time::Instant>,
     /// Nanoseconds the disk spent in fsyncs since it was last read: one
     /// call's, read under this state's lock after it.
     fsync_ns: Arc<AtomicU64>,
@@ -99,9 +114,11 @@ impl Witness {
                         apps: BTreeMap::new(),
                         used,
                         receipts: BTreeMap::new(),
+                        calls: BTreeMap::new(),
                         fsync_ns,
                     }),
                     changed: tokio::sync::Notify::new(),
+                    unwaited_told: std::sync::atomic::AtomicBool::new(false),
                 });
                 stores.insert(root, Arc::downgrade(&node));
                 node
@@ -151,43 +168,69 @@ impl Witness {
         }
     }
 
-    /// Stop new appends, but keep landed and seal available to peers.
+    /// Stop new appends, but keep landed and seal available to peers, and
+    /// wait for this app's live tenures ([`QUIET`]) to land.
     /// A deadline never deletes bytes or changes the durable store id.
     pub(crate) async fn drain(&self, limit: Duration) -> bool {
-        self.wait_empty(limit, false).await
+        self.wait_live(limit, false).await
     }
 
-    /// A process stop waits on the whole store, including unserved apps.
+    /// A process stop waits on the whole store's live tenures, unserved
+    /// apps' included. Bytes no owner is landing here (no call on their
+    /// tenure for [`QUIET`]) are not waited for: they stay on disk, under
+    /// the same store id, for a takeover that needs them to seal.
     pub(crate) async fn drain_store(&self, limit: Duration) -> bool {
-        self.wait_empty(limit, true).await
+        self.wait_live(limit, true).await
     }
 
-    async fn wait_empty(&self, limit: Duration, whole_store: bool) -> bool {
+    /// Whether every live tenure (of this app, or of the whole store) is
+    /// empty or has gone quiet within `limit`. Never removes a byte.
+    async fn wait_live(&self, limit: Duration, whole_store: bool) -> bool {
         self.set_draining(true);
-        tokio::time::timeout(limit, async {
+        let app = (!whole_store).then_some(self.app.as_str());
+        let waited = tokio::time::timeout(limit, async {
             loop {
                 let changed = self.node.changed.notified();
                 tokio::pin!(changed);
                 changed.as_mut().enable();
-                let empty = if whole_store {
-                    self.node
-                        .state
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .store
-                        .bytes()
-                        == 0
-                } else {
-                    self.empty()
-                };
-                if empty {
+                let Some(until) = self.live_until(app) else {
                     return;
+                };
+                tokio::select! {
+                    () = changed => {}
+                    () = tokio::time::sleep_until(until) => {}
                 }
-                changed.await;
             }
         })
         .await
-        .is_ok()
+        .is_ok();
+        if waited && whole_store {
+            let (bytes, tenures) = self.held(None);
+            if bytes > 0 && !self.node.unwaited_told.swap(true, Ordering::Relaxed) {
+                tracing::info!(bytes, tenures = %tenures, "bytes on this node's witness store were not waited for: no owner has called about their tenures for {QUIET:?} (a lost landing, an owner gone, or held before this process); they stay on disk, where a takeover that needs them seals them");
+            }
+        }
+        waited
+    }
+
+    /// When the last tenure still live (holding bytes, of `app` if given,
+    /// called about within [`QUIET`]) goes quiet; none if there is none.
+    fn live_until(&self, app: Option<&str>) -> Option<tokio::time::Instant> {
+        let mut s = self.node.state.lock().unwrap_or_else(|p| p.into_inner());
+        let now = tokio::time::Instant::now();
+        s.calls.retain(|_, at| *at + QUIET > now);
+        let prefix = app.map(|a| format!("{a}/"));
+        let held: std::collections::BTreeSet<(&str, u64)> = s
+            .store
+            .entries()
+            .filter(|a| prefix.as_deref().is_none_or(|p| a.actor.starts_with(p)))
+            .map(|a| (a.actor.as_str(), a.generation))
+            .collect();
+        s.calls
+            .iter()
+            .filter(|((actor, generation), _)| held.contains(&(actor.as_str(), *generation)))
+            .map(|(_, at)| *at + QUIET)
+            .max()
     }
 
     /// One pass of a node's drain: whether the store holds nothing more of
@@ -209,21 +252,23 @@ impl Witness {
         }
         if !*reported {
             *reported = true;
-            let (bytes, tenures) = self.left();
+            let (bytes, tenures) = self.held(Some(&self.app));
             tracing::warn!(app = %crate::logging::named(&self.app), bytes, tenures = %tenures, "the drain reports drained with bytes left on this node's witness store: writes the bucket may not hold yet (a takeover of their actors seals them here, so keep this node's data directory until they land or the loss is accepted)");
         }
         true
     }
 
-    /// What the store holds of this app: its bytes, and its tenures as
-    /// `actor@generation`.
-    fn left(&self) -> (usize, String) {
+    /// What the store holds of `app` (of every app if none): its bytes, and
+    /// its tenures as `actor@generation` (relative to `app` if given).
+    fn held(&self, app: Option<&str>) -> (usize, String) {
         let s = self.node.state.lock().unwrap_or_else(|p| p.into_inner());
-        let prefix = format!("{}/", self.app);
+        let prefix = app.map_or_else(String::new, |a| format!("{a}/"));
+        let mut bytes = 0;
         let mut tenures: Vec<String> = s
             .store
             .entries()
             .filter(|a| a.actor.starts_with(&prefix))
+            .inspect(|a| bytes += a.bytes.len())
             .map(|a| format!("{}@{}", &a.actor[prefix.len()..], a.generation))
             .collect();
         tenures.dedup();
@@ -232,7 +277,6 @@ impl Witness {
         if more > 0 {
             tenures.push(format!("and {more} more"));
         }
-        let bytes = s.used.get(&self.app).copied().unwrap_or(0);
         (bytes, tenures.join(" "))
     }
 
@@ -304,6 +348,24 @@ impl Witness {
         // Left by the store's opening or an earlier call: not this call's.
         s.fsync_ns.store(0, Ordering::Relaxed);
         let append = matches!(message, Message::Append { .. });
+        // Any call about a tenure, whatever its answer, says its owner (or
+        // a takeover) is at work on it now.
+        let tenure = match &message {
+            Message::Append { append, .. } => Some((append.actor.as_str(), append.generation)),
+            Message::Landed {
+                actor, generation, ..
+            }
+            | Message::Seal {
+                actor, generation, ..
+            } => Some((actor.as_str(), *generation)),
+            _ => None,
+        }
+        .map(|(actor, generation)| (format!("{}/{actor}", self.app), generation));
+        if let Some(tenure) = tenure {
+            let now = tokio::time::Instant::now();
+            s.calls.retain(|_, at| *at + QUIET > now);
+            s.calls.insert(tenure, now);
+        }
         let result = match message {
             Message::Append { store, mut append } => {
                 append.actor = format!("{}/{}", self.app, append.actor);
@@ -1086,6 +1148,98 @@ mod tests {
         let w = Witness::open(dir.path(), "t/shop").unwrap();
         assert_eq!(w.id(), id);
         assert!(w.empty());
+    }
+
+    /// Bytes a previous process left (a `landed` that never arrived) are
+    /// not waited for by a stop: no owner calls about them in this process.
+    /// They stay on disk, under the same store id, for a takeover to seal.
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_does_not_wait_for_bytes_a_previous_process_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let w = Witness::open(dir.path(), "t/shop").unwrap();
+        let id = w.id();
+        w.apply(append(id, 1), None).unwrap();
+        drop(w);
+        let w = Witness::open(dir.path(), "t/shop").unwrap();
+        assert_eq!(w.id(), id);
+        let started = tokio::time::Instant::now();
+        assert!(w.drain_store(Duration::from_secs(10)).await);
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "the stop waited {:?} for bytes nobody will land",
+            started.elapsed()
+        );
+        assert!(w.drain(Duration::from_secs(10)).await);
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(!w.empty(), "nothing swept");
+        assert_eq!(w.node.state.lock().unwrap().store.bytes(), 32);
+    }
+
+    /// A tenure of this process whose last call is older than
+    /// [`QUIET`] (its owner killed, its last `landed` lost) is not waited
+    /// for either; one still being called about is, until it lands.
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_waits_for_live_tenures_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let w = Arc::new(Witness::open(dir.path(), "t/shop").unwrap());
+        let id = w.id();
+        w.apply(append(id, 1), None).unwrap();
+        tokio::time::advance(QUIET + Duration::from_millis(1)).await;
+        let started = tokio::time::Instant::now();
+        assert!(w.drain_store(Duration::from_secs(10)).await);
+        assert!(
+            started.elapsed() < Duration::from_millis(100),
+            "waited {:?}",
+            started.elapsed()
+        );
+        assert!(!w.empty(), "nothing swept");
+        w.set_draining(false);
+
+        // A live tenure beside the orphan: the stop waits for its landing.
+        let mut live = append(id, 2);
+        if let Message::Append { append, .. } = &mut live {
+            append.actor = "counter/b".into();
+        }
+        assert_eq!(w.apply(live, None), Ok(Message::Held { store: id }));
+        assert!(!w.drain_store(Duration::from_millis(10)).await);
+        let wait = Arc::clone(&w);
+        let started = tokio::time::Instant::now();
+        let waiting = tokio::spawn(async move { wait.drain_store(Duration::from_secs(10)).await });
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(!waiting.is_finished(), "a live tenure is waited for");
+        w.apply(
+            Message::Landed {
+                store: id,
+                actor: "counter/b".into(),
+                generation: 1,
+                head: Position {
+                    generation: 1,
+                    txid: 1,
+                },
+            },
+            None,
+        )
+        .unwrap();
+        assert!(waiting.await.unwrap());
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert_eq!(w.node.state.lock().unwrap().store.bytes(), 32);
+
+        // A live tenure that never lands is waited for until it has been
+        // quiet for [`QUIET`], not for the whole limit.
+        w.set_draining(false);
+        let mut quiet = append(id, 3);
+        if let Message::Append { append, .. } = &mut quiet {
+            append.actor = "counter/c".into();
+        }
+        assert_eq!(w.apply(quiet, None), Ok(Message::Held { store: id }));
+        let started = tokio::time::Instant::now();
+        assert!(w.drain_store(Duration::from_secs(10)).await);
+        assert!(
+            started.elapsed() >= QUIET - Duration::from_millis(1)
+                && started.elapsed() < QUIET + Duration::from_millis(100),
+            "waited {:?}",
+            started.elapsed()
+        );
     }
 
     /// A tenant named like the store's own file, and an actor's name the

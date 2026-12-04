@@ -823,8 +823,10 @@ pub(crate) async fn serve_served(
             actors.begin_shutdown();
         }
     }
-    // Keep the cluster listener up while owners retire their held bytes.
-    // A timeout leaves those bytes on disk for the next process.
+    // Keep the cluster listener up while owners retire their held bytes:
+    // only tenures an owner is still landing here, never bytes nobody will
+    // land (`Witness::drain_store`). A timeout, like those bytes, leaves
+    // them on disk for the next process.
     let witness_drains = futures_util::future::join_all(running.iter().filter_map(|a| {
         a.actors
             .as_ref()
@@ -832,7 +834,9 @@ pub(crate) async fn serve_served(
     }))
     .await;
     if witness_drains.contains(&false) {
-        tracing::warn!("shutdown: witness drain timed out; held bytes remain on disk");
+        tracing::warn!(
+            "shutdown: witness drain timed out with tenures still landing; their held bytes remain on disk"
+        );
     }
     drop(listener);
     let _ = stop_tx.send(true);

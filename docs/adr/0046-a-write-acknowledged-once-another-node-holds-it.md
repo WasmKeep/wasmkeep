@@ -583,6 +583,23 @@ which keeps the level. A draining node takes no new appends and reports
 drained once the store holds nothing more of the app, or after 30 s with
 bytes left, which it logs with their tenures.
 
+A process that stops cleanly also takes no new appends, and keeps its
+cluster port up for at most 10 s while owners land what the store holds.
+It waits only for **live** tenures: those holding bytes that had an
+append, a `landed` or a seal within the last 3 s (the backlog's 2 s age
+bound plus the second an owner takes to tell a landing). Bytes no owner
+is landing here (a `landed` lost, an owner killed or cut off, a tenure
+held before this process) are not waited for; the stop logs them and
+leaves them where they are. The stop of an app's runtime waits the same
+way for that app's live tenures. Neither ever removes a file or changes
+the store's id: what a record's `witness` or `tail` names is still there
+for the seal of a later takeover, whatever the wait decided. Nothing yet
+removes a tenure the bucket already covers whose `landed` never arrived:
+a takeover tells a store of a landing only after uploading what its seal
+returned, and does not ask the store at all when a later generation
+covers the tail (rule 6), so such bytes stay on disk until a sweep is
+built.
+
 What each end of such a hold does:
 
 | End of the hold | What it does |
