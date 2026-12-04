@@ -428,6 +428,142 @@ async fn a_tombstone_refuses_every_node_link() {
     assert!(done.contains("in 60 min"), "{done}");
 }
 
+/// A bucket that lands a node lease's `released` write, then answers it
+/// only once `open` is set: the node stays between its release, which
+/// lets `app delete` remove the app's data, and the end of its stop.
+#[derive(Debug)]
+struct HeldRelease {
+    inner: Arc<dyn ObjectStore>,
+    held: AtomicBool,
+    open: tokio::sync::watch::Sender<bool>,
+}
+
+impl std::fmt::Display for HeldRelease {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "held-release")
+    }
+}
+
+#[async_trait::async_trait]
+impl ObjectStore for HeldRelease {
+    async fn put_opts(
+        &self,
+        p: &object_store::path::Path,
+        b: object_store::PutPayload,
+        o: object_store::PutOptions,
+    ) -> object_store::Result<object_store::PutResult> {
+        let body: Vec<u8> = (&b).into_iter().flat_map(|c| c.to_vec()).collect();
+        let released = wasmkeep_cluster::node_lease::NodeLeaseObject::decode(&body)
+            .is_some_and(|l| l.state == wasmkeep_cluster::node_lease::NodeState::Released);
+        let put = self.inner.put_opts(p, b, o).await;
+        if released && put.is_ok() {
+            self.held.store(true, Ordering::SeqCst);
+            let _ = self.open.subscribe().wait_for(|o| *o).await;
+        }
+        put
+    }
+    async fn put_multipart_opts(
+        &self,
+        p: &object_store::path::Path,
+        o: object_store::PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        self.inner.put_multipart_opts(p, o).await
+    }
+    async fn get_opts(
+        &self,
+        p: &object_store::path::Path,
+        o: object_store::GetOptions,
+    ) -> object_store::Result<object_store::GetResult> {
+        self.inner.get_opts(p, o).await
+    }
+    fn delete_stream(
+        &self,
+        p: futures_util::stream::BoxStream<'static, object_store::Result<object_store::path::Path>>,
+    ) -> futures_util::stream::BoxStream<'static, object_store::Result<object_store::path::Path>>
+    {
+        self.inner.delete_stream(p)
+    }
+    fn list(
+        &self,
+        p: Option<&object_store::path::Path>,
+    ) -> futures_util::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+    {
+        self.inner.list(p)
+    }
+    async fn list_with_delimiter(
+        &self,
+        p: Option<&object_store::path::Path>,
+    ) -> object_store::Result<object_store::ListResult> {
+        self.inner.list_with_delimiter(p).await
+    }
+    async fn copy_opts(
+        &self,
+        a: &object_store::path::Path,
+        b: &object_store::path::Path,
+        o: object_store::CopyOptions,
+    ) -> object_store::Result<()> {
+        self.inner.copy_opts(a, b, o).await
+    }
+}
+
+/// ADR 0030, section 4: a node that has seen the app's tombstone refuses
+/// every node link from then on, not only once its stop is over. The stop
+/// releases the node lease, `app delete` then removes the app's files, and
+/// the rest of the stop can still run: a link used meanwhile was honoured
+/// (a download answered `404 no such file`, an upload was taken).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_link_is_refused_while_the_node_stops_for_the_tombstone() {
+    let inner: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    deploy(&inner).await.unwrap();
+    let held = Arc::new(HeldRelease {
+        inner: Arc::clone(&inner),
+        held: AtomicBool::new(false),
+        open: tokio::sync::watch::Sender::new(false),
+    });
+    let store: Arc<dyn ObjectStore> = Arc::clone(&held) as Arc<dyn ObjectStore>;
+    let dir = tempfile::tempdir().unwrap();
+    let (a, _follows) = app_node_following("a", dir.path(), &store).await.unwrap();
+    settle().await;
+    let r = send_runnable(a.addr, "PUT", "/actor/blob/x/b/k", "").await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let r = send_runnable(a.addr, "GET", "/actor/blob/x/link/k", "").await;
+    let url = r.body.trim().to_owned();
+    let path = url
+        .strip_prefix(&format!("http://{}", a.addr))
+        .unwrap()
+        .to_owned();
+    assert_eq!(send(a.addr, "GET", &path, "").await.status, 200);
+    let between = async {
+        eventually(
+            "the node lease is released and the file removed",
+            async || {
+                held.held.load(Ordering::SeqCst)
+                    && !app_ref(&inner)
+                        .app_keys()
+                        .await
+                        .unwrap()
+                        .iter()
+                        .any(|k| k.contains("/blobs/"))
+            },
+        )
+        .await;
+        let r = send(a.addr, "GET", &path, "").await;
+        let stopped = tokio::time::timeout(Duration::ZERO, a.service.app_deleted())
+            .await
+            .is_ok();
+        held.open.send_replace(true);
+        (r, stopped)
+    };
+    let (done, (r, stopped)) = tokio::join!(delete(&inner), between);
+    assert!(
+        !stopped,
+        "the node's stop was over: the test proves nothing"
+    );
+    assert_eq!(r.status, 403, "{}", r.body);
+    let done = done.unwrap();
+    assert!(done.starts_with("Deleted default/shop"), "{done}");
+}
+
 /// Actor names that `encode_segment` escapes (`:`, a space, `%`, `/`,
 /// uppercase, `~`), as the directory and broadcast-group actors of big
 /// rooms have: written as `bg%3Alobby`, a node's key goes through

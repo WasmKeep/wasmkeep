@@ -396,6 +396,7 @@ impl ActorService {
                 expiry: std::sync::RwLock::new(config.expire_after_idle.clone()),
                 local_app_dir,
                 app_deleted: tokio::sync::watch::Sender::new(false),
+                tombstone_seen: std::sync::atomic::AtomicBool::new(false),
             }),
         };
         service.inner.rate_limiter.reconcile(
