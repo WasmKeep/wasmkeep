@@ -1129,6 +1129,81 @@ async fn an_operators_move_of_crowded_edges_whose_clients_reconnect_at_once() {
     }
 }
 
+/// A move, and a drain's hand-over, wait for every socket they closed to
+/// finish closing (ADR 0040, section 14: the move keeps waiting while any
+/// socket of the actor is reserved), and so close each socket once: an
+/// edge on c with 30 clients connected through b that reconnect at once,
+/// and one client connected to c that never answers a close frame, whose
+/// slot c keeps for its close wait (8 s here, past the 5 s a move used to
+/// wait). An operator's move to b, or c's drain, ends once that slot is
+/// freed, and none of the 30 clients was closed with 1012 more than once.
+/// Before, the attempt gave up at 5 s with the slot still reserved and
+/// dropped its closing mark, the 30 clients reopened their sockets on c,
+/// and the next attempt closed them all a second time.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_move_or_drain_waits_for_a_slow_close_and_closes_each_socket_once() {
+    const CLOSE_WAIT: Duration = Duration::from_secs(8);
+    for case in ["move", "drain"] {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+        let [a, b, c] = three(&store, &dirs, |_, config| {
+            no_rebalance(config);
+            config.websocket_close_wait = CLOSE_WAIT;
+        })
+        .await;
+        let edge = edge_on("c", &[]);
+        let r = send_reachable(c.addr, "POST", &format!("/actor/edge/{edge}/durable"), "").await;
+        assert_eq!(
+            (r.status, r.node.as_deref()),
+            (200, Some("c")),
+            "{case}: {}",
+            r.body
+        );
+        let connected = Arc::new(AtomicUsize::new(0));
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        let clients = crowd(
+            b.addr,
+            std::slice::from_ref(&edge),
+            at_once,
+            &connected,
+            &stop_rx,
+        )
+        .await;
+        // Never read, so never answers the close: c drops it at its close
+        // wait.
+        let (silent, _) =
+            tokio_tungstenite::connect_async(format!("ws://{}/actor/edge/{edge}", c.addr))
+                .await
+                .unwrap();
+
+        let started = std::time::Instant::now();
+        if case == "move" {
+            request_move_of(&store, "edge", &edge, "b").await;
+        } else {
+            drain(&store, "c").await;
+        }
+        loop {
+            let at = holder(&store, "edge", &edge).await;
+            if at.as_deref().is_some_and(|n| n != "c") {
+                break;
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(30),
+                "{case}: still on c after {:?}: {at:?}",
+                started.elapsed()
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        wait_connected(&connected, clients.len(), case).await;
+        stop_tx.send(true).unwrap();
+        for client in clients {
+            let closes = client.await.unwrap();
+            assert!(closes <= 1, "{case}: closed {closes} times with 1012");
+        }
+        drop((silent, a, b, c));
+    }
+}
+
 /// The first edge name whose home over `all` is `home` and over `rest`
 /// is `then`.
 fn edge_homed(all: &[&str], home: &str, rest: &[&str], then: &str) -> String {
