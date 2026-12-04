@@ -395,6 +395,16 @@ async fn hand_over_one(inner: Arc<ServiceInner>, cluster: Arc<Cluster>, address:
     // waiting a pass for it, again and again). Once released, upgrades
     // here go to the chosen peer.
     let closing = inner.rebalance.mark_closing(&address);
+    // Resident until the job is queued (`moving::pin_held`).
+    let pin = match moving::pin_held(&inner, &address).await {
+        moving::Pinned::Held(pin) => pin,
+        // Nothing to hand over: it goes, as the job's `NotHeld` would.
+        moving::Pinned::NotHeld => {
+            inner.mailboxes.hibernate(&address);
+            return;
+        }
+        moving::Pinned::Gone => return,
+    };
     // Sockets close first, so their close events run here, each with its
     // upload, before the lease goes. The job checks again. Called off if
     // the node is no longer draining: the actor stays, as the job would
@@ -411,6 +421,8 @@ async fn hand_over_one(inner: Arc<ServiceInner>, cluster: Arc<Cluster>, address:
         .submit_if_resident(&address, |state: &mut ActorState| {
             Box::pin(state.hand_over())
         });
+    // Queued: the job keeps the actor from its idle timeout from here.
+    drop(pin);
     let outcome = match tokio::time::timeout(HAND_OVER_WAIT, job).await {
         Ok(Ok(outcome)) => outcome,
         // Busy past the wait, or the mailbox went away.

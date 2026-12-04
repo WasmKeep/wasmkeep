@@ -712,10 +712,9 @@ pub(super) enum Closes {
 /// wanted. Giving up earlier, while they still finish, would end the
 /// attempt `busy` and drop its closing mark: the clients it just closed
 /// would reopen their sockets here, and the next attempt would close them
-/// a second time. Meanwhile the actor stays resident: its state is not
-/// dropped while one of its sockets is closing (`before_drop`), so a close
-/// event arriving late still runs here, with the hold. How many it closed,
-/// and how the wait ended.
+/// a second time. The caller holds the actor pinned resident meanwhile
+/// ([`pin_held`]), so a close event arriving late still runs here, with
+/// the hold. How many it closed, and how the wait ended.
 pub(super) async fn close_sockets_and_wait(
     inner: &ServiceInner,
     address: &ActorAddress,
@@ -738,6 +737,52 @@ pub(super) async fn close_sockets_and_wait(
     )
     .await;
     (closed, ended)
+}
+
+/// Pins `address` resident for a move's or a drain's hand-over, from
+/// before it closes the sockets until its job is queued (ADR 0040, section
+/// 14): while the wait for the sockets runs, no event may arrive, and the
+/// idle timeout or an eviction would drop the state, release its hold (a
+/// closing socket does not park it), and leave a late close event no lease
+/// to run under, or the move's target holding the actor. The pin keeps it,
+/// its events still running; the drop path, evictions and the pool are
+/// unchanged once it goes. A job then checks the actor holds its lease on
+/// its state (it cancels a drop step already under way); a lapsed or lost
+/// hold is dropped there, as the move's or the hand-over's job would. On
+/// anything but [`Pinned::Held`], nothing was closed.
+pub(super) async fn pin_held(inner: &ServiceInner, address: &ActorAddress) -> Pinned {
+    let Some(pin) = inner.mailboxes.pin(address) else {
+        return Pinned::Gone;
+    };
+    let held = inner
+        .mailboxes
+        .submit_if_resident(address, |state: &mut ActorState| {
+            Box::pin(async move {
+                if state.held.as_ref().is_some_and(Held::is_valid) {
+                    return true;
+                }
+                if state.held.is_some() {
+                    let reason = state.invalid_hold_reason();
+                    state.drop_hold(reason);
+                }
+                false
+            })
+        });
+    match tokio::time::timeout(MOVE_WAIT, held).await {
+        Ok(Ok(true)) => Pinned::Held(pin),
+        Ok(Ok(false)) => Pinned::NotHeld,
+        Ok(Err(_)) | Err(_) => Pinned::Gone,
+    }
+}
+
+/// What [`pin_held`] found.
+pub(super) enum Pinned {
+    /// Resident and held: pinned until this is dropped.
+    Held(wasmkeep_runtime::ResidentPin),
+    /// Resident, holding no valid lease (a lapsed hold was dropped).
+    NotHeld,
+    /// Not resident, or busy past the move's wait.
+    Gone,
 }
 
 /// The loop of [`close_sockets_and_wait`]: every 20 ms, `tick` closes what
@@ -789,6 +834,9 @@ pub(super) async fn move_resident(
     // off if the move is no longer wanted: the node drains (its hand-over
     // moves the actor), the target can no longer take it, or an operator's
     // request was withdrawn.
+    let Pinned::Held(pin) = pin_held(inner, address).await else {
+        return (MoveEnd::Busy, 0);
+    };
     let rebalance = key.starts_with("rebalance/");
     let wanted = || {
         !cluster.draining()
@@ -805,6 +853,8 @@ pub(super) async fn move_resident(
         .submit_if_resident(address, move |state: &mut ActorState| {
             Box::pin(state.move_out(to, key, token, active_job))
         });
+    // Queued: the job keeps the actor from its idle timeout from here.
+    drop(pin);
     let outcome = match tokio::time::timeout(MOVE_WAIT, job).await {
         Ok(Ok(outcome)) => outcome,
         // Busy past the wait, or gone. This attempt is abandoned (its token

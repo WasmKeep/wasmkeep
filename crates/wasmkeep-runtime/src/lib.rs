@@ -23,7 +23,7 @@ pub use config::RuntimeConfig;
 pub use cpu::{CpuBudgetExceeded, CpuMeter, cpu_budget_exceeded_total};
 pub use error::Error;
 pub use mailbox::{
-    BoxError, BoxFuture, DropCause, JobTiming, MailboxConfig, MailboxError, Mailboxes,
+    BoxError, BoxFuture, DropCause, JobTiming, MailboxConfig, MailboxError, Mailboxes, ResidentPin,
     ResidentShare, StepOutcome,
 };
 pub use memory::{

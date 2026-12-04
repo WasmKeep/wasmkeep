@@ -680,6 +680,23 @@ impl<S: Send + 'static> ActorTask<S> {
 }
 
 impl<S> Mailboxes<S> {
+    /// Pins `address` resident ([`ResidentPin`]), if it is registered and
+    /// still accepts events. A drop already under way (its step before the
+    /// drop running) is not stopped by the pin alone: a job queued after
+    /// pinning wins over that step, and runs on the same state unless the
+    /// state was already gone.
+    pub fn pin(&self, address: &ActorAddress) -> Option<ResidentPin> {
+        let actors = lock(&self.inner);
+        let entry = actors.get(address).filter(|e| !e.tx.is_closed())?;
+        entry
+            .activity
+            .pins
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Some(ResidentPin {
+            activity: Arc::clone(&entry.activity),
+        })
+    }
+
     /// Asks an actor to hibernate once its accepted events have finished.
     pub fn hibernate(&self, address: &ActorAddress) {
         if let Some(entry) = lock(&self.inner).get(address) {
@@ -790,6 +807,50 @@ struct Activity {
     evict: tokio::sync::Notify,
     /// Asked to hibernate to make room (it finishes queued events first).
     evicting: std::sync::atomic::AtomicBool,
+    /// [`ResidentPin`]s held on the actor: while any is, neither its idle
+    /// timeout nor an eviction drops its state.
+    pins: std::sync::atomic::AtomicUsize,
+    /// A [`Mailboxes::hibernate`] that came while pinned: asked again once
+    /// the last pin goes.
+    deferred: std::sync::atomic::AtomicBool,
+}
+
+impl Activity {
+    fn pinned(&self) -> bool {
+        self.pins.load(std::sync::atomic::Ordering::SeqCst) > 0
+    }
+}
+
+/// Keeps an actor resident while held ([`Mailboxes::pin`]): its idle
+/// timeout does not drop its state, and it is never chosen for eviction.
+/// Its events still run. Released when dropped.
+#[must_use = "the actor is pinned only while this is held"]
+pub struct ResidentPin {
+    activity: Arc<Activity>,
+}
+
+impl std::fmt::Debug for ResidentPin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ResidentPin").finish_non_exhaustive()
+    }
+}
+
+impl Drop for ResidentPin {
+    fn drop(&mut self) {
+        let last = self
+            .activity
+            .pins
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst)
+            == 1;
+        if last
+            && self
+                .activity
+                .deferred
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            self.activity.evict.notify_one();
+        }
+    }
 }
 
 impl Default for Activity {
@@ -798,6 +859,8 @@ impl Default for Activity {
             last: std::sync::atomic::AtomicU64::new(clock_ms()),
             evict: tokio::sync::Notify::new(),
             evicting: std::sync::atomic::AtomicBool::new(false),
+            pins: std::sync::atomic::AtomicUsize::new(0),
+            deferred: std::sync::atomic::AtomicBool::new(false),
         }
     }
 }
@@ -834,6 +897,7 @@ impl<S: Send + 'static> crate::pool::Member for Inner<S> {
                 !e.activity
                     .evicting
                     .load(std::sync::atomic::Ordering::SeqCst)
+                    && !e.activity.pinned()
             })
             .map(|e| e.activity.last.load(std::sync::atomic::Ordering::Relaxed))
             .filter(|last| *last != u64::MAX)
@@ -870,7 +934,7 @@ impl<S: Send + 'static> crate::pool::Member for Inner<S> {
 }
 
 /// Asks the least recently active idle actor to hibernate (one busy with
-/// an event is never chosen; if all are busy, nothing is).
+/// an event, or pinned, is never chosen; if all are, nothing is).
 fn evict_one<S>(actors: &Registry<S>) {
     let oldest = actors
         .values()
@@ -886,6 +950,7 @@ fn evict_one<S>(actors: &Registry<S>) {
                     .activity
                     .evicting
                     .load(std::sync::atomic::Ordering::SeqCst)
+                && !e.activity.pinned()
         })
         .min_by_key(|(last, _)| *last);
     if let Some((_, entry)) = oldest {
@@ -957,6 +1022,38 @@ async fn run_actor<S: Send + 'static>(
         };
         let job = match next {
             Ok(job) => job,
+            // Pinned: neither the idle timeout nor an eviction drops it (a
+            // stop does). An eviction asked just before the pin is
+            // withdrawn, and the waiters woken to choose another actor; a
+            // hibernation asked meanwhile waits for the last pin to go.
+            Err(evicted) if own.activity.pinned() && !*inner.closed.borrow() => {
+                if evicted {
+                    if own
+                        .activity
+                        .evicting
+                        .swap(false, std::sync::atomic::Ordering::SeqCst)
+                    {
+                        inner.capacity_changed.notify_waiters();
+                        if let Some(pool) = inner.pool.get() {
+                            pool.released();
+                        }
+                    } else {
+                        own.activity
+                            .deferred
+                            .store(true, std::sync::atomic::Ordering::SeqCst);
+                        // The last pin may have gone since the check.
+                        if !own.activity.pinned()
+                            && own
+                                .activity
+                                .deferred
+                                .swap(false, std::sync::atomic::Ordering::SeqCst)
+                        {
+                            own.activity.evict.notify_one();
+                        }
+                    }
+                }
+                continue 'events;
+            }
             Err(evicted) => 'drop: {
                 // The step before the drop (ADR 0034, section 6), with the
                 // actor still registered: an event that arrives during it
