@@ -40,8 +40,8 @@
 - Amended 2026-12-04 (0.12.0): a move, and a drain's hand-over, keep
   waiting for the sockets they closed while those still finish closing,
   giving up only once none did for the close wait plus 5 s, so each
-  client is closed once per move; the actor stays resident while one of
-  its sockets is closing, the wait is called off when the move is no
+  client is closed once per move; the actor is pinned resident for the
+  wait, the wait is called off when the move is no
   longer wanted or the node undrained, and each hand-over runs in its own
   task ([section 14](#14-edges-spread-over-the-nodes-amended-2026-11-22)).
 - Date: 2026-11-17
@@ -1279,11 +1279,15 @@ actor's mailbox, which on a loaded node can take longer than any fixed
 bound: the move gives up only once no socket finished closing for the
 close wait plus 5 s. Giving up earlier would drop the mark while the
 closes still finish, let the clients just closed reopen their sockets
-there, and have the next attempt close them a second time. Meanwhile
-the actor is not dropped at its idle timeout or evicted while one of its
-sockets is closing: dropped, it would release its hold (a closing socket
-does not park it), and that socket's close event would find no lease,
-or the move's target holding the actor. The wait is called off, the
+there, and have the next attempt close them a second time. From before
+the sockets close until its job is queued, the move pins the actor
+resident: its events still run, but neither its idle timeout nor an
+eviction drops its state, and an admission evicts another actor instead.
+Dropped during the wait, it would release its hold (a closing socket
+does not park it), and a late close event would find no lease, or the
+move's target holding the actor. A job run once the pin is taken checks
+the actor still holds its lease (it also stops a drop already under
+way); if not, nothing is closed. The wait is called off, the
 attempt ending as a busy one, once the move is no longer wanted (the node
 drains, the target can no longer take actors, an operator's request is
 withdrawn) or, for a hand-over, once the node no longer drains. A drain
@@ -1405,10 +1409,13 @@ the close (its slot kept for an 8 s close wait, past a 3 s idle timeout)
 close each of the 30 exactly once, every client connected again to the
 target, and the silent socket's close event runs on the old node (before
 the wait for closing sockets went on while they finished, both gave up
-at 5 s and closed them twice; without the actor kept resident, it is
-dropped at its idle timeout and that close event is lost); unit tests
-check that closes that keep finishing extend the wait past one bound, a
-last socket that never closes ends it, and a call-off ends it at once. `madsim_node_lease` has the rebalance move and
+at 5 s and closed them twice; without the pin, the actor is dropped at
+its idle timeout and that close event is lost); unit tests check that
+closes that keep finishing extend the wait past one bound, a last socket
+that never closes ends it, and a call-off ends it at once, and the
+runtime's tests that a pinned actor outlives its idle timeout, is never
+evicted, and that a waiter for a slot evicts another actor, of its own
+app or of another app in the shared pool. `madsim_node_lease` has the rebalance move and
 the cold socket's take among its events, and one holder at a time holds
 through them. Not tested here: a peer a minor version apart in a cluster
 test (the unit tests and the mixed-version check cover it), and what a

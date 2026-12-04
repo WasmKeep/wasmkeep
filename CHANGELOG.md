@@ -117,8 +117,9 @@ still runs 0.11.x, then move one node at a time.
   clients reopened their sockets on the same node, and the next attempt
   closed them again. It now keeps waiting while the closes progress,
   giving up only once none finished for the close wait plus 5 s, or once
-  the move is no longer wanted or the node undrained; the actor stays
-  resident meanwhile, so a late close event still runs under its hold,
+  the move is no longer wanted or the node undrained; the actor is pinned
+  resident meanwhile (neither idled out nor evicted, its events still
+  running), so a late close event still runs under its hold,
   and a drain hands each actor over in its own task, so one slow actor
   does not hold up the others
   ([ADR 0040](docs/adr/0040-directory-broadcast-groups-and-the-reconnecting-room.md), section 14).
