@@ -102,7 +102,16 @@ async fn an_alarm_from_single_node_data_is_indexed_before_its_first_upload() {
     tokio::time::sleep(Duration::from_secs(8).saturating_sub(set.elapsed())).await;
     wait_delivered(&shared, &["joined"]).await;
     let r = send(b.addr, "GET", "/actor/t/joined/fired", "").await;
-    assert_eq!(r.node.as_deref(), Some("b"), "{} {}", r.status, r.body);
+    assert_eq!(
+        r.node.as_deref(),
+        Some("b"),
+        "{} {} (after {:?}; record {:?}; entries {:?})",
+        r.status,
+        r.body.trim(),
+        set.elapsed(),
+        owner_record(&shared, "joined").await,
+        index_entries_for(&shared, "joined").await,
+    );
     assert_eq!(
         (r.status, r.body.trim()),
         (200, "1"),
@@ -684,11 +693,18 @@ async fn er04_an_entry_for_a_deleted_actor_is_removed_without_running_it() {
     // restoring the actor (running it would run `on-init`, which writes and
     // replicates, and for `alarm-on-init…` actors sets an alarm again).
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    // Segment uploads are slowed: the delete is answered before it is
+    // recorded (the event's segment, then the reset, its snapshot and the
+    // erase), and a slow runner once took longer than a fixed wait.
+    let flaky = Arc::new(Flaky::new(
+        Arc::clone(&store),
+        Arc::new(AtomicBool::new(false)),
+    ));
     let data = tempfile::tempdir().unwrap();
     let a = node_with(
         "a",
         data.path(),
-        &store,
+        &(Arc::clone(&flaky) as Arc<dyn ObjectStore>),
         Duration::from_secs(30),
         "t",
         test_actor_wasm(),
@@ -696,13 +712,15 @@ async fn er04_an_entry_for_a_deleted_actor_is_removed_without_running_it() {
     .await;
     settle().await;
     let name = "alarm-on-init-z";
+    flaky.delay_wal_ms.store(500, Ordering::SeqCst);
     let r = send(a.addr, "POST", &format!("/actor/t/{name}/delete"), "").await;
     assert_eq!(r.status, 200);
-    // The on-init alarm's entry goes with the delete.
-    wait_unindexed(&store, name, Duration::from_secs(5)).await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    // The event that ran `on-init` deleted the actor: its alarm was never
+    // indexed.
+    wait_delete_recorded(&store, name).await;
+    flaky.delay_wal_ms.store(0, Ordering::SeqCst);
+    assert!(index_entries_for(&store, name).await.is_empty());
     let after_delete = actor_keys(&store, name).await;
-    assert!(!after_delete.is_empty(), "the delete is in the bucket");
 
     let hex: String = name.bytes().map(|b| format!("{b:02x}")).collect();
     let leftover = test_key(

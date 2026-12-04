@@ -639,6 +639,10 @@ async fn feed_f4_delete_restore_and_absent() {
             .status,
         200
     );
+    // Copied once the snapshot at the reset and the erase are done: a copy
+    // in between could list segments the erase removes before they are
+    // read, a history the bucket never held.
+    wait_delete_recorded(&store, "a").await;
     resume_kind(
         &before_delete,
         &copy_bucket(&store).await,
