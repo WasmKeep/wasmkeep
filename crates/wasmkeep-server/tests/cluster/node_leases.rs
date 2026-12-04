@@ -747,9 +747,10 @@ async fn the_heartbeat_carries_the_nodes_load() {
 /// no write sent to the node meanwhile is acknowledged there (the node
 /// stops acting before it sends the release, not once it is answered);
 /// and the next owner takes the actor at the next generation with every
-/// write the node acknowledged, while the node's lease object was never
-/// fenced. The count of such releases is checked by the server's unit
-/// tests, per node.
+/// write the node acknowledged. The release landed before a peer may fence
+/// the node (ttl plus grace after its last lease write), and every fence
+/// the peer sends is timed as it is sent: none before that time. The
+/// count of such releases is checked by the server's unit tests, per node.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_node_whose_lease_writes_fail_hands_its_actor_over_once_its_lease_ran_out() {
     use object_store::ObjectStoreExt as _;
@@ -761,7 +762,10 @@ async fn a_node_whose_lease_writes_fail_hands_its_actor_over_once_its_lease_ran_
     let b_store: Arc<dyn ObjectStore> = flaky_b.clone();
     let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let idle = Duration::from_secs(30);
-    let a = node_with("a", da.path(), &store, idle, "t", test_actor_wasm()).await;
+    // Every fence of b's lease a sends, timed before it reaches the bucket.
+    let fences = Arc::new(FencesOf::new(Arc::clone(&store), "nodes/b"));
+    let a_store: Arc<dyn ObjectStore> = fences.clone();
+    let a = node_with("a", da.path(), &a_store, idle, "t", test_actor_wasm()).await;
     // A lease write every 330 ms (the most a 1 s ttl allows): the lease
     // task sees the lapse up to a period after it, the window this case
     // needs an event in.
@@ -875,21 +879,10 @@ async fn a_node_whose_lease_writes_fail_hands_its_actor_over_once_its_lease_ran_
             continue;
         };
 
-        // b's lease object, read at once: a fence comes no earlier than
-        // 1.2 s after b's last write, so a live object here says the record
-        // was freed by b's release alone.
-        let body = store
-            .get(&object_store::path::Path::from("nodes/b"))
-            .await
-            .unwrap()
-            .bytes()
-            .await
-            .unwrap();
-        assert!(
-            String::from_utf8_lossy(&body).contains("\nlive "),
-            "{name}: {}",
-            String::from_utf8_lossy(&body)
-        );
+        // A peer may fence b no earlier than ttl plus grace after b's last
+        // lease write: no fence of b was sent before that.
+        let fence_from = last_write + 1_200;
+        fences.assert_none_before(fence_from, &name);
         let (_, g) = owner_record(&store, &name).await.unwrap();
         assert_eq!(g, generation, "{name}: released at another generation");
         // Seen once b's lease had run out (the time it was seen bounds the
@@ -918,6 +911,40 @@ async fn a_node_whose_lease_writes_fail_hands_its_actor_over_once_its_lease_ran_
             sent_meanwhile >= 3,
             "{name}: only {sent_meanwhile} writes sent while the release's answer was held"
         );
+        // The release had landed when b's bucket timed it (its answer is
+        // held 250 ms from then): before a may fence b. With the check of
+        // every fence's send time, a fence can follow the release, never
+        // precede it.
+        let release_landed_by = held_until - 250;
+        assert!(
+            release_landed_by < fence_from,
+            "{name}: release landed by {release_landed_by}, not before a may fence b at \
+             {fence_from}"
+        );
+        // b's lease object, read whenever this runner gets to it: live, or
+        // fenced by a (at a time checked as it was sent).
+        let body = store
+            .get(&object_store::path::Path::from("nodes/b"))
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        let body = String::from_utf8_lossy(&body).into_owned();
+        let state = body
+            .split('\n')
+            .nth(1)
+            .and_then(|line| line.split(' ').next())
+            .map(str::to_owned);
+        match state.as_deref() {
+            Some("live") => {}
+            Some("fenced") => assert!(
+                fences.count() > 0,
+                "{name}: b's lease object was fenced by a write a never sent: {body}"
+            ),
+            _ => panic!("{name}: b's lease object is neither live nor fenced: {body}"),
+        }
+        fences.assert_none_before(fence_from, &name);
         // And after it.
         tokio::time::sleep(Duration::from_millis(50)).await;
         let r = send(b.addr, "POST", &path, "").await;
@@ -944,15 +971,159 @@ async fn a_node_whose_lease_writes_fail_hands_its_actor_over_once_its_lease_ran_
             owner_record(&store, &name).await,
             Some((Some("a".to_owned()), generation + 1))
         );
+        fences.assert_none_before(fence_from, &name);
         eprintln!(
             "try {attempt}: released {} ms after b's last lease write, last acknowledgement \
-             {} ms before that; {sent_meanwhile} writes refused while its answer was held",
+             {} ms before that; {sent_meanwhile} writes refused while its answer was held; \
+             b's lease object read {state:?}, fences sent {:?} ms after its last write",
             released_ms - last_write,
-            released_ms - last_ack_ms
+            released_ms - last_ack_ms,
+            fences.sent_after(last_write)
         );
         return;
     }
     panic!("the lease task saw the lapse first three times: the case was never exercised");
+}
+
+/// A bucket that times every write of one node lease key whose state is
+/// `fenced` (a peer's fence, or an operator's), on this machine's clock,
+/// before forwarding it: such a fence lands no earlier than the time
+/// taken. Every request goes to the shared bucket unchanged.
+#[derive(Debug)]
+struct FencesOf {
+    inner: Arc<dyn ObjectStore>,
+    key: object_store::path::Path,
+    sent_ms: std::sync::Mutex<Vec<u64>>,
+}
+
+impl FencesOf {
+    fn new(inner: Arc<dyn ObjectStore>, key: &str) -> Self {
+        Self {
+            inner,
+            key: object_store::path::Path::from(key),
+            sent_ms: std::sync::Mutex::default(),
+        }
+    }
+
+    fn count(&self) -> usize {
+        self.sent_ms.lock().unwrap().len()
+    }
+
+    /// Each fence's send time, in ms after `from_ms` (negative: before).
+    fn sent_after(&self, from_ms: u64) -> Vec<i64> {
+        let from = i64::try_from(from_ms).unwrap();
+        self.sent_ms
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|&at| i64::try_from(at).unwrap() - from)
+            .collect()
+    }
+
+    /// No fence of the key was sent before `from_ms`.
+    fn assert_none_before(&self, from_ms: u64, context: &str) {
+        let sent = self.sent_ms.lock().unwrap().clone();
+        assert!(
+            sent.iter().all(|&at| at >= from_ms),
+            "{context}: {} fenced at {sent:?}, before the earliest permitted fence at {from_ms}",
+            self.key
+        );
+    }
+}
+
+impl std::fmt::Display for FencesOf {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "FencesOf({})", self.inner)
+    }
+}
+
+#[async_trait::async_trait]
+impl ObjectStore for FencesOf {
+    async fn put_opts(
+        &self,
+        location: &object_store::path::Path,
+        payload: object_store::PutPayload,
+        opts: object_store::PutOptions,
+    ) -> object_store::Result<object_store::PutResult> {
+        if *location == self.key {
+            let body = bytes::Bytes::from(payload.clone());
+            let fenced = String::from_utf8_lossy(&body)
+                .split('\n')
+                .nth(1)
+                .is_some_and(|line| line.split(' ').next() == Some("fenced"));
+            if fenced {
+                let now = u64::try_from(
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap()
+                        .as_millis(),
+                )
+                .unwrap();
+                self.sent_ms.lock().unwrap().push(now);
+            }
+        }
+        self.inner.put_opts(location, payload, opts).await
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        location: &object_store::path::Path,
+        opts: object_store::PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        self.inner.put_multipart_opts(location, opts).await
+    }
+
+    async fn get_opts(
+        &self,
+        location: &object_store::path::Path,
+        options: object_store::GetOptions,
+    ) -> object_store::Result<object_store::GetResult> {
+        self.inner.get_opts(location, options).await
+    }
+
+    fn delete_stream(
+        &self,
+        locations: futures_util::stream::BoxStream<
+            'static,
+            object_store::Result<object_store::path::Path>,
+        >,
+    ) -> futures_util::stream::BoxStream<'static, object_store::Result<object_store::path::Path>>
+    {
+        self.inner.delete_stream(locations)
+    }
+
+    fn list(
+        &self,
+        prefix: Option<&object_store::path::Path>,
+    ) -> futures_util::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+    {
+        self.inner.list(prefix)
+    }
+
+    fn list_with_offset(
+        &self,
+        prefix: Option<&object_store::path::Path>,
+        offset: &object_store::path::Path,
+    ) -> futures_util::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+    {
+        self.inner.list_with_offset(prefix, offset)
+    }
+
+    async fn list_with_delimiter(
+        &self,
+        prefix: Option<&object_store::path::Path>,
+    ) -> object_store::Result<object_store::ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+
+    async fn copy_opts(
+        &self,
+        from: &object_store::path::Path,
+        to: &object_store::path::Path,
+        options: object_store::CopyOptions,
+    ) -> object_store::Result<()> {
+        self.inner.copy_opts(from, to, options).await
+    }
 }
 
 /// What [`Behind`] writes over a body that landed: made from that body.
