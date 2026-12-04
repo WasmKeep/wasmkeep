@@ -95,34 +95,37 @@ async fn command(addr: SocketAddr, cmd: &str) -> String {
     queue(addr, "control", cmd).await;
     result(addr, "control").await
 }
+/// Polls `cmd` until it answers `expected`. It fails once the answer has
+/// stayed the same for 30 s, not on a fixed deadline: the 1,000 adds spread
+/// over 70 leaves reach the root one 200 ms flush at a time, and on a
+/// loaded runner the total was still climbing, by a few each second, when
+/// a fixed 30 s ran out. A total stuck short of `expected` still fails.
 async fn until(addr: SocketAddr, cmd: &str, expected: &str) {
-    let last = std::sync::Mutex::new(String::new());
-    let reached = tokio::time::timeout(Duration::from_secs(30), async {
-        loop {
-            let got = command(addr, cmd).await;
-            if got == expected {
-                return;
-            }
-            *last.lock().unwrap() = got;
-            tokio::time::sleep(Duration::from_millis(30)).await;
+    let mut last = String::new();
+    let mut changed = tokio::time::Instant::now();
+    loop {
+        let got = command(addr, cmd).await;
+        if got == expected {
+            return;
         }
-    })
-    .await;
-    if reached.is_err() {
-        // What it read last, and the tree's counters (reached, batches
-        // applied, repeats skipped, gaps, children): a total still climbing
-        // is slow, one stuck short lost adds.
-        let tree = cmd.split('/').nth(1).unwrap_or_default();
-        let stats = tokio::time::timeout(
-            Duration::from_secs(30),
-            command(addr, &format!("stats/{tree}")),
-        )
-        .await;
-        panic!(
-            "{cmd} never reached {expected}: last {:?}, stats {stats:?}",
-            last.lock().unwrap()
-        );
+        if got != last {
+            last = got;
+            changed = tokio::time::Instant::now();
+        }
+        if changed.elapsed() >= Duration::from_secs(30) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
     }
+    // What it read last, and the tree's counters (reached, batches applied,
+    // repeats skipped, gaps, children).
+    let tree = cmd.split('/').nth(1).unwrap_or_default();
+    let stats = tokio::time::timeout(
+        Duration::from_secs(30),
+        command(addr, &format!("stats/{tree}")),
+    )
+    .await;
+    panic!("{cmd} never reached {expected}: stuck at {last:?} for 30 s, stats {stats:?}");
 }
 async fn shape(addr: SocketAddr, n: u64) {
     tokio::time::timeout(Duration::from_secs(30), async {
