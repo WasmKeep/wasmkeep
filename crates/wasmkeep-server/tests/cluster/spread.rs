@@ -402,7 +402,14 @@ async fn all_home(
         if away.is_empty() {
             return;
         }
-        assert!(std::time::Instant::now() < deadline, "not home: {away:?}");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "not home: {away:?}; moves moved {}, busy {}, taken elsewhere {}, failed {}",
+            metric(MOVED),
+            metric(BUSY),
+            metric(ELSEWHERE),
+            metric(MOVE_FAILED)
+        );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
@@ -1455,6 +1462,10 @@ async fn edge_on_b_while_a_stops(store: &Arc<dyn ObjectStore>, nodes: &mut Vec<N
 /// not), and moves once, straight to a, when a serves again.
 #[tokio::test(flavor = "multi_thread")]
 async fn nothing_moves_while_a_stopped_node_may_come_back() {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter("warn,wasmkeep_server::actor=debug")
+        .with_test_writer()
+        .try_init();
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
     let mut nodes = three_with(&store, &dirs, None).await;
@@ -1488,6 +1499,10 @@ async fn nothing_moves_while_a_stopped_node_may_come_back() {
 /// from its home over the nodes left moves there.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_node_gone_for_good_pauses_the_rebalance_only_for_the_away_bound() {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter("warn,wasmkeep_server::actor=debug")
+        .with_test_writer()
+        .try_init();
     const AWAY: Duration = Duration::from_secs(3);
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
@@ -1504,8 +1519,21 @@ async fn a_node_gone_for_good_pauses_the_rebalance_only_for_the_away_bound() {
     edge_on_b_while_a_stops(&store, &mut nodes, &edge).await;
     let stopped = std::time::Instant::now();
     let deadline = stopped + AWAY + Duration::from_secs(10);
-    while holder(&store, "edge", &edge).await.as_deref() != Some("c") {
-        assert!(std::time::Instant::now() < deadline, "never moved home");
+    loop {
+        let at = holder(&store, "edge", &edge).await;
+        if at.as_deref() == Some("c") {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "never moved home in {:?}: on {at:?}; moves moved {}, busy {}, taken elsewhere {}, \
+             failed {}",
+            stopped.elapsed(),
+            metric(MOVED),
+            metric(BUSY),
+            metric(ELSEWHERE),
+            metric(MOVE_FAILED)
+        );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     let seen_ms = now_ms();
