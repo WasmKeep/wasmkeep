@@ -102,7 +102,16 @@ async fn an_alarm_from_single_node_data_is_indexed_before_its_first_upload() {
     tokio::time::sleep(Duration::from_secs(8).saturating_sub(set.elapsed())).await;
     wait_delivered(&shared, &["joined"]).await;
     let r = send(b.addr, "GET", "/actor/t/joined/fired", "").await;
-    assert_eq!(r.node.as_deref(), Some("b"), "{} {}", r.status, r.body);
+    assert_eq!(
+        r.node.as_deref(),
+        Some("b"),
+        "{} {} (after {:?}; record {:?}; entries {:?})",
+        r.status,
+        r.body.trim(),
+        set.elapsed(),
+        owner_record(&shared, "joined").await,
+        index_entries_for(&shared, "joined").await,
+    );
     assert_eq!(
         (r.status, r.body.trim()),
         (200, "1"),
