@@ -119,7 +119,7 @@ still runs 0.11.x, then move one node at a time.
   giving up only once none finished for the close wait plus 5 s, or once
   the move is no longer wanted or the node undrained; the actor is pinned
   resident (neither idled out nor evicted, its events still running)
-  until every socket slot closing during the attempt is removed, however
+  while one of its socket slots is closing or not yet accepted, however
   the attempt ends, so a late close event still runs under its hold,
   and a drain hands each actor over in its own task, so one slow actor
   does not hold up the others

@@ -40,9 +40,9 @@
 - Amended 2026-12-04 (0.12.0): a move, and a drain's hand-over, keep
   waiting for the sockets they closed while those still finish closing,
   giving up only once none did for the close wait plus 5 s, so each
-  client is closed once per move; from the check of its hold until every
-  socket slot closing during the attempt is removed, the actor is pinned
-  resident (the closing slots hold the pin, not the attempt), the wait is
+  client is closed once per move; from the check of its hold until none
+  of its socket slots is closing or pending, the actor is pinned resident
+  (its slots hold the pin, not the attempt), the wait is
   called off when the move is no longer wanted or the node undrained, and
   each hand-over runs in its own task ([section 14](#14-edges-spread-over-the-nodes-amended-2026-11-22)).
 - Date: 2026-11-17
@@ -1288,11 +1288,18 @@ actor that was closing during the attempt has been removed, neither the
 actor's idle timeout nor an eviction drops its state: only a stop, a
 panic or a lapsed lease does. The actor is pinned resident, its events
 still running, an admission evicting another actor instead and waiting
-callers woken when the last pin goes; the pin is held by each closing
-slot (the move hands it to every slot it closes or finds closing, the
-job's own closing included) and by the attempt only until its job is
-queued, so a wait that is called off or gives up leaves the actor
-resident until those slots go, which they always do. Dropped earlier, it
+callers woken when the last pin goes. The attempt holds the pin only
+until its job is queued; the actor's socket slots hold it from the
+attempt's first close (the move hands it to them each time it closes or
+looks, its job included) for as long as one of them is closing or not
+yet accepted, whichever way the attempt ends (its job keeping the actor,
+a token expired, a wait called off or given up, busy, timed out): a
+socket opened before the mark, still in its open hook at the wait's last
+look, that closes afterwards still keeps it. An open socket keeps
+nothing, and the pin goes with the last such slot, which always goes.
+The network close wait does not bound how long that is: a close event
+waiting for room in the actor's mailbox is retried after it, and the
+slot, with the pin, stays until the event is delivered or given up. Dropped earlier, it
 would release its hold (a closing socket does not park it), and a late
 close event would find no lease, or the move's target holding the
 actor. The wait is called off, the
