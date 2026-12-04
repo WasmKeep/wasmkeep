@@ -72,7 +72,10 @@ own machines.**
   and each actor's database is replicated to it; when a node dies, another
   takes its actors over (15 to about 21 s after the node's last write,
   then the restore). Writes made with `exec-durable` are
-  acknowledged only once they are in the bucket, so they survive the node;
+  acknowledged only once they are in the bucket, so they survive the node
+  (from 0.12.0 a class may opt in to an acknowledgement once a second node
+  holds the write, the bucket's upload right behind:
+  [writes held by a peer](docs/what-saved-means.md#opt-in-to-writes-held-by-a-peer));
   ordinary writes are replicated right after the event and can be lost with
   the node in that moment ([the replication contract](docs/cluster.md)). No
   consensus cluster to operate: the bucket holds the leases, the ownership

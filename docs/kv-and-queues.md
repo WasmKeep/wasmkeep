@@ -70,6 +70,70 @@ let page = kv.list("user:", None, 100)?;    // keys with that prefix, in byte or
 - For a shard with code of its own (extra checks, other tables), call the
   functions in `kv::shard` from your handler instead of exporting `Shard`.
 
+### A store on a map (preview)
+
+From 0.12.0, a store can also spread its keys over a **map** of shards
+instead of a fixed count, and an operator or the app can split and merge
+the map's ranges while it serves
+([ADR 0049](adr/0049-sharding-on-the-directory.md)). Nothing reshards by
+itself. The map is published in a directory actor; each shard serves a
+key only from a range its own database says it serves, and refuses
+otherwise, so a key is served by at most one shard at any time. A worked
+app, with an HTTP API and operator calls: [`examples/sharded-kv`](../examples/sharded-kv).
+
+Deploy two internal classes: the mapped store, whose actors are the map's
+keeper (`kv/users`) and its shards (`kv/users.0`, `kv/users.1`, ...), and
+the directory (`directory/shard:users`).
+
+```rust
+// The kv class: the keeper and the shards share it.
+use wasmkeep_sdk::kv::MappedShard;
+wasmkeep_sdk::export!(MappedShard);
+```
+
+```rust
+// The directory class.
+use wasmkeep_sdk::directory::Directory;
+wasmkeep_sdk::export!(Directory);
+```
+
+Then, from any other actor:
+
+```rust
+use wasmkeep_sdk::{directory::Keep, kv, shard::Admin};
+
+let admin = Admin::new("kv", "users");
+admin.setup(8)?;                             // repeat on Error::NotBuilt
+let users = kv::Client::on_map("kv", "users").route(kv::Route::Shape(8));
+let v1 = users.put("user:42", b"Ada")?;
+users.compare_and_set("user:42", Some(v1), b"Ada L.")?;
+
+// Behind the app's own administration check:
+let op = admin.split(0, 1 << 59)?;           // granted; poll admin.status()
+admin.merge(1 << 59, Keep::Left)?;           // once the split has ended
+```
+
+- **The client** has the same calls, options and errors as the fixed-count
+  one, plus `kv::Error::Closed` when a key's range stays refused for the
+  whole retry time (`retry_for`, 10 s by default). A refused request was
+  not applied and is retried on the right shard; a failed call is not.
+- **Routes**: `Route::Directory` (the default) asks the directory before
+  every request; `Route::Shape(n)` computes the map `setup(n)` builds and
+  asks the directory only on a refusal; `Route::Snapshot(map)` uses a copy
+  that a refusal replaces.
+- **A split or a merge** returns an operation number once the keeper
+  grants it, before it completes; one change per map runs at a time. The
+  range being moved is unavailable for a bounded time; other ranges keep
+  serving. `admin.cancel()` is accepted only before the change's seal.
+- **Lists** cover each serving range once, but are not a snapshot across
+  shards.
+- **TypeScript** has the same store and client: `kv.defineMapped()` for
+  the class, `kv.Client.onMap("kv", "users")` and `new shard.Admin("kv",
+  "users")`, with versions and hash points as `bigint`
+  ([the TypeScript SDK](../sdks/typescript/README.md)).
+- **Restoring an app with a sharded store is not supported yet**
+  ([back up and restore](deploy/backup-and-restore.md#a-sharded-key-value-store-not-supported-yet)).
+
 ## Queues
 
 Deploy a queue class. Its settings are code, and may depend on the queue's

@@ -67,6 +67,51 @@ still runs 0.11.x, then move one node at a time.
   0.11 node is served as before. No capability word, manifest line or
   format between nodes: nothing to finalize.
 
+- **Sharding on the directory, first stage, in the Rust SDK (preview).**
+  `shard` and `kv::Client::on_map(class, map)` with `kv::MappedShard`: a
+  shard serves a key only from a range its own database says it serves,
+  and otherwise refuses with `moved` (and its map version) or `closed`;
+  the client routes by `Route::Shape(n)`, `Route::Snapshot(map)` or
+  `Route::Directory`, reads the map again on a refusal and retries, and
+  reports `kv::Error::Closed` when the range stays refused. Shared test
+  vectors in `crates/wasmkeep-sdk/src/shard/`
+  ([ADR 0049](docs/adr/0049-sharding-on-the-directory.md), K1).
+
+- **Splits and merges of a map while it serves (preview, Rust SDK).**
+  `Admin::split`, `Admin::merge`, `Admin::status`, `Admin::cancel`, and
+  `Admin::setup(n)` splitting until the map has `n` entries. A change is a
+  state machine in the source shard, driven by its alarm, every step
+  repeatable: the keeper's grant (one change per map at a time), a paged
+  copy applied exactly once by the target, every write of the moving range
+  and its `delta` entry in one transaction, the fence flushed before the
+  last page, the directory's change as the commit point, and the target
+  opened only after the seal and the commit. A change cancels before its
+  seal, reopens when its closed window outlasts its budget, and gives up
+  after an hour without converging. A deterministic model test kills each
+  shard and the keeper at every storage call and call. Restoring an app
+  with a sharded store is **not supported yet**: `check`, `repair` and
+  holding the map after a restore come later
+  ([Back up and restore](docs/deploy/backup-and-restore.md#a-sharded-key-value-store-not-supported-yet);
+  [ADR 0049](docs/adr/0049-sharding-on-the-directory.md), K2 and K3).
+
+- **Sharding in the TypeScript SDK (preview).** `kv.Client.onMap(class,
+  map)`, `kv.defineMapped()` and `shard.Admin` speak the same wire and
+  keep the same state as the Rust module, with versions and hash points
+  as `bigint`, and pass the same shared test vectors
+  ([ADR 0049](docs/adr/0049-sharding-on-the-directory.md)).
+
+- **`examples/sharded-kv`**: a sharded key-value store with an HTTP API
+  and operator calls (setup, split, merge, status), run on one node or
+  three. Its cluster tests kill the source shard's node inside each step
+  of a change and check that no acknowledged write is lost and that no
+  key is served by two shards
+  ([the example](examples/sharded-kv/README.md),
+  [the guide](docs/kv-and-queues.md#a-store-on-a-map-preview)).
+
+### Fixed
+
+- A server stopping while sockets closed could hang: an actor started during shutdown deadlocked on the actor registry. A new actor's task is now spawned after the registry lock is released.
+
 ### Security
 
 - **WebSocket queued bytes are bounded per app and per node.** Each
@@ -121,33 +166,6 @@ The steps are in [upgrading to 0.11.0](docs/deploy/upgrading-to-0.11.md).
 Still a **pre-alpha pre-release**.
 
 ### Added
-
-- **Sharding on the directory, first stage, in the Rust SDK (preview).**
-  `shard` and `kv::Client::on_map(class, map)` with `kv::MappedShard`: a
-  shard serves a key only from a range its own database says it serves,
-  and otherwise refuses with `moved` (and its map version) or `closed`;
-  the client routes by `Route::Shape(n)`, `Route::Snapshot(map)` or
-  `Route::Directory`, reads the map again on a refusal and retries, and
-  reports `kv::Error::Closed` when the range stays refused. Shared test
-  vectors in `crates/wasmkeep-sdk/src/shard/`
-  ([ADR 0049](docs/adr/0049-sharding-on-the-directory.md), K1).
-
-- **Splits and merges of a map while it serves (preview, Rust SDK).**
-  `Admin::split`, `Admin::merge`, `Admin::status`, `Admin::cancel`, and
-  `Admin::setup(n)` splitting until the map has `n` entries. A change is a
-  state machine in the source shard, driven by its alarm, every step
-  repeatable: the keeper's grant (one change per map at a time), a paged
-  copy applied exactly once by the target, every write of the moving range
-  and its `delta` entry in one transaction, the fence flushed before the
-  last page, the directory's change as the commit point, and the target
-  opened only after the seal and the commit. A change cancels before its
-  seal, reopens when its closed window outlasts its budget, and gives up
-  after an hour without converging. A deterministic model test kills each
-  shard and the keeper at every storage call and call. Restoring an app
-  with a sharded store is **not supported yet**: `check`, `repair` and
-  holding the map after a restore come later
-  ([Back up and restore](docs/deploy/backup-and-restore.md#a-sharded-key-value-store-not-supported-yet);
-  [ADR 0049](docs/adr/0049-sharding-on-the-directory.md), K2 and K3).
 
 - **`cluster upgrade status` checks each app's per-actor markers before
   the upgrade** ([ADR 0045, section 6](docs/adr/0045-the-generation-floor-of-a-restored-app.md#as-built-in-011-2026-11-30)).

@@ -5,6 +5,33 @@ release validation is still in progress. Start from **0.11.x**, with every
 served app finalized at 0.11. For an earlier version, follow each minor
 version's upgrading page first ([0.11](upgrading-to-0.11.md)).
 
+What 0.12.0 changes for an operator, in one list:
+
+- **Writes held by a peer**, opt-in per class (`writes = "peer-held"`):
+  a durable write is acknowledged once a second node, the actor's
+  witness, holds it. A deploy of such a class is refused until the
+  upgrade is [finalized at 0.12](#finalize). Every 0.12 node with a
+  cluster listener announces the capability word `witness`;
+  `serve --no-witness` (`[process] witness = false`) withholds it. An
+  actor that waits for a lost witness is released with `wasmkeep actor
+  accept-loss` ([cluster operations](../cluster-operations.md#an-actor-that-waits-for-its-witness)).
+- **Channels**: a client can reach several actors over one WebSocket
+  when the app's front accepts it
+  ([concepts](../concepts.md#channels-several-actors-over-one-socket)).
+  No format between nodes and nothing to finalize: a client of the
+  browser SDK falls back to one socket per actor on a 0.11 node. New
+  flags and node-file keys `--max-channels-per-socket` and
+  `--max-channel-bytes-per-socket`.
+- **Queued WebSocket bytes are bounded** per client address, per app and
+  per process (`--max-queued-bytes-per-node`, 1 GiB by default); past a
+  bound an actor's `send` reports `backpressure`
+  ([queued bytes](../reference/socket-limits.md#queued-bytes)).
+- **Sharding in the Rust and TypeScript SDKs, as a preview**: a library
+  for apps, with nothing for an operator to do, except that restoring an
+  app with a sharded store is
+  [not supported yet](backup-and-restore.md#a-sharded-key-value-store-not-supported-yet).
+- **Two old paths removed** ([below](#removed-in-012)).
+
 ## Before you start
 
 Use the 0.11 CLI while every node still runs 0.11.x:
@@ -69,9 +96,19 @@ Finalizing alone does not change a class's write policy.
 
 Before the finalize at 0.12, a node may return to 0.11.x using the same
 drain, stop, install and start steps. Remove any 0.12-only node-file
-settings or flags first: unknown configuration is refused. After the
-finalize, a 0.11 node stops on the floor. Do not lower or delete that
-floor.
+settings or flags first (`witness`, `max-channels-per-socket`,
+`max-channel-bytes-per-socket`, `max-queued-bytes-per-node`): unknown
+configuration is refused. Until the finalize, no ownership record a 0.11
+node could meet names a witness: a `peer-held` deploy is refused, and
+other classes write what 0.11 reads.
+
+After the finalize, a 0.11 node stops on the floor and never serves. Once
+a version with a `peer-held` class (manifest format 9) is the app's
+current deploy, a returning 0.11 node stops on that manifest instead,
+which it reads before the floor and cannot decode; it never serves
+either way. The 0.11 CLI cannot read manifest 9 either (its `backup create`
+is refused, writing nothing): use the 0.12 CLI
+for that app. Do not lower or delete the floor.
 
 ## Removed in 0.12
 

@@ -21,7 +21,9 @@ Each actor:
    never need a lock.
 2. **Owns a private SQLite database.** Nothing else can read or write it.
    Use `exec-durable` for acknowledgement after fsync on a standalone node
-   or replication to the bucket in a cluster, while the hold is valid.
+   or replication to the bucket in a cluster, while the hold is valid (or,
+   for a class that opts in, once a second node holds the write:
+   [writes held by a peer](what-saved-means.md#opt-in-to-writes-held-by-a-peer)).
    Plain writes may be lost on failure.
 3. **Hibernates when idle.** Its code leaves memory after a timeout (30 s by
    default) and is brought back by the next event, in about a millisecond.
