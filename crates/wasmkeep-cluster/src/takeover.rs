@@ -189,6 +189,13 @@ pub trait TailCalls {
         tail: &Tail,
         at: Position,
     ) -> impl Future<Output = Result<(), Silence>> + Send;
+    /// The store sealed `tail` at `head` and returned `entries` segments,
+    /// checked as one chain: called once, before the first upload, so that
+    /// a takeover interrupted between its seal and its uploads can be told
+    /// apart (the node logs and counts it). Nothing by default.
+    fn started(&mut self, tail: &Tail, head: Position, entries: usize) {
+        let _ = (tail, head, entries);
+    }
 }
 
 /// How a tail was resolved.
@@ -334,6 +341,7 @@ async fn resolve_inner<C: TailCalls + Send>(
             return Err(Unresolved::Behind);
         }
     };
+    calls.started(tail, head, entries.len());
     let top = entries.last().map_or(head, |a| a.segment);
     let mut landed = false;
     #[cfg(madsim)]
@@ -702,6 +710,12 @@ mod tests {
             self.log.push(format!("landed {}", at.txid));
             Ok(())
         }
+        fn started(&mut self, _: &Tail, head: Position, entries: usize) {
+            self.log.push(format!(
+                "started {}:{} {entries}",
+                head.generation, head.txid
+            ));
+        }
     }
 
     fn block<F: Future>(f: F) -> F::Output {
@@ -737,7 +751,14 @@ mod tests {
         assert_eq!(
             s.log,
             [
-                "head", "seal 3:6", "head", "seal 3:7", "upload 1", "upload 2", "landed 2"
+                "head",
+                "seal 3:6",
+                "head",
+                "seal 3:7",
+                "started 3:7 2",
+                "upload 1",
+                "upload 2",
+                "landed 2"
             ]
         );
     }
@@ -863,6 +884,7 @@ mod tests {
                 "seal 1:9",
                 "head",
                 "seal 1:9",
+                "started 1:9 2",
                 "upload 9",
                 "upload 10",
                 "landed 10"

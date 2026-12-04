@@ -962,6 +962,13 @@ impl ActorState {
                             replica.bucket_acknowledged(None);
                         }
                         if let Some(hold) = self.held.as_mut() {
+                            // Counted while the hold runs a `peer-held`
+                            // class's mode: at the level or strict.
+                            let mark = replica.tenure_mark(
+                                &self.app_labels,
+                                hold.writes() == crate::apps::Writes::PeerHeld,
+                            );
+                            hold.count_tenure(mark);
                             hold.restored(Arc::new(tokio::sync::Mutex::new(replica)), peer_held);
                         }
                         Ok(())

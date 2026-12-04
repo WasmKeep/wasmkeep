@@ -76,6 +76,14 @@ const WIDE_BUCKETS: [f64; 17] = [
     2.5, 5.0, 30.0,
 ];
 
+/// Fine steps between 0.5 ms and 100 ms, for the witness's round trips and
+/// fsyncs (ADR 0046): read against an estimate of about 32 ms, which
+/// [`BUCKETS`] cannot place between 25 and 50 ms.
+const WITNESS_BUCKETS: [f64; 16] = [
+    0.000_5, 0.001, 0.002, 0.004, 0.008, 0.012, 0.016, 0.024, 0.032, 0.040, 0.048, 0.064, 0.1,
+    0.25, 1.0, 5.0,
+];
+
 /// The upper bounds, in seconds, of a [`Histogram`].
 pub(crate) trait Bounds {
     const SECONDS: &'static [f64];
@@ -93,6 +101,13 @@ impl Bounds for Standard {
 pub(crate) struct Wide;
 impl Bounds for Wide {
     const SECONDS: &'static [f64] = &WIDE_BUCKETS;
+}
+
+/// [`WITNESS_BUCKETS`].
+#[derive(Debug)]
+pub(crate) struct Fine;
+impl Bounds for Fine {
+    const SECONDS: &'static [f64] = &WITNESS_BUCKETS;
 }
 
 /// A cumulative-bucket histogram of durations.
@@ -435,6 +450,12 @@ impl Identity {
     }
 }
 
+/// The labels of `app` ([`app_labels`]) then `labels`, as a series renders
+/// them.
+pub(crate) fn labels_in(app: &str, labels: &[(&str, &str)]) -> String {
+    join_labels(app, &render_labels(labels))
+}
+
 /// `front` then `labels`, either possibly empty.
 fn join_labels(front: &str, labels: &str) -> String {
     match (front.is_empty(), labels.is_empty()) {
@@ -458,6 +479,19 @@ pub(crate) struct Metrics {
     /// takeover uploaded from a witness (ADR 0046).
     pub(crate) witness_tails: Family<AtomicU64>,
     pub(crate) witness_tail_segments: AtomicU64,
+    /// Takeovers that sealed a tail's store and start uploading what it
+    /// returned (ADR 0046).
+    pub(crate) witness_tails_started: AtomicU64,
+    /// Witness calls this node's store answered, by call and answer kind
+    /// ([`WITNESS_CALLS`], [`WITNESS_ANSWERS`]): plain atomics, so the
+    /// store's answer takes no lock of the metrics.
+    pub(crate) witness_calls: [[AtomicU64; WITNESS_ANSWERS.len()]; WITNESS_CALLS.len()],
+    /// The round trip of each witness call this node made that was
+    /// answered, by call ([`WITNESS_CALLS`]).
+    pub(crate) witness_call_seconds: [Histogram<Fine>; WITNESS_CALLS.len()],
+    /// The time this node's witness store spent in fsyncs for one call
+    /// that wrote anything.
+    pub(crate) witness_fsync_seconds: Histogram<Fine>,
     /// Events run, by class, kind (`request`, `alarm`, `websocket`, `init`)
     /// and outcome (`ok`, `failed`); rendered with the node's tenant and app.
     pub(crate) events: Family<AtomicU64>,
@@ -1466,6 +1500,53 @@ pub(crate) const WITNESS_WAIT_REASONS: [&str; 5] = [
     "bucket",
     "not_a_chain",
 ];
+
+/// The witness calls (ADR 0046), as `call` labels them.
+pub(crate) const WITNESS_CALLS: [&str; 3] = ["append", "landed", "seal"];
+
+/// A witness call, indexing [`WITNESS_CALLS`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WitnessCall {
+    Append = 0,
+    Landed = 1,
+    Seal = 2,
+}
+
+/// How a witness store answered a call, as `answer` labels it: `held` (an
+/// append held), `ok` (a landing taken, a seal's tail returned),
+/// `no_room`, `behind` (the position given does not follow what the store
+/// holds or knows landed), `failed` (the disk failed or is poisoned) and
+/// `refused` (a wrong store id, a sealed generation, an invalid or
+/// conflicting call, or a replayed signature).
+pub(crate) const WITNESS_ANSWERS: [&str; 6] =
+    ["held", "ok", "no_room", "behind", "failed", "refused"];
+
+/// An answer kind, indexing [`WITNESS_ANSWERS`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WitnessAnswer {
+    Held = 0,
+    Ok = 1,
+    NoRoom = 2,
+    Behind = 3,
+    Failed = 4,
+    Refused = 5,
+}
+
+/// This node's witness store answered `call` with `answer`: one atomic
+/// add, no lock.
+pub(crate) fn witness_answered(call: WitnessCall, answer: WitnessAnswer) {
+    inc(&METRICS.witness_calls[call as usize][answer as usize]);
+}
+
+/// A witness call this node made was answered after `elapsed`.
+pub(crate) fn witness_round_trip(call: WitnessCall, elapsed: Duration) {
+    METRICS.witness_call_seconds[call as usize].observe(elapsed);
+}
+
+/// A takeover sealed a tail's store and starts uploading what it returned.
+pub(crate) fn witness_tail_started() {
+    inc(&METRICS.witness_tails_started);
+}
 
 /// A takeover resolved a tail (ADR 0046): `outcome` `covered` (by a later
 /// generation, its store not asked) or `uploaded`, with `segments` uploaded

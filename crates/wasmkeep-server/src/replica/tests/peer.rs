@@ -567,3 +567,62 @@ async fn a_segment_too_large_for_the_witness_waits_for_the_bucket() {
     store.open_gate();
     assert!(r.drain_backlog(None).await.unwrap());
 }
+
+/// `wasmkeep_witness_tenures` under the app labels `app`: the peer count,
+/// then the strict count of each reason (unnamed, tail, refused, ended).
+fn tenures(app: &str) -> (u64, [u64; 4]) {
+    let all = crate::replica::tenure_gauges();
+    let n = |suffix: &str| {
+        all.iter()
+            .find(|(labels, _)| labels.starts_with(app) && labels.ends_with(suffix))
+            .map_or(0, |(_, n)| *n)
+    };
+    (
+        n("level=\"peer\""),
+        ["unnamed", "tail", "refused", "ended"]
+            .map(|r| n(&format!("level=\"strict\",reason=\"{r}\""))),
+    )
+}
+
+/// The tenure gauge: a tenure at the level counts as peer until its level
+/// ends (strict, `ended`); one whose record names a witness it did not
+/// start on, or none, is strict from the start. A hold no longer running
+/// a `peer-held` class's mode, or gone, is not counted, and the class's
+/// series stay at 0.
+#[tokio::test]
+async fn the_tenure_gauge_follows_the_level() {
+    let app = "tenant=\"gauge\",app=\"peer\"";
+    let dir = tempfile::tempdir().unwrap();
+    let (mut r, _store, w) = peer_held(dir.path(), LeaseView::always_valid(1)).await;
+    let mark = r.tenure_mark(app, true);
+    r.ship(&step(0, 1)).await.unwrap();
+    assert_eq!(tenures(app), (1, [0; 4]));
+    // The witness errs: the level ends, the tenure is strict.
+    w.set(Mode::Error);
+    r.ship(&step(1, 1)).await.unwrap();
+    assert_eq!(tenures(app), (0, [0, 0, 0, 1]));
+    // A deploy switched the hold to strict: not counted.
+    mark.set_peer_held(false);
+    assert_eq!(tenures(app), (0, [0; 4]));
+    mark.set_peer_held(true);
+    drop(r);
+    drop(mark);
+    assert_eq!(tenures(app), (0, [0; 4]), "gone with the hold");
+
+    // Strict from the start: a record naming a witness the level did not
+    // start on, then one naming none.
+    let app = "tenant=\"gauge\",app=\"strict\"";
+    let (r, _store) = faulty(dir.path(), 0, 0).await;
+    let unnamed = r.tenure_mark(app, true);
+    assert_eq!(tenures(app), (0, [1, 0, 0, 0]));
+    let mut r = r;
+    let view = LeaseView::always_valid(1);
+    assert!(view.name_witness(witness_ref()));
+    r.lease = view;
+    let refused = r.tenure_mark(app, true);
+    assert_eq!(tenures(app), (0, [1, 0, 1, 0]));
+    // A strict class's tenure is not counted.
+    let strict_class = r.tenure_mark(app, false);
+    assert_eq!(tenures(app), (0, [1, 0, 1, 0]));
+    drop((unnamed, refused, strict_class));
+}

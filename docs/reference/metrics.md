@@ -177,6 +177,11 @@ or the other way round. It checks names only; types, labels and meanings are kep
 | `wasmkeep_witness_takeover_waits_total` | counter | `reason` (`no_answer`, `other_store`, `refused`, `bucket`, `not_a_chain`) | Takeovers that waited for the store of the tail their record carries. |
 | `wasmkeep_witness_tails_total` | counter | `outcome` (`covered`, `uploaded`) | Tails resolved before a restore. |
 | `wasmkeep_witness_tail_segments_total` | counter | none | Segments a takeover uploaded from a witness's store. |
+| `wasmkeep_witness_tails_started_total` | counter | none | Takeovers that sealed a tail's store and start uploading what it returned, each with a log line. |
+| `wasmkeep_witness_tenures` | gauge | app, `class`, `level` (`peer`, `strict`), `reason` on strict (`unnamed`, `tail`, `refused`, `ended`) | Resident tenures of `peer-held` classes held here, at the level or strict. Strict classes are not counted. |
+| `wasmkeep_witness_calls_total` | counter | `call` (`append`, `landed`, `seal`), `answer` (`held`, `ok`, `no_room`, `behind`, `failed`, `refused`) | Witness calls this node's store answered. |
+| `wasmkeep_witness_call_seconds` | histogram | `call` | The round trip of a witness call this node made; calls not answered are not observed. Buckets of 0.5 ms to 5 s, fine around 32 ms. |
+| `wasmkeep_witness_fsync_seconds` | histogram | none | The time the witness store spent in fsyncs for one call that wrote anything. |
 | `wasmkeep_upload_budget_bytes_in_use` | gauge | none | Bytes of the node's budget of segments in flight, in use now. |
 | `wasmkeep_budget_share_part` | gauge | `budget` (`uploads`, `witness`, `restore_reads`, `restore_megabytes`), app | Each app's equal part of a shared budget; half of it is a floor never lent. |
 | `wasmkeep_budget_share_in_use` | gauge | `budget`, app | What each app holds now of a shared budget. |

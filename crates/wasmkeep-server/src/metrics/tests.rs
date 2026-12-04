@@ -967,3 +967,42 @@ mod fuel_tests {
         assert!(page.contains("wasmkeep_event_fuel_count{tenant=\"tenant\",app=\"two\",class=\"room\",kind=\"alarm\"} 1"));
     }
 }
+
+/// The value of the series `series` (name and labels) on `page`.
+fn series_value(page: &str, series: &str) -> f64 {
+    page.lines()
+        .find_map(|l| l.strip_prefix(series)?.strip_prefix(' '))
+        .unwrap_or_else(|| panic!("no {series} in\n{page}"))
+        .parse()
+        .unwrap()
+}
+
+/// A takeover that sealed a tail counts once; a witness call's round trip
+/// is observed under its call, on the fine buckets around 32 ms; every
+/// call and answer kind is on the page from the first scrape.
+#[test]
+fn witness_starts_and_round_trips_are_counted() {
+    let page = render(Gauges::default());
+    for call in WITNESS_CALLS {
+        for answer in WITNESS_ANSWERS {
+            let series =
+                format!("wasmkeep_witness_calls_total{{call=\"{call}\",answer=\"{answer}\"}}");
+            series_value(&page, &series);
+        }
+    }
+    let started = series_value(&page, "wasmkeep_witness_tails_started_total");
+    let seals = series_value(
+        &page,
+        "wasmkeep_witness_call_seconds_bucket{call=\"seal\",le=\"0.032\"}",
+    );
+    witness_tail_started();
+    witness_round_trip(WitnessCall::Seal, Duration::from_millis(30));
+    let page = render(Gauges::default());
+    assert!(series_value(&page, "wasmkeep_witness_tails_started_total") > started);
+    assert!(
+        series_value(
+            &page,
+            "wasmkeep_witness_call_seconds_bucket{call=\"seal\",le=\"0.032\"}"
+        ) > seals
+    );
+}

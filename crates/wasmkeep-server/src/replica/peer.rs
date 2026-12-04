@@ -155,6 +155,103 @@ pub(crate) fn backlog_gauges() -> (usize, u64) {
         })
 }
 
+/// Why a tenure of a `peer-held` class is strict, as the gauge's `reason`
+/// labels it: `unnamed` (its record names no witness: the gate of
+/// `wasmkeep-owner 3` closed, no peer could be the witness, or this node
+/// withholds the word), `tail` (it carried a tail: rule 4), `refused` (its
+/// record names a witness the level did not start on), `ended` (the
+/// witness failed or went silent, or the uploads stopped, during the
+/// tenure).
+const STRICT_REASONS: [&str; 4] = ["unnamed", "tail", "refused", "ended"];
+
+/// One resident tenure, for `wasmkeep_witness_tenures`: made when the hold
+/// is restored, kept by the hold, gone with it. Nothing on a write's path
+/// touches it; the gauge reads the backlog's state at scrape time.
+#[derive(Debug)]
+pub(crate) struct TenureMark {
+    /// The app's labels and the class's.
+    labels: String,
+    /// Whether the hold runs a `peer-held` class's mode now (a deploy can
+    /// switch a strict hold's mode).
+    peer_held: std::sync::atomic::AtomicBool,
+    /// The level's backlog, if the level started.
+    backlog: Option<std::sync::Weak<Shared>>,
+    /// Why it is strict from the start, if the level did not start.
+    strict: &'static str,
+}
+
+impl TenureMark {
+    /// The hold now runs a `peer-held` class's mode, or no longer does.
+    pub(crate) fn set_peer_held(&self, peer_held: bool) {
+        self.peer_held
+            .store(peer_held, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// `None` if not counted; else its level and, if strict, why.
+    fn level(&self) -> Option<Option<&'static str>> {
+        if !self.peer_held.load(std::sync::atomic::Ordering::Relaxed) {
+            return None;
+        }
+        let Some(backlog) = &self.backlog else {
+            return Some(Some(self.strict));
+        };
+        // A level whose backlog is gone with its hold: not resident.
+        let shared = backlog.upgrade()?;
+        let queue = shared.queue();
+        Some((queue.level_ended() || queue.stopped().is_some()).then_some("ended"))
+    }
+}
+
+/// Every resident tenure of this process, and the classes counted so far
+/// (each keeps its series at 0 once it has none).
+static TENURES: SyncMutex<(
+    Vec<std::sync::Weak<TenureMark>>,
+    std::collections::BTreeSet<String>,
+)> = SyncMutex::new((Vec::new(), std::collections::BTreeSet::new()));
+
+/// `wasmkeep_witness_tenures`: per app and class counted so far, the
+/// resident tenures at the level (`level="peer"`) and those strict, by
+/// reason (`level="strict"`), as rendered labels and counts. Read at
+/// scrape time: each backlog's lock is taken briefly, as the backlog's
+/// gauges take it.
+pub(crate) fn tenure_gauges() -> Vec<(String, u64)> {
+    let mut counts: std::collections::BTreeMap<(String, Option<&'static str>), u64> =
+        std::collections::BTreeMap::new();
+    let marks: Vec<Arc<TenureMark>> = {
+        let mut all = TENURES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        all.0.retain(|w| w.strong_count() > 0);
+        all.0.iter().filter_map(std::sync::Weak::upgrade).collect()
+    };
+    let mut seen = Vec::new();
+    for mark in &marks {
+        if let Some(level) = mark.level() {
+            seen.push(mark.labels.clone());
+            *counts.entry((mark.labels.clone(), level)).or_default() += 1;
+        }
+    }
+    let classes = {
+        let mut all = TENURES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        all.1.extend(seen);
+        all.1.clone()
+    };
+    let mut out = Vec::new();
+    for class in classes {
+        let n = |level| counts.get(&(class.clone(), level)).copied().unwrap_or(0);
+        out.push((format!("{class},level=\"peer\""), n(None)));
+        for reason in STRICT_REASONS {
+            out.push((
+                format!("{class},level=\"strict\",reason=\"{reason}\""),
+                n(Some(reason)),
+            ));
+        }
+    }
+    out
+}
+
 /// A replica's level: the backlog and its uploader task, which ends with
 /// it (no upload outlives the hold that started it).
 #[derive(Debug)]
@@ -474,6 +571,37 @@ impl Replica {
         peer.drained_if_empty(&self.lease);
         self.peer = Some(peer);
         true
+    }
+
+    /// The mark of this tenure for `wasmkeep_witness_tenures`, under the
+    /// app's labels `app` and its class, counted while `peer_held` (the
+    /// hold runs a `peer-held` class's mode): at the level if it started,
+    /// else strict for the reason its record gives. Made once the level
+    /// is settled, right after the restore; the hold keeps it.
+    pub(crate) fn tenure_mark(&self, app: &str, peer_held: bool) -> Arc<TenureMark> {
+        let strict = match self.lease.peers() {
+            _ if self.peer.is_some() => "",
+            Some(p) if p.tail.is_some() => "tail",
+            Some(p) if p.witness.is_some() => "refused",
+            _ => "unnamed",
+        };
+        let mark = Arc::new(TenureMark {
+            labels: crate::metrics::labels_in(app, &[("class", self.address.class())]),
+            peer_held: std::sync::atomic::AtomicBool::new(peer_held),
+            backlog: self.peer.as_ref().map(|p| Arc::downgrade(&p.shared)),
+            strict,
+        });
+        let mut all = TENURES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Pruned here too, amortized, so that a node never scraped keeps
+        // only its live tenures and a bounded slack.
+        if all.0.len() == all.0.capacity() {
+            all.0.retain(|w| w.strong_count() > 0);
+        }
+        all.0.push(Arc::downgrade(&mark));
+        drop(all);
+        mark
     }
 
     /// Uploads to `store` from now on (tests: a bucket held still).

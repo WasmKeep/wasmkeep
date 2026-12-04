@@ -255,7 +255,7 @@ impl Span {
         let span = if context.sampled {
             let kind = match name {
                 "request" => opentelemetry::trace::SpanKind::Server,
-                "bucket" | "hop" => opentelemetry::trace::SpanKind::Client,
+                "bucket" | "hop" | "witness" => opentelemetry::trace::SpanKind::Client,
                 _ => opentelemetry::trace::SpanKind::Internal,
             };
             let span = t
@@ -596,6 +596,26 @@ pub(crate) fn bucket(operation: &'static str, key: &str) -> Span {
     span.attribute("operation", operation);
     // An allowlist, never a raw key or a user-controlled label.
     span.attribute("family", key_family(key));
+    span
+}
+
+/// The `witness` span of one witness call (ADR 0046) made inside a
+/// sampled trace (an owner's append, a takeover's seal): the call, the
+/// store's node, and the answer's kind as its outcome. Calls outside one (a
+/// landing told in the background) make no span. Nothing of the call's
+/// body is recorded.
+pub(crate) fn witness(call: &'static str, node: &str) -> Span {
+    witness_in(TRACING.get(), current(), call, node)
+}
+fn witness_in(t: Option<&Tracing>, parent: Option<Trace>, call: &'static str, node: &str) -> Span {
+    let parent = parent.filter(|c| c.sampled);
+    if parent.is_none() {
+        return Span::new(None, "witness", None);
+    }
+    let mut span = Span::new(t, "witness", parent);
+    span.attribute("call", call);
+    span.attribute("node", node.to_owned());
+    span.attribute(OUTCOME, "no_answer");
     span
 }
 
@@ -1179,6 +1199,44 @@ mod tests {
             self.0.lock().unwrap().extend(spans);
             Ok(())
         }
+    }
+
+    /// A witness call inside a sampled trace has a `witness` span with its
+    /// call, the store's node and the answer; outside one, or in an
+    /// unsampled one, none.
+    #[test]
+    fn a_witness_call_has_a_span_inside_a_sampled_trace_only() {
+        let memory = Memory::default();
+        let provider = SdkTracerProvider::builder()
+            .with_simple_exporter(memory.clone())
+            .build();
+        let t = Tracing {
+            tracer: provider.tracer("test"),
+            provider,
+            ratio: 1.0,
+            trust: false,
+        };
+        let mut span = witness_in(Some(&t), Some(test_context(true)), "append", "b");
+        assert!(span.recording());
+        span.attribute(OUTCOME, "held");
+        drop(span);
+        assert!(!witness_in(Some(&t), None, "landed", "b").recording());
+        assert!(!witness_in(Some(&t), Some(test_context(false)), "seal", "b").recording());
+        let spans = memory.0.lock().unwrap();
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].name, "witness");
+        assert_eq!(spans[0].span_kind, opentelemetry::trace::SpanKind::Client);
+        let attr = |k: &str| {
+            spans[0]
+                .attributes
+                .iter()
+                .filter(|a| a.key.as_str() == k)
+                .map(|a| a.value.to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(attr("call"), ["append"]);
+        assert_eq!(attr("node"), ["b"]);
+        assert_eq!(attr(OUTCOME), ["held"], "the answer replaces the default");
     }
 
     #[test]

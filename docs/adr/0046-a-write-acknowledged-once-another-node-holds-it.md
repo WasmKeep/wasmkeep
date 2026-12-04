@@ -707,6 +707,32 @@ its oldest segment, writes that waited at the backlog's bounds,
 takeovers that waited by reason, tails resolved by how, and segments
 uploaded from a store.
 
+**Observability, as built.** What shows the level at work on live nodes
+([monitoring](../monitoring.md)):
+
+- `wasmkeep_witness_tenures{class, level, reason}`: the resident tenures
+  of each `peer-held` class at the level (`peer`) or strict, with why
+  (`unnamed`, `tail`, `refused`, `ended`). It is read at scrape time from
+  each tenure's backlog, so a write's path is unchanged; strict classes
+  are not counted. Its strict share some minutes after a rolling restart
+  says how many tenures came back at the level.
+- A takeover that sealed a tail logs one line before its first upload
+  (the actor, the tail's generation, the store's node and id, the head and
+  the segments sealed) and counts `wasmkeep_witness_tails_started_total`.
+  The rule's code calls the node once, after the chain is checked, so a
+  store asked again after a listing behind the bucket is not counted
+  twice. A start without a resolution after it is a takeover cut between
+  its seal and its uploads.
+- `wasmkeep_witness_calls_total{call, answer}` on the store's side, its
+  answers bounded to `held`, `ok`, `no_room`, `behind`, `failed` and
+  `refused`, counted on plain atomics.
+- `wasmkeep_witness_call_seconds{call}` (each answered call's round trip,
+  on the sender) and `wasmkeep_witness_fsync_seconds` (the store's fsyncs
+  of one call), on buckets fine enough around 32 ms to read against the
+  estimate of section 1, and a `witness` span for each call made inside a
+  sampled trace: the call, the store's node and the answer, never a
+  segment's bytes.
+
 ## The gate opened, as built
 
 **The opt-in** is the class's mode of writes, as section 3.5 and the first

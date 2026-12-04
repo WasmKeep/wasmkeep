@@ -33,6 +33,7 @@ use super::*;
 /// The bucket and the store, as a resolution sees them.
 struct Calls<'a> {
     cluster: &'a Cluster,
+    address: &'a ActorAddress,
     store: Arc<dyn ObjectStore>,
     prefix: String,
     target: UploadTarget,
@@ -82,6 +83,11 @@ impl TailCalls for Calls<'_> {
             )
             .await
     }
+
+    fn started(&mut self, tail: &Tail, head: wire::Position, entries: usize) {
+        crate::metrics::witness_tail_started();
+        tracing::info!(app = %crate::logging::named(self.cluster.serves()), actor = %crate::logging::actor(self.address), witness = %tail.node.as_str(), store = %store_hex(tail), generation = tail.generation, head_generation = head.generation, head_txid = head.txid, segments = entries, "sealed the actor's tail on its witness: uploading what it held before the restore");
+    }
 }
 
 /// The store id as logs print it.
@@ -115,6 +121,7 @@ impl Replica {
         let prefix = format!("{}/", cluster.history_key(address));
         let mut calls = Calls {
             cluster,
+            address,
             store: Arc::clone(&cluster.store),
             prefix: prefix.clone(),
             target: UploadTarget::new(Arc::clone(&cluster.store), prefix, lease.clone()),
