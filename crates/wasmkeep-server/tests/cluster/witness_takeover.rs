@@ -347,7 +347,9 @@ async fn the_witness_killed_leaves_writes_strict_and_whole() {
     }
     let expected = expected - 1;
     // The owner stops cleanly: its backlog is empty, so its release names
-    // neither field, and the third node serves every write.
+    // neither field, and the third node serves every write. The public
+    // listener closes before the actors stop and release (`serve`'s
+    // shutdown order), so the release is waited for, not assumed.
     let other_addr = t.node(other).addr;
     let Trio {
         mut nodes,
@@ -356,7 +358,19 @@ async fn the_witness_killed_leaves_writes_strict_and_whole() {
         _dirs,
     } = t;
     stop_listening(nodes.remove(0)).await;
-    let rec = record(&shared).await.unwrap();
+    let started = std::time::Instant::now();
+    let rec = loop {
+        let rec = record(&shared).await.unwrap();
+        if rec.holder.is_none() {
+            break rec;
+        }
+        assert!(
+            // The connections' grace, then the actors' (10 s each).
+            started.elapsed() < Duration::from_secs(25),
+            "a's clean stop never released x: {rec:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
     assert!(
         !rec.carries(),
         "a drained release names neither field: {rec:?}"
