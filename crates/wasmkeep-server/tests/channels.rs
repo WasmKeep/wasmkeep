@@ -874,9 +874,26 @@ async fn channels_without_credit_stay_within_the_queued_byte_budget() {
         until(&mut ws, "open", c, &mut seen).await;
     }
     // 8 channels x 3 echoes of 20 KiB (past the floor an empty socket may
-    // always queue): 480 KiB asked of the client's 64 KiB.
+    // always queue): 480 KiB asked of the client's 64 KiB. Each channel's
+    // window takes its first echo, read here, one channel at a time, before
+    // the next rounds: an echo is charged until it is written, and echoes
+    // sent before the writer took the others would find the share held by
+    // messages the client is about to take, not by those without credit.
     let chunk = "x".repeat(20 * 1024);
-    for _ in 0..3 {
+    for c in 1..=8u32 {
+        data(&mut ws, c, &chunk).await;
+        loop {
+            match next(&mut ws).await {
+                Frame::Data(echoed, _, d) => {
+                    assert_eq!((echoed, d.len()), (c, chunk.len()));
+                    break;
+                }
+                Frame::Closed(..) => panic!("the socket closed"),
+                _ => {}
+            }
+        }
+    }
+    for _ in 0..2 {
         for c in 1..=8u32 {
             data(&mut ws, c, &chunk).await;
         }
@@ -916,8 +933,11 @@ async fn channels_without_credit_stay_within_the_queued_byte_budget() {
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
-    assert!(peak >= LIMIT / 16, "the share was reached: {peak}");
     let (refused, page) = refused();
+    assert!(
+        peak >= LIMIT / 16,
+        "the share was reached: {peak} at most, {refused} sends refused"
+    );
     assert!(refused > 0, "{page}");
     // The socket going gives every byte back.
     drop(ws);
