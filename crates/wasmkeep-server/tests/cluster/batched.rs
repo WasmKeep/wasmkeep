@@ -67,6 +67,20 @@ async fn segments(p: &Pair) -> usize {
         .count()
 }
 
+/// The highest transaction a history segment in the bucket ends at (its
+/// key starts with it), if any is there.
+async fn uploaded_head(p: &Pair) -> Option<u64> {
+    let store: Arc<dyn ObjectStore> = p.flaky.clone();
+    bucket_keys(&store)
+        .await
+        .iter()
+        .filter_map(|k| {
+            let name = k.split("/wal/").nth(1)?;
+            u64::from_str_radix(name.split('-').next()?, 16).ok()
+        })
+        .max()
+}
+
 /// a cut off from the bucket; b restores the actor and answers `path`.
 async fn b_answers(p: &Pair, path: &str) -> Reply {
     p.flaky.down.store(true, Ordering::SeqCst);
@@ -600,6 +614,17 @@ async fn a_completion_dropped_by_a_full_mailbox_is_applied_at_the_next_boundary(
     })
     .await;
     warmed(&p).await;
+    // The first write's segment up, so that the transactions below count
+    // from its head.
+    let started = std::time::Instant::now();
+    while uploaded_head(&p).await.is_none() {
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "no first segment"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let before = uploaded_head(&p).await.unwrap();
     p.flaky.delay_wal_ms.store(400, Ordering::SeqCst);
     let r = send(p.a.addr, "POST", "/actor/t/x/plain", "").await;
     assert_eq!((r.status, r.body.trim()), (200, "2"), "{}", r.body);
@@ -615,7 +640,23 @@ async fn a_completion_dropped_by_a_full_mailbox_is_applied_at_the_next_boundary(
     p.flaky.delay_wal_ms.store(0, Ordering::SeqCst);
     let r = send(p.a.addr, "POST", "/actor/t/x/plain", "").await;
     assert_eq!((r.status, r.body.trim()), (200, "3"), "{}", r.body);
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    // Three transactions follow `before`: the second write, the sleep's own
+    // write and the third write. The sleep's goes up in a segment captured
+    // where the busy event ended (the 400 ms delay still set), and the
+    // third write's segment is captured behind it, by that segment's
+    // completion job, once it lands. The write is batched, so it may be
+    // lost until it is up (ADR 0034, section 3, the loss bound): a is cut
+    // off only once the bucket's head covers it, with no event between to
+    // apply anything for the jobs.
+    let started = std::time::Instant::now();
+    while uploaded_head(&p).await < Some(before + 3) {
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "the third write never went up: head {:?}, first write's {before}",
+            uploaded_head(&p).await
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     let r = b_answers(&p, "/actor/t/x/plain").await;
     assert_eq!(
         (r.status, r.body.trim(), r.node.as_deref()),
