@@ -1050,6 +1050,21 @@ async fn run_actor<S: Send + 'static>(
             // withdrawn, and the waiters woken to choose another actor; a
             // hibernation asked meanwhile keeps its intent, which the last
             // pin's drop asks again.
+            // A wake-up whose reason is gone: the hibernation it asked for
+            // was done with a state since dropped (a panic, a drop a job
+            // raced), or the eviction was withdrawn. Nothing to drop for it.
+            Err(true)
+                if !own
+                    .activity
+                    .evicting
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                    && !own
+                        .activity
+                        .hibernate
+                        .load(std::sync::atomic::Ordering::SeqCst) =>
+            {
+                continue 'events;
+            }
             Err(evicted) if own.activity.pinned() && !*inner.closed.borrow() => {
                 if evicted
                     && own
