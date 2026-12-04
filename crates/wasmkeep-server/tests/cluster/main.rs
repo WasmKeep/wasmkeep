@@ -131,6 +131,8 @@ mod restore;
 mod room;
 #[path = "routing.rs"]
 mod routing;
+#[path = "shard_target.rs"]
+mod shard_target;
 #[path = "signed_calls.rs"]
 mod signed_calls;
 #[path = "slow_bucket.rs"]
