@@ -312,7 +312,7 @@ without a cluster listener or started with `--no-witness`: each is
 named), then until the app's upgrade to 0.12 is finalized (`wasmkeep
 cluster upgrade finalize`), then while the app writes ownership records
 of version 1 (`wasmkeep app format --enable`, which needs the app's nodes
-stopped). A rollback to such a version and a whole-app restore that
+stopped: [enabling the recorded-head format](what-saved-means.md#enabling-the-recorded-head-format)). A rollback to such a version and a whole-app restore that
 carries one are checked the same way. `wasmkeep dev` runs one node, which
 has no witness: the class acknowledges at the bucket there. A deploy that
 moves a class from `peer-held` to another mode takes effect at each

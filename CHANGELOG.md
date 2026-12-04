@@ -27,9 +27,10 @@ still runs 0.11.x, then move one node at a time.
   The version is manifest format 9: its deploy is refused, naming what
   to do, while a live node lacks the `witness` word, until the upgrade to
   0.12 is finalized, and while the app writes ownership records of
-  version 1 (`wasmkeep app format --enable`). Every node of 0.12 with a
-  cluster listener announces `witness`; `serve --no-witness` (`[process]
-  witness = false`) withholds it. See
+  version 1 (`wasmkeep app format --enable`, with the app's nodes
+  stopped; a new app runs it before its first node). Every node of 0.12
+  with a cluster listener announces `witness`; `serve --no-witness`
+  (`[process] witness = false`) withholds it. See
   [what saved means](docs/what-saved-means.md#opt-in-to-writes-held-by-a-peer)
   and [ADR 0046](docs/adr/0046-a-write-acknowledged-once-another-node-holds-it.md).
 - **Watching writes held by a peer.** `wasmkeep_witness_tenures{class,
