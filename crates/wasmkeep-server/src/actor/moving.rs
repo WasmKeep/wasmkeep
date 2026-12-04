@@ -815,6 +815,33 @@ pub(super) enum Pinned {
     Gone,
 }
 
+/// Queues a move's or a hand-over's `job` on `address`, the attempt
+/// holding `keep` (the actor's resident pin) until the job's result is
+/// known. Queued, the job holds its own copy until it ends and leaves it
+/// to the actor's slots still closing or pending. A job refused (a full
+/// mailbox) or never run (the state gone) drops its copy unused, so the
+/// attempt leaves its own to those slots instead. Its result, or `None`
+/// if it was refused, never ran, or did not end within `wait` (the queued
+/// job still holds its copy then).
+pub(super) async fn submit_keeping<T: Send + 'static>(
+    mailboxes: &Mailboxes<ActorState>,
+    sockets: &Sockets,
+    address: &ActorAddress,
+    keep: Keep,
+    wait: Duration,
+    job: impl for<'a> FnOnce(&'a mut ActorState) -> BoxFuture<'a, T> + Send + 'static,
+) -> Option<T> {
+    let job = mailboxes.submit_if_resident(address, job);
+    match tokio::time::timeout(wait, job).await {
+        Ok(Ok(outcome)) => Some(outcome),
+        Ok(Err(_)) => {
+            sockets.keep_closing(address, &keep);
+            None
+        }
+        Err(_) => None,
+    }
+}
+
 /// The loop of [`close_sockets_and_wait`]: every 20 ms, `tick` closes what
 /// was accepted since and says how many sockets are still reserved. Ends
 /// once none is, once `go_on` is false, or once the count has not fallen
@@ -892,20 +919,22 @@ pub(super) async fn move_resident(
         return (MoveEnd::Busy, closed);
     }
     let (to, active_job, job_keep) = (target.to_owned(), Arc::clone(active), Arc::clone(&keep));
-    let job = inner
-        .mailboxes
-        .submit_if_resident(address, move |state: &mut ActorState| {
+    // Busy past the wait, this attempt is abandoned (its token leaves
+    // `active` when the task ends), so the job, if it runs later, does
+    // nothing.
+    let Some(outcome) = submit_keeping(
+        &inner.mailboxes,
+        &inner.sockets,
+        address,
+        keep,
+        MOVE_WAIT,
+        move |state: &mut ActorState| {
             Box::pin(state.move_job(to, key, token, active_job, job_keep))
-        });
-    // Queued: the job holds the pin until it ends, and leaves it to the
-    // slots still closing or pending.
-    drop(keep);
-    let outcome = match tokio::time::timeout(MOVE_WAIT, job).await {
-        Ok(Ok(outcome)) => outcome,
-        // Busy past the wait, or gone. This attempt is abandoned (its token
-        // leaves `active` when the task ends), so the job, if it runs
-        // later, does nothing.
-        Ok(Err(_)) | Err(_) => return (MoveEnd::Busy, closed),
+        },
+    )
+    .await
+    else {
+        return (MoveEnd::Busy, closed);
     };
     drop(closing);
     let alarm = match outcome {
@@ -1050,6 +1079,11 @@ mod closing_slot_tests {
 
     /// A resident `edge/e1`, its idle timeout 300 ms, and its node's sockets.
     async fn fixture() -> Fixture {
+        fixture_queued(wasmkeep_runtime::MailboxConfig::default().queue_capacity).await
+    }
+
+    /// [`fixture`], its actor's queue holding `queue` jobs.
+    async fn fixture_queued(queue: usize) -> Fixture {
         let store: Arc<dyn object_store::ObjectStore> =
             Arc::new(object_store::memory::InMemory::new());
         let cluster = node(&store).await;
@@ -1061,6 +1095,7 @@ mod closing_slot_tests {
         let mailboxes: Mailboxes<ActorState> = Mailboxes::new_with_residency(
             wasmkeep_runtime::MailboxConfig {
                 idle_timeout: IDLE,
+                queue_capacity: queue,
                 ..wasmkeep_runtime::MailboxConfig::default()
             },
             move |address: ActorAddress, residency| {
@@ -1217,6 +1252,57 @@ mod closing_slot_tests {
         let out = f.move_job(8, &keep).await;
         assert!(matches!(out, MoveOut::Kept), "{out:?}");
         drop(keep);
+        f.kept_until_removed(pending.id).await;
+    }
+
+    /// The same socket (pending at the last look, accepted, then closed by
+    /// an event, so no keep left for it), and a job refused because the
+    /// actor's queue is full: the attempt, which held the pin until the
+    /// refusal, leaves it to that closing slot. The actor stays resident,
+    /// once its queue has drained, until the slot goes.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_job_refused_by_a_full_queue_leaves_the_attempts_pin_to_a_closing_slot() {
+        let f = fixture_queued(1).await;
+        let pending = f.sockets.open(f.address.clone()).unwrap();
+        let keep = f.keep();
+        assert_eq!(
+            f.sockets
+                .close_accepted_keeping(&f.address, 1012, "moving", &keep),
+            (0, 1)
+        );
+        f.sockets.accept(pending.id);
+        f.sockets
+            .close(&f.address, pending.id, 1000, "an event closed it".into());
+        // One event running, held at a gate, and one queued: the queue is
+        // full.
+        let (open, gate) = tokio::sync::watch::channel(false);
+        let running = f
+            .mailboxes
+            .submit_if_resident(&f.address, move |_: &mut ActorState| {
+                let mut gate = gate.clone();
+                Box::pin(async move {
+                    let _ = gate.wait_for(|open| *open).await;
+                })
+            });
+        let running = tokio::spawn(running);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let queued = tokio::spawn(
+            f.mailboxes
+                .submit_if_resident(&f.address, |_: &mut ActorState| Box::pin(async {})),
+        );
+        let refused = submit_keeping(
+            &f.mailboxes,
+            &f.sockets,
+            &f.address,
+            keep,
+            Duration::from_secs(5),
+            |_: &mut ActorState| Box::pin(async {}),
+        )
+        .await;
+        assert!(refused.is_none(), "the job was queued");
+        open.send_replace(true);
+        running.await.unwrap().unwrap();
+        queued.await.unwrap().unwrap();
         f.kept_until_removed(pending.id).await;
     }
 }

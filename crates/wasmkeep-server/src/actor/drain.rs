@@ -433,18 +433,18 @@ async fn hand_over_one(inner: Arc<ServiceInner>, cluster: Arc<Cluster>, address:
     }
     // Only to a mailbox that is still here: never creates one.
     let job_keep = Arc::clone(&keep);
-    let job = inner
-        .mailboxes
-        .submit_if_resident(&address, move |state: &mut ActorState| {
-            Box::pin(state.hand_over_job(job_keep))
-        });
-    // Queued: the job holds the pin until it ends, and leaves it to the
-    // slots still closing or pending.
-    drop(keep);
-    let outcome = match tokio::time::timeout(HAND_OVER_WAIT, job).await {
-        Ok(Ok(outcome)) => outcome,
-        // Busy past the wait, or the mailbox went away.
-        Ok(Err(_)) | Err(_) => return,
+    // Busy past the wait, the mailbox gone, or the job refused.
+    let Some(outcome) = moving::submit_keeping(
+        &inner.mailboxes,
+        &inner.sockets,
+        &address,
+        keep,
+        HAND_OVER_WAIT,
+        move |state: &mut ActorState| Box::pin(state.hand_over_job(job_keep)),
+    )
+    .await
+    else {
+        return;
     };
     drop(closing);
     match outcome {
