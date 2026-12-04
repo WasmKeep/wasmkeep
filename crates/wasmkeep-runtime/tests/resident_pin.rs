@@ -275,3 +275,49 @@ async fn a_waiter_does_not_spin_while_the_only_idle_actor_is_pinned() {
     let tries = m.tries() - before;
     assert!(tries <= 3, "{tries} tries in 500 ms");
 }
+
+/// A hibernation asked while unpinned starts the actor's drop step; a pin
+/// taken and an event queued then cancel that step. The hibernation is
+/// still asked for: once the last pin goes, the state is dropped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hibernation_whose_step_an_event_cancels_is_kept_for_the_last_pin() {
+    let live: Names = Arc::default();
+    let l = Arc::clone(&live);
+    let (open, gate) = tokio::sync::watch::channel(false);
+    let m = Mailboxes::new_with_step(
+        MailboxConfig {
+            idle_timeout: Duration::from_secs(60),
+            ..MailboxConfig::default()
+        },
+        move |address: ActorAddress, _residency| {
+            let l = Arc::clone(&l);
+            async move {
+                l.lock().unwrap().push(address.name().to_owned());
+                Ok::<_, BoxError>(Live(l, address.name().to_owned()))
+            }
+        },
+        move |_: &mut Live,
+              _cause|
+              -> wasmkeep_runtime::BoxFuture<'_, wasmkeep_runtime::StepOutcome> {
+            let mut gate = gate.clone();
+            Box::pin(async move {
+                let _ = gate.wait_for(|open| *open).await;
+                wasmkeep_runtime::StepOutcome::Ready
+            })
+        },
+    );
+    m.submit(&addr("a"), touch).await.unwrap();
+    m.hibernate(&addr("a"));
+    // In its step now, which waits for the gate.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(is_live(&live, "a"));
+    let pin = m.pin(&addr("a")).expect("resident");
+    // The event wins over the step, on the same state.
+    m.submit_if_resident(&addr("a"), touch).await.unwrap();
+    open.send_replace(true);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(is_live(&live, "a"), "dropped while pinned");
+    drop(pin);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!is_live(&live, "a"), "the hibernation was lost");
+}

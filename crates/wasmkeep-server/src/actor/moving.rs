@@ -248,7 +248,7 @@ impl ActorState {
             return MoveOut::Kept;
         }
         if self.sockets.reserved_by(&self.address) > 0 {
-            // Each keeps the actor pinned until its slot goes.
+            // The slots keep the actor pinned while one closes.
             self.sockets.close_accepted_keeping(
                 &self.address,
                 1012,
@@ -717,9 +717,10 @@ pub(super) enum Closes {
 /// wanted. Giving up earlier, while they still finish, would end the
 /// attempt `busy` and drop its closing mark: the clients it just closed
 /// would reopen their sockets here, and the next attempt would close them
-/// a second time. Every slot closing during the wait is handed `keep`, the
-/// actor's resident pin ([`pin_held`]), until it is removed: however the
-/// wait ends, a close event arriving late still runs here, with the hold.
+/// a second time. The actor's slots are handed `keep`, its resident pin
+/// ([`pin_held`]), for as long as one of them is closing or pending:
+/// however the wait ends, a close event arriving late still runs here,
+/// with the hold.
 /// How many it closed, and how the wait ended.
 pub(super) async fn close_sockets_and_wait(
     inner: &ServiceInner,
@@ -753,8 +754,8 @@ pub(super) async fn close_sockets_and_wait(
 /// state, release its hold (a closing socket does not park it), and leave
 /// a late close event no lease to run under, or the move's target holding
 /// the actor. The pin keeps it, its events still running: the attempt
-/// holds it until its job is queued, each closing slot until it is
-/// removed (`Sockets::close_accepted_keeping`). The drop path, evictions
+/// holds it until its job is queued, the actor's slots while one of them
+/// is closing or pending (`Sockets::close_accepted_keeping`). The drop path, evictions
 /// and the pool are unchanged once it goes. A job then checks the actor holds its lease on
 /// its state (it cancels a drop step already under way); a lapsed or lost
 /// hold is dropped there, as the move's or the hand-over's job would. On
@@ -853,9 +854,9 @@ pub(super) async fn move_resident(
             && cluster.can_take(target)
             && (rebalance || cluster.moves().iter().any(|m| m.key() == key))
     };
-    // Every socket slot closing during the attempt keeps the pin until it
-    // is removed, so its close event runs on this state, under the hold,
-    // however the attempt ends (ADR 0040, section 14).
+    // The actor's slots keep the pin while one is closing or pending, so a
+    // close event runs on this state, under the hold, however the attempt
+    // ends (ADR 0040, section 14).
     let keep: Keep = pin;
     let (closed, ended) =
         close_sockets_and_wait(inner, address, &keep, SOCKETS_CLOSE_WAIT, wanted).await;
@@ -1010,13 +1011,17 @@ mod closing_slot_tests {
     use wasmkeep_cluster::state_root::StateRoot;
     use wasmkeep_storage::{Storage, StorageConfig};
 
-    /// A move job that finds a socket still reserved closes the accepted
-    /// ones and ends busy; each slot closing keeps the actor's pin, so the
-    /// actor outlives its idle timeout after the attempt let its own pin
-    /// go, until that slot is removed (its close event delivered), and is
-    /// then dropped at its idle timeout as usual.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_socket_the_move_job_closes_keeps_its_actor_resident_until_its_slot_goes() {
+    const IDLE: Duration = Duration::from_millis(300);
+
+    struct Fixture {
+        mailboxes: Mailboxes<ActorState>,
+        sockets: Arc<Sockets>,
+        address: ActorAddress,
+        _dir: tempfile::TempDir,
+    }
+
+    /// A resident `edge/e1`, its idle timeout 300 ms, and its node's sockets.
+    async fn fixture() -> Fixture {
         let store: Arc<dyn object_store::ObjectStore> =
             Arc::new(object_store::memory::InMemory::new());
         let cluster = node(&store).await;
@@ -1027,7 +1032,7 @@ mod closing_slot_tests {
         );
         let mailboxes: Mailboxes<ActorState> = Mailboxes::new_with_residency(
             wasmkeep_runtime::MailboxConfig {
-                idle_timeout: Duration::from_millis(300),
+                idle_timeout: IDLE,
                 ..wasmkeep_runtime::MailboxConfig::default()
             },
             move |address: ActorAddress, residency| {
@@ -1044,35 +1049,108 @@ mod closing_slot_tests {
             })
             .await
             .unwrap();
-        let conn = sockets.open(address.clone()).unwrap();
-        sockets.accept(conn.id);
-        let keep: Keep = Arc::new(mailboxes.pin(&address).expect("resident"));
-        let active: Active = Arc::default();
-        active.lock().unwrap().insert("k".into(), 7);
-        let (job_keep, job_active) = (Arc::clone(&keep), Arc::clone(&active));
-        let out = mailboxes
-            .submit_if_resident(&address, move |s: &mut ActorState| {
-                Box::pin(s.move_out("b".into(), "k".into(), 7, job_active, job_keep))
-            })
-            .await
-            .unwrap();
-        assert!(matches!(out, MoveOut::Busy), "{out:?}");
-        assert!(!sockets.has_open(&address), "closed by the job");
-        // The attempt lets its own pin go; the closing slot keeps one.
-        drop(keep);
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        assert!(
-            mailboxes.contains(&address),
-            "dropped at its idle timeout while its socket closes"
-        );
-        sockets.remove(conn.id);
-        let started = std::time::Instant::now();
-        while mailboxes.contains(&address) {
-            assert!(
-                started.elapsed() < Duration::from_secs(3),
-                "kept once its slot went"
-            );
-            tokio::time::sleep(Duration::from_millis(20)).await;
+        Fixture {
+            mailboxes,
+            sockets,
+            address,
+            _dir: dir,
         }
+    }
+
+    impl Fixture {
+        fn keep(&self) -> Keep {
+            Arc::new(self.mailboxes.pin(&self.address).expect("resident"))
+        }
+
+        async fn move_out(&self, token: u64, keep: &Keep) -> MoveOut {
+            let active: Active = Arc::default();
+            active.lock().unwrap().insert("k".into(), 7);
+            let job_keep = Arc::clone(keep);
+            self.mailboxes
+                .submit_if_resident(&self.address, move |s: &mut ActorState| {
+                    Box::pin(s.move_out("b".into(), "k".into(), token, active, job_keep))
+                })
+                .await
+                .unwrap()
+        }
+
+        /// Resident past several idle timeouts, then gone once `slot` is
+        /// removed.
+        async fn kept_until_removed(&self, slot: u64) {
+            tokio::time::sleep(IDLE * 3).await;
+            assert!(
+                self.mailboxes.contains(&self.address),
+                "dropped at its idle timeout while its socket closes"
+            );
+            self.sockets.remove(slot);
+            let started = std::time::Instant::now();
+            while self.mailboxes.contains(&self.address) {
+                assert!(
+                    started.elapsed() < Duration::from_secs(3),
+                    "kept once its slot went"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+    }
+
+    /// A move job that finds a socket still reserved closes the accepted
+    /// ones and ends busy: the actor outlives its idle timeout after the
+    /// attempt let its own pin go, until that slot is removed (its close
+    /// event delivered), and is then dropped at its idle timeout as usual.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_socket_the_move_job_closes_keeps_its_actor_resident_until_its_slot_goes() {
+        let f = fixture().await;
+        let conn = f.sockets.open(f.address.clone()).unwrap();
+        f.sockets.accept(conn.id);
+        let keep = f.keep();
+        let out = f.move_out(7, &keep).await;
+        assert!(matches!(out, MoveOut::Busy), "{out:?}");
+        assert!(!f.sockets.has_open(&f.address), "closed by the job");
+        drop(keep);
+        f.kept_until_removed(conn.id).await;
+    }
+
+    /// A socket opened before the move's mark, still in its open hook (not
+    /// accepted) at the wait's last look, which gave up: it closes later,
+    /// with an ordinary close, after the attempt ended without its job
+    /// closing anything (as a hand-over kept because the node was
+    /// undrained). The actor stays resident until that slot goes.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_pending_socket_that_closes_after_the_attempt_keeps_its_actor_resident() {
+        let f = fixture().await;
+        let pending = f.sockets.open(f.address.clone()).unwrap();
+        let keep = f.keep();
+        // The wait's last look.
+        assert_eq!(
+            f.sockets
+                .close_accepted_keeping(&f.address, 1012, "moving", &keep),
+            (0, 1)
+        );
+        drop(keep);
+        // Its open hook closes it.
+        f.sockets
+            .close(&f.address, pending.id, 4000, "refused".into());
+        f.kept_until_removed(pending.id).await;
+    }
+
+    /// The same with a move whose token expired: its job keeps the actor
+    /// (`Kept`) before it looks at the sockets.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_move_whose_token_expired_leaves_a_late_closing_socket_keeping_its_actor() {
+        let f = fixture().await;
+        let pending = f.sockets.open(f.address.clone()).unwrap();
+        let keep = f.keep();
+        assert_eq!(
+            f.sockets
+                .close_accepted_keeping(&f.address, 1012, "moving", &keep),
+            (0, 1)
+        );
+        let out = f.move_out(8, &keep).await;
+        assert!(matches!(out, MoveOut::Kept), "{out:?}");
+        drop(keep);
+        f.sockets
+            .close(&f.address, pending.id, 4000, "refused".into());
+        f.kept_until_removed(pending.id).await;
     }
 }

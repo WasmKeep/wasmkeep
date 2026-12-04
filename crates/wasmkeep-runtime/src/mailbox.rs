@@ -822,7 +822,8 @@ struct Activity {
     pins: std::sync::atomic::AtomicUsize,
     /// A [`Mailboxes::hibernate`] asked and not yet acted on: kept while
     /// the actor is pinned (an eviction sharing `evict` does not swallow
-    /// it), asked again when the last pin goes, cleared by the drop.
+    /// it), asked again when the last pin goes, cleared once the state is
+    /// dropped (a drop step an event cancels keeps it).
     hibernate: std::sync::atomic::AtomicBool,
 }
 
@@ -1064,10 +1065,6 @@ async fn run_actor<S: Send + 'static>(
                 continue 'events;
             }
             Err(evicted) => 'drop: {
-                // Whatever asked for it, the drop is under way.
-                own.activity
-                    .hibernate
-                    .store(false, std::sync::atomic::Ordering::SeqCst);
                 // The step before the drop (ADR 0034, section 6), with the
                 // actor still registered: an event that arrives during it
                 // wins, and runs on this same state.
@@ -1118,7 +1115,12 @@ async fn run_actor<S: Send + 'static>(
                         break 'drop job;
                     }
                     // Contained like a panicking event: the state goes.
-                    Stepped::Done(Err(())) => state = None,
+                    Stepped::Done(Err(())) => {
+                        own.activity
+                            .hibernate
+                            .store(false, std::sync::atomic::Ordering::SeqCst);
+                        state = None;
+                    }
                     Stepped::Done(Ok(StepOutcome::Keep)) if !*inner.closed.borrow() => {
                         // Stays resident: no longer on its way out, so an
                         // admission evicts another actor instead.
@@ -1144,6 +1146,11 @@ async fn run_actor<S: Send + 'static>(
                 // the drop is contained, so the actor still leaves the
                 // registry (or serves what was queued) as below.
                 let leaving = (rx.is_empty() && state.is_some()).then(|| {
+                    // A hibernation asked is done once the state goes (not
+                    // when its step starts: a cancelled step keeps it).
+                    own.activity
+                        .hibernate
+                        .store(false, std::sync::atomic::Ordering::SeqCst);
                     let was = own
                         .activity
                         .evicting

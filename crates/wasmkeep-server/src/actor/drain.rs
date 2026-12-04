@@ -97,7 +97,7 @@ impl ActorState {
         // client has not answered the close yet: its close event would run
         // after the release and find no lease.
         if self.sockets.reserved_by(&self.address) > 0 {
-            // Each keeps the actor pinned until its slot goes.
+            // The slots keep the actor pinned while one closes.
             self.sockets.close_accepted_keeping(
                 &self.address,
                 1012,
@@ -412,7 +412,7 @@ async fn hand_over_one(inner: Arc<ServiceInner>, cluster: Arc<Cluster>, address:
     // Sockets close first, so their close events run here, each with its
     // upload, before the lease goes. The job checks again. Called off if
     // the node is no longer draining: the actor stays, as the job would
-    // keep it. Every slot closing meanwhile keeps the pin until it goes.
+    // keep it. The actor's slots keep the pin while one closes.
     let keep: Keep = pin;
     let (_, ended) =
         moving::close_sockets_and_wait(&inner, &address, &keep, SOCKETS_CLOSE_WAIT, || {
