@@ -10,11 +10,14 @@ What 0.12.0 changes for an operator, in one list:
 - **Writes held by a peer**, opt-in per class (`writes = "peer-held"`):
   a durable write is acknowledged once a second node, the actor's
   witness, holds it. A deploy of such a class is refused until the
-  upgrade is [finalized at 0.12](#finalize). Every 0.12 node with a
-  cluster listener announces the capability word `witness`;
-  `serve --no-witness` (`[process] witness = false`) withholds it. An
-  actor that waits for a lost witness is released with `wasmkeep actor
-  accept-loss` ([cluster operations](../cluster-operations.md#an-actor-that-waits-for-its-witness)).
+  upgrade is [finalized at 0.12](#finalize), and while the app writes
+  version 1 ownership records: switching it with `wasmkeep app format
+  --enable` stops the app
+  ([enabling the recorded-head format](../what-saved-means.md#enabling-the-recorded-head-format)).
+  Every 0.12 node with a cluster listener announces the capability word
+  `witness`; `serve --no-witness` (`[process] witness = false`)
+  withholds it. An actor that waits for a lost witness is released with
+  `wasmkeep actor accept-loss` ([cluster operations](../cluster-operations.md#an-actor-that-waits-for-its-witness)).
 - **Channels**: a client can reach several actors over one WebSocket
   when the app's front accepts it
   ([concepts](../concepts.md#channels-several-actors-over-one-socket)).
@@ -74,7 +77,10 @@ batched classes continue to use formats 0.11 reads.
 
 Alternatively, stop every node cleanly, install 0.12 on every node, and
 start them again. This creates a service outage and needs the same
-preconditions.
+preconditions. It is also the moment to switch an app still on version 1
+ownership records, for a later `peer-held` class: 40 s after the last
+node stopped, before any starts, run `wasmkeep app format --enable --app
+TENANT/APP --bucket ...` for that app.
 
 ## Finalize
 
@@ -87,9 +93,14 @@ wasmkeep cluster upgrade finalize --bucket s3://wasmkeep-demo --yes
 ```
 
 The floor becomes 0.12. This permits the new gated formats, including
-writes held by a peer. A class opts in explicitly, and needs recorded
-heads enabled and the `witness` capability on every live node; see
+writes held by a peer. A class opts in explicitly, and needs the
+`witness` capability on every live node and the recorded-head format
+enabled; see
 [what saved means](../what-saved-means.md#opt-in-to-writes-held-by-a-peer).
+An app that still writes version 1 ownership records, a new one
+included, needs `wasmkeep app format --enable` before the deploy, which runs
+only with every node of the app stopped: the app is unavailable meanwhile
+([enabling the recorded-head format](../what-saved-means.md#enabling-the-recorded-head-format)).
 Finalizing alone does not change a class's write policy.
 
 ## Going back

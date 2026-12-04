@@ -289,7 +289,8 @@ A deploy of such a class is refused, saying what to do, until:
 - the app's upgrade floor is 0.12: run `wasmkeep cluster upgrade finalize`
   once every node runs 0.12;
 - the app writes ownership records with the recorded head: `wasmkeep app
-  format --enable` (it needs the app's nodes stopped).
+  format --enable` (it needs the app's nodes stopped; see
+  [below](#enabling-the-recorded-head-format)).
 
 Each tenure names its witness when it acquires the actor: the node with
 the highest rendezvous weight for the actor among the live nodes that
@@ -347,3 +348,37 @@ keep the bucket's acknowledgement.
 Use plain writes for state whose loss the application can repair, and
 durable operations for promises it must keep. For throughput changes
 available now, see [Designing for hot actors](designing-for-hot-actors.md).
+
+### Enabling the recorded-head format
+
+Every app writes version 1 ownership records until the switch is made,
+an app first deployed on 0.12 included: nothing enables the format when
+an app is created. The switch is per app, one way, and made only with
+the app stopped
+([the recorded-head ownership format](cluster-upgrades.md#the-recorded-head-ownership-format)).
+`wasmkeep app format --enable` refuses, writing nothing, while a
+registered node of the app does not announce `recorded-head`, while a
+node of the app is live, and within 40 s of the last one stopping.
+
+- **A new app** runs it before its first node starts, before or after
+  its first deploy, then deploys the class:
+
+  ```bash
+  wasmkeep app format --enable --app acme/shop --bucket s3://my-bucket/prefix
+  wasmkeep deploy --app acme/shop --bucket s3://my-bucket/prefix
+  ```
+
+- **An app already served** is unavailable while it switches. Stop every
+  node of the app cleanly, together rather than one at a time, wait 40 s
+  after the last one stopped, run the command, start the nodes, then
+  deploy the class. The app serves nothing from the last stop until
+  its first node serves again.
+- **In a process that serves several apps**, one app cannot be stopped
+  alone: the [node file](reference/node-file.md) is read once, at start.
+  Remove the app from each process's node file and restart the process,
+  which restarts its other apps too; after the switch, add it back and
+  restart again.
+
+Any earlier planned stop of the whole app, such as an upgrade with every
+node stopped, is a moment to make the switch, before the class is
+deployed.

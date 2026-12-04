@@ -431,9 +431,12 @@ release's upgrading page says which apply
   be deployed with `writes = "peer-held"`
   ([what saved means](what-saved-means.md#opt-in-to-writes-held-by-a-peer)).
   Before the finalize, or while a node lacks the `witness` word, the
-  deploy is refused naming the floor or the node. Every node of 0.12 with
-  a cluster listener announces the word; check `cluster status` shows
-  each live node with it before such a deploy.
+  deploy is refused naming the floor or the node, and while the app
+  writes version 1 ownership records it is refused naming `wasmkeep app
+  format --enable`, which needs every node of the app stopped
+  ([enabling the recorded-head format](what-saved-means.md#enabling-the-recorded-head-format)).
+  Every node of 0.12 with a cluster listener announces the word; check
+  `cluster status` shows each live node with it before such a deploy.
 
 ## Draining a node
 
