@@ -15,7 +15,10 @@ side projects and staging.
 What it brings is under [Built](#built) and in the
 [changelog](CHANGELOG.md); how to move to it is on its
 [upgrading page](docs/deploy/upgrading-to-0.11.md). Run `wasmkeep
-cluster upgrade finalize` after the upgrade: `0.12.0` requires it.
+cluster upgrade finalize` after the upgrade: `0.12.0` requires it. The
+next release, `0.12.0`, is built and not yet released ([Next](#next));
+how to move to it is on its
+[upgrading page](docs/deploy/upgrading-to-0.12.md).
 
 1. **Nothing left behind by a restart** (done): an idle actor's history
    compacted even when its node restarted or crashed
@@ -38,35 +41,39 @@ cluster upgrade finalize` after the upgrade: `0.12.0` requires it.
 
 After `0.11.0`, in this order. Every release is closed by a rolling
 upgrade from the one before it, one node at a time under load, and by a
-measurement of its own. The first is planned in detail. The ones after
-it name a direction: each needs its design record accepted first, and
+measurement of its own. The first two are planned in detail. The ones
+after them name a direction: each needs its design record accepted first, and
 they change places if a user's need or a measurement says so.
 
-1. `0.12.0`: **a write held by a second node, and sharding.**
+1. `0.12.0`: **a write held by a second node, sharding, and channels.**
+   Built, not yet released; what it brings is under [Built](#built) and
+   in the [changelog](CHANGELOG.md).
    - A write acknowledged once another node holds it (L), on the
      measurement made for `0.10.0`
      ([ADR 0046](docs/adr/0046-a-write-acknowledged-once-another-node-holds-it.md)):
      an app opts in per class (`writes = "peer-held"` in the project
      file), and `exec-durable` returns once a second node has the write
      on disk: an estimated 32 ms at p99 against the bucket's 731 ms in
-     that measurement. `storage.flush` still means "in the bucket".
-     Classes with batched writes are unchanged, and a class can opt in
-     only after the upgrade to `0.12` is finalized. Built.
+     that measurement, not yet measured as built. `storage.flush` still
+     means "in the bucket". Built.
    - Sharding with controlled resharding on the shared directory (L),
      in Rust and TypeScript, a sharded key-value store first, as an SDK
-     module with no change to the host. An operator or the app starts
-     each split or merge; nothing reshards by itself. A key is served
-     by at most one shard at any time, and the range being moved is
-     unavailable for a bounded time. Its design record comes first.
-   - At most two speed fixes, each with a before and an after on a row
-     of the measured envelope.
-   - If the release has room: one socket for several actors (M/L), with
-     independent backpressure and reconnect behavior for each channel.
-     Its design record is written in this release either way.
-   - A few old paths are removed (the heartbeat formats from before
-     node leases), with `0.11.x` as the last version that carries them.
-     `wasmkeep cluster markers clean` stays. The upgrade to `0.11` is
-     finalized before `0.12` is installed.
+     module with no change to the host
+     ([ADR 0049](docs/adr/0049-sharding-on-the-directory.md)). An
+     operator or the app starts each split or merge; nothing reshards by
+     itself. Built, as a preview: restoring an app with a sharded store
+     is not supported yet.
+   - One socket for several actors (M/L), with independent backpressure
+     and reconnect behavior for each channel
+     ([ADR 0050](docs/adr/0050-channels-several-actors-over-one-websocket.md)).
+     Built.
+   - A few old paths removed (the heartbeat formats from before node
+     leases, and whole-app restore's per-actor marker writer), with
+     `0.11.x` as the last version that carries them. `wasmkeep cluster
+     markers clean` stays. Built.
+   - Still to do before the release: the rolling upgrade from `0.11`,
+     one node at a time under load. The two speed fixes planned for this
+     release are not built.
    - Not in this release: components built for WASI 0.3. The readiness
      check of [ADR 0048](docs/adr/0048-wasi-0-3-beside-0-2.md) did not
      pass (Wasmtime's 0.3 support is still marked experimental); it is
@@ -78,9 +85,8 @@ they change places if a user's need or a measurement says so.
      guest. Connectors are host interfaces on WASI 0.2, with SDK
      functions in Rust and TypeScript first; asynchronous variants come
      later, in a new version of the package
-     ([ADR 0032](docs/adr/0032-external-databases-and-brokers.md)). If
-     the write held by a second node slips to `0.13.0`, the connector
-     moves to `0.14.0`.
+     ([ADR 0032](docs/adr/0032-external-databases-and-brokers.md),
+     accepted, not built).
    - An SDK for standard Go; outbound HTTP and the key-value, queue and
      workflow clients for D and MoonBit
      ([tiers](docs/languages.md)).
@@ -441,6 +447,29 @@ Started alongside M3; what is left of it is under [Now](#now) and
   a PostgreSQL target for `wasmkeep feed`
   ([the feed guide](docs/change-feed.md),
   [upgrading](docs/deploy/upgrading-to-0.11.md)).
+- In `0.12.0` (not yet released), writes held by a peer: a class with
+  `writes = "peer-held"` acknowledges a durable write once a second node,
+  the actor's witness, holds it fsynced, the bucket's upload right
+  behind; one node lost loses no acknowledged write, and `wasmkeep actor
+  accept-loss` gives up what a lost owner and witness held together
+  ([ADR 0046](docs/adr/0046-a-write-acknowledged-once-another-node-holds-it.md),
+  [what saved means](docs/what-saved-means.md#opt-in-to-writes-held-by-a-peer)).
+- In `0.12.0`, sharding with controlled resharding, as a preview: a
+  key-value store on a map of shards, split and merged while it serves,
+  in the Rust and TypeScript SDKs, with
+  [`examples/sharded-kv`](examples/sharded-kv)
+  ([ADR 0049](docs/adr/0049-sharding-on-the-directory.md),
+  [guide](docs/kv-and-queues.md#a-store-on-a-map-preview)).
+- In `0.12.0`, channels: several actors over one WebSocket, each channel
+  decided by the app's front and with its own windows, and a bound on
+  the bytes a node's sockets hold queued
+  ([ADR 0050](docs/adr/0050-channels-several-actors-over-one-websocket.md),
+  [concepts](docs/concepts.md#channels-several-actors-over-one-socket),
+  [socket limits](docs/reference/socket-limits.md#queued-bytes)).
+- In `0.12.0`, the heartbeat formats from before node leases and
+  whole-app restore's per-actor marker writer removed, with `0.11.x` the
+  last version that carries them
+  ([upgrading](docs/deploy/upgrading-to-0.12.md)).
 
 ## Stretch goal: the benchmark showdown
 

@@ -205,8 +205,10 @@ coordinator touched by every request can become the next hot actor.
 The [database pattern](database.md) remains a single writer per named
 database. The [KV pattern](kv-and-queues.md#key-value) already hashes
 keys to shard actors, but all callers must agree on the shard count;
-changing it requires migrating the data. Neither gives automatic
-resharding today.
+changing it requires migrating the data. From 0.12.0, a
+[store on a map](kv-and-queues.md#a-store-on-a-map-preview) (a preview)
+lets an operator or the app split a busy range onto a new shard and merge
+it back while the store serves. Nothing reshards automatically.
 
 More actors can spread over nodes. Existing resident actors do not move
 just because a node joins, and a room with open sockets stays with its
