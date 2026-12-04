@@ -206,6 +206,13 @@ async fn an_eviction_abandoned_for_a_job_still_happens_after_it() {
 
 /// Events race hibernation constantly, against an instant and a slow
 /// step: every event is served, and no two states ever exist at once.
+///
+/// The pauses are about the idle timeout (timers tick by the millisecond),
+/// so events meet steps as they start and end. With several worker
+/// threads most slow steps lose to the next event (nine in ten here), and
+/// a run could see none finish; every 500 events the submitter also waits
+/// for a step to finish, so steps that end and states rebuilt after them
+/// are part of every run.
 async fn race(mode: Mode) {
     let f = fixture(idle(Duration::from_millis(1)), mode);
     let a = addr("a");
@@ -213,7 +220,18 @@ async fn race(mode: Mode) {
     for i in 0..3000_u64 {
         f.mailboxes.submit(&a, increment).await.unwrap();
         served += 1;
-        if i % 5 == 0 {
+        if i % 500 == 499 {
+            let before = f.finished.load(Ordering::SeqCst);
+            let mut waited = Duration::ZERO;
+            while f.finished.load(Ordering::SeqCst) == before {
+                assert!(
+                    waited < Duration::from_secs(10),
+                    "no step finished when idle"
+                );
+                tokio::time::sleep(Duration::from_millis(2)).await;
+                waited += Duration::from_millis(2);
+            }
+        } else if i % 5 == 0 {
             tokio::time::sleep(Duration::from_micros(700 + (i % 7) * 100)).await;
         }
     }
