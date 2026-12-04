@@ -32,6 +32,7 @@ fn actor_wasm() -> &'static [u8] {
 struct Node {
     addr: SocketAddr,
     service: ActorService,
+    app: App,
     _data: tempfile::TempDir,
     _stop: tokio::sync::oneshot::Sender<()>,
 }
@@ -69,19 +70,17 @@ async fn start(channels: ChannelLimits, tweak: impl FnOnce(&mut ActorConfig)) ->
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-    tokio::spawn(wasmkeep_server::serve(
-        listener,
-        App {
-            front: Some(front),
-            actors: Some(service.clone()),
-        },
-        async {
-            let _ = stopped.await;
-        },
-    ));
+    let app = App {
+        front: Some(front),
+        actors: Some(service.clone()),
+    };
+    tokio::spawn(wasmkeep_server::serve(listener, app.clone(), async {
+        let _ = stopped.await;
+    }));
     Node {
         addr,
         service,
+        app,
         _data: data,
         _stop: stop,
     }
@@ -976,15 +975,25 @@ async fn a_gone_socket_does_not_wait_for_its_queued_messages() {
     );
 }
 
-/// A channel socket from `local` (an address of 127.0.0.0/8), its `hello`
-/// read.
-async fn channel_socket_from(node: &Node, local: &str) -> Ws {
-    let socket = tokio::net::TcpSocket::new_v4().unwrap();
-    socket.bind(format!("{local}:0").parse().unwrap()).unwrap();
-    let tcp = socket.connect(node.addr).await.unwrap();
-    let mut req = format!("ws://{}/chan", node.addr)
-        .into_client_request()
-        .unwrap();
+/// The node also served on IPv6 loopback, for a second client address:
+/// macOS configures no loopback address but 127.0.0.1 (binding 127.0.0.2
+/// fails with EADDRNOTAVAIL), while every CI platform has `::1`.
+async fn also_on_ipv6_loopback(node: &Node) -> SocketAddr {
+    let listener = TcpListener::bind("[::1]:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(wasmkeep_server::serve(
+        listener,
+        node.app.clone(),
+        std::future::pending::<()>(),
+    ));
+    addr
+}
+
+/// A channel socket to `to`, its `hello` read: the client address the
+/// node sees is the loopback address of `to`'s family.
+async fn channel_socket_to(to: SocketAddr) -> Ws {
+    let tcp = tokio::net::TcpStream::connect(to).await.unwrap();
+    let mut req = format!("ws://{to}/chan").into_client_request().unwrap();
     req.headers_mut().insert(
         "sec-websocket-protocol",
         "wasmkeep.channels.v1".parse().unwrap(),
@@ -1008,7 +1017,7 @@ async fn one_client_pinning_its_bytes_does_not_stop_another() {
             wasmkeep_server::SocketBudget::with_queued_bytes(50_000, 50_000, LIMIT);
     })
     .await;
-    let mut greedy = channel_socket_from(&node, "127.0.0.1").await;
+    let mut greedy = channel_socket_to(node.addr).await;
     let mut seen = Vec::new();
     let chunk = "x".repeat(20 * 1024);
     for c in 1..=16u32 {
@@ -1029,7 +1038,7 @@ async fn one_client_pinning_its_bytes_does_not_stop_another() {
     let pinned = node.service.gauges().socket_queued_bytes;
     assert!(pinned <= LIMIT / 8 + 16 * 20 * 1024, "{pinned}");
     // Another client's channel flows, big messages included.
-    let mut fair = channel_socket_from(&node, "127.0.0.2").await;
+    let mut fair = channel_socket_to(also_on_ipv6_loopback(&node).await).await;
     ctl(
         &mut fair,
         json!({"t":"sub","c":1,"p":"/sub/fair","w":4194304}),
