@@ -2796,6 +2796,28 @@ async fn history_of(store: &Arc<dyn ObjectStore>, name: &str) -> (Vec<u64>, Vec<
     (snapshots, segments)
 }
 
+/// Polls until `t/<name>`'s delete is recorded: its history is only the
+/// empty database, a snapshot at the reset with the reset's segment. A
+/// delete is answered before that (ADR 0028, section 1: `delete-self`'s
+/// segment, reset and snapshot; after `delete-self-durable`, the snapshot
+/// and the erase), and a copy of the bucket taken in between can list
+/// segments the erase removes before they are read.
+async fn wait_delete_recorded(store: &Arc<dyn ObjectStore>, name: &str) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let (snapshots, segments) = history_of(store, name).await;
+        if snapshots.len() == 1 && segments == snapshots {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the delete of {name} is not recorded: {:?}",
+            actor_keys(store, name).await
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 /// A node of class `t` whose history retention is `retention` (ADR 0012).
 async fn node_retaining(
     id: &str,
