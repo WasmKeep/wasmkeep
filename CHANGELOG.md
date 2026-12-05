@@ -156,6 +156,14 @@ still runs 0.11.x, then move one node at a time.
   frame sizes and jump ranges), RUSTSEC-2026-0635 (a host-side panic after
   a partial write and cancellation) and RUSTSEC-2026-0636 (a segfault when
   a call hook fails during `table.grow`).
+- **TypeScript SDK build tools: minimatch 11.0.10 and tar 7.5.24** in
+  the SDK's lockfile, which fix GHSA-3924-r96c-gp9w (minimatch) and
+  GHSA-ph3c-p786-j4rp (tar: a non-finite PAX size that drops entries on
+  extraction). tar arrives through weval, which jco's StarlingMonkey
+  backend calls only for ahead-of-time compilation; `wasmkeep-ts` never
+  enables it, so tar does not run during an SDK build. The remaining tar
+  advisories are fixed only in tar 8, whose new API weval 0.5.1 cannot
+  use yet.
 - **WebSocket queued bytes are bounded per app and per node.** Each
   socket's queue was capped (4 MiB) but nothing bounded their sum: slow
   readers could make a node hold 4 GiB for one actor, 195 GiB for an app
