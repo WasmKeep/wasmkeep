@@ -1797,6 +1797,172 @@ async fn a_hand_over_called_off_leaves_its_closing_socket_keeping_the_actor() {
     drop((silent, a, b, c));
 }
 
+/// A move whose target stops being a target for a moment, twice, after
+/// the move closed its sockets goes on each time the target is back,
+/// without closing its clients again (ADR 0040, section 14): an edge on c
+/// with 30 clients connected to c that reconnect at once (refused while
+/// the move marks the edge closing, relayed to b after it), and one more
+/// that never answers a close frame, which keeps the move waiting for its
+/// slot (close wait 10 s). An operator's move to b closes the 30; b is
+/// then asked to drain, and undrained once c's move is seen waiting for
+/// it, then again once the move saw it back: both blinks within the
+/// move's window (5 s here). The move ends on b with each of the 30
+/// closed with 1012 once. Before, the move was called off at the first
+/// blink and dropped its closing mark: the 30 reopened their sockets on c,
+/// and the next attempt closed them a second time (with a drain's
+/// hand-over before it, a third: the rejoin under a crowd); recovering
+/// from one blink only, it was called off at the second.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_move_whose_target_blinks_after_its_sockets_closed_closes_each_client_once() {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter("warn,wasmkeep_server::actor=debug,wasmkeep_server::cluster=info")
+        .with_test_writer()
+        .try_init();
+    const CLOSE_WAIT: Duration = Duration::from_secs(10);
+    const CLIENTS: usize = 30;
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let [a, b, c] = three(&store, &dirs, |_, config| {
+        no_rebalance(config);
+        config.websocket_close_wait = CLOSE_WAIT;
+    })
+    .await;
+    let edge = edge_on("c", &[]);
+    let durable = format!("/actor/edge/{edge}/durable");
+    let r = send_reachable(c.addr, "POST", &durable, "").await;
+    assert_eq!(
+        (r.status, r.node.as_deref()),
+        (200, Some("c")),
+        "{}",
+        r.body
+    );
+    let connected = Arc::new(AtomicUsize::new(0));
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let seen: Vec<Arc<Seen>> = (0..CLIENTS).map(|_| Arc::default()).collect();
+    let clients: Vec<_> = seen
+        .iter()
+        .zip(0_u64..)
+        .map(|(s, seed)| {
+            crowd_client_seen(
+                c.addr,
+                edge.clone(),
+                seed,
+                at_once,
+                Arc::clone(&connected),
+                stop_rx.clone(),
+                Arc::clone(s),
+            )
+        })
+        .collect();
+    wait_connected(&connected, CLIENTS, "at first").await;
+    // Never read, so never answers the close: the move waits for its slot.
+    let (silent, _) =
+        tokio_tungstenite::connect_async(format!("ws://{}/actor/edge/{edge}", c.addr))
+            .await
+            .unwrap();
+    let r = send_reachable(c.addr, "POST", &durable, "").await;
+    assert_eq!(r.status, 200, "{}", r.body);
+
+    let started = std::time::Instant::now();
+    request_move_of(&store, "edge", &edge, "b").await;
+    // The move closed the 30; the silent socket keeps it waiting.
+    while !seen.iter().all(|s| s.closes.load(Ordering::SeqCst) >= 1) {
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "the move did not close the clients"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        holder(&store, "edge", &edge).await.as_deref(),
+        Some("c"),
+        "moved before its silent socket closed"
+    );
+    // b is no target for a moment, twice: each time until c's move is
+    // seen waiting for it, then until the move saw it back.
+    let (waits, backs) = c.service.move_target_waits();
+    let mut first = None;
+    for blink in 1..=2 {
+        drain(&store, "b").await;
+        assert!(
+            wait_until(
+                || c.service.move_target_waits().0 >= waits + blink,
+                Duration::from_secs(3),
+            )
+            .await,
+            "blink {blink}: c's move never waited for b: {:?}, from {:?}",
+            c.service.move_target_waits(),
+            (waits, backs)
+        );
+        first.get_or_insert_with(std::time::Instant::now);
+        undrain(&store, "b").await;
+        assert!(
+            wait_until(
+                || c.service.move_target_waits().1 >= backs + blink,
+                Duration::from_secs(3),
+            )
+            .await,
+            "blink {blink}: c's move never saw b back: {:?}, from {:?}",
+            c.service.move_target_waits(),
+            (waits, backs)
+        );
+    }
+    let both = first.map(|f| f.elapsed()).unwrap_or_default();
+    let blinked = c.service.move_target_waits();
+    loop {
+        let reconnected = seen.iter().all(|s| s.opens.load(Ordering::SeqCst) >= 2);
+        let at = holder(&store, "edge", &edge).await;
+        if reconnected
+            && connected.load(Ordering::SeqCst) == CLIENTS
+            && at.as_deref() == Some("b")
+            && b.service.websockets() == CLIENTS
+            && c.service.websockets() == 0
+        {
+            break;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(40),
+            "after {:?}: on {at:?}, {} connected, {} sockets on b, {} on c, closes {:?}",
+            started.elapsed(),
+            connected.load(Ordering::SeqCst),
+            b.service.websockets(),
+            c.service.websockets(),
+            seen.iter()
+                .map(|s| s.closes.load(Ordering::SeqCst))
+                .collect::<Vec<_>>()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    stop_tx.send(true).unwrap();
+    for client in clients {
+        let closes = client.await.unwrap();
+        assert_eq!(closes, 1, "closed {closes} times with 1012");
+    }
+    // Both blinks seen by the move, within its window: it went on twice.
+    assert!(
+        blinked.0 >= waits + 2 && blinked.1 >= backs + 2,
+        "the move's waits for b, and b seen back: {blinked:?}, from {:?}",
+        (waits, backs)
+    );
+    assert!(
+        both < Duration::from_millis(4500),
+        "too slow to judge: both blinks in {both:?}"
+    );
+    drop((silent, a, b, c));
+}
+
+/// Waits up to `limit` until `done`: whether it was.
+async fn wait_until(done: impl Fn() -> bool, limit: Duration) -> bool {
+    let deadline = std::time::Instant::now() + limit;
+    while !done() {
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    true
+}
+
 /// The first edge name whose home over `all` is `home` and over `rest`
 /// is `then`.
 fn edge_homed(all: &[&str], home: &str, rest: &[&str], then: &str) -> String {

@@ -895,6 +895,62 @@ async fn wait_for_closes(
     }
 }
 
+/// A move's wait for its closing sockets ([`wait_for_closes`]) that
+/// outlasts its target blinking (ADR 0040, section 14, amendment of
+/// 2026-12-04). The wait is called off once `go_on` (the move is still
+/// wanted) or `target_ok` (the target can take actors) is false. Called
+/// off with only the target missing, once `closed_any` says sockets were
+/// closed, the move keeps waiting, marked closing, within one window of
+/// `window` from that first call-off: every 20 ms, until the target is
+/// back, then closes again what was accepted since and waits on as
+/// before. Each later blink within the window does the same, each wait
+/// for the target lasting at least one 20 ms poll, so a target that flaps
+/// cannot spin it. It ends called off if the target is not back by the
+/// window's end, and, from the first call-off on, as soon as `worth` (the
+/// move is still wanted and can still happen) is false, in a wait for the
+/// target or for the sockets, or when those end. `waiting` and `back` are
+/// told each time it starts waiting for the target and each time the
+/// target is back.
+#[allow(clippy::too_many_arguments)]
+async fn wait_for_closes_through_blinks(
+    limit: Duration,
+    window: Duration,
+    mut tick: impl FnMut() -> usize,
+    go_on: impl Fn() -> bool,
+    target_ok: impl Fn() -> bool,
+    worth: impl Fn() -> bool,
+    closed_any: impl Fn() -> bool,
+    mut waiting: impl FnMut(),
+    mut back: impl FnMut(),
+) -> Closes {
+    let mut until: Option<tokio::time::Instant> = None;
+    loop {
+        let recovering = until.is_some();
+        let ended = wait_for_closes(limit, &mut tick, || {
+            go_on() && target_ok() && (!recovering || worth())
+        })
+        .await;
+        if recovering && !worth() {
+            return Closes::CalledOff;
+        }
+        if ended != Closes::CalledOff || !closed_any() || !worth() {
+            return ended;
+        }
+        let until = *until.get_or_insert_with(|| tokio::time::Instant::now() + window);
+        waiting();
+        loop {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            if !worth() || tokio::time::Instant::now() >= until {
+                return Closes::CalledOff;
+            }
+            if target_ok() {
+                break;
+            }
+        }
+        back();
+    }
+}
+
 /// The owner's side of a move. Whether the request is finished (done, or
 /// another node won); `false` keeps it for a later pass.
 pub(super) async fn move_resident(
@@ -928,17 +984,64 @@ pub(super) async fn move_resident(
         }
     };
     let rebalance = key.starts_with("rebalance/");
-    let wanted = || {
-        !cluster.draining()
-            && cluster.can_take(target)
-            && (rebalance || cluster.moves().iter().any(|m| m.key() == key))
+    let still_moving =
+        || !cluster.draining() && (rebalance || cluster.moves().iter().any(|m| m.key() == key));
+    // While it waits for its target: still wanted, and still possible (the
+    // actor held here under a valid node lease, the node not stopping, the
+    // app not deleted).
+    let worth = || {
+        still_moving()
+            && cluster.holds_here(address)
+            && !inner.shutting_down.load(Ordering::Acquire)
+            && !inner.tombstone_seen.load(Ordering::Acquire)
     };
     // The actor's slots keep the pin while one is closing or pending, so a
     // close event runs on this state, under the hold, however the attempt
     // ends (ADR 0040, section 14).
     let keep: Keep = pin;
-    let (closed, ended) =
-        close_sockets_and_wait(inner, address, &keep, SOCKETS_CLOSE_WAIT, wanted).await;
+    // A target that can take no actors for a moment (a late heartbeat, a
+    // suspicion, a drain asked and withdrawn) once sockets were closed does
+    // not call the move off: dropping the mark would let the clients just
+    // closed reopen their sockets here, and the next attempt would close
+    // them again (a third time after a drain's hand-over). The move keeps
+    // its mark and its pin within one window from the first such call-off:
+    // the heartbeat horizon (by when a suspicion ends and a dead node has
+    // left the view), or the stall bound if longer.
+    let window = Duration::from_millis(cluster.heartbeat_horizon()).max(SOCKETS_CLOSE_WAIT);
+    // Counted by the closing tick, read by the others: an atomic, as the
+    // future must be `Send`.
+    let closed = AtomicU64::new(0);
+    let count = || closed.load(Ordering::Relaxed);
+    let ended = wait_for_closes_through_blinks(
+        inner.close_wait.saturating_add(SOCKETS_CLOSE_WAIT),
+        window,
+        || {
+            let (now, reserved) = inner.sockets.close_accepted_keeping(
+                address,
+                1012,
+                "actor moving; reconnect",
+                &keep,
+            );
+            closed.fetch_add(u64::try_from(now).unwrap_or(u64::MAX), Ordering::Relaxed);
+            reserved
+        },
+        still_moving,
+        || cluster.can_take(target),
+        worth,
+        || count() > 0,
+        || {
+            #[cfg(feature = "test-hooks")]
+            inner.rebalance.note_target_wait();
+            tracing::debug!(app = %crate::logging::app(address), actor = %crate::logging::actor(address), %target, closed = count(), "move: its target can take no actors for now; waiting for it");
+        },
+        || {
+            #[cfg(feature = "test-hooks")]
+            inner.rebalance.note_target_back();
+            tracing::debug!(app = %crate::logging::app(address), actor = %crate::logging::actor(address), %target, closed = count(), "move: its target is back; the move goes on");
+        },
+    )
+    .await;
+    let closed = count();
     if ended == Closes::CalledOff {
         tracing::debug!(app = %crate::logging::app(address), actor = %crate::logging::actor(address), %target, closed, "move: called off while its sockets closed");
         return (MoveEnd::Busy, closed);
@@ -1080,6 +1183,148 @@ mod close_wait_tests {
             start.elapsed() < Duration::from_millis(1100),
             "{:?}",
             start.elapsed()
+        );
+    }
+
+    /// Whether `t` falls in one of `blinks` (from, to): the target can take
+    /// no actors then.
+    fn target_at(start: tokio::time::Instant, blinks: &[(u64, u64)]) -> impl Fn() -> bool + '_ {
+        move || {
+            let t = start.elapsed();
+            !blinks.iter().any(|(from, to)| {
+                t >= Duration::from_millis(*from) && t < Duration::from_millis(*to)
+            })
+        }
+    }
+
+    /// One socket left closing until 4 s, a 3 s window.
+    const WINDOW: Duration = Duration::from_secs(3);
+
+    /// The composed wait with `blinks`, `worth` and sockets closed, one
+    /// socket reserved until 4 s: how it ended, and how many times it
+    /// waited for the target and saw it back.
+    async fn through_blinks(
+        blinks: &[(u64, u64)],
+        worth: impl Fn() -> bool,
+        closed_any: bool,
+    ) -> (Closes, u32, u32) {
+        let start = tokio::time::Instant::now();
+        let (mut waits, mut backs) = (0, 0);
+        let ended = wait_for_closes_through_blinks(
+            LIMIT,
+            WINDOW,
+            falling(start, 1, vec![Duration::from_secs(4)]),
+            || true,
+            target_at(start, blinks),
+            worth,
+            || closed_any,
+            || waits += 1,
+            || backs += 1,
+        )
+        .await;
+        (ended, waits, backs)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_target_that_blinks_twice_within_the_window_lets_the_move_go_on() {
+        let start = tokio::time::Instant::now();
+        let ended = through_blinks(&[(500, 1000), (2000, 2500)], || true, true).await;
+        assert_eq!(ended, (Closes::Done, 2, 2));
+        assert!(
+            start.elapsed() >= Duration::from_secs(4)
+                && start.elapsed() < Duration::from_millis(4100),
+            "{:?}",
+            start.elapsed()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_window_counts_from_the_first_call_off_not_from_each_blink() {
+        // Back at 1 s, out again at 3 s: the window (0.5 s to 3.5 s) ends
+        // before it is back at 3.8 s, though each blink is shorter.
+        let start = tokio::time::Instant::now();
+        let ended = through_blinks(&[(500, 1000), (3000, 3800)], || true, true).await;
+        assert_eq!(ended, (Closes::CalledOff, 2, 1));
+        let took = start.elapsed();
+        assert!(
+            took >= Duration::from_millis(3500) && took < Duration::from_millis(3600),
+            "{took:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_move_no_longer_worth_it_or_with_nothing_closed_is_called_off_at_once() {
+        let start = tokio::time::Instant::now();
+        let worth = || start.elapsed() < Duration::from_secs(1);
+        let ended = through_blinks(&[(500, 4000)], worth, true).await;
+        assert_eq!(ended, (Closes::CalledOff, 1, 0));
+        assert!(
+            start.elapsed() < Duration::from_millis(1100),
+            "{:?}",
+            start.elapsed()
+        );
+        let start = tokio::time::Instant::now();
+        let ended = through_blinks(&[(500, 1000)], || true, false).await;
+        assert_eq!(ended, (Closes::CalledOff, 0, 0));
+        assert!(
+            start.elapsed() < Duration::from_millis(600),
+            "{:?}",
+            start.elapsed()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_move_no_longer_worth_it_after_the_target_came_back_is_called_off_at_once() {
+        // Back at 1 s, no longer worth it at 1.5 s, its last socket closed
+        // at 4 s: called off at 1.5 s, not done at 4 s.
+        let start = tokio::time::Instant::now();
+        let worth = || start.elapsed() < Duration::from_millis(1500);
+        let ended = through_blinks(&[(500, 1000)], worth, true).await;
+        assert_eq!(ended, (Closes::CalledOff, 1, 1));
+        let took = start.elapsed();
+        assert!(
+            took >= Duration::from_millis(1500) && took < Duration::from_millis(1600),
+            "{took:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_flapping_target_cannot_spin_the_wait() {
+        // Unavailable and available at every other look, a socket never
+        // closed: each wait for the target takes a poll, so the window's
+        // end comes, after a bounded number of them.
+        let start = tokio::time::Instant::now();
+        let looks = AtomicU64::new(0);
+        let waits = AtomicU64::new(0);
+        let ended = wait_for_closes_through_blinks(
+            LIMIT,
+            WINDOW,
+            || 1,
+            || true,
+            || looks.fetch_add(1, Ordering::Relaxed) % 2 == 1,
+            || true,
+            || true,
+            || {
+                let n = waits.fetch_add(1, Ordering::Relaxed);
+                assert!(
+                    n < 1_000,
+                    "{n} waits for the target in {:?}",
+                    start.elapsed()
+                );
+            },
+            || {},
+        )
+        .await;
+        assert_eq!(ended, Closes::CalledOff);
+        let took = start.elapsed();
+        assert!(
+            took >= WINDOW && took < WINDOW + Duration::from_millis(100),
+            "{took:?}"
+        );
+        let waits = waits.load(Ordering::Relaxed);
+        assert!(
+            waits <= u64::try_from(WINDOW.as_millis() / 20).unwrap() + 1,
+            "{waits} waits for the target in {took:?}"
         );
     }
 }

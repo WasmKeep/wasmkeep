@@ -1308,7 +1308,25 @@ close event would find no lease, or the move's target holding the
 actor. The wait is called off, the
 attempt ending as a busy one, once the move is no longer wanted (the node
 drains, the target can no longer take actors, an operator's request is
-withdrawn) or, for a hand-over, once the node no longer drains. A drain
+withdrawn) or, for a hand-over, once the node no longer drains. There is
+one exception, for a move that has closed at least one socket and whose
+target alone can no longer take actors (amendment of 2026-12-04): a
+late heartbeat, a suspicion, or a drain asked and withdrawn makes a
+target no target for a moment, and calling the move off there would let
+the clients just closed reopen their sockets on this node, the next
+attempt closing them again, a third time after a drain's hand-over.
+Such a move keeps its mark and its pin within one window, the heartbeat
+horizon or 5 s if longer, counted from that first call-off: each time
+the target can take actors again within it, the move closes the sockets
+accepted since and waits for the rest as before, however many times the
+target blinks (each wait for the target lasts at least one 20 ms poll,
+so a target that flaps does not spin it). It is called off if the
+target is not back when the window ends; and from the first call-off
+on, within a poll, if the node drains, an operator's request is
+withdrawn, this node no longer holds the actor under a valid node lease,
+the node stops, or the app's tombstone is seen, whether it is waiting
+for the target or for the sockets, and also if one of these holds when
+the sockets are all closed or their wait stalls. A drain
 hands each actor over in a task of its own, 16 at a time, so one whose
 sockets take long to close holds up neither the others nor the drain's
 pass; the node is not `drained` while one is under way. A move
@@ -1431,11 +1449,24 @@ at 5 s and closed them twice; without the pin, the actor is dropped at
 its idle timeout and that close event is lost); a hand-over called off
 while the silent socket still closes, the node drained again before the
 close wait ends, keeps the actor held past its idle timeout and its
-close event runs on the old node; a move job that finds a socket
+close event runs on the old node; an operator's move of an edge with 30
+clients that reconnect at once and one silent client, whose target is
+asked to drain twice while the move waits for the silent socket, each
+time undrained once the moving node is seen waiting for it, ends on the
+target with each of the 30 closed exactly once (before the move waited
+for its target, it was called off at the first blink and the next
+attempt closed them a second time; waiting through one blink only, at
+the second); a move job that finds a socket
 reserved closes it handing it the pin, which keeps the actor resident
 until the slot goes; unit tests check that
 closes that keep finishing extend the wait past one bound, a last socket
-that never closes ends it, and a call-off ends it at once, and the
+that never closes ends it, and a call-off ends it at once, that a
+move's target blinking twice within the window lets it go on, that the
+window counts from the first call-off (a second blink running past it
+calls the move off), that a move no longer worth waiting for, or one
+that closed nothing, is called off at once, also after its target came
+back and before its last socket closed, and that a target flapping at
+every look takes a poll per wait, and the
 runtime's tests that a pinned actor outlives its idle timeout, is never
 evicted, and that a waiter for a slot evicts another actor, of its own
 app or of another app in the shared pool, or is woken when the last pin

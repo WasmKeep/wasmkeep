@@ -70,6 +70,12 @@ pub(super) struct State {
     /// The passes that found a spread actor held here (test hooks).
     #[cfg(feature = "test-hooks")]
     passes_holding: AtomicU64,
+    /// Moves that started waiting for their target, and that saw it back,
+    /// after closing sockets (test hooks).
+    #[cfg(feature = "test-hooks")]
+    target_waits: AtomicU64,
+    #[cfg(feature = "test-hooks")]
+    targets_back: AtomicU64,
     /// The held spread actors away from their home as of the last pass;
     /// `u64::MAX` before the first.
     misplaced: AtomicU64,
@@ -93,6 +99,10 @@ impl Default for State {
             taking: Marks::default(),
             #[cfg(feature = "test-hooks")]
             passes_holding: AtomicU64::new(0),
+            #[cfg(feature = "test-hooks")]
+            target_waits: AtomicU64::new(0),
+            #[cfg(feature = "test-hooks")]
+            targets_back: AtomicU64::new(0),
             misplaced: AtomicU64::new(u64::MAX),
             pass: Mutex::new(Pass {
                 in_flight: HashSet::new(),
@@ -222,6 +232,27 @@ impl State {
     #[cfg(feature = "test-hooks")]
     pub(super) fn passes_holding(&self) -> u64 {
         self.passes_holding.load(Ordering::Relaxed)
+    }
+
+    /// A move started waiting for its target after closing sockets.
+    #[cfg(feature = "test-hooks")]
+    pub(super) fn note_target_wait(&self) {
+        self.target_waits.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// A move waiting for its target saw it back.
+    #[cfg(feature = "test-hooks")]
+    pub(super) fn note_target_back(&self) {
+        self.targets_back.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// The moves' waits for their target so far, and how many saw it back.
+    #[cfg(feature = "test-hooks")]
+    pub(super) fn target_waits(&self) -> (u64, u64) {
+        (
+            self.target_waits.load(Ordering::Relaxed),
+            self.targets_back.load(Ordering::Relaxed),
+        )
     }
 
     /// Whether `target` is backed off after a failed move or cold take.
