@@ -1,6 +1,6 @@
 # 0049. Sharding with controlled resharding on the shared directory
 
-- Status: proposed (2026-12-02); built as a preview in `0.12` (the Rust
+- Status: accepted (2026-12-05; proposed 2026-12-02); built as a preview in `0.12` (the Rust
   and TypeScript SDKs and `examples/sharded-kv`, without the restore-time
   `check` and `repair` of section 9). Statements marked
   *(inferred)* were not read in the code; figures marked *(derived)*
