@@ -351,6 +351,8 @@ impl ActorService {
         if self.inner.cluster.as_ref().is_some_and(|c| c.draining()) {
             return crate::cluster::unavailable("this node is draining; it takes no actor\n");
         }
+        #[cfg(feature = "test-hooks")]
+        self.inner.rebalance.take_gate().await;
         match self.take_here(address).await {
             Taken::Held => text_response(StatusCode::OK, "held\n"),
             Taken::HeldBy(holder) => {

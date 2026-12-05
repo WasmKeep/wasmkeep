@@ -76,6 +76,15 @@ pub(super) struct State {
     target_waits: AtomicU64,
     #[cfg(feature = "test-hooks")]
     targets_back: AtomicU64,
+    /// Take calls received here wait while this holds `true`; how many
+    /// reached that wait, and how many upgrades awaited a cold take another
+    /// upgrade started (test hooks).
+    #[cfg(feature = "test-hooks")]
+    takes_held: tokio::sync::watch::Sender<bool>,
+    #[cfg(feature = "test-hooks")]
+    takes_waiting: AtomicU64,
+    #[cfg(feature = "test-hooks")]
+    cold_joins: AtomicU64,
     /// The held spread actors away from their home as of the last pass;
     /// `u64::MAX` before the first.
     misplaced: AtomicU64,
@@ -103,6 +112,12 @@ impl Default for State {
             target_waits: AtomicU64::new(0),
             #[cfg(feature = "test-hooks")]
             targets_back: AtomicU64::new(0),
+            #[cfg(feature = "test-hooks")]
+            takes_held: tokio::sync::watch::channel(false).0,
+            #[cfg(feature = "test-hooks")]
+            takes_waiting: AtomicU64::new(0),
+            #[cfg(feature = "test-hooks")]
+            cold_joins: AtomicU64::new(0),
             misplaced: AtomicU64::new(u64::MAX),
             pass: Mutex::new(Pass {
                 in_flight: HashSet::new(),
@@ -255,6 +270,36 @@ impl State {
         )
     }
 
+    /// Take calls received from now on wait while `held` (released at
+    /// once when it turns `false`).
+    #[cfg(feature = "test-hooks")]
+    pub(super) fn hold_takes(&self, held: bool) {
+        self.takes_held.send_replace(held);
+    }
+
+    /// A take call received here: waits while takes are held.
+    #[cfg(feature = "test-hooks")]
+    pub(super) async fn take_gate(&self) {
+        let mut held = self.takes_held.subscribe();
+        if *held.borrow_and_update() {
+            self.takes_waiting.fetch_add(1, Ordering::Relaxed);
+            let _ = held.wait_for(|h| !*h).await;
+        }
+    }
+
+    /// The take calls that waited while takes were held, so far.
+    #[cfg(feature = "test-hooks")]
+    pub(super) fn takes_waiting(&self) -> u64 {
+        self.takes_waiting.load(Ordering::Relaxed)
+    }
+
+    /// The upgrades that started waiting for a cold take another one
+    /// started, so far.
+    #[cfg(feature = "test-hooks")]
+    pub(super) fn cold_joins(&self) -> u64 {
+        self.cold_joins.load(Ordering::Relaxed)
+    }
+
     /// Whether `target` is backed off after a failed move or cold take.
     pub(super) fn target_backed_off(&self, target: &str) -> bool {
         lock(&self.targets).get(target).is_some_and(Backoff::active)
@@ -271,6 +316,20 @@ impl State {
     /// `target` took an actor: its failures are forgotten.
     pub(super) fn target_took(&self, target: &str) {
         lock(&self.targets).remove(target);
+    }
+
+    /// The answer of the cold take of `address` under way on this node,
+    /// once it comes; `None` when none is under way (or its upgrade went
+    /// away before it was answered). It never starts one.
+    pub(super) async fn cold_under_way(&self, address: &ActorAddress) -> Option<Option<String>> {
+        let cell = lock(&self.cold).get(address).cloned()?;
+        #[cfg(feature = "test-hooks")]
+        self.cold_joins.fetch_add(1, Ordering::Relaxed);
+        // An initializer that fails leaves the cell to the next upgrade.
+        cell.get_or_try_init(|| async { Err::<Option<String>, ()>(()) })
+            .await
+            .ok()
+            .cloned()
     }
 
     /// Runs `take` for `address` unless a cold take of it is under way, in

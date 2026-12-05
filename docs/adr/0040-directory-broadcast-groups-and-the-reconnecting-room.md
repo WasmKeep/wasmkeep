@@ -1368,7 +1368,11 @@ owner. A take refused, failed or not answered within its 10 s wakes the
 actor where the socket landed, as before: **a wake-up is never refused**.
 A relayed upgrade is never asked again. One take runs per actor at a
 time: the sockets reconnecting to one cold edge at once wait for its
-answer. A home without room (ADR 0041, section 4), or backed off after a
+answer, including one that would not ask the home itself (amendment of
+2026-12-05): a home left out for a moment (a suspicion, a late
+heartbeat) or a read that failed must not let a later socket wake the
+edge on this node while the first one's take is under way, in a move's
+gap the move would end `taken_elsewhere`. A home without room (ADR 0041, section 4), or backed off after a
 failed take, is not asked; a take that fails suspects and backs it off. ADR 0041's reasons against a take
 at wake-up do not hold here: an edge exists before any socket reaches it
 (the room's `init` creates it before the directory names it), and a
@@ -1591,7 +1595,12 @@ nodes, the rejoined node on a slow bucket, ends with every edge home, no move
 or cold take failed, none ended `taken_elsewhere`, and each
 client closed at most twice (without the read of the record, moves ended
 `taken_elsewhere` and edges went back and forth between the other two
-nodes). `cluster status` shows the pause.
+nodes); an operator's move home whose target holds its take calls, with a
+first socket through a third node asking the home and a second arriving
+once that node suspects the home, ends on the target, the third node
+writing no ownership record (before the amendment of 2026-12-05, the
+second socket woke the edge there and the move ended `taken_elsewhere`).
+`cluster status` shows the pause.
 
 ## Consequences
 

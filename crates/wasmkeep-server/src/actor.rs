@@ -903,6 +903,35 @@ impl ActorService {
         self.inner.rebalance.passes_holding()
     }
 
+    /// Tests: take calls this node receives from now on wait while `held`
+    /// (ADR 0017), as a slow take would; `false` lets them all go on.
+    #[cfg(feature = "test-hooks")]
+    pub fn hold_takes_for_tests(&self, held: bool) {
+        self.inner.rebalance.hold_takes(held);
+    }
+
+    /// Tests: how many take calls waited here while takes were held.
+    #[cfg(feature = "test-hooks")]
+    pub fn takes_held_for_tests(&self) -> u64 {
+        self.inner.rebalance.takes_waiting()
+    }
+
+    /// Tests: how many WebSocket upgrades here awaited the answer of a cold
+    /// take another upgrade started (ADR 0040, section 14).
+    #[cfg(feature = "test-hooks")]
+    pub fn cold_joins_for_tests(&self) -> u64 {
+        self.inner.rebalance.cold_joins()
+    }
+
+    /// Tests: this node suspects node `node`, as after an event it did not
+    /// take: no actor is placed or taken there for a heartbeat horizon.
+    #[cfg(feature = "test-hooks")]
+    pub fn suspect_for_tests(&self, node: &str) {
+        if let Some(cluster) = &self.inner.cluster {
+            cluster.suspect(node);
+        }
+    }
+
     /// Tests: how many times a move of this node started waiting for its
     /// target after closing sockets (ADR 0040, section 14), and how many
     /// times such a wait saw the target back.
