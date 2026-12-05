@@ -288,13 +288,31 @@ async fn cut_off_owner(
 /// the one that waited for the restore: its answer is the restore's, not
 /// that of a later request that found the work redone.
 async fn answer_behind_the_restore(b: &Node, path: &str, flaky_b: &Flaky) -> (Reply, Duration) {
+    answer_behind_the_restore_at(b.addr, path, &flaky_b.history_gets).await
+}
+
+/// [`answer_behind_the_restore`] from the node at `addr`, whose reads of
+/// the history `history_gets` counts. A request that gets no reply at all
+/// while nothing has read the history is not the restore's (one
+/// forwarded to the old owner as it is cut off can be closed with nothing
+/// sent: [`no_reply_before_the_restore_is_asked_again`]), and is asked
+/// again; no reply to the request during which the history was read
+/// fails.
+async fn answer_behind_the_restore_at(
+    addr: SocketAddr,
+    path: &str,
+    history_gets: &std::sync::atomic::AtomicU32,
+) -> (Reply, Duration) {
     let started = std::time::Instant::now();
     loop {
         let sent = std::time::Instant::now();
-        let r = tokio::time::timeout(Duration::from_secs(40), send(b.addr, "GET", path, ""))
+        let r = tokio::time::timeout(Duration::from_secs(40), try_send(addr, "GET", path, ""))
             .await
             .expect("a request behind a restore is answered");
-        if flaky_b.history_gets.load(Ordering::SeqCst) > 0 {
+        if history_gets.load(Ordering::SeqCst) > 0 {
+            let r = r.unwrap_or_else(|e| {
+                panic!("{addr}, GET {path}: the request behind the restore got no reply: {e}")
+            });
             return (r, sent.elapsed());
         }
         assert!(
@@ -303,6 +321,89 @@ async fn answer_behind_the_restore(b: &Node, path: &str, flaky_b: &Flaky) -> (Re
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+}
+
+/// What [`stand_in`] does with one connection, once it has read the
+/// request.
+#[derive(Clone, Copy)]
+enum Stand {
+    /// Closes it without a reply.
+    Close,
+    /// Counts a read of the history, then closes it without a reply.
+    ReadAndClose,
+    /// Counts a read of the history, then answers 503 with `Retry-After`,
+    /// as a restore that ran out of time does.
+    ReadAndAnswer,
+}
+
+/// A stand-in for b at the address returned, which handles its
+/// connections one after another as `script` says, counting its reads
+/// of the history in `history_gets`.
+async fn stand_in(
+    script: Vec<Stand>,
+    history_gets: Arc<std::sync::atomic::AtomicU32>,
+) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        for step in script {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut head = Vec::new();
+            let mut buf = [0u8; 1024];
+            while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = stream.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                head.extend_from_slice(&buf[..n]);
+            }
+            if !matches!(step, Stand::Close) {
+                history_gets.fetch_add(1, Ordering::SeqCst);
+            }
+            if matches!(step, Stand::ReadAndAnswer) {
+                stream
+                    .write_all(
+                        b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 1\r\n\
+                          Content-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await
+                    .unwrap();
+            }
+        }
+    });
+    addr
+}
+
+/// A request that gets no reply at all before b reads the history says
+/// nothing about the restore: one forwarded to the old owner as it is cut
+/// off, whose answer the hop cuts once that owner is no longer trusted
+/// (over TLS), is closed with nothing sent. The answer behind the restore
+/// is still the next request's, asked again. Taken for the restore's,
+/// such a request failed the restore tests now and then.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_reply_before_the_restore_is_asked_again() {
+    let history_gets = Arc::default();
+    let addr = stand_in(
+        vec![Stand::Close, Stand::ReadAndAnswer],
+        Arc::clone(&history_gets),
+    )
+    .await;
+    let (r, _) = answer_behind_the_restore_at(addr, "/actor/t/x/durable", &history_gets).await;
+    assert_eq!((r.status, r.retry_after.as_deref()), (503, Some("1")));
+}
+
+/// No reply to the request during which b read the history is no answer
+/// from the restore, which must answer: never asked again.
+#[tokio::test(flavor = "multi_thread")]
+#[should_panic(expected = "the request behind the restore got no reply")]
+async fn no_reply_from_the_restore_is_not_asked_again() {
+    let history_gets = Arc::default();
+    let addr = stand_in(
+        vec![Stand::ReadAndClose, Stand::ReadAndAnswer],
+        Arc::clone(&history_gets),
+    )
+    .await;
+    answer_behind_the_restore_at(addr, "/actor/t/x/durable", &history_gets).await;
 }
 
 /// Files a restore leaves while it builds a database (`<db>.restore`),

@@ -102,10 +102,12 @@ async fn forwarding_stays_up_on_a_slow_bucket_while_a_dead_peer_expires() {
     );
 
     // c dies: cut off from the bucket (it can neither renew nor release
-    // its heartbeat), then gone. Its last write came before this.
+    // its heartbeat), then gone. Its last write came before this. Its
+    // shutdown (until its port refuses connections) runs alongside: how
+    // long that takes on a loaded machine is not a's trust in it.
     down_c.store(true, Ordering::SeqCst);
     let died = std::time::Instant::now();
-    stop_listening(c).await;
+    let stopping = tokio::spawn(stop_listening(c));
     while a.service.reaches_node("c") {
         assert!(
             died.elapsed() < Duration::from_secs(5),
@@ -120,6 +122,7 @@ async fn forwarding_stays_up_on_a_slow_bucket_while_a_dead_peer_expires() {
         lapsed < Duration::from_millis(900),
         "a trusted c for {lapsed:?} after it died"
     );
+    stopping.await.unwrap();
     // And b stayed reachable through it all.
     let (missed, taken) = unreached(&a.service, "b", Duration::from_millis(500)).await;
     assert_eq!(missed, 0, "b unreached in {missed} of {taken} samples");
