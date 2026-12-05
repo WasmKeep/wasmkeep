@@ -130,7 +130,10 @@ still runs 0.11.x, then move one node at a time.
   ended (after the restore), and a rebalance pass in between, on a target
   that had not listed the move request yet, moved the actor straight
   home. The actor is now busy for the rebalance while a take of it is
-  under way, until the take is recorded
+  under way, and the take job itself records the take before it ends, so
+  a take call cancelled while its job runs on (its caller gone) still
+  arms the stay, as does a take refused after acquiring the actor (its
+  alarm unreadable), which the node keeps
   ([ADR 0040](docs/adr/0040-directory-broadcast-groups-and-the-reconnecting-room.md), section 14, rule 7).
 - A server stopping while sockets closed could hang: an actor started during shutdown deadlocked on the actor registry. A new actor's task is now spawned after the registry lock is released.
 - Every clean stop of a node with a witness store waited the full 10 s grace and logged "witness drain timed out" once the store held any bytes whose `landed` had never arrived (best effort: after a kill, for example), even for apps with no `peer-held` class; the stop of an app's runtime could wait on them without end. A stop now waits only for tenures an owner is still landing (a call on them within the last 3 s); the others stay on disk (a takeover that needs them still seals them there), and the stop logs them.

@@ -724,31 +724,108 @@ async fn an_operators_move_off_home_is_undone_after_the_stay() {
     drop((a, b, c));
 }
 
-/// A node's view of the bucket that, once `armed`, stalls the first read
-/// of `name`'s history after its ownership record names `node` (the
-/// restore of a take that has acquired the actor, so the actor is held
-/// there while the take job has not ended), and never lists a request to
-/// move `name`.
-struct StallRestore {
+/// A node's view of the bucket that, once `armed`, holds the first read of
+/// `name`'s history after its ownership record names `node` until the test
+/// opens `gate`: the restore of a take that has acquired the actor, so the
+/// actor is held there while the take job has not ended. With
+/// `hide_requests`, it never lists a request to move `name`: the node's
+/// cache of the move requests lagging the owner's, as when the owner acts
+/// on a request before this node's next listing.
+struct GatedRestore {
     inner: Arc<dyn ObjectStore>,
     node: &'static str,
     name: String,
-    stall: Duration,
+    hide_requests: bool,
     armed: AtomicBool,
     acquired: AtomicBool,
-    stalled: AtomicUsize,
+    reads: AtomicUsize,
+    /// Set once the held read is waiting at the gate.
+    entered: Arc<AtomicBool>,
+    gate: Arc<tokio::sync::Semaphore>,
 }
 
-impl StallRestore {
-    fn history(&self, location: &str) -> bool {
-        location.contains("/actors/") && location.contains(&format!("/{}/", self.name))
+impl GatedRestore {
+    fn over(
+        inner: &Arc<dyn ObjectStore>,
+        node: &'static str,
+        name: &str,
+        hide_requests: bool,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            inner: Arc::clone(inner),
+            node,
+            name: name.to_owned(),
+            hide_requests,
+            armed: AtomicBool::new(false),
+            acquired: AtomicBool::new(false),
+            reads: AtomicUsize::new(0),
+            entered: Arc::default(),
+            gate: Arc::new(tokio::sync::Semaphore::new(0)),
+        })
     }
 
-    /// Whether this read is the one to stall.
-    fn stalls(&self, location: &str) -> bool {
-        self.history(location)
+    /// Whether this read is the one to hold.
+    fn holds(&self, location: &str) -> bool {
+        location.contains("/actors/")
+            && location.contains(&format!("/{}/", self.name))
             && self.acquired.load(Ordering::SeqCst)
-            && self.stalled.fetch_add(1, Ordering::SeqCst) == 0
+            && self.reads.fetch_add(1, Ordering::SeqCst) == 0
+    }
+
+    /// Waits at the gate, then lets every later read through.
+    async fn wait(entered: &AtomicBool, gate: &tokio::sync::Semaphore) {
+        entered.store(true, Ordering::SeqCst);
+        gate.acquire().await.unwrap().forget();
+    }
+
+    /// Opens the gate.
+    fn open(&self) {
+        self.gate.add_permits(1);
+    }
+
+    /// Waits until the held read is at the gate.
+    async fn wait_entered(&self) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !self.entered.load(Ordering::SeqCst) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the take's restore never reached the gate"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// `listed`, held at the gate if `prefix` is the one to hold, without
+    /// the move requests for `name` if they are hidden.
+    fn listing(
+        &self,
+        prefix: Option<&object_store::path::Path>,
+        listed: futures_util::stream::BoxStream<
+            'static,
+            object_store::Result<object_store::ObjectMeta>,
+        >,
+    ) -> futures_util::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+    {
+        use futures_util::StreamExt as _;
+        let request = (self.hide_requests && self.armed.load(Ordering::SeqCst))
+            .then(|| format!("/moves/edge/{}/", hex(&self.name)));
+        let listed = listed
+            .filter(move |m| {
+                let hidden = matches!((m, &request), (Ok(m), Some(r)) if m.location.as_ref().contains(r.as_str()));
+                std::future::ready(!hidden)
+            })
+            .boxed();
+        if prefix.is_some_and(|p| self.holds(&format!("{}/", p.as_ref()))) {
+            let (entered, gate) = (Arc::clone(&self.entered), Arc::clone(&self.gate));
+            futures_util::stream::once(async move {
+                Self::wait(&entered, &gate).await;
+                listed
+            })
+            .flatten()
+            .boxed()
+        } else {
+            listed
+        }
     }
 }
 
@@ -757,20 +834,20 @@ fn hex(name: &str) -> String {
     name.bytes().map(|b| format!("{b:02x}")).collect()
 }
 
-impl std::fmt::Display for StallRestore {
+impl std::fmt::Display for GatedRestore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "StallRestore({})", self.inner)
+        write!(f, "GatedRestore({})", self.inner)
     }
 }
 
-impl std::fmt::Debug for StallRestore {
+impl std::fmt::Debug for GatedRestore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "StallRestore")
+        write!(f, "GatedRestore")
     }
 }
 
 #[async_trait::async_trait]
-impl ObjectStore for StallRestore {
+impl ObjectStore for GatedRestore {
     async fn put_opts(
         &self,
         location: &object_store::path::Path,
@@ -805,8 +882,8 @@ impl ObjectStore for StallRestore {
         location: &object_store::path::Path,
         options: object_store::GetOptions,
     ) -> object_store::Result<object_store::GetResult> {
-        if self.stalls(location.as_ref()) {
-            tokio::time::sleep(self.stall).await;
+        if self.holds(location.as_ref()) {
+            Self::wait(&self.entered, &self.gate).await;
         }
         self.inner.get_opts(location, options).await
     }
@@ -827,31 +904,7 @@ impl ObjectStore for StallRestore {
         prefix: Option<&object_store::path::Path>,
     ) -> futures_util::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
     {
-        use futures_util::StreamExt as _;
-        let listed = self.inner.list(prefix);
-        // The move request, never listed: this node's view of the requests
-        // lags the owner's.
-        let request = self
-            .armed
-            .load(Ordering::SeqCst)
-            .then(|| format!("/moves/edge/{}/", hex(&self.name)));
-        let listed = listed
-            .filter(move |m| {
-                let hidden = matches!((m, &request), (Ok(m), Some(r)) if m.location.as_ref().contains(r.as_str()));
-                std::future::ready(!hidden)
-            })
-            .boxed();
-        if prefix.is_some_and(|p| self.stalls(&format!("{}/", p.as_ref()))) {
-            let stall = self.stall;
-            futures_util::stream::once(async move {
-                tokio::time::sleep(stall).await;
-                listed
-            })
-            .flatten()
-            .boxed()
-        } else {
-            listed
-        }
+        self.listing(prefix, self.inner.list(prefix))
     }
 
     fn list_with_offset(
@@ -860,27 +913,15 @@ impl ObjectStore for StallRestore {
         offset: &object_store::path::Path,
     ) -> futures_util::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
     {
-        use futures_util::StreamExt as _;
-        let listed = self.inner.list_with_offset(prefix, offset);
-        if prefix.is_some_and(|p| self.stalls(&format!("{}/", p.as_ref()))) {
-            let stall = self.stall;
-            futures_util::stream::once(async move {
-                tokio::time::sleep(stall).await;
-                listed
-            })
-            .flatten()
-            .boxed()
-        } else {
-            listed
-        }
+        self.listing(prefix, self.inner.list_with_offset(prefix, offset))
     }
 
     async fn list_with_delimiter(
         &self,
         prefix: Option<&object_store::path::Path>,
     ) -> object_store::Result<object_store::ListResult> {
-        if prefix.is_some_and(|p| self.stalls(&format!("{}/", p.as_ref()))) {
-            tokio::time::sleep(self.stall).await;
+        if prefix.is_some_and(|p| self.holds(&format!("{}/", p.as_ref()))) {
+            Self::wait(&self.entered, &self.gate).await;
         }
         self.inner.list_with_delimiter(prefix).await
     }
@@ -895,42 +936,76 @@ impl ObjectStore for StallRestore {
     }
 }
 
-/// An operator's move off home is not undone by a rebalance pass on the
-/// target that runs while its take holds the actor but has not ended
-/// (here, the restore's first read of the history stalled a second, and
-/// the target has not listed the request yet, so the request does not
-/// make the actor busy there): the actor stays `stay` on the target
-/// before it moves home.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_take_slow_to_restore_still_stays_before_it_moves_home() {
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter("warn,wasmkeep_server::actor=debug")
-        .with_test_writer()
-        .try_init();
-    let stay = Duration::from_secs(3);
-    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
-    let edge = edge_on("b", &[]);
-    let on_c = Arc::new(StallRestore {
-        inner: Arc::clone(&store),
-        node: "c",
-        name: edge.clone(),
-        stall: Duration::from_secs(1),
-        armed: AtomicBool::new(false),
-        acquired: AtomicBool::new(false),
-        stalled: AtomicUsize::new(0),
-    });
-    let c_store: Arc<dyn ObjectStore> = on_c.clone();
-    let adjust = |config: &mut ActorConfig| {
+/// Settings with a rebalance stay of `stay`.
+fn with_stay(stay: Duration) -> impl Fn(&mut ActorConfig) + Copy {
+    move |config: &mut ActorConfig| {
         let cluster = config.cluster.as_mut().unwrap();
         cluster.rebalance_settings = Some(wasmkeep_cluster::rebalance::Settings {
             stay,
             ..wasmkeep_cluster::rebalance::Settings::for_period(cluster.heartbeat)
         });
-    };
-    let a = room_node("a", dirs[0].path(), &store, adjust).await;
-    let b = room_node("b", dirs[1].path(), &store, adjust).await;
-    let c = room_node("c", dirs[2].path(), &c_store, adjust).await;
+    }
+}
+
+/// Waits until c has recorded the take of `edge/<name>`: when it did.
+async fn take_recorded(c: &Node, name: &str) -> std::time::Instant {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(ago) = c.service.rebalance_taken_ago("edge", name) {
+            return std::time::Instant::now() - ago;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "c never recorded the take"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// Waits until `edge/<name>` is back home on b: asserts it stayed on c at
+/// least `stay` after `taken`, the take's end. No slack is needed for the
+/// rebalance: a pass moves the actor only once the take is `stay` old by
+/// its own clock (`tick` keeps a take while younger), and the move's
+/// record names b after that. 20 ms covers only `taken` itself, which is
+/// read from the take's age after it, one `Instant` read later.
+async fn stays_then_home(
+    store: &Arc<dyn ObjectStore>,
+    name: &str,
+    stay: Duration,
+    taken: std::time::Instant,
+) {
+    while holder(store, "edge", name).await.as_deref() != Some("b") {
+        assert!(
+            taken.elapsed() < stay + Duration::from_secs(10),
+            "never moved back home"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        taken.elapsed() + Duration::from_millis(20) >= stay,
+        "moved back before its stay: {:?} after the take ended",
+        taken.elapsed()
+    );
+}
+
+/// An operator's move off home is not undone by a rebalance pass on the
+/// target that runs while the take holds the actor but has not ended: the
+/// target's restore is held at a gate until a pass has found the actor
+/// held there, and the target has not listed the request (its cache of
+/// the requests lagging), so the request does not make the actor busy
+/// there. The actor stays `stay` on the target after the take ends, then
+/// moves home.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pass_during_a_takes_restore_leaves_the_actor_its_stay() {
+    let stay = Duration::from_secs(3);
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let edge = edge_on("b", &[]);
+    let on_c = GatedRestore::over(&store, "c", &edge, true);
+    let c_store: Arc<dyn ObjectStore> = on_c.clone();
+    let a = room_node("a", dirs[0].path(), &store, with_stay(stay)).await;
+    let b = room_node("b", dirs[1].path(), &store, with_stay(stay)).await;
+    let c = room_node("c", dirs[2].path(), &c_store, with_stay(stay)).await;
     for id in ["a", "b", "c"] {
         wait_drain_line(&store, id, "serving").await;
     }
@@ -946,31 +1021,86 @@ async fn a_take_slow_to_restore_still_stays_before_it_moves_home() {
     .await;
     on_c.armed.store(true, Ordering::SeqCst);
     request_move_of(&store, "edge", &edge, "c").await;
-    let asked = std::time::Instant::now();
-    while holder(&store, "edge", &edge).await.as_deref() != Some("c") {
+    on_c.wait_entered().await;
+    // Two passes of c that found the actor held, while its take waits:
+    // the second one started after the actor was held.
+    let passes = c.service.rebalance_passes_holding();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while c.service.rebalance_passes_holding() < passes + 2 {
         assert!(
-            asked.elapsed() < Duration::from_secs(10),
-            "the operator's move never reached c"
+            std::time::Instant::now() < deadline,
+            "no rebalance pass of c found the actor held"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    on_c.open();
+    let taken = take_recorded(&c, &edge).await;
+    assert_eq!(holder(&store, "edge", &edge).await.as_deref(), Some("c"));
+    stays_then_home(&store, &edge, stay, taken).await;
+    drop((a, b, c));
+}
+
+/// A take call cancelled once its job is accepted (the caller gone, the
+/// job running on) still records the take when the job ends: the actor it
+/// acquired stays `stay` before the rebalance moves it home, and no pass
+/// moves it while the job runs.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_take_cancelled_after_its_job_started_still_leaves_the_actor_its_stay() {
+    let stay = Duration::from_secs(3);
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let edge = edge_on("b", &[]);
+    let on_c = GatedRestore::over(&store, "c", &edge, false);
+    let c_store: Arc<dyn ObjectStore> = on_c.clone();
+    let a = room_node("a", dirs[0].path(), &store, with_stay(stay)).await;
+    // b lets the edge go once idle, so nobody holds it when c takes it.
+    let b = room_node("b", dirs[1].path(), &store, |config| {
+        with_stay(stay)(config);
+        config.mailbox.idle_timeout = Duration::from_millis(300);
+    })
+    .await;
+    let c = room_node("c", dirs[2].path(), &c_store, with_stay(stay)).await;
+    for id in ["a", "b", "c"] {
+        wait_drain_line(&store, id, "serving").await;
+    }
+    settle().await;
+    let r = send_reachable(b.addr, "POST", &format!("/actor/edge/{edge}/durable"), "").await;
+    assert_eq!(
+        (r.status, r.node.as_deref()),
+        (200, Some("b")),
+        "{}",
+        r.body
+    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while holder(&store, "edge", &edge).await.is_some() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "b never let the edge go"
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    let acquired = std::time::Instant::now();
-    while holder(&store, "edge", &edge).await.as_deref() != Some("b") {
+    on_c.armed.store(true, Ordering::SeqCst);
+    let service = c.service.clone();
+    let name = edge.clone();
+    let call = tokio::spawn(async move { service.take_for_tests("edge", &name).await });
+    on_c.wait_entered().await;
+    // The job is running (its restore waits at the gate): the call is
+    // cancelled, the job runs on.
+    call.abort();
+    assert!(call.await.unwrap_err().is_cancelled());
+    let passes = c.service.rebalance_passes_holding();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while c.service.rebalance_passes_holding() < passes + 2 {
         assert!(
-            acquired.elapsed() < stay + Duration::from_secs(10),
-            "never moved back home"
+            std::time::Instant::now() < deadline,
+            "no rebalance pass of c found the actor held"
         );
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    assert!(
-        on_c.stalled.load(Ordering::SeqCst) > 0,
-        "the take's restore was never stalled"
-    );
-    assert!(
-        acquired.elapsed() >= stay - Duration::from_millis(300),
-        "moved back before its stay: {:?} after the take acquired it",
-        acquired.elapsed()
-    );
+    on_c.open();
+    let taken = take_recorded(&c, &edge).await;
+    assert_eq!(holder(&store, "edge", &edge).await.as_deref(), Some("c"));
+    stays_then_home(&store, &edge, stay, taken).await;
     drop((a, b, c));
 }
 
