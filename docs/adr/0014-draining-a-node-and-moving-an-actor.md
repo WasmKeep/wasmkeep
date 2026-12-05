@@ -146,7 +146,10 @@ implicit app, `default/default`, where they wrote `tenant/` before. For them it 
 same classes; a peer without the class answers 404, as any node would.
 
 A peer that fails to take an event sent to it is **suspect** for a
-heartbeat horizon (10 s by default) and not chosen meanwhile. Failing
+heartbeat horizon (10 s by default) and not chosen meanwhile. The
+suspicion concerns the instance that failed: it ends when the peer's
+heartbeat shows another instance ([ADR 0040, section 14, amendment of
+2026-12-05](0040-directory-broadcast-groups-and-the-reconnecting-room.md)). Failing
 means a 5xx answer, a refused connection, a failed call, or a 503 from a
 peer that is draining itself. By the time it is chosen again, a dead node
 has left the peer list and a draining one shows it on line 9. The event

@@ -575,8 +575,10 @@ pub(crate) struct Cluster {
     control: RwLock<Control>,
     /// Peers a draining node chose that failed to take an event (down,
     /// unreachable, or draining themselves), with when they may be chosen
-    /// again (ms).
-    suspects: Mutex<HashMap<String, u64>>,
+    /// again (ms) and the instance their heartbeat named then: a suspicion
+    /// ends when the node's heartbeat shows another instance (ADR 0040,
+    /// section 14, amendment of 2026-12-05).
+    suspects: Mutex<HashMap<String, (u64, Option<String>)>>,
     /// See [`Cluster::secrets_blocked`].
     secrets_blocked: std::sync::atomic::AtomicBool,
     /// Placement at wake-up is on ([`ClusterConfig::placement`]).
@@ -2643,6 +2645,15 @@ impl Cluster {
                 wasmkeep_storage::encode_segment(address.name())
             ),
         )
+    }
+
+    /// The process `node`'s heartbeat names, as last read.
+    pub(crate) fn peer_instance(&self, node: &str) -> Option<String> {
+        self.peers
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(node)
+            .and_then(|p| p.instance.clone())
     }
 
     /// Base URL to reach a node at, if its heartbeat is fresh: its cluster

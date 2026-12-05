@@ -903,14 +903,15 @@ impl ActorService {
         self.inner.rebalance.passes_holding()
     }
 
-    /// Tests: take calls this node receives from now on wait while `held`
-    /// (ADR 0017), as a slow take would; `false` lets them all go on.
+    /// Tests: takes on this node (take calls it receives, ADR 0017, and its
+    /// own as a move's target) wait from now on while `held`, as a slow
+    /// take would; `false` lets them all go on.
     #[cfg(feature = "test-hooks")]
     pub fn hold_takes_for_tests(&self, held: bool) {
         self.inner.rebalance.hold_takes(held);
     }
 
-    /// Tests: how many take calls waited here while takes were held.
+    /// Tests: how many take calls this node received while takes were held.
     #[cfg(feature = "test-hooks")]
     pub fn takes_held_for_tests(&self) -> u64 {
         self.inner.rebalance.takes_waiting()
@@ -930,6 +931,39 @@ impl ActorService {
         if let Some(cluster) = &self.inner.cluster {
             cluster.suspect(node);
         }
+    }
+
+    /// Tests: this node doubts node `node` for ten minutes, as after a take
+    /// it did not answer: it suspects it, and backs it off as a target of
+    /// moves and cold takes (ADR 0040, section 14), both for the instance
+    /// its heartbeat names now.
+    #[cfg(feature = "test-hooks")]
+    pub fn doubt_for_tests(&self, node: &str) {
+        if let Some(cluster) = &self.inner.cluster {
+            cluster.suspect_for(node, 600_000);
+            self.inner.rebalance.target_failed(
+                node,
+                cluster.peer_instance(node),
+                Duration::from_secs(600),
+            );
+        }
+    }
+
+    /// Tests: node `node` as this node last read it: the instance its
+    /// heartbeat names, whether it shows `serving`, and whether its load
+    /// line is fresh.
+    #[cfg(feature = "test-hooks")]
+    pub fn peer_seen_for_tests(&self, node: &str) -> Option<(Option<String>, bool, bool)> {
+        let cluster = self.inner.cluster.as_ref()?;
+        let peer = cluster
+            .rebalance_peers()
+            .into_iter()
+            .find(|p| p.node == node)?;
+        Some((
+            peer.instance,
+            peer.drain == Some(wasmkeep_cluster::membership::DrainState::Serving),
+            peer.load.is_some(),
+        ))
     }
 
     /// Tests: how many times a move of this node started waiting for its

@@ -693,7 +693,7 @@ impl Cluster {
         let now = now_ms();
         let suspects: Vec<String> = {
             let mut s = self.suspects.lock().unwrap_or_else(|p| p.into_inner());
-            s.retain(|_, until| *until > now);
+            s.retain(|_, (until, _)| *until > now);
             s.keys().cloned().collect()
         };
         let peers = self.peers.read().unwrap_or_else(|p| p.into_inner());
@@ -801,7 +801,7 @@ impl Cluster {
         let now = now_ms();
         let suspects: Vec<String> = {
             let mut s = self.suspects.lock().unwrap_or_else(|p| p.into_inner());
-            s.retain(|_, until| *until > now);
+            s.retain(|_, (until, _)| *until > now);
             s.keys().cloned().collect()
         };
         let eligible: Vec<String> = self
@@ -829,12 +829,18 @@ impl Cluster {
     /// one shows it on line 9 (ADR 0014). The event that failed got its
     /// error; the next ones go to another peer, or are claimed here.
     pub(crate) fn suspect(&self, peer: &str) {
-        let until = now_ms().saturating_add(self.heartbeat_horizon_ms);
+        self.suspect_for(peer, self.heartbeat_horizon_ms);
+    }
+
+    /// [`Self::suspect`], for `ms`.
+    pub(crate) fn suspect_for(&self, peer: &str, ms: u64) {
+        let until = now_ms().saturating_add(ms);
         tracing::info!(%peer, "chosen peer did not take an event; not choosing it for a while");
+        let instance = self.peer_instance(peer);
         self.suspects
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .insert(peer.to_owned(), until);
+            .insert(peer.to_owned(), (until, instance));
     }
 
     /// Reads the nodes' heartbeats, by a listing of `nodes/` (`full`) or
@@ -1136,10 +1142,21 @@ impl Cluster {
         // Plain `http://` bases and `https://` cluster listeners only:
         // calls between nodes carry signatures, and the forwarding clients
         // speak HTTP, over TLS or not.
-        let mut peers = nodes
+        let mut peers: HashMap<String, Peer> = nodes
             .iter()
             .filter_map(|n| Some((n.id.clone(), Peer::of(n)?)))
             .collect();
+        // A suspicion concerns the instance that failed: a node whose
+        // heartbeat shows another one (it restarted) is chosen again at once
+        // (ADR 0040, section 14, amendment of 2026-12-05).
+        self.suspects
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .retain(|id, (_, instance)| {
+                peers
+                    .get(id)
+                    .is_none_or(|p| p.instance.is_none() || p.instance == *instance)
+            });
         {
             let mut view = self.peers.write().unwrap_or_else(|p| p.into_inner());
             carry_first_seen(&view, &mut peers);
@@ -1517,6 +1534,8 @@ pub(crate) struct RebalancePeer {
     pub(crate) can_take: bool,
     pub(crate) load: Option<wasmkeep_cluster::placement::RoomLoad>,
     pub(crate) suspected: bool,
+    /// The process its heartbeat names.
+    pub(crate) instance: Option<String>,
 }
 
 /// A node of this node's app that is listed but not live, as the
@@ -1559,7 +1578,7 @@ impl Cluster {
         let now = now_ms();
         let suspects: Vec<String> = {
             let mut s = self.suspects.lock().unwrap_or_else(|p| p.into_inner());
-            s.retain(|_, until| *until > now);
+            s.retain(|_, (until, _)| *until > now);
             s.keys().cloned().collect()
         };
         let period = self.heartbeat_every;
@@ -1583,6 +1602,7 @@ impl Cluster {
                     .and_then(|s| s.fresh(period))
                     .map(|l| wasmkeep_cluster::placement::RoomLoad::from(*l)),
                 suspected: suspects.contains(id),
+                instance: peer.instance.clone(),
             })
             .collect();
         peers
