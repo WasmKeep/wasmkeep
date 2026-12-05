@@ -295,7 +295,11 @@ A deploy of such a class is refused, saying what to do, until:
 Each tenure names its witness when it acquires the actor: the node with
 the highest rendezvous weight for the actor among the live nodes that
 announce the word, the owner left out. A tenure with no such node is
-strict throughout.
+strict throughout, and so is one acquired while the node could not
+confirm that every live node announces the word (on a slow bucket, the
+first acquisitions after a node starts can be). A tenure keeps the level
+it started with: a witness that becomes available later is named at the
+actor's next tenure.
 
 What each call means in a `peer-held` class:
 
@@ -305,6 +309,15 @@ What each call means in a `peer-held` class:
   once the witness stops answering, they wait for the bucket as a strict
   class's do; a tenure whose witness stopped answering stays strict until
   it ends.
+- Such a wait has no deadline of its own: under a sustained backlog (a
+  bucket slower than the actor's writes), a write can wait until the
+  event's wall-clock limit (30 s by default). The event then fails with
+  nothing acknowledged, the write may or may not be kept, the actor is
+  reopened at its next event, and that tenure is strict until the actor
+  is next released cleanly. The remedy is a faster bucket or fewer
+  writes. `wasmkeep_witness_backlog_waits_total`,
+  `wasmkeep_witness_backlog_age_seconds` and
+  `wasmkeep_event_cuts_total{reason="wall"}` show it.
 - `storage.flush`: unchanged. It returns once the bucket holds every write
   committed before the call. Use it when one write must be in the bucket
   before you answer.
