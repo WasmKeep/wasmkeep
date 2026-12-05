@@ -141,7 +141,8 @@ still runs 0.11.x, then move one node at a time.
   the same node and the next attempt closed them again, so a node
   rejoining under a crowd could close a client three times (the drain,
   then twice for the move home). The move now keeps its closing mark and
-  goes on if the target is back within the heartbeat horizon
+  goes on each time the target is back, within one window (the heartbeat
+  horizon, at least 5 s) from the first time it was not
   ([ADR 0040](docs/adr/0040-directory-broadcast-groups-and-the-reconnecting-room.md), section 14).
 - A server stopping while sockets closed could hang: an actor started during shutdown deadlocked on the actor registry. A new actor's task is now spawned after the registry lock is released.
 - Every clean stop of a node with a witness store waited the full 10 s grace and logged "witness drain timed out" once the store held any bytes whose `landed` had never arrived (best effort: after a kill, for example), even for apps with no `peer-held` class; the stop of an app's runtime could wait on them without end. A stop now waits only for tenures an owner is still landing (a call on them within the last 3 s); the others stay on disk (a takeover that needs them still seals them there), and the stop logs them.

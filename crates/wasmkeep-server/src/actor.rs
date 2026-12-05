@@ -903,6 +903,14 @@ impl ActorService {
         self.inner.rebalance.passes_holding()
     }
 
+    /// Tests: how many times a move of this node started waiting for its
+    /// target after closing sockets (ADR 0040, section 14), and how many
+    /// times such a wait saw the target back.
+    #[cfg(feature = "test-hooks")]
+    pub fn move_target_waits(&self) -> (u64, u64) {
+        self.inner.rebalance.target_waits()
+    }
+
     /// Whether node `node` is in this node's view of the cluster, live or
     /// not, as its last reads left it; unlike [`Self::reaches_node`], asks
     /// for no read. False outside a cluster. For tests and diagnostics.

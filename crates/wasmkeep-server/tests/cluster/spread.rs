@@ -1797,26 +1797,28 @@ async fn a_hand_over_called_off_leaves_its_closing_socket_keeping_the_actor() {
     drop((silent, a, b, c));
 }
 
-/// A move whose target stops being a target for a moment after the move
-/// closed its sockets goes on once the target is back, without closing
-/// its clients again (ADR 0040, section 14): an edge on c with 30 clients
-/// connected to c that reconnect at once (refused while the move marks
-/// the edge closing, relayed to b after it), and one more that never
-/// answers a close frame, which keeps the move waiting
-/// for its slot (close wait 8 s). An operator's move to b closes the 30;
-/// b is then asked to drain and undrained a moment later, so c sees b as
-/// no target while the move still waits. The move ends on b with each of
-/// the 30 closed with 1012 once. Before, the move was called off there and
-/// dropped its closing mark: the 30 reopened their sockets on c, and the
-/// next attempt closed them a second time (with a drain's hand-over
-/// before it, a third: the rejoin under a crowd).
+/// A move whose target stops being a target for a moment, twice, after
+/// the move closed its sockets goes on each time the target is back,
+/// without closing its clients again (ADR 0040, section 14): an edge on c
+/// with 30 clients connected to c that reconnect at once (refused while
+/// the move marks the edge closing, relayed to b after it), and one more
+/// that never answers a close frame, which keeps the move waiting for its
+/// slot (close wait 10 s). An operator's move to b closes the 30; b is
+/// then asked to drain, and undrained once c's move is seen waiting for
+/// it, then again once the move saw it back: both blinks within the
+/// move's window (5 s here). The move ends on b with each of the 30
+/// closed with 1012 once. Before, the move was called off at the first
+/// blink and dropped its closing mark: the 30 reopened their sockets on c,
+/// and the next attempt closed them a second time (with a drain's
+/// hand-over before it, a third: the rejoin under a crowd); recovering
+/// from one blink only, it was called off at the second.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_move_whose_target_blinks_after_its_sockets_closed_closes_each_client_once() {
     let _ = tracing_subscriber::fmt()
         .with_env_filter("warn,wasmkeep_server::actor=debug,wasmkeep_server::cluster=info")
         .with_test_writer()
         .try_init();
-    const CLOSE_WAIT: Duration = Duration::from_secs(8);
+    const CLOSE_WAIT: Duration = Duration::from_secs(10);
     const CLIENTS: usize = 30;
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
@@ -1876,16 +1878,29 @@ async fn a_move_whose_target_blinks_after_its_sockets_closed_closes_each_client_
         Some("c"),
         "moved before its silent socket closed"
     );
-    // b is no target for a moment.
-    drain(&store, "b").await;
-    wait_drain_line(&store, "b", "drained").await;
-    undrain(&store, "b").await;
-    wait_drain_line(&store, "b", "serving").await;
-    assert!(
-        started.elapsed() < CLOSE_WAIT - Duration::from_secs(1),
-        "too slow to judge: {:?}",
-        started.elapsed()
-    );
+    // b is no target for a moment, twice: each time until c's move is
+    // seen waiting for it, then until the move saw it back (each wait
+    // bounded: without the move's wait for its target, the clients'
+    // closes below say why it failed, and the counts after them).
+    let (waits, backs) = c.service.move_target_waits();
+    let mut first = None;
+    for blink in 1..=2 {
+        drain(&store, "b").await;
+        wait_until(
+            || c.service.move_target_waits().0 >= waits + blink,
+            Duration::from_secs(3),
+        )
+        .await;
+        first.get_or_insert_with(std::time::Instant::now);
+        undrain(&store, "b").await;
+        wait_until(
+            || c.service.move_target_waits().1 >= backs + blink,
+            Duration::from_secs(3),
+        )
+        .await;
+    }
+    let both = first.map(|f| f.elapsed()).unwrap_or_default();
+    let blinked = c.service.move_target_waits();
     loop {
         let reconnected = seen.iter().all(|s| s.opens.load(Ordering::SeqCst) >= 2);
         let at = holder(&store, "edge", &edge).await;
@@ -1915,7 +1930,29 @@ async fn a_move_whose_target_blinks_after_its_sockets_closed_closes_each_client_
         let closes = client.await.unwrap();
         assert_eq!(closes, 1, "closed {closes} times with 1012");
     }
+    // Both blinks seen by the move, within its window: it went on twice.
+    assert!(
+        blinked.0 >= waits + 2 && blinked.1 >= backs + 2,
+        "the move's waits for b, and b seen back: {blinked:?}, from {:?}",
+        (waits, backs)
+    );
+    assert!(
+        both < Duration::from_millis(4500),
+        "too slow to judge: both blinks in {both:?}"
+    );
     drop((silent, a, b, c));
+}
+
+/// Waits up to `limit` until `done`: whether it was.
+async fn wait_until(done: impl Fn() -> bool, limit: Duration) -> bool {
+    let deadline = std::time::Instant::now() + limit;
+    while !done() {
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    true
 }
 
 /// The first edge name whose home over `all` is `home` and over `rest`
