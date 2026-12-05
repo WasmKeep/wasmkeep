@@ -299,7 +299,11 @@ jobs:
 
   test-linux-arm:
     name: test (ubuntu-24.04-arm)
-    timeout-minutes: 45
+    # The whole workspace on the arm64 runner took 40 to 45 minutes in the
+    # dispatched and nightly runs of early December, and was cancelled at
+    # 45 with every test so far passing (3,450 of 3,627 in one run). Still
+    # ended if it hangs.
+    timeout-minutes: 60
     needs: changes
     if: ${{ !cancelled() && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && needs.changes.result != 'skipped' && (needs.changes.result != 'success' || needs.changes.outputs.code != 'false') }}
     runs-on: ubuntu-24.04-arm
