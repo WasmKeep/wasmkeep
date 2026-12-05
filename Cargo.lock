@@ -4067,6 +4067,7 @@ dependencies = [
  "wasmkeep-cli",
  "wasmkeep-cluster",
  "wasmkeep-runtime",
+ "wasmkeep-server",
  "wasmkeep-storage",
  "wasmkeep-wit",
  "wasmtime",

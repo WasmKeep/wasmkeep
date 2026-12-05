@@ -879,7 +879,7 @@ impl ActorService {
 
     /// Tests: runs a take of actor `class/name` of the default tenant here,
     /// as a take call does (ADR 0017): whether this node holds it after.
-    #[doc(hidden)]
+    #[cfg(feature = "test-hooks")]
     pub async fn take_for_tests(&self, class: &str, name: &str) -> bool {
         let Ok(address) = ActorAddress::new("default", class, name) else {
             return false;
@@ -890,7 +890,7 @@ impl ActorService {
     /// Tests: how long ago this node recorded a take of actor `class/name`
     /// of the default tenant that still holds back the rebalance (ADR
     /// 0040, section 14, rule 7), if one does.
-    #[doc(hidden)]
+    #[cfg(feature = "test-hooks")]
     pub fn rebalance_taken_ago(&self, class: &str, name: &str) -> Option<Duration> {
         let address = ActorAddress::new("default", class, name).ok()?;
         self.inner.rebalance.taken_ago(&address)
@@ -898,7 +898,7 @@ impl ActorService {
 
     /// Tests: how many rebalance passes of this node found a spread actor
     /// held here so far.
-    #[doc(hidden)]
+    #[cfg(feature = "test-hooks")]
     pub fn rebalance_passes_holding(&self) -> u64 {
         self.inner.rebalance.passes_holding()
     }

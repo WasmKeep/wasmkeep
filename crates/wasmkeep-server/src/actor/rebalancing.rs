@@ -67,7 +67,8 @@ pub(super) struct State {
     /// Actors a take call is under way for here, each with the number of
     /// marks held on it ([`State::mark_taking`]).
     taking: Marks,
-    /// The passes that found a spread actor held here (for tests).
+    /// The passes that found a spread actor held here (test hooks).
+    #[cfg(feature = "test-hooks")]
     passes_holding: AtomicU64,
     /// The held spread actors away from their home as of the last pass;
     /// `u64::MAX` before the first.
@@ -90,6 +91,7 @@ impl Default for State {
         Self {
             taken: Mutex::default(),
             taking: Marks::default(),
+            #[cfg(feature = "test-hooks")]
             passes_holding: AtomicU64::new(0),
             misplaced: AtomicU64::new(u64::MAX),
             pass: Mutex::new(Pass {
@@ -211,11 +213,13 @@ impl State {
     }
 
     /// When this node recorded a take of `address`, if it counts still.
+    #[cfg(feature = "test-hooks")]
     pub(super) fn taken_ago(&self, address: &ActorAddress) -> Option<Duration> {
         lock(&self.taken).get(address).map(|at| at.elapsed())
     }
 
     /// The passes so far that found a spread actor held here.
+    #[cfg(feature = "test-hooks")]
     pub(super) fn passes_holding(&self) -> u64 {
         self.passes_holding.load(Ordering::Relaxed)
     }
@@ -291,6 +295,7 @@ fn kick(inner: &Arc<ServiceInner>, cluster: &Arc<Cluster>, awaiting: &Awaiting) 
     let gone = cluster.rebalance_away();
     let away: Vec<(&str, Duration)> = gone.iter().map(|g| (g.node.as_str(), g.ago)).collect();
     let held = held_spread(inner, cluster);
+    #[cfg(feature = "test-hooks")]
     if !held.is_empty() {
         inner
             .rebalance

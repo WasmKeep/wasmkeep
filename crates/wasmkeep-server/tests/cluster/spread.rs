@@ -730,7 +730,9 @@ async fn an_operators_move_off_home_is_undone_after_the_stay() {
 /// actor is held there while the take job has not ended. With
 /// `hide_requests`, it never lists a request to move `name`: the node's
 /// cache of the move requests lagging the owner's, as when the owner acts
-/// on a request before this node's next listing.
+/// on a request before this node's next listing. Armed or not, it notes
+/// each write of `name`'s ownership record that landed: which node it
+/// names, and when.
 struct GatedRestore {
     inner: Arc<dyn ObjectStore>,
     node: &'static str,
@@ -742,6 +744,9 @@ struct GatedRestore {
     /// Set once the held read is waiting at the gate.
     entered: Arc<AtomicBool>,
     gate: Arc<tokio::sync::Semaphore>,
+    /// The writes of `name`'s ownership record that landed through this
+    /// view: the node each names, and when it landed.
+    owner_writes: std::sync::Mutex<Vec<(Option<String>, std::time::Instant)>>,
 }
 
 impl GatedRestore {
@@ -761,7 +766,19 @@ impl GatedRestore {
             reads: AtomicUsize::new(0),
             entered: Arc::default(),
             gate: Arc::new(tokio::sync::Semaphore::new(0)),
+            owner_writes: std::sync::Mutex::default(),
         })
+    }
+
+    /// When the first write through this view of `name`'s ownership record
+    /// naming `node` landed after `after`, if one did.
+    fn named_after(&self, node: &str, after: std::time::Instant) -> Option<std::time::Instant> {
+        self.owner_writes
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(n, at)| n.as_deref() == Some(node) && *at > after)
+            .map(|(_, at)| *at)
     }
 
     /// Whether this read is the one to hold.
@@ -854,19 +871,29 @@ impl ObjectStore for GatedRestore {
         payload: object_store::PutPayload,
         opts: object_store::PutOptions,
     ) -> object_store::Result<object_store::PutResult> {
-        if self.armed.load(Ordering::SeqCst)
-            && location.as_ref().contains("/owners/")
-            && location.as_ref().ends_with(&format!("/{}", self.name))
-        {
+        let record = location.as_ref().contains("/owners/")
+            && location.as_ref().ends_with(&format!("/{}", self.name));
+        let named = record.then(|| {
             let body: Vec<u8> = (&payload).into_iter().flat_map(|b| b.to_vec()).collect();
-            let here = wasmkeep_cluster::node_lease::OwnerRecord::decode(&body)
+            wasmkeep_cluster::node_lease::OwnerRecord::decode(&body)
                 .and_then(|r| r.holder)
-                .is_some_and(|(n, _)| n == self.node);
-            if here {
-                self.acquired.store(true, Ordering::SeqCst);
-            }
+                .map(|(n, _)| n)
+        });
+        if self.armed.load(Ordering::SeqCst)
+            && named
+                .as_ref()
+                .is_some_and(|n| n.as_deref() == Some(self.node))
+        {
+            self.acquired.store(true, Ordering::SeqCst);
         }
-        self.inner.put_opts(location, payload, opts).await
+        let put = self.inner.put_opts(location, payload, opts).await;
+        if let (Ok(_), Some(named)) = (&put, named) {
+            self.owner_writes
+                .lock()
+                .unwrap()
+                .push((named, std::time::Instant::now()));
+        }
+        put
     }
 
     async fn put_multipart_opts(
@@ -963,13 +990,17 @@ async fn take_recorded(c: &Node, name: &str) -> std::time::Instant {
 }
 
 /// Waits until `edge/<name>` is back home on b: asserts it stayed on c at
-/// least `stay` after `taken`, the take's end. No slack is needed for the
-/// rebalance: a pass moves the actor only once the take is `stay` old by
-/// its own clock (`tick` keeps a take while younger), and the move's
-/// record names b after that. 20 ms covers only `taken` itself, which is
-/// read from the take's age after it, one `Instant` read later.
+/// least `stay` after `taken`, the take's end, up to the moment b's write
+/// of the ownership record naming b landed (`on_b`, b's view of the
+/// bucket: b writes the record that names it), not when the test saw it.
+/// No slack is needed for the rebalance: a pass moves the actor only once
+/// the take is `stay` old by its own clock (`tick` keeps a take while
+/// younger), and b's write comes after that. 20 ms covers only `taken`
+/// itself, which is read from the take's age after it, one `Instant` read
+/// later.
 async fn stays_then_home(
     store: &Arc<dyn ObjectStore>,
+    on_b: &GatedRestore,
     name: &str,
     stay: Duration,
     taken: std::time::Instant,
@@ -981,10 +1012,13 @@ async fn stays_then_home(
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+    let home = on_b
+        .named_after("b", taken)
+        .expect("b's write naming it, after the take, was not seen");
+    let stayed = home - taken;
     assert!(
-        taken.elapsed() + Duration::from_millis(20) >= stay,
-        "moved back before its stay: {:?} after the take ended",
-        taken.elapsed()
+        stayed + Duration::from_millis(20) >= stay,
+        "moved back before its stay: b's record landed {stayed:?} after the take ended"
     );
 }
 
@@ -1003,8 +1037,10 @@ async fn a_pass_during_a_takes_restore_leaves_the_actor_its_stay() {
     let edge = edge_on("b", &[]);
     let on_c = GatedRestore::over(&store, "c", &edge, true);
     let c_store: Arc<dyn ObjectStore> = on_c.clone();
+    let on_b = GatedRestore::over(&store, "b", &edge, false);
+    let b_store: Arc<dyn ObjectStore> = on_b.clone();
     let a = room_node("a", dirs[0].path(), &store, with_stay(stay)).await;
-    let b = room_node("b", dirs[1].path(), &store, with_stay(stay)).await;
+    let b = room_node("b", dirs[1].path(), &b_store, with_stay(stay)).await;
     let c = room_node("c", dirs[2].path(), &c_store, with_stay(stay)).await;
     for id in ["a", "b", "c"] {
         wait_drain_line(&store, id, "serving").await;
@@ -1036,7 +1072,7 @@ async fn a_pass_during_a_takes_restore_leaves_the_actor_its_stay() {
     on_c.open();
     let taken = take_recorded(&c, &edge).await;
     assert_eq!(holder(&store, "edge", &edge).await.as_deref(), Some("c"));
-    stays_then_home(&store, &edge, stay, taken).await;
+    stays_then_home(&store, &on_b, &edge, stay, taken).await;
     drop((a, b, c));
 }
 
@@ -1052,9 +1088,11 @@ async fn a_take_cancelled_after_its_job_started_still_leaves_the_actor_its_stay(
     let edge = edge_on("b", &[]);
     let on_c = GatedRestore::over(&store, "c", &edge, false);
     let c_store: Arc<dyn ObjectStore> = on_c.clone();
+    let on_b = GatedRestore::over(&store, "b", &edge, false);
+    let b_store: Arc<dyn ObjectStore> = on_b.clone();
     let a = room_node("a", dirs[0].path(), &store, with_stay(stay)).await;
     // b lets the edge go once idle, so nobody holds it when c takes it.
-    let b = room_node("b", dirs[1].path(), &store, |config| {
+    let b = room_node("b", dirs[1].path(), &b_store, |config| {
         with_stay(stay)(config);
         config.mailbox.idle_timeout = Duration::from_millis(300);
     })
@@ -1100,7 +1138,7 @@ async fn a_take_cancelled_after_its_job_started_still_leaves_the_actor_its_stay(
     on_c.open();
     let taken = take_recorded(&c, &edge).await;
     assert_eq!(holder(&store, "edge", &edge).await.as_deref(), Some("c"));
-    stays_then_home(&store, &edge, stay, taken).await;
+    stays_then_home(&store, &on_b, &edge, stay, taken).await;
     drop((a, b, c));
 }
 
