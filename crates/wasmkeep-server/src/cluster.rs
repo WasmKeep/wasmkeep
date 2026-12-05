@@ -646,6 +646,10 @@ pub(crate) struct Cluster {
     /// ([`view::ViewGap`]).
     #[cfg(feature = "test-hooks")]
     pub(crate) view_gap: view::ViewGap,
+    /// Tests: holds a rebalance read between its two reads
+    /// ([`view::ReadGap`]).
+    #[cfg(feature = "test-hooks")]
+    pub(crate) read_gap: view::ReadGap,
     /// Node ids a signed call named that this node holds no live heartbeat
     /// of, for [`view::join_read_loop`].
     reads_wanted: tokio::sync::mpsc::UnboundedSender<String>,
@@ -1113,6 +1117,8 @@ impl Cluster {
             away_nodes: Mutex::default(),
             #[cfg(feature = "test-hooks")]
             view_gap: view::ViewGap::default(),
+            #[cfg(feature = "test-hooks")]
+            read_gap: view::ReadGap::default(),
             reads_wanted,
             heartbeat_read_attempt: heartbeat_read_attempt(config.heartbeat, &config.lease),
             slowest_read_ms: std::sync::atomic::AtomicU64::new(0),

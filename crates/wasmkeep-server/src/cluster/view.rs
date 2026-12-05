@@ -1073,7 +1073,7 @@ impl Cluster {
     /// of the heartbeats as last read: every node as last read (`all`),
     /// the same judged by their first read (`judged`), and those just read
     /// (`fresh`).
-    fn apply_view(&self, all: &[NodeInfo], judged: &[NodeInfo], fresh: &[String]) {
+    pub(super) fn apply_view(&self, all: &[NodeInfo], judged: &[NodeInfo], fresh: &[String]) {
         let now = now_ms();
         *self.known_nodes.lock().unwrap_or_else(|p| p.into_inner()) =
             all.iter().map(|n| n.id.clone()).collect();
@@ -1598,6 +1598,71 @@ impl ViewGap {
     }
 }
 
+/// Tests: holds the next rebalance read ([`Cluster::rebalance_view`])
+/// between its read of the peers and its read of the nodes away, until
+/// the test releases it (at most 10 s).
+#[cfg(feature = "test-hooks")]
+#[derive(Default)]
+pub(crate) struct ReadGap {
+    state: Mutex<ReadGapState>,
+    changed: std::sync::Condvar,
+}
+
+#[cfg(feature = "test-hooks")]
+#[derive(Default)]
+struct ReadGapState {
+    armed: bool,
+    entered: bool,
+    released: bool,
+}
+
+#[cfg(feature = "test-hooks")]
+impl ReadGap {
+    /// Holds the next read.
+    #[cfg(test)]
+    pub(crate) fn arm(&self) {
+        *self.state.lock().unwrap_or_else(|p| p.into_inner()) = ReadGapState {
+            armed: true,
+            ..ReadGapState::default()
+        };
+    }
+
+    /// Whether a read reached the gap within `wait`.
+    #[cfg(test)]
+    pub(crate) fn entered_within(&self, wait: Duration) -> bool {
+        let s = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let (s, _) = self
+            .changed
+            .wait_timeout_while(s, wait, |s| !s.entered)
+            .unwrap_or_else(|p| p.into_inner());
+        s.entered
+    }
+
+    /// Lets the held read go on.
+    #[cfg(test)]
+    pub(crate) fn release(&self) {
+        self.state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .released = true;
+        self.changed.notify_all();
+    }
+
+    fn pause(&self) {
+        let mut s = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if !s.armed {
+            return;
+        }
+        s.armed = false;
+        s.entered = true;
+        self.changed.notify_all();
+        let _held = self
+            .changed
+            .wait_timeout_while(s, Duration::from_secs(10), |s| !s.released)
+            .unwrap_or_else(|p| p.into_inner());
+    }
+}
+
 /// A node of this node's app that is listed but not live, as the
 /// rebalance pass reads it (ADR 0040, section 14, amendment of
 /// 2026-11-28): how long since the last write of its node lease, on the
@@ -1676,6 +1741,8 @@ impl Cluster {
                 instance: peer.instance.clone(),
             })
             .collect();
+        #[cfg(feature = "test-hooks")]
+        self.read_gap.pause();
         let away = self
             .away_nodes
             .lock()
