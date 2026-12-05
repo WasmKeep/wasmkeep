@@ -895,6 +895,24 @@ async fn wait_for_closes(
     }
 }
 
+/// Waits, every 20 ms, up to `limit` for `back` while `go_on`: whether
+/// a move's target came back in time ([`move_resident`]).
+async fn target_back(limit: Duration, go_on: impl Fn() -> bool, back: impl Fn() -> bool) -> bool {
+    let until = tokio::time::Instant::now() + limit;
+    loop {
+        if !go_on() {
+            return false;
+        }
+        if back() {
+            return true;
+        }
+        if tokio::time::Instant::now() >= until {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 /// The owner's side of a move. Whether the request is finished (done, or
 /// another node won); `false` keeps it for a later pass.
 pub(super) async fn move_resident(
@@ -928,17 +946,33 @@ pub(super) async fn move_resident(
         }
     };
     let rebalance = key.starts_with("rebalance/");
-    let wanted = || {
-        !cluster.draining()
-            && cluster.can_take(target)
-            && (rebalance || cluster.moves().iter().any(|m| m.key() == key))
-    };
+    let still_moving =
+        || !cluster.draining() && (rebalance || cluster.moves().iter().any(|m| m.key() == key));
+    let wanted = || still_moving() && cluster.can_take(target);
     // The actor's slots keep the pin while one is closing or pending, so a
     // close event runs on this state, under the hold, however the attempt
     // ends (ADR 0040, section 14).
     let keep: Keep = pin;
-    let (closed, ended) =
+    let (mut closed, mut ended) =
         close_sockets_and_wait(inner, address, &keep, SOCKETS_CLOSE_WAIT, wanted).await;
+    // Called off only because the target is no target for a moment (a late
+    // heartbeat, a suspicion, a drain asked and withdrawn) once sockets were
+    // closed: dropping the mark would let the clients just closed reopen
+    // their sockets here, and the next attempt would close them again (a
+    // third time after a drain's hand-over). So the move keeps its mark and
+    // its pin, and goes on if the target is back within the heartbeat
+    // horizon (by when a suspicion ends and a dead node has left the view),
+    // or the stall bound if longer.
+    if ended == Closes::CalledOff && closed > 0 && still_moving() {
+        let limit = Duration::from_millis(cluster.heartbeat_horizon()).max(SOCKETS_CLOSE_WAIT);
+        if target_back(limit, &still_moving, || cluster.can_take(target)).await {
+            tracing::debug!(app = %crate::logging::app(address), actor = %crate::logging::actor(address), %target, closed, "move: its target is back; the move goes on");
+            let (more, again) =
+                close_sockets_and_wait(inner, address, &keep, SOCKETS_CLOSE_WAIT, wanted).await;
+            closed = closed.saturating_add(more);
+            ended = again;
+        }
+    }
     if ended == Closes::CalledOff {
         tracing::debug!(app = %crate::logging::app(address), actor = %crate::logging::actor(address), %target, closed, "move: called off while its sockets closed");
         return (MoveEnd::Busy, closed);
@@ -1076,6 +1110,37 @@ mod close_wait_tests {
         )
         .await;
         assert_eq!(ended, Closes::CalledOff);
+        assert!(
+            start.elapsed() < Duration::from_millis(1100),
+            "{:?}",
+            start.elapsed()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_target_back_within_the_limit_lets_the_move_go_on() {
+        let start = tokio::time::Instant::now();
+        let back = target_back(LIMIT, || true, || start.elapsed() >= Duration::from_secs(2)).await;
+        assert!(back);
+        assert!(
+            start.elapsed() < Duration::from_millis(2100),
+            "{:?}",
+            start.elapsed()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_target_away_past_the_limit_or_a_move_no_longer_wanted_ends_the_wait() {
+        let start = tokio::time::Instant::now();
+        assert!(!target_back(LIMIT, || true, || false).await);
+        let took = start.elapsed();
+        assert!(
+            took >= LIMIT && took < LIMIT + Duration::from_millis(100),
+            "{took:?}"
+        );
+        let start = tokio::time::Instant::now();
+        let wanted = || start.elapsed() < Duration::from_secs(1);
+        assert!(!target_back(LIMIT, wanted, || false).await);
         assert!(
             start.elapsed() < Duration::from_millis(1100),
             "{:?}",

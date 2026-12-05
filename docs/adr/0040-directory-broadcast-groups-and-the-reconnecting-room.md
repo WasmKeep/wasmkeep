@@ -1308,7 +1308,15 @@ close event would find no lease, or the move's target holding the
 actor. The wait is called off, the
 attempt ending as a busy one, once the move is no longer wanted (the node
 drains, the target can no longer take actors, an operator's request is
-withdrawn) or, for a hand-over, once the node no longer drains. A drain
+withdrawn) or, for a hand-over, once the node no longer drains. A move
+whose target can no longer take actors once it has closed sockets keeps
+its mark and its pin, and goes on if the target can take them again
+within the heartbeat horizon (or the close wait's 5 s, if longer):
+a late heartbeat, a suspicion, or a drain asked and withdrawn makes a
+target no target for a moment, and calling the move off there would let
+the clients just closed reopen their sockets on this node, the next
+attempt closing them again, a third time after a drain's hand-over
+(amendment of 2026-12-04). A drain
 hands each actor over in a task of its own, 16 at a time, so one whose
 sockets take long to close holds up neither the others nor the drain's
 pass; the node is not `drained` while one is under way. A move
@@ -1431,11 +1439,18 @@ at 5 s and closed them twice; without the pin, the actor is dropped at
 its idle timeout and that close event is lost); a hand-over called off
 while the silent socket still closes, the node drained again before the
 close wait ends, keeps the actor held past its idle timeout and its
-close event runs on the old node; a move job that finds a socket
+close event runs on the old node; an operator's move of an edge with 30
+clients that reconnect at once and one silent client, whose target is
+asked to drain and undrained while the move waits for the silent
+socket, ends on the target with each of the 30 closed exactly once
+(before the move waited for its target, it was called off there and the
+next attempt closed them a second time); a move job that finds a socket
 reserved closes it handing it the pin, which keeps the actor resident
 until the slot goes; unit tests check that
 closes that keep finishing extend the wait past one bound, a last socket
-that never closes ends it, and a call-off ends it at once, and the
+that never closes ends it, and a call-off ends it at once, that a
+move's target back within the limit lets it go on and one away past it,
+or a move no longer wanted, ends that wait, and the
 runtime's tests that a pinned actor outlives its idle timeout, is never
 evicted, and that a waiter for a slot evicts another actor, of its own
 app or of another app in the shared pool, or is woken when the last pin
