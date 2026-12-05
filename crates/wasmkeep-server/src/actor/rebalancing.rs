@@ -64,6 +64,9 @@ pub(super) struct State {
     /// Actors this node acquired through a take call while not their home
     /// in its own view, and when.
     taken: Mutex<HashMap<ActorAddress, tokio::time::Instant>>,
+    /// Actors a take call is under way for here, each with the number of
+    /// marks held on it ([`State::mark_taking`]).
+    taking: Mutex<HashMap<ActorAddress, usize>>,
     /// The held spread actors away from their home as of the last pass;
     /// `u64::MAX` before the first.
     misplaced: AtomicU64,
@@ -84,6 +87,7 @@ impl Default for State {
     fn default() -> Self {
         Self {
             taken: Mutex::default(),
+            taking: Mutex::default(),
             misplaced: AtomicU64::new(u64::MAX),
             pass: Mutex::new(Pass {
                 in_flight: HashSet::new(),
@@ -99,19 +103,30 @@ impl Default for State {
     }
 }
 
-/// A held closing mark ([`State::mark_closing`]).
-pub(super) struct ClosingMark<'a> {
-    state: &'a State,
+/// A held mark on an actor, counted in `marks` until dropped: a closing
+/// mark ([`State::mark_closing`]) or a taking one ([`State::mark_taking`]).
+pub(super) struct Mark<'a> {
+    marks: &'a Mutex<HashMap<ActorAddress, usize>>,
     address: ActorAddress,
 }
 
-impl Drop for ClosingMark<'_> {
+impl<'a> Mark<'a> {
+    fn new(marks: &'a Mutex<HashMap<ActorAddress, usize>>, address: &ActorAddress) -> Self {
+        *lock(marks).entry(address.clone()).or_insert(0) += 1;
+        Self {
+            marks,
+            address: address.clone(),
+        }
+    }
+}
+
+impl Drop for Mark<'_> {
     fn drop(&mut self) {
-        let mut closing = lock(&self.state.closing);
-        if let Some(n) = closing.get_mut(&self.address) {
+        let mut marks = lock(self.marks);
+        if let Some(n) = marks.get_mut(&self.address) {
             *n -= 1;
             if *n == 0 {
-                closing.remove(&self.address);
+                marks.remove(&self.address);
             }
         }
     }
@@ -173,12 +188,17 @@ impl State {
     /// drain's hand-over, from before it closes the sockets until its
     /// release (a parked room's move: until its take), an early return or
     /// a cancelled future included. Marks nest.
-    pub(super) fn mark_closing(&self, address: &ActorAddress) -> ClosingMark<'_> {
-        *lock(&self.closing).entry(address.clone()).or_insert(0) += 1;
-        ClosingMark {
-            state: self,
-            address: address.clone(),
-        }
+    pub(super) fn mark_closing(&self, address: &ActorAddress) -> Mark<'_> {
+        Mark::new(&self.closing, address)
+    }
+
+    /// Marks a take call for `address` under way until the mark is
+    /// dropped, after the take is recorded ([`Self::taken`]): the take job
+    /// holds the actor from its acquisition, before it ends and the take
+    /// is recorded, and a pass in between must not move the actor at once
+    /// (ADR 0040, section 14, rule 7). Marks nest.
+    pub(super) fn mark_taking(&self, address: &ActorAddress) -> Mark<'_> {
+        Mark::new(&self.taking, address)
     }
 
     /// Whether `target` is backed off after a failed move or cold take.
@@ -410,12 +430,14 @@ fn held_spread(inner: &ServiceInner, cluster: &Cluster) -> Vec<HeldHere> {
     let moving = lock(&inner.moves);
     let restoring = lock(&inner.restoring);
     let taken = lock(&inner.rebalance.taken);
+    let taking = lock(&inner.rebalance.taking);
     addresses
         .into_iter()
         .map(|address| HeldHere {
             taken: taken.get(&address).map(|at| at.elapsed()),
             busy: moving.contains_key(&address)
                 || restoring.contains_key(&address)
+                || taking.contains_key(&address)
                 || requested.contains(&(address.class().to_owned(), address.name().to_owned())),
             sockets: u64::try_from(inner.sockets.of(&address, None).len()).unwrap_or(u64::MAX),
             address,

@@ -373,6 +373,9 @@ impl ActorService {
 
     /// Runs the take job for `address` on this node.
     pub(super) async fn take_here(&self, address: &ActorAddress) -> Taken {
+        // Busy for the rebalance from before the job acquires the actor
+        // until the take is recorded below, a cancelled call included.
+        let _taking = self.inner.rebalance.mark_taking(address);
         self.inner.forget_owner(address);
         let job =
             self.inner
