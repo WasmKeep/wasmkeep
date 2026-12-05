@@ -351,6 +351,8 @@ impl ActorService {
         if self.inner.cluster.as_ref().is_some_and(|c| c.draining()) {
             return crate::cluster::unavailable("this node is draining; it takes no actor\n");
         }
+        #[cfg(feature = "test-hooks")]
+        self.inner.rebalance.note_take_call();
         match self.take_here(address).await {
             Taken::Held => text_response(StatusCode::OK, "held\n"),
             Taken::HeldBy(holder) => {
@@ -373,6 +375,8 @@ impl ActorService {
 
     /// Runs the take job for `address` on this node.
     pub(super) async fn take_here(&self, address: &ActorAddress) -> Taken {
+        #[cfg(feature = "test-hooks")]
+        self.inner.rebalance.take_gate().await;
         // Busy for the rebalance from before the job can acquire the
         // actor until the job has recorded the take. The job carries the
         // mark: an accepted job runs on when this call is cancelled.

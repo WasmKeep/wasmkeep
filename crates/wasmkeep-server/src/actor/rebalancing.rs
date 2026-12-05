@@ -54,9 +54,41 @@ impl Backoff {
     }
 }
 
-/// The answer of a cold take shared by the upgrades that wait for it: the
-/// owner to relay to, or `None` to wake the actor where it landed.
-type Cold = Arc<tokio::sync::OnceCell<Option<String>>>;
+/// The answer of a cold take shared by the upgrades that wait for it,
+/// once the take ends: the owner to relay to, or `None` to wake the actor
+/// where it landed.
+type Cold = tokio::sync::watch::Receiver<Option<Option<String>>>;
+
+/// Cold takes under way, one per actor, each removed by its own task.
+type ColdTakes = Arc<Mutex<HashMap<ActorAddress, Cold>>>;
+
+/// Removes a cold take's entry when its task ends, however it ends: only
+/// that take's own, never one started after it.
+struct ColdEnd {
+    cold: ColdTakes,
+    address: ActorAddress,
+    mine: Cold,
+}
+
+impl Drop for ColdEnd {
+    fn drop(&mut self) {
+        let mut cold = lock(&self.cold);
+        if cold
+            .get(&self.address)
+            .is_some_and(|c| c.same_channel(&self.mine))
+        {
+            cold.remove(&self.address);
+        }
+    }
+}
+
+/// The answer of a cold take, once it ends; `None` (wake it here) if its
+/// task ended without one.
+async fn answer_of(mut cold: Cold) -> Option<String> {
+    cold.wait_for(Option::is_some)
+        .await
+        .map_or(None, |answer| answer.clone().flatten())
+}
 
 /// This node's rebalance state, shared by the pass, the take path and the
 /// WebSocket upgrade.
@@ -76,6 +108,15 @@ pub(super) struct State {
     target_waits: AtomicU64,
     #[cfg(feature = "test-hooks")]
     targets_back: AtomicU64,
+    /// Take calls received here wait while this holds `true`; how many
+    /// reached that wait, and how many upgrades awaited a cold take another
+    /// upgrade started (test hooks).
+    #[cfg(feature = "test-hooks")]
+    takes_held: tokio::sync::watch::Sender<bool>,
+    #[cfg(feature = "test-hooks")]
+    takes_waiting: AtomicU64,
+    #[cfg(feature = "test-hooks")]
+    cold_joins: AtomicU64,
     /// The held spread actors away from their home as of the last pass;
     /// `u64::MAX` before the first.
     misplaced: AtomicU64,
@@ -86,10 +127,11 @@ pub(super) struct State {
     /// Actors whose sockets a move or a drain's hand-over is closing, each
     /// with the number of marks held on it.
     closing: Marks,
-    /// Targets a move or a cold take failed on.
-    targets: Mutex<HashMap<String, Backoff>>,
+    /// Targets a move or a cold take failed on, each with the instance
+    /// (its heartbeat's) that failed.
+    targets: Mutex<HashMap<String, (Backoff, Option<String>)>>,
     /// Cold takes under way, one per actor.
-    cold: Mutex<HashMap<ActorAddress, Cold>>,
+    cold: ColdTakes,
 }
 
 impl Default for State {
@@ -103,6 +145,12 @@ impl Default for State {
             target_waits: AtomicU64::new(0),
             #[cfg(feature = "test-hooks")]
             targets_back: AtomicU64::new(0),
+            #[cfg(feature = "test-hooks")]
+            takes_held: tokio::sync::watch::channel(false).0,
+            #[cfg(feature = "test-hooks")]
+            takes_waiting: AtomicU64::new(0),
+            #[cfg(feature = "test-hooks")]
+            cold_joins: AtomicU64::new(0),
             misplaced: AtomicU64::new(u64::MAX),
             pass: Mutex::new(Pass {
                 in_flight: HashSet::new(),
@@ -113,7 +161,7 @@ impl Default for State {
             active: Arc::default(),
             closing: Marks::default(),
             targets: Mutex::default(),
-            cold: Mutex::default(),
+            cold: Arc::default(),
         }
     }
 }
@@ -255,17 +303,62 @@ impl State {
         )
     }
 
-    /// Whether `target` is backed off after a failed move or cold take.
-    pub(super) fn target_backed_off(&self, target: &str) -> bool {
-        lock(&self.targets).get(target).is_some_and(Backoff::active)
+    /// Take calls received from now on wait while `held` (released at
+    /// once when it turns `false`).
+    #[cfg(feature = "test-hooks")]
+    pub(super) fn hold_takes(&self, held: bool) {
+        self.takes_held.send_replace(held);
     }
 
-    /// A move or a cold take to `target` failed: it is left out for
-    /// `first` (the heartbeat horizon), doubling on each failure in a row.
-    pub(super) fn target_failed(&self, target: &str, first: Duration) {
+    /// A take call received here: counted if takes are held.
+    #[cfg(feature = "test-hooks")]
+    pub(super) fn note_take_call(&self) {
+        if *self.takes_held.borrow() {
+            self.takes_waiting.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// A take here (a take call's, or this node's own as a move's
+    /// target): waits while takes are held.
+    #[cfg(feature = "test-hooks")]
+    pub(super) async fn take_gate(&self) {
+        let mut held = self.takes_held.subscribe();
+        let _ = held.wait_for(|h| !*h).await;
+    }
+
+    /// The take calls received while takes were held, so far.
+    #[cfg(feature = "test-hooks")]
+    pub(super) fn takes_waiting(&self) -> u64 {
+        self.takes_waiting.load(Ordering::Relaxed)
+    }
+
+    /// The upgrades that started waiting for a cold take another one
+    /// started, so far.
+    #[cfg(feature = "test-hooks")]
+    pub(super) fn cold_joins(&self) -> u64 {
+        self.cold_joins.load(Ordering::Relaxed)
+    }
+
+    /// Whether `target`, whose heartbeat now names `instance`, is backed
+    /// off after a failed move or cold take. A backoff concerns the
+    /// instance that failed: it ends when the node's heartbeat shows
+    /// another one (ADR 0040, section 14, amendment of 2026-12-05).
+    pub(super) fn target_backed_off(&self, target: &str, instance: Option<&str>) -> bool {
+        lock(&self.targets)
+            .get(target)
+            .is_some_and(|(b, failed)| b.active() && failed.as_deref() == instance)
+    }
+
+    /// A move or a cold take to `target`, its heartbeat naming `instance`,
+    /// failed: it is left out for `first` (the heartbeat horizon), doubling
+    /// on each failure in a row of that instance.
+    pub(super) fn target_failed(&self, target: &str, instance: Option<String>, first: Duration) {
         let mut targets = lock(&self.targets);
-        let before = targets.get(target).copied();
-        targets.insert(target.to_owned(), Backoff::after(before, first));
+        let before = targets
+            .get(target)
+            .filter(|(_, failed)| *failed == instance)
+            .map(|(b, _)| *b);
+        targets.insert(target.to_owned(), (Backoff::after(before, first), instance));
     }
 
     /// `target` took an actor: its failures are forgotten.
@@ -273,28 +366,45 @@ impl State {
         lock(&self.targets).remove(target);
     }
 
+    /// The answer of the cold take of `address` under way on this node,
+    /// once it comes; `None` when none is under way. It never starts one.
+    pub(super) async fn cold_under_way(&self, address: &ActorAddress) -> Option<Option<String>> {
+        let cold = lock(&self.cold).get(address).cloned()?;
+        #[cfg(feature = "test-hooks")]
+        self.cold_joins.fetch_add(1, Ordering::Relaxed);
+        Some(answer_of(cold).await)
+    }
+
     /// Runs `take` for `address` unless a cold take of it is under way, in
-    /// which case its answer is awaited instead: one take per actor.
+    /// which case its answer is awaited instead: one take per actor. The
+    /// take runs in a task of its own, so an upgrade that goes away (its
+    /// client disconnected) never cancels a take other upgrades wait for,
+    /// and the task removes its entry when it ends, whatever happens.
     pub(super) async fn cold_take<F>(&self, address: &ActorAddress, take: F) -> Option<String>
     where
-        F: std::future::Future<Output = Option<String>>,
+        F: std::future::Future<Output = Option<String>> + Send + 'static,
     {
-        let (cell, mine) = {
+        let cold = {
             let mut cold = lock(&self.cold);
             match cold.get(address) {
-                Some(cell) => (Arc::clone(cell), false),
+                Some(under_way) => under_way.clone(),
                 None => {
-                    let cell = Cold::default();
-                    cold.insert(address.clone(), Arc::clone(&cell));
-                    (cell, true)
+                    let (answer, under_way) = tokio::sync::watch::channel(None);
+                    cold.insert(address.clone(), under_way.clone());
+                    let end = ColdEnd {
+                        cold: Arc::clone(&self.cold),
+                        address: address.clone(),
+                        mine: under_way.clone(),
+                    };
+                    tokio::spawn(async move {
+                        let _end = end;
+                        answer.send_replace(Some(take.await));
+                    });
+                    under_way
                 }
             }
         };
-        let answer = cell.get_or_init(|| take).await.clone();
-        if mine {
-            lock(&self.cold).remove(address);
-        }
-        answer
+        answer_of(cold).await
     }
 }
 
@@ -349,7 +459,10 @@ fn kick(inner: &Arc<ServiceInner>, cluster: &Arc<Cluster>, awaiting: &Awaiting) 
             serving_for: p.serving_for,
             can_take: p.can_take,
             load: p.load,
-            failed: p.suspected || inner.rebalance.target_backed_off(&p.node),
+            failed: p.suspected
+                || inner
+                    .rebalance
+                    .target_backed_off(&p.node, p.instance.as_deref()),
         })
         .collect();
     let mine: Vec<rebalance::Held<'_>> = held
@@ -438,13 +551,19 @@ fn kick(inner: &Arc<ServiceInner>, cluster: &Arc<Cluster>, awaiting: &Awaiting) 
             match end {
                 MoveEnd::Moved => inner.rebalance.target_took(&target),
                 MoveEnd::Refused => {
-                    inner.rebalance.target_failed(&target, horizon);
+                    inner
+                        .rebalance
+                        .target_failed(&target, cluster.peer_instance(&target), horizon);
                     cluster.suspect(&target);
                 }
                 // Alive, asking for a retry for the take's retries: backed
                 // off, so the next edges do not wait on it too, but not
                 // suspected (routing goes on sending it requests).
-                MoveEnd::Unavailable => inner.rebalance.target_failed(&target, horizon),
+                MoveEnd::Unavailable => {
+                    inner
+                        .rebalance
+                        .target_failed(&target, cluster.peer_instance(&target), horizon);
+                }
                 MoveEnd::Elsewhere | MoveEnd::Busy => {}
             }
             // Closed loop: the next move starts when one ends.
@@ -557,4 +676,53 @@ async fn move_home(
     };
     crate::metrics::rebalance_move(&inner.app_labels, outcome, closed);
     (end, closed)
+}
+
+#[cfg(test)]
+mod cold_tests {
+    use super::*;
+
+    /// Waits until `done`, at most 5 s.
+    async fn until(done: impl Fn() -> bool) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !done() {
+            assert!(tokio::time::Instant::now() < deadline, "never happened");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// The upgrade that started a cold take goes away (its client
+    /// disconnected, and the server dropped its future) while the take is
+    /// under way: the take goes on, an upgrade that waits for it gets its
+    /// real answer, and nothing is left of it once it is answered, so the
+    /// next upgrade starts a take of its own (ADR 0040, section 14).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_cold_take_whose_upgrade_went_away_still_answers_the_others_and_leaves_nothing() {
+        let state = Arc::new(State::default());
+        let address = ActorAddress::new("default", "edge", "lobby.e1").unwrap();
+        let (go, wait) = tokio::sync::oneshot::channel::<()>();
+        let first = {
+            let (state, address) = (Arc::clone(&state), address.clone());
+            tokio::spawn(async move {
+                state
+                    .cold_take(&address, async move {
+                        let _ = wait.await;
+                        Some("a".to_owned())
+                    })
+                    .await
+            })
+        };
+        until(|| lock(&state.cold).contains_key(&address)).await;
+        first.abort();
+        assert!(first.await.unwrap_err().is_cancelled());
+        let later = {
+            let (state, address) = (Arc::clone(&state), address.clone());
+            tokio::spawn(async move { state.cold_under_way(&address).await })
+        };
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let _ = go.send(());
+        assert_eq!(later.await.unwrap(), Some(Some("a".to_owned())));
+        until(|| !lock(&state.cold).contains_key(&address)).await;
+        assert_eq!(state.cold_under_way(&address).await, None);
+    }
 }

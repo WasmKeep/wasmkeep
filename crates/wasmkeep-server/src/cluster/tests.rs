@@ -887,7 +887,10 @@ async fn only_serving_peers_of_the_same_app_that_are_not_draining_are_chosen() {
     let a = ActorAddress::new("t", "room", "x").unwrap();
     me.suspect("good");
     assert_eq!(me.chosen_peer(&a), None, "the only peer is suspect");
-    me.suspects.lock().unwrap().insert("good".to_owned(), 0);
+    me.suspects
+        .lock()
+        .unwrap()
+        .insert("good".to_owned(), (0, None));
     assert_eq!(
         me.chosen_peer(&a).as_deref(),
         Some("good"),

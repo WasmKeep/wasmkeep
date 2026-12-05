@@ -2467,3 +2467,316 @@ async fn upgrades_in_the_gap_of_a_move_to_a_slow_target_follow_the_move() {
     );
     drop(nodes);
 }
+
+/// A move home whose clients reconnect through a third node, in the gap
+/// between the owner's release and the target's take (ADR 0040, section
+/// 14: one take runs per actor at a time, and the sockets reconnecting to
+/// one cold edge wait for its answer). The edge is homed on a and held on
+/// b; an operator's move sends it home. a's take calls are held, so the
+/// gap stays open: b has released the edge, and the first socket through c
+/// finds nobody holding it and asks a to take it. Then c stops choosing a
+/// for a while (a suspicion, as after a relay a did not answer; a late
+/// heartbeat does the same), and a second socket reaches c. It waits for
+/// the take under way instead of waking the edge on c: the edge ends on a,
+/// and c never writes its ownership record. Before, the second socket
+/// woke it on c, b's take found it held there, and the move ended
+/// `taken_elsewhere`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_socket_through_a_third_node_in_a_moves_gap_waits_for_the_take_under_way() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    // c's ownership writes are counted: it takes the edge only if it
+    // writes one, however briefly it then holds it.
+    let watched = Arc::new(Flaky::new(
+        Arc::clone(&store),
+        Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    ));
+    let seen_by_c: Arc<dyn ObjectStore> = Arc::clone(&watched) as Arc<dyn ObjectStore>;
+    let mut nodes = Vec::new();
+    for (id, dir) in ["a", "b", "c"].into_iter().zip(&dirs) {
+        let seen = if id == "c" { &seen_by_c } else { &store };
+        nodes.push(
+            room_node(id, dir.path(), seen, |config| {
+                let cluster = config.cluster.as_mut().unwrap();
+                cluster.rebalance_settings = Some(nothing_moves(cluster.heartbeat));
+            })
+            .await,
+        );
+    }
+    for id in ["a", "b", "c"] {
+        wait_drain_line(&store, id, "serving").await;
+    }
+    settle().await;
+    let edge = edge_on("a", &[]);
+    let r = send_reachable(
+        nodes[1].addr,
+        "POST",
+        &format!("/actor/edge/{edge}/durable"),
+        "",
+    )
+    .await;
+    assert_eq!(
+        (r.status, r.node.as_deref()),
+        (200, Some("b")),
+        "{}",
+        r.body
+    );
+    let (a, c) = (&nodes[0], &nodes[2]);
+    a.service.hold_takes_for_tests(true);
+    request_move_of(&store, "edge", &edge, "a").await;
+    // The gap: b released the edge, and its take waits on a.
+    assert!(
+        wait_until(
+            || a.service.takes_held_for_tests() >= 1,
+            Duration::from_secs(15)
+        )
+        .await,
+        "b's take never reached a"
+    );
+    assert_eq!(
+        holder(&store, "edge", &edge).await,
+        None,
+        "not released by b"
+    );
+    let c_wrote = watched.owner_puts.load(Ordering::SeqCst);
+    let url = format!("ws://{}/actor/edge/{edge}", c.addr);
+    let open = |url: String| {
+        tokio::spawn(async move {
+            tokio::time::timeout(
+                Duration::from_secs(20),
+                tokio_tungstenite::connect_async(url),
+            )
+            .await
+            .map(|r| r.map(|(socket, _)| socket))
+        })
+    };
+    // The first socket through c asks the edge's home to take it.
+    let first = open(url.clone());
+    assert!(
+        wait_until(
+            || a.service.takes_held_for_tests() >= 2,
+            Duration::from_secs(10)
+        )
+        .await,
+        "c's cold take never reached a"
+    );
+    // c leaves a out for a while; a second socket reaches c meanwhile.
+    c.service.suspect_for_tests("a");
+    let joins = c.service.cold_joins_for_tests();
+    let second = open(url);
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while c.service.cold_joins_for_tests() == joins && std::time::Instant::now() < deadline {
+        assert_ne!(
+            holder(&store, "edge", &edge).await.as_deref(),
+            Some("c"),
+            "woken on c, the relaying node, while its take on a was under way"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        c.service.cold_joins_for_tests() > joins,
+        "the second socket did not wait for c's take under way"
+    );
+    a.service.hold_takes_for_tests(false);
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let at = holder(&store, "edge", &edge).await;
+        if at.as_deref() == Some("a") {
+            break;
+        }
+        assert_ne!(at.as_deref(), Some("c"), "taken by c in the move's gap");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "not moved to a: on {at:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    for socket in [first, second] {
+        let socket = socket.await.unwrap();
+        assert!(
+            matches!(socket, Ok(Ok(_))),
+            "a socket through c did not connect: {socket:?}"
+        );
+    }
+    assert_eq!(
+        watched.owner_puts.load(Ordering::SeqCst),
+        c_wrote,
+        "woken on c in the move's gap: c wrote an ownership record"
+    );
+    drop(nodes);
+}
+
+/// A doubt about a node (a suspicion, a target backed off after a failed
+/// take) concerns the instance that failed (ADR 0040, section 14,
+/// amendment of 2026-12-05). c doubts a, the home of two edges held on b.
+/// While a runs the same instance, a socket through c in the gap of a
+/// move home finds the home not askable and wakes the edge on c at once
+/// (a wake-up is never refused). Once a restarted and c reads its new
+/// instance serving, a socket through c in the same gap, with no take
+/// under way, asks a to take the edge: c writes no ownership record and
+/// the edge ends on a. Before, the doubt outlived the restart and the
+/// socket woke the edge on c.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_doubt_about_a_home_ends_when_it_restarts_as_another_instance() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let watched = Arc::new(Flaky::new(
+        Arc::clone(&store),
+        Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    ));
+    let seen_by_c: Arc<dyn ObjectStore> = Arc::clone(&watched) as Arc<dyn ObjectStore>;
+    let adjust = |config: &mut ActorConfig| {
+        let cluster = config.cluster.as_mut().unwrap();
+        cluster.rebalance_settings = Some(nothing_moves(cluster.heartbeat));
+    };
+    let mut nodes = Vec::new();
+    for (id, dir) in ["a", "b", "c"].into_iter().zip(&dirs) {
+        let seen = if id == "c" { &seen_by_c } else { &store };
+        nodes.push(room_node(id, dir.path(), seen, adjust).await);
+    }
+    for id in ["a", "b", "c"] {
+        wait_drain_line(&store, id, "serving").await;
+    }
+    settle().await;
+    let control = edge_on("a", &[]);
+    let edge = edge_on("a", &[&control]);
+    for e in [&control, &edge] {
+        let r = send_reachable(
+            nodes[1].addr,
+            "POST",
+            &format!("/actor/edge/{e}/durable"),
+            "",
+        )
+        .await;
+        assert_eq!(
+            (r.status, r.node.as_deref()),
+            (200, Some("b")),
+            "{}",
+            r.body
+        );
+    }
+    let instance_before = nodes[2].service.peer_seen_for_tests("a").unwrap().0;
+    assert!(instance_before.is_some(), "c reads no instance for a");
+    nodes[2].service.doubt_for_tests("a");
+
+    // The same instance: the socket through c wakes the edge there.
+    nodes[0].service.hold_takes_for_tests(true);
+    request_move_of(&store, "edge", &control, "a").await;
+    assert!(
+        wait_until(
+            || nodes[0].service.takes_held_for_tests() >= 1,
+            Duration::from_secs(15)
+        )
+        .await,
+        "b's take of the control edge never reached a"
+    );
+    let c_addr = nodes[2].addr;
+    let url = move |name: &str| format!("ws://{c_addr}/actor/edge/{name}");
+    let socket = tokio::time::timeout(
+        Duration::from_secs(10),
+        tokio_tungstenite::connect_async(url(&control)),
+    )
+    .await;
+    assert!(matches!(socket, Ok(Ok(_))), "{socket:?}");
+    assert_eq!(
+        holder(&store, "edge", &control).await.as_deref(),
+        Some("c"),
+        "the control edge was not woken on c, which doubts a"
+    );
+    assert_eq!(
+        nodes[0].service.takes_held_for_tests(),
+        1,
+        "c asked a, which it doubts"
+    );
+    drop(socket);
+    nodes[0].service.hold_takes_for_tests(false);
+
+    // a restarts: another instance, which c reads serving with its load.
+    drain(&store, "a").await;
+    wait_drain_line(&store, "a", "drained").await;
+    stop_listening(nodes.remove(0)).await;
+    undrain(&store, "a").await;
+    let a = room_node("a", dirs[0].path(), &store, adjust).await;
+    wait_drain_line(&store, "a", "serving").await;
+    let c = &nodes[1];
+    assert!(
+        wait_until(
+            || c.service
+                .peer_seen_for_tests("a")
+                .is_some_and(|(instance, serving, load)| {
+                    instance.is_some() && instance != instance_before && serving && load
+                }),
+            Duration::from_secs(20)
+        )
+        .await,
+        "c never read a's new instance serving with a load line"
+    );
+
+    // The gap of the move home, and one socket through c, no take under
+    // way: c asks a.
+    a.service.hold_takes_for_tests(true);
+    request_move_of(&store, "edge", &edge, "a").await;
+    assert!(
+        wait_until(
+            || a.service.takes_held_for_tests() >= 1,
+            Duration::from_secs(15)
+        )
+        .await,
+        "b's take never reached a"
+    );
+    assert_eq!(
+        holder(&store, "edge", &edge).await,
+        None,
+        "not released by b"
+    );
+    let c_wrote = watched.owner_puts.load(Ordering::SeqCst);
+    let open = {
+        let url = url(&edge);
+        tokio::spawn(async move {
+            tokio::time::timeout(
+                Duration::from_secs(20),
+                tokio_tungstenite::connect_async(url),
+            )
+            .await
+            .map(|r| r.map(|(socket, _)| socket))
+        })
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while a.service.takes_held_for_tests() < 2 {
+        assert_ne!(
+            holder(&store, "edge", &edge).await.as_deref(),
+            Some("c"),
+            "woken on c, whose doubt about a outlived a's restart"
+        );
+        assert!(
+            std::time::Instant::now() < deadline,
+            "c's cold take never reached a"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    a.service.hold_takes_for_tests(false);
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let at = holder(&store, "edge", &edge).await;
+        if at.as_deref() == Some("a") {
+            break;
+        }
+        assert_ne!(at.as_deref(), Some("c"), "taken by c in the move's gap");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "not moved to a: on {at:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let socket = open.await.unwrap();
+    assert!(
+        matches!(socket, Ok(Ok(_))),
+        "the socket through c did not connect: {socket:?}"
+    );
+    assert_eq!(
+        watched.owner_puts.load(Ordering::SeqCst),
+        c_wrote,
+        "woken on c in the move's gap: c wrote an ownership record"
+    );
+    drop((a, nodes));
+}

@@ -117,45 +117,78 @@ impl ActorService {
         self.open_socket(class, name, req, Opener::Front).await
     }
 
-    /// For an upgrade that found nobody holding `address` (ADR 0040,
-    /// section 14): if its class spreads and its home is a peer, asks the
-    /// home to take it (a take call, ADR 0017), and returns the node to
-    /// relay the socket to. `None` wakes it here as before: not a spread
-    /// class, rebalancing off, this node the home or draining, a relayed
-    /// upgrade (it is never sent on), or the take refused or failed.
+    /// For an upgrade about to wake `address` here (ADR 0040, section 14):
+    /// if its class spreads and its home is a peer, asks the home to take it
+    /// (a take call, ADR 0017), and returns the node to relay the socket to.
+    /// `ask` is whether the upgrade found nobody holding it; one that did
+    /// not (its read failed, say) only waits for a take another upgrade
+    /// started here. `None` wakes it here as before: not a spread class,
+    /// rebalancing off, this node the home or draining, a relayed upgrade
+    /// (it is never sent on), or the take refused or failed.
     async fn take_at_home<B>(
         &self,
-        cluster: &Cluster,
+        cluster: &Arc<Cluster>,
         address: &ActorAddress,
         req: &Request<B>,
+        ask: bool,
     ) -> Option<String> {
-        if crate::cluster::never_forward(req)
-            || cluster.draining()
-            || !self.inner.goes_home(cluster, address)
+        if crate::cluster::never_forward(req) || !self.inner.goes_home(cluster, address) {
+            return None;
+        }
+        // One take per actor: a take of it already under way here is
+        // waited for, whatever this upgrade read and whether the home could
+        // be asked now (left out for a moment by a suspicion or a late
+        // heartbeat, or out of the set the home is chosen from). Otherwise
+        // a socket reconnecting through this node in the gap of a move home
+        // would wake the actor here just before the home takes it, and the
+        // move would end `taken_elsewhere`. Not for an actor held here.
+        if !cluster.holds_here(address)
+            && let Some(answer) = self.inner.rebalance.cold_under_way(address).await
         {
+            return answer;
+        }
+        if !ask || cluster.draining() {
             return None;
         }
         let home = cluster.spread_home(address)?;
         // A home that cannot take it now: not answering take calls, a take
         // that failed a moment ago (backed off, doubling), or no room by
         // ADR 0041's candidate conditions.
-        let room = cluster
+        let peer = cluster
             .rebalance_peers()
             .into_iter()
-            .find(|p| p.node == home)
-            .and_then(|p| p.load);
-        if !cluster.can_take(&home)
-            || self.inner.rebalance.target_backed_off(&home)
-            || !wasmkeep_cluster::rebalance::has_room(room)
-        {
+            .find(|p| p.node == home);
+        let room = peer.as_ref().and_then(|p| p.load);
+        let instance = peer.as_ref().and_then(|p| p.instance.clone());
+        let backed_off = self
+            .inner
+            .rebalance
+            .target_backed_off(&home, instance.as_deref());
+        if !cluster.can_take(&home) || backed_off || !wasmkeep_cluster::rebalance::has_room(room) {
+            tracing::debug!(
+                app = %crate::logging::app(address),
+                actor = %crate::logging::actor(address),
+                %home,
+                instance = ?instance,
+                suspected = peer.as_ref().is_some_and(|p| p.suspected),
+                serving = peer.as_ref().is_some_and(|p| p.drain == Some(wasmkeep_cluster::membership::DrainState::Serving)),
+                drain_requested = peer.as_ref().is_some_and(|p| p.drain_requested),
+                reachable = peer.as_ref().is_some_and(|p| p.reachable),
+                answers_takes = peer.as_ref().is_some_and(|p| p.can_take),
+                backed_off,
+                has_room = wasmkeep_cluster::rebalance::has_room(room),
+                "socket: its home cannot be asked to take the spread actor now; woken here"
+            );
             return None;
         }
         // One take per actor: the sockets reconnecting to one cold edge
         // at once wait for the first one's answer.
-        let inner = Arc::clone(&self.inner);
+        let (inner, cluster) = (Arc::clone(&self.inner), Arc::clone(cluster));
+        let taken = address.clone();
         self.inner
             .rebalance
             .cold_take(address, async move {
+                let address = &taken;
                 let app = &inner.app_labels;
                 let horizon = Duration::from_millis(cluster.heartbeat_horizon());
                 match cluster.take(&home, address).await {
@@ -173,14 +206,14 @@ impl ActorService {
                         crate::metrics::placement_spread(app, "home_failed");
                         match answer {
                             crate::cluster::TakeAnswer::Failed(_) => {
-                                inner.rebalance.target_failed(&home, horizon);
+                                inner.rebalance.target_failed(&home, instance, horizon);
                                 cluster.suspect(&home);
                             }
                             // Alive, asking for a retry: the next cold
                             // edges do not wait on it, but it is not
                             // suspected.
                             crate::cluster::TakeAnswer::Unavailable(_) => {
-                                inner.rebalance.target_failed(&home, horizon);
+                                inner.rebalance.target_failed(&home, instance, horizon);
                             }
                             _ => {}
                         }
@@ -346,14 +379,14 @@ impl ActorService {
             // A spread actor nobody holds (ADR 0040, section 14): its home
             // takes it first, and the socket is relayed there as to any
             // other owner, so a socket no longer decides where an edge
-            // runs. A take refused, failed or not sent wakes it here, as
+            // runs. Any other route still waits for a take of it under way
+            // here. A take refused, failed or not sent wakes it here, as
             // before: a wake-up is never refused for it.
-            if route == super::routing::Cold::Nobody
-                && !home_asked
-                && let Some(cluster) = &self.inner.cluster
-            {
-                home_asked = true;
-                if let Some(owner) = self.take_at_home(cluster, &address, &req).await {
+            if !home_asked && let Some(cluster) = &self.inner.cluster {
+                let ask = route == super::routing::Cold::Nobody;
+                home_asked = ask;
+                if let Some(owner) = self.take_at_home(cluster, &address, &req, ask).await {
+                    home_asked = true;
                     self.inner.mailboxes.hibernate(&address);
                     self.inner.remember_owner(&address, &owner);
                     continue;

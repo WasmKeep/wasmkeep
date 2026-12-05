@@ -1338,7 +1338,10 @@ ends:
   off, 10 s doubling up to 160 s; the target is not blamed;
 - `failed`, the target refused the take or did not answer: the target is
   suspected and backed off, a heartbeat horizon doubling on each failure
-  in a row up to 160 s, for moves and cold sockets alike. A take answered
+  in a row up to 160 s, for moves and cold sockets alike. Both concern
+  the instance that failed: they end when the node's heartbeat shows
+  another instance (amendment of 2026-12-05); a node that restarted is
+  asked again at once. A take answered
   `503` is not a failure (amendment of 2026-11-28): it is sent again for
   2 s, and one answered `503` throughout backs the target off the same way
   without suspecting it (counted `busy`).
@@ -1368,7 +1371,14 @@ owner. A take refused, failed or not answered within its 10 s wakes the
 actor where the socket landed, as before: **a wake-up is never refused**.
 A relayed upgrade is never asked again. One take runs per actor at a
 time: the sockets reconnecting to one cold edge at once wait for its
-answer. A home without room (ADR 0041, section 4), or backed off after a
+answer, including one that would not ask the home itself (amendment of
+2026-12-05). A later socket waits for the take under way even when the
+home is left out of this node's view for a moment (a suspicion, a late
+heartbeat) or its own read failed: waking the edge here meanwhile would
+end a move's gap with the edge on this node, and the move
+`taken_elsewhere`. The take runs on its own, so an upgrade that goes
+away (its client disconnected) neither cancels it nor leaves its answer
+behind: the next socket after it ends asks again. A home without room (ADR 0041, section 4), or backed off after a
 failed take, is not asked; a take that fails suspects and backs it off. ADR 0041's reasons against a take
 at wake-up do not hold here: an edge exists before any socket reaches it
 (the room's `init` creates it before the directory names it), and a
@@ -1591,7 +1601,17 @@ nodes, the rejoined node on a slow bucket, ends with every edge home, no move
 or cold take failed, none ended `taken_elsewhere`, and each
 client closed at most twice (without the read of the record, moves ended
 `taken_elsewhere` and edges went back and forth between the other two
-nodes). `cluster status` shows the pause.
+nodes); an operator's move home whose target holds its take calls, with a
+first socket through a third node asking the home and a second arriving
+once that node suspects the home, ends on the target, the third node
+writing no ownership record (before the amendment of 2026-12-05, the
+second socket woke the edge there and the move ended `taken_elsewhere`);
+a node that doubts the home (suspected, backed off) wakes the edge
+itself in such a gap while the home runs the same instance, and asks the
+home once it restarted, the edge ending there (before, the doubt
+outlived the restart). Unit tests check that a cold take whose upgrade
+went away still answers the sockets waiting for it and leaves nothing
+behind. `cluster status` shows the pause.
 
 ## Consequences
 

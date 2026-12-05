@@ -265,7 +265,7 @@ impl Cluster {
         let suspects: Vec<String> = {
             let now = now_ms();
             let mut s = self.suspects.lock().unwrap_or_else(|p| p.into_inner());
-            s.retain(|_, until| *until > now);
+            s.retain(|_, (until, _)| *until > now);
             s.keys().cloned().collect()
         };
         // Owned first, the view's lock released before `address_of` reads
