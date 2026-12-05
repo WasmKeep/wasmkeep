@@ -76,10 +76,12 @@ they change places if a user's need or a measurement says so.
      planned, each with a before and an after) is in the release so far.
    - Not in this release: components built for WASI 0.3. The readiness
      check of [ADR 0048](docs/adr/0048-wasi-0-3-beside-0-2.md) did not
-     pass (Wasmtime's 0.3 support is still marked experimental); it is
-     repeated when each release starts, and the 0.3 world is built in
-     the first release where it passes.
-2. `0.13.0`: **the PostgreSQL connector, and more languages.**
+     pass (Wasmtime's 0.3 support is still marked experimental). The 0.3
+     world is planned for `0.13.0` as experimental, opted into per node
+     ([amendment of 2026-12-05](docs/adr/0048-wasi-0-3-beside-0-2.md#amendment-of-2026-12-05-an-experimental-world-before-wasmtime-calls-it-ready)); the check, repeated when each
+     release starts, decides when it stops being experimental.
+2. `0.13.0`: **the PostgreSQL connector, more languages, and WASI 0.3
+   as experimental.**
    - A PostgreSQL connector through `wasmkeep:connect` (L): queries and
      batches over a pool the node keeps, the credentials never in the
      guest. Connectors are host interfaces on WASI 0.2, with SDK
@@ -87,6 +89,15 @@ they change places if a user's need or a measurement says so.
      later, in a new version of the package
      ([ADR 0032](docs/adr/0032-external-databases-and-brokers.md),
      accepted, not built).
+   - Components built for WASI 0.3, as experimental (L): off by default,
+     opted into per node (`serve --experimental-wasi-0-3`, a proposed
+     name), for code the operator trusts. Rust and actor classes first.
+     A node without the opt-in refuses such a component, and a deploy
+     with one is refused while a live node of the app has not opted in.
+     Nothing changes for a component built for 0.2. A patch release
+     turns it off if an advisory on Wasmtime's 0.3 paths has no fix in
+     the pinned line
+     ([ADR 0048, amendment of 2026-12-05](docs/adr/0048-wasi-0-3-beside-0-2.md#amendment-of-2026-12-05-an-experimental-world-before-wasmtime-calls-it-ready)).
    - An SDK for standard Go; outbound HTTP and the key-value, queue and
      workflow clients for D and MoonBit
      ([tiers](docs/languages.md)).

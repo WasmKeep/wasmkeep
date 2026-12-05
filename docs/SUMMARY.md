@@ -127,7 +127,7 @@ are designs, not available capabilities. -->
 - [0045 The generation floor of a restored app](adr/0045-the-generation-floor-of-a-restored-app.md)
 - [0046 A write acknowledged once another node holds it (accepted, built in 0.12)](adr/0046-a-write-acknowledged-once-another-node-holds-it.md)
 - [0047 Aggregation trees on the shared directory (proposed, preview in 0.11)](adr/0047-aggregation-trees-on-the-directory.md)
-- [0048 WASI 0.3 beside 0.2 (proposed, not built: not ready for 0.12)](adr/0048-wasi-0-3-beside-0-2.md)
+- [0048 WASI 0.3 beside 0.2 (proposed, not built: experimental opt-in planned for 0.13)](adr/0048-wasi-0-3-beside-0-2.md)
 - [0049 Sharding with controlled resharding on the shared directory (accepted, preview in 0.12)](adr/0049-sharding-on-the-directory.md)
 - [0050 Channels: several actors over one WebSocket (accepted, built)](adr/0050-channels-several-actors-over-one-websocket.md)
 
