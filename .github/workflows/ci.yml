@@ -356,6 +356,13 @@ jobs:
       - uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
         with:
           tool: cargo-nextest@0.9.151
+      # The cluster suites open and close many local connections, and macOS
+      # keeps each closed one in TIME_WAIT for 30 s out of 16,384 ephemeral
+      # ports: a run ran out, and binding 127.0.0.1:0 failed with "Can't
+      # assign requested address". Widen the range and shorten TIME_WAIT to
+      # 2 s on this throwaway runner (Linux has 28,232 ports and 60 s).
+      - name: More ephemeral ports, shorter TIME_WAIT
+        run: sudo sysctl -w net.inet.ip.portrange.first=16384 net.inet.ip.portrange.hifirst=16384 net.inet.tcp.msl=1000
       - run: cargo nextest run --workspace --locked --no-tests=pass --profile macos
 
   msrv:
