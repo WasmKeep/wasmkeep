@@ -724,6 +724,256 @@ async fn an_operators_move_off_home_is_undone_after_the_stay() {
     drop((a, b, c));
 }
 
+/// A node's view of the bucket that, once `armed`, stalls the first read
+/// of `name`'s history after its ownership record names `node` (the
+/// restore of a take that has acquired the actor, so the actor is held
+/// there while the take job has not ended), and never lists a request to
+/// move `name`.
+struct StallRestore {
+    inner: Arc<dyn ObjectStore>,
+    node: &'static str,
+    name: String,
+    stall: Duration,
+    armed: AtomicBool,
+    acquired: AtomicBool,
+    stalled: AtomicUsize,
+}
+
+impl StallRestore {
+    fn history(&self, location: &str) -> bool {
+        location.contains("/actors/") && location.contains(&format!("/{}/", self.name))
+    }
+
+    /// Whether this read is the one to stall.
+    fn stalls(&self, location: &str) -> bool {
+        self.history(location)
+            && self.acquired.load(Ordering::SeqCst)
+            && self.stalled.fetch_add(1, Ordering::SeqCst) == 0
+    }
+}
+
+/// `name`'s bytes in lowercase hex, as a move request's key names it.
+fn hex(name: &str) -> String {
+    name.bytes().map(|b| format!("{b:02x}")).collect()
+}
+
+impl std::fmt::Display for StallRestore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "StallRestore({})", self.inner)
+    }
+}
+
+impl std::fmt::Debug for StallRestore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "StallRestore")
+    }
+}
+
+#[async_trait::async_trait]
+impl ObjectStore for StallRestore {
+    async fn put_opts(
+        &self,
+        location: &object_store::path::Path,
+        payload: object_store::PutPayload,
+        opts: object_store::PutOptions,
+    ) -> object_store::Result<object_store::PutResult> {
+        if self.armed.load(Ordering::SeqCst)
+            && location.as_ref().contains("/owners/")
+            && location.as_ref().ends_with(&format!("/{}", self.name))
+        {
+            let body: Vec<u8> = (&payload).into_iter().flat_map(|b| b.to_vec()).collect();
+            let here = wasmkeep_cluster::node_lease::OwnerRecord::decode(&body)
+                .and_then(|r| r.holder)
+                .is_some_and(|(n, _)| n == self.node);
+            if here {
+                self.acquired.store(true, Ordering::SeqCst);
+            }
+        }
+        self.inner.put_opts(location, payload, opts).await
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        location: &object_store::path::Path,
+        opts: object_store::PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        self.inner.put_multipart_opts(location, opts).await
+    }
+
+    async fn get_opts(
+        &self,
+        location: &object_store::path::Path,
+        options: object_store::GetOptions,
+    ) -> object_store::Result<object_store::GetResult> {
+        if self.stalls(location.as_ref()) {
+            tokio::time::sleep(self.stall).await;
+        }
+        self.inner.get_opts(location, options).await
+    }
+
+    fn delete_stream(
+        &self,
+        locations: futures_util::stream::BoxStream<
+            'static,
+            object_store::Result<object_store::path::Path>,
+        >,
+    ) -> futures_util::stream::BoxStream<'static, object_store::Result<object_store::path::Path>>
+    {
+        self.inner.delete_stream(locations)
+    }
+
+    fn list(
+        &self,
+        prefix: Option<&object_store::path::Path>,
+    ) -> futures_util::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+    {
+        use futures_util::StreamExt as _;
+        let listed = self.inner.list(prefix);
+        // The move request, never listed: this node's view of the requests
+        // lags the owner's.
+        let request = self
+            .armed
+            .load(Ordering::SeqCst)
+            .then(|| format!("/moves/edge/{}/", hex(&self.name)));
+        let listed = listed
+            .filter(move |m| {
+                let hidden = matches!((m, &request), (Ok(m), Some(r)) if m.location.as_ref().contains(r.as_str()));
+                std::future::ready(!hidden)
+            })
+            .boxed();
+        if prefix.is_some_and(|p| self.stalls(&format!("{}/", p.as_ref()))) {
+            let stall = self.stall;
+            futures_util::stream::once(async move {
+                tokio::time::sleep(stall).await;
+                listed
+            })
+            .flatten()
+            .boxed()
+        } else {
+            listed
+        }
+    }
+
+    fn list_with_offset(
+        &self,
+        prefix: Option<&object_store::path::Path>,
+        offset: &object_store::path::Path,
+    ) -> futures_util::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+    {
+        use futures_util::StreamExt as _;
+        let listed = self.inner.list_with_offset(prefix, offset);
+        if prefix.is_some_and(|p| self.stalls(&format!("{}/", p.as_ref()))) {
+            let stall = self.stall;
+            futures_util::stream::once(async move {
+                tokio::time::sleep(stall).await;
+                listed
+            })
+            .flatten()
+            .boxed()
+        } else {
+            listed
+        }
+    }
+
+    async fn list_with_delimiter(
+        &self,
+        prefix: Option<&object_store::path::Path>,
+    ) -> object_store::Result<object_store::ListResult> {
+        if prefix.is_some_and(|p| self.stalls(&format!("{}/", p.as_ref()))) {
+            tokio::time::sleep(self.stall).await;
+        }
+        self.inner.list_with_delimiter(prefix).await
+    }
+
+    async fn copy_opts(
+        &self,
+        from: &object_store::path::Path,
+        to: &object_store::path::Path,
+        options: object_store::CopyOptions,
+    ) -> object_store::Result<()> {
+        self.inner.copy_opts(from, to, options).await
+    }
+}
+
+/// An operator's move off home is not undone by a rebalance pass on the
+/// target that runs while its take holds the actor but has not ended
+/// (here, the restore's first read of the history stalled a second, and
+/// the target has not listed the request yet, so the request does not
+/// make the actor busy there): the actor stays `stay` on the target
+/// before it moves home.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_take_slow_to_restore_still_stays_before_it_moves_home() {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter("warn,wasmkeep_server::actor=debug")
+        .with_test_writer()
+        .try_init();
+    let stay = Duration::from_secs(3);
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let edge = edge_on("b", &[]);
+    let on_c = Arc::new(StallRestore {
+        inner: Arc::clone(&store),
+        node: "c",
+        name: edge.clone(),
+        stall: Duration::from_secs(1),
+        armed: AtomicBool::new(false),
+        acquired: AtomicBool::new(false),
+        stalled: AtomicUsize::new(0),
+    });
+    let c_store: Arc<dyn ObjectStore> = on_c.clone();
+    let adjust = |config: &mut ActorConfig| {
+        let cluster = config.cluster.as_mut().unwrap();
+        cluster.rebalance_settings = Some(wasmkeep_cluster::rebalance::Settings {
+            stay,
+            ..wasmkeep_cluster::rebalance::Settings::for_period(cluster.heartbeat)
+        });
+    };
+    let a = room_node("a", dirs[0].path(), &store, adjust).await;
+    let b = room_node("b", dirs[1].path(), &store, adjust).await;
+    let c = room_node("c", dirs[2].path(), &c_store, adjust).await;
+    for id in ["a", "b", "c"] {
+        wait_drain_line(&store, id, "serving").await;
+    }
+    settle().await;
+    let r = send_reachable(a.addr, "POST", &format!("/actor/edge/{edge}/durable"), "").await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    all_home(
+        &store,
+        std::slice::from_ref(&edge),
+        &["a", "b", "c"],
+        Duration::from_secs(5),
+    )
+    .await;
+    on_c.armed.store(true, Ordering::SeqCst);
+    request_move_of(&store, "edge", &edge, "c").await;
+    let asked = std::time::Instant::now();
+    while holder(&store, "edge", &edge).await.as_deref() != Some("c") {
+        assert!(
+            asked.elapsed() < Duration::from_secs(10),
+            "the operator's move never reached c"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let acquired = std::time::Instant::now();
+    while holder(&store, "edge", &edge).await.as_deref() != Some("b") {
+        assert!(
+            acquired.elapsed() < stay + Duration::from_secs(10),
+            "never moved back home"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        on_c.stalled.load(Ordering::SeqCst) > 0,
+        "the take's restore was never stalled"
+    );
+    assert!(
+        acquired.elapsed() >= stay - Duration::from_millis(300),
+        "moved back before its stay: {:?} after the take acquired it",
+        acquired.elapsed()
+    );
+    drop((a, b, c));
+}
+
 /// A pseudo-random delay in [0, 2 s), as ADR 0040's reconnecting client
 /// draws its first one (rule 5), from `seed` and the attempt.
 fn jitter(seed: u64, attempt: u64) -> Duration {
