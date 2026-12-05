@@ -1502,7 +1502,11 @@ bound:
   edges woke at their homes over the nodes left, and those taken over
   elsewhere move once the ten minutes have passed. `cluster forget`, and
   the removal of released leases (ADR 0020), delete the key, which then
-  no longer counts at all.
+  no longer counts at all. The pass acts only on the actors a node holds:
+  a move whose take fails (its target stopped as the move began) leaves
+  the actor with no holder until its next event, which wakes it at its
+  home over the nodes then serving (or, if that event reaches the node
+  the move left, there, and a later pass moves it home).
 - It is judged by the date of that write on the writer's clock (within
   the allowed skew), not by when this node saw it stop, so a node that
   restarts meanwhile reaches the same answer.
