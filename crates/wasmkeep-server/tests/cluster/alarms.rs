@@ -85,15 +85,37 @@ async fn an_alarm_from_single_node_data_is_indexed_before_its_first_upload() {
     settle().await;
 
     // The first event takes the actor on a (its first upload), and a is
-    // cut off from the bucket before the event ends.
+    // cut off from the bucket before the event ends. The upload comes
+    // while the actor starts, before the event runs; a fixed wait for it
+    // was not always enough on a loaded runner, so the test waits until it
+    // lands. The event outlasts that wait by far: after the cut, a's lease
+    // running out ends it.
     let addr = a.addr;
     let slow =
-        tokio::spawn(async move { send(addr, "POST", "/actor/t/joined/sleep?ms=1500", "").await });
-    tokio::time::sleep(Duration::from_millis(700)).await;
+        tokio::spawn(async move { send(addr, "POST", "/actor/t/joined/sleep?ms=5000", "").await });
+    let started = std::time::Instant::now();
+    while actor_keys(&shared, "joined").await.is_empty() {
+        if slow.is_finished() || started.elapsed() > Duration::from_secs(4) {
+            flaky.down.store(true, Ordering::SeqCst);
+            let ended = slow.is_finished();
+            let r = slow.await.unwrap();
+            panic!(
+                "no first upload after {:?} (event ended: {ended}; reply {} from {:?}: {}; \
+                 record {:?}; entries {:?})",
+                started.elapsed(),
+                r.status,
+                r.node,
+                r.body.trim(),
+                owner_record(&shared, "joined").await,
+                index_entries_for(&shared, "joined").await,
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     flaky.down.store(true, Ordering::SeqCst);
     assert!(
-        !actor_keys(&shared, "joined").await.is_empty(),
-        "the first upload (with the alarm) landed before a was cut off"
+        !slow.is_finished(),
+        "the first event ended before a was cut off"
     );
     let _ = slow.await;
 
