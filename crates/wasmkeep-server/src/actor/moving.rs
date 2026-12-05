@@ -903,11 +903,14 @@ async fn wait_for_closes(
 /// closed, the move keeps waiting, marked closing, within one window of
 /// `window` from that first call-off: every 20 ms, until the target is
 /// back, then closes again what was accepted since and waits on as
-/// before. Each later blink within the window does the same. It ends
-/// called off if the target is not back by the window's end, or at once
-/// once `worth` (the move is still wanted and can still happen) is false.
-/// `waiting` and `back` are told each time it starts waiting for the
-/// target and each time the target is back.
+/// before. Each later blink within the window does the same, each wait
+/// for the target lasting at least one 20 ms poll, so a target that flaps
+/// cannot spin it. It ends called off if the target is not back by the
+/// window's end, and, from the first call-off on, as soon as `worth` (the
+/// move is still wanted and can still happen) is false, in a wait for the
+/// target or for the sockets, or when those end. `waiting` and `back` are
+/// told each time it starts waiting for the target and each time the
+/// target is back.
 #[allow(clippy::too_many_arguments)]
 async fn wait_for_closes_through_blinks(
     limit: Duration,
@@ -922,20 +925,27 @@ async fn wait_for_closes_through_blinks(
 ) -> Closes {
     let mut until: Option<tokio::time::Instant> = None;
     loop {
-        let ended = wait_for_closes(limit, &mut tick, || go_on() && target_ok()).await;
+        let recovering = until.is_some();
+        let ended = wait_for_closes(limit, &mut tick, || {
+            go_on() && target_ok() && (!recovering || worth())
+        })
+        .await;
+        if recovering && !worth() {
+            return Closes::CalledOff;
+        }
         if ended != Closes::CalledOff || !closed_any() || !worth() {
             return ended;
         }
         let until = *until.get_or_insert_with(|| tokio::time::Instant::now() + window);
         waiting();
         loop {
+            tokio::time::sleep(Duration::from_millis(20)).await;
             if !worth() || tokio::time::Instant::now() >= until {
                 return Closes::CalledOff;
             }
             if target_ok() {
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(20)).await;
         }
         back();
     }
@@ -1260,6 +1270,61 @@ mod close_wait_tests {
             start.elapsed() < Duration::from_millis(600),
             "{:?}",
             start.elapsed()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_move_no_longer_worth_it_after_the_target_came_back_is_called_off_at_once() {
+        // Back at 1 s, no longer worth it at 1.5 s, its last socket closed
+        // at 4 s: called off at 1.5 s, not done at 4 s.
+        let start = tokio::time::Instant::now();
+        let worth = || start.elapsed() < Duration::from_millis(1500);
+        let ended = through_blinks(&[(500, 1000)], worth, true).await;
+        assert_eq!(ended, (Closes::CalledOff, 1, 1));
+        let took = start.elapsed();
+        assert!(
+            took >= Duration::from_millis(1500) && took < Duration::from_millis(1600),
+            "{took:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_flapping_target_cannot_spin_the_wait() {
+        // Unavailable and available at every other look, a socket never
+        // closed: each wait for the target takes a poll, so the window's
+        // end comes, after a bounded number of them.
+        let start = tokio::time::Instant::now();
+        let looks = AtomicU64::new(0);
+        let waits = AtomicU64::new(0);
+        let ended = wait_for_closes_through_blinks(
+            LIMIT,
+            WINDOW,
+            || 1,
+            || true,
+            || looks.fetch_add(1, Ordering::Relaxed) % 2 == 1,
+            || true,
+            || true,
+            || {
+                let n = waits.fetch_add(1, Ordering::Relaxed);
+                assert!(
+                    n < 1_000,
+                    "{n} waits for the target in {:?}",
+                    start.elapsed()
+                );
+            },
+            || {},
+        )
+        .await;
+        assert_eq!(ended, Closes::CalledOff);
+        let took = start.elapsed();
+        assert!(
+            took >= WINDOW && took < WINDOW + Duration::from_millis(100),
+            "{took:?}"
+        );
+        let waits = waits.load(Ordering::Relaxed);
+        assert!(
+            waits <= u64::try_from(WINDOW.as_millis() / 20).unwrap() + 1,
+            "{waits} waits for the target in {took:?}"
         );
     }
 }

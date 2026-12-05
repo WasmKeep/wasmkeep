@@ -1319,10 +1319,14 @@ Such a move keeps its mark and its pin within one window, the heartbeat
 horizon or 5 s if longer, counted from that first call-off: each time
 the target can take actors again within it, the move closes the sockets
 accepted since and waits for the rest as before, however many times the
-target blinks. It is called off if the target is not back when the
-window ends, and at once if the node drains, an operator's request is
+target blinks (each wait for the target lasts at least one 20 ms poll,
+so a target that flaps does not spin it). It is called off if the
+target is not back when the window ends; and from the first call-off
+on, within a poll, if the node drains, an operator's request is
 withdrawn, this node no longer holds the actor under a valid node lease,
-the node stops, or the app's tombstone is seen. A drain
+the node stops, or the app's tombstone is seen, whether it is waiting
+for the target or for the sockets, and also if one of these holds when
+the sockets are all closed or their wait stalls. A drain
 hands each actor over in a task of its own, 16 at a time, so one whose
 sockets take long to close holds up neither the others nor the drain's
 pass; the node is not `drained` while one is under way. A move
@@ -1459,8 +1463,10 @@ closes that keep finishing extend the wait past one bound, a last socket
 that never closes ends it, and a call-off ends it at once, that a
 move's target blinking twice within the window lets it go on, that the
 window counts from the first call-off (a second blink running past it
-calls the move off), and that a move no longer worth waiting for, or
-one that closed nothing, is called off at once, and the
+calls the move off), that a move no longer worth waiting for, or one
+that closed nothing, is called off at once, also after its target came
+back and before its last socket closed, and that a target flapping at
+every look takes a poll per wait, and the
 runtime's tests that a pinned actor outlives its idle timeout, is never
 evicted, and that a waiter for a slot evicts another actor, of its own
 app or of another app in the shared pool, or is woken when the last pin

@@ -1879,25 +1879,33 @@ async fn a_move_whose_target_blinks_after_its_sockets_closed_closes_each_client_
         "moved before its silent socket closed"
     );
     // b is no target for a moment, twice: each time until c's move is
-    // seen waiting for it, then until the move saw it back (each wait
-    // bounded: without the move's wait for its target, the clients'
-    // closes below say why it failed, and the counts after them).
+    // seen waiting for it, then until the move saw it back.
     let (waits, backs) = c.service.move_target_waits();
     let mut first = None;
     for blink in 1..=2 {
         drain(&store, "b").await;
-        wait_until(
-            || c.service.move_target_waits().0 >= waits + blink,
-            Duration::from_secs(3),
-        )
-        .await;
+        assert!(
+            wait_until(
+                || c.service.move_target_waits().0 >= waits + blink,
+                Duration::from_secs(3),
+            )
+            .await,
+            "blink {blink}: c's move never waited for b: {:?}, from {:?}",
+            c.service.move_target_waits(),
+            (waits, backs)
+        );
         first.get_or_insert_with(std::time::Instant::now);
         undrain(&store, "b").await;
-        wait_until(
-            || c.service.move_target_waits().1 >= backs + blink,
-            Duration::from_secs(3),
-        )
-        .await;
+        assert!(
+            wait_until(
+                || c.service.move_target_waits().1 >= backs + blink,
+                Duration::from_secs(3),
+            )
+            .await,
+            "blink {blink}: c's move never saw b back: {:?}, from {:?}",
+            c.service.move_target_waits(),
+            (waits, backs)
+        );
     }
     let both = first.map(|f| f.elapsed()).unwrap_or_default();
     let blinked = c.service.move_target_waits();
