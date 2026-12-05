@@ -313,6 +313,21 @@ one acknowledged write stays there: an upload that started may take its
 whole budget, and if it fails replication stops, the actor is given up,
 and the takeover of section 3.3 carries the backlog to the bucket.
 
+Nor do they bound how long a write that waits at them waits. It waits
+for the backlog or for its own segment, behind the segments queued
+before it, uploaded one at a time, with no deadline of its own (a
+strict write's one upload has its budget). Under a sustained backlog it
+can wait until the event's wall-clock limit: the event is then stopped
+as any event past that limit is, and nothing is acknowledged. Its
+segment was queued, may be held by the witness and may still land, so
+replication stops and the actor is given up as after a failed upload:
+the release keeps the witness as a tail, and the next tenure is strict
+until the actor is released cleanly. This is the level's backpressure;
+the remedy is a faster bucket or fewer writes. A deadline below the
+wall clock, answered with an error of its own, would change the error,
+not keep the actor (the write is committed locally and may still land);
+it is left for a later release.
+
 **The witness has a bound of its own.** A node holds at most 256 MiB
 of other nodes' backlogs, the size of its own budget of uploads in
 flight, shared between the apps it serves as that budget is. Three
@@ -626,7 +641,17 @@ highest rendezvous weight for the actor's address, the owner left out,
 among the peers the owner may send to that serve the app, announce
 `witness`, publish a store id in their heartbeat and a cluster listener,
 and are not draining or suspected: the second weight when the owner is
-the first. No such peer, or a closed gate, gives a strict tenure. An idle
+the first. No such peer, or a closed gate, gives a strict tenure. A read of
+the gate that gets no answer (the floor or the node listing not read
+within a lease attempt) leaves what was last read, and a gate last read
+open more than 10 s ago, or never read since the process started, reads
+closed: on a slow bucket, the first acquisitions after a start can be
+strict tenures, with no fault anywhere. So can one made while the peer
+that would be the witness is suspected (it failed to take an event, for
+a heartbeat horizon) or missing from the peer list. The level is chosen
+at acquisition and kept for the tenure: a witness that becomes available
+later is named by the actor's next tenure, never by this one (section
+3.2), and a strict tenure is never weaker than the bucket. An idle
 expiry names none. A record that names a witness the tenure does not
 start on (its level refused) is strict, and its hold is marked drained at
 every acknowledgement, since nothing of it is on the witness.
