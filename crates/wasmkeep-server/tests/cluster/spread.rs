@@ -2080,7 +2080,8 @@ async fn nothing_moves_while_a_stopped_node_may_come_back() {
 
 /// A node stopped for good pauses the rebalance only for the away bound
 /// (ADR 0040, section 14, amendment of 2026-11-28): past it, an edge away
-/// from its home over the nodes left moves there.
+/// from its home over the nodes left moves there, and none ends there
+/// within the bound.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_node_gone_for_good_pauses_the_rebalance_only_for_the_away_bound() {
     let _ = tracing_subscriber::fmt()
@@ -2100,13 +2101,45 @@ async fn a_node_gone_for_good_pauses_the_rebalance_only_for_the_away_bound() {
     )
     .await;
     let edge = edge_homed(&["a", "b", "c"], "a", &["b", "c"], "c");
+    let failed = metric(MOVE_FAILED);
     edge_on_b_while_a_stops(&store, &mut nodes, &edge).await;
     let stopped = std::time::Instant::now();
     let deadline = stopped + AWAY + Duration::from_secs(10);
+    let mut woken = false;
     loop {
         let at = holder(&store, "edge", &edge).await;
         if at.as_deref() == Some("c") {
             break;
+        }
+        // b's view of a can still show it serving for a moment after a
+        // stopped and its drain was withdrawn: b's pass then moves the
+        // edge to a as a's listener closes. The take fails, and the move,
+        // which released the edge first, leaves it with no holder until
+        // its next event (ADR 0040, section 14: the pass acts only on held
+        // actors). An event reaching another node wakes it at its home over
+        // the nodes then serving, c. (One reaching b wakes it on b, where
+        // the move left its mailbox, and the pass then moves it to c.) So
+        // once the bound has passed, with no event of the test before it,
+        // one event through c must run it there.
+        if !woken && at.is_none() && metric(MOVE_FAILED) > failed {
+            let bound =
+                released_at_ms(&store, "a").await + u64::try_from(AWAY.as_millis()).unwrap();
+            while now_ms() < bound {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            woken = true;
+            if holder(&store, "edge", &edge).await.is_some() {
+                continue; // held again: the loop judges where
+            }
+            let path = format!("/actor/edge/{edge}/durable");
+            let r = send_reachable(nodes[1].addr, "POST", &path, "").await;
+            assert_eq!(
+                (r.status, r.node.as_deref()),
+                (200, Some("c")),
+                "the event after a failed move: {}",
+                r.body
+            );
+            continue;
         }
         assert!(
             std::time::Instant::now() < deadline,
@@ -2128,18 +2161,36 @@ async fn a_node_gone_for_good_pauses_the_rebalance_only_for_the_away_bound() {
     // them. Read after the move: a released lease is not written again,
     // so this is the date every node judged a by. Same machine, same wall
     // clock: no margin.
-    let lease = body_of(&store, "nodes/a")
-        .await
-        .expect("a's released lease is still listed");
-    let written_at = wasmkeep_cluster::node_lease::NodeLeaseObject::decode(lease.as_bytes())
-        .unwrap()
-        .written_at_ms;
+    let written_at = released_at_ms(&store, "a").await;
     assert!(
         seen_ms >= written_at + u64::try_from(AWAY.as_millis()).unwrap(),
-        "moved within the away bound: {} ms after a's last lease write",
+        "on c within the away bound: {} ms after a's last lease write",
         seen_ms.saturating_sub(written_at)
     );
     drop(nodes);
+}
+
+/// The date of `id`'s last node lease write, once its lease reads
+/// `released`: a stopped node writes it no more, so every node judges it
+/// by that date.
+async fn released_at_ms(store: &Arc<dyn ObjectStore>, id: &str) -> u64 {
+    use wasmkeep_cluster::node_lease::{NodeLeaseObject, NodeState};
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let lease = body_of(store, &format!("nodes/{id}"))
+            .await
+            .unwrap_or_else(|| panic!("{id}'s lease is still listed"));
+        let lease = NodeLeaseObject::decode(lease.as_bytes()).unwrap();
+        if lease.state == NodeState::Released {
+            return lease.written_at_ms;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{id}'s lease never released: {:?}",
+            lease.state
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }
 
 const MOVE_FAILED: &str =
