@@ -116,6 +116,13 @@ still runs 0.11.x, then move one node at a time.
 
 ### Security
 
+- **Wasmtime 50.0.4**, the patch release of the pinned version, which
+  fixes RUSTSEC-2026-0633 (memory corruption when a component's
+  non-exported module is instantiated), RUSTSEC-2026-0634 and
+  RUSTSEC-2026-0637 (Cranelift offsets that wrap or overflow at extreme
+  frame sizes and jump ranges), RUSTSEC-2026-0635 (a host-side panic after
+  a partial write and cancellation) and RUSTSEC-2026-0636 (a segfault when
+  a call hook fails during `table.grow`).
 - **WebSocket queued bytes are bounded per app and per node.** Each
   socket's queue was capped (4 MiB) but nothing bounded their sum: slow
   readers could make a node hold 4 GiB for one actor, 195 GiB for an app
