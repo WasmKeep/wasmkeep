@@ -18,12 +18,14 @@ use std::collections::HashMap;
 
 use super::*;
 use crate::cluster::{LeaseReturn, parse_alarm_handoff};
+use crate::websocket::Keep;
 use wasmkeep_cluster::membership::DrainState;
 
 /// Actors handed over at once.
 const DRAIN_PARALLEL: usize = 16;
-/// How long a hand-over waits for an actor's sockets to finish closing
-/// (their close events run on this node) before going on.
+/// How long a hand-over waits, past the node's close wait, with none of an
+/// actor's closed sockets finishing its close (their close events run on
+/// this node), before going on (`moving::close_sockets_and_wait`).
 const SOCKETS_CLOSE_WAIT: Duration = Duration::from_secs(5);
 /// How long a hand-over waits for the events queued before it. A hot or
 /// long event past this is left resident and tried again on a later pass;
@@ -82,8 +84,17 @@ impl ActorState {
         target
     }
 
+    /// The hand-over job: [`Self::hand_over`], then, whichever way it
+    /// ended, `keep` (the actor's resident pin) handed to its slots if one
+    /// of them is closing or pending (`Sockets::keep_closing`).
+    pub(super) async fn hand_over_job(&mut self, keep: Keep) -> HandOver {
+        let out = self.hand_over(Arc::clone(&keep)).await;
+        self.sockets.keep_closing(&self.address, &keep);
+        out
+    }
+
     /// Runs in the actor's mailbox, after every event queued before it.
-    pub(super) async fn hand_over(&mut self) -> HandOver {
+    pub(super) async fn hand_over(&mut self, keep: Keep) -> HandOver {
         let Some(cluster) = self.cluster.clone() else {
             return HandOver::Kept;
         };
@@ -95,10 +106,13 @@ impl ActorState {
         // client has not answered the close yet: its close event would run
         // after the release and find no lease.
         if self.sockets.reserved_by(&self.address) > 0 {
-            for conn in self.sockets.of(&self.address, None) {
-                self.sockets
-                    .close(&self.address, conn, 1012, "actor moving; reconnect".into());
-            }
+            // The slots keep the actor pinned while one closes.
+            self.sockets.close_accepted_keeping(
+                &self.address,
+                1012,
+                "actor moving; reconnect",
+                &keep,
+            );
             return HandOver::Busy;
         }
         if !self.held.as_ref().is_some_and(Held::is_valid) {
@@ -211,6 +225,8 @@ pub(super) async fn drain_loop(service: std::sync::Weak<ServiceInner>, cluster: 
     // Deletes under way (ADR 0028), by request key.
     let deleting: deletes::Active = Arc::default();
     let restoring = restores::Active::default();
+    // Hand-overs under way, by actor.
+    let handing = Handing::default();
     loop {
         tokio::time::sleep(every).await;
         let Some(inner) = service.upgrade() else {
@@ -248,12 +264,12 @@ pub(super) async fn drain_loop(service: std::sync::Weak<ServiceInner>, cluster: 
             // while the peer finds them held here. The hand-overs below
             // can take a while.
             cluster.release_all_parked("drain").await;
-            futures_util::StreamExt::for_each_concurrent(
-                futures_util::stream::iter(addresses),
-                DRAIN_PARALLEL,
-                |address| hand_over_one(Arc::clone(&inner), Arc::clone(&cluster), address),
-            )
-            .await;
+            // Each in a task of its own, DRAIN_PARALLEL at once: one actor
+            // whose sockets take long to close holds up neither the others
+            // nor this pass (its alarms, its state, the next passes).
+            for address in addresses {
+                handing.start(&inner, &cluster, address);
+            }
             for (address, at) in inner.alarms.registered().await {
                 if !inner.mailboxes.contains(&address) {
                     hand_off(&inner, &cluster, &address, at).await;
@@ -282,9 +298,12 @@ pub(super) async fn drain_loop(service: std::sync::Weak<ServiceInner>, cluster: 
         // the drain simulation).
         // Sockets too, closing ones included: a node that still holds a
         // socket is not drained.
+        // Hand-overs under way too: one between its release and its alarm's
+        // hand-off holds that alarm nowhere else.
         let left = inner.mailboxes.resident()
             + inner.alarms.registered().await.len()
-            + inner.sockets.len();
+            + inner.sockets.len()
+            + handing.len();
         // Drained only once no release is pending either: no record is left
         // naming this node while it no longer serves the actor (ADR 0020,
         // section 4).
@@ -303,6 +322,81 @@ pub(super) async fn drain_loop(service: std::sync::Weak<ServiceInner>, cluster: 
     }
 }
 
+/// The drain's hand-overs under way, each in its own task, at most
+/// [`DRAIN_PARALLEL`] running at once.
+struct Handing {
+    actors: Arc<std::sync::Mutex<std::collections::HashSet<ActorAddress>>>,
+    permits: Arc<tokio::sync::Semaphore>,
+}
+
+impl Default for Handing {
+    fn default() -> Self {
+        Self {
+            actors: Arc::default(),
+            permits: Arc::new(tokio::sync::Semaphore::new(DRAIN_PARALLEL)),
+        }
+    }
+}
+
+/// Forgets an actor's hand-over when its task ends, however it ends.
+struct Handed {
+    actors: Arc<std::sync::Mutex<std::collections::HashSet<ActorAddress>>>,
+    address: ActorAddress,
+}
+
+impl Drop for Handed {
+    fn drop(&mut self) {
+        self.actors
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&self.address);
+    }
+}
+
+impl Handing {
+    /// Hands `address` over in a task of its own, unless its hand-over is
+    /// under way. The task waits for a permit, then goes on only if the
+    /// node still drains and the actor is still resident.
+    fn start(&self, inner: &Arc<ServiceInner>, cluster: &Arc<Cluster>, address: ActorAddress) {
+        if !self
+            .actors
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(address.clone())
+        {
+            return;
+        }
+        let handed = Handed {
+            actors: Arc::clone(&self.actors),
+            address,
+        };
+        let (permits, inner, cluster) = (
+            Arc::clone(&self.permits),
+            Arc::downgrade(inner),
+            Arc::clone(cluster),
+        );
+        tokio::spawn(async move {
+            let Ok(_permit) = permits.acquire_owned().await else {
+                return;
+            };
+            let Some(inner) = inner.upgrade() else {
+                return;
+            };
+            if cluster.draining()
+                && !inner.mailboxes.is_closed()
+                && inner.mailboxes.contains(&handed.address)
+            {
+                hand_over_one(inner, cluster, handed.address.clone()).await;
+            }
+            drop(handed);
+        });
+    }
+
+    fn len(&self) -> usize {
+        self.actors.lock().unwrap_or_else(|p| p.into_inner()).len()
+    }
+}
+
 /// Hands one resident actor over: sockets first, then the job in its
 /// mailbox, then its alarm to the peer. An alarm whose hand-off failed
 /// stays in this node's timer, for the next pass.
@@ -314,19 +408,43 @@ async fn hand_over_one(inner: Arc<ServiceInner>, cluster: Arc<Cluster>, address:
     // waiting a pass for it, again and again). Once released, upgrades
     // here go to the chosen peer.
     let closing = inner.rebalance.mark_closing(&address);
+    // Resident until the job is queued (`moving::pin_held`).
+    let pin = match moving::pin_held(&inner, &address).await {
+        moving::Pinned::Held(pin) => pin,
+        // Nothing to hand over: it goes, as the job's `NotHeld` would.
+        moving::Pinned::NotHeld => {
+            inner.mailboxes.hibernate(&address);
+            return;
+        }
+        moving::Pinned::Gone => return,
+    };
     // Sockets close first, so their close events run here, each with its
-    // upload, before the lease goes. The job checks again.
-    moving::close_sockets_and_wait(&inner, &address, SOCKETS_CLOSE_WAIT).await;
+    // upload, before the lease goes. The job checks again. Called off if
+    // the node is no longer draining: the actor stays, as the job would
+    // keep it. The actor's slots keep the pin while one closes.
+    let keep: Keep = pin;
+    let (_, ended) =
+        moving::close_sockets_and_wait(&inner, &address, &keep, SOCKETS_CLOSE_WAIT, || {
+            cluster.draining()
+        })
+        .await;
+    if ended == moving::Closes::CalledOff {
+        return;
+    }
     // Only to a mailbox that is still here: never creates one.
-    let job = inner
-        .mailboxes
-        .submit_if_resident(&address, |state: &mut ActorState| {
-            Box::pin(state.hand_over())
-        });
-    let outcome = match tokio::time::timeout(HAND_OVER_WAIT, job).await {
-        Ok(Ok(outcome)) => outcome,
-        // Busy past the wait, or the mailbox went away.
-        Ok(Err(_)) | Err(_) => return,
+    let job_keep = Arc::clone(&keep);
+    // Busy past the wait, the mailbox gone, or the job refused.
+    let Some(outcome) = moving::submit_keeping(
+        &inner.mailboxes,
+        &inner.sockets,
+        &address,
+        keep,
+        HAND_OVER_WAIT,
+        move |state: &mut ActorState| Box::pin(state.hand_over_job(job_keep)),
+    )
+    .await
+    else {
+        return;
     };
     drop(closing);
     match outcome {

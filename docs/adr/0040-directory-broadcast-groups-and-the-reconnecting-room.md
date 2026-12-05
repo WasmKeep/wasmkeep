@@ -37,6 +37,14 @@
   channel (the room's keepalive, the join path and position, the
   reconnect counter), the socket's liveness and its own reconnect counter
   once per socket.
+- Amended 2026-12-04 (0.12.0): a move, and a drain's hand-over, keep
+  waiting for the sockets they closed while those still finish closing,
+  giving up only once none did for the close wait plus 5 s, so each
+  client is closed once per move; from the check of its hold until none
+  of its socket slots is closing or pending, the actor is pinned resident
+  (its slots hold the pin, not the attempt), the wait is
+  called off when the move is no longer wanted or the node undrained, and
+  each hand-over runs in its own task ([section 14](#14-edges-spread-over-the-nodes-amended-2026-11-22)).
 - Date: 2026-11-17
 - Milestone: [Next](../../ROADMAP.md#next), `0.6.0`, "One directory for
   the scaling patterns"
@@ -1264,7 +1272,46 @@ its lock, so an upgrade that passed the first check just before the mark
 is either refused, or registered before the move closes the sockets. A
 socket registered then may still be pending (not yet accepted), so the
 first close does not list it; the move keeps waiting while any socket of
-the actor is reserved, and closes each one as it is accepted. A move
+the actor is reserved, and closes each one as it is accepted
+(amendment of 2026-12-04; it used to give up after 5 s). A closed
+socket stays reserved until its client answers the close (or the close
+wait drops it) and its close event has run, one at a time in the
+actor's mailbox, which on a loaded node can take longer than any fixed
+bound: the move gives up only once no socket finished closing for the
+close wait plus 5 s. Giving up earlier would drop the mark while the
+closes still finish, let the clients just closed reopen their sockets
+there, and have the next attempt close them a second time. From the
+moment a move (or a hand-over) has checked, in a job on the actor, that
+it still holds its lease (that job also stops a drop already under
+way; if not held, nothing is closed), until every socket slot of the
+actor that was closing during the attempt has been removed, neither the
+actor's idle timeout nor an eviction drops its state: only a stop, a
+panic or a lapsed lease does. The actor is pinned resident, its events
+still running, an admission evicting another actor instead and waiting
+callers woken when the last pin goes. The attempt holds the pin until
+its job is queued, and the job from then until it ends, when it hands it
+to the actor's slots if one of them is closing or pending (a socket
+accepted after the attempt's last look and closed by an event queued
+before the job included); the actor's socket slots hold it from the
+attempt's first close (the move hands it to them each time it closes or
+looks, its job included) for as long as one of them is closing or not
+yet accepted, whichever way the attempt ends (its job keeping the actor,
+a token expired, a wait called off or given up, busy, timed out): a
+socket opened before the mark, still in its open hook at the wait's last
+look, that closes afterwards still keeps it. An open socket keeps
+nothing, and the pin goes with the last such slot, which always goes.
+The network close wait does not bound how long that is: a close event
+waiting for room in the actor's mailbox is retried after it, and the
+slot, with the pin, stays until the event is delivered or given up. Dropped earlier, it
+would release its hold (a closing socket does not park it), and a late
+close event would find no lease, or the move's target holding the
+actor. The wait is called off, the
+attempt ending as a busy one, once the move is no longer wanted (the node
+drains, the target can no longer take actors, an operator's request is
+withdrawn) or, for a hand-over, once the node no longer drains. A drain
+hands each actor over in a task of its own, 16 at a time, so one whose
+sockets take long to close holds up neither the others nor the drain's
+pass; the node is not `drained` while one is under way. A move
 ends:
 
 - `moved`, or `taken_elsewhere` (another node took it in the gap): done;
@@ -1374,7 +1421,26 @@ drain, and an operator's move, of two edges with 30 clients each that
 reconnect after 1 ms or after a random wait below 2 s end within 15 s,
 each client closed at most twice (without the mark the drain stays
 `draining` and the move never lands at 1 ms, and clients are closed three
-times at the random wait). `madsim_node_lease` has the rebalance move and
+times at the random wait); an operator's move, and a drain, of an edge
+with 30 clients that reconnect at once and one client that never answers
+the close (its slot kept for an 8 s close wait, past a 3 s idle timeout)
+close each of the 30 exactly once, every client connected again to the
+target, and the silent socket's close event runs on the old node (before
+the wait for closing sockets went on while they finished, both gave up
+at 5 s and closed them twice; without the pin, the actor is dropped at
+its idle timeout and that close event is lost); a hand-over called off
+while the silent socket still closes, the node drained again before the
+close wait ends, keeps the actor held past its idle timeout and its
+close event runs on the old node; a move job that finds a socket
+reserved closes it handing it the pin, which keeps the actor resident
+until the slot goes; unit tests check that
+closes that keep finishing extend the wait past one bound, a last socket
+that never closes ends it, and a call-off ends it at once, and the
+runtime's tests that a pinned actor outlives its idle timeout, is never
+evicted, and that a waiter for a slot evicts another actor, of its own
+app or of another app in the shared pool, or is woken when the last pin
+goes; that a hibernation asked with an eviction is kept until then; and
+that a closed set pins nothing. `madsim_node_lease` has the rebalance move and
 the cold socket's take among its events, and one holder at a time holds
 through them. Not tested here: a peer a minor version apart in a cluster
 test (the unit tests and the mixed-version check cover it), and what a

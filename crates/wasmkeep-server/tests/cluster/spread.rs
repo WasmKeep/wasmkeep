@@ -402,7 +402,14 @@ async fn all_home(
         if away.is_empty() {
             return;
         }
-        assert!(std::time::Instant::now() < deadline, "not home: {away:?}");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "not home: {away:?}; moves moved {}, busy {}, taken elsewhere {}, failed {}",
+            metric(MOVED),
+            metric(BUSY),
+            metric(ELSEWHERE),
+            metric(MOVE_FAILED)
+        );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
@@ -656,6 +663,10 @@ async fn an_edge_away_from_home_moves_there_unless_rebalancing_is_off() {
 /// rebalance, but only once the actor has stayed `stay` after its take.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_operators_move_off_home_is_undone_after_the_stay() {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter("warn,wasmkeep_server::actor=debug")
+        .with_test_writer()
+        .try_init();
     let stay = Duration::from_secs(3);
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
@@ -677,13 +688,24 @@ async fn an_operators_move_off_home_is_undone_after_the_stay() {
         Duration::from_secs(5),
     )
     .await;
-    request_move_of(&store, "edge", &edge, "c").await;
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while holder(&store, "edge", &edge).await.as_deref() != Some("c") {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the operator's move never landed"
-        );
+    let request = request_move_of(&store, "edge", &edge, "c").await;
+    let asked = std::time::Instant::now();
+    loop {
+        let at = holder(&store, "edge", &edge).await;
+        if at.as_deref() == Some("c") {
+            break;
+        }
+        if asked.elapsed() >= Duration::from_secs(10) {
+            use object_store::ObjectStoreExt as _;
+            let listed = store.head(&request).await.is_ok();
+            panic!(
+                "the operator's move never landed in {:?}: on {at:?}, request listed {listed}, \
+                 moved {}, busy {}",
+                asked.elapsed(),
+                metric(MOVED),
+                metric(BUSY)
+            );
+        }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     let moved = std::time::Instant::now();
@@ -735,6 +757,28 @@ fn crowd_client(
     connected: Arc<AtomicUsize>,
     stop: tokio::sync::watch::Receiver<bool>,
 ) -> tokio::task::JoinHandle<u32> {
+    crowd_client_seen(addr, name, seed, delay, connected, stop, Arc::default())
+}
+
+/// What a crowd client has seen so far: its connections opened, and the
+/// times it was closed with 1012 (counted as each close frame is read,
+/// before it reconnects).
+#[derive(Default)]
+struct Seen {
+    opens: std::sync::atomic::AtomicU32,
+    closes: std::sync::atomic::AtomicU32,
+}
+
+/// [`crowd_client`], counting into `seen` as it goes.
+fn crowd_client_seen(
+    addr: SocketAddr,
+    name: String,
+    seed: u64,
+    delay: Delay,
+    connected: Arc<AtomicUsize>,
+    stop: tokio::sync::watch::Receiver<bool>,
+    seen: Arc<Seen>,
+) -> tokio::task::JoinHandle<u32> {
     tokio::spawn(async move {
         use futures_util::StreamExt;
         use tokio_tungstenite::tungstenite::Message;
@@ -750,6 +794,7 @@ fn crowd_client(
             let Ok((mut ws, _)) = tokio_tungstenite::connect_async(&url).await else {
                 continue;
             };
+            seen.opens.fetch_add(1, Ordering::SeqCst);
             connected.fetch_add(1, Ordering::SeqCst);
             let stopped = loop {
                 tokio::select! {
@@ -758,6 +803,7 @@ fn crowd_client(
                         Some(Ok(Message::Close(frame))) => {
                             if frame.is_some_and(|f| u16::from(f.code) == 1012) {
                                 closes += 1;
+                                seen.closes.fetch_add(1, Ordering::SeqCst);
                             }
                             while let Some(Ok(_)) = ws.next().await {}
                             break false;
@@ -1129,6 +1175,210 @@ async fn an_operators_move_of_crowded_edges_whose_clients_reconnect_at_once() {
     }
 }
 
+/// A move, and a drain's hand-over, wait for every socket they closed to
+/// finish closing (ADR 0040, section 14: the move keeps waiting while any
+/// socket of the actor is reserved), and so close each socket once: an
+/// edge on c with 30 clients connected through b that reconnect at once,
+/// and one client connected to c that never answers a close frame, whose
+/// slot c keeps for its close wait (8 s here, past the 5 s a move used to
+/// wait). An operator's move to b, or c's drain, ends once that slot is
+/// freed: each of the 30 clients is closed with 1012 exactly once and is
+/// connected again, to b. Before, the attempt gave up at 5 s with the slot
+/// still reserved and dropped its closing mark, the 30 clients reopened
+/// their sockets on c, and the next attempt closed them all a second time.
+///
+/// The idle timeout (3 s) is shorter than the close wait: the crowd's
+/// close events done, the actor is idle while the silent socket still
+/// closes, and it stays resident until that socket's close event has run
+/// under its hold (the edge counts 31 closes). Dropped at its idle
+/// timeout, it would release its hold, and that close event would find no
+/// lease on a draining node, or the move's target holding the actor.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_move_or_drain_waits_for_a_slow_close_and_closes_each_socket_once() {
+    const CLOSE_WAIT: Duration = Duration::from_secs(8);
+    const IDLE: Duration = Duration::from_secs(3);
+    const CLIENTS: usize = 30;
+    for case in ["move", "drain"] {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+        let [a, b, c] = three(&store, &dirs, |_, config| {
+            no_rebalance(config);
+            config.websocket_close_wait = CLOSE_WAIT;
+            config.mailbox.idle_timeout = IDLE;
+        })
+        .await;
+        let edge = edge_on("c", &[]);
+        let durable = format!("/actor/edge/{edge}/durable");
+        let r = send_reachable(c.addr, "POST", &durable, "").await;
+        assert_eq!(
+            (r.status, r.node.as_deref()),
+            (200, Some("c")),
+            "{case}: {}",
+            r.body
+        );
+        let connected = Arc::new(AtomicUsize::new(0));
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        let seen: Vec<Arc<Seen>> = (0..CLIENTS).map(|_| Arc::default()).collect();
+        let clients: Vec<_> = seen
+            .iter()
+            .zip(0_u64..)
+            .map(|(s, seed)| {
+                crowd_client_seen(
+                    b.addr,
+                    edge.clone(),
+                    seed,
+                    at_once,
+                    Arc::clone(&connected),
+                    stop_rx.clone(),
+                    Arc::clone(s),
+                )
+            })
+            .collect();
+        wait_connected(&connected, CLIENTS, "at first").await;
+        // Never read, so never answers the close: c drops it at its close
+        // wait.
+        let (silent, _) =
+            tokio_tungstenite::connect_async(format!("ws://{}/actor/edge/{edge}", c.addr))
+                .await
+                .unwrap();
+        // Resident on c when the move or the drain starts (its sockets
+        // open, an idle timeout would have parked it).
+        let r = send_reachable(c.addr, "POST", &durable, "").await;
+        assert_eq!(r.status, 200, "{case}: {}", r.body);
+
+        let started = std::time::Instant::now();
+        if case == "move" {
+            request_move_of(&store, "edge", &edge, "b").await;
+        } else {
+            drain(&store, "c").await;
+        }
+        // Every client closed once and connected again, through b to the
+        // actor on b; nothing left on c, the silent socket's slot included.
+        loop {
+            let reconnected = seen.iter().all(|s| {
+                s.closes.load(Ordering::SeqCst) >= 1 && s.opens.load(Ordering::SeqCst) >= 2
+            });
+            let at = holder(&store, "edge", &edge).await;
+            if reconnected
+                && connected.load(Ordering::SeqCst) == CLIENTS
+                && at.as_deref() == Some("b")
+                && b.service.websockets() == CLIENTS
+                && c.service.websockets() == 0
+            {
+                break;
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(30),
+                "{case}: after {:?}: on {at:?}, {} connected, {} sockets on b, {} on c, \
+                 closes {:?}",
+                started.elapsed(),
+                connected.load(Ordering::SeqCst),
+                b.service.websockets(),
+                c.service.websockets(),
+                seen.iter()
+                    .map(|s| s.closes.load(Ordering::SeqCst))
+                    .collect::<Vec<_>>()
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let r = send_reachable(b.addr, "POST", &format!("/actor/edge/{edge}/ws-closed"), "").await;
+        assert_eq!(
+            (r.status, r.body.trim()),
+            (200, (CLIENTS + 1).to_string().as_str()),
+            "{case}: close events run on c"
+        );
+        stop_tx.send(true).unwrap();
+        for client in clients {
+            let closes = client.await.unwrap();
+            assert_eq!(closes, 1, "{case}: closed {closes} times with 1012");
+        }
+        drop((silent, a, b, c));
+    }
+}
+
+/// A drain's hand-over called off while a socket it closed is still
+/// closing leaves that socket's slot keeping the actor resident (ADR 0040,
+/// section 14): an edge on c with one client that never answers a close
+/// frame (close wait 10 s, idle timeout 3 s). c drains, the hand-over
+/// closes the socket, c is undrained a moment later (the wait is called
+/// off), and past the idle timeout the edge is still held on c. c drains
+/// again before the close wait ends: the slot goes at the close wait, its
+/// close event runs on c under the hold, and the edge is handed over. Had
+/// the actor been dropped at its idle timeout, its hold released, that
+/// close event would find no lease on the draining node and be lost.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hand_over_called_off_leaves_its_closing_socket_keeping_the_actor() {
+    const CLOSE_WAIT: Duration = Duration::from_secs(10);
+    const IDLE: Duration = Duration::from_secs(3);
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let [a, b, c] = three(&store, &dirs, |_, config| {
+        no_rebalance(config);
+        config.websocket_close_wait = CLOSE_WAIT;
+        config.mailbox.idle_timeout = IDLE;
+    })
+    .await;
+    let edge = edge_on("c", &[]);
+    let durable = format!("/actor/edge/{edge}/durable");
+    let r = send_reachable(c.addr, "POST", &durable, "").await;
+    assert_eq!(
+        (r.status, r.node.as_deref()),
+        (200, Some("c")),
+        "{}",
+        r.body
+    );
+    // Never read, so never answers the close.
+    let (silent, _) =
+        tokio_tungstenite::connect_async(format!("ws://{}/actor/edge/{edge}", c.addr))
+            .await
+            .unwrap();
+    // Resident on c, not parked, when the drain starts.
+    let r = send_reachable(c.addr, "POST", &durable, "").await;
+    assert_eq!(r.status, 200, "{}", r.body);
+
+    drain(&store, "c").await;
+    wait_drain_line(&store, "c", "draining").await;
+    let closed = std::time::Instant::now();
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    undrain(&store, "c").await;
+    wait_drain_line(&store, "c", "serving").await;
+    // Past the idle timeout, well before the close wait.
+    tokio::time::sleep(IDLE + Duration::from_millis(1500)).await;
+    assert!(
+        closed.elapsed() < CLOSE_WAIT - Duration::from_secs(2),
+        "too slow to judge: {:?}",
+        closed.elapsed()
+    );
+    assert_eq!(c.service.websockets(), 1, "the slot went early");
+    assert_eq!(
+        holder(&store, "edge", &edge).await.as_deref(),
+        Some("c"),
+        "dropped at its idle timeout while its socket closes"
+    );
+    drain(&store, "c").await;
+    let started = std::time::Instant::now();
+    loop {
+        let at = holder(&store, "edge", &edge).await;
+        if at.as_deref() != Some("c") && c.service.websockets() == 0 {
+            break;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "still on c after {:?}: {at:?}, {} sockets",
+            started.elapsed(),
+            c.service.websockets()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let r = send_reachable(b.addr, "POST", &format!("/actor/edge/{edge}/ws-closed"), "").await;
+    assert_eq!(
+        (r.status, r.body.trim()),
+        (200, "1"),
+        "the closing socket's event ran on c"
+    );
+    drop((silent, a, b, c));
+}
+
 /// The first edge name whose home over `all` is `home` and over `rest`
 /// is `then`.
 fn edge_homed(all: &[&str], home: &str, rest: &[&str], then: &str) -> String {
@@ -1212,6 +1462,10 @@ async fn edge_on_b_while_a_stops(store: &Arc<dyn ObjectStore>, nodes: &mut Vec<N
 /// not), and moves once, straight to a, when a serves again.
 #[tokio::test(flavor = "multi_thread")]
 async fn nothing_moves_while_a_stopped_node_may_come_back() {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter("warn,wasmkeep_server::actor=debug")
+        .with_test_writer()
+        .try_init();
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
     let mut nodes = three_with(&store, &dirs, None).await;
@@ -1245,6 +1499,10 @@ async fn nothing_moves_while_a_stopped_node_may_come_back() {
 /// from its home over the nodes left moves there.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_node_gone_for_good_pauses_the_rebalance_only_for_the_away_bound() {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter("warn,wasmkeep_server::actor=debug")
+        .with_test_writer()
+        .try_init();
     const AWAY: Duration = Duration::from_secs(3);
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
@@ -1261,8 +1519,21 @@ async fn a_node_gone_for_good_pauses_the_rebalance_only_for_the_away_bound() {
     edge_on_b_while_a_stops(&store, &mut nodes, &edge).await;
     let stopped = std::time::Instant::now();
     let deadline = stopped + AWAY + Duration::from_secs(10);
-    while holder(&store, "edge", &edge).await.as_deref() != Some("c") {
-        assert!(std::time::Instant::now() < deadline, "never moved home");
+    loop {
+        let at = holder(&store, "edge", &edge).await;
+        if at.as_deref() == Some("c") {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "never moved home in {:?}: on {at:?}; moves moved {}, busy {}, taken elsewhere {}, \
+             failed {}",
+            stopped.elapsed(),
+            metric(MOVED),
+            metric(BUSY),
+            metric(ELSEWHERE),
+            metric(MOVE_FAILED)
+        );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     let seen_ms = now_ms();

@@ -680,9 +680,36 @@ impl<S: Send + 'static> ActorTask<S> {
 }
 
 impl<S> Mailboxes<S> {
-    /// Asks an actor to hibernate once its accepted events have finished.
+    /// Pins `address` resident ([`ResidentPin`]), if it is registered and
+    /// still accepts events, and the set is not closed. A drop already under
+    /// way (its step before the drop running) is not stopped by the pin
+    /// alone: a job queued after pinning wins over that step, and runs on
+    /// the same state unless the state was already gone.
+    pub fn pin(&self, address: &ActorAddress) -> Option<ResidentPin> {
+        let actors = lock(&self.inner);
+        if *self.inner.closed.borrow() {
+            return None;
+        }
+        let entry = actors.get(address).filter(|e| !e.tx.is_closed())?;
+        entry
+            .activity
+            .pins
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Some(ResidentPin {
+            activity: Arc::clone(&entry.activity),
+            capacity_changed: Arc::clone(&self.inner.capacity_changed),
+            pool: self.inner.pool.get().cloned(),
+        })
+    }
+
+    /// Asks an actor to hibernate once its accepted events have finished
+    /// (once its last pin goes, if it is pinned).
     pub fn hibernate(&self, address: &ActorAddress) {
         if let Some(entry) = lock(&self.inner).get(address) {
+            entry
+                .activity
+                .hibernate
+                .store(true, std::sync::atomic::Ordering::SeqCst);
             entry.activity.evict.notify_one();
         }
     }
@@ -790,6 +817,63 @@ struct Activity {
     evict: tokio::sync::Notify,
     /// Asked to hibernate to make room (it finishes queued events first).
     evicting: std::sync::atomic::AtomicBool,
+    /// [`ResidentPin`]s held on the actor: while any is, neither its idle
+    /// timeout nor an eviction drops its state.
+    pins: std::sync::atomic::AtomicUsize,
+    /// A [`Mailboxes::hibernate`] asked and not yet acted on: kept while
+    /// the actor is pinned (an eviction sharing `evict` does not swallow
+    /// it), asked again when the last pin goes, cleared once the state is
+    /// dropped (a drop step an event cancels keeps it).
+    hibernate: std::sync::atomic::AtomicBool,
+}
+
+impl Activity {
+    fn pinned(&self) -> bool {
+        self.pins.load(std::sync::atomic::Ordering::SeqCst) > 0
+    }
+}
+
+/// Keeps an actor resident while held ([`Mailboxes::pin`]): its idle
+/// timeout does not drop its state, and it is never chosen for eviction.
+/// Its events still run. Released when dropped: the last pin wakes the
+/// callers waiting for a slot (in its set and in its pool), which may now
+/// evict it, and asks again for a hibernation asked meanwhile. Its drop
+/// never takes the set's registry lock.
+#[must_use = "the actor is pinned only while this is held"]
+pub struct ResidentPin {
+    activity: Arc<Activity>,
+    capacity_changed: Arc<tokio::sync::Notify>,
+    pool: Option<Arc<crate::ResidentPool>>,
+}
+
+impl std::fmt::Debug for ResidentPin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ResidentPin").finish_non_exhaustive()
+    }
+}
+
+impl Drop for ResidentPin {
+    fn drop(&mut self) {
+        let last = self
+            .activity
+            .pins
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst)
+            == 1;
+        if !last {
+            return;
+        }
+        if self
+            .activity
+            .hibernate
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            self.activity.evict.notify_one();
+        }
+        self.capacity_changed.notify_waiters();
+        if let Some(pool) = &self.pool {
+            pool.released();
+        }
+    }
 }
 
 impl Default for Activity {
@@ -798,6 +882,8 @@ impl Default for Activity {
             last: std::sync::atomic::AtomicU64::new(clock_ms()),
             evict: tokio::sync::Notify::new(),
             evicting: std::sync::atomic::AtomicBool::new(false),
+            pins: std::sync::atomic::AtomicUsize::new(0),
+            hibernate: std::sync::atomic::AtomicBool::new(false),
         }
     }
 }
@@ -834,6 +920,7 @@ impl<S: Send + 'static> crate::pool::Member for Inner<S> {
                 !e.activity
                     .evicting
                     .load(std::sync::atomic::Ordering::SeqCst)
+                    && !e.activity.pinned()
             })
             .map(|e| e.activity.last.load(std::sync::atomic::Ordering::Relaxed))
             .filter(|last| *last != u64::MAX)
@@ -870,7 +957,7 @@ impl<S: Send + 'static> crate::pool::Member for Inner<S> {
 }
 
 /// Asks the least recently active idle actor to hibernate (one busy with
-/// an event is never chosen; if all are busy, nothing is).
+/// an event, or pinned, is never chosen; if all are, nothing is).
 fn evict_one<S>(actors: &Registry<S>) {
     let oldest = actors
         .values()
@@ -886,6 +973,7 @@ fn evict_one<S>(actors: &Registry<S>) {
                     .activity
                     .evicting
                     .load(std::sync::atomic::Ordering::SeqCst)
+                && !e.activity.pinned()
         })
         .min_by_key(|(last, _)| *last);
     if let Some((_, entry)) = oldest {
@@ -957,6 +1045,40 @@ async fn run_actor<S: Send + 'static>(
         };
         let job = match next {
             Ok(job) => job,
+            // Pinned: neither the idle timeout nor an eviction drops it (a
+            // stop does). An eviction asked just before the pin is
+            // withdrawn, and the waiters woken to choose another actor; a
+            // hibernation asked meanwhile keeps its intent, which the last
+            // pin's drop asks again.
+            // A wake-up whose reason is gone: the hibernation it asked for
+            // was done with a state since dropped (a panic, a drop a job
+            // raced), or the eviction was withdrawn. Nothing to drop for it.
+            Err(true)
+                if !own
+                    .activity
+                    .evicting
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                    && !own
+                        .activity
+                        .hibernate
+                        .load(std::sync::atomic::Ordering::SeqCst) =>
+            {
+                continue 'events;
+            }
+            Err(evicted) if own.activity.pinned() && !*inner.closed.borrow() => {
+                if evicted
+                    && own
+                        .activity
+                        .evicting
+                        .swap(false, std::sync::atomic::Ordering::SeqCst)
+                {
+                    inner.capacity_changed.notify_waiters();
+                    if let Some(pool) = inner.pool.get() {
+                        pool.released();
+                    }
+                }
+                continue 'events;
+            }
             Err(evicted) => 'drop: {
                 // The step before the drop (ADR 0034, section 6), with the
                 // actor still registered: an event that arrives during it
@@ -1008,7 +1130,12 @@ async fn run_actor<S: Send + 'static>(
                         break 'drop job;
                     }
                     // Contained like a panicking event: the state goes.
-                    Stepped::Done(Err(())) => state = None,
+                    Stepped::Done(Err(())) => {
+                        own.activity
+                            .hibernate
+                            .store(false, std::sync::atomic::Ordering::SeqCst);
+                        state = None;
+                    }
                     Stepped::Done(Ok(StepOutcome::Keep)) if !*inner.closed.borrow() => {
                         // Stays resident: no longer on its way out, so an
                         // admission evicts another actor instead.
@@ -1034,6 +1161,11 @@ async fn run_actor<S: Send + 'static>(
                 // the drop is contained, so the actor still leaves the
                 // registry (or serves what was queued) as below.
                 let leaving = (rx.is_empty() && state.is_some()).then(|| {
+                    // A hibernation asked is done once the state goes (not
+                    // when its step starts: a cancelled step keeps it).
+                    own.activity
+                        .hibernate
+                        .store(false, std::sync::atomic::Ordering::SeqCst);
                     let was = own
                         .activity
                         .evicting
@@ -1165,7 +1297,12 @@ async fn run_actor<S: Send + 'static>(
             false
         }))
         .await;
-        if !matches!(outcome, Ok(false)) {
+        if !matches!(outcome, Ok(false)) && state.is_some() {
+            // A hibernation asked of the state that goes is done with it:
+            // never carried over to the one the next event builds.
+            own.activity
+                .hibernate
+                .store(false, std::sync::atomic::Ordering::SeqCst);
             drop(state.take());
         }
         own.activity
