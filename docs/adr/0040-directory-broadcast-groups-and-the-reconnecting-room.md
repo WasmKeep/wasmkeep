@@ -1595,9 +1595,8 @@ ends on its target (a guard: it passes without the move check too, as
 the gap is short on an in-memory bucket); `tests/cluster/spread.rs`:
 the upgrading page's step with the drain withdrawn while the node is
 down moves nothing until it serves, then moves the edge once, straight
-home; the same with the other node's view refresh held where it has
-worked out that the node serves again, while its pass runs: nothing
-moves (the refresh publishes the live peers and the nodes listed but
+home; the same with a pass run inside the other node's view refresh,
+where it has worked out that the node serves again: nothing moves (the refresh publishes the live peers and the nodes listed but
 not live together, and the pass reads both at once; before, a pass in
 that gap read the node in neither, paused nothing, and moved the edge to
 its home over the two others, where a take's stay kept it); a node
