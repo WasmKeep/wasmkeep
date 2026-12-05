@@ -1,9 +1,12 @@
 # 0048. WASI 0.3 beside 0.2
 
-- Status: proposed (2026-11-30), not built. **Not ready for `0.12`**
-  ([section 12](#12-the-answer-on-2026-11-30)).
-- Milestone: `0.11.0` for this record and the trial behind it; the build
-  not before a milestone whose readiness check passes
+- Status: proposed (2026-11-30), amended (2026-12-05), not built. Not
+  ready for `0.12` ([section 12](#12-the-answer-on-2026-11-30)). An
+  experimental world, opted into per node, is planned for `0.13`
+  ([amendment of 2026-12-05](#amendment-of-2026-12-05-an-experimental-world-before-wasmtime-calls-it-ready)).
+- Milestone: `0.11.0` for this record and the trial behind it; `0.13.0`
+  for the experimental world; the world without "experimental" not
+  before a milestone whose readiness check passes
   ([section 11](#11-the-readiness-rule)). The
   [roadmap](../../ROADMAP.md) says which.
 - Follows: [ADR 0001](0001-wasi-0.2-and-plain-cargo-for-guests.md)
@@ -75,7 +78,10 @@ order; a component built today keeps running, unchanged.
   interfaces for a component that imports or exports any
   `wasi:*@0.3.*`, and the 0.2 ones for the rest. The choice is made per
   class when the component is loaded, from the component alone: there is
-  no setting, in the project file or on the node.
+  no setting, in the project file or on the node. (Since the
+  [amendment of 2026-12-05](#amendment-of-2026-12-05-an-experimental-world-before-wasmtime-calls-it-ready), a node offers the 0.3 linker only when
+  its operator opts in. The choice between the two linkers is still made
+  from the component alone.)
 - **Nothing changes for a component built for 0.2**: no rebuild, no
   flag, no deprecation. 0.2 is supported for all of `0.x`. Dropping it
   inside `1.x` would break every component built for it, so the record
@@ -262,7 +268,9 @@ is built, a front that imports 0.3 interfaces is refused at deploy.
 ### 11. The readiness rule
 
 The 0.3 world is built in a milestone only if both hold at that
-milestone's start:
+milestone's start. (Since the
+[amendment of 2026-12-05](#amendment-of-2026-12-05-an-experimental-world-before-wasmtime-calls-it-ready), this is the bar for shipping it without
+"experimental". An experimental world, off by default, may ship before.)
 
 1. In the Wasmtime release line the milestone would pin, the `p3`
    module of `wasmtime-wasi` and of `wasmtime-wasi-http`
@@ -356,8 +364,11 @@ builds a 0.3 component, and the table is read again then
   `wasmkeep:actor@0.2.0` that every built component and every SDK
   would see; a new version costs a built component nothing.
 - **Build on our own judgement of Wasmtime's 0.3 support**, since the
-  trial worked. The trial shows that it runs, not that its fixes will
-  reach a pinned line.
+  trial worked. Rejected as the default: the trial shows that it runs,
+  not that its fixes will reach a pinned line. The
+  [amendment of 2026-12-05](#amendment-of-2026-12-05-an-experimental-world-before-wasmtime-calls-it-ready) allows it only as an operator's opt-in,
+  off by default, for code the operator trusts: the operator then takes
+  the risk of a late fix knowingly, and a kill switch bounds it.
 
 ## Not decided here
 
@@ -381,3 +392,119 @@ incomplete" in 50.0.3 and in 51.0.0. The first condition of the
 readiness rule fails, so the 0.3 world is not built in `0.12.0`. The
 check is made again at the start of `0.13.0`, and of each milestone
 after it, until it passes. Until then: **not ready for 0.12.**
+
+The [amendment of 2026-12-05](#amendment-of-2026-12-05-an-experimental-world-before-wasmtime-calls-it-ready) plans an experimental world, off by
+default, for `0.13.0`. The readiness rule still decides when it stops
+being experimental.
+
+## Amendment of 2026-12-05: an experimental world before Wasmtime calls it ready
+
+On 2026-11-30 the second condition of the readiness rule passed on the
+pinned line, and only the first failed: Wasmtime's own header on its
+`p3` modules (section 12). The rule's reason stands. The linker is the
+sandbox's surface, and Wasmtime says fixes limited to `p3` get no patch
+release *(read)*, so a security fix could wait for the next major
+release, while WasmKeep pins one Wasmtime version per milestone.
+
+What changes: **WasmKeep may ship the 0.3 world as experimental before
+Wasmtime calls `p3` ready.** The operator of each node decides whether
+to take that risk, under the rules below. The experimental world is
+planned for `0.13.0`.
+
+### 1. Off by default, opted into per node
+
+- **The opt-in.** `serve --experimental-wasi-0-3`, or
+  `experimental-wasi-0-3 = true` under `[process]` in the node file. Like
+  `placement`, it applies to every app of the process. Both names are a
+  proposal; the build may change them, and the docs then follow.
+- **A node without it refuses a component that imports or exports any
+  `wasi:*@0.3.*`**, with an error that names the import and the flag:
+  the component needs WASI 0.3, which this node runs only with
+  `--experimental-wasi-0-3`. `serve` given such a component at start
+  exits with that error.
+- **Nothing changes for a component built for 0.2**, with or without
+  the opt-in: the same linker, the same behaviour. Section 1's "one
+  engine" is the open point here *(not verified)*: if turning on the
+  component model's asynchronous support changes the engine for every
+  actor, either it is turned on only with the opt-in, or it is turned on
+  for every node and the 0.2 benchmark rows are measured again before
+  `0.13.0` ships, as section 1 already requires. The build says which.
+
+### 2. Documented as experimental
+
+The operator's documentation and the flag's help say it plainly: the
+experimental world is for code the operator trusts. Wasmtime says its
+0.3 paths are experimental, unstable and incomplete, and fixes to them
+may come only in a new Wasmtime major release *(read)*. A node that
+runs code from others should not opt in.
+
+### 3. The kill switch
+
+If a security advisory lands on a path only the 0.3 world uses, and its
+fix is not in the pinned Wasmtime line:
+
+1. **First, a patch release turns the opt-in off.** A node of that patch
+   refuses every 0.3 component, with an error that cites the advisory,
+   whatever its configuration says. It moves nothing under 0.2 actors,
+   so it can ship at once.
+2. **Then, if the maintainers decide so, the fixed Wasmtime major is
+   taken out of cycle**, as a security exception to the rule of one
+   Wasmtime version per milestone. This is the rule's one exception. The
+   new pin carries section 1's measurement of the 0.2 rows like any
+   other bump, and the opt-in comes back with it.
+
+The maintainers decide, case by case, whether an advisory falls under
+this section and whether the out-of-cycle bump follows. What it costs:
+nodes of the patch refuse the 0.3 component and stop announcing `wasi3`
+(section 10), so an app whose deployed version holds one is not ready on
+them until it is rolled back, or deployed again without it.
+
+### 4. The engineering rules stay
+
+Sections 2 to 10 apply unchanged: one event at a time, no re-entrancy,
+no work that outlives its event, the deadline and the CPU budget, the
+imports block, outbound HTTP through the same egress check, no
+`wasi:sockets@0.3`, the front refused until its 0.3 linker is built,
+and the capability word. "Experimental" is about Wasmtime's support,
+not about WasmKeep's own rules. It relaxes none of them.
+
+### 5. The readiness rule stays, for dropping "experimental"
+
+Section 11 is now the bar for making the 0.3 world stable or on by
+default. Its second condition is run again on the Wasmtime line pinned
+by the milestone that builds the experimental world, before that
+milestone ships. Whether the two advisories the notes of 51.0.0 list on
+0.3 paths (section 11) touch that line is read at the same time
+*(not verified)*. If one does and the line has no fix, the experimental
+world does not ship on it.
+
+### 6. Mixed versions and mixed opt-ins
+
+**A deploy with a 0.3 component is refused while a live node of the app
+does not announce `wasi3`.** This is section 10's rule, with one change:
+a node announces `wasi3` only when it can link a 0.3 component and its
+operator opted in. A capability a node's configuration can withhold is
+a case ADR 0043 already names, as `place` is withheld by
+`--no-placement` (ADR 0041, section 9).
+
+Why refuse the deploy, rather than keep 0.3 classes off the nodes
+without the opt-in: deploys are already refused on live words today
+(`check_imports` refuses a component importing a `storage` function a
+live node lacks *(read)*), while nothing in placement keeps a class off
+a node. Placement only chooses among nodes that announce `place`, and a
+node wakes the actors it receives without it. Keeping a class off some
+nodes would be a new placement rule, and is not decided here.
+
+So in a cluster, every node of the app opts in, or no 0.3 component is
+deployed. A node that starts without the opt-in while the deployed
+version holds a 0.3 component cannot link it: it is not ready on the
+version, or `serve` exits at start, as ADR 0043's table says for a
+component a node cannot link. Its error names the flag. That `wasi3` is
+withheld this way is the design; the word and its gate are not built
+*(not verified)*.
+
+### What this amendment does not change
+
+The build is still Rust first and actor classes only (section 9 and
+Toolchains). It does not decide the asynchronous version of
+`wasmkeep:actor`, nor anything else under "Not decided here".
