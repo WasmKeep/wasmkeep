@@ -642,6 +642,10 @@ pub(crate) struct Cluster {
     /// the `written_at` of that write: the rebalance pass waits for them
     /// (ADR 0040, section 14, amendment of 2026-11-28).
     away_nodes: Mutex<Vec<(String, u64)>>,
+    /// Tests: holds a view refresh where a stopped node comes back
+    /// ([`view::ViewGap`]).
+    #[cfg(feature = "test-hooks")]
+    pub(crate) view_gap: view::ViewGap,
     /// Node ids a signed call named that this node holds no live heartbeat
     /// of, for [`view::join_read_loop`].
     reads_wanted: tokio::sync::mpsc::UnboundedSender<String>,
@@ -1107,6 +1111,8 @@ impl Cluster {
             trust_ends: Mutex::new(HashMap::new()),
             stopped_nodes: Mutex::default(),
             away_nodes: Mutex::default(),
+            #[cfg(feature = "test-hooks")]
+            view_gap: view::ViewGap::default(),
             reads_wanted,
             heartbeat_read_attempt: heartbeat_read_attempt(config.heartbeat, &config.lease),
             slowest_read_ms: std::sync::atomic::AtomicU64::new(0),
@@ -2685,6 +2691,11 @@ impl Cluster {
             }
             return None;
         };
+        self.address_in(peer)
+    }
+
+    /// [`Self::address_of`] for a peer of the view at hand.
+    fn address_in(&self, peer: &Peer) -> Option<String> {
         match (&self.transport.tls, &peer.tls) {
             (Some(_), Some(tls)) => Some(tls.clone()),
             _ if self.refuse_plaintext => None,
