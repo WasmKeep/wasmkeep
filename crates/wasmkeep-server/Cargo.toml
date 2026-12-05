@@ -9,6 +9,11 @@ repository.workspace = true
 authors.workspace = true
 publish.workspace = true
 
+[features]
+# Hooks for this crate's own integration tests (tests/), which enable it
+# through the dev-dependency on this crate below; never in a normal build.
+test-hooks = []
+
 [dependencies]
 # Pin projection for allocation-free tracing scopes. Already in the graph through Tokio.
 pin-project-lite = "=0.2.17"
@@ -56,6 +61,8 @@ rusqlite.workspace = true
 async-trait.workspace = true
 
 [dev-dependencies]
+# This crate with its test hooks, for its integration tests.
+wasmkeep-server = { path = ".", features = ["test-hooks"] }
 parquet.workspace = true
 wasmkeep-cli = { path = "../wasmkeep-cli" }
 clap.workspace = true

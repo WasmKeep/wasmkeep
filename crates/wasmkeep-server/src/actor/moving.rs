@@ -373,13 +373,33 @@ impl ActorService {
 
     /// Runs the take job for `address` on this node.
     pub(super) async fn take_here(&self, address: &ActorAddress) -> Taken {
+        // Busy for the rebalance from before the job can acquire the
+        // actor until the job has recorded the take. The job carries the
+        // mark: an accepted job runs on when this call is cancelled.
+        let taking = self.inner.rebalance.mark_taking(address);
         self.inner.forget_owner(address);
-        let job =
-            self.inner
-                .mailboxes
-                .submit_wait(address, ADMISSION_WAIT, |state: &mut ActorState| {
-                    Box::pin(state.take())
-                });
+        let inner = Arc::clone(&self.inner);
+        let job = self.inner.mailboxes.submit_wait(
+            address,
+            ADMISSION_WAIT,
+            move |state: &mut ActorState| {
+                Box::pin(async move {
+                    let taken = state.take().await;
+                    // Acquired through a take call (an operator's move,
+                    // or a move or cold socket whose sender saw another
+                    // home): unless this node is its home in its own
+                    // view, it stays a while before a rebalance moves it
+                    // again (ADR 0040, section 14, rule 7), a take whose
+                    // alarm read failed after the acquisition included.
+                    let holds = state.held.as_ref().is_some_and(Held::is_valid);
+                    if stays(&taken, holds) && !inner.is_home_here(&state.address) {
+                        inner.rebalance.taken(&state.address);
+                    }
+                    drop(taking);
+                    taken
+                })
+            },
+        );
         let taken = match job.await {
             Ok(taken) => taken,
             Err(e) => Taken::Refused(e.to_string()),
@@ -389,14 +409,19 @@ impl ActorService {
         if matches!(taken, Taken::NoSuchActor | Taken::HeldBy(_)) {
             self.inner.mailboxes.hibernate(address);
         }
-        // Acquired through a take call (an operator's move, or a move or
-        // cold socket whose sender saw another home): unless this node is
-        // its home in its own view, it stays a while before a rebalance
-        // moves it again (ADR 0040, section 14, rule 7).
-        if matches!(taken, Taken::Held) && !self.inner.is_home_here(address) {
-            self.inner.rebalance.taken(address);
-        }
         taken
+    }
+}
+
+/// Whether a take job that answered `taken` arms the stay, `holds` telling
+/// whether the actor's state holds a valid lease after it: one held, or
+/// one refused after its acquisition (its alarm unreadable), which this
+/// node keeps until it releases the actor; neither once the lease lapsed
+/// (during the alarm read, say).
+fn stays(taken: &Taken, holds: bool) -> bool {
+    match taken {
+        Taken::Held | Taken::Refused(_) => holds,
+        Taken::HeldBy(_) | Taken::NoSuchActor => false,
     }
 }
 
@@ -1304,5 +1329,24 @@ mod closing_slot_tests {
         running.await.unwrap().unwrap();
         queued.await.unwrap().unwrap();
         f.kept_until_removed(pending.id).await;
+    }
+}
+
+#[cfg(test)]
+mod stay_tests {
+    use super::*;
+
+    /// A take arms the stay when it left the actor held here: answered
+    /// held, or refused after its acquisition (its alarm unreadable); not
+    /// when its lease lapsed before it ended, another node holds the actor,
+    /// it does not exist, or the take was refused before acquiring it.
+    #[test]
+    fn a_take_arms_the_stay_when_it_leaves_the_actor_held_here() {
+        assert!(stays(&Taken::Held, true));
+        assert!(!stays(&Taken::Held, false));
+        assert!(stays(&Taken::Refused("reading the alarm".into()), true));
+        assert!(!stays(&Taken::Refused("the bucket".into()), false));
+        assert!(!stays(&Taken::HeldBy("b".into()), false));
+        assert!(!stays(&Taken::NoSuchActor, false));
     }
 }

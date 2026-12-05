@@ -724,6 +724,424 @@ async fn an_operators_move_off_home_is_undone_after_the_stay() {
     drop((a, b, c));
 }
 
+/// A node's view of the bucket that, once `armed`, holds the first read of
+/// `name`'s history after its ownership record names `node` until the test
+/// opens `gate`: the restore of a take that has acquired the actor, so the
+/// actor is held there while the take job has not ended. With
+/// `hide_requests`, it never lists a request to move `name`: the node's
+/// cache of the move requests lagging the owner's, as when the owner acts
+/// on a request before this node's next listing. Armed or not, it notes
+/// each write of `name`'s ownership record that landed: which node it
+/// names, and when.
+struct GatedRestore {
+    inner: Arc<dyn ObjectStore>,
+    node: &'static str,
+    name: String,
+    hide_requests: bool,
+    armed: AtomicBool,
+    acquired: AtomicBool,
+    reads: AtomicUsize,
+    /// Set once the held read is waiting at the gate.
+    entered: Arc<AtomicBool>,
+    gate: Arc<tokio::sync::Semaphore>,
+    /// The writes of `name`'s ownership record that landed through this
+    /// view: the node each names, and when it landed.
+    owner_writes: std::sync::Mutex<Vec<(Option<String>, std::time::Instant)>>,
+}
+
+impl GatedRestore {
+    fn over(
+        inner: &Arc<dyn ObjectStore>,
+        node: &'static str,
+        name: &str,
+        hide_requests: bool,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            inner: Arc::clone(inner),
+            node,
+            name: name.to_owned(),
+            hide_requests,
+            armed: AtomicBool::new(false),
+            acquired: AtomicBool::new(false),
+            reads: AtomicUsize::new(0),
+            entered: Arc::default(),
+            gate: Arc::new(tokio::sync::Semaphore::new(0)),
+            owner_writes: std::sync::Mutex::default(),
+        })
+    }
+
+    /// When the first write through this view of `name`'s ownership record
+    /// naming `node` landed after `after`, if one did.
+    fn named_after(&self, node: &str, after: std::time::Instant) -> Option<std::time::Instant> {
+        self.owner_writes
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(n, at)| n.as_deref() == Some(node) && *at > after)
+            .map(|(_, at)| *at)
+    }
+
+    /// Whether this read is the one to hold.
+    fn holds(&self, location: &str) -> bool {
+        location.contains("/actors/")
+            && location.contains(&format!("/{}/", self.name))
+            && self.acquired.load(Ordering::SeqCst)
+            && self.reads.fetch_add(1, Ordering::SeqCst) == 0
+    }
+
+    /// Waits at the gate, then lets every later read through.
+    async fn wait(entered: &AtomicBool, gate: &tokio::sync::Semaphore) {
+        entered.store(true, Ordering::SeqCst);
+        gate.acquire().await.unwrap().forget();
+    }
+
+    /// Opens the gate.
+    fn open(&self) {
+        self.gate.add_permits(1);
+    }
+
+    /// Waits until the held read is at the gate.
+    async fn wait_entered(&self) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !self.entered.load(Ordering::SeqCst) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the take's restore never reached the gate"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// `listed`, held at the gate if `prefix` is the one to hold, without
+    /// the move requests for `name` if they are hidden.
+    fn listing(
+        &self,
+        prefix: Option<&object_store::path::Path>,
+        listed: futures_util::stream::BoxStream<
+            'static,
+            object_store::Result<object_store::ObjectMeta>,
+        >,
+    ) -> futures_util::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+    {
+        use futures_util::StreamExt as _;
+        let request = (self.hide_requests && self.armed.load(Ordering::SeqCst))
+            .then(|| format!("/moves/edge/{}/", hex(&self.name)));
+        let listed = listed
+            .filter(move |m| {
+                let hidden = matches!((m, &request), (Ok(m), Some(r)) if m.location.as_ref().contains(r.as_str()));
+                std::future::ready(!hidden)
+            })
+            .boxed();
+        if prefix.is_some_and(|p| self.holds(&format!("{}/", p.as_ref()))) {
+            let (entered, gate) = (Arc::clone(&self.entered), Arc::clone(&self.gate));
+            futures_util::stream::once(async move {
+                Self::wait(&entered, &gate).await;
+                listed
+            })
+            .flatten()
+            .boxed()
+        } else {
+            listed
+        }
+    }
+}
+
+/// `name`'s bytes in lowercase hex, as a move request's key names it.
+fn hex(name: &str) -> String {
+    name.bytes().map(|b| format!("{b:02x}")).collect()
+}
+
+impl std::fmt::Display for GatedRestore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "GatedRestore({})", self.inner)
+    }
+}
+
+impl std::fmt::Debug for GatedRestore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "GatedRestore")
+    }
+}
+
+#[async_trait::async_trait]
+impl ObjectStore for GatedRestore {
+    async fn put_opts(
+        &self,
+        location: &object_store::path::Path,
+        payload: object_store::PutPayload,
+        opts: object_store::PutOptions,
+    ) -> object_store::Result<object_store::PutResult> {
+        let record = location.as_ref().contains("/owners/")
+            && location.as_ref().ends_with(&format!("/{}", self.name));
+        let named = record.then(|| {
+            let body: Vec<u8> = (&payload).into_iter().flat_map(|b| b.to_vec()).collect();
+            wasmkeep_cluster::node_lease::OwnerRecord::decode(&body)
+                .and_then(|r| r.holder)
+                .map(|(n, _)| n)
+        });
+        if self.armed.load(Ordering::SeqCst)
+            && named
+                .as_ref()
+                .is_some_and(|n| n.as_deref() == Some(self.node))
+        {
+            self.acquired.store(true, Ordering::SeqCst);
+        }
+        let put = self.inner.put_opts(location, payload, opts).await;
+        if let (Ok(_), Some(named)) = (&put, named) {
+            self.owner_writes
+                .lock()
+                .unwrap()
+                .push((named, std::time::Instant::now()));
+        }
+        put
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        location: &object_store::path::Path,
+        opts: object_store::PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        self.inner.put_multipart_opts(location, opts).await
+    }
+
+    async fn get_opts(
+        &self,
+        location: &object_store::path::Path,
+        options: object_store::GetOptions,
+    ) -> object_store::Result<object_store::GetResult> {
+        if self.holds(location.as_ref()) {
+            Self::wait(&self.entered, &self.gate).await;
+        }
+        self.inner.get_opts(location, options).await
+    }
+
+    fn delete_stream(
+        &self,
+        locations: futures_util::stream::BoxStream<
+            'static,
+            object_store::Result<object_store::path::Path>,
+        >,
+    ) -> futures_util::stream::BoxStream<'static, object_store::Result<object_store::path::Path>>
+    {
+        self.inner.delete_stream(locations)
+    }
+
+    fn list(
+        &self,
+        prefix: Option<&object_store::path::Path>,
+    ) -> futures_util::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+    {
+        self.listing(prefix, self.inner.list(prefix))
+    }
+
+    fn list_with_offset(
+        &self,
+        prefix: Option<&object_store::path::Path>,
+        offset: &object_store::path::Path,
+    ) -> futures_util::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+    {
+        self.listing(prefix, self.inner.list_with_offset(prefix, offset))
+    }
+
+    async fn list_with_delimiter(
+        &self,
+        prefix: Option<&object_store::path::Path>,
+    ) -> object_store::Result<object_store::ListResult> {
+        if prefix.is_some_and(|p| self.holds(&format!("{}/", p.as_ref()))) {
+            Self::wait(&self.entered, &self.gate).await;
+        }
+        self.inner.list_with_delimiter(prefix).await
+    }
+
+    async fn copy_opts(
+        &self,
+        from: &object_store::path::Path,
+        to: &object_store::path::Path,
+        options: object_store::CopyOptions,
+    ) -> object_store::Result<()> {
+        self.inner.copy_opts(from, to, options).await
+    }
+}
+
+/// Settings with a rebalance stay of `stay`.
+fn with_stay(stay: Duration) -> impl Fn(&mut ActorConfig) + Copy {
+    move |config: &mut ActorConfig| {
+        let cluster = config.cluster.as_mut().unwrap();
+        cluster.rebalance_settings = Some(wasmkeep_cluster::rebalance::Settings {
+            stay,
+            ..wasmkeep_cluster::rebalance::Settings::for_period(cluster.heartbeat)
+        });
+    }
+}
+
+/// Waits until c has recorded the take of `edge/<name>`: when it did.
+async fn take_recorded(c: &Node, name: &str) -> std::time::Instant {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(ago) = c.service.rebalance_taken_ago("edge", name) {
+            return std::time::Instant::now() - ago;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "c never recorded the take"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// Waits until `edge/<name>` is back home on b: asserts it stayed on c at
+/// least `stay` after `taken`, the take's end, up to the moment b's write
+/// of the ownership record naming b landed (`on_b`, b's view of the
+/// bucket: b writes the record that names it), not when the test saw it.
+/// No slack is needed for the rebalance: a pass moves the actor only once
+/// the take is `stay` old by its own clock (`tick` keeps a take while
+/// younger), and b's write comes after that. 20 ms covers only `taken`
+/// itself, which is read from the take's age after it, one `Instant` read
+/// later.
+async fn stays_then_home(
+    store: &Arc<dyn ObjectStore>,
+    on_b: &GatedRestore,
+    name: &str,
+    stay: Duration,
+    taken: std::time::Instant,
+) {
+    while holder(store, "edge", name).await.as_deref() != Some("b") {
+        assert!(
+            taken.elapsed() < stay + Duration::from_secs(10),
+            "never moved back home"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let home = on_b
+        .named_after("b", taken)
+        .expect("b's write naming it, after the take, was not seen");
+    let stayed = home - taken;
+    assert!(
+        stayed + Duration::from_millis(20) >= stay,
+        "moved back before its stay: b's record landed {stayed:?} after the take ended"
+    );
+}
+
+/// An operator's move off home is not undone by a rebalance pass on the
+/// target that runs while the take holds the actor but has not ended: the
+/// target's restore is held at a gate until a pass has found the actor
+/// held there, and the target has not listed the request (its cache of
+/// the requests lagging), so the request does not make the actor busy
+/// there. The actor stays `stay` on the target after the take ends, then
+/// moves home.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pass_during_a_takes_restore_leaves_the_actor_its_stay() {
+    let stay = Duration::from_secs(3);
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let edge = edge_on("b", &[]);
+    let on_c = GatedRestore::over(&store, "c", &edge, true);
+    let c_store: Arc<dyn ObjectStore> = on_c.clone();
+    let on_b = GatedRestore::over(&store, "b", &edge, false);
+    let b_store: Arc<dyn ObjectStore> = on_b.clone();
+    let a = room_node("a", dirs[0].path(), &store, with_stay(stay)).await;
+    let b = room_node("b", dirs[1].path(), &b_store, with_stay(stay)).await;
+    let c = room_node("c", dirs[2].path(), &c_store, with_stay(stay)).await;
+    for id in ["a", "b", "c"] {
+        wait_drain_line(&store, id, "serving").await;
+    }
+    settle().await;
+    let r = send_reachable(a.addr, "POST", &format!("/actor/edge/{edge}/durable"), "").await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    all_home(
+        &store,
+        std::slice::from_ref(&edge),
+        &["a", "b", "c"],
+        Duration::from_secs(5),
+    )
+    .await;
+    on_c.armed.store(true, Ordering::SeqCst);
+    request_move_of(&store, "edge", &edge, "c").await;
+    on_c.wait_entered().await;
+    // Two passes of c that found the actor held, while its take waits:
+    // the second one started after the actor was held.
+    let passes = c.service.rebalance_passes_holding();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while c.service.rebalance_passes_holding() < passes + 2 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no rebalance pass of c found the actor held"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    on_c.open();
+    let taken = take_recorded(&c, &edge).await;
+    assert_eq!(holder(&store, "edge", &edge).await.as_deref(), Some("c"));
+    stays_then_home(&store, &on_b, &edge, stay, taken).await;
+    drop((a, b, c));
+}
+
+/// A take call cancelled once its job is accepted (the caller gone, the
+/// job running on) still records the take when the job ends: the actor it
+/// acquired stays `stay` before the rebalance moves it home, and no pass
+/// moves it while the job runs.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_take_cancelled_after_its_job_started_still_leaves_the_actor_its_stay() {
+    let stay = Duration::from_secs(3);
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let edge = edge_on("b", &[]);
+    let on_c = GatedRestore::over(&store, "c", &edge, false);
+    let c_store: Arc<dyn ObjectStore> = on_c.clone();
+    let on_b = GatedRestore::over(&store, "b", &edge, false);
+    let b_store: Arc<dyn ObjectStore> = on_b.clone();
+    let a = room_node("a", dirs[0].path(), &store, with_stay(stay)).await;
+    // b lets the edge go once idle, so nobody holds it when c takes it.
+    let b = room_node("b", dirs[1].path(), &b_store, |config| {
+        with_stay(stay)(config);
+        config.mailbox.idle_timeout = Duration::from_millis(300);
+    })
+    .await;
+    let c = room_node("c", dirs[2].path(), &c_store, with_stay(stay)).await;
+    for id in ["a", "b", "c"] {
+        wait_drain_line(&store, id, "serving").await;
+    }
+    settle().await;
+    let r = send_reachable(b.addr, "POST", &format!("/actor/edge/{edge}/durable"), "").await;
+    assert_eq!(
+        (r.status, r.node.as_deref()),
+        (200, Some("b")),
+        "{}",
+        r.body
+    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while holder(&store, "edge", &edge).await.is_some() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "b never let the edge go"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    on_c.armed.store(true, Ordering::SeqCst);
+    let service = c.service.clone();
+    let name = edge.clone();
+    let call = tokio::spawn(async move { service.take_for_tests("edge", &name).await });
+    on_c.wait_entered().await;
+    // The job is running (its restore waits at the gate): the call is
+    // cancelled, the job runs on.
+    call.abort();
+    assert!(call.await.unwrap_err().is_cancelled());
+    let passes = c.service.rebalance_passes_holding();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while c.service.rebalance_passes_holding() < passes + 2 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no rebalance pass of c found the actor held"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    on_c.open();
+    let taken = take_recorded(&c, &edge).await;
+    assert_eq!(holder(&store, "edge", &edge).await.as_deref(), Some("c"));
+    stays_then_home(&store, &on_b, &edge, stay, taken).await;
+    drop((a, b, c));
+}
+
 /// A pseudo-random delay in [0, 2 s), as ADR 0040's reconnecting client
 /// draws its first one (rule 5), from `seed` and the attempt.
 fn jitter(seed: u64, attempt: u64) -> Duration {

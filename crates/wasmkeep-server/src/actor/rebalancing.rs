@@ -64,6 +64,12 @@ pub(super) struct State {
     /// Actors this node acquired through a take call while not their home
     /// in its own view, and when.
     taken: Mutex<HashMap<ActorAddress, tokio::time::Instant>>,
+    /// Actors a take call is under way for here, each with the number of
+    /// marks held on it ([`State::mark_taking`]).
+    taking: Marks,
+    /// The passes that found a spread actor held here (test hooks).
+    #[cfg(feature = "test-hooks")]
+    passes_holding: AtomicU64,
     /// The held spread actors away from their home as of the last pass;
     /// `u64::MAX` before the first.
     misplaced: AtomicU64,
@@ -73,7 +79,7 @@ pub(super) struct State {
     active: super::moving::Active,
     /// Actors whose sockets a move or a drain's hand-over is closing, each
     /// with the number of marks held on it.
-    closing: Mutex<HashMap<ActorAddress, usize>>,
+    closing: Marks,
     /// Targets a move or a cold take failed on.
     targets: Mutex<HashMap<String, Backoff>>,
     /// Cold takes under way, one per actor.
@@ -84,6 +90,9 @@ impl Default for State {
     fn default() -> Self {
         Self {
             taken: Mutex::default(),
+            taking: Marks::default(),
+            #[cfg(feature = "test-hooks")]
+            passes_holding: AtomicU64::new(0),
             misplaced: AtomicU64::new(u64::MAX),
             pass: Mutex::new(Pass {
                 in_flight: HashSet::new(),
@@ -92,26 +101,41 @@ impl Default for State {
                 paused: None,
             }),
             active: Arc::default(),
-            closing: Mutex::default(),
+            closing: Marks::default(),
             targets: Mutex::default(),
             cold: Mutex::default(),
         }
     }
 }
 
-/// A held closing mark ([`State::mark_closing`]).
-pub(super) struct ClosingMark<'a> {
-    state: &'a State,
+/// Actors marked, each with the number of marks held on it.
+type Marks = Arc<Mutex<HashMap<ActorAddress, usize>>>;
+
+/// A held mark on an actor, counted in `marks` until dropped: a closing
+/// mark ([`State::mark_closing`]) or a taking one ([`State::mark_taking`]).
+/// It owns its share of the marks, so a job can carry it.
+pub(super) struct Mark {
+    marks: Marks,
     address: ActorAddress,
 }
 
-impl Drop for ClosingMark<'_> {
+impl Mark {
+    fn new(marks: &Marks, address: &ActorAddress) -> Self {
+        *lock(marks).entry(address.clone()).or_insert(0) += 1;
+        Self {
+            marks: Arc::clone(marks),
+            address: address.clone(),
+        }
+    }
+}
+
+impl Drop for Mark {
     fn drop(&mut self) {
-        let mut closing = lock(&self.state.closing);
-        if let Some(n) = closing.get_mut(&self.address) {
+        let mut marks = lock(&self.marks);
+        if let Some(n) = marks.get_mut(&self.address) {
             *n -= 1;
             if *n == 0 {
-                closing.remove(&self.address);
+                marks.remove(&self.address);
             }
         }
     }
@@ -173,12 +197,31 @@ impl State {
     /// drain's hand-over, from before it closes the sockets until its
     /// release (a parked room's move: until its take), an early return or
     /// a cancelled future included. Marks nest.
-    pub(super) fn mark_closing(&self, address: &ActorAddress) -> ClosingMark<'_> {
-        *lock(&self.closing).entry(address.clone()).or_insert(0) += 1;
-        ClosingMark {
-            state: self,
-            address: address.clone(),
-        }
+    pub(super) fn mark_closing(&self, address: &ActorAddress) -> Mark {
+        Mark::new(&self.closing, address)
+    }
+
+    /// Marks a take call for `address` under way until the mark is
+    /// dropped: taken before the take job is submitted, carried by the
+    /// job, and dropped once the job has recorded the take
+    /// ([`Self::taken`]), or with the job if it never runs. The job holds
+    /// the actor from its acquisition, before the take is recorded, and a
+    /// pass in between must not move the actor at once (ADR 0040, section
+    /// 14, rule 7). Marks nest.
+    pub(super) fn mark_taking(&self, address: &ActorAddress) -> Mark {
+        Mark::new(&self.taking, address)
+    }
+
+    /// When this node recorded a take of `address`, if it counts still.
+    #[cfg(feature = "test-hooks")]
+    pub(super) fn taken_ago(&self, address: &ActorAddress) -> Option<Duration> {
+        lock(&self.taken).get(address).map(|at| at.elapsed())
+    }
+
+    /// The passes so far that found a spread actor held here.
+    #[cfg(feature = "test-hooks")]
+    pub(super) fn passes_holding(&self) -> u64 {
+        self.passes_holding.load(Ordering::Relaxed)
     }
 
     /// Whether `target` is backed off after a failed move or cold take.
@@ -252,6 +295,13 @@ fn kick(inner: &Arc<ServiceInner>, cluster: &Arc<Cluster>, awaiting: &Awaiting) 
     let gone = cluster.rebalance_away();
     let away: Vec<(&str, Duration)> = gone.iter().map(|g| (g.node.as_str(), g.ago)).collect();
     let held = held_spread(inner, cluster);
+    #[cfg(feature = "test-hooks")]
+    if !held.is_empty() {
+        inner
+            .rebalance
+            .passes_holding
+            .fetch_add(1, Ordering::Relaxed);
+    }
     let keys: Vec<String> = held
         .iter()
         .map(|h| crate::cluster::encode_address(&h.address))
@@ -410,12 +460,14 @@ fn held_spread(inner: &ServiceInner, cluster: &Cluster) -> Vec<HeldHere> {
     let moving = lock(&inner.moves);
     let restoring = lock(&inner.restoring);
     let taken = lock(&inner.rebalance.taken);
+    let taking = lock(&inner.rebalance.taking);
     addresses
         .into_iter()
         .map(|address| HeldHere {
             taken: taken.get(&address).map(|at| at.elapsed()),
             busy: moving.contains_key(&address)
                 || restoring.contains_key(&address)
+                || taking.contains_key(&address)
                 || requested.contains(&(address.class().to_owned(), address.name().to_owned())),
             sockets: u64::try_from(inner.sockets.of(&address, None).len()).unwrap_or(u64::MAX),
             address,
