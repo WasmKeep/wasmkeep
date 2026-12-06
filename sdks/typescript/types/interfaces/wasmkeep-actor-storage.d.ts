@@ -6,6 +6,8 @@ declare module 'wasmkeep:actor/storage@0.2.0' {
    * Its upload follows: when the event ends in a class with strict writes
    * (the default) or `peer-held` ones, behind later events in one with
    * batched writes.
+   *
+   * @throws {Error & { payload: SqlError }} The error of the result, as the `payload` of the thrown error.
    */
   export function exec(sql: string, params: Array<Value>): bigint;
   /**
@@ -26,10 +28,14 @@ declare module 'wasmkeep:actor/storage@0.2.0' {
    * answering, waits for the bucket as a strict class does. Such a write
    * is lost only if this node and the witness are both lost before its
    * upload lands.
+   *
+   * @throws {Error & { payload: SqlError }} The error of the result, as the `payload` of the thrown error.
    */
   export function execDurable(sql: string, params: Array<Value>): bigint;
   /**
    * Runs a statement and returns its rows.
+   *
+   * @throws {Error & { payload: SqlError }} The error of the result, as the `payload` of the thrown error.
    */
   export function query(sql: string, params: Array<Value>): Rows;
   /**
@@ -49,6 +55,8 @@ declare module 'wasmkeep:actor/storage@0.2.0' {
    * changing nothing. `internal` means the delete is not known to be
    * durable (it may still land): the actor is restored from the bucket
    * by its next event, and calling this again is safe.
+   *
+   * @throws {Error & { payload: SqlError }} The error of the result, as the `payload` of the thrown error.
    */
   export function deleteSelfDurable(): void;
   /**
@@ -64,6 +72,8 @@ declare module 'wasmkeep:actor/storage@0.2.0' {
    * the actor's state is then whatever the bucket holds. Its meaning does
    * not change in a class with `peer-held` writes: it waits for the
    * bucket, which is how such a class asks for the bucket by name.
+   *
+   * @throws {Error & { payload: SqlError }} The error of the result, as the `payload` of the thrown error.
    */
   export function flush(): void;
   export type Value = import('wasmkeep:actor/types@0.2.0').Value;
