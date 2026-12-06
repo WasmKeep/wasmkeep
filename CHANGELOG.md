@@ -109,6 +109,14 @@ still runs 0.11.x, then move one node at a time.
   ([the example](examples/sharded-kv/README.md),
   [the guide](docs/kv-and-queues.md#a-store-on-a-map-preview)).
 
+### Changed
+
+- **TypeScript SDK: jco 1.43.0 and esbuild 0.28.2**, and the SDK is
+  type-checked with TypeScript 7.0.2. The React example and guide move to
+  TypeScript 7.0.2 and Vite 8.4.1; the page's `tsconfig.json` lists
+  `vite/client` in `types`, which TypeScript 7 needs for the stylesheet
+  import.
+
 ### Fixed
 
 - A move or a drain's hand-over could close an actor's WebSocket clients

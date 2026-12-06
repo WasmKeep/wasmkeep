@@ -410,7 +410,7 @@ your project's options. The options the SDK is written for are in
 [`examples/ts-counter/tsconfig.json`](https://github.com/WasmKeep/wasmkeep/blob/v0.12.0/examples/ts-counter/tsconfig.json):
 `"moduleResolution": "Bundler"`, the `ES2022` and `ESNext.Disposable`
 libraries, and `"types": []`. Copy that file, add `typescript` to your
-devDependencies (the SDK is checked with 5.9.3), and run
+devDependencies (the SDK is checked with 7.0.2), and run
 `npx tsc --noEmit`. `wasmkeep-ts build` does not type-check.
 
 ## Developing the SDK
@@ -433,10 +433,17 @@ and ships no `npm-shrinkwrap.json`: what those two depend on is resolved
 when the package is installed, within the ranges they declare.
 
 The build dependencies currently override `@bytecodealliance/jco-std`'s
-`minimatch` to 11.0.1 for
+`minimatch` to 11.0.10 for
 [GHSA-g3hv-75wg-m249](https://github.com/advisories/GHSA-g3hv-75wg-m249), while
-keeping jco 1.41.0. Remove the override when jco's dependency tree includes a
+keeping jco 1.43.0. Remove the override when jco's dependency tree includes a
 patched minimatch. Do not apply the suggested jco downgrade from `npm audit fix`.
+
+`npm audit` also reports advisories for `tar` 7, reached through
+jco, ComponentizeJS and `@bytecodealliance/weval`. Only `weval` uses it, to
+unpack its own binary from its GitHub release, and only when
+`jco componentize --aot` runs: `wasmkeep-ts build` never passes `--aot`, so
+building an actor does not run that code. The fixed `tar` 8 cannot be forced
+in: weval 0.5.1's unpacking fails with it. Upgrade when weval moves to `tar` 8.
 
 Run `npm ci` in this SDK directory before building the repository's linked
 TypeScript examples. npm applies overrides only from the installation root,
