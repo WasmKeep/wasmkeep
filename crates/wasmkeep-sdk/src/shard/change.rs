@@ -1721,6 +1721,10 @@ fn target_drop<E: Env, S: Store>(
     let op = one(body, 1)?[0];
     let row = match target_row(env, caller, op)? {
         Ok(Some(row)) => Some(row),
+        // Ended here: a retry answers once that end is in the bucket, as the
+        // first call does, or the source would end a change a restored
+        // target still holds.
+        Ok(None) if !flush(env)? => return text_answer(503, "not durable: still uploading"),
         Ok(None) => return Ok((200, u64s(&[1]))),
         Err((404, _)) => None,
         Err(e) => return Ok(e),
@@ -1764,6 +1768,8 @@ fn target_done<E: Env>(env: &mut E, caller: &str, body: &[u8]) -> Result<(u16, V
             text_answer(200, "done")
         }
         Ok(Some(_)) => text_answer(409, "not open"),
+        // Ended here: answered once that end is in the bucket (`target_drop`).
+        Ok(None) if !flush(env)? => text_answer(503, "not durable: still uploading"),
         Ok(None) => text_answer(200, "done"),
         Err((404, _)) => text_answer(409, "stale: no such change here"),
         Err(e) => Ok(e),

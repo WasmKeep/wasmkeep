@@ -1774,3 +1774,78 @@ fn a_late_cancel_never_cancels_the_next_change() {
     r.finish("the second change cancelled");
     assert_eq!(r.w.map().entries.len(), 2);
 }
+
+/// Runs a split until its target holds the change in `step`; answers the
+/// target, the `op` and its body.
+fn target_at(r: &mut Run, s: &str, step: Step) -> (String, Vec<u8>) {
+    for _ in 0..2_000 {
+        let t =
+            r.w.change_row(s)
+                .and_then(|c| c.peer.zip(c.op))
+                .filter(|(t, _)| r.w.change_row(t).is_some_and(|c| c.step == step));
+        if let Some((t, op)) = t {
+            let mut b = Writer::default();
+            b.u64(op);
+            return (t, b.finish());
+        }
+        assert!(!r.go(1, 0), "the change ended first");
+    }
+    panic!("the target never reached {step:?}");
+}
+
+#[test]
+fn a_retried_done_is_answered_only_once_the_end_is_in_the_bucket() {
+    // The target commits `done` while its flush is still uploading, and the
+    // source retries. Had the retry answered 200 at once, the source would
+    // end the change; a target restored from its bucket would then hold its
+    // `change` row again and refuse every later change of the shard.
+    let mut r = Run::new(16, small());
+    let s = split_half(&mut r);
+    let (t, op) = target_at(&mut r, &s, Step::Open);
+    r.w.faults(true);
+    r.w.f.borrow_mut().p.uploading = 1.0;
+    let first = r.w.deliver(&s, &t, "done", &op).unwrap();
+    assert_eq!(first.0, 503, "{}", String::from_utf8_lossy(&first.1));
+    assert!(r.w.change_row(&t).is_none(), "committed, not in the bucket");
+    let retry = r.w.deliver(&s, &t, "done", &op).unwrap();
+    assert_eq!(retry.0, 503, "a retry answered before the end landed");
+    r.w.f.borrow_mut().p.uploading = 0.0;
+    assert_eq!(r.w.deliver(&s, &t, "done", &op).unwrap().0, 200);
+    r.w.kill(&t);
+    assert!(r.w.change_row(&t).is_none(), "the restored target holds it");
+    r.finish("a retried done");
+    assert_eq!(r.w.map().entries.len(), 2);
+}
+
+#[test]
+fn a_retried_drop_is_answered_only_once_the_end_is_in_the_bucket() {
+    // The same for a cancelled change: the last `drop` commits while its
+    // flush is still uploading; no retry ends it before the bucket has it.
+    let mut r = Run::new(17, small());
+    let s = split_half(&mut r);
+    let (t, op) = target_at(&mut r, &s, Step::Incoming);
+    assert_eq!(r.cancel(&s).0, 200);
+    r.w.faults(true);
+    r.w.f.borrow_mut().p.uploading = 1.0;
+    let mut refused = 0;
+    for _ in 0..40 {
+        let (st, body) = r.w.deliver(&s, &t, "drop", &op).unwrap();
+        assert!(
+            !(st == 200 && body == [0, 0, 0, 0, 0, 0, 0, 1]),
+            "a drop answered ended before the end landed"
+        );
+        refused += u32::from(st == 503);
+    }
+    assert!(
+        r.w.change_row(&t).is_none(),
+        "ended here, not in the bucket"
+    );
+    assert!(refused >= 2, "the end was retried");
+    r.w.f.borrow_mut().p.uploading = 0.0;
+    let (st, body) = r.w.deliver(&s, &t, "drop", &op).unwrap();
+    assert_eq!((st, body), (200, vec![0, 0, 0, 0, 0, 0, 0, 1]));
+    r.w.kill(&t);
+    assert!(r.w.change_row(&t).is_none(), "the restored target holds it");
+    r.finish("a retried drop");
+    assert_eq!(r.w.map().entries.len(), 1);
+}
