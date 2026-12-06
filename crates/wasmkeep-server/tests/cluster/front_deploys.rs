@@ -73,6 +73,7 @@ pub(super) async fn front_app_node(
     cluster.app = "default/shop".into();
     config.cluster = Some(cluster);
     let cluster_port = cluster_listener(&mut config).await;
+    let cluster_addr = listening_on(&cluster_port);
     let service = ActorService::new(runtime, config, classes).unwrap();
     service.set_deploy_seq(current.seq);
     tokio::spawn(app.follow(service.clone(), Duration::from_millis(100)));
@@ -110,6 +111,7 @@ pub(super) async fn front_app_node(
         addr,
         service,
         _stop: stop,
+        cluster: cluster_addr,
     }
 }
 

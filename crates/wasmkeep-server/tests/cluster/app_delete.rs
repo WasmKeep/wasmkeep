@@ -95,6 +95,7 @@ pub(super) async fn app_node_following_as(
     cluster.version = node_version.map(str::to_owned);
     config.cluster = Some(cluster);
     let cluster_port = cluster_listener(&mut config).await;
+    let cluster_addr = listening_on(&cluster_port);
     let service = ActorService::new(runtime, config, classes).unwrap();
     service.set_deploy_seq(current.seq);
     let follow = tokio::spawn(app.follow(service.clone(), Duration::from_millis(200)));
@@ -108,6 +109,7 @@ pub(super) async fn app_node_following_as(
             addr,
             service,
             _stop: stop,
+            cluster: cluster_addr,
         },
         follow,
     ))

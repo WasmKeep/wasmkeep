@@ -59,6 +59,7 @@ async fn following(id: &str, data: &Path, store: &Arc<dyn ObjectStore>) -> (Node
     cluster.version = Some(NEW.to_owned());
     config.cluster = Some(cluster);
     let cluster_port = cluster_listener(&mut config).await;
+    let cluster_addr = listening_on(&cluster_port);
     let service = ActorService::new(runtime, config, classes).unwrap();
     service.set_deploy_seq(current.seq);
     tokio::spawn(app.follow(service.clone(), Duration::from_millis(100)));
@@ -72,6 +73,7 @@ async fn following(id: &str, data: &Path, store: &Arc<dyn ObjectStore>) -> (Node
             addr,
             service: service.clone(),
             _stop: stop,
+            cluster: cluster_addr,
         },
         service,
     )

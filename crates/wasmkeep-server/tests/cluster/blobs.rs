@@ -72,6 +72,7 @@ async fn class_node_with(
         config.cluster = Some(cluster);
     }
     let cluster_port = cluster_listener(&mut config).await;
+    let cluster_addr = listening_on(&cluster_port);
     configure(&mut config);
     let service = ActorService::new(
         runtime.clone(),
@@ -106,6 +107,7 @@ async fn class_node_with(
         addr,
         service,
         _stop: stop,
+        cluster: cluster_addr,
     }
 }
 

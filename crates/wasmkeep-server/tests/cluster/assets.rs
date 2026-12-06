@@ -266,6 +266,7 @@ mod concurrent {
         cluster.failover_wait = Some(Duration::ZERO);
         config.cluster = Some(cluster);
         let port = cluster_listener(&mut config).await;
+        let cluster_addr = listening_on(&port);
         let service = ActorService::new(
             Runtime::new(&RuntimeConfig {
                 max_instances: 16,
@@ -287,6 +288,7 @@ mod concurrent {
                 addr,
                 service,
                 _stop: stop,
+                cluster: cluster_addr,
             },
             follower,
         )

@@ -219,6 +219,14 @@ struct Node {
     addr: SocketAddr,
     service: ActorService,
     _stop: oneshot::Sender<()>,
+    /// The cluster listener's address when peers talk over TLS (a port
+    /// of its own); `None` when they use `addr`.
+    cluster: Option<SocketAddr>,
+}
+
+/// The address `listener` is bound to, if there is one.
+fn listening_on(listener: &Option<TcpListener>) -> Option<SocketAddr> {
+    listener.as_ref().map(|l| l.local_addr().unwrap())
 }
 
 /// Starts a node `id` on a fresh port, in the cluster sharing `store`.
@@ -681,6 +689,7 @@ async fn start_node_pooled(
     config.cluster = Some(cluster);
     adjust(&mut config);
     let cluster_port = cluster_listener(&mut config).await;
+    let cluster_addr = listening_on(&cluster_port);
     let accepted = if count_peers {
         let target = cluster_port
             .as_ref()
@@ -715,6 +724,7 @@ async fn start_node_pooled(
             addr,
             service,
             _stop: stop,
+            cluster: cluster_addr,
         },
         accepted,
     )
@@ -946,15 +956,20 @@ async fn settle() {
 /// it only signals the server, which a loaded machine (the full test
 /// suite) can let accept a request or two more.
 async fn stop_listening(node: Node) {
-    let addr = node.addr;
+    // Over TLS, peers reach the node on its cluster port, which closes
+    // apart from the public one: wait for both, or a peer can still be
+    // served by the stopped node once.
+    let addrs: Vec<SocketAddr> = std::iter::once(node.addr).chain(node.cluster).collect();
     drop(node);
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while tokio::net::TcpStream::connect(addr).await.is_ok() {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "{addr} still accepts connections"
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
+    for addr in addrs {
+        while tokio::net::TcpStream::connect(addr).await.is_ok() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{addr} still accepts connections"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 }
 
@@ -2169,6 +2184,7 @@ async fn node_app_leased(
     cluster.failover_wait = Some(Duration::ZERO);
     config.cluster = Some(cluster);
     let cluster_port = cluster_listener(&mut config).await;
+    let cluster_addr = listening_on(&cluster_port);
     let service = ActorService::new(runtime, config, classes).unwrap();
     service.set_deploy_seq(current.seq);
     tokio::spawn(app.follow(service.clone(), follow));
@@ -2186,6 +2202,7 @@ async fn node_app_leased(
             addr,
             service: service.clone(),
             _stop: stop,
+            cluster: cluster_addr,
         },
         service,
     )

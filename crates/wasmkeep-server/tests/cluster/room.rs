@@ -116,6 +116,7 @@ async fn scaling_room_node(
     cluster.failover_wait = Some(Duration::ZERO);
     config.cluster = Some(cluster);
     let cluster_port = cluster_listener(&mut config).await;
+    let cluster_addr = listening_on(&cluster_port);
     let service = ActorService::new(
         runtime,
         config,
@@ -142,6 +143,7 @@ async fn scaling_room_node(
         addr,
         service,
         _stop: stop,
+        cluster: cluster_addr,
     }
 }
 
