@@ -10,6 +10,8 @@ declare module 'wasmkeep:actor/actors@0.2.0' {
    * with `x-wasmkeep-caller: <tenant>/_front/main`, which is never an
    * actor (`_front` is not a class). The host removes that header from
    * requests coming from outside, so the callee can trust it.
+   *
+   * @throws {Error & { payload: CallError }} The error of the result, as the `payload` of the thrown error.
    */
   export function call(address: string, request: Request): Response;
   /**

@@ -11,6 +11,8 @@ declare module 'wasi:http/outgoing-handler@0.2.12' {
    * This function may return an error if the `outgoing-request` is invalid
    * or not allowed to be made. Otherwise, protocol errors are reported
    * through the `future-incoming-response`.
+   *
+   * @throws {Error & { payload: ErrorCode }} The error of the result, as the `payload` of the thrown error.
    */
   export function handle(request: OutgoingRequest, options: RequestOptions | undefined): FutureIncomingResponse;
   export type OutgoingRequest = import('wasi:http/types@0.2.12').OutgoingRequest;

@@ -272,6 +272,8 @@ declare module 'wasi:http/types@0.2.12' {
    * # Deprecation
    * 
    * This type has been deprecated in favor of the `field-name` type.
+   *
+   * @deprecated since 0.2.2
    */
   export type FieldKey = string;
   /**
@@ -301,6 +303,18 @@ declare module 'wasi:http/types@0.2.12' {
   export type StatusCode = number;
   export type Result<T, E> = { tag: 'ok', val: T } | { tag: 'err', val: E };
   
+  /**
+  * This following block defines the `fields` resource which corresponds to
+  * HTTP standard Fields. Fields are a common representation used for both
+  * Headers and Trailers.
+  * 
+  * A `fields` may be mutable or immutable. A `fields` created using the
+  * constructor, `from-list`, or `clone` will be mutable, but a `fields`
+  * resource given by other means (including, but not limited to,
+  * `incoming-request.headers`, `outgoing-request.headers`) might be
+  * immutable. In an immutable fields, the `set`, `append`, and `delete`
+  * operations will fail with `header-error.immutable`.
+  */
   export class Fields implements Disposable {
     /**
     * Construct an empty HTTP Fields.
@@ -322,6 +336,8 @@ declare module 'wasi:http/types@0.2.12' {
     * 
     * An error result will be returned if any `field-name` or `field-value` is
     * syntactically invalid, or if a field is forbidden.
+    *
+    * @throws {Error & { payload: HeaderError }} The error of the result, as the `payload` of the thrown error.
     */
     static fromList(entries: Array<[FieldName, FieldValue]>): Fields;
     /**
@@ -344,6 +360,8 @@ declare module 'wasi:http/types@0.2.12' {
     * 
     * Fails with `header-error.invalid-syntax` if the `field-name` or any of
     * the `field-value`s are syntactically invalid.
+    *
+    * @throws {Error & { payload: HeaderError }} The error of the result, as the `payload` of the thrown error.
     */
     set(name: FieldName, value: Array<FieldValue>): void;
     /**
@@ -354,6 +372,8 @@ declare module 'wasi:http/types@0.2.12' {
     * 
     * Fails with `header-error.invalid-syntax` if the `field-name` is
     * syntactically invalid.
+    *
+    * @throws {Error & { payload: HeaderError }} The error of the result, as the `payload` of the thrown error.
     */
     "delete"(name: FieldName): void;
     /**
@@ -364,6 +384,8 @@ declare module 'wasi:http/types@0.2.12' {
     * 
     * Fails with `header-error.invalid-syntax` if the `field-name` or
     * `field-value` are syntactically invalid.
+    *
+    * @throws {Error & { payload: HeaderError }} The error of the result, as the `payload` of the thrown error.
     */
     append(name: FieldName, value: FieldValue): void;
     /**
@@ -387,6 +409,13 @@ declare module 'wasi:http/types@0.2.12' {
     [Symbol.dispose](): void;
   }
   
+  /**
+  * Represents a future which may eventually return an incoming HTTP
+  * Response, or an error.
+  * 
+  * This resource is returned by the `wasi:http/outgoing-handler` interface to
+  * provide the HTTP Response corresponding to the sent Request.
+  */
   export class FutureIncomingResponse implements Disposable {
     /**
      * This type does not have a public constructor.
@@ -418,6 +447,13 @@ declare module 'wasi:http/types@0.2.12' {
     [Symbol.dispose](): void;
   }
   
+  /**
+  * Represents a future which may eventually return trailers, or an error.
+  * 
+  * In the case that the incoming HTTP Request or Response did not have any
+  * trailers, this future will resolve to the empty set of trailers once the
+  * complete Request or Response body has been received.
+  */
   export class FutureTrailers implements Disposable {
     /**
      * This type does not have a public constructor.
@@ -454,6 +490,16 @@ declare module 'wasi:http/types@0.2.12' {
     [Symbol.dispose](): void;
   }
   
+  /**
+  * Represents an incoming HTTP Request or Response's Body.
+  * 
+  * A body has both its contents - a stream of bytes - and a (possibly
+  * empty) set of trailers, indicating that the full contents of the
+  * body have been received. This resource represents the contents as
+  * an `input-stream` and the delivery of trailers as a `future-trailers`,
+  * and ensures that the user of this interface may only be consuming either
+  * the body contents or waiting on trailers at any given time.
+  */
   export class IncomingBody implements Disposable {
     /**
      * This type does not have a public constructor.
@@ -475,6 +521,8 @@ declare module 'wasi:http/types@0.2.12' {
     * backpressure is to be applied when the user is consuming the body,
     * and for that backpressure to not inhibit delivery of the trailers if
     * the user does not read the entire body.
+    *
+    * @throws {Error & { payload: undefined }} The error of the result, as the `payload` of the thrown error.
     */
     stream(): InputStream;
     /**
@@ -485,6 +533,9 @@ declare module 'wasi:http/types@0.2.12' {
     [Symbol.dispose](): void;
   }
   
+  /**
+  * Represents an incoming HTTP Request.
+  */
   export class IncomingRequest implements Disposable {
     /**
      * This type does not have a public constructor.
@@ -520,11 +571,16 @@ declare module 'wasi:http/types@0.2.12' {
     /**
     * Gives the `incoming-body` associated with this request. Will only
     * return success at most once, and subsequent calls will return error.
+    *
+    * @throws {Error & { payload: undefined }} The error of the result, as the `payload` of the thrown error.
     */
     consume(): IncomingBody;
     [Symbol.dispose](): void;
   }
   
+  /**
+  * Represents an incoming HTTP Response.
+  */
   export class IncomingResponse implements Disposable {
     /**
      * This type does not have a public constructor.
@@ -547,11 +603,31 @@ declare module 'wasi:http/types@0.2.12' {
     /**
     * Returns the incoming body. May be called at most once. Returns error
     * if called additional times.
+    *
+    * @throws {Error & { payload: undefined }} The error of the result, as the `payload` of the thrown error.
     */
     consume(): IncomingBody;
     [Symbol.dispose](): void;
   }
   
+  /**
+  * Represents an outgoing HTTP Request or Response's Body.
+  * 
+  * A body has both its contents - a stream of bytes - and a (possibly
+  * empty) set of trailers, inducating the full contents of the body
+  * have been sent. This resource represents the contents as an
+  * `output-stream` child resource, and the completion of the body (with
+  * optional trailers) with a static function that consumes the
+  * `outgoing-body` resource, and ensures that the user of this interface
+  * may not write to the body contents after the body has been finished.
+  * 
+  * If the user code drops this resource, as opposed to calling the static
+  * method `finish`, the implementation should treat the body as incomplete,
+  * and that an error has occurred. The implementation should propagate this
+  * error to the HTTP protocol by whatever means it has available,
+  * including: corrupting the body on the wire, aborting the associated
+  * Request, or sending a late status code for the Response.
+  */
   export class OutgoingBody implements Disposable {
     /**
      * This type does not have a public constructor.
@@ -567,6 +643,8 @@ declare module 'wasi:http/types@0.2.12' {
     * Returns success on the first call: the `output-stream` resource for
     * this `outgoing-body` may be retrieved at most once. Subsequent calls
     * will return error.
+    *
+    * @throws {Error & { payload: undefined }} The error of the result, as the `payload` of the thrown error.
     */
     write(): OutputStream;
     /**
@@ -579,11 +657,16 @@ declare module 'wasi:http/types@0.2.12' {
     * constructed with a Content-Length header, and the contents written
     * to the body (via `write`) does not match the value given in the
     * Content-Length.
+    *
+    * @throws {Error & { payload: ErrorCode }} The error of the result, as the `payload` of the thrown error.
     */
     static finish(this_: OutgoingBody, trailers: Trailers | undefined): void;
     [Symbol.dispose](): void;
   }
   
+  /**
+  * Represents an outgoing HTTP Request.
+  */
   export class OutgoingRequest implements Disposable {
     /**
     * Construct a new `outgoing-request` with a default `method` of `GET`, and
@@ -605,6 +688,8 @@ declare module 'wasi:http/types@0.2.12' {
     * Returns success on the first call: the `outgoing-body` resource for
     * this `outgoing-request` can be retrieved at most once. Subsequent
     * calls will return error.
+    *
+    * @throws {Error & { payload: undefined }} The error of the result, as the `payload` of the thrown error.
     */
     body(): OutgoingBody;
     /**
@@ -614,6 +699,8 @@ declare module 'wasi:http/types@0.2.12' {
     /**
     * Set the Method for the Request. Fails if the string present in a
     * `method.other` argument is not a syntactically valid method.
+    *
+    * @throws {Error & { payload: undefined }} The error of the result, as the `payload` of the thrown error.
     */
     setMethod(method: Method): void;
     /**
@@ -625,6 +712,8 @@ declare module 'wasi:http/types@0.2.12' {
     * Set the combination of the HTTP Path and Query for the Request.
     * When `none`, this represents an empty Path and empty Query. Fails is the
     * string given is not a syntactically valid path and query uri component.
+    *
+    * @throws {Error & { payload: undefined }} The error of the result, as the `payload` of the thrown error.
     */
     setPathWithQuery(pathWithQuery: string | undefined): void;
     /**
@@ -636,6 +725,8 @@ declare module 'wasi:http/types@0.2.12' {
     * Set the HTTP Related Scheme for the Request. When `none`, the
     * implementation may choose an appropriate default scheme. Fails if the
     * string given is not a syntactically valid uri scheme.
+    *
+    * @throws {Error & { payload: undefined }} The error of the result, as the `payload` of the thrown error.
     */
     setScheme(scheme: Scheme | undefined): void;
     /**
@@ -649,6 +740,8 @@ declare module 'wasi:http/types@0.2.12' {
     * with Related Schemes which do not require an authority. The HTTP and
     * HTTPS schemes always require an authority. Fails if the string given is
     * not a syntactically valid URI authority.
+    *
+    * @throws {Error & { payload: undefined }} The error of the result, as the `payload` of the thrown error.
     */
     setAuthority(authority: string | undefined): void;
     /**
@@ -665,6 +758,9 @@ declare module 'wasi:http/types@0.2.12' {
     [Symbol.dispose](): void;
   }
   
+  /**
+  * Represents an outgoing HTTP Response.
+  */
   export class OutgoingResponse implements Disposable {
     /**
     * Construct an `outgoing-response`, with a default `status-code` of `200`.
@@ -681,6 +777,8 @@ declare module 'wasi:http/types@0.2.12' {
     /**
     * Set the HTTP Status Code for the Response. Fails if the status-code
     * given is not a valid http status code.
+    *
+    * @throws {Error & { payload: undefined }} The error of the result, as the `payload` of the thrown error.
     */
     setStatusCode(statusCode: StatusCode): void;
     /**
@@ -700,11 +798,21 @@ declare module 'wasi:http/types@0.2.12' {
     * Returns success on the first call: the `outgoing-body` resource for
     * this `outgoing-response` can be retrieved at most once. Subsequent
     * calls will return error.
+    *
+    * @throws {Error & { payload: undefined }} The error of the result, as the `payload` of the thrown error.
     */
     body(): OutgoingBody;
     [Symbol.dispose](): void;
   }
   
+  /**
+  * Parameters for making an HTTP Request. Each of these parameters is
+  * currently an optional timeout applicable to the transport layer of the
+  * HTTP protocol.
+  * 
+  * These timeouts are separate from any the user may use to bound a
+  * blocking call to `wasi:io/poll.poll`.
+  */
   export class RequestOptions implements Disposable {
     /**
     * Construct a default `request-options` value.
@@ -717,6 +825,8 @@ declare module 'wasi:http/types@0.2.12' {
     /**
     * Set the timeout for the initial connect to the HTTP Server. An error
     * return value indicates that this timeout is not supported.
+    *
+    * @throws {Error & { payload: undefined }} The error of the result, as the `payload` of the thrown error.
     */
     setConnectTimeout(duration: Duration | undefined): void;
     /**
@@ -726,6 +836,8 @@ declare module 'wasi:http/types@0.2.12' {
     /**
     * Set the timeout for receiving the first byte of the Response body. An
     * error return value indicates that this timeout is not supported.
+    *
+    * @throws {Error & { payload: undefined }} The error of the result, as the `payload` of the thrown error.
     */
     setFirstByteTimeout(duration: Duration | undefined): void;
     /**
@@ -737,11 +849,20 @@ declare module 'wasi:http/types@0.2.12' {
     * Set the timeout for receiving subsequent chunks of bytes in the Response
     * body stream. An error return value indicates that this timeout is not
     * supported.
+    *
+    * @throws {Error & { payload: undefined }} The error of the result, as the `payload` of the thrown error.
     */
     setBetweenBytesTimeout(duration: Duration | undefined): void;
     [Symbol.dispose](): void;
   }
   
+  /**
+  * Represents the ability to send an HTTP Response.
+  * 
+  * This resource is used by the `wasi:http/incoming-handler` interface to
+  * allow a Response to be sent corresponding to the Request provided as the
+  * other argument to `incoming-handler.handle`.
+  */
   export class ResponseOutparam implements Disposable {
     /**
      * This type does not have a public constructor.

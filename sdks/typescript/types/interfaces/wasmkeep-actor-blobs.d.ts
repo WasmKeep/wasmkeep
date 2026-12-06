@@ -1,12 +1,19 @@
 /// <reference path="./wasi-io-streams.d.ts" />
 declare module 'wasmkeep:actor/blobs@0.2.0' {
+  /**
+   * @throws {Error & { payload: BlobError }} The error of the result, as the `payload` of the thrown error.
+   */
   export function head(key: string): BlobInfo | undefined;
   /**
    * The whole file, up to 16 MiB (else `too-large`; use `open-read`).
+   *
+   * @throws {Error & { payload: BlobError }} The error of the result, as the `payload` of the thrown error.
    */
   export function get(key: string): [BlobInfo, Uint8Array] | undefined;
   /**
    * Writes the whole file, up to 16 MiB. Returns once it is durable.
+   *
+   * @throws {Error & { payload: BlobError }} The error of the result, as the `payload` of the thrown error.
    */
   export function put(key: string, body: Uint8Array, options: WriteOptions): BlobInfo;
   /**
@@ -14,18 +21,24 @@ declare module 'wasmkeep:actor/blobs@0.2.0' {
    * most 16 streams are open at once (else `not-allowed`): a stream is
    * open until it is dropped or read to its end, and every stream closes
    * when the event ends.
+   *
+   * @throws {Error & { payload: BlobError }} The error of the result, as the `payload` of the thrown error.
    */
   export function openRead(key: string, range: [bigint, bigint] | undefined): [BlobInfo, InputStream] | undefined;
   /**
    * Starts a streamed write; nothing is visible until `finish`. At most
    * 16 are open at once (else `not-allowed`), and one left open is
    * abandoned when the event ends.
+   *
+   * @throws {Error & { payload: BlobError }} The error of the result, as the `payload` of the thrown error.
    */
   export function openWrite(key: string, options: WriteOptions): Upload;
+  export { _delete as delete };
   /**
    * Removes the file if it exists. Durable when it returns.
+   *
+   * @throws {Error & { payload: BlobError }} The error of the result, as the `payload` of the thrown error.
    */
-  export { _delete as delete };
   function _delete(key: string): void;
   /**
    * Files whose key starts with `prefix` as a string (`up` finds
@@ -33,14 +46,20 @@ declare module 'wasmkeep:actor/blobs@0.2.0' {
    * after the key `after`, at most `limit` (1 to 1,000). `prefix` is
    * empty or over the key alphabet and may end with `/`; `after` is a
    * key.
+   *
+   * @throws {Error & { payload: BlobError }} The error of the result, as the `payload` of the thrown error.
    */
   export function list(prefix: string, after: string | undefined, limit: number): Listing;
   /**
    * A link a browser downloads the file from, without this code.
+   *
+   * @throws {Error & { payload: BlobError }} The error of the result, as the `payload` of the thrown error.
    */
   export function linkDownload(key: string, options: DownloadOptions): string;
   /**
    * A link a browser uploads one new file to, without this code.
+   *
+   * @throws {Error & { payload: BlobError }} The error of the result, as the `payload` of the thrown error.
    */
   export function linkUpload(key: string, options: UploadOptions): UploadLink;
   export type InputStream = import('wasi:io/streams@0.2.12').InputStream;
@@ -184,11 +203,15 @@ declare module 'wasmkeep:actor/blobs@0.2.0' {
     private constructor();
     /**
     * The stream to write the body to; only once.
+    *
+    * @throws {Error & { payload: BlobError }} The error of the result, as the `payload` of the thrown error.
     */
     body(): OutputStream;
     /**
     * Ends the body and makes the file durable, with its condition.
     * Dropping an upload without `finish` abandons it.
+    *
+    * @throws {Error & { payload: BlobError }} The error of the result, as the `payload` of the thrown error.
     */
     static finish(this_: Upload): BlobInfo;
     [Symbol.dispose](): void;

@@ -22,6 +22,9 @@ declare module 'wasi:io/poll@0.2.12' {
    */
   export function poll(in_: Array<Pollable>): Uint32Array;
   
+  /**
+  * `pollable` represents a single I/O event which may be ready, or not.
+  */
   export class Pollable implements Disposable {
     /**
      * This type does not have a public constructor.

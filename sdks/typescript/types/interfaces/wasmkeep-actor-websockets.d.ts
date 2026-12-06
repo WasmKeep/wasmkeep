@@ -1,6 +1,8 @@
 declare module 'wasmkeep:actor/websockets@0.2.0' {
   /**
    * Queues `msg` on the connection.
+   *
+   * @throws {Error & { payload: SendError }} The error of the result, as the `payload` of the thrown error.
    */
   export function send(conn: bigint, msg: Message): void;
   /**

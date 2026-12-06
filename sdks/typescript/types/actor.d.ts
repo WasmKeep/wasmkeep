@@ -61,6 +61,8 @@ declare module 'wasmkeep:actor/actor@0.2.0' {
   * version: once for a new actor, and again after each deploy. Use it to
   * create or migrate tables. An error fails the event; it is retried with
   * the next event.
+  *
+  * @throws {string} To return the error of the result, throw it, or an `Error` that has it as its `payload`.
   */
   export function onInit(): void;
   /**
@@ -69,6 +71,8 @@ declare module 'wasmkeep:actor/actor@0.2.0' {
   * cleared, unless the handler set or cleared the alarm itself. What the
   * handler set stands, even the delivered time again (it runs again at
   * once); a `set-alarm` rolled back with its transaction does not count.
+  *
+  * @throws {string} To return the error of the result, throw it, or an `Error` that has it as its `payload`.
   */
   export function onAlarm(): void;
   /**
@@ -84,6 +88,8 @@ declare module 'wasmkeep:actor/actor@0.2.0' {
   * A socket the app's front handed to the actor (ADR 0027) has the path
   * the front named, and a refusal reaches its client as an HTTP 403 with
   * the error as body instead.
+  *
+  * @throws {string} To return the error of the result, throw it, or an `Error` that has it as its `payload`.
   */
   export function onWebsocketOpen(conn: bigint, path: string): void;
   /**
