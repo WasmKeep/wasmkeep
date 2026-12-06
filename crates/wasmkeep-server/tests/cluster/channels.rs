@@ -48,6 +48,7 @@ async fn channel_node(id: &str, data: &Path, store: &Arc<dyn ObjectStore>) -> No
     cluster.rebalance = false;
     config.cluster = Some(cluster);
     let cluster_port = cluster_listener(&mut config).await;
+    let cluster_addr = listening_on(&cluster_port);
     let service = ActorService::new(
         runtime.clone(),
         config,
@@ -73,6 +74,7 @@ async fn channel_node(id: &str, data: &Path, store: &Arc<dyn ObjectStore>) -> No
         addr,
         service,
         _stop: stop,
+        cluster: cluster_addr,
     }
 }
 
