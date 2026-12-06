@@ -536,6 +536,144 @@ fn a_seal_at_a_late_segment_of_an_earlier_generation_returns_the_tenure() {
     assert_eq!(s.seal(ID, ACTOR, 2, late), Ok(vec![]));
 }
 
+fn landed_key(generation: u64) -> String {
+    format!("tenures/{ACTOR}@{generation:016x}/landed")
+}
+
+/// A landing at or below the tenure's base drops nothing, since nothing
+/// the store holds is there, and is not stored: its base already covers
+/// it. Before, a landing at the base's txid in the tenure's generation
+/// was stored as the `landed` file, and the next open refused the whole
+/// store. The honest path: a taker seals generation 2 at a late segment
+/// of generation 1, (1, 9), then the lapsed owner of generation 2 tells
+/// the landing it owes of its own first segment, (2, 9).
+#[test]
+fn a_landing_at_the_tenures_base_is_not_stored() {
+    let late = Position {
+        generation: 1,
+        txid: 9,
+    };
+    let disk = MemoryDisk::default();
+    let mut s = open(disk.clone());
+    assert_eq!(s.seal(ID, ACTOR, 2, late), Ok(vec![]));
+    let at = |txid| Position {
+        generation: 2,
+        txid,
+    };
+    assert_eq!(s.landed(ID, ACTOR, 2, at(9)), Ok(()));
+    drop(s);
+    disk.crash();
+    let mut s = Store::open(disk.clone(), ID, STORE_BYTES).expect("the store opens again");
+    assert!(s.ignored_landings().is_empty());
+    assert!(!disk.0.lock().unwrap().durable.contains_key(&landed_key(2)));
+    assert_eq!(s.seal(ID, ACTOR, 2, late), Ok(vec![]));
+    // Below the base too: nothing held there, nothing stored.
+    assert_eq!(s.landed(ID, ACTOR, 2, at(8)), Ok(()));
+    assert!(!disk.0.lock().unwrap().durable.contains_key(&landed_key(2)));
+
+    // With a segment held above the base, (1, 8): the landing at the base
+    // keeps it, and a seal at a late head still returns the tenure.
+    let base = Position {
+        generation: 1,
+        txid: 8,
+    };
+    let first = segment(2, 9, base, 8);
+    let disk = MemoryDisk::default();
+    let mut s = open(disk.clone());
+    s.append(ID, first.clone()).unwrap();
+    assert_eq!(
+        s.landed(
+            ID,
+            ACTOR,
+            2,
+            Position {
+                generation: 2,
+                txid: 8
+            }
+        ),
+        Ok(())
+    );
+    assert!(!disk.0.lock().unwrap().durable.contains_key(&landed_key(2)));
+    assert_eq!(s.bytes(), 8);
+    drop(s);
+    disk.crash();
+    let mut s = Store::open(disk, ID, STORE_BYTES).expect("the store opens again");
+    assert_eq!(s.bytes(), 8);
+    assert_eq!(s.seal(ID, ACTOR, 2, late), Ok(vec![first]));
+}
+
+/// A store a 0.12.0 node already wrote with a landing at its tenure's base
+/// opens as if that landing was never told, and a later landing replaces
+/// it. A landing of another generation is still corrupt.
+#[test]
+fn a_landing_at_the_base_written_before_opens() {
+    let base = Position {
+        generation: 1,
+        txid: 8,
+    };
+    let late = Position {
+        generation: 1,
+        txid: 9,
+    };
+    let first = segment(2, 9, base, 8);
+    let second = segment(2, 10, first.segment, 8);
+    let disk = MemoryDisk::default();
+    let mut s = open(disk.clone());
+    s.append(ID, first.clone()).unwrap();
+    s.append(ID, second.clone()).unwrap();
+    drop(s);
+    disk.crash();
+    disk.0
+        .lock()
+        .unwrap()
+        .durable
+        .insert(landed_key(2), encode(2, 8));
+    for _ in 0..2 {
+        let mut s = Store::open(disk.clone(), ID, STORE_BYTES).expect("the store opens");
+        assert_eq!(s.ignored_landings(), [(ACTOR.to_owned(), 2)]);
+        assert_eq!(s.bytes(), 16);
+        assert_eq!(
+            s.seal(ID, ACTOR, 2, late),
+            Ok(vec![first.clone(), second.clone()])
+        );
+        drop(s);
+        disk.crash();
+    }
+    let mut s = open(disk.clone());
+    s.landed(ID, ACTOR, 2, first.segment).unwrap();
+    assert_eq!(disk.0.lock().unwrap().durable[&landed_key(2)], encode(2, 9));
+    drop(s);
+    disk.crash();
+    let mut s = open(disk.clone());
+    assert!(s.ignored_landings().is_empty());
+    assert_eq!(s.seal(ID, ACTOR, 2, first.segment), Ok(vec![second]));
+
+    // A tenure the store knows only from a seal, its base the late head.
+    let disk = MemoryDisk::default();
+    let mut s = open(disk.clone());
+    s.seal(ID, ACTOR, 2, late).unwrap();
+    drop(s);
+    disk.crash();
+    disk.0
+        .lock()
+        .unwrap()
+        .durable
+        .insert(landed_key(2), encode(2, 9));
+    let mut s = Store::open(disk.clone(), ID, STORE_BYTES).expect("the store opens");
+    assert_eq!(s.seal(ID, ACTOR, 2, late), Ok(vec![]));
+    drop(s);
+    disk.crash();
+    disk.0
+        .lock()
+        .unwrap()
+        .durable
+        .insert(landed_key(2), encode(1, 10));
+    assert!(matches!(
+        Store::open(disk, ID, STORE_BYTES),
+        Err(Error::Corrupt)
+    ));
+}
+
 /// What the store holds of one tenure is bounded, so a seal's answer is
 /// always readable: a segment larger than an actor's backlog bound, or one
 /// past the tenure's bytes or segments, is "no room".
