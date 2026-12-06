@@ -286,6 +286,14 @@ impl ActorState {
         .await;
         live.store.data_mut().delivering_alarm = false;
         let trapped = !matches!(run, Ok(Ok(_)));
+        // Deleted in this event (as `set-alarm` checks): no alarm is left
+        // to clear or move, and a single node's `delete-self-durable`
+        // closed the database. `finish` deletes the actor; retrying the
+        // alarm would open (create) the database again (ADR 0028).
+        let deleted = {
+            let host = live.store.data();
+            host.deleted.is_some() || host.delete_retry
+        };
         // A handler that returned an error failed too (it is retried).
         live.record_event(
             &self.app_labels,
@@ -294,21 +302,25 @@ impl ActorState {
         );
         match run {
             Ok(Ok(Ok(()))) => {
-                let cleared = with_db(&mut live.store, move |db| {
-                    db.end_event()?;
-                    // What a handler set or cleared is its new alarm, the
-                    // delivered time included (a punctual "continue now").
-                    // Only an untouched alarm, still at the delivered time,
-                    // is consumed. The marker is read after `end_event`: a
-                    // touch rolled back with its transaction never happened.
-                    if db.meta(ALARM_TOUCHED_KEY)?.is_some() {
-                        db.delete_meta(ALARM_TOUCHED_KEY)?;
-                    } else if db.alarm()? == Some(at) {
-                        db.clear_alarm()?;
-                    }
-                    db.set_meta(ALARM_FAILURES_KEY, "0")
-                })
-                .await;
+                let cleared = if deleted {
+                    Ok(Ok(()))
+                } else {
+                    with_db(&mut live.store, move |db| {
+                        db.end_event()?;
+                        // What a handler set or cleared is its new alarm, the
+                        // delivered time included (a punctual "continue now").
+                        // Only an untouched alarm, still at the delivered time,
+                        // is consumed. The marker is read after `end_event`: a
+                        // touch rolled back with its transaction never happened.
+                        if db.meta(ALARM_TOUCHED_KEY)?.is_some() {
+                            db.delete_meta(ALARM_TOUCHED_KEY)?;
+                        } else if db.alarm()? == Some(at) {
+                            db.clear_alarm()?;
+                        }
+                        db.set_meta(ALARM_FAILURES_KEY, "0")
+                    })
+                    .await
+                };
                 let named = if matches!(cleared, Ok(Ok(()))) {
                     self.alarm_failures = 0;
                     self.finish(false, true).await
@@ -329,32 +341,40 @@ impl ActorState {
                     Err(cut) => format!("on-alarm {cut}"),
                     Ok(Ok(Ok(()))) => unreachable!("handled above"),
                 };
-                crate::traces::warn!(app = %crate::logging::named(&self.app_name), actor = %crate::logging::actor(&self.address), %reason, "alarm will be retried");
+                if deleted {
+                    crate::traces::warn!(app = %crate::logging::named(&self.app_name), actor = %crate::logging::actor(&self.address), %reason, "alarm failed after deleting the actor; not retried");
+                } else {
+                    crate::traces::warn!(app = %crate::logging::named(&self.app_name), actor = %crate::logging::actor(&self.address), %reason, "alarm will be retried");
+                }
                 // The retry is the committed alarm, moved later with backoff:
                 // it survives hibernation and moves, and the index (which
                 // mirrors the committed alarm) lists the retry time, so no
                 // sweep delivers it before then.
                 let retry = retry_at(&self.limits, failures);
-                let moved = with_db(&mut live.store, move |db| {
-                    db.end_event()?;
-                    // A failed run's touch changes nothing below: whatever
-                    // it left due before the retry time waits until then.
-                    if db.meta(ALARM_TOUCHED_KEY)?.is_some() {
-                        db.delete_meta(ALARM_TOUCHED_KEY)?;
-                    }
-                    // Whatever the handler left due before the retry time
-                    // (the same alarm, or one it set for now) waits until
-                    // then; one it set later, or a clear, stands. The count
-                    // is the one from before the handler ran.
-                    match db.alarm()? {
-                        Some(next) if next <= retry => {
-                            db.set_alarm(retry)?;
-                            db.set_meta(ALARM_FAILURES_KEY, &(failures + 1).to_string())
+                let moved = if deleted {
+                    Ok(Ok(()))
+                } else {
+                    with_db(&mut live.store, move |db| {
+                        db.end_event()?;
+                        // A failed run's touch changes nothing below: whatever
+                        // it left due before the retry time waits until then.
+                        if db.meta(ALARM_TOUCHED_KEY)?.is_some() {
+                            db.delete_meta(ALARM_TOUCHED_KEY)?;
                         }
-                        _ => Ok(()),
-                    }
-                })
-                .await;
+                        // Whatever the handler left due before the retry time
+                        // (the same alarm, or one it set for now) waits until
+                        // then; one it set later, or a clear, stands. The count
+                        // is the one from before the handler ran.
+                        match db.alarm()? {
+                            Some(next) if next <= retry => {
+                                db.set_alarm(retry)?;
+                                db.set_meta(ALARM_FAILURES_KEY, &(failures + 1).to_string())
+                            }
+                            _ => Ok(()),
+                        }
+                    })
+                    .await
+                };
                 let named = if matches!(moved, Ok(Ok(()))) {
                     self.finish(trapped, true).await
                 } else {

@@ -287,6 +287,50 @@ async fn delete_self_durable_without_a_bucket_removes_the_files_in_the_call() {
     assert_eq!(number(addr, "/attempts").await, 0);
 }
 
+/// The actor database files under `dir`, recursively.
+fn databases(dir: &Path) -> Vec<std::path::PathBuf> {
+    let mut found = Vec::new();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return found;
+    };
+    for entry in entries {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            found.extend(databases(&path));
+        } else if path.extension().is_some_and(|x| x == "db") {
+            found.push(path);
+        }
+    }
+    found
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn delete_self_durable_in_on_alarm_does_not_recreate_the_actor() {
+    // One node: `delete-self-durable` from `on-alarm` closes the database
+    // and removes it in the call. The alarm's bookkeeping after the handler
+    // must not take that for an unusable database and retry the alarm:
+    // the retry would open (create) the database again and run `on-init`.
+    // Both ends of the handler: it returns, or fails after the delete.
+    for mode in ["", "=fail"] {
+        let data = tempfile::tempdir().unwrap();
+        let (addr, _stop) = start(service(data.path(), Duration::from_secs(30))).await;
+        ok(addr, "POST", &format!("/delete-on-alarm?durable{mode}")).await;
+        assert!(!databases(data.path()).is_empty(), "no database to delete");
+        ok(addr, "POST", "/alarm?in=0").await;
+        // Retries start at 50 ms here: two seconds leave room for several.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(
+            databases(data.path()),
+            Vec::<std::path::PathBuf>::new(),
+            "durable{mode}"
+        );
+        // The next event starts a fresh actor: `on-init` once, no alarm runs.
+        assert_eq!(number(addr, "/inits").await, 1, "durable{mode}");
+        assert_eq!(number(addr, "/attempts").await, 0, "durable{mode}");
+        assert_eq!(call(addr, "GET", "/alarm").await.1, "none");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_durable_delete_that_could_not_remove_the_files_is_not_ok_on_a_retry() {
     // One node: removing the files fails twice. The retry in the same

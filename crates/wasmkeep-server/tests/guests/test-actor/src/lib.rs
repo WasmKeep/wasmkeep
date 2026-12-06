@@ -12,6 +12,8 @@
 //!   answers `ok` or `err:KIND`; `?retry=1` calls it twice and answers
 //!   `first=ok|err second=ok|err`)
 //! - `POST /delete-on-alarm`: the next `on-alarm` run calls `delete-self`
+//!   (`delete-self-durable` with `?durable`, then returns an error with
+//!   `?durable=fail`)
 //! - `POST /on-alarm?do=D[&at=T][&n=K]`: what each successful `on-alarm`
 //!   run does with the alarm after counting itself (K times, default 1):
 //!   `again` sets it to T (the delivered time, when the test set the alarm
@@ -218,9 +220,17 @@ impl Actor for TestActor {
         let now = i64::try_from(now_ms()).unwrap_or(i64::MAX);
         storage::exec("INSERT INTO attempts VALUES (?1)", &params![now])
             .map_err(|e| e.to_string())?;
-        if get("delete_on_alarm") > 0 {
-            storage::delete_self();
-            return Ok(());
+        match get("delete_on_alarm") {
+            2 => return storage::delete_self_durable().map_err(|e| e.to_string()),
+            3 => {
+                storage::delete_self_durable().map_err(|e| e.to_string())?;
+                return Err("deleted, then failed".into());
+            }
+            n if n > 0 => {
+                storage::delete_self();
+                return Ok(());
+            }
+            _ => {}
         }
         // Reschedule for now, then fail (a handler draining a backlog).
         let resched = get("resched_fail");
@@ -395,7 +405,12 @@ impl http::Guest for TestActor {
             (Method::Get | Method::Post, "/fired") => count("fired").to_string(),
             (Method::Get, "/attempts") => count("attempts").to_string(),
             (Method::Post, "/delete-on-alarm") => {
-                set("delete_on_alarm", 1);
+                let mode = match query_param(&full, "durable").as_deref() {
+                    None => 1,
+                    Some("fail") => 3,
+                    Some(_) => 2,
+                };
+                set("delete_on_alarm", mode);
                 "ok".to_owned()
             }
             (Method::Post, "/fail-next") => {
