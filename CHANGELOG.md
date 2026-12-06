@@ -7,6 +7,19 @@ command line; its notes say what changed and how to move.
 The text under a version's heading is its GitHub release text
 (`.github/workflows/release.yml` copies it).
 
+## 0.12.1 (unreleased)
+
+### Fixed
+
+- **A node whose witness store held a landing at a tenure's base did not
+  start.** A witness told that a segment landed at the very position its
+  tenure started from (possible around a takeover, when the takeover
+  sealed at a late segment and the previous owner then told a landing it
+  owed) stored it, and the node then refused to open its store, so none
+  of its apps started. Such a landing is now answered without being
+  stored, and a store already written that way by 0.12.0 opens, logging
+  each tenure concerned once: upgrade the node to 0.12.1 and start it.
+
 ## 0.12.0 (unreleased)
 
 In development; nothing is released from this section yet. Upgrading

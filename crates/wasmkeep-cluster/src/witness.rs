@@ -166,6 +166,9 @@ pub struct Store<D> {
     bytes: usize,
     capacity: usize,
     poisoned: bool,
+    /// Tenures whose `landed` file was at or below their base, as a 0.12.0
+    /// node could store it: opened as if that landing was never told.
+    ignored_landings: Vec<(String, u64)>,
     #[cfg(test)]
     mutation: Mutation,
 }
@@ -200,6 +203,7 @@ impl<D: Disk> Store<D> {
             bytes: 0,
             capacity,
             poisoned: false,
+            ignored_landings: Vec::new(),
             #[cfg(test)]
             mutation: Mutation::None,
         };
@@ -237,8 +241,16 @@ impl<D: Disk> Store<D> {
                 "base" => {}
                 "landed" => {
                     let at = decode_position(bytes)?;
-                    if at.generation != generation || at.txid <= tenure.base.txid {
+                    if at.generation != generation {
                         return Err(Error::Corrupt);
+                    }
+                    // A landing at or below the base drops nothing: 0.12.0
+                    // stored one at the base's txid (`landed` stores none
+                    // now). The base stays the watermark, so what is held
+                    // above it is still a chain on it.
+                    if at.txid <= tenure.base.txid {
+                        store.ignored_landings.push((actor.into(), generation));
+                        continue;
                     }
                     tenure.landed = at;
                 }
@@ -306,6 +318,12 @@ impl<D: Disk> Store<D> {
     /// Held entries, for the node adapter's byte accounting after restart.
     pub fn entries(&self) -> impl Iterator<Item = &Append> {
         self.tenures.values().flat_map(|t| t.entries.values())
+    }
+
+    /// Tenures whose stored landing was at or below their base, ignored
+    /// when the store opened (the node logs them once).
+    pub fn ignored_landings(&self) -> &[(String, u64)] {
+        &self.ignored_landings
     }
 
     pub fn into_disk(self) -> D {
@@ -416,7 +434,12 @@ impl<D: Disk> Store<D> {
         let Some(t) = self.tenures.get(&key) else {
             return Ok(());
         };
-        if at == t.landed {
+        // Nothing held is at or below the base, which already covers such a
+        // landing: answered as done, and not stored (a `landed` file there
+        // is not a watermark above the base). A takeover can seal the
+        // tenure at a late segment of an earlier generation, which becomes
+        // its base, before the lapsed owner tells a landing it owes there.
+        if at == t.landed || at.txid <= t.base.txid {
             return Ok(());
         }
         if at.generation != generation || at.txid < t.landed.txid {
