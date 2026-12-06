@@ -48,8 +48,8 @@ makes the component. It needs:
 - clang, lld, wasi-libc and compiler-rt for wasm32 (Ubuntu/Debian:
   `apt install clang lld wasi-libc libclang-rt-18-dev-wasm32`; Arch:
   `pacman -S clang lld wasi-libc wasi-compiler-rt`);
-- wit-bindgen 0.63.0 and wasm-tools
-  (`cargo install wit-bindgen-cli --version 0.63.0 && cargo install wasm-tools`);
+- wit-bindgen 0.64.0 and wasm-tools
+  (`cargo install wit-bindgen-cli --version 0.64.0 && cargo install wasm-tools`);
 - curl and tar: `scripts/componentize-core.sh` downloads the adapter from
   crates.io on its first run.
 
@@ -69,7 +69,7 @@ wasmkeep serve --actor hits=actor.wasm
 `gen/` is the build's own directory: start it empty.
 
 CI builds with LDC 1.43.0, clang and wasi-libc from Ubuntu 24.04, and
-`wit-bindgen` 0.63.0.
+`wit-bindgen` 0.64.0.
 
 ## API
 

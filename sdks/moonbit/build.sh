@@ -13,7 +13,7 @@
 # gen directory this script did not write is left alone, and the build
 # stops.
 #   MoonBit (moon and moonc): https://www.moonbitlang.com/download/
-#   cargo install wit-bindgen-cli --version 0.63.0 && cargo install wasm-tools
+#   cargo install wit-bindgen-cli --version 0.64.0 && cargo install wasm-tools
 # WASMKEEP_WIT: the WIT directory, by default the repository's
 # crates/wasmkeep-wit/wit beside this SDK.
 set -euo pipefail
