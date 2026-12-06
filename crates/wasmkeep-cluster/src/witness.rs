@@ -166,9 +166,9 @@ pub struct Store<D> {
     bytes: usize,
     capacity: usize,
     poisoned: bool,
-    /// Tenures whose `landed` file was at or below their base, as a 0.12.0
-    /// node could store it: opened as if that landing was never told.
-    ignored_landings: Vec<(String, u64)>,
+    /// Tenures whose `landed` file was at their base's txid, as a 0.12.0
+    /// node could store it (see [`Store::open`]).
+    landings_at_base: Vec<(String, u64)>,
     #[cfg(test)]
     mutation: Mutation,
 }
@@ -203,10 +203,13 @@ impl<D: Disk> Store<D> {
             bytes: 0,
             capacity,
             poisoned: false,
-            ignored_landings: Vec::new(),
+            landings_at_base: Vec::new(),
             #[cfg(test)]
             mutation: Mutation::None,
         };
+        // A `landed` file at the txid of a base of an earlier generation, as
+        // 0.12.0 stored it (`landed` stores none now), by its key.
+        let mut at_base = Vec::new();
         // Base records precede segments logically, regardless of listing order.
         for (key, bytes) in &files {
             if key == "id" {
@@ -244,13 +247,12 @@ impl<D: Disk> Store<D> {
                     if at.generation != generation {
                         return Err(Error::Corrupt);
                     }
-                    // A landing at or below the base drops nothing: 0.12.0
-                    // stored one at the base's txid (`landed` stores none
-                    // now). The base stays the watermark, so what is held
-                    // above it is still a chain on it.
-                    if at.txid <= tenure.base.txid {
-                        store.ignored_landings.push((actor.into(), generation));
+                    if at.txid == tenure.base.txid && tenure.base.generation < generation {
+                        at_base.push((key, actor, generation, at));
                         continue;
+                    }
+                    if at.txid <= tenure.base.txid {
+                        return Err(Error::Corrupt);
                     }
                     tenure.landed = at;
                 }
@@ -271,6 +273,29 @@ impl<D: Disk> Store<D> {
                 _ => return Err(Error::Corrupt),
             }
         }
+        // Such a landing dropped nothing, so the base stays the watermark and
+        // the file is removed below, unless what is held chains on it: a
+        // seal whose base was durable and its mark not left the tenure open,
+        // and the owner appended on the landing it told. It is then kept as
+        // the start of that chain, as 0.12.0 held it.
+        let mut stale = Vec::new();
+        for (key, actor, generation, at) in at_base {
+            let tenure = store
+                .tenures
+                .get_mut(&(actor.into(), generation))
+                .ok_or(Error::Corrupt)?;
+            if tenure
+                .entries
+                .values()
+                .next()
+                .is_some_and(|a| a.parent == at)
+            {
+                tenure.landed = at;
+            } else {
+                stale.push(key);
+            }
+            store.landings_at_base.push((actor.into(), generation));
+        }
         for tenure in store.tenures.values_mut() {
             // A crash during deletion can leave files covered by the durable
             // watermark. They are never returned as an unresolved tail.
@@ -286,6 +311,10 @@ impl<D: Disk> Store<D> {
                     .checked_add(a.bytes.len())
                     .ok_or(Error::Corrupt)?;
             }
+        }
+        for key in stale {
+            store.disk.remove(key)?;
+            store.disk.sync_directory()?;
         }
         // Complete interrupted deletions before making their space available.
         for key in files.keys() {
@@ -320,10 +349,11 @@ impl<D: Disk> Store<D> {
         self.tenures.values().flat_map(|t| t.entries.values())
     }
 
-    /// Tenures whose stored landing was at or below their base, ignored
-    /// when the store opened (the node logs them once).
-    pub fn ignored_landings(&self) -> &[(String, u64)] {
-        &self.ignored_landings
+    /// Tenures whose stored landing was at their base's txid, as 0.12.0
+    /// could store it, when the store opened (the node logs them): removed,
+    /// or kept as the start of what is held.
+    pub fn landings_at_base(&self) -> &[(String, u64)] {
+        &self.landings_at_base
     }
 
     pub fn into_disk(self) -> D {
@@ -442,7 +472,7 @@ impl<D: Disk> Store<D> {
         if at == t.landed || at.txid <= t.base.txid {
             return Ok(());
         }
-        if at.generation != generation || at.txid < t.landed.txid {
+        if at.txid < t.landed.txid {
             return Err(Error::Invalid);
         }
         let removed: Vec<_> = t

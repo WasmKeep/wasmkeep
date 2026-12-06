@@ -105,8 +105,8 @@ impl Witness {
                 ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut id)
                     .map_err(|_| Error::Disk)?;
                 let store = Store::open(disk, StoreId(id), STORE_BYTES)?;
-                for (actor, generation) in store.ignored_landings() {
-                    tracing::warn!(actor = %crate::logging::text(actor), generation, "the witness store held a landing at its tenure's base (written by 0.12.0): ignored, the base covers it");
+                for (actor, generation) in store.landings_at_base() {
+                    tracing::warn!(actor = %crate::logging::text(actor), generation, "the witness store held a landing at its tenure's base (written by 0.12.0): tolerated, nothing is lost");
                 }
                 let mut used = BTreeMap::new();
                 for a in store.entries() {
