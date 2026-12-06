@@ -17,25 +17,83 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use tokio::net::TcpListener;
+use std::net::SocketAddr;
+
+use tokio::net::{TcpListener, TcpSocket};
 
 use crate::cluster::NodeProcess;
 use crate::http::{App, ServeLimits};
 
-/// The process's listeners, bound by the caller.
+/// The process's ports, bound by the caller ([`bind_port`]) and not yet
+/// listening: the supervisor listens on them once it can answer, so a
+/// starting process refuses connections as a stopped one does, and a
+/// client or a balancer tries another node at once. A port in use still
+/// fails at the bind, before anything starts.
 #[derive(Debug)]
 pub struct Listeners {
     /// Client HTTP and WebSockets.
-    pub public: TcpListener,
+    pub public: TcpSocket,
     /// Node-to-node calls over mutual TLS (ADR 0011), if the app has a
     /// cluster listener.
-    pub cluster: Option<TcpListener>,
+    pub cluster: Option<TcpSocket>,
     /// The metrics page, if asked for.
-    pub metrics: Option<TcpListener>,
+    pub metrics: Option<TcpSocket>,
     /// Names the metrics page answers to besides IP addresses and
     /// `localhost` (`--metrics-host`): scrapers that name the node by a
     /// dotted host name.
     pub metrics_hosts: Vec<String>,
+}
+
+/// The backlog `tokio::net::TcpListener::bind` passes on Linux and most
+/// systems (the standard library's).
+const BACKLOG: u32 = 128;
+
+/// A socket bound to `addr`, not listening yet (for [`Listeners`]), with
+/// `SO_REUSEADDR` set as `tokio::net::TcpListener::bind` sets it (not on
+/// Windows): a restart right after a crash binds its port again. Fails if
+/// another socket listens on `addr`; one only bound there (a process
+/// started at the same moment) may not stop it, and the second to listen
+/// then fails at its listen.
+pub fn bind_port(addr: SocketAddr) -> std::io::Result<TcpSocket> {
+    let socket = if addr.is_ipv4() {
+        TcpSocket::new_v4()?
+    } else {
+        TcpSocket::new_v6()?
+    };
+    #[cfg(not(windows))]
+    socket.set_reuseaddr(true)?;
+    socket.bind(addr)?;
+    Ok(socket)
+}
+
+/// Listens on a port bound by [`bind_port`], logging it as `what` (at
+/// info level on target `wasmkeep`, the line tests and operators wait
+/// for).
+fn listen(socket: TcpSocket, what: Port) -> Result<TcpListener, crate::Error> {
+    let addr = socket.local_addr()?;
+    let listener = socket.listen(BACKLOG).map_err(|e| {
+        crate::Error::Io(std::io::Error::new(
+            e.kind(),
+            format!("listening on {addr}: {e}"),
+        ))
+    })?;
+    match what {
+        Port::Public => tracing::info!(target: "wasmkeep", "listening on http://{addr}"),
+        Port::Metrics => tracing::info!(target: "wasmkeep", "metrics on http://{addr}/metrics"),
+        Port::Cluster => tracing::info!(
+            target: "wasmkeep",
+            "cluster listener on https://{addr} (mutual TLS, other nodes only)"
+        ),
+    }
+    Ok(listener)
+}
+
+/// Which port [`listen`] opens.
+#[derive(Clone, Copy)]
+enum Port {
+    Public,
+    Metrics,
+    Cluster,
 }
 
 /// One start of an app runtime: the app, and the tasks that belong to that
@@ -145,8 +203,17 @@ impl Supervisor {
     where
         F: Future<Output = ()> + Send + 'static,
     {
+        let public = listen(listeners.public, Port::Public)?;
+        let metrics = listeners
+            .metrics
+            .map(|m| listen(m, Port::Metrics))
+            .transpose()?;
+        let cluster = listeners
+            .cluster
+            .map(|c| listen(c, Port::Cluster))
+            .transpose()?;
         let metrics = MetricsTask::start(
-            listeners.metrics,
+            metrics,
             crate::http::Metered::One(app.actors.clone()),
             listeners.metrics_hosts,
         );
@@ -183,18 +250,12 @@ impl Supervisor {
                 }
             }
         };
-        let served = match listeners.cluster {
+        let served = match cluster {
             Some(cluster) => {
-                crate::http::serve_with_cluster_listener(
-                    listeners.public,
-                    cluster,
-                    app,
-                    shutdown,
-                    limits,
-                )
-                .await
+                crate::http::serve_with_cluster_listener(public, cluster, app, shutdown, limits)
+                    .await
             }
-            None => crate::http::serve_with(listeners.public, app, shutdown, limits).await,
+            None => crate::http::serve_with(public, app, shutdown, limits).await,
         };
         metrics.shutdown().await;
         served?;
@@ -219,6 +280,12 @@ impl Supervisor {
         F: Future<Output = ()> + Send + 'static,
     {
         use crate::http::apps::{AppTable, SlotState};
+        let Listeners {
+            public,
+            cluster,
+            metrics,
+            metrics_hosts,
+        } = listeners;
         if apps.len() > 1 {
             self.process.serve_several();
         }
@@ -234,8 +301,10 @@ impl Supervisor {
         // (ADR 0038, section 8): sized once the first front is known.
         let fronts: Arc<std::sync::OnceLock<Arc<crate::shares::Shares>>> = Arc::default();
         let front_members: Arc<std::sync::Mutex<Vec<crate::shares::Member>>> = Arc::default();
-        // Each app's first start, before the ports open: its start check
-        // is the one a new process runs.
+        // Each app's first start, before the ports listen: its start check
+        // is the one a new process runs. Until then a connection is refused
+        // (the ports are bound, not listening), as by a stopped process,
+        // rather than completed by the kernel and left unread.
         let mut runners = Vec::new();
         let mut started = Vec::new();
         for (spec, slot) in apps.into_iter().zip(table.slots.iter().cloned()) {
@@ -258,7 +327,11 @@ impl Supervisor {
         for first in started {
             let _ = first.await;
         }
-        let cluster = match listeners.cluster {
+        let public = listen(public, Port::Public)?;
+        let cluster = cluster.map(|c| listen(c, Port::Cluster)).transpose()?;
+        // The metrics page as before: served once the first starts return.
+        let metrics = metrics.map(|m| listen(m, Port::Metrics)).transpose()?;
+        let cluster = match cluster {
             Some(listener) => {
                 let tls = self.process.cluster_tls().ok_or_else(|| {
                     crate::Error::ClusterTls(
@@ -275,9 +348,9 @@ impl Supervisor {
             None => None,
         };
         let metrics = MetricsTask::start(
-            listeners.metrics,
+            metrics,
             crate::http::Metered::Table(Arc::clone(&table)),
-            listeners.metrics_hosts,
+            metrics_hosts,
         );
         let shutdown = stop();
         let stopping_on = async move {
@@ -286,7 +359,7 @@ impl Supervisor {
             let _ = stopping_tx.send(true);
         };
         let served = crate::http::serve_served(
-            listeners.public,
+            public,
             cluster,
             crate::http::Served::Table(Arc::clone(&table)),
             stopping_on,
@@ -485,8 +558,8 @@ mod tests {
     async fn metrics_end_with_single_and_multi_app_serving_scopes() {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
         for multi in [false, true] {
-            let public = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let metrics = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let public = bind_port(([127, 0, 0, 1], 0).into()).unwrap();
+            let metrics = bind_port(([127, 0, 0, 1], 0).into()).unwrap();
             let address = metrics.local_addr().unwrap();
             let listeners = Listeners {
                 public,
@@ -524,7 +597,7 @@ mod tests {
                         .map(|_| ())
                 }
             });
-            let mut scraper = tokio::net::TcpStream::connect(address).await.unwrap();
+            let mut scraper = connected(address).await;
             scraper
                 .write_all(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n")
                 .await
@@ -546,6 +619,115 @@ mod tests {
                 .unwrap();
             TcpListener::bind(address).await.unwrap();
         }
+    }
+
+    /// A connection to `addr` once it listens (refused until then).
+    async fn connected(addr: SocketAddr) -> tokio::net::TcpStream {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Ok(s) = tokio::net::TcpStream::connect(addr).await {
+                    break s;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap()
+    }
+
+    /// A process serving several apps refuses connections on its public
+    /// and metrics ports while its apps' first starts run, as a stopped
+    /// one does (a client tries another node at once), and takes them once
+    /// they have returned.
+    #[tokio::test]
+    async fn serve_apps_refuses_connections_until_the_first_starts_return() {
+        let public = bind_port(([127, 0, 0, 1], 0).into()).unwrap();
+        let metrics = bind_port(([127, 0, 0, 1], 0).into()).unwrap();
+        let addrs = [public.local_addr().unwrap(), metrics.local_addr().unwrap()];
+        let listeners = Listeners {
+            public,
+            metrics: Some(metrics),
+            cluster: None,
+            metrics_hosts: vec![],
+        };
+        let (open, held) = tokio::sync::watch::channel(false);
+        let build: BuildRuntime = Arc::new(move || {
+            let mut held = held.clone();
+            Box::pin(async move {
+                let _ = held.wait_for(|open| *open).await;
+                Ok(Runtime {
+                    app: App {
+                        front: None,
+                        actors: None,
+                    },
+                    tasks: vec![],
+                })
+            })
+        });
+        let apps = vec![AppSpec {
+            name: "acme/shop".to_owned(),
+            hostnames: vec!["shop.test".to_owned()],
+            build,
+        }];
+        let stop = Arc::new(tokio::sync::Notify::new());
+        let stopped = Arc::clone(&stop);
+        let task = tokio::spawn(async move {
+            Supervisor::new()
+                .serve_apps(
+                    listeners,
+                    apps,
+                    move || {
+                        let stopped = Arc::clone(&stopped);
+                        async move { stopped.notified().await }
+                    },
+                    ServeLimits::default(),
+                )
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        for addr in addrs {
+            let refused =
+                tokio::time::timeout(Duration::from_secs(2), tokio::net::TcpStream::connect(addr))
+                    .await
+                    .unwrap_or_else(|_| panic!("{addr}: held, not refused"))
+                    .expect_err("a connection taken while the first start runs");
+            assert_eq!(
+                refused.kind(),
+                std::io::ErrorKind::ConnectionRefused,
+                "{addr}"
+            );
+        }
+        open.send(true).unwrap();
+        for addr in addrs {
+            connected(addr).await;
+        }
+        stop.notify_one();
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_port_another_socket_listens_on_fails_at_the_bind() {
+        let taken = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        bind_port(taken.local_addr().unwrap()).unwrap_err();
+    }
+
+    /// Two sockets bound to one port, neither listening yet (two processes
+    /// started together): the bind may pass for both, the second listen
+    /// fails, with the address.
+    #[tokio::test]
+    async fn a_second_listen_on_one_port_fails() {
+        let first = bind_port(([127, 0, 0, 1], 0).into()).unwrap();
+        let addr = first.local_addr().unwrap();
+        let Ok(second) = bind_port(addr) else {
+            return;
+        };
+        let _listening = listen(first, Port::Public).unwrap();
+        let e = listen(second, Port::Public).unwrap_err();
+        assert!(format!("{:?}", e).contains(&addr.to_string()), "{e:?}");
     }
 
     #[tokio::test]

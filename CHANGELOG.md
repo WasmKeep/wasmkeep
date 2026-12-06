@@ -7,6 +7,18 @@ command line; its notes say what changed and how to move.
 The text under a version's heading is its GitHub release text
 (`.github/workflows/release.yml` copies it).
 
+## 0.12.1 (unreleased)
+
+### Fixed
+
+- **A process serving several apps, or apps by hostname, from a node file
+  refuses connections while it starts.** It bound its ports before its apps' first starts and read nothing until
+  they had all returned (up to about one lease ttl after a crash), so a
+  connection sent to it then waited for its client's timeout instead of
+  being refused and tried on another node. Its ports are now bound at once
+  (a port in use still fails the start immediately) and listen once every
+  app has started, as a single-app `serve` already did.
+
 ## 0.12.0 (unreleased)
 
 In development; nothing is released from this section yet. Upgrading

@@ -182,25 +182,23 @@ pub(crate) fn serve_many(file: &NodeFile, base: &ServeArgs) -> anyhow::Result<()
     let public = file.listen.public.unwrap_or(base.listen);
     let cluster = file.listen.cluster.context("a cluster listener")?;
     rt.block_on(async move {
-        let public_listener = tokio::net::TcpListener::bind(public)
-            .await
-            .with_context(|| format!("binding {public}"))?;
-        tracing::info!("listening on http://{}", public_listener.local_addr()?);
+        // Bound now, so a port in use stops the start at once; listened on
+        // once every app has started, so a starting process refuses
+        // connections instead of holding them unread.
+        let public_listener =
+            wasmkeep_server::bind_port(public).with_context(|| format!("binding {public}"))?;
         let metrics = match file.listen.metrics {
-            Some(addr) => {
-                let l = tokio::net::TcpListener::bind(addr)
-                    .await
-                    .with_context(|| format!("binding {addr} for metrics"))?;
-                tracing::info!("metrics on http://{}/metrics", l.local_addr()?);
-                Some(l)
-            }
+            Some(addr) => Some(
+                wasmkeep_server::bind_port(addr)
+                    .with_context(|| format!("binding {addr} for metrics"))?,
+            ),
             None => None,
         };
-        let cluster_listener = tokio::net::TcpListener::bind(cluster)
-            .await
+        let cluster_listener = wasmkeep_server::bind_port(cluster)
             .with_context(|| format!("binding {cluster} for the cluster listener"))?;
         tracing::info!(
-            "cluster listener on https://{} (mutual TLS, other nodes only)",
+            "ports {} (public), {} (cluster) bound; listening once every app has started",
+            public_listener.local_addr()?,
             cluster_listener.local_addr()?
         );
         supervisor
