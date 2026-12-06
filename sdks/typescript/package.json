@@ -21,8 +21,8 @@
     "test": "node scripts/test.mjs"
   },
   "dependencies": {
-    "@bytecodealliance/jco": "1.41.0",
-    "esbuild": "0.25.12"
+    "@bytecodealliance/jco": "1.43.0",
+    "esbuild": "0.28.2"
   },
   "overrides": {
     "@bytecodealliance/jco-std": {
@@ -30,6 +30,6 @@
     }
   },
   "devDependencies": {
-    "typescript": "5.9.3"
+    "typescript": "7.0.2"
   }
 }

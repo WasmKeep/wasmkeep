@@ -177,7 +177,7 @@ QuickJS is the default engine
 ([ADR 0018](adr/0018-quickjs-the-default-typescript-engine.md)):
 `wasmkeep-ts build` (`npm run build` in the TypeScript examples) uses
 [componentize-qjs](https://github.com/andreiltd/componentize-qjs) 0.5.0,
-which the pinned jco 1.41.0 already ships: the
+which the pinned jco 1.43.0 already ships: the
 [QuickJS-ng](https://github.com/quickjs-ng/quickjs) engine, pre-initialized
 with your bundle, built without component-model async (WasmKeep's hooks are
 synchronous). `wasmkeep-ts build --engine starlingmonkey`

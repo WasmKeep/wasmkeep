@@ -71,8 +71,8 @@ types TypeScript needs for React; there is no UI library:
 <!-- test: install -->
 ```bash
 npm install --save-exact @wasmkeep/sdk@0.9.0 react@19.3.1 react-dom@19.3.1
-npm install --save-dev --save-exact typescript@5.9.3 vite@8.3.8 \
-  @vitejs/plugin-react@6.3.0 @types/react@19.3.0 @types/react-dom@19.3.0
+npm install --save-dev --save-exact typescript@7.0.2 vite@8.4.1 \
+  @vitejs/plugin-react@6.3.1 @types/react@19.3.3 @types/react-dom@19.3.0
 ```
 
 `npm` writes `package-lock.json`: commit it with the project, so a build
@@ -127,7 +127,7 @@ cat > web/tsconfig.json <<'EOF'
     "strict": true,
     "noEmit": true,
     "skipLibCheck": true,
-    "types": []
+    "types": ["vite/client"]
   },
   "include": ["src", "test", "../src/contract.ts", "../test/node.d.ts"]
 }
