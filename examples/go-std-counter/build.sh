@@ -2,9 +2,8 @@
 # Builds counter.wasm with standard Go (not TinyGo) through componentize-go:
 # bindings from the actor world (generated here on every build, ignored by
 # git), then `go build` for wasip1 and the WASI 0.2 adapter it embeds.
-#   Go 1.27.1 or newer (GO_STD names it when the go on PATH is older, as
-#   for TinyGo's 1.24)
-#   go install github.com/bytecodealliance/componentize-go@v0.5.1
+#   Go 1.27.1 or newer (GO_STD names it when the go on PATH is older)
+#   go install github.com/bytecodealliance/componentize-go@v0.5.4
 # componentize-go downloads its own binary from its GitHub release into
 # the user's cache directory on first use.
 set -euo pipefail

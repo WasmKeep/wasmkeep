@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Builds chat_room.wasm with TinyGo's wasip2 target, which writes a component
 # directly (no adapter), against the WIT the Go SDK ships (sdks/go/wit).
-#   TinyGo 0.39 (with Go 1.24): https://tinygo.org/getting-started/install/
+#   TinyGo 0.45 (with Go 1.27): https://tinygo.org/getting-started/install/
 set -euo pipefail
 cd "$(dirname "$0")"
 TINYGO=${TINYGO:-tinygo}

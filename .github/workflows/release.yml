@@ -205,12 +205,12 @@ jobs:
           persist-credentials: false
       - uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
         with:
-          tool: wasm-tools@1.263.0,wit-bindgen-cli@0.63.0,cargo-about@0.9.3
+          tool: wasm-tools@1.264.0,wit-bindgen-cli@0.64.0,cargo-about@0.9.3
       # The toolchains of the other languages, as CI's `languages` job
       # installs them (no caches: a release builds from nothing).
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
-          node-version: 22
+          node-version: 26
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.13"
@@ -221,13 +221,13 @@ jobs:
           pip install --require-hashes --only-binary=:all: -r scripts/requirements/languages.txt
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
-          go-version: "1.24.7"
+          go-version: "1.27.4"
           cache: false
       - name: Toolchains (Go)
         # TinyGo checked by the SHA-256 deploy/toolchain/Dockerfile pins.
         run: |
-          curl -sSfL -o "$RUNNER_TEMP/tinygo.tar.gz" https://github.com/tinygo-org/tinygo/releases/download/v0.39.0/tinygo0.39.0.linux-amd64.tar.gz
-          echo "a119801579ef0a7a4f3ee285f0caf55241eaa9e115154c2028b696770b47a846  $RUNNER_TEMP/tinygo.tar.gz" | sha256sum -c
+          curl -sSfL -o "$RUNNER_TEMP/tinygo.tar.gz" https://github.com/tinygo-org/tinygo/releases/download/v0.45.0/tinygo0.45.0.linux-amd64.tar.gz
+          echo "a8557e525b8b125b02ca52b6ece5ec3bd9bda8e6d9a04321a3b3a9c5c82bc8a8  $RUNNER_TEMP/tinygo.tar.gz" | sha256sum -c
           tar xzf "$RUNNER_TEMP/tinygo.tar.gz" -C "$RUNNER_TEMP"
           echo "$RUNNER_TEMP/tinygo/bin" >> "$GITHUB_PATH"
       - name: The Rust components, with the pinned toolchain, validated, named; their notices
@@ -320,7 +320,7 @@ jobs:
           persist-credentials: false
       - uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
         with:
-          tool: wasm-tools@1.263.0,wit-bindgen-cli@0.63.0
+          tool: wasm-tools@1.264.0,wit-bindgen-cli@0.64.0
       # A Python of its own for pip (Zig comes as the ziglang package, as in CI).
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:

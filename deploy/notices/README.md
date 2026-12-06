@@ -14,7 +14,7 @@ the tool is at another version: move the pin and the text together.
 | `cpython.txt` | componentize-py 0.25.1 (CPython 3.14.0) | the CPython tarball componentize-py's `build.rs` names: `LICENSE`, the incorporated-software part of `Doc/license.rst`, HACL*'s header |
 | `componentize-py-crates.txt` | componentize-py 0.25.1 | generated, below |
 | `wasm-tools.txt` | the two `wit-dylib-ffi` crates those runtimes link | `LICENSE-Apache-2.0_WITH_LLVM-exception` and `LICENSE-MIT` of wasm-tools at the commits named |
-| `tinygo.txt` | TinyGo 0.39.0 | `LICENSE` at the v0.39.0 tag |
+| `tinygo.txt` | TinyGo 0.45.0 | `LICENSE` at the v0.45.0 tag |
 | `wasi-adapter.txt` | Wasmtime 50.0.1 (`scripts/componentize-core.sh`) | `LICENSE` at the v50.0.1 tag |
 
 ## The crates of the runtimes
