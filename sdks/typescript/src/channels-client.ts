@@ -37,7 +37,8 @@ export type ServerFrame =
 
 const protocolError = (why: string) => new ChannelProtocolError(1002, why);
 const utf8 = new TextEncoder();
-const strictUtf8 = new TextDecoder("utf-8", { fatal: true });
+// `ignoreBOM`: a leading U+FEFF is data, as on the plain-socket fallback.
+const strictUtf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
 /** Parses one flat JSON object as the protocol allows it: string keys,
  * each once, at most eight; every value a string or an integer. */
@@ -298,6 +299,10 @@ export class Channel {
 /** One channel on one socket: a number, a state, its windows. */
 class Sub {
     state: "pending" | "open" | "closing" = "pending";
+    /** Holds one of the socket's `pending` slots, until its first answer
+     * (open, refused or closed). Independent of `state`: a pending sub that
+     * is cancelled keeps its slot until the host answers. */
+    slot = true;
     hostBytes: number;
     hostMessages: number;
     owedBytes = 0;
@@ -456,6 +461,13 @@ export class ChannelClient {
             conn.send(JSON.stringify({ t: "sub", c, p: ch.path, w: window.bytes, m: window.messages }));
         }
     }
+    /** Gives back `s`'s pending slot, once, and starts what waits. */
+    private release(conn: Conn, s: Sub) {
+        if (!s.slot) return;
+        s.slot = false;
+        conn.inFlight--;
+        this.pump(conn);
+    }
     private onMessage(conn: Conn, data: unknown) {
         if (conn.dead) return;
         try {
@@ -497,7 +509,9 @@ export class ChannelClient {
         const ch = s.channel;
         switch (f.t) {
             case "open": {
-                conn.inFlight--;
+                const cancelled = s.state === "closing"; // unsub crossed this open
+                this.release(conn, s);
+                if (cancelled) return;
                 s.state = "open";
                 // A channel moving to a newer socket switches now, and its
                 // old channel goes; frames of the old generation are dropped.
@@ -524,8 +538,7 @@ export class ChannelClient {
                 return ch.flush();
             case "refused":
                 conn.subs.delete(f.c);
-                conn.inFlight--;
-                this.pump(conn);
+                this.release(conn, s);
                 if (ch.sub === s) ch.sub = undefined;
                 if (f.a > 0 || f.s === 503 || f.s === 409 || f.s === 429) return this.again(ch, 1013, f.r, conn.gen, f.a * 1000);
                 ch.ended = true;
@@ -533,7 +546,9 @@ export class ChannelClient {
                 return ch.handlers.onRefused?.(f.s, f.r, conn.gen);
             case "closed":
                 conn.subs.delete(f.c);
-                if (s.state === "pending") { conn.inFlight--; this.pump(conn); }
+                this.release(conn, s);
+                // An established channel that closes frees room under `max`.
+                this.pump(conn);
                 if (ch.sub !== s) return this.retire(); // an old generation's channel
                 ch.sub = undefined;
                 if (ch.ended) return;
