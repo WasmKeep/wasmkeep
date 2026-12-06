@@ -20,11 +20,11 @@ v=0.11.0   # the version your nodes run, 0.4.2 or later
 | Language | Tools |
 | --- | --- |
 | Rust | Rust 1.99.1 (the repository's `rust-toolchain.toml`), the `wasm32-wasip2` target, rustfmt, clippy |
-| TypeScript | Node.js 22 and npm; `@wasmkeep/sdk` brings jco, componentize-qjs and esbuild at its own pins with `npm install` |
+| TypeScript | Node.js 26 and npm; `@wasmkeep/sdk` brings jco, componentize-qjs and esbuild at its own pins with `npm install` |
 | Python | Python 3.13, componentize-py 0.25.1 |
-| Go | Go 1.24.7, TinyGo 0.39.0 (for `wasip2`: its microcontroller files are left out), wit-bindgen-go 0.7.0 |
+| Go | Go 1.27.4, TinyGo 0.45.0 (for `wasip2`: its microcontroller files are left out), wit-bindgen-go 0.7.0 |
 | C, Zig | clang, lld and wasi-libc from Debian 13 (clang 19; CI's Ubuntu has 18), Zig 0.17.1 (the `ziglang` package) |
-| Every one | `wasmkeep`, wasm-tools 1.263.0, wit-bindgen 0.63.0, git, curl |
+| Every one | `wasmkeep`, wasm-tools 1.264.0, wit-bindgen 0.64.0, git, curl |
 
 Not in it: the Experimental languages (standard Go, D, MoonBit, C#),
 whose tools are large or published for amd64 only. Build those with their

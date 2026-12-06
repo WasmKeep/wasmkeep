@@ -23,7 +23,7 @@ In this directory:
 
 You need Zig 0.17 (or `pip install ziglang==0.17.1` and
 `ZIG="python -m ziglang"`), wasm-tools, curl and tar. Tried on Linux, with
-Zig 0.17.1 and wasm-tools 1.263.0.
+Zig 0.17.1 and wasm-tools 1.264.0.
 
 Put your actor in `app.zig` (the
 [counter](https://github.com/WasmKeep/wasmkeep/blob/@REF@/examples/zig-counter/counter.zig)

@@ -4,7 +4,7 @@
 # reactor), then the WASI 0.2 adapter.
 #   LDC 1.43: https://github.com/ldc-developers/ldc/releases (Arch: pacman -S ldc)
 #   clang, lld, wasi-libc: as for examples/c-counter
-#   cargo install wit-bindgen-cli --version 0.63.0 && cargo install wasm-tools
+#   cargo install wit-bindgen-cli --version 0.64.0 && cargo install wasm-tools
 set -euo pipefail
 cd "$(dirname "$0")"
 WIT=../../crates/wasmkeep-wit/wit

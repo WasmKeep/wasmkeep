@@ -3,7 +3,7 @@
 # wasm32-wasi (a reactor), then the WASI 0.2 adapter.
 #   Ubuntu/Debian: apt install clang lld wasi-libc libclang-rt-18-dev-wasm32
 #   Arch: pacman -S clang lld wasi-libc wasi-compiler-rt (sysroot /usr/share/wasi-sysroot)
-#   cargo install wit-bindgen-cli --version 0.63.0 && cargo install wasm-tools
+#   cargo install wit-bindgen-cli --version 0.64.0 && cargo install wasm-tools
 # With wasi-sdk instead, set CC=$WASI_SDK/bin/clang and SYSROOT=$WASI_SDK/share/wasi-sysroot.
 set -euo pipefail
 cd "$(dirname "$0")"

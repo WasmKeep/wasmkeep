@@ -116,6 +116,15 @@ still runs 0.11.x, then move one node at a time.
   TypeScript 7.0.2 and Vite 8.4.1; the page's `tsconfig.json` lists
   `vite/client` in `types`, which TypeScript 7 needs for the stylesheet
   import.
+- **Toolchain versions**: the toolchain image
+  ([`deploy/toolchain`](docs/deploy/toolchain.md)), CI and the release
+  build the examples with Node.js 26.14.0 (was 22.23.5), Go 1.27.4 (was
+  1.24.7), TinyGo 0.45.0 (was 0.39.0, which needs Go 1.26 or newer),
+  wasm-tools 1.264.0 (was 1.263.0) and wit-bindgen 0.64.0 (was 0.63.0).
+  The standard Go example builds with componentize-go 0.5.4 (was 0.5.1)
+  and `go.bytecodealliance.org/pkg` 0.4.1, on the same Go as TinyGo.
+  wit-bindgen-go 0.7.0 (with `go.bytecodealliance.org/cm` 0.3.0),
+  componentize-py 0.25.1 and Zig 0.17.1 were already the latest.
 
 ### Fixed
 

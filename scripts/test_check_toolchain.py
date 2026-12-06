@@ -1,5 +1,6 @@
 """Tests for scripts/check-toolchain.py: the toolchain image pins what CI installs."""
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
@@ -30,6 +31,11 @@ class Toolchain(unittest.TestCase):
         self.assertIn(old, text)
         path.write_text(text.replace(old, new))
 
+    def pin(self, arg):
+        """The current value of an ARG in the toolchain image, so the tests follow its pins."""
+        text = (self.root / 'deploy/toolchain/Dockerfile').read_text()
+        return re.search(rf'^ARG {arg}=(\S+)$', text, re.M).group(1)
+
     def test_the_repository_passes(self):
         result = self.run_check()
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -43,12 +49,13 @@ class Toolchain(unittest.TestCase):
     def test_a_pin_moved_in_ci_only_fails_in_the_release_too(self):
         # The image and the release follow ci.yml: moving both of those
         # without the release is caught.
-        self.edit('.github/workflows/ci.yml', 'tinygo0.39.0', 'tinygo0.40.0')
-        self.edit('.github/workflows/ci.yml', 'download/v0.39.0/', 'download/v0.40.0/')
-        self.edit('deploy/toolchain/Dockerfile', 'ARG TINYGO_VERSION=0.39.0', 'ARG TINYGO_VERSION=0.40.0')
+        v, moved = self.pin('TINYGO_VERSION'), '0.0.1'
+        self.edit('.github/workflows/ci.yml', f'tinygo{v}', f'tinygo{moved}')
+        self.edit('.github/workflows/ci.yml', f'download/v{v}/', f'download/v{moved}/')
+        self.edit('deploy/toolchain/Dockerfile', f'ARG TINYGO_VERSION={v}', f'ARG TINYGO_VERSION={moved}')
         result = self.run_check()
         self.assertEqual(result.returncode, 1)
-        self.assertIn('TINYGO_VERSION is 0.40.0 in deploy/toolchain/Dockerfile, 0.39.0 in release.yml', result.stderr)
+        self.assertIn(f'TINYGO_VERSION is {moved} in deploy/toolchain/Dockerfile, {v} in release.yml', result.stderr)
 
     def test_a_pin_missing_from_the_release_fails(self):
         self.edit('.github/workflows/release.yml', 'requirements/languages.txt', 'requirements/other.txt')
@@ -64,7 +71,8 @@ class Toolchain(unittest.TestCase):
         self.assertIn('no ARG TINYGO_VERSION', result.stderr)
 
     def test_another_node_major_or_base_image_fails(self):
-        self.edit('deploy/toolchain/Dockerfile', 'ARG NODE_VERSION=22.', 'ARG NODE_VERSION=24.')
+        major = self.pin('NODE_VERSION').split('.')[0]
+        self.edit('deploy/toolchain/Dockerfile', f'ARG NODE_VERSION={major}.', f'ARG NODE_VERSION={int(major) + 1}.')
         self.edit('deploy/Dockerfile', 'ARG RUST_IMAGE=docker.io/library/rust:', 'ARG RUST_IMAGE=docker.io/library/rust:0')
         stderr = self.run_check().stderr
         self.assertIn('NODE_VERSION', stderr)

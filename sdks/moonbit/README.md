@@ -54,7 +54,7 @@ package `app`, adds the glue that exports the app's hooks
 ([`glue/`](https://github.com/WasmKeep/wasmkeep/tree/main/sdks/moonbit/glue)), builds the core module with `moon build --target wasm`,
 and makes the component with `wasm-tools component embed --encoding utf16`
 (MoonBit strings are UTF-16) and `component new`. It needs `moon`,
-`wit-bindgen` 0.63.0 and `wasm-tools`. `<app>/gen` is replaced on
+`wit-bindgen` 0.64.0 and `wasm-tools`. `<app>/gen` is replaced on
 every build; a `gen` directory the script did not write stops the build
 instead. `WASMKEEP_WIT` names another WIT directory than the tree's
 `crates/wasmkeep-wit/wit`.

@@ -9,7 +9,7 @@
 # sources, the bindings `wit-bindgen c` generates for the `actor` world (so
 # a user needs no wit-bindgen), that WIT, scripts/componentize-core.sh, a
 # README (sdks/c/archive, sdks/zig/archive) whose links are absolute,
-# LICENSE and the SDK's NOTICE. Needs wit-bindgen 0.63.0.
+# LICENSE and the SDK's NOTICE. Needs wit-bindgen 0.64.0.
 #
 # Then, unless CHECK=0, it checks each archive as a user gets it: extracted
 # into an empty directory outside the repository, with only the counter
@@ -32,8 +32,8 @@ sdk_version=$(sed -n 's/^#define WASMKEEP_SDK_VERSION "\(.*\)"$/\1/p' sdks/c/was
 [ -n "$wit_version" ] || { echo "$wit/actor.wit: no package wasmkeep:actor@<version>" >&2; exit 1; }
 bindgen=$(wit-bindgen --version 2>/dev/null || true)
 case $bindgen in
-  "wit-bindgen-cli 0.63.0"*) ;;
-  *) echo "needs wit-bindgen-cli 0.63.0 (cargo install wit-bindgen-cli --version 0.63.0); found: ${bindgen:-none}" >&2; exit 1 ;;
+  "wit-bindgen-cli 0.64.0"*) ;;
+  *) echo "needs wit-bindgen-cli 0.64.0 (cargo install wit-bindgen-cli --version 0.64.0); found: ${bindgen:-none}" >&2; exit 1 ;;
 esac
 epoch=$(git log -1 --format=%ct)
 work=$(mktemp -d)

@@ -25,7 +25,7 @@ In this directory:
 
 You need clang with lld and wasi-libc (or wasi-sdk), wasm-tools, curl and
 tar. Tried on Linux, with clang 18 and wasi-libc on Ubuntu 24.04 and
-wasm-tools 1.263.0:
+wasm-tools 1.264.0:
 
 ```text
 Ubuntu/Debian: apt install clang lld wasi-libc libclang-rt-18-dev-wasm32
