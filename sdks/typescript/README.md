@@ -442,8 +442,12 @@ patched minimatch. Do not apply the suggested jco downgrade from `npm audit fix`
 jco, ComponentizeJS and `@bytecodealliance/weval`. Only `weval` uses it, to
 unpack its own binary from its GitHub release, and only when
 `jco componentize --aot` runs: `wasmkeep-ts build` never passes `--aot`, so
-building an actor does not run that code. The fixed `tar` 8 cannot be forced
-in: weval 0.5.1's unpacking fails with it. Upgrade when weval moves to `tar` 8.
+building an actor does not run that code, though running
+`jco componentize --aot` yourself does. The fixed `tar` 8 cannot be forced
+in: weval 0.5.1's unpacking fails with it. weval has removed `tar`
+([bytecodealliance/weval#39](https://github.com/bytecodealliance/weval/pull/39));
+once a release with that change is published, a fresh install no longer
+pulls `tar` in, and this lockfile is refreshed.
 
 Run `npm ci` in this SDK directory before building the repository's linked
 TypeScript examples. npm applies overrides only from the installation root,
