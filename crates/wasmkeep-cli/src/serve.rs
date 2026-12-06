@@ -58,7 +58,7 @@ pub(super) struct ServeArgs {
     #[arg(long, value_name = "FILE", requires = "bucket", conflicts_with_all = [
         "app", "actors", "component", "node_id", "advertise", "listen", "cluster_listen",
         "cluster_advertise", "metrics_listen", "metrics_hosts", "max_sockets_per_node", "max_sockets_per_app",
-        "max_queued_bytes_per_node", "max_channels_per_socket", "max_channel_bytes_per_socket",
+        "max_queued_bytes_per_node", "max_queued_bytes_per_client", "max_channels_per_socket", "max_channel_bytes_per_socket",
         "sqlite_heap_bytes",
         "data_dir", "secrets_keys", "no_secrets", "env", "front_env", "access",
         "allow_outbound", "allow_outbound_port", "outbound_ca", "max_front_requests",
@@ -259,6 +259,12 @@ pub(super) struct ServeArgs {
     /// sessions; each socket keeps its own 4 MiB cap.
     #[arg(long)]
     pub(super) max_queued_bytes_per_node: Option<usize>,
+    /// Bytes the WebSockets of one client address may hold queued toward
+    /// their clients (default an eighth of the app's); past it an actor's
+    /// `send` reports backpressure. Zero turns this ceiling off: behind a
+    /// load balancer every client has the balancer's address.
+    #[arg(long)]
+    pub(super) max_queued_bytes_per_client: Option<usize>,
     /// Channels one channel socket may carry (ADR 0050), pending and
     /// closing ones included: default 32, at most 256. Zero turns channels
     /// off on this node: the subprotocol is selected for nobody.
@@ -864,6 +870,7 @@ pub(super) fn serve(mut args: ServeArgs) -> anyhow::Result<()> {
         config.socket_limits.per_actor = args.max_sockets_per_actor;
         config.socket_limits.per_app = args.max_sockets_per_app.unwrap_or(requested_sockets);
         config.socket_budget = std::sync::Arc::clone(&socket_budget);
+        config.socket_limits.queued_bytes_per_client = args.max_queued_bytes_per_client;
         if let Some(n) = args.max_channels_per_socket {
             config.channels.per_socket = n;
         }

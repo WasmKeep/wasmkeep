@@ -20,6 +20,12 @@ pub struct SocketLimits {
     /// (`per_app` of the process's requested sessions), the whole when the
     /// two are equal, as they are by default.
     pub queued_bytes_per_app: Option<usize>,
+    /// Bytes the sockets of one client address may hold queued toward
+    /// their clients, beneath the app's. `None`: an eighth of the app's
+    /// ([`CLIENT_SHARE`]). `Some(0)`: no ceiling per client address, only
+    /// the app's and the process's: behind a load balancer, where every
+    /// socket has the balancer's address.
+    pub queued_bytes_per_client: Option<usize>,
 }
 
 impl Default for SocketLimits {
@@ -28,6 +34,7 @@ impl Default for SocketLimits {
             per_actor: 1_000,
             per_app: 50_000,
             queued_bytes_per_app: None,
+            queued_bytes_per_client: None,
         }
     }
 }
@@ -47,6 +54,16 @@ impl SocketLimits {
                 usize::try_from(share).unwrap_or(whole)
             })
             .min(whole)
+    }
+
+    /// The queued-byte ceiling of one client address beneath an app's
+    /// `app` bytes; `None` when there is none.
+    pub(crate) fn client_queued_bytes(&self, app: usize) -> Option<usize> {
+        match self.queued_bytes_per_client {
+            None => Some(app / CLIENT_SHARE),
+            Some(0) => None,
+            Some(n) => Some(n.min(app)),
+        }
     }
 }
 
@@ -165,7 +182,8 @@ pub(crate) struct SessionPermit {
 pub const QUEUE_FLOOR: usize = 16 * 1024;
 
 /// The share of an app's queued bytes one client address may hold (an
-/// IPv4 address, or an IPv6 /64, as rate limits key them): an eighth.
+/// IPv4 address, or an IPv6 /64, as rate limits key them) unless
+/// [`SocketLimits::queued_bytes_per_client`] says otherwise: an eighth.
 pub(crate) const CLIENT_SHARE: usize = 8;
 
 /// The queued-byte ceilings of an app's client addresses, each kept while
@@ -469,6 +487,31 @@ mod tests {
             set.queued_bytes_in(&process),
             1_000,
             "never above the process"
+        );
+    }
+
+    #[test]
+    fn a_client_addresss_byte_ceiling_is_an_eighth_unless_set() {
+        let default = SocketLimits::default();
+        assert_eq!(default.client_queued_bytes(800), Some(100));
+        let off = SocketLimits {
+            queued_bytes_per_client: Some(0),
+            ..SocketLimits::default()
+        };
+        assert_eq!(off.client_queued_bytes(800), None, "0 turns it off");
+        let set = SocketLimits {
+            queued_bytes_per_client: Some(300),
+            ..SocketLimits::default()
+        };
+        assert_eq!(set.client_queued_bytes(800), Some(300));
+        let above = SocketLimits {
+            queued_bytes_per_client: Some(5_000),
+            ..SocketLimits::default()
+        };
+        assert_eq!(
+            above.client_queued_bytes(800),
+            Some(800),
+            "never above the app"
         );
     }
 

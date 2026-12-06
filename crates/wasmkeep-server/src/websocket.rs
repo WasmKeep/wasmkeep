@@ -239,8 +239,9 @@ pub(crate) struct Sockets {
     /// The bytes this app's sockets may hold queued toward their clients
     /// (beneath the process's, in [`Self::budget`]).
     app_queued: Arc<ByteBudget>,
-    /// Each client address's share of [`Self::app_queued`].
-    clients: ClientBudgets,
+    /// Each client address's share of [`Self::app_queued`], if any
+    /// ([`crate::SocketLimits::queued_bytes_per_client`]).
+    clients: Option<ClientBudgets>,
     registry: Mutex<Registry>,
     /// Told the actor whose last slot was freed ([`Self::on_vacated`]).
     vacated: std::sync::OnceLock<mpsc::UnboundedSender<ActorAddress>>,
@@ -267,7 +268,9 @@ impl Default for Sockets {
 impl Sockets {
     pub(crate) fn new(limits: crate::SocketLimits, budget: Arc<crate::SocketBudget>) -> Self {
         let app_queued = Arc::new(ByteBudget::new(limits.queued_bytes_in(&budget)));
-        let clients = ClientBudgets::new(app_queued.cap() / crate::socket_limits::CLIENT_SHARE);
+        let clients = limits
+            .client_queued_bytes(app_queued.cap())
+            .map(ClientBudgets::new);
         Self {
             next_id: AtomicU64::new(0),
             limits,
@@ -302,6 +305,12 @@ impl Sockets {
         )
     }
 
+    /// The queued-byte ceiling of `client`'s address, when the app keeps
+    /// one per client address.
+    fn client_budget(&self, client: Option<std::net::IpAddr>) -> Option<Arc<ByteBudget>> {
+        Some(self.clients.as_ref()?.of(client?))
+    }
+
     /// Bytes charged to `cap`, this app's and the process's ceilings and
     /// `share`: a relayed channel's buffer (ADR 0050).
     pub(crate) fn queue(
@@ -313,7 +322,7 @@ impl Sockets {
         Arc::new(
             QueuedBytes::new(cap, Arc::clone(&self.app_queued), Arc::clone(&self.budget))
                 .with_share(share)
-                .with_client(client.map(|ip| self.clients.of(ip))),
+                .with_client(self.client_budget(client)),
         )
     }
 
@@ -365,7 +374,7 @@ impl Sockets {
         share: Option<Arc<dyn crate::socket_limits::ShareCharge>>,
         client: Option<std::net::IpAddr>,
     ) -> Result<Opened, OpenError> {
-        let client = client.map(|ip| self.clients.of(ip));
+        let client = self.client_budget(client);
         let mut registry = self.lock();
         self.room(&registry, &owner)?;
         let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
@@ -759,6 +768,7 @@ mod tests {
                 per_actor: 0,
                 per_app: 1,
                 queued_bytes_per_app: None,
+                queued_bytes_per_client: None,
             },
             Arc::clone(&shared),
         );
@@ -767,6 +777,7 @@ mod tests {
                 per_actor: 1,
                 per_app: 2,
                 queued_bytes_per_app: None,
+                queued_bytes_per_client: None,
             },
             Arc::clone(&shared),
         );
@@ -1088,6 +1099,48 @@ mod tests {
         assert_eq!(first.app_queued().in_use(), 0);
         assert_eq!(process.queued_bytes().in_use(), 24 * MSG);
         drop(other);
+        assert_eq!(process.queued_bytes().in_use(), 0);
+    }
+
+    /// Behind a load balancer every socket has the balancer's address:
+    /// with the per-client ceiling off, one address reaches the app's
+    /// ceiling, which then refuses (scope `app`, not `client`); a set
+    /// ceiling is kept to.
+    #[test]
+    fn the_client_ceiling_can_be_set_or_turned_off() {
+        const MSG: usize = crate::socket_limits::QUEUE_FLOOR + 1;
+        let process = crate::SocketBudget::with_queued_bytes(10_000, 10_000, 80 * MSG);
+        let balancer: std::net::IpAddr = "10.0.0.2".parse().unwrap();
+        let fill = |limits: crate::SocketLimits| {
+            let sockets = Sockets::new(limits, Arc::clone(&process));
+            // One socket with room for the app's whole ceiling, sent
+            // messages past the floor until refused.
+            let q = sockets.queue(1_000 * MSG, None, Some(balancer));
+            let mut sent = 0;
+            loop {
+                match q.charge(MSG) {
+                    Ok(()) => sent += 1,
+                    Err(over) => break (sent, over),
+                }
+            }
+        };
+        let off = crate::SocketLimits {
+            queued_bytes_per_client: Some(0),
+            ..Default::default()
+        };
+        let (sent, over) = fill(off);
+        assert_eq!(over, crate::socket_limits::Over::App);
+        assert_eq!(sent, 80, "the app's ceiling, not an eighth");
+        let set = crate::SocketLimits {
+            queued_bytes_per_client: Some(20 * MSG),
+            ..Default::default()
+        };
+        let (sent, over) = fill(set);
+        assert_eq!(over, crate::socket_limits::Over::Client);
+        assert_eq!(sent, 20, "the set ceiling");
+        let (sent, over) = fill(crate::SocketLimits::default());
+        assert_eq!(over, crate::socket_limits::Over::Client);
+        assert_eq!(sent, 10, "an eighth by default");
         assert_eq!(process.queued_bytes().in_use(), 0);
     }
 

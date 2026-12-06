@@ -191,6 +191,14 @@ section 7.6.1). An actor that reads
 balancer must **replace** the header, not append to it, and nodes must be
 reachable only through it.
 
+Nodes also give each client address a ceiling on the bytes its
+WebSockets may hold queued, an eighth of the app's by default. Behind a
+load balancer every socket has the balancer's address, so all clients
+share that eighth: start the nodes with `--max-queued-bytes-per-client 0`
+(`max-queued-bytes-per-client = 0` under `[limits]` in a node file) to
+leave only the app's and the process's ceilings
+([queued bytes](../reference/socket-limits.md#queued-bytes)).
+
 ## Static files
 
 Serve static files (HTML, JavaScript, CSS, images, fonts, video,

@@ -8,11 +8,13 @@
 | `--max-sockets-per-app N` | Node cap | Sessions belonging to this app; set below the node cap for per-app isolation. |
 | `--max-sockets-per-node N` | 50,000 | Sessions on this process, including sessions it relays to another owner. |
 | `--max-queued-bytes-per-node N` | 1 GiB | Bytes all of this process's sockets may hold queued toward their clients. |
+| `--max-queued-bytes-per-client N` | an eighth of the app's | Bytes the sockets of one client address may hold queued toward their clients; 0 turns this ceiling off (behind a load balancer, see [queued bytes](#queued-bytes)). |
 | `--max-channels-per-socket N` | 32 | Channels one channel socket may carry, pending and closing ones included; at most 256; 0 turns channels off ([ADR 0050](../adr/0050-channels-several-actors-over-one-websocket.md)). |
 | `--max-channel-bytes-per-socket N` | 16 MiB | Bytes one channel socket may hold queued toward its client, shared by its channels. |
 
-Zero refuses every WebSocket at that scope. These are concurrent session limits,
-not request rates. An upgrade over capacity receives HTTP 503 with
+Zero refuses every WebSocket at that scope, except for
+`--max-queued-bytes-per-client`, where it removes that ceiling. These are
+concurrent session limits, not request rates. An upgrade over capacity receives HTTP 503 with
 `Retry-After: 5`; a slot is reserved before 101 or an outbound relay connection.
 Closing sockets retain their slot through transport and close-event cleanup.
 Failover-held upgrades reserve only after the hold ends and admission probes
@@ -100,7 +102,7 @@ it does for one slow client, and the message is not queued.
 | Scope | Default | Set by |
 | --- | --- | --- |
 | One socket | 256 messages or 4 MiB | fixed |
-| One client address (IPv4, or an IPv6 64-bit prefix) | an eighth of its app's bytes | fixed |
+| One client address (IPv4, or an IPv6 64-bit prefix) | an eighth of its app's bytes | `--max-queued-bytes-per-client` (0: none), the node file's `max-queued-bytes-per-client` |
 | One app | its share of the process's bytes, in proportion to its socket sessions (`--max-sockets-per-app` of `--max-sockets-per-node`): the whole for one app, an equal part each when a process serves several apps with no socket ceiling of their own | `SocketLimits::queued_bytes_per_app` for embedders |
 | The process | 1 GiB | `--max-queued-bytes-per-node`, the node file's `max-queued-bytes-per-node` |
 
@@ -117,14 +119,25 @@ never refused. Bytes are given back when written, when a close discards
 the queue, and when the socket goes.
 
 So that one client cannot pin those ceilings for every other one, a client
-address holds at most an eighth of its app's bytes (clients behind one
-proxy share an address, as for rate limits), and a socket holding nothing
+address holds at most an eighth of its app's bytes (or
+`--max-queued-bytes-per-client`), and a socket holding nothing
 may always queue one message of up to 16 KiB past the client's, the app's
 and the process's ceilings: a pinned node still sends each socket a
 room's frame. The ceilings can be overshot by at most 16 KiB per session
 that way. A socket's address is its connection's; a socket relayed by
 another node is charged to the client address that node vouched for; a
 channel to the address of its channel socket.
+
+Behind a load balancer or a reverse proxy, every socket's address is the
+balancer's (forwarded addresses are not trusted), so all its clients
+share one client ceiling: an eighth of the app's bytes, 128 MiB at the
+defaults, refused with `scope="client"` once full. Turn it off there with
+`--max-queued-bytes-per-client 0` (`max-queued-bytes-per-client = 0` in
+the node file): the app's and the process's ceilings and the 16 KiB a
+socket holding nothing may always queue still apply, but one slow client
+can then take the app's bytes from the others, until a room's edge closes
+its slowest clients. A balancer with several addresses toward the nodes
+gets one share per address; a value in bytes sets a share of that size.
 
 `wasmkeep_socket_queued_bytes` and `wasmkeep_socket_queued_bytes_limit`
 show the process's bytes and ceiling;

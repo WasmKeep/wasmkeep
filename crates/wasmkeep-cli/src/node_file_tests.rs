@@ -469,6 +469,8 @@ const EVERY_APP_FLAG: &[&str] = &[
     "40000",
     "--sqlite-heap-bytes",
     "1073741824",
+    "--max-queued-bytes-per-client",
+    "0",
     "--max-sockets-per-app",
     "20000",
     "--data-dir",
@@ -566,6 +568,7 @@ metrics = "127.0.0.1:9100"
 [limits]
 max-sockets-per-node = 40000
 sqlite-heap-bytes = 1073741824
+max-queued-bytes-per-client = 0
 
 [[app]]
 name = "acme/shop"
