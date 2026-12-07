@@ -7,7 +7,21 @@ command line; its notes say what changed and how to move.
 The text under a version's heading is its GitHub release text
 (`.github/workflows/release.yml` copies it).
 
-## 0.12.1 (unreleased)
+## 0.12.1 (DATE-TBD)
+
+**Fixes for the issues known at 0.12.0's release: nodes behind a load
+balancer can lift the per-client share of queued WebSocket bytes, a node
+whose witness store held a landing at a tenure's base starts again,
+`delete-self-durable` from `on-alarm` on a single node stays deleted,
+and fixes to sharding and to the TypeScript channels client.** Start
+nodes behind a load balancer with `--max-queued-bytes-per-client 0`. A
+node that did not start on 0.12.0 ("cannot open witness store") starts
+once moved to 0.12.1. The sharding fix is in the Rust and TypeScript
+SDKs, the channels fixes in the TypeScript SDK: rebuild apps that shard
+with 0.12.1, and update the SDK where the channels client runs. Nothing
+in the bucket changes format and there is no finalize: a cluster moves
+from 0.12.0 one node at a time, by a restart. A witness's store still
+grows until a later 0.12.x. Still a **pre-alpha pre-release**.
 
 ### Fixed
 
