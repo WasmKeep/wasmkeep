@@ -247,6 +247,13 @@ These are fixed in 0.12.1 unless a line says otherwise.
   queued at the defaults. Nothing is lost. Until 0.12.1 makes the share a
   setting, raise `--max-queued-bytes-per-node` eightfold
   ([queued bytes](docs/reference/socket-limits.md#queued-bytes)).
+- **On a single node (no bucket), `exec-durable` of a statement that
+  changes no row does not make earlier commits durable.** An `UPDATE`
+  that matches nothing, or an insert with `ON CONFLICT DO NOTHING`,
+  returns without syncing, so commits made with `exec` before it can be
+  lost to a power loss or an OS crash. Clusters are not affected. Until
+  0.12.1, make the earlier writes durable with
+  `exec("BEGIN")`, the statements, then `exec-durable("COMMIT")`.
 - **`delete-self-durable` called from `on-alarm` on a single node (no
   bucket) brings the actor back.** The alarm's retry stays registered:
   the actor is created again, empty, about a second later, and `on-init`
@@ -256,8 +263,10 @@ These are fixed in 0.12.1 unless a line says otherwise.
   then refuses to open.** In a rare ordering around a takeover, the node
   then does not start ("cannot open witness store"). 0.12.1 prevents it
   and opens a store already in that state: upgrade that node. Until then
-  it starts with `--no-witness` (`[process] witness = false`); keep its
-  data directory.
+  leave it stopped and keep its data directory. Do not start it with
+  `--no-witness`: while a node without `witness` is live, no node of the
+  app can take over an actor whose record names a witness or a tail, so
+  an owner that fails meanwhile leaves its actors unserved.
 - **`peer-held` classes: a witness's store grows, and a drained node can
   still be named as witness.** A witness never removes the directory of
   a finished tenure, nor the bytes of a tenure whose last landing it
