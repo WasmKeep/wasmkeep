@@ -118,13 +118,15 @@ process.on("exit", () => rmSync(work, { recursive: true, force: true }));
 // An interrupted build exits as the signal would, through the cleanup. While
 // jco runs, the signal goes to it first, and to the processes it starts
 // (StarlingMonkey's Wizer): jco runs in a process group of its own, and the
-// signal goes to the group. The build exits once jco has, after killing what
-// is left of the group, so nothing reads the bundle after it is removed or
-// writes the output after the build is gone. A second signal, or jco still
-// running after a grace period, kills the group outright.
+// signal goes to the group. The build exits once jco has, and what is left
+// of the group is killed and gone, so nothing reads the bundle after it is
+// removed or writes the output after the build is gone. A second signal, or
+// jco still running after a grace period, kills the group outright; either
+// way the build still waits for it.
 const ownGroup = process.platform !== "win32";
 let jcoChild;
-let interrupted;
+let jcoResult;
+let shutdown;
 const killGraceMs = 5000;
 function signalJco(sig) {
   try {
@@ -134,22 +136,30 @@ function signalJco(sig) {
     // Already gone.
   }
 }
+/** Whether a process of jco's group still runs (on Windows, jco is waited for alone). */
+function jcoGroupAlive() {
+  if (!ownGroup) return false;
+  try {
+    process.kill(-jcoChild.pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+async function stop(sig, code) {
+  signalJco(sig);
+  setTimeout(() => signalJco("SIGKILL"), killGraceMs).unref();
+  await jcoResult;
+  signalJco("SIGKILL");
+  const deadline = Date.now() + killGraceMs;
+  while (jcoGroupAlive() && Date.now() < deadline) await new Promise((r) => setTimeout(r, 20));
+  process.exit(code);
+}
 for (const sig of ["SIGINT", "SIGTERM", "SIGHUP"]) {
   process.on(sig, () => {
-    const code = 128 + constants.signals[sig];
-    if (jcoChild?.pid === undefined || interrupted === "done") process.exit(code);
-    // jco has ended (the build is past it): anything it left goes too.
-    if (jcoChild.exitCode !== null || jcoChild.signalCode !== null) {
-      signalJco("SIGKILL");
-      process.exit(code);
-    }
-    if (interrupted !== undefined) {
-      signalJco("SIGKILL");
-      return;
-    }
-    interrupted = code;
-    signalJco(sig);
-    setTimeout(() => signalJco("SIGKILL"), killGraceMs).unref();
+    if (jcoChild?.pid === undefined) process.exit(128 + constants.signals[sig]);
+    if (shutdown !== undefined) signalJco("SIGKILL");
+    else shutdown = stop(sig, 128 + constants.signals[sig]);
   });
 }
 // The bundle, and jco's own temporary files (ComponentizeJS keeps some), in
@@ -174,7 +184,7 @@ const jcoArgs = [
   "-o",
   out,
 ];
-const result = await new Promise((done) => {
+jcoResult = new Promise((done) => {
   // Asynchronous, so the signal handlers above run while jco does. Its
   // temporary files go in the build's directory, so they are removed with
   // it, even if jco is killed.
@@ -188,25 +198,9 @@ const result = await new Promise((done) => {
   jcoChild.on("error", (error) => done({ ok: false, stderr: `${error.message}\n` }));
   jcoChild.on("close", (code) => done({ ok: code === 0, stderr: Buffer.concat(stderr).toString() }));
 });
-if (interrupted !== undefined) {
-  const code = interrupted;
-  interrupted = "done";
-  // What jco started and left running, then until the group is gone.
-  if (ownGroup) {
-    signalJco("SIGKILL");
-    const deadline = Date.now() + killGraceMs;
-    for (;;) {
-      try {
-        process.kill(-jcoChild.pid, 0);
-      } catch {
-        break;
-      }
-      if (Date.now() > deadline) break;
-      await new Promise((r) => setTimeout(r, 20));
-    }
-  }
-  process.exit(code);
-}
+const result = await jcoResult;
+// Interrupted: the shutdown exits once jco and what it started are gone.
+if (shutdown !== undefined) await shutdown;
 if (!result.ok) {
   // jco's own error (pre-initialization ran the actor's module code), then
   // which engine has the global it names, if that is why.

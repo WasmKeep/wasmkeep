@@ -55,7 +55,11 @@ test("a failed build removes its bundle too", () => {
   assert.deepEqual(r.temp, []);
 });
 
-/** The process ids of `pid`'s children, where /proc lists them (Linux). */
+/**
+ * The process ids of `pid`'s children, where /proc lists them (Linux, where
+ * CI runs these tests); elsewhere the interruption tests check the exit and
+ * the files only.
+ */
 function children(pid: number): number[] | undefined {
   try {
     return readFileSync(`/proc/${pid}/task/${pid}/children`, "utf8").split(" ").filter(Boolean).map(Number);
@@ -96,8 +100,14 @@ async function until(what: string, ms: number, check: () => boolean): Promise<vo
 
 // jco runs the actor's module code to pre-initialize the engine: in
 // process with QuickJS, in a Wizer process it starts with StarlingMonkey.
-for (const engine of ["quickjs", "starlingmonkey"]) {
-  test(`a build signalled while componentizing (${engine}) stops jco and what it started, then removes its bundle`, async () => {
+// Signalled again while it stops, the build still waits for them.
+for (const [engine, signals] of [
+  ["quickjs", 1],
+  ["starlingmonkey", 1],
+  ["quickjs", 3],
+  ["starlingmonkey", 3],
+] as const) {
+  test(`a build signalled ${signals === 1 ? "once" : `${signals} times`} while componentizing (${engine}) stops jco and what it started, then removes its bundle`, async () => {
     const root = mkdtempSync(join(tmpdir(), "wasmkeep-build-temp-"));
     let tree: number[] = [];
     try {
@@ -135,6 +145,10 @@ for (const engine of ["quickjs", "starlingmonkey"]) {
         await new Promise((r) => setTimeout(r, 2000));
         tree = descendants(pid);
         parent.kill("SIGTERM");
+        for (let i = 1; i < signals; i++) {
+          await new Promise((r) => setTimeout(r, 10 * i));
+          parent.kill("SIGTERM");
+        }
         const result = await Promise.race([
           exited,
           new Promise<"timeout">((r) => setTimeout(() => r("timeout"), 15_000)),
