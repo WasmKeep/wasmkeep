@@ -1889,7 +1889,8 @@ async fn actor_restore_over_a_delete_survives_a_failed_history_listing() {
         "restore-relist",
         dir.path(),
         &seen,
-        Duration::from_millis(200),
+        // Resident throughout: no recovery lists the actor's history.
+        Duration::from_secs(30),
         &["t"],
         test_actor_wasm(),
         Duration::from_secs(30),
@@ -1908,6 +1909,10 @@ async fn actor_restore_over_a_delete_survives_a_failed_history_listing() {
     })
     .await;
     assert_eq!(read(a.addr, "relist").await, "0");
+    // The actor stays resident from here on, so the only listing of its
+    // history is the restore's read of the delete's order: no recovery
+    // (which would read the history) takes the failure instead.
+    let gets = flaky.history_gets.load(Ordering::SeqCst);
     let history = "state/default/default/actors/t/relist";
     *flaky.fail_next_list_of.lock().unwrap() = Some(history.to_owned());
     let key = actor_restore_submit(&store, "relist", "5555555555555555", &stage).await;
@@ -1917,6 +1922,11 @@ async fn actor_restore_over_a_delete_survives_a_failed_history_listing() {
     .await;
     // `actor_restore_outcome` fails at once on a `.refused` outcome.
     actor_restore_outcome(&store, &key, "done").await;
+    assert_eq!(
+        flaky.history_gets.load(Ordering::SeqCst),
+        gets,
+        "the actor was recovered during the restore"
+    );
     assert!(
         store
             .head(&Key::from(format!("{key}.refused")))
