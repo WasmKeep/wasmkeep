@@ -1191,6 +1191,7 @@ impl Cluster {
     /// version 3 or stays pending, never on a stale "open". A release that
     /// keeps none reads nothing.
     async fn gate_for_release(&self, hold: &Hold) {
+        self.after_rewrite(hold).await;
         if !self.owners.witness_format()
             && hold
                 .head
@@ -1202,6 +1203,22 @@ impl Cluster {
         {
             self.witness_gate(false).await;
         }
+    }
+
+    /// Before a release of a hold that was writing its record again when
+    /// it ended (ADR 0046, the holder's second write): that write is sent
+    /// under the actor's lock, and the release waits for the lock, at most
+    /// one lease attempt, so that a record has one writer at a time. The
+    /// lock is not kept: the write is over, or outlived the wait. Either
+    /// way the release then finds what the rewrite did (a conflict on the
+    /// hold's version, and exactly the attempted bytes: sent again on
+    /// their version). A hold with no attempt sent waits for nothing.
+    async fn after_rewrite(&self, hold: &Hold) {
+        if !hold.head.peers.rewrite.is_some_and(|a| a.sent) {
+            return;
+        }
+        let lock = self.pending.lock_of(&hold.key);
+        let _ = tokio::time::timeout(self.lease_attempt, lock.lock()).await;
     }
 
     /// [`Self::witness_gate`]'s read: `None` without an answer.
@@ -1892,6 +1909,7 @@ impl Cluster {
                     // landed (its frozen head's entry ends) from one
                     // superseded (it stays, ADR 0035 section 2).
                     PendingEntry::Release(hold) => {
+                        self.after_rewrite(&hold).await;
                         let (sent, written) = tokio::time::timeout(
                             self.lease_attempt,
                             self.owners.release_written(&hold),
