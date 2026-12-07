@@ -98,6 +98,30 @@ pub(super) fn render_with(m: &Metrics, gauges: Gauges, identities: &[Identity]) 
     });
     head(
         &mut out,
+        "wasmkeep_witness_rewrites_total",
+        "counter",
+        "Second writes of an ownership record by its holder, at its generation, by why, by what the record then names (to) and by outcome.",
+    );
+    m.witness_rewrites.each(|labels, v| {
+        let _ = writeln!(
+            out,
+            "wasmkeep_witness_rewrites_total{{{labels}}} {}",
+            v.load(Ordering::Relaxed)
+        );
+    });
+    head(
+        &mut out,
+        "wasmkeep_witness_resumes_total",
+        "counter",
+        "Levels that came back on the witness their record names, with no record write.",
+    );
+    let _ = writeln!(
+        out,
+        "wasmkeep_witness_resumes_total {}",
+        m.witness_resumes.load(Ordering::Relaxed)
+    );
+    head(
+        &mut out,
         "wasmkeep_witness_tails_total",
         "counter",
         "Tails resolved before a restore, by outcome (covered by a later generation, or uploaded).",

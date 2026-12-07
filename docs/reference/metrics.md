@@ -174,11 +174,13 @@ or the other way round. It checks names only; types, labels and meanings are kep
 | `wasmkeep_witness_backlog_bytes` | gauge | none | The largest backlog of one actor of this node (acknowledged on a witness, not in the bucket yet). |
 | `wasmkeep_witness_backlog_age_seconds` | gauge | none | The age of the oldest segment among this node's actors' backlogs. |
 | `wasmkeep_witness_backlog_waits_total` | counter | none | Writes a witness held that waited for the bucket at the backlog's bounds. |
+| `wasmkeep_witness_rewrites_total` | counter | `why` (`tail`, `unnamed`, `gone`, `leaving`, `silent`), `to` (`witness`, `none`), `outcome` (`written`, `conflict`, `unresolved`) | Second writes of an ownership record by its holder, at its generation, to name another witness or none. |
+| `wasmkeep_witness_resumes_total` | counter | none | Levels that came back on the witness their record names, with no record write. |
 | `wasmkeep_witness_takeover_waits_total` | counter | `reason` (`no_answer`, `other_store`, `refused`, `bucket`, `not_a_chain`) | Takeovers that waited for the store of the tail their record carries. |
 | `wasmkeep_witness_tails_total` | counter | `outcome` (`covered`, `uploaded`) | Tails resolved before a restore. |
 | `wasmkeep_witness_tail_segments_total` | counter | none | Segments a takeover uploaded from a witness's store. |
 | `wasmkeep_witness_tails_started_total` | counter | none | Takeovers that sealed a tail's store and start uploading what it returned, each with a log line. |
-| `wasmkeep_witness_tenures` | gauge | app, `class`, `level` (`peer`, `strict`), `reason` on strict (`unnamed`, `tail`, `refused`, `ended`) | Resident tenures of `peer-held` classes held here, at the level or strict. Strict classes are not counted. |
+| `wasmkeep_witness_tenures` | gauge | app, `class`, `level` (`peer`, `strict`), `reason` on strict (`unnamed`, `tail`, `refused`, `ended`, `spent`) | Resident tenures of `peer-held` classes held here, at the level or strict. Strict classes are not counted. |
 | `wasmkeep_witness_calls_total` | counter | `call` (`append`, `landed`, `seal`), `answer` (`held`, `ok`, `no_room`, `behind`, `failed`, `refused`) | Witness calls this node's store answered. |
 | `wasmkeep_witness_call_seconds` | histogram | `call` | The round trip of a witness call this node made; calls not answered are not observed. Buckets of 0.5 ms to 5 s, fine around 32 ms. |
 | `wasmkeep_witness_fsync_seconds` | histogram | none | The time the witness store spent in fsyncs for one call that wrote anything. |

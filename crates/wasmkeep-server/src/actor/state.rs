@@ -977,7 +977,14 @@ impl ActorState {
                 .await
                 {
                     Ok(mut replica) => {
-                        let peer_held = level.is_some_and(|l| replica.start_peer_held(l));
+                        // A tenure that names no witness, on a node that
+                        // may name one later (ADR 0046): its backlog starts
+                        // with the level off. Never an idle expiry's hold,
+                        // which runs no event and ends at once.
+                        let tended =
+                            level.is_none() && listed.is_none() && self.uses_witness(&cluster);
+                        let peer_held = level.is_some_and(|l| replica.start_peer_held(l))
+                            || (tended && replica.start_tended(cluster.witness_calls()));
                         if !peer_held {
                             // A record that names a witness this tenure does
                             // not acknowledge on: nothing of it goes there.

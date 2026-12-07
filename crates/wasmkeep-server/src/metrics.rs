@@ -475,6 +475,12 @@ pub(crate) struct Metrics {
     pub(crate) witness_backlog_waits: AtomicU64,
     /// Takeovers that waited for a tail's store, by reason (ADR 0046).
     pub(crate) witness_takeover_waits: Family<AtomicU64>,
+    /// Second writes of an ownership record by its holder, by why, by
+    /// what the record then names and by outcome (ADR 0046).
+    pub(crate) witness_rewrites: Family<AtomicU64>,
+    /// Levels that came back on the store their record names, with no
+    /// record write (ADR 0046).
+    pub(crate) witness_resumes: AtomicU64,
     /// Tails resolved, by how (`covered`, `uploaded`), and the segments a
     /// takeover uploaded from a witness (ADR 0046).
     pub(crate) witness_tails: Family<AtomicU64>,
@@ -1506,6 +1512,14 @@ impl Metrics {
         };
         one(&m.cuts, "reason", &CUT_REASONS);
         one(&m.witness_takeover_waits, "reason", &WITNESS_WAIT_REASONS);
+        for why in WITNESS_REWRITE_WHYS {
+            for to in ["witness", "none"] {
+                for outcome in ["written", "conflict", "unresolved"] {
+                    m.witness_rewrites
+                        .get(&[("why", why), ("to", to), ("outcome", outcome)]);
+                }
+            }
+        }
         one(&m.witness_tails, "outcome", &["covered", "uploaded"]);
         one(&m.forwards, "kind", &FORWARD_KINDS);
         one(&m.signatures_refused_full, "record", &SIGNATURE_RECORDS);
@@ -1555,6 +1569,9 @@ impl Metrics {
 
 /// The process's metrics.
 pub(crate) static METRICS: LazyLock<Metrics> = LazyLock::new(Metrics::seeded);
+
+/// Why a holder wrote its ownership record a second time (ADR 0046).
+pub(crate) const WITNESS_REWRITE_WHYS: [&str; 5] = ["tail", "unnamed", "gone", "leaving", "silent"];
 
 /// Why a takeover waited for a tail's store (ADR 0046).
 pub(crate) const WITNESS_WAIT_REASONS: [&str; 5] = [
@@ -1622,6 +1639,14 @@ pub(crate) fn witness_tail(outcome: &str, segments: usize) {
         u64::try_from(segments).unwrap_or(u64::MAX),
         Ordering::Relaxed,
     );
+}
+
+/// A holder wrote its ownership record a second time (ADR 0046): `why`,
+/// what it names (`to`) and the `outcome`.
+pub(crate) fn witness_rewrite(why: &str, to: &str, outcome: &str) {
+    inc(&METRICS
+        .witness_rewrites
+        .get(&[("why", why), ("to", to), ("outcome", outcome)]));
 }
 
 /// A takeover waited for a tail's store (ADR 0046), for `reason`.
