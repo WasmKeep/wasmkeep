@@ -17,7 +17,9 @@
 import { build } from "esbuild";
 import { execFileSync } from "node:child_process";
 import { createRequire } from "node:module";
-import { readFile, rm, writeFile } from "node:fs/promises";
+import { rmSync } from "node:fs";
+import { mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { constants, tmpdir } from "node:os";
 import { dirname, resolve, join, basename } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -108,7 +110,14 @@ const witWorld = usesFiles ? world : `${world}-without-files`;
 
 // Componentize with jco. QuickJS is built without component-model async
 // (`--backend-qjs-disable-async`): the host runs synchronous exports.
-const sourcePath = join(dirname(out), ".wasmkeep-actor.js");
+// The bundle goes in a directory of its own, so builds running at the same
+// time (into one output directory or not) never share it; it is removed on
+// every way out, `process.exit` included (which skips `finally`).
+const work = await mkdtemp(join(tmpdir(), "wasmkeep-ts-"));
+process.on("exit", () => rmSync(work, { recursive: true, force: true }));
+// An interrupted build: exit as the signal would, through the cleanup.
+for (const sig of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(sig, () => process.exit(128 + constants.signals[sig]));
+const sourcePath = join(work, ".wasmkeep-actor.js");
 await writeFile(sourcePath, source);
 try {
   // The CLI script next to the package's main module (dist/api.js).
@@ -146,8 +155,6 @@ try {
   const name = engines.missingOnQuickjs(output);
   if (engine === "quickjs" && name !== undefined) console.error(`\nerror: ${engines.engineHint(name)}`);
   process.exit(1);
-} finally {
-  await rm(sourcePath, { force: true });
 }
 const component = await readFile(out);
 

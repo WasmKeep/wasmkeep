@@ -3,6 +3,7 @@
 // unit tests run it under node against fake actors.
 
 import { call } from "./call";
+import { rowObject } from "./sql-value";
 import {
   DbError,
   type Outcome,
@@ -60,9 +61,5 @@ export class Client {
 /** Rows as objects keyed by column name (a repeated column name keeps its
  * last value: read `rows` for those). */
 export function objects(result: Rows): Record<string, unknown>[] {
-  return result.rows.map((row) => {
-    const o: Record<string, unknown> = {};
-    result.columns.forEach((c, i) => (o[c] = row[i]));
-    return o;
-  });
+  return result.rows.map((row) => rowObject<unknown>(result.columns, row));
 }

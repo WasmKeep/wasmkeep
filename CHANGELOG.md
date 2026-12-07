@@ -7,6 +7,36 @@ command line; its notes say what changed and how to move.
 The text under a version's heading is its GitHub release text
 (`.github/workflows/release.yml` copies it).
 
+## 0.13.0 (unreleased)
+
+In development; nothing is released from this section yet.
+
+### Fixed
+
+- **TypeScript SDK: `wasmkeep-ts build` keeps its bundle in a temporary
+  directory of its own.** It wrote `.wasmkeep-actor.js` next to the output
+  file, so two builds into one directory overwrote each other's bundle, and
+  a failed build left the file behind. Each build now uses its own
+  directory, removed however the build ends (an interrupt included), and
+  never touches other files in the output directory.
+- **TypeScript SDK: a column named `__proto__` is kept in object rows.**
+  `storage.query` and `db.objects` assigned it through the prototype's
+  setter, so the column was lost. It is now an own field of the row, like
+  any other column; rows keep their ordinary prototype.
+- **TypeScript SDK: `storage` binds numbers as `db.Client` does.** The
+  actor's own `storage` bound any whole number as an integer, the database
+  client only a safe integer (at most 2^53 - 1 either way), so `2 ** 53`
+  was an INTEGER locally and a REAL through `db.Client`, and a number such
+  as `1e20` failed to bind locally. Both now share one converter: a safe
+  integer is an integer, any other number a real. Pass a `bigint` to bind
+  a larger integer exactly. Code that bound a whole number of 2^53 or more
+  as a `number` to `storage` now binds a real.
+- **TypeScript SDK: the workflow status is decoded strictly.** `Client`
+  decoding a status replaced malformed UTF-8 and dropped a leading BOM, so
+  an event name could change. As in the Rust, Go and Python SDKs, a BOM is
+  now kept and malformed text makes the status malformed
+  (`WorkflowError("refused")`).
+
 ## 0.12.0 (unreleased)
 
 In development; nothing is released from this section yet. Upgrading

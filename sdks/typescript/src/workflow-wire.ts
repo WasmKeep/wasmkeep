@@ -31,7 +31,17 @@ export interface Status {
 }
 
 const encoder = new TextEncoder();
-const decoder = new TextDecoder();
+// Strict, as the other SDKs: malformed UTF-8 makes the status malformed
+// rather than changing an event name, and a leading BOM is kept as text.
+const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+
+function text(b: Uint8Array): string | undefined {
+  try {
+    return decoder.decode(b);
+  } catch {
+    return undefined;
+  }
+}
 
 export function encodeStatus(s: Status): Uint8Array {
   return new Writer()
@@ -65,13 +75,14 @@ export function decodeStatus(buf: Uint8Array): Status | undefined {
   ) {
     return undefined;
   }
-  const s = decoder.decode(state) as State;
-  if (!STATES.includes(s)) return undefined;
-  const errorText = decoder.decode(error);
+  const s = text(state) as State | undefined;
+  const namesText = text(names);
+  const errorText = text(error);
+  if (s === undefined || !STATES.includes(s) || namesText === undefined || errorText === undefined) return undefined;
   return {
     state: s,
     wakeAt: wake === 0n ? undefined : Number(wake),
-    waitingFor: decoder.decode(names).split("\n").filter((n) => n !== ""),
+    waitingFor: namesText.split("\n").filter((n) => n !== ""),
     output: hasOutput === 1n ? output : undefined,
     error: errorText === "" ? undefined : errorText,
     positions: Number(positions),

@@ -9,9 +9,9 @@ export const READ = "/wasmkeep-db/v1/read";
 export const WRITE = "/wasmkeep-db/v1/write";
 export const PREFIX = "/wasmkeep-db/v1";
 
-/** A value bound to or read from SQL. Integers that do not fit a JS number
- * exactly are `bigint`; a boolean binds as 1 or 0. */
-export type SqlValue = null | number | bigint | string | Uint8Array | boolean;
+import { fromSql, sqlValue, type SqlValue } from "./sql-value";
+
+export type { SqlValue };
 
 /** A parameter: a `SqlValue`, or a value with its SQL type spelled out
  * (`{ tag: "real", val: 2 }` binds a real even though 2 is whole). */
@@ -163,36 +163,15 @@ function isTagged(v: unknown): v is Value {
   return typeof v === "object" && v !== null && !ArrayBuffer.isView(v) && typeof (v as Value).tag === "string";
 }
 
-/** A parameter as a SQL value: a safe integer (up to 2^53 - 1) is an
- * integer, any other number a real; a tagged value as it is. */
+/** A parameter as a SQL value: a tagged value as it is, anything else
+ * as the actor's own `storage` binds it (a safe integer is an integer, any
+ * other number a real). */
 export function toValue(v: Param | undefined): Value {
-  if (v === null || v === undefined) return { tag: "null" };
-  if (isTagged(v)) return v;
-  if (typeof v === "boolean") return { tag: "integer", val: v ? 1n : 0n };
-  if (typeof v === "bigint") return { tag: "integer", val: v };
-  if (typeof v === "number") return Number.isSafeInteger(v) ? { tag: "integer", val: BigInt(v) } : { tag: "real", val: v };
-  if (typeof v === "string") return { tag: "text", val: v };
-  // Any realm's bytes: on StarlingMonkey, blobs read from `storage` are
-  // Uint8Arrays of another realm, which `instanceof` does not recognize.
-  if (ArrayBuffer.isView(v)) return { tag: "blob", val: new Uint8Array(v.buffer, v.byteOffset, v.byteLength) };
-  throw new TypeError(`not a SQL value: ${typeof v}`);
+  return isTagged(v) ? v : sqlValue(v);
 }
 
 /** A SQL value as a `SqlValue`: integers past 2^53 stay `bigint`. */
-export function fromValue(v: Value): SqlValue {
-  switch (v.tag) {
-    case "null":
-      return null;
-    case "integer":
-      return v.val >= BigInt(Number.MIN_SAFE_INTEGER) && v.val <= BigInt(Number.MAX_SAFE_INTEGER)
-        ? Number(v.val)
-        : v.val;
-    case "real":
-    case "text":
-    case "blob":
-      return v.val;
-  }
-}
+export const fromValue = fromSql;
 
 /** A real as the wire spells it: JavaScript's `String`, with `-0`. */
 function realString(v: number): string {

@@ -65,9 +65,9 @@ after `npm ci` in `sdks/typescript`).
 
 | | |
 | --- | --- |
-| `storage.exec(sql, ...params)` | run a statement, return rows changed |
+| `storage.exec(sql, ...params)` | run a statement, return rows changed; a safe integer binds as an integer, any other number as a real (as `db.Client` binds it), a `bigint` as an integer |
 | `storage.execDurable(sql, ...params)` | same, returns once the write is durable (replicated in a cluster) |
-| `storage.query(sql, ...params)` | rows as objects; integers beyond 2^53 come back as `bigint` |
+| `storage.query(sql, ...params)` | rows as objects (every column an own field, `__proto__` too); integers beyond 2^53 come back as `bigint` |
 | `storage.deleteSelf()` | delete this actor when the event ends |
 | `storage.deleteSelfDurable()` | delete this actor now; returns once the delete is durable (throws `SqlError`) |
 | `storage.flush()` | returns once every write committed so far is durable (throws `SqlError`) |

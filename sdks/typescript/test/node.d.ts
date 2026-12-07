@@ -25,6 +25,9 @@ declare module "node:sqlite" {
 declare module "node:fs" {
  export function mkdtempSync(prefix:string):string;
  export function rmSync(path:string,options:{recursive:boolean;force:boolean}):void;
+ export function mkdirSync(path:string):void;
+ export function readdirSync(path:string):string[];
+ export function writeFileSync(path:string,data:string):void;
 }
 declare module "node:os" {export function tmpdir():string;}
 declare module "node:child_process" {
@@ -33,8 +36,13 @@ declare module "node:child_process" {
     args: string[],
     options: { stdio?: unknown; encoding?: "utf8" },
   ): string;
+  export function spawnSync(
+    file: string,
+    args: string[],
+    options: { stdio?: unknown; env?: Record<string, string | undefined> },
+  ): { status: number | null };
 }
 declare module "node:path" {
   export function join(...parts: string[]): string;
 }
-declare const process: { cwd(): string; execPath: string };
+declare const process: { cwd(): string; execPath: string; env: Record<string, string | undefined> };
