@@ -87,12 +87,20 @@ pub(crate) fn serve_many(file: &NodeFile, base: &ServeArgs) -> anyhow::Result<()
         resident_actors: wanted_resident,
         socket_sessions: requested_sockets,
     };
+    // The connectors' sockets of every app come off the limit first (ADR
+    // 0032, section 8), one budget for the process.
+    let mut connector_sockets =
+        wasmkeep_server::fds::CONNECTOR_SOCKETS_PER_APP * file.apps.len() as u64;
     let effective = match wasmkeep_server::fds::raise_open_files_limit(1 << 20) {
-        Some(limit) => wasmkeep_server::fds::budget_with_socket_priority(
-            limit,
-            requested,
-            file.limits.max_sockets_per_node.is_some(),
-        ),
+        Some(limit) => {
+            let (sockets, limit) = wasmkeep_server::fds::connector_reserve(limit, file.apps.len());
+            connector_sockets = sockets;
+            wasmkeep_server::fds::budget_with_socket_priority(
+                limit,
+                requested,
+                file.limits.max_sockets_per_node.is_some(),
+            )
+        }
         None => requested,
     };
     if effective != requested {
@@ -156,7 +164,8 @@ pub(crate) fn serve_many(file: &NodeFile, base: &ServeArgs) -> anyhow::Result<()
         prefix,
         bucket: bucket.clone(),
         egress_limits: wasmkeep_server::egress::NodeLimits::default(),
-        connect_budget: wasmkeep_server::connect::ConnectPolicy::default(),
+        connect_budget: wasmkeep_server::connect::ConnectPolicy::default()
+            .with_sockets(connector_sockets),
     });
     let mut specs = Vec::new();
     for (i, (mut args, hostnames)) in entries.into_iter().enumerate() {

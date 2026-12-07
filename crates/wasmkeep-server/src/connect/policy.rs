@@ -126,6 +126,11 @@ pub struct ConnectPolicy {
     pub(crate) calls: Arc<tokio::sync::Semaphore>,
     /// This app's part of `calls` in a process serving several apps.
     pub(crate) app_calls: Arc<tokio::sync::Semaphore>,
+    /// The process's connector sockets: every pool connection, of every
+    /// app and every pool generation, holds one through `closing` (its
+    /// cancel's connection uses it). Reserved from the descriptor budget
+    /// at start (`fds::connector_reserve`).
+    pub(crate) sockets: Arc<tokio::sync::Semaphore>,
     lookups: Arc<tokio::sync::Semaphore>,
     resolver: Option<Resolver>,
 }
@@ -185,6 +190,9 @@ impl ConnectPolicy {
             max_call: DEFAULT_MAX_CALL,
             calls: Arc::new(tokio::sync::Semaphore::new(PER_NODE_CALLS)),
             app_calls: Arc::new(tokio::sync::Semaphore::new(PER_NODE_CALLS)),
+            sockets: Arc::new(tokio::sync::Semaphore::new(
+                usize::try_from(crate::fds::CONNECTOR_SOCKETS_PER_APP).unwrap_or(usize::MAX),
+            )),
             lookups: Arc::new(tokio::sync::Semaphore::new(PER_NODE_LOOKUPS)),
             resolver: None,
         }
@@ -196,6 +204,17 @@ impl ConnectPolicy {
     pub fn sharing(mut self, other: &Self) -> Self {
         self.calls = Arc::clone(&other.calls);
         self.lookups = Arc::clone(&other.lookups);
+        self.sockets = Arc::clone(&other.sockets);
+        self
+    }
+
+    /// Holds at most `n` connector sockets in the process (what
+    /// `fds::connector_reserve` reserved).
+    #[must_use]
+    pub fn with_sockets(mut self, n: u64) -> Self {
+        self.sockets = Arc::new(tokio::sync::Semaphore::new(
+            usize::try_from(n.max(1)).unwrap_or(usize::MAX),
+        ));
         self
     }
 

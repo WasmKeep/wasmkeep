@@ -62,6 +62,8 @@ pub(super) struct Conn {
     pub(super) route: Route,
     /// When it last went back to the pool.
     pub(super) idle_since: tokio::time::Instant,
+    /// Its place in the node's connector sockets, held for its life.
+    pub(super) socket: Option<tokio::sync::OwnedSemaphorePermit>,
 }
 
 /// Why reading an answer stopped.
@@ -157,6 +159,7 @@ impl Conn {
             key: None,
             route,
             idle_since: tokio::time::Instant::now(),
+            socket: None,
         };
         let timeout = s.server_timeout_ms.to_string();
         let mut params: Vec<(&str, &str)> = vec![
@@ -791,6 +794,7 @@ mod tests {
                 tls: None,
             },
             idle_since: tokio::time::Instant::now(),
+            socket: None,
         }
     }
 

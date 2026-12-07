@@ -50,6 +50,8 @@ enum Mode {
     LateError,
     /// Completes a statement, then closes before ReadyForQuery.
     CutAfterComplete,
+    /// Answers as `Answer`, after a 300 ms handshake.
+    SlowHello,
 }
 
 #[derive(Default)]
@@ -180,6 +182,9 @@ async fn run_session<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
             seen.passwords.fetch_add(1, Ordering::SeqCst);
         }
         return Ok(());
+    }
+    if mode == Mode::SlowHello {
+        tokio::time::sleep(Duration::from_millis(300)).await;
     }
     let mut hello = msg(b'R', &0u32.to_be_bytes());
     let mut key = 7i32.to_be_bytes().to_vec();
@@ -1212,4 +1217,130 @@ async fn tls_is_verified_against_the_urls_host_and_the_trusted_roots() {
         1,
         "one handshake passed"
     );
+}
+
+#[tokio::test]
+async fn a_connect_cut_by_the_callers_deadline_is_not_a_failed_connect() {
+    // Class c loops with a 1 ms timeout against a server whose handshake
+    // takes 300 ms; the front shares the binding. No backoff: the front
+    // is served, and the connection c's calls started went idle.
+    let s = server(Mode::SlowHello).await;
+    let c = AppConnectors::new(
+        crate::metrics::app_labels("t", "deadline-cut"),
+        opened(s.addr),
+        BTreeMap::from([("main".to_owned(), plain_url(s.addr))]),
+    );
+    c.set_bindings(BTreeMap::from([(
+        "main".to_owned(),
+        binding(3, &["c", "_front"]),
+    )]));
+    for _ in 0..5 {
+        let e = c
+            .call("c", far(), "main", select(), Some(1))
+            .await
+            .unwrap_err();
+        assert!(matches!(e, Failure::Unavailable(_)), "{e:?}");
+    }
+    assert!(
+        c.call("_front", far(), "main", select(), None)
+            .await
+            .is_ok()
+    );
+    eventually("the cut connect went idle", || {
+        c.counts("main")
+            .is_some_and(|(idle, in_use, _)| idle >= 1 && in_use == 0)
+    })
+    .await;
+    let page = crate::metrics::render(crate::metrics::Gauges::default());
+    assert!(
+        !page.lines().any(|l| l.contains("app=\"deadline-cut\"")
+            && l.starts_with("wasmkeep_connect_connects_total{")
+            && !l.contains("outcome=\"ok\"")),
+        "{page}"
+    );
+}
+
+#[tokio::test]
+async fn rotation_under_load_stays_within_the_nodes_connector_sockets() {
+    // Four connector sockets for the process, a pool of 2. Two calls stall
+    // on the first URL, the URL changes, two stall on the second: four
+    // sockets. A third URL gets none until the first generation's calls
+    // end and their slots leave `closing`.
+    let s = server(Mode::Stall).await;
+    let c = Arc::new(AppConnectors::new(
+        crate::metrics::app_labels("t", "a"),
+        opened(s.addr).with_sockets(4),
+        BTreeMap::new(),
+    ));
+    c.set_bindings(BTreeMap::from([("main".to_owned(), binding(2, &["c"]))]));
+    let url = |name: &str| format!("{}&application_name={name}", plain_url(s.addr));
+    let stall = |c: &Arc<AppConnectors>| {
+        let c = Arc::clone(c);
+        tokio::spawn(async move { c.call("c", far(), "main", select(), Some(10_000)).await })
+    };
+    c.set_sealed(BTreeMap::from([("main".to_owned(), url("one"))]));
+    let first = [stall(&c), stall(&c)];
+    eventually("two open", || s.seen.open.load(Ordering::SeqCst) == 2).await;
+    c.set_sealed(BTreeMap::from([("main".to_owned(), url("two"))]));
+    let second = [stall(&c), stall(&c)];
+    eventually("four open", || s.seen.open.load(Ordering::SeqCst) == 4).await;
+    c.set_sealed(BTreeMap::from([("main".to_owned(), url("three"))]));
+    assert_eq!(
+        c.call("c", far(), "main", select(), Some(500))
+            .await
+            .unwrap_err(),
+        Failure::Unavailable("node busy".into())
+    );
+    assert!(s.seen.most_open.load(Ordering::SeqCst) <= 4);
+    // The first generation's calls end: closed, cancelled, and their
+    // sockets free once the cancels were answered.
+    for call in first {
+        call.abort();
+        let _ = call.await;
+    }
+    eventually("the cancels answered", || {
+        s.seen.cancels.load(Ordering::SeqCst) == 2
+    })
+    .await;
+    eventually("a socket free for the third URL", || {
+        s.seen.open.load(Ordering::SeqCst) <= 2
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        c.call("c", far(), "main", select(), Some(300))
+            .await
+            .unwrap_err(),
+        Failure::Timeout,
+        "sent on a new connection"
+    );
+    assert!(
+        s.seen.most_open.load(Ordering::SeqCst) <= 5,
+        "four, and one cancel at a time"
+    );
+    for call in second {
+        call.abort();
+    }
+}
+
+#[tokio::test]
+async fn a_nul_byte_or_a_zero_timeout_sends_nothing() {
+    let s = server(Mode::Answer).await;
+    let c = connectors_for(opened(s.addr), &plain_url(s.addr), 2);
+    let nul = Work::Query(Statement {
+        sql: "SELECT 1\0".into(),
+        params: vec![],
+        rows: true,
+    });
+    assert!(matches!(
+        c.call("c", far(), "main", nul, None).await,
+        Err(Failure::NotAllowed(_))
+    ));
+    assert_eq!(
+        c.call("c", far(), "main", select(), Some(0))
+            .await
+            .unwrap_err(),
+        Failure::Timeout
+    );
+    assert_eq!(s.seen.accepted.load(Ordering::SeqCst), 0);
 }

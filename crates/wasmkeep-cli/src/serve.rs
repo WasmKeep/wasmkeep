@@ -591,8 +591,15 @@ pub(super) fn serve(mut args: ServeArgs) -> anyhow::Result<()> {
         resident_actors: if serves_actors { wanted_resident } else { 0 },
         socket_sessions: if serves_actors { requested_sockets } else { 0 },
     };
+    // The connectors' sockets come off the limit first (ADR 0032, section
+    // 8): the app's pools, every generation, cancels included.
+    let connector_apps = usize::from(serves_actors);
+    let mut connector_sockets =
+        wasmkeep_server::fds::CONNECTOR_SOCKETS_PER_APP * connector_apps as u64;
     let effective = match wasmkeep_server::fds::raise_open_files_limit(1 << 20) {
         Some(limit) => {
+            let (sockets, limit) = wasmkeep_server::fds::connector_reserve(limit, connector_apps);
+            connector_sockets = sockets;
             let effective = wasmkeep_server::fds::budget_with_socket_priority(
                 limit,
                 requested,
@@ -697,7 +704,8 @@ pub(super) fn serve(mut args: ServeArgs) -> anyhow::Result<()> {
         args.allow_connection.clone(),
         args.allow_outbound_port.clone(),
         &args.outbound_ca,
-    )?;
+    )?
+    .with_sockets(connector_sockets);
     let mut app = App::default();
     // The process's listeners, shutdown and transport to other nodes
     // (ADR 0038): one app.

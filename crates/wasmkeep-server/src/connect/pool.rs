@@ -291,6 +291,10 @@ impl AppConnectors {
             return Err(Failure::Timeout);
         }
         let asked = timeout_ms.map_or(DEFAULT_TIMEOUT, |ms| Duration::from_millis(u64::from(ms)));
+        // No time asked for: nothing is sent.
+        if asked.is_zero() {
+            return Err(Failure::Timeout);
+        }
         let end = deadline.min(now + asked);
         // The node's budget, from asking for a connection until the answer
         // is read.
@@ -312,32 +316,42 @@ impl AppConnectors {
             conn: None,
             sent: false,
             committing: false,
-            connecting: false,
             finished: false,
         };
         match lease {
             Lease::Idle(conn) => call.conn = Some(conn),
             Lease::New => {
-                call.connecting = true;
-                let opened = tokio::time::timeout_at(end, self.open(&pool, end)).await;
+                // The connect runs on its own, under its own connect timeout,
+                // and owns the slot until it hands the connection over: a
+                // call whose deadline comes first answers `unavailable`, and
+                // the connection, once open, goes idle for the next call. A
+                // deadline cut is never counted as a failed connect.
+                call.finished = true;
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                tokio::spawn(opening(
+                    self.policy.clone(),
+                    Arc::clone(&pool),
+                    class.to_owned(),
+                    tx,
+                ));
+                let mut waiting = Opening {
+                    rx: Some(rx),
+                    pool: Arc::clone(&pool),
+                    class: class.to_owned(),
+                };
+                let opened = match waiting.rx.as_mut() {
+                    Some(rx) => tokio::time::timeout_at(end, rx).await,
+                    None => return Err(Failure::Unavailable(CONNECT_FAILED.into())),
+                };
                 match opened {
-                    Ok(Ok(conn)) => {
-                        call.connecting = false;
-                        pool.connected();
+                    Ok(Ok(Ok(conn))) => {
+                        waiting.rx = None;
+                        call.finished = false;
                         call.conn = Some(conn);
                     }
-                    Ok(Err(why)) => {
-                        pool.failed_connect(why);
-                        call.finished = true;
-                        pool.release(class, None);
-                        return Err(Failure::Unavailable(CONNECT_FAILED.into()));
-                    }
-                    Err(_) => {
-                        pool.failed_connect(ConnectFailure::Failed);
-                        call.finished = true;
-                        pool.release(class, None);
-                        return Err(Failure::Unavailable(CONNECT_FAILED.into()));
-                    }
+                    Ok(Ok(Err(failure))) => return Err(failure),
+                    Ok(Err(_)) => return Err(Failure::Unavailable(CONNECT_FAILED.into())),
+                    Err(_) => return Err(Failure::Unavailable("no connection in time".into())),
                 }
             }
         }
@@ -381,24 +395,94 @@ impl AppConnectors {
             }
         }
     }
+}
 
-    /// Opens one connection for `pool`: the address checked by the policy,
-    /// TLS verified unless plain, authentication.
-    async fn open(&self, pool: &Pool, end: Instant) -> Result<Conn, ConnectFailure> {
-        let url = &pool.url;
-        let own = url
-            .connect_timeout
-            .filter(|s| *s > 0)
-            .map_or(CONNECT_TIMEOUT, |s| Duration::from_secs(s.min(60)));
-        let deadline = Instant::now().checked_add(own).map_or(end, |t| end.min(t));
-        let (tcp, addr) = self
-            .policy
+/// Why a connect gave no connection.
+enum OpenError {
+    /// The node's connector sockets are all in use: not the server's fault,
+    /// and no backoff.
+    Busy,
+    /// The connect failed.
+    Failed(ConnectFailure),
+}
+
+impl From<ConnectFailure> for OpenError {
+    fn from(f: ConnectFailure) -> Self {
+        Self::Failed(f)
+    }
+}
+
+/// A connect on its own, holding a slot of `pool` for `class`: hands the
+/// connection to the call waiting for it, or puts it idle when that call
+/// has gone; on a failure, frees the slot and counts the failure.
+async fn opening(
+    policy: ConnectPolicy,
+    pool: Arc<Pool>,
+    class: String,
+    tx: tokio::sync::oneshot::Sender<Result<Conn, Failure>>,
+) {
+    match open(&policy, &pool).await {
+        Ok(conn) => {
+            pool.connected();
+            if let Err(Ok(conn)) = tx.send(Ok(conn)) {
+                pool.release(&class, Some(conn));
+            }
+        }
+        Err(OpenError::Busy) => {
+            lock(&pool.state).attempting = false;
+            pool.release(&class, None);
+            let _ = tx.send(Err(Failure::Unavailable("node busy".into())));
+        }
+        Err(OpenError::Failed(why)) => {
+            pool.failed_connect(why);
+            pool.release(&class, None);
+            let _ = tx.send(Err(Failure::Unavailable(CONNECT_FAILED.into())));
+        }
+    }
+}
+
+/// A call waiting for its connect. Dropped (its deadline passed, or its
+/// event was stopped) after the connection was sent but before it was
+/// taken, it puts the connection idle, so the slot is never lost.
+struct Opening {
+    rx: Option<tokio::sync::oneshot::Receiver<Result<Conn, Failure>>>,
+    pool: Arc<Pool>,
+    class: String,
+}
+
+impl Drop for Opening {
+    fn drop(&mut self) {
+        if let Some(mut rx) = self.rx.take() {
+            rx.close();
+            if let Ok(Ok(conn)) = rx.try_recv() {
+                self.pool.release(&self.class, Some(conn));
+            }
+        }
+    }
+}
+
+/// Opens one connection for `pool` under its own connect timeout: a socket
+/// of the node's connector budget, the address checked by the policy, TLS
+/// verified unless plain, authentication.
+async fn open(policy: &ConnectPolicy, pool: &Pool) -> Result<Conn, OpenError> {
+    // Held by the connection for its life, through `closing`.
+    let Ok(socket) = Arc::clone(&policy.sockets).try_acquire_owned() else {
+        return Err(OpenError::Busy);
+    };
+    let url = &pool.url;
+    let own = url
+        .connect_timeout
+        .filter(|s| *s > 0)
+        .map_or(CONNECT_TIMEOUT, |s| Duration::from_secs(s.min(60)));
+    let deadline = Instant::now() + own;
+    {
+        let (tcp, addr) = policy
             .connect(&url.host, url.port, url.plain, deadline)
             .await?;
         let tls = if url.plain {
             None
         } else {
-            let config = self.policy.tls_config().map_err(|_| ConnectFailure::Tls)?;
+            let config = policy.tls_config().map_err(|_| ConnectFailure::Tls)?;
             let name = match url.host.parse::<std::net::IpAddr>() {
                 Ok(ip) => rustls::pki_types::ServerName::from(ip),
                 Err(_) => rustls::pki_types::ServerName::try_from(url.host.clone())
@@ -413,7 +497,7 @@ impl AppConnectors {
             database: &url.database,
             application_name: url.application_name.as_deref(),
             server_timeout_ms: u64::try_from(
-                (self.policy.max_call + Duration::from_secs(1)).as_millis(),
+                (policy.max_call + Duration::from_secs(1)).as_millis(),
             )
             .unwrap_or(u64::MAX),
             plain: url.plain,
@@ -421,9 +505,11 @@ impl AppConnectors {
         let io = tokio::time::timeout_at(deadline, wire::secure(tcp, route.tls.as_ref()))
             .await
             .map_err(|_| ConnectFailure::Failed)??;
-        tokio::time::timeout_at(deadline, Conn::start(io, route, &startup))
+        let mut conn = tokio::time::timeout_at(deadline, Conn::start(io, route, &startup))
             .await
-            .map_err(|_| ConnectFailure::Failed)?
+            .map_err(|_| ConnectFailure::Failed)??;
+        conn.socket = Some(socket);
+        Ok(conn)
     }
 }
 
@@ -462,6 +548,12 @@ fn check_request(work: &Work) -> Result<(), Failure> {
         if let Some(why) = sql::refused(&statement.sql, in_batch) {
             return Err(Failure::NotAllowed(why));
         }
+        // The protocol carries SQL as a NUL-terminated string.
+        if statement.sql.contains('\0') {
+            return Err(Failure::NotAllowed(
+                "a statement may not hold a NUL byte".into(),
+            ));
+        }
         if statement.params.len() > usize::from(u16::MAX) {
             return Err(Failure::TooLarge);
         }
@@ -487,9 +579,6 @@ struct InFlight {
     sent: bool,
     /// A batch's `COMMIT` may have left.
     committing: bool,
-    /// Opening its connection: a call dropped meanwhile gives the
-    /// binding's one connect attempt back.
-    connecting: bool,
     finished: bool,
 }
 
@@ -543,9 +632,6 @@ impl InFlight {
             return;
         }
         self.finished = true;
-        if self.connecting {
-            lock(&self.pool.state).attempting = false;
-        }
         match self.conn.take() {
             Some(conn) if self.sent => self.pool.close_cancelling(&self.class, conn),
             _ => self.pool.release(&self.class, None),
@@ -735,6 +821,10 @@ impl Pool {
         let owned = class.to_owned();
         let route: Route = conn.route.clone();
         let key = conn.cancel_key();
+        // The connection's socket of the node's budget stays taken until
+        // the slot leaves `closing`: the cancel's connection uses it.
+        let mut conn = conn;
+        let socket = conn.socket.take();
         wire::discard(conn);
         let pool = Arc::clone(self);
         let until = self.server_timeout;
@@ -753,6 +843,7 @@ impl Pool {
             if !answered {
                 tokio::time::sleep_until(started + until).await;
             }
+            drop(socket);
             pool.closed(&owned);
         };
         match tokio::runtime::Handle::try_current() {

@@ -37,6 +37,22 @@ pub const RESERVED: u64 = 256;
 /// Descriptors one resident actor holds.
 pub const PER_ACTOR: u64 = 3;
 
+/// Connector sockets one app may hold (ADR 0032, section 8): its 8
+/// bindings at 32 connections each, twice for the overlap of a URL
+/// rotation. A connection in `closing` keeps its socket for its cancel.
+pub const CONNECTOR_SOCKETS_PER_APP: u64 = 8 * 32 * 2;
+
+/// Splits the descriptor `limit` between connector sockets (for `apps`
+/// apps that may use connectors) and the rest: `(connector sockets, limit
+/// left)`. The connectors take at most a quarter of what is left after
+/// [`RESERVED`]; the process's connector budget is sized to what this
+/// reserves, so the two never disagree.
+pub fn connector_reserve(limit: u64, apps: usize) -> (u64, u64) {
+    let wanted = CONNECTOR_SOCKETS_PER_APP.saturating_mul(apps as u64);
+    let reserved = wanted.min(limit.saturating_sub(RESERVED) / 4);
+    (reserved, limit - reserved)
+}
+
 /// Actor capacity within the instance pool with the default front slots
 /// ([`default_front_requests`], roughly ten percent), while allowing a
 /// one-instance pool.
@@ -382,5 +398,13 @@ mod tests {
             resident_pool_limit(usize::MAX),
             usize::MAX - usize::MAX.div_ceil(10)
         );
+    }
+
+    #[test]
+    fn connectors_take_at_most_a_quarter_of_what_is_left() {
+        assert_eq!(connector_reserve(1 << 20, 2), (1024, (1 << 20) - 1024));
+        assert_eq!(connector_reserve(1024, 4), (192, 832));
+        assert_eq!(connector_reserve(100, 1), (0, 100));
+        assert_eq!(connector_reserve(1 << 20, 0), (0, 1 << 20));
     }
 }
