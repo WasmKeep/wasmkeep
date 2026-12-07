@@ -891,7 +891,7 @@ fn connection_nodes(what: ConnectionUse, older: &[String], quiet: &[String]) -> 
     }
     if !quiet.is_empty() {
         out.push_str(&format!(
-            "; nodes whose build does not carry connections: {}. Connections arrive with \
+            "; nodes whose build does not carry connections: {}. They arrive with \
              WasmKeep {CONNECTIONS_RELEASE}: run such a build on each (or stop it)",
             quiet.join(", ")
         ));

@@ -1315,3 +1315,35 @@ async fn an_import_of_the_connect_package_is_gated() {
     heartbeat_of(&store, "n", "0.13.0", &format!("{every} connect")).await;
     app.check_imports(None, &given, &[]).await.unwrap();
 }
+
+/// ADR 0032, section 15: a real component importing `wasmkeep:connect`,
+/// given to a deploy, is refused by the gate, naming what blocks it, and
+/// never reaches the link check, which a build without the connector
+/// fails.
+#[tokio::test]
+async fn a_deploy_of_a_component_importing_connect_names_the_gate() {
+    let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let app = AppRef::new(Arc::clone(&store), "", "default", "shop");
+    let runtime = Runtime::new(&wasmkeep_runtime::RuntimeConfig::default()).unwrap();
+    let wasm =
+        wat::parse_str(r#"(component (import "wasmkeep:connect/postgres@0.1.0" (instance)))"#)
+            .unwrap();
+    let component = runtime.compile(&wasm).unwrap();
+    assert!(StorageImports::of(&runtime, &component).connect);
+    let changes = Changes {
+        classes: Some(vec![("counter".into(), wasm)]),
+        ..Changes::default()
+    };
+    let e = app
+        .deploy_changes(&runtime, changes)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        e.contains("class counter") && e.contains("imports `wasmkeep:connect`"),
+        "{e}"
+    );
+    if !wasmkeep_cluster::upgrade::CONNECTIONS_BUILT {
+        assert!(e.contains("does not carry connections"), "{e}");
+    }
+}

@@ -800,6 +800,21 @@ impl AppRef {
 }
 
 impl AppRef {
+    /// [`Self::check_connect_imports`] on the live nodes as read now, only
+    /// when one of `imports` imports `wasmkeep:connect`: what a deploy runs
+    /// before the link check, so a component a build without the connector
+    /// cannot link is refused with what blocks it, not a link error.
+    pub(super) async fn check_connect_imports_early(
+        &self,
+        imports: &[(String, StorageImports)],
+    ) -> Result<(), DeployError> {
+        if !imports.iter().any(|(_, i)| i.connect) {
+            return Ok(());
+        }
+        let readers = self.readers().await?;
+        self.check_connect_imports(&readers, imports.iter())
+    }
+
     /// Refuses `imports` when one of them imports `wasmkeep:connect` and
     /// [`upgrade::connections`] says no (ADR 0032, section 15).
     fn check_connect_imports<'a>(

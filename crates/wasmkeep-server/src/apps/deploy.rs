@@ -142,22 +142,29 @@ impl AppRef {
                     .map_err(|e| DeployError::Invalid(name.clone(), format!("{e:#}")))?;
                 compiled.push((name.clone(), component));
             }
-            ActorService::validate(runtime, &compiled)
-                .map_err(|(name, e)| DeployError::Invalid(name, e))?;
             for (name, component) in &compiled {
                 imports.push((name.clone(), StorageImports::of(runtime, component)));
             }
+            // An import of `wasmkeep:connect` (ADR 0032, section 15) is
+            // judged before the link check, which a build without the
+            // connector fails: the refusal says what blocks it.
+            self.check_connect_imports_early(&imports).await?;
+            ActorService::validate(runtime, &compiled)
+                .map_err(|(name, e)| DeployError::Invalid(name, e))?;
         }
         // The front is checked before anything is written too (ADR 0023).
         if let FrontChange::Set(bytes) = &changes.front {
             let component = runtime
                 .compile(bytes)
                 .map_err(|e| DeployError::Front(format!("{e:#}")))?;
+            let front_imports = StorageImports::of(runtime, &component);
+            self.check_connect_imports_early(&[(FRONT.to_owned(), front_imports)])
+                .await?;
             crate::front::validate(runtime, &component)
                 .await
                 .map_err(|e| DeployError::Front(error_chain(&e)))?;
             // A front that keeps files needs `blobs` as a class does.
-            imports.push((FRONT.to_owned(), StorageImports::of(runtime, &component)));
+            imports.push((FRONT.to_owned(), front_imports));
         }
 
         let read = self.read_current().await?;
