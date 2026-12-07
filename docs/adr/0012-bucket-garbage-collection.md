@@ -166,14 +166,18 @@ the server step.)
   deletes only what is older than the window, so a pass skipped would
   have deleted nothing. An object visible only later still with an
   earlier time (an upload given up that lands long after) is outside
-  that argument: a pass runs anyway five minutes after the last one that
-  went to its end, so such an object is kept that much longer at most,
-  never deleted early. The record is in memory and per generation: a
+  that argument: a request held back is deferred, not dropped, and runs
+  (merged with any later one) five minutes after the last pass that went
+  to its end, or sooner once the window has passed since the bound,
+  whether or not another snapshot comes; such an object is kept that much
+  longer at most, never deleted early, and a deferred pass whose hold has
+  ended deletes nothing. The record is in memory and per generation: a
   restarted node, a new actor state or a new hold runs its first pass at
   once, and a pass cut short leaves no record. A delete's erasure and a
-  zero window are never held back. So an actor younger than the window
-  is listed at most once per five minutes, not once per 64 writes.
-- Cost: at most one listing per 64 writes, and one delete per object ever written
+  zero window are never held back. So an actor that writes, while
+  nothing in its history is old enough, is listed about once per five
+  minutes rather than once per 64 writes.
+- Cost: about one listing per 64 writes (fewer while nothing is old enough), and one delete per object ever written
   (once). A listing covers the whole prefix, about one retention window of
   writes for a busy actor, so passes do not queue up: while one runs, a
   single request waits, replaced by any newer one (its snapshot is newer,

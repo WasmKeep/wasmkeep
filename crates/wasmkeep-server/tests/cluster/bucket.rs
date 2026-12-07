@@ -60,13 +60,38 @@ async fn takeover_time(
     }
 }
 
+/// The first of `base`, `base1`, `base2`... whose periodic snapshot phase
+/// (the server's: FNV-1a of the actor's history prefix, ADR 0012) falls
+/// after transaction `upto`: an actor that takes no periodic snapshot in
+/// its first `upto` writes, so a restore replays them all.
+pub(super) fn off_phase(base: &str, upto: u64) -> String {
+    (0..)
+        .map(|i| {
+            if i == 0 {
+                base.to_owned()
+            } else {
+                format!("{base}{i}")
+            }
+        })
+        .find(|name| {
+            let prefix = format!("{}/", test_key(Family::History, &format!("t/{name}")));
+            let hash = prefix.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
+                (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
+            });
+            (1..=upto).all(|txid| !(txid + hash % 64).is_multiple_of(64))
+        })
+        .unwrap()
+}
+
 /// A restore reads a few objects ahead (12-hour soak: one restore of 55
 /// objects took 56 s, each read about a second, one after another). Here
 /// every segment read takes 300 ms: 30 in turn would take 9 s on top of
 /// the takeover; read ahead, about a second.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_restore_reads_ahead_so_slow_reads_do_not_add_up() {
-    let (took, reads) = takeover_time("/actor/t/ahead/durable", 30, |f| {
+    let name = off_phase("ahead", 40);
+    let path = format!("/actor/t/{name}/durable");
+    let (took, reads) = takeover_time(&path, 30, |f| {
         f.delay_wal_get_ms.store(300, Ordering::SeqCst);
     })
     .await;

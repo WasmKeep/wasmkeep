@@ -146,6 +146,12 @@ async fn feed_one_poll_projection_cost_and_read_only_on(store: Arc<dyn ObjectSto
     use clap::Parser;
     use wasmkeep_cli::feed::{Args, poll};
 
+    // Actors that take no periodic snapshot in these few writes (one at
+    // the head would add the head segment's read, for its commit stamp).
+    let (a, b) = (
+        super::bucket::off_phase("a", 8),
+        super::bucket::off_phase("b", 8),
+    );
     let dir = tempfile::tempdir().unwrap();
     let node = node_with(
         "feed",
@@ -156,7 +162,7 @@ async fn feed_one_poll_projection_cost_and_read_only_on(store: Arc<dyn ObjectSto
         test_actor_wasm(),
     )
     .await;
-    for (name, count) in [("a", 2), ("b", 3)] {
+    for (name, count) in [(a.as_str(), 2), (b.as_str(), 3)] {
         for n in 1..=count {
             assert_eq!(
                 send(node.addr, "POST", &format!("/actor/t/{name}/durable"), "")
@@ -198,15 +204,21 @@ async fn feed_one_poll_projection_cost_and_read_only_on(store: Arc<dyn ObjectSto
             .all(|e| e.key.starts_with("state/default/default/actors/")
                 || e.key.starts_with("apps/default/default/"))
     );
-    let keys = wasmkeep_server::history::list_objects(&store, "state/default/default/actors/t/a/")
-        .await
-        .unwrap();
+    let keys = wasmkeep_server::history::list_objects(
+        &store,
+        &format!("state/default/default/actors/t/{a}/"),
+    )
+    .await
+    .unwrap();
     let listing =
         wasmkeep_cluster::replication::Listing::from_keys(keys.keys().map(String::as_str));
     let plan_a = wasmkeep_cluster::replication::plan_restore(&listing).unwrap();
-    let keys = wasmkeep_server::history::list_objects(&store, "state/default/default/actors/t/b/")
-        .await
-        .unwrap();
+    let keys = wasmkeep_server::history::list_objects(
+        &store,
+        &format!("state/default/default/actors/t/{b}/"),
+    )
+    .await
+    .unwrap();
     let listing =
         wasmkeep_cluster::replication::Listing::from_keys(keys.keys().map(String::as_str));
     let plan_b = wasmkeep_cluster::replication::plan_restore(&listing).unwrap();
@@ -218,7 +230,7 @@ async fn feed_one_poll_projection_cost_and_read_only_on(store: Arc<dyn ObjectSto
             + usize::from(plan_b.snapshot.is_some())
     );
     let rows = read_projection(output.path(), "t", "config").unwrap();
-    assert_eq!(rows, vec![("a".into(), 2), ("b".into(), 3)]);
+    assert_eq!(rows, vec![(a.clone(), 2), (b.clone(), 3)]);
     log.lock().unwrap().clear();
     assert_eq!(poll(&args, &reader, "").await.unwrap(), 0);
     let second = log.lock().unwrap().clone();
@@ -237,7 +249,7 @@ async fn feed_one_poll_projection_cost_and_read_only_on(store: Arc<dyn ObjectSto
         0
     );
     assert_eq!(
-        send(node.addr, "POST", "/actor/t/a/durable", "")
+        send(node.addr, "POST", &format!("/actor/t/{a}/durable"), "")
             .await
             .body
             .trim(),
@@ -247,7 +259,7 @@ async fn feed_one_poll_projection_cost_and_read_only_on(store: Arc<dyn ObjectSto
     assert_eq!(poll(&args, &reader, "").await.unwrap(), 0);
     assert_eq!(
         read_projection(output.path(), "t", "config").unwrap(),
-        vec![("a".into(), 3), ("b".into(), 3)]
+        vec![(a.clone(), 3), (b.clone(), 3)]
     );
     let third = log.lock().unwrap().clone();
     assert_eq!(third.iter().filter(|e| e.op == Op::List).count(), 1);
@@ -255,7 +267,7 @@ async fn feed_one_poll_projection_cost_and_read_only_on(store: Arc<dyn ObjectSto
         third
             .iter()
             .filter(|e| e.op == Op::Get)
-            .all(|e| !e.key.contains("/actors/t/b/"))
+            .all(|e| !e.key.contains(&format!("/actors/t/{b}/")))
     );
     assert_eq!(
         std::fs::read_dir(output.path().join("_wk_states"))
@@ -352,7 +364,7 @@ async fn feed_one_poll_projection_cost_and_read_only_on(store: Arc<dyn ObjectSto
     );
     assert_eq!(
         read_projection(output.path(), "t", "config").unwrap(),
-        vec![("a".into(), 3), ("b".into(), 3)]
+        vec![(a.clone(), 3), (b.clone(), 3)]
     );
     assert!(
         log.lock()

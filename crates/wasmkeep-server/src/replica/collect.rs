@@ -239,9 +239,11 @@ pub(crate) struct Collected {
     /// After a pass that went to its end (listed, every delete due done,
     /// the lease valid throughout): a time, in milliseconds on the
     /// bucket's clock as `last_modified` reads it, no later than that of
-    /// any object a later pass of this hold could delete. Until the
-    /// retention window has passed since it, such a pass deletes nothing
-    /// (ADR 0012). `None` when the pass was cut short.
+    /// any object a later pass of this hold could delete, save one that
+    /// becomes visible later than [`COLLECT_SLACK`] after the listing with
+    /// an earlier time. Until the retention window has passed since it,
+    /// such a pass deletes nothing else (ADR 0012). `None` when the pass
+    /// was cut short.
     pub(crate) oldest_ms: Option<i64>,
 }
 

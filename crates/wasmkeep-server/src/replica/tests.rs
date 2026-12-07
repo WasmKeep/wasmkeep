@@ -2081,6 +2081,31 @@ async fn a_failed_snapshot_at_the_phase_keeps_its_wait_across_a_restore() {
     assert_eq!(next.snapshot_failures, 0);
 }
 
+/// A wait after a snapshot due by bytes alone is still taken up by a
+/// strict hold restored with 64 segments or more since the last snapshot:
+/// the count makes one due anyway, and the wait holds it back as before.
+#[tokio::test]
+async fn a_byte_triggered_wait_holds_a_strict_hold_due_by_count() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut r = replica(dir.path()).await;
+    r.set_snapshot_bytes(1_000);
+    r.batched.bytes_since_snapshot = 5_000;
+    r.since_snapshot = 3;
+    assert!(
+        !at_phase(&r.prefix, r.head.txid),
+        "the test needs an off-phase head"
+    );
+    assert!(r.batched_snapshot_due());
+    r.snapshot_failed();
+    let mut strict = replica(dir.path()).await;
+    strict.snapshot_waits = Arc::clone(&r.snapshot_waits);
+    strict.head.txid = r.head.txid + 70;
+    strict.since_snapshot = 73;
+    strict.resume_snapshot_wait();
+    assert_eq!(strict.snapshot_failures, 1, "the wait is taken up");
+    assert!(!strict.snapshot_due(), "before its time");
+}
+
 /// Actors that write at the same rate do not take their periodic
 /// snapshots in step: each has its own phase, from its key, so actors
 /// that start together reach their first periodic snapshot after

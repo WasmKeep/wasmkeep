@@ -245,7 +245,11 @@ async fn a_pass_with_nothing_old_enough_does_not_list() {
 #[tokio::test]
 async fn a_late_object_older_than_the_bound_is_collected_soon() {
     let store = Arc::new(Aging::default());
-    let collection = Arc::new(Collection::default());
+    // Five minutes, as 300 ms here.
+    let collection = Arc::new(Collection {
+        relist_after: Duration::from_millis(300),
+        ..Collection::default()
+    });
     write(&store, 1, 3).await;
     pass(&store, &collection, 1, 3).await;
     assert_eq!(store.listings(), 1);
@@ -261,8 +265,17 @@ async fn a_late_object_older_than_the_bound_is_collected_soon() {
     store.backdated.lock().unwrap().insert(late.clone());
     pass(&store, &collection, 1, 5).await;
     assert_eq!(store.listings(), 1, "held back by the bound");
-    store.pass_time(&collection, COLLECT_RELIST_AFTER);
-    pass(&store, &collection, 1, 5).await;
+    assert!(
+        collection.state.lock().unwrap().deferred.is_some(),
+        "deferred"
+    );
+    // No other request comes: the deferred one runs on its own.
+    for _ in 0..300 {
+        if store.listings() == 2 && !collection.state.lock().unwrap().running {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     assert_eq!(store.listings(), 2, "listed again after five minutes");
     let keys = store.keys().await;
     assert!(!keys.contains(&late), "the late segment went: {keys:?}");

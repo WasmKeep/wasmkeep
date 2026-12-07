@@ -835,7 +835,8 @@ impl Replica {
     /// failed is not tried again by the first event after a hibernation.
     /// A snapshot at or after the failed try's position (an upload given
     /// up that landed, or another node's) leaves nothing to wait for; a
-    /// try that was due by bytes only is set aside, for a batched hold.
+    /// try that was due by bytes only is set aside, for a batched hold,
+    /// unless the restored segments make a snapshot due by count anyway.
     pub(super) fn resume_snapshot_wait(&mut self) {
         let Some(wait) = self.snapshot_waits.get(&self.address) else {
             return;
@@ -845,7 +846,8 @@ impl Replica {
             self.snapshot_waits.forget(&self.address);
             return;
         }
-        if !wait.periodic {
+        // Due by bytes alone, and not by segments now either.
+        if !wait.periodic && self.since_snapshot < SNAPSHOT_EVERY {
             self.snapshot_waits.forget(&self.address);
             // Kept aside for a batched hold, due by bytes all the same.
             if self.batched.bytes_since_snapshot >= self.batched.snapshot_bytes() {
