@@ -30,8 +30,11 @@ In development; nothing is released from this section yet.
   directories created for an actor's first database, and those a
   restore creates, are now fsynced into their parents before any caller
   uses them, so a durable write's file cannot be lost with its
-  directory, even when an earlier fsync failed part of the way. So is a
-  data directory the node creates. A slow fsync holds up only the
+  directory, even when an earlier fsync failed part of the way or an
+  earlier process stopped before it: the first time a process meets a
+  directory, it syncs it and every one above it up to the data
+  directory. The data directory is synced into its parent at every
+  start. A slow fsync holds up only the
   callers that need that directory.
 
 ### Changed

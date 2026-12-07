@@ -188,13 +188,24 @@ impl Storage {
             .join(format!("{}.db", encode_segment(name)))
     }
 
+    /// Creates the directory of an actor's database if needed and makes
+    /// it durable up to the data directory
+    /// ([`crate::files::create_dir_all_synced`]): before a restore puts
+    /// the actor's file there.
+    pub fn prepare_dir(&self, class: &str, name: &str) -> Result<(), StorageError> {
+        match self.db_path(class, name).parent() {
+            Some(dir) => crate::files::create_dir_all_synced(dir, &self.config.data_dir),
+            None => Ok(()),
+        }
+    }
+
     /// Opens (creating if needed) an actor's database.
     pub fn open(&self, class: &str, name: &str) -> Result<ActorDb, StorageError> {
         #[cfg(feature = "fault-injection")]
         crate::faults::pause("open");
         let path = self.db_path(class, name);
         if let Some(dir) = path.parent() {
-            crate::files::create_dir_all_synced(dir)?;
+            crate::files::create_dir_all_synced(dir, &self.config.data_dir)?;
         }
         let mut db = open_retrying(&path, &self.config)?;
         *self
@@ -1958,10 +1969,18 @@ pub enum DataRoot {
 pub fn prepare_data_root(dir: &Path) -> std::io::Result<DataRoot> {
     let parent = dir.parent().filter(|p| !p.as_os_str().is_empty());
     if let Some(parent) = parent {
-        crate::files::create_dir_all_synced(parent).map_err(|e| match e {
-            StorageError::Io { source, .. } => source,
-            other => std::io::Error::other(other.to_string()),
-        })?;
+        // Missing parents are made durable as they are created; the
+        // data directory's own parent is the trusted boundary.
+        let mut missing = Vec::new();
+        let mut at = Some(parent);
+        while let Some(x) = at.filter(|x| !x.as_os_str().is_empty() && !x.is_dir()) {
+            missing.push(x);
+            at = x.parent();
+        }
+        std::fs::create_dir_all(parent)?;
+        for x in missing {
+            crate::files::sync_parent(x)?;
+        }
     }
     #[allow(unused_mut)] // only Unix sets a mode
     let mut builder = std::fs::DirBuilder::new();
@@ -1970,14 +1989,16 @@ pub fn prepare_data_root(dir: &Path) -> std::io::Result<DataRoot> {
         use std::os::unix::fs::DirBuilderExt;
         builder.mode(0o700);
     }
-    match builder.create(dir) {
-        Ok(()) => {
-            // Fsynced into its parent, as every directory the node creates.
-            crate::files::sync_dir(parent.unwrap_or(Path::new(".")))?;
-            return Ok(DataRoot::Created);
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+    let created = match builder.create(dir) {
+        Ok(()) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => false,
         Err(e) => return Err(e),
+    };
+    // Fsynced into its parent at every start, created now or found: an
+    // earlier process may have created it and crashed before its fsync.
+    crate::files::sync_dir(parent.unwrap_or(Path::new(".")))?;
+    if created {
+        return Ok(DataRoot::Created);
     }
     let meta = std::fs::metadata(dir)?;
     if !meta.is_dir() {

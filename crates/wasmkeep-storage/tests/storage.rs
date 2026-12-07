@@ -837,9 +837,9 @@ fn a_retry_after_a_partial_sync_syncs_the_rest() {
     };
     // Syncing `state` (for `c`) works; syncing `root` (for `state`) fails.
     wasmkeep_storage::faults::fail_next(&format!("dir_sync:{}", root.display()));
-    assert!(wasmkeep_storage::files::create_dir_all_synced(&class).is_err());
+    assert!(wasmkeep_storage::files::create_dir_all_synced(&class, &root).is_err());
     assert_eq!(ours(), [root.join("state")]);
-    wasmkeep_storage::files::create_dir_all_synced(&class).unwrap();
+    wasmkeep_storage::files::create_dir_all_synced(&class, &root).unwrap();
     assert!(
         ours().contains(&root),
         "the retry synced the rest: {:?}",
@@ -856,11 +856,11 @@ fn a_slow_directory_sync_blocks_no_other_caller() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
     let known = root.join("known");
-    wasmkeep_storage::files::create_dir_all_synced(&known).unwrap();
+    wasmkeep_storage::files::create_dir_all_synced(&known, &root).unwrap();
     wasmkeep_storage::faults::hold_next("dir_sync");
     let slow = {
-        let path = root.join("slow");
-        std::thread::spawn(move || wasmkeep_storage::files::create_dir_all_synced(&path))
+        let (path, root) = (root.join("slow"), root.clone());
+        std::thread::spawn(move || wasmkeep_storage::files::create_dir_all_synced(&path, &root))
     };
     let deadline = Instant::now() + Duration::from_secs(10);
     while !wasmkeep_storage::faults::held("dir_sync") {
@@ -868,10 +868,10 @@ fn a_slow_directory_sync_blocks_no_other_caller() {
         std::thread::sleep(Duration::from_millis(5));
     }
     let others = {
-        let (known, other) = (known.clone(), root.join("other"));
+        let (known, other, root) = (known.clone(), root.join("other"), root.clone());
         std::thread::spawn(move || {
-            wasmkeep_storage::files::create_dir_all_synced(&known).unwrap();
-            wasmkeep_storage::files::create_dir_all_synced(&other).unwrap();
+            wasmkeep_storage::files::create_dir_all_synced(&known, &root).unwrap();
+            wasmkeep_storage::files::create_dir_all_synced(&other, &root).unwrap();
         })
     };
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -902,15 +902,61 @@ fn a_directory_whose_sync_failed_is_synced_by_the_retry() {
             .collect()
     };
     wasmkeep_storage::faults::fail_next("dir_sync");
-    assert!(wasmkeep_storage::files::create_dir_all_synced(&class).is_err());
+    assert!(wasmkeep_storage::files::create_dir_all_synced(&class, &root).is_err());
     assert!(class.is_dir(), "created, not yet durable");
     assert_eq!(ours(), Vec::<std::path::PathBuf>::new());
-    wasmkeep_storage::files::create_dir_all_synced(&class).unwrap();
+    wasmkeep_storage::files::create_dir_all_synced(&class, &root).unwrap();
     let mut synced = ours();
     synced.sort();
     assert_eq!(synced, vec![root.clone(), root.join("state")]);
-    wasmkeep_storage::files::create_dir_all_synced(&class).unwrap();
+    wasmkeep_storage::files::create_dir_all_synced(&class, &root).unwrap();
     assert_eq!(ours().len(), 2, "durable now: nothing to sync again");
+}
+
+/// What a new process finds on disk is not known to be durable: an
+/// earlier one may have created the directories and stopped before its
+/// fsyncs. The first open of an actor after a restart syncs its directory
+/// and every one above it up to the data directory, existing or not; the
+/// next open of the class syncs nothing. A start syncs the data
+/// directory's parent too, though the data directory exists.
+#[cfg(feature = "fault-injection")]
+#[test]
+fn a_restart_syncs_existing_directories_up_to_the_data_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let ours = || -> Vec<std::path::PathBuf> {
+        wasmkeep_storage::faults::dir_syncs()
+            .into_iter()
+            .filter(|p| p.starts_with(&root))
+            .collect()
+    };
+    let s = rooted(StorageConfig::new(&root));
+    drop(s.open("c", "a").unwrap());
+    let first = ours().len();
+    assert!(first >= 2, "{:?}", ours());
+    // A new process: the directories exist, nothing is known.
+    wasmkeep_storage::faults::forget_known_dirs();
+    let s = rooted(StorageConfig::new(&root));
+    drop(s.open("c", "b").unwrap());
+    let again = ours();
+    assert_eq!(
+        again.len(),
+        2 * first,
+        "every directory synced again: {again:?}"
+    );
+    assert_eq!(again[first..], again[..first]);
+    drop(s.open("c", "d").unwrap());
+    assert_eq!(ours().len(), 2 * first, "known now");
+
+    // The data directory, found at a start, is synced into its parent.
+    let data = root.join("data");
+    std::fs::create_dir(&data).unwrap();
+    let before = ours().len();
+    assert_ne!(
+        wasmkeep_storage::prepare_data_root(&data).unwrap(),
+        wasmkeep_storage::DataRoot::Created
+    );
+    assert_eq!(&ours()[before..], std::slice::from_ref(&root));
 }
 
 /// A data directory the node creates is fsynced into its parent, as are

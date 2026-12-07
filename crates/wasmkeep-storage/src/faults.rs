@@ -192,3 +192,9 @@ pub fn sidecar_syncs() -> u64 {
 pub(crate) fn note_sidecar_sync() {
     SIDECAR_SYNCS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 }
+
+/// Forgets which directories this process made durable, as a new process
+/// starts: the next access to each syncs it again up to its data root.
+pub fn forget_known_dirs() {
+    crate::files::forget_known();
+}

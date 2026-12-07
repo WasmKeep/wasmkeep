@@ -87,22 +87,25 @@ fn remove_if_present(path: &Path) -> std::io::Result<()> {
     }
 }
 
-/// Directories this process made durable ([`create_dir_all_synced`]
-/// returns at once for these), and directories whose entry in their parent
-/// is not known to be durable: being created and synced by a caller right
-/// now, or left by a caller whose fsync failed. The lock is held for
-/// lookups and `stat`s only, never across an fsync.
-static DIRS: std::sync::Mutex<Option<Dirs>> = std::sync::Mutex::new(None);
+/// Directories this process made durable up to their data root:
+/// [`create_dir_all_synced`] returns at once for these. Nothing else is
+/// trusted, whether it existed before the process or not: a directory an
+/// earlier process created may never have been synced into its parent. The
+/// lock is held for lookups only, never across an fsync.
+static KNOWN: std::sync::Mutex<Option<std::collections::HashSet<PathBuf>>> =
+    std::sync::Mutex::new(None);
 
-#[derive(Default)]
-struct Dirs {
-    synced: std::collections::HashSet<PathBuf>,
-    pending: std::collections::HashSet<PathBuf>,
+fn known() -> std::sync::MutexGuard<'static, Option<std::collections::HashSet<PathBuf>>> {
+    KNOWN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-fn dirs() -> std::sync::MutexGuard<'static, Option<Dirs>> {
-    DIRS.lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+/// Forgets every directory this process made durable, as a new process
+/// would start (tests of what a restart finds).
+#[cfg(feature = "fault-injection")]
+pub(crate) fn forget_known() {
+    *known() = None;
 }
 
 /// Fsyncs the directory `dir`.
@@ -131,57 +134,54 @@ pub fn sync_parent(path: &Path) -> std::io::Result<()> {
     }
 }
 
-/// Creates `dir` and any missing parent, and fsyncs the parent of each
-/// directory on the way that is not known to be durable, so a power loss
-/// cannot forget a directory a durable write put a file in.
+/// Creates `dir` and any missing parent below `root` (the data
+/// directory), and makes each directory from `dir` up to `root` durable in
+/// its parent, so a power loss cannot forget a directory a durable write
+/// put a file in.
 ///
-/// It returns only once every directory on the way to `dir` is durable. A
-/// directory found existing is taken as durable only if neither it nor any
-/// directory above it is pending: one a concurrent caller is creating and
-/// has not synced yet, or one whose fsync failed. Such a directory is
-/// synced by this caller too. A directory already made durable costs a
-/// lookup; no lock is held across an fsync, so a slow one delays only the
-/// callers that need that directory.
-pub fn create_dir_all_synced(dir: &Path) -> Result<(), StorageError> {
+/// The first time a process meets a directory, it fsyncs the parent of
+/// that directory and of every directory above it up to `root` (`root`
+/// included, as the parent of the topmost), whether they existed before or
+/// not: a directory left by an earlier process, which crashed before its
+/// fsync or met an fsync error, is visible but not known to be durable.
+/// Only then is it known, and later calls cost a lookup. A failed fsync
+/// leaves it unknown, so the next call syncs again; concurrent callers
+/// each sync what is not known yet, and none holds a lock across an fsync,
+/// so a slow one holds up only the callers that need those directories.
+/// `root` itself is made durable in its own parent by
+/// [`crate::prepare_data_root`]. A `dir` outside `root` is synced up to the
+/// filesystem's root.
+pub fn create_dir_all_synced(dir: &Path, root: &Path) -> Result<(), StorageError> {
     let io = |path: &Path| {
         let path = path.to_owned();
         move |source| StorageError::Io { path, source }
     };
-    let known = dirs()
-        .get_or_insert_with(Dirs::default)
-        .synced
-        .contains(dir);
-    if known {
+    let is_known = known().get_or_insert_with(Default::default).contains(dir);
+    if is_known {
         if dir.is_dir() {
             return Ok(());
         }
         // Removed since (an app's directory deleted): made again below.
-        if let Some(d) = dirs().as_mut() {
-            d.synced.remove(dir);
+        if let Some(k) = known().as_mut() {
+            k.remove(dir);
         }
     }
-    // The directories whose entry this caller makes durable, the deepest
-    // first, marked pending before any is created.
-    let todo = {
-        let mut guard = dirs();
-        let d = guard.get_or_insert_with(Dirs::default);
-        let pending_at_or_above = |at: &Path| d.pending.iter().any(|p| at.starts_with(p));
+    // The directories to make durable, the deepest first: every one up
+    // to the root, or to the first one known.
+    let todo: Vec<PathBuf> = {
+        let mut guard = known();
+        let k = guard.get_or_insert_with(Default::default);
         let mut todo = Vec::new();
         let mut at = Some(dir);
         while let Some(x) = at {
-            if x.as_os_str().is_empty() {
-                break;
-            }
-            if x.is_dir() && !pending_at_or_above(x) {
+            if x.as_os_str().is_empty() || x == root || k.contains(x) {
                 break;
             }
             todo.push(x.to_owned());
             at = x.parent();
         }
-        d.pending.extend(todo.iter().cloned());
         todo
     };
-    // On an error the marks stay: the next caller syncs those again.
     std::fs::create_dir_all(dir).map_err(io(dir))?;
     for x in &todo {
         let parent = match x.parent() {
@@ -190,12 +190,7 @@ pub fn create_dir_all_synced(dir: &Path) -> Result<(), StorageError> {
         };
         sync_dir(parent).map_err(io(parent))?;
     }
-    let mut guard = dirs();
-    let d = guard.get_or_insert_with(Dirs::default);
-    for x in &todo {
-        d.pending.remove(x);
-    }
-    d.synced.insert(dir.to_owned());
+    known().get_or_insert_with(Default::default).extend(todo);
     Ok(())
 }
 

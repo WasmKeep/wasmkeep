@@ -1063,10 +1063,12 @@ impl Replica {
         let mut restorer = {
             let (path, tmp) = (path.clone(), tmp.clone());
             tokio::task::spawn_blocking(move || {
-                // A node that never ran this actor has no directory for it yet.
+                // A node that never ran this actor has no directory for it
+                // yet. The actor made it durable up to the data directory
+                // before the restore (`Storage::prepare_dir`); this only
+                // covers callers that did not.
                 if let Some(dir) = path.parent() {
-                    wasmkeep_storage::files::create_dir_all_synced(dir)
-                        .map_err(|e| ReplicaError::Local(e.to_string()))?;
+                    std::fs::create_dir_all(dir).map_err(|e| ReplicaError::Local(e.to_string()))?;
                 }
                 let _ = std::fs::remove_file(&tmp);
                 wasmkeep_storage::wal::Restorer::create(&tmp, max)
