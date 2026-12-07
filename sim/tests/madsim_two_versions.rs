@@ -36,6 +36,15 @@
 //! Mutations that must fail: a `0.12` node that opens its `Owners` without
 //! asking the gate, one that sends a witness body without it, and a deploy
 //! that writes manifest 9 without asking `upgrade::peer_held`.
+//!
+//! A second, smaller schedule ([`rewrite_simulate`]) runs `0.12` beside
+//! `0.13` for the holder's second write of its record (ADR 0046): a `0.12`
+//! node never writes its record twice and reads every record a `0.13`
+//! node writes (versions 1 to 3, nothing added); a `0.13` node writes its
+//! record again only once its `Owners` was told a floor at `0.13`, which
+//! the real `takeover::may_rewrite` decides. Invariant: no record is
+//! written a second time by its holder before the upgrade is finalized.
+//! Mutation that must fail: a node that does not ask the floor.
 #![cfg(madsim)]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -52,7 +61,7 @@ use wasmkeep_cluster::lease::{Bucket, BucketError, Clock, LeaseConfig, Version};
 use wasmkeep_cluster::membership::NodeInfo;
 use wasmkeep_cluster::node_lease::{
     AcquireError, Hold, Naming, NodeLeaseObject, NodeState, Owners, OwnersFault, Released,
-    WITNESS_FORMAT_TTL_MS,
+    Rewritten, WITNESS_FORMAT_TTL_MS,
 };
 use wasmkeep_cluster::recorded_head::{self as rh, OWNER_HEADER_V3};
 use wasmkeep_cluster::replication::{self as rp, Listing, plan_restore};
@@ -1274,5 +1283,250 @@ fn a_deploy_that_skips_the_gate_is_caught() {
     eprintln!(
         "DeployGateIgnored: caught in {caught} seeds, first {}",
         first.unwrap()
+    );
+}
+
+// ---------------------------------------------------------------------
+// `0.12` beside `0.13`: a holder that writes its record a second time.
+// ---------------------------------------------------------------------
+
+const V12: Minor = Minor {
+    major: 0,
+    minor: 12,
+};
+const V13: Minor = Minor {
+    major: 0,
+    minor: 13,
+};
+
+const REWRITTEN_EARLY: &str = "a record rewritten by its holder before the upgrade was finalized";
+const OLD_REWROTE: &str = "a 0.12 node wrote its record a second time";
+const UNREADABLE: &str = "a record a 0.12 node cannot read";
+
+#[derive(Debug, Default)]
+struct RewriteOutcome {
+    violation: Option<&'static str>,
+    /// Second writes of a record by its holder, all after the finalize.
+    rewrites: usize,
+    /// A `0.13` holder that asked, and was refused below the floor.
+    refused_below: usize,
+    /// Tenures held by a `0.12` node, which never asks.
+    old_tenures: usize,
+    finalized: bool,
+    old_returns_refused: usize,
+    downgrades: usize,
+}
+
+/// A tenure: its holder's slot, its `Owners` and its hold's cell.
+type Tenure = (usize, Owners<Mem, SimClock>, Mutex<Option<Hold>>);
+
+/// A heartbeat of node `id` at `version`, announcing `witness`.
+fn heartbeat(id: &str, version: Minor, live: bool, now: u64) -> NodeInfo {
+    let state = if live { "live" } else { "released" };
+    let body = format!(
+        "wasmkeep-node 3\n{state} beef\n{now}\n{id}\nhttp://{id}\n{version}.0\n{APP}\n\n\nserving\n\ntake front ends flush rate_limits assets apart recorded-head genfloor witness\n",
+    );
+    NodeInfo::decode(body.as_bytes()).expect("a heartbeat")
+}
+
+/// Three nodes at `0.12` roll up to `0.13` under one actor's tenures, one
+/// may come back down before the finalize, and the upgrade is finalized.
+/// Starts and the finalize go through the real `floor::allows`, `skew`,
+/// `assess` and `finalize_check`. A `0.12` node holds a tenure as that
+/// release does: it never writes its record twice. A `0.13` node does only
+/// when the real `takeover::may_rewrite` says so, over the app's floor and
+/// the real gate of `wasmkeep-owner 3`; with `below_floor` it does not ask.
+fn rewrite_simulate(seed: u64, below_floor: bool) -> RewriteOutcome {
+    Runtime::with_seed_and_config(seed, Default::default()).block_on(async move {
+        START.with(|s| s.set(Some(madsim::time::Instant::now())));
+        let mut rng = Rng::new(seed ^ 0x0d13);
+        let mem = Mem {
+            objects: Arc::default(),
+            rng: Arc::new(Mutex::new(Rng::new(seed ^ 0x0613))),
+        };
+        let ids = ["a", "b", "c"];
+        let mut versions = [V12; 3];
+        let mut floor = Some(V12);
+        let mut out = RewriteOutcome::default();
+        let mut instance = 0u32;
+        let store = |n: u8| rh::StoreId([n; 16]);
+        let named = |node: &str, n: u8| rh::Witness {
+            node: rh::NodeName::new(node).unwrap(),
+            store: store(n),
+        };
+        for id in ids {
+            mem.lease(id, &format!("{id}-0"));
+        }
+        // The holder and its tenure, if one is held.
+        let mut held: Option<Tenure> = None;
+        for _ in 0..40 {
+            sleep(Duration::from_millis(rng.below(400))).await;
+            let now = SimClock.now_ms();
+            let infos: Vec<NodeInfo> = ids
+                .iter()
+                .zip(versions)
+                .map(|(id, v)| heartbeat(id, v, true, now))
+                .collect();
+            let row = upgrade::format(OWNER_HEADER_V3).expect("version 3 has a row");
+            let gate = upgrade::gate(row, Ok(floor), infos.iter()).is_ok();
+            match rng.below(10) {
+                // A node restarts at the other version, if it may.
+                0 | 1 => {
+                    let i = rng.below(3) as usize;
+                    if held.as_ref().is_some_and(|(h, _, _)| *h == i) {
+                        continue;
+                    }
+                    let to = if versions[i] == V12 { V13 } else { V12 };
+                    let others: Vec<&NodeInfo> = infos
+                        .iter()
+                        .enumerate()
+                        .filter(|(n, _)| *n != i)
+                        .map(|(_, info)| info)
+                        .collect();
+                    if floor::allows(floor, to).is_err()
+                        || !upgrade::skew(to, others.iter().copied()).is_empty()
+                    {
+                        out.old_returns_refused += usize::from(to == V12);
+                        continue;
+                    }
+                    out.downgrades += usize::from(to == V12);
+                    versions[i] = to;
+                }
+                2 => {
+                    let status = upgrade::assess(APP, Ok(floor), &infos, now, HORIZON_MS);
+                    if let Ok(Finalize::Raise(_, to)) = upgrade::finalize_check(V13, &status, &[]) {
+                        floor = Some(to);
+                        out.finalized = true;
+                    }
+                }
+                // A node takes the actor, naming the next node's store.
+                3 | 4 if held.is_none() => {
+                    let i = rng.below(3) as usize;
+                    instance += 1;
+                    let name = format!("{}-{instance}", ids[i]);
+                    mem.lease(ids[i], &name);
+                    let o = owners(&mem, ids[i], &name, Broken::None);
+                    o.set_witness_format(gate);
+                    let witness = gate.then(|| named(ids[(i + 1) % 3], (i + 1) as u8 % 3 + 1));
+                    let Ok(hold) = o
+                        .acquire_naming(
+                            KEY,
+                            || true,
+                            async || Ok(1),
+                            |_, _| Ok(None),
+                            Naming {
+                                witness,
+                                drained_own: None,
+                            },
+                        )
+                        .await
+                    else {
+                        continue;
+                    };
+                    let cell = Mutex::new(Some(hold));
+                    hold_cell::verify(&cell, || true, rh::Position::Empty).unwrap();
+                    out.old_tenures += usize::from(versions[i] == V12);
+                    held = Some((i, o, cell));
+                }
+                // The holder's witness is gone: it would name another, or
+                // none.
+                5..=7 => {
+                    let Some((i, o, cell)) = &held else {
+                        continue;
+                    };
+                    // A 0.12 node has no such step.
+                    if versions[*i] == V12 {
+                        continue;
+                    }
+                    // A node reads the floor and the gate before it asks;
+                    // the broken one tells its `Owners` a floor it did not
+                    // read.
+                    o.set_witness_format(gate);
+                    o.set_floor(if below_floor { Some(V13) } else { floor });
+                    if !o.may_rewrite(true) {
+                        assert!(!takeover::may_rewrite(floor, gate));
+                        out.refused_below += 1;
+                        continue;
+                    }
+                    let before = mem.body();
+                    let other = named(ids[(*i + 2) % 3], (*i + 2) as u8 % 3 + 1);
+                    let began = o
+                        .rewriting(cell, || true, Some(other))
+                        .or_else(|_| o.rewriting(cell, || true, None));
+                    if began.is_err() {
+                        continue;
+                    }
+                    if o.rewrite(cell, || true).await != Rewritten::Written {
+                        continue;
+                    }
+                    assert_ne!(mem.body(), before, "a second write of the record");
+                    out.rewrites += 1;
+                    if floor::in_force(floor) < V13 {
+                        out.violation.get_or_insert(REWRITTEN_EARLY);
+                    }
+                    if versions[*i] == V12 {
+                        out.violation.get_or_insert(OLD_REWROTE);
+                    }
+                }
+                // The tenure ends cleanly.
+                8 => {
+                    if let Some((_, o, cell)) = held.take() {
+                        let hold = hold_cell::end(&cell).unwrap();
+                        o.set_witness_format(gate);
+                        assert_eq!(o.release(&hold).await, Released::Released);
+                    }
+                }
+                _ => {}
+            }
+            // Whatever the record is, a 0.12 node reads it: versions 1 to
+            // 3, and nothing a second write adds.
+            if let Some(body) = mem.body()
+                && wasmkeep_cluster::node_lease::OwnerRecord::decode(&body).is_none()
+            {
+                out.violation.get_or_insert(UNREADABLE);
+            }
+        }
+        out
+    })
+}
+
+#[test]
+fn a_holder_rewrites_only_above_the_floor() {
+    let count = seeds();
+    let mut total = RewriteOutcome::default();
+    let mut finalized = 0;
+    for seed in 0..count {
+        let out = rewrite_simulate(seed, false);
+        assert!(out.violation.is_none(), "seed {seed}: {out:?}");
+        total.rewrites += out.rewrites;
+        total.refused_below += out.refused_below;
+        total.old_tenures += out.old_tenures;
+        total.old_returns_refused += out.old_returns_refused;
+        total.downgrades += out.downgrades;
+        finalized += usize::from(out.finalized);
+    }
+    assert!(
+        total.rewrites > 0
+            && total.refused_below > 0
+            && total.old_tenures > 0
+            && total.old_returns_refused > 0
+            && total.downgrades > 0
+            && finalized > 0,
+        "{total:?}, finalized in {finalized}"
+    );
+    eprintln!(
+        "0.12 beside 0.13: {count} seeds; {} second writes of a record, all after the finalize; {} refused below the floor; {} tenures of a 0.12 node; finalized in {finalized}",
+        total.rewrites, total.refused_below, total.old_tenures
+    );
+}
+
+#[test]
+fn a_rewrite_below_the_floor_is_caught() {
+    let caught = (0..seeds())
+        .filter(|&seed| rewrite_simulate(seed, true).violation == Some(REWRITTEN_EARLY))
+        .count();
+    assert!(
+        caught > 0,
+        "a holder that does not ask the floor was never caught"
     );
 }
