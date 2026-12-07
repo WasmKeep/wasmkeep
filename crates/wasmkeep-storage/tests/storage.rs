@@ -959,6 +959,35 @@ fn a_restart_syncs_existing_directories_up_to_the_data_root() {
     assert_eq!(&ours()[before..], std::slice::from_ref(&root));
 }
 
+/// A start syncs the data directory and every directory above it, though
+/// they exist: an earlier start that created them may have failed or
+/// stopped before its fsyncs.
+#[cfg(feature = "fault-injection")]
+#[test]
+fn a_start_after_a_failed_sync_syncs_the_whole_chain() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let data = root.join("new").join("data");
+    wasmkeep_storage::faults::fail_next(&format!("dir_sync:{}", root.display()));
+    assert!(wasmkeep_storage::prepare_data_root(&data).is_err());
+    let before = wasmkeep_storage::faults::dir_syncs().len();
+    // The next start finds every directory there.
+    wasmkeep_storage::prepare_data_root(&data).unwrap();
+    let synced = wasmkeep_storage::faults::dir_syncs()[before..].to_vec();
+    for d in [
+        root.join("new"),
+        root.clone(),
+        root.parent().unwrap().to_owned(),
+    ] {
+        assert!(
+            synced.contains(&d),
+            "{} not synced: {synced:?}",
+            d.display()
+        );
+    }
+    assert!(synced.contains(&std::path::PathBuf::from("/")));
+}
+
 /// A data directory the node creates is fsynced into its parent, as are
 /// the missing parents created for it.
 #[cfg(feature = "fault-injection")]

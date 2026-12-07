@@ -1959,6 +1959,25 @@ pub enum DataRoot {
     Loose(u32),
 }
 
+/// Fsyncs every directory above `dir`, up to the filesystem's root. An
+/// ancestor this account may not open (a parent with no read permission,
+/// which it did not create) is skipped: nothing can be synced there.
+fn sync_ancestors(dir: &Path) -> std::io::Result<()> {
+    let dir = std::path::absolute(dir)?;
+    let mut at = dir.parent();
+    while let Some(d) = at {
+        match crate::files::sync_dir(d) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                tracing::debug!(dir = %d.display(), "cannot open a directory above the data directory to fsync it");
+            }
+            Err(e) => return Err(e),
+        }
+        at = d.parent();
+    }
+    Ok(())
+}
+
 /// Creates the data directory for this account alone if it does not exist
 /// yet. An existing one is never changed: it is reported [`DataRoot::Loose`]
 /// when its group or other accounts can read it. Only the directory itself
@@ -1969,18 +1988,7 @@ pub enum DataRoot {
 pub fn prepare_data_root(dir: &Path) -> std::io::Result<DataRoot> {
     let parent = dir.parent().filter(|p| !p.as_os_str().is_empty());
     if let Some(parent) = parent {
-        // Missing parents are made durable as they are created; the
-        // data directory's own parent is the trusted boundary.
-        let mut missing = Vec::new();
-        let mut at = Some(parent);
-        while let Some(x) = at.filter(|x| !x.as_os_str().is_empty() && !x.is_dir()) {
-            missing.push(x);
-            at = x.parent();
-        }
         std::fs::create_dir_all(parent)?;
-        for x in missing {
-            crate::files::sync_parent(x)?;
-        }
     }
     #[allow(unused_mut)] // only Unix sets a mode
     let mut builder = std::fs::DirBuilder::new();
@@ -1994,9 +2002,11 @@ pub fn prepare_data_root(dir: &Path) -> std::io::Result<DataRoot> {
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => false,
         Err(e) => return Err(e),
     };
-    // Fsynced into its parent at every start, created now or found: an
-    // earlier process may have created it and crashed before its fsync.
-    crate::files::sync_dir(parent.unwrap_or(Path::new(".")))?;
+    // At every start, created now or found, the data directory and each
+    // directory above it are fsynced into their parents, up to the
+    // filesystem's root: an earlier start may have created some of them
+    // and stopped before its fsyncs. A handful of fsyncs, once per start.
+    sync_ancestors(dir)?;
     if created {
         return Ok(DataRoot::Created);
     }

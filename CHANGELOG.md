@@ -33,8 +33,8 @@ In development; nothing is released from this section yet.
   directory, even when an earlier fsync failed part of the way or an
   earlier process stopped before it: the first time a process meets a
   directory, it syncs it and every one above it up to the data
-  directory. The data directory is synced into its parent at every
-  start. A slow fsync holds up only the
+  directory. At every start, the data directory and each directory
+  above it are synced into their parents. A slow fsync holds up only the
   callers that need that directory.
 
 ### Changed
