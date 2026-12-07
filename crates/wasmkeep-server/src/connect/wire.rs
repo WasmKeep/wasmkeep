@@ -314,7 +314,9 @@ impl Conn {
             return Err(ReadError::Protocol);
         }
         let body = usize::try_from(len - 4).map_err(|_| ReadError::TooLarge)?;
-        let charged = matches!(tag, b'D' | b'T');
+        // What reaches the guest is charged to the answer: rows, their
+        // description, and the server's errors.
+        let charged = matches!(tag, b'D' | b'T' | b'E');
         let limit = match (&budget, charged) {
             (Some(b), true) => {
                 if tag == b'D' && b.rows_left == 0 {
@@ -368,20 +370,24 @@ impl Conn {
 
     /// Reads up to and including `ReadyForQuery`; its status.
     async fn read_ready(&mut self) -> Result<u8, ReadError> {
-        Ok(self.read_sync().await?.0)
+        Ok(self.read_sync(None).await?.0)
     }
 
     /// Reads up to and including `ReadyForQuery`: its status, and the first
     /// error the server sent on the way. The implicit transaction of a
     /// single statement commits at the sync, after its completion: a
     /// deferred constraint fails there.
-    async fn read_sync(&mut self) -> Result<(u8, Option<SqlError>), ReadError> {
+    async fn read_sync(
+        &mut self,
+        mut budget: Option<&mut Budget>,
+    ) -> Result<(u8, Option<SqlError>), ReadError> {
         let mut late = None;
         loop {
-            match self.read_control().await? {
+            match self.read_frame(budget.as_deref_mut()).await? {
                 Message::ReadyForQuery(body) => return Ok((body.status(), late)),
                 Message::ErrorResponse(body) => {
-                    late.get_or_insert_with(|| sql_error(&body));
+                    let e = sql_error(&body)?;
+                    late.get_or_insert(e);
                 }
                 Message::DataRow(_) | Message::RowDescription(_) => {
                     return Err(ReadError::Protocol);
@@ -478,7 +484,7 @@ impl Conn {
                         Outcome::Changed(0)
                     }));
                 }
-                Message::ErrorResponse(body) => return Ok(Err(sql_error(&body))),
+                Message::ErrorResponse(body) => return Ok(Err(sql_error(&body)?)),
                 _ => return Err(ReadError::Protocol),
             }
         }
@@ -486,14 +492,17 @@ impl Conn {
 
     /// Reads a simple query's answer (`COMMIT`, `DISCARD ALL`): its tag or
     /// its error, and the status it left the session in.
-    async fn read_simple(&mut self) -> Result<(Result<String, SqlError>, u8), ReadError> {
+    async fn read_simple(
+        &mut self,
+        mut budget: Option<&mut Budget>,
+    ) -> Result<(Result<String, SqlError>, u8), ReadError> {
         let mut result = None;
         loop {
-            match self.read_control().await? {
+            match self.read_frame(budget.as_deref_mut()).await? {
                 Message::CommandComplete(body) => {
                     result = Some(Ok(body.tag().map_err(|_| ReadError::Protocol)?.to_owned()));
                 }
-                Message::ErrorResponse(body) => result = Some(Err(sql_error(&body))),
+                Message::ErrorResponse(body) => result = Some(Err(sql_error(&body)?)),
                 Message::ReadyForQuery(body) => {
                     return Ok((result.ok_or(ReadError::Protocol)?, body.status()));
                 }
@@ -528,7 +537,10 @@ impl Conn {
         // only once `ReadyForQuery` is read. An error on the way (a deferred
         // constraint) is the statement's; an answer lost there is a broken
         // connection, which the caller reports as an unknown outcome.
-        let (status, late) = self.read_sync().await.map_err(|_| ReadError::Broken)?;
+        let (status, late) = self
+            .read_sync(Some(&mut budget))
+            .await
+            .map_err(|_| ReadError::Broken)?;
         let answer = match (answer, late) {
             (Ok(_), Some(e)) => Err(e),
             (answer, _) => answer,
@@ -541,7 +553,7 @@ impl Conn {
     /// Reads `DISCARD ALL`'s answer: whether the session is back to its
     /// startup state and idle.
     async fn reset_done(&mut self) -> bool {
-        matches!(self.read_simple().await, Ok((Ok(tag), b'I')) if tag == "DISCARD ALL")
+        matches!(self.read_simple(None).await, Ok((Ok(tag), b'I')) if tag == "DISCARD ALL")
     }
 
     /// Runs several statements in one transaction: `BEGIN`, the statements
@@ -607,7 +619,7 @@ impl Conn {
         // never `too-large` (which promises nothing was kept), always a
         // broken connection, which the caller reports as an unknown
         // outcome.
-        let commit = match self.read_simple().await {
+        let commit = match self.read_simple(Some(&mut budget)).await {
             Ok(answer) => answer,
             Err(_) => return Err(ReadError::Broken),
         };
@@ -673,7 +685,11 @@ fn error_code(body: &postgres_protocol::message::backend::ErrorResponseBody) -> 
 /// The server's error as the guest gets it: SQLSTATE, message and detail,
 /// as the server sent them. Never logged by the host: they quote row
 /// values (ADR 0032, section 9).
-fn sql_error(body: &postgres_protocol::message::backend::ErrorResponseBody) -> SqlError {
+/// A field that is not UTF-8 (the session's encoding is) is a protocol
+/// error, never re-encoded.
+fn sql_error(
+    body: &postgres_protocol::message::backend::ErrorResponseBody,
+) -> Result<SqlError, ReadError> {
     let mut e = SqlError {
         sqlstate: String::new(),
         message: String::new(),
@@ -681,8 +697,10 @@ fn sql_error(body: &postgres_protocol::message::backend::ErrorResponseBody) -> S
         statement: None,
     };
     let mut fields = body.fields();
-    while let Ok(Some(f)) = fields.next() {
-        let text = String::from_utf8_lossy(f.value_bytes()).into_owned();
+    while let Some(f) = fields.next().map_err(|_| ReadError::Protocol)? {
+        let text = std::str::from_utf8(f.value_bytes())
+            .map_err(|_| ReadError::Protocol)?
+            .to_owned();
         match f.type_() {
             b'C' => e.sqlstate = text,
             b'M' => e.message = text,
@@ -690,7 +708,7 @@ fn sql_error(body: &postgres_protocol::message::backend::ErrorResponseBody) -> S
             _ => {}
         }
     }
-    e
+    Ok(e)
 }
 
 /// Sends a cancel request for the statement `key` names, on a new
@@ -798,6 +816,44 @@ mod tests {
             Err(ReadError::TooLarge)
         ));
         assert_eq!(c.buf.len(), 5, "only the header was read");
+    }
+
+    fn error(message: &[u8]) -> Vec<u8> {
+        let mut body = b"SERROR\0C42000\0M".to_vec();
+        body.extend_from_slice(message);
+        body.extend(b"\0\0");
+        msg(b'E', &body)
+    }
+
+    #[tokio::test]
+    async fn errors_are_charged_to_the_answer_and_must_be_text() {
+        // An error past the bytes left: refused at its header.
+        let (client, mut server) = tokio::io::duplex(1 << 20);
+        let mut c = conn(client);
+        server.write_all(&error(&vec![b'x'; 10_000])).await.unwrap();
+        let mut budget = Budget::new(10, 1_000);
+        assert!(matches!(
+            c.read_statement(&mut budget, true).await,
+            Err(ReadError::TooLarge)
+        ));
+        // An error that is not UTF-8: a protocol error.
+        let (client, mut server) = tokio::io::duplex(1 << 20);
+        let mut c = conn(client);
+        server.write_all(&error(&[0xff, 0xfe])).await.unwrap();
+        let mut budget = Budget::new(10, 1_000);
+        assert!(matches!(
+            c.read_statement(&mut budget, true).await,
+            Err(ReadError::Protocol)
+        ));
+        // At the sync of a single statement too.
+        let (client, mut server) = tokio::io::duplex(1 << 20);
+        let mut c = conn(client);
+        server.write_all(&error(&vec![b'x'; 10_000])).await.unwrap();
+        let mut budget = Budget::new(10, 1_000);
+        assert!(matches!(
+            c.read_sync(Some(&mut budget)).await,
+            Err(ReadError::TooLarge)
+        ));
     }
 
     #[tokio::test]
