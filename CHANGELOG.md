@@ -22,6 +22,13 @@ In development; nothing is released from this section yet.
   deadline, so an address that dropped packets used all of it and the
   next was never tried. Each address now gets an equal share of the time
   left.
+- **A channel socket accepted while a deploy lands.** A channel handshake
+  recorded the front deploy serving when the socket was set up, not the
+  one whose front accepted it. A deploy landing while the old front was
+  still answering left that socket on the old front's paths and kept
+  headers until it reconnected, never told `going`. The socket now
+  records the deploy that accepted it, and is told `going` like any
+  other socket of the old deploy.
 
 ## 0.12.0 (unreleased)
 

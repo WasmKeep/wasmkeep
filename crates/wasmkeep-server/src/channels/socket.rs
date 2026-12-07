@@ -49,18 +49,21 @@ pub(crate) struct Handshake {
     /// those rules alone (shown to the front only if also kept).
     pub(crate) rate_headers: HeaderMap,
     pub(crate) peer: Option<crate::http::PeerAddress>,
-    /// The front's deployed configuration when it accepted: a new deploy
-    /// tells the socket `going`, so the new front accepts it again.
+    /// The deployed configuration of the front version that accepted (not
+    /// the one serving when the socket is set up): a new deploy tells the
+    /// socket `going`, so the new front accepts it again.
     pub(crate) front_deploy: Option<Arc<crate::env::Vars>>,
 }
 
 impl Handshake {
-    /// What a handshake request leaves, once the front accepted it.
+    /// What a handshake request leaves, once the front accepted it:
+    /// `front_deploy` is the deploy of the front version that accepted.
     pub(crate) fn of(
         headers: &HeaderMap,
         accept: Accept,
         peer: Option<crate::http::PeerAddress>,
         actors: &ActorService,
+        front_deploy: Option<Arc<crate::env::Vars>>,
     ) -> Self {
         let mut front_headers = accept.kept(headers);
         for name in [hyper::header::HOST, hyper::header::ORIGIN] {
@@ -80,7 +83,7 @@ impl Handshake {
             front_headers,
             rate_headers,
             peer,
-            front_deploy: actors.front_deploy(),
+            front_deploy,
         }
     }
 }

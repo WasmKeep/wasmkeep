@@ -318,6 +318,10 @@ impl wasip2::exports::http::incoming_handler::Guest for Front {
                 respond(out, 403, &[], "no channels for you");
                 return;
             }
+            // `delay=MS`: accepts only after MS (no CPU).
+            if let Some(ms) = param(query, "delay").and_then(|v| v.parse().ok()) {
+                sleep_ms(ms);
+            }
             respond(out, 200, &headers, "");
             return;
         }

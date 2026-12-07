@@ -840,6 +840,10 @@ impl HttpComponent {
         let head = req.method() == hyper::Method::HEAD;
         let took = Arc::clone(&app);
         let observe = move || crate::metrics::front_request_took(&took, started.elapsed());
+        // A channel socket records the deploy that accepted it, not the one
+        // serving when it is set up: a deploy landing while this version
+        // runs then tells the socket `going`, as one landing later would.
+        let accepted_by = Arc::clone(&version.config);
         match self.try_handle(req, actors, slot, version).await {
             Ok((mut response, running)) => {
                 // wasmtime-wasi-http lets a guest set any status: never an
@@ -959,11 +963,19 @@ impl HttpComponent {
                             else {
                                 return internal_error();
                             };
+                            // Only the service's own front is compared with
+                            // its deploys; another front has none.
+                            let deploy = if Arc::ptr_eq(&self.version, &actors.front_slot()) {
+                                Some(accepted_by)
+                            } else {
+                                actors.front_deploy()
+                            };
                             let handshake = crate::channels::socket_handshake(
                                 &upgrade.headers,
                                 accept,
                                 peer,
                                 actors,
+                                deploy,
                             );
                             return crate::channels::accept_socket(
                                 &key,

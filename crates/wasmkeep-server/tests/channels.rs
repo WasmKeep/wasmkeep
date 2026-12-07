@@ -1141,3 +1141,99 @@ async fn close_code(addr: SocketAddr, name: &str) -> String {
         .trim()
         .to_owned()
 }
+
+/// A node whose front is deployed with the service (as `serve` runs one),
+/// so a deploy can replace it.
+async fn start_deployed(channels: ChannelLimits) -> (Node, Runtime) {
+    let runtime = Runtime::new(&RuntimeConfig {
+        max_instances: 40,
+        ..RuntimeConfig::default()
+    })
+    .unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let mut config = ActorConfig::new(data.path());
+    config.channels = channels;
+    config.front = Some(front_version(&runtime, "1"));
+    let component = guests::compile(&runtime, actor_wasm());
+    let service = ActorService::new(
+        runtime.clone(),
+        config,
+        vec![("t".into(), component, actor_wasm().to_vec())],
+    )
+    .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let app = App {
+        front: Some(HttpComponent::deployed(&service)),
+        actors: Some(service.clone()),
+    };
+    tokio::spawn(wasmkeep_server::serve(listener, app.clone(), async {
+        let _ = stopped.await;
+    }));
+    let node = Node {
+        addr,
+        service,
+        app,
+        _data: data,
+        _stop: stop,
+    };
+    (node, runtime)
+}
+
+/// The test front, deployed with `V=v` as its configuration.
+fn front_version(runtime: &Runtime, v: &str) -> wasmkeep_server::DeployedFront {
+    wasmkeep_server::DeployedFront {
+        component: guests::compile(runtime, front_wasm()),
+        config: wasmkeep_server::env::parse(&format!("V={v}")).unwrap(),
+        requires: std::collections::BTreeSet::new(),
+    }
+}
+
+/// Reads frames for `wait`, and whether one was `going`.
+async fn says_going(ws: &mut Ws, wait: Duration) -> bool {
+    let until = tokio::time::Instant::now() + wait;
+    while let Some(f) = next_within(ws, until - tokio::time::Instant::now()).await {
+        match f {
+            Frame::Control(v) if v["t"] == "going" => return true,
+            Frame::Closed(..) => return false,
+            _ => {}
+        }
+    }
+    false
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deploy_landing_while_the_front_accepts_tells_the_socket_going() {
+    let (node, runtime) = start_deployed(quick()).await;
+    let addr = node.addr;
+    // The front takes its time accepting; a deploy lands meanwhile.
+    let handshake = tokio::spawn(async move { connect(addr, "/chan?delay=800", &[]).await });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let component = guests::compile(&runtime, actor_wasm());
+    node.service
+        .apply_deployed(
+            2,
+            &[("t".into(), component, actor_wasm().to_vec())],
+            &wasmkeep_server::access::AccessRules::default(),
+            &std::collections::BTreeMap::new(),
+            &std::collections::BTreeMap::new(),
+            &std::collections::BTreeSet::new(),
+            &std::collections::BTreeSet::new(),
+            Some(&front_version(&runtime, "2")),
+            &wasmkeep_server::apps::limits::Policies::default(),
+        )
+        .unwrap();
+    let (mut ws, protocol) = handshake.await.unwrap().unwrap();
+    assert_eq!(protocol.as_deref(), Some("wasmkeep.channels.v1"));
+    assert_eq!(next(&mut ws).await.control()["t"], "hello");
+    // Accepted by the old deploy: the new front must accept it again.
+    assert!(
+        says_going(&mut ws, Duration::from_secs(2)).await,
+        "a socket the replaced front accepted is told going"
+    );
+
+    // A socket the current front accepts is not.
+    let mut fresh = channel_socket(&node).await;
+    assert!(!says_going(&mut fresh, Duration::from_secs(1)).await);
+}
