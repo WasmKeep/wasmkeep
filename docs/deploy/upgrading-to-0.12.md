@@ -1,8 +1,9 @@
 # Upgrading to 0.12.0
 
-0.12.0 is unreleased. These are the upgrade steps and removal boundaries;
-release validation is still in progress. Start from **0.11.x**, with every
-served app finalized at 0.11. For an earlier version, follow each minor
+0.12.0 is the fourth minor release a cluster can move to one node at a
+time. The supported pair is **0.11.x to 0.12.0**: start with every served
+app finalized at 0.11. The issues known at release are in the
+[changelog](../../CHANGELOG.md). For an earlier version, follow each minor
 version's upgrading page first ([0.11](upgrading-to-0.11.md)).
 
 What 0.12.0 changes for an operator, in one list:

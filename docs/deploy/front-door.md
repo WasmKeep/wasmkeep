@@ -210,7 +210,7 @@ that from disk or cache at almost no CPU cost.
 
 ```caddy
 example.com {
-    @actors path /actor/* /_wasmkeep/*
+    @actors path /actor/* /_wasmkeep/health /_wasmkeep/ready
     handle @actors {
         reverse_proxy 10.0.0.11:8080 10.0.0.12:8080 10.0.0.13:8080 {
             health_uri /_wasmkeep/ready
@@ -222,6 +222,9 @@ example.com {
     }
 }
 ```
+
+Clients need no other `/_wasmkeep/` path: the rest are for the nodes,
+which reach each other directly, so the front door does not forward them.
 
 With a CDN, the same split works: the static paths go to a bucket or
 static host, the rest to your load balancer.
