@@ -1,0 +1,413 @@
+//! The connector's examples (ADR 0032) against a real PostgreSQL: Rust
+//! `examples/pg`, and TypeScript `examples/ts-pg` on QuickJS and
+//! StarlingMonkey, with the same routes and the same answers byte for byte.
+//! An order is placed once per key, whether the client resends it, several
+//! copies race, or the connection breaks after `COMMIT` was sent (the
+//! example retries the unknown outcome with the same key, and the order
+//! still lands once).
+//!
+//! Gated on `WASMKEEP_TEST_POSTGRES_URL` (`scripts/connect-suites.sh`
+//! starts a database): each test passes without doing anything when it is
+//! not set. The Rust example is built here; the TypeScript ones are
+//! prebuilt (`npm run build` and `npm run build:starlingmonkey` in
+//! examples/ts-pg): a missing one is skipped, or fails with
+//! `WASMKEEP_REQUIRE_LANGS=1`.
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test code
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::Duration;
+
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use wasmkeep_runtime::{Runtime, RuntimeConfig};
+use wasmkeep_server::apps::Connection;
+use wasmkeep_server::connect::ConnectPolicy;
+use wasmkeep_server::{ActorConfig, ActorService};
+
+#[path = "support/guests.rs"]
+mod guests;
+
+/// The test database's URL with `sslmode=disable`, and its address.
+fn database() -> Option<(String, SocketAddr)> {
+    let url = std::env::var("WASMKEEP_TEST_POSTGRES_URL").ok()?;
+    let url = if url.contains("sslmode=") {
+        url
+    } else if url.contains('?') {
+        format!("{url}&sslmode=disable")
+    } else {
+        format!("{url}?sslmode=disable")
+    };
+    let addr = host_port(&url);
+    Some((url, addr))
+}
+
+fn host_port(url: &str) -> SocketAddr {
+    let rest = url.split_once("://").unwrap().1;
+    let host_port = rest.rsplit_once('@').unwrap().1.split('/').next().unwrap();
+    std::net::ToSocketAddrs::to_socket_addrs(host_port)
+        .unwrap()
+        .next()
+        .unwrap()
+}
+
+/// `url` pointed at `to` instead of its own host and port.
+fn through(url: &str, to: SocketAddr) -> String {
+    let (scheme, rest) = url.split_once("://").unwrap();
+    let (user, after) = rest.rsplit_once('@').unwrap();
+    let path = &after[after.find('/').unwrap()..];
+    format!("{scheme}://{user}@{to}{path}")
+}
+
+macro_rules! database_or_skip {
+    () => {
+        match database() {
+            Some(d) => d,
+            None => {
+                eprintln!("WASMKEEP_TEST_POSTGRES_URL is not set: skipped");
+                return;
+            }
+        }
+    };
+}
+
+/// The example's component in `lang`: Rust (built here), or TypeScript
+/// prebuilt on one engine.
+fn component(lang: &str) -> Option<Vec<u8>> {
+    if lang == "rust" {
+        return Some(guests::build_guest("../../examples/pg", "pg"));
+    }
+    let file = match lang {
+        "quickjs" => "orders.wasm",
+        _ => "orders-starlingmonkey.wasm",
+    };
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../examples/ts-pg")
+        .join(file);
+    match std::fs::read(&path) {
+        Ok(bytes) => Some(bytes),
+        Err(_) if std::env::var_os("WASMKEEP_REQUIRE_LANGS").is_none() => {
+            eprintln!(
+                "ts-pg: {} not built; skipping (see its README)",
+                path.display()
+            );
+            None
+        }
+        Err(e) => panic!("ts-pg: {}: {e}", path.display()),
+    }
+}
+
+/// A node serving the example as class `orders`, its binding `main` at
+/// `url`, the connection allowed to `allow`.
+async fn start(data: &std::path::Path, wasm: &[u8], url: &str, allow: SocketAddr) -> SocketAddr {
+    let runtime = Runtime::new(&RuntimeConfig {
+        max_instances: 32,
+        ..RuntimeConfig::default()
+    })
+    .unwrap();
+    let component = guests::compile(&runtime, wasm);
+    let mut config = ActorConfig::new(data);
+    config.app = "orders".into();
+    config.wall_per_event = Duration::from_secs(30);
+    config.connect = ConnectPolicy::allowing(vec![
+        format!("{}:{}", allow.ip(), allow.port()).parse().unwrap(),
+    ]);
+    config.connection_urls = BTreeMap::from([("main".to_owned(), url.to_owned())]);
+    config.connections = BTreeMap::from([(
+        "main".to_owned(),
+        Connection {
+            kind: "postgres".into(),
+            pool: 4,
+            max_rows: 10_000,
+            max_bytes: 1 << 20,
+            classes: BTreeSet::from(["orders".to_owned()]),
+        },
+    )]);
+    let service = ActorService::new(
+        runtime,
+        config,
+        vec![("orders".into(), component, wasm.to_vec())],
+    )
+    .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    std::mem::forget(stop);
+    tokio::spawn(wasmkeep_server::serve(listener, service, async {
+        let _ = stopped.await;
+    }));
+    addr
+}
+
+/// Sends a request to `/actor/orders/<customer><route>`; the status and the
+/// body.
+async fn send(
+    node: SocketAddr,
+    method: &str,
+    customer: &str,
+    route: &str,
+    key: Option<&str>,
+    body: &str,
+) -> (u16, String) {
+    let mut stream = TcpStream::connect(node).await.unwrap();
+    let key = key.map_or(String::new(), |k| format!("Idempotency-Key: {k}\r\n"));
+    let req = format!(
+        "{method} /actor/orders/{customer}{route} HTTP/1.1\r\nHost: t\r\nConnection: close\r\n{key}Content-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(req.as_bytes()).await.unwrap();
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).await.unwrap();
+    let raw = String::from_utf8_lossy(&raw).into_owned();
+    let (head, body) = raw.split_once("\r\n\r\n").unwrap_or((&raw, ""));
+    let status = head
+        .split(' ')
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let body = if head
+        .to_ascii_lowercase()
+        .contains("transfer-encoding: chunked")
+    {
+        let mut out = String::new();
+        let mut rest = body;
+        while let Some((size, after)) = rest.split_once("\r\n") {
+            let n = usize::from_str_radix(size.trim(), 16).unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            out.push_str(&after[..n.min(after.len())]);
+            rest = after.get(n + 2..).unwrap_or("");
+        }
+        out
+    } else {
+        body.to_owned()
+    };
+    (status, body)
+}
+
+/// A name of this run's own, so runs sharing the database do not meet.
+fn unique(prefix: &str) -> String {
+    format!(
+        "{prefix}{}x{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .subsec_nanos()
+    )
+}
+
+/// The same requests against every language: the answers, joined, for
+/// comparing languages byte for byte.
+async fn scenario(node: SocketAddr, customer: &str, run: &str) -> String {
+    let mut log = String::new();
+    let mut step = |what: &str, (status, body): (u16, String)| {
+        // Keys and the customer differ per language: compare the rest.
+        let body = body.replace(run, "RUN");
+        log.push_str(&format!("{what}: {status} {body}"));
+        (status, body)
+    };
+    let k1 = format!("{run}-1");
+    let k2 = format!("{run}-2");
+    assert_eq!(
+        step(
+            "setup",
+            send(node, "POST", customer, "/setup", None, "").await
+        ),
+        (200, "ready\n".into())
+    );
+    assert_eq!(
+        step(
+            "place",
+            send(node, "POST", customer, "/orders", Some(&k1), "tea").await
+        ),
+        (201, "placed RUN-1\n".into())
+    );
+    // The client resends (it lost the answer): the order is not placed again.
+    assert_eq!(
+        step(
+            "resend",
+            send(node, "POST", customer, "/orders", Some(&k1), "tea").await
+        ),
+        (200, "already placed RUN-1\n".into())
+    );
+    assert_eq!(
+        step(
+            "reuse",
+            send(node, "POST", customer, "/orders", Some(&k1), "cake").await
+        ),
+        (409, "key RUN-1 was used for another order\n".into())
+    );
+    assert_eq!(
+        step(
+            "second",
+            send(node, "POST", customer, "/orders", Some(&k2), "cake").await
+        )
+        .0,
+        201
+    );
+    assert_eq!(
+        step(
+            "no key",
+            send(node, "POST", customer, "/orders", None, "tea").await
+        )
+        .0,
+        400
+    );
+    // Copies of one order racing: one places it, the others see it placed.
+    let k3 = format!("{run}-3");
+    let racing: Vec<_> = (0..4)
+        .map(|_| {
+            let (customer, k3) = (customer.to_owned(), k3.clone());
+            tokio::spawn(
+                async move { send(node, "POST", &customer, "/orders", Some(&k3), "jam").await },
+            )
+        })
+        .collect();
+    let mut statuses = Vec::new();
+    for r in racing {
+        statuses.push(r.await.unwrap().0);
+    }
+    statuses.sort_unstable();
+    assert_eq!(statuses, [200, 200, 200, 201], "racing copies");
+    assert_eq!(
+        step(
+            "list",
+            send(node, "GET", customer, "/orders", None, "").await
+        ),
+        (200, "RUN-1 tea\nRUN-2 cake\nRUN-3 jam\ntotal 3\n".into())
+    );
+    log
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn every_language_places_an_order_once_per_key_with_the_same_answers() {
+    let (url, db) = database_or_skip!();
+    let mut answers: Vec<(&str, String)> = Vec::new();
+    for lang in ["rust", "quickjs", "starlingmonkey"] {
+        let Some(wasm) = component(lang) else {
+            continue;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let node = start(dir.path(), &wasm, &url, db).await;
+        let run = unique(&format!("{lang}-"));
+        answers.push((lang, scenario(node, &format!("c-{run}"), &run).await));
+    }
+    for (lang, log) in &answers[1..] {
+        assert_eq!(
+            log, &answers[0].1,
+            "{lang} answers differ from {}",
+            answers[0].0
+        );
+    }
+}
+
+/// A proxy to the database that, once armed, lets one `COMMIT` through and
+/// then cuts that connection before its answer reaches the node: the
+/// commit lands, and the node sees an unknown outcome.
+struct CutAfterCommit {
+    addr: SocketAddr,
+    armed: Arc<AtomicBool>,
+    cuts: Arc<AtomicUsize>,
+}
+
+async fn cut_after_commit(db: SocketAddr) -> CutAfterCommit {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let armed = Arc::new(AtomicBool::new(false));
+    let cuts = Arc::new(AtomicUsize::new(0));
+    let (armed2, cuts2) = (armed.clone(), cuts.clone());
+    tokio::spawn(async move {
+        loop {
+            let (client, _) = listener.accept().await.unwrap();
+            let server = TcpStream::connect(db).await.unwrap();
+            let (armed, cuts) = (armed2.clone(), cuts2.clone());
+            tokio::spawn(async move {
+                let (mut cr, mut cw) = client.into_split();
+                let (mut sr, mut sw) = server.into_split();
+                let cut = Arc::new(AtomicBool::new(false));
+                let cut2 = cut.clone();
+                let up = tokio::spawn(async move {
+                    let mut buf = vec![0_u8; 64 * 1024];
+                    loop {
+                        let n = match cr.read(&mut buf).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => n,
+                        };
+                        let commit = buf[..n]
+                            .windows(6)
+                            .any(|w| w.eq_ignore_ascii_case(b"COMMIT"));
+                        if sw.write_all(&buf[..n]).await.is_err() {
+                            return;
+                        }
+                        if commit && armed.swap(false, Ordering::SeqCst) {
+                            cut2.store(true, Ordering::SeqCst);
+                            cuts.fetch_add(1, Ordering::SeqCst);
+                            // Leave the server side open a moment: it reads the
+                            // COMMIT and commits; its answer goes nowhere.
+                            tokio::time::sleep(Duration::from_millis(500)).await;
+                            return;
+                        }
+                    }
+                });
+                let mut buf = vec![0_u8; 64 * 1024];
+                loop {
+                    let n = match sr.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => n,
+                    };
+                    if cut.load(Ordering::SeqCst) || cw.write_all(&buf[..n]).await.is_err() {
+                        break;
+                    }
+                }
+                // Dropping the client's half closes the node's connection.
+                drop(cw);
+                let _ = up.await;
+            });
+        }
+    });
+    CutAfterCommit { addr, armed, cuts }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_connection_cut_after_commit_is_retried_with_its_key_and_lands_once() {
+    let (url, db) = database_or_skip!();
+    for lang in ["rust", "quickjs", "starlingmonkey"] {
+        let Some(wasm) = component(lang) else {
+            continue;
+        };
+        let proxy = cut_after_commit(db).await;
+        let dir = tempfile::tempdir().unwrap();
+        let node = start(dir.path(), &wasm, &through(&url, proxy.addr), proxy.addr).await;
+        let run = unique(&format!("cut-{lang}-"));
+        let customer = format!("c-{run}");
+        assert_eq!(
+            send(node, "POST", &customer, "/setup", None, "").await,
+            (200, "ready\n".into())
+        );
+        proxy.armed.store(true, Ordering::SeqCst);
+        let (status, body) = send(node, "POST", &customer, "/orders", Some(&run), "tea").await;
+        assert_eq!(
+            proxy.cuts.load(Ordering::SeqCst),
+            1,
+            "{lang}: the proxy cut a commit"
+        );
+        // The first attempt's commit landed (200: the retry found it), or
+        // was lost with the connection (201: the retry placed it).
+        assert!(
+            (status == 200 && body == format!("already placed {run}\n"))
+                || (status == 201 && body == format!("placed {run}\n")),
+            "{lang}: {status} {body}"
+        );
+        assert_eq!(
+            send(node, "GET", &customer, "/orders", None, "").await,
+            (200, format!("{run} tea\ntotal 1\n")),
+            "{lang}: once"
+        );
+    }
+}
