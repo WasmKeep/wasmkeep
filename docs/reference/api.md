@@ -877,7 +877,7 @@ One statement that returns rows, on a pooled connection.
 
 | Rust | TypeScript | Python | C | Zig |
 | --- | --- | --- | --- | --- |
-| not yet | not yet | not yet | not yet | not yet |
+| `pg::query` | `pg.query` | not yet | not yet | not yet |
 
 ### `exec`
 
@@ -889,7 +889,7 @@ One statement that returns no rows; returns the rows changed.
 
 | Rust | TypeScript | Python | C | Zig |
 | --- | --- | --- | --- | --- |
-| not yet | not yet | not yet | not yet | not yet |
+| `pg::exec` | `pg.exec` | not yet | not yet | not yet |
 
 ### `batch`
 
@@ -902,7 +902,7 @@ between them: all kept, or none. One outcome per statement.
 
 | Rust | TypeScript | Python | C | Zig |
 | --- | --- | --- | --- | --- |
-| not yet | not yet | not yet | not yet | not yet |
+| `pg::batch` | `pg.batch` | not yet | not yet | not yet |
 
 ## Also available
 

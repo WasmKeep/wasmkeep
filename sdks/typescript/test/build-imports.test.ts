@@ -1,6 +1,7 @@
-// What `wasmkeep-ts build` imports (ADR 0030, decision 9): a component
+// What `wasmkeep-ts build` imports (ADR 0030, decision 9; ADR 0032): a component
 // that uses no files imports no `wasmkeep:actor/blobs`, so it links on a
-// node of any release; one that imports `@wasmkeep/sdk/blobs` does. Builds
+// node of any release; one that imports `@wasmkeep/sdk/blobs` does, and the
+// same for a connector (`@wasmkeep/sdk/pg`, `wasmkeep:connect`). Builds
 // real components with both engines (a few seconds each).
 
 import { test } from "node:test";
@@ -37,26 +38,43 @@ function imports(fixture: string, world: string, engine: string): string[] {
 }
 
 const BLOBS = "wasmkeep:actor/blobs@0.2.0";
+const CONNECT = "wasmkeep:connect/";
+const connects = (got: string[]) => got.some((i) => i.startsWith(CONNECT));
 
+// Neither files nor a connector: the narrowest world, on both engines.
 for (const engine of ["quickjs", "starlingmonkey"]) {
   for (const [fixture, world] of [
     ["plain-actor.js", "actor"],
     ["mapped-shard.ts", "actor"],
     ["plain-front.js", "front"],
   ]) {
-    test(`${fixture} on ${engine} imports no blobs`, () => {
+    test(`${fixture} on ${engine} imports no blobs and no connector`, () => {
       const got = imports(fixture, world, engine);
       assert(got.some((i) => i.startsWith("wasi:http/")), got.join(", "));
       assert(!got.includes(BLOBS), got.join(", "));
+      assert(!connects(got), got.join(", "));
     });
   }
 }
 
-for (const [fixture, world] of [
-  ["files-actor.js", "actor"],
-  ["files-front.js", "front"],
-]) {
-  test(`${fixture} imports blobs`, () => {
-    assert(imports(fixture, world, "quickjs").includes(BLOBS));
-  });
+// One of the two, or both (ADR 0032: a connector is imported only by a
+// component that calls one, so the rest still link on a node of any
+// release). The connector fixtures run on both engines: `wasmkeep-ts`
+// picks the world by reading the bundle, and these builds check its pick.
+for (const [fixture, world, files, connect, engines] of [
+  ["files-actor.js", "actor", true, false, ["quickjs"]],
+  ["files-front.js", "front", true, false, ["quickjs"]],
+  ["connect-actor.js", "actor", false, true, ["quickjs", "starlingmonkey"]],
+  ["connect-front.js", "front", false, true, ["quickjs", "starlingmonkey"]],
+  ["connect-files-actor.js", "actor", true, true, ["quickjs"]],
+  ["connect-files-front.js", "front", true, true, ["quickjs"]],
+] as const) {
+  for (const engine of engines) {
+    test(`${fixture} on ${engine} imports ${[files && "blobs", connect && "the connector"].filter(Boolean).join(" and ")}`, () => {
+      const got = imports(fixture, world, engine);
+      assert.equal(got.includes(BLOBS), files, got.join(", "));
+      assert.equal(got.includes("wasmkeep:connect/postgres@0.1.0"), connect, got.join(", "));
+      assert.equal(connects(got), connect, got.join(", "));
+    });
+  }
 }

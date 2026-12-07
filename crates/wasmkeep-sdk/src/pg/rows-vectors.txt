@@ -1,0 +1,12 @@
+# A value read from rows by row index and column name: the first column of
+# that name, or none.
+# columns|rows|row|column|wire
+# columns: name:oid, comma-separated; rows: values separated by ";", rows
+# by "/"; wire: as in param-vectors.txt, "-" for none.
+id:20,name:25|int64 1;text a/int64 2;text b|1|name|text b
+id:20,name:25|int64 1;text a/int64 2;text b|0|id|int64 1
+id:20,name:25|int64 1;null|0|name|null
+id:20|int64 1|0|missing|-
+id:20|int64 1|1|id|-
+a:23,a:23|int32 1;int32 2|0|a|int32 1
+Total:1700,total:1700|numeric 1.50;numeric 2.50|0|total|numeric 2.50

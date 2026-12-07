@@ -82,6 +82,7 @@ pub mod http;
 mod json;
 #[cfg(feature = "actor")]
 pub mod kv;
+pub mod pg;
 pub mod problem;
 #[cfg(feature = "actor")]
 pub mod queue;

@@ -87,6 +87,9 @@ goes from an empty directory to an actor whose state survives a restart.
 - `db`: a database kept by one actor, like a Cloudflare D1 database: the
   class's handler and migrations, and the client the app's other actors
   use ([below](#a-database-kept-by-one-actor)).
+- `pg`: PostgreSQL through a connection binding the app declares, from
+  actors and fronts: `query`, `exec` and `batch` on a pool the node keeps
+  ([below](#postgresql)).
 - `wasi`: the WASI 0.2 bindings (the `wasip2` crate).
 
 The [API reference](https://github.com/WasmKeep/wasmkeep/blob/v0.12.0/docs/reference/api.md)
@@ -210,6 +213,56 @@ transaction are refused, and requests are capped (`db::Limits`). The
 TypeScript SDK has the same handler and client, with the same wire
 format: either talks to the other
 (`examples/db` in the repository).
+
+## PostgreSQL
+
+`pg` reaches an external PostgreSQL through a binding the app declares in
+`[connections]` (the guide is `docs/connect-postgres.md` in the
+repository, the design ADR 0032; new in `0.13.0`). The node holds the URL
+and its password; the code names the binding. Actors and fronts alike:
+
+```rust
+use wasmkeep_sdk::pg::{self, params};
+
+let rows = pg::query("main", "SELECT id, total FROM orders WHERE customer = $1", &params![customer])?;
+let total = rows.get(0, "total").and_then(pg::Value::as_str);     // numeric, as exact text
+let n = pg::exec("main", "DELETE FROM carts WHERE customer = $1", &params![customer])?;
+pg::batch("main", &[                                                // one transaction: all kept, or none
+    pg::exec_stmt("INSERT INTO orders (key, customer) VALUES ($1, $2) ON CONFLICT (key) DO NOTHING",
+                  &params![key, customer]),
+    pg::query_stmt("SELECT customer FROM orders WHERE key = $1", &params![key]),
+])?;
+let rows = pg::query_with("main", "SELECT ...", &[], &pg::Options::timeout_ms(500))?;
+```
+
+- **Parameters** are `pg::Value`s; `pg::params!` converts Rust values and
+  keeps their width (`i32` is `int4`, `i64` is `int8`, `&str` is `text`,
+  `Vec<u8>` is `bytea`, `None` is NULL). A type with no case of its own
+  travels as text and is cast where the statement says (`$1::inet`);
+  `Value::Numeric`, `Uuid`, `Json`, `Date`, `Time`, `Timestamp` and
+  `Timestamptz` name the others.
+- **Rows** are columns (name and type OID) and values; `rows.get(row,
+  "name")` finds the first column of that name, and `as_i64`, `as_f64`,
+  `as_bool`, `as_str` and `as_bytes` read a value (`timestamptz` as
+  microseconds since the epoch).
+- **Errors** (`pg::Error`) say what may have happened:
+
+  | Error | Kept? | Retry |
+  | --- | --- | --- |
+  | `Sql` (a SQLSTATE: `23505` for a unique violation) | nothing | after fixing the cause |
+  | `NotAllowed` (no such binding, class not listed, no URL, a statement that controls the transaction) | nothing was sent | no |
+  | `Unavailable` (`pool busy`, `node busy`, `not held`, the connect failed) | nothing was sent: `is_safe_to_retry()` | yes |
+  | `Timeout`, `UnknownOutcome` | may have been: `is_unknown_outcome()` | only a keyed write |
+  | `TooLarge` | `batch`: nothing; `query`, `exec`: may have been (`is_unknown_outcome()`) | only a keyed write |
+
+**The host never sends a statement twice**, and an event can run again
+(a client's retry, an alarm, a failover), so a write must be safe to run
+twice: key it with a unique column and `ON CONFLICT DO NOTHING`, with a
+key from the caller's request (never a counter in the actor's database),
+and make every statement of a batch keyed. `examples/pg` shows one; the
+TypeScript SDK has the same functions in `@wasmkeep/sdk/pg`, and both pass
+the same vectors (`src/pg/*-vectors.txt`). A component imports
+`wasmkeep:connect` only if it calls these functions.
 
 ## Writing a front
 
