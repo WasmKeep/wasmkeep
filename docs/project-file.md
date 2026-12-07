@@ -246,8 +246,10 @@ The `[dev] connections` file holds passwords and is never deployed: keep
 it out of version control, as `.env.local`. A deploy is refused when it is
 a `config` file (by any path or link), or inside the `[assets]` directory;
 the asset scan also refuses any file that is the same file under another
-name (a hard link), at any depth. Two limits of these checks, both about a
-developer's own file on their own machine:
+name (a hard link), at any depth. That check reads files' identities,
+which needs Unix: elsewhere, a deploy of a project whose `[dev]
+connections` file exists is refused. Two limits of these checks, both
+about a developer's own file on their own machine:
 
 - The file is identified when a deploy or a `wasmkeep dev` scan starts.
   Do not replace it (a new file under the same name) while a deploy runs

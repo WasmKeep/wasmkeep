@@ -204,11 +204,22 @@ fn identities(paths: &[&Path]) -> anyhow::Result<Vec<(u64, u64)>> {
     }
     #[cfg(not(unix))]
     {
-        anyhow::ensure!(
-            paths.iter().all(|p| !p.exists()),
-            "keeping the [dev] connections file out of the assets needs Unix: move it out of \
-             the project, or deploy from Unix"
-        );
+        // Only a file that is not there is safe to ignore: one that exists,
+        // or that cannot be read, refuses the scan.
+        for p in paths {
+            match std::fs::metadata(p) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Ok(_) => anyhow::bail!(
+                    "{}: keeping the [dev] connections file out of the assets needs Unix: \
+                     deploy from Unix, or remove [dev] connections from the project file",
+                    p.display()
+                ),
+                Err(e) => anyhow::bail!(
+                    "{}: cannot read it to keep it out of the assets: {e}",
+                    p.display()
+                ),
+            }
+        }
         Ok(Vec::new())
     }
 }
