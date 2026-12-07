@@ -366,7 +366,6 @@ rm -rf "$run"; mkdir -p "$run"; chmod 700 "$run"
 moto_pid=; clients_pid=; small_pid=; probe_pid=; bg_pid=; sink_pid=; held_writer=
 cleanup() {
   local n
-  for p in $held_writer; do pkill -P "$p" 2>/dev/null || true; done
   for p in $probe_pid $bg_pid $clients_pid $small_pid $sink_pid $held_writer; do kill "$p" 2>/dev/null || true; done
   for n in "${NODES[@]}" d; do
     [ -z "${pid[$n]:-}" ] || kill -9 "${pid[$n]}" 2>/dev/null || true
@@ -923,7 +922,8 @@ bg_pub_start() { # bg_pub_start ID
   bg_pid=$!
 }
 bg_pub_stop() {
-  kill "$bg_pid" 2>/dev/null; wait "$bg_pid" 2>/dev/null; bg_pid=
+  # Neither may end the script: the publisher was killed (143), or is gone.
+  kill "$bg_pid" 2>/dev/null || true; wait "$bg_pid" 2>/dev/null || true; bg_pid=
   local out=$run/bg-$step.txt acked max
   acked=$(awk '$1 == 200 && $2 ~ /^[0-9]+$/' "$out" | wc -l)
   max=$(awk '$1 == 200 && $2 ~ /^[0-9]+$/ { if ($2 > m) m = $2 } END { print m + 0 }' "$out")
@@ -946,17 +946,24 @@ held_writes_start() { # held_writes_start ID
   local n via="" prefix=$held_prefix k
   for n in "${NODES[@]}"; do [ "$n" = "$1" ] || { via=$n; break; }; done
   for k in 1 2 3 4 5 6; do
-    ( while :; do
-        curl -s -m 3 -o /dev/null -X POST "http://127.0.0.1:${port[$via]}/actor/t/$prefix-$k/durable" || true
-        sleep 1
+    # Its request or its sleep runs as a child it waits for, so a SIGTERM
+    # is handled at once: the loop ends that child and reaps it before it
+    # exits, and nothing of it outlives the stop.
+    ( child=
+      trap '[ -z "$child" ] || { kill "$child" 2>/dev/null || true; wait "$child" 2>/dev/null || true; }; exit 0' TERM
+      while :; do
+        curl -s -m 3 -o /dev/null -X POST "http://127.0.0.1:${port[$via]}/actor/t/$prefix-$k/durable" &
+        child=$!; wait "$child" || true
+        sleep 1 &
+        child=$!; wait "$child" || true
       done ) &
     held_writers+=($!); held_writer="${held_writers[*]}"
   done
 }
-# Each loop and the request or sleep it is in.
+# Each loop, which ends and reaps the request or sleep it is in.
 held_writes_stop() {
   local p
-  for p in "${held_writers[@]}"; do pkill -P "$p" 2>/dev/null || true; kill "$p" 2>/dev/null || true; done
+  for p in "${held_writers[@]}"; do kill "$p" 2>/dev/null || true; done
   for p in "${held_writers[@]}"; do wait "$p" 2>/dev/null || true; done
   held_writers=(); held_writer=
 }
@@ -2456,8 +2463,8 @@ if [ $gated = 1 ]; then
   fi
   if [ -z "$(s3obj nodes/d)" ]; then pass "node d wrote no lease"
   else fail "node d wrote a lease beside x ($skew_version): $(s3obj nodes/d | head -3 | tr '\n' ' ')"; fi
-  if kill -0 "${pid[d]}" 2>/dev/null; then stop_node d; else wait "${pid[d]}" 2>/dev/null; pid[d]=; fi
-  kill "$bg_pid" 2>/dev/null; wait "$bg_pid" 2>/dev/null; bg_pid=
+  if kill -0 "${pid[d]}" 2>/dev/null; then stop_node d; else wait "${pid[d]}" 2>/dev/null || true; pid[d]=; fi
+  kill "$bg_pid" 2>/dev/null || true; wait "$bg_pid" 2>/dev/null || true; bg_pid=
   del_obj nodes/x
   del_obj nodes/d
 
