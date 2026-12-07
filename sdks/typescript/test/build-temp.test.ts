@@ -4,8 +4,8 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { spawn, spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -53,4 +53,79 @@ test("a failed build removes its bundle too", () => {
   assert.equal(r.sentinel, "another build");
   assert.deepEqual(r.outDir, [".wasmkeep-actor.js"]);
   assert.deepEqual(r.temp, []);
+});
+
+/** The process ids of `pid`'s children, where /proc lists them (Linux). */
+function children(pid: number): number[] | undefined {
+  try {
+    return readFileSync(`/proc/${pid}/task/${pid}/children`, "utf8").split(" ").filter(Boolean).map(Number);
+  } catch {
+    return undefined;
+  }
+}
+
+/** `pid`'s jco child (not esbuild's service process), if it has one. */
+function jcoOf(pid: number): number | undefined {
+  return (children(pid) ?? []).find((c) => {
+    try {
+      return readFileSync(`/proc/${c}/cmdline`, "utf8").includes("jco.js");
+    } catch {
+      return false;
+    }
+  });
+}
+
+async function until(what: string, ms: number, check: () => boolean): Promise<void> {
+  const deadline = Date.now() + ms;
+  while (!check()) {
+    if (Date.now() > deadline) throw new Error(`timed out waiting for ${what}`);
+    await new Promise((r) => setTimeout(r, 50));
+  }
+}
+
+test("a build signalled while componentizing stops jco, then removes its bundle", async () => {
+  const root = mkdtempSync(join(tmpdir(), "wasmkeep-build-temp-"));
+  try {
+    const outDir = join(root, "out");
+    const temp = join(root, "tmp");
+    mkdirSync(outDir);
+    mkdirSync(temp);
+    const parent = spawn(
+      process.execPath,
+      [join(sdk, "bin", "wasmkeep-ts.mjs"), "build", join(fixtures, "stalls-actor.js"), "-o", join(outDir, "out.wasm")],
+      { stdio: ["ignore", "ignore", "ignore"], env: { ...process.env, TMPDIR: temp } },
+    );
+    const exited = new Promise<{ code: number | null; signal: string | null }>((done) =>
+      parent.on("exit", (code, signal) => done({ code, signal })),
+    );
+    try {
+      const pid = parent.pid!;
+      // The bundle is written, and (where /proc says) jco is running; then
+      // give it time to load and reach the actor's never-ending module code.
+      await until("the bundle", 60_000, () =>
+        readdirSync(temp).some((d) => existsSync(join(temp, d, ".wasmkeep-actor.js"))),
+      );
+      let jco: number | undefined;
+      if (children(pid) !== undefined) {
+        await until("jco", 60_000, () => jcoOf(pid) !== undefined);
+        jco = jcoOf(pid);
+      }
+      await new Promise((r) => setTimeout(r, 2000));
+      parent.kill("SIGTERM");
+      const result = await Promise.race([
+        exited,
+        new Promise<"timeout">((r) => setTimeout(() => r("timeout"), 15_000)),
+      ]);
+      assert(result !== "timeout", "the build did not exit after SIGTERM");
+      assert.deepEqual(result, { code: 143, signal: null });
+      assert.deepEqual(readdirSync(temp), []);
+      assert.deepEqual(readdirSync(outDir), []);
+      if (jco !== undefined) assert.equal(existsSync(`/proc/${jco}`), false, "jco still runs");
+    } finally {
+      parent.kill("SIGKILL");
+      for (const c of children(parent.pid!) ?? []) process.kill(c, "SIGKILL");
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });

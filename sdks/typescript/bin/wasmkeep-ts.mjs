@@ -15,7 +15,7 @@
 // pre-initialized with your code.
 
 import { build } from "esbuild";
-import { execFileSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import { createRequire } from "node:module";
 import { rmSync } from "node:fs";
 import { mkdtemp, readFile, writeFile } from "node:fs/promises";
@@ -115,33 +115,56 @@ const witWorld = usesFiles ? world : `${world}-without-files`;
 // every way out, `process.exit` included (which skips `finally`).
 const work = await mkdtemp(join(tmpdir(), "wasmkeep-ts-"));
 process.on("exit", () => rmSync(work, { recursive: true, force: true }));
-// An interrupted build: exit as the signal would, through the cleanup.
-for (const sig of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(sig, () => process.exit(128 + constants.signals[sig]));
+// An interrupted build exits as the signal would, through the cleanup. While
+// jco runs, the signal goes to it first, and the build exits once jco has:
+// jco never reads the bundle after it is removed, nor writes the output
+// after the build is gone. A second signal, or jco still running after a
+// grace period, kills it outright.
+let jcoChild;
+let interrupted;
+const killGraceMs = 5000;
+for (const sig of ["SIGINT", "SIGTERM", "SIGHUP"]) {
+  process.on(sig, () => {
+    const code = 128 + constants.signals[sig];
+    if (jcoChild === undefined || jcoChild.exitCode !== null || jcoChild.signalCode !== null) process.exit(code);
+    if (interrupted !== undefined) {
+      jcoChild.kill("SIGKILL");
+      return;
+    }
+    interrupted = code;
+    jcoChild.kill(sig);
+    setTimeout(() => jcoChild.kill("SIGKILL"), killGraceMs).unref();
+  });
+}
 const sourcePath = join(work, ".wasmkeep-actor.js");
 await writeFile(sourcePath, source);
-try {
-  // The CLI script next to the package's main module (dist/api.js).
-  const jco = join(dirname(require.resolve("@bytecodealliance/jco")), "jco.js");
-  execFileSync(
-    process.execPath,
-    [
-      jco,
-      "componentize",
-      sourcePath,
-      "--wit",
-      join(sdkRoot, "wit"),
-      "--world-name",
-      witWorld,
-      ...(engine === "quickjs" ? ["--backend", "quickjs", "--backend-qjs-disable-async"] : []),
-      "-o",
-      out,
-    ],
-    { stdio: ["ignore", "ignore", "pipe"] },
-  );
-} catch (e) {
+// The CLI script next to the package's main module (dist/api.js).
+const jco = join(dirname(require.resolve("@bytecodealliance/jco")), "jco.js");
+const jcoArgs = [
+  jco,
+  "componentize",
+  sourcePath,
+  "--wit",
+  join(sdkRoot, "wit"),
+  "--world-name",
+  witWorld,
+  ...(engine === "quickjs" ? ["--backend", "quickjs", "--backend-qjs-disable-async"] : []),
+  "-o",
+  out,
+];
+const result = await new Promise((done) => {
+  // Asynchronous, so the signal handlers above run while jco does.
+  jcoChild = spawn(process.execPath, jcoArgs, { stdio: ["ignore", "ignore", "pipe"] });
+  const stderr = [];
+  jcoChild.stderr.on("data", (chunk) => stderr.push(chunk));
+  jcoChild.on("error", (error) => done({ ok: false, stderr: `${error.message}\n` }));
+  jcoChild.on("close", (code) => done({ ok: code === 0, stderr: Buffer.concat(stderr).toString() }));
+});
+if (interrupted !== undefined) process.exit(interrupted);
+if (!result.ok) {
   // jco's own error (pre-initialization ran the actor's module code), then
   // which engine has the global it names, if that is why.
-  const output = String(e.stderr ?? "");
+  const output = result.stderr;
   process.stderr.write(output);
   // A front that imports the actor world (`@wasmkeep/sdk` rather than
   // `@wasmkeep/sdk/front`, or storage, alarms or WebSockets directly).
