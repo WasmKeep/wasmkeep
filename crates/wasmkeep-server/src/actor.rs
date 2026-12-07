@@ -237,6 +237,10 @@ pub struct ActorConfig {
     /// [`crate::apps::AppRef::prepare_local`] returns it). By default the
     /// epoch of an app with neither marker.
     pub blob_epoch: String,
+    /// What this node's witness store is told of the app
+    /// ([`crate::apps::AppRef::prepare_local_and_witness`]). `None`: the
+    /// store keeps what it holds.
+    pub witness_epoch: Option<crate::apps::WitnessEpoch>,
     /// How this app runtime makes links (ADR 0030, section 4): the
     /// process's start proof decides whether downloads are presigned, and
     /// the node file or the flags give node links' base.
@@ -308,6 +312,7 @@ impl std::fmt::Debug for ActorConfig {
             assets_cache,
             cluster,
             blob_epoch,
+            witness_epoch,
             blob_links,
             max_blob_bytes,
             max_app_blob_bytes,
@@ -361,6 +366,7 @@ impl std::fmt::Debug for ActorConfig {
             .field("assets_cache", assets_cache)
             .field("cluster", cluster)
             .field("blob_epoch", blob_epoch)
+            .field("witness_epoch", witness_epoch)
             .field("blob_links", blob_links)
             .field("max_blob_bytes", max_blob_bytes)
             .field("max_app_blob_bytes", max_app_blob_bytes)
@@ -412,6 +418,7 @@ impl ActorConfig {
             local_assets: None,
             assets_cache: crate::assets::default_cache(),
             blob_epoch: crate::blobs::epoch(None, None),
+            witness_epoch: None,
             blob_links: crate::blobs::links::LinkSettings::default(),
             max_blob_bytes: crate::blobs::DEFAULT_MAX_FILE,
             max_app_blob_bytes: None,
@@ -1095,16 +1102,10 @@ impl ActorService {
         self.begin_shutdown();
         self.stop_actors(crate::http::SHUTDOWN_GRACE, false, 1001, "app deleted")
             .await;
-        // What this node's witness store holds of the app goes with it: a
-        // new app of the same name starts its generations over.
-        if let Some(witness) = self.inner.witness.clone() {
-            let forgotten = tokio::task::spawn_blocking(move || witness.forget_app()).await;
-            if !matches!(forgotten, Ok(Ok(_))) {
-                tracing::warn!(
-                    "removing the deleted app's tenures from this node's witness store failed; the node's next start for an app of this name removes them"
-                );
-            }
-        }
+        // What this node's witness store holds of the app stays: this stop
+        // is also the fence of a restore, which may be called off with
+        // acknowledged writes still held there. A deleted app's tenures go
+        // when its name is used again (`Witness::open_at`).
         // No new database is opened past the closed mailboxes.
         let dir = self.inner.local_app_dir.clone();
         let removed = tokio::task::spawn_blocking(move || {

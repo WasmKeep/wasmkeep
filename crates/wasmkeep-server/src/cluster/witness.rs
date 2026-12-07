@@ -120,7 +120,9 @@ impl NodeStore {
                 Ok(Some((actor, generation))) => {
                     tracing::debug!(actor = %crate::logging::text(&actor), generation, "a finished tenure was removed from the witness store");
                 }
-                Ok(None) => return,
+                // A poisoned store retires nothing more, and says so at
+                // every try: not a removal that failed.
+                Ok(None) | Err(Error::Poisoned) => return,
                 Err(error) => {
                     if !self.retire_failed.swap(true, Ordering::Relaxed) {
                         tracing::warn!(
@@ -179,18 +181,23 @@ impl Witness {
     }
 
     /// Opens the store for `app` at `epoch`, the app's identity since it
-    /// was last created or restored (`ActorConfig::blob_epoch`). The epoch
-    /// the store last served the app at is kept beside it; under another,
-    /// the app was deleted and created again, or restored, since the store
-    /// held its tenures: they are of an app that is gone, and are removed
-    /// before any call is answered. The new app's generations start over,
-    /// and an old tenure of a higher generation would refuse its appends
-    /// and answer its seals "behind". With no epoch on record (a store
-    /// written before this was kept), the tenures are kept.
+    /// was last created ([`crate::apps::WitnessEpoch`]). The epoch the
+    /// store last served the app at is kept beside it; under another, the
+    /// app was deleted and created again since the store held its tenures:
+    /// they are of an app that is gone, and are removed before any call is
+    /// answered. The new app's generations start over, and an old tenure
+    /// of a higher generation would refuse its appends and answer its
+    /// seals "behind". A restore does not change this epoch, started or
+    /// called off: generations do not go down across one.
+    ///
+    /// With no epoch on record (a store written before one was kept), the
+    /// tenures are kept, unless the app was created again since this node
+    /// last prepared its local files: it has not served the app since, so
+    /// they are the earlier app's.
     pub(crate) fn open_at(
         data: &Path,
         app: &str,
-        epoch: Option<&str>,
+        epoch: Option<&crate::apps::WitnessEpoch>,
     ) -> Result<Self, crate::Error> {
         let witness = Self::open_inner(data, app).and_then(|w| {
             if let Some(epoch) = epoch {
@@ -272,33 +279,49 @@ impl Witness {
         self.node.id
     }
 
-    /// See [`Self::open_at`].
-    fn settle_epoch(&self, data: &Path, epoch: &str) -> Result<(), Error> {
-        let dir = fs::canonicalize(data)
-            .map_err(|_| Error::Disk)?
-            .join(EPOCHS);
+    /// See [`Self::open_at`]. One app at a time in the process (a node
+    /// file starts its apps together), each with a temporary file of its
+    /// own.
+    fn settle_epoch(&self, data: &Path, epoch: &crate::apps::WitnessEpoch) -> Result<(), Error> {
+        let _one = STORES.lock().unwrap_or_else(|p| p.into_inner());
+        let data = fs::canonicalize(data).map_err(|_| Error::Disk)?;
+        let dir = data.join(EPOCHS);
         let file = dir.join(format!("{}.epoch", self.app));
         let known = match fs::read_to_string(&file) {
             Ok(known) => Some(known),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(_) => return Err(Error::Disk),
         };
-        if known.as_deref() == Some(epoch) {
+        if known.as_deref() == Some(epoch.epoch.as_str()) {
             return Ok(());
         }
-        if known.is_some() {
+        if known.is_some() || epoch.recreated_since {
             let (tenures, bytes) = self.forget_app()?;
-            tracing::warn!(app = %crate::logging::named(&self.app), tenures, bytes, "the app was created again or restored since this node's witness store last served it: what the store held of the earlier app was removed");
+            if tenures > 0 {
+                tracing::warn!(app = %crate::logging::named(&self.app), tenures, bytes, "the app was created again since this node's witness store last served it: what the store held of the earlier app was removed");
+            }
         }
         // The tenures first, the epoch after: cut between the two, the
-        // next start removes them again.
+        // next start under a recorded epoch removes them again.
         let parent = file.parent().ok_or(Error::Disk)?;
         fs::create_dir_all(parent).map_err(|_| Error::Disk)?;
-        let temp = parent.join(".pending");
+        let name = file
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or(Error::Disk)?;
+        let temp = parent.join(format!(".{name}.pending"));
+        let sync = |dir: &Path| File::open(dir).and_then(|d| d.sync_all());
         let written = File::create(&temp)
-            .and_then(|mut f| f.write_all(epoch.as_bytes()).and_then(|()| f.sync_all()))
+            .and_then(|mut f| {
+                f.write_all(epoch.epoch.as_bytes())
+                    .and_then(|()| f.sync_all())
+            })
             .and_then(|()| fs::rename(&temp, &file))
-            .and_then(|()| File::open(parent)?.sync_all());
+            // The file's directory, and the ones this may have created,
+            // into the data directory.
+            .and_then(|()| sync(parent))
+            .and_then(|()| sync(&dir))
+            .and_then(|()| sync(&data));
         written.map_err(|_| Error::Disk)
     }
 
@@ -325,6 +348,8 @@ impl Witness {
                 None => break,
             }
         }
+        // Nothing of the app is left, whatever a call counted meanwhile.
+        self.node.shares().used.insert(self.app.clone(), 0);
         self.node.changed.notify_waiters();
         Ok((tenures, before))
     }
@@ -943,8 +968,16 @@ impl RealDisk {
                 dirs.push(parent.to_path_buf());
             }
         }
-        for dir in dirs {
-            self.sync_dir(&dir)?;
+        for (n, dir) in dirs.iter().enumerate() {
+            if let Err(e) = self.sync_dir(dir) {
+                // Still owed: a failure the store survives (a finished
+                // tenure's removal) must not lose the link of a directory
+                // a later file is installed under. Each is a child of the
+                // directory it is synced into.
+                let owed = dirs[n.max(1)..].iter().map(|d| d.join(".owed"));
+                self.unsynced.extend(owed);
+                return Err(e);
+            }
         }
         Ok(())
     }
@@ -1732,8 +1765,8 @@ mod tests {
     #[test]
     fn an_app_created_again_never_meets_its_old_tenures() {
         let dir = tempfile::tempdir().unwrap();
-        let w = Witness::open_at(dir.path(), "t/shop", Some("first")).unwrap();
-        let other = Witness::open_at(dir.path(), "t/shop2", Some("first")).unwrap();
+        let w = Witness::open_at(dir.path(), "t/shop", Some(&epoch("first"))).unwrap();
+        let other = Witness::open_at(dir.path(), "t/shop2", Some(&epoch("first"))).unwrap();
         let id = w.id();
         for generation in [8, 9] {
             assert_eq!(
@@ -1752,11 +1785,11 @@ mod tests {
         );
         drop(w);
         // The same epoch: the same app, everything kept.
-        let w = Witness::open_at(dir.path(), "t/shop", Some("first")).unwrap();
+        let w = Witness::open_at(dir.path(), "t/shop", Some(&epoch("first"))).unwrap();
         assert!(!w.empty());
         assert_eq!(w.node.state().store.tenures(), 3);
         drop(w);
-        let w = Witness::open_at(dir.path(), "t/shop", Some("second")).unwrap();
+        let w = Witness::open_at(dir.path(), "t/shop", Some(&epoch("second"))).unwrap();
         assert!(w.empty());
         assert_eq!(w.node.state().store.tenures(), 1, "the other app's");
         assert!(!other.empty());
@@ -1781,12 +1814,111 @@ mod tests {
         assert!(matches!(sealed, Ok(Message::Tail { entries, .. }) if entries.len() == 1));
         drop(w);
         // Kept across a restart at the new epoch.
-        let w = Witness::open_at(dir.path(), "t/shop", Some("second")).unwrap();
+        let w = Witness::open_at(dir.path(), "t/shop", Some(&epoch("second"))).unwrap();
         assert!(!w.empty());
         // A deleted app's tenures go when its node stops serving it.
         assert_eq!(w.forget_app().unwrap(), (1, 32));
         assert!(w.empty());
         assert_eq!(w.node.state().store.tenures(), 1);
+    }
+
+    fn epoch(epoch: &str) -> crate::apps::WitnessEpoch {
+        crate::apps::WitnessEpoch {
+            epoch: epoch.into(),
+            recreated_since: false,
+        }
+    }
+
+    /// A store with no epoch on record, on a node that has not served the
+    /// app since it was created again (its local marker differed from the
+    /// bucket's): what the store holds under the app's name is the earlier
+    /// app's, and goes. Another app's stays.
+    #[test]
+    fn a_store_with_no_epoch_forgets_an_app_created_again_since_the_node_served_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let w = Witness::open(dir.path(), "t/shop").unwrap();
+        let other = Witness::open(dir.path(), "t/shop2").unwrap();
+        let id = w.id();
+        w.apply(segment(id, "counter/a", 9, 9), None).unwrap();
+        other.apply(segment(id, "counter/a", 9, 9), None).unwrap();
+        drop(w);
+        let again = crate::apps::WitnessEpoch {
+            epoch: "second".into(),
+            recreated_since: true,
+        };
+        let w = Witness::open_at(dir.path(), "t/shop", Some(&again)).unwrap();
+        assert!(w.empty());
+        assert!(!other.empty());
+        assert_eq!(
+            w.apply(segment(id, "counter/a", 1, 1), None),
+            Ok(Message::Held { store: id })
+        );
+        drop(w);
+        // The epoch is on record now: the same answer again changes nothing.
+        let w = Witness::open_at(dir.path(), "t/shop", Some(&again)).unwrap();
+        assert!(!w.empty());
+    }
+
+    /// Two apps of one tenant started together (a node file starts its
+    /// apps at once) each record their own epoch. With one temporary file
+    /// for the tenant, one app's record could hold the other's epoch, and
+    /// its next start then removed everything the store held of it.
+    #[test]
+    fn two_apps_of_one_tenant_starting_together_keep_their_own_epochs() {
+        for round in 0..40 {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().to_path_buf();
+            let start = Arc::new(std::sync::Barrier::new(2));
+            let threads: Vec<_> = ["a", "b"]
+                .into_iter()
+                .map(|app| {
+                    let (path, start) = (path.clone(), Arc::clone(&start));
+                    std::thread::spawn(move || {
+                        start.wait();
+                        let name = format!("t/{app}");
+                        let w = Witness::open_at(&path, &name, Some(&epoch(app))).unwrap();
+                        let id = w.id();
+                        w.apply(segment(id, "counter/a", 1, 1), None).unwrap();
+                    })
+                })
+                .collect();
+            for t in threads {
+                t.join().unwrap();
+            }
+            for app in ["a", "b"] {
+                let record = path.join(format!("witness-apps/t/{app}.epoch"));
+                assert_eq!(fs::read_to_string(record).unwrap(), app, "round {round}");
+                let w = Witness::open_at(&path, &format!("t/{app}"), Some(&epoch(app))).unwrap();
+                assert!(!w.empty(), "round {round}: {app} lost what its store held");
+            }
+        }
+    }
+
+    /// A poisoned store ends the background removal of finished tenures
+    /// instead of being asked again every few milliseconds for good.
+    #[test]
+    fn retiring_stops_on_a_poisoned_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let w = Witness::open(dir.path(), "t/shop").unwrap();
+        let id = w.id();
+        // A directory where a base goes: the installation fails, and the
+        // store is poisoned.
+        let blocker = dir
+            .path()
+            .join("witness/tenures/t/shop/counter/a@0000000000000001/base");
+        fs::create_dir_all(blocker.join("in-the-way")).unwrap();
+        assert_eq!(
+            w.apply(append(id, 1), None),
+            Ok(Message::Failed { store: id })
+        );
+        assert_eq!(w.node.state().store.retire(), Err(Error::Poisoned));
+        let node = Arc::clone(&w.node);
+        let done = std::thread::spawn(move || node.retire(Duration::from_millis(1)));
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !done.is_finished() {
+            assert!(std::time::Instant::now() < deadline, "the loop never ended");
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     /// A store that kept no epoch (written before one was kept) keeps its
@@ -1799,10 +1931,10 @@ mod tests {
         let id = w.id();
         w.apply(append(id, 1), None).unwrap();
         drop(w);
-        let w = Witness::open_at(dir.path(), "t/shop", Some("first")).unwrap();
+        let w = Witness::open_at(dir.path(), "t/shop", Some(&epoch("first"))).unwrap();
         assert!(!w.empty());
         drop(w);
-        let w = Witness::open_at(dir.path(), "t/shop", Some("first")).unwrap();
+        let w = Witness::open_at(dir.path(), "t/shop", Some(&epoch("first"))).unwrap();
         assert!(!w.empty());
     }
 

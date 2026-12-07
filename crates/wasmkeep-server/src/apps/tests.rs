@@ -942,6 +942,37 @@ async fn an_unreadable_local_marker_is_an_error_not_a_mismatch() {
     );
 }
 
+/// What a witness store is told of the app follows the `recreated` marker
+/// alone. A restore writes `restored` when it is prepared, and may be
+/// called off: it changes the epoch of the app's files, not the one a
+/// store is told, so the store keeps what it holds. A node whose local
+/// `recreated` marker differs from the bucket's has not served the app
+/// since it was created again, and says so, once.
+#[tokio::test]
+async fn a_restore_prepared_or_called_off_does_not_change_the_witness_epoch() {
+    let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let app = AppRef::new(Arc::clone(&store), "", "default", "shop");
+    let data = tempfile::tempdir().unwrap();
+    let local = data.path().join("app");
+    let (files, witness) = app.prepare_local_and_witness(&local).await.unwrap();
+    assert!(!witness.recreated_since);
+    // A restore is prepared: the files' epoch changes, the witness's not.
+    app.put_once("restored", b"r1".to_vec()).await.unwrap();
+    let (restored_files, restored) = app.prepare_local_and_witness(&local).await.unwrap();
+    assert_ne!(restored_files, files);
+    assert_eq!(restored.epoch, witness.epoch);
+    assert!(!restored.recreated_since);
+    // The app created again: both change, and the node says it has not
+    // served the app since, at its first start only.
+    app.put_once(RECREATED, b"one".to_vec()).await.unwrap();
+    let (_, again) = app.prepare_local_and_witness(&local).await.unwrap();
+    assert_ne!(again.epoch, witness.epoch);
+    assert!(again.recreated_since);
+    let (_, served) = app.prepare_local_and_witness(&local).await.unwrap();
+    assert_eq!(served.epoch, again.epoch);
+    assert!(!served.recreated_since);
+}
+
 /// At start, too, a local marker this node cannot read is an error,
 /// never a reason to remove the app's local files: only a missing
 /// marker, or one with other bytes, is.

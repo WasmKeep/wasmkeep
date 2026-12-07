@@ -18,9 +18,9 @@ The text under a version's heading is its GitHub release text
   now removed, with its directory, once a later tenure of the same actor
   is on the store; an actor's newest tenure there is kept. A store
   written by 0.12 is cleaned at the node's first start. A tenure that is
-  over takes no late append. What a store holds of an app is removed when
-  the app is deleted, and at a node's first start after the app was
-  created again or restored (its generations start over).
+  over takes no late append. What a store holds of an app is removed at
+  a node's first start after the app was deleted and created again (its
+  generations start over); a restore removes nothing.
 - **A witness is told the landings it was owed.** A segment the witness
   held but answered for too late (the level then ends for that tenure),
   or a landing whose message was lost, stayed on the witness for good and

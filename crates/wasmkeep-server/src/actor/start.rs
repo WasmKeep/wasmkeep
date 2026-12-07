@@ -91,7 +91,7 @@ impl ActorService {
                 let witness = Arc::new(crate::cluster::witness::Witness::open_at(
                     &config.storage.data_dir,
                     c.serves(),
-                    Some(&config.blob_epoch),
+                    config.witness_epoch.as_ref(),
                 )?);
                 c.witness_started(&witness);
                 Ok::<_, Error>(witness)
