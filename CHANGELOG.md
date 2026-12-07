@@ -36,6 +36,8 @@ In development; nothing is released from this section yet.
   record it cannot decode, instead of reporting the actor as not placed;
   and it reads a placed actor's time from the record's own read, instead
   of listing its whole class folder.
+- **`wasmkeep dev`** takes the watchers' first fingerprints before the
+  first build: an edit saved while it runs is rebuilt.
 
 ## 0.12.0 (unreleased)
 
