@@ -128,6 +128,15 @@ still runs 0.11.x, then move one node at a time.
 
 ### Fixed
 
+- **A process serving several apps, or apps by hostname, from a node
+  file refuses connections while it starts.** It bound its ports before
+  its apps' first starts and read nothing until they had all returned
+  (up to about one lease ttl after a crash), so a connection sent to it
+  then waited for its client's timeout instead of being refused and
+  tried on another node. Its ports are now bound at once (a port in use
+  still fails the start immediately) and listen once every app has
+  started, as a single-app `serve` already did.
+
 - A move or a drain's hand-over could close an actor's WebSocket clients
   twice with 1012: it gave up after 5 s while the sockets it had closed
   were still finishing (their close events run one at a time), its

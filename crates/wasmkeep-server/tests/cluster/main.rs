@@ -195,6 +195,16 @@ async fn cluster_listener(config: &mut ActorConfig) -> Option<TcpListener> {
     Some(listener)
 }
 
+/// [`cluster_listener`] as a bound socket not listening yet, for a
+/// supervisor's [`wasmkeep_server::Listeners`].
+fn cluster_socket(config: &mut ActorConfig) -> Option<tokio::net::TcpSocket> {
+    let cluster = config.cluster.as_mut().filter(|_| over_tls())?;
+    let socket = wasmkeep_server::bind_port(([127, 0, 0, 1], 0).into()).unwrap();
+    let advertise = format!("https://{}", socket.local_addr().unwrap());
+    cluster.cluster_tls = Some(ClusterTlsConfig::new(advertise));
+    Some(socket)
+}
+
 /// Serves `service` on `listener`, and on its cluster listener if it has
 /// one, until `stop` resolves.
 fn spawn_serve(

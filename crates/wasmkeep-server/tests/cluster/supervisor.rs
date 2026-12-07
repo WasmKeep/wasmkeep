@@ -20,7 +20,7 @@ async fn supervised(
     Node,
     tokio::task::JoinHandle<Result<Option<String>, wasmkeep_server::Error>>,
 ) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = wasmkeep_server::bind_port(([127, 0, 0, 1], 0).into()).unwrap();
     let addr = listener.local_addr().unwrap();
     let runtime = Runtime::new(&RuntimeConfig {
         max_instances: 16,
@@ -57,8 +57,8 @@ async fn supervised(
         vec![("counter".to_owned(), component, counter_wasm().to_vec())]
     };
     config.cluster = Some(cluster);
-    let cluster_port = cluster_listener(&mut config).await;
-    let cluster_addr = listening_on(&cluster_port);
+    let cluster_port = cluster_socket(&mut config);
+    let cluster_addr = cluster_port.as_ref().map(|s| s.local_addr().unwrap());
     let service = ActorService::new(runtime, config, classes).unwrap();
     if let Some((app, seq)) = follow {
         service.set_deploy_seq(seq);

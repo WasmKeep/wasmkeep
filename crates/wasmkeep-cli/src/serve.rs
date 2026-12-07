@@ -984,8 +984,7 @@ pub(super) fn serve(mut args: ServeArgs) -> anyhow::Result<()> {
     }
 
     rt.block_on(async move {
-        let listener = tokio::net::TcpListener::bind(args.listen)
-            .await
+        let listener = wasmkeep_server::bind_port(args.listen)
             .with_context(|| format!("binding {}", args.listen))?;
         if let Some(http) = &app.front {
             // Not while its required values are not set (it answers 503
@@ -1010,13 +1009,11 @@ pub(super) fn serve(mut args: ServeArgs) -> anyhow::Result<()> {
                 }
             }
         }
-        tracing::info!("listening on http://{}", listener.local_addr()?);
+        // The supervisor listens on the ports, and logs them, as it serves.
         let metrics = match args.metrics_listen {
             Some(addr) => {
-                let metrics = tokio::net::TcpListener::bind(addr)
-                    .await
+                let metrics = wasmkeep_server::bind_port(addr)
                     .with_context(|| format!("binding {addr} for metrics"))?;
-                tracing::info!("metrics on http://{}/metrics", metrics.local_addr()?);
                 if !metrics.local_addr()?.ip().is_loopback() {
                     tracing::warn!("metrics are served on a non-loopback address: keep it private");
                 }
@@ -1031,13 +1028,8 @@ pub(super) fn serve(mut args: ServeArgs) -> anyhow::Result<()> {
         };
         let cluster = match args.cluster_listen {
             Some(addr) => {
-                let cluster_listener = tokio::net::TcpListener::bind(addr)
-                    .await
+                let cluster_listener = wasmkeep_server::bind_port(addr)
                     .with_context(|| format!("binding {addr} for the cluster listener"))?;
-                tracing::info!(
-                    "cluster listener on https://{} (mutual TLS, other nodes only)",
-                    cluster_listener.local_addr()?
-                );
                 Some(cluster_listener)
             }
             None => None,

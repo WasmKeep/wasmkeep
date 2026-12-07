@@ -46,7 +46,7 @@ pub use socket_limits::{
     ByteBudget, DEFAULT_QUEUED_BYTES, QUEUE_FLOOR, SocketBudget, SocketLimits,
 };
 pub use supervisor::{
-    AppSpec, BuildRuntime, Listeners, Runtime, Supervisor, nodes_without_multi_app,
+    AppSpec, BuildRuntime, Listeners, Runtime, Supervisor, bind_port, nodes_without_multi_app,
 };
 
 pub use access::{Access, AccessRules};

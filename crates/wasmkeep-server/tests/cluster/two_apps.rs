@@ -50,6 +50,7 @@ const fn def(
 /// A process serving `defs` through one supervisor, until dropped.
 struct Proc {
     public: SocketAddr,
+    cluster: SocketAddr,
     services: Arc<std::sync::Mutex<HashMap<String, ActorService>>>,
     _stop: oneshot::Sender<()>,
 }
@@ -71,21 +72,26 @@ async fn process_pooled(
     defs: &[Def],
     pool: Option<usize>,
 ) -> Proc {
-    process_inner(store, data, defs, pool, true).await
+    process_inner(store, data, defs, pool, true, None).await
 }
 
+/// A process serving `defs`, its apps' starts (each one's start check)
+/// waiting until `hold` is true if given; waits for every app to start
+/// if `wait`, and for its public port to listen unless held.
 async fn process_inner(
     store: &Arc<dyn ObjectStore>,
     data: &Path,
     defs: &[Def],
     pool: Option<usize>,
     wait: bool,
+    hold: Option<tokio::sync::watch::Receiver<bool>>,
 ) -> Proc {
     let pool = pool.map(wasmkeep_runtime::ResidentPool::new);
-    let public = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let cluster = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let public = wasmkeep_server::bind_port(([127, 0, 0, 1], 0).into()).unwrap();
+    let cluster = wasmkeep_server::bind_port(([127, 0, 0, 1], 0).into()).unwrap();
     let public_addr = public.local_addr().unwrap();
-    let cluster_advertise = format!("https://{}", cluster.local_addr().unwrap());
+    let cluster_addr = cluster.local_addr().unwrap();
+    let cluster_advertise = format!("https://{cluster_addr}");
     let supervisor = Supervisor::named("p");
     let services: Arc<std::sync::Mutex<HashMap<String, ActorService>>> = Arc::default();
     let mut specs = Vec::new();
@@ -97,13 +103,14 @@ async fn process_inner(
             Arc::clone(&services),
             pool.clone(),
         );
+        let hold = hold.clone();
         let advertise = cluster_advertise.clone();
         let (name, hostnames) = (
             format!("{}/{}", d.tenant, d.app),
             d.hosts.iter().map(|h| (*h).to_owned()).collect(),
         );
         let build = move || {
-            let (store, data, process, services, advertise, d, pool) = (
+            let (store, data, process, services, advertise, d, pool, hold) = (
                 Arc::clone(&store),
                 data.clone(),
                 Arc::clone(&process),
@@ -111,8 +118,12 @@ async fn process_inner(
                 advertise.clone(),
                 d.clone(),
                 pool.clone(),
+                hold.clone(),
             );
             Box::pin(async move {
+                if let Some(mut hold) = hold {
+                    let _ = hold.wait_for(|open| *open).await;
+                }
                 let runtime = Runtime::new(&RuntimeConfig {
                     max_instances: 16,
                     ..RuntimeConfig::default()
@@ -235,8 +246,10 @@ async fn process_inner(
             )
             .await;
     });
+    let held = hold.is_some();
     let proc = Proc {
         public: public_addr,
+        cluster: cluster_addr,
         services,
         _stop: stop,
     };
@@ -246,12 +259,55 @@ async fn process_inner(
         })
         .await;
     }
+    if !held {
+        // Its ports listen once every app's first start has returned.
+        eventually("the public port listens", async || {
+            tokio::net::TcpStream::connect(public_addr).await.is_ok()
+        })
+        .await;
+    }
     proc
 }
 
 /// [`process`], not waiting for every app to start.
 async fn process_pooled_quiet(store: &Arc<dyn ObjectStore>, data: &Path, defs: &[Def]) -> Proc {
-    process_inner(store, data, defs, None, false).await
+    process_inner(store, data, defs, None, false, None).await
+}
+
+/// A process started from a node file refuses connections on its public
+/// and cluster ports while its apps' first starts run (a client or a
+/// balancer tries another node at once), as a stopped one does, and
+/// takes them once they have returned.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_starting_process_refuses_connections_until_its_apps_have_started() {
+    if !over_tls() {
+        return;
+    }
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let d = tempfile::tempdir().unwrap();
+    let (open, held) = tokio::sync::watch::channel(false);
+    let p = process_inner(&store, d.path(), &SHOP_BLOG, None, false, Some(held)).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    for addr in [p.public, p.cluster] {
+        let refused =
+            tokio::time::timeout(Duration::from_secs(2), tokio::net::TcpStream::connect(addr))
+                .await
+                .unwrap_or_else(|_| panic!("{addr}: held, not refused"))
+                .expect_err("a connection taken while the apps start");
+        assert_eq!(
+            refused.kind(),
+            std::io::ErrorKind::ConnectionRefused,
+            "{addr}"
+        );
+    }
+    open.send(true).unwrap();
+    eventually("both ports listen", async || {
+        tokio::net::TcpStream::connect(p.public).await.is_ok()
+            && tokio::net::TcpStream::connect(p.cluster).await.is_ok()
+    })
+    .await;
+    let r = to_reachable(p.public, "shop.test", "POST", "/actor/counter/alice").await;
+    assert_eq!((r.status, r.body.trim()), (200, "1"), "{}", r.body);
 }
 
 /// `method path` to `addr` with `Host: host` (none if empty) and `extra`
