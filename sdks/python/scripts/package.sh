@@ -7,8 +7,10 @@
 # copy in OUT with the installed package's own command,
 # `python -m wasmkeep build`, so the SDK, the WIT and componentize-py are
 # the environment's only.
-# Needs `build` and `twine` for ${PYTHON:-python3} (pip install build twine)
-# and network access: pip fetches the build backend and componentize-py.
+# Needs `build`, `twine` and the build backend for ${PYTHON:-python3}:
+#   pip install --require-hashes -r scripts/requirements/packaging.txt
+# The build does not isolate itself, so it uses that hash-locked backend and
+# fetches nothing; installing the wheel afterwards fetches componentize-py.
 set -euo pipefail
 [ $# -eq 1 ] || { echo "usage: $0 OUT" >&2; exit 2; }
 python=${PYTHON:-python3}
@@ -19,7 +21,7 @@ sdk=$(pwd)
 case "$out/" in "$(cd ../.. && pwd)"/*) echo "$out is inside the repository" >&2; exit 2 ;; esac
 [ -z "$(ls -A "$out")" ] || { echo "$out is not empty" >&2; exit 2; }
 
-"$python" -m build --outdir "$out/dist" .
+"$python" -m build --no-isolation --outdir "$out/dist" .
 "$python" -m twine check --strict "$out"/dist/*
 
 # A pure wheel holding the `wasmkeep` package (modules and WIT) and its

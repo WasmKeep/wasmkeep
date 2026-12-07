@@ -312,6 +312,9 @@ Nothing a release builds with is fetched unchecked: `rustup-init`
 (`scripts/build-portable.sh`), TinyGo, LDC and the WASI adapter
 (`scripts/componentize-core.sh`) are pinned by version and SHA-256, and the
 Python tools CI and the workflows install come from
-`scripts/requirements/*.txt`, installed with `--require-hashes`. To move a
+`scripts/requirements/*.txt`, installed with `--require-hashes`. The Python
+SDK's build backend is among them: the wheel is built with
+`python -m build --no-isolation` against the hatchling `packaging.txt` locks,
+so the build resolves nothing from the index. To move a
 Python pin, edit the `.in` beside it and run
 `uv pip compile --universal --generate-hashes --python-version 3.12 --no-header X.in -o X.txt`.

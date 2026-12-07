@@ -1,2 +1,5 @@
 build==1.6.1
+# The Python SDK's build backend (sdks/python/pyproject.toml), locked here so
+# `python -m build --no-isolation` resolves nothing outside these hashes.
+hatchling==1.33.0
 twine==7.0.0
