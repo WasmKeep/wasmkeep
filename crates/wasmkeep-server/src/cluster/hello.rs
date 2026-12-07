@@ -24,6 +24,10 @@ pub(crate) const HELLO_PATH: &str = "/_wasmkeep/hello";
 /// its own.
 const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// How long a received hello's body may take when its head declares no
+/// length: it must be empty, so its sender has nothing left to send.
+const HELLO_BODY_TIMEOUT: Duration = Duration::from_secs(1);
+
 impl Cluster {
     /// Says hello to every live peer of the last refresh, each on a task
     /// of its own; failures are logged at debug level (the peer lists by
@@ -126,6 +130,45 @@ impl Cluster {
     /// period) if it is a node's signed call addressed to this node, with
     /// an empty body, never seen before. Answers 200, or 403 for anything
     /// else.
+    ///
+    /// Everything that decides it is in the head: the port, the signature
+    /// (which covers the body's hash, an empty body's for a hello) and a
+    /// declared length. So a request its head refuses is refused before any
+    /// of its body is read; a body is read only when its length is not
+    /// declared (chunked), for at most [`HELLO_BODY_TIMEOUT`], and must be
+    /// empty. The signature is spent only after that.
+    pub(crate) async fn hello_request<B>(
+        &self,
+        req: Request<B>,
+        on_cluster_port: bool,
+    ) -> StatusCode
+    where
+        B: hyper::body::Body<Data = bytes::Bytes>,
+        B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+    {
+        let (parts, body) = req.into_parts();
+        // A declared length other than zero: not a hello.
+        if !body.is_end_stream() && body.size_hint().lower() > 0 {
+            return StatusCode::FORBIDDEN;
+        }
+        let signed = match self.hello_signed(&parts.method, &parts.headers, on_cluster_port) {
+            Ok(signed) => signed,
+            Err(status) => return status,
+        };
+        if !body.is_end_stream() {
+            let read = http_body_util::Limited::new(body, 0).collect();
+            if !matches!(
+                tokio::time::timeout(HELLO_BODY_TIMEOUT, read).await,
+                Ok(Ok(_))
+            ) {
+                return StatusCode::FORBIDDEN;
+            }
+        }
+        self.hello_accept(&signed)
+    }
+
+    /// [`Self::hello_request`] with its body already read.
+    #[cfg(test)]
     pub(crate) fn hello_received(
         &self,
         method: &hyper::Method,
@@ -133,13 +176,37 @@ impl Cluster {
         body: &[u8],
         on_cluster_port: bool,
     ) -> StatusCode {
-        let Some(signed) = self.is_internal(method, HELLO_PATH, headers, on_cluster_port) else {
-            return StatusCode::FORBIDDEN;
+        let signed = match self.hello_signed(method, headers, on_cluster_port) {
+            Ok(signed) => signed,
+            Err(status) => return status,
         };
-        if *method != hyper::Method::POST || signed.body != body_sha256(body) {
+        if !body.is_empty() {
             return StatusCode::FORBIDDEN;
         }
-        if let Err(why) = self.first_use(&signed, false) {
+        self.hello_accept(&signed)
+    }
+
+    /// The head of a hello: a node's call signed for this node and this
+    /// port, a POST, over an empty body. Spends nothing.
+    fn hello_signed(
+        &self,
+        method: &hyper::Method,
+        headers: &hyper::HeaderMap,
+        on_cluster_port: bool,
+    ) -> Result<Signed, StatusCode> {
+        let Some(signed) = self.is_internal(method, HELLO_PATH, headers, on_cluster_port) else {
+            return Err(StatusCode::FORBIDDEN);
+        };
+        if *method != hyper::Method::POST || signed.body != body_sha256(&[]) {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        Ok(signed)
+    }
+
+    /// A hello whose head and body passed: its signature spent, then the
+    /// listing it asks for.
+    fn hello_accept(&self, signed: &Signed) -> StatusCode {
+        if let Err(why) = self.first_use(signed, false) {
             return why.status();
         }
         crate::metrics::inc(&crate::metrics::METRICS.hellos_received);
