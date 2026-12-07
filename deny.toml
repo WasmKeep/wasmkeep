@@ -11,6 +11,14 @@ ignore = [
     # through madsim, the simulation tool behind wasmkeep-sim (dev-only,
     # never shipped).
     { id = "RUSTSEC-2025-0141", reason = "dev-only via madsim (wasmkeep-sim)" },
+    # serde_json < 1.0.157: a RawValue deserialized from a Map could hold more
+    # than one JSON value (0649), and the RawValue token let a Value parse skip
+    # the nesting limit (0650). Both paths are behind serde_json's `raw_value`
+    # feature, which nothing here enables (only `default` and `std`), so the
+    # affected code is not compiled. Kept so the 0.12.0 binary stays the one
+    # tested; serde_json is bumped in the next minor.
+    { id = "RUSTSEC-2026-0649", reason = "serde_json raw_value feature not enabled" },
+    { id = "RUSTSEC-2026-0650", reason = "serde_json raw_value feature not enabled" },
     # chrono and humantime: unmaintained (no known vulnerability), reached
     # only through object_store, the bucket client; no maintained release of
     # object_store drops them yet. Revisit when object_store moves off them.
