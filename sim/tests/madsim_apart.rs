@@ -33,10 +33,7 @@ const CLASSES: [&str; 2] = ["pusher", "room"];
 const NAMES: [&str; 3] = ["lobby", "hall", "deck"];
 
 fn seeds() -> u64 {
-    std::env::var("WASMKEEP_SIM_SEEDS")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(200)
+    wasmkeep_sim::seeds()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

@@ -1117,3 +1117,192 @@ async fn a_restore_gets_past_a_silent_listing_a_refused_read_and_a_short_body() 
         "a restore's reads are unconditional: {asked:?}"
     );
 }
+
+/// A restore cancelled by its caller (a wall, a lease cut, a dropped
+/// request) gives back every place it took under the node's limits on
+/// reads, and its reads stop: cancelled while a read waits for a slot,
+/// while a read hangs, while a refused read pauses before its resend, and
+/// while the discovery of a recorded head pauses before listing again.
+/// Each time the restore runs for real (the node's own hold, listing,
+/// planner and reads) and is dropped at that point.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cancelled_restore_gives_back_its_places_and_its_reads_stop() {
+    use crate::cluster::{LeaseHold, LeaseReturn};
+    use crate::replica::{
+        RESTORE_BYTE_SHARES, RESTORE_READ_BYTES, RESTORE_READ_IN_FLIGHT, RESTORE_READ_MIB,
+        RESTORE_READ_SLOTS, RESTORE_READS, RESTORE_SLOT_SHARES, Replica, SnapshotKind,
+    };
+    use wasmkeep_cluster::app_format;
+    use wasmkeep_storage::{Storage, StorageConfig};
+    let scripted = Scripted::new();
+    *scripted.only.lock().unwrap() = Some("/actors/c/x");
+    let store = scripted.store();
+    // Releases record their head (ADR 0035): a later hold has a floor.
+    store
+        .put(
+            &StorePath::from(app_format::key("", "t", "default")),
+            app_format::ENABLED_BODY.to_vec().into(),
+        )
+        .await
+        .unwrap();
+    let node = node(&store);
+    node.identity().await.unwrap();
+    let started = std::time::Instant::now();
+    while !node.node_lease_valid() {
+        assert!(started.elapsed() < Duration::from_secs(3), "never valid");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let app = node.serves().to_owned();
+    // The app's shares count its reads: a read waiting for a slot holds
+    // its share already.
+    let _shares = (
+        RESTORE_SLOT_SHARES.join(&app),
+        RESTORE_BYTE_SHARES.join(&app),
+    );
+    let x = wasmkeep_runtime::ActorAddress::new("t", "c", "x").unwrap();
+    let storage_in = |dir: &std::path::Path| {
+        let root = wasmkeep_cluster::state_root::StateRoot::new("", "t", "default");
+        Storage::new(StorageConfig::new(dir), crate::state_dir(&root))
+    };
+    // A snapshot and a segment, released: the record requires that head.
+    let first = tempfile::tempdir().unwrap();
+    let storage = storage_in(first.path());
+    let hold = LeaseHold::acquire(&node, &x).await.unwrap();
+    let generation = hold.generation().unwrap();
+    let mut replica = Replica::restore(
+        &node,
+        &x,
+        hold.view(),
+        generation,
+        storage.db_path("c", "x"),
+        1 << 30,
+    )
+    .await
+    .unwrap();
+    let mut db = storage.open("c", "x").unwrap();
+    db.exec("CREATE TABLE t(v)", &[]).unwrap();
+    db.start_capture().unwrap();
+    let all = db.snapshot().unwrap();
+    assert!(
+        replica
+            .ship_snapshot(&all, SnapshotKind::First)
+            .await
+            .unwrap()
+    );
+    db.exec("INSERT INTO t VALUES (1)", &[]).unwrap();
+    replica
+        .ship(&db.take_changes().unwrap().unwrap())
+        .await
+        .unwrap();
+    drop((db, replica));
+    assert_eq!(hold.release().await, LeaseReturn::Released);
+    let hold = LeaseHold::acquire(&node, &x).await.unwrap();
+    assert!(hold.view().inherited().is_some(), "the record's floor");
+    let generation = hold.generation().unwrap();
+
+    let free = || {
+        (
+            RESTORE_READ_SLOTS.available_permits(),
+            RESTORE_READ_BYTES.available_permits(),
+            *RESTORE_READ_IN_FLIGHT.lock().unwrap(),
+            RESTORE_SLOT_SHARES.used(&app),
+            RESTORE_BYTE_SHARES.used(&app),
+        )
+    };
+    let all_free = (RESTORE_READS, RESTORE_READ_MIB as usize, 0, 0, 0);
+    assert_eq!(free(), all_free);
+    let until = async |what: &str, cond: &dyn Fn() -> bool| {
+        let started = std::time::Instant::now();
+        while !cond() {
+            assert!(started.elapsed() < Duration::from_secs(5), "never {what}");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    // Every place back soon after the cancel, and no read after it.
+    let after_cancel = async |stage: &str| {
+        let started = std::time::Instant::now();
+        while free() != all_free {
+            assert!(
+                started.elapsed() < Duration::from_secs(1),
+                "{stage}: places kept after the cancel: {:?}",
+                free()
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let (gets, lists) = (scripted.gets(), scripted.lists());
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        assert_eq!(
+            (scripted.gets(), scripted.lists()),
+            (gets, lists),
+            "{stage}: the bucket was asked after the cancel"
+        );
+        assert_eq!(free(), all_free, "{stage}: a place taken after the cancel");
+    };
+    let restore = |dir: &tempfile::TempDir| {
+        let (node, x, view) = (Arc::clone(&node), x.clone(), hold.view());
+        let path = storage_in(dir.path()).db_path("c", "x");
+        tokio::spawn(async move {
+            Replica::restore(&node, &x, view, generation, path, 1 << 30)
+                .await
+                .map(|_| ())
+        })
+    };
+
+    // 1. A read waiting for a slot: every slot is taken elsewhere.
+    let dir = tempfile::tempdir().unwrap();
+    let taken = RESTORE_READ_SLOTS
+        .acquire_many(u32::try_from(RESTORE_READS).unwrap())
+        .await
+        .unwrap();
+    scripted.next_gets([]);
+    let task = restore(&dir);
+    until("waiting for a slot", &|| RESTORE_SLOT_SHARES.used(&app) > 0).await;
+    assert_eq!(scripted.gets(), 0);
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    // The slots come back; a read left queued would now take one.
+    drop(taken);
+    after_cancel("waiting for a slot").await;
+
+    // 2. A read the bucket leaves hanging (its idle limit is 5 s).
+    let dir = tempfile::tempdir().unwrap();
+    scripted.next_gets([Get::Hang, Get::Hang]);
+    let task = restore(&dir);
+    until("reading", &|| scripted.gets() > 0).await;
+    assert!(free() != all_free, "a hung read holds its place");
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    after_cancel("a hung read").await;
+
+    // 3. Reads refused once, pausing (500 ms) before their resend: the
+    // pause holds no place; the resend must not come after the cancel.
+    let dir = tempfile::tempdir().unwrap();
+    scripted.next_gets([Get::Fail(reset()), Get::Fail(reset())]);
+    let task = restore(&dir);
+    until("refused", &|| scripted.gets() == 2).await;
+    until("pausing without a place", &|| free() == all_free).await;
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    after_cancel("a read's pause").await;
+
+    // 4. The discovery of the recorded head: the listing hides the
+    // segment, so it lists again after a pause (100 ms, then 200 ms...).
+    let segment = scripted
+        .inner
+        .list(Some(&StorePath::from(format!("{}/", node.history_key(&x)))))
+        .map(|m| m.unwrap().location)
+        .filter(|at| std::future::ready(at.as_ref().contains("/wal/")))
+        .collect::<Vec<_>>()
+        .await;
+    assert_eq!(segment.len(), 1, "{segment:?}");
+    scripted.inner.delete(&segment[0]).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    scripted.next_lists([]);
+    scripted.next_gets([]);
+    let task = restore(&dir);
+    until("listing again", &|| scripted.lists() >= 2).await;
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    after_cancel("discovery's pause").await;
+    drop(hold);
+}

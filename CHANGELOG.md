@@ -7,6 +7,27 @@ command line; its notes say what changed and how to move.
 The text under a version's heading is its GitHub release text
 (`.github/workflows/release.yml` copies it).
 
+## 0.13.0 (unreleased)
+
+In development; nothing is released from this section yet.
+
+### Tests
+
+- The simulations read their seed count through one parser
+  (`wasmkeep_sim::seeds`): `WASMKEEP_SIM_SEEDS=0` ran no seed and passed,
+  and a value that is not a number silently ran the default count. Both
+  now end the run with the reason.
+- The backup simulation takes in the replication model alone, from a
+  support file, instead of the whole replication simulation: its binary
+  no longer registers and reruns the 28 replication tests.
+- The cancellation of a restore is tested on the server's own restore:
+  cancelled while a read waits for a slot, while a read hangs, while a
+  refused read pauses before its resend, and while the discovery of a
+  recorded head pauses before listing again, it gives back every place
+  under the node's limits on reads, and asks the bucket nothing more. The
+  simulation it replaces aborted a task of its own and never ran the
+  discovery code.
+
 ## 0.12.0 (unreleased)
 
 In development; nothing is released from this section yet. Upgrading

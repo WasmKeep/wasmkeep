@@ -323,10 +323,7 @@ fn simulate(seed: u64, scenario: Scenario) -> Outcome {
 }
 
 fn seeds() -> u64 {
-    std::env::var("WASMKEEP_SIM_SEEDS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(200)
+    wasmkeep_sim::seeds()
 }
 
 fn first_by(o: &Outcome, node: usize, start: u32, key: &str) -> Option<u64> {

@@ -1615,10 +1615,7 @@ fn shared_generation(holds: &[HoldSeen]) -> Option<(HoldSeen, HoldSeen)> {
 }
 
 fn seeds() -> u64 {
-    std::env::var("WASMKEEP_SIM_SEEDS")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(200)
+    wasmkeep_sim::seeds()
 }
 
 /// `WASMKEEP_SIM_SEED`: one seed to run alone, as other simulations take it.
