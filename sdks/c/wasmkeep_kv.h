@@ -132,6 +132,14 @@ typedef struct wk_kv_put_options {
  * of the data layout: it never changes, and matches the Rust SDK. */
 uint32_t wk_kv_shard_for(wk_bytes key, uint32_t shards);
 
+/* The most entries an instance's read cache holds (cached absences
+ * included). */
+#define WK_KV_READ_CACHE_ENTRIES 4096
+/* The most bytes an instance's read cache holds: each entry counts its
+ * cache key (the class, one byte, the key) plus its value. A value whose
+ * entry alone is larger is not cached. */
+#define WK_KV_READ_CACHE_BYTES (4 * 1024 * 1024)
+
 /* Reaches the shards of one class. A plain value: copy it freely. */
 typedef struct wk_kv {
   const char *class_name; /* borrowed */
@@ -146,8 +154,12 @@ wk_kv wk_kv_client(const char *class_name, uint32_t shards);
 /* Serve wk_kv_get from an in-memory cache in this actor's instance when the
  * entry was read less than `max_age_ms` ago. This actor's own writes
  * through a client with a cache update it, so it reads its own writes;
- * other actors' writes show up within `max_age_ms`. The cache is lost with
- * the instance (hibernation, a failed event, a deploy). */
+ * other actors' writes show up within `max_age_ms`. The cache is shared by
+ * the instance's clients of a class: a write through any of them, cached
+ * or not, drops the key's cached entry first. It holds at most
+ * WK_KV_READ_CACHE_ENTRIES entries and WK_KV_READ_CACHE_BYTES bytes; a
+ * larger value is not cached. The cache is lost with the instance
+ * (hibernation, a failed event, a deploy). */
 wk_kv wk_kv_with_read_cache(wk_kv kv, uint64_t max_age_ms);
 
 /* The entry at `key`: 1 and *entry filled (free it), 0 if absent or

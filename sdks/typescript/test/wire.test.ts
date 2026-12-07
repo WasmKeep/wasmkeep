@@ -6,6 +6,8 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   ReadCache,
+  READ_CACHE_BYTES,
+  READ_CACHE_ENTRIES,
   Reader,
   Writer,
   allows,
@@ -165,6 +167,40 @@ test("the read cache ages, expires and stays bounded", () => {
   assert.deepEqual(c.get("third", 141, 100), { entry: e(3) });
   c.remove("third");
   assert.equal(c.get("third", 141, 100), undefined);
+});
+
+test("the read cache is bounded by bytes", () => {
+  const e = (len: number, exp?: number): Entry =>
+    exp === undefined ? { value: new Uint8Array(len), version: 1 } : { value: new Uint8Array(len), version: 1, expiresAt: exp };
+  // 100 bytes: each entry counts its key (1 byte) and its value.
+  const c = new ReadCache(100, 100);
+  c.insert("a", 0, e(39));
+  c.insert("b", 0, e(39, 50));
+  assert.equal(c.bytes, 80);
+  // Replacing an entry counts only the new one.
+  c.insert("a", 0, e(19));
+  assert.equal(c.bytes, 60);
+  // Over the budget: the expired entry goes first.
+  c.insert("c", 60, e(49));
+  assert.equal(c.bytes, 70);
+  assert(c.get("a", 60, 100) !== undefined, "a live entry stays");
+  assert.equal(c.get("b", 60, 100), undefined);
+  // Still over once the expired ones are gone: everything goes.
+  c.insert("d", 60, e(39));
+  assert.equal(c.entries.size, 1);
+  assert.equal(c.bytes, 40);
+  // A value larger than the budget is not cached, and the key's older
+  // entry is dropped rather than served.
+  c.insert("d", 60, e(100));
+  assert.equal(c.get("d", 61, 100), undefined);
+  assert.equal(c.bytes, 0);
+  // Removing gives the bytes back; an absence counts its key.
+  c.insert("gone", 60, undefined);
+  assert.equal(c.bytes, 4);
+  c.remove("gone");
+  assert.equal(c.bytes, 0);
+  assert.equal(READ_CACHE_BYTES, 4 * 1024 * 1024);
+  assert.equal(READ_CACHE_ENTRIES, 4096);
 });
 
 test("queue frames round-trip", () => {

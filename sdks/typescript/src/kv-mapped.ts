@@ -208,7 +208,11 @@ function requestWith(env: Env, dir: Dir, req: ActorRequest, config: Config, allo
             const value = req.bytes(16 * 1024 * 1024);
             if (!value)
                 return textReply(413, 'value too large');
-            return keyRequest(env, key, { kind: 'put', value, options: { expect, durable, ttlMs: parseInteger(header(req.headers, TTL)) } });
+            // A present TTL must be a u64: a malformed one is refused, not stored without expiry.
+            const rawTtl = header(req.headers, TTL), ttlMs = rawTtl === undefined ? undefined : parseInteger(rawTtl);
+            if (rawTtl !== undefined && ttlMs === undefined)
+                return textReply(400, 'bad ttl header');
+            return keyRequest(env, key, { kind: 'put', value, options: { expect, durable, ttlMs } });
         }
         if (rest.startsWith('kv/list') && req.method === 'GET') {
             // The wire query contains only hex and decimal; no URL API needed in QuickJS.

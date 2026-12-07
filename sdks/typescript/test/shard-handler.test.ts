@@ -86,6 +86,13 @@ test('mapped request authorization, birth only once, incoming hidden, wrong shar
         const c = Client.onMap('kv', 'm').route({ kind: 'shape', count: 1 }).retryFor(100);
         c.put('', 'empty');
         assert.equal(new TextDecoder().decode(c.get('')!.value), 'empty');
+        // A present TTL must be a u64: refused, not stored without expiry.
+        const put = (ttl: string) => status(handleWith(env, w.dir(env), { ...req, method: 'PUT', path: PREFIX + 'kv/k/' + hex(toBytes('t')), headers: { ...req.headers, 'x-wasmkeep-kv-ttl-ms': ttl }, bytes: () => toBytes('v') }));
+        for (const bad of ['18446744073709551616', 'abc', '', '-1', '1.5', ' 5'])
+            assert.equal(put(bad), 400, bad);
+        assert.equal(c.get('t'), undefined);
+        assert.equal(put('60000'), 200);
+        assert.equal(c.get('t')?.expiresAt, w.now + 60000n);
         env.exec("UPDATE wasmkeep_shard_ranges SET state = 'closed'");
         env.flush();
         assert.throws(() => c.get(''), e => e instanceof KvError && e.kind === 'closed');

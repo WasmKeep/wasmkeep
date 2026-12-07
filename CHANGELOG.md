@@ -7,6 +7,33 @@ command line; its notes say what changed and how to move.
 The text under a version's heading is its GitHub release text
 (`.github/workflows/release.yml` copies it).
 
+## 0.13.0 (unreleased)
+
+In development; nothing is released from this section yet.
+
+### Fixed
+
+- **KV read cache: every write drops the key's cached entry.** The read
+  cache is shared by an instance's clients of a class, but a write
+  through a client without a cache left the cached value in place, and so
+  did a write whose acknowledgement was malformed: the cached client then
+  served the old value for up to its max age. Every write now drops the
+  key's entry before it is sent, in the Rust, TypeScript, Go, Python and
+  C (and so Zig) SDKs.
+- **KV read cache: bounded by bytes, not only entries.** The cache held up
+  to 4,096 entries of any size, so large values could keep tens of
+  megabytes in an instance. It now also holds at most 4 MiB of keys and
+  values; a value larger than that is not cached, and an insert that
+  would pass either bound drops expired entries first, then everything.
+  The same bounds and rule in every SDK.
+- **KV shards: a malformed TTL is refused.** A TTL header that was not a
+  whole number of milliseconds fitting in 64 bits (`abc`, `-1`, a number
+  past 2^64 - 1) was read as no TTL, so a write meant to expire was kept
+  forever. The fixed-count shard, the mapped shard and the TypeScript
+  mapped shard now answer `400 bad ttl header`. An expiry past SQLite's
+  integer range is stored as the largest one, as the mapped shard already
+  did, instead of as none.
+
 ## 0.12.0 (unreleased)
 
 In development; nothing is released from this section yet. Upgrading

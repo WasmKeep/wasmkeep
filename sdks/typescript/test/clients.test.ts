@@ -210,6 +210,35 @@ test("the read cache serves get and follows this client's writes", () => {
   assert(hit?.expiresAt !== undefined && hit.expiresAt >= now + 5_000 && hit.expiresAt <= Date.now() + 5_000);
 });
 
+test("every write drops the shared cached entry", () => {
+  let value = "one";
+  let answer: () => Response | { fail: { tag: string; val?: string } } = () => ok(u64(1));
+  host((_a, r) => (r.method === "GET" ? ok(encodeEntry({ value: b(value), version: 1 })) : answer()));
+  const cached = new kv.Client("invalidate-test", 1).withReadCache(60_000);
+  const plain = new kv.Client("invalidate-test", 1);
+  const read = () => new TextDecoder().decode(cached.get("k")!.value);
+  const step = (write: () => unknown, next: string) => {
+    write();
+    value = next;
+    assert.equal(read(), next);
+  };
+  assert.equal(read(), "one");
+  value = "two";
+  assert.equal(read(), "one", "served from the cache");
+
+  // A client without a cache writes: the shared entry is dropped.
+  step(() => plain.put("k", "x"), "three");
+  step(() => plain.delete("k"), "four");
+  // A malformed acknowledgement, a refusal and a failed call drop it too.
+  answer = () => ok(new Uint8Array());
+  step(() => assert.throws(() => cached.put("k", "x"), kvError("refused", undefined, 200)), "five");
+  step(() => assert.throws(() => plain.delete("k"), kvError("refused", undefined, 200)), "six");
+  answer = () => status(500, "boom");
+  step(() => assert.throws(() => plain.put("k", "x"), kvError("refused", undefined, 500)), "seven");
+  answer = () => ({ fail: { tag: "timeout" } });
+  step(() => assert.throws(() => plain.put("k", "x"), kvError("call")), "eight");
+});
+
 test("queue send, sendDelayed and sendBatch", () => {
   const calls = host((_a, r) => {
     const n = Number(new DataView(r.body.buffer, r.body.byteOffset).getBigUint64(0));

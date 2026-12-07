@@ -572,7 +572,10 @@ pub mod mapped {
                     let Some(value) = http::read_body(request, MAX_BODY) else {
                         return Ok((413, b"value too large\n".to_vec()));
                     };
-                    let ttl_ms = wire::header(&headers, TTL).and_then(|t| t.parse().ok());
+                    let ttl_ms = match super::ttl_header(&headers) {
+                        Ok(ttl) => ttl,
+                        Err(reply) => return Ok(reply),
+                    };
                     KeyOp::Put {
                         value,
                         options: PutOptions {

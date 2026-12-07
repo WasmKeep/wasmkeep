@@ -175,6 +175,38 @@ class Kv(unittest.TestCase):
         c.insert(b"k", 500, Entry(b"", 5))
         self.assertEqual(c.get(b"k", 400, 100), (True, Entry(b"", 5)))
 
+    def test_read_cache_is_bounded_by_bytes(self):
+        def e(n, exp=None):
+            return Entry(bytes(n), 1, exp)
+
+        # 100 bytes: each entry counts its key (1 byte) and its value.
+        c = wire.ReadCache(100, 100)
+        c.insert(b"a", 0, e(39))
+        c.insert(b"b", 0, e(39, 50))
+        self.assertEqual(c.bytes, 80)
+        # Replacing an entry counts only the new one.
+        c.insert(b"a", 0, e(19))
+        self.assertEqual(c.bytes, 60)
+        # Over the budget: the expired entry goes first.
+        c.insert(b"c", 60, e(49))
+        self.assertEqual(c.bytes, 70)
+        self.assertTrue(c.get(b"a", 60, 100)[0], "a live entry stays")
+        self.assertFalse(c.get(b"b", 60, 100)[0])
+        # Still over once the expired ones are gone: everything goes.
+        c.insert(b"d", 60, e(39))
+        self.assertEqual((c.bytes, len(c.entries)), (40, 1))
+        # A value larger than the budget is not cached, and the key's older
+        # entry is dropped rather than served.
+        c.insert(b"d", 60, e(100))
+        self.assertEqual(c.get(b"d", 61, 100), (False, None))
+        self.assertEqual(c.bytes, 0)
+        # Removing gives the bytes back; an absence counts its key.
+        c.insert(b"gone", 60, None)
+        self.assertEqual(c.bytes, 4)
+        c.remove(b"gone")
+        self.assertEqual(c.bytes, 0)
+        self.assertEqual((wire.READ_CACHE_ENTRIES, wire.READ_CACHE_BYTES), (4096, 4 * 1024 * 1024))
+
 
 class Queue(unittest.TestCase):
     def test_frames_round_trip(self):

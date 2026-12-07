@@ -60,7 +60,10 @@ CREATE TABLE wasmkeep_kv (key BLOB PRIMARY KEY, value BLOB NOT NULL,
 - **Read cache for callers**: optional, in the caller's instance
   (`Client::with_read_cache(max_age_ms)`): reads of other actors' writes are
   stale up to `max_age_ms`; the caller's own writes through the client
-  update it. It approximates the planned per-node cache, per actor instead of
+  update it, and any write to a key through the instance's clients of the
+  class, cached or not, drops the key's entry before it is sent. It is
+  bounded by entries (4,096) and bytes (4 MiB of keys and values); a
+  larger value is not cached. It approximates the planned per-node cache, per actor instead of
   per node, and is lost with the instance (hibernation, a failed event, a
   deploy).
 

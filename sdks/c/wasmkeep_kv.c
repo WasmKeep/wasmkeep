@@ -96,7 +96,7 @@ static bool check_key(wk_bytes key, wk_kv_error *err) {
 /* One per instance: lost with it (hibernation, a failed event, a deploy). */
 static wk_kv_cache *cache(void) {
   static wk_kv_cache *c;
-  if (!c) c = wk_kv_cache_new(4096);
+  if (!c) c = wk_kv_cache_new(WK_KV_READ_CACHE_ENTRIES, WK_KV_READ_CACHE_BYTES);
   return c;
 }
 
@@ -118,8 +118,11 @@ static void remember(const wk_kv *kv, wk_bytes key, const wk_kv_entry *entry) {
   free((void *)k.ptr);
 }
 
-static void forget(const wk_kv *kv, wk_bytes key) {
-  if (!kv->cache_ms) return;
+/* Drops the key's cached entry, whether or not this client caches: the
+ * cache is shared by the instance's clients of the class. Every write calls
+ * it before it is sent, so no outcome (a failed call, a refusal, a
+ * malformed reply) leaves an older value cached. */
+static void invalidate(const wk_kv *kv, wk_bytes key) {
   wk_bytes k = cache_key(kv, key);
   wk_kv_cache_remove(cache(), k.ptr, k.len);
   free((void *)k.ptr);
@@ -214,11 +217,11 @@ bool wk_kv_put_with(const wk_kv *kv, wk_bytes key, wk_bytes value, const wk_kv_p
   char path[sizeof KV_PREFIX "/k/" + 2 * WK_KV_MAX_KEY_LEN];
   key_path(path, key);
   char *address = shard_address(kv, wk_kv_shard_for(key, kv->shards));
+  invalidate(kv, key);
   uint64_t sent = (uint64_t)wk_now_ms();
   wk_call_response r;
   bool ok = false;
   if (!wk_call_with_headers(address, "PUT", path, headers, options->has_ttl ? 3 : 2, value.ptr, value.len, &r)) {
-    forget(kv, key);
     kv_call_failed(err, address);
     free(address);
     return false;
@@ -237,7 +240,6 @@ bool wk_kv_put_with(const wk_kv *kv, wk_bytes key, wk_bytes value, const wk_kv_p
       kv_bad_reply(err);
     }
   } else {
-    forget(kv, key);
     if (r.status == 409) kv_conflict(err);
     else kv_refused(err, &r);
   }
@@ -253,10 +255,10 @@ static bool delete_with(const wk_kv *kv, wk_bytes key, wk_kv_expect expect, bool
   char path[sizeof KV_PREFIX "/k/" + 2 * WK_KV_MAX_KEY_LEN];
   key_path(path, key);
   char *address = shard_address(kv, wk_kv_shard_for(key, kv->shards));
+  invalidate(kv, key);
   wk_call_response r;
   bool ok = false;
   if (!wk_call_with_headers(address, "DELETE", path, headers, 1, NULL, 0, &r)) {
-    forget(kv, key);
     kv_call_failed(err, address);
     free(address);
     return false;
@@ -272,7 +274,6 @@ static bool delete_with(const wk_kv *kv, wk_bytes key, wk_kv_expect expect, bool
       kv_bad_reply(err);
     }
   } else {
-    forget(kv, key);
     if (r.status == 409) kv_conflict(err);
     else kv_refused(err, &r);
   }

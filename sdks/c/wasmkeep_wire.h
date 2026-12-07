@@ -77,18 +77,23 @@ bool wk_kv_decode_keys(const void *p, size_t len, wk_kv_keys *out);
  * rest): the merge of every shard's page. */
 void wk_kv_merge_keys(wk_kv_keys *keys, uint32_t limit);
 
-/* A bounded map of recent reads, keyed by bytes. When full, expired
- * entries go first, then everything: simple, and a full cache is refilled
- * by the next reads. */
+/* A bounded map of recent reads, keyed by bytes: at most `capacity`
+ * entries and `budget` bytes, each entry counting its key plus its value.
+ * When an insert would pass either bound, expired entries go first, then
+ * everything: simple, and a full cache is refilled by the next reads. */
 typedef struct wk_kv_cache wk_kv_cache;
-wk_kv_cache *wk_kv_cache_new(size_t capacity);
+wk_kv_cache *wk_kv_cache_new(size_t capacity, size_t budget);
 void wk_kv_cache_free(wk_kv_cache *cache);
 size_t wk_kv_cache_size(const wk_kv_cache *cache);
+/* The bytes the entries count against the budget. */
+size_t wk_kv_cache_bytes(const wk_kv_cache *cache);
 /* -1 on a miss (absent or read `max_age` ago or more), 0 for a cached
  * absence (or an entry that expired since), 1 with a copy in *out. */
 int wk_kv_cache_get(const wk_kv_cache *cache, const void *key, size_t len, uint64_t now, uint64_t max_age,
                     wk_kv_entry *out);
-/* Remembers `entry` (NULL: the key is absent) as read at `now`. */
+/* Remembers `entry` (NULL: the key is absent) as read at `now`. An entry
+ * larger than the whole budget is not kept, and the key's older entry is
+ * dropped. */
 void wk_kv_cache_insert(wk_kv_cache *cache, const void *key, size_t len, uint64_t now, const wk_kv_entry *entry);
 void wk_kv_cache_remove(wk_kv_cache *cache, const void *key, size_t len);
 
