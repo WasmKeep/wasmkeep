@@ -247,6 +247,21 @@ These are fixed in 0.12.1 unless a line says otherwise.
   queued at the defaults. Nothing is lost. Until 0.12.1 makes the share a
   setting, raise `--max-queued-bytes-per-node` eightfold
   ([queued bytes](docs/reference/socket-limits.md#queued-bytes)).
+- **A client can hold connection slots on a node started with a
+  cluster.** A request to the reserved path `/_wasmkeep/hello` on the
+  public port whose body never arrives keeps its connection slot until
+  the client closes it; it is not rate limited, and
+  `--cluster-plaintext refuse` does not prevent it. Repeated up to
+  `--max-connections`, it keeps other clients waiting. No data is exposed
+  or changed; single-node servers without a cluster are not affected.
+  Present since 0.4.2. Until 0.12.1, make nodes' public ports reachable
+  only from the reverse proxy and the other nodes, and have the proxy
+  answer 404 for `/_wasmkeep/hello` (nodes send hellos to each other
+  directly, never through the proxy). A proxy that buffers request
+  bodies, as nginx does by default, also stops it; Caddy and HAProxy do
+  not by default, and the Caddy example in the
+  [front-door guide](docs/deploy/front-door.md) forwards `/_wasmkeep/*`,
+  so add the rule there.
 - **On a single node (no bucket), `exec-durable` of a statement that
   changes no row does not make earlier commits durable.** An `UPDATE`
   that matches nothing, or an insert with `ON CONFLICT DO NOTHING`,
