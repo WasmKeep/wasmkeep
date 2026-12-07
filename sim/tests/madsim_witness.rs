@@ -27,6 +27,17 @@
 //! taker stopped half-way through its uploads, a tail covered by a later
 //! generation (rule 6), and a parked hold woken by its own process.
 //!
+//! The fifth part ([`rewrite_simulate`]) is the holder's second write of
+//! its record and a level that comes back, on the real `Owners`, hold
+//! cell, backlog and store: the rewrite racing a takeover and a seal, the
+//! owner stopped on each side of the record write, a reader holding the
+//! record of before, an answer lost and a release during the attempt, a
+//! resume with calls of before it arriving after, a tail resolved and
+//! dropped, and witnesses that flap. Its record bucket has versions that
+//! are a function of the bytes and lets a write land late; its listings
+//! can be behind the bucket; a taker proves the head its record carries
+//! with the real `local_heads::prove`.
+//!
 //! All mutants run the same seed range as the safe implementation.
 #![cfg(madsim)]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -669,6 +680,7 @@ struct Mem {
     rng: Arc<Mutex<Rng>>,
     next: Arc<Mutex<Delivery>>,
     in_flight: Arc<Mutex<Vec<InFlight>>>,
+    stall: Arc<Mutex<Option<(String, u64)>>>,
 }
 impl Mem {
     fn new(seed: u64) -> Self {
@@ -677,6 +689,7 @@ impl Mem {
             rng: Arc::new(Mutex::new(Rng::new(seed ^ 0x0346))),
             next: Arc::default(),
             in_flight: Arc::default(),
+            stall: Arc::default(),
         }
     }
     async fn pause(&self) {
@@ -701,6 +714,11 @@ impl Mem {
     /// The next conditional replace is delivered as `delivery`.
     fn deliver_next(&self, delivery: Delivery) {
         *self.next.lock().unwrap() = delivery;
+    }
+    /// The next read of `key` is answered `ms` late, with what the object
+    /// was when it was read: a reader that holds bytes of before.
+    fn stall_next_get(&self, key: &str, ms: u64) {
+        *self.stall.lock().unwrap() = Some((key.to_owned(), ms));
     }
     /// The replaces still in flight.
     fn in_flight(&self) -> usize {
@@ -742,12 +760,23 @@ impl Mem {
 impl Bucket for Mem {
     async fn get(&self, key: &str) -> Result<Option<(Vec<u8>, Version)>, BucketError> {
         self.pause().await;
-        Ok(self
+        let read = self
             .objects
             .lock()
             .unwrap()
             .get(key)
-            .map(|(b, v)| (b.clone(), Version(v.to_string()))))
+            .map(|(b, v)| (b.clone(), Version(v.to_string())));
+        let stall = {
+            let mut stall = self.stall.lock().unwrap();
+            match stall.as_ref() {
+                Some((k, _)) if k == key => stall.take().map(|(_, ms)| ms),
+                _ => None,
+            }
+        };
+        if let Some(ms) = stall {
+            sleep(Duration::from_millis(ms)).await;
+        }
+        Ok(read)
     }
     async fn create(&self, key: &str, body: Vec<u8>) -> Result<Version, BucketError> {
         self.pause().await;
@@ -968,6 +997,7 @@ fn owners(mem: &Mem, node: &str, instance: &str, fault: OwnersFault) -> Owners<M
     .with_fault(fault);
     o.set_recorded_head(true);
     o.set_witness_format(true);
+    o.set_floor(Some(takeover::REWRITE_SINCE));
     o
 }
 
@@ -3071,4 +3101,1349 @@ fn a_tenure_without_bound_is_caught() {
 #[test]
 fn an_undrained_named_hold_is_caught() {
     take_caught(Mutant::NamedUndrained, UNUSED_POINTER);
+}
+
+// ---------------------------------------------------------------------
+// The holder's second write of its record, and a level that comes back.
+// ---------------------------------------------------------------------
+
+use wasmkeep_cluster::backlog::NotNow;
+use wasmkeep_cluster::hold_cell::NoRewrite;
+use wasmkeep_cluster::local_heads::{self, Proof};
+use wasmkeep_cluster::node_lease::{AcquireError, Rewritten};
+
+/// The second store, on node `v`.
+const ID_B: StoreId = StoreId([3; 16]);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum RwCase {
+    /// The level ends, the backlog empties, and the level comes back on
+    /// the same store, with calls of before it arriving after.
+    Resume,
+    /// A taker reads the record on either side of the rewrite's landing.
+    TakeoverRace,
+    /// A taker that acquired over the old record seals the old store while
+    /// the holder's open and its write are in flight.
+    SealRace,
+    /// The owner stops between the record write and the first append on
+    /// the new store; the taker has no local evidence and its listings are
+    /// behind the bucket.
+    KillAfterRecord,
+    /// The owner stops after its last landing and before the rewrite.
+    KillBeforeRecord,
+    /// A taker and an operator hold the old bytes across two rewrites.
+    StaleRead,
+    /// The tenure's witnesses flap: one store, another, the first again.
+    Flap,
+    /// The rewrite's answer is lost, or the write is given up on and lands
+    /// late or never.
+    LostReply,
+    /// The hold ends while its rewrite is unresolved, and is released.
+    ReleaseDuringAttempt,
+    /// A hold that carried a tail resolved it and drops it; the owner
+    /// stops before, during or after that rewrite.
+    TailDropped,
+    /// The level ends with segments queued: no rewrite until they landed.
+    BacklogLeft,
+}
+const RW_CASES: [RwCase; 11] = [
+    RwCase::Resume,
+    RwCase::TakeoverRace,
+    RwCase::SealRace,
+    RwCase::KillAfterRecord,
+    RwCase::KillBeforeRecord,
+    RwCase::StaleRead,
+    RwCase::Flap,
+    RwCase::LostReply,
+    RwCase::ReleaseDuringAttempt,
+    RwCase::TailDropped,
+    RwCase::BacklogLeft,
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RwMutant {
+    None,
+    /// A record is written again with segments still queued.
+    BacklogLeft,
+    /// A taker's acquisition is not conditional on the record it read.
+    AcquireUnconditional,
+    /// The level is on from the open, before the record names the store.
+    LevelAtOpen,
+    /// A tenure names a store it named before.
+    NamedAgain,
+    /// Telling a store where the bucket is creates the tenure there.
+    OpenCreates,
+    /// The rewritten record keeps the head its hold inherited.
+    KeepsHead,
+    /// The level comes back on the old store while a rewrite is
+    /// unresolved.
+    LevelWhileUnresolved,
+    /// An answer asked before a resume is taken as one of the new level.
+    NamingUnchecked,
+    /// A release on a version its hold's own rewrite replaced.
+    StaleRelease,
+}
+impl RwMutant {
+    fn owner(self) -> OwnersFault {
+        match self {
+            Self::BacklogLeft => OwnersFault::RewriteWithBacklog,
+            Self::NamedAgain => OwnersFault::NamesAgain,
+            Self::KeepsHead => OwnersFault::RewriteKeepsHead,
+            Self::StaleRelease => OwnersFault::ReleaseIgnoresAttempt,
+            _ => OwnersFault::None,
+        }
+    }
+    fn taker(self) -> OwnersFault {
+        match self {
+            Self::AcquireUnconditional => OwnersFault::AcquireUnconditional,
+            _ => OwnersFault::None,
+        }
+    }
+    fn queue(self) -> Fault {
+        match self {
+            Self::BacklogLeft => Fault::WithBacklog,
+            Self::LevelAtOpen | Self::LevelWhileUnresolved => Fault::LevelDuringAttempt,
+            Self::NamingUnchecked => Fault::NamingUnchecked,
+            _ => Fault::None,
+        }
+    }
+    fn store(self) -> Mutation {
+        match self {
+            Self::OpenCreates => Mutation::LandedCreates,
+            _ => Mutation::None,
+        }
+    }
+}
+
+const STALE_ENDED: &str = "an answer asked before a resume ended the level that came back";
+const NEVER_RELEASED: &str = "a record names a hold that ended, for good";
+const STALE_LANDED: &str = "a write conditioned on a record of before landed";
+
+#[derive(Debug, Default)]
+struct RwOut {
+    violation: Option<&'static str>,
+    acknowledged: usize,
+    /// Rewrites known to have landed, naming a witness and naming none.
+    written: usize,
+    written_none: usize,
+    unresolved: usize,
+    superseded: usize,
+    resumes: usize,
+    /// Refusals of the real rules.
+    spent: usize,
+    backlog_refused: usize,
+    moved: usize,
+    early_level_refused: usize,
+    unresolved_level_refused: usize,
+    /// Writes in flight that landed late, and that never could.
+    late_landed: usize,
+    late_dead: usize,
+    lagged_listings: usize,
+    behind_waits: usize,
+    adopted: usize,
+    stale_answers: usize,
+    late_appends_refused: usize,
+    /// A taker's conditional write that met a record written since.
+    raced: usize,
+    stale_refused: usize,
+    served: usize,
+    served_from_new: usize,
+    tails_dropped: usize,
+}
+
+/// The stores and the actor's history.
+struct RwState {
+    stores: Vec<(StoreId, Store<MemoryDisk>, bool)>,
+    history: History,
+    rng: Rng,
+    lag: u64,
+    last_visible: u64,
+}
+impl RwState {
+    fn store(&mut self, id: StoreId) -> Option<&mut Store<MemoryDisk>> {
+        self.stores
+            .iter_mut()
+            .find(|(i, _, up)| *i == id && *up)
+            .map(|(_, s, _)| s)
+    }
+    fn tenures(&self, id: StoreId) -> usize {
+        self.stores
+            .iter()
+            .find(|(i, _, _)| *i == id)
+            .map_or(0, |(_, s, _)| s.tenures())
+    }
+    fn set_up(&mut self, id: StoreId, up: bool) {
+        if let Some(s) = self.stores.iter_mut().find(|(i, _, _)| *i == id) {
+            s.2 = up;
+        }
+    }
+    /// When a listing first shows an upload made now, if it lags.
+    fn visible(&mut self) -> u64 {
+        let at = (now_ms() + self.rng.below(self.lag + 1)).max(self.last_visible);
+        self.last_visible = at;
+        at
+    }
+    fn upload(&mut self, a: &Append, lagged: bool) {
+        let visible = if lagged { self.visible() } else { now_ms() };
+        let a = to_cw(a);
+        self.history.upload(a.segment, a.parent, &a.bytes, visible);
+    }
+}
+
+fn witness_at(node: &str, id: StoreId) -> rh::Witness {
+    rh::Witness {
+        node: rh::NodeName::new(node).unwrap(),
+        store: rh::StoreId(id.0),
+    }
+}
+
+/// The position of a segment as a recorded head names it.
+fn recorded(generation: u64, txid: u64) -> rh::Position {
+    if txid == 0 {
+        rh::Position::Empty
+    } else {
+        rh::Position::Known {
+            generation,
+            txid,
+            checksum: txid * 7,
+        }
+    }
+}
+
+/// One taker's view of the bucket and the stores.
+struct RwCalls {
+    state: Arc<Mutex<RwState>>,
+    valid: bool,
+}
+impl RwCalls {
+    async fn pause(&self) {
+        let ms = self.state.lock().unwrap().rng.below(4);
+        sleep(Duration::from_millis(ms)).await;
+    }
+}
+impl TailCalls for RwCalls {
+    async fn listing(&mut self) -> Result<Listing, String> {
+        self.pause().await;
+        Ok(self.state.lock().unwrap().history.listing_at(now_ms()))
+    }
+    async fn seal(
+        &mut self,
+        tail: &rh::Tail,
+        head: cw::Position,
+    ) -> Result<takeover::Sealed, takeover::Silence> {
+        self.pause().await;
+        let id = StoreId(tail.store.0);
+        let mut s = self.state.lock().unwrap();
+        let Some(store) = s.store(id) else {
+            return Err(takeover::Silence::NoAnswer("down".into()));
+        };
+        let answer = match store.seal(id, ACTOR, tail.generation, from_cw(head)) {
+            Ok(entries) => Message::Tail { store: id, entries },
+            Err(_) => Message::Failed { store: id },
+        };
+        drop(s);
+        let bytes = answer.encode().unwrap();
+        let answer = cw::codec::Message::decode(&bytes).unwrap();
+        takeover::sealed(answer, cw::StoreId(tail.store.0))
+    }
+    async fn upload(&mut self, a: &cw::Append) -> Result<(), String> {
+        self.pause().await;
+        let mut s = self.state.lock().unwrap();
+        let visible = s.visible();
+        s.history.upload(a.segment, a.parent, &a.bytes, visible);
+        if self.valid {
+            Ok(())
+        } else {
+            Err("the hold lapsed".into())
+        }
+    }
+    async fn landed(&mut self, tail: &rh::Tail, at: cw::Position) -> Result<(), takeover::Silence> {
+        self.pause().await;
+        let id = StoreId(tail.store.0);
+        let mut s = self.state.lock().unwrap();
+        let Some(store) = s.store(id) else {
+            return Err(takeover::Silence::NoAnswer("down".into()));
+        };
+        store
+            .landed(id, ACTOR, tail.generation, from_cw(at))
+            .map_err(|e| takeover::Silence::Failed(format!("{e:?}")))
+    }
+}
+
+/// What a schedule shares.
+#[derive(Clone)]
+struct Rw {
+    mem: Mem,
+    state: Arc<Mutex<RwState>>,
+    out: Arc<Mutex<RwOut>>,
+    acknowledged: Arc<Mutex<BTreeSet<(u64, u64)>>>,
+    mutant: RwMutant,
+}
+impl Rw {
+    fn violation(&self, v: &'static str) {
+        self.out.lock().unwrap().violation.get_or_insert(v);
+    }
+    fn count(&self, f: impl FnOnce(&mut RwOut)) {
+        f(&mut self.out.lock().unwrap());
+    }
+    fn ack(&self, generation: u64, txid: u64) {
+        if self.acknowledged.lock().unwrap().insert((generation, txid)) {
+            self.count(|o| o.acknowledged += 1);
+        }
+    }
+    /// Every write still in flight lands now, or is refused for good.
+    fn land_late(&self) -> usize {
+        let flying = self.mem.in_flight();
+        let landed = self.mem.land_late();
+        self.count(|o| {
+            o.late_landed += landed;
+            o.late_dead += flying - landed;
+        });
+        landed
+    }
+    /// A taker's acquisition: a conditional write that met a record
+    /// written since its read is unresolved, its resolver finds the record
+    /// is not its own, and the next attempt reads again.
+    async fn acquire(&self, t: &Owners<Mem, SimClock>) -> Option<Hold> {
+        for _ in 0..ATTEMPTS {
+            match fresh(t).acquire(KEY, || true, async || Ok(1)).await {
+                Ok(hold) => return Some(hold),
+                Err(AcquireError::Unresolved { generation, before }) => {
+                    self.count(|o| o.raced += 1);
+                    let _ = fresh(t)
+                        .resolve(KEY, generation, before.as_deref(), false)
+                        .await;
+                }
+                Err(_) => {}
+            }
+            let ms = self.state.lock().unwrap().rng.below(6);
+            sleep(Duration::from_millis(ms)).await;
+        }
+        None
+    }
+    /// One taker's hold: its tail resolved with the real steps, then a
+    /// restore from a new listing that must reach what the resolution saw
+    /// and prove the requirement the hold inherited from the record (the
+    /// real proof: its exact position, or a later generation). The head
+    /// it verified, or why it could not serve.
+    async fn restore(&self, cell: &Mutex<Option<Hold>>) -> Result<rh::Position, Unresolved> {
+        let (peers, inherited) = {
+            let guard = cell.lock().unwrap();
+            let hold = guard.as_ref().ok_or(Unresolved::Late)?;
+            (hold.head.peers, hold.head.inherited)
+        };
+        let mut reach = None;
+        if let Some(tail) = peers.tail.filter(|_| !peers.tail_resolved) {
+            let mut calls = RwCalls {
+                state: Arc::clone(&self.state),
+                valid: true,
+            };
+            let resolved = takeover::resolve(&tail, ACTOR, &mut calls, || {
+                hold_cell::acknowledge(cell, || true, None)
+            })
+            .await;
+            reach = Some(match resolved {
+                Ok(Resolved::Covered { head }) => head,
+                Ok(Resolved::Uploaded { top, .. }) => top,
+                Err(e) => return Err(e),
+            });
+        }
+        for _ in 0..RESTORE_LISTINGS {
+            let ms = 1 + self.state.lock().unwrap().rng.below(3);
+            sleep(Duration::from_millis(ms)).await;
+            let listing = self.state.lock().unwrap().history.listing_at(now_ms());
+            let Some(chain) = History::chain(&listing) else {
+                continue;
+            };
+            let (generation, txid) = chain.last().copied().unwrap_or((0, 0));
+            let head = cw::Position { generation, txid };
+            let replayed: Vec<_> = chain
+                .iter()
+                .map(|&(generation, txid)| (rp::SegmentId { generation, txid }, Some(txid * 7)))
+                .collect();
+            let proven = local_heads::prove(inherited.as_ref(), &replayed) == Proof::Proven;
+            if proven && reach.is_none_or(|top| takeover::reaches(head, top)) {
+                let at = recorded(generation, txid);
+                hold_cell::verify(cell, || true, at).map_err(|_| Unresolved::Late)?;
+                hold_cell::resolved(cell, || true).map_err(|_| Unresolved::Late)?;
+                let acknowledged = self.acknowledged.lock().unwrap().clone();
+                if acknowledged.iter().any(|k| !chain.contains(k)) {
+                    self.violation(SERVED_SHORT);
+                }
+                return Ok(at);
+            }
+            self.count(|o| o.lagged_listings += 1);
+        }
+        Err(Unresolved::Behind)
+    }
+    /// Takeovers by `node`'s process `instance` until one serves: each
+    /// that cannot resolve or restore releases (keeping its tail, and the
+    /// requirement it inherited) and the next tries later. The hold that
+    /// served, in its cell; `None` if none did.
+    async fn take_over(
+        &self,
+        node: &str,
+        instance: &str,
+    ) -> Option<(Owners<Mem, SimClock>, Mutex<Option<Hold>>, rh::Position)> {
+        let t = owners(&self.mem, node, instance, self.mutant.taker());
+        for _ in 0..ATTEMPTS {
+            let hold = self.acquire(&t).await?;
+            let from_new = hold
+                .head
+                .peers
+                .tail
+                .is_some_and(|tail| tail.store.0 == ID_B.0);
+            let cell = Mutex::new(Some(hold));
+            match self.restore(&cell).await {
+                Ok(head) => {
+                    self.count(|o| {
+                        o.served += 1;
+                        o.served_from_new += usize::from(from_new);
+                    });
+                    return Some((t, cell, head));
+                }
+                Err(_) => {
+                    self.count(|o| o.behind_waits += 1);
+                    let held = hold_cell::end(&cell).unwrap();
+                    assert_eq!(fresh(&t).release(&held).await, Released::Released);
+                    let ms = {
+                        let mut s = self.state.lock().unwrap();
+                        let most = s.lag + 10;
+                        s.rng.below(most)
+                    };
+                    sleep(Duration::from_millis(ms)).await;
+                }
+            }
+        }
+        None
+    }
+    /// [`Self::take_over`], which must serve while the stores answer.
+    async fn taken_over(&self, node: &str, instance: &str) -> bool {
+        let served = self.take_over(node, instance).await.is_some();
+        if !served {
+            if self.mutant == RwMutant::None {
+                panic!("a takeover never served, with every store up");
+            }
+            self.violation(STUCK);
+        }
+        served
+    }
+}
+
+/// A holder's tenure: the real `Owners`, hold cell and backlog rules.
+struct Holder {
+    o: Owners<Mem, SimClock>,
+    cell: Mutex<Option<Hold>>,
+    queue: Queue<Append>,
+    generation: u64,
+    /// The last segment written, or what the tenure was restored at.
+    head: Position,
+    /// What the tenure was restored at.
+    base: Position,
+    /// The store the level appends to.
+    target: Option<StoreId>,
+    /// Whether the owner's uploads are listed late.
+    lagged: bool,
+}
+impl Holder {
+    /// The first tenure of the actor, by `a`'s process `i1`, naming
+    /// `witness`.
+    async fn first(x: &Rw, witness: Option<rh::Witness>) -> Self {
+        let o = owners(&x.mem, "a", "i1", x.mutant.owner());
+        let hold = o
+            .acquire_naming(
+                KEY,
+                || true,
+                async || Ok(1),
+                |_, _| Ok(None),
+                Naming {
+                    witness,
+                    drained_own: None,
+                },
+            )
+            .await
+            .expect("the record is free");
+        assert_eq!(hold.head.peers.witness, witness);
+        let cell = Mutex::new(Some(hold));
+        hold_cell::verify(&cell, || true, rh::Position::Empty).unwrap();
+        let mut held = Self {
+            o,
+            cell,
+            queue: Queue::new().with_fault(x.mutant.queue()),
+            generation: 1,
+            head: Position::default(),
+            base: Position::default(),
+            target: witness.map(|w| StoreId(w.store.0)),
+            lagged: false,
+        };
+        if witness.is_none() {
+            held.queue.end_level();
+        }
+        held.queue.drained_if_empty(&held.cell);
+        held
+    }
+    /// A tenure that took the actor over and serves it, strict.
+    fn strict(
+        x: &Rw,
+        o: Owners<Mem, SimClock>,
+        cell: Mutex<Option<Hold>>,
+        head: rh::Position,
+    ) -> Self {
+        let generation = cell.lock().unwrap().as_ref().unwrap().generation;
+        let head = match head {
+            rh::Position::Known {
+                generation, txid, ..
+            } => Position { generation, txid },
+            _ => Position::default(),
+        };
+        let mut queue = Queue::new().with_fault(x.mutant.queue());
+        queue.end_level();
+        Self {
+            o,
+            cell,
+            queue,
+            generation,
+            head,
+            base: head,
+            target: None,
+            lagged: false,
+        }
+    }
+    fn peers(&self) -> hold_cell::Peers {
+        self.cell.lock().unwrap().as_ref().unwrap().head.peers
+    }
+    fn tell(&self, x: &Rw, txid: u64) {
+        let Some(id) = self.target else {
+            return;
+        };
+        let at = Position {
+            generation: self.generation,
+            txid,
+        };
+        if let Some(store) = x.state.lock().unwrap().store(id) {
+            let _ = store.landed(id, ACTOR, self.generation, at);
+        }
+    }
+    /// One write: queued, sent to the witness while the level lasts, and
+    /// acknowledged as the backlog decides. The segment, and what the
+    /// witness was asked under.
+    fn write(&mut self, x: &Rw) -> (Append, u64) {
+        let txid = self.head.txid + 1;
+        let a = seg(self.generation, txid, self.head, 9);
+        self.head = a.segment;
+        let now = now_ms();
+        self.queue
+            .push(txid, recorded(self.generation, txid), 9, now, a.clone());
+        let naming = self.queue.naming();
+        let mut reply = cw::WitnessReply::Pending;
+        let mut elapsed = Duration::ZERO;
+        if !self.queue.level_ended()
+            && let Some(id) = self.target
+        {
+            let owed = self.queue.take_owed();
+            let mut s = x.state.lock().unwrap();
+            match s.store(id) {
+                Some(store) => {
+                    if let Some(t) = owed {
+                        let at = Position {
+                            generation: self.generation,
+                            txid: t,
+                        };
+                        let _ = store.landed(id, ACTOR, self.generation, at);
+                    }
+                    reply = match store.append(id, a.clone()) {
+                        Ok(Answer::Held) => cw::WitnessReply::Held,
+                        Ok(Answer::NoRoom) => cw::WitnessReply::NoRoom,
+                        Err(_) => cw::WitnessReply::Failed,
+                    };
+                }
+                // No answer within the wait: the level ends.
+                None => elapsed = cw::ANSWER_WAIT,
+            }
+        }
+        let decision =
+            self.queue
+                .answered_under(naming, &self.cell, || true, txid, reply, elapsed, now);
+        if decision == cw::Decision::PeerHeld {
+            x.ack(self.generation, txid);
+        }
+        (a, naming)
+    }
+    /// The oldest segment queued reaches the bucket.
+    fn upload(&mut self, x: &Rw) -> bool {
+        let Some((txid, a)) = self.queue.front().map(|(t, a)| (t, a.clone())) else {
+            return false;
+        };
+        x.state.lock().unwrap().upload(&a, self.lagged);
+        match self.queue.landed(&self.cell, || true, txid) {
+            Some(Ok(landed)) => {
+                if landed.acknowledged {
+                    x.ack(self.generation, txid);
+                }
+                if landed.held {
+                    self.tell(x, txid);
+                }
+            }
+            Some(Err(_)) => {}
+            None => panic!("landed out of order"),
+        }
+        if let Some(owed) = self.queue.take_owed_after_end() {
+            self.tell(x, owed);
+        }
+        true
+    }
+    fn drain(&mut self, x: &Rw) {
+        while self.upload(x) {}
+    }
+    /// `count` writes, each uploaded at once unless `keep` says to leave
+    /// the last ones queued.
+    fn writes(&mut self, x: &Rw, count: u64, keep: u64) {
+        for n in 0..count {
+            self.write(x);
+            if n + keep < count {
+                self.drain(x);
+            }
+        }
+    }
+    /// The level ends: its witness answers an append with an error. That
+    /// write waits for the bucket.
+    fn level_ends(&mut self, x: &Rw) {
+        let Some(id) = self.target else {
+            return;
+        };
+        x.state.lock().unwrap().set_up(id, false);
+        self.write(x);
+        x.state.lock().unwrap().set_up(id, true);
+        assert!(self.queue.level_ended());
+    }
+    /// Where the bucket is, as the holder tells a store: the tenure's
+    /// last landing, or what it was restored at.
+    fn bucket_head(&self) -> (Position, Option<u64>) {
+        let told = self.queue.bucket_head();
+        let at = told.map_or(self.base, |txid| Position {
+            generation: self.generation,
+            txid,
+        });
+        (at, told)
+    }
+    /// Tells store `id` where the bucket is. What it was told, if it
+    /// answered.
+    fn open(&self, x: &Rw, id: StoreId) -> Option<Option<u64>> {
+        let (at, told) = self.bucket_head();
+        let mut s = x.state.lock().unwrap();
+        let store = s.store(id)?;
+        store
+            .landed(id, ACTOR, self.generation, at)
+            .is_ok()
+            .then_some(told)
+    }
+    /// The level comes back on the store the record names.
+    fn resume(&mut self, x: &Rw) -> Result<u64, NotNow> {
+        let id = StoreId(self.peers().witness.ok_or(NotNow::Late)?.store.0);
+        let told = self.open(x, id).ok_or(NotNow::Late)?;
+        let naming = self.queue.resume(&self.cell, || true, told)?;
+        self.target = Some(id);
+        x.count(|o| o.resumes += 1);
+        Ok(naming)
+    }
+    /// The first step of a rewrite naming `witness`: the backlog's rule,
+    /// then the hold's.
+    fn begin(&mut self, x: &Rw, witness: Option<rh::Witness>) -> Result<(), NoRewrite> {
+        if let Err(why) = self.queue.rewritable() {
+            assert_ne!(why, NotNow::LevelOn, "a rewrite with the level on");
+            x.count(|o| o.backlog_refused += 1);
+            return Err(NoRewrite::Backlog);
+        }
+        match fresh(&self.o).rewriting(&self.cell, || true, witness) {
+            Ok(_) => Ok(()),
+            Err(why) => {
+                if why == NoRewrite::Spent {
+                    x.count(|o| o.spent += 1);
+                }
+                Err(why)
+            }
+        }
+    }
+    /// Sends the attempt, delivered as `delivery`. Once it is known to
+    /// have landed the level starts on the store it names.
+    async fn send(&mut self, x: &Rw, delivery: Delivery) -> Rewritten {
+        x.mem.deliver_next(delivery);
+        let sent = fresh(&self.o).rewrite(&self.cell, || true).await;
+        x.mem.deliver_next(Delivery::Prompt);
+        match sent {
+            Rewritten::Written => {
+                let witness = self.peers().witness;
+                x.count(|o| {
+                    o.written += usize::from(witness.is_some());
+                    o.written_none += usize::from(witness.is_none());
+                });
+                self.target = witness.map(|w| StoreId(w.store.0));
+                if witness.is_some() {
+                    self.queue
+                        .renamed(&self.cell, || true)
+                        .expect("a confirmed rewrite starts its level");
+                }
+            }
+            Rewritten::Unresolved => x.count(|o| o.unresolved += 1),
+            Rewritten::Superseded => x.count(|o| o.superseded += 1),
+            Rewritten::NotSent => {}
+        }
+        sent
+    }
+    /// A whole rewrite to `witness`: begun, the store opened, sent.
+    /// `None`: refused, or its store did not answer.
+    async fn rewrite(
+        &mut self,
+        x: &Rw,
+        witness: Option<rh::Witness>,
+        delivery: Delivery,
+    ) -> Option<Rewritten> {
+        self.begin(x, witness).ok()?;
+        if let Some(w) = witness
+            && self.open(x, StoreId(w.store.0)).is_none()
+        {
+            assert!(hold_cell::rewrite_dropped(&self.cell));
+            return None;
+        }
+        Some(self.send(x, delivery).await)
+    }
+    /// The owner's process stops: its node is back under another instance,
+    /// and its record is free.
+    fn stop(&self, x: &Rw) {
+        let node = self.o.node().to_owned();
+        x.mem
+            .restarted(&node, &format!("{}-gone", self.o.instance()));
+    }
+}
+
+fn rewrite_simulate(seed: u64, mutant: RwMutant) -> RwOut {
+    Runtime::with_seed_and_config(seed, Default::default()).block_on(async move {
+        START.with(|s| s.set(Some(madsim::time::Instant::now())));
+        let case = RW_CASES[seed as usize % RW_CASES.len()];
+        let mut rng = Rng::new(seed ^ 0x0d13);
+        let open = |id: StoreId| {
+            let mut store = Store::open(MemoryDisk::default(), id, STORE_BYTES).unwrap();
+            store.mutate(mutant.store());
+            (id, store, true)
+        };
+        let x = Rw {
+            mem: Mem::new(seed),
+            state: Arc::new(Mutex::new(RwState {
+                stores: vec![open(ID), open(ID_B)],
+                history: History::default(),
+                rng: Rng::new(seed ^ 0x0a51),
+                lag: 0,
+                last_visible: 0,
+            })),
+            out: Arc::default(),
+            acknowledged: Arc::default(),
+            mutant,
+        };
+        x.mem.restarted("a", "i1");
+        x.mem.restarted("b", "j1");
+        x.mem.restarted("p", "i0");
+        let a_ref = witness_at("w", ID);
+        let b_ref = witness_at("v", ID_B);
+
+        match case {
+            RwCase::Resume => {
+                let mut h = Holder::first(&x, Some(a_ref)).await;
+                h.writes(&x, 1 + rng.below(3), 0);
+                // The level ends at a write whose append is still on its
+                // way: it reaches the store, and is answered, only after
+                // the level came back.
+                x.state.lock().unwrap().set_up(ID, false);
+                let (late, asked_under) = h.write(&x);
+                x.state.lock().unwrap().set_up(ID, true);
+                assert!(h.queue.level_ended());
+                h.writes(&x, rng.below(3), 0);
+                h.drain(&x);
+                // A write between telling the store and the level coming
+                // back moves the bucket's head: the store is told again.
+                if rng.chance(40) && mutant == RwMutant::None {
+                    let told = h.open(&x, ID).unwrap();
+                    h.write(&x);
+                    assert_eq!(h.queue.resume(&h.cell, || true, told), Err(NotNow::Backlog));
+                    h.drain(&x);
+                    assert_eq!(h.queue.resume(&h.cell, || true, told), Err(NotNow::Moved));
+                    x.count(|o| o.moved += 1);
+                }
+                h.resume(&x).expect("the level comes back");
+                // The append of before: at or below what the store was told
+                // landed.
+                if let Some(store) = x.state.lock().unwrap().store(ID) {
+                    assert!(store.append(ID, late.clone()).is_err());
+                    x.count(|o| o.late_appends_refused += 1);
+                }
+                // Its answer, an error: of an earlier naming.
+                h.queue.answered_under(
+                    asked_under,
+                    &h.cell,
+                    || true,
+                    late.segment.txid,
+                    cw::WitnessReply::Failed,
+                    Duration::ZERO,
+                    now_ms(),
+                );
+                x.count(|o| o.stale_answers += 1);
+                if h.queue.level_ended() {
+                    x.violation(STALE_ENDED);
+                }
+                // A landing told before the resume, arriving now.
+                h.tell(&x, late.segment.txid);
+                let kept = 1 + rng.below(2);
+                h.writes(&x, kept + rng.below(2), kept);
+                h.stop(&x);
+                x.taken_over("b", "j1").await;
+            }
+            RwCase::TakeoverRace => {
+                let mut h = Holder::first(&x, Some(a_ref)).await;
+                h.writes(&x, 1 + rng.below(3), 0);
+                h.level_ends(&x);
+                h.drain(&x);
+                if rng.chance(50) {
+                    // The rewrite is given up on, the owner stops, and the
+                    // write lands while a taker acquires.
+                    assert_eq!(
+                        h.rewrite(&x, Some(b_ref), Delivery::Abandoned).await,
+                        Some(Rewritten::Unresolved)
+                    );
+                    h.stop(&x);
+                    let landing = {
+                        let x = x.clone();
+                        let delay = rng.below(30);
+                        madsim::task::spawn(async move {
+                            sleep(Duration::from_millis(delay)).await;
+                            x.land_late();
+                        })
+                    };
+                    x.taken_over("b", "j1").await;
+                    landing.await.unwrap();
+                } else {
+                    // A taker read the old record; the rewrite lands and is
+                    // confirmed, writes are acknowledged on the new store,
+                    // and the owner stops: all before the taker goes on.
+                    x.mem.stall_next_get(KEY, 400);
+                    let taking = {
+                        let x = x.clone();
+                        madsim::task::spawn(async move { x.taken_over("b", "j1").await })
+                    };
+                    sleep(Duration::from_millis(15)).await;
+                    assert_eq!(
+                        h.rewrite(&x, Some(b_ref), Delivery::Prompt).await,
+                        Some(Rewritten::Written)
+                    );
+                    let kept = 1 + rng.below(2);
+                    h.writes(&x, kept, kept);
+                    h.stop(&x);
+                    taking.await.unwrap();
+                }
+            }
+            RwCase::SealRace => {
+                let mut h = Holder::first(&x, Some(a_ref)).await;
+                h.writes(&x, 1 + rng.below(3), 0);
+                h.level_ends(&x);
+                h.drain(&x);
+                h.begin(&x, Some(b_ref)).unwrap();
+                h.open(&x, ID_B).unwrap();
+                if mutant == RwMutant::None {
+                    assert_eq!(x.state.lock().unwrap().tenures(ID_B), 0);
+                }
+                // The record does not name the new store yet: no level on
+                // it, and a write waits for the bucket.
+                if mutant != RwMutant::LevelWhileUnresolved {
+                    match h.queue.renamed(&h.cell, || true) {
+                        Ok(_) => h.target = Some(ID_B),
+                        Err(why) => {
+                            assert_eq!(why, NotNow::Unresolved);
+                            x.count(|o| o.early_level_refused += 1);
+                        }
+                    }
+                }
+                h.write(&x);
+                h.stop(&x);
+                // A taker acquires over the old record and seals the old
+                // store; the holder's write is sent only then.
+                let served = x.take_over("b", "j1").await;
+                let sent = h.send(&x, Delivery::Prompt).await;
+                if mutant == RwMutant::None {
+                    assert!(served.is_some());
+                    assert_eq!(sent, Rewritten::Superseded);
+                    // The old store is sealed: nothing more is held there.
+                    let late = seg(1, h.head.txid + 1, h.head, 9);
+                    let mut s = x.state.lock().unwrap();
+                    assert!(s.store(ID).unwrap().append(ID, late).is_err());
+                }
+            }
+            RwCase::KillAfterRecord | RwCase::KillBeforeRecord => {
+                {
+                    let mut s = x.state.lock().unwrap();
+                    s.lag = 200 + rng.below(600);
+                }
+                let mut h = Holder::first(&x, Some(a_ref)).await;
+                h.lagged = true;
+                h.writes(&x, 2 + rng.below(3), 0);
+                h.level_ends(&x);
+                h.drain(&x);
+                if case == RwCase::KillAfterRecord {
+                    let to = if rng.chance(70) { Some(b_ref) } else { None };
+                    assert_eq!(
+                        h.rewrite(&x, to, Delivery::Prompt).await,
+                        Some(Rewritten::Written)
+                    );
+                    // Nothing reaches the new store before the owner stops.
+                    if mutant == RwMutant::None {
+                        assert_eq!(x.state.lock().unwrap().tenures(ID_B), 0);
+                    }
+                } else if rng.chance(50) {
+                    // Begun and the store told, nothing sent; or given up
+                    // on and never landing.
+                    h.begin(&x, Some(b_ref)).unwrap();
+                    h.open(&x, ID_B).unwrap();
+                    if rng.chance(50) {
+                        h.send(&x, Delivery::Abandoned).await;
+                        x.mem.drop_late();
+                    }
+                }
+                h.stop(&x);
+                // The taker has no evidence of its own, and lists at once.
+                x.taken_over("b", "j1").await;
+            }
+            RwCase::StaleRead => {
+                let mut h = Holder::first(&x, Some(a_ref)).await;
+                h.writes(&x, 1 + rng.below(3), 0);
+                h.level_ends(&x);
+                h.drain(&x);
+                // A taker's read of the old record, and the record it would
+                // write over it.
+                let (old, version) = x.mem.get(KEY).await.unwrap().unwrap();
+                let old = OwnerRecord::decode(&old).unwrap();
+                let stale = OwnerRecord {
+                    holder: Some(("b".into(), "j1".into())),
+                    generation: old.generation + 1,
+                    recorded: Some(rh::RecordedHead {
+                        tail: wasmkeep_cluster::node_lease::acquired_tail(Some(&old)),
+                        ..rh::RecordedHead::UNKNOWN
+                    }),
+                };
+                // An operator's read of it, held across both rewrites.
+                x.mem.stall_next_get(KEY, 300);
+                let accepting = {
+                    let mem = x.mem.clone();
+                    madsim::task::spawn(async move {
+                        takeover::accept_loss(&mem, KEY, |_| true, async |_, _| Ok(true)).await
+                    })
+                };
+                sleep(Duration::from_millis(15)).await;
+                assert_eq!(
+                    h.rewrite(&x, Some(b_ref), Delivery::Prompt).await,
+                    Some(Rewritten::Written)
+                );
+                for round in 0..2 {
+                    if x.mem.replace(KEY, stale.encode(), &version).await.is_ok() {
+                        x.violation(STALE_LANDED);
+                    } else {
+                        x.count(|o| o.stale_refused += 1);
+                    }
+                    if round == 0 {
+                        h.level_ends(&x);
+                        h.drain(&x);
+                        assert_eq!(
+                            h.rewrite(&x, None, Delivery::Prompt).await,
+                            Some(Rewritten::Written)
+                        );
+                    }
+                }
+                match accepting.await.unwrap() {
+                    Ok(Loss::Changed) => x.count(|o| o.stale_refused += 1),
+                    other => {
+                        assert_ne!(mutant, RwMutant::None, "{other:?}");
+                        x.violation(STALE_LANDED);
+                    }
+                }
+                h.writes(&x, 1, 0);
+                h.stop(&x);
+                x.taken_over("b", "j1").await;
+            }
+            RwCase::Flap => {
+                let mut h = Holder::first(&x, Some(a_ref)).await;
+                h.writes(&x, 1 + rng.below(3), 0);
+                h.level_ends(&x);
+                h.drain(&x);
+                // To the second store, then back to the first, with no
+                // write acknowledged in between: a record of this tenure
+                // would be written twice.
+                assert_eq!(
+                    h.rewrite(&x, Some(b_ref), Delivery::Prompt).await,
+                    Some(Rewritten::Written)
+                );
+                h.queue.end_level();
+                let back = h.rewrite(&x, Some(a_ref), Delivery::Prompt).await;
+                if back.is_none() {
+                    // The real rule: the tenure stays as it is, and its
+                    // level comes back on the store it names.
+                    h.resume(&x).unwrap();
+                } else {
+                    // The first try of the next rewrite stays in flight
+                    // while its retry lands; then the first store again,
+                    // under the bytes that try was conditioned on.
+                    h.queue.end_level();
+                    h.rewrite(&x, Some(b_ref), Delivery::Twin).await;
+                    h.queue.end_level();
+                    h.rewrite(&x, Some(a_ref), Delivery::Prompt).await;
+                }
+                let kept = 1 + rng.below(2);
+                h.writes(&x, kept, kept);
+                x.land_late();
+                h.stop(&x);
+                x.taken_over("b", "j1").await;
+            }
+            RwCase::LostReply => {
+                let mut h = Holder::first(&x, Some(a_ref)).await;
+                h.writes(&x, 1 + rng.below(3), 0);
+                h.level_ends(&x);
+                h.drain(&x);
+                if rng.chance(30) {
+                    // Landed, its answer lost: read back as this write.
+                    assert_eq!(
+                        h.rewrite(&x, Some(b_ref), Delivery::ReplyLost).await,
+                        Some(Rewritten::Written)
+                    );
+                } else {
+                    assert_eq!(
+                        h.rewrite(&x, Some(b_ref), Delivery::Abandoned).await,
+                        Some(Rewritten::Unresolved)
+                    );
+                    // The record may be either: no level on the old store,
+                    // however long the wait.
+                    sleep(Duration::from_millis(40_000)).await;
+                    if mutant != RwMutant::LevelAtOpen {
+                        match h.resume(&x) {
+                            Ok(_) => {}
+                            Err(why) => {
+                                assert_eq!(why, NotNow::Unresolved);
+                                x.count(|o| o.unresolved_level_refused += 1);
+                            }
+                        }
+                    }
+                    let kept = 1 + rng.below(2);
+                    h.writes(&x, kept, kept);
+                    let first = rng.chance(50);
+                    if first {
+                        x.land_late();
+                    }
+                    if mutant == RwMutant::None {
+                        // Sent again, the same bytes on the same condition:
+                        // whichever copy lands first is the write.
+                        h.drain(&x);
+                        assert_eq!(h.send(&x, Delivery::Prompt).await, Rewritten::Written);
+                        if !first {
+                            assert_eq!(x.land_late(), 0);
+                        }
+                    }
+                }
+                let kept = 1 + rng.below(2);
+                h.writes(&x, kept, kept);
+                x.land_late();
+                h.stop(&x);
+                x.taken_over("b", "j1").await;
+            }
+            RwCase::ReleaseDuringAttempt => {
+                let mut h = Holder::first(&x, Some(a_ref)).await;
+                h.writes(&x, 1 + rng.below(3), 0);
+                h.level_ends(&x);
+                h.drain(&x);
+                let to = if rng.chance(70) { Some(b_ref) } else { None };
+                assert_eq!(
+                    h.rewrite(&x, to, Delivery::Abandoned).await,
+                    Some(Rewritten::Unresolved)
+                );
+                let first = rng.chance(60);
+                if first {
+                    assert_eq!(x.land_late(), 1);
+                }
+                // The hold ends, the attempt in it, and is released.
+                let held = hold_cell::end(&h.cell).unwrap();
+                let mut released = Released::Pending;
+                for _ in 0..ATTEMPTS {
+                    released = fresh(&h.o).release(&held).await;
+                    if released != Released::Pending {
+                        break;
+                    }
+                    sleep(Duration::from_millis(5)).await;
+                }
+                if released != Released::Released {
+                    assert_ne!(mutant, RwMutant::None, "{released:?}");
+                    x.violation(NEVER_RELEASED);
+                }
+                if first {
+                    x.count(|o| o.adopted += 1);
+                } else {
+                    assert_eq!(x.land_late(), 0);
+                }
+                let record = x.mem.record().unwrap();
+                if mutant == RwMutant::None {
+                    assert!(record.holder.is_none() && !record.carries(), "{record:?}");
+                }
+                x.taken_over("b", "j1").await;
+            }
+            RwCase::TailDropped => {
+                // An earlier owner stops with writes on its witness only.
+                let mut p = {
+                    let o = owners(&x.mem, "p", "i0", OwnersFault::None);
+                    let mut h = Holder::first(&x, None).await;
+                    // `first` acquired as `a`: release it, and acquire as
+                    // the earlier owner naming the first store.
+                    let held = hold_cell::end(&h.cell).unwrap();
+                    assert_eq!(fresh(&h.o).release(&held).await, Released::Released);
+                    let hold = o
+                        .acquire_naming(
+                            KEY,
+                            || true,
+                            async || Ok(1),
+                            |_, _| Ok(None),
+                            Naming {
+                                witness: Some(a_ref),
+                                drained_own: None,
+                            },
+                        )
+                        .await
+                        .unwrap();
+                    h.generation = hold.generation;
+                    h.cell = Mutex::new(Some(hold));
+                    hold_cell::verify(&h.cell, || true, rh::Position::Empty).unwrap();
+                    h.queue = Queue::new().with_fault(mutant.queue());
+                    h.queue.drained_if_empty(&h.cell);
+                    h.target = Some(ID);
+                    h.o = o;
+                    h
+                };
+                let kept = 1 + rng.below(2);
+                p.writes(&x, kept + rng.below(2), kept);
+                p.stop(&x);
+                // The next owner resolves the tail and serves.
+                let Some((o, cell, head)) = x.take_over("a", "i1").await else {
+                    panic!("the tail's store answers");
+                };
+                let mut h = Holder::strict(&x, o, cell, head);
+                assert!(h.peers().tail.is_some() && h.peers().tail_resolved);
+                // It drops the tail: for the store that held it, the other
+                // one, or none.
+                let to = match rng.below(3) {
+                    0 => Some(a_ref),
+                    1 => Some(b_ref),
+                    _ => None,
+                };
+                match rng.below(3) {
+                    0 => {
+                        // Stopped before the record write: the store was
+                        // told, and holds no tenure of this generation.
+                        h.begin(&x, to).unwrap();
+                        if let Some(w) = to {
+                            h.open(&x, StoreId(w.store.0)).unwrap();
+                        }
+                    }
+                    1 => {
+                        // During: the write lands late, or never.
+                        h.writes(&x, rng.below(2), 0);
+                        assert_eq!(
+                            h.rewrite(&x, to, Delivery::Abandoned).await,
+                            Some(Rewritten::Unresolved)
+                        );
+                        if rng.chance(50) {
+                            x.land_late();
+                        } else {
+                            x.mem.drop_late();
+                        }
+                    }
+                    _ => {
+                        h.writes(&x, rng.below(2), 0);
+                        assert_eq!(
+                            h.rewrite(&x, to, Delivery::Prompt).await,
+                            Some(Rewritten::Written)
+                        );
+                        x.count(|o| o.tails_dropped += 1);
+                        let kept = rng.below(3);
+                        h.writes(&x, kept + rng.below(2), kept);
+                    }
+                }
+                h.stop(&x);
+                x.taken_over("b", "j1").await;
+            }
+            RwCase::BacklogLeft => {
+                let mut h = Holder::first(&x, Some(a_ref)).await;
+                h.writes(&x, 1 + rng.below(3), 0);
+                // Acknowledged on the witness, not in the bucket yet.
+                let kept = 1 + rng.below(2);
+                h.writes(&x, kept, kept);
+                h.queue.end_level();
+                let rewritten = h.rewrite(&x, Some(b_ref), Delivery::Prompt).await;
+                if mutant == RwMutant::None {
+                    assert_eq!(rewritten, None);
+                    // Once they landed, it may.
+                    h.drain(&x);
+                    assert_eq!(
+                        h.rewrite(&x, Some(b_ref), Delivery::Prompt).await,
+                        Some(Rewritten::Written)
+                    );
+                    let kept = 1 + rng.below(2);
+                    h.writes(&x, kept, kept);
+                }
+                h.stop(&x);
+                x.taken_over("b", "j1").await;
+            }
+        }
+        std::mem::take(&mut *x.out.lock().unwrap())
+    })
+}
+
+#[test]
+fn every_rewrite_keeps_what_was_acknowledged_or_waits() {
+    let count = seeds();
+    let mut cases = BTreeMap::new();
+    let mut total = RwOut::default();
+    for seed in 0..count {
+        let out = rewrite_simulate(seed, RwMutant::None);
+        assert!(out.violation.is_none(), "seed {seed}: {out:?}");
+        *cases
+            .entry(RW_CASES[seed as usize % RW_CASES.len()])
+            .or_insert(0u64) += 1;
+        total.acknowledged += out.acknowledged;
+        total.written += out.written;
+        total.written_none += out.written_none;
+        total.unresolved += out.unresolved;
+        total.superseded += out.superseded;
+        total.resumes += out.resumes;
+        total.spent += out.spent;
+        total.backlog_refused += out.backlog_refused;
+        total.moved += out.moved;
+        total.early_level_refused += out.early_level_refused;
+        total.unresolved_level_refused += out.unresolved_level_refused;
+        total.late_landed += out.late_landed;
+        total.late_dead += out.late_dead;
+        total.lagged_listings += out.lagged_listings;
+        total.behind_waits += out.behind_waits;
+        total.adopted += out.adopted;
+        total.stale_answers += out.stale_answers;
+        total.late_appends_refused += out.late_appends_refused;
+        total.raced += out.raced;
+        total.stale_refused += out.stale_refused;
+        total.served += out.served;
+        total.served_from_new += out.served_from_new;
+        total.tails_dropped += out.tails_dropped;
+    }
+    // Every case ran, each on its share of the seeds, and each event the
+    // cases are about happened: the test cannot pass empty.
+    assert_eq!(cases.len(), RW_CASES.len());
+    let share = count / RW_CASES.len() as u64;
+    assert!(cases.values().all(|n| *n >= share), "{cases:?}");
+    assert!(
+        total.acknowledged > 0
+            && total.written > 0
+            && total.written_none > 0
+            && total.unresolved > 0
+            && total.superseded > 0
+            && total.resumes > 0
+            && total.spent > 0
+            && total.backlog_refused > 0
+            && total.moved > 0
+            && total.early_level_refused > 0
+            && total.unresolved_level_refused > 0
+            && total.late_landed > 0
+            && total.late_dead > 0
+            && total.lagged_listings > 0
+            && total.behind_waits > 0
+            && total.adopted > 0
+            && total.stale_answers > 0
+            && total.late_appends_refused > 0
+            && total.raced > 0
+            && total.stale_refused > 0
+            && total.served_from_new > 0
+            && total.tails_dropped > 0
+            && total.served as u64 >= count,
+        "{total:?}"
+    );
+    println!("{total:?}");
+}
+
+/// `mutant` must be caught as `expected` in the case written for it: a
+/// mutation caught only elsewhere is caught by accident.
+fn rewrite_caught(mutant: RwMutant, expected: &'static str, case: RwCase) {
+    let mut caught = BTreeMap::new();
+    for seed in 0..seeds() {
+        if rewrite_simulate(seed, mutant).violation == Some(expected) {
+            *caught
+                .entry(RW_CASES[seed as usize % RW_CASES.len()])
+                .or_insert(0u64) += 1;
+        }
+    }
+    println!("{mutant:?}: {caught:?}");
+    assert!(
+        caught.contains_key(&case),
+        "{mutant:?} was never caught in {case:?} as: {expected} ({caught:?})"
+    );
+}
+
+/// The record then names a store that holds nothing of the tenure, with
+/// a head (the tenure's acknowledged one) the bucket does not reach: the
+/// takeover waits for writes only the store it left holds, and never
+/// serves.
+#[test]
+fn a_rewrite_with_a_backlog_left_is_caught() {
+    rewrite_caught(RwMutant::BacklogLeft, STUCK, RwCase::BacklogLeft);
+}
+
+#[test]
+fn an_acquisition_not_conditional_on_the_record_read_is_caught() {
+    rewrite_caught(
+        RwMutant::AcquireUnconditional,
+        SERVED_SHORT,
+        RwCase::TakeoverRace,
+    );
+}
+
+#[test]
+fn an_acknowledgement_before_the_record_names_the_store_is_caught() {
+    rewrite_caught(RwMutant::LevelAtOpen, SERVED_SHORT, RwCase::SealRace);
+}
+
+/// One store, another, the first again: the bytes of a record of the
+/// tenure come back, and a copy of a write conditioned on them, still in
+/// flight, lands and names the other store.
+#[test]
+fn a_store_named_again_in_one_tenure_is_caught() {
+    rewrite_caught(RwMutant::NamedAgain, SERVED_SHORT, RwCase::Flap);
+}
+
+#[test]
+fn an_open_that_creates_a_tenure_is_caught() {
+    rewrite_caught(RwMutant::OpenCreates, STUCK, RwCase::TailDropped);
+}
+
+#[test]
+fn a_rewrite_that_keeps_the_inherited_head_is_caught() {
+    rewrite_caught(RwMutant::KeepsHead, SERVED_SHORT, RwCase::KillAfterRecord);
+}
+
+#[test]
+fn an_acknowledgement_during_an_unresolved_rewrite_is_caught() {
+    rewrite_caught(
+        RwMutant::LevelWhileUnresolved,
+        SERVED_SHORT,
+        RwCase::LostReply,
+    );
+}
+
+#[test]
+fn an_answer_of_an_earlier_naming_is_caught() {
+    rewrite_caught(RwMutant::NamingUnchecked, STALE_ENDED, RwCase::Resume);
+}
+
+#[test]
+fn a_release_on_a_stale_version_is_caught() {
+    rewrite_caught(
+        RwMutant::StaleRelease,
+        NEVER_RELEASED,
+        RwCase::ReleaseDuringAttempt,
+    );
 }
