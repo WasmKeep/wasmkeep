@@ -47,8 +47,10 @@ is set, naming the binding and the reason, never a part of the URL.
 A node without the app's secrets takes the URL from a file:
 `wasmkeep serve --connection main=FILE` (the file readable by the
 server's user only), and `wasmkeep dev` from the `[dev] connections` file
-(`main=postgres://...` lines, kept out of version control). A node's value
-wins over the sealed one.
+(`main=postgres://...` lines, kept out of version control; a deploy is
+refused when that file sits inside the `[assets]` directory, under any
+name, or is a class's configuration file). A node's value wins over the
+sealed one.
 
 A component that calls the connector imports `wasmkeep:connect`. A
 `[connections]` deploy, a `--connection` secret and such a component are
@@ -98,7 +100,10 @@ pg.batch("main", [
 - Limits per call: 10,000 rows and 8 MiB of answer (or the binding's
   lower `max-rows` and `max-bytes`), 4 MiB of request, 100 statements in a
   batch, and a timeout of 5 s by default (`timeout-ms` in the call's
-  options), never past the event's own deadline.
+  options), never past the event's own deadline. A `timeout-ms` of 0 or
+  a deadline already past answers `timeout` without sending anything (the
+  SDKs still count it an unknown outcome: they cannot tell it apart). SQL
+  with a NUL byte is refused before anything is sent.
 
 ## The failure model
 
@@ -325,13 +330,23 @@ GRANT SELECT, INSERT, UPDATE ON orders, customers TO shop_orders;
   one app: its actors and its front share it; no other app ever does.
 - **Per class:** when a binding lists more than one class (the front
   counts as one), each class holds at most `pool - 1` of them, so one
-  class cannot take them all. With `pool = 1`, that share is still 1.
+  class cannot take them all. So a shared binding needs `pool` of 2 or
+  more: one with `pool = 1` is refused at deploy, and at the call when the
+  node's own limit brings it to 1.
 - **Waiting:** a call waits for a connection at most 1 s (or its own
   timeout if shorter), and at most `4 x pool` calls wait per binding;
   past either it fails with `unavailable("pool busy")`, which is safe to
-  retry. After a failed connect the binding waits before the next attempt
-  (100 ms, doubling to 10 s), and calls in between fail at once with
+  retry. A new connection is opened under the URL's `connect_timeout`
+  (10 s by default): a call whose deadline comes first answers
+  `unavailable`, and the connection joins the pool once open. After a
+  failed connect the binding waits before the next attempt (100 ms,
+  doubling to 10 s), and calls in between fail at once with
   `unavailable`.
+- **Sockets:** every pool connection, until it has finished closing,
+  holds a socket of one budget per process, taken off the open-files
+  limit at start (8 bindings x 32 connections x 2 per app, at most a
+  quarter of what the node's reserve leaves). A process that serves many
+  apps needs an open-files limit to match.
 - **Per process:** at most 256 calls in flight across every binding
   (`unavailable("node busy")` past it), divided equally between the apps
   of a process that serves several.
