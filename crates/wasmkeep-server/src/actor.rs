@@ -1088,7 +1088,24 @@ impl ActorService {
     /// released (it is no longer live, which `app delete` waits for), and
     /// its local files of the app are removed. [`Self::app_deleted`]
     /// resolves after.
+    ///
+    /// What this node's witness store holds of the app is kept: this stop
+    /// is also the fence of a restore, which may be called off with
+    /// acknowledged writes still held there
+    /// ([`Self::stop_for_tombstoned_app`] is the stop that removes it).
     pub async fn stop_for_deleted_app(&self) {
+        self.stop_serving_app(false).await;
+    }
+
+    /// [`Self::stop_for_deleted_app`] when the app's tombstone was read:
+    /// the app and its writes are gone, so what this node's witness store
+    /// holds of it goes too, and no longer counts against what the store
+    /// may hold.
+    pub async fn stop_for_tombstoned_app(&self) {
+        self.stop_serving_app(true).await;
+    }
+
+    async fn stop_serving_app(&self, tombstoned: bool) {
         if *self.inner.app_deleted.borrow() {
             return;
         }
@@ -1102,10 +1119,14 @@ impl ActorService {
         self.begin_shutdown();
         self.stop_actors(crate::http::SHUTDOWN_GRACE, false, 1001, "app deleted")
             .await;
-        // What this node's witness store holds of the app stays: this stop
-        // is also the fence of a restore, which may be called off with
-        // acknowledged writes still held there. A deleted app's tenures go
-        // when its name is used again (`Witness::open_at`).
+        if let Some(witness) = self.inner.witness.clone().filter(|_| tombstoned) {
+            let forgotten = tokio::task::spawn_blocking(move || witness.forget_app()).await;
+            if !matches!(forgotten, Ok(Ok(_))) {
+                tracing::warn!(
+                    "removing the deleted app's tenures from this node's witness store failed; they go when an app of this name is created again"
+                );
+            }
+        }
         // No new database is opened past the closed mailboxes.
         let dir = self.inner.local_app_dir.clone();
         let removed = tokio::task::spawn_blocking(move || {

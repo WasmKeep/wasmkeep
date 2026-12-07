@@ -330,9 +330,20 @@ pub struct WitnessEpoch {
     pub epoch: String,
     /// The app was created again since this node last prepared its local
     /// files of it: the node has not served the app since, so what its
-    /// store holds under the app's name is the earlier app's.
+    /// store holds under the app's name is the earlier app's. Only from a
+    /// local marker that is there and differs from the bucket's. A marker
+    /// that is missing proves nothing: the local files also go when a
+    /// restore fences the app, and that restore may be called off.
     pub recreated_since: bool,
+    /// Where that finding is kept until the store has acted on it and
+    /// recorded the epoch, which removes it: a start that fails in
+    /// between (nothing deployed yet, a crash) must not use it up, since
+    /// the local marker is rewritten at once.
+    pub evidence: Option<std::path::PathBuf>,
 }
+
+/// The file [`WitnessEpoch::evidence`] names, in the app's local folder.
+const RECREATED_SINCE: &str = ".witness-recreated";
 
 impl AppRef {
     /// App `app` of `tenant`, under the bucket key prefix `prefix` (may be
@@ -656,18 +667,13 @@ impl AppRef {
                 let ours = read_local_marker(&local.join(file))?;
                 let differs = !marker_matches(Some(body.as_slice()), ours.as_deref());
                 stale |= differs;
-                recreated_since |= differs && *file == RECREATED_LOCAL;
+                recreated_since |= differs && ours.is_some() && *file == RECREATED_LOCAL;
             }
         }
-        let witness = WitnessEpoch {
-            // The `recreated` marker alone: a restore writes `restored`
-            // when it is prepared, and may be called off after.
-            epoch: crate::blobs::epoch(
-                markers[0].1.as_ref().map(|(body, _)| body.as_slice()),
-                None,
-            ),
-            recreated_since,
-        };
+        // The `recreated` marker alone: a restore writes `restored` when
+        // it is prepared, and may be called off after.
+        let witness_epoch =
+            crate::blobs::epoch(markers[0].1.as_ref().map(|(body, _)| body.as_slice()), None);
         if stale {
             remove("the app was recreated or restored since this node last ran it")?;
             std::fs::create_dir_all(local).map_err(bucket)?;
@@ -677,6 +683,19 @@ impl AppRef {
                 }
             }
         }
+        // Kept in the folder just prepared, or found there from a start
+        // that did not get as far as the store.
+        let evidence = local.join(RECREATED_SINCE);
+        if recreated_since {
+            std::fs::create_dir_all(local).map_err(bucket)?;
+            std::fs::write(&evidence, b"").map_err(bucket)?;
+        }
+        let recreated_since = recreated_since || evidence.exists();
+        let witness = WitnessEpoch {
+            epoch: witness_epoch,
+            recreated_since,
+            evidence: recreated_since.then_some(evidence),
+        };
         Ok((epoch, witness))
     }
 

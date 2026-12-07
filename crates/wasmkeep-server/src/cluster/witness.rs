@@ -279,6 +279,30 @@ impl Witness {
         self.node.id
     }
 
+    /// Holds one segment of `actor` at `generation`, as an owner's append
+    /// would leave it.
+    #[cfg(test)]
+    pub(crate) fn hold_for_test(&self, actor: &str, generation: u64) {
+        use wasmkeep_cluster::witness::{Append, Position};
+        let held = self.apply(
+            Message::Append {
+                store: self.id(),
+                append: Append {
+                    actor: actor.into(),
+                    generation,
+                    segment: Position {
+                        generation,
+                        txid: 1,
+                    },
+                    parent: Position::default(),
+                    bytes: vec![7; 32],
+                },
+            },
+            None,
+        );
+        assert_eq!(held, Ok(Message::Held { store: self.id() }));
+    }
+
     /// See [`Self::open_at`]. One app at a time in the process (a node
     /// file starts its apps together), each with a temporary file of its
     /// own.
@@ -292,8 +316,13 @@ impl Witness {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(_) => return Err(Error::Disk),
         };
+        // The finding is acted on, or moot, once the epoch is on record.
+        let acted = || match epoch.evidence.as_deref().map(fs::remove_file) {
+            Some(Err(e)) if e.kind() != std::io::ErrorKind::NotFound => Err(Error::Disk),
+            _ => Ok(()),
+        };
         if known.as_deref() == Some(epoch.epoch.as_str()) {
-            return Ok(());
+            return acted();
         }
         if known.is_some() || epoch.recreated_since {
             let (tenures, bytes) = self.forget_app()?;
@@ -322,7 +351,8 @@ impl Witness {
             .and_then(|()| sync(parent))
             .and_then(|()| sync(&dir))
             .and_then(|()| sync(&data));
-        written.map_err(|_| Error::Disk)
+        written.map_err(|_| Error::Disk)?;
+        acted()
     }
 
     /// Removes everything the store holds of this app, tenure by tenure:
@@ -1826,6 +1856,7 @@ mod tests {
         crate::apps::WitnessEpoch {
             epoch: epoch.into(),
             recreated_since: false,
+            evidence: None,
         }
     }
 
@@ -1842,13 +1873,17 @@ mod tests {
         w.apply(segment(id, "counter/a", 9, 9), None).unwrap();
         other.apply(segment(id, "counter/a", 9, 9), None).unwrap();
         drop(w);
+        let evidence = dir.path().join("evidence");
+        fs::write(&evidence, b"").unwrap();
         let again = crate::apps::WitnessEpoch {
             epoch: "second".into(),
             recreated_since: true,
+            evidence: Some(evidence.clone()),
         };
         let w = Witness::open_at(dir.path(), "t/shop", Some(&again)).unwrap();
         assert!(w.empty());
         assert!(!other.empty());
+        assert!(!evidence.exists(), "acted on, and the epoch recorded");
         assert_eq!(
             w.apply(segment(id, "counter/a", 1, 1), None),
             Ok(Message::Held { store: id })

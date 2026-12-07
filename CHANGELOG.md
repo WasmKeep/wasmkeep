@@ -18,9 +18,16 @@ The text under a version's heading is its GitHub release text
   now removed, with its directory, once a later tenure of the same actor
   is on the store; an actor's newest tenure there is kept. A store
   written by 0.12 is cleaned at the node's first start. A tenure that is
-  over takes no late append. What a store holds of an app is removed at
-  a node's first start after the app was deleted and created again (its
-  generations start over); a restore removes nothing.
+  over takes no late append. What a store holds of an app is removed when
+  its node reads the app's tombstone, and at a node's first start after
+  the app was deleted and created again (its generations start over); a
+  restore removes nothing. **Upgrading from 0.12.0:** if a `peer-held`
+  app was deleted and created again (`deploy --recreate`) while a node
+  ran 0.12.0, that node's store may still hold the earlier app's
+  tenures: actors of the same names are then acknowledged at the bucket
+  until their generation passes the old one, and one whose takeover
+  waits for that node (503, `wasmkeep_witness_takeover_waits_total`)
+  needs `wasmkeep actor accept-loss`.
 - **A witness is told the landings it was owed.** A segment the witness
   held but answered for too late (the level then ends for that tenure),
   or a landing whose message was lost, stayed on the witness for good and

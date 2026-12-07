@@ -768,11 +768,11 @@ version has no `peer-held` class does not count, and logs neither line.
 later tenure of the same actor is on the store; an actor's newest tenure
 there is kept, a few small files. A store written by 0.12.0, which kept
 every tenure, is cleaned at the node's first start on a later version.
-What a store holds of an app goes at the node's first start after the
-app was deleted and created again (`deploy --recreate`): the store keeps
-beside it, under `<data_dir>/witness-apps/`, which creation of the app it
-last served. A restore removes nothing from a store, prepared, done or
-called off.
+What a store holds of an app goes when its node reads the app's
+tombstone, and at a node's first start after the app was deleted and
+created again (`deploy --recreate`): the store keeps beside it, under
+`<data_dir>/witness-apps/`, which creation of the app it last served. A
+restore removes nothing from a store, prepared, done or called off.
 
 **Landings told outside the level** (after a tenure's level ended, and
 once more when its hold ends) are sent only to a witness that announces
@@ -873,10 +873,9 @@ wasmkeep app delete --app acme/legacy --bucket s3://acme-wasmkeep/prod
    delete. A node whose data directory still
    holds files of the app from before the delete (it was down throughout)
    removes them before it serves the new app, and so does its witness
-   store with what it held of the deleted app's actors (ADR 0046). Until
-   the name is used again, a deleted app's bytes stay on the witness
-   stores that held them, as orphan bytes
-   (`wasmkeep_witness_orphan_bytes`).
+   store with what it held of the deleted app's actors (ADR 0046). A
+   node that was serving the app when it was deleted removed that when
+   it read the tombstone.
 
 The command refuses before writing anything if a live node of the app
 runs a version that ignores a tombstone (its heartbeat lacks `ends`), and

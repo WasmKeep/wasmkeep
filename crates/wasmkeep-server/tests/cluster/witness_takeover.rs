@@ -769,3 +769,49 @@ async fn a_withheld_word_closes_the_gate() {
     assert_eq!(rec.witness(), None, "the gate is closed: {rec:?}");
     assert!(!rec.carries(), "{rec:?}");
 }
+
+/// The segments under a node's witness store.
+fn held_segments(dir: &std::path::Path) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    entries
+        .map(|e| e.unwrap().path())
+        .map(|p| {
+            if p.is_dir() {
+                held_segments(&p)
+            } else {
+                usize::from(p.extension().is_some_and(|e| e == "ltx"))
+            }
+        })
+        .sum()
+}
+
+/// A node stops serving its app for a restore's fence as it does for a
+/// delete, and a restore can be called off: what its witness store holds
+/// (here writes acknowledged on it that the bucket lacks) stays. Only the
+/// stop for a tombstone that was read removes it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restore_fence_keeps_what_the_witness_holds_and_a_tombstone_drops_it() {
+    if !over_tls() {
+        return;
+    }
+    for tombstoned in [false, true] {
+        let t = trio().await;
+        let (w, _) = owned_by_a(&t).await;
+        backlog_on_a(&t, 3).await;
+        let store = t._dirs[t.index(w)].path().join("witness");
+        assert!(held_segments(&store) > 0, "nothing held on {w}");
+        let service = &t.node(w).service;
+        if tombstoned {
+            service.stop_for_tombstoned_app().await;
+            assert_eq!(held_segments(&store), 0, "a deleted app's writes stayed");
+        } else {
+            service.stop_for_deleted_app().await;
+            assert!(
+                held_segments(&store) > 0,
+                "the fence removed acknowledged writes"
+            );
+        }
+    }
+}

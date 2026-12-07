@@ -897,33 +897,45 @@ app deleted and created again (`deploy --recreate`) starts them over,
 while the store on each node's disk outlives the app. Left there, an old
 tenure of a higher generation would refuse every append of the new app's
 actor of the same name and answer its seals "behind". So a store never
-keeps tenures across that. Each store keeps, beside itself
-(`<data_dir>/witness-apps/`), the epoch it last served each app at: a
-digest of the app's `recreated` marker alone. At a start under another
-epoch it removes what it held of the earlier app, bytes included, before
-it answers a call: a deleted app's writes are gone with it. A store with
-no epoch on record (written by 0.12.0) keeps its tenures, unless the
-node's local copy of the marker differs from the bucket's: that node has
-not served the app since it was created again, so what its store holds
-under the app's name is the earlier app's.
+keeps tenures across that:
 
-Three things this deliberately does not do:
+- A node that reads the app's tombstone, and stops serving it, removes
+  what its store holds of the app: a deleted app's writes are gone with
+  it, and they no longer count against what the store may hold.
+- Each store keeps, beside itself (`<data_dir>/witness-apps/`), the epoch
+  it last served each app at: a digest of the app's `recreated` marker
+  alone. At a start under another epoch it removes what it held of the
+  earlier app, bytes included, before it answers a call (a node that was
+  down through the delete).
+- A store with no epoch on record (written by 0.12.0) keeps its tenures,
+  unless the node's local copy of the marker is there and differs from
+  the bucket's: that node has not served the app since it was created
+  again. The finding is kept in the app's local folder until the store
+  has acted on it and recorded the epoch, so a start that fails in
+  between does not use it up.
+
+What this deliberately does not do:
 
 - *The epoch is not the one the app's files carry* (ADR 0030), which a
   restore changes too. A restore writes its marker when it is prepared
   and can be called off, with acknowledged writes still held on a
   witness; and generations do not go down across a restore (ADR 0045).
-- *Nothing is removed when a node stops serving an app.* That stop is
-  also a restore's fence. A deleted app's tenures stay on disk, counted
-  as orphan bytes, until its name is used again.
+- *Nothing is removed when a node stops serving an app for any reason
+  but a tombstone it read.* A restore's fence stops the node the same
+  way, and removes its local files.
+- *A local marker that is missing proves nothing*, for that reason: the
+  node may have served the app up to a restore that was called off.
 - *The epoch is not part of the tenures' names.* A changed name would
   hide what a store holds from the seal of a takeover across an upgrade.
 
-One window is left: a node whose app was created again between its last
-run on 0.12.0 and its first on this version, and that stops between
-writing its local marker and recording the epoch, keeps the old tenures; the
-affected actors are strict until their generation passes the old one,
-and a takeover that waits is ended by `actor accept-loss`.
+**What is left for an operator.** An app deleted and created again
+while a node ran 0.12.0, when that node was down through the delete (it
+read no tombstone) and has no local marker that differs: its store
+keeps the earlier app's tenures at its first start on this version.
+Actors of the new app that it witnesses under the same names are strict
+until their generation passes the old one, and a takeover that asks it
+to seal waits (503) until `wasmkeep actor accept-loss`. The release
+note says so.
 
 **What is kept, and why.**
 
