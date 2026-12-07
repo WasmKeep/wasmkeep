@@ -44,10 +44,25 @@ struct Walk {
     warnings: Vec<String>,
     errors: Vec<String>,
     total: u64,
+    /// Files never published under any name, by identity (device and
+    /// inode): the `[dev] connections` file of URLs (ADR 0032, section 3).
+    /// Judged on each file the walk opens, so a hard link at any depth is
+    /// caught.
+    forbidden: Vec<(u64, u64)>,
 }
 impl Walk {
     fn take(&mut self, name: String, file: std::fs::File) -> anyhow::Result<()> {
-        let size = file.metadata()?.len();
+        let meta = file.metadata()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            ensure!(
+                !self.forbidden.contains(&(meta.dev(), meta.ino())),
+                "{name}: this is the [dev] connections file of URLs, which holds passwords; \
+                 it is never published"
+            );
+        }
+        let size = meta.len();
         ensure!(size <= MAX_FILE, "{name}: file exceeds 25 MiB");
         ensure!(self.files.len() < MAX_FILES, "more than 20,000 asset files");
         ensure!(self.total + size <= MAX_TOTAL, "assets exceed 512 MiB");
@@ -152,20 +167,49 @@ fn walk_path(dir: &Path, prefix: &str, out: &mut Walk) -> anyhow::Result<()> {
 }
 
 pub(crate) fn scan(dir: &Path, rules: Index) -> anyhow::Result<Scan> {
-    scan_inner(dir, rules, false)
+    scan_inner(dir, rules, false, &[])
 }
+
+/// [`scan`], refusing any file that is one of `never` under any name (a
+/// hard link included): the files a project keeps out of every deploy.
+pub(crate) fn scan_excluding(dir: &Path, rules: Index, never: &[&Path]) -> anyhow::Result<Scan> {
+    scan_inner(dir, rules, false, never)
+}
+
 #[cfg(test)]
 pub(crate) fn scan_dev(dir: &Path, rules: Index) -> anyhow::Result<Scan> {
-    scan_inner(dir, rules, true)
+    scan_inner(dir, rules, true, &[])
 }
-fn scan_inner(dir: &Path, mut rules: Index, dev: bool) -> anyhow::Result<Scan> {
+
+/// The identities (device, inode) of `paths` that exist.
+fn identities(paths: &[&Path]) -> Vec<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        paths
+            .iter()
+            .filter_map(|p| std::fs::metadata(p).ok())
+            .map(|m| (m.dev(), m.ino()))
+            .collect()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = paths;
+        Vec::new()
+    }
+}
+
+fn scan_inner(dir: &Path, mut rules: Index, dev: bool, never: &[&Path]) -> anyhow::Result<Scan> {
     rules.validate_rules().map_err(anyhow::Error::msg)?;
     rules.files.clear();
     let root = dir
         .canonicalize()
         .with_context(|| format!("assets directory {}", dir.display()))?;
     ensure!(root.is_dir(), "assets DIR must be a directory");
-    let mut found = Walk::default();
+    let mut found = Walk {
+        forbidden: identities(never),
+        ..Walk::default()
+    };
     #[cfg(unix)]
     walk(&std::fs::File::open(&root)?, "", &mut found)?;
     #[cfg(not(unix))]
@@ -173,9 +217,18 @@ fn scan_inner(dir: &Path, mut rules: Index, dev: bool) -> anyhow::Result<Scan> {
     finish_scan(found, rules, dev)
 }
 
-pub(crate) fn scan_dev_at(root: &std::fs::File, rules: Index) -> anyhow::Result<Scan> {
+/// Scans the open assets directory for `wasmkeep dev`, leaving out (with a
+/// warning) any file that is one of `never` under any name.
+pub(crate) fn scan_dev_at_excluding(
+    root: &std::fs::File,
+    rules: Index,
+    never: &[&Path],
+) -> anyhow::Result<Scan> {
     rules.validate_rules().map_err(anyhow::Error::msg)?;
-    let mut found = Walk::default();
+    let mut found = Walk {
+        forbidden: identities(never),
+        ..Walk::default()
+    };
     #[cfg(unix)]
     walk(root, "", &mut found)?;
     #[cfg(not(unix))]

@@ -338,9 +338,10 @@ fn connections_not_published(project: &Project) -> anyhow::Result<()> {
     };
     let real = |p: &Path| p.canonicalize().unwrap_or_else(|_| lexical(p));
     let (urls_real, assets_real) = (real(urls), real(&assets.dir));
-    let inside = urls_real.starts_with(&assets_real)
-        || lexical(urls).starts_with(lexical(&assets.dir))
-        || holds_file(&assets.dir, urls, 0);
+    // A hard link to it elsewhere in the directory is caught by the asset
+    // scan itself, on each file it opens (`assets::scan_excluding`).
+    let inside =
+        urls_real.starts_with(&assets_real) || lexical(urls).starts_with(lexical(&assets.dir));
     anyhow::ensure!(
         !inside,
         "{}: the [dev] connections file {} is inside the [assets] directory {}, whose files \
@@ -350,26 +351,6 @@ fn connections_not_published(project: &Project) -> anyhow::Result<()> {
         assets.dir.display()
     );
     Ok(())
-}
-
-/// Whether `dir` holds `file` under another name: a hard link, or a link
-/// to it. Directories that are links are not followed, as the asset
-/// collector does not follow them.
-fn holds_file(dir: &Path, file: &Path, depth: usize) -> bool {
-    if depth > 64 {
-        return false;
-    }
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return false;
-    };
-    entries.flatten().any(|entry| {
-        let path = entry.path();
-        match entry.file_type() {
-            Ok(t) if t.is_dir() => holds_file(&path, file, depth + 1),
-            Ok(_) => same_file(&path, file),
-            Err(_) => false,
-        }
-    })
 }
 
 fn item(
@@ -2007,14 +1988,5 @@ env = ".env.dev"
         let p = parse(text, &root.join("wasmkeep.toml")).unwrap();
         let e = read_parts(&p, &mut |_| {}).err().unwrap().to_string();
         assert!(e.contains("[dev] connections file of URLs"), "{e}");
-        // A hard link to it inside the assets directory.
-        std::fs::write(root.join("outside.urls"), "main=postgres://u:p@h/d\n").unwrap();
-        std::fs::hard_link(root.join("outside.urls"), root.join("web/innocent.txt")).unwrap();
-        std::fs::remove_file(root.join("web/db.urls")).unwrap();
-        let text = "[app]\ntenant = \"acme\"\nname = \"shop\"\n[classes.orders]\ncomponent = \"o.wasm\"\n\
-                    [assets]\ndir = \"web\"\n[dev]\nconnections = \"outside.urls\"\n";
-        let p = parse(text, &root.join("wasmkeep.toml")).unwrap();
-        let e = read_parts(&p, &mut |_| {}).err().unwrap().to_string();
-        assert!(e.contains("inside the [assets] directory"), "{e}");
     }
 }

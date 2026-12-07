@@ -218,3 +218,40 @@ fn review_compression_backend_and_version_contract() {
     assert!(docs.contains("compressed variants depend on the CLI version"));
     assert!(docs.contains("unchanged deploy into a changed deploy"));
 }
+
+/// The `[dev] connections` file is never published: a hard link to it at
+/// any depth of the assets directory (here 80 directories down) is refused
+/// at deploy and left out by `wasmkeep dev`, on the file the scan opens.
+#[cfg(unix)]
+#[test]
+fn a_hard_link_to_the_url_file_is_refused_at_any_depth() {
+    let root = tempfile::tempdir().unwrap();
+    let urls = root.path().join("db.urls");
+    std::fs::write(&urls, "main=postgres://u:p@h/d\n").unwrap();
+    let web = root.path().join("web");
+    let mut deep = web.clone();
+    for _ in 0..80 {
+        deep.push("d");
+    }
+    std::fs::create_dir_all(&deep).unwrap();
+    put(&web, "index.html", b"<p>hi</p>");
+    std::fs::hard_link(&urls, deep.join("notes.txt")).unwrap();
+    let e = scan_excluding(&web, Index::default(), &[urls.as_path()])
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("[dev] connections file"), "{e}");
+    // Without the guard the same directory scans (the link is a file).
+    assert!(scan(&web, Index::default()).is_ok());
+    // `wasmkeep dev` serves the rest and leaves it out.
+    let dir = std::fs::File::open(&web).unwrap();
+    let served = scan_dev_at_excluding(&dir, Index::default(), &[urls.as_path()]).unwrap();
+    assert!(
+        !served
+            .bundle
+            .index
+            .files
+            .keys()
+            .any(|k| k.ends_with("notes.txt"))
+    );
+    assert!(served.bundle.index.files.contains_key("index.html"));
+}

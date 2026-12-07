@@ -352,7 +352,11 @@ pub(super) fn deploy(args: DeployArgs) -> anyhow::Result<()> {
                 let parts = project::read_parts(p, &mut |w| eprintln!("warning: {w}"))?;
                 let mut changes = project::to_changes(p, parts);
                 if let Some(assets) = &p.assets {
-                    let scan = assets::scan(&assets.dir, assets.rules.clone())?;
+                    // The [dev] connections file is never published, under
+                    // any name.
+                    let never: Vec<&std::path::Path> =
+                        p.dev.connections.iter().map(|c| c.as_path()).collect();
+                    let scan = assets::scan_excluding(&assets.dir, assets.rules.clone(), &never)?;
                     changes.assets = wasmkeep_server::assets::Change::Set(scan.bundle.clone());
                     asset_scan = Some(scan);
                 }
