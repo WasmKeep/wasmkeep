@@ -124,6 +124,7 @@ const DEV_SOCKETS: usize = 50_000;
 #[derive(Debug, PartialEq, Eq)]
 struct DevBudget {
     connector_sockets: u64,
+    public_connections: usize,
     resident_actors: usize,
     front_requests: usize,
     socket_sessions: usize,
@@ -140,6 +141,7 @@ fn dev_budget(limit: Option<u64>, pool: usize) -> DevBudget {
     let Some(limit) = limit else {
         return DevBudget {
             connector_sockets: wasmkeep_server::fds::CONNECTOR_SOCKETS_PER_APP,
+            public_connections: requested.public_connections,
             resident_actors: requested.resident_actors,
             front_requests: front,
             socket_sessions: requested.socket_sessions,
@@ -149,6 +151,7 @@ fn dev_budget(limit: Option<u64>, pool: usize) -> DevBudget {
     let effective = wasmkeep_server::fds::budget(rest, requested);
     DevBudget {
         connector_sockets,
+        public_connections: effective.public_connections.max(1),
         resident_actors: effective.resident_actors.max(1),
         // A front request holds a client connection: no more than those.
         front_requests: front.min(effective.public_connections).max(1),
@@ -303,7 +306,10 @@ pub(crate) fn run(mut project: Project, options: Options) -> anyhow::Result<()> 
                 crate::stop_signal().await;
                 tracing::info!("shutting down");
             },
-            wasmkeep_server::ServeLimits::default(),
+            wasmkeep_server::ServeLimits {
+                max_connections: sized.public_connections,
+                ..wasmkeep_server::ServeLimits::default()
+            },
         )
         .await;
         watcher.abort();
@@ -540,9 +546,12 @@ mod tests {
         assert_eq!(tight.socket_sessions, node.socket_sessions);
         assert_eq!(tight.resident_actors, node.resident_actors.max(1));
         // Everything together fits the limit, the reserve included.
+        // The listener admits what the budget gives, not the default.
+        assert_eq!(tight.public_connections, node.public_connections);
+        assert!(tight.public_connections < wasmkeep_server::ServeLimits::default().max_connections);
         let used = tight.connector_sockets
             + wasmkeep_server::fds::RESERVED
-            + node.public_connections as u64
+            + tight.public_connections as u64
             + tight.resident_actors as u64 * wasmkeep_server::fds::PER_ACTOR
             + tight.socket_sessions as u64 * 2;
         assert!(used <= 2048, "{used}");

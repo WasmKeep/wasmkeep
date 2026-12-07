@@ -181,21 +181,35 @@ pub(crate) fn scan_dev(dir: &Path, rules: Index) -> anyhow::Result<Scan> {
     scan_inner(dir, rules, true, &[])
 }
 
-/// The identities (device, inode) of `paths` that exist.
-fn identities(paths: &[&Path]) -> Vec<(u64, u64)> {
+/// The identities (device, inode) of `paths`: one that does not exist
+/// protects nothing; any other failure to read it refuses the scan rather
+/// than drop the protection. Where identities cannot be read (not Unix), a
+/// scan asked to protect a file is refused.
+fn identities(paths: &[&Path]) -> anyhow::Result<Vec<(u64, u64)>> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt as _;
-        paths
-            .iter()
-            .filter_map(|p| std::fs::metadata(p).ok())
-            .map(|m| (m.dev(), m.ino()))
-            .collect()
+        let mut out = Vec::new();
+        for p in paths {
+            match std::fs::metadata(p) {
+                Ok(m) => out.push((m.dev(), m.ino())),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => anyhow::bail!(
+                    "{}: cannot read it to keep it out of the assets: {e}",
+                    p.display()
+                ),
+            }
+        }
+        Ok(out)
     }
     #[cfg(not(unix))]
     {
-        let _ = paths;
-        Vec::new()
+        anyhow::ensure!(
+            paths.iter().all(|p| !p.exists()),
+            "keeping the [dev] connections file out of the assets needs Unix: move it out of \
+             the project, or deploy from Unix"
+        );
+        Ok(Vec::new())
     }
 }
 
@@ -207,7 +221,7 @@ fn scan_inner(dir: &Path, mut rules: Index, dev: bool, never: &[&Path]) -> anyho
         .with_context(|| format!("assets directory {}", dir.display()))?;
     ensure!(root.is_dir(), "assets DIR must be a directory");
     let mut found = Walk {
-        forbidden: identities(never),
+        forbidden: identities(never)?,
         ..Walk::default()
     };
     #[cfg(unix)]
@@ -226,7 +240,7 @@ pub(crate) fn scan_dev_at_excluding(
 ) -> anyhow::Result<Scan> {
     rules.validate_rules().map_err(anyhow::Error::msg)?;
     let mut found = Walk {
-        forbidden: identities(never),
+        forbidden: identities(never)?,
         ..Walk::default()
     };
     #[cfg(unix)]
