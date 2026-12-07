@@ -667,6 +667,10 @@ pub(super) fn serve(mut args: ServeArgs) -> anyhow::Result<()> {
     let rt = wasmkeep_cli::serving_runtime()?;
     // ActorService starts its alarm timer on this runtime.
     let _entered = rt.enter();
+    // One stop for the whole of `serve`: once something listens for it (the
+    // wait for a first deploy, or the serving scope), a signal is kept until
+    // the start reads it, rather than dropped between two listeners.
+    let stop = Stop::new();
 
     let egress = egress_policy(
         args.allow_outbound.clone(),
@@ -751,14 +755,16 @@ pub(super) fn serve(mut args: ServeArgs) -> anyhow::Result<()> {
                     &format!("{tenant}/{name}"),
                     bucket,
                     DEPLOY_CHECK_EVERY,
-                    stop_signal(),
+                    stop.wait(),
                 )
                 .await?
                 else {
                     return anyhow::Ok(None);
                 };
-                let deployed = app_ref.version(&current.version).await?;
-                anyhow::Ok(Some((current, deployed)))
+                let Some(deployed) = stop.or(app_ref.version(&current.version)).await else {
+                    return anyhow::Ok(None);
+                };
+                anyhow::Ok(Some((current, deployed?)))
             })?
             else {
                 tracing::info!("shutting down");
@@ -807,7 +813,7 @@ pub(super) fn serve(mut args: ServeArgs) -> anyhow::Result<()> {
                     tenant,
                     name,
                 );
-                let opened = rt.block_on(async {
+                let opened = rt.block_on(stop.or(async {
                     match secrets.current().await? {
                         None => anyhow::Ok(None),
                         Some(_) if keys.is_empty() => anyhow::bail!(
@@ -822,7 +828,12 @@ pub(super) fn serve(mut args: ServeArgs) -> anyhow::Result<()> {
                             Ok(Some((seq, set)))
                         }
                     }
-                })?;
+                }));
+                let Some(opened) = opened else {
+                    tracing::info!("shutting down");
+                    return Ok(());
+                };
+                let opened = opened?;
                 if let Some((seq, set)) = &opened {
                     tracing::info!(seq, "secrets opened");
                     config.secrets = set.clone();
@@ -944,17 +955,28 @@ pub(super) fn serve(mut args: ServeArgs) -> anyhow::Result<()> {
             let (store, prefix) = open_bucket(bucket)?;
             cluster.migrated = check_layout(bucket, &store, &prefix, &config.tenant)?;
         }
+        // A stop during the compilation: nothing started yet.
+        if stop.fired() {
+            tracing::info!("shutting down");
+            return Ok(());
+        }
         let service = ActorService::new(runtime.clone(), config, classes)?;
         // Leases name their holder by node id: a second process with this
-        // id could run the same actors as the first.
-        rt.block_on(service.node_id_checked())
-            .map_err(|why| anyhow::anyhow!("{why}"))?;
+        // id could run the same actors as the first. The check waits a
+        // lease ttl after an unclean stop: a stop meanwhile ends it.
+        let Some(checked) = rt.block_on(stop.or(service.node_id_checked())) else {
+            rt.block_on(stopped_while_starting(&service));
+            return Ok(());
+        };
+        checked.map_err(|why| anyhow::anyhow!("{why}"))?;
         // Nodes of the version before keep actor state in the old layout:
         // refuse to run beside them (upgrades stop every node). Two apps
         // of one tenant share a prefix safely (ADR 0022).
-        let older = rt
-            .block_on(service.older_nodes())
-            .map_err(|e| anyhow::anyhow!("reading the cluster's heartbeats: {e}"))?;
+        let Some(older) = rt.block_on(stop.or(service.older_nodes())) else {
+            rt.block_on(stopped_while_starting(&service));
+            return Ok(());
+        };
+        let older = older.map_err(|e| anyhow::anyhow!("reading the cluster's heartbeats: {e}"))?;
         anyhow::ensure!(
             older.is_empty(),
             "{}.",
@@ -996,7 +1018,16 @@ pub(super) fn serve(mut args: ServeArgs) -> anyhow::Result<()> {
         if let Some(http) = &app.front {
             // Not while its required values are not set (it answers 503
             // without running then): it would run without them.
-            match http.check_instantiates(app.actors.as_ref()).await {
+            let Some(instantiates) = stop.or(http.check_instantiates(app.actors.as_ref())).await
+            else {
+                if let Some(actors) = &app.actors {
+                    stopped_while_starting(actors).await;
+                } else {
+                    tracing::info!("shutting down");
+                }
+                return Ok(());
+            };
+            match instantiates {
                 Ok(true) => {}
                 Ok(false) if http.has_version() => tracing::info!(
                     "the front is not configured yet (required values not set, or the secrets not open): its test instantiation is skipped"
@@ -1049,11 +1080,127 @@ pub(super) fn serve(mut args: ServeArgs) -> anyhow::Result<()> {
         };
         // The app deleted, or its node id lost (another process found
         // running with it): the process exits with the reason, non-zero.
-        if let Some(why) = supervisor.serve(listeners, app, stop_signal, limits).await? {
+        if let Some(why) = supervisor.serve(listeners, app, || stop.wait(), limits).await? {
             anyhow::bail!("{why}");
         }
         Ok(())
     })
+}
+
+/// A stop asked while the service is built but not serving yet (the start
+/// check, the heartbeat read, the front's test instantiation): the service
+/// is shut down as at a stop, so its node lease is released, or never
+/// written if the start check had not passed.
+async fn stopped_while_starting(service: &ActorService) {
+    tracing::info!("shutting down during the start");
+    service.shutdown(std::time::Duration::from_secs(10)).await;
+}
+
+/// The process's stop (SIGTERM or Ctrl-C), latched: it listens from the
+/// first [`wait`](Self::wait) polled, or [`listen`](Self::listen), on, and
+/// a signal received after that is kept, whether or not anything waits for
+/// it then. Before it listens, a signal does what it does by default.
+#[derive(Clone)]
+pub(super) struct Stop {
+    fired: tokio::sync::watch::Receiver<bool>,
+    arm: std::sync::Arc<std::sync::Mutex<Option<tokio::sync::watch::Sender<bool>>>>,
+}
+
+impl Stop {
+    pub(super) fn new() -> Self {
+        let (tx, fired) = tokio::sync::watch::channel(false);
+        Self {
+            fired,
+            arm: std::sync::Arc::new(std::sync::Mutex::new(Some(tx))),
+        }
+    }
+
+    /// Starts listening, once (within a runtime): the handlers are
+    /// installed before this returns.
+    pub(super) fn listen(&self) {
+        let Some(tx) = self
+            .arm
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        else {
+            return;
+        };
+        let signal = stop_listener();
+        tokio::spawn(async move {
+            signal.await;
+            let _ = tx.send(true);
+        });
+    }
+
+    fn listening(&self) -> bool {
+        self.arm
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_none()
+    }
+
+    /// Whether a stop was received.
+    pub(super) fn fired(&self) -> bool {
+        *self.fired.borrow()
+    }
+
+    /// Resolves once a stop is received, listening from its first poll.
+    pub(super) fn wait(&self) -> impl std::future::Future<Output = ()> + Send + 'static {
+        let this = self.clone();
+        async move {
+            this.listen();
+            let mut fired = this.fired.clone();
+            // The sender lives in the listening task until it fires.
+            let _ = fired.wait_for(|f| *f).await;
+        }
+    }
+
+    /// `step`, or `None` if a stop is received first. Before anything
+    /// listens, `step` alone (a signal then does its default).
+    pub(super) async fn or<T>(&self, step: impl std::future::Future<Output = T>) -> Option<T> {
+        if !self.listening() {
+            return Some(step.await);
+        }
+        let mut fired = self.fired.clone();
+        tokio::select! {
+            biased;
+            _ = fired.wait_for(|f| *f) => None,
+            out = step => Some(out),
+        }
+    }
+}
+
+/// SIGTERM or Ctrl-C, the handlers installed now (within a runtime) rather
+/// than at the first poll, so a signal right after this is not missed.
+fn stop_listener() -> impl std::future::Future<Output = ()> + Send + 'static {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        match (
+            signal(SignalKind::terminate()),
+            signal(SignalKind::interrupt()),
+        ) {
+            (Ok(mut term), Ok(mut int)) => futures_util::future::Either::Left(async move {
+                tokio::select! {
+                    _ = term.recv() => {}
+                    _ = int.recv() => {}
+                }
+            }),
+            (Err(e), _) | (_, Err(e)) => {
+                tracing::warn!(error = %e, "cannot listen for SIGTERM; only Ctrl-C stops gracefully");
+                futures_util::future::Either::Right(async {
+                    let _ = tokio::signal::ctrl_c().await;
+                })
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        async {
+            let _ = tokio::signal::ctrl_c().await;
+        }
+    }
 }
 
 /// `serve --app`: the app's `current`, waiting for its first deploy when
