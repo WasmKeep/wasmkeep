@@ -1173,6 +1173,54 @@ fn a_busy_open_is_tried_again_then_given_up() {
     assert!(err.contains("(SQLite code 5)"), "{err}");
 }
 
+/// A durable statement that changes nothing still makes the plain commits
+/// before it durable: SQLite writes no WAL frame for it, so syncs nothing at
+/// its commit, and the host fsyncs the WAL after it. `exec_commit` (a caller
+/// that makes the commit durable itself) does not.
+#[cfg(feature = "fault-injection")]
+#[test]
+fn a_durable_statement_that_changes_nothing_syncs_the_commits_before_it() {
+    use wasmkeep_storage::faults::wal_syncs;
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = storage(&dir).open("c", "a").unwrap();
+    db.exec("CREATE TABLE t (k INTEGER PRIMARY KEY, v)", &[])
+        .unwrap();
+    for (n, sql) in [
+        "UPDATE t SET v = 0 WHERE k = -1",
+        "INSERT INTO t VALUES (1, 'x') ON CONFLICT DO NOTHING",
+        "DELETE FROM t WHERE k = -1",
+        "CREATE TABLE IF NOT EXISTS t (k)",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let k = i64::try_from(n).unwrap() + 10;
+        // A plain commit: in the WAL, not synced.
+        db.exec("INSERT INTO t VALUES (?1, 'plain')", &[V::Integer(k)])
+            .unwrap();
+        if n == 1 {
+            db.exec("INSERT INTO t VALUES (1, 'x')", &[]).unwrap();
+        }
+        let before = wal_syncs();
+        db.exec_durable(sql, &[]).unwrap();
+        assert_eq!(wal_syncs(), before + 1, "no WAL fsync after {sql}");
+        // The cluster's path: no local fsync.
+        db.exec("INSERT INTO t VALUES (?1, 'plain')", &[V::Integer(k + 100)])
+            .unwrap();
+        let before = wal_syncs();
+        db.exec_commit(sql, &[]).unwrap();
+        assert_eq!(wal_syncs(), before, "a WAL fsync after exec_commit({sql})");
+    }
+    // A statement that writes is synced after it too.
+    let before = wal_syncs();
+    assert_eq!(
+        db.exec_durable("INSERT INTO t VALUES (99, 'durable')", &[])
+            .unwrap(),
+        1
+    );
+    assert_eq!(wal_syncs(), before + 1);
+}
+
 /// `exec_commit` is `exec_durable` for a caller that makes the commit
 /// durable itself: the same rules about transactions, and no fsync of its
 /// own. With the WAL unreadable to a new handle, the fsync `exec_durable`
