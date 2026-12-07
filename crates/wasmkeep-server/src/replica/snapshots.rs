@@ -757,6 +757,8 @@ impl Replica {
                 .saturating_sub(upload.bytes);
             self.snapshot_failures = 0;
             self.snapshot_retry_at = 0;
+            // The upload's start set it ([`Self::snapshot_failed`]).
+            self.snapshot_retry_after = tokio::time::Instant::now();
             self.snapshot_waits.forget(&self.address);
         }
     }
@@ -851,9 +853,9 @@ impl Replica {
         }
         // Due by bytes alone, and not by segments now either.
         if !wait.periodic && self.since_snapshot < SNAPSHOT_EVERY {
-            self.snapshot_waits.forget(&self.address);
-            // A strict hold may reach its phase soon: the failed try's
-            // minimum time still holds it back.
+            // Kept on the node's record for a later restore (until a
+            // snapshot lands): a strict hold may reach its phase soon, and
+            // the failed try's minimum time still holds it back.
             self.snapshot_retry_after = self.snapshot_retry_after.max(wait.after);
             // Kept aside for a batched hold, due by bytes all the same.
             if self.batched.bytes_since_snapshot >= self.batched.snapshot_bytes() {

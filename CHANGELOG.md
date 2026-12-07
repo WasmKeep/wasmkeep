@@ -14,18 +14,17 @@ The text under a version's heading is its GitHub release text
 - The collection pass after each periodic snapshot listed the actor's
   whole history even when the retention window (one hour by default)
   left nothing old enough to delete: in an actor's first hour, every
-  pass was a listing that deleted nothing. A pass now runs only once
-  something it could delete can have aged past the window: after a pass
-  that went to its end, none starts before the window has passed since
-  the oldest object it left (or its listing's time, less a slack of five
-  minutes, if earlier), nor sooner than five minutes after the last one
-  (a twelfth of the window, if that is shorter), so an actor older than
-  the window is listed at most every five minutes too. A request held
-  back is deferred, not dropped, and runs at most five minutes after the
-  last pass while the hold lasts (an upload that lands late with an
-  early time): history is collected up to five minutes later than
-  before, and never earlier. The record is in memory and per hold, so a
-  restarted node or a new hold runs its
+  pass was a listing that deleted nothing, and past it a pass ran after
+  every snapshot. After a pass that went to its end, a requested pass is
+  now deferred, not dropped, until something it could delete can have
+  aged past the window (the oldest object that pass left, or its
+  listing's time if earlier, less a slack of five minutes) or five
+  minutes have passed, whichever is first, and never sooner than five
+  minutes after that pass (a twelfth of the window, if shorter). With the
+  default window a writing actor is listed at most once per five
+  minutes; a requested pass runs at most five minutes later than before
+  while the hold lasts, and nothing is deleted earlier. The record is in
+  memory and per hold, so a restarted node or a new hold runs its
   first pass, and a delete's erasure is never held back
   ([ADR 0012](docs/adr/0012-bucket-garbage-collection.md)).
 - Actors that wrote at the same rate from the same start took their

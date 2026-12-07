@@ -998,11 +998,17 @@ async fn a_reacquired_hold_counts_its_restored_bytes_and_keeps_its_wait() {
     assert!(!batched.batched_snapshot_due(), "not before its segment");
     batched.since_snapshot += 1;
     assert!(batched.batched_snapshot_due(), "after both");
-    // A strict hold restored the same way forgets it, as before.
+    // A strict hold restored the same way takes up neither its failures
+    // nor its segments, as before; only its time holds a phase back, and
+    // the node's record keeps it for the next restore too.
     r.snapshot_failed();
-    let strict = reacquired().await;
-    assert_eq!(strict.snapshot_failures, 0, "a strict hold is as before");
-    assert!(strict.snapshot_waits.get(&strict.address).is_none());
+    let after = r.snapshot_retry_after;
+    for _ in 0..2 {
+        let strict = reacquired().await;
+        assert_eq!(strict.snapshot_failures, 0, "a strict hold is as before");
+        assert_eq!(strict.snapshot_retry_after, after, "the time is kept");
+        assert!(strict.snapshot_waits.get(&strict.address).is_some());
+    }
 }
 
 /// The wait after a failed periodic snapshot is the node's, not the

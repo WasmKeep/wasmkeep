@@ -164,39 +164,45 @@ the server step.)
   (`delete_stream`, a bulk request on S3), checking the lease before each
   batch. Objects younger than the retention window (their `last_modified`
   in the listing) are kept for a later pass (except after a delete).
-- A pass that could delete nothing is not run (since 0.12.1). After a
+- A pass is not run sooner than it needs to be (since 0.12.1). After a
   pass that went to its end (listed, every delete due done, the lease
-  valid throughout), the actor's next pass waits until the retention
-  window has passed since the earliest of: the oldest `last_modified` of
-  the objects that pass left in place, and its listing's start, both
-  less a slack of five minutes (an upload in flight across the listing
-  lands after it with an earlier time; some clock difference). Every
-  object a later pass could delete is one of those or newer, and a pass
-  deletes only what is older than the window, so a pass skipped would
-  have deleted nothing. Nor does a pass start sooner than a floor after
-  the last one that went to its end: five minutes, or a twelfth of the
-  window if that is shorter. Past its first window a steady writer always
-  leaves an object just inside the window, so without the floor it would
-  be listed after every periodic snapshot as before; with it, at most
-  once per five minutes, each pass deleting what aged out since. That
-  history is collected up to five minutes later than before, never
-  earlier. An object visible only later still with an
-  earlier time (an upload given up that lands long after) is outside
-  that argument: a request held back is deferred, not dropped, and runs
-  (merged with any later one) five minutes after the last pass that went
-  to its end, or sooner once the window has passed since the bound and
-  the floor has passed, whether or not another snapshot comes; such an object is kept that much
-  longer at most while the hold lasts, never deleted early. A deferred
-  pass is in memory: one whose hold ends first (a restart, a takeover)
-  deletes nothing, and such an object waits, as any history does, for the
-  next owner's first pass after a periodic snapshot, or an idle pass
-  (ADR 0042). The record is in memory and per generation: a
-  restarted node, a new actor state or a new hold runs its first pass at
-  once, and a pass cut short leaves no record. A delete's erasure and a
-  zero window are never held back. So an actor that writes is listed at
-  most about once per five minutes rather than once per 64 writes.
-- Cost: at most about one listing per five minutes per writing actor
-  (one per 64 writes, if it writes slower), and one delete per object ever written
+  valid throughout), a requested pass is deferred, not dropped: merged
+  with any later request and run by a timer, whether or not another
+  snapshot comes, at the earlier of two times, but never before a floor.
+  - The bound: the retention window after the oldest `last_modified` of
+    the objects that pass left in place, or after its listing's start if
+    earlier, both less a slack of five minutes (an upload in flight
+    across the listing lands after it with an earlier time; some clock
+    difference). Every object a later pass could delete is one of those
+    or newer, and a pass deletes only what is older than the window, so
+    until then a pass would delete nothing, save an object visible only
+    later still with an earlier time (an upload given up that lands long
+    after).
+  - The cap: five minutes after that pass ended, which also covers that
+    exception.
+  - The floor: five minutes after that pass ended, or a twelfth of the
+    window if that is shorter. Past its first window a steady writer
+    always leaves an object just inside the window, so without it the
+    bound would let a pass run after every periodic snapshot, as before.
+
+  With the default one-hour window the cap and the floor are both five
+  minutes: a writing actor is listed at most once per five minutes,
+  whatever its age (a shorter window lists more often). What it delays:
+  a requested pass runs at most five minutes later than it would have,
+  while the hold lasts; the pass's own time and failures are as before,
+  and a pass that finds objects still too young does not re-arm itself
+  (they wait for the next request, as before). Nothing is deleted
+  earlier: a pass still checks each object's age, and the lease before
+  each batch. A deferred pass is in memory: one whose hold ends first (a
+  restart, a takeover) deletes nothing, and what it would have deleted
+  waits, as any history does, for the next owner's first pass after a
+  periodic snapshot, or an idle pass (ADR 0042). The record is per
+  generation: a restarted node, a new actor state or a new hold runs its
+  first pass at once, and a pass cut short leaves no record. A delete's
+  erasure and a zero window are never held back.
+- Cost: with the default window, at most one listing per five minutes
+  per writing actor (one per 64 writes, if it writes slower; a new hold's
+  first pass at once), and one delete per object ever written
   (once). A listing covers the whole prefix, about one retention window of
   writes for a busy actor, so passes do not queue up: while one runs, a
   single request waits, replaced by any newer one (its snapshot is newer,
