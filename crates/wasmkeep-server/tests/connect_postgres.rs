@@ -1,0 +1,673 @@
+//! The PostgreSQL connector (ADR 0032) against a real PostgreSQL: an actor
+//! reads and writes through a binding, and the pool, the policy and the
+//! failure list hold.
+//!
+//! Gated on `WASMKEEP_TEST_POSTGRES_URL` (a superuser of a scratch
+//! database; `scripts/connect-suites.sh` starts one in a container): each
+//! test passes without doing anything when it is not set. The server is
+//! reached over plain TCP on the loopback, so the URL gets
+//! `sslmode=disable` and the node `--allow-connection` for its address.
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test code
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::SocketAddr;
+use std::path::Path;
+use std::time::Duration;
+
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use wasmkeep_runtime::{Runtime, RuntimeConfig};
+use wasmkeep_server::apps::Connection;
+use wasmkeep_server::connect::{AllowConnection, ConnectPolicy};
+use wasmkeep_server::{ActorConfig, ActorService, EgressPolicy};
+
+#[path = "support/guests.rs"]
+mod guests;
+
+/// The test database's URL with `sslmode=disable`, and its address; `None`
+/// when the suite is not configured.
+fn database() -> Option<(String, SocketAddr)> {
+    let url = std::env::var("WASMKEEP_TEST_POSTGRES_URL").ok()?;
+    let url = if url.contains("sslmode=") {
+        url
+    } else if url.contains('?') {
+        format!("{url}&sslmode=disable")
+    } else {
+        format!("{url}?sslmode=disable")
+    };
+    let rest = url.split_once("://").unwrap().1;
+    let host_port = rest.rsplit_once('@').unwrap().1.split('/').next().unwrap();
+    let addr: SocketAddr = std::net::ToSocketAddrs::to_socket_addrs(host_port)
+        .unwrap()
+        .next()
+        .unwrap();
+    Some((url, addr))
+}
+
+/// `url` with `application_name` set, to find this binding's sessions in
+/// `pg_stat_activity`.
+fn named(url: &str, name: &str) -> String {
+    format!("{url}&application_name={name}")
+}
+
+fn connection(pool: u32, max_rows: u64, max_bytes: u64) -> Connection {
+    Connection {
+        kind: "postgres".into(),
+        pool,
+        max_rows,
+        max_bytes,
+        classes: BTreeSet::from(["pg".to_owned()]),
+    }
+}
+
+struct Node {
+    addr: SocketAddr,
+    service: ActorService,
+}
+
+struct Setup<'a> {
+    urls: BTreeMap<String, String>,
+    connections: BTreeMap<String, Connection>,
+    allow: Vec<AllowConnection>,
+    egress: EgressPolicy,
+    wall: Duration,
+    app: &'a str,
+}
+
+impl<'a> Setup<'a> {
+    fn new(url: &str, db: SocketAddr) -> Self {
+        Self {
+            urls: BTreeMap::from([("main".to_owned(), url.to_owned())]),
+            connections: BTreeMap::from([("main".to_owned(), connection(2, 100, 65_536))]),
+            allow: vec![format!("{}:{}", db.ip(), db.port()).parse().unwrap()],
+            egress: EgressPolicy::default(),
+            wall: Duration::from_secs(30),
+            app: "shop",
+        }
+    }
+
+    fn binding(mut self, name: &str, url: String, c: Connection) -> Self {
+        self.urls.insert(name.to_owned(), url);
+        self.connections.insert(name.to_owned(), c);
+        self
+    }
+
+    async fn start(self, data: &Path) -> Node {
+        let wasm = guests::build_guest("tests/guests/pg-actor", "pg_actor");
+        let runtime = Runtime::new(&RuntimeConfig {
+            max_instances: 32,
+            ..RuntimeConfig::default()
+        })
+        .unwrap();
+        let component = runtime.compile(&wasm).unwrap();
+        let mut config = ActorConfig::new(data);
+        config.app = self.app.to_owned();
+        config.wall_per_event = self.wall;
+        config.egress = self.egress;
+        config.connect = ConnectPolicy::allowing(self.allow);
+        config.connection_urls = self.urls;
+        config.connections = self.connections;
+        let service =
+            ActorService::new(runtime, config, vec![("pg".into(), component, wasm)]).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        std::mem::forget(stop);
+        tokio::spawn(wasmkeep_server::serve(listener, service.clone(), async {
+            let _ = stopped.await;
+        }));
+        Node { addr, service }
+    }
+}
+
+/// POSTs `body` to `/actor/pg/NAME/ROUTE`; the answer's body.
+async fn post(node: &Node, actor: &str, route: &str, body: &str) -> String {
+    let mut stream = TcpStream::connect(node.addr).await.unwrap();
+    let req = format!(
+        "POST /actor/pg/{actor}/{route} HTTP/1.1\r\nHost: t\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(req.as_bytes()).await.unwrap();
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).await.unwrap();
+    let raw = String::from_utf8_lossy(&raw).into_owned();
+    let (head, body) = raw.split_once("\r\n\r\n").unwrap_or((&raw, ""));
+    let body = if head
+        .to_ascii_lowercase()
+        .contains("transfer-encoding: chunked")
+    {
+        let mut out = String::new();
+        let mut rest = body;
+        while let Some((size, after)) = rest.split_once("\r\n") {
+            let n = usize::from_str_radix(size.trim(), 16).unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            out.push_str(&after[..n.min(after.len())]);
+            rest = after.get(n + 2..).unwrap_or("");
+        }
+        out
+    } else {
+        body.to_owned()
+    };
+    body.trim_end().to_owned()
+}
+
+async fn eventually(what: &str, mut cond: impl AsyncFnMut() -> bool) {
+    for _ in 0..100 {
+        if cond().await {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("{what}: not reached");
+}
+
+macro_rules! database_or_skip {
+    () => {
+        match database() {
+            Some(d) => d,
+            None => {
+                eprintln!("WASMKEEP_TEST_POSTGRES_URL is not set: skipped");
+                return;
+            }
+        }
+    };
+}
+
+/// A table name of this test's own, so tests sharing the database do not
+/// meet.
+fn table(prefix: &str) -> String {
+    format!(
+        "{prefix}_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .subsec_nanos()
+    )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn every_value_type_travels_both_ways() {
+    let (url, db) = database_or_skip!();
+    let dir = tempfile::tempdir().unwrap();
+    let node = Setup::new(&url, db).start(dir.path()).await;
+    let row = post(&node, "a", "echo", "").await;
+    for want in [
+        "Boolean(true)",
+        "Int16(-7)",
+        "Int32(123456)",
+        "Int64(-9000000000)",
+        "Float32(1.5)",
+        "Float64(-2.25)",
+        "Text(\"héllo\")",
+        "Bytea([0, 1, 254, 255])",
+        "Numeric(\"-12.50\")",
+        "Uuid(\"a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11\")",
+        "Json(\"{\\\"a\\\": [1, 2]}\")",
+        "Date(\"2026-11-14\")",
+        "Time(\"13:05:00.25\")",
+        "Timestamp(\"2026-11-14 13:05:00.123456\")",
+        "Timestamptz(1763125500123456)",
+        "Other((869, \"10.0.0.1\"))",
+        "Null",
+    ] {
+        assert!(row.contains(want), "{want} not in {row}");
+    }
+    let nulls = post(
+        &node,
+        "a",
+        "query",
+        "SELECT NULL::bool, NULL::int8, NULL::text, NULL::bytea, NULL::numeric, NULL::timestamptz, NULL::inet",
+    )
+    .await;
+    assert_eq!(nulls, ["Null"; 7].join(" | "));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sql_errors_carry_their_sqlstate_and_a_batch_rolls_back_whole() {
+    let (url, db) = database_or_skip!();
+    let dir = tempfile::tempdir().unwrap();
+    let node = Setup::new(&url, db).start(dir.path()).await;
+    let t = table("uniq");
+    let made = post(
+        &node,
+        "a",
+        "exec",
+        &format!("CREATE TABLE {t} (id int PRIMARY KEY)"),
+    )
+    .await;
+    assert_eq!(made, "changed 0");
+    assert_eq!(
+        post(&node, "a", "exec", &format!("INSERT INTO {t} VALUES (1)")).await,
+        "changed 1"
+    );
+    let dup = post(&node, "a", "exec", &format!("INSERT INTO {t} VALUES (1)")).await;
+    assert!(dup.contains("sqlstate: \"23505\""), "{dup}");
+    // The third statement fails: nothing of the batch is kept.
+    let batch = post(
+        &node,
+        "a",
+        "batch",
+        &format!("INSERT INTO {t} VALUES (2)\n;;\nINSERT INTO {t} VALUES (3)\n;;\nINSERT INTO {t} VALUES (1)"),
+    )
+    .await;
+    assert!(
+        batch.contains("23505") && batch.contains("statement: Some(2)"),
+        "{batch}"
+    );
+    assert_eq!(
+        post(&node, "a", "query", &format!("SELECT count(*) FROM {t}")).await,
+        "Int64(1)"
+    );
+    post(&node, "a", "exec", &format!("DROP TABLE {t}")).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn statements_that_control_the_transaction_or_the_session_are_refused() {
+    let (url, db) = database_or_skip!();
+    let dir = tempfile::tempdir().unwrap();
+    let node = Setup::new(&url, db).start(dir.path()).await;
+    for sql in ["BEGIN", "SET search_path = public", "LISTEN chan", "COMMIT"] {
+        let e = post(&node, "a", "exec", sql).await;
+        assert!(e.contains("NotAllowed"), "{sql}: {e}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn session_state_never_reaches_the_next_caller() {
+    let (url, db) = database_or_skip!();
+    let dir = tempfile::tempdir().unwrap();
+    // One connection, so the next call is on the same session.
+    let mut setup = Setup::new(&url, db);
+    setup
+        .connections
+        .insert("main".into(), connection(1, 100, 65_536));
+    let node = setup.start(dir.path()).await;
+    let pid = post(&node, "a", "query", "SELECT pg_backend_pid()").await;
+    // SET LOCAL inside a batch.
+    let local = post(
+        &node,
+        "a",
+        "batch",
+        "SET LOCAL statement_timeout = 1234\n;;\nROWS SHOW statement_timeout",
+    )
+    .await;
+    assert!(local.contains("1234ms"), "{local}");
+    // set_config for the session, which no check of the text can see.
+    post(
+        &node,
+        "b",
+        "query",
+        "SELECT set_config('statement_timeout', '0', false)",
+    )
+    .await;
+    // A session advisory lock.
+    post(&node, "c", "query", "SELECT pg_advisory_lock(4242)").await;
+    assert_eq!(
+        post(&node, "d", "query", "SELECT pg_backend_pid()").await,
+        pid,
+        "the same session"
+    );
+    let timeout = post(&node, "d", "query", "SHOW statement_timeout").await;
+    assert_eq!(timeout, "Text(\"31s\")", "back to the startup value");
+    assert_eq!(
+        post(
+            &node,
+            "d",
+            "query",
+            "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND objid = 4242"
+        )
+        .await,
+        "Int64(0)"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn caps_stop_the_answer_while_it_is_read() {
+    let (url, db) = database_or_skip!();
+    let dir = tempfile::tempdir().unwrap();
+    let node = Setup::new(&url, db)
+        .binding("admin", named(&url, "k2admin"), connection(1, 100, 65_536))
+        .start(dir.path())
+        .await;
+    // Past the row cap (100), and past the byte cap (64 KiB).
+    let rows = post(&node, "a", "query", "SELECT generate_series(1, 100000)").await;
+    assert!(rows.contains("TooLarge"), "{rows}");
+    let bytes = post(&node, "a", "query", "SELECT repeat('x', 200000)").await;
+    assert!(bytes.contains("TooLarge"), "{bytes}");
+    // A statement still streaming when the cap is passed is cancelled.
+    let streaming = post(
+        &node,
+        "a",
+        "query",
+        "SELECT x, pg_sleep(0.001) /* k2cap */ FROM generate_series(1, 1000000) x",
+    )
+    .await;
+    assert!(streaming.contains("TooLarge"), "{streaming}");
+    eventually("the capped statement is gone", async || {
+        post(
+            &node,
+            "q",
+            "query?b=admin",
+            "SELECT count(*) FROM pg_stat_activity WHERE query LIKE '%k2cap%' AND query NOT LIKE '%pg_stat_activity%' AND state = 'active'",
+        )
+        .await
+            == "Int64(0)"
+    })
+    .await;
+
+    // An INSERT ... RETURNING whose answer is too large: kept alone, not
+    // kept in a batch of one.
+    let t = table("big");
+    post(&node, "a", "exec", &format!("CREATE TABLE {t} (v text)")).await;
+    let alone = post(
+        &node,
+        "a",
+        "query",
+        &format!("INSERT INTO {t} VALUES (repeat('y', 200000)) RETURNING v"),
+    )
+    .await;
+    assert!(alone.contains("TooLarge"), "{alone}");
+    let count = format!("SELECT count(*) FROM {t}");
+    assert_eq!(post(&node, "a", "query", &count).await, "Int64(1)");
+    let batched = post(
+        &node,
+        "a",
+        "batch",
+        &format!("ROWS INSERT INTO {t} VALUES (repeat('y', 200000)) RETURNING v"),
+    )
+    .await;
+    assert!(batched.contains("TooLarge"), "{batched}");
+    assert_eq!(post(&node, "a", "query", &count).await, "Int64(1)");
+    post(&node, "a", "exec", &format!("DROP TABLE {t}")).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_timeout_cancels_the_statement_and_the_slot_closes_after_it() {
+    let (url, db) = database_or_skip!();
+    let dir = tempfile::tempdir().unwrap();
+    let node = Setup::new(&url, db)
+        .binding("admin", named(&url, "k2admin"), connection(1, 100, 65_536))
+        .start(dir.path())
+        .await;
+    let e = post(
+        &node,
+        "a",
+        "query?ms=300",
+        "SELECT pg_sleep(20) /* k2timeout */",
+    )
+    .await;
+    assert!(e.contains("Timeout"), "{e}");
+    eventually("the timed-out statement is gone", async || {
+        post(
+            &node,
+            "q",
+            "query?b=admin",
+            "SELECT count(*) FROM pg_stat_activity WHERE query LIKE '%k2timeout%' AND query NOT LIKE '%pg_stat_activity%'",
+        )
+        .await
+            == "Int64(0)"
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn connections_never_exceed_the_pool() {
+    let (url, db) = database_or_skip!();
+    let dir = tempfile::tempdir().unwrap();
+    let node = Setup::new(&url, db)
+        .binding("busy", named(&url, "k2pool"), connection(2, 100, 65_536))
+        .binding("admin", named(&url, "k2admin2"), connection(1, 100, 65_536))
+        .start(dir.path())
+        .await;
+    let node = std::sync::Arc::new(node);
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let most = std::sync::Arc::new(std::sync::atomic::AtomicI64::new(0));
+    let sampler = {
+        let (node, stop, most) = (node.clone(), stop.clone(), most.clone());
+        tokio::spawn(async move {
+            while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                let n = post(
+                    &node,
+                    "sampler",
+                    "query?b=admin",
+                    "SELECT count(*) FROM pg_stat_activity WHERE application_name = 'k2pool'",
+                )
+                .await;
+                if let Some(n) = n
+                    .strip_prefix("Int64(")
+                    .and_then(|s| s.strip_suffix(')'))
+                    .and_then(|s| s.parse::<i64>().ok())
+                {
+                    most.fetch_max(n, std::sync::atomic::Ordering::SeqCst);
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+    };
+    let calls: Vec<_> = (0..12)
+        .map(|i| {
+            let node = node.clone();
+            tokio::spawn(async move {
+                post(
+                    &node,
+                    &format!("w{i}"),
+                    "query?b=busy",
+                    "SELECT pg_sleep(0.3)",
+                )
+                .await
+            })
+        })
+        .collect();
+    let mut answers = Vec::new();
+    for call in calls {
+        answers.push(call.await.unwrap());
+    }
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    sampler.await.unwrap();
+    // Some ran; those past the wait got "pool busy"; never more than two
+    // sessions at once.
+    // `pg_sleep` returns `void` (OID 2278), which has no case.
+    let slept = "Other((2278, \"\"))";
+    assert!(answers.iter().any(|a| a == slept), "{answers:?}");
+    assert!(
+        answers
+            .iter()
+            .all(|a| a == slept || a.contains("pool busy")),
+        "{answers:?}"
+    );
+    let most = most.load(std::sync::atomic::Ordering::SeqCst);
+    assert!((1..=2).contains(&most), "{most} sessions at once");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn two_apps_never_share_a_session() {
+    let (url, db) = database_or_skip!();
+    let (a_dir, b_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut a = Setup::new(&url, db);
+    a.app = "one";
+    let mut b = Setup::new(&url, db);
+    b.app = "two";
+    let (a, b) = (a.start(a_dir.path()).await, b.start(b_dir.path()).await);
+    let pid = "SELECT pg_backend_pid()";
+    let a1 = post(&a, "x", "query", pid).await;
+    let b1 = post(&b, "x", "query", pid).await;
+    let a2 = post(&a, "x", "query", pid).await;
+    let b2 = post(&b, "x", "query", pid).await;
+    assert_eq!(a1, a2, "app one reuses its session");
+    assert_eq!(b1, b2, "app two reuses its session");
+    assert_ne!(a1, b1, "same binding name, same URL: not the same session");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_private_address_needs_allow_connection_and_allow_outbound_never_opens_it() {
+    let (url, db) = database_or_skip!();
+    let dir = tempfile::tempdir().unwrap();
+    // The database's range opened to outbound HTTP only.
+    let mut setup = Setup::new(&url, db);
+    setup.allow = Vec::new();
+    setup.egress = EgressPolicy::allowing(vec![db.ip().to_string().parse().unwrap()]);
+    let closed = setup.start(dir.path()).await;
+    let e = post(&closed, "a", "query", "SELECT 1").await;
+    assert!(
+        e.contains("Unavailable(\"the connection could not be opened\")"),
+        "{e}"
+    );
+    // The same address opened to connections, on another port only.
+    let dir = tempfile::tempdir().unwrap();
+    let mut setup = Setup::new(&url, db);
+    setup.allow = vec![
+        format!("{}:{}", db.ip(), db.port().wrapping_add(1))
+            .parse()
+            .unwrap(),
+    ];
+    let other_port = setup.start(dir.path()).await;
+    let e = post(&other_port, "a", "query", "SELECT 1").await;
+    assert!(e.contains("Unavailable"), "{e}");
+    // Opened: it works.
+    let dir = tempfile::tempdir().unwrap();
+    let open = Setup::new(&url, db).start(dir.path()).await;
+    assert_eq!(post(&open, "a", "query", "SELECT 1").await, "Int32(1)");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_url_is_in_no_answer_or_metric() {
+    let (url, db) = database_or_skip!();
+    let dir = tempfile::tempdir().unwrap();
+    let parts = url.split_once("://").unwrap().1;
+    let (userinfo, rest) = parts.rsplit_once('@').unwrap();
+    let (user, password) = userinfo.split_once(':').unwrap();
+    let database = rest.split('/').nth(1).unwrap().split('?').next().unwrap();
+    // A wrong password: authentication fails.
+    let wrong = url.replacen(&format!(":{password}@"), ":k2wrongpassword@", 1);
+    let node = Setup::new(&wrong, db).start(dir.path()).await;
+    let e = post(&node, "a", "query", "SELECT 1").await;
+    assert!(
+        e.contains("Unavailable(\"the connection could not be opened\")"),
+        "{e}"
+    );
+    let ok_dir = tempfile::tempdir().unwrap();
+    let ok = Setup::new(&url, db).start(ok_dir.path()).await;
+    let fine = post(&ok, "a", "query", "SELECT 1").await;
+    let metrics = wasmkeep_server::metrics::render(wasmkeep_server::metrics::Gauges::default());
+    // The user is checked unless it is `postgres`, which the metrics
+    // carry as the kind of every connection.
+    let mut secrets = vec!["k2wrongpassword", password, database];
+    if user != "postgres" {
+        secrets.push(user);
+    }
+    for secret in secrets {
+        assert!(!e.contains(secret), "{secret} in {e}");
+        assert!(!fine.contains(secret), "{secret} in {fine}");
+        assert!(!metrics.contains(secret), "{secret} in the metrics");
+        assert!(!format!("{:?}", node.service).contains(secret));
+    }
+    assert!(metrics.contains("wasmkeep_connect_connects_total{"));
+    assert!(metrics.contains("outcome=\"auth\""), "the cause is counted");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_statement_on_a_connection_the_server_closed_runs_once() {
+    let (url, db) = database_or_skip!();
+    let dir = tempfile::tempdir().unwrap();
+    let mut setup = Setup::new(&named(&url, "k2closed"), db);
+    setup
+        .connections
+        .insert("main".into(), connection(1, 100, 65_536));
+    let node = setup
+        .binding("admin", named(&url, "k2admin3"), connection(1, 100, 65_536))
+        .start(dir.path())
+        .await;
+    let t = table("once");
+    post(
+        &node,
+        "a",
+        "exec",
+        &format!("CREATE TABLE {t} (id serial, v int)"),
+    )
+    .await;
+    // The pooled session is ended by the server while idle.
+    let ended = post(
+        &node,
+        "q",
+        "query?b=admin",
+        "SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity WHERE application_name = 'k2closed'",
+    )
+    .await;
+    assert_eq!(ended, "Int64(1)");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let insert = post(
+        &node,
+        "a",
+        "exec",
+        &format!("INSERT INTO {t} (v) VALUES (1)"),
+    )
+    .await;
+    assert_eq!(insert, "changed 1");
+    assert_eq!(
+        post(&node, "a", "query", &format!("SELECT count(*) FROM {t}")).await,
+        "Int64(1)"
+    );
+    post(&node, "a", "exec", &format!("DROP TABLE {t}")).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_event_stopped_inside_a_batch_leaves_nothing_of_it() {
+    let (url, db) = database_or_skip!();
+    let dir = tempfile::tempdir().unwrap();
+    let mut setup =
+        Setup::new(&url, db).binding("admin", named(&url, "k2admin4"), connection(1, 100, 65_536));
+    setup.wall = Duration::from_secs(2);
+    let node = setup.start(dir.path()).await;
+    post(
+        &node,
+        "a",
+        "exec",
+        "CREATE TABLE IF NOT EXISTS keyed (key text, half text, PRIMARY KEY (key, half))",
+    )
+    .await;
+    let key = table("cut");
+    // The batch sleeps 5 s on the server between its two inserts; the
+    // event's wall is 2 s, so the event is cut inside the batch.
+    let cut = post(&node, "a", &format!("keyed?key={key}&ms=5000"), "").await;
+    assert!(!cut.contains("changed"), "{cut}");
+    eventually("the batch's session is gone", async || {
+        post(
+            &node,
+            "q",
+            "query?b=admin",
+            "SELECT count(*) FROM pg_stat_activity WHERE query LIKE '%pg_sleep%' AND query NOT LIKE '%pg_stat_activity%'",
+        )
+        .await
+            == "Int64(0)"
+    })
+    .await;
+    // Neither half was kept.
+    assert_eq!(
+        post(
+            &node,
+            "q",
+            "query?b=admin",
+            &format!("SELECT count(*) FROM keyed WHERE key = '{key}'"),
+        )
+        .await,
+        "Int64(0)"
+    );
+    // Run again in time, keyed: both halves, once.
+    let again = post(&node, "b", &format!("keyed?key={key}&ms=10"), "").await;
+    assert!(again.contains("changed 1"), "{again}");
+    post(&node, "c", &format!("keyed?key={key}&ms=10"), "").await;
+    assert_eq!(
+        post(
+            &node,
+            "q",
+            "query?b=admin",
+            &format!("SELECT count(*) FROM keyed WHERE key = '{key}'"),
+        )
+        .await,
+        "Int64(2)"
+    );
+}

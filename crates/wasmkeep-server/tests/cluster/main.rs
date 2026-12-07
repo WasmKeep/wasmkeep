@@ -82,6 +82,8 @@ mod blobs;
 mod bucket;
 #[path = "channels.rs"]
 mod channels;
+#[path = "connect.rs"]
+mod connect;
 #[path = "deletes.rs"]
 mod deletes;
 #[path = "deploys.rs"]
