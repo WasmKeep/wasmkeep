@@ -7,6 +7,19 @@ command line; its notes say what changed and how to move.
 The text under a version's heading is its GitHub release text
 (`.github/workflows/release.yml` copies it).
 
+## 0.13.0 (unreleased)
+
+In development; nothing is released from this section yet.
+
+### Fixed
+
+- **A request whose event panicked is no longer run twice.** An event
+  that panicked in the host may have partly run, a durable write
+  included, but its answer was marked as not run: a request placed on
+  another node was then run a second time by the node that placed it.
+  It is now answered 500 with the outcome unknown, like an event cut by
+  its time limit.
+
 ## 0.12.0 (unreleased)
 
 In development; nothing is released from this section yet. Upgrading
