@@ -351,6 +351,7 @@ rm -rf "$run"; mkdir -p "$run"; chmod 700 "$run"
 moto_pid=; clients_pid=; small_pid=; probe_pid=; bg_pid=; sink_pid=; held_writer=
 cleanup() {
   local n
+  for p in $held_writer; do pkill -P "$p" 2>/dev/null || true; done
   for p in $probe_pid $bg_pid $clients_pid $small_pid $sink_pid $held_writer; do kill "$p" 2>/dev/null || true; done
   for n in "${NODES[@]}" d; do
     [ -z "${pid[$n]:-}" ] || kill -9 "${pid[$n]}" 2>/dev/null || true
@@ -934,15 +935,23 @@ held_writes_start() { # held_writes_start ID
         curl -s -m 3 -o /dev/null -X POST "http://127.0.0.1:${port[$via]}/actor/t/$prefix-$k/durable" || true
         sleep 1
       done ) &
-    held_writers+=($!)
+    held_writers+=($!); held_writer="${held_writers[*]}"
   done
-  held_writer="${held_writers[*]}"
 }
+# Each loop and the request or sleep it is in.
 held_writes_stop() {
   local p
-  for p in "${held_writers[@]}"; do kill "$p" 2>/dev/null || true; done
+  for p in "${held_writers[@]}"; do pkill -P "$p" 2>/dev/null || true; kill "$p" 2>/dev/null || true; done
   for p in "${held_writers[@]}"; do wait "$p" 2>/dev/null || true; done
   held_writers=(); held_writer=
+}
+# The record of t/NAME while it is held, whatever it names: "HOLDER
+# GENERATION WITNESS", the witness `-` for none.
+held_record() { # held_record NAME
+  s3obj "state/$APP/owners/t/$1" | awk '
+    NR == 2 { holder = $1 } NR == 3 { generation = $1 }
+    $1 == "witness" && $2 != "-" { witness = $2 }
+    END { if (holder != "" && holder != "-") print holder, generation, (witness == "" ? "-" : witness) }'
 }
 # A tenure of the peer-held class as its record says: "HOLDER GENERATION
 # WITNESS" of t/NAME, or nothing if it is not held or names no witness.
@@ -2064,14 +2073,22 @@ if [ $gated = 1 ]; then
       back_before=$(levels_back "$back_holder")
       held_writes_start "$back_witness"
       new cluster drain "$back_witness" --bucket "$BUCKET" >/dev/null || fail "drain $back_witness refused"
-      deadline=$((SECONDS + 120))
-      until [ "$(levels_back "$back_holder")" -gt "$back_before" ] || [ $SECONDS -ge $deadline ]; do sleep 2; done
-      back_after=$(levels_back "$back_holder")
-      back_now=$(held_tenure "$back_name")
+      # This tenure's own record must say so: the same holder at the same
+      # generation, no longer naming the node that drains (another, or
+      # none), beside its holder's counters. The six actors are all
+      # written to, so the counters alone could be another's.
+      deadline=$((SECONDS + 120)); back_now=""; back_after=$back_before
+      while [ $SECONDS -lt $deadline ]; do
+        back_now=$(held_record "$back_name"); back_after=$(levels_back "$back_holder")
+        if [ "${back_now% *}" = "$back_holder $back_generation" ] && [ "${back_now##* }" != "$back_witness" ] \
+          && [ "$back_after" -gt "$back_before" ]; then break; fi
+        sleep 2
+      done
       held_writes_stop
-      if [ "$back_after" -gt "$back_before" ] && [ "${back_now% *}" = "$back_holder $back_generation" ]; then
-        pass "above the floor a tenure whose witness drained got its level back without a release: t/$back_name@$back_generation on $back_holder named $back_witness, now ${back_now##* } ($back_holder's resumed levels and second writes: $back_before -> $back_after)"
-      else fail "above the floor t/$back_name@$back_generation on $back_holder, witness $back_witness draining: within 120 s its holder's resumed levels and second writes went $back_before -> $back_after, and its record reads '${back_now:-no witness named}'"; fi
+      if [ "${back_now% *}" = "$back_holder $back_generation" ] && [ "${back_now##* }" != "$back_witness" ] \
+        && [ "$back_after" -gt "$back_before" ]; then
+        pass "above the floor a tenure whose witness drained had its record written again, with no release: t/$back_name@$back_generation on $back_holder named $back_witness, now names ${back_now##* } ($back_holder's resumed levels and second writes: $back_before -> $back_after)"
+      else fail "above the floor t/$back_name@$back_generation on $back_holder, witness $back_witness draining: within 120 s its record reads '${back_now:-not held}' (holder generation witness) and its holder's resumed levels and second writes went $back_before -> $back_after"; fi
       note "the counters that moved on $back_holder: $(curl -s "http://127.0.0.1:${mport[$back_holder]}/metrics" | grep '^wasmkeep_witness_\(rewrites\|resumes\)' | grep -v ' 0$' | tr '\n' ' ' || true)"
       new cluster undrain "$back_witness" --bucket "$BUCKET" >/dev/null 2>&1 || fail "undrain $back_witness refused"
       wait_state "$back_witness" serving 60 || true
