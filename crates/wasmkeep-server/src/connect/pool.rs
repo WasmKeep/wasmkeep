@@ -1032,13 +1032,13 @@ impl AppConnectors {
     /// Takes a slot of `binding` for a new connection as a call does (with
     /// the binding failing, so the slot carries its one attempt, when
     /// `failing`), starts its connect through the production spawn path, and
-    /// aborts the task after `run_for` (zero: before its first poll).
+    /// aborts the task once `reached` holds (`None`: before its first poll).
     pub(super) async fn abort_a_connect(
         &self,
         class: &str,
         binding: &str,
         failing: bool,
-        run_for: Duration,
+        reached: Option<&(dyn Fn() -> bool + Sync)>,
     ) -> Aborted {
         let (pool, connection) = self.pool_for(class, binding).unwrap();
         if failing {
@@ -1059,8 +1059,15 @@ impl AppConnectors {
         assert!(matches!(lease, Lease::New));
         let attempting_before = lock(&pool.state).attempting;
         let (task, waiting) = start_opening(&self.policy, &pool, class);
-        if !run_for.is_zero() {
-            tokio::time::sleep(run_for).await;
+        if let Some(reached) = reached {
+            let until = Instant::now() + Duration::from_secs(10);
+            while !reached() {
+                assert!(
+                    Instant::now() < until,
+                    "the connect never reached its point"
+                );
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
         }
         let sockets_during = self.policy.sockets.available_permits();
         task.abort();

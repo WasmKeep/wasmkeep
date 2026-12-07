@@ -52,6 +52,9 @@ enum Mode {
     CutAfterComplete,
     /// Answers as `Answer`, after a 300 ms handshake.
     SlowHello,
+    /// Reads the startup message, counts it, and never answers it: a
+    /// client stays inside its handshake until it gives up.
+    HeldHello,
 }
 
 #[derive(Default)]
@@ -65,6 +68,8 @@ struct Seen {
     sql: Mutex<Vec<String>>,
     /// Sessions that ended (the client closed or the server cut).
     closed: AtomicUsize,
+    /// Startup messages received.
+    startups: AtomicUsize,
 }
 
 struct Server {
@@ -183,8 +188,14 @@ async fn run_session<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
         }
         return Ok(());
     }
+    seen.startups.fetch_add(1, Ordering::SeqCst);
     if mode == Mode::SlowHello {
         tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    if mode == Mode::HeldHello {
+        let mut sink = [0u8; 64];
+        while socket.read(&mut sink).await? > 0 {}
+        return Ok(());
     }
     let mut hello = msg(b'R', &0u32.to_be_bytes());
     let mut key = 7i32.to_be_bytes().to_vec();
@@ -1379,7 +1390,7 @@ async fn a_connect_aborted_before_its_first_poll_frees_its_slot_and_its_attempt(
     // slot carries its one attempt), aborted before the task ever ran.
     let s = server(Mode::Answer).await;
     let c = connectors_for(opened(s.addr).with_sockets(4), &plain_url(s.addr), 2);
-    let seen = c.abort_a_connect("c", "main", true, Duration::ZERO).await;
+    let seen = c.abort_a_connect("c", "main", true, None).await;
     assert!(
         seen.attempting_before,
         "the slot held the binding's attempt"
@@ -1394,12 +1405,21 @@ async fn a_connect_aborted_before_its_first_poll_frees_its_slot_and_its_attempt(
 
 #[tokio::test]
 async fn a_connect_aborted_mid_handshake_returns_its_socket_and_slot() {
-    let s = server(Mode::SlowHello).await;
+    // The server holds the handshake once it has the startup message: the
+    // abort happens inside the handshake, not before the TCP connect.
+    let s = server(Mode::HeldHello).await;
     let c = connectors_for(opened(s.addr).with_sockets(4), &plain_url(s.addr), 2);
+    let startups = &s.seen.startups;
+    let in_handshake = || startups.load(Ordering::SeqCst) == 1;
     let seen = c
-        .abort_a_connect("c", "main", false, Duration::from_millis(100))
+        .abort_a_connect("c", "main", false, Some(&in_handshake))
         .await;
     assert_eq!(seen.sockets_during, 3, "the handshake held a socket");
+    assert_eq!(s.seen.startups.load(Ordering::SeqCst), 1);
+    eventually("the server saw the connection close", || {
+        s.seen.closed.load(Ordering::SeqCst) == 1
+    })
+    .await;
     assert_eq!(seen.sockets_after, 4, "and gave it back");
     assert_eq!(seen.counts, Some((0, 0, 0)));
     assert!(!seen.attempting_after);
