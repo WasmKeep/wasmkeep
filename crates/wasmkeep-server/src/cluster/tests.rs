@@ -2428,6 +2428,8 @@ struct SlowFirstLeaseReply {
     landed: std::sync::atomic::AtomicBool,
     /// Writes of `nodes/` started.
     writes: std::sync::atomic::AtomicU32,
+    /// While set, writes of `nodes/` after the first fail, not applied.
+    fail_after_first: std::sync::atomic::AtomicBool,
 }
 
 impl std::fmt::Display for SlowFirstLeaseReply {
@@ -2451,6 +2453,16 @@ impl ObjectStore for SlowFirstLeaseReply {
             .writes
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
             == 0;
+        if !first
+            && self
+                .fail_after_first
+                .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(object_store::Error::Generic {
+                store: "test",
+                source: "bucket unavailable".into(),
+            });
+        }
         let put = self.inner.put_opts(location, payload, opts).await;
         if first {
             self.landed.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -2518,6 +2530,7 @@ async fn stop_during_the_first_lease_write(reply_ms: u64, after_landing: Duratio
         reply_ms,
         landed: std::sync::atomic::AtomicBool::new(false),
         writes: std::sync::atomic::AtomicU32::new(0),
+        fail_after_first: std::sync::atomic::AtomicBool::new(false),
     });
     let store: Arc<dyn ObjectStore> = Arc::clone(&gate) as Arc<dyn ObjectStore>;
     let mut config = ClusterConfig::new("a", "http://a", Arc::clone(&store));
@@ -2558,6 +2571,48 @@ async fn a_stop_after_the_first_lease_write_timed_out_releases_it() {
     // Answered after the attempt timed out: the stop lands in the wait
     // before the next try.
     stop_during_the_first_lease_write(1_000, Duration::from_millis(260)).await;
+}
+
+/// A clean stop while the first lease write got no answer and the bucket
+/// keeps failing: one more try, then no more `live` writes, within the
+/// stop's limit, even once the bucket answers again.
+#[tokio::test]
+async fn a_stop_while_the_first_lease_write_gets_no_answer_ends_its_tries() {
+    let gate = Arc::new(SlowFirstLeaseReply {
+        inner: Arc::new(object_store::memory::InMemory::new()),
+        reply_ms: 1_000,
+        landed: std::sync::atomic::AtomicBool::new(false),
+        writes: std::sync::atomic::AtomicU32::new(0),
+        fail_after_first: std::sync::atomic::AtomicBool::new(true),
+    });
+    let store: Arc<dyn ObjectStore> = Arc::clone(&gate) as Arc<dyn ObjectStore>;
+    let mut config = ClusterConfig::new("a", "http://a", Arc::clone(&store));
+    config.heartbeat = Duration::from_millis(100);
+    config.lease = LeaseConfig::new(1_000, 200, 200, 100).unwrap();
+    let a = Cluster::new(&config, &StateRoot::new("", "t", "default")).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !gate.landed.load(std::sync::atomic::Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .expect("the first lease write never landed");
+    // The first try times out (200 ms) and the retries fail.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let limit = a.node_lease_stop_limit();
+    let started = std::time::Instant::now();
+    assert!(a.stop_node_lease(limit).await, "the lease task did not end");
+    assert!(started.elapsed() < limit, "{:?}", started.elapsed());
+    let tries = gate.writes.load(std::sync::atomic::Ordering::SeqCst);
+    // The bucket answers again: nothing more is written.
+    gate.fail_after_first
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(
+        gate.writes.load(std::sync::atomic::Ordering::SeqCst),
+        tries,
+        "a lease write after the stop ended"
+    );
 }
 
 /// A clean stop asked during the start check, before the first write:

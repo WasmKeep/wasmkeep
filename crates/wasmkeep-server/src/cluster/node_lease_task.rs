@@ -290,8 +290,9 @@ impl Cluster {
             Some(floor)
         };
         let floor = tokio::select! {
-            floor = checks => floor,
+            biased;
             _ = stop.wait_for(|s| *s) => None,
+            floor = checks => floor,
         };
         let Some(floor) = floor else {
             return false;
@@ -336,14 +337,16 @@ impl Cluster {
                 Some(expected)
             };
             let expected = tokio::select! {
-                expected = checks => expected,
+                biased;
                 _ = stop.wait_for(|s| *s) => None,
+                expected = checks => expected,
             };
             let Some(expected) = expected else {
                 return false;
             };
-            match self.first_write(lease, expected.as_ref()).await {
-                Ok(()) => return true,
+            match self.first_write(lease, expected.as_ref(), stop).await {
+                Ok(true) => return true,
+                Ok(false) => return false,
                 Err(None) => {}
                 // A try that got no answer may have landed, and the object
                 // changed after it: this instance never writes its lease
@@ -380,13 +383,26 @@ impl Cluster {
     /// (the start check runs again), `Err(Some(cause))` after a try that got
     /// no answer, which may have landed and been ended or replaced since
     /// (the start stops).
+    ///
+    /// A clean stop (`stop`) does not cut a try in flight. Once it is
+    /// asked, a try that got no answer is followed by one more, at once, to
+    /// learn whether it landed (`Ok(true)`: the caller releases it), and
+    /// then no more: `Ok(false)`, the lease possibly live, freed by a fence.
+    /// So every `live` write ends within the stop's limit
+    /// ([`Self::node_lease_stop_limit`]: two tries take less than two lease
+    /// attempts). A stop asked before the first try sends nothing.
     async fn first_write(
         &self,
         lease: &mut NodeLease<ObjectStoreBucket, SystemClock>,
         expected: Option<&Version>,
-    ) -> Result<(), Option<wasmkeep_cluster::node_lease::LostCause>> {
+        stop: &mut tokio::sync::watch::Receiver<bool>,
+    ) -> Result<bool, Option<wasmkeep_cluster::node_lease::LostCause>> {
         let mut unanswered = false;
+        let mut stopping = false;
         loop {
+            if !unanswered && *stop.borrow() {
+                return Ok(false);
+            }
             lease.set_payload(self.membership.lease_payload());
             // Bounded as a renewal: a first write slower than that leaves
             // the next renewal too little of the lease.
@@ -394,7 +410,7 @@ impl Cluster {
             match tokio::time::timeout(attempt, lease.start(expected)).await {
                 Ok(Ok(())) => {
                     self.node_lease_written(lease);
-                    return Ok(());
+                    return Ok(true);
                 }
                 Ok(Err(NodeLeaseError::Lost(cause))) => {
                     return Err(unanswered.then_some(cause));
@@ -410,7 +426,19 @@ impl Cluster {
                     tracing::warn!("writing the node lease timed out; retrying before starting");
                 }
             }
-            tokio::time::sleep(self.lease_every).await;
+            if stopping {
+                tracing::warn!(
+                    "stopping while the node lease's first write gets no answer: it may have \
+                     landed and stay live, so peers free this node only by fencing it (ttl plus \
+                     grace after that write)"
+                );
+                return Ok(false);
+            }
+            stopping = tokio::select! {
+                biased;
+                _ = stop.wait_for(|s| *s) => true,
+                () = tokio::time::sleep(self.lease_every) => false,
+            };
         }
     }
 
