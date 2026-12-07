@@ -133,6 +133,75 @@ pub fn socket_clamp(requested: Budget, effective: Budget, explicit: bool) -> Soc
     }
 }
 
+/// Opens a small file of secrets for reading, and checks on the open file
+/// (the path cannot be swapped in between) that it is a regular file: the
+/// open never blocks, even on a FIFO or a device, and never makes a terminal
+/// the process's own. `Ok` with the file and its metadata.
+///
+/// # Errors
+/// The open's, or `InvalidInput` for anything but a regular file.
+pub(crate) fn open_regular(
+    path: &std::path::Path,
+) -> std::io::Result<(std::fs::File, std::fs::Metadata)> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use rustix::fs::OFlags;
+        use std::os::unix::fs::OpenOptionsExt as _;
+        // Bits of `int` flags: the cast keeps them.
+        #[allow(clippy::cast_possible_wrap)]
+        options.custom_flags((OFlags::NONBLOCK | OFlags::NOCTTY).bits() as i32);
+    }
+    let file = options.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    Ok((file, meta))
+}
+
+/// Reads at most `max` bytes from `file`: `None` if it holds more.
+///
+/// # Errors
+/// The read's.
+pub(crate) fn read_at_most(file: std::fs::File, max: u64) -> std::io::Result<Option<Vec<u8>>> {
+    use std::io::Read as _;
+    let mut bytes = Vec::new();
+    file.take(max + 1).read_to_end(&mut bytes)?;
+    Ok((bytes.len() as u64 <= max).then_some(bytes))
+}
+
+/// Test help: a FIFO at `path`, and `f`'s answer if it comes within five
+/// seconds (`None`: it blocked).
+#[cfg(test)]
+pub(crate) mod fifo {
+    #[cfg(unix)]
+    pub(crate) fn make(path: &std::path::Path) {
+        // mkfifo(1), not rustix: rustix has no mknodat or mkfifoat on macOS.
+        let made = std::process::Command::new("mkfifo")
+            .args(["-m", "600"])
+            .arg(path)
+            .status()
+            .unwrap();
+        assert!(made.success(), "mkfifo: {made}");
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn within_seconds<T: Send + 'static>(
+        f: impl FnOnce() -> T + Send + 'static,
+    ) -> Option<T> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(f());
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(5)).ok()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

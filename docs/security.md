@@ -241,8 +241,9 @@ for unknown names), `existing:NAME,...`, or `internal` (actors only).
   byte as it is written, an instance has at most 16 open at once, and
   one left open goes when its event ends. A whole-file `put` (16 MiB at
   most) is outside these budgets. Without a bucket, the node-link key
-  file is written whole and linked into place, and refused unless it is
-  32 bytes.
+  file is written whole and linked into place, readable by its owner
+  only, and refused unless it is a regular file of 32 bytes that its
+  group and others cannot open.
 
 **Between nodes** (`crates/wasmkeep-server/src/cluster.rs`)
 - Calls carry an HMAC-SHA256 signature (secret from the bucket, never sent)

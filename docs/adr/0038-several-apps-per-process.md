@@ -358,14 +358,21 @@ With several apps, the public port routes by hostname only:
   then, so that no two parts of the stack can disagree). On HTTP/1.0
   without `Host`, 421. On HTTP/2, `:authority`, and a `Host` beside it
   must match it, or 400.
-- The authority is normalized (lowercase, the port and a trailing dot
-  removed) and looked up in the node file's table, which maps each
-  hostname to one app. An unknown host answers **421 Misdirected
-  Request**; it never falls into a default app.
+- The authority is parsed whole: an IPv6 literal in brackets or a name
+  of dot-separated labels (letters, digits, `-`, `_`), then at most `:`
+  and digits. Anything else (user information, characters after the
+  bracket, a second colon, an empty label) answers 400, never read past.
+  It is normalized (lowercase, the port and a trailing dot removed) and
+  looked up in the node file's table, which maps each hostname to one
+  app. An unknown host answers **421 Misdirected Request**; it never
+  falls into a default app.
 - A connection belongs to the app of its first request, and counts in
   that app's connection share (section 8); a later request on it naming
   another app's host answers 421. Connections that have not sent a
-  first request are bounded by the header read timeout.
+  first request are bounded by the header read timeout. An answer given
+  before any app admitted the connection (the process's health, a
+  refused authority, an unknown host) carries `Connection: close`: such
+  a connection is in no app's share, so it is never kept open.
 - `Forwarded` and `X-Forwarded-Host` are ignored for routing. A trusted
   proxy setting may come later (open questions).
 - The app is attached before admission (rate limits, sockets, body
