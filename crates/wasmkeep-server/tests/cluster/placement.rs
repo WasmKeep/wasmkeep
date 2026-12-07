@@ -730,22 +730,32 @@ async fn a_placed_wake_up_whose_body_never_comes_releases_its_connection() {
         let head =
             format!("POST /actor/t/{name}/fired HTTP/1.1\r\nHost: t\r\nContent-Length: 1\r\n\r\n");
         tcp.write_all(head.as_bytes()).await.unwrap();
+        // The answer's head, whichever way it went: a kept wake-up is
+        // answered by the actor without reading the body, a placed one
+        // once the body is given up.
         let mut raw = Vec::new();
-        // Kept: the actor answers without reading the body.
-        if let Ok(read) =
-            tokio::time::timeout(Duration::from_secs(2), tcp.read(&mut [0u8; 1][..])).await
-        {
-            assert!(read.unwrap() > 0, "{name}: closed without an answer");
+        tokio::time::timeout(Duration::from_secs(45), async {
+            while !raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                let mut chunk = [0u8; 1024];
+                match tcp.read(&mut chunk).await.unwrap() {
+                    0 => break,
+                    n => raw.extend_from_slice(&chunk[..n]),
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{name}: not answered"));
+        let text = String::from_utf8_lossy(&raw).to_string();
+        if text.starts_with("HTTP/1.1 200") {
             continue;
         }
-        // Placed: the body is waited for, but not without end.
-        tokio::time::timeout(Duration::from_secs(45), tcp.read_to_end(&mut raw))
-            .await
-            .unwrap_or_else(|_| panic!("{name}: neither answered nor closed"))
-            .unwrap();
-        let text = String::from_utf8_lossy(&raw);
         assert!(text.starts_with("HTTP/1.1 400"), "{name}: {text}");
-        assert!(fake.hops().len() == 1, "a body never sent was placed");
+        // And the connection closes: it holds no slot.
+        tokio::time::timeout(Duration::from_secs(5), tcp.read_to_end(&mut raw))
+            .await
+            .unwrap_or_else(|_| panic!("{name}: answered but not closed"))
+            .unwrap();
+        assert_eq!(fake.hops().len(), 1, "a body never sent was placed");
         return;
     }
     panic!("no wake-up would be placed");
