@@ -43,12 +43,21 @@ Two facts of the current code shape the rule:
   the head, restore stops at the first snapshot on the way.
 - **A periodic snapshot sits at the head's position.** It is taken after an
   event, every 64 segments (the code counts segments only; ADR 0007's "or
-  64 MB" is not implemented; since 0.12.0 at the actor's phase, a head
+  64 MB" is not implemented; since 0.12.1 at the actor's phase, a head
   whose txid plus an offset from the actor's key is a multiple of 64, or
   after 64 segments whatever the phase, so that actors writing in step do
   not snapshot in step; one is never due later than 64 segments after the
-  last, and a failed one is retried under the same waits as before), of
-  the database at the current head
+  last, and a failed one is retried under the same waits as before. The
+  phase's cost: a hold that starts out of phase, or follows an idle,
+  first or byte-triggered snapshot, may take a periodic one sooner; an
+  actor that writes in bursts of fewer than 64 segments and rests on idle
+  snapshots, which took no periodic snapshot before, takes one at each
+  phase crossing, up to one per 64 writes, which in a strict class is a
+  whole-database upload in the mailbox; and a restore whose head sits on
+  the phase with segments after its snapshot has one due at its first
+  event, a read included: about one in 64 of the wakes that restore a
+  segment, where 64 restored segments were needed before), of the
+  database at the current head
   `P = (generation, txid)`, and stored as `snapshot/<txid>-<generation>`:
   the same position as the segment that is the head (at 64 segments since
   the last snapshot the head is always a segment). Its generation is the
@@ -155,7 +164,7 @@ the server step.)
   (`delete_stream`, a bulk request on S3), checking the lease before each
   batch. Objects younger than the retention window (their `last_modified`
   in the listing) are kept for a later pass (except after a delete).
-- A pass that could delete nothing is not run (since 0.12.0). After a
+- A pass that could delete nothing is not run (since 0.12.1). After a
   pass that went to its end (listed, every delete due done, the lease
   valid throughout), the actor's next pass waits until the retention
   window has passed since the earliest of: the oldest `last_modified` of
@@ -164,12 +173,19 @@ the server step.)
   lands after it with an earlier time; some clock difference). Every
   object a later pass could delete is one of those or newer, and a pass
   deletes only what is older than the window, so a pass skipped would
-  have deleted nothing. An object visible only later still with an
+  have deleted nothing. Nor does a pass start sooner than a floor after
+  the last one that went to its end: five minutes, or a twelfth of the
+  window if that is shorter. Past its first window a steady writer always
+  leaves an object just inside the window, so without the floor it would
+  be listed after every periodic snapshot as before; with it, at most
+  once per five minutes, each pass deleting what aged out since. That
+  history is collected up to five minutes later than before, never
+  earlier. An object visible only later still with an
   earlier time (an upload given up that lands long after) is outside
   that argument: a request held back is deferred, not dropped, and runs
   (merged with any later one) five minutes after the last pass that went
-  to its end, or sooner once the window has passed since the bound,
-  whether or not another snapshot comes; such an object is kept that much
+  to its end, or sooner once the window has passed since the bound and
+  the floor has passed, whether or not another snapshot comes; such an object is kept that much
   longer at most while the hold lasts, never deleted early. A deferred
   pass is in memory: one whose hold ends first (a restart, a takeover)
   deletes nothing, and such an object waits, as any history does, for the
@@ -177,10 +193,10 @@ the server step.)
   (ADR 0042). The record is in memory and per generation: a
   restarted node, a new actor state or a new hold runs its first pass at
   once, and a pass cut short leaves no record. A delete's erasure and a
-  zero window are never held back. So an actor that writes, while
-  nothing in its history is old enough, is listed about once per five
-  minutes rather than once per 64 writes.
-- Cost: about one listing per 64 writes (fewer while nothing is old enough), and one delete per object ever written
+  zero window are never held back. So an actor that writes is listed at
+  most about once per five minutes rather than once per 64 writes.
+- Cost: at most about one listing per five minutes per writing actor
+  (one per 64 writes, if it writes slower), and one delete per object ever written
   (once). A listing covers the whole prefix, about one retention window of
   writes for a busy actor, so passes do not queue up: while one runs, a
   single request waits, replaced by any newer one (its snapshot is newer,

@@ -44,7 +44,7 @@
 //! periodic one and the three segments after it, and the erasure after
 //! the `delete-self` deletes it too. Nothing else moved.
 //!
-//! Changed on purpose in 0.12.0: the periodic snapshot comes at the
+//! Changed on purpose in 0.12.1: the periodic snapshot comes at the
 //! actor's phase (a head whose txid plus an offset from its key is a
 //! multiple of 64), no longer after exactly 64 segments, so it, the
 //! collection pass after it and what later restores read moved; the

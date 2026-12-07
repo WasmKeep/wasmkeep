@@ -7,6 +7,41 @@ command line; its notes say what changed and how to move.
 The text under a version's heading is its GitHub release text
 (`.github/workflows/release.yml` copies it).
 
+## 0.12.1 (unreleased)
+
+### Fixed
+
+- The collection pass after each periodic snapshot listed the actor's
+  whole history even when the retention window (one hour by default)
+  left nothing old enough to delete: in an actor's first hour, every
+  pass was a listing that deleted nothing. A pass now runs only once
+  something it could delete can have aged past the window: after a pass
+  that went to its end, none starts before the window has passed since
+  the oldest object it left (or its listing's time, less a slack of five
+  minutes, if earlier), nor sooner than five minutes after the last one
+  (a twelfth of the window, if that is shorter), so an actor older than
+  the window is listed at most every five minutes too. A request held
+  back is deferred, not dropped, and runs at most five minutes after the
+  last pass while the hold lasts (an upload that lands late with an
+  early time): history is collected up to five minutes later than
+  before, and never earlier. The record is in memory and per hold, so a
+  restarted node or a new hold runs its
+  first pass, and a delete's erasure is never held back
+  ([ADR 0012](docs/adr/0012-bucket-garbage-collection.md)).
+- Actors that wrote at the same rate from the same start took their
+  periodic snapshots, and the collection passes after them, in step:
+  every 64 segments, in the same second. Each actor now has a phase from
+  its key: its periodic snapshot comes when its head reaches it, once
+  every 64 segments, at a different segment for different actors; a
+  hold that starts out of phase takes one sooner, and an actor that
+  writes in bursts of fewer than 64 segments takes one each time it
+  crosses its phase (up to one per 64 writes, as a steady writer). A
+  periodic snapshot is
+  never due later than 64 segments after the last one, as before, and
+  the retries after a failed one keep their waits, so what a restore
+  replays is bounded as before
+  ([ADR 0012](docs/adr/0012-bucket-garbage-collection.md)).
+
 ## 0.12.0 (unreleased)
 
 In development; nothing is released from this section yet. Upgrading
@@ -174,29 +209,6 @@ still runs 0.11.x, then move one node at a time.
 - Every clean stop of a node with a witness store waited the full 10 s grace and logged "witness drain timed out" once the store held any bytes whose `landed` had never arrived (best effort: after a kill, for example), even for apps with no `peer-held` class; the stop of an app's runtime could wait on them without end. A stop now waits only for tenures an owner is still landing (a call on them within the last 3 s); the others stay on disk (a takeover that needs them still seals them there), and the stop logs them.
 - On a node without a bucket, an `exec-durable` statement that changed nothing (an `UPDATE` matching no row, an `INSERT ... ON CONFLICT DO NOTHING`) returned without an fsync, so the plain `exec` commits before it were not made durable as [what saved means](docs/what-saved-means.md) promises. SQLite syncs only at a commit that writes to the WAL; the host now fsyncs the WAL after every `exec-durable` statement, as it already did after a durable `COMMIT`. A cluster node's path is unchanged.
 - A node of a cluster now judges a request to `/_wasmkeep/hello` by its head before reading its body: one on a port it is not taken on, without a valid node signature, or declaring a body is refused at once, unread. A hello's body is empty; one whose length is not declared is read for at most 1 s. Before, the body was read first and without a deadline, so a request whose body never came held its connection, and its connection slot, until the client closed it.
-- The collection pass after each periodic snapshot listed the actor's
-  whole history even when the retention window (one hour by default)
-  left nothing old enough to delete: in an actor's first hour, every
-  pass was a listing that deleted nothing. A pass now runs only once
-  something it could delete can have aged past the window: after a pass
-  that went to its end, none starts before the window has passed since
-  the oldest object it left (or its listing's time, less a slack of five
-  minutes, if earlier); a request held back is deferred, not dropped,
-  and runs at most five minutes after the last pass while the hold
-  lasts (an upload that lands late with an early time). The record is
-  in memory and per hold, so a restarted node or a new hold runs its
-  first pass, and a delete's erasure is never held back
-  ([ADR 0012](docs/adr/0012-bucket-garbage-collection.md)).
-- Actors that wrote at the same rate from the same start took their
-  periodic snapshots, and the collection passes after them, in step:
-  every 64 segments, in the same second. Each actor now has a phase from
-  its key: its periodic snapshot comes when its head reaches it, once
-  every 64 segments, at a different segment for different actors; a
-  hold that starts out of phase takes one sooner. A periodic snapshot is
-  never due later than 64 segments after the last one, as before, and
-  the retries after a failed one keep their waits, so what a restore
-  replays is bounded as before
-  ([ADR 0012](docs/adr/0012-bucket-garbage-collection.md)).
 
 ### Security
 

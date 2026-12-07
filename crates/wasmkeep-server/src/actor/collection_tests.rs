@@ -286,6 +286,38 @@ async fn a_late_object_older_than_the_bound_is_collected_soon() {
     );
 }
 
+/// A steady writer older than the window: every pass leaves objects just
+/// inside it, so the bound alone would let a pass run after every
+/// snapshot. The floor holds the next one back until five minutes after
+/// the last, and the deferred pass then collects what is due.
+#[tokio::test]
+async fn a_steady_writer_past_its_first_window_is_listed_at_the_floor() {
+    let store = Arc::new(Aging::default());
+    // Five minutes, as 300 ms here.
+    let collection = Arc::new(Collection {
+        relist_after: Duration::from_millis(300),
+        ..Collection::default()
+    });
+    // Everything the bucket holds is two hours old.
+    let ms = i64::try_from((2 * HOUR).as_millis()).unwrap();
+    store.age_ms.store(ms, Ordering::SeqCst);
+    write(&store, 1, 3).await;
+    pass(&store, &collection, 1, 3).await;
+    assert_eq!(store.listings(), 1);
+    assert_collected_below(&store, 3).await;
+    write(&store, 4, 6).await;
+    pass(&store, &collection, 1, 6).await;
+    assert_eq!(store.listings(), 1, "held back by the floor");
+    for _ in 0..300 {
+        if store.listings() == 2 && !collection.state.lock().unwrap().running {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(store.listings(), 2, "the deferred pass ran at the floor");
+    assert_collected_below(&store, 6).await;
+}
+
 /// Once the oldest object kept has aged past the retention window, the
 /// next pass lists and collects what is due, the history a newer snapshot
 /// made unneeded since the last listing included.

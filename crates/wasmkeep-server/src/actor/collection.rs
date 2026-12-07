@@ -13,7 +13,11 @@ use super::*;
 /// its end, none starts before the retention window has passed since the
 /// oldest object that pass left (or the time of its listing, if earlier,
 /// less a slack): until then every object a pass could delete is younger
-/// than the window. An object that becomes visible later still with an
+/// than the window. Nor does one start sooner than a floor after the last
+/// ([`Collection::relist_after`], or a twelfth of the window if shorter):
+/// past its first window a steady writer always leaves an object just
+/// inside it, and would otherwise be listed after every snapshot. An
+/// object that becomes visible later still with an
 /// earlier `last_modified` (an upload given up that lands long after) is
 /// outside that argument, so a request held back is not dropped but
 /// deferred: it runs, merged with any later one, once
@@ -68,7 +72,9 @@ impl CollectionState {
     /// once the window has passed since that pass's bound (the same
     /// comparison as a pass's own: an object goes once its `last_modified`
     /// is at or before `now_ms` less the window), or `relist_after` since
-    /// that pass ended, whichever comes first.
+    /// that pass ended, whichever comes first, and never before a floor
+    /// since that pass ended: `relist_after`, or a twelfth of the window if
+    /// that is shorter.
     fn held_back(
         &self,
         request: &CollectRequest,
@@ -83,9 +89,11 @@ impl CollectionState {
             return None;
         }
         let ms = |d: Duration| i64::try_from(d.as_millis()).unwrap_or(i64::MAX);
+        let floor = relist_after.min(request.retention / 12);
         let due = oldest
             .saturating_add(ms(request.retention))
-            .min(ended.saturating_add(ms(relist_after)));
+            .min(ended.saturating_add(ms(relist_after)))
+            .max(ended.saturating_add(ms(floor)));
         let wait = due.saturating_sub(now_ms);
         (wait > 0).then(|| Duration::from_millis(u64::try_from(wait).unwrap_or(u64::MAX)))
     }
