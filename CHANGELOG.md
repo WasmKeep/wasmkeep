@@ -20,10 +20,12 @@ The text under a version's heading is its GitHub release text
   again, with nothing written to the bucket, and an owner whose witness
   is gone, draining or away for 2 minutes, or that had none, writes its
   ownership record again at the same generation to name a store that is
-  there. A record no longer keeps naming a node whose data directory was
-  replaced, so the wait after two failures (a witness's store lost, then
-  its owner) is left only for an owner lost before that write, which
-  comes within the pace described in
+  there. A record whose owner is running then stops naming a node whose
+  data directory was replaced, so the wait after two failures (a
+  witness's store lost, then its owner) is narrower, not gone: it is
+  left for an owner lost before that write, for an actor that hibernated
+  with sockets open, and for a tenure with nothing left to name. When an
+  owner may write, and what keeps it from it, is in
   [cluster operations](docs/cluster-operations.md#a-tenure-that-gets-its-level-back).
   New: `wasmkeep_witness_rewrites_total{why,to,outcome}`,
   `wasmkeep_witness_resumes_total`, and the reason `spent` of

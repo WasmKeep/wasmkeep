@@ -37,7 +37,9 @@
 #   of 0.13): a holder writes its own ownership record a second time, or
 #   takes its level back on its witness, only once the app's floor is at
 #   0.13. Beside a node of the old release, and with every node new before
-#   the finalize, each node's counters of both are at zero;
+#   the finalize, each node's counters of both are at zero. It needs a
+#   tenure of a `peer-held` class held through the roll, and fails without
+#   one rather than pass empty;
 # - released node leases removed (ADR 0020, amendment of 2026-11-27,
 #   from a new side of 0.10): beside a node of the old release, the
 #   lowest-id new node removes a lease released two days before, and
@@ -1215,15 +1217,26 @@ strict_only() { # strict_only WHEN
 # 0.13 a new node holds its tenures as the old release does. Its counters
 # of second writes (every why and outcome) and of resumed levels are at
 # zero; a node of the old release serves neither, which reads as zero.
+# The counters prove something only if a tenure could have moved them:
+# one of class t whose record names a witness or carries a tail (version
+# 3), held through the nodes' restarts. Without one this fails rather
+# than pass empty: the class must be `peer-held` on the old side before
+# the roll (this script deploys it so only after the finalize, for a new
+# side of 0.12).
 no_second_write() { # no_second_write WHEN
-  local n rewrites resumes bad=""
+  local n rewrites resumes bad="" key held=0
   for n in "${NODES[@]}"; do
     rewrites=$(metric "$n" wasmkeep_witness_rewrites_total)
     resumes=$(metric "$n" wasmkeep_witness_resumes_total)
     [ "$rewrites" = 0 ] && [ "$resumes" = 0 ] || bad="$bad $n:$rewrites/$resumes"
   done
-  if [ -z "$bad" ]; then pass "no record rewritten by its holder $1: every node's counters of second writes and of resumed levels are at zero"
-  else fail "a holder wrote its record again, or resumed its level, $1 (node:rewrites/resumes):$bad"; fi
+  for key in $(s3 "?list-type=2&prefix=state/$APP/owners/t/" 2>/dev/null \
+    | grep -o '<Key>[^<]*</Key>' | sed 's/<Key>\(.*\)<\/Key>/\1/'); do
+    [ "$(s3obj "$key" | head -1)" != "wasmkeep-owner 3" ] || held=$((held + 1))
+  done
+  if [ -n "$bad" ]; then fail "a holder wrote its record again, or resumed its level, $1 (node:rewrites/resumes):$bad"
+  elif [ "$held" = 0 ]; then fail "no record rewritten by its holder $1: not shown, no ownership record of class t names a witness or carries a tail, so no tenure could have been"
+  else pass "no record rewritten by its holder $1: every node's counters of second writes and of resumed levels are at zero, with $held records of class t naming a witness or carrying a tail"; fi
 }
 # feed/NAME then fan/NAME, each woken by a request through node R: where
 # each ran, in FEED_ON and FAN_ON.
