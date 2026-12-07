@@ -154,6 +154,14 @@ pub(crate) fn run(mut project: Project, options: Options) -> anyhow::Result<()> 
     config.tenant = project.tenant.clone();
     config.app = project.name.clone();
     config.egress = options.egress.clone();
+    // Connections (ADR 0032): `wasmkeep dev` reaches a database on this
+    // machine over plain TCP (loopback is opened), and public ones over
+    // verified TLS; any other private address is refused, as on a node
+    // without `--allow-connection`.
+    config.connect =
+        wasmkeep_server::connect::ConnectPolicy::allowing(crate::serve::dev_connection_ranges());
+    config.connection_urls = urls;
+    config.connections = project.connections.clone();
     config.guest_log = options.guest_log.clone();
     let mut env = wasmkeep_server::ActorEnv::default();
     for name in project.classes.keys() {

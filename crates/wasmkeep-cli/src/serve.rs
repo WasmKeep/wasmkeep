@@ -61,7 +61,7 @@ pub(super) struct ServeArgs {
         "max_queued_bytes_per_node", "max_channels_per_socket", "max_channel_bytes_per_socket",
         "sqlite_heap_bytes",
         "data_dir", "secrets_keys", "no_secrets", "env", "front_env", "connection", "access",
-        "allow_outbound", "allow_outbound_port", "outbound_ca", "max_front_requests",
+        "allow_connection", "allow_outbound", "allow_outbound_port", "outbound_ca", "max_front_requests",
         "front_cpu_budget_ms", "no_alarms", "blob_link_base", "max_app_blob_bytes",
     ])]
     pub(super) node_file: Option<PathBuf>,
@@ -207,6 +207,15 @@ pub(super) struct ServeArgs {
     /// metadata endpoints.
     #[arg(long = "allow-outbound", value_name = "CIDR")]
     pub(super) allow_outbound: Vec<wasmkeep_server::IpRange>,
+
+    /// Let the app's connections (ADR 0032) reach this non-public range,
+    /// and only this port of it if one is given: `10.0.0.0/8`,
+    /// `10.0.0.5:5432`, `[fd00::/8]:5432`. Repeatable. By default a
+    /// connection reaches public addresses only, over verified TLS; plain
+    /// TCP (`sslmode=disable`) only inside these ranges. `--allow-outbound`
+    /// does not open a range to connections, nor this one to outbound HTTP.
+    #[arg(long = "allow-connection", value_name = "RANGE[:PORT]")]
+    pub(super) allow_connection: Vec<wasmkeep_server::connect::AllowConnection>,
 
     /// Let actors' outbound HTTP use this port. By default the ports
     /// browsers block (the Fetch standard's list: mail such as 25, 465 and
@@ -522,7 +531,8 @@ pub(super) fn serve(mut args: ServeArgs) -> anyhow::Result<()> {
     );
     // Read and checked before anything else is: a build without the
     // connector refuses them, naming the release that carries it.
-    if !load_connections(&args.connection)?.is_empty() {
+    let connection_urls = load_connections(&args.connection)?;
+    if !connection_urls.is_empty() {
         refuse_unbuilt_connections("--connection")?;
     }
     anyhow::ensure!(
@@ -683,6 +693,11 @@ pub(super) fn serve(mut args: ServeArgs) -> anyhow::Result<()> {
         let ranges: Vec<String> = egress.allow.iter().map(ToString::to_string).collect();
         tracing::info!(allowed = %ranges.join(", "), "outbound HTTP may also reach these ranges");
     }
+    let connect = crate::connect_policy(
+        args.allow_connection.clone(),
+        args.allow_outbound_port.clone(),
+        &args.outbound_ca,
+    )?;
     let mut app = App::default();
     // The process's listeners, shutdown and transport to other nodes
     // (ADR 0038): one app.
@@ -721,6 +736,8 @@ pub(super) fn serve(mut args: ServeArgs) -> anyhow::Result<()> {
         // version's own.
         let mut deployed_rules = None;
         config.egress = egress.clone();
+        config.connect = connect.clone();
+        config.connection_urls = connection_urls.clone();
         config.guest_log = guest_log.clone();
         config.storage.max_sql_cpu_per_event =
             std::time::Duration::from_millis(args.sql_cpu_budget_ms);
@@ -779,6 +796,7 @@ pub(super) fn serve(mut args: ServeArgs) -> anyhow::Result<()> {
             config.requires = deployed.requires;
             config.batched = deployed.batched;
             config.peer_held = deployed.peer_held;
+            config.connections = deployed.connections;
             config.placing = deployed.placing;
             config.limits = deployed.limits;
             config.assets = deployed.assets;
@@ -1109,6 +1127,16 @@ fn parse_connection(s: &str) -> Result<(String, PathBuf), String> {
 
 /// The most a connection's URL file may hold.
 const MAX_URL_FILE: u64 = 64 * 1024;
+
+/// What `wasmkeep dev` opens to connections by default (ADR 0032, build
+/// question 4): this machine's loopback, so a local database over plain
+/// TCP works with no flag.
+pub(crate) fn dev_connection_ranges() -> Vec<wasmkeep_server::connect::AllowConnection> {
+    ["127.0.0.0/8", "::1"]
+        .iter()
+        .filter_map(|r| r.parse().ok())
+        .collect()
+}
 
 /// A node's or `wasmkeep dev`'s connections (ADR 0032, section 3), on a
 /// build without the connector: refused at start, naming the release that

@@ -32,6 +32,7 @@ front-cpu-budget-ms = 50
 max-app-blob-bytes = 1073741824
 allow-outbound = ["127.0.0.1/32"]
 allow-outbound-port = [587]
+allow-connection = ["10.1.0.0/16:5432"]
 outbound-ca = ["ca/internal.pem"]
 front-env = ["env/shop-front.env"]
 
@@ -113,6 +114,7 @@ fn the_adr_example_parses_every_field_with_paths_from_the_file() {
     assert_eq!(a.max_app_blob_bytes, Some(1 << 30));
     assert_eq!(a.allow_outbound, ["127.0.0.1/32".parse().unwrap()]);
     assert_eq!(a.allow_outbound_port, [587]);
+    assert_eq!(a.allow_connection, ["10.1.0.0/16:5432".parse().unwrap()]);
     assert_eq!(a.outbound_ca, [dir.join("ca/internal.pem")]);
     assert_eq!(a.front_env, [dir.join("env/shop-front.env")]);
     assert_eq!(
@@ -224,6 +226,7 @@ fn invalid_values_are_refused_naming_the_field() {
         ("max-app-blob-bytes = \"1G\"", "max-app-blob-bytes"),
         ("allow-outbound = [\"not-a-range\"]", "allow-outbound"),
         ("allow-outbound-port = [0]", "allow-outbound-port"),
+        ("allow-connection = [\"10.0.0.0/8:0\"]", "allow-connection"),
         ("allow-outbound-port = [70000]", "allow-outbound-port"),
         ("no-alarms = \"yes\"", "no-alarms"),
         ("blob-link-base = \"shop.example.com\"", "blob-link-base"),

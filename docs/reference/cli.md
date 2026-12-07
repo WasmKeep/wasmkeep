@@ -189,6 +189,7 @@ Usage: `wasmkeep serve [OPTIONS] [COMPONENT]`
 | `--metrics-listen <ADDR>` |  | Serve Prometheus metrics at `http://ADDR/metrics` (e.g. `127.0.0.1:9100`). |
 | `--metrics-host <NAME>` |  | A name the metrics page answers to, for a scraper that names this node by a dotted host name (`node1.internal`). |
 | `--allow-outbound <CIDR>` |  | Let actors' outbound HTTP reach this non-public range (`10.0.0.0/8`, `127.0.0.1`, `fd00::/8`). |
+| `--allow-connection <RANGE[:PORT]>` |  | Let the app's connections (ADR 0032) reach this non-public range, and only this port of it if one is given: `10.0.0.0/8`, `10.0.0.5:5432`, `[fd00::/8]:5432`. |
 | `--allow-outbound-port <PORT>` |  | Let actors' outbound HTTP use this port. |
 | `--guest-log-rate <LINES>` | `50` | Lines a second each actor instance (and each front request) may print to the node's log, with bursts of twice that; past it, lines are dropped and counted. |
 | `--transparent-huge-pages <MODE>` | `off` | Transparent huge pages for this process (Linux): `off` (the default) or `system` (whatever the kernel is set to). One of: off, system. |
