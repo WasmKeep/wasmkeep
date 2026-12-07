@@ -199,7 +199,11 @@ jcoResult = new Promise((done) => {
   jcoChild.on("close", (code) => done({ ok: code === 0, stderr: Buffer.concat(stderr).toString() }));
 });
 const result = await jcoResult;
-// Interrupted: the shutdown exits once jco and what it started are gone.
+/** Exits with `code`, unless interrupted: then the shutdown exits, once jco and what it started are gone. */
+async function exitBuild(code) {
+  if (shutdown !== undefined) await shutdown;
+  process.exit(code);
+}
 if (shutdown !== undefined) await shutdown;
 if (!result.ok) {
   // jco's own error (pre-initialization ran the actor's module code), then
@@ -212,12 +216,12 @@ if (!result.ok) {
     console.error(
       "\nerror: a front imports only actors and env: import from @wasmkeep/sdk/front, not @wasmkeep/sdk",
     );
-    process.exit(1);
+    await exitBuild(1);
   }
   const engines = await enginesModule();
   const name = engines.missingOnQuickjs(output);
   if (engine === "quickjs" && name !== undefined) console.error(`\nerror: ${engines.engineHint(name)}`);
-  process.exit(1);
+  await exitBuild(1);
 }
 const component = await readFile(out);
 
