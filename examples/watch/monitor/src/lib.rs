@@ -4,18 +4,23 @@
 //! - `PUT /config` (from the hub): `{"url", "every_s", "timeout_ms"}`.
 //!   Starts checking at once.
 //! - `GET /` : `{"id", "url", "state", "since", "last": {...}, "recent": [...],
-//!   "uptime": 0.0..1.0}` (uptime over the kept checks).
+//!   "uptime": 0.0..1.0, "pending": n}` (uptime over the kept checks;
+//!   `pending`, the alerts kept for the hub).
 //! - `DELETE /` (from the hub): stops and deletes the monitor.
 //!   Changes from anyone but the hub are refused (403).
 //! - WebSocket on the actor: every check as a JSON line, live.
 //!
-//! On each alarm: one HTTP GET, recorded; when the state flips (two failures
-//! in a row to go down, one success to come back), an alert for the hub is
-//! kept with the new state, in the same transaction. Every alarm then sends
-//! the kept alerts, oldest first, and drops each one the hub acknowledges;
-//! one the hub did not take stays and is sent again (the hub ignores a
-//! repeat). Then the next alarm. The schedule is the alarm, so it survives
-//! hibernation, restarts and moves between nodes.
+//! On each alarm, when a check is due: one HTTP GET, recorded; when the
+//! state flips (two failures in a row to go down, one success to come
+//! back), an alert for the hub is kept with the new state and the next
+//! number of the monitor's alerts, in the same transaction, durable before
+//! anything is sent. Every alarm then sends the kept alerts, oldest first,
+//! a bounded batch at a time, and drops each one the hub acknowledges; one
+//! the hub did not take stays and is sent again. The hub takes each number
+//! once, so an alert sent again, after a lost answer or a move to a node
+//! that missed the drop, is not alerted twice. Alerts left over pull the
+//! alarm forward, without a check, until none are. The schedule is the
+//! alarm, so it survives hibernation, restarts and moves between nodes.
 
 use serde::{Deserialize, Serialize};
 use wasmkeep_sdk::http::{self, IncomingRequest, Method, ResponseOutparam};
@@ -26,6 +31,11 @@ const KEEP: i64 = 1_000;
 /// Consecutive failures before a monitor counts as down.
 const DOWN_AFTER: i64 = 2;
 const HUB: &str = "hub/main";
+/// Kept alerts read at once: the hub takes up to 16 KiB each, so a batch
+/// stays far below a query's result cap.
+const BATCH: i64 = 64;
+/// Kept alerts sent per alarm; the rest go in the next one, due at once.
+const PER_ALARM: usize = 256;
 
 struct Monitor;
 
@@ -57,6 +67,8 @@ struct Alert<'a> {
     state: &'a str,
     at: i64,
     detail: String,
+    /// This monitor's alerts, numbered from 1: the hub takes each once.
+    seq: i64,
 }
 
 fn now() -> i64 {
@@ -145,11 +157,36 @@ fn check(cfg: &Config) -> Check {
     }
 }
 
-fn run_check() -> Result<(), String> {
+/// One alarm: the check, when due, then the kept alerts.
+fn alarm() -> Result<(), String> {
     let Some(cfg) = config() else {
         return Ok(()); // not configured (or deleted): nothing to do
     };
-    let c = check(&cfg);
+    // An alarm pulled forward to send kept alerts does not check early.
+    let due = meta("next_check").and_then(|v| v.parse::<i64>().ok());
+    let next = match due {
+        Some(at) if now() < at => at,
+        _ => run_check(&cfg)?,
+    };
+    let more = tell_hub();
+    let next = u64::try_from(next).unwrap_or(0);
+    // Kept alerts left over go in the next alarm, at once; so does one the
+    // hub did not take, after the host's retry wait when this alarm fails.
+    alarms::set_alarm(if matches!(more, Ok(true)) {
+        now_ms().min(next)
+    } else {
+        next
+    });
+    // A failure here fails the alarm, so it shows in the node's log, but
+    // the next check set above stands (the host only moves an alarm due
+    // before its retry time): the kept alerts go again with that check.
+    more.map(|_| ())
+}
+
+/// One check, recorded, and the state flip it makes, if any, with its
+/// alert; returns when the next check is due.
+fn run_check(cfg: &Config) -> Result<i64, String> {
+    let c = check(cfg);
     storage::exec(
         "INSERT INTO checks (at, ok, status, ms, error) VALUES (?1, ?2, ?3, ?4, ?5)",
         &params![c.at, i64::from(c.ok), c.status, c.ms, c.error.clone()],
@@ -191,12 +228,18 @@ fn run_check() -> Result<(), String> {
                     (None, None) => String::new(),
                 };
                 let me = actors::self_address().name;
+                let seq = meta("alert_seq")
+                    .and_then(|v| v.parse::<i64>().ok())
+                    .unwrap_or(0)
+                    + 1;
+                set_state("alert_seq", &seq.to_string())?;
                 let alert = Alert {
                     id: &me,
                     url: &cfg.url,
                     state,
                     at: c.at,
                     detail,
+                    seq,
                 };
                 storage::exec(
                     "INSERT INTO outbox (body) VALUES (?1)",
@@ -204,7 +247,10 @@ fn run_check() -> Result<(), String> {
                 )
                 .map_err(|e| e.message)?;
             }
-            storage::exec("COMMIT", &[]).map_err(|e| e.message)
+            // Durable before the alert is sent: a flip lost after the hub
+            // took its alert would number the next alert again, and the hub
+            // would take that one as a repeat.
+            storage::exec_durable("COMMIT", &[]).map_err(|e| e.message)
         })();
         if let Err(e) = flipped {
             let _ = storage::exec("ROLLBACK", &[]);
@@ -216,21 +262,39 @@ fn run_check() -> Result<(), String> {
     for conn in websockets::connections() {
         let _ = websockets::send(conn, &Message::Text(line.clone()));
     }
-    let next = u64::try_from(c.at).unwrap_or(0) + cfg.every_s.max(1) * 1_000;
-    alarms::set_alarm(next);
-    // A failure here fails the alarm, so it shows in the node's log, but
-    // the next check set above stands (the host only moves an alarm due
-    // before its retry time): the kept alerts go again with that check.
-    tell_hub()
+    let every = i64::try_from(cfg.every_s.max(1) * 1_000).unwrap_or(i64::MAX);
+    let next = c.at.saturating_add(every);
+    set_meta("next_check", &next.to_string());
+    Ok(next)
 }
 
-/// Sends the kept alerts to the hub, oldest first, dropping each one it
-/// acknowledges. The hub records an alert durably before it answers, and
-/// ignores one that repeats the monitor's last state, so sending one again
-/// after a lost answer is safe.
-fn tell_hub() -> Result<(), String> {
-    let kept =
-        storage::query("SELECT seq, body FROM outbox ORDER BY seq", &[]).map_err(|e| e.message)?;
+/// Sends the kept alerts to the hub, oldest first, in batches of [`BATCH`],
+/// up to [`PER_ALARM`], dropping each one it acknowledges; returns whether
+/// some are left. The hub records an alert durably before it answers, and
+/// takes each of a monitor's numbers once, so sending one again, after a
+/// lost answer or from a node that missed its drop, is safe: the drop need
+/// not be durable.
+fn tell_hub() -> Result<bool, String> {
+    let mut sent = 0;
+    while sent < PER_ALARM {
+        let kept = storage::query(
+            "SELECT seq, body FROM outbox ORDER BY seq LIMIT ?1",
+            &params![BATCH],
+        )
+        .map_err(|e| e.message)?;
+        if kept.is_empty() {
+            return Ok(false);
+        }
+        sent += kept.len();
+        send_kept(&kept)?;
+    }
+    storage::query("SELECT 1 FROM outbox LIMIT 1", &[])
+        .map(|r| !r.is_empty())
+        .map_err(|e| e.message)
+}
+
+/// Sends `kept` (`seq`, `body`) in order, dropping each one the hub takes.
+fn send_kept(kept: &wasmkeep_sdk::Rows) -> Result<(), String> {
     for i in 0..kept.len() {
         let seq = kept.get(i, "seq").and_then(Value::as_i64).unwrap_or(0);
         let body = kept
@@ -280,6 +344,11 @@ fn status_json() -> serde_json::Value {
         "state": meta("state").unwrap_or_else(|| "unknown".into()),
         "since": meta("since").and_then(|v| v.parse::<i64>().ok()),
         "checks": n,
+        // Alerts kept for the hub, not yet acknowledged.
+        "pending": storage::query("SELECT count(*) AS n FROM outbox", &[])
+            .ok()
+            .and_then(|r| r.get(0, "n").and_then(Value::as_i64))
+            .unwrap_or(0),
         "uptime": if n > 0 { up as f64 / n as f64 } else { 1.0 },
         "last": recent.first(),
         "recent": recent,
@@ -311,7 +380,7 @@ impl Actor for Monitor {
     }
 
     fn on_alarm() -> Result<(), String> {
-        run_check()
+        alarm()
     }
 
     fn on_websocket_open(conn: u64, _path: String) -> Result<(), String> {
@@ -359,7 +428,11 @@ impl http::Guest for Monitor {
                 ) {
                     return http::respond(out, 500, "text/plain", e.message.as_bytes());
                 }
-                alarms::set_alarm(now_ms()); // first check now
+                // First check now.
+                if let Err(e) = storage::exec("DELETE FROM state WHERE k = 'next_check'", &[]) {
+                    return http::respond(out, 500, "text/plain", e.message.as_bytes());
+                }
+                alarms::set_alarm(now_ms());
                 json(out, 200, &status_json());
             }
             (Method::Get, "/") => json(out, 200, &status_json()),

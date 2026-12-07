@@ -32,8 +32,13 @@ In development; nothing is released from this section yet.
 - **Watch example: an alert is kept until the hub takes it.** The
   monitor recorded its new state before telling the hub, so when the call
   failed the retried alarm saw no change and the alert was lost. It now
-  keeps the alert with the state change, in one transaction, and sends
-  it again on each alarm until the hub acknowledges it.
+  keeps the alert with the state change, in one durable transaction, and
+  sends it again on each alarm until the hub acknowledges it. Each alert
+  carries the monitor's next number and the hub takes each number once,
+  so alerts sent again after a move to a node that missed their drop are
+  not alerted twice. Kept alerts go in bounded batches, the alarm pulled
+  forward (without a check) until none are left, so a backlog larger than
+  one query's result still drains.
 
 ## 0.12.0 (unreleased)
 
