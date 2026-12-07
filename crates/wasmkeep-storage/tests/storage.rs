@@ -988,6 +988,31 @@ fn a_start_after_a_failed_sync_syncs_the_whole_chain() {
     assert!(synced.contains(&std::path::PathBuf::from("/")));
 }
 
+/// Through a symlink in the configured path, a start syncs the directories
+/// that really hold the entries.
+#[cfg(all(feature = "fault-injection", unix))]
+#[test]
+fn a_start_through_a_symlink_syncs_the_real_chain() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    std::fs::create_dir_all(root.join("real").join("new")).unwrap();
+    std::os::unix::fs::symlink(root.join("real"), root.join("link")).unwrap();
+    let before = wasmkeep_storage::faults::dir_syncs().len();
+    wasmkeep_storage::prepare_data_root(&root.join("link").join("new").join("data")).unwrap();
+    let synced = wasmkeep_storage::faults::dir_syncs()[before..].to_vec();
+    for d in [
+        root.join("real").join("new"),
+        root.join("real"),
+        root.clone(),
+    ] {
+        assert!(
+            synced.contains(&d),
+            "{} not synced: {synced:?}",
+            d.display()
+        );
+    }
+}
+
 /// A data directory the node creates is fsynced into its parent, as are
 /// the missing parents created for it.
 #[cfg(feature = "fault-injection")]

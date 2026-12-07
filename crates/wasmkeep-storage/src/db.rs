@@ -1959,11 +1959,13 @@ pub enum DataRoot {
     Loose(u32),
 }
 
-/// Fsyncs every directory above `dir`, up to the filesystem's root. An
-/// ancestor this account may not open (a parent with no read permission,
-/// which it did not create) is skipped: nothing can be synced there.
+/// Fsyncs every directory above `dir`, up to the filesystem's root. The
+/// chain is the resolved one, so a symlink in the configured path leads to
+/// the directories that really hold the entries. An ancestor this account
+/// may not open (a parent with no read permission, which it did not
+/// create) is skipped: nothing can be synced there.
 fn sync_ancestors(dir: &Path) -> std::io::Result<()> {
-    let dir = std::path::absolute(dir)?;
+    let dir = std::fs::canonicalize(dir)?;
     let mut at = dir.parent();
     while let Some(d) = at {
         match crate::files::sync_dir(d) {
