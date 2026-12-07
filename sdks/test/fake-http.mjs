@@ -41,7 +41,7 @@ function run(c) {
   const handle = () => next++;
   const ids = { request: 1, outparam: 2, body: handle(), stream: handle(), future: handle(), trailers: handle() };
   const log = [];
-  let reads = 0, blocked = false, gets = 0, status = null, responseSet = null;
+  let reads = 0, blocked = false, gets = 0, status = null, responseSet = null, written = '';
   const view = () => new DataView(memory.buffer);
   const u8 = (p, v) => view().setUint8(p, v);
   const u32 = (p, v) => view().setUint32(p, v, true);
@@ -120,7 +120,10 @@ function run(c) {
         }
       },
       '[resource-drop]input-stream': () => log.push('drop stream'),
-      '[method]output-stream.blocking-write-and-flush': (...args) => u8(args[3], 0),
+      '[method]output-stream.blocking-write-and-flush': (_, ptr, len, ret) => {
+        written += new TextDecoder().decode(new Uint8Array(memory.buffer, ptr, len));
+        u8(ret, 0);
+      },
       '[resource-drop]output-stream': () => {},
     },
     'wasi:io/poll': {
@@ -161,6 +164,9 @@ function run(c) {
   assert.notEqual(responseSet, null, 'no response was set');
   assert.notEqual(responseSet, 'error', 'the response was an error');
   assert.equal(status, c.status);
+  // The test actor answers a read body with its length.
+  const length = chunks.reduce((n, chunk) => n + chunk.length, 0);
+  assert.equal(written, c.status === 200 ? `${length}\n` : 'failed\n');
   if (c.streamFails) return; // the stream's failure decides; no completion is asked
   assert.equal(reads, chunks.length + 1, 'read to the end');
   assert.ok(gets >= 1, 'the completion was asked');
