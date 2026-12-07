@@ -53,6 +53,10 @@ pub enum SecretsError {
     /// The opened plaintext is not a valid set.
     #[error("the opened set is invalid: {0}")]
     BadSet(String),
+    /// A connection's URL is refused (ADR 0032, section 9): the binding
+    /// and the reason, never a part of the URL.
+    #[error("{0}")]
+    BadConnection(String),
     /// The system's random generator failed.
     #[error("no randomness available")]
     Random,
@@ -367,10 +371,56 @@ impl SecretSet {
         removed
     }
 
-    /// `class`'s secrets, if it has any. A `Vars` prints its values in
-    /// `Debug`: never log it.
+    /// `class`'s secrets (or the front's, `_front`), if it has any. A
+    /// `Vars` prints its values in `Debug`: never log it. Never the
+    /// `_connection` scope: what `env.get` reads comes from here, and a
+    /// connection's URL is never in the guest (ADR 0032, section 3).
     pub fn class(&self, class: &str) -> Option<&crate::env::Vars> {
+        if class == CONNECTION_SCOPE {
+            return None;
+        }
         self.classes.get(class)
+    }
+
+    /// The URL of connection `binding` (scope `_connection`, ADR 0032),
+    /// for the connector alone. Never log it, never hand it to a guest.
+    pub fn connection(&self, binding: &str) -> Option<&str> {
+        self.classes
+            .get(CONNECTION_SCOPE)
+            .and_then(|v| v.get(binding))
+            .map(String::as_str)
+    }
+
+    /// Whether the set has a `_connection` entry (ADR 0032, section 15),
+    /// which nodes from before the scope cannot read: such a node fails to
+    /// open the whole set.
+    pub fn has_connection(&self) -> bool {
+        self.classes.contains_key(CONNECTION_SCOPE)
+    }
+
+    /// Sets every entry of `other` in this set, its values replacing these
+    /// by name in each scope.
+    pub fn set_all(&mut self, other: &Self) -> Result<(), SecretsError> {
+        for (scope, vars) in &other.classes {
+            for (name, value) in vars {
+                self.set(scope, name, value)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Checks each `_connection` entry's URL against the closed grammar
+    /// ([`check_connection_url`]): what a write of the set runs on what it
+    /// was given. A node opening the set does not: a URL it cannot use
+    /// fails that connection's calls, not the whole set.
+    ///
+    /// # Errors
+    /// The first refused URL: its binding and the reason.
+    pub fn check_connections(&self) -> Result<(), SecretsError> {
+        for (binding, url) in self.classes.get(CONNECTION_SCOPE).into_iter().flatten() {
+            check_connection_url(binding, url)?;
+        }
+        Ok(())
     }
 
     /// Whether the set has an entry for the front (scope `_front`, ADR
@@ -450,7 +500,9 @@ impl SecretSet {
             // The class or name may be part of a value whose length was
             // wrong: the error says which entry, never the text.
             set.set(class, name, value).map_err(|e| match e {
-                SecretsError::BadSet(_) => bad("invalid class or name"),
+                SecretsError::BadSet(_) | SecretsError::BadConnection(_) => {
+                    bad("invalid class or name")
+                }
                 other => other,
             })?;
             rest = &rest[value_end + 1..];
@@ -460,11 +512,24 @@ impl SecretSet {
 }
 
 fn check_entry(class: &str, name: &str, value: &str) -> Result<(), SecretsError> {
+    // A connection's URL is named by its binding (ADR 0032, section 3).
+    if class == CONNECTION_SCOPE {
+        if !valid_binding(name) {
+            return Err(SecretsError::BadConnection(format!(
+                "invalid connection name {name:?}: use [a-z][a-z0-9_]{{0,31}}"
+            )));
+        }
+        if value.len() > MAX_PLAINTEXT {
+            return Err(SecretsError::TooLarge);
+        }
+        return Ok(());
+    }
     // The same rule as actor addresses' classes, or the front's scope
     // (ADR 0023), which no class can be.
     if class != FRONT_SCOPE && wasmkeep_runtime::ActorAddress::new("t", class, "x").is_err() {
         return Err(SecretsError::BadSet(format!(
-            "invalid class {class:?}: use [a-z][a-z0-9-]{{0,63}}, or {FRONT_SCOPE} for the front"
+            "invalid class {class:?}: use [a-z][a-z0-9-]{{0,63}}, {FRONT_SCOPE} for the front, \
+             or {CONNECTION_SCOPE} for a connection's URL"
         )));
     }
     if !crate::env::valid_name(name) {
@@ -481,6 +546,196 @@ fn check_entry(class: &str, name: &str, value: &str) -> Result<(), SecretsError>
 
 /// The front's scope (ADR 0023): `_front <name> <length>` entries.
 pub const FRONT_SCOPE: &str = "_front";
+
+/// The connections' scope (ADR 0032, section 3): `_connection <binding>
+/// <length>` entries, each the whole URL of the binding of that name.
+pub const CONNECTION_SCOPE: &str = "_connection";
+
+/// Whether `name` is a binding name (ADR 0032, section 3):
+/// `[a-z][a-z0-9_]{0,31}`. No `-`: the name is also a secret's name and
+/// the left side of a `NAME=URL` line.
+#[must_use]
+pub fn valid_binding(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    name.len() <= 32
+        && bytes.next().is_some_and(|b| b.is_ascii_lowercase())
+        && bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+}
+
+/// Checks a connection's URL against the closed grammar of ADR 0032,
+/// section 9: `postgres://` or `postgresql://`, one user and one password,
+/// exactly one host (a name or an IP literal), an optional port, one
+/// database, and only the parameters `sslmode` (`disable`, `require`,
+/// `verify-ca`, `verify-full`), `application_name` and `connect_timeout`,
+/// each once. Refused: several hosts, a host given as a parameter, a path
+/// as host (a Unix socket), any other parameter, a fragment, and a NUL or
+/// control character in any part after percent-decoding.
+///
+/// The one parser shared by the command line (`secrets set`, a node's
+/// `--connection` file, `[dev] connections`) and the node.
+///
+/// # Errors
+/// [`SecretsError::BadConnection`], naming `binding` and the reason from
+/// a fixed list, never a part of the URL.
+pub fn check_connection_url(binding: &str, url: &str) -> Result<(), SecretsError> {
+    let refuse =
+        |why: &str| SecretsError::BadConnection(format!("connection {binding}: the URL {why}"));
+    let rest = if let Some(rest) = url
+        .strip_prefix("postgres://")
+        .or_else(|| url.strip_prefix("postgresql://"))
+    {
+        rest
+    } else if ["redis://", "rediss://", "mysql://", "nats://"]
+        .iter()
+        .any(|p| url.starts_with(p))
+    {
+        return Err(refuse(
+            "is of a kind this version does not carry yet (it carries postgres)",
+        ));
+    } else {
+        return Err(refuse("is not a postgres:// or postgresql:// URL"));
+    };
+    if rest.contains('#') {
+        return Err(refuse("has a fragment"));
+    }
+    let (rest, query) = match rest.split_once('?') {
+        Some((rest, query)) => (rest, Some(query)),
+        None => (rest, None),
+    };
+    let Some((authority, database)) = rest.split_once('/') else {
+        return Err(refuse("names no database"));
+    };
+    let database =
+        decoded(database).ok_or_else(|| refuse("has a database that does not decode"))?;
+    if database.is_empty() || database.contains('/') {
+        return Err(refuse("must name exactly one database"));
+    }
+    let Some((userinfo, host)) = authority.rsplit_once('@') else {
+        return Err(refuse("names no user"));
+    };
+    if userinfo.contains('@') {
+        return Err(refuse("has `@` in its user or password: percent-encode it"));
+    }
+    let Some((user, password)) = userinfo.split_once(':') else {
+        return Err(refuse("names no password"));
+    };
+    let user = decoded(user).ok_or_else(|| refuse("has a user that does not decode"))?;
+    let password =
+        decoded(password).ok_or_else(|| refuse("has a password that does not decode"))?;
+    if user.is_empty() {
+        return Err(refuse("names no user"));
+    }
+    if password.is_empty() {
+        return Err(refuse("names no password"));
+    }
+    if host.contains(',') {
+        return Err(refuse("names several hosts; give exactly one"));
+    }
+    if host.contains('%') {
+        return Err(refuse(
+            "has a percent-encoded host (a path as host is refused)",
+        ));
+    }
+    let (name, port) = if let Some(v6) = host.strip_prefix('[') {
+        let Some((literal, after)) = v6.split_once(']') else {
+            return Err(refuse("has an IPv6 literal without its closing bracket"));
+        };
+        if literal.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err(refuse("has an IPv6 literal that does not parse"));
+        }
+        let port = match after {
+            "" => None,
+            p => Some(
+                p.strip_prefix(':')
+                    .ok_or_else(|| refuse("has characters after its IPv6 literal"))?,
+            ),
+        };
+        (literal, port)
+    } else {
+        match host.split_once(':') {
+            Some((name, port)) => (name, Some(port)),
+            None => (host, None),
+        }
+    };
+    if name.is_empty() {
+        return Err(refuse("names no host"));
+    }
+    if !host.starts_with('[')
+        && !name
+            .split('.')
+            .all(|l| !l.is_empty() && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+    {
+        return Err(refuse("has a host that is not a name or an IP literal"));
+    }
+    if let Some(port) = port
+        && !(!port.is_empty()
+            && port.bytes().all(|b| b.is_ascii_digit())
+            && port.parse::<u16>().is_ok_and(|p| p > 0))
+    {
+        return Err(refuse("has a port that is not 1 to 65535"));
+    }
+    let mut seen: Vec<&str> = Vec::new();
+    for pair in query.into_iter().flat_map(|q| q.split('&')) {
+        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        let value = decoded(value).ok_or_else(|| refuse("has a parameter that does not decode"))?;
+        let known = match key {
+            "sslmode" => {
+                if !["disable", "require", "verify-ca", "verify-full"].contains(&value.as_str()) {
+                    return Err(refuse(
+                        "has an sslmode other than disable, require, verify-ca or verify-full",
+                    ));
+                }
+                "sslmode"
+            }
+            "application_name" => "application_name",
+            "connect_timeout" => {
+                if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(refuse("has a connect_timeout that is not a number"));
+                }
+                "connect_timeout"
+            }
+            "host" | "hostaddr" => return Err(refuse("gives a host as a parameter")),
+            "options"
+            | "sslrootcert"
+            | "sslcert"
+            | "sslkey"
+            | "service"
+            | "passfile"
+            | "target_session_attrs" => {
+                return Err(refuse(&format!(
+                    "has the parameter {key}, which is refused"
+                )));
+            }
+            _ => return Err(refuse("has an unknown parameter")),
+        };
+        if seen.contains(&known) {
+            return Err(refuse(&format!("gives {known} twice")));
+        }
+        seen.push(known);
+    }
+    Ok(())
+}
+
+/// `part` percent-decoded, or `None` if an escape is malformed, the result
+/// is not UTF-8, or it holds a NUL or another control character.
+fn decoded(part: &str) -> Option<String> {
+    let bytes = part.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let pair = bytes.get(i + 1..i + 3)?;
+            let text = std::str::from_utf8(pair).ok()?;
+            out.push(u8::from_str_radix(text, 16).ok()?);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    let text = String::from_utf8(out).ok()?;
+    (!text.chars().any(char::is_control)).then_some(text)
+}
 
 fn push_field(out: &mut Vec<u8>, field: &[u8]) {
     // Every field is far below 4 GiB (names, ids, a prefix).

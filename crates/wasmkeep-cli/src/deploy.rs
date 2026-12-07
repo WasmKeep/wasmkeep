@@ -517,6 +517,8 @@ pub(super) fn deploy(args: DeployArgs) -> anyhow::Result<()> {
                 args.writes.clone()
             },
             every_rule: false,
+            // Kept: only the project file sets them (ADR 0032, section 3).
+            connections: None,
         };
         rt.block_on(app_ref.deploy_changes_with(&runtime, changes, |diff| {
             asset_plan(diff, asset_scan.as_ref(), args.yes)

@@ -121,7 +121,7 @@ impl AppRef {
     async fn write(
         &self,
         runtime: &Runtime,
-        changes: Changes,
+        mut changes: Changes,
         exact: Option<Settings>,
         plan: &mut (dyn FnMut(&Diff) -> bool + Send),
     ) -> Result<Deployed, DeployError> {
@@ -486,6 +486,35 @@ impl AppRef {
         placing
             .check(|c| table.contains_key(c))
             .map_err(|(class, why)| DeployError::Invalid(class, why))?;
+        // The connections (ADR 0032, section 3): replaced when given, else
+        // kept; each checked, and each class it lists one this version has.
+        let connections = match changes.connections.take() {
+            Some(given) => given,
+            None => base
+                .as_ref()
+                .map(|(_, m, _)| m.connections.clone())
+                .unwrap_or_default(),
+        };
+        if connections.len() > super::manifest::MAX_CONNECTIONS {
+            return Err(DeployError::Refused(format!(
+                "{}: at most {} connections in a version",
+                self.name(),
+                super::manifest::MAX_CONNECTIONS
+            )));
+        }
+        for (binding, connection) in &connections {
+            connection
+                .check(binding)
+                .map_err(|why| DeployError::Refused(format!("{}: {why}", self.name())))?;
+            for class in &connection.classes {
+                if !table.contains_key(class) && !(has_front && class == FRONT) {
+                    return Err(DeployError::Invalid(
+                        class.clone(),
+                        format!("connection {binding} lists a class this version does not have"),
+                    ));
+                }
+            }
+        }
         let mut manifest = Manifest {
             assets,
             previous: None,
@@ -498,6 +527,7 @@ impl AppRef {
             batched,
             peer_held,
             placing,
+            connections,
             limits: changes.limits.clone().unwrap_or_else(|| {
                 base.as_ref()
                     .map(|(_, m, _)| m.limits.clone())
