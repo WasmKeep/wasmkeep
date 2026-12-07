@@ -21,6 +21,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826"
 
 [[package]]
+name = "files-rust"
+version = "0.0.0"
+dependencies = [
+ "wasmkeep-sdk",
+]
+
+[[package]]
 name = "foldhash"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -171,13 +178,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "files-rust"
-version = "0.0.0"
-dependencies = [
- "wasmkeep-sdk",
-]
-
-[[package]]
 name = "unicode-ident"
 version = "1.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -216,7 +216,7 @@ dependencies = [
 
 [[package]]
 name = "wasmkeep-sdk"
-version = "0.12.0"
+version = "0.12.1"
 dependencies = [
  "wasip2",
  "wit-bindgen 0.63.0",
