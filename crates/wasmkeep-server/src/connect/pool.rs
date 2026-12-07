@@ -335,21 +335,7 @@ impl AppConnectors {
                 // the connection, once open, goes idle for the next call. A
                 // deadline cut is never counted as a failed connect.
                 call.finished = true;
-                let (tx, rx) = tokio::sync::oneshot::channel();
-                // The slot's guard is built here and moved into the task:
-                // a task dropped before its first poll (the runtime shutting
-                // down) still frees the slot.
-                let slot = SlotGuard {
-                    pool: Arc::clone(&pool),
-                    class: class.to_owned(),
-                    armed: true,
-                };
-                tokio::spawn(opening(self.policy.clone(), Arc::clone(&pool), slot, tx));
-                let mut waiting = Opening {
-                    rx: Some(rx),
-                    pool: Arc::clone(&pool),
-                    class: class.to_owned(),
-                };
+                let (_task, mut waiting) = start_opening(&self.policy, &pool, class);
                 let opened = match waiting.rx.as_mut() {
                     Some(rx) => tokio::time::timeout_at(end, rx).await,
                     None => return Err(Failure::Unavailable(CONNECT_FAILED.into())),
@@ -426,6 +412,30 @@ impl From<ConnectFailure> for OpenError {
 /// A connect on its own, holding a slot of `pool` for `class`: hands the
 /// connection to the call waiting for it, or puts it idle when that call
 /// has gone; on a failure, frees the slot and counts the failure.
+/// Spawns the connect for a slot of `pool` that `class` holds: the task,
+/// and what the call waits on. The slot's guard is built here and moved
+/// into the task, so a task dropped before its first poll (aborted, or the
+/// runtime shutting down) still frees the slot.
+fn start_opening(
+    policy: &ConnectPolicy,
+    pool: &Arc<Pool>,
+    class: &str,
+) -> (tokio::task::JoinHandle<()>, Opening) {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let slot = SlotGuard {
+        pool: Arc::clone(pool),
+        class: class.to_owned(),
+        armed: true,
+    };
+    let task = tokio::spawn(opening(policy.clone(), Arc::clone(pool), slot, tx));
+    let waiting = Opening {
+        rx: Some(rx),
+        pool: Arc::clone(pool),
+        class: class.to_owned(),
+    };
+    (task, waiting)
+}
+
 /// `slot` frees the slot (and the binding's one attempt while failing)
 /// however the task ends, a panic, a cancelled task or one never polled
 /// included; it is disarmed once the slot passed to the caller or went
@@ -997,6 +1007,17 @@ async fn reap(pool: Weak<Pool>) {
     }
 }
 
+/// What [`AppConnectors::abort_a_connect`] saw.
+#[cfg(test)]
+#[derive(Debug)]
+pub(super) struct Aborted {
+    pub(super) attempting_before: bool,
+    pub(super) attempting_after: bool,
+    pub(super) sockets_during: usize,
+    pub(super) sockets_after: usize,
+    pub(super) counts: Option<(usize, usize, usize)>,
+}
+
 #[cfg(test)]
 impl AppConnectors {
     /// Connections this app's pool of `binding` holds: (idle, in use,
@@ -1008,15 +1029,25 @@ impl AppConnectors {
         Some((p.idle.len(), p.in_use, p.closing))
     }
 
-    /// Takes a slot of `binding` for a new connection as a call does, builds
-    /// its connect as a call spawns it, and drops it before its first poll
-    /// (a runtime shutting down): what the pool holds afterwards.
-    pub(super) async fn drop_an_unpolled_connect(
+    /// Takes a slot of `binding` for a new connection as a call does (with
+    /// the binding failing, so the slot carries its one attempt, when
+    /// `failing`), starts its connect through the production spawn path, and
+    /// aborts the task after `run_for` (zero: before its first poll).
+    pub(super) async fn abort_a_connect(
         &self,
         class: &str,
         binding: &str,
-    ) -> Option<(usize, usize, usize)> {
-        let (pool, connection) = self.pool_for(class, binding).ok()?;
+        failing: bool,
+        run_for: Duration,
+    ) -> Aborted {
+        let (pool, connection) = self.pool_for(class, binding).unwrap();
+        if failing {
+            // A connect failed and its wait has passed: the next takes the
+            // binding's one attempt.
+            let mut state = lock(&pool.state);
+            state.backoff_until = Some(Instant::now());
+            state.backoff = MIN_BACKOFF;
+        }
         let lease = pool
             .checkout(
                 class,
@@ -1024,17 +1055,31 @@ impl AppConnectors {
                 Instant::now() + MAX_WAIT,
             )
             .await
-            .ok()?;
+            .unwrap();
         assert!(matches!(lease, Lease::New));
-        assert_eq!(self.counts(binding), Some((0, 1, 0)), "the slot is taken");
-        let slot = SlotGuard {
-            pool: Arc::clone(&pool),
-            class: class.to_owned(),
-            armed: true,
-        };
-        let (tx, _rx) = tokio::sync::oneshot::channel();
-        drop(opening(self.policy.clone(), Arc::clone(&pool), slot, tx));
-        self.counts(binding)
+        let attempting_before = lock(&pool.state).attempting;
+        let (task, waiting) = start_opening(&self.policy, &pool, class);
+        if !run_for.is_zero() {
+            tokio::time::sleep(run_for).await;
+        }
+        let sockets_during = self.policy.sockets.available_permits();
+        task.abort();
+        let _ = task.await;
+        drop(waiting);
+        // One lock at a time: `counts` takes the pool's lock too.
+        let attempting_after = lock(&pool.state).attempting;
+        Aborted {
+            attempting_before,
+            sockets_during,
+            sockets_after: self.policy.sockets.available_permits(),
+            attempting_after,
+            counts: self.counts(binding),
+        }
+    }
+
+    /// Connector sockets of the policy not in use.
+    pub(super) fn sockets_available(&self) -> usize {
+        self.policy.sockets.available_permits()
     }
 
     /// Calls waiting for a connection of `binding`.

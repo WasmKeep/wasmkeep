@@ -1373,16 +1373,36 @@ async fn no_reserved_socket_means_no_connection_and_a_shared_pool_needs_two() {
     ));
 }
 
-#[tokio::test]
-async fn a_connect_dropped_before_its_first_poll_frees_its_slot() {
+#[tokio::test(flavor = "current_thread")]
+async fn a_connect_aborted_before_its_first_poll_frees_its_slot_and_its_attempt() {
+    // Through the production spawn path, on a binding that is failing (the
+    // slot carries its one attempt), aborted before the task ever ran.
     let s = server(Mode::Answer).await;
-    let c = connectors_for(opened(s.addr), &plain_url(s.addr), 2);
-    assert_eq!(
-        c.drop_an_unpolled_connect("c", "main").await,
-        Some((0, 0, 0))
+    let c = connectors_for(opened(s.addr).with_sockets(4), &plain_url(s.addr), 2);
+    let seen = c.abort_a_connect("c", "main", true, Duration::ZERO).await;
+    assert!(
+        seen.attempting_before,
+        "the slot held the binding's attempt"
     );
-    // And the pool still serves.
+    assert!(!seen.attempting_after, "the attempt is given back");
+    assert_eq!(seen.counts, Some((0, 0, 0)));
+    assert_eq!((seen.sockets_during, seen.sockets_after), (4, 4));
+    assert_eq!(s.seen.accepted.load(Ordering::SeqCst), 0, "never ran");
+    // The binding's next connect is not held back by a lost attempt.
     assert!(c.call("c", far(), "main", select(), None).await.is_ok());
+}
+
+#[tokio::test]
+async fn a_connect_aborted_mid_handshake_returns_its_socket_and_slot() {
+    let s = server(Mode::SlowHello).await;
+    let c = connectors_for(opened(s.addr).with_sockets(4), &plain_url(s.addr), 2);
+    let seen = c
+        .abort_a_connect("c", "main", false, Duration::from_millis(100))
+        .await;
+    assert_eq!(seen.sockets_during, 3, "the handshake held a socket");
+    assert_eq!(seen.sockets_after, 4, "and gave it back");
+    assert_eq!(seen.counts, Some((0, 0, 0)));
+    assert!(!seen.attempting_after);
 }
 
 #[test]
@@ -1394,17 +1414,25 @@ fn a_runtime_shut_down_with_a_connect_in_flight_frees_its_slot() {
         .unwrap();
     let (c, addr) = rt.block_on(async {
         let s = server(Mode::SlowHello).await;
-        let c = Arc::new(connectors_for(opened(s.addr), &plain_url(s.addr), 2));
+        let c = Arc::new(connectors_for(
+            opened(s.addr).with_sockets(4),
+            &plain_url(s.addr),
+            2,
+        ));
         let call = {
             let c = Arc::clone(&c);
             tokio::spawn(async move { c.call("c", far(), "main", select(), None).await })
         };
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        assert_eq!(c.counts("main"), Some((0, 1, 0)));
+        // In the handshake: the server has the connection, the slot is taken.
+        eventually("in the handshake", || {
+            s.seen.accepted.load(Ordering::SeqCst) == 1 && c.counts("main") == Some((0, 1, 0))
+        })
+        .await;
         drop(call);
         (c, s.addr)
     });
     drop(rt);
     let _ = addr;
     assert_eq!(c.counts("main"), Some((0, 0, 0)));
+    assert_eq!(c.sockets_available(), 4, "the handshake's socket is back");
 }
