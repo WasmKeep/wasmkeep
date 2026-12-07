@@ -108,7 +108,8 @@ export function keyRequest(env: Env, key: Uint8Array, op: KeyOp): Reply {
     if (op.kind === 'put') {
         if (op.value.length > MAX_MAPPED_VALUE)
             return textReply(413, 'value too large for a mapped shard');
-        const options = op.options ?? {}, expires = options.ttlMs === undefined ? undefined : sat(now + BigInt(options.ttlMs));
+        // An expiry past SQLite's integer range is kept at the largest one, as the Rust shards store it.
+        const options = op.options ?? {}, expires = options.ttlMs === undefined ? undefined : minBig(sat(now + BigInt(options.ttlMs)), I64_MAX);
         const [v] = write(env, key, options.expect ?? 'any', options.durable !== false, now, [op.value, expires]);
         const pending = env.alarm();
         if (expires !== undefined && (pending === undefined || pending > expires))
@@ -158,6 +159,8 @@ export function onAlarmWith(env: Env, config: Config): void {
     if (failure)
         throw failure;
 }
+const I64_MAX = (1n << 63n) - 1n;
+function minBig(a: bigint, b: bigint): bigint { return a < b ? a : b; }
 function parseInteger(s: string | undefined): bigint | undefined { if (s === undefined || !/^\+?[0-9]+$/.test(s))
     return; const n = BigInt(s); return n <= (1n << 64n) - 1n ? n : undefined; }
 function requestWith(env: Env, dir: Dir, req: ActorRequest, config: Config, allow: (caller: string) => boolean): Reply {

@@ -237,6 +237,8 @@ test("every write drops the shared cached entry", () => {
   step(() => assert.throws(() => plain.put("k", "x"), kvError("refused", undefined, 500)), "seven");
   answer = () => ({ fail: { tag: "timeout" } });
   step(() => assert.throws(() => plain.put("k", "x"), kvError("call")), "eight");
+  // An over-long key is refused before the cache is looked at.
+  assert.throws(() => cached.get(new Uint8Array(200_000)), kvError("key-too-long"));
 });
 
 test("queue send, sendDelayed and sendBatch", () => {

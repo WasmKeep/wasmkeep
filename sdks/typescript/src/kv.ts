@@ -173,6 +173,7 @@ export class Client {
    * cache if one is set and fresh. */
   get(key: string | Uint8Array): Entry | undefined {
     const k = toBytes(key);
+    checkKey(k);
     if (this.cacheMs > 0) {
       const hit = CACHE.get(this.cacheKey(k), Date.now(), this.cacheMs);
       if (hit !== undefined) return hit.entry;

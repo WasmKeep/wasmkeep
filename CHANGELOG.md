@@ -32,7 +32,7 @@ In development; nothing is released from this section yet.
   forever. The fixed-count shard, the mapped shard and the TypeScript
   mapped shard now answer `400 bad ttl header`. An expiry past SQLite's
   integer range is stored as the largest one, as the mapped shard already
-  did, instead of as none.
+  did, instead of as none (the TypeScript mapped shard answered `500`).
 
 ## 0.12.0 (unreleased)
 

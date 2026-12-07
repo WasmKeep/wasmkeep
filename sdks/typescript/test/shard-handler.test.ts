@@ -93,6 +93,8 @@ test('mapped request authorization, birth only once, incoming hidden, wrong shar
         assert.equal(c.get('t'), undefined);
         assert.equal(put('60000'), 200);
         assert.equal(c.get('t')?.expiresAt, w.now + 60000n);
+        assert.equal(put('18446744073709551615'), 200);
+        assert.equal(c.get('t')?.expiresAt, (1n << 63n) - 1n, 'a far expiry is still an expiry');
         env.exec("UPDATE wasmkeep_shard_ranges SET state = 'closed'");
         env.flush();
         assert.throws(() => c.get(''), e => e instanceof KvError && e.kind === 'closed');
