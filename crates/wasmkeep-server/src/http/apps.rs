@@ -305,7 +305,8 @@ pub(crate) fn authority<B>(req: &Request<B>) -> Result<String, StatusCode> {
 
 /// An authority split strictly into its host and its port, or `None`.
 /// The host is an IPv6 literal in brackets (kept with them) or a name:
-/// dot-separated labels of letters, digits, `-` and `_`, maybe with a
+/// dot-separated labels of letters, digits, `-`, `_` and `~` (URI
+/// unreserved characters), maybe with a
 /// trailing dot. The port follows the host's end after one `:` and is
 /// digits only, maybe none (HTTP's `port = *DIGIT`). Anything else is
 /// refused rather than read past: user information, a second `:`,
@@ -330,7 +331,7 @@ pub(crate) fn split_authority(authority: &str) -> Option<(&str, Option<&str>)> {
                 !label.is_empty()
                     && label
                         .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'~'))
             });
         if !named {
             return None;
@@ -422,6 +423,7 @@ mod tests {
             ("[::1]:8080", "[::1]"),
             ("[::FFFF:10.0.0.1]:1", "[::ffff:10.0.0.1]"),
             ("db_1", "db_1"),
+            ("Shop~1.test", "shop~1.test"),
         ] {
             assert_eq!(normalize(given).as_deref(), Some(host), "{given:?}");
         }
