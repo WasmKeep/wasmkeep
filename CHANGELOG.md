@@ -172,6 +172,7 @@ still runs 0.11.x, then move one node at a time.
   ([ADR 0040](docs/adr/0040-directory-broadcast-groups-and-the-reconnecting-room.md), section 14).
 - A server stopping while sockets closed could hang: an actor started during shutdown deadlocked on the actor registry. A new actor's task is now spawned after the registry lock is released.
 - Every clean stop of a node with a witness store waited the full 10 s grace and logged "witness drain timed out" once the store held any bytes whose `landed` had never arrived (best effort: after a kill, for example), even for apps with no `peer-held` class; the stop of an app's runtime could wait on them without end. A stop now waits only for tenures an owner is still landing (a call on them within the last 3 s); the others stay on disk (a takeover that needs them still seals them there), and the stop logs them.
+- On a node without a bucket, an `exec-durable` statement that changed nothing (an `UPDATE` matching no row, an `INSERT ... ON CONFLICT DO NOTHING`) returned without an fsync, so the plain `exec` commits before it were not made durable as [what saved means](docs/what-saved-means.md) promises. SQLite syncs only at a commit that writes to the WAL; the host now fsyncs the WAL after every `exec-durable` statement, as it already did after a durable `COMMIT`. A cluster node's path is unchanged.
 
 ### Security
 

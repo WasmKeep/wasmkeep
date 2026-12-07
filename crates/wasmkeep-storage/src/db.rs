@@ -1287,7 +1287,9 @@ impl ActorDb {
     }
 
     /// Like [`exec`](Self::exec), but the commit is fsynced before
-    /// returning (`synchronous = FULL` for this statement).
+    /// returning (`synchronous = FULL` for this statement), and so is every
+    /// commit before it: the WAL is fsynced after the statement, even one
+    /// that changed nothing.
     ///
     /// Inside a transaction, only a statement that ends it (`COMMIT`) is
     /// accepted, and the whole transaction is fsynced; anything else is
@@ -1308,7 +1310,8 @@ impl ActorDb {
     }
 
     /// One statement that must leave no transaction open: alone, or the
-    /// `COMMIT` of the open one. With `sync`, fsynced before returning.
+    /// `COMMIT` of the open one. With `sync`, the WAL (this commit and every
+    /// one before it) is fsynced before returning.
     fn commit_point(
         &mut self,
         sql: &str,
@@ -1348,6 +1351,12 @@ impl ActorDb {
         }
         let changed = result?;
         restore?;
+        // `synchronous = FULL` syncs at a commit that wrote WAL frames; a
+        // statement that changed nothing (an `UPDATE` matching no row, an
+        // `INSERT ... ON CONFLICT DO NOTHING`) writes none, so SQLite syncs
+        // nothing and the plain commits before it would stay unsynced. The
+        // call covers them: fsync the WAL, as `commit_durable` does.
+        self.sync_wal()?;
         Ok(changed)
     }
 
@@ -1432,6 +1441,10 @@ impl ActorDb {
         let mut wal = self.path.clone().into_os_string();
         wal.push("-wal");
         let synced = std::fs::File::open(&wal).and_then(|f| f.sync_all());
+        #[cfg(feature = "fault-injection")]
+        if synced.is_ok() {
+            crate::faults::note_wal_sync();
+        }
         match synced {
             // No WAL: nothing written since the last checkpoint, which
             // synced the main file.

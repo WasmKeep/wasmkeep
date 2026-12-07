@@ -163,3 +163,16 @@ pub fn local_syncs() -> u64 {
 pub(crate) fn note_local_sync() {
     LOCAL_SYNCS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 }
+
+static WAL_SYNCS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How many times a WAL file was fsynced by the host in this process so far,
+/// after a statement had run: counted once the fsync returned, so a test
+/// can tell that a durable call synced its commit and every earlier one.
+pub fn wal_syncs() -> u64 {
+    WAL_SYNCS.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+pub(crate) fn note_wal_sync() {
+    WAL_SYNCS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+}
