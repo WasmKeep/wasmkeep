@@ -43,6 +43,10 @@ components.
 
 ### Alert delivery semantics
 
+A monitor keeps the alert for a state change in the same transaction as
+the change, and sends its kept alerts to the hub on every alarm until the
+hub acknowledges them: a failed call to the hub delays an alert but does
+not lose it.
 The hub durably records each monitor's state change before sending a webhook.
 Repeated reports of its last recorded state are skipped, even if an alarm retry
 uses a new timestamp. A later up/down transition is a new alert, and each

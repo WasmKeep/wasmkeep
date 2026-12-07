@@ -10,9 +10,12 @@
 //! - WebSocket on the actor: every check as a JSON line, live.
 //!
 //! On each alarm: one HTTP GET, recorded; when the state flips (two failures
-//! in a row to go down, one success to come back), the hub is told, and it
-//! sends the alert. Then the next alarm. The schedule is the alarm, so it
-//! survives hibernation, restarts and moves between nodes.
+//! in a row to go down, one success to come back), an alert for the hub is
+//! kept with the new state, in the same transaction. Every alarm then sends
+//! the kept alerts, oldest first, and drops each one the hub acknowledges;
+//! one the hub did not take stays and is sent again (the hub ignores a
+//! repeat). Then the next alarm. The schedule is the alarm, so it survives
+//! hibernation, restarts and moves between nodes.
 
 use serde::{Deserialize, Serialize};
 use wasmkeep_sdk::http::{self, IncomingRequest, Method, ResponseOutparam};
@@ -75,6 +78,16 @@ fn set_meta(key: &str, value: &str) {
         "INSERT INTO state (k, v) VALUES (?1, ?2) ON CONFLICT (k) DO UPDATE SET v = ?2",
         &params![key, value],
     );
+}
+
+/// [`set_meta`] that reports a failure, for writes that must hold.
+fn set_state(key: &str, value: &str) -> Result<(), String> {
+    storage::exec(
+        "INSERT INTO state (k, v) VALUES (?1, ?2) ON CONFLICT (k) DO UPDATE SET v = ?2",
+        &params![key, value],
+    )
+    .map(|_| ())
+    .map_err(|e| e.message)
 }
 
 fn recent(limit: i64) -> Vec<Check> {
@@ -164,39 +177,38 @@ fn run_check() -> Result<(), String> {
         previous.as_str()
     };
     if state != previous {
-        set_meta("state", state);
-        set_meta("since", &c.at.to_string());
-        // The first "up" of a new monitor is not news.
-        if previous != "unknown" || state == "down" {
-            let detail = match (&c.error, c.status) {
-                (Some(e), _) => e.clone(),
-                (None, Some(s)) => format!("HTTP {s}"),
-                (None, None) => String::new(),
-            };
-            let me = actors::self_address().name;
-            let alert = Alert {
-                id: &me,
-                url: &cfg.url,
-                state,
-                at: c.at,
-                detail,
-            };
-            let body = serde_json::to_vec(&alert).unwrap_or_default();
-            // The hub records it durably and delivers it; if the call
-            // fails, the alarm is retried (and the flip with it).
-            let response = actors::call(
-                HUB,
-                &actors::Request {
-                    method: "POST".into(),
-                    path: "/alert".into(),
-                    headers: vec![("content-type".into(), "application/json".into())],
-                    body,
-                },
-            )
-            .map_err(|e| format!("telling the hub: {e:?}"))?;
-            if response.status >= 300 {
-                return Err(format!("the hub answered {}", response.status));
+        // The new state and its alert are kept together: an alert the hub
+        // has not taken yet is never lost with the flip already recorded.
+        storage::exec("BEGIN", &[]).map_err(|e| e.message)?;
+        let flipped = (|| {
+            set_state("state", state)?;
+            set_state("since", &c.at.to_string())?;
+            // The first "up" of a new monitor is not news.
+            if previous != "unknown" || state == "down" {
+                let detail = match (&c.error, c.status) {
+                    (Some(e), _) => e.clone(),
+                    (None, Some(s)) => format!("HTTP {s}"),
+                    (None, None) => String::new(),
+                };
+                let me = actors::self_address().name;
+                let alert = Alert {
+                    id: &me,
+                    url: &cfg.url,
+                    state,
+                    at: c.at,
+                    detail,
+                };
+                storage::exec(
+                    "INSERT INTO outbox (body) VALUES (?1)",
+                    &params![serde_json::to_string(&alert).unwrap_or_default()],
+                )
+                .map_err(|e| e.message)?;
             }
+            storage::exec("COMMIT", &[]).map_err(|e| e.message)
+        })();
+        if let Err(e) = flipped {
+            let _ = storage::exec("ROLLBACK", &[]);
+            return Err(e);
         }
     }
 
@@ -206,6 +218,42 @@ fn run_check() -> Result<(), String> {
     }
     let next = u64::try_from(c.at).unwrap_or(0) + cfg.every_s.max(1) * 1_000;
     alarms::set_alarm(next);
+    // A failure here fails the alarm, so it shows in the node's log, but
+    // the next check set above stands (the host only moves an alarm due
+    // before its retry time): the kept alerts go again with that check.
+    tell_hub()
+}
+
+/// Sends the kept alerts to the hub, oldest first, dropping each one it
+/// acknowledges. The hub records an alert durably before it answers, and
+/// ignores one that repeats the monitor's last state, so sending one again
+/// after a lost answer is safe.
+fn tell_hub() -> Result<(), String> {
+    let kept =
+        storage::query("SELECT seq, body FROM outbox ORDER BY seq", &[]).map_err(|e| e.message)?;
+    for i in 0..kept.len() {
+        let seq = kept.get(i, "seq").and_then(Value::as_i64).unwrap_or(0);
+        let body = kept
+            .get(i, "body")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .as_bytes()
+            .to_vec();
+        let response = actors::call(
+            HUB,
+            &actors::Request {
+                method: "POST".into(),
+                path: "/alert".into(),
+                headers: vec![("content-type".into(), "application/json".into())],
+                body,
+            },
+        )
+        .map_err(|e| format!("telling the hub: {e:?}"))?;
+        if response.status >= 300 {
+            return Err(format!("the hub answered {}", response.status));
+        }
+        storage::exec("DELETE FROM outbox WHERE seq = ?1", &params![seq]).map_err(|e| e.message)?;
+    }
     Ok(())
 }
 
@@ -254,6 +302,8 @@ impl Actor for Monitor {
             "CREATE TABLE IF NOT EXISTS state (k TEXT PRIMARY KEY, v TEXT NOT NULL)",
             "CREATE TABLE IF NOT EXISTS checks (at INTEGER NOT NULL, ok INTEGER NOT NULL, status INTEGER, ms INTEGER NOT NULL, error TEXT)",
             "CREATE INDEX IF NOT EXISTS checks_at ON checks (at)",
+            // Alerts kept until the hub acknowledges them.
+            "CREATE TABLE IF NOT EXISTS outbox (seq INTEGER PRIMARY KEY, body TEXT NOT NULL)",
         ] {
             storage::exec(sql, &[]).map_err(|e| e.message)?;
         }

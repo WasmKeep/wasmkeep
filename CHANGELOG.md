@@ -29,6 +29,11 @@ In development; nothing is released from this section yet.
   headers until it reconnected, never told `going`. The socket now
   records the deploy that accepted it, and is told `going` like any
   other socket of the old deploy.
+- **Watch example: an alert is kept until the hub takes it.** The
+  monitor recorded its new state before telling the hub, so when the call
+  failed the retried alarm saw no change and the alert was lost. It now
+  keeps the alert with the state change, in one transaction, and sends
+  it again on each alarm until the hub acknowledges it.
 
 ## 0.12.0 (unreleased)
 
