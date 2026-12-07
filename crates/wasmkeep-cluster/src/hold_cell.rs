@@ -19,13 +19,111 @@
 //! witness is empty ([`drained`]). Its release writes the record those
 //! say ([`crate::node_lease::Owners::release`]).
 //!
+//! A hold may also write its own record a second time, at the same
+//! generation, to name another witness or none ([ADR 0046], the holder's
+//! second write): [`rewriting`] records what it is about to write,
+//! [`rewrite_sending`] marks it sent, [`renamed`] takes the new record
+//! once its write is known to have landed, and [`rewrite_dropped`] forgets
+//! an attempt nothing was sent for. [`Named`] is what the tenure has
+//! written so far: a tenure never writes a record it wrote before.
+//!
 //! [ADR 0035]: ../../../docs/adr/0035-a-recorded-head-on-hand-over.md
 //! [ADR 0046]: ../../../docs/adr/0046-a-write-acknowledged-once-another-node-holds-it.md
 
 use std::sync::Mutex;
 
+use crate::lease::Version;
 use crate::node_lease::Hold;
-use crate::recorded_head::{Position, Tail, Witness};
+use crate::recorded_head::{Position, StoreId, Tail, Witness};
+
+/// How many stores one tenure may name. A tenure that has named this many
+/// names no other: it stays as it is.
+pub const NAMINGS: usize = 8;
+
+/// What a tenure's records have named so far, the one it acquired with
+/// included: each store at most once, and "no witness" at most once. A
+/// record of one tenure is its pointer and its recorded head, so a
+/// pointer never written twice is bytes never written twice: a write
+/// conditioned on a record's bytes, however late it lands, never lands on
+/// a later record of the tenure.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Named {
+    stores: [Option<StoreId>; NAMINGS],
+    nothing: bool,
+}
+
+impl Named {
+    /// What a tenure acquired naming `witness` beside `tail` starts with:
+    /// its witness, or "no witness" if it carries neither. A record with a
+    /// tail is neither: no rewrite writes a tail.
+    pub fn acquired(witness: Option<Witness>, tail: Option<Tail>) -> Self {
+        let mut named = Self::default();
+        match (witness, tail) {
+            (Some(w), _) => named.stores[0] = Some(w.store),
+            (None, None) => named.nothing = true,
+            (None, Some(_)) => {}
+        }
+        named
+    }
+
+    /// Whether this tenure wrote `pointer` (a witness's store, or none)
+    /// before.
+    pub fn has(&self, pointer: Option<Witness>) -> bool {
+        match pointer {
+            Some(w) => self.stores.contains(&Some(w.store)),
+            None => self.nothing,
+        }
+    }
+
+    /// Whether the tenure named `store` before.
+    pub fn store(&self, store: StoreId) -> bool {
+        self.stores.contains(&Some(store))
+    }
+
+    /// Whether no other store can be named.
+    pub fn full(&self) -> bool {
+        self.stores.iter().all(Option::is_some)
+    }
+
+    fn add(&mut self, pointer: Option<Witness>) -> bool {
+        match pointer {
+            None => self.nothing = true,
+            Some(w) => match self.stores.iter_mut().find(|s| s.is_none()) {
+                Some(slot) => *slot = Some(w.store),
+                None => return false,
+            },
+        }
+        true
+    }
+
+    fn remove(&mut self, pointer: Option<Witness>) {
+        match pointer {
+            None => self.nothing = false,
+            Some(w) => {
+                if let Some(slot) = self.stores.iter_mut().find(|s| **s == Some(w.store)) {
+                    *slot = None;
+                }
+            }
+        }
+    }
+}
+
+/// A record a hold is writing over its own, at its generation: the
+/// pointer, the recorded head and the idle origin it carries, fixed when
+/// the attempt starts. Sent again unchanged until it is known to have
+/// landed or the record is another holder's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Attempt {
+    /// The witness the record will name, or none.
+    pub witness: Option<Witness>,
+    /// The recorded head it carries: the hold's acknowledged head when the
+    /// attempt started, as a lower bound set at the hold's generation.
+    pub head: Position,
+    /// The idle origin it carries.
+    pub idle_since_ms: Option<u64>,
+    /// Whether its write was ever sent: only then can the record be it.
+    pub sent: bool,
+}
 
 /// The witnesses a hold answers for (ADR 0046, second amendment). Every
 /// flag defaults to the side that keeps a pointer: a hold that says
@@ -47,6 +145,13 @@ pub struct Peers {
     /// backlog empties; an acknowledgement on the witness
     /// ([`acknowledge_on_witness`]) clears it, one by the bucket does not.
     pub drained: bool,
+    /// The record this hold is writing over its own, until that write is
+    /// known to have landed ([`renamed`]). While it is there the record
+    /// may be the old one or the new one: nothing is acknowledged on any
+    /// witness, and the hold's release looks for it.
+    pub rewrite: Option<Attempt>,
+    /// What this tenure's records have named.
+    pub named: Named,
 }
 
 /// A hold that would keep both a tail and a witness, which no record can
@@ -212,6 +317,199 @@ pub fn drained(cell: &Mutex<Option<Hold>>) -> Result<(), Late> {
     if hold.head.peers.witness.is_some() {
         hold.head.peers.drained = true;
     }
+    Ok(())
+}
+
+/// Why a hold does not write its record again now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoRewrite {
+    /// The hold ended, or is no longer valid.
+    Late,
+    /// Its restore is not verified, or it carries a tail not resolved.
+    NotReady,
+    /// Acknowledged writes may be on its witness only.
+    Backlog,
+    /// A rewrite of this hold is not resolved yet.
+    Unresolved,
+    /// The record already names that.
+    Same,
+    /// The tenure wrote that pointer before, or can name no other store:
+    /// it has no value left to write.
+    Spent,
+    /// The record that would be written may not be: its format is not
+    /// enabled or its gate is closed, or it would name this node.
+    Gate,
+}
+
+/// A deliberately broken variant of [`rewriting`], for the simulation's
+/// mutation tests only (simulation builds).
+#[cfg(madsim)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct RewriteFault {
+    /// A tenure returns to a pointer it wrote before.
+    pub names_again: bool,
+    /// The record keeps the head its hold inherited.
+    pub keeps_head: bool,
+    /// A witness with a backlog is dropped.
+    pub with_backlog: bool,
+}
+
+/// The first step of a hold's second write of its record (ADR 0046):
+/// under the cell's lock and validity check, the hold records the record
+/// it is about to write, naming `witness` or none, with its acknowledged
+/// head at this moment as the recorded head. From here until [`renamed`]
+/// the hold acknowledges nothing on any witness.
+///
+/// Refused unless the hold's restore is verified, its tail (if any) is
+/// resolved, nothing it acknowledged may be on its witness only, no other
+/// attempt is unresolved, and the tenure never wrote that pointer before.
+/// The caller holds the backlog's lock, if the tenure has one, and has
+/// seen it empty.
+pub fn rewriting(
+    cell: &Mutex<Option<Hold>>,
+    valid: impl FnOnce() -> bool,
+    witness: Option<Witness>,
+) -> Result<Attempt, NoRewrite> {
+    rewriting_inner(cell, valid, witness, (false, false, false))
+}
+
+/// [`rewriting`], broken as `fault` says (simulation builds).
+#[cfg(madsim)]
+pub fn rewriting_with(
+    cell: &Mutex<Option<Hold>>,
+    valid: impl FnOnce() -> bool,
+    witness: Option<Witness>,
+    fault: RewriteFault,
+) -> Result<Attempt, NoRewrite> {
+    rewriting_inner(
+        cell,
+        valid,
+        witness,
+        (fault.names_again, fault.keeps_head, fault.with_backlog),
+    )
+}
+
+fn rewriting_inner(
+    cell: &Mutex<Option<Hold>>,
+    valid: impl FnOnce() -> bool,
+    witness: Option<Witness>,
+    (names_again, keeps_head, with_backlog): (bool, bool, bool),
+) -> Result<Attempt, NoRewrite> {
+    let mut guard = cell
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(hold) = guard.as_mut() else {
+        return Err(NoRewrite::Late);
+    };
+    if !valid() {
+        return Err(NoRewrite::Late);
+    }
+    let peers = &mut hold.head.peers;
+    let Some(acknowledged) = hold.head.acknowledged else {
+        return Err(NoRewrite::NotReady);
+    };
+    if !hold.head.recorded || (peers.tail.is_some() && !peers.tail_resolved) {
+        return Err(NoRewrite::NotReady);
+    }
+    if peers.rewrite.is_some() {
+        return Err(NoRewrite::Unresolved);
+    }
+    if peers.witness.is_some() && !peers.drained && !with_backlog {
+        return Err(NoRewrite::Backlog);
+    }
+    if peers.tail.is_none() && peers.witness == witness {
+        return Err(NoRewrite::Same);
+    }
+    if peers.named.has(witness) && !names_again {
+        return Err(NoRewrite::Spent);
+    }
+    if !peers.named.has(witness) && !peers.named.add(witness) {
+        return Err(NoRewrite::Spent);
+    }
+    // The head the record will carry: everything this tenure acknowledged
+    // so far, which the store it leaves was the only other one to know.
+    let head = if keeps_head {
+        hold.head
+            .inherited
+            .map_or(Position::Empty, |inherited| inherited.head)
+    } else {
+        acknowledged
+    };
+    let attempt = Attempt {
+        witness,
+        head,
+        idle_since_ms: hold.head.idle_since_ms,
+        sent: false,
+    };
+    peers.rewrite = Some(attempt);
+    Ok(attempt)
+}
+
+/// The hold's attempt is about to be sent: marked so under the cell's
+/// lock and validity check, and the hold as it is then, for the write
+/// (its key, its version, its attempt). [`Late`] once the hold ended or is
+/// no longer valid, or without an attempt: nothing is sent.
+pub fn rewrite_sending(
+    cell: &Mutex<Option<Hold>>,
+    valid: impl FnOnce() -> bool,
+) -> Result<Hold, Late> {
+    let mut guard = cell
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(hold) = guard.as_mut() else {
+        return Err(Late);
+    };
+    if !valid() {
+        return Err(Late);
+    }
+    let Some(attempt) = hold.head.peers.rewrite.as_mut() else {
+        return Err(Late);
+    };
+    attempt.sent = true;
+    Ok(hold.clone())
+}
+
+/// Forgets an attempt nothing was sent for (the store it would name did
+/// not answer): the record cannot be it, and its pointer was never
+/// written. False, and nothing changes, for an attempt that was sent.
+pub fn rewrite_dropped(cell: &Mutex<Option<Hold>>) -> bool {
+    let mut guard = cell
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(hold) = guard.as_mut() else {
+        return false;
+    };
+    match hold.head.peers.rewrite {
+        Some(attempt) if !attempt.sent => {
+            hold.head.peers.named.remove(attempt.witness);
+            hold.head.peers.rewrite = None;
+            true
+        }
+        _ => false,
+    }
+}
+
+/// The hold's attempt is known to have landed, as `version`: the hold
+/// takes that version and the pointer it wrote, with no tail and nothing
+/// on the new witness yet. No validity is asked: the record is what it
+/// is. [`Late`] if the hold ended (its release then finds the attempt in
+/// it) or carries no attempt.
+pub fn renamed(cell: &Mutex<Option<Hold>>, version: Version) -> Result<(), Late> {
+    let mut guard = cell
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(hold) = guard.as_mut() else {
+        return Err(Late);
+    };
+    let Some(attempt) = hold.head.peers.rewrite.take() else {
+        return Err(Late);
+    };
+    hold.version = version;
+    let peers = &mut hold.head.peers;
+    peers.witness = attempt.witness;
+    peers.tail = None;
+    peers.tail_resolved = false;
+    peers.drained = attempt.witness.is_some();
     Ok(())
 }
 

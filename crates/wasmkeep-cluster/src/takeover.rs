@@ -53,6 +53,46 @@ pub fn choose_witness<'a>(
     })
 }
 
+/// [`choose_witness`] for a tenure that writes its record again (ADR
+/// 0046, the holder's second write): over the candidates this tenure has
+/// not named (`named`), `leaving` (the store its record names now, if it
+/// is to be left) left out too. A tenure names each store at most once.
+pub fn choose_witness_again<'a>(
+    key: &str,
+    owner: &str,
+    candidates: impl IntoIterator<Item = (&'a str, StoreId)>,
+    named: &crate::hold_cell::Named,
+    leaving: Option<RecordStore>,
+) -> Option<Witness> {
+    choose_witness(
+        key,
+        owner,
+        candidates.into_iter().filter(|(_, store)| {
+            let store = RecordStore(store.0);
+            !named.store(store) && leaving != Some(store)
+        }),
+    )
+}
+
+/// The first release in which a holder writes its own record a second
+/// time, or takes its level back on the store its record names.
+pub const REWRITE_SINCE: crate::app_format::floor::Minor = crate::app_format::floor::Minor {
+    major: 0,
+    minor: 13,
+};
+
+/// Whether a hold may write its record again, or resume its level, in an
+/// app whose upgrade floor is `floor` (`None`: no floor recorded) and
+/// whose gate of `wasmkeep-owner 3` reads `owner_3_gate` (ADR 0046): only
+/// with that gate open and the floor at [`REWRITE_SINCE`] or above. Below
+/// that floor a node of the release before may be live, and a holder
+/// behaves as that release does: it never writes its record twice. There
+/// is no format of its own and no capability word: a rewritten record is
+/// a `wasmkeep-owner 3` record, or a version 2 one.
+pub fn may_rewrite(floor: Option<crate::app_format::floor::Minor>, owner_3_gate: bool) -> bool {
+    owner_3_gate && crate::app_format::floor::in_force(floor) >= REWRITE_SINCE
+}
+
 /// The store id of a record's pointer, as the witness's calls name it.
 pub fn store_of(tail: &Tail) -> StoreId {
     StoreId(tail.store.0)
