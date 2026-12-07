@@ -891,16 +891,23 @@ end_probe() {
 # away for some of them and must catch up. Only acknowledged numbers count.
 bg_pub_start() { # bg_pub_start ID
   local n=$1 out=$run/bg-$step.txt
+  # Its request and its sleep run as a child it waits for, so a SIGTERM is
+  # handled at once: it ends that child and reaps it before it exits. The
+  # request's status goes to a file: its answer is printed once it ended.
   (
-    k=0
+    k=0; child=
+    trap '[ -z "$child" ] || { kill "$child" 2>/dev/null || true; wait "$child" 2>/dev/null || true; }; exit 0' TERM
     while :; do
       for m in "${NODES[@]}"; do
         [ "$m" != "$n" ] || continue
         k=$((k + 1))
-        code=$(curl -s -m 10 -o "$run/bg-body" -w '%{http_code}' \
-          "http://127.0.0.1:${port[$m]}/r6/publish?room=quiet&id=bg-$step-$k" || echo 000)
-        echo "$code $(head -c 60 "$run/bg-body" | tr '\n' ' ')"
-        sleep 0.5
+        : > "$run/bg-code"
+        curl -s -m 10 -o "$run/bg-body" -w '%{http_code}' \
+          "http://127.0.0.1:${port[$m]}/r6/publish?room=quiet&id=bg-$step-$k" > "$run/bg-code" 2>/dev/null &
+        child=$!; wait "$child" || echo 000 > "$run/bg-code"
+        echo "$(cat "$run/bg-code") $(head -c 60 "$run/bg-body" 2>/dev/null | tr '\n' ' ')"
+        sleep 0.5 &
+        child=$!; wait "$child" || true
       done
     done
   ) > "$out" 2>&1 &
