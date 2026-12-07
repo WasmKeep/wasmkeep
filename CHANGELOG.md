@@ -7,11 +7,18 @@ command line; its notes say what changed and how to move.
 The text under a version's heading is its GitHub release text
 (`.github/workflows/release.yml` copies it).
 
-## 0.12.0 (unreleased)
+## 0.12.0 (2026-12-07)
 
-In development; nothing is released from this section yet. Upgrading
-from 0.11.x: run `wasmkeep cluster upgrade finalize` while every node
-still runs 0.11.x, then move one node at a time.
+**Writes held by a peer, channels, and sharding: a class can opt in to
+acknowledging a durable write once a second node holds it, a client can
+reach several actors over one WebSocket, and apps can shard a key-value
+store and split or merge it while it serves, in Rust and TypeScript.**
+The bytes a node's WebSockets hold queued are now bounded per client
+address, per app and per process. Sharding is a **preview**. The fourth
+rolling upgrade, from 0.11.x: run `wasmkeep cluster upgrade finalize`
+while every node still runs 0.11.x, then move one node at a time. The
+steps are in [upgrading to 0.12.0](docs/deploy/upgrading-to-0.12.md).
+Still a **pre-alpha pre-release**.
 
 ### Added
 
@@ -224,6 +231,50 @@ still runs 0.11.x, then move one node at a time.
 - The mixed-version script's 0.10-side generation-floor legs and release
   hashes below v0.10.1. Its previous release is v0.11.0; v0.10.1 stays as
   the older release checked for refusal on the floor.
+
+### Known issues
+
+These are fixed in 0.12.1 unless a line says otherwise.
+
+- **Behind a load balancer, WebSocket sends can be refused with
+  `backpressure` well below the app's ceiling.** The new queued-byte
+  ceiling gives each client address an eighth of the app's, and behind a
+  balancer every socket has the balancer's address, so all clients share
+  that eighth: sends are refused with `backpressure`
+  (`wasmkeep_socket_queue_refused_total{scope="client"}`) at 128 MiB
+  queued at the defaults. Nothing is lost. Until 0.12.1 makes the share a
+  setting, raise `--max-queued-bytes-per-node` eightfold
+  ([queued bytes](docs/reference/socket-limits.md#queued-bytes)).
+- **`delete-self-durable` called from `on-alarm` on a single node (no
+  bucket) brings the actor back.** The alarm's retry stays registered:
+  the actor is created again, empty, about a second later, and `on-init`
+  runs. Until 0.12.1, call `delete-self` from `on-alarm` on a single
+  node. Clusters are not affected. Present since 0.4.
+- **`peer-held` classes: a witness can store a landing that its store
+  then refuses to open.** In a rare ordering around a takeover, the node
+  then does not start ("cannot open witness store"). 0.12.1 prevents it
+  and opens a store already in that state: upgrade that node. Until then
+  it starts with `--no-witness` (`[process] witness = false`); keep its
+  data directory.
+- **`peer-held` classes: a witness's store grows, and a drained node can
+  still be named as witness.** A witness never removes the directory of
+  a finished tenure, nor the bytes of a tenure whose last landing it
+  missed, so its store grows until its 256 MiB budget fills; classes
+  then acknowledge at the bucket, with no error. A node that was drained
+  may still be named as witness by tenures acquired before the drain:
+  keep its data directory until those actors have hibernated once.
+  Fixed in a later 0.12.x
+  ([writes held by a peer](docs/what-saved-means.md#opt-in-to-writes-held-by-a-peer)).
+- **TypeScript channels client: subscriptions beyond `pending` wait.**
+  When more channels are subscribed at once than the socket's `pending`
+  (4 by default), those beyond it are sent only when another channel is
+  subscribed, refused or closed. A channel cancelled before it opened
+  also keeps its pending slot. Until 0.12.1, subscribe at most four
+  channels at a time and the next ones from `onOpen`.
+- **Sharding (preview): a shard can refuse later splits and merges as
+  busy.** If a target shard's node is lost just after a split or merge
+  completed, while its last write was still uploading, the shard refuses
+  later changes as busy. No key is lost.
 
 ## 0.11.0 (2026-12-01)
 

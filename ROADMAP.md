@@ -6,81 +6,55 @@ For what each release contained, see the [changelog](CHANGELOG.md); for
 the numbers behind every claim here, [benchmarks](docs/benchmarks.md).
 
 WasmKeep is **pre-alpha**. Its releases so far, `0.1.0`, `0.2.0`,
-`0.3.0`, `0.4.0`, `0.4.1`, `0.4.2`, `0.5.0`, `0.5.1`, `0.6.0`, `0.7.0`, `0.8.0`, `0.8.1`, `0.9.0`, `0.9.2`, `0.10.0`, `0.10.1` and `0.11.0`, are pre-releases for trying it,
+`0.3.0`, `0.4.0`, `0.4.1`, `0.4.2`, `0.5.0`, `0.5.1`, `0.6.0`, `0.7.0`, `0.8.0`, `0.8.1`, `0.9.0`, `0.9.2`, `0.10.0`, `0.10.1`, `0.11.0` and `0.12.0`, are pre-releases for trying it,
 side projects and staging.
 
 ## Now
 
-`0.11.0`: **nothing left behind by a restart, and aggregation trees.**
+`0.12.0`: **a write held by a second node, sharding, and channels.**
 What it brings is under [Built](#built) and in the
-[changelog](CHANGELOG.md); how to move to it is on its
-[upgrading page](docs/deploy/upgrading-to-0.11.md). Run `wasmkeep
-cluster upgrade finalize` after the upgrade: `0.12.0` requires it. The
-next release, `0.12.0`, is built and not yet released ([Next](#next));
-how to move to it is on its
-[upgrading page](docs/deploy/upgrading-to-0.12.md).
+[changelog](CHANGELOG.md), with the issues known at release; how to move
+to it is on its [upgrading page](docs/deploy/upgrading-to-0.12.md). Run
+`wasmkeep cluster upgrade finalize` after the upgrade: a `peer-held`
+class can be deployed only then.
 
-1. **Nothing left behind by a restart** (done): an idle actor's history
-   compacted even when its node restarted or crashed
-   ([ADR 0042](docs/adr/0042-compacting-an-idle-actors-history.md)), and
-   the per-actor lease marker no longer read, the first old path removed
-   across a rolling upgrade
-   ([ADR 0045](docs/adr/0045-the-generation-floor-of-a-restored-app.md)).
-2. **Aggregation trees** (done, preview): counts and sums across many
-   actors on the shared directory, in Rust and TypeScript
-   ([ADR 0047](docs/adr/0047-aggregation-trees-on-the-directory.md)).
-3. **A PostgreSQL target for the change feed** (done), with the same
-   ordering and resume contract
-   ([ADR 0039](docs/adr/0039-the-change-feed.md)).
-4. **The third rolling upgrade** (done): `0.10` to `0.11` one node at a
+1. **A write acknowledged once another node holds it** (done): an app
+   opts in per class (`writes = "peer-held"` in the project file), and
+   `exec-durable` returns once a second node, the actor's witness, has
+   the write on disk; `storage.flush` still means "in the bucket"
+   ([ADR 0046](docs/adr/0046-a-write-acknowledged-once-another-node-holds-it.md)).
+2. **Sharding with controlled resharding** (done, preview): a sharded
+   key-value store on the shared directory, in Rust and TypeScript, as an
+   SDK module with no change to the host; an operator or the app starts
+   each split or merge, and nothing reshards by itself. Restoring an app
+   with a sharded store is not supported yet
+   ([ADR 0049](docs/adr/0049-sharding-on-the-directory.md)).
+3. **One socket for several actors** (done), with independent
+   backpressure and reconnect behavior for each channel, and a bound on
+   the bytes a node's sockets hold queued
+   ([ADR 0050](docs/adr/0050-channels-several-actors-over-one-websocket.md)).
+4. **A few old paths removed** (done): the heartbeat formats from before
+   node leases, and whole-app restore's per-actor marker writer, with
+   `0.11.x` as the last version that carries them. `wasmkeep cluster
+   markers clean` stays.
+5. **The fourth rolling upgrade** (done): `0.11` to `0.12` one node at a
    time under load.
-5. **WASI 0.3** (designed): [ADR 0048](docs/adr/0048-wasi-0-3-beside-0-2.md)
-   says how components built for it will run beside those built for 0.2.
+6. **WASI 0.3** (not in this release): the readiness check of
+   [ADR 0048](docs/adr/0048-wasi-0-3-beside-0-2.md) did not pass
+   (Wasmtime's 0.3 support is still marked experimental). The 0.3 world
+   is planned for `0.13.0` as experimental, opted into per node
+   ([amendment of 2026-12-05](docs/adr/0048-wasi-0-3-beside-0-2.md#amendment-of-2026-12-05-an-experimental-world-before-wasmtime-calls-it-ready)); the check, repeated when each
+   release starts, decides when it stops being experimental.
 
 ## Next
 
-After `0.11.0`, in this order. Every release is closed by a rolling
+After `0.12.0`, in this order. Every release is closed by a rolling
 upgrade from the one before it, one node at a time under load, and by a
-measurement of its own. The first two are planned in detail. The ones
-after them name a direction: each needs its design record accepted first, and
+measurement of its own. The first is planned in detail. The ones after
+it name a direction: each needs its design record accepted first, and
 they change places if a user's need or a measurement says so.
 
-1. `0.12.0`: **a write held by a second node, sharding, and channels.**
-   Built, not yet released; what it brings is under [Built](#built) and
-   in the [changelog](CHANGELOG.md).
-   - A write acknowledged once another node holds it (L), on the
-     measurement made for `0.10.0`
-     ([ADR 0046](docs/adr/0046-a-write-acknowledged-once-another-node-holds-it.md)):
-     an app opts in per class (`writes = "peer-held"` in the project
-     file), and `exec-durable` returns once a second node has the write
-     on disk: an estimated 32 ms at p99 against the bucket's 731 ms in
-     that measurement, not yet measured as built. `storage.flush` still
-     means "in the bucket". Built.
-   - Sharding with controlled resharding on the shared directory (L),
-     in Rust and TypeScript, a sharded key-value store first, as an SDK
-     module with no change to the host
-     ([ADR 0049](docs/adr/0049-sharding-on-the-directory.md)). An
-     operator or the app starts each split or merge; nothing reshards by
-     itself. Built, as a preview: restoring an app with a sharded store
-     is not supported yet.
-   - One socket for several actors (M/L), with independent backpressure
-     and reconnect behavior for each channel
-     ([ADR 0050](docs/adr/0050-channels-several-actors-over-one-websocket.md)).
-     Built.
-   - A few old paths removed (the heartbeat formats from before node
-     leases, and whole-app restore's per-actor marker writer), with
-     `0.11.x` as the last version that carries them. `wasmkeep cluster
-     markers clean` stays. Built.
-   - Still to do before the release: the rolling upgrade from `0.11`,
-     one node at a time under load. No speed fix (at most two were
-     planned, each with a before and an after) is in the release so far.
-   - Not in this release: components built for WASI 0.3. The readiness
-     check of [ADR 0048](docs/adr/0048-wasi-0-3-beside-0-2.md) did not
-     pass (Wasmtime's 0.3 support is still marked experimental). The 0.3
-     world is planned for `0.13.0` as experimental, opted into per node
-     ([amendment of 2026-12-05](docs/adr/0048-wasi-0-3-beside-0-2.md#amendment-of-2026-12-05-an-experimental-world-before-wasmtime-calls-it-ready)); the check, repeated when each
-     release starts, decides when it stops being experimental.
-2. `0.13.0`: **the PostgreSQL connector, more languages, and WASI 0.3
+1. `0.13.0`: **the PostgreSQL connector, more languages, and WASI 0.3
    as experimental.**
    - A PostgreSQL connector through `wasmkeep:connect` (L): queries and
      batches over a pool the node keeps, the credentials never in the
@@ -105,11 +79,11 @@ they change places if a user's need or a measurement says so.
      ([#342](https://github.com/WasmKeep/wasmkeep/issues/342)), TLS and
      multi-row inserts for the feed's PostgreSQL target, and a read path
      in the host for sharded stores if one is needed.
-3. `0.14.0`: **state only its owner can read, and Redis and Valkey.**
+2. `0.14.0`: **state only its owner can read, and Redis and Valkey.**
    Actor state encrypted in the bucket, per app and opt-in (L); a Redis
    and Valkey connector through `wasmkeep:connect` (M); composing
    components at deploy time (M).
-4. `0.15.0`: **faster, and compared, on dedicated hardware; MySQL and
+3. `0.15.0`: **faster, and compared, on dedicated hardware; MySQL and
    NATS.** Performance targets on dedicated hardware with a stated scale
    envelope; the comparison with celld on a cloud bucket with a node per
    machine ([one machine is measured](docs/compared-with-celld.md)); a
@@ -458,7 +432,7 @@ Started alongside M3; what is left of it is under [Now](#now) and
   a PostgreSQL target for `wasmkeep feed`
   ([the feed guide](docs/change-feed.md),
   [upgrading](docs/deploy/upgrading-to-0.11.md)).
-- In `0.12.0` (not yet released), writes held by a peer: a class with
+- In `0.12.0`, writes held by a peer: a class with
   `writes = "peer-held"` acknowledges a durable write once a second node,
   the actor's witness, holds it fsynced, the bucket's upload right
   behind; one node lost loses no acknowledged write, and `wasmkeep actor
