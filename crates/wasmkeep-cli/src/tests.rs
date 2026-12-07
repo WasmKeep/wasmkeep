@@ -2211,7 +2211,8 @@ fn accept_loss_lines(
 ) -> anyhow::Result<Vec<String>> {
     let mut lines = Vec::new();
     rt.block_on(super::accept_loss_on(args, store.clone(), "wk", &mut |l| {
-        lines.push(l);
+        lines.push(l.to_owned());
+        Ok(())
     }))?;
     Ok(lines)
 }
@@ -2350,7 +2351,8 @@ fn accept_loss_reports_each_change_before_a_later_error() {
     };
     let mut lines = Vec::new();
     let result = rt.block_on(super::accept_loss_on(&args, store, "wk", &mut |l| {
-        lines.push(l);
+        lines.push(l.to_owned());
+        Ok(())
     }));
     let error = result.unwrap_err().to_string();
     assert!(error.contains("c/b"), "{error}");
@@ -2359,4 +2361,77 @@ fn accept_loss_reports_each_change_before_a_later_error() {
         lines[0].contains("c/a: gave up the writes of generation 4 that n3"),
         "{lines:?}"
     );
+}
+
+/// An output that cannot be written stops `actor accept-loss` before the
+/// next actor: a loss accepted with no line to record it is the last one,
+/// and the error carries the line it could not write.
+#[test]
+fn accept_loss_stops_at_a_failing_output() {
+    use clap::Parser as _;
+    use object_store::{ObjectStore, ObjectStoreExt as _, memory::InMemory, path::Path};
+    use wasmkeep_cluster::node_lease::OwnerRecord;
+    use wasmkeep_cluster::recorded_head::{NodeName, RecordedHead, StoreId, Tail};
+    let store: std::sync::Arc<dyn ObjectStore> = std::sync::Arc::new(InMemory::new());
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let key = |name: &str| Path::from(format!("wk/state/acme/shop/owners/c/{name}"));
+    let record = OwnerRecord {
+        holder: None,
+        generation: 5,
+        recorded: Some(RecordedHead {
+            tail: Some(Tail {
+                node: NodeName::new("n3").unwrap(),
+                store: StoreId([3; 16]),
+                generation: 4,
+            }),
+            ..RecordedHead::UNKNOWN
+        }),
+    };
+    rt.block_on(async {
+        for name in ["a", "b"] {
+            store.put(&key(name), record.encode().into()).await.unwrap();
+        }
+    });
+    let super::Cli {
+        command: super::Command::Actor(super::ActorCommand::AcceptLoss(args)),
+        ..
+    } = super::Cli::try_parse_from([
+        "wasmkeep",
+        "actor",
+        "accept-loss",
+        "--app",
+        "acme/shop",
+        "--node",
+        "n3",
+        "--bucket",
+        "s3://b/wk",
+    ])
+    .unwrap()
+    else {
+        unreachable!()
+    };
+    let mut calls = 0;
+    let result = rt.block_on(super::accept_loss_on(
+        &args,
+        store.clone(),
+        "wk",
+        &mut |_| {
+            calls += 1;
+            Err(std::io::Error::other("disk full"))
+        },
+    ));
+    let error = result.unwrap_err().to_string();
+    assert_eq!(calls, 1, "{error}");
+    assert!(error.contains("disk full"), "{error}");
+    assert!(
+        error.contains("c/a: gave up the writes of generation 4 that n3"),
+        "{error}"
+    );
+    let read = |name: &str| {
+        let body =
+            rt.block_on(async { store.get(&key(name)).await.unwrap().bytes().await.unwrap() });
+        OwnerRecord::decode(&body).unwrap()
+    };
+    assert_ne!(read("a"), record, "a's loss was accepted");
+    assert_eq!(read("b"), record, "b was not reached");
 }

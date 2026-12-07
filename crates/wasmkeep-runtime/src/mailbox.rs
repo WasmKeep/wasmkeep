@@ -401,9 +401,10 @@ impl<S: Send + 'static> Mailboxes<S> {
     }
 
     /// Draws this set's residents from `pool` too (ADR 0038, section 8),
-    /// with `floor` (default: the pool's limit divided by twice its
-    /// members): its own `max_resident` stays its cap. Set once, before the
-    /// first event.
+    /// with `floor` (default: what the explicit floors leave of the pool's
+    /// limit, divided by twice the number of members without one, so the
+    /// floors never add up to more than the limit): its own `max_resident`
+    /// stays its cap. Set once, before the first event.
     pub fn join_pool(&self, pool: &Arc<crate::ResidentPool>, floor: Option<usize>) {
         if self.inner.pool.set(Arc::clone(pool)).is_ok() {
             let member: Arc<dyn crate::pool::Member> = Arc::clone(&self.inner) as _;

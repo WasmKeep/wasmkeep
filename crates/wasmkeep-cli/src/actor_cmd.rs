@@ -494,25 +494,35 @@ pub(super) fn actor_accept_loss(args: &AcceptLossArgs) -> anyhow::Result<()> {
         .enable_all()
         .build()?;
     // Each change is printed as it is made: an error at a later actor must
-    // not hide what was already given up, which cannot be undone.
+    // not hide what was already given up, which cannot be undone. A line
+    // that cannot be written stops the command before the next actor.
     rt.block_on(accept_loss_on(args, store, &prefix, &mut |line| {
         use std::io::Write as _;
         let mut stdout = std::io::stdout().lock();
-        let _ = writeln!(stdout, "{line}");
-        let _ = stdout.flush();
+        writeln!(stdout, "{line}")?;
+        stdout.flush()
     }))
 }
 
 /// [`actor_accept_loss`] on `store`: what it did, one line per actor,
-/// given to `out` as each actor is done.
+/// given to `out` as each actor is done. An error from `out` stops it
+/// before the next actor, and the error carries the line it could not
+/// write: a loss already accepted cannot be read back from its record.
 pub(super) async fn accept_loss_on(
     args: &AcceptLossArgs,
     store: std::sync::Arc<dyn object_store::ObjectStore>,
     prefix: &str,
-    out: &mut dyn FnMut(String),
+    out: &mut dyn FnMut(&str) -> std::io::Result<()>,
 ) -> anyhow::Result<()> {
     use wasmkeep_cluster::state_root::{Family, StateRoot};
     use wasmkeep_cluster::takeover::{Loss, accept_loss, pointer};
+    let mut out = |line: String| {
+        out(&line).map_err(|e| {
+            anyhow::anyhow!(
+                "writing the output: {e}; stopped before the next actor; unwritten: {line}"
+            )
+        })
+    };
     let ((tenant, app), one) = match (&args.actor, &args.node) {
         (Some(actor), _) => {
             let (app, class, name) = move_target(actor, args.app.as_ref())?;
@@ -579,28 +589,28 @@ pub(super) async fn accept_loss_on(
                     given.generation,
                     given.node.as_str(),
                     given.written_at
-                ));
+                ))?;
             }
             Loss::Held { node } => {
                 named += 1;
                 out(format!(
                     "{actor}: left alone: its holder {node} is live (its takeover resolves the \
                      witness itself, or `wasmkeep cluster fence {node}` first)."
-                ));
+                ))?;
             }
             Loss::Changed => {
                 named += 1;
                 out(format!(
                     "{actor}: its record changed while it was checked: left alone; run the command again."
-                ));
+                ))?;
             }
-            Loss::Corrupt => out(format!("{actor}: its record cannot be read: left alone.")),
+            Loss::Corrupt => out(format!("{actor}: its record cannot be read: left alone."))?,
             Loss::Absent if one.is_some() => {
-                out(format!("{actor}: no ownership record: nothing to give up."));
+                out(format!("{actor}: no ownership record: nothing to give up."))?;
             }
             Loss::NoPointer if one.is_some() => out(format!(
                 "{actor}: its record names no witness and carries no tail: nothing to give up."
-            )),
+            ))?,
             Loss::Absent | Loss::NoPointer | Loss::NotNamed => {}
         }
     }
@@ -609,7 +619,7 @@ pub(super) async fn accept_loss_on(
     {
         out(format!(
             "No record of {tenant}/{app} names {node} as its witness or tail: nothing to give up."
-        ));
+        ))?;
     }
     Ok(())
 }
