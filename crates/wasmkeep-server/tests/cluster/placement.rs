@@ -703,24 +703,80 @@ async fn a_call_the_receiver_finds_fuller_runs_here() {
     fuller_then_run_here(true).await;
 }
 
-/// Review item 7: an alarm due for an actor not in memory on a full node
-/// is delivered as alarms are (ADR 0009), never placed, while a lighter
-/// node announcing `place` is there.
-#[tokio::test(flavor = "multi_thread")]
-async fn an_alarm_on_a_full_node_is_never_placed() {
+/// A WebSocket upgrade for an actor not in memory on a node at its
+/// resident limit, asked again while the node answers that it has no
+/// room yet. Admission waits 250 ms for an idle actor to hibernate and
+/// close its resources (its snapshot is uploaded first), then answers 503
+/// `actor capacity unavailable` with `Retry-After: 1`: the client is
+/// meant to ask again, and the slot on its way back is not doubled by
+/// another eviction meanwhile. Any other answer is returned as it is.
+async fn upgrade_once_there_is_room(addr: SocketAddr, path: &str) -> (u16, String) {
+    let started = std::time::Instant::now();
+    loop {
+        let (status, body) =
+            match tokio_tungstenite::connect_async(format!("ws://{addr}{path}")).await {
+                Ok(_) => return (101, String::new()),
+                Err(tokio_tungstenite::tungstenite::Error::Http(r)) => (
+                    r.status().as_u16(),
+                    String::from_utf8_lossy(r.body().as_deref().unwrap_or_default()).into_owned(),
+                ),
+                Err(e) => panic!("{path}: {e}"),
+            };
+        let no_room_yet = status == 503 && body == "actor capacity unavailable\n";
+        if !no_room_yet || started.elapsed() > Duration::from_secs(10) {
+            return (status, body);
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// One run of [`an_alarm_on_a_full_node_is_never_placed`], the alarm due
+/// `due_in` after the nodes are up. Whether the case was the one meant:
+/// the socket held x's slot before the alarm was due, so the alarm found
+/// x out of memory. What holds either way is asserted either way.
+async fn alarm_on_a_full_node(due_in: Duration) -> bool {
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let dirs = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let a = placing_node("a", dirs.0.path(), &store, 3).await;
-    let due = epoch_ms() + 3_000;
-    let r = send(a.addr, "POST", &format!("/actor/t/x/alarm?at={due}"), "").await;
-    assert_eq!(r.status, 200, "{}", r.body);
-    for name in ["f1", "f2"] {
+    // a fills before b is there: nothing of this is placed.
+    for name in ["x", "f1", "f2"] {
         assert_eq!(wake(&a, name).await.node.as_deref(), Some("a"));
     }
     let b = placing_node("b", dirs.1.path(), &store, 10).await;
     settle().await;
+    // The alarm is set only now: b's start (the slowest step by far, and
+    // slower on a loaded machine) is not counted against `due_in`. The
+    // three actors are in memory on a, so none of these requests is a
+    // wake-up that could be placed.
+    let due = epoch_ms() + due_in.as_millis();
+    let r = send(a.addr, "POST", &format!("/actor/t/x/alarm?at={due}"), "").await;
+    assert_eq!(
+        (r.status, r.node.as_deref()),
+        (200, Some("a")),
+        "{}",
+        r.body
+    );
+    // x is again the least recently active (the clock for that counts
+    // milliseconds), so the socket below evicts it and no other.
+    for name in ["f1", "f2"] {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        assert_eq!(wake(&a, name).await.node.as_deref(), Some("a"));
+    }
     // A WebSocket (never placed) takes x's slot on the full node.
-    assert_eq!(upgrade_status(a.addr, "/actor/t/f3").await, 101);
+    let (status, body) = upgrade_once_there_is_room(a.addr, "/actor/t/f3").await;
+    assert_eq!(status, 101, "{body}");
+    // Meant: before the alarm was due, the socket was open and x, not f1
+    // or f2, had left memory (hibernating, it released its ownership
+    // record, which names a again once the alarm wakes it), its alarm
+    // still in the index.
+    let mut meant = false;
+    while epoch_ms() < due && !meant {
+        meant = lease_holder(&store, "x").await.is_none()
+            && !index_entries_for(&store, "x").await.is_empty();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let left = u64::try_from(due.saturating_sub(epoch_ms())).unwrap();
+    tokio::time::sleep(Duration::from_millis(left)).await;
     eventually("the alarm was delivered", async || {
         index_entries_for(&store, "x").await.is_empty()
     })
@@ -736,4 +792,24 @@ async fn an_alarm_on_a_full_node_is_never_placed() {
         .sum();
     assert_eq!(placed, 0, "something was placed");
     drop(b);
+    meant
+}
+
+/// Review item 7: an alarm due for an actor not in memory on a full node
+/// is delivered as alarms are (ADR 0009), never placed, while a lighter
+/// node announcing `place` is there.
+///
+/// The alarm is due 3 s after it is set, time for three requests and the
+/// socket's upgrade. A machine too loaded for that (the upgrade asked
+/// again for seconds while the evicted actor's snapshot uploads) has the
+/// alarm fire with x still in memory, which proves nothing: the case is
+/// then run once more on fresh nodes with 20 s.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_alarm_on_a_full_node_is_never_placed() {
+    for due_in in [3, 20] {
+        if alarm_on_a_full_node(Duration::from_secs(due_in)).await {
+            return;
+        }
+    }
+    panic!("the alarm was due before the socket took its actor's slot, twice");
 }
