@@ -2418,6 +2418,169 @@ impl ObjectStore for HangOneLeaseWrite {
     }
 }
 
+/// A store whose first write of a node lease lands at once and answers
+/// only `reply_ms` later: a clean stop can arrive while that answer is due.
+#[derive(Debug)]
+struct SlowFirstLeaseReply {
+    inner: Arc<dyn ObjectStore>,
+    reply_ms: u64,
+    /// Set once the first write of `nodes/` landed in `inner`.
+    landed: std::sync::atomic::AtomicBool,
+    /// Writes of `nodes/` started.
+    writes: std::sync::atomic::AtomicU32,
+}
+
+impl std::fmt::Display for SlowFirstLeaseReply {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "SlowFirstLeaseReply({})", self.inner)
+    }
+}
+
+#[async_trait::async_trait]
+impl ObjectStore for SlowFirstLeaseReply {
+    async fn put_opts(
+        &self,
+        location: &StorePath,
+        payload: object_store::PutPayload,
+        opts: object_store::PutOptions,
+    ) -> object_store::Result<object_store::PutResult> {
+        if !location.as_ref().starts_with("nodes/") {
+            return self.inner.put_opts(location, payload, opts).await;
+        }
+        let first = self
+            .writes
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            == 0;
+        let put = self.inner.put_opts(location, payload, opts).await;
+        if first {
+            self.landed.store(true, std::sync::atomic::Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(self.reply_ms)).await;
+        }
+        put
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        location: &StorePath,
+        opts: object_store::PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        self.inner.put_multipart_opts(location, opts).await
+    }
+
+    async fn get_opts(
+        &self,
+        location: &StorePath,
+        options: object_store::GetOptions,
+    ) -> object_store::Result<object_store::GetResult> {
+        self.inner.get_opts(location, options).await
+    }
+
+    fn delete_stream(
+        &self,
+        locations: futures_util::stream::BoxStream<'static, object_store::Result<StorePath>>,
+    ) -> futures_util::stream::BoxStream<'static, object_store::Result<StorePath>> {
+        self.inner.delete_stream(locations)
+    }
+
+    fn list(
+        &self,
+        prefix: Option<&StorePath>,
+    ) -> futures_util::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+    {
+        self.inner.list(prefix)
+    }
+
+    async fn list_with_delimiter(
+        &self,
+        prefix: Option<&StorePath>,
+    ) -> object_store::Result<object_store::ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+
+    async fn copy_opts(
+        &self,
+        from: &StorePath,
+        to: &StorePath,
+        options: object_store::CopyOptions,
+    ) -> object_store::Result<()> {
+        self.inner.copy_opts(from, to, options).await
+    }
+}
+
+/// A clean stop asked while the first lease write has landed and its
+/// answer is due (`reply_ms` under the attempt's timeout), or after that
+/// answer timed out (the wait before the next try): the start is not cut
+/// there, the write is seen through, and `released` is written within the
+/// stop's limit, so a node stopped during its start leaves no live lease.
+async fn stop_during_the_first_lease_write(reply_ms: u64, after_landing: Duration) {
+    let gate = Arc::new(SlowFirstLeaseReply {
+        inner: Arc::new(object_store::memory::InMemory::new()),
+        reply_ms,
+        landed: std::sync::atomic::AtomicBool::new(false),
+        writes: std::sync::atomic::AtomicU32::new(0),
+    });
+    let store: Arc<dyn ObjectStore> = Arc::clone(&gate) as Arc<dyn ObjectStore>;
+    let mut config = ClusterConfig::new("a", "http://a", Arc::clone(&store));
+    config.heartbeat = Duration::from_millis(100);
+    config.lease = LeaseConfig::new(1_000, 200, 200, 100).unwrap();
+    let a = Cluster::new(&config, &StateRoot::new("", "t", "default")).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !gate.landed.load(std::sync::atomic::Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .expect("the first lease write never landed");
+    tokio::time::sleep(after_landing).await;
+    assert!(a.stop_node_lease(a.node_lease_stop_limit()).await);
+    let body = store
+        .get(&StorePath::from("nodes/a"))
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&body).contains("\nreleased "),
+        "left live after a stop during the start: {}",
+        String::from_utf8_lossy(&body)
+    );
+}
+
+#[tokio::test]
+async fn a_stop_while_the_first_lease_write_answers_releases_it() {
+    // The attempt's timeout is a quarter of ttl - safety: 200 ms.
+    stop_during_the_first_lease_write(120, Duration::from_millis(20)).await;
+}
+
+#[tokio::test]
+async fn a_stop_after_the_first_lease_write_timed_out_releases_it() {
+    // Answered after the attempt timed out: the stop lands in the wait
+    // before the next try.
+    stop_during_the_first_lease_write(1_000, Duration::from_millis(260)).await;
+}
+
+/// A clean stop asked during the start check, before the first write:
+/// nothing is written.
+#[tokio::test]
+async fn a_stop_during_the_start_check_writes_no_lease() {
+    let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let mut config = ClusterConfig::new("a", "http://a", Arc::clone(&store));
+    config.heartbeat = Duration::from_millis(100);
+    config.lease = LeaseConfig::new(1_000, 200, 200, 100).unwrap();
+    let a = Cluster::new(&config, &StateRoot::new("", "t", "default")).unwrap();
+    let started = std::time::Instant::now();
+    assert!(a.stop_node_lease(a.node_lease_stop_limit()).await);
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        started.elapsed()
+    );
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let left = store.get(&StorePath::from("nodes/a")).await;
+    assert!(left.is_err(), "a lease was written");
+}
+
 /// The lease is written every period from the previous *send*: one write
 /// that hangs until its timeout must not push the next one past the
 /// lease's validity (ADR 0020, section 1: three tries per lease). With a

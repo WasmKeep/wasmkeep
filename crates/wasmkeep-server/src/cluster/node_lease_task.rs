@@ -83,12 +83,13 @@ pub(super) async fn node_lease_loop(cluster: std::sync::Weak<Cluster>) {
         c.membership.instance().unwrap_or_default().to_owned(),
         c.lease_config,
     );
-    // A clean stop asked before the node started writes nothing.
-    let started = tokio::select! {
-        started = c.start_node_lease(&mut lease) => started,
-        _ = stop.wait_for(|s| *s) => false,
-    };
-    if !started {
+    // A clean stop asked during the start check writes nothing; one asked
+    // once the first write was sent releases it.
+    if !c.start_node_lease(&mut lease, &mut stop).await {
+        return;
+    }
+    if *stop.borrow() {
+        c.release_node_lease(&mut lease).await;
         return;
     }
     let renewals = c.renewals;
@@ -249,69 +250,97 @@ impl Cluster {
     /// instance: an instance never writes `live` after its own end while
     /// its fence stays (ADR 0020, amendment of 2026-11-29), and `wasmkeep
     /// serve` exits, for a new process with a new instance. `false` if
-    /// this node must not run (the verdict is published).
+    /// this node must not run (the verdict is published), or if `stop` was
+    /// asked during the checks (nothing written). A stop asked once the
+    /// first write was sent does not cut it: `true` once it landed, and
+    /// the caller releases it.
     async fn start_node_lease(
         &self,
         lease: &mut NodeLease<ObjectStoreBucket, SystemClock>,
+        stop: &mut tokio::sync::watch::Receiver<bool>,
     ) -> bool {
-        if let Some(why) = self.check_bucket().await {
-            tracing::error!("{why}");
-            self.identity.send_replace(Identity::Refused(why));
-            return false;
-        }
-        // Before any write: a binary below the app's upgrade floor never
-        // writes a lease, so it never holds or serves anything.
-        let floor = match self.check_floor().await {
-            Ok(floor) => floor,
-            Err(why) => {
+        // A clean stop during the checks ends the start, nothing written.
+        // The first write, once sent, is seen through rather than cut: an
+        // answer cut short could leave a live lease that no stop releases.
+        // The caller then releases what it wrote.
+        let checks = async {
+            if let Some(why) = self.check_bucket().await {
                 tracing::error!("{why}");
-                self.identity.send_replace(Identity::BelowFloor(why));
-                return false;
+                self.identity.send_replace(Identity::Refused(why));
+                return None;
             }
-        };
-        // Then the generation floor (ADR 0045, as built in 0.11): a node
-        // that reads no per-actor marker never serves an app that may have
-        // some left.
-        if let Err(why) = self.check_markers(floor).await {
-            tracing::error!("{why}");
-            self.identity.send_replace(Identity::MarkersLeft(why));
-            return false;
-        }
-        loop {
-            // The skew and identity checks watch unreadable objects too.
-            let (versions, checked) =
-                tokio::join!(self.version_guard(floor), self.check_identity());
-            // A live node this version cannot run beside (ADR 0043,
-            // section 5): this node writes no lease.
-            let listed = match versions {
-                Ok(listed) => listed,
+            // Before any write: a binary below the app's upgrade floor never
+            // writes a lease, so it never holds or serves anything.
+            let floor = match self.check_floor().await {
+                Ok(floor) => floor,
                 Err(why) => {
                     tracing::error!("{why}");
-                    self.identity.send_replace(Identity::VersionSkew(why));
-                    return false;
+                    self.identity.send_replace(Identity::BelowFloor(why));
+                    return None;
                 }
             };
-            let expected = match checked {
-                (Identity::Unique, expected, replaced) => {
-                    // The nodes listed again, right before the write.
-                    if let Some(why) = self.version_recheck(&listed.0, listed.1).await {
+            // Then the generation floor (ADR 0045, as built in 0.11): a node
+            // that reads no per-actor marker never serves an app that may have
+            // some left.
+            if let Err(why) = self.check_markers(floor).await {
+                tracing::error!("{why}");
+                self.identity.send_replace(Identity::MarkersLeft(why));
+                return None;
+            }
+            Some(floor)
+        };
+        let floor = tokio::select! {
+            floor = checks => floor,
+            _ = stop.wait_for(|s| *s) => None,
+        };
+        let Some(floor) = floor else {
+            return false;
+        };
+        loop {
+            let checks = async {
+                // The skew and identity checks watch unreadable objects too.
+                let (versions, checked) =
+                    tokio::join!(self.version_guard(floor), self.check_identity());
+                // A live node this version cannot run beside (ADR 0043,
+                // section 5): this node writes no lease.
+                let listed = match versions {
+                    Ok(listed) => listed,
+                    Err(why) => {
                         tracing::error!("{why}");
                         self.identity.send_replace(Identity::VersionSkew(why));
-                        return false;
+                        return None;
                     }
-                    // Before the write: the twin check reads it only once
-                    // a write landed, and that write is this one, made
-                    // over this version (a failed one comes back here).
-                    *self.replaced.lock().unwrap_or_else(|p| p.into_inner()) = replaced;
-                    expected
-                }
-                (verdict, _, _) => {
-                    if let Identity::Taken(_, why) = &verdict {
-                        tracing::error!("{why}");
+                };
+                let expected = match checked {
+                    (Identity::Unique, expected, replaced) => {
+                        // The nodes listed again, right before the write.
+                        if let Some(why) = self.version_recheck(&listed.0, listed.1).await {
+                            tracing::error!("{why}");
+                            self.identity.send_replace(Identity::VersionSkew(why));
+                            return None;
+                        }
+                        // Before the write: the twin check reads it only once
+                        // a write landed, and that write is this one, made
+                        // over this version (a failed one comes back here).
+                        *self.replaced.lock().unwrap_or_else(|p| p.into_inner()) = replaced;
+                        expected
                     }
-                    self.identity.send_replace(verdict);
-                    return false;
-                }
+                    (verdict, _, _) => {
+                        if let Identity::Taken(_, why) = &verdict {
+                            tracing::error!("{why}");
+                        }
+                        self.identity.send_replace(verdict);
+                        return None;
+                    }
+                };
+                Some(expected)
+            };
+            let expected = tokio::select! {
+                expected = checks => expected,
+                _ = stop.wait_for(|s| *s) => None,
+            };
+            let Some(expected) = expected else {
+                return false;
             };
             match self.first_write(lease, expected.as_ref()).await {
                 Ok(()) => return true,
