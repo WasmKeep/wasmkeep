@@ -212,8 +212,11 @@ impl ConnectPolicy {
     /// `fds::connector_reserve` reserved).
     #[must_use]
     pub fn with_sockets(mut self, n: u64) -> Self {
+        // Zero is zero: no socket the descriptor budget did not reserve.
         self.sockets = Arc::new(tokio::sync::Semaphore::new(
-            usize::try_from(n.max(1)).unwrap_or(usize::MAX),
+            usize::try_from(n)
+                .unwrap_or(usize::MAX)
+                .min(tokio::sync::Semaphore::MAX_PERMITS),
         ));
         self
     }

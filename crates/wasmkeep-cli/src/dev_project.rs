@@ -158,8 +158,14 @@ pub(crate) fn run(mut project: Project, options: Options) -> anyhow::Result<()> 
     // machine over plain TCP (loopback is opened), and public ones over
     // verified TLS; any other private address is refused, as on a node
     // without `--allow-connection`.
+    // Its connector sockets come off the open-files limit, as a node's do.
+    let connector_sockets = match wasmkeep_server::fds::raise_open_files_limit(1 << 20) {
+        Some(limit) => wasmkeep_server::fds::connector_reserve(limit, 1).0,
+        None => wasmkeep_server::fds::CONNECTOR_SOCKETS_PER_APP,
+    };
     config.connect =
-        wasmkeep_server::connect::ConnectPolicy::allowing(crate::serve::dev_connection_ranges());
+        wasmkeep_server::connect::ConnectPolicy::allowing(crate::serve::dev_connection_ranges())
+            .with_sockets(connector_sockets);
     config.connection_urls = urls;
     config.connections = project.connections.clone();
     config.guest_log = options.guest_log.clone();

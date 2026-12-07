@@ -217,6 +217,14 @@ impl AppConnectors {
         let size = usize::try_from(connection.pool.min(self.policy.max_per_binding))
             .unwrap_or(1)
             .max(1);
+        // Each class of a shared binding holds at most `pool - 1`: a pool
+        // of 1 after the node's limit would leave a class none, or let one
+        // take it whole.
+        if size < 2 && connection.classes.len() > 1 {
+            return Err(Failure::NotAllowed(format!(
+                "connection {binding}: a pool of 1 cannot be shared by several classes"
+            )));
+        }
         if let Some(pool) = state.pools.get(binding)
             && pool.url == url
             && pool.size == size
@@ -421,23 +429,59 @@ async fn opening(
     class: String,
     tx: tokio::sync::oneshot::Sender<Result<Conn, Failure>>,
 ) {
+    // Frees the slot (and the binding's one attempt while failing) however
+    // the task ends, a panic or a cancelled task included; disarmed once
+    // the slot passed to the caller or went back to the pool.
+    let mut slot = SlotGuard {
+        pool: Arc::clone(&pool),
+        class: class.clone(),
+        armed: true,
+    };
     match open(&policy, &pool).await {
         Ok(conn) => {
             pool.connected();
+            slot.armed = false;
             if let Err(Ok(conn)) = tx.send(Ok(conn)) {
                 pool.release(&class, Some(conn));
             }
         }
         Err(OpenError::Busy) => {
-            lock(&pool.state).attempting = false;
-            pool.release(&class, None);
+            drop(slot);
             let _ = tx.send(Err(Failure::Unavailable("node busy".into())));
         }
         Err(OpenError::Failed(why)) => {
             pool.failed_connect(why);
-            pool.release(&class, None);
+            drop(slot);
             let _ = tx.send(Err(Failure::Unavailable(CONNECT_FAILED.into())));
         }
+    }
+}
+
+/// A pool slot a task holds: freed when the task ends without handing it on.
+struct SlotGuard {
+    pool: Arc<Pool>,
+    class: String,
+    armed: bool,
+}
+
+impl Drop for SlotGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            lock(&self.pool.state).attempting = false;
+            self.pool.release(&self.class, None);
+        }
+    }
+}
+
+/// A `closing` slot a task holds: freed when the task ends, however.
+struct ClosingGuard {
+    pool: Arc<Pool>,
+    class: String,
+}
+
+impl Drop for ClosingGuard {
+    fn drop(&mut self) {
+        self.pool.closed(&self.class);
     }
 }
 
@@ -828,7 +872,12 @@ impl Pool {
         wire::discard(conn);
         let pool = Arc::clone(self);
         let until = self.server_timeout;
+        let guard = ClosingGuard {
+            pool: Arc::clone(&pool),
+            class: owned,
+        };
         let done = async move {
+            let _guard = guard;
             // Freed early only once the server answered the cancel; a cancel
             // that could not be sent (no key, refused, TLS) keeps the slot
             // until the statement's own timeout has passed.
@@ -844,13 +893,13 @@ impl Pool {
                 tokio::time::sleep_until(started + until).await;
             }
             drop(socket);
-            pool.closed(&owned);
         };
         match tokio::runtime::Handle::try_current() {
             Ok(handle) => {
                 handle.spawn(done);
             }
-            Err(_) => self.closed(class),
+            // The future is dropped unrun: its guard frees the slot.
+            Err(_) => drop(done),
         }
     }
 

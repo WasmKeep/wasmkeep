@@ -1344,3 +1344,31 @@ async fn a_nul_byte_or_a_zero_timeout_sends_nothing() {
     );
     assert_eq!(s.seen.accepted.load(Ordering::SeqCst), 0);
 }
+
+#[tokio::test]
+async fn no_reserved_socket_means_no_connection_and_a_shared_pool_needs_two() {
+    let s = server(Mode::Answer).await;
+    // The descriptor budget reserved none: nothing is opened.
+    let none = connectors_for(opened(s.addr).with_sockets(0), &plain_url(s.addr), 2);
+    assert_eq!(
+        none.call("c", far(), "main", select(), None)
+            .await
+            .unwrap_err(),
+        Failure::Unavailable("node busy".into())
+    );
+    assert_eq!(s.seen.accepted.load(Ordering::SeqCst), 0);
+    // The node's limit makes a shared pool 1: refused, not taken whole.
+    let c = AppConnectors::new(
+        crate::metrics::app_labels("t", "a"),
+        opened(s.addr).with_max_per_binding(1),
+        BTreeMap::from([("main".to_owned(), plain_url(s.addr))]),
+    );
+    c.set_bindings(BTreeMap::from([(
+        "main".to_owned(),
+        binding(4, &["c", "d"]),
+    )]));
+    assert!(matches!(
+        c.call("c", far(), "main", select(), None).await,
+        Err(Failure::NotAllowed(_))
+    ));
+}
