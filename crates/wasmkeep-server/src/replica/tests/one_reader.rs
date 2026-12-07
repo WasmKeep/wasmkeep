@@ -29,8 +29,8 @@ use wasmkeep_storage::ltx::DbChecksum;
 
 use crate::replica::history::{self, Error};
 use crate::replica::{
-    OwnInFlight, READ_ATTEMPTS, READ_IDLE, READ_PAUSE, ReadTime, ReplicaError, Turn, bounded_get,
-    get_expected, list_with,
+    OwnInFlight, PAUSE_GATE, READ_ATTEMPTS, READ_IDLE, READ_PAUSE, ReadTime, ReplicaError, Turn,
+    bounded_get, get_expected, list_with,
 };
 
 const MIB: usize = 1 << 20;
@@ -1274,15 +1274,26 @@ async fn a_cancelled_restore_gives_back_its_places_and_its_reads_stop() {
     assert!(task.await.unwrap_err().is_cancelled());
     after_cancel("a hung read").await;
 
-    // 3. Reads refused once, pausing (500 ms) before their resend: the
-    // pause holds no place; the resend must not come after the cancel.
+    // 3. Reads refused once, pausing before their resend: the pause holds
+    // no place; the resend must not come after the cancel. The gate holds
+    // the reads in their pause past its 500 ms, so the cancel comes while
+    // they pause, however late this task runs.
     let dir = tempfile::tempdir().unwrap();
     scripted.next_gets([Get::Fail(reset()), Get::Fail(reset())]);
+    PAUSE_GATE.close();
     let task = restore(&dir);
-    until("refused", &|| scripted.gets() == 2).await;
-    until("pausing without a place", &|| free() == all_free).await;
+    until("pausing", &|| PAUSE_GATE.pausing() == 2).await;
+    // Past the pause's own timer, as a late task would be: still pausing.
+    tokio::time::sleep(READ_PAUSE * 2).await;
+    assert_eq!(PAUSE_GATE.pausing(), 2, "the gate holds both reads");
+    assert_eq!(scripted.gets(), 2, "both reads refused, neither resent");
+    assert_eq!(free(), all_free, "pausing without a place");
     task.abort();
     assert!(task.await.unwrap_err().is_cancelled());
+    // The reads' own tasks end soon after (an abort is not immediate).
+    until("pauses ended by the cancel", &|| PAUSE_GATE.pausing() == 0).await;
+    PAUSE_GATE.open();
+    assert_eq!(scripted.gets(), 2, "no resend before the cancel");
     after_cancel("a read's pause").await;
 
     // 4. The discovery of the recorded head: the listing hides the

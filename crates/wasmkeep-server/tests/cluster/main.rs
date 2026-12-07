@@ -239,15 +239,20 @@ struct Serving {
 
 type ServerTask = tokio::task::JoinHandle<Result<(), wasmkeep_server::Error>>;
 
-thread_local! {
-    /// The nodes this test started (on its own thread), for [`settle`]:
-    /// gone once their node is dropped.
-    static STARTED: std::cell::RefCell<Vec<std::sync::Weak<(String, ActorService)>>> =
-        const { std::cell::RefCell::new(Vec::new()) };
-    /// The servers of the nodes this test dropped, by data directory, until
-    /// a node started again there has waited for them.
-    static STOPPING: std::cell::RefCell<Vec<(std::path::PathBuf, ServerTask)>> =
-        const { std::cell::RefCell::new(Vec::new()) };
+/// The nodes this test started, for [`settle`]: gone once their node is
+/// dropped. Shared by every task and thread of the test, as a node moves
+/// between them; nextest runs each test in a process of its own, so this
+/// is the test's alone.
+static STARTED: std::sync::Mutex<Vec<std::sync::Weak<(String, ActorService)>>> =
+    std::sync::Mutex::new(Vec::new());
+/// The servers of the nodes this test dropped, by data directory, until a
+/// node started again there has waited for them; shared like [`STARTED`].
+static STOPPING: std::sync::Mutex<Vec<(std::path::PathBuf, ServerTask)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// A registry above, whatever a test that panicked holding it left.
+fn registry<T>(r: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    r.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 impl Serving {
@@ -261,10 +266,10 @@ impl Serving {
         service: &ActorService,
     ) -> Self {
         let seen = Arc::new((id.to_owned(), service.clone()));
-        STARTED.with_borrow_mut(|started| {
-            started.retain(|n| n.strong_count() > 0);
-            started.push(Arc::downgrade(&seen));
-        });
+        let mut started = registry(&STARTED);
+        started.retain(|n| n.strong_count() > 0);
+        started.push(Arc::downgrade(&seen));
+        drop(started);
         Self {
             stop: Some(stop),
             task,
@@ -289,7 +294,7 @@ impl Drop for Serving {
         drop(self.stop.take());
         if let Some(task) = self.task.take() {
             let data = std::mem::take(&mut self.data);
-            STOPPING.with_borrow_mut(|stopping| stopping.push((data, task)));
+            registry(&STOPPING).push((data, task));
         }
     }
 }
@@ -298,13 +303,14 @@ impl Drop for Serving {
 /// has ended: its connections, and the actors it stopped and released.
 /// Called before a node starts on `data`.
 async fn after_stopped(data: &Path) {
-    let tasks: Vec<ServerTask> = STOPPING.with_borrow_mut(|stopping| {
-        let (here, others) = std::mem::take(stopping)
+    let tasks: Vec<ServerTask> = {
+        let mut stopping = registry(&STOPPING);
+        let (here, others) = std::mem::take(&mut *stopping)
             .into_iter()
             .partition(|(d, _)| d == data);
         *stopping = others;
         here.into_iter().map(|(_, task)| task).collect()
-    });
+    };
     for task in tasks {
         tokio::time::timeout(Duration::from_secs(30), task)
             .await
@@ -312,6 +318,48 @@ async fn after_stopped(data: &Path) {
             .expect("the stopped node's server task")
             .expect("the stopped node's server");
     }
+}
+
+/// How many servers stopped on `data` a node started there would still
+/// wait for ([`after_stopped`]).
+fn stopping_on(data: &Path) -> usize {
+    registry(&STOPPING)
+        .iter()
+        .filter(|(d, _)| d == data)
+        .count()
+}
+
+/// Whether [`settle`] looks at node `id`.
+fn settles(id: &str) -> bool {
+    registry(&STARTED)
+        .iter()
+        .filter_map(std::sync::Weak::upgrade)
+        .any(|n| n.0 == id)
+}
+
+/// A node started and stopped on tasks other than the test's own (on
+/// other threads, here): [`settle`] still looks at it while it lives, and
+/// the node started again on its data directory, on the test's task,
+/// still waits for its server's end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_node_stopped_on_another_task_is_waited_for_where_it_starts_again() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let dir = tempfile::tempdir().unwrap();
+    let idle = Duration::from_secs(30);
+    let data = dir.path().to_owned();
+    let a = {
+        let (data, store) = (data.clone(), Arc::clone(&store));
+        tokio::spawn(async move { node("a", &data, &store, idle).await })
+            .await
+            .unwrap()
+    };
+    assert!(settles("a"), "a node started on another task is settled");
+    tokio::spawn(async move { drop(a) }).await.unwrap();
+    assert!(!settles("a"), "a stopped node is not settled");
+    assert_eq!(stopping_on(&data), 1, "the server stopped on another task");
+    let again = node("a", &data, &store, idle).await;
+    assert_eq!(stopping_on(&data), 0, "the restart waited for it");
+    drop(again);
 }
 
 /// The address `listener` is bound to, if there is one.
@@ -1064,12 +1112,10 @@ async fn settle() {
 
 /// Whether every live node this test started sees every other one.
 fn all_seen() -> bool {
-    let nodes: Vec<_> = STARTED.with_borrow(|started| {
-        started
-            .iter()
-            .filter_map(std::sync::Weak::upgrade)
-            .collect()
-    });
+    let nodes: Vec<_> = registry(&STARTED)
+        .iter()
+        .filter_map(std::sync::Weak::upgrade)
+        .collect();
     nodes.iter().all(|seer| {
         nodes
             .iter()
