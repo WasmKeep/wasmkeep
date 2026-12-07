@@ -33,6 +33,11 @@
 #   writes). The returning old node stops on the floor after the
 #   finalize, and on manifest 9 once it is current (it reads the current
 #   manifest before the floor), as the older release does;
+# - no record written twice before the finalize (ADR 0046, from a new side
+#   of 0.13): a holder writes its own ownership record a second time, or
+#   takes its level back on its witness, only once the app's floor is at
+#   0.13. Beside a node of the old release, and with every node new before
+#   the finalize, each node's counters of both are at zero;
 # - released node leases removed (ADR 0020, amendment of 2026-11-27,
 #   from a new side of 0.10): beside a node of the old release, the
 #   lowest-id new node removes a lease released two days before, and
@@ -256,6 +261,9 @@ if [ $gated = 1 ]; then
   # Writes held by a peer (ADR 0046, manifest 9): from 0.12.
   if minor_ge "$new_minor" 0.12 && ! minor_ge "$old_minor" 0.12; then gate_peer_held=1; fi
 fi
+# A holder's second write of its record (ADR 0046): from a floor of 0.13.
+gate_rewrite=0
+if [ $gated = 1 ] && minor_ge "$new_minor" 0.13 && ! minor_ge "$old_minor" 0.13; then gate_rewrite=1; fi
 # This checkout's nodes read no per-actor marker, whatever version they
 # report (ADR 0045, section 6, as built in 0.11): they refuse an app whose
 # markers are not cleaned, so `cluster markers clean` runs before the first
@@ -1203,6 +1211,20 @@ strict_only() { # strict_only WHEN
   if [ "$n" -gt 0 ] && [ -z "$bad" ]; then pass "only strict writes $1: none of the $n ownership records of class t listed (a listing's first page) names a witness"
   else fail "ownership records of class t $1: $n read, version 3 (a witness) in:${bad:- none}"; fi
 }
+# No record rewritten by its holder so far (ADR 0046): below a floor of
+# 0.13 a new node holds its tenures as the old release does. Its counters
+# of second writes (every why and outcome) and of resumed levels are at
+# zero; a node of the old release serves neither, which reads as zero.
+no_second_write() { # no_second_write WHEN
+  local n rewrites resumes bad=""
+  for n in "${NODES[@]}"; do
+    rewrites=$(metric "$n" wasmkeep_witness_rewrites_total)
+    resumes=$(metric "$n" wasmkeep_witness_resumes_total)
+    [ "$rewrites" = 0 ] && [ "$resumes" = 0 ] || bad="$bad $n:$rewrites/$resumes"
+  done
+  if [ -z "$bad" ]; then pass "no record rewritten by its holder $1: every node's counters of second writes and of resumed levels are at zero"
+  else fail "a holder wrote its record again, or resumed its level, $1 (node:rewrites/resumes):$bad"; fi
+}
 # feed/NAME then fan/NAME, each woken by a request through node R: where
 # each ran, in FEED_ON and FAN_ON.
 pair_wake() { # pair_wake NAME R
@@ -1715,6 +1737,7 @@ if [ $gated = 1 ]; then
     else fail "the peer-held deploy's refusal beside c ($old_label) does not name it and \`witness\`: $OUT"; fi
     strict_only "beside a live $old_short node"
   fi
+  if [ $gate_rewrite = 1 ]; then no_second_write "beside a live $old_short node"; fi
   # What the refusal sends the operator to: refused too, naming the node.
   run_cli finalize-mixed new cluster upgrade finalize --bucket "$BUCKET" --app "$APP" --yes
   if [ "$RC" != 0 ] && [[ $OUT == *"c ($old_label"* ]]; then
@@ -1841,6 +1864,7 @@ if [ $gated = 1 ]; then
     else fail "with every node new the peer-held deploy's refusal does not name the floor $old_minor and finalize: $OUT"; fi
     strict_only "before the finalize"
   fi
+  if [ $gate_rewrite = 1 ]; then no_second_write "before the finalize"; fi
   # Without the keys a fan wakes beside its feed: the control of what the
   # keys change.
   beside=""
