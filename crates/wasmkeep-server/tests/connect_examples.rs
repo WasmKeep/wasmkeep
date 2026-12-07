@@ -487,37 +487,32 @@ async fn an_unknown_outcome_stays_unknown_when_the_retry_cannot_connect() {
     }
 }
 
-/// A proxy to the database that makes two placements of one order overlap
-/// inside PostgreSQL. While armed, it forwards each order's insert at once
-/// and holds every `COMMIT` until two inserts have been forwarded and
-/// 300 ms have passed since the second: the second transaction's insert
-/// then waits on the first's uncommitted row, and goes on (to `DO
-/// NOTHING`) only once the first commits.
-struct Overlap {
+/// A proxy to the database that holds every `COMMIT` while armed, until
+/// the test releases it: the first placement's transaction stays open
+/// holding its row, so the second placement's insert waits on it inside
+/// PostgreSQL, which the test observes before it releases.
+struct HoldCommits {
     addr: SocketAddr,
     armed: Arc<AtomicBool>,
-    /// Inserts forwarded since armed, and when the second one was.
-    inserts: Arc<std::sync::Mutex<(usize, Option<std::time::Instant>)>>,
+    release: Arc<AtomicBool>,
 }
-
-const INSERT_MARK: &[u8] = b"INSERT INTO wk_example_orders";
 
 fn contains(hay: &[u8], needle: &[u8]) -> bool {
     hay.windows(needle.len())
         .any(|w| w.eq_ignore_ascii_case(needle))
 }
 
-async fn overlap(db: SocketAddr) -> Overlap {
+async fn hold_commits(db: SocketAddr) -> HoldCommits {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let armed = Arc::new(AtomicBool::new(false));
-    let inserts = Arc::new(std::sync::Mutex::new((0, None)));
-    let (armed2, inserts2) = (armed.clone(), inserts.clone());
+    let release = Arc::new(AtomicBool::new(false));
+    let (armed2, release2) = (armed.clone(), release.clone());
     tokio::spawn(async move {
         loop {
             let (client, _) = listener.accept().await.unwrap();
             let server = TcpStream::connect(db).await.unwrap();
-            let (armed, inserts) = (armed2.clone(), inserts2.clone());
+            let (armed, release) = (armed2.clone(), release2.clone());
             tokio::spawn(async move {
                 let (mut cr, mut cw) = client.into_split();
                 let (mut sr, mut sw) = server.into_split();
@@ -536,24 +531,11 @@ async fn overlap(db: SocketAddr) -> Overlap {
                         Ok(n) => n,
                     };
                     let chunk = &buf[..n];
-                    if armed.load(Ordering::SeqCst) {
-                        if contains(chunk, INSERT_MARK) {
-                            let mut i = inserts.lock().unwrap();
-                            i.0 += 1;
-                            if i.0 == 2 {
-                                i.1 = Some(std::time::Instant::now());
-                            }
-                        } else if contains(chunk, b"COMMIT") {
-                            let give_up = std::time::Instant::now() + Duration::from_secs(5);
-                            loop {
-                                let ready = inserts.lock().unwrap().1.is_some_and(|second| {
-                                    second.elapsed() >= Duration::from_millis(300)
-                                });
-                                if ready || std::time::Instant::now() >= give_up {
-                                    break;
-                                }
-                                tokio::time::sleep(Duration::from_millis(10)).await;
-                            }
+                    if armed.load(Ordering::SeqCst) && contains(chunk, b"COMMIT") {
+                        let give_up = std::time::Instant::now() + Duration::from_secs(10);
+                        while !release.load(Ordering::SeqCst) && std::time::Instant::now() < give_up
+                        {
+                            tokio::time::sleep(Duration::from_millis(5)).await;
                         }
                     }
                     if sw.write_all(chunk).await.is_err() {
@@ -563,16 +545,65 @@ async fn overlap(db: SocketAddr) -> Overlap {
             });
         }
     });
-    Overlap {
+    HoldCommits {
         addr,
         armed,
-        inserts,
+        release,
     }
+}
+
+/// A node serving the connector's test actor (`tests/guests/pg-actor`,
+/// class `pg`) on a binding straight to the database: the test's own view
+/// of `pg_stat_activity`.
+async fn observer(data: &std::path::Path, url: &str, db: SocketAddr) -> SocketAddr {
+    let wasm = guests::build_guest("tests/guests/pg-actor", "pg_actor");
+    let runtime = Runtime::new(&RuntimeConfig::default()).unwrap();
+    let component = guests::compile(&runtime, &wasm);
+    let mut config = ActorConfig::new(data);
+    config.app = "observer".into();
+    config.connect =
+        ConnectPolicy::allowing(vec![format!("{}:{}", db.ip(), db.port()).parse().unwrap()]);
+    config.connection_urls = BTreeMap::from([("main".to_owned(), url.to_owned())]);
+    config.connections = BTreeMap::from([(
+        "main".to_owned(),
+        Connection {
+            kind: "postgres".into(),
+            pool: 1,
+            max_rows: 100,
+            max_bytes: 65_536,
+            classes: BTreeSet::from(["pg".to_owned()]),
+        },
+    )]);
+    let service = ActorService::new(runtime, config, vec![("pg".into(), component, wasm)]).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    std::mem::forget(stop);
+    tokio::spawn(wasmkeep_server::serve(listener, service, async {
+        let _ = stopped.await;
+    }));
+    addr
+}
+
+/// Runs `sql` (one row, one value) on the observer; its `Debug` form.
+async fn observe(node: SocketAddr, sql: &str) -> String {
+    let mut stream = TcpStream::connect(node).await.unwrap();
+    let req = format!(
+        "POST /actor/pg/q/query HTTP/1.1\r\nHost: t\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{sql}",
+        sql.len()
+    );
+    stream.write_all(req.as_bytes()).await.unwrap();
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).await.unwrap();
+    let raw = String::from_utf8_lossy(&raw).into_owned();
+    raw.split_once("\r\n\r\n").map_or("", |(_, b)| b).to_owned()
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn copies_on_two_nodes_race_and_the_order_lands_once() {
     let (url, db) = database_or_skip!();
+    let watch = tempfile::tempdir().unwrap();
+    let observer = observer(watch.path(), &url, db).await;
     for lang in ["rust", "quickjs", "starlingmonkey"] {
         let Some(wasm) = component(lang) else {
             continue;
@@ -580,12 +611,12 @@ async fn copies_on_two_nodes_race_and_the_order_lands_once() {
         // Two nodes each running the same customer's actor: what an event
         // still running on a node that lost its hold looks like beside its
         // rerun on the next owner (there is no fencing).
-        let proxy = overlap(db).await;
-        let url = through(&url, proxy.addr);
+        let proxy = hold_commits(db).await;
+        let via = through(&url, proxy.addr);
         let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let nodes = [
-            start(a.path(), &wasm, &url, proxy.addr, 4).await,
-            start(b.path(), &wasm, &url, proxy.addr, 4).await,
+            start(a.path(), &wasm, &via, proxy.addr, 4).await,
+            start(b.path(), &wasm, &via, proxy.addr, 4).await,
         ];
         let run = unique(&format!("race-{lang}-"));
         let customer = format!("c-{run}");
@@ -595,7 +626,7 @@ async fn copies_on_two_nodes_race_and_the_order_lands_once() {
         );
         for round in 0..3 {
             let key = format!("{run}-{round}");
-            *proxy.inserts.lock().unwrap() = (0, None);
+            proxy.release.store(false, Ordering::SeqCst);
             proxy.armed.store(true, Ordering::SeqCst);
             let copies: Vec<_> = nodes
                 .iter()
@@ -606,16 +637,34 @@ async fn copies_on_two_nodes_race_and_the_order_lands_once() {
                     })
                 })
                 .collect();
+            // One placement's insert waits, inside PostgreSQL, on the other's
+            // uncommitted row: the copies overlap in the database.
+            let mut blocked = false;
+            let mut seen = String::new();
+            for _ in 0..200 {
+                let waiting = observe(
+                    observer,
+                    "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' \
+                     AND query LIKE '%INSERT INTO wk_example_orders%' AND pid <> pg_backend_pid()",
+                )
+                .await;
+                seen = waiting.clone();
+                // The body may come chunked: look for the value.
+                if waiting.contains("Int64(1)") {
+                    blocked = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            proxy.release.store(true, Ordering::SeqCst);
             let mut answers = Vec::new();
             for c in copies {
                 answers.push(c.await.unwrap());
             }
             proxy.armed.store(false, Ordering::SeqCst);
-            // Both inserts reached the database before either committed.
-            let inserts = *proxy.inserts.lock().unwrap();
             assert!(
-                inserts.0 == 2 && inserts.1.is_some(),
-                "{lang} round {round}: {inserts:?}"
+                blocked,
+                "{lang} round {round}: no placement waited on the other's row (last: {seen})"
             );
             answers.sort_unstable();
             assert_eq!(
