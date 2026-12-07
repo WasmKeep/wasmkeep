@@ -28,6 +28,7 @@ async fn supervised(
     })
     .unwrap();
     let supervisor = Supervisor::new();
+    after_stopped(data).await;
     let mut config = ActorConfig::new(data);
     config.mailbox.idle_timeout = Duration::from_secs(30);
     let mut cluster = ClusterConfig::new(id, advertised(addr), Arc::clone(store));
@@ -94,12 +95,13 @@ async fn supervised(
             )
             .await
     });
+    let serving = Serving::new(stop, None, id, data, &service);
     let _ = service.node_id_checked().await;
     (
         Node {
             addr,
             service,
-            _stop: stop,
+            _stop: serving,
             cluster: cluster_addr,
         },
         served,

@@ -254,6 +254,7 @@ mod concurrent {
             .unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+        after_stopped(data).await;
         let mut config = ActorConfig::new(data);
         config.app = "shop".into();
         config.assets = version.assets;
@@ -279,15 +280,16 @@ mod concurrent {
         .unwrap();
         let follower = tokio::spawn(app_ref.follow(service.clone(), Duration::from_millis(20)));
         let (stop, stopped) = oneshot::channel();
-        spawn_serve(listener, port, service.clone(), async {
+        let served = spawn_serve(listener, port, service.clone(), async {
             let _ = stopped.await;
         });
+        let serving = Serving::new(stop, Some(served), id, data, &service);
         service.node_id_checked().await.unwrap();
         (
             Node {
                 addr,
                 service,
-                _stop: stop,
+                _stop: serving,
                 cluster: cluster_addr,
             },
             follower,

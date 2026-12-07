@@ -29,6 +29,7 @@ async fn channel_node(id: &str, data: &Path, store: &Arc<dyn ObjectStore>) -> No
     })
     .unwrap();
     let component = guests::compile(&runtime, test_actor_wasm());
+    after_stopped(data).await;
     let mut config = ActorConfig::new(data);
     config.mailbox.idle_timeout = Duration::from_secs(30);
     config.channels = wasmkeep_server::ChannelLimits {
@@ -66,14 +67,15 @@ async fn channel_node(id: &str, data: &Path, store: &Arc<dyn ObjectStore>) -> No
         actors: Some(service.clone()),
     };
     let (stop, stopped) = oneshot::channel::<()>();
-    spawn_serve(listener, cluster_port, app, async {
+    let served = spawn_serve(listener, cluster_port, app, async {
         let _ = stopped.await;
     });
+    let serving = Serving::new(stop, Some(served), id, data, &service);
     let _ = service.node_id_checked().await;
     Node {
         addr,
         service,
-        _stop: stop,
+        _stop: serving,
         cluster: cluster_addr,
     }
 }

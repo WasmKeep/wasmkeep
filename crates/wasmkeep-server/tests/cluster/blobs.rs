@@ -61,6 +61,7 @@ async fn class_node_with(
     })
     .unwrap();
     let component = guests::compile(&runtime, wasm);
+    after_stopped(data).await;
     let mut config = ActorConfig::new(data);
     // Node links name this node: from configuration, never a request.
     config.blob_links.base = Some(format!("http://{addr}"));
@@ -92,7 +93,7 @@ async fn class_node_with(
     let stopped = async {
         let _ = stopped.await;
     };
-    match cluster_port {
+    let served = match cluster_port {
         Some(cluster) => tokio::spawn(wasmkeep_server::serve_with_cluster_listener(
             listener,
             cluster,
@@ -102,11 +103,15 @@ async fn class_node_with(
         )),
         None => tokio::spawn(wasmkeep_server::serve(listener, app, stopped)),
     };
+    let serving = match cluster {
+        Some((id, _)) => Serving::new(stop, Some(served), id, data, &service),
+        None => Serving::alone(stop, served, data),
+    };
     let _ = service.node_id_checked().await;
     Node {
         addr,
         service,
-        _stop: stop,
+        _stop: serving,
         cluster: cluster_addr,
     }
 }

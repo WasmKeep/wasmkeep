@@ -38,6 +38,23 @@ In development; nothing is released from this section yet.
   the hand-off test holds its step at a gate until the wait for it is
   dropped, and the budget's order test polls the first reservation until
   it waits.
+- The cluster tests keep each node's server task: a node started again
+  on a data directory first waits for the server of the node stopped
+  there to end (its connections, the actors it stops and releases).
+  Dropping the node only signalled the stop, so the two could run side
+  by side on one directory. The language contract's restart waits the
+  same way.
+- One exchange with a node in the cluster tests is bounded (60 s), and
+  `eventually` bounds a check that never ends, not only the loop around
+  it.
+- `settle` in the cluster tests waits until each node it started sees
+  the others in its view (at least the 400 ms it slept before, at most
+  3 s), instead of a fixed sleep.
+- The test bucket's count of segment reads in flight is kept by a guard:
+  a read cancelled half-way stayed counted and inflated the peak.
+- The read-ahead test proves that a restore's reads overlap (the first
+  four segment reads each wait until all four are in flight) instead of
+  judging a seven-second wall time that also counted the takeover.
 
 ## 0.12.0 (unreleased)
 

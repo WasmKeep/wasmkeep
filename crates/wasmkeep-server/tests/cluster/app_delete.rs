@@ -82,6 +82,7 @@ pub(super) async fn app_node_following_as(
         .into_iter()
         .map(|(name, bytes)| (name, runtime.compile(&bytes).unwrap(), bytes))
         .collect();
+    after_stopped(data).await;
     let mut config = ActorConfig::new(data);
     config.access = version.access;
     config.mailbox.idle_timeout = Duration::from_secs(30);
@@ -100,15 +101,16 @@ pub(super) async fn app_node_following_as(
     service.set_deploy_seq(current.seq);
     let follow = tokio::spawn(app.follow(service.clone(), Duration::from_millis(200)));
     let (stop, stopped) = oneshot::channel::<()>();
-    spawn_serve(listener, cluster_port, service.clone(), async {
+    let served = spawn_serve(listener, cluster_port, service.clone(), async {
         let _ = stopped.await;
     });
+    let serving = Serving::new(stop, Some(served), id, data, &service);
     let _ = service.node_id_checked().await;
     Ok((
         Node {
             addr,
             service,
-            _stop: stop,
+            _stop: serving,
             cluster: cluster_addr,
         },
         follow,
