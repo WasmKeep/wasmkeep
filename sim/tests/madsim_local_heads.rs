@@ -886,6 +886,7 @@ async fn format_lifecycle(seed: u64, erase_format: bool, allow_v1: bool) -> bool
         can_apart: false,
         can_genfloor: false,
         can_witness: false,
+        can_connect: false,
         witness_store: None,
         can_trace: false,
         process: None,

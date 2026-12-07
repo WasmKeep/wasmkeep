@@ -484,6 +484,7 @@ async fn a_live_node_without_multi_app_makes_several_apps_not_ready() {
         can_apart: false,
         can_genfloor: false,
         can_witness: false,
+        can_connect: false,
         witness_store: None,
         can_trace: false,
         process: None,
