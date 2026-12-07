@@ -64,15 +64,26 @@ function children(pid: number): number[] | undefined {
   }
 }
 
-/** `pid`'s jco child (not esbuild's service process), if it has one. */
-function jcoOf(pid: number): number | undefined {
-  return (children(pid) ?? []).find((c) => {
+/** `pid`'s descendants, but esbuild's service process (which ends with the build). */
+function descendants(pid: number): number[] {
+  return (children(pid) ?? []).flatMap((c) => {
+    let cmdline = "";
     try {
-      return readFileSync(`/proc/${c}/cmdline`, "utf8").includes("jco.js");
+      cmdline = readFileSync(`/proc/${c}/cmdline`, "utf8");
     } catch {
-      return false;
+      return [];
     }
+    return cmdline.includes("esbuild") ? [] : [c, ...descendants(c)];
   });
+}
+
+/** Whether `pid` runs (a zombie, already ended, does not). */
+function running(pid: number): boolean {
+  try {
+    return !/^State:\s+Z/m.test(readFileSync(`/proc/${pid}/status`, "utf8"));
+  } catch {
+    return false;
+  }
 }
 
 async function until(what: string, ms: number, check: () => boolean): Promise<void> {
@@ -83,49 +94,62 @@ async function until(what: string, ms: number, check: () => boolean): Promise<vo
   }
 }
 
-test("a build signalled while componentizing stops jco, then removes its bundle", async () => {
-  const root = mkdtempSync(join(tmpdir(), "wasmkeep-build-temp-"));
-  try {
-    const outDir = join(root, "out");
-    const temp = join(root, "tmp");
-    mkdirSync(outDir);
-    mkdirSync(temp);
-    const parent = spawn(
-      process.execPath,
-      [join(sdk, "bin", "wasmkeep-ts.mjs"), "build", join(fixtures, "stalls-actor.js"), "-o", join(outDir, "out.wasm")],
-      { stdio: ["ignore", "ignore", "ignore"], env: { ...process.env, TMPDIR: temp } },
-    );
-    const exited = new Promise<{ code: number | null; signal: string | null }>((done) =>
-      parent.on("exit", (code, signal) => done({ code, signal })),
-    );
+// jco runs the actor's module code to pre-initialize the engine: in
+// process with QuickJS, in a Wizer process it starts with StarlingMonkey.
+for (const engine of ["quickjs", "starlingmonkey"]) {
+  test(`a build signalled while componentizing (${engine}) stops jco and what it started, then removes its bundle`, async () => {
+    const root = mkdtempSync(join(tmpdir(), "wasmkeep-build-temp-"));
+    let tree: number[] = [];
     try {
-      const pid = parent.pid!;
-      // The bundle is written, and (where /proc says) jco is running; then
-      // give it time to load and reach the actor's never-ending module code.
-      await until("the bundle", 60_000, () =>
-        readdirSync(temp).some((d) => existsSync(join(temp, d, ".wasmkeep-actor.js"))),
+      const outDir = join(root, "out");
+      const temp = join(root, "tmp");
+      mkdirSync(outDir);
+      mkdirSync(temp);
+      const parent = spawn(
+        process.execPath,
+        [
+          join(sdk, "bin", "wasmkeep-ts.mjs"),
+          "build",
+          join(fixtures, "stalls-actor.js"),
+          "--engine",
+          engine,
+          "-o",
+          join(outDir, "out.wasm"),
+        ],
+        { stdio: ["ignore", "ignore", "ignore"], env: { ...process.env, TMPDIR: temp } },
       );
-      let jco: number | undefined;
-      if (children(pid) !== undefined) {
-        await until("jco", 60_000, () => jcoOf(pid) !== undefined);
-        jco = jcoOf(pid);
+      const exited = new Promise<{ code: number | null; signal: string | null }>((done) =>
+        parent.on("exit", (code, signal) => done({ code, signal })),
+      );
+      try {
+        const pid = parent.pid!;
+        // The bundle is written, and (where /proc says) jco is running, with
+        // Wizer under it for StarlingMonkey; then give the engine time to
+        // reach the actor's never-ending module code.
+        await until("the bundle", 60_000, () =>
+          readdirSync(temp).some((d) => existsSync(join(temp, d, "src", ".wasmkeep-actor.js"))),
+        );
+        if (children(pid) !== undefined) {
+          await until("jco", 60_000, () => descendants(pid).length >= (engine === "quickjs" ? 1 : 2));
+        }
+        await new Promise((r) => setTimeout(r, 2000));
+        tree = descendants(pid);
+        parent.kill("SIGTERM");
+        const result = await Promise.race([
+          exited,
+          new Promise<"timeout">((r) => setTimeout(() => r("timeout"), 15_000)),
+        ]);
+        assert(result !== "timeout", "the build did not exit after SIGTERM");
+        assert.deepEqual(result, { code: 143, signal: null });
+        assert.deepEqual(readdirSync(temp), []);
+        assert.deepEqual(readdirSync(outDir), []);
+        assert.deepEqual(tree.filter(running), [], "jco, or what it started, still runs");
+      } finally {
+        parent.kill("SIGKILL");
       }
-      await new Promise((r) => setTimeout(r, 2000));
-      parent.kill("SIGTERM");
-      const result = await Promise.race([
-        exited,
-        new Promise<"timeout">((r) => setTimeout(() => r("timeout"), 15_000)),
-      ]);
-      assert(result !== "timeout", "the build did not exit after SIGTERM");
-      assert.deepEqual(result, { code: 143, signal: null });
-      assert.deepEqual(readdirSync(temp), []);
-      assert.deepEqual(readdirSync(outDir), []);
-      if (jco !== undefined) assert.equal(existsSync(`/proc/${jco}`), false, "jco still runs");
     } finally {
-      parent.kill("SIGKILL");
-      for (const c of children(parent.pid!) ?? []) process.kill(c, "SIGKILL");
+      for (const p of tree.filter(running)) process.kill(p, "SIGKILL");
+      rmSync(root, { recursive: true, force: true });
     }
-  } finally {
-    rmSync(root, { recursive: true, force: true });
-  }
-});
+  });
+}

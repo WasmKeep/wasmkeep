@@ -18,7 +18,7 @@ import { build } from "esbuild";
 import { spawn } from "node:child_process";
 import { createRequire } from "node:module";
 import { rmSync } from "node:fs";
-import { mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { constants, tmpdir } from "node:os";
 import { dirname, resolve, join, basename } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -116,27 +116,49 @@ const witWorld = usesFiles ? world : `${world}-without-files`;
 const work = await mkdtemp(join(tmpdir(), "wasmkeep-ts-"));
 process.on("exit", () => rmSync(work, { recursive: true, force: true }));
 // An interrupted build exits as the signal would, through the cleanup. While
-// jco runs, the signal goes to it first, and the build exits once jco has:
-// jco never reads the bundle after it is removed, nor writes the output
-// after the build is gone. A second signal, or jco still running after a
-// grace period, kills it outright.
+// jco runs, the signal goes to it first, and to the processes it starts
+// (StarlingMonkey's Wizer): jco runs in a process group of its own, and the
+// signal goes to the group. The build exits once jco has, after killing what
+// is left of the group, so nothing reads the bundle after it is removed or
+// writes the output after the build is gone. A second signal, or jco still
+// running after a grace period, kills the group outright.
+const ownGroup = process.platform !== "win32";
 let jcoChild;
 let interrupted;
 const killGraceMs = 5000;
+function signalJco(sig) {
+  try {
+    if (ownGroup) process.kill(-jcoChild.pid, sig);
+    else jcoChild.kill(sig);
+  } catch {
+    // Already gone.
+  }
+}
 for (const sig of ["SIGINT", "SIGTERM", "SIGHUP"]) {
   process.on(sig, () => {
     const code = 128 + constants.signals[sig];
-    if (jcoChild === undefined || jcoChild.exitCode !== null || jcoChild.signalCode !== null) process.exit(code);
+    if (jcoChild?.pid === undefined || interrupted === "done") process.exit(code);
+    // jco has ended (the build is past it): anything it left goes too.
+    if (jcoChild.exitCode !== null || jcoChild.signalCode !== null) {
+      signalJco("SIGKILL");
+      process.exit(code);
+    }
     if (interrupted !== undefined) {
-      jcoChild.kill("SIGKILL");
+      signalJco("SIGKILL");
       return;
     }
     interrupted = code;
-    jcoChild.kill(sig);
-    setTimeout(() => jcoChild.kill("SIGKILL"), killGraceMs).unref();
+    signalJco(sig);
+    setTimeout(() => signalJco("SIGKILL"), killGraceMs).unref();
   });
 }
-const sourcePath = join(work, ".wasmkeep-actor.js");
+// The bundle, and jco's own temporary files (ComponentizeJS keeps some), in
+// sibling directories: ComponentizeJS fails to load a bundle from a parent of
+// its own directory.
+const jcoTemp = join(work, "tmp");
+await mkdir(jcoTemp);
+await mkdir(join(work, "src"));
+const sourcePath = join(work, "src", ".wasmkeep-actor.js");
 await writeFile(sourcePath, source);
 // The CLI script next to the package's main module (dist/api.js).
 const jco = join(dirname(require.resolve("@bytecodealliance/jco")), "jco.js");
@@ -153,14 +175,38 @@ const jcoArgs = [
   out,
 ];
 const result = await new Promise((done) => {
-  // Asynchronous, so the signal handlers above run while jco does.
-  jcoChild = spawn(process.execPath, jcoArgs, { stdio: ["ignore", "ignore", "pipe"] });
+  // Asynchronous, so the signal handlers above run while jco does. Its
+  // temporary files go in the build's directory, so they are removed with
+  // it, even if jco is killed.
+  jcoChild = spawn(process.execPath, jcoArgs, {
+    stdio: ["ignore", "ignore", "pipe"],
+    detached: ownGroup,
+    env: { ...process.env, TMPDIR: jcoTemp, TEMP: jcoTemp, TMP: jcoTemp },
+  });
   const stderr = [];
   jcoChild.stderr.on("data", (chunk) => stderr.push(chunk));
   jcoChild.on("error", (error) => done({ ok: false, stderr: `${error.message}\n` }));
   jcoChild.on("close", (code) => done({ ok: code === 0, stderr: Buffer.concat(stderr).toString() }));
 });
-if (interrupted !== undefined) process.exit(interrupted);
+if (interrupted !== undefined) {
+  const code = interrupted;
+  interrupted = "done";
+  // What jco started and left running, then until the group is gone.
+  if (ownGroup) {
+    signalJco("SIGKILL");
+    const deadline = Date.now() + killGraceMs;
+    for (;;) {
+      try {
+        process.kill(-jcoChild.pid, 0);
+      } catch {
+        break;
+      }
+      if (Date.now() > deadline) break;
+      await new Promise((r) => setTimeout(r, 20));
+    }
+  }
+  process.exit(code);
+}
 if (!result.ok) {
   // jco's own error (pre-initialization ran the actor's module code), then
   // which engine has the global it names, if that is why.
