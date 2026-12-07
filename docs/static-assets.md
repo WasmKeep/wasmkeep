@@ -35,7 +35,10 @@ wasmkeep deploy --no-project --app acme/site --bucket s3://my-bucket \
 ```
 
 `--assets DIR` replaces assets; `--no-assets` removes them; neither keeps
-the current index. `--assets-not-found`, `--assets-front-first` and
+the current index. Without a project file the deploy cannot know a
+`[dev] connections` file of URLs ([project file](project-file.md)),
+so it cannot refuse one: keep URL files, and any other secret, outside
+every assets directory. `--assets-not-found`, `--assets-front-first` and
 `--assets-immutable` require `--assets`. Prefixes end in `/` and match
 whole segments. These version-setting flags conflict with a project file
 and with `--rollback`. `--assets-verify` reads uploaded objects back to

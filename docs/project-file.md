@@ -233,6 +233,7 @@ for matching, headers, limits, the type table, repair and collection.
 | `port` | `8080` | on `127.0.0.1`; `--listen` overrides it |
 | `data-dir` | `.wasmkeep/dev` beside the file | actor databases; `--data-dir` overrides it |
 | `env` | `.env.local` (read if it exists) | local values, `NAME=value` lines, for the front and every class |
+| `connections` | none | the [connections'](adr/0032-external-databases-and-brokers.md) URLs for `wasmkeep dev`, `NAME=URL` lines; `wasmkeep dev` opens the loopback to them |
 
 There is no key for a value, a secret or a bucket. Configuration goes in
 the files `config` names; secrets go in the bucket with `wasmkeep secrets
@@ -240,6 +241,22 @@ set` ([Secrets in the bucket](cluster-deploying.md#secrets-in-the-bucket)); loca
 values go in `.env.local`, which belongs in `.gitignore` (a `config` that
 names the `[dev] env` file, by any path or link, is refused). The bucket is
 `deploy --bucket`, so one file deploys to staging and production alike.
+
+The `[dev] connections` file holds passwords and is never deployed: keep
+it out of version control, as `.env.local`. A deploy is refused when it is
+a `config` file (by any path or link), or inside the `[assets]` directory;
+the asset scan also refuses any file that is the same file under another
+name (a hard link), at any depth. Two limits of these checks, both about a
+developer's own file on their own machine:
+
+- The file is identified when a deploy or a `wasmkeep dev` scan starts.
+  Do not replace it (a new file under the same name) while a deploy runs
+  or while `wasmkeep dev` serves: a replacement is a new file the running
+  scan does not know.
+- `wasmkeep dev` serves assets by name, reading each file when it is
+  asked for. A file of the assets directory replaced by a link to the URL
+  file after a scan is served as it is until the next scan (on the next
+  change it sees), on the local listener.
 
 ## `wasmkeep deploy`
 
