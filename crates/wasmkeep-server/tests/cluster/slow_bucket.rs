@@ -214,9 +214,14 @@ async fn a_slow_listing_holds_up_no_read_and_a_dead_peer_still_expires() {
         failed.len()
     );
 
+    // c dies as in the first test: cut off from the bucket, then gone, its
+    // shutdown running alongside. a's trust in c ends by a's clock, one
+    // horizon (400 ms) after c's last write, which came before the cut:
+    // waiting for c's port to refuse connections first would time c's
+    // shutdown instead.
     down_c.store(true, Ordering::SeqCst);
     let died = std::time::Instant::now();
-    stop_listening(c).await;
+    let stopping = tokio::spawn(stop_listening(c));
     while a.service.reaches_node("c") {
         assert!(
             died.elapsed() < Duration::from_secs(5),
@@ -229,6 +234,8 @@ async fn a_slow_listing_holds_up_no_read_and_a_dead_peer_still_expires() {
         lapsed < Duration::from_millis(900),
         "a trusted c for {lapsed:?} after it died"
     );
+    stopping.await.unwrap();
+    eprintln!("a stopped trusting c {lapsed:?} after it died");
 }
 
 /// A node that joins while a's listings take 3 s: its hello (a signed
