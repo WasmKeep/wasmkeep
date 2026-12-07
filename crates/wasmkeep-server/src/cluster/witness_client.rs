@@ -231,7 +231,103 @@ impl Cluster {
 #[derive(Debug)]
 struct NodeWitness(Weak<Cluster>);
 
+impl Cluster {
+    /// What this node's view says of the store `witness` names (ADR 0046,
+    /// the holder's second write): there under that id, there under
+    /// another (an empty or replaced data directory), leaving (its node
+    /// drains or withholds `witness`), or away (its node is not in the
+    /// view: it stopped, and may be restarting). A node that is only
+    /// suspected, or slow, is still there.
+    pub(crate) fn witness_standing(&self, witness: Named) -> crate::replica::Standing {
+        use crate::replica::Standing;
+        let node = witness.node.as_str();
+        let asked_to_drain = self
+            .control
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .draining
+            .contains(node);
+        let peers = self.peers.read().unwrap_or_else(|p| p.into_inner());
+        let Some(peer) = peers.get(node) else {
+            return Standing::Away;
+        };
+        match peer.witness_store {
+            Some(store) if store.0 != witness.store.0 => Standing::OtherStore,
+            Some(_)
+                if peer.can_witness
+                    && !asked_to_drain
+                    && peer.drain == Some(super::DrainState::Serving) =>
+            {
+                Standing::Here
+            }
+            _ => Standing::Leaving,
+        }
+    }
+}
+
 impl crate::replica::WitnessCalls for NodeWitness {
+    fn tends(&self) -> bool {
+        self.0.upgrade().is_some_and(|cluster| cluster.tends())
+    }
+
+    fn may_resume(&self) -> BoxFuture<'static, bool> {
+        let cluster = self.0.clone();
+        Box::pin(async move {
+            match cluster.upgrade() {
+                Some(cluster) => cluster.may_resume().await,
+                None => false,
+            }
+        })
+    }
+
+    fn standing(&self, witness: Named) -> crate::replica::Standing {
+        match self.0.upgrade() {
+            Some(cluster) => cluster.witness_standing(witness),
+            None => crate::replica::Standing::Here,
+        }
+    }
+
+    fn open(
+        &self,
+        witness: Named,
+        actor: String,
+        generation: u64,
+        at: Position,
+    ) -> BoxFuture<'static, Result<(), crate::replica::Unopened>> {
+        use crate::replica::Unopened;
+        let cluster = self.0.clone();
+        Box::pin(async move {
+            let cluster = cluster.upgrade().ok_or(Unopened::Silent)?;
+            cluster
+                .witness_landed(
+                    witness.node.as_str(),
+                    StoreId(witness.store.0),
+                    &actor,
+                    generation,
+                    at,
+                    wasmkeep_cluster::witness::ANSWER_WAIT,
+                )
+                .await
+                .map_err(|why| match why {
+                    Silence::OtherStore => Unopened::OtherStore,
+                    Silence::NoAnswer(_) | Silence::Failed(_) => Unopened::Silent,
+                })
+        })
+    }
+
+    fn rewrite(
+        &self,
+        request: crate::replica::Rewrite,
+    ) -> BoxFuture<'static, crate::replica::Outcome> {
+        let cluster = self.0.clone();
+        Box::pin(async move {
+            match cluster.upgrade() {
+                Some(cluster) => cluster.rewrite_hold(request).await,
+                None => crate::replica::Outcome::Not,
+            }
+        })
+    }
+
     fn takes_late_landings(&self, witness: Named) -> bool {
         let Some(cluster) = self.0.upgrade() else {
             return false;

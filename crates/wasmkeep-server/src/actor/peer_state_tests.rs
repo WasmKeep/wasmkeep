@@ -442,7 +442,14 @@ async fn a_parked_hold_wakes_drained_only_with_an_empty_backlog() {
             };
             queue.push(1, at, 8, 0, ());
             assert_eq!(
-                view.answered(&mut queue, 1, wire::WitnessReply::Held, Duration::ZERO, 0),
+                view.answered_under(
+                    &mut queue,
+                    0,
+                    1,
+                    wire::WitnessReply::Held,
+                    Duration::ZERO,
+                    0
+                ),
                 wire::Decision::PeerHeld
             );
         }
