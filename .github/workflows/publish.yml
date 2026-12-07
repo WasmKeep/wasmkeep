@@ -181,7 +181,9 @@ jobs:
       - name: the Python wheel and source archive
         run: |
           pip install --require-hashes --only-binary=:all: -r scripts/requirements/packaging.txt
-          python -m build --outdir "$RUNNER_TEMP/pypi" sdks/python
+          # --no-isolation: the backend (hatchling) and its dependencies are the
+          # hash-locked ones just installed, not resolved afresh from the index.
+          python -m build --no-isolation --outdir "$RUNNER_TEMP/pypi" sdks/python
           twine check --strict "$RUNNER_TEMP"/pypi/*
           ls "$RUNNER_TEMP/pypi"
           [ -f "$RUNNER_TEMP/pypi/wasmkeep-$VERSION-py3-none-any.whl" ] && [ -f "$RUNNER_TEMP/pypi/wasmkeep-$VERSION.tar.gz" ] \
