@@ -36,10 +36,15 @@
 # - no record written twice before the finalize (ADR 0046, from a new side
 #   of 0.13): a holder writes its own ownership record a second time, or
 #   takes its level back on its witness, only once the app's floor is at
-#   0.13. Beside a node of the old release, and with every node new before
-#   the finalize, each node's counters of both are at zero. It needs a
-#   tenure of a `peer-held` class held through the roll, and fails without
-#   one rather than pass empty;
+#   0.13. With an old side of 0.12 the counter's class is deployed
+#   `peer-held` on the old cluster, before the roll, and every later deploy
+#   keeps it so; a few actors of it are written to through each node's
+#   swap, so tenures held by a new node lose their witness and see it
+#   return. Beside a node of the old release, and with every node new
+#   before the finalize, each node's counters of both are at zero, with
+#   records that name a witness (it fails without one rather than pass
+#   empty). After the finalize, one more swap of a node that tenures name:
+#   the counters rise (a level resumed, or a record written again);
 # - released node leases removed (ADR 0020, amendment of 2026-11-27,
 #   from a new side of 0.10): beside a node of the old release, the
 #   lowest-id new node removes a lease released two days before, and
@@ -281,6 +286,12 @@ fi
 # A holder's second write of its record (ADR 0046): from a floor of 0.13.
 gate_rewrite=0
 if [ $gated = 1 ] && minor_ge "$new_minor" 0.13 && ! minor_ge "$old_minor" 0.13; then gate_rewrite=1; fi
+# Then the old side is 0.12, which has `peer-held`: the counter's class is
+# deployed so on the old cluster and stays so through the roll. An older
+# old side keeps its path: the class turns `peer-held` after the finalize.
+held_flag=()
+if [ $gate_rewrite = 1 ] && minor_ge "$old_minor" 0.12; then held_flag=(--writes t=peer-held); fi
+held_early() { [ ${#held_flag[@]} -gt 0 ]; }
 # This checkout's nodes read no per-actor marker, whatever version they
 # report (ADR 0045, section 6, as built in 0.11): they refuse an app whose
 # markers are not cleaned, so `cluster markers clean` runs before the first
@@ -350,10 +361,10 @@ test_actor=$root/crates/wasmkeep-server/tests/guests/test-actor/$rel/test_actor.
 # ---------------------------------------------------------------- the run
 rm -rf "$run"; mkdir -p "$run"; chmod 700 "$run"
 : > "$report"
-moto_pid=; clients_pid=; small_pid=; probe_pid=; bg_pid=; sink_pid=
+moto_pid=; clients_pid=; small_pid=; probe_pid=; bg_pid=; sink_pid=; held_writer=
 cleanup() {
   local n
-  for p in $probe_pid $bg_pid $clients_pid $small_pid $sink_pid; do kill "$p" 2>/dev/null || true; done
+  for p in $probe_pid $bg_pid $clients_pid $small_pid $sink_pid $held_writer; do kill "$p" 2>/dev/null || true; done
   for n in "${NODES[@]}" d; do
     [ -z "${pid[$n]:-}" ] || kill -9 "${pid[$n]}" 2>/dev/null || true
   done
@@ -918,12 +929,44 @@ bg_pub_stop() {
 }
 
 # Drain, stop, swap, start, ready, undrain, status.
+# Writes to six actors of the peer-held class every 2 s, through a node
+# other than ID, from before ID drains until it serves again: their
+# tenures stay resident (an idle one would be released, and its next
+# tenure would name a witness that is there), so those held on another
+# node that name ID lose their witness under writes and see it return.
+# Nothing is asserted of the answers: a hand-over answers 503.
+held_prefix=roll
+held_writes_start() { # held_writes_start ID
+  local n via="" prefix=$held_prefix
+  for n in "${NODES[@]}"; do [ "$n" = "$1" ] || { via=$n; break; }; done
+  ( while :; do
+      for k in 1 2 3 4 5 6; do
+        curl -s -m 5 -o /dev/null -X POST "http://127.0.0.1:${port[$via]}/actor/t/$prefix-$k/durable" || true
+      done
+      sleep 2
+    done ) &
+  held_writer=$!
+}
+held_writes_stop() {
+  [ -z "$held_writer" ] || { kill "$held_writer" 2>/dev/null || true; wait "$held_writer" 2>/dev/null || true; }
+  held_writer=
+}
+# The sum over the nodes of the second writes of a record that landed and
+# of the levels resumed.
+levels_back() {
+  local n sum=0
+  for n in "${NODES[@]}"; do
+    sum=$((sum + $(metric "$n" wasmkeep_witness_rewrites_total 'outcome="written"') + $(metric "$n" wasmkeep_witness_resumes_total)))
+  done
+  echo "$sum"
+}
 swap() { # swap ID BINARY
   local n=$1 b=$2 from; from=$(label "${bin[$n]}")
   log "---- step $step: node $n $from -> $(label "$b")"
   arm_alarms "$step-after" 45000
   arm_alarms "$step-handover" 6000
   bg_pub_start "$n"
+  ! held_early || held_writes_start "$n"
   if ! new cluster drain "$n" --bucket "$BUCKET" >/dev/null; then fail "drain $n refused"; fi
   wait_state "$n" drained 90 || true
   stop_node "$n"
@@ -937,10 +980,11 @@ swap() { # swap ID BINARY
   done
   start_probe "$n"
   if wait_ready "$n" 90; then pass "node $n ($(label "$b")) ready $((SECONDS - t0))s after its start"
-  else end_probe "$n"; bg_pub_stop; return 1; fi
+  else end_probe "$n"; bg_pub_stop; held_writes_stop; return 1; fi
   wait_state "$n" serving 60 || true
   end_probe "$n"
   bg_pub_stop
+  held_writes_stop
   check_all
   check_alarms
   retries
@@ -1141,6 +1185,7 @@ project_file() { # project_file DIR KEYS (0 or 1) [HELD (0 or 1)] [CONNECTION (0
   [ "$2" = 0 ] || { apart='apart-from = "feed"'; spread='spread = true'; }
   [ "${3:-0}" = 0 ] || held='writes = "peer-held"'
   [ "${4:-0}" = 0 ] || connection=$'[connections.main]\nkind = "postgres"\nclasses = ["t"]'
+  ! held_early || held='writes = "peer-held"'
   mkdir -p "$1"
   cat > "$1/wasmkeep.toml" <<EOF
 [app]
@@ -1273,11 +1318,12 @@ strict_only() { # strict_only WHEN
 # The counters prove something only if a tenure could have moved them:
 # one of class t whose record names a witness or carries a tail (version
 # 3), held through the nodes' restarts. Without one this fails rather
-# than pass empty: the class must be `peer-held` on the old side before
-# the roll (this script deploys it so only after the finalize, for a new
-# side of 0.12).
+# than pass empty.
 no_second_write() { # no_second_write WHEN
-  local n rewrites resumes bad="" key held=0
+  local n rewrites resumes bad="" key held=0 k
+  # Resident tenures at the moment of the reading (an idle one is
+  # released, and a released record names nobody).
+  for k in 1 2 3 4 5 6; do req_retry 20 POST a "/actor/t/roll-$k/durable"; done
   for n in "${NODES[@]}"; do
     rewrites=$(metric "$n" wasmkeep_witness_rewrites_total)
     resumes=$(metric "$n" wasmkeep_witness_resumes_total)
@@ -1527,7 +1573,7 @@ printf 'sealed-value\n' | old secrets set --app "$APP" --bucket "$BUCKET" \
 
 # Writes held by a peer need the app on the recorded-head format (ADR 0035,
 # section 5): switched on now, while no node of the app has run.
-if [ $gate_peer_held = 1 ]; then
+if [ $gate_peer_held = 1 ] || held_early; then
   if old app format --app "$APP" --bucket "$BUCKET" --enable > "$run/app-format.txt" 2>&1; then
     pass "the app switched to the recorded-head format before its first node: $(tail -n 1 "$run/app-format.txt")"
   else fail "app format --enable before the first node: $(tail -n 3 "$run/app-format.txt" | tr '\n' ' ')"; fi
@@ -1556,6 +1602,34 @@ for spec in "97 10" "120 10"; do
   req_retry 10 POST b "/actor/t/at-b/call?to=t/at-c&path=%2Fdurable&hn=$hn&hv=$hv"
   note "actors.call $old_short -> $old_short with $hn headers of $hv bytes: $RS '$RB'"
 done
+
+# With an old side that has it, the counter's class is `peer-held` from
+# here on: its ownership records name a witness during the roll.
+if held_early; then
+  begin "peer-held-$old_short"
+  run_cli deploy-held-old old deploy --no-project --app "$APP" --bucket "$BUCKET" \
+    --actor "t=$test_actor" "${own[@]}" \
+    --actor "room=$old_room" --actor "pusher=$old_room" --actor "edge=$old_room" \
+    --actor "directory=$old_room" --actor "relay=$old_room" --front "$old_front" \
+    --access room=internal --access pusher=open --access edge=internal \
+    --access directory=internal --access relay=internal --writes pusher=batched \
+    "${held_flag[@]}"
+  if [ "$RC" = 0 ]; then pass "$old_short CLI deploy of the counter's class as peer-held on a cluster of $(versions): $(tail -n 1 "$run/deploy-held-old.txt")"
+  else fail "$old_short CLI deploy with writes = \"peer-held\" on the old cluster: exit $RC: $OUT"; fi
+  sleep 8
+  named=""
+  for k in 1 2 3 4 5 6; do
+    req_retry 20 POST a "/actor/t/roll-$k/durable"
+    rec=$(s3obj "state/$APP/owners/t/roll-$k")
+    w=$(printf '%s\n' "$rec" | sed -n 's/^witness \([^ -][^ ]*\) .*/\1/p')
+    if [ "$RS" = 200 ] && [ "$(printf '%s\n' "$rec" | head -1)" = "wasmkeep-owner 3" ] && [ -n "$w" ]; then
+      named="t/roll-$k on ${RNODE}, witness $w"; break
+    fi
+  done
+  if [ -n "$named" ]; then pass "on the old cluster a tenure of the peer-held class names a witness: $named"
+  else fail "on the old cluster no tenure of the peer-held class named a witness in 6 actors"; fi
+  check_all
+fi
 
 # The control: the old pusher and room on old nodes.
 begin "idle-$old_short"
@@ -1618,7 +1692,7 @@ begin cli-skew
 if new deploy --no-project --app "$APP" --bucket "$BUCKET" \
   --actor "t=$test_actor" "${own[@]}" \
   --actor "room=$old_room" --actor "pusher=$new_room" --actor "edge=$old_room" \
-  --actor "directory=$old_room" --actor "relay=$old_room" \
+  --actor "directory=$old_room" --actor "relay=$old_room" "${held_flag[@]}" \
   > "$run/deploy-2.txt" 2>&1; then
   pass "new CLI deploy on a cluster of $(versions): $(tail -n 1 "$run/deploy-2.txt")"
 else fail "new CLI deploy: $(tr '\n' ' ' < "$run/deploy-2.txt")"; fi
@@ -1628,7 +1702,7 @@ if old deploy --no-project --app "$APP" --bucket "$BUCKET" \
   --actor "t=$test_actor" "${own[@]}" \
   --actor "room=$old_room" --actor "pusher=$new_room" --actor "edge=$old_room" \
   --actor "directory=$old_room" --actor "relay=$old_room" --config "t=$run/etc/t.config" \
-  > "$run/deploy-3.txt" 2>&1; then
+  "${held_flag[@]}" > "$run/deploy-3.txt" 2>&1; then
   pass "$old_short CLI deploy on a cluster of $(versions): $(tail -n 1 "$run/deploy-3.txt")"
 else fail "$old_short CLI deploy: $(tr '\n' ' ' < "$run/deploy-3.txt")"; fi
 seal old MV_SECRET3 old-sealed
@@ -1717,7 +1791,7 @@ begin room-new-sdk
 if new deploy --no-project --app "$APP" --bucket "$BUCKET" \
   --actor "t=$test_actor" "${own[@]}" \
   --actor "room=$new_room" --actor "pusher=$new_room" --actor "edge=$new_room" \
-  --actor "directory=$new_room" --actor "relay=$new_room" \
+  --actor "directory=$new_room" --actor "relay=$new_room" "${held_flag[@]}" \
   > "$run/deploy-4.txt" 2>&1; then
   pass "new CLI deploy of every room class on a cluster of $(versions): $(tail -n 1 "$run/deploy-4.txt")"
 else fail "new CLI deploy: $(tr '\n' ' ' < "$run/deploy-4.txt")"; fi
@@ -1984,6 +2058,46 @@ if [ $gated = 1 ]; then
   begin "returning-$old_short-floor"
   old_node_returns "after the finalize, before the gated deploy" floor
   check_all
+
+  # ---------------------------------------------------------------- a level that comes back
+  # ADR 0046, above the floor: tenures acquired now are tended. One more
+  # swap of a node that such a tenure names as its witness, under writes:
+  # that witness drains, stops and serves again, and the tenure gets its
+  # level back, resumed on it or on another its owner writes into the
+  # record. Either moves a counter that stayed at zero before the finalize.
+  if [ $gate_rewrite = 1 ] && held_early && [ $finalized = 1 ]; then
+    phase=gate
+    begin level-back
+    # Every node reads the floor again within the 10 s its gate stands.
+    sleep 12
+    held_prefix=back
+    back_witness=""; back_named=""
+    for k in 1 2 3 4 5 6; do
+      req_retry 20 POST a "/actor/t/back-$k/durable"
+      rec=$(s3obj "state/$APP/owners/t/back-$k")
+      w=$(printf '%s\n' "$rec" | sed -n 's/^witness \([^ -][^ ]*\) .*/\1/p')
+      if [ "$RS" = 200 ] && [ "$(printf '%s\n' "$rec" | head -1)" = "wasmkeep-owner 3" ] && [ -n "$w" ] && [ -n "${port[$w]:-}" ]; then
+        [ -n "$back_witness" ] || { back_witness=$w; back_named="t/back-$k on ${RNODE}, witness $w"; }
+      fi
+    done
+    if [ -z "$back_witness" ]; then fail "after the finalize no tenure of the peer-held class named a witness in 6 actors"
+    else
+      back_before=$(levels_back)
+      swap "$back_witness" "$new_bin" || exit 1
+      held_writes_start "$back_witness"
+      deadline=$((SECONDS + 90))
+      until [ "$(levels_back)" -gt "$back_before" ] || [ $SECONDS -ge $deadline ]; do sleep 2; done
+      held_writes_stop
+      back_after=$(levels_back)
+      if [ "$back_after" -gt "$back_before" ]; then
+        pass "above the floor a tenure whose witness restarted got its level back ($back_named; resumed levels and second writes over the nodes: $back_before -> $back_after)"
+      else fail "above the floor no tenure got its level back within 90 s of its witness serving again ($back_named; resumed levels and second writes: $back_before -> $back_after)"; fi
+      note "the counters that moved: $(for n in "${NODES[@]}"; do curl -s "http://127.0.0.1:${mport[$n]}/metrics" | grep '^wasmkeep_witness_\(rewrites\|resumes\)' | grep -v ' 0$' | tr '\n' ' ' || true; done)"
+    fi
+    held_prefix=roll
+    check_all
+    retries
+  fi
   retries
 
   # Manifest 8 after the finalize: gated until now beside v0.8.1; beside
@@ -2217,7 +2331,7 @@ if [ $gated = 1 ]; then
   run_cli old-deploy old deploy --no-project --app "$APP" --bucket "$BUCKET" \
     --actor "t=$test_actor" "${own[@]}" \
     --actor "room=$new_room" --actor "pusher=$new_room" --actor "edge=$new_room" \
-    --actor "directory=$new_room" --actor "relay=$new_room"
+    --actor "directory=$new_room" --actor "relay=$new_room" "${held_flag[@]}"
   after=$(current)
   if old_cli_refused "deploy" "unreadable [0-9a-f]+/manifest|$older_cli"; then
     if [ -n "$before" ] && [ "$after" = "$before" ]; then pass "the refused deploy changed nothing (current $after)"
