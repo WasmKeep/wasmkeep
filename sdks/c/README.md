@@ -81,7 +81,8 @@ or response holding them are freed. The parameter macros use the GNU `##`
 extension (clang and GCC); `wk_exec_v` and friends take an array instead.
 
 Body reads cache either the complete body or a failure; they never return
-a failed stream's partial bytes. The compatibility helper
+a failed stream's partial bytes, nor a body whose completion the host
+reported as failed. The compatibility helper
 `wk_request_body(req)` aborts on failure. Use `wk_request_body_read` to
 handle stream and allocation errors explicitly.
 

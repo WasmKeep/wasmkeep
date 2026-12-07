@@ -98,7 +98,8 @@ app memory with the same lifetime. `replyText` does not copy its text: pass
 a literal or arena memory.
 
 Body reads cache either the complete body or a failure; they never return
-a failed stream's partial bytes. `body()` and `text()` trap on failure;
+a failed stream's partial bytes, nor a body whose completion the host
+reported as failed. `body()` and `text()` trap on failure;
 use `readBody(out bytes)` to handle it explicitly.
 
 Not in the D SDK yet: outbound HTTP, one request or

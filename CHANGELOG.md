@@ -7,6 +7,26 @@ command line; its notes say what changed and how to move.
 The text under a version's heading is its GitHub release text
 (`.github/workflows/release.yml` copies it).
 
+## 0.13.0 (unreleased)
+
+In development; nothing is released from this section yet.
+
+### Fixed
+
+- **Request bodies whose completion failed are no longer read as
+  complete.** When a request body's stream ended, the Rust, Go, Python,
+  C (and so Zig), D and MoonBit SDKs released its trailers unchecked, so
+  a body the host reported as failed at its end reached the handler as
+  if whole. They now wait for the trailers and treat an error there as
+  a body that broke off, the same failure a broken stream already gave
+  (TypeScript already did this).
+- **Go: `Request.Body()` and `Text()` fail closed.** They returned what
+  had arrived of a body that broke off. They now panic on failure, like
+  the D, C and Zig helpers, and `ReadBody()` returns `nil` with its error
+  instead of the partial bytes. The `go-chat-room` example stored a
+  partial body as a message; it and `go-jobs` now use `ReadBody()` and
+  answer 400 when the body broke off.
+
 ## 0.12.0 (unreleased)
 
 In development; nothing is released from this section yet. Upgrading

@@ -1,6 +1,7 @@
 package wasmkeep
 
 import (
+	"errors"
 	"strconv"
 
 	"go.bytecodealliance.org/cm"
@@ -41,15 +42,22 @@ func (r *Request) LookupHeader(name string) (string, bool) {
 	return "", false
 }
 
-// Body is the whole request body, read on first use; what arrived of it
-// if it broke off (see [Request.ReadBody]).
+// Body is the whole request body, read on first use. It panics if the
+// body broke off before its end (the instance then fails the request
+// rather than act on part of a body): use [Request.ReadBody] to answer
+// that case yourself.
 func (r *Request) Body() []byte {
-	b, _ := r.ReadBody()
+	b, err := r.ReadBody()
+	if err != nil {
+		panic("wasmkeep: " + err.Error())
+	}
 	return b
 }
 
-// ReadBody is the whole request body, read on first use, or an error if
-// the body broke off before its end (the client went away).
+// ReadBody is the whole request body, read on first use, or nil and an
+// error if the body broke off before its end (the client went away, or
+// the host reported the body's completion as failed). Never a part of
+// the body; a failed read stays failed.
 func (r *Request) ReadBody() ([]byte, error) {
 	if !r.bodyRead {
 		r.bodyRead = true
@@ -57,10 +65,13 @@ func (r *Request) ReadBody() ([]byte, error) {
 			r.body, r.bodyErr = readIncoming(r.handle)
 		}
 	}
-	return r.body, r.bodyErr
+	if r.bodyErr != nil {
+		return nil, r.bodyErr
+	}
+	return r.body, nil
 }
 
-// Text is the body as a string.
+// Text is the body as a string; it panics like [Request.Body].
 func (r *Request) Text() string { return string(r.Body()) }
 
 // NewRequest makes a request for a test of a Fetch handler, with body as
@@ -101,6 +112,31 @@ func (r Response) WithHeader(name, value string) Response {
 
 // readIncoming reads a request's whole body (set when built for Wasm).
 var readIncoming func(httptypes.IncomingRequest) ([]byte, error)
+
+// errIncomplete is a request body that broke off.
+var errIncomplete = errors.New("the request body broke off before its end")
+
+// bodyTrailers is what a request body's `future-trailers` gets.
+type bodyTrailers = cm.Option[cm.Result[cm.Result[httptypes.ErrorCodeShape, cm.Option[httptypes.Trailers], httptypes.ErrorCode], cm.Result[httptypes.ErrorCodeShape, cm.Option[httptypes.Trailers], httptypes.ErrorCode], struct{}]]
+
+// bodyCompletion is whether a request body whose stream ended is complete:
+// nil only if its trailers came with no error. Trailers received are
+// returned, for the caller to release before the future.
+func bodyCompletion(got bodyTrailers) (*httptypes.Trailers, error) {
+	if got.None() {
+		return nil, errIncomplete // never came
+	}
+	outer := got.Value()
+	inner := outer.OK()
+	if inner == nil || inner.Err() != nil {
+		return nil, errIncomplete // already taken, or the body failed
+	}
+	if t := inner.OK(); !t.None() {
+		v := t.Value()
+		return &v, nil
+	}
+	return nil, nil
+}
 
 func incoming(req httptypes.IncomingRequest) *Request {
 	r := &Request{handle: req, live: true, Method: methodName(req.Method()), Path: "/"}

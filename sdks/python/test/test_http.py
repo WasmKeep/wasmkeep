@@ -6,7 +6,7 @@ from contextlib import redirect_stderr
 from unittest.mock import Mock, patch
 
 import host_stub  # noqa: F401 - before wasmkeep
-from host_stub import Err
+from host_stub import Err, Ok
 
 import wasmkeep
 
@@ -21,7 +21,9 @@ class Resource:
 
 
 class Http(unittest.TestCase):
-    def incoming(self, reads=()):
+    def incoming(self, reads=(), trailers=None):
+        """A request whose body reads `reads`, then finishes with a
+        future whose `get` answers each of `trailers` in turn."""
         events = []
         stream = Resource("stream", events)
         stream.blocking_read = Mock(side_effect=reads)
@@ -29,12 +31,53 @@ class Http(unittest.TestCase):
         body.stream = Mock(return_value=stream)
         request = Resource("request", events)
         request.consume = Mock(return_value=body)
+        future = Resource("trailers", events)
+        answers = iter(trailers if trailers is not None else [Ok(Ok(None))])
+        # Returned, not raised: `Err` is an exception here.
+        future.get = Mock(side_effect=lambda: next(answers))
+        ready = Resource("pollable", events)
+        ready.block = Mock(side_effect=lambda: events.append("block"))
+        future.subscribe = Mock(return_value=ready)
+
+        def finish(taken):
+            self.assertIs(taken, body)
+            events.append("finish")
+            return future
+
+        patcher = patch.object(wasmkeep, "IncomingBody", Mock(finish=Mock(side_effect=finish)), create=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
         return request, body, stream, events
 
     def test_read_closure_returns_all_bytes_and_releases_children_first(self):
         request, _, _, events = self.incoming([b"one", b"", b"two", Err(wasmkeep.StreamError_Closed())])
         self.assertEqual(wasmkeep._read_all(request), b"onetwo")
-        self.assertEqual(events, ["stream", "body"])
+        self.assertEqual(events, ["stream", "finish", "trailers"])
+
+    def test_read_waits_for_the_trailers_and_releases_them_before_the_future(self):
+        received = Resource("fields", [])
+        request, _, _, events = self.incoming(
+            [b"all", Err(wasmkeep.StreamError_Closed())], [None, Ok(Ok(received))]
+        )
+        received.events = events
+        self.assertEqual(wasmkeep._read_all(request), b"all")
+        self.assertEqual(events, ["stream", "finish", "block", "pollable", "fields", "trailers"])
+
+    def test_failed_completion_does_not_return_the_body(self):
+        for name, got in [
+            ("the trailers report an error", Ok(Err("connection-terminated"))),
+            ("the trailers were already taken", Err(None)),
+            ("the trailers never came", None),
+        ]:
+            with self.subTest(name):
+                request, _, _, events = self.incoming(
+                    [b"partial", Err(wasmkeep.StreamError_Closed())], [got, got]
+                )
+                with self.assertRaises(wasmkeep._IncompleteBody):
+                    wasmkeep._read_all(request)
+                self.assertEqual(events[0:2], ["stream", "finish"])
+                self.assertEqual(events[-1], "trailers")
+                self.assertNotIn("body", events)
 
     def test_failed_read_does_not_return_partial_bytes_and_releases_resources(self):
         failure = Err("private read failure")

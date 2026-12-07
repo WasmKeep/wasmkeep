@@ -536,6 +536,23 @@ private bool equalFold(const(char)[] a, const(char)[] b) {
 
 private immutable string[9] methodNames = ["GET", "HEAD", "POST", "PUT", "DELETE", "CONNECT", "OPTIONS", "TRACE", "PATCH"];
 
+/// Whether a request body whose stream ended is complete: its trailers came
+/// with no error. The trailers received, then the future, are released.
+private bool bodyCompleted(http.FutureTrailers trailers) @trusted {
+    auto got = trailers.borrow.get();
+    if (got.isNone) {
+        auto ready = trailers.borrow.subscribe();
+        ready.borrow.block();
+        ready.witDrop;
+        got = trailers.borrow.get();
+    }
+    const ok = got.isSome && !got.unwrap.isErr && !got.unwrap.unwrap.isErr;
+    got.witDrop; // the trailers received: the future's child, dropped first
+    got.witFree;
+    trailers.witDrop;
+    return ok;
+}
+
 private bool readBody(http.IncomingRequest req, out const(ubyte)[] result) @trusted {
     auto consumed = req.borrow.consume();
     if (consumed.isErr) return false;
@@ -582,7 +599,11 @@ private bool readBody(http.IncomingRequest req, out const(ubyte)[] result) @trus
         free(buf);
         return false;
     }
-    http.IncomingBody.finish(incoming).witDrop;
+    // The stream ended: the body is complete only if its trailers say so.
+    if (!bodyCompleted(http.IncomingBody.finish(incoming))) {
+        free(buf);
+        return false;
+    }
     if (buf) keep(buf);
     result = buf ? buf[0 .. len] : null;
     return true;

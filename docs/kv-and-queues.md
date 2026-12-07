@@ -387,7 +387,11 @@ for _, m := range messages {
 
 // A push consumer, in the Fetch hook:
 if queue.IsDelivery(req.Method, req.Path) {
-	reply := queue.HandleDelivery(queue.CallerFrom(req.Headers), req.Body(),
+	body, err := req.ReadBody()
+	if err != nil {
+		return wasmkeep.Text(400, "could not read the request\n")
+	}
+	reply := queue.HandleDelivery(queue.CallerFrom(req.Headers), body,
 		func(_ string, m queue.Message) queue.Outcome { return queue.Ack() }) // or queue.Retry(), queue.RetryAfter(500)
 	return wasmkeep.Bytes(reply.Status, reply.ContentType, reply.Body)
 }
