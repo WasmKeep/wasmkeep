@@ -130,6 +130,15 @@ impl World {
         }
     }
 
+    /// A landing told. The real store takes every one of them.
+    fn told(&mut self, generation: u64, at: Position) {
+        let taken = self.store.landed(ID, ACTOR, generation, at);
+        assert!(
+            taken.is_ok() || self.mutation != Mutation::None,
+            "a landing refused: {taken:?}"
+        );
+    }
+
     /// A restore at `head`: it must cover every acknowledged write.
     fn restore(&mut self, head: Position) {
         if self.acknowledged.iter().any(|txid| *txid > head.txid) {
@@ -211,7 +220,7 @@ fn simulate(seed: u64, mutation: Mutation) -> Outcome {
                     txid: head.txid,
                 };
                 if head.generation == of {
-                    w.store.landed(ID, ACTOR, of, at).unwrap();
+                    w.told(of, at);
                 }
             }
             w.between();
@@ -239,7 +248,13 @@ fn simulate(seed: u64, mutation: Mutation) -> Outcome {
             let a = w.segment(generation, head);
             match w.store.append(ID, a.clone()) {
                 Ok(Answer::Held) => {}
-                answer => panic!("seed {seed}: unexpected append answer {answer:?}"),
+                // Only a broken store refuses its actor's newest tenure:
+                // the level ends there, and the write is not acknowledged.
+                answer => {
+                    assert_ne!(mutation, Mutation::None, "seed {seed}: {answer:?}");
+                    w.txid -= 1;
+                    break;
+                }
             }
             head = a.segment;
             w.last.insert(generation, head);
@@ -251,7 +266,7 @@ fn simulate(seed: u64, mutation: Mutation) -> Outcome {
                 let at = landed.segment;
                 w.bucket.insert(at.txid, landed);
                 if w.rng.chance(60) {
-                    w.store.landed(ID, ACTOR, generation, at).unwrap();
+                    w.told(generation, at);
                 }
             }
             w.between();
@@ -267,7 +282,7 @@ fn simulate(seed: u64, mutation: Mutation) -> Outcome {
                 w.bucket.insert(a.segment.txid, a);
             }
             if w.rng.chance(60) {
-                w.store.landed(ID, ACTOR, generation, head).unwrap();
+                w.told(generation, head);
             }
         } else {
             // An unclean end: the next acquisition carries it as its tail
