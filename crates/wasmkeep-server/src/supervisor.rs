@@ -622,6 +622,24 @@ mod tests {
     }
 
     /// A connection to `addr` once it listens (refused until then).
+    /// A port bound but not yet listening: Linux refuses a connection to it at
+    /// once; macOS lets the connection attempt wait instead (no reply to the
+    /// SYN). Either way nothing is accepted, which is what the start order
+    /// promises; only Linux is held to the refusal.
+    async fn not_served_yet(addr: std::net::SocketAddr) {
+        match tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            tokio::net::TcpStream::connect(addr),
+        )
+        .await
+        {
+            Ok(Err(e)) => assert_eq!(e.kind(), std::io::ErrorKind::ConnectionRefused, "{addr}"),
+            Ok(Ok(_)) => panic!("{addr}: accepted before the first starts returned"),
+            Err(_) if cfg!(target_os = "linux") => panic!("{addr}: held, not refused"),
+            Err(_) => {}
+        }
+    }
+
     async fn connected(addr: SocketAddr) -> tokio::net::TcpStream {
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
@@ -686,16 +704,7 @@ mod tests {
         });
         tokio::time::sleep(Duration::from_millis(100)).await;
         for addr in addrs {
-            let refused =
-                tokio::time::timeout(Duration::from_secs(2), tokio::net::TcpStream::connect(addr))
-                    .await
-                    .unwrap_or_else(|_| panic!("{addr}: held, not refused"))
-                    .expect_err("a connection taken while the first start runs");
-            assert_eq!(
-                refused.kind(),
-                std::io::ErrorKind::ConnectionRefused,
-                "{addr}"
-            );
+            not_served_yet(addr).await;
         }
         open.send(true).unwrap();
         for addr in addrs {
