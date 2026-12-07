@@ -306,10 +306,20 @@ impl Queue {
     /// (the snapshot at the reset: nothing written since), queues the
     /// actor's pass due at once (past the clock skew bound) and at a zero
     /// window ([`Entry::erase`]), instead of one a retention window later.
-    /// Bounded as the queue is; forgotten by any acquisition here.
+    /// Bounded as the queue is; forgotten by any acquisition here. The
+    /// newest reset owed wins: an older delete's erase that gives up later
+    /// never replaces it.
     pub(crate) fn owe_erase(&self, key: &str, snapshot: SegmentId) {
         let mut owed = self.owed.lock().unwrap_or_else(|p| p.into_inner());
-        if owed.len() >= QUEUE_MAX && !owed.contains_key(key) {
+        if let Some(have) = owed.get_mut(key) {
+            // The newest reset wins: an older delete's erase giving up
+            // later never replaces a newer one's.
+            if (snapshot.generation, snapshot.txid) > (have.generation, have.txid) {
+                *have = snapshot;
+            }
+            return;
+        }
+        if owed.len() >= QUEUE_MAX {
             drop(owed);
             crate::metrics::inc(&crate::metrics::METRICS.idle_passes_dropped);
             return;
@@ -319,7 +329,7 @@ impl Queue {
 
     /// Whether the release of `hold` finishes an erase owed for it: the
     /// owed entry of its key is taken either way.
-    fn take_owed(&self, hold: &Hold) -> bool {
+    pub(crate) fn take_owed(&self, hold: &Hold) -> bool {
         let Some(snapshot) = self
             .owed
             .lock()
@@ -1607,6 +1617,17 @@ mod tests {
         q.owe_erase("k", at);
         q.acquired("k");
         assert!(!q.take_owed(&hold_at("k", 4, 9)), "acquired since");
+        // A newer delete's erase owed, then an older one's giving up: the
+        // newer one stays owed.
+        q.owe_erase("k", at);
+        q.owe_erase(
+            "k",
+            SegmentId {
+                generation: 4,
+                txid: 5,
+            },
+        );
+        assert!(q.take_owed(&hold_at("k", 4, 9)), "the newest reset stays");
     }
 
     #[test]

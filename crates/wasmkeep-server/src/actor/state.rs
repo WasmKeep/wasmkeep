@@ -1471,14 +1471,15 @@ impl ActorState {
                             .await
                         {
                             Ok(true) => {
+                                let head = replica.head();
                                 let request = CollectRequest {
                                     collector: replica.collector(),
-                                    snapshot: replica.head(),
+                                    snapshot: head,
                                     retention: Duration::ZERO,
                                     erase: self
                                         .cluster
                                         .as_ref()
-                                        .map(|c| Erase::of(c, &self.address)),
+                                        .map(|c| Erase::of(c, &self.address, head)),
                                 };
                                 if files_removed && !erase_now {
                                     spawn_collection(
@@ -1547,11 +1548,15 @@ impl ActorState {
             .await
         {
             Ok(true) => {
+                let head = replica.head();
                 let request = CollectRequest {
                     collector: replica.collector(),
-                    snapshot: replica.head(),
+                    snapshot: head,
                     retention: Duration::ZERO,
-                    erase: self.cluster.as_ref().map(|c| Erase::of(c, &self.address)),
+                    erase: self
+                        .cluster
+                        .as_ref()
+                        .map(|c| Erase::of(c, &self.address, head)),
                 };
                 // Within one upload budget: it holds the mailbox. What it
                 // does not finish is owed to the idle pass.
