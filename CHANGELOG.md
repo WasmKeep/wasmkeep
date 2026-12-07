@@ -11,24 +11,6 @@ The text under a version's heading is its GitHub release text
 
 ### Fixed
 
-- On a single node (no bucket), an actor that called
-  `delete-self-durable` from `on-alarm` was created again about a second
-  later: the alarm's bookkeeping after the handler found the database
-  closed, took it for unusable and retried the alarm, which opened a new
-  database and ran `on-init`. A delete in the alarm's event now ends it
-  with no retry, and the pending alarm stays cleared, as `actor.wit`
-  states.
-- **A node whose witness store held a landing at a tenure's base did not
-  start.** A witness told that a segment landed at the very position its
-  tenure started from (possible around a takeover, when the takeover
-  sealed at a late segment and the previous owner then told a landing it
-  owed) stored it, and the node then refused to open its store, so none
-  of its apps started. Such a landing is now answered without being
-  stored. A store already written that way by 0.12.0 opens, and the node
-  logs each tenure concerned: upgrade the node to 0.12.1 and start it.
-  The landing is removed from the store when nothing it holds depends on
-  it, so the warning shows once; it is kept while segments held on the
-  witness still follow it, until the next landing replaces it.
 - **A process serving several apps, or apps by hostname, from a node file
   refuses connections while it starts.** It bound its ports before its apps' first starts and read nothing until
   they had all returned (up to about one lease ttl after a crash), so a
@@ -36,32 +18,6 @@ The text under a version's heading is its GitHub release text
   being refused and tried on another node. Its ports are now bound at once
   (a port in use still fails the start immediately) and listen once every
   app has started, as a single-app `serve` already did.
-- **WebSocket queued bytes behind a load balancer.** The ceiling on the
-  bytes one client address's sockets may hold queued (an eighth of the
-  app's) is now a setting: `serve --max-queued-bytes-per-client N`, or
-  `max-queued-bytes-per-client` under `[limits]` in a node file, with 0
-  turning it off. Behind a load balancer every socket has the balancer's
-  address, so all clients shared that eighth (128 MiB at the defaults)
-  and sends were refused with `backpressure` (`scope="client"`) past it;
-  start such nodes with `--max-queued-bytes-per-client 0`. The default is
-  unchanged. See [socket limits](docs/reference/socket-limits.md#queued-bytes).
-- **Shard changes (preview): a retried `done` or `drop` waits for the
-  target's flush.** A target that had already ended a change answered a
-  retry at once, even while the commit that ended it was still uploading;
-  if that node was then lost, the restored target held the change again
-  and refused every later split or merge of the shard as busy. It now
-  answers `503 not durable: still uploading` until that end is in the
-  bucket, as the first call does, in the Rust and TypeScript SDKs.
-- **TypeScript channels client: queued subscriptions start when a slot
-  frees.** With more channels subscribed at once than the socket's
-  `pending` (4 by default), the ones beyond it were sent only when
-  another channel was subscribed or refused. They are now sent as soon as
-  an `open`, a `refused` or a `closed` frees a slot.
-- **TypeScript channels client: cancelling a pending subscription no
-  longer leaks its slot.** Each pending slot is released exactly once, on
-  the host's first answer, whatever the channel's state by then.
-- **TypeScript channels client: a leading byte order mark in a text
-  message is kept**, as the plain-socket fallback already did.
 
 ## 0.12.0 (unreleased)
 
