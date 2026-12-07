@@ -460,10 +460,11 @@ async fn stop_service(stop: oneshot::Sender<()>, service: ActorService) {
     drop(service);
 }
 
-/// A monitor's alert as it keeps it for the hub, numbered `seq`.
-fn kept_alert(url: &str, state: &str, at: i64, detail: &str, seq: i64) -> String {
+/// A monitor's alert as it keeps it for the hub, numbered `seq` in `epoch`.
+fn kept_alert(url: &str, state: &str, at: i64, detail: &str, epoch: &str, seq: i64) -> String {
     serde_json::json!({
-        "id": "api", "url": url, "state": state, "at": at, "detail": detail, "seq": seq,
+        "id": "api", "url": url, "state": state, "at": at, "detail": detail,
+        "epoch": epoch, "seq": seq,
     })
     .to_string()
 }
@@ -506,10 +507,15 @@ async fn alerts_the_hub_took_are_not_alerted_again_when_replayed() {
     // took are durable: on the node that takes over, both are kept again.
     {
         let db = rusqlite::Connection::open(monitor_db(data.path())).unwrap();
+        let epoch: String = db
+            .query_row("SELECT v FROM state WHERE k = 'alert_epoch'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
         for (state, seq) in [("down", 1), ("up", 2)] {
             db.execute(
                 "INSERT INTO outbox (body) VALUES (?1)",
-                [kept_alert(&url, state, 1, "", seq)],
+                [kept_alert(&url, state, 1, "", &epoch, seq)],
             )
             .unwrap();
         }
@@ -522,6 +528,56 @@ async fn alerts_the_hub_took_are_not_alerted_again_when_replayed() {
     assert_eq!(log.len(), 2, "replayed alerts are taken once: {log:?}");
     let sent = alerts.lock().unwrap().clone();
     assert_eq!(sent.len(), 2, "{sent:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_monitor_made_again_is_not_held_to_its_predecessors_numbers() {
+    let data = tempfile::tempdir().unwrap();
+    let target_status = Arc::new(AtomicU16::new(200));
+    let (target, _) = http_server(Arc::clone(&target_status)).await;
+    let (webhook, alerts) = http_server(Arc::new(AtomicU16::new(204))).await;
+    let allow = || vec!["127.0.0.1".parse().unwrap()];
+    let (addr, stop, service) = start_service(data.path(), allow(), ActorEnv::default()).await;
+    let (s, _) = request(
+        addr,
+        "PUT",
+        "/actor/hub/main/webhook",
+        &format!("http://{webhook}/hook"),
+    )
+    .await;
+    assert_eq!(s, 200);
+    let url = format!("http://{target}/health");
+    let spec = format!(r#"{{"url":"{url}","every_s":1,"timeout_ms":1000}}"#);
+    let (s, body) = request(addr, "PUT", "/actor/hub/main/monitors/api", &spec).await;
+    assert_eq!(s, 200, "{body}");
+    let limit = Duration::from_secs(10);
+    wait_monitor(addr, "state", "up".into(), limit).await;
+    stop_service(stop, service).await;
+
+    // The hub kept a predecessor's high numbers under this id: its delete
+    // of them was lost with a node.
+    {
+        let db = rusqlite::Connection::open(
+            data.path().join("state/default/default/actors/hub/main.db"),
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO taken (id, epoch, seq) VALUES ('api', 'gone', 100)",
+            [],
+        )
+        .unwrap();
+    }
+    let (addr, _stop, _service) = start_service(data.path(), allow(), ActorEnv::default()).await;
+    target_status.store(500, Ordering::SeqCst);
+    wait_monitor(addr, "state", "down".into(), limit).await;
+    wait_monitor(addr, "pending", 0.into(), limit).await;
+    wait_for("the down alert delivered", limit, || {
+        !alerts.lock().unwrap().is_empty()
+    })
+    .await;
+    let log = alert_log(addr).await;
+    assert_eq!(log.len(), 1, "{log:?}");
+    assert_eq!(log[0]["state"], "down", "{log:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -547,7 +603,7 @@ async fn a_backlog_larger_than_one_query_result_still_drains() {
         for seq in 1..=1_200 {
             tx.execute(
                 "INSERT INTO outbox (body) VALUES (?1)",
-                [kept_alert(&url, "up", seq, &detail, seq)],
+                [kept_alert(&url, "up", seq, &detail, "seeded", seq)],
             )
             .unwrap();
         }

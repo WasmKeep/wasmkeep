@@ -13,7 +13,8 @@
 //! On each alarm, when a check is due: one HTTP GET, recorded; when the
 //! state flips (two failures in a row to go down, one success to come
 //! back), an alert for the hub is kept with the new state and the next
-//! number of the monitor's alerts, in the same transaction, durable before
+//! number of the monitor's alerts (under a random epoch, drawn once per
+//! monitor), in the same transaction, durable before
 //! anything is sent. Every alarm then sends the kept alerts, oldest first,
 //! a bounded batch at a time, and drops each one the hub acknowledges; one
 //! the hub did not take stays and is sent again. The hub takes each number
@@ -69,6 +70,9 @@ struct Alert<'a> {
     detail: String,
     /// This monitor's alerts, numbered from 1: the hub takes each once.
     seq: i64,
+    /// Random, drawn with this monitor's first alert: a monitor deleted
+    /// and made again under the same id numbers from 1 under a new one.
+    epoch: &'a str,
 }
 
 fn now() -> i64 {
@@ -233,6 +237,17 @@ fn run_check(cfg: &Config) -> Result<i64, String> {
                     .unwrap_or(0)
                     + 1;
                 set_state("alert_seq", &seq.to_string())?;
+                let epoch = match meta("alert_epoch") {
+                    Some(epoch) => epoch,
+                    None => {
+                        let epoch = format!(
+                            "{:016x}",
+                            wasmkeep_sdk::wasi::random::random::get_random_u64()
+                        );
+                        set_state("alert_epoch", &epoch)?;
+                        epoch
+                    }
+                };
                 let alert = Alert {
                     id: &me,
                     url: &cfg.url,
@@ -240,6 +255,7 @@ fn run_check(cfg: &Config) -> Result<i64, String> {
                     at: c.at,
                     detail,
                     seq,
+                    epoch: &epoch,
                 };
                 storage::exec(
                     "INSERT INTO outbox (body) VALUES (?1)",

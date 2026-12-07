@@ -51,6 +51,10 @@ struct Alert {
     /// from a monitor built before alerts were numbered.
     #[serde(default)]
     seq: Option<i64>,
+    /// The monitor's epoch, random: a monitor made again under the same id
+    /// numbers its alerts from 1 under a new one.
+    #[serde(default)]
+    epoch: String,
 }
 
 fn call(
@@ -140,7 +144,9 @@ fn delete_monitor(id: &str) -> Result<(), (u16, String)> {
         .map_err(|e| (502, format!("deleting the monitor: {e}\n")))?;
     storage::exec("DELETE FROM monitors WHERE id = ?1", &params![id])
         .map_err(|e| (500, e.message))?;
-    // A monitor made again under this id numbers its alerts from 1.
+    // Housekeeping only: a monitor made again under this id numbers its
+    // alerts under a new epoch, so a stale row (this delete lost with a
+    // node) drops none of them.
     storage::exec("DELETE FROM taken WHERE id = ?1", &params![id]).map_err(|e| (500, e.message))?;
     Ok(())
 }
@@ -204,7 +210,8 @@ fn alerts() -> serde_json::Value {
 /// schedules delivery in the hub's own event. A monitor sends an alert
 /// again until the hub acknowledges it, and a move to another node can
 /// send again alerts the hub took already, a run of them: each of a
-/// monitor's numbers is taken once, so none is recorded twice. An alert
+/// monitor's numbers is taken once (within its epoch, drawn when the
+/// monitor is made), so none is recorded twice. An alert
 /// without a number is compared with the last recorded state for this
 /// monitor instead. Keep this durable record before sending the webhook; a
 /// duplicate report must not enqueue another delivery.
@@ -223,16 +230,17 @@ fn record_alert(alert: &Alert) -> Result<(), String> {
 fn record_in_transaction(alert: &Alert) -> Result<(), String> {
     if let Some(seq) = alert.seq {
         let taken = storage::query(
-            "SELECT 1 FROM taken WHERE id = ?1 AND seq >= ?2",
-            &params![alert.id.as_str(), seq],
+            "SELECT 1 FROM taken WHERE id = ?1 AND epoch = ?2 AND seq >= ?3",
+            &params![alert.id.as_str(), alert.epoch.as_str(), seq],
         )
         .map_err(|e| e.message)?;
         if !taken.is_empty() {
             return Ok(()); // taken already
         }
         storage::exec(
-            "INSERT INTO taken (id, seq) VALUES (?1, ?2) ON CONFLICT (id) DO UPDATE SET seq = ?2",
-            &params![alert.id.as_str(), seq],
+            "INSERT INTO taken (id, epoch, seq) VALUES (?1, ?2, ?3)
+             ON CONFLICT (id) DO UPDATE SET epoch = ?2, seq = ?3",
+            &params![alert.id.as_str(), alert.epoch.as_str(), seq],
         )
         .map_err(|e| e.message)?;
     }
@@ -348,8 +356,8 @@ impl Actor for Hub {
             "CREATE TABLE IF NOT EXISTS monitors (id TEXT PRIMARY KEY, url TEXT NOT NULL, every_s INTEGER NOT NULL)",
             "CREATE TABLE IF NOT EXISTS settings (k TEXT PRIMARY KEY, v TEXT NOT NULL)",
             "CREATE TABLE IF NOT EXISTS alerts (seq INTEGER PRIMARY KEY, at INTEGER NOT NULL, id TEXT NOT NULL, url TEXT NOT NULL, state TEXT NOT NULL, detail TEXT NOT NULL, delivered INTEGER NOT NULL, attempts INTEGER NOT NULL, last_error TEXT)",
-            // Each monitor's last alert number taken.
-            "CREATE TABLE IF NOT EXISTS taken (id TEXT PRIMARY KEY, seq INTEGER NOT NULL)",
+            // Each monitor's epoch and last alert number taken.
+            "CREATE TABLE IF NOT EXISTS taken (id TEXT PRIMARY KEY, epoch TEXT NOT NULL, seq INTEGER NOT NULL)",
         ] {
             storage::exec(sql, &[]).map_err(|e| e.message)?;
         }
