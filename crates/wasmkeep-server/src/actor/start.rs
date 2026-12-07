@@ -358,6 +358,7 @@ impl ActorService {
                 app_name,
                 _shares: shares,
                 witness,
+                no_alarms: config.no_alarms,
                 restoring: Default::default(),
                 tenant: config.tenant,
                 wall: config.wall_per_event,

@@ -438,6 +438,8 @@ struct ServiceInner {
     /// while it is served.
     _shares: Vec<crate::shares::Member>,
     witness: Option<Arc<crate::cluster::witness::Witness>>,
+    /// [`ActorConfig::no_alarms`]: this node's timer fires nothing.
+    no_alarms: bool,
     restoring: std::sync::Mutex<std::collections::HashMap<ActorAddress, usize>>,
     tenant: String,
     wall: Duration,

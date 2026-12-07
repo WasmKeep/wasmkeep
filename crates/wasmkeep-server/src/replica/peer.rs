@@ -26,6 +26,12 @@
 //!   witness ("no room", a segment larger than the backlog's bound, which
 //!   is never sent, a reset or a first snapshot) leaves the witness's head
 //!   behind: its landing is owed, and told before the next append.
+//! - Once the level ended there is no next append: a landing still owed is
+//!   told in the background like the others, since the witness may hold a
+//!   segment whose answer came late or never. When the hold ends, the last
+//!   landing of the tenure is told once more, for the ones that were lost:
+//!   a witness told nothing keeps those bytes, and they count against what
+//!   it may hold.
 //! - Once the backlog is empty the hold is marked drained: its release then
 //!   names neither the witness nor a tail (rule 5). A hold that ends with a
 //!   backlog releases its witness as a tail at its own generation.
@@ -114,6 +120,8 @@ struct Shared {
     changed: watch::Sender<u64>,
     /// The origin of the backlog's clock.
     base: tokio::time::Instant,
+    /// Whether the witness was asked to hold anything in this tenure.
+    asked: std::sync::atomic::AtomicBool,
 }
 
 impl Shared {
@@ -259,6 +267,8 @@ pub(super) struct Peer {
     level: PeerLevel,
     /// The actor as the witness names it: its history prefix.
     actor: String,
+    /// The tenure's generation.
+    generation: u64,
     shared: Arc<Shared>,
     uploader: tokio::task::JoinHandle<()>,
 }
@@ -266,7 +276,39 @@ pub(super) struct Peer {
 impl Drop for Peer {
     fn drop(&mut self) {
         self.uploader.abort();
+        // The end of the hold: the last landing told once more. A `landed`
+        // is best effort, and one that was lost left bytes on the witness
+        // that nothing else of this tenure will drop.
+        if !self.shared.asked.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        let Some(txid) = self.shared.queue().bucket_head() else {
+            return;
+        };
+        if tokio::runtime::Handle::try_current().is_ok() {
+            tell_landed(&self.level, &self.actor, self.generation, txid);
+        }
     }
+}
+
+/// Tells the witness, in the background, that the bucket holds the tenure
+/// up to `txid`. Best effort: a witness that misses it keeps the bytes
+/// until the next one, the end of the hold, or a takeover that seals them.
+fn tell_landed(level: &PeerLevel, actor: &str, generation: u64, txid: u64) {
+    let told = level.calls.landed(
+        level.witness,
+        actor.to_owned(),
+        generation,
+        wire::Position { generation, txid },
+    );
+    tokio::spawn(async move {
+        if let Ok(Err(e)) | Err(e) = tokio::time::timeout(ANSWER_WAIT, told)
+            .await
+            .map_err(|_| "no answer".to_owned())
+        {
+            tracing::debug!(error = %crate::logging::text(&e), "telling the witness a segment landed failed");
+        }
+    });
 }
 
 fn wire_position(id: SegmentId) -> wire::Position {
@@ -283,6 +325,7 @@ impl Peer {
             queue: SyncMutex::new(Queue::new()),
             changed,
             base: tokio::time::Instant::now(),
+            asked: std::sync::atomic::AtomicBool::new(false),
         });
         BACKLOGS
             .lock()
@@ -298,6 +341,7 @@ impl Peer {
         Self {
             level,
             actor,
+            generation,
             shared,
             uploader,
         }
@@ -344,7 +388,7 @@ impl Peer {
         // A segment the witness could never hold within the level is not
         // sent: it waits for the bucket, as after "no room".
         let fits = bytes.len() <= wire::ACTOR_BYTES;
-        let (ended, owed) = {
+        let (ended, owed, late) = {
             let mut queue = self.shared.queue();
             if let Some(reason) = queue.stopped() {
                 return Err(ReplicaError::Bucket(reason.to_owned()));
@@ -368,14 +412,22 @@ impl Peer {
             } else {
                 queue.take_owed()
             };
-            (ended, owed)
+            (ended, owed, queue.take_owed_after_end())
         };
         self.shared.bump();
+        // Owed when the level ended (the answer that ended it came after
+        // that landing): no append will carry it.
+        if let Some(at) = late {
+            tell_landed(&self.level, &self.actor, self.generation, at);
+        }
         let (reply, elapsed) = if ended {
             (WitnessReply::Pending, Duration::ZERO)
         } else if !fits {
             (WitnessReply::NoRoom, Duration::ZERO)
         } else {
+            self.shared
+                .asked
+                .store(true, std::sync::atomic::Ordering::Relaxed);
             let asked = tokio::time::Instant::now();
             let answer = tokio::time::timeout(ANSWER_WAIT, async {
                 // A segment that reached the bucket without the witness
@@ -412,11 +464,17 @@ impl Peer {
             };
             (reply, asked.elapsed())
         };
-        let mut decision = {
+        let (mut decision, late) = {
             let mut queue = self.shared.queue();
             let now = self.shared.now_ms();
-            lease.answered(&mut queue, txid, reply, elapsed, now)
+            let decision = lease.answered(&mut queue, txid, reply, elapsed, now);
+            (decision, queue.take_owed_after_end())
         };
+        // This answer ended the level after its segment landed (or with an
+        // earlier landing owed): told now, since no append will carry it.
+        if let Some(at) = late {
+            tell_landed(&self.level, &self.actor, self.generation, at);
+        }
         // Held by the witness, yet past the backlog's bounds: it waits for
         // the bucket (the amendment's counted wait).
         if reply == WitnessReply::Held && decision == Decision::Wait {
@@ -508,9 +566,13 @@ async fn upload(
                 let mut queue = shared.queue();
                 // Told of a segment the witness held, in the background
                 // (after the level ended too: it holds the bytes until
-                // told); one it did not hold is owed before the next append.
+                // told); one it did not hold is owed before the next
+                // append, or told now if the level ended (its answer may
+                // have been late: the witness may hold it all the same).
                 match target.lease.landed(&mut queue, txid) {
-                    Some(Ok(landed)) => Ok(landed.held),
+                    Some(Ok(landed)) => {
+                        Ok(landed.held.then_some(txid).max(queue.take_owed_after_end()))
+                    }
                     Some(Err(_)) => Err(ReplicaError::Late.to_string()),
                     None => Err(format!("segment {txid} landed out of order")),
                 }
@@ -526,25 +588,9 @@ async fn upload(
             }
         };
         shared.bump();
-        if !tell {
-            continue;
+        if let Some(at) = tell {
+            tell_landed(&level, &actor, generation, at);
         }
-        // Best effort, in the background: a witness that misses it keeps
-        // the bytes until the next one, or until a takeover seals them.
-        let told = level.calls.landed(
-            level.witness,
-            actor.clone(),
-            generation,
-            wire::Position { generation, txid },
-        );
-        tokio::spawn(async move {
-            if let Ok(Err(e)) | Err(e) = tokio::time::timeout(ANSWER_WAIT, told)
-                .await
-                .map_err(|_| "no answer".to_owned())
-            {
-                tracing::debug!(error = %crate::logging::text(&e), "telling the witness a segment landed failed");
-            }
-        });
     }
 }
 

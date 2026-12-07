@@ -739,6 +739,18 @@ impl Cluster {
             .collect())
     }
 
+    /// The ownership records of this app that name this node as their
+    /// witness, or as the witness of an earlier tenure (ADR 0046): one
+    /// listing of `owners/` and one read per record.
+    pub(crate) async fn records_naming_this_witness(
+        &self,
+    ) -> Result<wasmkeep_cluster::takeover::Naming, String> {
+        let owners = self.root.key(Family::Owners, "");
+        wasmkeep_cluster::takeover::records_naming(&self.control_keys, &owners, &self.node_id)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
     /// One actor's ownership record as a listing would show it (version,
     /// last-modified time, carried idle origin), or `None` without one.
     pub(crate) async fn owner_record_listed(

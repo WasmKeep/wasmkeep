@@ -201,6 +201,86 @@ async fn a_node_without_alarms_does_not_sweep_but_a_normal_node_does() {
     );
 }
 
+/// A draining node offers its alarms to a peer. A peer started with alarms
+/// off fires none, so it refuses the hand-off: the draining node keeps the
+/// alarm, and is not `drained`, until a node that fires alarms takes it.
+/// It used to accept, and the alarm then waited for another node's sweep.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_without_alarms_refuses_an_alarm_handed_to_it() {
+    use object_store::ObjectStoreExt as _;
+    let shared: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let (da, db, dc) = (
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+    );
+    let idle = Duration::from_secs(30);
+    let a = node_with("a", da.path(), &shared, idle, "t", test_actor_wasm()).await;
+    let b = node_configured(
+        "b",
+        db.path(),
+        &shared,
+        idle,
+        &["t"],
+        test_actor_wasm(),
+        Duration::from_secs(30),
+        "",
+        |config| config.no_alarms = true,
+    )
+    .await;
+    for id in ["a", "b"] {
+        wait_drain_line(&shared, id, "serving").await;
+    }
+    settle().await;
+    // An actor of a's, with an alarm due well after the drain.
+    let mut name = None;
+    for n in 0..40 {
+        let candidate = format!("timer-{n}");
+        let path = format!("/actor/t/{candidate}/alarm?in=6000");
+        let r = send(a.addr, "POST", &path, "").await;
+        assert_eq!(r.status, 200, "{}", r.body);
+        if r.node.as_deref() == Some("a") {
+            name = Some(candidate);
+            break;
+        }
+    }
+    let name = name.expect("no actor landed on a");
+
+    drain(&shared, "a").await;
+    wait_drain_line(&shared, "a", "draining").await;
+    let started = std::time::Instant::now();
+    while lease_holder(&shared, &name).await.as_deref() == Some("a") {
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "never handed over"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    // Many drain passes later, a still holds the alarm b refused.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let body = shared.get(&"nodes/a".into()).await.unwrap().bytes().await;
+    let body = String::from_utf8(body.unwrap().to_vec()).unwrap();
+    // `stuck` while b, the only peer, is set aside for its refusal.
+    assert!(
+        matches!(drain_line(&body), Some("draining" | "stuck")),
+        "a reported {:?} with its alarm handed to a node that fires none",
+        drain_line(&body)
+    );
+
+    // A node that fires alarms takes it, and fires it.
+    let c = node_with("c", dc.path(), &shared, idle, "t", test_actor_wasm()).await;
+    wait_drain_line(&shared, "a", "drained").await;
+    tokio::time::sleep(Duration::from_secs(6).saturating_sub(started.elapsed())).await;
+    wait_delivered(&shared, &[name.as_str()]).await;
+    let r = send(c.addr, "GET", &format!("/actor/t/{name}/fired"), "").await;
+    assert_eq!(
+        (r.status, r.body.trim()),
+        (200, "1"),
+        "the alarm never fired"
+    );
+    drop(b);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn entries_nobody_can_act_on_do_not_hold_back_the_rest() {
     // More stuck entries (a class no node serves) than one sweep reads,
