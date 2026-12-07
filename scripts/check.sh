@@ -330,10 +330,10 @@ if $connect; then
 elif $full || $rust; then
   skip 'the PostgreSQL suites (the connector): --connect'
 fi
-# The feed's PostgreSQL target tests, in the workspace run, pass without a
-# database when the variable is unset: say so.
-if $full && [ -z "${WASMKEEP_TEST_POSTGRES_URL:-}" ]; then
-  skip "the feed's PostgreSQL target tests (WASMKEEP_TEST_POSTGRES_URL unset)"
+# The feed's PostgreSQL target tests, wherever the nextest run above selects
+# the CLI, pass without a database when the variable is unset: say so.
+if { $full || $rust; } && [ -z "${WASMKEEP_TEST_POSTGRES_URL:-}" ]; then
+  skip "the feed's PostgreSQL target tests, where selected (WASMKEEP_TEST_POSTGRES_URL unset)"
 fi
 if $full; then
   # Every example and every language against the same tests, as the CI's

@@ -166,25 +166,40 @@ esac
 ''' % ('ready' if ready else ''), executable=True)
 
     def test_connect_without_a_runtime_is_listed_as_not_run(self):
+        self.write('crates/wasmkeep-server/tests/connect_postgres.rs', '')
         result, calls = self.run_check('--connect')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn('== not run', result.stdout)
         self.assertIn('the PostgreSQL suites (no docker or podman answering', result.stdout)
         self.assertNotIn('docker run', calls)
-        self.assertNotIn('nextest', calls)
+        self.assertNotIn('nextest run --build-jobs', calls)
 
-    def test_connect_starts_a_container_and_says_no_suites_yet(self):
+    def test_connect_without_suites_says_so_and_starts_nothing(self):
         self.docker()
         result, calls = self.run_check('--connect')
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn('docker info', calls)
-        self.assertIn('-p 127.0.0.1::5432 docker.io/library/postgres:18.4', calls)
-        self.assertIn('docker rm -f wasmkeep-connect-', calls)
+        self.assertNotIn('\ndocker ', '\n' + calls)
         self.assertNotIn('nextest', calls)
         self.assertIn('- no connect suites yet', result.stdout)
         self.assertIn('selected checks passed', result.stdout)
+        # With --full too, beside the other not-run lines.
+        result, _ = self.run_check('--full', '--connect')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('- no connect suites yet', result.stdout)
+        self.assertNotIn('the PostgreSQL suites (the connector): --connect', result.stdout)
+
+    def test_a_container_that_does_not_start_fails_the_run(self):
+        self.docker()
+        self.write('bin/docker', (self.bin / 'docker').read_text().replace('case "$1" in', 'case "$1" in\n  run) exit 125 ;;'),
+                   executable=True)
+        self.write('crates/wasmkeep-server/tests/connect_postgres.rs', '')
+        result, calls = self.run_check('--connect')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn('selected checks passed', result.stdout)
+        self.assertNotIn('nextest run --build-jobs', calls)
 
     def test_podman_when_docker_does_not_answer(self):
+        self.write('crates/wasmkeep-server/tests/connect_postgres.rs', '')
         self.docker()
         os.rename(self.bin / 'docker', self.bin / 'podman')
         self.write('bin/podman', (self.bin / 'podman').read_text().replace('docker $*', 'podman $*'), executable=True)
@@ -192,6 +207,7 @@ esac
         result, calls = self.run_check('--connect')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn('podman run', calls)
+        self.assertIn('pg=postgres://postgres:connect-test@127.0.0.1:55432/connect_test', calls)
         self.assertIn('podman rm -f', calls)
         self.assertNotIn('docker run', calls)
 
@@ -230,6 +246,7 @@ esac
         result, calls = self.run_check()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn('the PostgreSQL suites (the connector): --connect', result.stdout)
+        self.assertIn("the feed's PostgreSQL target tests, where selected", result.stdout)
         self.assertNotIn('\ndocker ', '\n' + calls)
         # A documentation change lists nothing gated on a database.
         (self.root / 'crates/wasmkeep-server/src/error.rs').unlink()
@@ -339,7 +356,8 @@ esac
         self.assertIn('the S3 suites', result.stdout)
         self.assertIn('real-bucket soak', result.stdout)
         self.assertIn('the PostgreSQL suites (the connector): --connect', result.stdout)
-        self.assertIn("the feed's PostgreSQL target tests (WASMKEEP_TEST_POSTGRES_URL unset)", result.stdout)
+        self.assertIn("the feed's PostgreSQL target tests, where selected (WASMKEEP_TEST_POSTGRES_URL unset)",
+                      result.stdout)
         self.assertIn('languages.sh', calls)
         self.assertNotIn('every language (CHECK_SKIP_LANGS=1)', result.stdout)
 

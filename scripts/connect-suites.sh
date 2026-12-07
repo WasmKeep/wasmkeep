@@ -26,6 +26,19 @@ case "$threads" in
   *[!0-9]*|0*) echo 'WASMKEEP_TEST_THREADS must be a positive integer' >&2; exit 2 ;;
 esac
 
+# The connect selector: each tests/connect_*.rs binary, and the `connect`
+# module of the cluster suite.
+tests=()
+for suite in crates/wasmkeep-server/tests/connect_*.rs; do
+  [ -e "$suite" ] && tests+=(--test "$(basename "$suite" .rs)")
+done
+if [ -e crates/wasmkeep-server/tests/cluster/connect.rs ]; then tests+=(--test cluster); fi
+if [ "${#tests[@]}" -eq 0 ]; then
+  # Nothing to run: no database is started or needed.
+  not_run 'no connect suites yet'
+  exit 0
+fi
+
 runtime=
 container=
 cleanup() {
@@ -72,16 +85,5 @@ else
   echo "PostgreSQL suites against $POSTGRES_IMAGE ($runtime, 127.0.0.1:$port)"
 fi
 
-# The connect selector: each tests/connect_*.rs binary, and the `connect`
-# module of the cluster suite.
-tests=()
-for suite in crates/wasmkeep-server/tests/connect_*.rs; do
-  [ -e "$suite" ] && tests+=(--test "$(basename "$suite" .rs)")
-done
-if [ -e crates/wasmkeep-server/tests/cluster/connect.rs ]; then tests+=(--test cluster); fi
-if [ "${#tests[@]}" -eq 0 ]; then
-  not_run 'no connect suites yet'
-  exit 0
-fi
 cargo nextest run --build-jobs 4 --test-threads "$threads" -p wasmkeep-server --locked "${tests[@]}" \
   -E 'binary(/^connect_/) | (binary(=cluster) & test(/^connect::/))'
