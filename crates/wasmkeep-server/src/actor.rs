@@ -1095,6 +1095,16 @@ impl ActorService {
         self.begin_shutdown();
         self.stop_actors(crate::http::SHUTDOWN_GRACE, false, 1001, "app deleted")
             .await;
+        // What this node's witness store holds of the app goes with it: a
+        // new app of the same name starts its generations over.
+        if let Some(witness) = self.inner.witness.clone() {
+            let forgotten = tokio::task::spawn_blocking(move || witness.forget_app()).await;
+            if !matches!(forgotten, Ok(Ok(_))) {
+                tracing::warn!(
+                    "removing the deleted app's tenures from this node's witness store failed; the node's next start for an app of this name removes them"
+                );
+            }
+        }
         // No new database is opened past the closed mailboxes.
         let dir = self.inner.local_app_dir.clone();
         let removed = tokio::task::spawn_blocking(move || {

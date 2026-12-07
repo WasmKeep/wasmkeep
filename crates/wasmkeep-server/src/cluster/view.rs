@@ -844,6 +844,52 @@ impl Cluster {
         self.suspect_for(peer, self.heartbeat_horizon_ms);
     }
 
+    /// How long a peer that fires no alarms is left out of alarm hand-offs
+    /// before it is asked again.
+    const NO_ALARMS_FOR_MS: u64 = 60_000;
+
+    /// What a failed alarm hand-off to `peer` says of it. A peer that fires
+    /// no alarms is left out of alarm hand-offs for a while (the process
+    /// that said so: a restart without the setting is asked again), and
+    /// stays a peer for everything else; any other failure suspects it.
+    pub(crate) fn alarm_refused(&self, peer: &str, why: &super::HandOffError) {
+        if !matches!(why, super::HandOffError::NoAlarms(_)) {
+            self.suspect(peer);
+            return;
+        }
+        let until = now_ms().saturating_add(Self::NO_ALARMS_FOR_MS);
+        let instance = self.peer_instance(peer);
+        self.no_alarm_peers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(peer.to_owned(), (until, instance));
+    }
+
+    /// The peers to leave out of an alarm hand-off: they fire none.
+    pub(crate) fn no_alarm_peers(&self) -> Vec<String> {
+        let now = now_ms();
+        let mut peers = self
+            .no_alarm_peers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        peers.retain(|peer, (until, instance)| {
+            *until > now && *instance == self.peer_instance(peer)
+        });
+        peers.keys().cloned().collect()
+    }
+
+    /// The peer to hand `address`'s alarm to, given the one `chosen` for
+    /// the actor: that one, unless it fires no alarms; then the choice
+    /// among the others, if any.
+    pub(crate) fn alarm_peer(&self, address: &ActorAddress, chosen: &str) -> Option<String> {
+        let none = self.no_alarm_peers();
+        if none.iter().any(|p| p == chosen) {
+            self.chosen_peer_apart(address, &none)
+        } else {
+            Some(chosen.to_owned())
+        }
+    }
+
     /// [`Self::suspect`], for `ms`.
     pub(crate) fn suspect_for(&self, peer: &str, ms: u64) {
         let until = now_ms().saturating_add(ms);

@@ -88,9 +88,10 @@ impl ActorService {
             .as_ref()
             .filter(|c| c.witness_enabled())
             .map(|c| {
-                let witness = Arc::new(crate::cluster::witness::Witness::open(
+                let witness = Arc::new(crate::cluster::witness::Witness::open_at(
                     &config.storage.data_dir,
                     c.serves(),
+                    Some(&config.blob_epoch),
                 )?);
                 c.witness_started(&witness);
                 Ok::<_, Error>(witness)

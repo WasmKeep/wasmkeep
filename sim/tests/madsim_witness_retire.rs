@@ -4,9 +4,19 @@
 //! stop before they resolve, landings told or lost, late appends of ended
 //! tenures, restarts, and retirements between any two steps.
 //!
+//! Also: a tenure its record named that wrote nothing and ended uncleanly
+//! (its takeover's seal is the store's first sight of it), and the app
+//! deleted and created again, its generations starting over, the store
+//! forgetting what it held of the earlier app.
+//!
 //! - Every restore covers every acknowledged write, whatever was retired.
 //! - Once every landing is told, the store keeps one tenure of the actor at
 //!   most, and no byte.
+//! - An actor's newest tenure is never refused an append.
+//!
+//! Not modelled here: the owner's side (`madsim_witness`, its third part),
+//! and the node's directories, which the node's own tests remove and
+//! reopen.
 //!
 //! The mutants run the same seeds as the real store.
 #![cfg(madsim)]
@@ -39,6 +49,8 @@ struct Outcome {
     late_refused: usize,
     interrupted: usize,
     restarts: usize,
+    recreated: usize,
+    unwritten: usize,
 }
 
 struct World {
@@ -169,8 +181,24 @@ fn simulate(seed: u64, mutation: Mutation) -> Outcome {
     // takeover's uploads.
     let mut stale: Option<Position> = None;
     let tenures = 4 + w.rng.below(5);
-    for generation in 1..=tenures {
+    let mut generation = 0;
+    for _ in 0..tenures {
+        generation += 1;
         w.between();
+        if tail.is_none() && generation > 1 && w.rng.chance(12) {
+            // The app deleted and created again: an empty bucket, and
+            // generations that start over. Its nodes forget what their
+            // stores held of the earlier app before they serve the new one.
+            while w.store.forget("tenant/app/").unwrap().is_some() {}
+            w.bucket.clear();
+            w.acknowledged.clear();
+            w.last.clear();
+            w.sealed.clear();
+            stale = None;
+            w.txid = 0;
+            generation = 1;
+            w.out.recreated += 1;
+        }
         if let Some(of) = tail {
             // Rule 2: resolve the tail before the restore. Rule 4: this
             // tenure names no witness.
@@ -252,6 +280,7 @@ fn simulate(seed: u64, mutation: Mutation) -> Outcome {
                 // the level ends there, and the write is not acknowledged.
                 answer => {
                     assert_ne!(mutation, Mutation::None, "seed {seed}: {answer:?}");
+                    w.violate("an actor's newest tenure was refused an append");
                     w.txid -= 1;
                     break;
                 }
@@ -273,6 +302,12 @@ fn simulate(seed: u64, mutation: Mutation) -> Outcome {
         }
         if !w.last.contains_key(&generation) {
             // Named in the record, nothing written: nothing on the store.
+            // Ended uncleanly, it is still the next acquisition's tail,
+            // and that takeover's seal is the store's first sight of it.
+            if w.rng.chance(30) {
+                tail = Some(generation);
+                w.out.unwritten += 1;
+            }
             continue;
         }
         if w.rng.chance(60) {
@@ -324,6 +359,7 @@ fn simulate(seed: u64, mutation: Mutation) -> Outcome {
 #[test]
 fn a_store_forgets_only_tenures_that_are_over() {
     let (mut retired, mut behind, mut late, mut interrupted, mut restarts) = (0, 0, 0, 0, 0);
+    let (mut recreated, mut unwritten) = (0, 0);
     for seed in 0..seeds() {
         let out = simulate(seed, Mutation::None);
         assert!(out.violation.is_none(), "seed {seed}: {out:?}");
@@ -332,13 +368,21 @@ fn a_store_forgets_only_tenures_that_are_over() {
         late += out.late_refused;
         interrupted += out.interrupted;
         restarts += out.restarts;
+        recreated += out.recreated;
+        unwritten += out.unwritten;
     }
     assert!(
-        retired > 0 && behind > 0 && late > 0 && interrupted > 0 && restarts > 0,
-        "retired {retired}, behind {behind}, late {late}, interrupted {interrupted}, restarts {restarts}"
+        retired > 0
+            && behind > 0
+            && late > 0
+            && interrupted > 0
+            && restarts > 0
+            && recreated > 0
+            && unwritten > 0,
+        "retired {retired}, behind {behind}, late {late}, interrupted {interrupted}, restarts {restarts}, recreated {recreated}, unwritten {unwritten}"
     );
     eprintln!(
-        "safe: {} seeds; {retired} tenures retired, {behind} seals behind, {late} late appends refused, {interrupted} takeovers interrupted, {restarts} restarts",
+        "safe: {} seeds; {retired} tenures retired, {behind} seals behind, {late} late appends refused, {interrupted} takeovers interrupted, {restarts} restarts, {recreated} apps created again, {unwritten} unclean tenures that wrote nothing",
         seeds()
     );
 }
@@ -378,5 +422,15 @@ fn an_append_to_a_tenure_that_is_over_is_caught() {
     caught(
         Mutation::AppendToPassed,
         "a tenure that is over stays on the store",
+    );
+}
+
+/// An app created again starts its generations over: with its old tenures
+/// left on the store, its first appends are below them and refused.
+#[test]
+fn keeping_the_tenures_of_an_app_created_again_is_caught() {
+    caught(
+        Mutation::ForgetKeeps,
+        "an actor's newest tenure was refused an append",
     );
 }

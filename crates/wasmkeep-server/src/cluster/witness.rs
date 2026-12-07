@@ -40,6 +40,12 @@ const DRAIN_WAIT: Duration = Duration::from_secs(30);
 /// rests on that, not on the guess: a stop that does not wait removes
 /// nothing.
 const QUIET: Duration = BACKLOG_AGE.saturating_add(ANSWER_WAIT);
+/// What the background removal of finished tenures waits between two of
+/// them, with the store's lock free.
+const RETIRE_PAUSE: Duration = Duration::from_millis(2);
+/// Where each app's epoch is kept, beside the store (not in it: the store
+/// reads every file under its own directory as a tenure's).
+const EPOCHS: &str = "witness-apps";
 
 type Stores = BTreeMap<PathBuf, Weak<NodeStore>>;
 static STORES: LazyLock<Mutex<Stores>> = LazyLock::new(Mutex::default);
@@ -60,6 +66,8 @@ pub(crate) struct NodeStore {
     shares: Mutex<Shares>,
     /// Whether a task is removing the tenures that are over.
     retiring: std::sync::atomic::AtomicBool,
+    /// Whether a failed removal was logged.
+    retire_failed: std::sync::atomic::AtomicBool,
     changed: tokio::sync::Notify,
     /// Whether a process stop said which bytes it did not wait for: each
     /// app's runtime waits on the same store, and one line says it.
@@ -99,21 +107,31 @@ impl NodeStore {
     /// Removes the files of the tenures that are over and hold nothing
     /// (`Store::retire`), one tenure per turn of the store's lock, so a
     /// call waits behind one tenure's removal at most.
-    fn retire(&self) {
+    ///
+    /// `pause` between two turns: a `std` mutex is not fair, and a loop
+    /// that took it again at once could keep a call waiting past the
+    /// second its owner gives it. A removal that fails leaves that tenure
+    /// for the next start (the store goes on: `Store::retire`), and is
+    /// logged once per process.
+    fn retire(&self, pause: Duration) {
         loop {
-            let mut s = self.state();
-            match s.store.retire() {
+            let retired = self.state().store.retire();
+            match retired {
                 Ok(Some((actor, generation))) => {
                     tracing::debug!(actor = %crate::logging::text(&actor), generation, "a finished tenure was removed from the witness store");
                 }
                 Ok(None) => return,
                 Err(error) => {
-                    tracing::warn!(
-                        ?error,
-                        "removing a finished tenure from the witness store failed: the store takes nothing more until this node restarts"
-                    );
-                    return;
+                    if !self.retire_failed.swap(true, Ordering::Relaxed) {
+                        tracing::warn!(
+                            ?error,
+                            "removing a finished tenure from the witness store failed: its files stay until this node's next start, and the store goes on (logged once)"
+                        );
+                    }
                 }
+            }
+            if !pause.is_zero() {
+                std::thread::sleep(pause);
             }
         }
     }
@@ -126,13 +144,13 @@ impl NodeStore {
             return;
         }
         let node = Arc::clone(self);
-        let run = move || {
-            node.retire();
+        let run = move |pause| {
+            node.retire(pause);
             node.retiring.store(false, Ordering::Release);
         };
         match tokio::runtime::Handle::try_current() {
-            Ok(runtime) => drop(runtime.spawn_blocking(run)),
-            Err(_) => run(),
+            Ok(runtime) => drop(runtime.spawn_blocking(move || run(RETIRE_PAUSE))),
+            Err(_) => run(Duration::ZERO),
         }
     }
 }
@@ -147,17 +165,40 @@ pub(crate) struct Witness {
     /// Whether this node is asked to drain: an append is then refused, not
     /// answered "no room" ([`Witness::set_node_draining`]).
     node_draining: std::sync::atomic::AtomicBool,
-    /// Whether the store was ever asked to hold or seal a tenure of this
-    /// app: some record named this node as its witness.
-    witnessed: std::sync::atomic::AtomicBool,
     /// When the current drain first found the store holding this app's
     /// bytes, and whether what was left was reported.
     drain_waits: Mutex<Option<(tokio::time::Instant, bool)>>,
 }
 
 impl Witness {
+    /// Opens the store for `app` with no epoch: its tenures are kept as
+    /// they are.
+    #[cfg(test)]
     pub(crate) fn open(data: &Path, app: &str) -> Result<Self, crate::Error> {
-        Self::open_inner(data, app).map_err(|e| {
+        Self::open_at(data, app, None)
+    }
+
+    /// Opens the store for `app` at `epoch`, the app's identity since it
+    /// was last created or restored (`ActorConfig::blob_epoch`). The epoch
+    /// the store last served the app at is kept beside it; under another,
+    /// the app was deleted and created again, or restored, since the store
+    /// held its tenures: they are of an app that is gone, and are removed
+    /// before any call is answered. The new app's generations start over,
+    /// and an old tenure of a higher generation would refuse its appends
+    /// and answer its seals "behind". With no epoch on record (a store
+    /// written before this was kept), the tenures are kept.
+    pub(crate) fn open_at(
+        data: &Path,
+        app: &str,
+        epoch: Option<&str>,
+    ) -> Result<Self, crate::Error> {
+        let witness = Self::open_inner(data, app).and_then(|w| {
+            if let Some(epoch) = epoch {
+                w.settle_epoch(data, epoch)?;
+            }
+            Ok(w)
+        });
+        witness.map_err(|e| {
             crate::Error::Config(format!(
                 "cannot open witness store {}: {e:?}",
                 data.display()
@@ -202,6 +243,7 @@ impl Witness {
                         fsync_ns,
                     }),
                     retiring: std::sync::atomic::AtomicBool::new(false),
+                    retire_failed: std::sync::atomic::AtomicBool::new(false),
                     changed: tokio::sync::Notify::new(),
                     unwaited_told: std::sync::atomic::AtomicBool::new(false),
                 });
@@ -217,13 +259,11 @@ impl Witness {
             }
         };
         *node.shares().apps.entry(app.to_owned()).or_default() += 1;
-        let witnessed = node.state().store.witnessed(&format!("{app}/"));
         Ok(Self {
             node,
             app: app.to_owned(),
             draining: std::sync::atomic::AtomicBool::new(false),
             node_draining: std::sync::atomic::AtomicBool::new(false),
-            witnessed: std::sync::atomic::AtomicBool::new(witnessed),
             drain_waits: Mutex::new(None),
         })
     }
@@ -232,16 +272,65 @@ impl Witness {
         self.node.id
     }
 
-    pub(crate) fn empty(&self) -> bool {
-        self.node.shares().used.get(&self.app).copied().unwrap_or(0) == 0
+    /// See [`Self::open_at`].
+    fn settle_epoch(&self, data: &Path, epoch: &str) -> Result<(), Error> {
+        let dir = fs::canonicalize(data)
+            .map_err(|_| Error::Disk)?
+            .join(EPOCHS);
+        let file = dir.join(format!("{}.epoch", self.app));
+        let known = match fs::read_to_string(&file) {
+            Ok(known) => Some(known),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(_) => return Err(Error::Disk),
+        };
+        if known.as_deref() == Some(epoch) {
+            return Ok(());
+        }
+        if known.is_some() {
+            let (tenures, bytes) = self.forget_app()?;
+            tracing::warn!(app = %crate::logging::named(&self.app), tenures, bytes, "the app was created again or restored since this node's witness store last served it: what the store held of the earlier app was removed");
+        }
+        // The tenures first, the epoch after: cut between the two, the
+        // next start removes them again.
+        let parent = file.parent().ok_or(Error::Disk)?;
+        fs::create_dir_all(parent).map_err(|_| Error::Disk)?;
+        let temp = parent.join(".pending");
+        let written = File::create(&temp)
+            .and_then(|mut f| f.write_all(epoch.as_bytes()).and_then(|()| f.sync_all()))
+            .and_then(|()| fs::rename(&temp, &file))
+            .and_then(|()| File::open(parent)?.sync_all());
+        written.map_err(|_| Error::Disk)
     }
 
-    /// Whether the store was ever asked to hold or seal a tenure of this
-    /// app, by this process or an earlier one: read without the store's
-    /// lock. A node never asked is named by no record that has written
-    /// anything, and a drain does not count the records for it.
-    pub(crate) fn witnessed(&self) -> bool {
-        self.witnessed.load(std::sync::atomic::Ordering::Relaxed)
+    /// Removes everything the store holds of this app, tenure by tenure:
+    /// the app was deleted, or created again. Returns the tenures and the
+    /// bytes removed.
+    pub(crate) fn forget_app(&self) -> Result<(usize, usize), Error> {
+        let prefix = format!("{}/", self.app);
+        let mut tenures = 0;
+        let before = self.node.shares().used.get(&self.app).copied().unwrap_or(0);
+        loop {
+            let mut s = self.node.state();
+            let forgotten = s.store.forget(&prefix);
+            let bytes = s.store.bytes();
+            drop(s);
+            let mut shares = self.node.shares();
+            let left = shares.used.get(&self.app).copied().unwrap_or(0);
+            let now = left.saturating_sub(shares.bytes.saturating_sub(bytes));
+            shares.used.insert(self.app.clone(), now);
+            shares.bytes = bytes;
+            drop(shares);
+            match forgotten? {
+                Some(_) => tenures += 1,
+                None => break,
+            }
+        }
+        self.node.changed.notify_waiters();
+        Ok((tenures, before))
+    }
+
+    pub(crate) fn empty(&self) -> bool {
+        self.node.shares().used.get(&self.app).copied().unwrap_or(0) == 0
     }
 
     /// Whether this node is asked to drain (not merely stopping). A
@@ -339,6 +428,9 @@ impl Witness {
     /// accepted, if their node is then removed.
     pub(crate) async fn drain_pass(&self) -> bool {
         self.set_draining(true);
+        // Behind a call in flight: an append admitted before the drain may
+        // be syncing, and the counts move only once it is held.
+        drop(self.node.state());
         if self.empty() {
             return true;
         }
@@ -445,6 +537,7 @@ impl Witness {
         // Left by the store's opening or an earlier call: not this call's.
         s.fsync_ns.store(0, Ordering::Relaxed);
         let append = matches!(message, Message::Append { .. });
+        let mut drain_refused = false;
         // Any call about a tenure, whatever its answer, says its owner (or
         // a takeover) is at work on it now.
         let tenure = match &message {
@@ -458,10 +551,6 @@ impl Witness {
             _ => None,
         }
         .map(|(actor, generation)| (format!("{}/{actor}", self.app), generation));
-        if matches!(message, Message::Append { .. } | Message::Seal { .. }) {
-            self.witnessed
-                .store(true, std::sync::atomic::Ordering::Relaxed);
-        }
         if let Some(tenure) = tenure {
             let now = tokio::time::Instant::now();
             s.calls.retain(|_, at| *at + QUIET > now);
@@ -478,7 +567,9 @@ impl Witness {
                         .node_draining
                         .load(std::sync::atomic::Ordering::Acquire)
                 {
-                    // Refused: the level ends for that tenure.
+                    // Refused: the level ends for that tenure. A drain's
+                    // refusals are not the store's errors.
+                    drain_refused = true;
                     Err(Error::Sealed)
                 } else if !replay
                     && (self.draining.load(std::sync::atomic::Ordering::Acquire)
@@ -536,7 +627,9 @@ impl Witness {
                 .observe(Duration::from_nanos(fsync));
         }
         let reply = result.unwrap_or_else(|_| {
-            crate::metrics::inc(&crate::metrics::METRICS.witness_errors);
+            if !drain_refused {
+                crate::metrics::inc(&crate::metrics::METRICS.witness_errors);
+            }
             Message::Failed { store: id }
         });
         if matches!(reply, Message::NoRoom { .. }) {
@@ -1629,21 +1722,88 @@ mod tests {
         assert_eq!(w.id(), id);
         assert_eq!(w.node.state().store.tenures(), 2);
         assert!(w.empty());
-        // What a drain reads to know whether records may name this node:
-        // kept across the restart by each actor's newest tenure.
-        assert!(w.witnessed());
-        let other = Witness::open(dir.path(), "t/sho").unwrap();
-        assert!(!other.witnessed());
+    }
+
+    /// An app deleted and created again starts its generations over. The
+    /// store keeps the epoch it last served the app at: under another, what
+    /// it held of the earlier app is removed before any call, so the new
+    /// app's first tenure is held. Left there, the old tenure (generation
+    /// 9) refused every append of the new app below it.
+    #[test]
+    fn an_app_created_again_never_meets_its_old_tenures() {
+        let dir = tempfile::tempdir().unwrap();
+        let w = Witness::open_at(dir.path(), "t/shop", Some("first")).unwrap();
+        let other = Witness::open_at(dir.path(), "t/shop2", Some("first")).unwrap();
+        let id = w.id();
+        for generation in [8, 9] {
+            assert_eq!(
+                w.apply(segment(id, "counter/a", generation, generation), None),
+                Ok(Message::Held { store: id })
+            );
+        }
         assert_eq!(
-            other.apply(landed(id, "counter/a", 1, 1), None),
-            Ok(Message::LandedOk { store: id })
-        );
-        assert!(!other.witnessed());
-        assert_eq!(
-            other.apply(segment(id, "counter/a", 1, 1), None),
+            other.apply(segment(id, "counter/a", 9, 9), None),
             Ok(Message::Held { store: id })
         );
-        assert!(other.witnessed());
+        // The generation going down, with the old tenures there.
+        assert_eq!(
+            w.apply(segment(id, "counter/a", 1, 1), None),
+            Ok(Message::Failed { store: id })
+        );
+        drop(w);
+        // The same epoch: the same app, everything kept.
+        let w = Witness::open_at(dir.path(), "t/shop", Some("first")).unwrap();
+        assert!(!w.empty());
+        assert_eq!(w.node.state().store.tenures(), 3);
+        drop(w);
+        let w = Witness::open_at(dir.path(), "t/shop", Some("second")).unwrap();
+        assert!(w.empty());
+        assert_eq!(w.node.state().store.tenures(), 1, "the other app's");
+        assert!(!other.empty());
+        assert!(
+            !dir.path()
+                .join("witness/tenures/t/shop/counter/a@0000000000000009")
+                .exists()
+        );
+        assert_eq!(
+            w.apply(segment(id, "counter/a", 1, 1), None),
+            Ok(Message::Held { store: id })
+        );
+        let sealed = w.apply(
+            Message::Seal {
+                store: id,
+                actor: "counter/a".into(),
+                generation: 1,
+                head: Position::default(),
+            },
+            None,
+        );
+        assert!(matches!(sealed, Ok(Message::Tail { entries, .. }) if entries.len() == 1));
+        drop(w);
+        // Kept across a restart at the new epoch.
+        let w = Witness::open_at(dir.path(), "t/shop", Some("second")).unwrap();
+        assert!(!w.empty());
+        // A deleted app's tenures go when its node stops serving it.
+        assert_eq!(w.forget_app().unwrap(), (1, 32));
+        assert!(w.empty());
+        assert_eq!(w.node.state().store.tenures(), 1);
+    }
+
+    /// A store that kept no epoch (written before one was kept) keeps its
+    /// tenures at its first start with one: they may hold writes a
+    /// takeover still needs.
+    #[test]
+    fn a_store_with_no_epoch_on_record_keeps_its_tenures() {
+        let dir = tempfile::tempdir().unwrap();
+        let w = Witness::open(dir.path(), "t/shop").unwrap();
+        let id = w.id();
+        w.apply(append(id, 1), None).unwrap();
+        drop(w);
+        let w = Witness::open_at(dir.path(), "t/shop", Some("first")).unwrap();
+        assert!(!w.empty());
+        drop(w);
+        let w = Witness::open_at(dir.path(), "t/shop", Some("first")).unwrap();
+        assert!(!w.empty());
     }
 
     /// A store left by a version that kept every tenure is cleaned at the

@@ -58,6 +58,7 @@ async fn receiver(refuse: bool, secret: bool) -> Arc<Cluster> {
         seen: None,
         version: String::new(),
         can_witness: false,
+        can_witness_landings: false,
         witness_store: None,
         serving_since: None,
     };

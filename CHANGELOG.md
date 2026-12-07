@@ -18,14 +18,18 @@ The text under a version's heading is its GitHub release text
   now removed, with its directory, once a later tenure of the same actor
   is on the store; an actor's newest tenure there is kept. A store
   written by 0.12 is cleaned at the node's first start. A tenure that is
-  over takes no late append.
+  over takes no late append. What a store holds of an app is removed when
+  the app is deleted, and at a node's first start after the app was
+  created again or restored (its generations start over).
 - **A witness is told the landings it was owed.** A segment the witness
   held but answered for too late (the level then ends for that tenure),
   or a landing whose message was lost, stayed on the witness for good and
   counted against its 256 MiB, after which `peer-held` classes fell back
   to the bucket's latency with no error. The owner now tells such a
   landing once the level has ended, and the tenure's last landing once
-  more when its hold ends.
+  more when its hold ends, to a witness that announces the new
+  `witness-landings` capability word (every node from this version). A
+  witness of 0.12.0 is told what 0.12.0 told it.
 - **A draining witness ends the level instead of answering "no room".**
   Tenures that named a draining node asked it again at every write. It
   now refuses the append, and their writes wait for the bucket until the
@@ -44,8 +48,9 @@ The text under a version's heading is its GitHub release text
 - **A node started with `--no-alarms` refuses alarm hand-offs.** A
   draining node could hand an alarm to a peer that fires none: the alarm
   then waited for another node's sweep, and the draining node reported
-  `drained`. The peer now answers 409, and the draining node keeps the
-  alarm until a node that fires alarms takes it.
+  `drained`. The peer now answers 409, and the sender offers the alarm to
+  another node, keeping it until one that fires alarms takes it; the peer
+  is left out of alarm hand-offs only, and still takes actors.
 
 ### Changed
 

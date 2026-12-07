@@ -200,7 +200,12 @@ impl ActorService {
         // here would wait for another node's sweep to find it. Refused, the
         // sender keeps it and offers it to another peer.
         if self.inner.no_alarms {
-            return text_response(StatusCode::CONFLICT, "this node fires no alarms\n");
+            let mut refused = text_response(StatusCode::CONFLICT, "this node fires no alarms\n");
+            refused.headers_mut().insert(
+                crate::cluster::NO_ALARMS,
+                hyper::header::HeaderValue::from_static("1"),
+            );
+            return refused;
         }
         // An owner learned before the hand-over would make the alarm path
         // skip the actor as someone else's.
@@ -330,7 +335,8 @@ pub(super) async fn drain_loop(service: std::sync::Weak<ServiceInner>, cluster: 
         let counted = left > 0
             || !cluster.nothing_pending()
             || !witness_empty
-            || inner.witness.as_ref().is_none_or(|w| !w.witnessed())
+            || inner.witness.is_none()
+            || !inner.has_peer_held_class()
             || named.counted(&cluster);
         let state = match (left, any_peer) {
             (0, _) if cluster.nothing_pending() && witness_empty && counted => DrainState::Drained,
@@ -340,6 +346,16 @@ pub(super) async fn drain_loop(service: std::sync::Weak<ServiceInner>, cluster: 
         };
         cluster.set_drain_state(state);
         drop(inner);
+    }
+}
+
+impl ServiceInner {
+    /// Whether a class of the app's current version acknowledges on a
+    /// witness (`writes = "peer-held"`): only then can a record name one.
+    fn has_peer_held_class(&self) -> bool {
+        read(&self.classes)
+            .values()
+            .any(|c| c.writes == crate::apps::Writes::PeerHeld)
     }
 }
 
@@ -355,9 +371,10 @@ const NAMED_WAIT: Duration = Duration::from_secs(30);
 /// left. A drained node holds no actor, but the takeover of an actor whose
 /// record names it, after an unclean stop of that actor's owner, asks its
 /// store to seal, and waits while the store does not answer: such a node
-/// can be restarted, not removed. A node whose store was never asked to
-/// hold a tenure of the app (no `peer-held` class, or none that wrote)
-/// counts nothing: the count reads every record of the app. `drained`
+/// can be restarted, not removed. An app with no `peer-held` class counts
+/// nothing (no record of it names a witness, and the count reads every
+/// record of the app); one with such a class counts whether or not this
+/// node's store was ever asked to hold anything. `drained`
 /// keeps its meaning (no actor,
 /// no socket, no alarm left: a rolling upgrade waits for nothing more);
 /// what it does not mean is said in the log, with the count.
@@ -601,7 +618,9 @@ async fn hand_off(
 ) -> bool {
     // An actor kept apart from a companion goes to a peer that does not
     // hold it, if there is one (ADR 0041, amendment of 2026-11-22).
-    let avoid = ActorState::companion_owner(inner.companion(address), cluster).await;
+    let mut avoid = ActorState::companion_owner(inner.companion(address), cluster).await;
+    // And to one that fires alarms.
+    avoid.extend(cluster.no_alarm_peers());
     let Some(peer) = cluster.chosen_peer_apart(address, &avoid) else {
         inner.alarms.set_if_earlier(address.clone(), at);
         return false;
@@ -613,7 +632,7 @@ async fn hand_off(
         }
         Err(e) => {
             tracing::info!(app = %crate::logging::app(address), actor = %crate::logging::actor(address), %peer, error = %e, "alarm hand-off failed; kept here");
-            cluster.suspect(&peer);
+            cluster.alarm_refused(&peer, &e);
             inner.alarms.set_if_earlier(address.clone(), at);
             false
         }

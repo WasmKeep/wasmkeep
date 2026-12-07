@@ -232,6 +232,16 @@ impl Cluster {
 struct NodeWitness(Weak<Cluster>);
 
 impl crate::replica::WitnessCalls for NodeWitness {
+    fn takes_late_landings(&self, witness: Named) -> bool {
+        let Some(cluster) = self.0.upgrade() else {
+            return false;
+        };
+        let peers = cluster.peers.read().unwrap_or_else(|p| p.into_inner());
+        peers
+            .get(witness.node.as_str())
+            .is_some_and(|p| p.can_witness_landings)
+    }
+
     fn append(&self, witness: Named, append: Append) -> BoxFuture<'static, Result<Answer, String>> {
         let cluster = self.0.clone();
         Box::pin(async move {

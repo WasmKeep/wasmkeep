@@ -195,7 +195,9 @@ fn a_start_retires_the_tenures_an_earlier_version_left() {
 }
 
 /// A retirement cut at any step, before or after the step reached the
-/// disk, poisons the store; the next start opens it and finishes.
+/// disk, leaves the store at work: the tenure is over and takes no write,
+/// so nothing else depends on which of its files are left. The next start
+/// opens the store and finishes.
 #[test]
 fn a_retirement_cut_short_at_any_step_is_finished_by_the_next_start() {
     // landed, sealed and base: a removal and a directory sync each.
@@ -209,20 +211,105 @@ fn a_retirement_cut_short_at_any_step_is_finished_by_the_next_start() {
             s.append(ID, segment(2, 2, 1)).unwrap();
             disk.fail(call, after);
             assert_eq!(s.retire(), Err(Error::Disk), "call {call}");
-            assert_eq!(s.retire(), Err(Error::Poisoned));
-            assert_eq!(s.append(ID, segment(2, 3, 2)), Err(Error::Poisoned));
+            // Not tried again by this process, and nothing else is stopped.
+            assert_eq!(s.retire(), Ok(None));
+            assert_eq!(s.append(ID, segment(2, 3, 2)), Ok(Answer::Held));
+            // Whatever is left of the tenure takes no write and answers
+            // no seal.
+            assert_eq!(s.landed(ID, ACTOR, 1, at(1, 1)), Ok(()));
+            assert_eq!(s.seal(ID, ACTOR, 1, at(1, 1)), Err(Error::Gap));
+            assert_eq!(s.append(ID, segment(1, 2, 1)), Err(Error::Sealed));
             drop(s);
             disk.crash();
             let mut s = open(&disk);
-            // The last sync may have reached the disk before it failed.
-            let done = call == 6 && after;
-            assert_eq!(s.tenures(), if done { 1 } else { 2 }, "call {call}");
-            let retired = s.retire().unwrap();
-            assert_eq!(retired.is_none(), done, "call {call} after {after}");
-            assert_eq!(s.tenures(), 1);
+            // The step that failed may have reached the disk all the same,
+            // with a later sync of the store's.
+            while s.retire().unwrap().is_some() {}
+            assert_eq!(s.tenures(), 1, "call {call} after {after}");
             assert_eq!(files_of(&disk, 1), Vec::<String>::new());
-            assert_eq!(s.bytes(), 8);
-            assert_eq!(s.append(ID, segment(2, 3, 2)), Ok(Answer::Held));
+            assert_eq!(s.bytes(), 16);
+            assert_eq!(s.append(ID, segment(2, 4, 2)), Ok(Answer::Held));
+        }
+    }
+}
+
+/// A seal of a tenure that is over and holds nothing is "behind" with its
+/// files still there too: a removal cut after the landing mark went would
+/// otherwise answer from the base, as if nothing had landed.
+#[test]
+fn a_seal_of_an_over_and_empty_tenure_is_behind_before_it_is_retired() {
+    let disk = MemoryDisk::default();
+    let mut s = open(&disk);
+    s.append(ID, segment(1, 1, 0)).unwrap();
+    s.landed(ID, ACTOR, 1, at(1, 1)).unwrap();
+    s.append(ID, segment(2, 2, 1)).unwrap();
+    assert_eq!(s.retirable(), 1);
+    assert_eq!(s.seal(ID, ACTOR, 1, at(1, 1)), Err(Error::Gap));
+    assert_eq!(s.seal(ID, ACTOR, 1, at(0, 0)), Err(Error::Gap));
+    assert_eq!(files_of(&disk, 1).len(), 2, "nothing was written to it");
+}
+
+/// An app deleted, or created again: its generations start over. Its
+/// tenures are forgotten with what they hold, another app's are not, and
+/// the new app's first tenure is held. Left there, the old tenures refused
+/// every append below their generation and answered its seals "behind".
+#[test]
+fn an_apps_tenures_are_forgotten_so_its_generations_can_start_over() {
+    let disk = MemoryDisk::default();
+    let mut s = open(&disk);
+    s.append(ID, segment(7, 1, 0)).unwrap();
+    s.append(ID, segment(7, 2, 7)).unwrap();
+    s.seal(ID, ACTOR, 7, at(0, 0)).unwrap();
+    s.append(ID, segment(9, 3, 7)).unwrap();
+    s.landed(ID, ACTOR, 9, at(9, 3)).unwrap();
+    let mut other = segment(1, 1, 0);
+    other.actor = "tenant/app2/counter/a".into();
+    s.append(ID, other.clone()).unwrap();
+    // The generation went down: refused while the old tenures are there.
+    assert_eq!(s.append(ID, segment(1, 1, 0)), Err(Error::Sealed));
+    assert_eq!(s.seal(ID, ACTOR, 1, at(0, 0)), Err(Error::Gap));
+    let mut forgotten = Vec::new();
+    while let Some((_, generation)) = s.forget("tenant/app/").unwrap() {
+        forgotten.push(generation);
+    }
+    assert_eq!(forgotten, [7, 9]);
+    assert_eq!((s.tenures(), s.bytes(), s.retirable()), (1, 8, 0));
+    assert_eq!(s.append(ID, segment(1, 1, 0)), Ok(Answer::Held));
+    assert_eq!(
+        s.seal(ID, ACTOR, 1, at(0, 0)).unwrap(),
+        vec![segment(1, 1, 0)]
+    );
+    drop(s);
+    disk.crash();
+    let mut s = open(&disk);
+    assert_eq!((s.tenures(), s.bytes()), (2, 16));
+    assert!(s.holds(&other));
+    assert_eq!(files_of(&disk, 7), Vec::<String>::new());
+    assert_eq!(files_of(&disk, 9), Vec::<String>::new());
+    assert_eq!(s.forget("tenant/app2/").unwrap().map(|k| k.1), Some(1));
+}
+
+/// Forgetting cut at any step leaves a store that opens, and the next
+/// pass finishes.
+#[test]
+fn forgetting_cut_short_at_any_step_is_finished_after_a_restart() {
+    // Two segments, the seal and the base: a removal and a sync each.
+    for call in 1..=8 {
+        for after in [false, true] {
+            let disk = MemoryDisk::default();
+            let mut s = open(&disk);
+            s.append(ID, segment(7, 1, 0)).unwrap();
+            s.append(ID, segment(7, 2, 7)).unwrap();
+            s.seal(ID, ACTOR, 7, at(0, 0)).unwrap();
+            disk.fail(call, after);
+            assert_eq!(s.forget("tenant/app/"), Err(Error::Disk), "call {call}");
+            drop(s);
+            disk.crash();
+            let mut s = open(&disk);
+            while s.forget("tenant/app/").unwrap().is_some() {}
+            assert_eq!((s.tenures(), s.bytes()), (0, 0), "call {call} {after}");
+            assert_eq!(files_of(&disk, 7), Vec::<String>::new());
+            assert_eq!(s.append(ID, segment(1, 1, 0)), Ok(Answer::Held));
         }
     }
 }

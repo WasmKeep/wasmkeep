@@ -880,10 +880,34 @@ From then on, for a generation below the actor's newest on the store:
   and its base are removed, the base last, so that a removal cut short
   leaves a tenure the store opens and retires again; then its directory,
   and the directories above it that this leaves empty;
-- a seal of a generation the store has no files for is answered "behind",
-  never "nothing held above this head": what that tenure landed is no
-  longer known. No hold that may still restore asks it (its record would
-  carry that tail, and the later tenure could not have named a witness).
+- a seal of a tenure that holds nothing is answered "behind", never
+  "nothing held above this head", with its files there or not: what it
+  landed is no longer read from them (a removal cut short may have taken
+  the landing mark and left the base). No hold that may still restore
+  asks it (its record would carry that tail, and the later tenure could
+  not have named a witness);
+- a landing told to a tenure that holds nothing stores nothing.
+
+So nothing is written to a tenure that waits to be retired, and a
+removal that fails does not stop the store: that tenure's files stay
+until the node's next start, and the node logs it once.
+
+**Generations that start over.** The rule compares generations, and an
+app deleted and created again (`deploy --recreate`) starts them over,
+while the store on each node's disk outlives the app. Left there, an old
+tenure of a higher generation would refuse every append of the new app's
+actor of the same name and answer its seals "behind". So a store never
+keeps tenures across that: a node removes what its store holds of an app
+when the app is deleted, and each store keeps, beside itself
+(`<data_dir>/witness-apps/`), the epoch it last served each app at (ADR
+0030's, which changes when the app is created again or restored); at a
+start under another epoch it removes what it held of the earlier app,
+bytes included, before it answers a call. A restore discards the
+record's pointers already, and a deleted app's writes are gone with it.
+The epoch is kept beside the store and not in the tenures' names: a
+changed name would hide what a store holds from the seal of a takeover
+across an upgrade. A store with no epoch on record (written by 0.12.0)
+keeps its tenures at its first start.
 
 **What is kept, and why.**
 
@@ -907,7 +931,9 @@ answer, off its path, one tenure at a time; a start retires what an
 earlier version left. Two mutants of the store are caught by the
 simulation (`madsim_witness_retire`): one that retires an actor's newest
 tenure (a restore behind acknowledged writes), one that lets a tenure
-that is over take an append (the tenure comes back for good).
+that is over take an append (the tenure comes back for good), and one
+that keeps the tenures of an app created again (its newest tenure is
+refused).
 
 **Landings a store was owed.** Two cases left bytes that nothing dropped:
 
@@ -921,9 +947,20 @@ that is over take an append (the tenure comes back for good).
   the hold ends, for any reason, the owner tells the tenure's last
   landing once more.
 
-Neither is waited for by any write. A store told nothing still keeps
-the bytes (an owner killed, a witness unreachable at both moments):
-they count against its 256 MiB until a takeover seals and lands them.
+Neither is waited for by any write. After the level ended the owner
+stops once it has told a landing at or past the last segment it asked
+the witness to hold: the store holds nothing later, and every later
+write of the tenure would otherwise cost it a call. A store told nothing
+still keeps the bytes (an owner killed, a witness unreachable at both
+moments): they count against its 256 MiB until a takeover seals and
+lands them.
+
+Both are sent only to a witness whose node announces a new capability
+word, `witness-landings`. The store of 0.12.0 could record a landing at
+its tenure's base and then refuse to open (fixed in 0.12.1, whose store
+answers such a landing without storing it), and these landings reach
+that case more often than the ones 0.12.0's owner sent. Beside a witness
+without the word, an owner tells exactly what 0.12.0 told.
 
 **A draining witness** refuses a new append instead of answering "no
 room". "No room" keeps the level, so every later write of the tenure
@@ -948,9 +985,11 @@ node that restarts with its data directory is the same store. So
 once it has nothing else left, it counts the app's ownership records
 whose witness or tail names it (one listing and one read per record),
 before it first reports `drained` (it waits 30 s at most for that
-count), and again every minute, logging the count when it changes. A
-node whose store was never asked to hold or seal a tenure of the app
-counts nothing, so an app without a `peer-held` class pays no read.
+count), and again every minute, logging the count when it changes. An
+app whose current version has no `peer-held` class counts nothing and
+pays no read; one that has such a class counts whether or not this
+node's store was ever asked to hold anything, since a record names its
+witness before its actor's first write.
 Removing a node waits for a count of zero; `wasmkeep cluster forget`
 already refuses a node a record names.
 

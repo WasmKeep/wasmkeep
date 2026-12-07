@@ -70,12 +70,15 @@ pub(crate) enum HandOffError {
     Refused(String),
     /// The peer is down, unreachable, slow, or draining itself.
     Failed(String),
+    /// The peer fires no alarms (`--no-alarms`): healthy, and to be left
+    /// out of alarm hand-offs.
+    NoAlarms(String),
 }
 
 impl std::fmt::Display for HandOffError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Refused(m) | Self::Failed(m) => f.write_str(m),
+            Self::Refused(m) | Self::Failed(m) | Self::NoAlarms(m) => f.write_str(m),
         }
     }
 }

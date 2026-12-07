@@ -260,11 +260,12 @@ async fn a_node_without_alarms_refuses_an_alarm_handed_to_it() {
     tokio::time::sleep(Duration::from_millis(1500)).await;
     let body = shared.get(&"nodes/a".into()).await.unwrap().bytes().await;
     let body = String::from_utf8(body.unwrap().to_vec()).unwrap();
-    // `stuck` while b, the only peer, is set aside for its refusal.
-    assert!(
-        matches!(drain_line(&body), Some("draining" | "stuck")),
-        "a reported {:?} with its alarm handed to a node that fires none",
-        drain_line(&body)
+    // Not `stuck` either: b refused the alarm, and is still a peer that
+    // takes actors (it is left out of alarm hand-offs only).
+    assert_eq!(
+        drain_line(&body),
+        Some("draining"),
+        "with its alarm offered to a node that fires none"
     );
 
     // A node that fires alarms takes it, and fires it.

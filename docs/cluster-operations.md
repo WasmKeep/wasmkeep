@@ -760,15 +760,24 @@ does not answer. So:
   ([above](#an-actor-that-waits-for-its-witness)).
 
 The count is one listing of the app's `owners/` folder and one read per
-record, as the removal of node leases reads them. A node whose witness
-store was never asked to hold anything of the app (no `peer-held` class)
-does not count, and logs neither line.
+record, as the removal of node leases reads them. An app whose current
+version has no `peer-held` class does not count, and logs neither line.
 
 **What a store keeps.** A tenure's directory under
 `<data_dir>/witness/tenures/` is removed once it holds nothing and a
 later tenure of the same actor is on the store; an actor's newest tenure
 there is kept, a few small files. A store written by 0.12.0, which kept
 every tenure, is cleaned at the node's first start on a later version.
+What a store holds of an app goes when the app is deleted, and at a
+node's first start after the app was created again or restored: the
+store keeps the app's epoch beside it, under `<data_dir>/witness-apps/`.
+
+**Landings told outside the level** (after a tenure's level ended, and
+once more when its hold ends) are sent only to a witness that announces
+`witness-landings` on its heartbeat, which every node from this version
+does. Beside a witness of 0.12.0 an owner tells what 0.12.0 told, and
+that witness keeps the bytes of such a tenure until it is upgraded and
+the next tenure of the actor passes it.
 
 `wasmkeep cluster forget` and the removal of released node leases keep
 the lease of a node that a record names as its witness, as they keep the
@@ -861,7 +870,8 @@ wasmkeep app delete --app acme/legacy --bucket s3://acme-wasmkeep/prod
    else is left under the two prefixes, and not within 40 s of the
    delete. A node whose data directory still
    holds files of the app from before the delete (it was down throughout)
-   removes them before it serves the new app.
+   removes them before it serves the new app, and so does its witness
+   store with what it held of the deleted app's actors (ADR 0046).
 
 The command refuses before writing anything if a live node of the app
 runs a version that ignores a tombstone (its heartbeat lacks `ends`), and

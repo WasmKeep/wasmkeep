@@ -393,17 +393,6 @@ impl<D: Disk> Store<D> {
             == Some(a)
     }
 
-    /// Whether the store keeps a tenure of an actor whose name starts with
-    /// `prefix` (an app's actors): it was named as their witness, and
-    /// asked. An actor's newest tenure is never retired, so this outlives
-    /// restarts.
-    pub fn witnessed(&self, prefix: &str) -> bool {
-        self.tenures
-            .range((prefix.to_owned(), 0)..)
-            .next()
-            .is_some_and(|((actor, _), _)| actor.starts_with(prefix))
-    }
-
     /// The tenures on the store, the retired ones not counted.
     pub fn tenures(&self) -> usize {
         self.tenures.len()
@@ -450,6 +439,13 @@ impl<D: Disk> Store<D> {
     /// base goes last, so a retirement cut short leaves a tenure the store
     /// opens and retires again. No answer waits for this: the caller runs
     /// it between calls.
+    ///
+    /// A removal that fails does not poison the store: a tenure that is
+    /// over and holds nothing takes no write any more (no append, no seal,
+    /// and a landing told to it stores nothing), so whichever of its files
+    /// are left, the store's other tenures are as they were. The tenure
+    /// stays known, is not tried again by this process, and the next start
+    /// retires it.
     pub fn retire(&mut self) -> Result<Option<(String, u64)>, Error> {
         if self.poisoned {
             return Err(Error::Poisoned);
@@ -479,19 +475,71 @@ impl<D: Disk> Store<D> {
             }
             files.push("base");
             for file in files {
-                let result = self
-                    .disk
-                    .remove(&format!("{prefix}/{file}"))
-                    .and_then(|()| self.disk.sync_directory());
-                if let Err(e) = result {
-                    self.poisoned = true;
-                    return Err(e);
-                }
+                // Not poisoned on a failure: see above.
+                self.disk.remove(&format!("{prefix}/{file}"))?;
+                self.disk.sync_directory()?;
             }
             self.tenures.remove(&key);
             return Ok(Some(key));
         }
         Ok(None)
+    }
+
+    /// Removes one tenure of an actor whose name starts with `prefix`,
+    /// with what it holds, and forgets it: its actor and generation, or
+    /// `None` when none is left. For an app that was deleted, or created
+    /// again since the store held these: its generations start over, and
+    /// nothing a record of the new app names is among them. Segments go
+    /// newest first, so what is left after a cut is still one chain.
+    pub fn forget(&mut self, prefix: &str) -> Result<Option<(String, u64)>, Error> {
+        if self.poisoned {
+            return Err(Error::Poisoned);
+        }
+        #[cfg(test)]
+        if self.mutation == Mutation::ForgetKeeps {
+            return Ok(None);
+        }
+        let Some(key) = self
+            .tenures
+            .range((prefix.to_owned(), 0)..)
+            .next()
+            .map(|(key, _)| key.clone())
+            .filter(|(actor, _)| actor.starts_with(prefix))
+        else {
+            return Ok(None);
+        };
+        let t = &self.tenures[&key];
+        let dir = self::prefix(&key.0, key.1);
+        let mut files: Vec<(String, Option<u64>)> = t
+            .entries
+            .iter()
+            .rev()
+            .map(|(txid, a)| (segment_key(a), Some(*txid)))
+            .collect();
+        if t.landed != t.base {
+            files.push(("landed".into(), None));
+        }
+        if t.sealed {
+            files.push(("sealed".into(), None));
+        }
+        files.push(("base".into(), None));
+        for (file, txid) in files {
+            let result = self
+                .disk
+                .remove(&format!("{dir}/{file}"))
+                .and_then(|()| self.disk.sync_directory());
+            if let Err(e) = result {
+                self.poisoned = true;
+                return Err(e);
+            }
+            if let Some(a) = txid.and_then(|txid| self.tenures.get_mut(&key)?.entries.remove(&txid))
+            {
+                self.bytes -= a.bytes.len();
+            }
+        }
+        self.tenures.remove(&key);
+        self.passed.remove(&key);
+        Ok(Some(key))
     }
 
     /// Reject a wrong store identity or a poisoned disk before admission.
@@ -607,6 +655,11 @@ impl<D: Disk> Store<D> {
         let Some(t) = self.tenures.get(&key) else {
             return Ok(());
         };
+        // Over and holding nothing: there is nothing to drop, and nothing
+        // is written to a tenure that waits to be retired.
+        if t.entries.is_empty() && self.is_passed(actor, generation) {
+            return Ok(());
+        }
         // Nothing held is at or below the base, which already covers such a
         // landing: answered as done, and not stored (a `landed` file there
         // is not a watermark above the base). A takeover can seal the
@@ -672,15 +725,18 @@ impl<D: Disk> Store<D> {
         }
         let key = (actor.to_owned(), generation);
         let prefix = prefix(actor, generation);
+        // A tenure below a later one of the actor that holds nothing: its
+        // files are retired, on their way out (the landing mark may be gone
+        // already), or were never here. What it landed is not to be read
+        // from them, so no head is answered "nothing above it": the caller
+        // is behind (its record carried no pointer to this tenure by the
+        // time the later one named this store).
+        if self.is_passed(actor, generation)
+            && self.tenures.get(&key).is_none_or(|t| t.entries.is_empty())
+        {
+            return Err(Error::Gap);
+        }
         if !self.tenures.contains_key(&key) {
-            // A tenure below a later one of the actor, with no files here:
-            // retired, or never held. What it landed is no longer known, so
-            // no head is answered "nothing above it": the caller is behind
-            // (its record carried no pointer to this tenure by the time the
-            // later one named this store).
-            if self.is_passed(actor, generation) {
-                return Err(Error::Gap);
-            }
             self.persist(&format!("{prefix}/base"), &encode_position(head))?;
             self.tenures.insert(
                 key.clone(),
@@ -872,4 +928,6 @@ pub enum Mutation {
     RetireNewest,
     /// A tenure below a later one of its actor still takes appends.
     AppendToPassed,
+    /// Forgetting an app's tenures removes none.
+    ForgetKeeps,
 }
