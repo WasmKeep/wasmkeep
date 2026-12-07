@@ -388,9 +388,9 @@ impl Cluster {
     /// asked, a try that got no answer is followed by one more, at once, to
     /// learn whether it landed (`Ok(true)`: the caller releases it), and
     /// then no more: `Ok(false)`, the lease possibly live, freed by a fence.
-    /// So every `live` write ends within the stop's limit
-    /// ([`Self::node_lease_stop_limit`]: two tries take less than two lease
-    /// attempts). A stop asked before the first try sends nothing.
+    /// The stop's limit ([`Self::node_lease_stop_limit`]) covers those two
+    /// tries and the release after them. A stop asked before the first try
+    /// sends nothing.
     async fn first_write(
         &self,
         lease: &mut NodeLease<ObjectStoreBucket, SystemClock>,
@@ -582,12 +582,15 @@ impl Cluster {
         self.validity.valid()
     }
 
-    /// How long a clean stop waits for the `released` write: a renewal
-    /// already in flight finishes first (it is not aborted, one attempt
-    /// timeout), then the release, tried for one attempt timeout and
-    /// [`RELEASE_RETRIES`] more.
+    /// How long a clean stop waits for the `released` write: what is in
+    /// flight finishes first (it is not aborted), then the release, tried
+    /// for one attempt timeout and [`RELEASE_RETRIES`] more. In flight: a
+    /// renewal (one attempt timeout), or, during the start, a first write
+    /// that got no answer and the one more try a stop allows
+    /// ([`Self::first_write`]: two renewal attempts).
     pub(crate) fn node_lease_stop_limit(&self) -> Duration {
-        self.lease_attempt * 2 + RELEASE_RETRIES
+        let first_write = Duration::from_millis(self.renewals.attempt_ms) * 2;
+        self.lease_attempt.max(first_write) + self.lease_attempt + RELEASE_RETRIES
     }
 
     /// A clean stop, after the actors' releases: stops the lease task and
