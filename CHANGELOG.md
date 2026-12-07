@@ -7,6 +7,28 @@ command line; its notes say what changed and how to move.
 The text under a version's heading is its GitHub release text
 (`.github/workflows/release.yml` copies it).
 
+## 0.13.0 (unreleased)
+
+### Fixed
+
+- **A delete whose files stay on a single node is not reported done.**
+  Without a bucket, a `delete-self` whose local files could not be
+  removed was counted as a delete done, and the actor's next event opened
+  the old files. It is now logged as an error and counted in
+  `wasmkeep_actor_delete_failures_total{how="self"}`. The removals at the
+  end of a `delete-self-durable` event are logged when they fail, instead
+  of being ignored.
+- **The erase after a delete is bounded, and finished soon when it
+  fails.** The erase of an actor's history that runs in its mailbox (an
+  operator delete, an idle expiry, `delete-self-durable` in a cluster, a
+  delete whose local files stayed) is cut at one upload budget instead of
+  holding the mailbox as long as the bucket hangs. An erase that does not
+  finish is now completed by the idle pass that the delete's release
+  queues, due at once and at a zero window, instead of a retention window
+  later (not for classes with an idle limit, which the idle pass never
+  compacts). See [ADR 0028](docs/adr/0028-actors-that-end.md), step 6 of the
+  operator delete.
+
 ## 0.12.0 (unreleased)
 
 In development; nothing is released from this section yet. Upgrading
