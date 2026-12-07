@@ -182,7 +182,10 @@ async fn a_node_s_restores_share_one_limit_on_reads() {
 /// trickles for 20 s.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_restore_read_slow_past_its_limit_is_sent_again() {
-    let (took, reads) = takeover_time("/actor/t/trickle/durable", 5, |f| {
+    // An actor that takes no periodic snapshot in its writes: every
+    // segment is read.
+    let path = format!("/actor/t/{}/durable", off_phase("trickle", 13));
+    let (took, reads) = takeover_time(&path, 5, |f| {
         f.trickle_wal_gets.store(1, Ordering::SeqCst);
     })
     .await;
@@ -470,7 +473,9 @@ async fn restores_cleanly(b: &Node, path: &str, writes: u32) {
 /// with it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_restore_read_refused_once_is_sent_again() {
-    let path = "/actor/t/refused/durable";
+    // An actor that takes no periodic snapshot in its writes: every
+    // segment is read.
+    let path = &format!("/actor/t/{}/durable", off_phase("refused", 13));
     let (_a, b, flaky_b, _dirs) = cut_off_owner(path, 5, Duration::from_secs(30)).await;
     flaky_b.fail_wal_gets.store(1, Ordering::SeqCst);
     let (r, _) = answer_behind_the_restore(&b, path, &flaky_b).await;
@@ -536,7 +541,9 @@ async fn a_restore_the_bucket_never_answers_ends_within_its_deadline() {
 /// reads together, the caller waited as long as the chain took.
 #[tokio::test(flavor = "multi_thread")]
 async fn slow_reads_that_add_up_past_the_deadline_end_a_restore() {
-    let path = "/actor/t/slow/durable";
+    // An actor that takes no periodic snapshot in its 30 writes: the
+    // restore reads them all.
+    let path = &format!("/actor/t/{}/durable", off_phase("slow", 40));
     let (_a, b, flaky_b, dirs) = cut_off_owner(path, 30, Duration::from_secs(1)).await;
     flaky_b.delay_wal_get_ms.store(2_000, Ordering::SeqCst);
     let (r, took) = answer_behind_the_restore(&b, path, &flaky_b).await;
