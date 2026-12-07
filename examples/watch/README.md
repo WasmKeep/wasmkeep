@@ -7,7 +7,7 @@ retries, and serves a live dashboard. What building it taught us is in
 
 | Class | Actors | Role |
 | --- | --- | --- |
-| [`monitor`](monitor) | one per URL (`monitor/<id>`) | GET the URL every `every_s`, keep the last 1,000 checks, go down after two failures in a row and up after one success, tell the hub, stream checks over WebSocket |
+| [`monitor`](monitor) | one per URL (`monitor/<id>`) | GET the URL every `every_s`, keep the last 1,000 checks, go down after two failures in a row and up after one success, tell the hub (an alert is kept with the change, numbered, and sent again until the hub takes it; the hub takes each number once), stream checks over WebSocket |
 | [`hub`](hub) | one (`hub/main`) | create, update and delete monitors; record alerts durably and deliver them to the webhook with backoff; dashboard |
 
 ## Run it

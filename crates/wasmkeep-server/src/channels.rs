@@ -28,14 +28,16 @@ use hyper::header::{HeaderMap, HeaderName, HeaderValue};
 pub(crate) use leg::{Item, LegIn, LegServer};
 pub(crate) use socket::{Handshake, accept as accept_socket};
 
-/// What a handshake the front accepted leaves the socket.
+/// What a handshake the front accepted leaves the socket; `front_deploy`
+/// is the deploy of the front version that accepted it.
 pub(crate) fn socket_handshake(
     headers: &HeaderMap,
     accept: Accept,
     peer: Option<crate::http::PeerAddress>,
     actors: &crate::ActorService,
+    front_deploy: Option<std::sync::Arc<crate::env::Vars>>,
 ) -> Handshake {
-    Handshake::of(headers, accept, peer, actors)
+    Handshake::of(headers, accept, peer, actors, front_deploy)
 }
 
 /// The subprotocol (a second version would be a second token).

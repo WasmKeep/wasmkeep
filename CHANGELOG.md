@@ -37,7 +37,6 @@ In development; nothing is released from this section yet.
   changed since (or the data directory is on a filesystem that keeps no
   file modes), the node makes no node links and logs why until
   `chmod 600` on the file.
-
 - **Resident pool of several apps.** When a process's pool was full and
   no app above its resident floor had an idle resident (every app at its
   floor, say), a wake-up waited for an idle timeout (503 until then); it
@@ -63,6 +62,33 @@ In development; nothing is released from this section yet.
   of listing its whole class folder.
 - **`wasmkeep dev`** takes the watchers' first fingerprints before the
   first build: an edit saved while it runs is rebuilt.
+- **Outbound limits hold per node with several apps.** `serve --node-file`
+  gave each app's runtime its own "per node" outbound budget, so twenty
+  apps could hold twenty times the node's 256 open requests and 32 name
+  lookups. The apps of one process now share one budget.
+- **A name with an address that never answers.** Outbound HTTP tried a
+  name's addresses one after the other, each with the whole connect
+  deadline, so an address that dropped packets used all of it and the
+  next was never tried. Each address now gets an equal share of the time
+  left.
+- **A channel socket accepted while a deploy lands.** A channel handshake
+  recorded the front deploy serving when the socket was set up, not the
+  one whose front accepted it. A deploy landing while the old front was
+  still answering left that socket on the old front's paths and kept
+  headers until it reconnected, never told `going`. The socket now
+  records the deploy that accepted it, and is told `going` like any
+  other socket of the old deploy.
+- **Watch example: an alert is kept until the hub takes it.** The
+  monitor recorded its new state before telling the hub, so when the call
+  failed the retried alarm saw no change and the alert was lost. It now
+  keeps the alert with the state change, in one durable transaction, and
+  sends it again on each alarm until the hub acknowledges it. Each alert
+  carries the monitor's next number, under a random epoch drawn once per
+  monitor, and the hub takes each number once,
+  so alerts sent again after a move to a node that missed their drop are
+  not alerted twice. Kept alerts go in bounded batches, the alarm pulled
+  forward (without a check) until none are left, so a backlog larger than
+  one query's result still drains.
 
 ## 0.12.0 (unreleased)
 
