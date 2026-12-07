@@ -31,6 +31,20 @@ In development; nothing is released from this section yet.
   `wasmkeep_connect_calls_total`, `wasmkeep_connect_call_seconds`,
   `wasmkeep_connect_pool_connections`,
   `wasmkeep_connect_pool_wait_seconds`, `wasmkeep_connect_connects_total`.
+- **The connector in the Rust and TypeScript SDKs**: `wasmkeep_sdk::pg`
+  and `@wasmkeep/sdk/pg` (a module of its own, so a TypeScript component
+  that does not import it still builds for a world without
+  `wasmkeep:connect`), with `query`, `exec`, `batch`, typed parameters
+  and rows, and errors that say whether the call is safe to retry
+  (`unavailable`) or its outcome is unknown (`timeout`, `unknown-outcome`,
+  `too-large` after a single statement). Both pass the same vectors.
+  Examples: `examples/pg` and `examples/ts-pg`, an order placed once per
+  `Idempotency-Key`, safe to retry. The guide,
+  [PostgreSQL through a connection](docs/connect-postgres.md), states the
+  failure model (at least once, unknown outcomes, how to key a write,
+  what a kill inside a batch leaves), `--allow-connection`, URL rotation,
+  the database role (no extension that keeps state per session, since
+  `DISCARD ALL` does not reset it) and pool sizing.
 - **Narrower worlds for TypeScript and Python builds.** The engines import
   every interface of the world they build for, so `actor-without-files`
   and `front-without-files` now leave out connectors too, and
