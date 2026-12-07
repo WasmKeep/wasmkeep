@@ -4371,10 +4371,16 @@ fn every_rewrite_keeps_what_was_acknowledged_or_waits() {
 fn rewrite_caught(mutant: RwMutant, expected: &'static str, case: RwCase) {
     let mut caught = BTreeMap::new();
     for seed in 0..seeds() {
-        if rewrite_simulate(seed, mutant).violation == Some(expected) {
-            *caught
-                .entry(RW_CASES[seed as usize % RW_CASES.len()])
-                .or_insert(0u64) += 1;
+        let out = rewrite_simulate(seed, mutant);
+        if out.violation == Some(expected) {
+            let case = RW_CASES[seed as usize % RW_CASES.len()];
+            // The bytes of a record came back, and the copy of a write
+            // conditioned on them, still in flight, landed: nothing else
+            // makes a store named twice lose a write.
+            if mutant == RwMutant::NamedAgain && case == RwCase::Flap {
+                assert!(out.late_landed > 0, "seed {seed}: {out:?}");
+            }
+            *caught.entry(case).or_insert(0u64) += 1;
         }
     }
     println!("{mutant:?}: {caught:?}");
