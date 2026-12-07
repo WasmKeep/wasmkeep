@@ -23,6 +23,12 @@ In development; nothing is released from this section yet.
 - **Component cache.** A failure to store a compiled component in the
   cache directory (a full disk, say) no longer fails the compile: it is
   logged, and the component is compiled again at the next start.
+- **Cluster.** A node suspected after an event it did not take, before
+  any heartbeat named its process, was chosen again at the next refresh;
+  the suspicion now takes the first process seen. The process's instance
+  id comes from the operating system's randomness, and the start fails
+  without it rather than fall back to the process id and the clock. The
+  blob-link start proof names its probe folder from the same randomness.
 
 ## 0.12.0 (unreleased)
 
