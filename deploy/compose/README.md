@@ -142,8 +142,10 @@ example runs no Alertmanager, so nothing is sent anywhere.
   digest of `cgr.dev/chainguard/minio:latest`.
 - The nodes advertise their compose service names (`http://a:8080`,
   `https://a:7443`); the cluster port is not published to the host.
-- `stop_grace_period: 35s`: a clean stop can take about 31 s, and
-  Compose's default of 10 s would turn it into a crash.
+- `stop_grace_period: 35s`: a clean stop's documented steps add up to
+  about 31 s, and Compose's default of 10 s would turn it into a crash.
+  Raise it if a node's log lacks `node lease released` after a stop
+  (more with `peer-held` classes, whose witness drain can add 10 s).
 - Each node and MinIO keep their data in a named volume. Start over with
   `docker compose down -v`.
 - Without a `.env` (see "Start it"), the credentials are the insecure

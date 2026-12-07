@@ -34,7 +34,7 @@ x-node: &node
   depends_on:
     - minio
   restart: unless-stopped
-  # A clean stop can take about 31 s (in-flight requests, queued events,
+  # A clean stop's steps add up to about 31 s (in-flight requests, queued events,
   # handover, the node's lease); the default 10 s would turn it into a crash.
   stop_grace_period: 35s
   # Three open files per resident actor (docs/deploy/where-to-run.md).

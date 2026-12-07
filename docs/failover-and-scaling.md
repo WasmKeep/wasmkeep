@@ -34,8 +34,16 @@ On `SIGTERM` or Ctrl-C a node:
    bucket;
 5. writes its own lease `released`, within about 8 s.
 
-Each wait ends as soon as its work is done. Together they bound the
-whole stop at about 31 s. An actor is free as soon as it is
+Each wait ends as soon as its work is done. These steps add up to about
+31 s; that is their sum, not a bound on every stop. Two more waits can
+add to it: releasing the records of rooms that hibernated with sockets
+open (up to 3 s more), and, on a node holding writes for `peer-held`
+classes, the witness drain (up to 10 s more). If a stop is killed before
+it ends, the node is treated as a crash (safe, only slower): raise the
+stop timeout (see [stop timeouts](deploy/three-nodes.md#operating-it)).
+A clean stop logs `node lease released` as its last step; a stop that
+was killed never does, and the service manager logs that it killed the
+process. An actor is free as soon as it is
 given up: its next request starts it on another node at once, after that
 node has rebuilt the database from the bucket (unless its local copy is
 already current). Clients whose socket closed with 1012 open it again and

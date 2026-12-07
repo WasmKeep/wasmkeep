@@ -267,9 +267,16 @@ it exits with 1 if no node is live. See
   in-flight requests, 10 s for actors to finish their queued events, 3 s
   for the handover to reach the bucket, about 8 s for the node to release
   its own lease, when a lease write is in flight and the bucket answers
-  slowly). Allow 35 s, which leaves a margin over that sum:
+  slowly). That is the sum of those steps, not a bound on every stop:
+  releasing rooms that hibernated with sockets open can add up to 3 s,
+  and the witness drain of a node holding `peer-held` writes up to 10 s.
+  Allow 35 s, which leaves a margin over that sum:
   `TimeoutStopSec=35` in systemd, `--stop-timeout 35` for Docker (its
-  default is 10 s), `terminationGracePeriodSeconds: 35` in Kubernetes. A node killed earlier
+  default is 10 s), `terminationGracePeriodSeconds: 35` in Kubernetes.
+  A clean stop logs `node lease released` last; if that line is missing
+  and the service manager logged a kill (systemd: `State 'stop-sigterm'
+  timed out. Killing.`), raise the timeout, to 50 s with `peer-held`
+  classes. A node killed earlier
   is treated as a crash, which is safe, only slower.
 - **Losing a node**: nothing to do. Its actors move on their next request;
   writes acknowledged by `exec-durable` are in the bucket, a plain `exec`'s
