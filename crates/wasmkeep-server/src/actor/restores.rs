@@ -123,6 +123,16 @@ impl Drop for Admission {
     }
 }
 
+/// A restore that could not read when the delete it replays came: a
+/// bucket that failed or stalled is retried; evidence that is missing or
+/// cannot be read (the history kept too short) refuses it.
+fn delete_order_unread(e: ReplicaError) -> Restored {
+    match e {
+        ReplicaError::Bucket(_) => Restored::Retry,
+        e => Restored::End("refused", e.to_string()),
+    }
+}
+
 impl ActorState {
     async fn operator_restore(
         &mut self,
@@ -193,7 +203,7 @@ impl ActorState {
                 .await
             {
                 Ok(at) => at.map(|at| format!("delete 0 {at}")),
-                Err(e) => return Restored::End("refused", e.to_string()),
+                Err(e) => return delete_order_unread(e),
             }
         } else {
             replaced
@@ -840,5 +850,22 @@ mod tests {
             db.meta(OPERATOR_RESTORE_KEY).unwrap().as_deref(),
             Some("8 r")
         );
+    }
+}
+
+#[cfg(test)]
+mod delete_order_tests {
+    use super::*;
+
+    #[test]
+    fn a_bucket_error_reading_a_delete_order_is_retried() {
+        assert!(matches!(
+            delete_order_unread(ReplicaError::Bucket("stalled".into())),
+            Restored::Retry
+        ));
+        assert!(matches!(
+            delete_order_unread(ReplicaError::Local("evidence unavailable".into())),
+            Restored::End("refused", _)
+        ));
     }
 }

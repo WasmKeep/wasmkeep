@@ -30,6 +30,11 @@ In development; nothing is released from this section yet.
   found an alarm in the actor's database but not in the alarm index kept
   the actor and armed nothing, so the alarm might never fire. It now
   arms it on the node that holds the actor.
+- **An operator restore is retried on a passing bucket error.** A
+  restore over a deleted actor reads when the delete came from the
+  bucket's listing; a listing that failed or stalled ended the restore
+  as refused. It is now retried; evidence that is missing for good still
+  refuses it.
 
 ## 0.12.0 (unreleased)
 

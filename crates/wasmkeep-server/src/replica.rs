@@ -336,7 +336,7 @@ impl Replica {
         let mut listing = self.store.list(Some(&base));
         while let Some(meta) = tokio::time::timeout(self.upload_idle, listing.next())
             .await
-            .map_err(|_| invalid())?
+            .map_err(|_| ReplicaError::Bucket("listing the actor's history stalled".into()))?
         {
             let meta = meta.map_err(|e| ReplicaError::Bucket(e.to_string()))?;
             let Some(key) = meta.location.as_ref().strip_prefix(&encoded) else {

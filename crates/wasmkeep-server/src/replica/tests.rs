@@ -218,6 +218,8 @@ pub(crate) struct PutFaults {
     /// flight as long as a test wants, landing when it says.
     gate_next: std::sync::atomic::AtomicU32,
     gate: tokio::sync::Semaphore,
+    /// The next listings never yield (a bucket that stalls).
+    hang_list_next: std::sync::atomic::AtomicU32,
 }
 
 impl PutFaults {
@@ -238,6 +240,7 @@ impl PutFaults {
             on_put: std::sync::Mutex::new(None),
             gate_next: std::sync::atomic::AtomicU32::new(0),
             gate: tokio::sync::Semaphore::new(0),
+            hang_list_next: std::sync::atomic::AtomicU32::new(0),
         })
     }
 
@@ -374,6 +377,9 @@ impl ObjectStore for PutFaults {
         prefix: Option<&StorePath>,
     ) -> futures_util::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
     {
+        if take(&self.hang_list_next) {
+            return Box::pin(futures_util::stream::pending());
+        }
         self.inner.list(prefix)
     }
 
@@ -1215,6 +1221,38 @@ async fn actor_restore_delete_order_uses_bucket_time_despite_node_skew() {
     );
 }
 
+/// A listing that stalls while a delete's order is read is a passing
+/// bucket error, worth a retry; evidence that cannot be found with the
+/// history kept too short stays a refusal.
+#[tokio::test]
+async fn actor_restore_delete_order_on_a_stalled_listing_is_a_bucket_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let (r, store) = faulty(dir.path(), 0, 0).await;
+    let label = format!("delete {} 1 {}", r.head.txid, r.head.generation);
+    store
+        .hang_list_next
+        .store(1, std::sync::atomic::Ordering::SeqCst);
+    let stalled = r
+        .delete_time(
+            &label,
+            std::time::Duration::ZERO,
+            std::time::Duration::from_secs(3603),
+        )
+        .await;
+    assert!(
+        matches!(stalled, Err(ReplicaError::Bucket(_))),
+        "{stalled:?}"
+    );
+    let short = r
+        .delete_time(
+            &label,
+            std::time::Duration::ZERO,
+            std::time::Duration::from_secs(3603),
+        )
+        .await;
+    assert!(matches!(short, Err(ReplicaError::Local(_))), "{short:?}");
+}
+
 #[tokio::test]
 async fn actor_restore_snapshot_failure_preserves_periodic_schedule() {
     let dir = tempfile::tempdir().unwrap();
@@ -1321,6 +1359,7 @@ async fn pauses_without_its_place(fail_get_next: u32, cut_get_next: u32) {
         on_put: std::sync::Mutex::new(None),
         gate_next: 0.into(),
         gate: tokio::sync::Semaphore::new(0),
+        hang_list_next: std::sync::atomic::AtomicU32::new(0),
     });
     let location = StorePath::from("a/wal/object");
     let body = vec![7u8; 3 << 20];
