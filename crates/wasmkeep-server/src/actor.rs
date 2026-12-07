@@ -1286,7 +1286,6 @@ impl ActorService {
         &self,
         req: hyper::Request<hyper::body::Incoming>,
     ) -> hyper::Response<wasmtime_wasi_http::p2::body::HyperOutgoingBody> {
-        use http_body_util::BodyExt as _;
         let Some(cluster) = self.inner.cluster.as_ref() else {
             return crate::http::text_response(hyper::StatusCode::NOT_FOUND, "not found\n");
         };
@@ -1294,15 +1293,7 @@ impl ActorService {
             .extensions()
             .get::<crate::http::ArrivedOnClusterPort>()
             .is_some();
-        let (parts, body) = req.into_parts();
-        // A hello's body is empty: anything longer is not one.
-        let body = match http_body_util::Limited::new(body, 64).collect().await {
-            Ok(b) => b.to_bytes(),
-            Err(_) => {
-                return crate::http::text_response(hyper::StatusCode::FORBIDDEN, "not a hello\n");
-            }
-        };
-        match cluster.hello_received(&parts.method, &parts.headers, &body, on_cluster_port) {
+        match cluster.hello_request(req, on_cluster_port).await {
             hyper::StatusCode::OK => crate::http::text_response(hyper::StatusCode::OK, "hello\n"),
             status => crate::http::text_response(status, "not a hello\n"),
         }

@@ -1981,6 +1981,58 @@ mod cluster_port_tests {
         run.done.await.unwrap().unwrap();
     }
 
+    /// A hello whose head does not pass is answered without its body
+    /// being read: a body that never comes holds neither the connection
+    /// nor its slot (here the only one).
+    #[tokio::test]
+    async fn a_hello_whose_body_never_comes_releases_its_connection() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::ActorConfig::new(dir.path());
+        config.cluster = Some(crate::ClusterConfig::new(
+            "b",
+            "http://b",
+            Arc::new(object_store::memory::InMemory::new()),
+        ));
+        let service = ActorService::new(crate::test_runtime(), config, vec![]).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let limits = ServeLimits {
+            max_connections: 1,
+            ..ServeLimits::default()
+        };
+        let done = tokio::spawn(serve_with(
+            listener,
+            service,
+            async {
+                let _ = stopped.await;
+            },
+            limits,
+        ));
+        for framing in ["Content-Length: 1\r\n", "Transfer-Encoding: chunked\r\n"] {
+            let mut tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let head = format!(
+                "POST {} HTTP/1.1\r\nHost: n\r\n{framing}\r\n",
+                crate::cluster::HELLO_PATH
+            );
+            tcp.write_all(head.as_bytes()).await.unwrap();
+            let mut raw = Vec::new();
+            tokio::time::timeout(Duration::from_secs(5), tcp.read_to_end(&mut raw))
+                .await
+                .unwrap_or_else(|_| panic!("{framing:?}: neither answered nor closed"))
+                .unwrap();
+            let text = String::from_utf8_lossy(&raw);
+            assert!(text.starts_with("HTTP/1.1 403"), "{framing:?}: {text}");
+            let health = tokio::time::timeout(Duration::from_secs(5), get_plain(addr, HEALTH_PATH))
+                .await
+                .unwrap_or_else(|_| panic!("{framing:?}: the connection slot was not released"));
+            assert_eq!(health, 200, "{framing:?}");
+            drop(tcp);
+        }
+        stop.send(()).unwrap();
+        done.await.unwrap().unwrap();
+    }
+
     #[test]
     fn the_cluster_port_serves_actors_and_health_checks_only() {
         for path in ["/actor/c/n", "/actor/c/n/x", HEALTH_PATH, READY_PATH] {

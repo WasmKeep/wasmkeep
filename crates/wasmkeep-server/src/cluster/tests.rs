@@ -1576,6 +1576,130 @@ async fn only_a_nodes_signed_hello_asks_for_a_listing() {
     assert!(!wanted(&refuse));
 }
 
+/// A body that never sends a frame, with the length its head declares (if
+/// any); counts how often it is polled.
+struct NeverBody {
+    declared: Option<u64>,
+    polls: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl hyper::body::Body for NeverBody {
+    type Data = bytes::Bytes;
+    type Error = std::io::Error;
+
+    fn poll_frame(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<hyper::body::Frame<bytes::Bytes>, std::io::Error>>> {
+        self.polls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        std::task::Poll::Pending
+    }
+
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        self.declared.map_or_else(
+            hyper::body::SizeHint::default,
+            hyper::body::SizeHint::with_exact,
+        )
+    }
+}
+
+/// A hello is judged by its head before its body: a declared body is
+/// refused unread, signed or not; an unsigned one is refused unread; an
+/// undeclared (chunked) body of a signed hello is read for a short while
+/// only, and refused without spending the signature. An empty body is
+/// taken at once.
+#[tokio::test]
+async fn a_hellos_body_is_refused_unread_or_read_briefly() {
+    let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let secret = "ab".repeat(32);
+    store
+        .put(
+            &StorePath::from(SECRET_KEY),
+            secret.clone().into_bytes().into(),
+        )
+        .await
+        .unwrap();
+    let mut config = ClusterConfig::new("a", "http://a", store);
+    config.heartbeat = Duration::from_secs(3_600);
+    config.lease = LeaseConfig::new(10_800_000, 5_000, 2_000, 1_000).unwrap();
+    let a = Cluster::new(&config, &StateRoot::new("", "t", "default")).unwrap();
+    a.load_secret().await;
+    let post = hyper::Method::POST;
+    let signed = || {
+        let nonce = a.nonce();
+        let nonce = nonce.as_str();
+        let ts = now_ms() + 1_500;
+        let hash = body_sha256(b"");
+        let mut headers = hyper::HeaderMap::new();
+        let mac = signature(&secret, ts, nonce, "a", &post, HELLO_PATH, &hash, &headers);
+        headers.insert(
+            INTERNAL,
+            format!("v4 {ts} {nonce} {hash} {mac}").parse().unwrap(),
+        );
+        name_sender(&secret, &mut headers);
+        headers
+    };
+    fn request<B>(headers: hyper::HeaderMap, body: B) -> Request<B> {
+        let mut req = Request::builder()
+            .method(hyper::Method::POST)
+            .uri(HELLO_PATH)
+            .body(body)
+            .unwrap();
+        *req.headers_mut() = headers;
+        req
+    }
+    let never = |declared| {
+        let polls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let body = NeverBody {
+            declared,
+            polls: Arc::clone(&polls),
+        };
+        (body, polls)
+    };
+    let polled =
+        |p: &Arc<std::sync::atomic::AtomicUsize>| p.load(std::sync::atomic::Ordering::SeqCst);
+    let quick = Duration::from_millis(500);
+
+    // Declared nonempty, signed or not: refused, never polled.
+    for headers in [signed(), hyper::HeaderMap::new()] {
+        let (body, polls) = never(Some(1));
+        let status = tokio::time::timeout(quick, a.hello_request(request(headers, body), true))
+            .await
+            .expect("refused at once");
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(polled(&polls), 0);
+    }
+    // Undeclared and unsigned: refused, never polled.
+    let (body, polls) = never(None);
+    let status = tokio::time::timeout(
+        quick,
+        a.hello_request(request(hyper::HeaderMap::new(), body), true),
+    )
+    .await
+    .expect("refused at once");
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(polled(&polls), 0);
+    // Undeclared and signed: read for the deadline only, then refused,
+    // with its signature unspent.
+    let headers = signed();
+    let (body, _) = never(None);
+    let started = std::time::Instant::now();
+    let status = tokio::time::timeout(
+        Duration::from_secs(5),
+        a.hello_request(request(headers.clone(), body), true),
+    )
+    .await
+    .expect("the read has a deadline");
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(started.elapsed() < Duration::from_secs(3));
+    // The same signature with an empty body: taken.
+    let empty = http_body_util::Empty::<bytes::Bytes>::new();
+    assert_eq!(
+        a.hello_request(request(headers, empty), true).await,
+        StatusCode::OK
+    );
+}
+
 #[tokio::test]
 async fn each_refusal_reason_has_its_own_log_slot() {
     let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
