@@ -27,6 +27,17 @@ In development; nothing is released from this section yet.
   under the node's limits on reads, and asks the bucket nothing more. The
   simulation it replaces aborted a task of its own and never ran the
   discovery code.
+- The test that a channel's message reaches only its own channel sends a
+  distinct payload on each channel, the same channel number on two
+  sockets, and counts every echo within a quiet window: it stopped at
+  each socket's first frame, so a message delivered twice or to another
+  channel as well still passed.
+- The tests of a hibernation whose drop step an event cancels wait for
+  the step to say it started, instead of sleeping 100 ms and assuming it.
+- Two batched-upload tests no longer race sleeps against the scheduler:
+  the hand-off test holds its step at a gate until the wait for it is
+  dropped, and the budget's order test polls the first reservation until
+  it waits.
 
 ## 0.12.0 (unreleased)
 

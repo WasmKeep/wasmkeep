@@ -218,6 +218,33 @@ async fn data(ws: &mut Ws, c: u32, text: &str) {
     ws.send(Message::Binary(b.into())).await.unwrap();
 }
 
+/// The data frames a socket gets: `want` of them, then whatever more comes
+/// in a quiet half second (none should), with any read past earlier
+/// waits (`seen`), as (channel, text).
+async fn echoes(ws: &mut Ws, seen: &mut Vec<Frame>, want: usize) -> Vec<(u32, String)> {
+    let text = |c: u32, d: Vec<u8>| (c, String::from_utf8(d).unwrap());
+    let mut got: Vec<_> = seen
+        .drain(..)
+        .filter_map(|f| match f {
+            Frame::Data(c, _, d) => Some(text(c, d)),
+            _ => None,
+        })
+        .collect();
+    while got.len() < want {
+        match next(ws).await {
+            Frame::Data(c, _, d) => got.push(text(c, d)),
+            Frame::Closed(..) => panic!("closed with {got:?}"),
+            Frame::Control(_) => {}
+        }
+    }
+    while let Some(f) = next_within(ws, Duration::from_millis(500)).await {
+        if let Frame::Data(c, _, d) = f {
+            got.push(text(c, d));
+        }
+    }
+    got
+}
+
 async fn http_get(addr: SocketAddr, path: &str) -> String {
     http(addr, "GET", path).await
 }
@@ -489,21 +516,23 @@ async fn a_message_reaches_only_its_own_channel() {
     until(&mut a, "open", 1, &mut seen_a).await;
     until(&mut a, "open", 2, &mut seen_a).await;
     until(&mut b, "open", 1, &mut seen_b).await;
+    // A distinct payload on each channel, the same channel number on both
+    // sockets: each actor echoes what it got, on its own channel only.
+    data(&mut a, 1, "to one").await;
     data(&mut a, 2, "to two").await;
     data(&mut b, 1, "to three").await;
-    let mut got = Vec::new();
-    while got.is_empty() {
-        if let Frame::Data(c, _, d) = next(&mut a).await {
-            got.push((c, d));
-        }
-    }
-    assert_eq!(got, vec![(2, b"to two".to_vec())]);
-    loop {
-        if let Frame::Data(c, _, d) = next(&mut b).await {
-            assert_eq!((c, d), (1, b"to three".to_vec()));
-            break;
-        }
-    }
+    let mut got_a = echoes(&mut a, &mut seen_a, 2).await;
+    got_a.sort();
+    assert_eq!(
+        got_a,
+        vec![(1, "to one".to_owned()), (2, "to two".to_owned())],
+        "socket a, exactly its own two echoes"
+    );
+    assert_eq!(
+        echoes(&mut b, &mut seen_b, 1).await,
+        vec![(1, "to three".to_owned())],
+        "socket b, exactly its own echo"
+    );
     // A text message shaped like a control frame, on a plain socket,
     // reaches the actor as a message (it echoes it).
     let (mut plain, _) =

@@ -56,6 +56,24 @@ fn is_live(live: &Names, name: &str) -> bool {
     live.lock().unwrap().iter().any(|n| n == name)
 }
 
+/// Waits until a drop step has started (`steps` counts them), 10 s at
+/// most: the step itself says so, no sleep stands for it.
+async fn in_step(steps: &mut tokio::sync::watch::Receiver<u32>) {
+    tokio::time::timeout(Duration::from_secs(10), steps.wait_for(|n| *n > 0))
+        .await
+        .expect("the drop step never started")
+        .unwrap();
+}
+
+/// Waits until `cond` holds, 10 s at most.
+async fn within(what: &str, cond: impl Fn() -> bool) {
+    let started = std::time::Instant::now();
+    while !cond() {
+        assert!(started.elapsed() < Duration::from_secs(10), "{what}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_pinned_actor_outlives_its_idle_timeout_and_runs_events() {
     let (m, live) = mailboxes(Duration::from_millis(50), 16);
@@ -284,6 +302,8 @@ async fn a_hibernation_whose_step_an_event_cancels_is_kept_for_the_last_pin() {
     let live: Names = Arc::default();
     let l = Arc::clone(&live);
     let (open, gate) = tokio::sync::watch::channel(false);
+    // How many times the drop step started.
+    let (entered, mut steps) = tokio::sync::watch::channel(0u32);
     let m = Mailboxes::new_with_step(
         MailboxConfig {
             idle_timeout: Duration::from_secs(60),
@@ -300,7 +320,9 @@ async fn a_hibernation_whose_step_an_event_cancels_is_kept_for_the_last_pin() {
               _cause|
               -> wasmkeep_runtime::BoxFuture<'_, wasmkeep_runtime::StepOutcome> {
             let mut gate = gate.clone();
+            let entered = entered.clone();
             Box::pin(async move {
+                entered.send_modify(|n| *n += 1);
                 let _ = gate.wait_for(|open| *open).await;
                 wasmkeep_runtime::StepOutcome::Ready
             })
@@ -309,7 +331,7 @@ async fn a_hibernation_whose_step_an_event_cancels_is_kept_for_the_last_pin() {
     m.submit(&addr("a"), touch).await.unwrap();
     m.hibernate(&addr("a"));
     // In its step now, which waits for the gate.
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    in_step(&mut steps).await;
     assert!(is_live(&live, "a"));
     let pin = m.pin(&addr("a")).expect("resident");
     // The event wins over the step, on the same state.
@@ -318,8 +340,7 @@ async fn a_hibernation_whose_step_an_event_cancels_is_kept_for_the_last_pin() {
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(is_live(&live, "a"), "dropped while pinned");
     drop(pin);
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    assert!(!is_live(&live, "a"), "the hibernation was lost");
+    within("the hibernation was lost", || !is_live(&live, "a")).await;
 }
 
 /// A hibernation asked of a state that an event's panic then drops is done
@@ -330,6 +351,8 @@ async fn a_hibernation_asked_of_a_state_a_panic_dropped_does_not_drop_its_replac
     let live: Names = Arc::default();
     let l = Arc::clone(&live);
     let (open, gate) = tokio::sync::watch::channel(false);
+    // How many times the drop step started.
+    let (entered, mut steps) = tokio::sync::watch::channel(0u32);
     let m = Mailboxes::new_with_step(
         MailboxConfig {
             idle_timeout: Duration::from_secs(60),
@@ -346,7 +369,9 @@ async fn a_hibernation_asked_of_a_state_a_panic_dropped_does_not_drop_its_replac
               _cause|
               -> wasmkeep_runtime::BoxFuture<'_, wasmkeep_runtime::StepOutcome> {
             let mut gate = gate.clone();
+            let entered = entered.clone();
             Box::pin(async move {
+                entered.send_modify(|n| *n += 1);
                 let _ = gate.wait_for(|open| *open).await;
                 wasmkeep_runtime::StepOutcome::Ready
             })
@@ -355,7 +380,7 @@ async fn a_hibernation_asked_of_a_state_a_panic_dropped_does_not_drop_its_replac
     m.submit(&addr("a"), touch).await.unwrap();
     m.hibernate(&addr("a"));
     // In its step now, which waits for the gate.
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    in_step(&mut steps).await;
     let pin = m.pin(&addr("a")).expect("resident");
     // An event cancels the step, then panics: its state is dropped.
     let panicked = m

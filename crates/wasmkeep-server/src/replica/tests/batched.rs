@@ -238,19 +238,24 @@ async fn a_cut_never_interrupts_the_hand_off() {
     let permit = budget.reserve(plan.boundary.estimated_bytes).await.unwrap();
     let ticket = r.prepare(plan, permit).await.unwrap();
     // As `ActorHost::with_db`: the step runs on the database's worker, and
-    // the event's wait for it is what a cut cancels.
-    let mut step = tokio::task::spawn_blocking(move || {
-        std::thread::sleep(Duration::from_millis(50));
+    // the event's wait for it is what a cut cancels. The step is held at
+    // its start until the wait is gone, whatever the scheduler does.
+    let (go, gate) = std::sync::mpsc::channel::<()>();
+    let (done, result) = tokio::sync::oneshot::channel();
+    let step = tokio::task::spawn_blocking(move || {
+        gate.recv().unwrap();
         let id = ticket.hand_off(&mut db);
-        (db, id)
+        let _ = done.send((db, id));
     });
-    assert!(
-        tokio::time::timeout(Duration::from_millis(1), &mut step)
-            .await
-            .is_err(),
-        "the wait was cut"
-    );
-    let (mut db, id) = step.await.unwrap();
+    let mut wait = step;
+    assert!(pending(&mut wait).await, "the step waits for its gate");
+    // The cut: the wait for the step is dropped before the step runs.
+    drop(wait);
+    go.send(()).unwrap();
+    let (mut db, id) = tokio::time::timeout(PATIENCE, result)
+        .await
+        .expect("the step ran to its end")
+        .unwrap();
     let id = id.unwrap();
     assert_eq!(land(&mut r).await.unwrap(), Applied::Acknowledged(id));
     write(&mut db, "next");
@@ -448,11 +453,12 @@ async fn the_node_budget_is_fifo_and_charges_at_most_the_cap() {
     let budget = Arc::new(UploadBudget::new(4, 4));
     let held = budget.reserve(3).await.unwrap();
     assert_eq!(budget.available(), 1);
-    let first = tokio::spawn({
+    // Queued: polled until it waits, with no room for it.
+    let mut first = Box::pin({
         let budget = Arc::clone(&budget);
         async move { budget.reserve(2).await.unwrap() }
     });
-    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(pending(&mut first).await, "two units with one free");
     // A reservation cancelled while it waits takes nothing, and leaves
     // its place.
     let mut cancelled = Box::pin(budget.reserve(1));
@@ -467,7 +473,7 @@ async fn the_node_budget_is_fifo_and_charges_at_most_the_cap() {
         "passed the reservation before it"
     );
     drop(held);
-    let first = first.await.unwrap();
+    let first = first.await;
     assert_eq!(first.charged(), 2);
     let second = second.await;
     assert_eq!(budget.available(), 1);
