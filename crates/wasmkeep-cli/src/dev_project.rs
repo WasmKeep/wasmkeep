@@ -115,6 +115,58 @@ fn requires(project: &Project) -> BTreeMap<String, std::collections::BTreeSet<St
         .collect()
 }
 
+/// WebSockets `wasmkeep dev` asks for, as a node's default.
+const DEV_SOCKETS: usize = 50_000;
+
+/// What `wasmkeep dev` serves, from the open-files `limit` (if known) and
+/// the instance pool: the connectors' sockets first, then the rest sized as
+/// a node sizes it ([`wasmkeep_server::fds::budget`]).
+#[derive(Debug, PartialEq, Eq)]
+struct DevBudget {
+    connector_sockets: u64,
+    resident_actors: usize,
+    front_requests: usize,
+    socket_sessions: usize,
+}
+
+fn dev_budget(limit: Option<u64>, pool: usize) -> DevBudget {
+    let front = wasmkeep_server::fds::default_front_requests(pool).max(1);
+    let requested = wasmkeep_server::fds::Budget {
+        public_connections: wasmkeep_server::ServeLimits::default().max_connections,
+        cluster_connections: 0,
+        resident_actors: wasmkeep_server::fds::resident_limit(pool, front),
+        socket_sessions: DEV_SOCKETS,
+    };
+    let Some(limit) = limit else {
+        return DevBudget {
+            connector_sockets: wasmkeep_server::fds::CONNECTOR_SOCKETS_PER_APP,
+            resident_actors: requested.resident_actors,
+            front_requests: front,
+            socket_sessions: requested.socket_sessions,
+        };
+    };
+    let (connector_sockets, rest) = wasmkeep_server::fds::connector_reserve(limit, 1);
+    let effective = wasmkeep_server::fds::budget(rest, requested);
+    DevBudget {
+        connector_sockets,
+        resident_actors: effective.resident_actors.max(1),
+        // A front request holds a client connection: no more than those.
+        front_requests: front.min(effective.public_connections).max(1),
+        socket_sessions: effective.socket_sessions,
+    }
+}
+
+/// Files `wasmkeep dev` never serves as assets: the `[dev] connections`
+/// file of URLs.
+fn dev_never(project: &Project) -> Vec<&std::path::Path> {
+    project
+        .dev
+        .connections
+        .iter()
+        .map(|c| c.as_path())
+        .collect()
+}
+
 pub(crate) fn run(mut project: Project, options: Options) -> anyhow::Result<()> {
     // Connections (ADR 0032): the URLs file read and checked, then refused
     // by a build without the connector, naming the release that carries it.
@@ -158,14 +210,15 @@ pub(crate) fn run(mut project: Project, options: Options) -> anyhow::Result<()> 
     // machine over plain TCP (loopback is opened), and public ones over
     // verified TLS; any other private address is refused, as on a node
     // without `--allow-connection`.
-    // Its connector sockets come off the open-files limit, as a node's do.
-    let connector_sockets = match wasmkeep_server::fds::raise_open_files_limit(1 << 20) {
-        Some(limit) => wasmkeep_server::fds::connector_reserve(limit, 1).0,
-        None => wasmkeep_server::fds::CONNECTOR_SOCKETS_PER_APP,
-    };
+    // Its connector sockets come off the open-files limit first, and what
+    // is left sizes what it serves, as on a node.
+    let pool = usize::try_from(runtime.max_instances()).unwrap_or(usize::MAX);
+    let sized = dev_budget(wasmkeep_server::fds::raise_open_files_limit(1 << 20), pool);
     config.connect =
         wasmkeep_server::connect::ConnectPolicy::allowing(crate::serve::dev_connection_ranges())
-            .with_sockets(connector_sockets);
+            .with_sockets(sized.connector_sockets);
+    config.mailbox.max_resident = config.mailbox.max_resident.min(sized.resident_actors);
+    config.socket_budget = wasmkeep_server::SocketBudget::new(DEV_SOCKETS, sized.socket_sessions);
     config.connection_urls = urls;
     config.connections = project.connections.clone();
     config.guest_log = options.guest_log.clone();
@@ -187,15 +240,18 @@ pub(crate) fn run(mut project: Project, options: Options) -> anyhow::Result<()> 
         .as_ref()
         .map(|assets| {
             let local = wasmkeep_server::assets::Local::new(&assets.dir, assets.rules.clone())?;
-            let scan = crate::assets::scan_dev_at(&local.directory()?, assets.rules.clone())?;
+            let scan = crate::assets::scan_dev_at_excluding(
+                &local.directory()?,
+                assets.rules.clone(),
+                &dev_never(&project),
+            )?;
             scan.print();
             local.replace(scan.bundle.index);
             Ok::<_, anyhow::Error>(local)
         })
         .transpose()?;
     let local_assets = config.local_assets.clone();
-    let pool = usize::try_from(runtime.max_instances()).unwrap_or(usize::MAX);
-    let front_requests = wasmkeep_server::fds::default_front_requests(pool).max(1);
+    let front_requests = sized.front_requests;
     config.max_front_requests = Some(front_requests);
     let service = ActorService::new(runtime, config, loaded.classes)?;
     let front = HttpComponent::deployed(&service)
@@ -399,7 +455,11 @@ async fn watch(
             if now != assets_seen {
                 assets_seen = now;
                 match tokio::task::block_in_place(|| {
-                    crate::assets::scan_dev_at(&local.directory()?, assets.rules.clone())
+                    crate::assets::scan_dev_at_excluding(
+                        &local.directory()?,
+                        assets.rules.clone(),
+                        &dev_never(&project),
+                    )
                 }) {
                     Ok(scan) => {
                         scan.print();
@@ -455,6 +515,39 @@ async fn watch(
 
 #[cfg(test)]
 mod tests {
+
+    /// `wasmkeep dev` takes its connector sockets off the limit first, and
+    /// sizes residents, front requests and WebSockets from what is left.
+    #[test]
+    fn dev_sizes_what_it_serves_from_what_the_connectors_leave() {
+        let roomy = dev_budget(Some(1 << 20), 64);
+        assert_eq!(
+            roomy.connector_sockets,
+            wasmkeep_server::fds::CONNECTOR_SOCKETS_PER_APP
+        );
+        let tight = dev_budget(Some(2048), 64);
+        let (reserved, rest) = wasmkeep_server::fds::connector_reserve(2048, 1);
+        assert_eq!(tight.connector_sockets, reserved);
+        let node = wasmkeep_server::fds::budget(
+            rest,
+            wasmkeep_server::fds::Budget {
+                public_connections: wasmkeep_server::ServeLimits::default().max_connections,
+                cluster_connections: 0,
+                resident_actors: wasmkeep_server::fds::resident_limit(64, 7),
+                socket_sessions: DEV_SOCKETS,
+            },
+        );
+        assert_eq!(tight.socket_sessions, node.socket_sessions);
+        assert_eq!(tight.resident_actors, node.resident_actors.max(1));
+        // Everything together fits the limit, the reserve included.
+        let used = tight.connector_sockets
+            + wasmkeep_server::fds::RESERVED
+            + node.public_connections as u64
+            + tight.resident_actors as u64 * wasmkeep_server::fds::PER_ACTOR
+            + tight.socket_sessions as u64 * 2;
+        assert!(used <= 2048, "{used}");
+        assert!(tight.socket_sessions < DEV_SOCKETS);
+    }
     use super::*;
     use std::time::SystemTime;
 
