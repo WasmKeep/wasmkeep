@@ -797,8 +797,9 @@ impl Replica {
         self.backlog_empty()
             && self.periodic_reached()
             && self.since_snapshot >= self.snapshot_retry_at
-            && (self.snapshot_failures == 0
-                || tokio::time::Instant::now() >= self.snapshot_retry_after)
+            // Set only by a failure, or by a restore's wait after one
+            // due by bytes alone ([`Self::resume_snapshot_wait`]).
+            && tokio::time::Instant::now() >= self.snapshot_retry_after
     }
 
     /// Whether the segments since the last snapshot call for a periodic
@@ -827,6 +828,8 @@ impl Replica {
         self.batched.bytes_since_snapshot = 0;
         self.snapshot_failures = 0;
         self.snapshot_retry_at = 0;
+        // The try's own start set it ([`Self::snapshot_failed`]).
+        self.snapshot_retry_after = tokio::time::Instant::now();
         self.snapshot_waits.forget(&self.address);
     }
 
@@ -849,6 +852,9 @@ impl Replica {
         // Due by bytes alone, and not by segments now either.
         if !wait.periodic && self.since_snapshot < SNAPSHOT_EVERY {
             self.snapshot_waits.forget(&self.address);
+            // A strict hold may reach its phase soon: the failed try's
+            // minimum time still holds it back.
+            self.snapshot_retry_after = self.snapshot_retry_after.max(wait.after);
             // Kept aside for a batched hold, due by bytes all the same.
             if self.batched.bytes_since_snapshot >= self.batched.snapshot_bytes() {
                 self.batched.set_aside_wait = Some(wait);

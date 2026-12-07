@@ -181,8 +181,9 @@ still runs 0.11.x, then move one node at a time.
   something it could delete can have aged past the window: after a pass
   that went to its end, none starts before the window has passed since
   the oldest object it left (or its listing's time, less a slack of five
-  minutes, if earlier), and at most five minutes after the last pass in
-  any case (an upload that lands late with an early time). The record is
+  minutes, if earlier); a request held back is deferred, not dropped,
+  and runs at most five minutes after the last pass while the hold
+  lasts (an upload that lands late with an early time). The record is
   in memory and per hold, so a restarted node or a new hold runs its
   first pass, and a delete's erasure is never held back
   ([ADR 0012](docs/adr/0012-bucket-garbage-collection.md)).

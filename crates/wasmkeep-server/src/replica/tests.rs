@@ -2104,6 +2104,22 @@ async fn a_byte_triggered_wait_holds_a_strict_hold_due_by_count() {
     strict.resume_snapshot_wait();
     assert_eq!(strict.snapshot_failures, 1, "the wait is taken up");
     assert!(!strict.snapshot_due(), "before its time");
+    // Fewer than 64 segments: a strict hold forgets the wait (ADR 0034,
+    // section 7), but its phase, reached soon, waits out the failed try's
+    // minimum time.
+    let mut strict = replica(dir.path()).await;
+    strict.snapshot_waits = Arc::clone(&r.snapshot_waits);
+    strict.head.txid = (r.head.txid + 1..r.head.txid + 65)
+        .find(|&t| at_phase(&strict.prefix, t))
+        .unwrap();
+    strict.since_snapshot = 3 + (strict.head.txid - r.head.txid);
+    strict.resume_snapshot_wait();
+    assert_eq!(strict.snapshot_failures, 0);
+    if strict.since_snapshot < SNAPSHOT_EVERY {
+        assert!(!strict.snapshot_due(), "at its phase, before the time");
+        strict.snapshot_retry_after = tokio::time::Instant::now();
+        assert!(strict.snapshot_due(), "at its phase, after the time");
+    }
 }
 
 /// Actors that write at the same rate do not take their periodic

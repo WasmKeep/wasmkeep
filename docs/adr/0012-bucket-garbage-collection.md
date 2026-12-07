@@ -170,8 +170,11 @@ the server step.)
   (merged with any later one) five minutes after the last pass that went
   to its end, or sooner once the window has passed since the bound,
   whether or not another snapshot comes; such an object is kept that much
-  longer at most, never deleted early, and a deferred pass whose hold has
-  ended deletes nothing. The record is in memory and per generation: a
+  longer at most while the hold lasts, never deleted early. A deferred
+  pass is in memory: one whose hold ends first (a restart, a takeover)
+  deletes nothing, and such an object waits, as any history does, for the
+  next owner's first pass after a periodic snapshot, or an idle pass
+  (ADR 0042). The record is in memory and per generation: a
   restarted node, a new actor state or a new hold runs its first pass at
   once, and a pass cut short leaves no record. A delete's erasure and a
   zero window are never held back. So an actor that writes, while

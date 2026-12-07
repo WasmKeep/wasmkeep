@@ -19,9 +19,10 @@ use super::*;
 /// deferred: it runs, merged with any later one, once
 /// [`COLLECT_RELIST_AFTER`] has passed since the last pass (or sooner, once
 /// the window has passed since the bound), whether or not another snapshot
-/// comes. Such an object is kept that much longer at most, never deleted
-/// early; a deferred pass whose hold has ended deletes nothing (its
-/// collector checks the lease). Kept in memory only, so a restarted node
+/// comes. Such an object is kept that much longer at most while the hold
+/// lasts, never deleted early; a deferred pass whose hold has ended
+/// deletes nothing (its collector checks the lease), and the object then
+/// waits for the next owner's first pass, as any history does. Kept in memory only, so a restarted node
 /// or a new actor state runs its first pass, and per generation, so a new
 /// hold does too. An erasure, or a zero window, is never held back.
 pub(super) struct Collection {
