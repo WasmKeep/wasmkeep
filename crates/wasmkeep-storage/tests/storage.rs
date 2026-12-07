@@ -988,6 +988,33 @@ fn a_start_after_a_failed_sync_syncs_the_whole_chain() {
     assert!(synced.contains(&std::path::PathBuf::from("/")));
 }
 
+/// An ancestor this account may not open, holding an entry this account
+/// owns (which an earlier start may have created), fails the start, then
+/// and on every retry: that entry's durability cannot be established.
+#[cfg(unix)]
+#[test]
+fn an_unreadable_parent_of_an_own_directory_fails_the_start() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    let locked = dir.path().canonicalize().unwrap().join("locked");
+    std::fs::create_dir(&locked).unwrap();
+    // Writable and searchable, but not readable.
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o300)).unwrap();
+    let privileged = std::fs::File::open(&locked).is_ok();
+    let data = locked.join("new").join("data");
+    let first = wasmkeep_storage::prepare_data_root(&data);
+    let retry = wasmkeep_storage::prepare_data_root(&data);
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+    if privileged {
+        return; // this account may read any directory
+    }
+    for r in [first, retry] {
+        let e = r.expect_err("an unsyncable parent of an own directory must fail the start");
+        assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied, "{e}");
+    }
+    assert!(data.is_dir());
+}
+
 /// Through a symlink in the configured path, a start syncs the directories
 /// that really hold the entries.
 #[cfg(all(feature = "fault-injection", unix))]

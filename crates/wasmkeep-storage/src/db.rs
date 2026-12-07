@@ -1961,23 +1961,45 @@ pub enum DataRoot {
 
 /// Fsyncs every directory above `dir`, up to the filesystem's root. The
 /// chain is the resolved one, so a symlink in the configured path leads to
-/// the directories that really hold the entries. An ancestor this account
-/// may not open (a parent with no read permission, which it did not
-/// create) is skipped: nothing can be synced there.
+/// the directories that really hold the entries.
+///
+/// An ancestor this account may not open is skipped only when the entry
+/// it holds belongs to another account: this process cannot have created
+/// that entry, so whoever did is trusted to have made it durable. When the
+/// entry is this account's own (an earlier start may have created it and
+/// stopped before its fsync), the start fails rather than trust it.
 fn sync_ancestors(dir: &Path) -> std::io::Result<()> {
     let dir = std::fs::canonicalize(dir)?;
+    let mut child: &Path = &dir;
     let mut at = dir.parent();
     while let Some(d) = at {
         match crate::files::sync_dir(d) {
             Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-                tracing::debug!(dir = %d.display(), "cannot open a directory above the data directory to fsync it");
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && foreign(child) => {
+                tracing::debug!(dir = %d.display(), "cannot open a directory above the data directory to fsync it; its entry belongs to another account");
             }
             Err(e) => return Err(e),
         }
+        child = d;
         at = d.parent();
     }
     Ok(())
+}
+
+/// Whether `path` is known to belong to another account than this
+/// process's effective one. Unknown counts as ours.
+fn foreign(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        std::fs::symlink_metadata(path)
+            .is_ok_and(|m| m.uid() != rustix::process::geteuid().as_raw())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        false
+    }
 }
 
 /// Creates the data directory for this account alone if it does not exist
