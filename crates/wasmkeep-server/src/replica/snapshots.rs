@@ -11,7 +11,7 @@ pub(super) const SNAPSHOT_EVERY: u64 = 64;
 /// key (FNV-1a, stable across nodes, processes and versions) is a multiple
 /// of [`SNAPSHOT_EVERY`]. Once every [`SNAPSHOT_EVERY`] transactions, at a
 /// different one for different actors.
-fn at_phase(prefix: &str, txid: u64) -> bool {
+pub(super) fn at_phase(prefix: &str, txid: u64) -> bool {
     let hash = prefix.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
         (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
     });
@@ -807,12 +807,14 @@ impl Replica {
     /// transaction, so the phase comes once every [`SNAPSHOT_EVERY`]
     /// segments: actors that write at the same rate from the same position
     /// take their snapshots at different segments, each [`SNAPSHOT_EVERY`]
-    /// apart, and never more than that apart (the first after a hold
-    /// starts, or after an idle, first or byte-triggered snapshot, may come
-    /// sooner): a restore still replays fewer than [`SNAPSHOT_EVERY`]
-    /// segments. After a try that failed, the next is reached at once:
-    /// its wait ([`Self::snapshot_failed`]) alone holds it back, wherever
-    /// the phase is.
+    /// apart. A periodic snapshot is never due later than
+    /// [`SNAPSHOT_EVERY`] segments after the last one, as before (the first
+    /// after a hold starts, or after an idle, first or byte-triggered
+    /// snapshot, may be due sooner); one that fails, or has not landed yet,
+    /// leaves the replay longer exactly as before
+    /// ([`PERIODIC_SNAPSHOT_IDLES`]). After a try that failed, the next is
+    /// reached at once: its wait ([`Self::snapshot_failed`]) alone holds it
+    /// back, wherever the phase is.
     pub(super) fn periodic_reached(&self) -> bool {
         self.since_snapshot >= SNAPSHOT_EVERY
             || self.snapshot_failures > 0
@@ -858,6 +860,7 @@ impl Replica {
     /// the time before the next try.
     fn take_up_snapshot_wait(&mut self, wait: &SnapshotWait) {
         self.snapshot_failures = wait.failures;
+        self.snapshot_failed_periodic = wait.periodic;
         self.snapshot_retry_at = self
             .since_snapshot
             .saturating_add(wait.txid.saturating_sub(self.head.txid));
@@ -883,10 +886,9 @@ impl Replica {
         let periodic = if self.snapshot_failures == 0 {
             self.since_snapshot >= SNAPSHOT_EVERY || at_phase(&self.prefix, self.head.txid)
         } else {
-            self.snapshot_waits
-                .get(&self.address)
-                .is_some_and(|w| w.periodic)
+            self.snapshot_failed_periodic
         };
+        self.snapshot_failed_periodic = periodic;
         // 1 segment after the first failure in a row, then 8, then 64.
         let wait = SNAPSHOT_RETRY_GROWTH
             .checked_pow(self.snapshot_failures)

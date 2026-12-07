@@ -27,6 +27,8 @@ struct Aging {
     inner: object_store::memory::InMemory,
     lists: AtomicUsize,
     age_ms: AtomicI64,
+    /// Listed two hours older still (a late landing with an early time).
+    backdated: std::sync::Mutex<std::collections::HashSet<String>>,
 }
 
 impl std::fmt::Display for Aging {
@@ -76,11 +78,15 @@ impl ObjectStore for Aging {
     {
         self.lists.fetch_add(1, Ordering::SeqCst);
         let age = Duration::from_millis(u64::try_from(self.age_ms.load(Ordering::SeqCst)).unwrap());
+        let backdated = self.backdated.lock().unwrap().clone();
         self.inner
             .list(prefix)
             .map(move |m| {
                 m.map(|mut m| {
                     m.last_modified -= age;
+                    if backdated.contains(m.location.as_ref()) {
+                        m.last_modified -= 2 * HOUR;
+                    }
                     m
                 })
             })
@@ -218,10 +224,53 @@ async fn a_pass_with_nothing_old_enough_does_not_list() {
     pass(&store, &collection, 1, 3).await;
     write(&store, 4, 6).await;
     pass(&store, &collection, 1, 6).await;
-    store.pass_time(&collection, Duration::from_secs(1_800));
+    store.pass_time(&collection, Duration::from_secs(240));
     pass(&store, &collection, 1, 6).await;
     assert_eq!(store.listings(), 1, "nothing could be deleted: no listing");
     assert_eq!(store.keys().await.len(), 8);
+    // However: once [`COLLECT_RELIST_AFTER`] has passed since the last
+    // pass, one lists again (an object that became visible late), and
+    // the time runs again from it.
+    store.pass_time(&collection, Duration::from_secs(61));
+    pass(&store, &collection, 1, 6).await;
+    assert_eq!(store.listings(), 2, "listed after five minutes");
+    pass(&store, &collection, 1, 6).await;
+    assert_eq!(store.listings(), 2);
+}
+
+/// An object that becomes visible only after a pass's listing, with a
+/// `last_modified` older than that pass's bound (an upload given up that
+/// lands long after), is collected within [`COLLECT_RELIST_AFTER`] of the
+/// last pass, never held for a whole window.
+#[tokio::test]
+async fn a_late_object_older_than_the_bound_is_collected_soon() {
+    let store = Arc::new(Aging::default());
+    let collection = Arc::new(Collection::default());
+    write(&store, 1, 3).await;
+    pass(&store, &collection, 1, 3).await;
+    assert_eq!(store.listings(), 1);
+    // Segment 4 lands late, carrying a time two hours back.
+    write(&store, 4, 5).await;
+    let late = format!(
+        "{PREFIX}{}",
+        segment_key(&Segment {
+            id: id(4),
+            parent_generation: 1,
+        })
+    );
+    store.backdated.lock().unwrap().insert(late.clone());
+    pass(&store, &collection, 1, 5).await;
+    assert_eq!(store.listings(), 1, "held back by the bound");
+    store.pass_time(&collection, COLLECT_RELIST_AFTER);
+    pass(&store, &collection, 1, 5).await;
+    assert_eq!(store.listings(), 2, "listed again after five minutes");
+    let keys = store.keys().await;
+    assert!(!keys.contains(&late), "the late segment went: {keys:?}");
+    assert_eq!(
+        keys.len(),
+        6,
+        "the rest is younger than the window: {keys:?}"
+    );
 }
 
 /// Once the oldest object kept has aged past the retention window, the

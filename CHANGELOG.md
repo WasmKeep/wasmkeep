@@ -181,18 +181,20 @@ still runs 0.11.x, then move one node at a time.
   something it could delete can have aged past the window: after a pass
   that went to its end, none starts before the window has passed since
   the oldest object it left (or its listing's time, less a slack of five
-  minutes, if earlier). The record is in memory and per hold, so a
-  restarted node or a new hold runs its first pass, and a delete's
-  erasure is never held back
+  minutes, if earlier), and at most five minutes after the last pass in
+  any case (an upload that lands late with an early time). The record is
+  in memory and per hold, so a restarted node or a new hold runs its
+  first pass, and a delete's erasure is never held back
   ([ADR 0012](docs/adr/0012-bucket-garbage-collection.md)).
 - Actors that wrote at the same rate from the same start took their
   periodic snapshots, and the collection passes after them, in step:
   every 64 segments, in the same second. Each actor now has a phase from
   its key: its periodic snapshot comes when its head reaches it, once
   every 64 segments, at a different segment for different actors; a
-  hold that starts out of phase takes one snapshot sooner. No snapshot
-  comes more than 64 segments after the one before, so a restore still
-  replays fewer than 64 segments
+  hold that starts out of phase takes one sooner. A periodic snapshot is
+  never due later than 64 segments after the last one, as before, and
+  the retries after a failed one keep their waits, so what a restore
+  replays is bounded as before
   ([ADR 0012](docs/adr/0012-bucket-garbage-collection.md)).
 
 ### Security

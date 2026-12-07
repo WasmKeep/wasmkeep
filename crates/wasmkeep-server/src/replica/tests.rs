@@ -52,6 +52,7 @@ async fn replica(dir: &Path) -> Replica {
         snapshot_failures: 0,
         snapshot_retry_at: 0,
         snapshot_retry_after: tokio::time::Instant::now(),
+        snapshot_failed_periodic: false,
         snapshot_retry_min: SNAPSHOT_RETRY_MIN,
         db_path: dir.join("a.db"),
         needs_snapshot: false,
@@ -2035,6 +2036,49 @@ async fn a_cancelled_idle_step_leaves_a_flight_a_following_reset_waits_for() {
         keys.iter().all(|k| !k.contains("snapshot/")),
         "the hung snapshot never landed: {keys:?}"
     );
+}
+
+/// A periodic snapshot that fails at the actor's phase, below 64
+/// segments, keeps its wait across a restore (a hibernation), its retry's
+/// failure too, even when the node's record of waits lost the entry in
+/// between; and a snapshot that landed at or after the failed position
+/// leaves nothing to wait for.
+#[tokio::test]
+async fn a_failed_snapshot_at_the_phase_keeps_its_wait_across_a_restore() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut r, store) = faulty(dir.path(), 0, 0).await;
+    store
+        .fail_next
+        .store(u32::MAX, std::sync::atomic::Ordering::SeqCst);
+    let all = at_head(&r);
+    let phase = (1_000..1_064).find(|&t| at_phase(&r.prefix, t)).unwrap();
+    r.head.txid = phase;
+    r.since_snapshot = 40;
+    assert!(r.snapshot_due(), "at the phase");
+    assert!(r.ship_snapshot(&all, SnapshotKind::Periodic).await.is_err());
+    // The node's record pushes the entry out; the retry fails too.
+    r.snapshot_waits.forget(&r.address);
+    r.since_snapshot += 1;
+    r.head.txid += 1;
+    r.snapshot_retry_after = tokio::time::Instant::now();
+    assert!(r.snapshot_due(), "one segment later, off the phase");
+    assert!(r.ship_snapshot(&all, SnapshotKind::Periodic).await.is_err());
+    let waits = Arc::clone(&r.snapshot_waits);
+    let restored = async |txid: u64, since_snapshot: u64| {
+        let (mut next, _) = faulty(dir.path(), 0, 0).await;
+        next.snapshot_waits = Arc::clone(&waits);
+        next.head.txid = txid;
+        next.since_snapshot = since_snapshot;
+        next.resume_snapshot_wait();
+        next
+    };
+    // Three segments on, all counted: a strict hold takes the wait up.
+    let next = restored(phase + 4, 44).await;
+    assert_eq!(next.snapshot_failures, 2, "the wait is taken up");
+    assert!(!next.snapshot_due(), "8 segments after the failure, not 3");
+    // A snapshot landed at the failed position since: nothing to wait for.
+    let next = restored(phase + 4, 3).await;
+    assert_eq!(next.snapshot_failures, 0);
 }
 
 /// Actors that write at the same rate do not take their periodic

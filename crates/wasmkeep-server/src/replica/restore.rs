@@ -920,6 +920,7 @@ impl Replica {
             snapshot_failures: 0,
             snapshot_retry_at: 0,
             snapshot_retry_after: tokio::time::Instant::now(),
+            snapshot_failed_periodic: false,
             snapshot_retry_min: cluster.snapshot_retry_min,
             db_path,
             needs_snapshot: plan.head() == EMPTY,

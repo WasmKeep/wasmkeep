@@ -133,6 +133,9 @@ pub(crate) struct Replica {
     /// see [`Self::snapshot_due`].
     snapshot_retry_at: u64,
     snapshot_retry_after: tokio::time::Instant,
+    /// The failures in a row began with a try due by segments, not by a
+    /// batched hold's bytes alone ([`SnapshotWait::periodic`]).
+    snapshot_failed_periodic: bool,
     /// [`SNAPSHOT_RETRY_MIN`] unless the node's configuration says
     /// otherwise (tests shorten it).
     snapshot_retry_min: std::time::Duration,

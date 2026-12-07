@@ -13,9 +13,14 @@ use super::*;
 /// its end, none starts before the retention window has passed since the
 /// oldest object that pass left (or the time of its listing, if earlier,
 /// less a slack): until then every object a pass could delete is younger
-/// than the window. Kept in memory only, so a restarted node or a new
-/// actor state runs its first pass, and per generation, so a new hold
-/// does too. An erasure, or a zero window, is never held back.
+/// than the window. An object that becomes visible later still with an
+/// earlier `last_modified` (an upload given up that lands long after) is
+/// outside that argument, so a pass runs anyway once
+/// [`COLLECT_RELIST_AFTER`] has passed since the last one: such an object
+/// is kept that much longer at most, never deleted early. Kept in memory
+/// only, so a restarted node or a new actor state runs its first pass, and
+/// per generation, so a new hold does too. An erasure, or a zero window,
+/// is never held back.
 #[derive(Default)]
 pub(super) struct Collection {
     pub(super) state: std::sync::Mutex<CollectionState>,
@@ -28,10 +33,14 @@ pub(super) struct Collection {
 pub(super) struct CollectionState {
     pub(super) running: bool,
     pub(super) next: Option<CollectRequest>,
-    /// After a pass that went to its end: its generation, and
-    /// [`crate::replica::Collected::oldest_ms`].
-    pub(super) oldest: Option<(u64, i64)>,
+    /// After a pass that went to its end: its generation,
+    /// [`crate::replica::Collected::oldest_ms`], and when it ended.
+    pub(super) oldest: Option<(u64, i64, i64)>,
 }
+
+/// However long the throttle would hold passes back, one runs once this
+/// long has passed since the last pass that went to its end.
+pub(super) const COLLECT_RELIST_AFTER: Duration = Duration::from_secs(300);
 
 impl CollectionState {
     /// Whether `request`'s pass could delete anything at `now_ms`, by
@@ -42,14 +51,15 @@ impl CollectionState {
         if request.erase || request.retention.is_zero() {
             return true;
         }
-        let Some((generation, oldest)) = self.oldest else {
+        let Some((generation, oldest, ended)) = self.oldest else {
             return true;
         };
         if generation != request.collector.generation() {
             return true;
         }
+        let relist = i64::try_from(COLLECT_RELIST_AFTER.as_millis()).unwrap_or(i64::MAX);
         let window = i64::try_from(request.retention.as_millis()).unwrap_or(i64::MAX);
-        oldest <= now_ms.saturating_sub(window)
+        oldest <= now_ms.saturating_sub(window) || ended <= now_ms.saturating_sub(relist)
     }
 }
 
@@ -130,7 +140,8 @@ pub(super) fn spawn_collection(
             let oldest = run_collection(&address, &request).await;
             let mut state = collection.state.lock().unwrap_or_else(|p| p.into_inner());
             // A pass cut short leaves no bound: the next one runs.
-            state.oldest = oldest.map(|o| (request.collector.generation(), o));
+            let ended = collection.now_ms();
+            state.oldest = oldest.map(|o| (request.collector.generation(), o, ended));
             match state.next.take() {
                 Some(next) if state.may_collect(&next, collection.now_ms()) => request = next,
                 _ => {

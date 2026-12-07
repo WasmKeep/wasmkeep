@@ -46,8 +46,9 @@ Two facts of the current code shape the rule:
   64 MB" is not implemented; since 0.12.0 at the actor's phase, a head
   whose txid plus an offset from the actor's key is a multiple of 64, or
   after 64 segments whatever the phase, so that actors writing in step do
-  not snapshot in step, and no two snapshots are more than 64 segments
-  apart), of the database at the current head
+  not snapshot in step; one is never due later than 64 segments after the
+  last, and a failed one is retried under the same waits as before), of
+  the database at the current head
   `P = (generation, txid)`, and stored as `snapshot/<txid>-<generation>`:
   the same position as the segment that is the head (at 64 segments since
   the last snapshot the head is always a segment). Its generation is the
@@ -163,11 +164,15 @@ the server step.)
   lands after it with an earlier time; some clock difference). Every
   object a later pass could delete is one of those or newer, and a pass
   deletes only what is older than the window, so a pass skipped would
-  have deleted nothing. The record is in memory and per generation: a
+  have deleted nothing. An object visible only later still with an
+  earlier time (an upload given up that lands long after) is outside
+  that argument: a pass runs anyway five minutes after the last one that
+  went to its end, so such an object is kept that much longer at most,
+  never deleted early. The record is in memory and per generation: a
   restarted node, a new actor state or a new hold runs its first pass at
   once, and a pass cut short leaves no record. A delete's erasure and a
   zero window are never held back. So an actor younger than the window
-  is listed once, not once per 64 writes.
+  is listed at most once per five minutes, not once per 64 writes.
 - Cost: at most one listing per 64 writes, and one delete per object ever written
   (once). A listing covers the whole prefix, about one retention window of
   writes for a busy actor, so passes do not queue up: while one runs, a
