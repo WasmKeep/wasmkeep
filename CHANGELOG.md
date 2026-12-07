@@ -11,6 +11,36 @@ The text under a version's heading is its GitHub release text
 
 In development; nothing is released from this section yet.
 
+### Added
+
+- **A PostgreSQL connector** ([ADR 0032](docs/adr/0032-external-databases-and-brokers.md)).
+  A new WIT package, `wasmkeep:connect@0.1.0`, gives actors and the front
+  `postgres.query`, `postgres.exec` and `postgres.batch` (several
+  statements in one transaction) on a binding the app declares in
+  `[connections]`. The node keeps the URL (a `_connection` secret, or
+  `--connection NAME=FILE`) and a pool per app and binding, at most `pool`
+  connections, reset with `DISCARD ALL` after every call; a connection
+  whose state is unknown is closed, never reused. Answers are read under
+  their row and byte caps; a failure is `unavailable` only when nothing
+  was sent, else `timeout` or `unknown-outcome`. A connection reaches
+  public addresses over verified TLS, and private ones only inside an
+  `--allow-connection RANGE[:PORT]` range (per app in a node file),
+  checked on the address connected to; `--allow-outbound` does not open
+  a range to connections. `wasmkeep dev` opens the loopback. The URL is in
+  no log line, metric, trace or error. Metrics:
+  `wasmkeep_connect_calls_total`, `wasmkeep_connect_call_seconds`,
+  `wasmkeep_connect_pool_connections`,
+  `wasmkeep_connect_pool_wait_seconds`, `wasmkeep_connect_connects_total`.
+- **Narrower worlds for TypeScript and Python builds.** The engines import
+  every interface of the world they build for, so `actor-without-files`
+  and `front-without-files` now leave out connectors too, and
+  `actor-without-connect`, `actor-connect-without-files` and their front
+  twins carry one of the two: an actor that uses neither still imports
+  exactly what it did and links on a node of an earlier release. A
+  component generating bindings for `actor-core` or `front-core` with
+  wit-bindgen's `with` map names the two `wasmkeep:connect` interfaces
+  (`generate`, or a path).
+
 ### Fixed
 
 - **The public port of a process serving several apps closes a

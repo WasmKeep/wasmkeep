@@ -1,0 +1,998 @@
+//! Connector tests that need no PostgreSQL: a scripted server on the
+//! loopback, speaking just enough of the protocol for each case, and a
+//! resolver the test controls.
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use wasmkeep_wit::wasmkeep::connect::postgres::{Error, Statement, Value};
+use wasmkeep_wit::wasmkeep::connect::types::ConnectError;
+
+use super::policy::{AllowConnection, ConnectFailure, ConnectPolicy};
+use super::pool::{Answer, AppConnectors, Work};
+use super::{CONNECT_FAILED, Failure};
+use crate::apps::Connection;
+
+/// What the scripted server does once a session started.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Mode {
+    /// Answers every statement with one text row (`1`), `COMMIT` and
+    /// `DISCARD ALL` with their tags.
+    Answer,
+    /// Reads and never answers.
+    Stall,
+    /// Closes the connection on the first bytes of a call.
+    Cut,
+    /// Starts a data row whose header claims 2 GiB, then stalls.
+    HugeRow,
+    /// Sends small data rows forever.
+    EndlessRows,
+    /// Asks for a cleartext password.
+    Cleartext,
+    /// Asks for an MD5 password.
+    Md5,
+    /// Starts SCRAM, then says the client is authenticated without the
+    /// server's proof.
+    SaslSkip,
+    /// Stalls, and sends no cancel key.
+    NoKey,
+    /// Answers a batch, then answers its COMMIT with an error past every
+    /// cap.
+    HugeCommit,
+}
+
+#[derive(Default)]
+struct Seen {
+    accepted: AtomicUsize,
+    open: AtomicUsize,
+    most_open: AtomicUsize,
+    cancels: AtomicUsize,
+    passwords: AtomicUsize,
+    /// Every simple query and parsed statement, in order.
+    sql: Mutex<Vec<String>>,
+    /// Sessions that ended (the client closed or the server cut).
+    closed: AtomicUsize,
+}
+
+struct Server {
+    addr: SocketAddr,
+    seen: Arc<Seen>,
+}
+
+async fn server(mode: Mode) -> Server {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen = Arc::new(Seen::default());
+    let s = Arc::clone(&seen);
+    tokio::spawn(async move {
+        while let Ok((socket, _)) = listener.accept().await {
+            let s = Arc::clone(&s);
+            tokio::spawn(async move {
+                session(socket, mode, &s).await;
+            });
+        }
+    });
+    Server { addr, seen }
+}
+
+fn msg(tag: u8, body: &[u8]) -> Vec<u8> {
+    let mut out = vec![tag];
+    out.extend_from_slice(&(u32::try_from(body.len()).unwrap() + 4).to_be_bytes());
+    out.extend_from_slice(body);
+    out
+}
+
+fn cstr(s: &str) -> Vec<u8> {
+    let mut v = s.as_bytes().to_vec();
+    v.push(0);
+    v
+}
+
+fn ready(status: u8) -> Vec<u8> {
+    msg(b'Z', &[status])
+}
+
+fn row_description() -> Vec<u8> {
+    let mut body = 1u16.to_be_bytes().to_vec();
+    body.extend(cstr("x"));
+    body.extend(0u32.to_be_bytes());
+    body.extend(0u16.to_be_bytes());
+    body.extend(25u32.to_be_bytes());
+    body.extend((-1i16).to_be_bytes());
+    body.extend((-1i32).to_be_bytes());
+    body.extend(0i16.to_be_bytes());
+    msg(b'T', &body)
+}
+
+fn data_row(text: &[u8]) -> Vec<u8> {
+    let mut body = 1u16.to_be_bytes().to_vec();
+    body.extend((i32::try_from(text.len()).unwrap()).to_be_bytes());
+    body.extend_from_slice(text);
+    msg(b'D', &body)
+}
+
+fn complete(tag: &str) -> Vec<u8> {
+    msg(b'C', &cstr(tag))
+}
+
+async fn session(mut socket: TcpStream, mode: Mode, seen: &Seen) {
+    seen.accepted.fetch_add(1, Ordering::SeqCst);
+    let now = seen.open.fetch_add(1, Ordering::SeqCst) + 1;
+    seen.most_open.fetch_max(now, Ordering::SeqCst);
+    let _ = run_session(&mut socket, mode, seen).await;
+    seen.open.fetch_sub(1, Ordering::SeqCst);
+    seen.closed.fetch_add(1, Ordering::SeqCst);
+}
+
+async fn run_session(socket: &mut TcpStream, mode: Mode, seen: &Seen) -> std::io::Result<()> {
+    let len = socket.read_u32().await? as usize;
+    let code = socket.read_u32().await?;
+    let mut rest = vec![0u8; len - 8];
+    socket.read_exact(&mut rest).await?;
+    if code == 80_877_102 {
+        seen.cancels.fetch_add(1, Ordering::SeqCst);
+        return Ok(());
+    }
+    match mode {
+        Mode::Cleartext => socket.write_all(&msg(b'R', &3u32.to_be_bytes())).await?,
+        Mode::Md5 => {
+            let mut body = 5u32.to_be_bytes().to_vec();
+            body.extend([1, 2, 3, 4]);
+            socket.write_all(&msg(b'R', &body)).await?;
+        }
+        _ => {}
+    }
+    if mode == Mode::SaslSkip {
+        let mut body = 10u32.to_be_bytes().to_vec();
+        body.extend(cstr("SCRAM-SHA-256"));
+        body.push(0);
+        socket.write_all(&msg(b'R', &body)).await?;
+        let _ = socket.read_u8().await?;
+        let len = socket.read_u32().await? as usize;
+        let mut first = vec![0u8; len - 4];
+        socket.read_exact(&mut first).await?;
+        let mut out = msg(b'R', &0u32.to_be_bytes());
+        out.extend(ready(b'I'));
+        socket.write_all(&out).await?;
+        let mut sink = [0u8; 64];
+        while socket.read(&mut sink).await? > 0 {}
+        return Ok(());
+    }
+    if matches!(mode, Mode::Cleartext | Mode::Md5) {
+        // Whatever comes back: a password would be a 'p' message.
+        let mut first = [0u8; 1];
+        if socket.read_exact(&mut first).await.is_ok() && first[0] == b'p' {
+            seen.passwords.fetch_add(1, Ordering::SeqCst);
+        }
+        return Ok(());
+    }
+    let mut hello = msg(b'R', &0u32.to_be_bytes());
+    let mut key = 7i32.to_be_bytes().to_vec();
+    key.extend(11i32.to_be_bytes());
+    if mode != Mode::NoKey {
+        hello.extend(msg(b'K', &key));
+    }
+    hello.extend(ready(b'I'));
+    socket.write_all(&hello).await?;
+    // Statements parsed since the last sync: (sql, described).
+    let mut pending: Vec<(String, bool)> = Vec::new();
+    let mut in_tx = false;
+    loop {
+        let tag = socket.read_u8().await?;
+        let len = socket.read_u32().await? as usize;
+        let mut body = vec![0u8; len - 4];
+        socket.read_exact(&mut body).await?;
+        match mode {
+            Mode::Stall | Mode::NoKey => continue,
+            Mode::Cut => return Ok(()),
+            _ => {}
+        }
+        let text = |b: &[u8]| {
+            String::from_utf8_lossy(b.split(|c| *c == 0).next().unwrap_or(b)).into_owned()
+        };
+        match tag {
+            b'P' => {
+                // The statement name (empty), then the SQL.
+                let sql = text(&body[1..]);
+                seen.sql.lock().unwrap().push(sql.clone());
+                pending.push((sql, false));
+            }
+            b'D' => {
+                if let Some(last) = pending.last_mut() {
+                    last.1 = true;
+                }
+            }
+            b'S' => {
+                let mut out = Vec::new();
+                for (sql, described) in pending.drain(..) {
+                    out.extend(msg(b'1', &[]));
+                    out.extend(msg(b'2', &[]));
+                    if sql == "BEGIN" {
+                        in_tx = true;
+                        out.extend(complete("BEGIN"));
+                        continue;
+                    }
+                    if described {
+                        out.extend(row_description());
+                    }
+                    match mode {
+                        Mode::HugeRow => {
+                            let mut head = vec![b'D'];
+                            head.extend(0x7fff_ffffu32.to_be_bytes());
+                            out.extend(head);
+                            socket.write_all(&out).await?;
+                            // Nothing more, until the client closes.
+                            let mut sink = [0u8; 256];
+                            while socket.read(&mut sink).await? > 0 {}
+                            return Ok(());
+                        }
+                        Mode::EndlessRows => {
+                            socket.write_all(&out).await?;
+                            loop {
+                                socket.write_all(&data_row(b"1")).await?;
+                            }
+                        }
+                        _ => {}
+                    }
+                    out.extend(data_row(b"1"));
+                    out.extend(complete("SELECT 1"));
+                }
+                out.extend(ready(if in_tx { b'T' } else { b'I' }));
+                socket.write_all(&out).await?;
+            }
+            b'Q' => {
+                let sql = text(&body);
+                seen.sql.lock().unwrap().push(sql.clone());
+                if sql == "COMMIT" {
+                    in_tx = false;
+                    if mode == Mode::HugeCommit {
+                        let mut head = vec![b'E'];
+                        head.extend((4u32 + (2 << 20)).to_be_bytes());
+                        socket.write_all(&head).await?;
+                        let mut sink = [0u8; 256];
+                        while socket.read(&mut sink).await? > 0 {}
+                        return Ok(());
+                    }
+                }
+                let mut out = complete(&sql);
+                out.extend(ready(b'I'));
+                socket.write_all(&out).await?;
+            }
+            b'X' => return Ok(()),
+            _ => {}
+        }
+    }
+}
+
+fn binding(pool: u32, classes: &[&str]) -> Connection {
+    Connection {
+        kind: "postgres".into(),
+        pool,
+        max_rows: 10,
+        max_bytes: 4096,
+        classes: classes
+            .iter()
+            .map(|c| (*c).to_owned())
+            .collect::<BTreeSet<_>>(),
+    }
+}
+
+fn connectors_for(policy: ConnectPolicy, url: &str, pool: u32) -> AppConnectors {
+    let c = AppConnectors::new(
+        crate::metrics::app_labels("t", "a"),
+        policy,
+        BTreeMap::from([("main".to_owned(), url.to_owned())]),
+    );
+    c.set_bindings(BTreeMap::from([("main".to_owned(), binding(pool, &["c"]))]));
+    c
+}
+
+fn opened(addr: SocketAddr) -> ConnectPolicy {
+    ConnectPolicy::allowing(vec![
+        format!("{}:{}", addr.ip(), addr.port()).parse().unwrap(),
+    ])
+}
+
+fn plain_url(addr: SocketAddr) -> String {
+    format!(
+        "postgres://user:pw@{}:{}/db?sslmode=disable",
+        addr.ip(),
+        addr.port()
+    )
+}
+
+fn select() -> Work {
+    Work::Query(Statement {
+        sql: "SELECT 1".into(),
+        params: vec![Value::Int32(1)],
+        rows: true,
+    })
+}
+
+fn far() -> tokio::time::Instant {
+    tokio::time::Instant::now() + Duration::from_secs(20)
+}
+
+async fn eventually(what: &str, cond: impl Fn() -> bool) {
+    for _ in 0..200 {
+        if cond() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("{what}: not reached");
+}
+
+#[test]
+fn allow_connection_takes_a_range_and_a_port() {
+    let a: AllowConnection = "10.0.0.0/8:5432".parse().unwrap();
+    assert_eq!(a.to_string(), "[10.0.0.0/8]:5432");
+    let b: AllowConnection = "[fd00::/8]:6432".parse().unwrap();
+    assert_eq!(b.to_string(), "[fd00::/8]:6432");
+    let c: AllowConnection = "fd00::1".parse().unwrap();
+    assert_eq!(c.to_string(), "fd00::1/128");
+    for bad in [
+        "10.0.0.0/8:0",
+        "10.0.0.0/8:x",
+        "[fd00::/8",
+        "host:5432",
+        "10.0.0.0/33",
+    ] {
+        assert!(bad.parse::<AllowConnection>().is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn private_addresses_are_refused_unless_a_range_opens_them() {
+    let none = ConnectPolicy::default();
+    let db: SocketAddr = "10.1.2.3:5432".parse().unwrap();
+    let metadata: SocketAddr = "169.254.169.254:80".parse().unwrap();
+    let local: SocketAddr = "127.0.0.1:5432".parse().unwrap();
+    let public: SocketAddr = "93.184.216.34:5432".parse().unwrap();
+    for addr in [db, metadata, local] {
+        assert!(!none.permits(addr, false), "{addr}");
+    }
+    assert!(none.permits(public, false));
+    // Plain TCP only inside an opened range, never to the internet.
+    assert!(!none.permits(public, true));
+    let open = ConnectPolicy::allowing(vec!["10.1.0.0/16:5432".parse().unwrap()]);
+    assert!(open.permits(db, false));
+    assert!(open.permits(db, true));
+    assert!(!open.permits("10.1.2.3:5433".parse().unwrap(), false));
+    assert!(!open.permits(metadata, false));
+    // A blocked port of outbound HTTP is blocked here too.
+    assert!(!none.permits("93.184.216.34:25".parse().unwrap(), false));
+    assert!(
+        ConnectPolicy::default()
+            .allowing_ports(vec![25])
+            .permits("93.184.216.34:25".parse().unwrap(), false)
+    );
+}
+
+#[tokio::test]
+async fn the_allowlist_is_checked_on_the_address_connected_to_after_resolution() {
+    let s = server(Mode::Answer).await;
+    let port = s.addr.port();
+    // A public-looking name that resolves to a private address: refused,
+    // and nothing connects (the name is never resolved again by a driver).
+    let rebinding = ConnectPolicy::default()
+        .resolving_with(move |_, _| Ok(vec![SocketAddr::from(([127, 0, 0, 1], port))]));
+    let deadline = far();
+    assert_eq!(
+        rebinding
+            .connect("db.example.com", port, false, deadline)
+            .await
+            .unwrap_err(),
+        ConnectFailure::Refused
+    );
+    assert_eq!(s.seen.accepted.load(Ordering::SeqCst), 0);
+    // Among several answers, only the allowed one is connected to, and it
+    // is the address handed back for the cancel request.
+    let mixed = opened(s.addr).resolving_with(move |_, _| {
+        Ok(vec![
+            SocketAddr::from(([169, 254, 169, 254], port)),
+            SocketAddr::from(([10, 9, 9, 9], port)),
+            SocketAddr::from(([127, 0, 0, 1], port)),
+        ])
+    });
+    let (_stream, checked) = mixed.connect("db.test", port, true, far()).await.unwrap();
+    assert_eq!(checked, s.addr);
+    // Each connect resolves and checks again: a name whose answer moves to
+    // a private address is refused on the next connect.
+    let flips = Arc::new(AtomicBool::new(false));
+    let f = Arc::clone(&flips);
+    let moving = opened(s.addr).resolving_with(move |_, _| {
+        let ip = if f.load(Ordering::SeqCst) {
+            [10, 0, 0, 1]
+        } else {
+            [127, 0, 0, 1]
+        };
+        Ok(vec![SocketAddr::from((ip, port))])
+    });
+    assert!(moving.connect("db.test", port, true, far()).await.is_ok());
+    flips.store(true, Ordering::SeqCst);
+    assert_eq!(
+        moving
+            .connect("db.test", port, true, far())
+            .await
+            .unwrap_err(),
+        ConnectFailure::Refused
+    );
+}
+
+#[tokio::test]
+async fn an_outbound_range_never_opens_a_connection() {
+    // `--allow-outbound` is the egress policy's; the connect policy built
+    // beside it has no range, so the same address is refused.
+    let s = server(Mode::Answer).await;
+    let egress = crate::egress::EgressPolicy::allowing(vec!["127.0.0.1/32".parse().unwrap()]);
+    assert!(egress.permits(s.addr.ip()));
+    let c = connectors_for(ConnectPolicy::default(), &plain_url(s.addr), 2);
+    let e = c
+        .call("c", far(), "main", select(), None)
+        .await
+        .unwrap_err();
+    assert_eq!(e, Failure::Unavailable(CONNECT_FAILED.into()));
+    assert_eq!(s.seen.accepted.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn a_call_reads_rows_and_resets_the_connection_before_reusing_it() {
+    let s = server(Mode::Answer).await;
+    let c = connectors_for(opened(s.addr), &plain_url(s.addr), 2);
+    for _ in 0..3 {
+        let Answer::Rows(rows) = c.call("c", far(), "main", select(), None).await.unwrap() else {
+            panic!("rows");
+        };
+        assert_eq!(
+            format!("{:?}", rows.values),
+            format!("{:?}", [[Value::Text("1".into())]])
+        );
+    }
+    // One connection, reset after every call.
+    assert_eq!(s.seen.accepted.load(Ordering::SeqCst), 1);
+    let sql = s.seen.sql.lock().unwrap().clone();
+    assert_eq!(
+        sql,
+        [
+            "SELECT 1",
+            "DISCARD ALL",
+            "SELECT 1",
+            "DISCARD ALL",
+            "SELECT 1",
+            "DISCARD ALL"
+        ]
+    );
+    assert_eq!(c.counts("main"), Some((1, 0, 0)));
+}
+
+#[tokio::test]
+async fn a_batch_commits_only_after_its_answers_and_then_resets() {
+    let s = server(Mode::Answer).await;
+    let c = connectors_for(opened(s.addr), &plain_url(s.addr), 2);
+    let work = Work::Batch(vec![
+        Statement {
+            sql: "INSERT INTO t VALUES (1)".into(),
+            params: vec![],
+            rows: false,
+        },
+        Statement {
+            sql: "SET LOCAL statement_timeout = 100".into(),
+            params: vec![],
+            rows: false,
+        },
+    ]);
+    let Answer::Batch(outcomes) = c.call("c", far(), "main", work, None).await.unwrap() else {
+        panic!("batch");
+    };
+    assert_eq!(outcomes.len(), 2);
+    let sql = s.seen.sql.lock().unwrap().clone();
+    assert_eq!(
+        sql,
+        [
+            "BEGIN",
+            "INSERT INTO t VALUES (1)",
+            "SET LOCAL statement_timeout = 100",
+            "COMMIT",
+            "DISCARD ALL"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn refused_statements_and_oversized_requests_send_nothing() {
+    let s = server(Mode::Answer).await;
+    let c = connectors_for(opened(s.addr), &plain_url(s.addr), 2);
+    for sql in [
+        "BEGIN",
+        "SET search_path = x",
+        "LISTEN x",
+        "COPY t FROM STDIN",
+    ] {
+        let work = Work::Exec(Statement {
+            sql: sql.into(),
+            params: vec![],
+            rows: false,
+        });
+        assert!(matches!(
+            c.call("c", far(), "main", work, None).await,
+            Err(Failure::NotAllowed(_))
+        ));
+    }
+    let big = Work::Exec(Statement {
+        sql: "SELECT $1".into(),
+        params: vec![Value::Text("x".repeat(super::pool::MAX_REQUEST))],
+        rows: false,
+    });
+    assert_eq!(
+        c.call("c", far(), "main", big, None).await.unwrap_err(),
+        Failure::TooLarge
+    );
+    let many = Work::Batch(
+        (0..=super::pool::MAX_STATEMENTS)
+            .map(|_| Statement {
+                sql: "SELECT 1".into(),
+                params: vec![],
+                rows: false,
+            })
+            .collect(),
+    );
+    assert_eq!(
+        c.call("c", far(), "main", many, None).await.unwrap_err(),
+        Failure::TooLarge
+    );
+    // A class not listed, a binding not declared.
+    assert!(matches!(
+        c.call("other", far(), "main", select(), None).await,
+        Err(Failure::NotAllowed(_))
+    ));
+    assert!(matches!(
+        c.call("c", far(), "nope", select(), None).await,
+        Err(Failure::NotAllowed(_))
+    ));
+    assert_eq!(s.seen.accepted.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn caps_are_enforced_while_reading() {
+    // A row whose header claims 2 GiB: refused at its header, at once, not
+    // after a timeout, and nothing of it is buffered.
+    let s = server(Mode::HugeRow).await;
+    let c = connectors_for(opened(s.addr), &plain_url(s.addr), 2);
+    let started = std::time::Instant::now();
+    let e = c.call("c", far(), "main", select(), Some(10_000)).await;
+    assert_eq!(e.unwrap_err(), Failure::TooLarge);
+    assert!(started.elapsed() < Duration::from_secs(5));
+    // The connection is closed and the cancel sent.
+    eventually("cancel after a cap", || {
+        s.seen.cancels.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    eventually("closed after a cap", || {
+        s.seen.open.load(Ordering::SeqCst) == 0
+    })
+    .await;
+
+    // Rows that never end stop at the row cap (10 here).
+    let s = server(Mode::EndlessRows).await;
+    let c = connectors_for(opened(s.addr), &plain_url(s.addr), 2);
+    let e = c.call("c", far(), "main", select(), Some(10_000)).await;
+    assert_eq!(e.unwrap_err(), Failure::TooLarge);
+    eventually("closed after the row cap", || {
+        s.seen.open.load(Ordering::SeqCst) == 0
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn each_exit_path_answers_as_the_failure_list_says() {
+    // Nothing listening: no byte can have left.
+    let gone = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = gone.local_addr().unwrap();
+    drop(gone);
+    let c = connectors_for(opened(addr), &plain_url(addr), 2);
+    assert_eq!(
+        c.call("c", far(), "main", select(), None)
+            .await
+            .unwrap_err(),
+        Failure::Unavailable(CONNECT_FAILED.into())
+    );
+    // Right after, the binding backs off: unavailable at once.
+    assert_eq!(
+        c.call("c", far(), "main", select(), None)
+            .await
+            .unwrap_err(),
+        Failure::Unavailable(CONNECT_FAILED.into())
+    );
+
+    // The connection breaks once the call was sent: unknown outcome.
+    let s = server(Mode::Cut).await;
+    let c = connectors_for(opened(s.addr), &plain_url(s.addr), 2);
+    assert!(matches!(
+        c.call("c", far(), "main", select(), None).await,
+        Err(Failure::Unknown(_))
+    ));
+
+    // No answer in time: timeout, the cancel sent to the checked address,
+    // the slot `closing` until it is answered, and the connection never
+    // reused.
+    let s = server(Mode::Stall).await;
+    let c = connectors_for(opened(s.addr), &plain_url(s.addr), 2);
+    assert_eq!(
+        c.call("c", far(), "main", select(), Some(200))
+            .await
+            .unwrap_err(),
+        Failure::Timeout
+    );
+    eventually("the cancel", || s.seen.cancels.load(Ordering::SeqCst) == 1).await;
+    eventually("closing ends", || c.counts("main") == Some((0, 0, 0))).await;
+    let _ = c.call("c", far(), "main", select(), Some(200)).await;
+    // Two sessions and two cancel connections: the first session was not
+    // reused.
+    eventually("a second session and its cancel", || {
+        s.seen.cancels.load(Ordering::SeqCst) == 2
+    })
+    .await;
+    assert_eq!(s.seen.accepted.load(Ordering::SeqCst), 4);
+
+    // A deadline already past: timeout, nothing opened.
+    let s = server(Mode::Answer).await;
+    let c = connectors_for(opened(s.addr), &plain_url(s.addr), 2);
+    assert_eq!(
+        c.call("c", tokio::time::Instant::now(), "main", select(), None)
+            .await
+            .unwrap_err(),
+        Failure::Timeout
+    );
+    assert_eq!(s.seen.accepted.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn a_batch_cut_inside_leaves_nothing_committed() {
+    // The event is stopped while its batch runs (its wall, its lease, a
+    // trap): the call is dropped. The connection closes without COMMIT,
+    // so the server rolls the batch back, and the cancel is sent.
+    let s = server(Mode::Stall).await;
+    let c = Arc::new(connectors_for(opened(s.addr), &plain_url(s.addr), 2));
+    let work = Work::Batch(vec![Statement {
+        sql: "INSERT INTO t VALUES (1)".into(),
+        params: vec![],
+        rows: false,
+    }]);
+    let call = {
+        let c = Arc::clone(&c);
+        tokio::spawn(async move { c.call("c", far(), "main", work, None).await })
+    };
+    eventually("the batch sent", || {
+        s.seen.accepted.load(Ordering::SeqCst) == 1 && c.counts("main") == Some((0, 1, 0))
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    call.abort();
+    let _ = call.await;
+    eventually("the cancel", || s.seen.cancels.load(Ordering::SeqCst) == 1).await;
+    eventually("the session closed", || {
+        s.seen.closed.load(Ordering::SeqCst) >= 1
+    })
+    .await;
+    assert!(!s.seen.sql.lock().unwrap().iter().any(|q| q == "COMMIT"));
+    eventually("the slot freed", || c.counts("main") == Some((0, 0, 0))).await;
+}
+
+#[tokio::test]
+async fn connections_never_exceed_the_pool() {
+    let s = server(Mode::Answer).await;
+    let c = Arc::new(connectors_for(opened(s.addr), &plain_url(s.addr), 2));
+    let calls: Vec<_> = (0..16)
+        .map(|_| {
+            let c = Arc::clone(&c);
+            tokio::spawn(async move {
+                let mut ok = 0;
+                for _ in 0..5 {
+                    if c.call("c", far(), "main", select(), None).await.is_ok() {
+                        ok += 1;
+                    }
+                }
+                ok
+            })
+        })
+        .collect();
+    let mut ok = 0;
+    for call in calls {
+        ok += call.await.unwrap();
+    }
+    assert!(ok > 0);
+    assert!(s.seen.most_open.load(Ordering::SeqCst) <= 2);
+    assert!(s.seen.accepted.load(Ordering::SeqCst) <= 2);
+}
+
+#[tokio::test]
+async fn two_apps_never_share_a_connection() {
+    let s = server(Mode::Answer).await;
+    let url = plain_url(s.addr);
+    let a = connectors_for(opened(s.addr), &url, 2);
+    let b = connectors_for(opened(s.addr), &url, 2);
+    a.call("c", far(), "main", select(), None).await.unwrap();
+    b.call("c", far(), "main", select(), None).await.unwrap();
+    a.call("c", far(), "main", select(), None).await.unwrap();
+    b.call("c", far(), "main", select(), None).await.unwrap();
+    // Same binding name, same URL: one connection each.
+    assert_eq!(s.seen.accepted.load(Ordering::SeqCst), 2);
+    assert_eq!(a.counts("main"), Some((1, 0, 0)));
+    assert_eq!(b.counts("main"), Some((1, 0, 0)));
+}
+
+#[tokio::test]
+async fn one_class_cannot_hold_the_whole_pool_it_shares() {
+    let s = server(Mode::Stall).await;
+    let c = Arc::new(AppConnectors::new(
+        crate::metrics::app_labels("t", "a"),
+        opened(s.addr),
+        BTreeMap::from([("main".to_owned(), plain_url(s.addr))]),
+    ));
+    c.set_bindings(BTreeMap::from([(
+        "main".to_owned(),
+        binding(2, &["c", "d"]),
+    )]));
+    let first = {
+        let c = Arc::clone(&c);
+        tokio::spawn(async move { c.call("c", far(), "main", select(), Some(3000)).await })
+    };
+    eventually("one in use", || c.counts("main") == Some((0, 1, 0))).await;
+    // Class c is at pool - 1: its second call waits, then is refused.
+    assert_eq!(
+        c.call("c", far(), "main", select(), Some(3000))
+            .await
+            .unwrap_err(),
+        Failure::Unavailable("pool busy".into())
+    );
+    first.abort();
+}
+
+#[tokio::test]
+async fn a_plain_connection_never_gives_a_password_but_to_scram() {
+    for mode in [Mode::Cleartext, Mode::Md5] {
+        let s = server(mode).await;
+        let c = connectors_for(opened(s.addr), &plain_url(s.addr), 2);
+        assert_eq!(
+            c.call("c", far(), "main", select(), None)
+                .await
+                .unwrap_err(),
+            Failure::Unavailable(CONNECT_FAILED.into()),
+            "{mode:?}"
+        );
+        eventually("the server saw the end", || {
+            s.seen.closed.load(Ordering::SeqCst) == 1
+        })
+        .await;
+        assert_eq!(s.seen.passwords.load(Ordering::SeqCst), 0, "{mode:?}");
+    }
+}
+
+/// Captures what the node logs while `f` runs.
+async fn logged<F: std::future::Future>(f: F) -> (F::Output, String) {
+    #[derive(Clone, Default)]
+    struct Buf(Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for Buf {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let buf = Buf::default();
+    let writer = buf.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::TRACE)
+        .with_writer(move || writer.clone())
+        .finish();
+    let guard = tracing::subscriber::set_default(subscriber);
+    let out = f.await;
+    drop(guard);
+    let text = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+    (out, text)
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn the_url_is_in_no_log_line_metric_or_error() {
+    const USER: &str = "sentineluser7c1";
+    const PASSWORD: &str = "sentinelpass9f2";
+    const HOST: &str = "sentinelhost4b8.test";
+    const DATABASE: &str = "sentineldb3e5";
+    let sentinels = [USER, PASSWORD, HOST, DATABASE];
+    let mut errors = Vec::new();
+    let mut logs = String::new();
+    // A name that resolves to an address the policy refuses, one that
+    // answers with an authentication the host will not give, and one with
+    // a URL the host refuses to open.
+    for (mode, opened_range) in [
+        (Mode::Answer, false),
+        (Mode::Cleartext, true),
+        (Mode::Stall, true),
+    ] {
+        let s = server(mode).await;
+        let port = s.addr.port();
+        let policy = if opened_range {
+            opened(s.addr)
+        } else {
+            ConnectPolicy::default()
+        }
+        .resolving_with(move |_, _| Ok(vec![SocketAddr::from(([127, 0, 0, 1], port))]));
+        let url = format!("postgres://{USER}:{PASSWORD}@{HOST}:{port}/{DATABASE}?sslmode=disable");
+        let c = connectors_for(policy, &url, 2);
+        let (result, text) = logged(c.call("c", far(), "main", select(), Some(300))).await;
+        errors.push(format!("{:?}", result.as_ref().unwrap_err()));
+        errors.push(format!("{:?}", result.unwrap_err().into_wit()));
+        errors.push(format!("{c:?}"));
+        logs.push_str(&text);
+    }
+    let bad = connectors_for(
+        ConnectPolicy::default(),
+        &format!("postgres://{USER}:{PASSWORD}@{HOST}/{DATABASE}?options=-c"),
+        2,
+    );
+    let (result, text) = logged(bad.call("c", far(), "main", select(), None)).await;
+    errors.push(format!("{:?}", result.unwrap_err()));
+    logs.push_str(&text);
+    let metrics = crate::metrics::render(crate::metrics::Gauges::default());
+    for sentinel in sentinels {
+        assert!(!logs.contains(sentinel), "{sentinel} logged:\n{logs}");
+        assert!(!metrics.contains(sentinel), "{sentinel} in the metrics");
+        for e in &errors {
+            assert!(!e.contains(sentinel), "{sentinel} in {e}");
+        }
+    }
+    // The failures were seen: logged by binding and cause, counted.
+    assert!(
+        logs.contains("connection main could not be opened"),
+        "{logs}"
+    );
+    assert!(metrics.contains("wasmkeep_connect_connects_total"));
+    let wit = Failure::Unavailable(CONNECT_FAILED.into()).into_wit();
+    assert!(matches!(
+        wit,
+        Error::Connect(ConnectError::Unavailable(m)) if m == CONNECT_FAILED
+    ));
+}
+
+#[test]
+fn leading_separators_and_carriage_returns_do_not_hide_a_keyword() {
+    for sql in [
+        ";COMMIT",
+        " ; COMMIT",
+        "--x\rCOMMIT",
+        "/* c */;PREPARE TRANSACTION 'orphan'",
+        "\"COMMIT\"",
+        "\u{a0}COMMIT",
+    ] {
+        assert!(super::sql::refused(sql, true).is_some(), "{sql:?}");
+        assert!(super::sql::refused(sql, false).is_some(), "{sql:?}");
+    }
+    assert!(super::sql::refused("(SELECT 1)", false).is_none());
+    assert!(super::sql::refused("--x\rSELECT 1", false).is_none());
+}
+
+#[test]
+fn an_opened_range_keeps_the_blocked_ports() {
+    let open = ConnectPolicy::allowing(vec!["10.0.0.0/8".parse().unwrap()]);
+    assert!(!open.permits("10.0.0.5:25".parse().unwrap(), false));
+    assert!(!open.permits("10.0.0.5:25".parse().unwrap(), true));
+    assert!(open.permits("10.0.0.5:5432".parse().unwrap(), true));
+    let lifted =
+        ConnectPolicy::allowing(vec!["10.0.0.0/8".parse().unwrap()]).allowing_ports(vec![25]);
+    assert!(lifted.permits("10.0.0.5:25".parse().unwrap(), true));
+}
+
+#[tokio::test]
+async fn a_scram_exchange_must_end_with_the_servers_proof() {
+    let s = server(Mode::SaslSkip).await;
+    let c = connectors_for(opened(s.addr), &plain_url(s.addr), 2);
+    assert_eq!(
+        c.call("c", far(), "main", select(), None)
+            .await
+            .unwrap_err(),
+        Failure::Unavailable(CONNECT_FAILED.into())
+    );
+}
+
+#[tokio::test]
+async fn a_cancel_that_cannot_be_sent_keeps_the_slot_closing() {
+    // No cancel key: the slot stays `closing` until the statement's own
+    // timeout (here the event's wall, 300 ms, plus a second) has passed.
+    let s = server(Mode::NoKey).await;
+    let c = connectors_for(
+        opened(s.addr).with_max_call(Duration::from_millis(300)),
+        &plain_url(s.addr),
+        2,
+    );
+    assert_eq!(
+        c.call("c", far(), "main", select(), Some(100))
+            .await
+            .unwrap_err(),
+        Failure::Timeout
+    );
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(c.counts("main"), Some((0, 0, 1)), "still closing");
+    eventually("closing ends", || c.counts("main") == Some((0, 0, 0))).await;
+}
+
+#[tokio::test]
+async fn a_lost_commit_answer_is_an_unknown_outcome_never_too_large() {
+    let s = server(Mode::HugeCommit).await;
+    let c = connectors_for(opened(s.addr), &plain_url(s.addr), 2);
+    let work = Work::Batch(vec![Statement {
+        sql: "INSERT INTO t VALUES (1)".into(),
+        params: vec![],
+        rows: false,
+    }]);
+    let e = c.call("c", far(), "main", work, None).await.unwrap_err();
+    assert!(
+        matches!(&e, Failure::Unknown(m) if m.contains("COMMIT")),
+        "{e:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_waiter_dropped_while_it_waits_leaves_no_count() {
+    let s = server(Mode::Stall).await;
+    let c = Arc::new(connectors_for(opened(s.addr), &plain_url(s.addr), 1));
+    let holder = {
+        let c = Arc::clone(&c);
+        tokio::spawn(async move { c.call("c", far(), "main", select(), Some(5000)).await })
+    };
+    eventually("one in use", || c.counts("main") == Some((0, 1, 0))).await;
+    // Four waiters, the most a pool of one takes, dropped while waiting.
+    for _ in 0..3 {
+        let waiters: Vec<_> = (0..4)
+            .map(|_| {
+                let c = Arc::clone(&c);
+                tokio::spawn(async move { c.call("c", far(), "main", select(), Some(5000)).await })
+            })
+            .collect();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        for w in waiters {
+            w.abort();
+            let _ = w.await;
+        }
+    }
+    assert_eq!(c.waiting("main"), Some(0));
+    holder.abort();
+}
+
+#[tokio::test]
+async fn a_huge_connect_timeout_does_not_overflow_the_deadline() {
+    let s = server(Mode::Answer).await;
+    let url = format!("{}&connect_timeout=18446744073709551615", plain_url(s.addr));
+    let c = connectors_for(opened(s.addr), &url, 2);
+    assert!(c.call("c", far(), "main", select(), None).await.is_ok());
+}
+
+#[tokio::test]
+async fn a_dropped_call_is_counted_as_an_unknown_outcome() {
+    let s = server(Mode::Stall).await;
+    let c = Arc::new(connectors_for(opened(s.addr), &plain_url(s.addr), 2));
+    let call = {
+        let c = Arc::clone(&c);
+        tokio::spawn(async move { c.call("c", far(), "main", select(), None).await })
+    };
+    eventually("in use", || c.counts("main") == Some((0, 1, 0))).await;
+    call.abort();
+    let _ = call.await;
+    let page = crate::metrics::render(crate::metrics::Gauges::default());
+    assert!(
+        page.lines()
+            .any(|l| l.starts_with("wasmkeep_connect_calls_total{")
+                && l.contains("outcome=\"unknown_outcome\"")
+                && l.ends_with(" 1")),
+        "{page}"
+    );
+}

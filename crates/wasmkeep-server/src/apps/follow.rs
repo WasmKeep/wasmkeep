@@ -223,6 +223,7 @@ impl AppRef {
             placing,
             limits,
             front,
+            connections,
         } = self
             .version_from_manifest(&current.version, &manifest)
             .await?;
@@ -260,6 +261,7 @@ impl AppRef {
                     DeployError::Invalid(name, e.to_string())
                 }
             })?;
+        service.apply_connections(connections);
         service.set_expiry(&expire);
         tracing::info!(version = %current.version, seq = current.seq, "now running the deployed version");
         Ok(true)

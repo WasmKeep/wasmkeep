@@ -90,6 +90,12 @@ pub struct IpRange {
 }
 
 impl IpRange {
+    /// Whether `ip` is in the range (an IPv4 address carried in IPv6 is
+    /// judged as that IPv4 address): the connectors' allowlist uses it too.
+    pub(crate) fn contains_ip(&self, ip: IpAddr) -> bool {
+        self.contains(ip)
+    }
+
     fn contains(&self, ip: IpAddr) -> bool {
         match (self.addr, normalize(ip)) {
             (IpAddr::V4(net), IpAddr::V4(ip)) => {

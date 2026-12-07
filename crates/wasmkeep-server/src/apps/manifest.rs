@@ -286,6 +286,8 @@ pub struct Version {
     /// The version's front (ADR 0023), if it has one. Its values are not
     /// in `config` and `requires`, which hold classes only.
     pub front: Option<VersionFront>,
+    /// Its connections (ADR 0032, section 3), by binding.
+    pub connections: BTreeMap<String, Connection>,
 }
 
 /// A version's front as the bucket holds it. Its `Debug` shows sizes and

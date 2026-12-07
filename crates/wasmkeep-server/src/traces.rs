@@ -619,6 +619,22 @@ fn witness_in(t: Option<&Tracing>, parent: Option<Trace>, call: &'static str, no
     span
 }
 
+/// The `connect` span of one connector call (ADR 0032, section 9) made
+/// inside a sampled trace: the binding, the kind and, at its end, the
+/// outcome. Never the SQL, a parameter, a server message or any part of
+/// the URL.
+pub(crate) fn connect(binding: &str, kind: &'static str) -> Span {
+    let parent = current().filter(|c| c.sampled);
+    if parent.is_none() {
+        return Span::new(None, "connect", None);
+    }
+    let mut span = Span::new(TRACING.get(), "connect", parent);
+    span.attribute("binding", binding.to_owned());
+    span.attribute("kind", kind);
+    span.attribute(OUTCOME, "no_answer");
+    span
+}
+
 pub(crate) fn inject_current<B>(req: &mut http::Request<B>) {
     if let Some(context) = current() {
         set_guest_header(req, context);

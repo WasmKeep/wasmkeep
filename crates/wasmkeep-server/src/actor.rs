@@ -166,6 +166,17 @@ pub struct ActorConfig {
     /// Which addresses actors' outbound HTTP may reach: public ones, plus
     /// the ranges this allows.
     pub egress: crate::egress::EgressPolicy,
+    /// Which addresses the app's connections may reach (ADR 0032, section
+    /// 9): public ones, plus the `--allow-connection` ranges; never the
+    /// outbound ranges.
+    pub connect: crate::connect::ConnectPolicy,
+    /// The app's connections from this node's files (`--connection`,
+    /// `[dev] connections`), by binding: they win over the sealed ones.
+    /// Never logged.
+    pub connection_urls: std::collections::BTreeMap<String, String>,
+    /// The connections of the version the node starts with (ADR 0032,
+    /// section 3); each deployed version brings its own.
+    pub connections: std::collections::BTreeMap<String, crate::apps::Connection>,
     /// How much of what actors print reaches the node's log.
     pub guest_log: crate::guest_log::GuestLog,
     /// Each class's values from this node's files (`--env`: configuration
@@ -286,6 +297,9 @@ impl std::fmt::Debug for ActorConfig {
             resident_pool,
             min_resident,
             egress,
+            connect,
+            connection_urls,
+            connections,
             guest_log,
             env,
             config,
@@ -336,6 +350,12 @@ impl std::fmt::Debug for ActorConfig {
             .field("resident_pool", resident_pool)
             .field("min_resident", min_resident)
             .field("egress", egress)
+            .field("connect", connect)
+            .field(
+                "connection_urls",
+                &connection_urls.keys().collect::<Vec<_>>(),
+            )
+            .field("connections", connections)
             .field("guest_log", guest_log)
             // Counts per class only.
             .field("env", env)
@@ -391,6 +411,9 @@ impl ActorConfig {
             min_resident: None,
             cluster: None,
             egress: crate::egress::EgressPolicy::default(),
+            connect: crate::connect::ConnectPolicy::default(),
+            connection_urls: std::collections::BTreeMap::new(),
+            connections: std::collections::BTreeMap::new(),
             guest_log: crate::guest_log::GuestLog::default(),
             env: crate::env::ActorEnv::default(),
             config: std::collections::BTreeMap::new(),
@@ -485,6 +508,9 @@ struct ServiceInner {
     deployed_config: std::sync::RwLock<std::collections::BTreeMap<String, crate::env::Vars>>,
     /// The app's secrets as last opened (ADR 0016).
     secrets: std::sync::RwLock<Arc<crate::secrets::SecretSet>>,
+    /// The app's connections and their pools (ADR 0032): shared by its
+    /// actors and its front, and by nothing else.
+    connectors: Arc<crate::connect::AppConnectors>,
     /// This node cannot open the app's current secrets (ADR 0016):
     /// readiness fails and events are refused (without a cluster; with one,
     /// `Cluster::secrets_blocked` also drains it). Shared with every
@@ -737,6 +763,8 @@ impl ActorService {
     pub async fn shutdown(&self, limit: Duration) {
         self.stop_actors(limit, true, 1012, "node shutting down")
             .await;
+        // No event runs any more: the pools close (ADR 0032, section 7).
+        self.inner.connectors.close_all();
     }
 
     /// [`Self::shutdown`], its sockets closed with `code` and `reason`.
@@ -1093,6 +1121,9 @@ impl ActorService {
         self.begin_shutdown();
         self.stop_actors(crate::http::SHUTDOWN_GRACE, false, 1001, "app deleted")
             .await;
+        // Every pool of the app closes before the node stops serving it
+        // (ADR 0032, section 7).
+        self.inner.connectors.close_all();
         // No new database is opened past the closed mailboxes.
         let dir = self.inner.local_app_dir.clone();
         let removed = tokio::task::spawn_blocking(move || {

@@ -1,0 +1,167 @@
+//! Connectors (ADR 0032): the external databases an app reaches through
+//! `wasmkeep:connect`, over pools of connections the node keeps.
+//!
+//! The guest names a binding the deployed version declares; the node holds
+//! the URL (a `_connection` secret, or a node's own file) and never hands
+//! it to the guest. Each call:
+//!
+//! 1. is checked against the binding: declared, the caller's class listed,
+//!    a URL set, the statement allowed and the request within its limits.
+//!    Nothing is sent otherwise.
+//! 2. takes a connection from the binding's pool ([`pool`]): one pool per
+//!    app and binding, shared by that app's actors and front and by nothing
+//!    else, never more than `pool` connections open at once.
+//! 3. opens a connection only to an address the [`ConnectPolicy`] allows,
+//!    checked on the address actually connected to, after the host
+//!    resolved the name itself ([`policy`]).
+//! 4. runs the statements with the extended protocol ([`wire`]), reading the
+//!    answer under its row and byte caps, and resets the connection with
+//!    `DISCARD ALL` before it goes back to the pool. A connection whose
+//!    state is unknown is closed, never reused.
+//!
+//! No part of a URL is in a log line, a metric, a trace or an error: errors
+//! name the binding and a reason from a fixed list.
+
+pub mod policy;
+pub(crate) mod pool;
+mod sql;
+mod wire;
+
+#[cfg(test)]
+mod tests;
+
+pub use policy::{AllowConnection, ConnectPolicy};
+pub(crate) use pool::AppConnectors;
+
+use wasmkeep_wit::wasmkeep::connect::postgres;
+use wasmkeep_wit::wasmkeep::connect::types::ConnectError;
+
+/// What a call ended with, before it is mapped to the WIT's error.
+#[derive(Debug, Clone)]
+pub(crate) enum Failure {
+    /// Refused before anything was sent.
+    NotAllowed(String),
+    /// No byte of the call can have reached the server.
+    Unavailable(String),
+    /// The deadline passed after the call was sent.
+    Timeout,
+    /// The connection broke when a byte of the call may have left.
+    Unknown(String),
+    /// The request or the answer passed a limit.
+    TooLarge,
+    /// The server answered an error.
+    Sql(postgres::SqlError),
+}
+
+impl PartialEq for Failure {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::NotAllowed(a), Self::NotAllowed(b))
+            | (Self::Unavailable(a), Self::Unavailable(b))
+            | (Self::Unknown(a), Self::Unknown(b)) => a == b,
+            (Self::Timeout, Self::Timeout) | (Self::TooLarge, Self::TooLarge) => true,
+            (Self::Sql(a), Self::Sql(b)) => {
+                (&a.sqlstate, &a.message, &a.detail, a.statement)
+                    == (&b.sqlstate, &b.message, &b.detail, b.statement)
+            }
+            _ => false,
+        }
+    }
+}
+
+impl Failure {
+    /// The `outcome` label of `wasmkeep_connect_calls_total`.
+    pub(crate) fn outcome(&self) -> &'static str {
+        match self {
+            Self::NotAllowed(_) => "not_allowed",
+            Self::Unavailable(_) => "unavailable",
+            Self::Timeout => "timeout",
+            Self::Unknown(_) => "unknown_outcome",
+            Self::TooLarge => "too_large",
+            Self::Sql(_) => "error",
+        }
+    }
+
+    pub(crate) fn into_wit(self) -> postgres::Error {
+        match self {
+            Self::NotAllowed(m) => postgres::Error::Connect(ConnectError::NotAllowed(m)),
+            Self::Unavailable(m) => postgres::Error::Connect(ConnectError::Unavailable(m)),
+            Self::Timeout => postgres::Error::Connect(ConnectError::Timeout),
+            Self::Unknown(m) => postgres::Error::Connect(ConnectError::UnknownOutcome(m)),
+            Self::TooLarge => postgres::Error::Connect(ConnectError::TooLarge),
+            Self::Sql(e) => postgres::Error::Sql(e),
+        }
+    }
+}
+
+/// One guest call, from an actor of `class` or the front (`_front`):
+/// `connectors` is the caller's app's (`None` on a node without actors),
+/// `deadline` when the event's calls must end.
+pub(crate) async fn call(
+    connectors: Option<std::sync::Arc<AppConnectors>>,
+    class: &str,
+    deadline: tokio::time::Instant,
+    binding: &str,
+    work: pool::Work,
+    options: &postgres::Options,
+) -> Result<pool::Answer, postgres::Error> {
+    let Some(connectors) = connectors else {
+        return Err(Failure::NotAllowed(format!(
+            "no connection named {binding} in the deployed version"
+        ))
+        .into_wit());
+    };
+    connectors
+        .call(class, deadline, binding, work, options.timeout_ms)
+        .await
+        .map_err(Failure::into_wit)
+}
+
+/// `query`: one statement's rows.
+pub(crate) fn rows(answer: pool::Answer) -> postgres::Rows {
+    match answer {
+        pool::Answer::Rows(rows) => rows,
+        _ => postgres::Rows {
+            columns: Vec::new(),
+            values: Vec::new(),
+        },
+    }
+}
+
+/// `exec`: the rows changed.
+pub(crate) fn changed(answer: pool::Answer) -> u64 {
+    match answer {
+        pool::Answer::Changed(n) => n,
+        _ => 0,
+    }
+}
+
+/// `batch`: one outcome per statement.
+pub(crate) fn outcomes(answer: pool::Answer) -> Vec<postgres::Outcome> {
+    match answer {
+        pool::Answer::Batch(o) => o,
+        _ => Vec::new(),
+    }
+}
+
+/// The statement of a `query` or an `exec`.
+pub(crate) fn statement(
+    sql: String,
+    params: Vec<postgres::Value>,
+    rows: bool,
+) -> postgres::Statement {
+    postgres::Statement { sql, params, rows }
+}
+
+/// A call refused because the caller's node no longer holds its actor
+/// (ADR 0032, section 5): the next owner would serve it.
+pub(crate) fn not_held() -> postgres::Error {
+    Failure::Unavailable("not held".into()).into_wit()
+}
+
+/// The one text a guest gets for every failure to connect, whatever the
+/// cause (refused by policy, unreachable, TLS, authentication), so a
+/// binding cannot be used to learn which internal names and ports answer
+/// (ADR 0032, section 9). The cause goes to the operator's log and to
+/// `wasmkeep_connect_connects_total`.
+pub(crate) const CONNECT_FAILED: &str = "the connection could not be opened";

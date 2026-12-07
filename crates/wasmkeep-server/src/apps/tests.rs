@@ -205,6 +205,7 @@ fn version_debug_shows_no_value() {
         placing: Default::default(),
         limits: Default::default(),
         front: None,
+        connections: BTreeMap::new(),
     };
     let shown = format!("{v:?}");
     assert!(
@@ -1268,6 +1269,11 @@ async fn a_build_without_the_connector_refuses_a_connection_naming_the_release()
     if !CONNECTIONS_BUILT {
         let e = own.check_readers(&m).await.unwrap_err().to_string();
         assert!(e.contains(&release), "{e}");
+    } else {
+        // This build carries the connector: once its node announces the
+        // word, the version is accepted.
+        heartbeat_of(&store, "n", "0.13.0", &format!("{every} connect")).await;
+        own.check_readers(&m).await.unwrap();
     }
 }
 
