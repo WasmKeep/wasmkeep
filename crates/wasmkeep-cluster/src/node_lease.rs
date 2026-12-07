@@ -2573,6 +2573,11 @@ pub struct Owners<B, C> {
     witness_format: std::sync::atomic::AtomicBool,
     /// When (this process's clock, ms) the gate was last read open.
     witness_format_at: std::sync::atomic::AtomicU64,
+    /// The app's upgrade floor was read at or above the release in which
+    /// a holder writes its record a second time
+    /// ([`crate::takeover::REWRITE_SINCE`]). A floor never goes down, so
+    /// once read there it stays.
+    rewrite_floor: std::sync::atomic::AtomicBool,
     /// A simulation's deliberate fault.
     #[cfg(madsim)]
     fault: OwnersFault,
@@ -2602,6 +2607,7 @@ impl<B: Bucket, C: Clock> Owners<B, C> {
             recorded_head: std::sync::atomic::AtomicBool::new(false),
             witness_format: std::sync::atomic::AtomicBool::new(false),
             witness_format_at: std::sync::atomic::AtomicU64::new(0),
+            rewrite_floor: std::sync::atomic::AtomicBool::new(false),
             reads: std::sync::Arc::default(),
             #[cfg(madsim)]
             fault: OwnersFault::None,
@@ -2743,6 +2749,30 @@ impl<B: Bucket, C: Clock> Owners<B, C> {
             .store(self.clock.now_ms(), std::sync::atomic::Ordering::SeqCst);
         self.witness_format
             .store(open, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// The app's upgrade floor as just read (`None`: none recorded). Only
+    /// ever called by a reader of the floor. Once it was read at or above
+    /// [`crate::takeover::REWRITE_SINCE`], this process's holds may write
+    /// their records a second time and take their levels back
+    /// ([`Self::may_rewrite`]): a floor is never lowered.
+    pub fn set_floor(&self, floor: Option<crate::app_format::floor::Minor>) {
+        if crate::takeover::may_rewrite(floor, true) {
+            self.rewrite_floor
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// Whether a hold of this process may write its record a second time
+    /// now ([`crate::takeover::may_rewrite`]), to name a witness
+    /// (`names_witness`) or none, or take its level back on the store its
+    /// record names (as naming one): the app's floor was read at 0.13 or
+    /// above and, to name a witness or resume on one, the gate of
+    /// `wasmkeep-owner 3` reads open now. A record that names none is a
+    /// version 2 record, which needs no gate beyond the floor.
+    pub fn may_rewrite(&self, names_witness: bool) -> bool {
+        self.rewrite_floor.load(std::sync::atomic::Ordering::SeqCst)
+            && (!names_witness || self.witness_format())
     }
 
     /// Whether a record carrying a witness or a tail may be written: the
@@ -3350,9 +3380,10 @@ impl<B: Bucket, C: Clock> Owners<B, C> {
     /// ([`crate::backlog::Queue::rewritable`]).
     ///
     /// # Errors
-    /// Why not: see [`crate::hold_cell::NoRewrite`]. A record that names a
-    /// witness needs the recorded-head format and the gate of
-    /// `wasmkeep-owner 3` read open, and never names this node.
+    /// Why not: see [`crate::hold_cell::NoRewrite`]. Any rewrite needs the
+    /// recorded-head format and the app's floor read at 0.13 or above
+    /// ([`Self::may_rewrite`]); one that names a witness also needs the
+    /// gate of `wasmkeep-owner 3` read open, and never names this node.
     pub fn rewriting(
         &self,
         cell: &std::sync::Mutex<Option<Hold>>,
@@ -3361,7 +3392,8 @@ impl<B: Bucket, C: Clock> Owners<B, C> {
     ) -> Result<crate::hold_cell::Attempt, crate::hold_cell::NoRewrite> {
         use crate::hold_cell::NoRewrite;
         if !self.recorded_head()
-            || witness.is_some_and(|w| w.node.as_str() == self.node || !self.witness_format())
+            || !self.may_rewrite(witness.is_some())
+            || witness.is_some_and(|w| w.node.as_str() == self.node)
         {
             return Err(NoRewrite::Gate);
         }
@@ -3410,7 +3442,7 @@ impl<B: Bucket, C: Clock> Owners<B, C> {
         let Some((generation, attempt)) = peek(cell) else {
             return Rewritten::NotSent;
         };
-        if !self.recorded_head() || (attempt.witness.is_some() && !self.witness_format()) {
+        if !self.recorded_head() || !self.may_rewrite(attempt.witness.is_some()) {
             return Rewritten::NotSent;
         }
         let Ok(body) = checked(&self.rewritten(generation, &attempt)) else {
@@ -7058,7 +7090,50 @@ mod tests {
             let a = Owners::new(mem, At(t), "a", "i1", "nodes/", cfg());
             a.set_recorded_head(true);
             a.set_witness_format(true);
+            a.set_floor(Some(crate::takeover::REWRITE_SINCE));
             a
+        }
+
+        /// Below the floor of the release that adds it, a hold never
+        /// writes its record twice: it behaves as the release before.
+        #[test]
+        fn nothing_is_rewritten_below_the_floor() {
+            use crate::app_format::floor::Minor;
+            use crate::hold_cell::NoRewrite;
+            let mem = Mem::default();
+            let t = Cell::new(1_000);
+            let mut lease = NodeLease::new(&mem, At(&t), "nodes/b", "i2", cfg());
+            run(lease.start(None)).unwrap();
+            let a = Owners::new(&mem, At(&t), "a", "i1", "nodes/", cfg());
+            a.set_recorded_head(true);
+            a.set_witness_format(true);
+            let cell = held(&a);
+            let before = bytes(&mem);
+            for floor in [
+                None,
+                Some(Minor {
+                    major: 0,
+                    minor: 12,
+                }),
+            ] {
+                a.set_floor(floor);
+                for to in [Some(other()), None] {
+                    assert_eq!(a.rewriting(&cell, || true, to), Err(NoRewrite::Gate));
+                }
+                assert_eq!(run(a.rewrite(&cell, || true)), Rewritten::NotSent);
+            }
+            assert_eq!(bytes(&mem), before);
+            assert!(!crate::takeover::may_rewrite(None, true));
+            assert!(!crate::takeover::may_rewrite(
+                Some(crate::takeover::REWRITE_SINCE),
+                false
+            ));
+            // At the floor: it may. A floor read lower later changes
+            // nothing: a floor never goes down.
+            a.set_floor(Some(crate::takeover::REWRITE_SINCE));
+            a.set_floor(None);
+            a.rewriting(&cell, || true, Some(other())).unwrap();
+            assert_eq!(run(a.rewrite(&cell, || true)), Rewritten::Written);
         }
 
         #[test]
