@@ -7,6 +7,37 @@ command line; its notes say what changed and how to move.
 The text under a version's heading is its GitHub release text
 (`.github/workflows/release.yml` copies it).
 
+## 0.13.0 (unreleased)
+
+In development; nothing is released from this section yet.
+
+### Fixed
+
+- **The public port of a process serving several apps closes a
+  connection it answered before admitting it.** The process's health
+  check, a refused authority and an unknown host are answered before the
+  connection belongs to any app; the answer now carries
+  `Connection: close`, so such a connection no longer holds a place on
+  the port outside every app's share of connections. A connection an app
+  has admitted stays open as before.
+- **The authority is read whole or refused.** Characters after an IPv6
+  literal's closing bracket (`[::1]junk`), a second colon, a port that is
+  not digits, an empty label and characters a hostname does not have are
+  refused with 400 instead of being dropped. An empty port (`host:`)
+  stays accepted, as HTTP allows. `blob-link-base` (`--blob-link-base`)
+  is checked the same way and needs a host, and a port of 1 to 65,535 if
+  it gives one: `https://:` and `https://host:` are refused at start.
+- **Key files are opened without blocking and checked on the open
+  file.** The secrets key (`--secrets-key`) is no longer opened blocking
+  before its type is checked: a FIFO in its place is refused at once
+  instead of holding the start. The node-link key file of a node without
+  a bucket is read the same way, bounded to its 32 bytes, and refused if
+  it is not a regular file or if its group or others can open it. A
+  start creates it readable by its owner only; if it was copied or
+  changed since (or the data directory is on a filesystem that keeps no
+  file modes), the node makes no node links and logs why until
+  `chmod 600` on the file.
+
 ## 0.12.0 (unreleased)
 
 In development; nothing is released from this section yet. Upgrading

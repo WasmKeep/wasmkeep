@@ -59,6 +59,26 @@ pub(crate) struct AppTable {
 #[derive(Default)]
 pub(crate) struct ConnectionApp(Mutex<Option<(usize, crate::shares::SharePermit)>>);
 
+impl ConnectionApp {
+    /// `response`, closing the connection after it if no app has admitted
+    /// the connection yet: until then it holds a place on the public port
+    /// that is in no app's share, so an answer given before admission (the
+    /// process's health, a refused authority, an unknown host) never keeps
+    /// it open.
+    fn close_unless_admitted(
+        &self,
+        mut response: Response<HyperOutgoingBody>,
+    ) -> Response<HyperOutgoingBody> {
+        if self.0.lock().unwrap_or_else(|p| p.into_inner()).is_none() {
+            response.headers_mut().insert(
+                hyper::header::CONNECTION,
+                hyper::header::HeaderValue::from_static("close"),
+            );
+        }
+        response
+    }
+}
+
 impl AppTable {
     /// Takes the connection for app `i`, or checks it is already that
     /// app's: `Err` with the answer that refuses it otherwise.
@@ -162,14 +182,19 @@ impl AppTable {
         strip_node_headers(req.headers_mut());
         let get = matches!(*req.method(), hyper::Method::GET | hyper::Method::HEAD);
         if req.uri().path() == HEALTH_PATH && get {
-            return text_response(StatusCode::OK, "ok\n");
+            return connection.close_unless_admitted(text_response(StatusCode::OK, "ok\n"));
         }
         let host = match authority(&req) {
             Ok(host) => host,
-            Err(status) => return text_response(status, refusal(status)),
+            Err(status) => {
+                return connection.close_unless_admitted(text_response(status, refusal(status)));
+            }
         };
         let Some(&i) = self.by_host.get(&host) else {
-            return text_response(StatusCode::MISDIRECTED_REQUEST, "unknown host\n");
+            return connection.close_unless_admitted(text_response(
+                StatusCode::MISDIRECTED_REQUEST,
+                "unknown host\n",
+            ));
         };
         if let Err(refused) = self.admit_connection(i, connection) {
             return *refused;
@@ -278,26 +303,50 @@ pub(crate) fn authority<B>(req: &Request<B>) -> Result<String, StatusCode> {
     Ok(host)
 }
 
-/// `host[:port]` lowercase, without its port and a trailing dot; `None`
-/// if empty or with user information.
-pub(crate) fn normalize(authority: &str) -> Option<String> {
-    let a = authority.trim();
-    if a.is_empty() || a.contains('@') {
-        return None;
-    }
-    let host = if let Some(rest) = a.strip_prefix('[') {
-        // An IPv6 literal: up to its bracket.
-        let (inside, _) = rest.split_once(']')?;
-        format!("[{inside}]")
-    } else {
-        match a.rsplit_once(':') {
-            Some((h, port)) if port.bytes().all(|b| b.is_ascii_digit()) => h.to_owned(),
-            Some(_) => return None,
-            None => a.to_owned(),
+/// An authority split strictly into its host and its port, or `None`.
+/// The host is an IPv6 literal in brackets (kept with them) or a name:
+/// dot-separated labels of letters, digits, `-`, `_` and `~` (URI
+/// unreserved characters), maybe with a
+/// trailing dot. The port follows the host's end after one `:` and is
+/// digits only, maybe none (HTTP's `port = *DIGIT`). Anything else is
+/// refused rather than read past: user information, a second `:`,
+/// characters after an IPv6 literal's bracket, an empty host or label.
+pub(crate) fn split_authority(authority: &str) -> Option<(&str, Option<&str>)> {
+    let (host, port) = if authority.starts_with('[') {
+        let end = authority.find(']')? + 1;
+        let (host, rest) = authority.split_at(end);
+        host[1..end - 1].parse::<std::net::Ipv6Addr>().ok()?;
+        match rest {
+            "" => (host, None),
+            rest => (host, Some(rest.strip_prefix(':')?)),
         }
+    } else {
+        let (host, port) = match authority.split_once(':') {
+            Some((host, port)) => (host, Some(port)),
+            None => (authority, None),
+        };
+        let labels = host.strip_suffix('.').unwrap_or(host);
+        let named = !labels.is_empty()
+            && labels.split('.').all(|label| {
+                !label.is_empty()
+                    && label
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'~'))
+            });
+        if !named {
+            return None;
+        }
+        (host, port)
     };
-    let host = host.strip_suffix('.').unwrap_or(&host).to_ascii_lowercase();
-    (!host.is_empty()).then_some(host)
+    port.is_none_or(|p| p.bytes().all(|b| b.is_ascii_digit()))
+        .then_some((host, port))
+}
+
+/// `host[:port]` lowercase, without its port and a trailing dot; `None`
+/// unless [`split_authority`] takes it.
+pub(crate) fn normalize(authority: &str) -> Option<String> {
+    let (host, _) = split_authority(authority)?;
+    Some(host.strip_suffix('.').unwrap_or(host).to_ascii_lowercase())
 }
 
 #[cfg(test)]
@@ -348,11 +397,139 @@ mod tests {
             authority(&req(HTTP_11, "/", &["u@a.test"])),
             Err(StatusCode::BAD_REQUEST)
         );
+        assert_eq!(
+            authority(&req(HTTP_11, "/", &["[::1]junk"])),
+            Err(StatusCode::BAD_REQUEST)
+        );
+        assert_eq!(
+            authority(&req(HTTP_11, "http://[::1]:80/", &["[::1]junk"])),
+            Err(StatusCode::BAD_REQUEST)
+        );
         let mut forwarded = req(HTTP_11, "/", &["a.test"]);
         forwarded
             .headers_mut()
             .insert("x-forwarded-host", "b.test".parse().unwrap());
         assert_eq!(authority(&forwarded), Ok("a.test".into()));
+    }
+
+    #[test]
+    fn an_authority_is_read_whole_or_refused() {
+        for (given, host) in [
+            ("shop.test", "shop.test"),
+            ("Shop.Test.:8080", "shop.test"),
+            ("shop.test:", "shop.test"),
+            ("127.0.0.1:80", "127.0.0.1"),
+            ("[::1]", "[::1]"),
+            ("[::1]:8080", "[::1]"),
+            ("[::FFFF:10.0.0.1]:1", "[::ffff:10.0.0.1]"),
+            ("db_1", "db_1"),
+            ("Shop~1.test", "shop~1.test"),
+        ] {
+            assert_eq!(normalize(given).as_deref(), Some(host), "{given:?}");
+        }
+        for bad in [
+            // After an IPv6 literal's bracket: nothing, or a port.
+            "[::1]junk",
+            "[::1]:80x",
+            "[::1]]",
+            "[::1].",
+            "[::1]:80:90",
+            "[::1]shop.test",
+            // Not an IPv6 literal inside the brackets.
+            "[]",
+            "[::1",
+            "[shop.test]",
+            "[fe80::1%25eth0]",
+            "[v1.x]",
+            // A second colon, or a port that is not digits.
+            "a:b:80",
+            "::1",
+            "shop.test:80:80",
+            "shop.test:http",
+            "shop.test:-1",
+            // No host, or an empty label.
+            "",
+            ":80",
+            ".",
+            "..",
+            ".shop.test",
+            "shop..test",
+            "shop.test..",
+            // Characters a name does not have.
+            "u@shop.test",
+            "shop test",
+            "shop.test\t",
+            " shop.test",
+            "shop%2etest",
+            "shop.test/",
+            "shop!.test",
+        ] {
+            assert_eq!(normalize(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn every_configurable_hostname_is_its_own_authority() {
+        let long_label = "a".repeat(63);
+        let long_name = [
+            &*"b".repeat(63),
+            &*"c".repeat(63),
+            &*"d".repeat(63),
+            &*"e".repeat(61),
+        ]
+        .join(".");
+        for name in [
+            "shop.test",
+            "localhost",
+            "xn--bcher-kva.example",
+            "1.2.3.4",
+            "123",
+            "a-b.c-d",
+            long_label.as_str(),
+            long_name.as_str(),
+        ] {
+            assert_eq!(normalize(name).as_deref(), Some(name), "{name}");
+            assert_eq!(normalize(&format!("{name}:443")).as_deref(), Some(name));
+            assert_eq!(normalize(&format!("{name}.")).as_deref(), Some(name));
+        }
+    }
+
+    /// Every short string over the characters that matter: what the parser
+    /// takes, HTTP's own authority parser takes too, with the same host.
+    #[test]
+    fn an_accepted_authority_is_one_http_reads_alike() {
+        const ALPHABET: &[u8] = b"a.:[]1-@%";
+        let mut accepted = 0;
+        let mut word = Vec::new();
+        for len in 1..=6usize {
+            let mut digits = vec![0usize; len];
+            'words: loop {
+                word.clear();
+                word.extend(digits.iter().map(|&d| ALPHABET[d]));
+                let text = std::str::from_utf8(&word).unwrap();
+                if let Some((host, port)) = split_authority(text) {
+                    accepted += 1;
+                    let theirs: hyper::http::uri::Authority = text
+                        .parse()
+                        .unwrap_or_else(|e| panic!("{text:?} taken here, refused by http: {e}"));
+                    assert_eq!(theirs.host(), host, "{text:?}");
+                    assert_eq!(
+                        theirs.port().map(|p| p.as_str().to_owned()),
+                        port.filter(|p| !p.is_empty()).map(str::to_owned),
+                        "{text:?}"
+                    );
+                }
+                for d in digits.iter_mut().rev() {
+                    *d += 1;
+                    if *d < ALPHABET.len() {
+                        continue 'words;
+                    }
+                    *d = 0;
+                }
+                break;
+            }
+        }
+        assert!(accepted > 1_000, "only {accepted} accepted");
     }
 
     #[test]
