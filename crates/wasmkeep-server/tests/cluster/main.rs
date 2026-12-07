@@ -1036,6 +1036,8 @@ async fn durable_write_survives_failover(name: &str) {
 /// A bucket that can be cut off, as seen from one node.
 #[derive(Debug)]
 struct Flaky {
+    /// Every prefix listed through [`ObjectStore::list`], in order.
+    listed: Arc<std::sync::Mutex<Vec<String>>>,
     /// History objects aged past retention in collection regressions.
     aged_history: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
     inner: Arc<dyn ObjectStore>,
@@ -1215,6 +1217,7 @@ impl Flaky {
             owner_lists_taken: Arc::default(),
             owner_lists_done: Arc::default(),
             aged_history: Arc::default(),
+            listed: Arc::default(),
             inner,
             down,
             fail_wal: Arc::default(),
@@ -1714,6 +1717,10 @@ impl ObjectStore for Flaky {
     ) -> futures_util::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
     {
         use futures_util::StreamExt as _;
+        self.listed
+            .lock()
+            .unwrap()
+            .push(prefix.map(|p| p.as_ref().to_owned()).unwrap_or_default());
         let control = prefix.is_some_and(|p| p.as_ref().starts_with("control"));
         if (control && self.fail_control_list.load(Ordering::SeqCst))
             || (prefix.is_some_and(|p| p.as_ref() == "nodes")

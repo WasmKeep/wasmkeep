@@ -22,6 +22,22 @@ impl Collector {
         self.generation
     }
 
+    /// A collector over `store` for tests outside this module.
+    #[cfg(test)]
+    pub(crate) fn for_tests(
+        store: Arc<dyn ObjectStore>,
+        prefix: &str,
+        generation: u64,
+        lease: LeaseView,
+    ) -> Self {
+        Self {
+            store,
+            prefix: prefix.into(),
+            generation,
+            lease,
+        }
+    }
+
     /// Whether the hold this collector belongs to is still valid.
     pub(crate) fn lease_valid(&self) -> bool {
         self.lease.is_valid()
@@ -32,22 +48,42 @@ impl Collector {
     /// what `collectable` allows that is older than `retention` (by the
     /// bucket's `last_modified`), in batches, while the lease is valid.
     /// Returns how many objects were deleted (objects already gone count
-    /// as deleted).
+    /// as deleted), and the bound [`Collected::oldest_ms`] when the pass
+    /// went to its end.
     pub(crate) async fn collect(
         &self,
         snapshot: SegmentId,
         retention: std::time::Duration,
-    ) -> Result<usize, ReplicaError> {
+    ) -> Result<Collected, ReplicaError> {
         if !self.lease.is_valid() {
-            return Ok(0);
+            return Ok(Collected {
+                deleted: 0,
+                oldest_ms: None,
+            });
         }
+        let listed_at = crate::alarm::now_ms_i64();
         let listed = self.list().await?;
         let listing = Listing::from_keys(listed.iter().map(|(k, _)| k.as_str()));
         let gone = collectable(&listing, self.generation, snapshot);
-        Ok(self
+        let d = self
             .delete_older(&listed, gone, retention, COLLECT_BATCH, &|| false)
-            .await?
-            .deleted)
+            .await?;
+        // Every object a later pass could delete is one listed here and
+        // not deleted, or one written since the listing started: an
+        // upload in flight across it may carry an earlier time, hence the
+        // slack (ADR 0012).
+        let complete = d.left == 0 && !d.stopped && self.lease.is_valid();
+        let slack = i64::try_from(COLLECT_SLACK.as_millis()).unwrap_or(i64::MAX);
+        let oldest_ms = complete.then(|| {
+            d.oldest_kept_ms
+                .unwrap_or(i64::MAX)
+                .min(listed_at)
+                .saturating_sub(slack)
+        });
+        Ok(Collected {
+            deleted: d.deleted,
+            oldest_ms,
+        })
     }
 
     /// The collector of an idle pass (ADR 0042, section 3): `generation`
@@ -128,15 +164,14 @@ impl Collector {
         let gone: std::collections::HashSet<String> = gone.into_iter().collect();
         let retention_ms = i64::try_from(retention.as_millis()).unwrap_or(i64::MAX);
         let cutoff = crate::alarm::now_ms_i64().saturating_sub(retention_ms);
-        let (mut doomed, mut kept) = (Vec::new(), 0);
+        let (mut doomed, mut kept, mut oldest_kept_ms) = (Vec::new(), 0, None::<i64>);
         for (k, m) in listed {
-            if !gone.contains(k) {
-                continue;
-            }
-            if retention.is_zero() || m.last_modified.timestamp_millis() <= cutoff {
-                doomed.push(m.location.clone());
+            let at = m.last_modified.timestamp_millis();
+            if gone.contains(k) && (retention.is_zero() || at <= cutoff) {
+                doomed.push((m.location.clone(), at));
             } else {
-                kept += 1;
+                kept += usize::from(gone.contains(k));
+                oldest_kept_ms = Some(oldest_kept_ms.map_or(at, |o| o.min(at)));
             }
         }
         let (mut deleted, mut stopped) = (0, false);
@@ -150,7 +185,7 @@ impl Collector {
                 break;
             }
             // The stream outlives the batch: it takes its own copies.
-            let owned: Vec<StorePath> = batch.to_vec();
+            let owned: Vec<StorePath> = batch.iter().map(|(p, _)| p.clone()).collect();
             let locations = futures_util::stream::iter(owned.into_iter().map(Ok)).boxed();
             let results: Vec<object_store::Result<StorePath>> =
                 self.store.delete_stream(locations).collect().await;
@@ -166,11 +201,16 @@ impl Collector {
                 }
             }
         }
+        // Deleted in order, whole batches: the rest are still there.
+        for (_, at) in doomed.iter().skip(deleted) {
+            oldest_kept_ms = Some(oldest_kept_ms.map_or(*at, |o| o.min(*at)));
+        }
         Ok(Deleted {
             deleted,
             kept,
             left: doomed.len().saturating_sub(deleted),
             stopped,
+            oldest_kept_ms,
         })
     }
 }
@@ -186,7 +226,30 @@ struct Deleted {
     left: usize,
     /// `stop` cut the deletes short.
     stopped: bool,
+    /// The earliest `last_modified` of the listed objects left in place,
+    /// in milliseconds; `None` if none is.
+    oldest_kept_ms: Option<i64>,
 }
+
+/// What [`Collector::collect`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Collected {
+    /// Deleted (already gone counts).
+    pub(crate) deleted: usize,
+    /// After a pass that went to its end (listed, every delete due done,
+    /// the lease valid throughout): a time, in milliseconds on the
+    /// bucket's clock as `last_modified` reads it, no later than that of
+    /// any object a later pass of this hold could delete. Until the
+    /// retention window has passed since it, such a pass deletes nothing
+    /// (ADR 0012). `None` when the pass was cut short.
+    pub(crate) oldest_ms: Option<i64>,
+}
+
+/// Taken off [`Collected::oldest_ms`]: covers an upload in flight across
+/// a pass's listing, which lands after it with an earlier
+/// `last_modified` (every upload attempt is bounded well under this),
+/// and some difference between the node's clock and the bucket's.
+pub(crate) const COLLECT_SLACK: std::time::Duration = std::time::Duration::from_secs(300);
 
 /// What an idle pass's collection did ([`Collector::collect_idle`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

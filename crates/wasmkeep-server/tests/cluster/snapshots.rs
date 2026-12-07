@@ -523,3 +523,50 @@ async fn an_actor_that_writes_once_per_wake_keeps_a_bounded_history() {
     let r = send(p.b.addr, "GET", "/actor/t/w/durable", "").await;
     assert_eq!((r.status, r.body.trim()), (200, "70"), "{}", r.body);
 }
+
+/// Two actors written in step, under the default one-hour retention
+/// window: their periodic snapshots come at different segments, none more
+/// than 64 segments after the one before, and the collection passes after
+/// them list each actor's history once, not once per snapshot, since
+/// nothing in it can be old enough to delete.
+#[tokio::test(flavor = "multi_thread")]
+async fn actors_written_in_step_snapshot_apart_and_list_once() {
+    let p = pair_collecting(NO_HIBERNATION, Duration::from_secs(30), true, None).await;
+    let listings = |name: &str| {
+        let prefix = test_key(Family::History, &format!("t/{name}"));
+        p.flaky
+            .listed
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|l| l.trim_end_matches('/') == prefix.trim_end_matches('/'))
+            .count()
+    };
+    write(&p, "x", 1).await;
+    write(&p, "y", 1).await;
+    // What activating each listed (its restore), before any snapshot.
+    let before = (listings("x"), listings("y"));
+    for n in 2..=200 {
+        write(&p, "x", n).await;
+        write(&p, "y", n).await;
+    }
+    // Let a pass requested by the last snapshot run.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let (x, y) = (snapshots_of(&p, "x").await, snapshots_of(&p, "y").await);
+    for snapshots in [&x, &y] {
+        assert!(
+            snapshots.len() >= 4,
+            "the first and three periodic: {snapshots:?}"
+        );
+        assert!(
+            snapshots.windows(2).all(|w| w[1] - w[0] <= 64),
+            "{snapshots:?}"
+        );
+    }
+    assert_ne!(x[1..], y[1..], "periodic snapshots in step");
+    let after = (listings("x"), listings("y"));
+    assert!(
+        after.0 <= before.0 + 1 && after.1 <= before.1 + 1,
+        "listed {after:?} times after {before:?}"
+    );
+}

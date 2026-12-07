@@ -642,7 +642,7 @@ impl Replica {
     /// bytes ([`SNAPSHOT_BYTES`]), under the same backoff after a failed
     /// one (ADR 0034, section 7). Asked only at a mailbox gap.
     pub(crate) fn batched_snapshot_due(&self) -> bool {
-        let reached = self.since_snapshot >= super::SNAPSHOT_EVERY
+        let reached = self.periodic_reached()
             || self.batched.bytes_since_snapshot >= self.batched.snapshot_bytes;
         // Both gates of a failed snapshot's backoff, whichever bound came.
         reached

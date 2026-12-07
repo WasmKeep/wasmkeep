@@ -1082,6 +1082,8 @@ async fn the_nodes_record_of_waits_is_cleared_and_bounded() {
     let wait = |i: usize| SnapshotWait {
         failures: 1,
         txid: 1,
+        at: 0,
+        periodic: true,
         after: now + std::time::Duration::from_secs(i as u64),
     };
     for i in 0..SNAPSHOT_WAITS_MAX {
@@ -2032,5 +2034,69 @@ async fn a_cancelled_idle_step_leaves_a_flight_a_following_reset_waits_for() {
     assert!(
         keys.iter().all(|k| !k.contains("snapshot/")),
         "the hung snapshot never landed: {keys:?}"
+    );
+}
+
+/// Actors that write at the same rate do not take their periodic
+/// snapshots in step: each has its own phase, from its key, so actors
+/// that start together reach their first periodic snapshot after
+/// different counts; and no snapshot ever comes more than
+/// [`SNAPSHOT_EVERY`] segments after the one before (exactly that in a
+/// steady run), whatever count a hold starts from, strict or batched.
+#[tokio::test]
+async fn actors_take_their_periodic_snapshots_out_of_step() {
+    let dir = tempfile::tempdir().unwrap();
+    // Ships one segment at a time until a periodic snapshot is due, takes
+    // it, and says after how many segments since the last one it came.
+    fn next_snapshot(r: &mut Replica, batched: bool) -> u64 {
+        loop {
+            r.since_snapshot += 1;
+            r.head.txid += 1;
+            let due = if batched {
+                r.batched_snapshot_due()
+            } else {
+                r.snapshot_due()
+            };
+            assert!(
+                r.since_snapshot <= SNAPSHOT_EVERY,
+                "{} segments and no snapshot",
+                r.since_snapshot
+            );
+            if due {
+                let gap = r.since_snapshot;
+                r.since_snapshot = 0;
+                return gap;
+            }
+        }
+    }
+    let mut firsts = std::collections::BTreeSet::new();
+    for name in ["a", "b", "c", "d", "e", "f", "g", "h"] {
+        for batched in [false, true] {
+            // A hold that starts with `since` segments since the last
+            // snapshot, at the same position as every other actor's.
+            for since in [0, 1, 31, 32, 50, 63] {
+                let mut r = replica(dir.path()).await;
+                r.prefix = format!("actors/t/c/{name}/");
+                r.head.txid = 1_000;
+                r.since_snapshot = since;
+                let first = next_snapshot(&mut r, batched);
+                // Counted from the last snapshot, the hold's start included.
+                assert!(first <= SNAPSHOT_EVERY, "{name}: {first}");
+                if since == 0 && !batched {
+                    firsts.insert(first);
+                }
+                // A first one by count alone (the hold started too close
+                // to its phase) leaves it out of phase: the next comes at
+                // the phase, sooner; from then on, exactly every 64.
+                next_snapshot(&mut r, batched);
+                for _ in 0..4 {
+                    assert_eq!(next_snapshot(&mut r, batched), SNAPSHOT_EVERY, "{name}");
+                }
+            }
+        }
+    }
+    assert!(
+        firsts.len() >= 4,
+        "eight actors started together, first snapshots after {firsts:?} segments"
     );
 }

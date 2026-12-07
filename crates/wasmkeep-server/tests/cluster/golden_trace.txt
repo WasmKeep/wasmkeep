@@ -70,51 +70,48 @@ a PUT history/wal/000000000000003b-0000000000000001-0000000000000001.ltx [create
 a PUT history/wal/000000000000003c-0000000000000001-0000000000000001.ltx [create] -> ok ltx(flags=0 page_size=4096 commit=10 txid=60..60 pre=C59 post=C60 wal=0/0/0/0 node=0 pages=[7:ed2acfaae59e4e22])
 a PUT history/wal/000000000000003d-0000000000000001-0000000000000001.ltx [create] -> ok ltx(flags=0 page_size=4096 commit=10 txid=61..61 pre=C60 post=C61 wal=0/0/0/0 node=0 pages=[7:ec9acfaae59e4e22])
 a PUT history/wal/000000000000003e-0000000000000001-0000000000000001.ltx [create] -> ok ltx(flags=0 page_size=4096 commit=10 txid=62..62 pre=C61 post=C62 wal=0/0/0/0 node=0 pages=[7:ee4acfaae59e4e22])
-a PUT history/wal/000000000000003f-0000000000000001-0000000000000001.ltx [create] -> ok ltx(flags=0 page_size=4096 commit=10 txid=63..63 pre=C62 post=C63 wal=0/0/0/0 node=0 pages=[7:effacfaae59e4e22])
-a PUT history/wal/0000000000000040-0000000000000001-0000000000000001.ltx [create] -> ok ltx(flags=0 page_size=4096 commit=10 txid=64..64 pre=C63 post=C64 wal=0/0/0/0 node=0 pages=[7:ebeacfaae59e4e22])
-a PUT history/wal/0000000000000041-0000000000000001-0000000000000001.ltx [create] -> ok ltx(flags=0 page_size=4096 commit=10 txid=65..65 pre=C64 post=C65 wal=0/0/0/0 node=0 pages=[7:ea5acfaae59e4e22])
-a PUT history/snapshot/0000000000000041-0000000000000001.ltx [create] -> ok ltx(flags=0 page_size=4096 commit=10 txid=1..65 pre=- post=C65 wal=0/0/0/0 node=0 pages=[1:f0cd81077fde4783 2:volatile 3:volatile 4:a019bbbaacad6076 5:bb64ce5d0ea3a9df 6:95c65f43137179dd 7:ea5acfaae59e4e22 8:db35c9fdf5ab1063 9:e3451618c0354b3c 10:ff4c1b3b643a39d6])
+a PUT history/snapshot/000000000000003e-0000000000000001.ltx [create] -> ok ltx(flags=0 page_size=4096 commit=10 txid=1..62 pre=- post=C62 wal=0/0/0/0 node=0 pages=[1:f0cd81077fde4783 2:volatile 3:volatile 4:a019bbbaacad6076 5:bb64ce5d0ea3a9df 6:95c65f43137179dd 7:ee4acfaae59e4e22 8:db35c9fdf5ab1063 9:e3451618c0354b3c 10:ff4c1b3b643a39d6])
 a LIST history/ -> -
 ## two more writes after the snapshot
-a PUT history/wal/0000000000000042-0000000000000001-0000000000000001.ltx [create] -> ok ltx(flags=0 page_size=4096 commit=10 txid=66..66 pre=C65 post=C66 wal=0/0/0/0 node=0 pages=[7:e88acfaae59e4e22])
-a PUT history/wal/0000000000000043-0000000000000001-0000000000000001.ltx [create] -> ok ltx(flags=0 page_size=4096 commit=10 txid=67..67 pre=C66 post=C67 wal=0/0/0/0 node=0 pages=[7:e93acfaae59e4e22])
+a PUT history/wal/000000000000003f-0000000000000001-0000000000000001.ltx [create] -> ok ltx(flags=0 page_size=4096 commit=10 txid=63..63 pre=C62 post=C63 wal=0/0/0/0 node=0 pages=[7:effacfaae59e4e22])
+a PUT history/wal/0000000000000040-0000000000000001-0000000000000001.ltx [create] -> ok ltx(flags=0 page_size=4096 commit=10 txid=64..64 pre=C63 post=C64 wal=0/0/0/0 node=0 pages=[7:ebeacfaae59e4e22])
 ## a segment upload that fails: the actor is given up
-a PUT history/wal/0000000000000044-0000000000000001-0000000000000001.ltx [create] -> error ltx(flags=0 page_size=4096 commit=10 txid=68..68 pre=C67 post=C68 wal=0/0/0/0 node=0 pages=[7:a1aacfaae59e4e22])
-a PUT history/wal/0000000000000044-0000000000000001-0000000000000001.ltx [create] -> error ltx(flags=0 page_size=4096 commit=10 txid=68..68 pre=C67 post=C68 wal=0/0/0/0 node=0 pages=[7:a1aacfaae59e4e22])
-a PUT history/wal/0000000000000044-0000000000000001-0000000000000001.ltx [create] -> error ltx(flags=0 page_size=4096 commit=10 txid=68..68 pre=C67 post=C68 wal=0/0/0/0 node=0 pages=[7:a1aacfaae59e4e22])
+a PUT history/wal/0000000000000041-0000000000000001-0000000000000001.ltx [create] -> error ltx(flags=0 page_size=4096 commit=10 txid=65..65 pre=C64 post=C65 wal=0/0/0/0 node=0 pages=[7:ea5acfaae59e4e22])
+a PUT history/wal/0000000000000041-0000000000000001-0000000000000001.ltx [create] -> error ltx(flags=0 page_size=4096 commit=10 txid=65..65 pre=C64 post=C65 wal=0/0/0/0 node=0 pages=[7:ea5acfaae59e4e22])
+a PUT history/wal/0000000000000041-0000000000000001-0000000000000001.ltx [create] -> error ltx(flags=0 page_size=4096 commit=10 txid=65..65 pre=C64 post=C65 wal=0/0/0/0 node=0 pages=[7:ea5acfaae59e4e22])
 a PUT owner [update] -> ok holder=- generation=1
 ## the next event restores what the bucket has
 a PUT owner [update] -> ok holder=a generation=2
-a GET history/snapshot/0000000000000041-0000000000000001.ltx -> ok
-a GET history/wal/0000000000000042-0000000000000001-0000000000000001.ltx -> ok
-a GET history/wal/0000000000000043-0000000000000001-0000000000000001.ltx -> ok
+a GET history/snapshot/000000000000003e-0000000000000001.ltx -> ok
+a GET history/wal/000000000000003f-0000000000000001-0000000000000001.ltx -> ok
+a GET history/wal/0000000000000040-0000000000000001-0000000000000001.ltx -> ok
 a LIST history/ -> -
-a PUT history/wal/0000000000000044-0000000000000002-0000000000000001.ltx [create] -> ok ltx(flags=0 page_size=4096 commit=10 txid=68..68 pre=C67 post=C68 wal=0/0/0/0 node=0 pages=[7:a1aacfaae59e4e22])
+a PUT history/wal/0000000000000041-0000000000000002-0000000000000001.ltx [create] -> ok ltx(flags=0 page_size=4096 commit=10 txid=65..65 pre=C64 post=C65 wal=0/0/0/0 node=0 pages=[7:ea5acfaae59e4e22])
 ## hibernation: another actor needs a's only slot
-a PUT history/snapshot/0000000000000044-0000000000000002.ltx [create] -> ok ltx(flags=0 page_size=4096 commit=10 txid=1..68 pre=- post=C68 wal=0/0/0/0 node=0 pages=[1:f0cd81077fde4783 2:volatile 3:volatile 4:a019bbbaacad6076 5:bb64ce5d0ea3a9df 6:95c65f43137179dd 7:a1aacfaae59e4e22 8:db35c9fdf5ab1063 9:e3451618c0354b3c 10:ff4c1b3b643a39d6])
+a PUT history/snapshot/0000000000000041-0000000000000002.ltx [create] -> ok ltx(flags=0 page_size=4096 commit=10 txid=1..65 pre=- post=C65 wal=0/0/0/0 node=0 pages=[1:f0cd81077fde4783 2:volatile 3:volatile 4:a019bbbaacad6076 5:bb64ce5d0ea3a9df 6:95c65f43137179dd 7:ea5acfaae59e4e22 8:db35c9fdf5ab1063 9:e3451618c0354b3c 10:ff4c1b3b643a39d6])
 a LIST history/ -> -
 a PUT owner [update] -> ok holder=- generation=2
 ## wake: the local file is the bucket's head
 a PUT owner [update] -> ok holder=a generation=3
 a LIST history/ -> -
-a PUT history/wal/0000000000000045-0000000000000003-0000000000000002.ltx [create] -> ok ltx(flags=0 page_size=4096 commit=10 txid=69..69 pre=C68 post=C69 wal=0/0/0/0 node=0 pages=[7:a01acfaae59e4e22])
+a PUT history/wal/0000000000000042-0000000000000003-0000000000000002.ltx [create] -> ok ltx(flags=0 page_size=4096 commit=10 txid=66..66 pre=C65 post=C66 wal=0/0/0/0 node=0 pages=[7:e88acfaae59e4e22])
 ## hand-over: x moves to b
 a PUT owner [update] -> ok holder=- generation=3
 b LIST history/ -> -
 b PUT owner [update] -> ok holder=b generation=4
-b GET history/snapshot/0000000000000044-0000000000000002.ltx -> ok
-b GET history/wal/0000000000000045-0000000000000003-0000000000000002.ltx -> ok
+b GET history/snapshot/0000000000000041-0000000000000002.ltx -> ok
+b GET history/wal/0000000000000042-0000000000000003-0000000000000002.ltx -> ok
 b LIST history/ -> -
-b PUT history/wal/0000000000000046-0000000000000004-0000000000000003.ltx [create] -> ok ltx(flags=0 page_size=4096 commit=10 txid=70..70 pre=C69 post=C70 wal=0/0/0/0 node=0 pages=[7:a2cacfaae59e4e22])
+b PUT history/wal/0000000000000043-0000000000000004-0000000000000003.ltx [create] -> ok ltx(flags=0 page_size=4096 commit=10 txid=67..67 pre=C66 post=C67 wal=0/0/0/0 node=0 pages=[7:e93acfaae59e4e22])
 ## delete-self on b, and the erase of the history before it
-b PUT history/wal/0000000000000047-0000000000000004-0000000000000004.ltx [create] -> ok ltx(flags=0 page_size=4096 commit=10 txid=71..71 pre=C70 post=C71 wal=0/0/0/0 node=0 pages=[2:volatile])
-b PUT history/wal/0000000000000048-0000000000000004-0000000000000004.ltx [create] -> ok ltx(flags=0 page_size=4096 commit=4 txid=72..72 pre=C71 post=C72 wal=0/0/0/0 node=0 pages=[1:d722d9ee73335103 2:volatile 3:volatile 4:cefabea8fa1219de])
-b PUT history/snapshot/0000000000000048-0000000000000004.ltx [create] -> ok ltx(flags=0 page_size=4096 commit=4 txid=1..72 pre=- post=C72 wal=0/0/0/0 node=0 pages=[1:d722d9ee73335103 2:volatile 3:volatile 4:cefabea8fa1219de])
+b PUT history/wal/0000000000000044-0000000000000004-0000000000000004.ltx [create] -> ok ltx(flags=0 page_size=4096 commit=10 txid=68..68 pre=C67 post=C68 wal=0/0/0/0 node=0 pages=[2:volatile])
+b PUT history/wal/0000000000000045-0000000000000004-0000000000000004.ltx [create] -> ok ltx(flags=0 page_size=4096 commit=4 txid=69..69 pre=C68 post=C69 wal=0/0/0/0 node=0 pages=[1:d722d9ee73335103 2:volatile 3:volatile 4:cefabea8fa1219de])
+b PUT history/snapshot/0000000000000045-0000000000000004.ltx [create] -> ok ltx(flags=0 page_size=4096 commit=4 txid=1..69 pre=- post=C69 wal=0/0/0/0 node=0 pages=[1:d722d9ee73335103 2:volatile 3:volatile 4:cefabea8fa1219de])
 b DELETE alarms/T2/t.t/78/1-N2 -> -
 b LIST history/ -> -
 b DELETE history/snapshot/0000000000000001-0000000000000001.ltx -> -
-b DELETE history/snapshot/0000000000000041-0000000000000001.ltx -> -
-b DELETE history/snapshot/0000000000000044-0000000000000002.ltx -> -
+b DELETE history/snapshot/000000000000003e-0000000000000001.ltx -> -
+b DELETE history/snapshot/0000000000000041-0000000000000002.ltx -> -
 b DELETE history/wal/0000000000000002-0000000000000001-0000000000000001.ltx -> -
 b DELETE history/wal/0000000000000003-0000000000000001-0000000000000001.ltx -> -
 b DELETE history/wal/0000000000000004-0000000000000001-0000000000000001.ltx -> -
@@ -178,25 +175,22 @@ b DELETE history/wal/000000000000003d-0000000000000001-0000000000000001.ltx -> -
 b DELETE history/wal/000000000000003e-0000000000000001-0000000000000001.ltx -> -
 b DELETE history/wal/000000000000003f-0000000000000001-0000000000000001.ltx -> -
 b DELETE history/wal/0000000000000040-0000000000000001-0000000000000001.ltx -> -
-b DELETE history/wal/0000000000000041-0000000000000001-0000000000000001.ltx -> -
-b DELETE history/wal/0000000000000042-0000000000000001-0000000000000001.ltx -> -
-b DELETE history/wal/0000000000000043-0000000000000001-0000000000000001.ltx -> -
-b DELETE history/wal/0000000000000044-0000000000000002-0000000000000001.ltx -> -
-b DELETE history/wal/0000000000000045-0000000000000003-0000000000000002.ltx -> -
-b DELETE history/wal/0000000000000046-0000000000000004-0000000000000003.ltx -> -
-b DELETE history/wal/0000000000000047-0000000000000004-0000000000000004.ltx -> -
+b DELETE history/wal/0000000000000041-0000000000000002-0000000000000001.ltx -> -
+b DELETE history/wal/0000000000000042-0000000000000003-0000000000000002.ltx -> -
+b DELETE history/wal/0000000000000043-0000000000000004-0000000000000003.ltx -> -
+b DELETE history/wal/0000000000000044-0000000000000004-0000000000000004.ltx -> -
 ## the event after the delete starts from an empty database
-b PUT history/wal/0000000000000049-0000000000000004-0000000000000004.ltx [create] -> ok ltx(flags=0 page_size=4096 commit=10 txid=73..73 pre=C72 post=C73 wal=0/0/0/0 node=0 pages=[1:f0cd81077fde4783 2:volatile 3:volatile 5:bb64ce5d0ea3a9df 6:95c65f43137179dd 7:a8fb39d7dbf14ac6 8:dde6497f15c8df6d 9:e3451618c0354b3c 10:ff4c1b3b643a39d6])
+b PUT history/wal/0000000000000046-0000000000000004-0000000000000004.ltx [create] -> ok ltx(flags=0 page_size=4096 commit=10 txid=70..70 pre=C69 post=C70 wal=0/0/0/0 node=0 pages=[1:f0cd81077fde4783 2:volatile 3:volatile 5:bb64ce5d0ea3a9df 6:95c65f43137179dd 7:a8fb39d7dbf14ac6 8:dde6497f15c8df6d 9:e3451618c0354b3c 10:ff4c1b3b643a39d6])
 ## delete-self-durable on b: the reset in the call, the actor given up
-b PUT history/wal/000000000000004a-0000000000000004-0000000000000004.ltx [create] -> ok ltx(flags=0 page_size=4096 commit=4 txid=74..74 pre=C73 post=C74 wal=0/0/0/0 node=0 pages=[1:d722d9ee73335103 2:volatile 3:volatile 4:cefabea8fa1219de])
-b PUT history/snapshot/000000000000004a-0000000000000004.ltx [create] -> ok ltx(flags=0 page_size=4096 commit=4 txid=1..74 pre=- post=C74 wal=0/0/0/0 node=0 pages=[1:d722d9ee73335103 2:volatile 3:volatile 4:cefabea8fa1219de])
+b PUT history/wal/0000000000000047-0000000000000004-0000000000000004.ltx [create] -> ok ltx(flags=0 page_size=4096 commit=4 txid=71..71 pre=C70 post=C71 wal=0/0/0/0 node=0 pages=[1:d722d9ee73335103 2:volatile 3:volatile 4:cefabea8fa1219de])
+b PUT history/snapshot/0000000000000047-0000000000000004.ltx [create] -> ok ltx(flags=0 page_size=4096 commit=4 txid=1..71 pre=- post=C71 wal=0/0/0/0 node=0 pages=[1:d722d9ee73335103 2:volatile 3:volatile 4:cefabea8fa1219de])
 b LIST history/ -> -
-b DELETE history/snapshot/0000000000000048-0000000000000004.ltx -> -
-b DELETE history/wal/0000000000000048-0000000000000004-0000000000000004.ltx -> -
-b DELETE history/wal/0000000000000049-0000000000000004-0000000000000004.ltx -> -
+b DELETE history/snapshot/0000000000000045-0000000000000004.ltx -> -
+b DELETE history/wal/0000000000000045-0000000000000004-0000000000000004.ltx -> -
+b DELETE history/wal/0000000000000046-0000000000000004-0000000000000004.ltx -> -
 b PUT owner [update] -> ok holder=- generation=4
 ## the event after it restores the empty database
 b PUT owner [update] -> ok holder=b generation=5
-b GET history/snapshot/000000000000004a-0000000000000004.ltx -> ok
+b GET history/snapshot/0000000000000047-0000000000000004.ltx -> ok
 b LIST history/ -> -
-b PUT history/wal/000000000000004b-0000000000000005-0000000000000004.ltx [create] -> ok ltx(flags=0 page_size=4096 commit=10 txid=75..75 pre=C74 post=C75 wal=0/0/0/0 node=0 pages=[1:8336e863a47f5309 2:volatile 3:volatile 5:bb64ce5d0ea3a9df 6:95c65f43137179dd 7:a8fb39d7dbf14ac6 8:dde6497f15c8df6d 9:e3451618c0354b3c 10:ff4c1b3b643a39d6])
+b PUT history/wal/0000000000000048-0000000000000005-0000000000000004.ltx [create] -> ok ltx(flags=0 page_size=4096 commit=10 txid=72..72 pre=C71 post=C72 wal=0/0/0/0 node=0 pages=[1:8336e863a47f5309 2:volatile 3:volatile 5:bb64ce5d0ea3a9df 6:95c65f43137179dd 7:a8fb39d7dbf14ac6 8:dde6497f15c8df6d 9:e3451618c0354b3c 10:ff4c1b3b643a39d6])

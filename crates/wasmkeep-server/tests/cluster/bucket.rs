@@ -1039,9 +1039,10 @@ async fn readiness_follows_the_bucket_and_metrics_count_events() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn history_below_the_owners_snapshot_is_collected() {
-    // ADR 0012, with no retention window: after the periodic snapshot (64
-    // segments), the prefix keeps that snapshot, the segment at its
-    // position and the segments after it; another node restores from them.
+    // ADR 0012, with no retention window: after the periodic snapshot (at
+    // the actor's phase, within 64 segments), the prefix keeps that
+    // snapshot, the segment at its position and the segments after it;
+    // another node restores from them.
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let a = node_retaining("a", da.path(), &store, Some(Duration::ZERO)).await;
@@ -1054,7 +1055,8 @@ async fn history_below_the_owners_snapshot_is_collected() {
     let started = std::time::Instant::now();
     let (snapshots, segments) = loop {
         let (snapshots, segments) = history_of(&store, "gc").await;
-        if snapshots.len() == 1 && segments.len() < 20 {
+        // Collected: one snapshot, nothing below it.
+        if snapshots.len() == 1 && segments.iter().min() == snapshots.first() {
             break (snapshots, segments);
         }
         assert!(

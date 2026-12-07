@@ -8,15 +8,61 @@ use super::*;
 /// pending one: its snapshot is newer, so what it collects includes what
 /// the older one would have (nothing is skipped); the shorter window and
 /// an erasure win.
+///
+/// A pass that could delete nothing is not run: after a pass that went to
+/// its end, none starts before the retention window has passed since the
+/// oldest object that pass left (or the time of its listing, if earlier,
+/// less a slack): until then every object a pass could delete is younger
+/// than the window. Kept in memory only, so a restarted node or a new
+/// actor state runs its first pass, and per generation, so a new hold
+/// does too. An erasure, or a zero window, is never held back.
 #[derive(Default)]
 pub(super) struct Collection {
     pub(super) state: std::sync::Mutex<CollectionState>,
+    /// Moves this collection's clock forward (tests of the throttle).
+    #[cfg(test)]
+    pub(super) clock_ahead_ms: std::sync::atomic::AtomicI64,
 }
 
 #[derive(Default)]
 pub(super) struct CollectionState {
     pub(super) running: bool,
     pub(super) next: Option<CollectRequest>,
+    /// After a pass that went to its end: its generation, and
+    /// [`crate::replica::Collected::oldest_ms`].
+    pub(super) oldest: Option<(u64, i64)>,
+}
+
+impl CollectionState {
+    /// Whether `request`'s pass could delete anything at `now_ms`, by
+    /// what the last pass that went to its end left: the same comparison
+    /// as a pass's own (an object goes once its `last_modified` is at or
+    /// before `now_ms` less the window).
+    fn may_collect(&self, request: &CollectRequest, now_ms: i64) -> bool {
+        if request.erase || request.retention.is_zero() {
+            return true;
+        }
+        let Some((generation, oldest)) = self.oldest else {
+            return true;
+        };
+        if generation != request.collector.generation() {
+            return true;
+        }
+        let window = i64::try_from(request.retention.as_millis()).unwrap_or(i64::MAX);
+        oldest <= now_ms.saturating_sub(window)
+    }
+}
+
+impl Collection {
+    fn now_ms(&self) -> i64 {
+        let now = crate::alarm::now_ms_i64();
+        #[cfg(test)]
+        let now = now.saturating_add(
+            self.clock_ahead_ms
+                .load(std::sync::atomic::Ordering::SeqCst),
+        );
+        now
+    }
 }
 
 pub(super) struct CollectRequest {
@@ -66,6 +112,9 @@ pub(super) fn spawn_collection(
     }
     {
         let mut state = collection.state.lock().unwrap_or_else(|p| p.into_inner());
+        if !state.may_collect(&request, collection.now_ms()) {
+            return;
+        }
         if state.running {
             state.next = Some(match state.next.take() {
                 Some(pending) => pending.merge(request),
@@ -78,11 +127,13 @@ pub(super) fn spawn_collection(
     tokio::spawn(async move {
         let mut request = request;
         loop {
-            run_collection(&address, &request).await;
+            let oldest = run_collection(&address, &request).await;
             let mut state = collection.state.lock().unwrap_or_else(|p| p.into_inner());
+            // A pass cut short leaves no bound: the next one runs.
+            state.oldest = oldest.map(|o| (request.collector.generation(), o));
             match state.next.take() {
-                Some(next) => request = next,
-                None => {
+                Some(next) if state.may_collect(&next, collection.now_ms()) => request = next,
+                _ => {
                     state.running = false;
                     return;
                 }
@@ -91,7 +142,12 @@ pub(super) fn spawn_collection(
     });
 }
 
-pub(super) async fn run_collection(address: &ActorAddress, request: &CollectRequest) {
+/// Runs `request`'s pass, an erasure's with its retries; returns
+/// [`crate::replica::Collected::oldest_ms`] of the pass that ended it.
+pub(super) async fn run_collection(
+    address: &ActorAddress,
+    request: &CollectRequest,
+) -> Option<i64> {
     let attempts = if request.erase { ERASE_ATTEMPTS } else { 1 };
     let mut wait = Duration::from_secs(1);
     for attempt in 1..=attempts {
@@ -100,16 +156,16 @@ pub(super) async fn run_collection(address: &ActorAddress, request: &CollectRequ
             .collect(request.snapshot, request.retention)
             .await
         {
-            Ok(n) => {
-                tracing::debug!(app = %crate::logging::app(address), actor = %crate::logging::actor(address), snapshot = ?request.snapshot, deleted = n, "history collected");
-                return;
+            Ok(c) => {
+                tracing::debug!(app = %crate::logging::app(address), actor = %crate::logging::actor(address), snapshot = ?request.snapshot, deleted = c.deleted, "history collected");
+                return c.oldest_ms;
             }
             Err(e) => {
                 crate::metrics::inc(&crate::metrics::METRICS.history_collect_failures);
                 let last = attempt == attempts || !request.collector.lease_valid();
                 if last {
                     tracing::warn!(app = %crate::logging::app(address), actor = %crate::logging::actor(address), error = %e, erase = request.erase, "collecting history failed; it is tried again after the next snapshot");
-                    return;
+                    return None;
                 }
                 tracing::debug!(app = %crate::logging::app(address), actor = %crate::logging::actor(address), error = %e, "collecting history failed; retrying");
                 tokio::time::sleep(wait).await;
@@ -117,6 +173,7 @@ pub(super) async fn run_collection(address: &ActorAddress, request: &CollectRequ
             }
         }
     }
+    None
 }
 
 /// A snapshot of an actor's database as a fresh one is created (its

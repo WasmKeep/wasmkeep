@@ -6,6 +6,19 @@ use super::*;
 /// Upload a snapshot after this many segments, so restores stay short.
 pub(super) const SNAPSHOT_EVERY: u64 = 64;
 
+/// Whether `txid` is at the phase of the actor whose history is under
+/// `prefix`: `txid` plus an offset in [`SNAPSHOT_EVERY`] taken from the
+/// key (FNV-1a, stable across nodes, processes and versions) is a multiple
+/// of [`SNAPSHOT_EVERY`]. Once every [`SNAPSHOT_EVERY`] transactions, at a
+/// different one for different actors.
+fn at_phase(prefix: &str, txid: u64) -> bool {
+    let hash = prefix.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
+    });
+    txid.wrapping_add(hash % SNAPSHOT_EVERY)
+        .is_multiple_of(SNAPSHOT_EVERY)
+}
+
 /// An actor that hibernates gets an idle snapshot at its head after this
 /// many segments since its last snapshot (ADR 0042, section 2), counted
 /// across holds as [`SNAPSHOT_EVERY`]'s are. A proposal, to measure: it
@@ -135,6 +148,11 @@ pub(super) struct SnapshotWait {
     /// Periodic snapshots that failed in a row.
     pub(super) failures: u32,
     pub(super) txid: u64,
+    /// The head's transaction when the last of them failed.
+    pub(super) at: u64,
+    /// The first of them was due by segments ([`Replica::periodic_reached`]
+    /// before any failure), not by a batched hold's bytes alone.
+    pub(super) periodic: bool,
     pub(super) after: tokio::time::Instant,
 }
 
@@ -777,9 +795,28 @@ impl Replica {
         // Taken only on the bucket's head (ADR 0046): with a backlog, at a
         // later event.
         self.backlog_empty()
-            && self.since_snapshot >= SNAPSHOT_EVERY.max(self.snapshot_retry_at)
+            && self.periodic_reached()
+            && self.since_snapshot >= self.snapshot_retry_at
             && (self.snapshot_failures == 0
                 || tokio::time::Instant::now() >= self.snapshot_retry_after)
+    }
+
+    /// Whether the segments since the last snapshot call for a periodic
+    /// one: a head at the actor's phase ([`at_phase`]), or
+    /// [`SNAPSHOT_EVERY`] segments whatever the phase. Each segment is one
+    /// transaction, so the phase comes once every [`SNAPSHOT_EVERY`]
+    /// segments: actors that write at the same rate from the same position
+    /// take their snapshots at different segments, each [`SNAPSHOT_EVERY`]
+    /// apart, and never more than that apart (the first after a hold
+    /// starts, or after an idle, first or byte-triggered snapshot, may come
+    /// sooner): a restore still replays fewer than [`SNAPSHOT_EVERY`]
+    /// segments. After a try that failed, the next is reached at once:
+    /// its wait ([`Self::snapshot_failed`]) alone holds it back, wherever
+    /// the phase is.
+    pub(super) fn periodic_reached(&self) -> bool {
+        self.since_snapshot >= SNAPSHOT_EVERY
+            || self.snapshot_failures > 0
+            || (self.since_snapshot > 0 && at_phase(&self.prefix, self.head.txid))
     }
 
     /// A snapshot holds the database at the head: the count starts again.
@@ -794,14 +831,19 @@ impl Replica {
     /// After a restore: takes up the wait an earlier `Replica` of this
     /// actor left on this node ([`SnapshotWaits`]), so a snapshot that
     /// failed is not tried again by the first event after a hibernation.
-    /// Fewer than [`SNAPSHOT_EVERY`] segments restored means a snapshot
-    /// landed since (an upload given up, or another node's): nothing to
-    /// wait for.
+    /// A snapshot at or after the failed try's position (an upload given
+    /// up that landed, or another node's) leaves nothing to wait for; a
+    /// try that was due by bytes only is set aside, for a batched hold.
     pub(super) fn resume_snapshot_wait(&mut self) {
         let Some(wait) = self.snapshot_waits.get(&self.address) else {
             return;
         };
-        if self.since_snapshot < SNAPSHOT_EVERY {
+        let last = self.head.txid.saturating_sub(self.since_snapshot);
+        if last >= wait.at {
+            self.snapshot_waits.forget(&self.address);
+            return;
+        }
+        if !wait.periodic {
             self.snapshot_waits.forget(&self.address);
             // Kept aside for a batched hold, due by bytes all the same.
             if self.batched.bytes_since_snapshot >= self.batched.snapshot_bytes() {
@@ -838,6 +880,13 @@ impl Replica {
     /// A periodic snapshot failed (or is starting): when the next try is
     /// allowed.
     pub(super) fn snapshot_failed(&mut self) {
+        let periodic = if self.snapshot_failures == 0 {
+            self.since_snapshot >= SNAPSHOT_EVERY || at_phase(&self.prefix, self.head.txid)
+        } else {
+            self.snapshot_waits
+                .get(&self.address)
+                .is_some_and(|w| w.periodic)
+        };
         // 1 segment after the first failure in a row, then 8, then 64.
         let wait = SNAPSHOT_RETRY_GROWTH
             .checked_pow(self.snapshot_failures)
@@ -850,6 +899,8 @@ impl Replica {
             SnapshotWait {
                 failures: self.snapshot_failures,
                 txid: self.head.txid.saturating_add(wait),
+                at: self.head.txid,
+                periodic,
                 after: self.snapshot_retry_after,
             },
         );

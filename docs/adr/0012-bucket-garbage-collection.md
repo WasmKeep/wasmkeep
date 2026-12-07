@@ -43,7 +43,11 @@ Two facts of the current code shape the rule:
   the head, restore stops at the first snapshot on the way.
 - **A periodic snapshot sits at the head's position.** It is taken after an
   event, every 64 segments (the code counts segments only; ADR 0007's "or
-  64 MB" is not implemented), of the database at the current head
+  64 MB" is not implemented; since 0.12.0 at the actor's phase, a head
+  whose txid plus an offset from the actor's key is a multiple of 64, or
+  after 64 segments whatever the phase, so that actors writing in step do
+  not snapshot in step, and no two snapshots are more than 64 segments
+  apart), of the database at the current head
   `P = (generation, txid)`, and stored as `snapshot/<txid>-<generation>`:
   the same position as the segment that is the head (at 64 segments since
   the last snapshot the head is always a segment). Its generation is the
@@ -150,7 +154,21 @@ the server step.)
   (`delete_stream`, a bulk request on S3), checking the lease before each
   batch. Objects younger than the retention window (their `last_modified`
   in the listing) are kept for a later pass (except after a delete).
-- Cost: one listing per 64 writes, and one delete per object ever written
+- A pass that could delete nothing is not run (since 0.12.0). After a
+  pass that went to its end (listed, every delete due done, the lease
+  valid throughout), the actor's next pass waits until the retention
+  window has passed since the earliest of: the oldest `last_modified` of
+  the objects that pass left in place, and its listing's start, both
+  less a slack of five minutes (an upload in flight across the listing
+  lands after it with an earlier time; some clock difference). Every
+  object a later pass could delete is one of those or newer, and a pass
+  deletes only what is older than the window, so a pass skipped would
+  have deleted nothing. The record is in memory and per generation: a
+  restarted node, a new actor state or a new hold runs its first pass at
+  once, and a pass cut short leaves no record. A delete's erasure and a
+  zero window are never held back. So an actor younger than the window
+  is listed once, not once per 64 writes.
+- Cost: at most one listing per 64 writes, and one delete per object ever written
   (once). A listing covers the whole prefix, about one retention window of
   writes for a busy actor, so passes do not queue up: while one runs, a
   single request waits, replaced by any newer one (its snapshot is newer,
