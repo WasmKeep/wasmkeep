@@ -999,13 +999,11 @@ async fn channels_hold_past_the_client_share_when_it_is_off() {
         );
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
-    let page = wasmkeep_server::metrics::render(node.service.gauges());
-    let refused: u64 = page
-        .lines()
-        .find(|l| l.starts_with("wasmkeep_socket_queue_refused_total{scope=\"client\"}"))
-        .and_then(|l| l.rsplit(' ').next()?.parse().ok())
-        .unwrap();
-    assert_eq!(refused, 0, "{page}");
+    // Holding five times the client share is the proof that no send was
+    // refused for the address. `wasmkeep_socket_queue_refused_total` is
+    // process-wide: the test above, run beside this one, raises its
+    // `client` series, so it says nothing about this node.
+    assert!(node.service.gauges().socket_queued_bytes > LIMIT / 8);
     drop(ws);
     sessions_reach(&node, 0).await;
     assert_eq!(node.service.gauges().socket_queued_bytes, 0);
