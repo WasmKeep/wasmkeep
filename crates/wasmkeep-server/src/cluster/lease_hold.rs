@@ -1034,6 +1034,7 @@ impl LeaseHold {
         let cluster = Arc::clone(&self.cluster);
         drop(self); // finds no hold: sends nothing
         let _in_flight = InFlight::start(&cluster.pending.in_flight);
+        cluster.after_rewrite(&hold).await;
         cluster.gate_for_release(&hold).await;
         let deadline = tokio::time::Instant::now() + RELEASE_TRIES;
         loop {
@@ -1191,7 +1192,6 @@ impl Cluster {
     /// version 3 or stays pending, never on a stale "open". A release that
     /// keeps none reads nothing.
     async fn gate_for_release(&self, hold: &Hold) {
-        self.after_rewrite(hold).await;
         if !self.owners.witness_format()
             && hold
                 .head
@@ -1213,6 +1213,8 @@ impl Cluster {
     /// way the release then finds what the rewrite did (a conflict on the
     /// hold's version, and exactly the attempted bytes: sent again on
     /// their version). A hold with no attempt sent waits for nothing.
+    /// Never called by a release that holds the actor's lock itself (a
+    /// parked record's): no rewrite is being sent while it does.
     async fn after_rewrite(&self, hold: &Hold) {
         if !hold.head.peers.rewrite.is_some_and(|a| a.sent) {
             return;
@@ -1648,6 +1650,14 @@ impl Cluster {
     /// Sends a release once; if it did not land, it waits in the pending
     /// set.
     async fn release_or_park(&self, hold: Hold) -> LeaseReturn {
+        self.after_rewrite(&hold).await;
+        self.release_or_keep(hold).await
+    }
+
+    /// [`Self::release_or_park`] for a caller that holds the actor's lock
+    /// (a parked record's release): no rewrite of the hold is being sent,
+    /// so there is none to wait for.
+    async fn release_or_keep(&self, hold: Hold) -> LeaseReturn {
         match self.send_release(&hold).await {
             Released::Released => LeaseReturn::Released,
             Released::Superseded => LeaseReturn::Superseded,
@@ -1745,7 +1755,7 @@ impl Cluster {
         let hold = self.pending.take_parked(&key, None)?;
         crate::metrics::parked_released(reason, 1);
         tracing::debug!(app = %crate::logging::named(&self.serves), actor = %crate::logging::actor(address), reason, "released a parked record");
-        Some(self.release_or_park(hold).await)
+        Some(self.release_or_keep(hold).await)
     }
 
     /// Releases every parked record (a drain, a clean stop).
