@@ -368,10 +368,24 @@ impl Conn {
 
     /// Reads up to and including `ReadyForQuery`; its status.
     async fn read_ready(&mut self) -> Result<u8, ReadError> {
+        Ok(self.read_sync().await?.0)
+    }
+
+    /// Reads up to and including `ReadyForQuery`: its status, and the first
+    /// error the server sent on the way. The implicit transaction of a
+    /// single statement commits at the sync, after its completion: a
+    /// deferred constraint fails there.
+    async fn read_sync(&mut self) -> Result<(u8, Option<SqlError>), ReadError> {
+        let mut late = None;
         loop {
             match self.read_control().await? {
-                Message::ReadyForQuery(body) => return Ok(body.status()),
-                Message::DataRow(_) => return Err(ReadError::Protocol),
+                Message::ReadyForQuery(body) => return Ok((body.status(), late)),
+                Message::ErrorResponse(body) => {
+                    late.get_or_insert_with(|| sql_error(&body));
+                }
+                Message::DataRow(_) | Message::RowDescription(_) => {
+                    return Err(ReadError::Protocol);
+                }
                 _ => {}
             }
         }
@@ -403,6 +417,13 @@ impl Conn {
                     described = true;
                     let mut fields = body.fields();
                     while let Some(f) = fields.next().map_err(|_| ReadError::Protocol)? {
+                        // What a column takes once decoded, charged before
+                        // it is kept (its name is in the wire bytes).
+                        let held = std::mem::size_of::<Column>() as u64;
+                        if held > budget.bytes_left {
+                            return Err(ReadError::TooLarge);
+                        }
+                        budget.bytes_left -= held;
                         columns.push(Column {
                             name: f.name().to_owned(),
                             type_oid: f.type_oid(),
@@ -417,7 +438,8 @@ impl Conn {
                     }
                     // What the decoded values take beyond the wire bytes
                     // is charged too, so the cap bounds what is held.
-                    let held = (columns.len() * std::mem::size_of::<Value>()) as u64;
+                    let held = (columns.len() * std::mem::size_of::<Value>()
+                        + std::mem::size_of::<Vec<Value>>()) as u64;
                     if held > budget.bytes_left {
                         return Err(ReadError::TooLarge);
                     }
@@ -433,7 +455,9 @@ impl Conn {
                         let oid = columns.get(i).map_or(0, |c| c.type_oid);
                         row.push(match range {
                             None => Value::Null,
-                            Some(r) => sql::value(oid, &buffer[r]),
+                            // Text that is not UTF-8 (the session's encoding
+                            // is) is a protocol error, never re-encoded.
+                            Some(r) => sql::value(oid, &buffer[r]).ok_or(ReadError::Protocol)?,
                         });
                         i += 1;
                     }
@@ -500,9 +524,17 @@ impl Conn {
         self.send(&out).await?;
         let mut budget = Budget::new(caps.0, caps.1);
         let answer = self.read_statement(&mut budget, statement.rows).await?;
-        // The statement's outcome is known from here: a failure to read the
-        // rest only means the connection is not reused.
-        let reusable = matches!(self.read_ready().await, Ok(b'I')) && self.reset_done().await;
+        // The implicit transaction commits at the sync: its outcome is known
+        // only once `ReadyForQuery` is read. An error on the way (a deferred
+        // constraint) is the statement's; an answer lost there is a broken
+        // connection, which the caller reports as an unknown outcome.
+        let (status, late) = self.read_sync().await.map_err(|_| ReadError::Broken)?;
+        let answer = match (answer, late) {
+            (Ok(_), Some(e)) => Err(e),
+            (answer, _) => answer,
+        };
+        // From here a failure only means the connection is not reused.
+        let reusable = status == b'I' && self.reset_done().await;
         Ok((answer, reusable))
     }
 
@@ -680,7 +712,10 @@ pub(super) async fn cancel(route: &Route, key: (i32, i32)) -> bool {
     let mut sink = [0u8; 64];
     loop {
         match io.read(&mut sink).await {
-            Ok(0) | Err(_) => return true,
+            // The server closed it: the cancel was read.
+            Ok(0) => return true,
+            // Reset or broken: whether it arrived is not known.
+            Err(_) => return false,
             Ok(_) => {}
         }
     }
@@ -697,7 +732,6 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::panic)]
 
     use super::*;
-    use tokio::io::AsyncWriteExt as _;
 
     fn msg(tag: u8, body: &[u8]) -> Vec<u8> {
         let mut out = vec![tag];

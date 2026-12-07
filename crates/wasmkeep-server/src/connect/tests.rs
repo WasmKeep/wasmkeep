@@ -46,6 +46,10 @@ enum Mode {
     /// Answers a batch, then answers its COMMIT with an error past every
     /// cap.
     HugeCommit,
+    /// Completes a statement, then sends an error before ReadyForQuery.
+    LateError,
+    /// Completes a statement, then closes before ReadyForQuery.
+    CutAfterComplete,
 }
 
 #[derive(Default)]
@@ -131,7 +135,11 @@ async fn session(mut socket: TcpStream, mode: Mode, seen: &Seen) {
     seen.closed.fetch_add(1, Ordering::SeqCst);
 }
 
-async fn run_session(socket: &mut TcpStream, mode: Mode, seen: &Seen) -> std::io::Result<()> {
+async fn run_session<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+    socket: &mut S,
+    mode: Mode,
+    seen: &Seen,
+) -> std::io::Result<()> {
     let len = socket.read_u32().await? as usize;
     let code = socket.read_u32().await?;
     let mut rest = vec![0u8; len - 8];
@@ -243,6 +251,20 @@ async fn run_session(socket: &mut TcpStream, mode: Mode, seen: &Seen) -> std::io
                     }
                     out.extend(data_row(b"1"));
                     out.extend(complete("SELECT 1"));
+                }
+                if mode == Mode::CutAfterComplete {
+                    socket.write_all(&out).await?;
+                    return Ok(());
+                }
+                if mode == Mode::LateError {
+                    let mut body = vec![b'S'];
+                    body.extend(cstr("ERROR"));
+                    body.push(b'C');
+                    body.extend(cstr("23503"));
+                    body.push(b'M');
+                    body.extend(cstr("deferred"));
+                    body.push(0);
+                    out.extend(msg(b'E', &body));
                 }
                 out.extend(ready(if in_tx { b'T' } else { b'I' }));
                 socket.write_all(&out).await?;
@@ -979,7 +1001,14 @@ async fn a_huge_connect_timeout_does_not_overflow_the_deadline() {
 #[tokio::test]
 async fn a_dropped_call_is_counted_as_an_unknown_outcome() {
     let s = server(Mode::Stall).await;
-    let c = Arc::new(connectors_for(opened(s.addr), &plain_url(s.addr), 2));
+    // Labels of its own: other tests count under the shared ones.
+    let c = AppConnectors::new(
+        crate::metrics::app_labels("t", "dropped-call"),
+        opened(s.addr),
+        BTreeMap::from([("main".to_owned(), plain_url(s.addr))]),
+    );
+    c.set_bindings(BTreeMap::from([("main".to_owned(), binding(2, &["c"]))]));
+    let c = Arc::new(c);
     let call = {
         let c = Arc::clone(&c);
         tokio::spawn(async move { c.call("c", far(), "main", select(), None).await })
@@ -991,8 +1020,196 @@ async fn a_dropped_call_is_counted_as_an_unknown_outcome() {
     assert!(
         page.lines()
             .any(|l| l.starts_with("wasmkeep_connect_calls_total{")
+                && l.contains("app=\"dropped-call\"")
                 && l.contains("outcome=\"unknown_outcome\"")
                 && l.ends_with(" 1")),
         "{page}"
+    );
+}
+
+#[tokio::test]
+async fn closing_slots_count_against_their_class() {
+    // A shared pool of two: class c times out twice while its cancels are
+    // not answered (no key), so both slots are closing for c; class d still
+    // has its slot, and c gets none.
+    let s = server(Mode::NoKey).await;
+    let c = AppConnectors::new(
+        crate::metrics::app_labels("t", "a"),
+        opened(s.addr).with_max_call(Duration::from_secs(3)),
+        BTreeMap::from([("main".to_owned(), plain_url(s.addr))]),
+    );
+    c.set_bindings(BTreeMap::from([(
+        "main".to_owned(),
+        binding(2, &["c", "d"]),
+    )]));
+    assert_eq!(
+        c.call("c", far(), "main", select(), Some(100))
+            .await
+            .unwrap_err(),
+        Failure::Timeout
+    );
+    assert_eq!(c.counts("main"), Some((0, 0, 1)));
+    // Class c is at pool - 1 with its closing slot: refused.
+    assert_eq!(
+        c.call("c", far(), "main", select(), Some(300))
+            .await
+            .unwrap_err(),
+        Failure::Unavailable("pool busy".into())
+    );
+    // Class d takes the other slot.
+    assert_eq!(
+        c.call("d", far(), "main", select(), Some(100))
+            .await
+            .unwrap_err(),
+        Failure::Timeout
+    );
+    assert_eq!(c.counts("main"), Some((0, 0, 2)));
+}
+
+#[tokio::test]
+async fn an_app_holds_at_most_its_part_of_the_calls_in_flight() {
+    // 256 apps in the process: each holds one call at a time.
+    let s = server(Mode::Stall).await;
+    let c = Arc::new(connectors_for(
+        opened(s.addr).one_of(256),
+        &plain_url(s.addr),
+        4,
+    ));
+    let first = {
+        let c = Arc::clone(&c);
+        tokio::spawn(async move { c.call("c", far(), "main", select(), Some(5000)).await })
+    };
+    eventually("one in use", || c.counts("main") == Some((0, 1, 0))).await;
+    assert_eq!(
+        c.call("c", far(), "main", select(), None)
+            .await
+            .unwrap_err(),
+        Failure::Unavailable("node busy".into())
+    );
+    first.abort();
+}
+
+#[tokio::test]
+async fn a_single_statement_failing_at_its_implicit_commit_is_an_error() {
+    // The completion arrives, then an error before ReadyForQuery (a
+    // deferred constraint at the sync): the call fails with it.
+    let s = server(Mode::LateError).await;
+    let c = connectors_for(opened(s.addr), &plain_url(s.addr), 2);
+    let e = c
+        .call("c", far(), "main", select(), None)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&e, Failure::Sql(sql) if sql.sqlstate == "23503"),
+        "{e:?}"
+    );
+    // The completion arrives, then the connection breaks before
+    // ReadyForQuery: the commit's outcome is unknown, never success.
+    let s = server(Mode::CutAfterComplete).await;
+    let c = connectors_for(opened(s.addr), &plain_url(s.addr), 2);
+    let e = c
+        .call("c", far(), "main", select(), None)
+        .await
+        .unwrap_err();
+    assert!(matches!(e, Failure::Unknown(_)), "{e:?}");
+}
+
+fn tls_fixture(name: &str) -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/support/tls")
+        .join(name)
+}
+
+/// A server that accepts TLS with the test CA's `localhost` certificate,
+/// then answers as [`Mode::Answer`].
+async fn tls_server() -> Server {
+    use rustls::pki_types::pem::PemObject as _;
+    let certs: Vec<rustls::pki_types::CertificateDer<'static>> =
+        rustls::pki_types::CertificateDer::pem_file_iter(tls_fixture("localhost.pem"))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+    let key =
+        rustls::pki_types::PrivateKeyDer::from_pem_file(tls_fixture("localhost.key")).unwrap();
+    let config = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(certs, key)
+    .unwrap();
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen = Arc::new(Seen::default());
+    let s = Arc::clone(&seen);
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let (s, acceptor) = (Arc::clone(&s), acceptor.clone());
+            tokio::spawn(async move {
+                // SSLRequest: 8 bytes, then 'S'.
+                let mut request = [0u8; 8];
+                if socket.read_exact(&mut request).await.is_err() {
+                    return;
+                }
+                if socket.write_all(b"S").await.is_err() {
+                    return;
+                }
+                let Ok(mut tls) = acceptor.accept(socket).await else {
+                    return;
+                };
+                s.accepted.fetch_add(1, Ordering::SeqCst);
+                let _ = run_session(&mut tls, Mode::Answer, &s).await;
+            });
+        }
+    });
+    Server { addr, seen }
+}
+
+#[tokio::test]
+async fn tls_is_verified_against_the_urls_host_and_the_trusted_roots() {
+    let s = tls_server().await;
+    let port = s.addr.port();
+    let ca = crate::egress::read_ca_file(&tls_fixture("ca.pem")).unwrap();
+    let to_loopback = move |_: &str, _: u16| Ok(vec![SocketAddr::from(([127, 0, 0, 1], port))]);
+    let url = |host: &str| format!("postgres://user:pw@{host}:{port}/db");
+    // The certificate's name, the CA trusted: it works.
+    let c = connectors_for(
+        opened(s.addr)
+            .trusting(ca.clone())
+            .resolving_with(to_loopback),
+        &url("localhost"),
+        2,
+    );
+    assert!(c.call("c", far(), "main", select(), None).await.is_ok());
+    // Another name for the same address: refused.
+    let c = connectors_for(
+        opened(s.addr).trusting(ca).resolving_with(to_loopback),
+        &url("db.test"),
+        2,
+    );
+    assert_eq!(
+        c.call("c", far(), "main", select(), None)
+            .await
+            .unwrap_err(),
+        Failure::Unavailable(CONNECT_FAILED.into())
+    );
+    // The CA not trusted: refused.
+    let c = connectors_for(
+        opened(s.addr).resolving_with(to_loopback),
+        &url("localhost"),
+        2,
+    );
+    assert_eq!(
+        c.call("c", far(), "main", select(), None)
+            .await
+            .unwrap_err(),
+        Failure::Unavailable(CONNECT_FAILED.into())
+    );
+    assert_eq!(
+        s.seen.accepted.load(Ordering::SeqCst),
+        1,
+        "one handshake passed"
     );
 }

@@ -725,14 +725,14 @@ impl Pool {
     fn close_cancelling(self: &Arc<Self>, class: &str, conn: Conn) {
         {
             let mut state = lock(&self.state);
+            // Still counted against its class while it closes: a class
+            // cannot take a shared pool whole through closing slots.
             state.in_use -= 1;
             state.closing += 1;
-            if let Some(n) = state.by_class.get_mut(class) {
-                *n -= 1;
-            }
         }
         self.gauge("in_use", -1);
         self.gauge("closing", 1);
+        let owned = class.to_owned();
         let route: Route = conn.route.clone();
         let key = conn.cancel_key();
         wire::discard(conn);
@@ -753,24 +753,27 @@ impl Pool {
             if !answered {
                 tokio::time::sleep_until(started + until).await;
             }
-            {
-                let mut state = lock(&pool.state);
-                state.closing -= 1;
-            }
-            pool.gauge("closing", -1);
-            pool.changed.notify_waiters();
+            pool.closed(&owned);
         };
         match tokio::runtime::Handle::try_current() {
             Ok(handle) => {
                 handle.spawn(done);
             }
-            Err(_) => {
-                let mut state = lock(&self.state);
-                state.closing -= 1;
-                drop(state);
-                self.gauge("closing", -1);
+            Err(_) => self.closed(class),
+        }
+    }
+
+    /// A closing slot of `class` is free.
+    fn closed(&self, class: &str) {
+        {
+            let mut state = lock(&self.state);
+            state.closing -= 1;
+            if let Some(n) = state.by_class.get_mut(class) {
+                *n -= 1;
             }
         }
+        self.gauge("closing", -1);
+        self.changed.notify_waiters();
     }
 
     fn connected(&self) {

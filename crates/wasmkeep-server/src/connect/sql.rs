@@ -234,11 +234,13 @@ pub(super) fn param_len(v: &Value) -> usize {
     }
 }
 
-/// A column's text, as its value case.
-pub(super) fn value(oid: u32, raw: &[u8]) -> Value {
-    let Ok(text) = std::str::from_utf8(raw) else {
-        return Value::Other((oid, String::from_utf8_lossy(raw).into_owned()));
-    };
+/// A column's text, as its value case; `None` for text that is not UTF-8.
+pub(super) fn value(oid: u32, raw: &[u8]) -> Option<Value> {
+    let text = std::str::from_utf8(raw).ok()?;
+    Some(typed(oid, text))
+}
+
+fn typed(oid: u32, text: &str) -> Value {
     let other = || Value::Other((oid, text.to_owned()));
     match oid {
         BOOL => match text {
@@ -380,6 +382,27 @@ pub(super) fn changed(tag: &str) -> u64 {
 mod tests {
     use super::*;
 
+    fn value_of(oid: u32, raw: &[u8]) -> Value {
+        value(oid, raw).unwrap()
+    }
+
+    #[test]
+    fn invalid_text_and_extreme_dates_never_panic() {
+        assert!(value(TEXT, &[0xff, 0xfe]).is_none());
+        same(
+            value_of(TIMESTAMPTZ, b"999999999-01-01 00:00:00+00"),
+            Value::Other((TIMESTAMPTZ, "999999999-01-01 00:00:00+00".into())),
+        );
+        same(
+            value_of(DATE, b"9999999999-01-01"),
+            Value::Other((DATE, "9999999999-01-01".into())),
+        );
+        same(
+            value_of(TIMESTAMPTZ, b"2026-01-01 00:00:00+99:99:99"),
+            Value::Timestamptz(1_767_225_600_000_000 - (99 * 3600 + 99 * 60 + 99) * 1_000_000),
+        );
+    }
+
     /// Values compare by their `Debug` form: the generated type has no
     /// `PartialEq`.
     fn same(a: Value, b: Value) {
@@ -431,34 +454,37 @@ mod tests {
 
     #[test]
     fn texts_read_as_their_case_or_as_other() {
-        same(value(BOOL, b"t"), Value::Boolean(true));
-        same(value(INT8, b"-9"), Value::Int64(-9));
-        same(value(FLOAT8, b"Infinity"), Value::Float64(f64::INFINITY));
-        same(value(BYTEA, b"\\x00ff"), Value::Bytea(vec![0, 255]));
-        same(value(BYTEA, b"abc"), Value::Other((BYTEA, "abc".into())));
+        same(value_of(BOOL, b"t"), Value::Boolean(true));
+        same(value_of(INT8, b"-9"), Value::Int64(-9));
+        same(value_of(FLOAT8, b"Infinity"), Value::Float64(f64::INFINITY));
+        same(value_of(BYTEA, b"\\x00ff"), Value::Bytea(vec![0, 255]));
+        same(value_of(BYTEA, b"abc"), Value::Other((BYTEA, "abc".into())));
         same(
-            value(TIMESTAMPTZ, b"1970-01-01 00:00:01.5+00"),
+            value_of(TIMESTAMPTZ, b"1970-01-01 00:00:01.5+00"),
             Value::Timestamptz(1_500_000),
         );
         same(
-            value(TIMESTAMPTZ, b"2000-01-01 02:00:00+02"),
+            value_of(TIMESTAMPTZ, b"2000-01-01 02:00:00+02"),
             Value::Timestamptz(PG_EPOCH_MICROS),
         );
         same(
-            value(TIMESTAMPTZ, b"1969-12-31 19:00:00-05:00"),
+            value_of(TIMESTAMPTZ, b"1969-12-31 19:00:00-05:00"),
             Value::Timestamptz(0),
         );
         same(
-            value(TIMESTAMPTZ, b"infinity"),
+            value_of(TIMESTAMPTZ, b"infinity"),
             Value::Other((TIMESTAMPTZ, "infinity".into())),
         );
-        same(value(DATE, b"2026-11-14"), Value::Date("2026-11-14".into()));
         same(
-            value(DATE, b"11/14/2026"),
+            value_of(DATE, b"2026-11-14"),
+            Value::Date("2026-11-14".into()),
+        );
+        same(
+            value_of(DATE, b"11/14/2026"),
             Value::Other((DATE, "11/14/2026".into())),
         );
         same(
-            value(869, b"10.0.0.1"),
+            value_of(869, b"10.0.0.1"),
             Value::Other((869, "10.0.0.1".into())),
         );
         assert_eq!(changed("INSERT 0 3"), 3);
