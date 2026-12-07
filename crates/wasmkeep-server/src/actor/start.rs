@@ -148,14 +148,14 @@ impl ActorService {
             let slot: ServiceSlot = Arc::new(std::sync::OnceLock::new());
             let target = Arc::clone(&slot);
             let no_alarms = config.no_alarms;
-            let handle = alarm::spawn(move |address, at| {
+            let handle = alarm::spawn(move |address, at, slot| {
                 // `--no-alarms`: nothing is delivered; the alarm stays
                 // committed (and indexed) for a node that fires them.
                 if no_alarms {
                     return;
                 }
                 if let Some(inner) = target.get().and_then(std::sync::Weak::upgrade) {
-                    ActorService { inner }.fire_alarm(address, at);
+                    ActorService { inner }.fire_alarm(address, at, slot);
                 }
             });
             (handle, slot)
@@ -524,10 +524,17 @@ impl ActorService {
     /// An actor another node owns is left to it (it has the alarm, committed
     /// and indexed). At capacity the delivery waits for a slot like a
     /// request does, so the slot an eviction frees is not always taken by
-    /// someone else first.
-    pub(super) fn fire_alarm(&self, address: ActorAddress, delivery: Delivery) {
+    /// someone else first. `slot` is held until the delivery ends, which
+    /// bounds the deliveries in flight.
+    pub(super) fn fire_alarm(
+        &self,
+        address: ActorAddress,
+        delivery: Delivery,
+        slot: alarm::DeliverySlot,
+    ) {
         let inner = Arc::clone(&self.inner);
         tokio::spawn(async move {
+            let _slot = slot;
             let route = inner.cold_route(&address).await;
             if let Cold::Owner(owner) = route {
                 inner.recheck_if_handing_over(&address, &owner);

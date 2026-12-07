@@ -76,7 +76,7 @@ pub(super) fn state(
             retry_max: Duration::from_secs(10),
             max_unsent_age: Duration::from_millis(500),
         },
-        alarms: crate::alarm::spawn(|_, _| {}),
+        alarms: crate::alarm::spawn(|_, _, _| {}),
         alarm_failures: 0,
         delivered_alarm: None,
         service: Arc::default(),

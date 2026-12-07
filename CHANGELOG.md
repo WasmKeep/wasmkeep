@@ -19,6 +19,17 @@ In development; nothing is released from this section yet.
   another node was then run a second time by the node that placed it.
   It is now answered 500 with the outcome unknown, like an event cut by
   its time limit.
+- **Alarm deliveries are bounded.** After a restart or an outage, every
+  overdue alarm started its own delivery at once, each reading its
+  actor's record. At most 256 deliveries are now in flight; the others
+  wait in due order.
+- **An alarm is no longer late after a machine suspends.** The timer
+  slept on the monotonic clock until a wall-clock due time; it now looks
+  at the clock again at least every 30 s.
+- **Idle expiry arms an alarm its listing missed.** An expiry job that
+  found an alarm in the actor's database but not in the alarm index kept
+  the actor and armed nothing, so the alarm might never fire. It now
+  arms it on the node that holds the actor.
 
 ## 0.12.0 (unreleased)
 
