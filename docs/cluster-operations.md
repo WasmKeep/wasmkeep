@@ -729,13 +729,46 @@ as above, which loses what those witnesses hold and the bucket does not.
 A gate read open is trusted for 10 s at most; then it is read again
 before such a record is written.
 
-**Draining a witness.** A node that drains stops taking new appends at
-once and keeps answering seals and landings. It reports `drained` once
-the store holds nothing more of the app, or after 30 s with bytes left
-(a landing that never reached it, for instance), and then logs those
-bytes and their tenures. Keep its data directory until their actors are
-next taken over (the takeover seals them there) or their loss is
-accepted.
+**Draining a witness.** A node that drains refuses new appends at once,
+which ends the level for the tenures that ask (their writes wait for the
+bucket until they end), and keeps answering seals and landings. It
+reports `drained` once the store holds nothing more of the app, or after
+30 s with bytes left (a landing that never reached it, for instance),
+and then logs those bytes and their tenures.
+
+**`drained` does not mean the node can be removed.** A drained node
+holds no actor, but tenures held on other nodes may still name it as
+their witness: a record names its witness for the whole tenure, with or
+without writes on it. If such an actor's owner then stops uncleanly, its
+takeover asks this node's store to seal, and waits (503) while the store
+does not answer. So:
+
+- **Restarting or upgrading** a drained node, with its data directory, is
+  safe: it comes back as the same store.
+- **Before removing a node for good**, read its log. Once drained, it
+  counts the app's ownership records that name it as their witness, or as
+  the witness of an earlier tenure, and says so: a warning with the
+  count and the first few actors, or `no ownership record names this node
+  as its witness`. It counts again every minute and logs when the count
+  changes. A record stops naming the node at its actor's next clean
+  release (a hibernation, a move, its owner's drain or clean stop), and
+  no new tenure names a draining node. Remove the node when the count is
+  zero, or keep its data directory until then; `wasmkeep cluster forget`
+  refuses a node that a record still names.
+- If the node is already gone, with its data directory, `wasmkeep actor
+  accept-loss --node <id>` ends the wait of the actors that named it
+  ([above](#an-actor-that-waits-for-its-witness)).
+
+The count is one listing of the app's `owners/` folder and one read per
+record, as the removal of node leases reads them. A node whose witness
+store was never asked to hold anything of the app (no `peer-held` class)
+does not count, and logs neither line.
+
+**What a store keeps.** A tenure's directory under
+`<data_dir>/witness/tenures/` is removed once it holds nothing and a
+later tenure of the same actor is on the store; an actor's newest tenure
+there is kept, a few small files. A store written by 0.12.0, which kept
+every tenure, is cleaned at the node's first start on a later version.
 
 `wasmkeep cluster forget` and the removal of released node leases keep
 the lease of a node that a record names as its witness, as they keep the

@@ -7,6 +7,53 @@ command line; its notes say what changed and how to move.
 The text under a version's heading is its GitHub release text
 (`.github/workflows/release.yml` copies it).
 
+## 0.13.0 (unreleased)
+
+### Fixed
+
+- **A witness store no longer keeps every tenure for good**
+  (`writes = "peer-held"`). A node's witness store kept a directory and
+  up to three files for each acquisition of each actor it witnessed, and
+  read and synced them all at every start. A tenure that holds nothing is
+  now removed, with its directory, once a later tenure of the same actor
+  is on the store; an actor's newest tenure there is kept. A store
+  written by 0.12 is cleaned at the node's first start. A tenure that is
+  over takes no late append.
+- **A witness is told the landings it was owed.** A segment the witness
+  held but answered for too late (the level then ends for that tenure),
+  or a landing whose message was lost, stayed on the witness for good and
+  counted against its 256 MiB, after which `peer-held` classes fell back
+  to the bucket's latency with no error. The owner now tells such a
+  landing once the level has ended, and the tenure's last landing once
+  more when its hold ends.
+- **A draining witness ends the level instead of answering "no room".**
+  Tenures that named a draining node asked it again at every write. It
+  now refuses the append, and their writes wait for the bucket until the
+  tenure ends, leaving nothing more on the node. A process that only
+  stops is unchanged.
+- **A drained node says whether records still name it as their
+  witness.** `drained` meant no actor, socket or alarm was left, but
+  tenures held on other nodes could still name the node as their witness,
+  and removing it left those actors waiting (503) after an unclean stop of
+  their owner, until `wasmkeep actor accept-loss`. Once it has nothing
+  else left, a draining node now counts the ownership records that name
+  it, logs the count (again every minute, when it changes), and logs when
+  none does. Restarting a drained node with its data directory was and is
+  safe; remove one only when that count is zero. See
+  [cluster operations](docs/cluster-operations.md#an-actor-that-waits-for-its-witness).
+- **A node started with `--no-alarms` refuses alarm hand-offs.** A
+  draining node could hand an alarm to a peer that fires none: the alarm
+  then waited for another node's sweep, and the draining node reported
+  `drained`. The peer now answers 409, and the draining node keeps the
+  alarm until a node that fires alarms takes it.
+
+### Changed
+
+- The witness store syncs only the directory a call changed (and the
+  parent of each directory it created) instead of every directory up to
+  the data directory, about eight per segment, and finds the replay of an
+  append by its key. The drain's passes, the gauges and a runtime's start no longer wait
+  behind a witness call's syncs.
 ## 0.12.1 (unreleased)
 
 ### Fixed
