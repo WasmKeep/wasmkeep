@@ -25,7 +25,12 @@ pub(crate) fn exact_copy(
     wanted: impl FnOnce(&Sidecar) -> bool,
 ) -> Option<DbChecksum> {
     let at = sidecar::read(files)?;
-    let wal_empty = std::fs::metadata(files.with(WAL)).map_or(true, |m| m.len() == 0);
+    // Only an absent WAL counts as empty: any other error reading it
+    // (EIO, a permission) leaves it unknown, and the file unused.
+    let wal_empty = match std::fs::metadata(files.with(WAL)) {
+        Ok(m) => m.len() == 0,
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+    };
     if !wal_empty || !wanted(&at) {
         return None;
     }

@@ -533,11 +533,10 @@ async fn slow_reads_that_add_up_past_the_deadline_end_a_restore() {
 /// A restore that fails once its database is complete, while putting it
 /// in place, is the one failure that changes the node's files: the file
 /// that was there has been set aside (`<db>.replaced`) and its sidecar
-/// removed. Here the sidecar of the new file cannot be written. Nothing
-/// then says the file in place is the bucket's, so the next restore
-/// trusts nothing local, reads the history again and serves every write;
-/// the file set aside by the first is replaced by the copy the first
-/// left in place (one generation is kept).
+/// removed. Here the sidecar of the new file cannot be written, which
+/// happens before the new file is renamed in: no file is left in place,
+/// so the next restore reads the history again and serves every write,
+/// and the file set aside by the first stays as it was.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_restore_that_fails_putting_its_file_in_place_is_redone_from_the_bucket() {
     let path = "/actor/t/aside/durable";
@@ -569,7 +568,11 @@ async fn a_restore_that_fails_putting_its_file_in_place_is_redone_from_the_bucke
     std::fs::remove_dir(file(".replica.tmp")).unwrap();
     restores_cleanly(&b, path, 5).await;
     assert!(file(".replica").exists());
-    assert_ne!(std::fs::read(file(".replaced")).unwrap(), b"what was there");
+    assert_eq!(
+        std::fs::read(file(".replaced")).unwrap(),
+        b"what was there",
+        "the copy set aside is kept"
+    );
 }
 
 /// `actors` actors that a wrote about 0.86 MiB of incompressible data

@@ -502,15 +502,15 @@ Each actor's database follows it from node to node (ADR 0007):
   died still fires ([ADR 0009](adr/0009-alarms-in-a-cluster.md)).
 - When a node rebuilds a database from the bucket, the local file it
   replaces is kept as `<name>.db.replaced` rather than deleted, unless
-  it is exactly a copy the node made of the bucket's history at a point
-  that history has since passed (an earlier holder's file of an actor
-  that moved on, or was deleted elsewhere): such a file holds nothing
-  the bucket does not hold or erased on purpose, and is removed. A file
+  it is exactly a copy the node made of a point of the history it just
+  replayed (an earlier holder's file of an actor that moved on): such a
+  file holds nothing the bucket does not hold, and is removed. A file
   with no record of its bucket position, one changed since, or one at a
-  position the bucket does not hold is kept. Only one generation is
-  kept: a second replacement of the same actor's file overwrites the
-  first `.replaced` copy. Deleting the actor removes it with the rest
-  of the actor's local files, and the node logs a warning naming it.
+  position the replayed history does not hold is kept. Only one
+  generation is kept: a second replacement of the same actor's file
+  overwrites the first `.replaced` copy. Deleting the actor removes it
+  with the rest of the actor's local files, and the node logs a warning
+  naming it.
 
 **Joining a cluster with existing data:** the first node to touch an actor
 decides its history when the bucket is empty. Start the node that holds the

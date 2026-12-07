@@ -721,21 +721,20 @@ impl Replica {
     /// local file and its sidecar as they were, and removes what it was
     /// building. A complete one is put in place in three local steps: the
     /// file that was there is cleared away with its sidecar (removed if it
-    /// is an exact copy of a position the bucket's history has passed,
-    /// such as an earlier holder's file of an actor deleted since, and set
-    /// aside as `<db>.replaced` otherwise: [`superseded`],
-    /// [`wasmkeep_storage::ActorFiles::make_way`]), the new file is renamed
-    /// in, its sidecar is written. A restore that fails in one of these (a
-    /// local disk error) has changed the local files: the old file is gone
-    /// or at `<db>.replaced`, and either no file is in place or the new one
-    /// is, without a sidecar. Neither is used as it is: a local file spares
-    /// the reads only when a sidecar names the chain's head and the
-    /// file's checksum is the one the sidecar records
-    /// ([`Self::local_is_at`]). So the next restore reads the bucket
-    /// again, as after any failure: it starts from a fresh listing and
-    /// trusts nothing of this one. If the new file was in place, that
-    /// next restore sets it aside in turn, over the file set aside
-    /// before (one generation is kept). A failed restore is counted in
+    /// is an exact copy of a position of the history just replayed, such
+    /// as an earlier holder's file of an actor that moved on, and set
+    /// aside as `<db>.replaced` otherwise: [`on_history`],
+    /// [`wasmkeep_storage::ActorFiles::make_way`]), the new file's sidecar
+    /// is written, the new file is renamed in and the directory fsynced. A
+    /// restore that fails in one of these (a local disk error) has
+    /// changed the local files: the old file is gone or at
+    /// `<db>.replaced`, and either no file is in place (a sidecar alone
+    /// vouches for nothing) or the new one is, complete and vouched for by
+    /// its sidecar, as after a restore that succeeded. The next restore
+    /// starts again from a fresh listing and trusts a local file only as
+    /// any restore does ([`Self::local_is_at`], [`on_history`]); with no
+    /// file in place, the copy set aside before stays. A failed restore is
+    /// counted in
     /// `wasmkeep_restore_failures_total`.
     pub(crate) async fn restore(
         cluster: &Cluster,
@@ -1229,10 +1228,16 @@ impl Replica {
                 .finish()
                 .map_err(|e| ReplicaError::Restore(e.to_string()))?;
             let made_way = wasmkeep_storage::ActorFiles::new(&path)
-                .make_way(|at| superseded(&chain, at))
+                .make_way(|at| on_history(&chain, at))
                 .map_err(|e| ReplicaError::Local(e.to_string()))?;
-            std::fs::rename(&tmp, &path).map_err(|e| ReplicaError::Local(e.to_string()))?;
+            // The sidecar first: a crash before the rename leaves no file
+            // for it to vouch for, and one after leaves the new file
+            // vouched for (an exact copy of the history), which the next
+            // restore removes rather than sets aside over the copy kept.
             write_sidecar(&path, head, sum)?;
+            std::fs::rename(&tmp, &path).map_err(|e| ReplicaError::Local(e.to_string()))?;
+            wasmkeep_storage::files::sync_parent(&path)
+                .map_err(|e| ReplicaError::Local(e.to_string()))?;
             Ok::<_, ReplicaError>((sum, made_way))
         })
         .await
@@ -1253,23 +1258,14 @@ impl Replica {
 }
 
 /// Whether the bucket's history, replayed as `chain` (each object's
-/// position and the database checksum after it), has passed the position a
-/// local file's sidecar records: that position is on the chain with the
-/// same checksum, or older than the chain's first object in both its
-/// generation and its transaction id (the history below that object was
-/// collected, or erased by a delete). Transaction ids only grow along a
-/// history, across generations too, so a position of a lower generation
-/// but a higher transaction id than the chain's start is on another
-/// history, not below it. Such a file holds nothing the bucket does not
-/// hold or erased on purpose, so a restore removes it rather than setting
-/// it aside. Any other position (another history: a bucket restored from
-/// a backup, a file changed outside replication) has not been passed.
-pub(super) fn superseded(chain: &[(SegmentId, Option<u64>)], at: &Sidecar) -> bool {
-    let Some((first, _)) = chain.first() else {
-        return false;
-    };
-    (at.generation <= first.generation && at.txid < first.txid)
-        || chain.iter().any(|(id, sum)| {
-            (id.generation, id.txid) == (at.generation, at.txid) && *sum == Some(at.checksum)
-        })
+/// position and the database checksum after it), holds the position a
+/// local file's sidecar records, with the same checksum: the file then
+/// holds nothing the bucket does not hold, so a restore removes it rather
+/// than setting it aside. A position below the chain proves nothing (a
+/// bucket restored from an earlier point has another history below its
+/// start), so such a file is set aside, as is any other.
+pub(super) fn on_history(chain: &[(SegmentId, Option<u64>)], at: &Sidecar) -> bool {
+    chain.iter().any(|(id, sum)| {
+        (id.generation, id.txid) == (at.generation, at.txid) && *sum == Some(at.checksum)
+    })
 }

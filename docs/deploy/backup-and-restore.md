@@ -716,14 +716,9 @@ also delete it. Start the nodes again when the check has passed.
 3. **Move each node's data directory aside** (`--data-dir`), or decide to
    keep it knowingly. A node replaces a local database that is not at the
    bucket's head, keeping the old file as `<name>.db.replaced` (one
-   generation only: a second replacement overwrites it), but not
-   always: a file that is an exact copy of a position the restored
-   history has passed (on it, or older than its oldest snapshot in both
-   generation and transaction id) is removed. Once actors get new
-   writes, new generations and snapshots after the restore, a node's
-   copy of the lost newer history can fall below that oldest snapshot
-   and be removed too, so moving the directories aside is the only way
-   to keep it. But for
+   generation only: a second replacement overwrites it); a file that
+   is an exact copy of a point of the restored history is removed
+   instead, since the bucket holds all of it. But for
    an actor the bucket knows nothing about, the local database becomes
    its first snapshot: with the old directories in place, actors created
    after the backup come back from disk, on whichever node has their

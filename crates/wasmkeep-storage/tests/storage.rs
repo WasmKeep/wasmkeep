@@ -713,6 +713,96 @@ fn new_directories_are_fsynced_into_their_parents() {
     assert_eq!(ours().len(), expected.len(), "nothing new to sync");
 }
 
+/// A WAL that cannot be read is not taken for an absent one: the file is
+/// not an exact copy, so it is neither reused nor removed.
+#[cfg(unix)]
+#[test]
+fn an_unreadable_wal_is_not_an_absent_one() {
+    use wasmkeep_storage::files::MadeWay;
+    let dir = tempfile::tempdir().unwrap();
+    let files = vouched_database(&dir, None);
+    // A WAL whose metadata cannot be read (a symlink loop: ELOOP).
+    let wal = files.with("-wal");
+    std::os::unix::fs::symlink(&wal, &wal).unwrap();
+    assert!(matches!(
+        std::fs::metadata(&wal).map_err(|e| e.kind()),
+        Err(k) if k != std::io::ErrorKind::NotFound
+    ));
+    assert_eq!(
+        wasmkeep_storage::local_is_at(files.db(), 2, 7),
+        None,
+        "not reused"
+    );
+    assert_eq!(files.make_way(|_| true).unwrap(), MadeWay::SetAside);
+    assert!(files.with(".replaced").exists());
+}
+
+/// With no database to set aside (a crash after the copy was made, before
+/// the new file was put in place), the copy set aside before stays whole,
+/// its WAL included; a WAL left without its database joins the copy.
+#[test]
+fn setting_aside_nothing_keeps_the_copy_and_its_wal() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = ActorFiles::new(dir.path().join("a.db"));
+    std::fs::write(files.with(".replaced"), "copy").unwrap();
+    std::fs::write(files.with(".replaced-wal"), "acknowledged writes").unwrap();
+    files.set_aside().unwrap();
+    assert_eq!(
+        std::fs::read_to_string(files.with(".replaced-wal")).unwrap(),
+        "acknowledged writes"
+    );
+    assert_eq!(
+        std::fs::read_to_string(files.with(".replaced")).unwrap(),
+        "copy"
+    );
+    assert_eq!(
+        files.make_way(|_| true).unwrap(),
+        wasmkeep_storage::files::MadeWay::Nothing
+    );
+    assert!(files.with(".replaced-wal").exists());
+
+    // Cut between the two renames: the copy is made, its WAL not yet.
+    std::fs::remove_file(files.with(".replaced-wal")).unwrap();
+    std::fs::write(files.with("-wal"), "its wal").unwrap();
+    files.set_aside().unwrap();
+    assert_eq!(
+        std::fs::read_to_string(files.with(".replaced-wal")).unwrap(),
+        "its wal"
+    );
+    assert!(!files.with("-wal").exists());
+
+    // A WAL with no database beside another copy's WAL: both kept.
+    std::fs::write(files.with("-wal"), "stray").unwrap();
+    assert!(files.set_aside().is_err());
+    assert!(files.with("-wal").exists() && files.with(".replaced-wal").exists());
+}
+
+/// A directory whose parent's fsync failed is synced by the next call,
+/// although it exists by then: existing is not the same as durable.
+#[cfg(feature = "fault-injection")]
+#[test]
+fn a_directory_whose_sync_failed_is_synced_by_the_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let class = root.join("state").join("c");
+    let ours = || -> Vec<std::path::PathBuf> {
+        wasmkeep_storage::faults::dir_syncs()
+            .into_iter()
+            .filter(|p| p.starts_with(&root))
+            .collect()
+    };
+    wasmkeep_storage::faults::fail_next("dir_sync");
+    assert!(wasmkeep_storage::files::create_dir_all_synced(&class).is_err());
+    assert!(class.is_dir(), "created, not yet durable");
+    assert_eq!(ours(), Vec::<std::path::PathBuf>::new());
+    wasmkeep_storage::files::create_dir_all_synced(&class).unwrap();
+    let mut synced = ours();
+    synced.sort();
+    assert_eq!(synced, vec![root.clone(), root.join("state")]);
+    wasmkeep_storage::files::create_dir_all_synced(&class).unwrap();
+    assert_eq!(ours().len(), 2, "durable now: nothing to sync again");
+}
+
 /// A data directory the node creates is fsynced into its parent, as are
 /// the missing parents created for it.
 #[cfg(feature = "fault-injection")]

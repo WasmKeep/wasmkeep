@@ -13,20 +13,22 @@ In development; nothing is released from this section yet.
 
 ### Fixed
 
-- **A deleted actor's data no longer stays on a node that held it
-  earlier.** A node that held an actor before it moved kept its local
-  file; once the actor was deleted elsewhere, the node's next restore of
-  it kept that file, deleted data and all, as `<name>.db.replaced`. A
-  restore now removes a local file that is exactly a copy of a point the
-  bucket's history has passed (on it, or older than its oldest object),
-  and still sets aside any other (a file
-  from before a cluster, one changed outside replication, one at a
-  position the bucket does not hold).
+- **A restore no longer keeps a stale copy it can prove is in the
+  bucket.** A node that held an actor earlier kept its local file, and
+  its next restore of that actor set the file aside as
+  `<name>.db.replaced`. A restore now removes a local file that is
+  exactly a copy of a point of the history it replays (same position,
+  same checksum, nothing in its WAL), and still sets aside any other.
+- **A restore cut short no longer loses the copy it set aside.** With no
+  database left to set aside (a crash after the copy was made), the
+  copy's WAL was removed; it is now kept. Each step of setting a file
+  aside and putting the new one in place is fsynced, and the new file's
+  sidecar is written before the file is renamed in.
 - **New directories survive a power loss.** The class and state
   directories created for an actor's first database, and those a
-  restore creates, are now fsynced into their parents, so a durable
-  write's file cannot be lost with its directory. So is a data
-  directory the node creates.
+  restore creates, are now fsynced into their parents before any caller
+  uses them, so a durable write's file cannot be lost with its
+  directory. So is a data directory the node creates.
 
 ### Changed
 

@@ -5248,11 +5248,11 @@ async fn a_conflicting_local_file_is_set_aside_and_downloaded() {
 }
 
 /// A node that held an actor earlier keeps its file when the actor moves
-/// on. Once the actor is deleted elsewhere, a later restore on that node
-/// removes the file (an exact copy of a position the bucket's history has
-/// passed) instead of keeping the deleted data as `<db>.replaced`.
+/// on. When the actor comes back to it, the restore removes that file (an
+/// exact copy of a position of the history it replays) instead of keeping
+/// a stale copy as `<db>.replaced`.
 #[tokio::test]
-async fn an_earlier_holders_file_of_a_deleted_actor_is_removed_not_set_aside() {
+async fn an_earlier_holders_file_on_the_history_is_removed_not_set_aside() {
     use crate::replica::{Replica, SnapshotKind};
     use wasmkeep_cluster::app_format;
     use wasmkeep_storage::files::{REPLACED, SIDECAR};
@@ -5311,17 +5311,15 @@ async fn an_earlier_holders_file_of_a_deleted_actor_is_removed_not_set_aside() {
     let files = ActorFiles::new(earlier.db_path("c", "x"));
     assert!(files.with(SIDECAR).exists());
 
-    // Another node (another data directory) takes it and deletes it.
+    // Another node (another data directory) takes it and writes on.
     let other_dir = tempfile::tempdir().unwrap();
     let other = storage_in(other_dir.path());
     let (hold, mut replica) = restore(&other).await;
-    other.delete("c", "x").unwrap();
     let mut db = other.open("c", "x").unwrap();
     db.start_capture().unwrap();
-    let empty = db.snapshot().unwrap();
-    replica.ship_reset(empty.clone()).await.unwrap();
+    db.exec("INSERT INTO t VALUES ('later')", &[]).unwrap();
     replica
-        .ship_snapshot(&empty, SnapshotKind::AfterDelete)
+        .ship(&db.take_changes().unwrap().unwrap())
         .await
         .unwrap();
     drop((db, replica));
@@ -5332,15 +5330,13 @@ async fn an_earlier_holders_file_of_a_deleted_actor_is_removed_not_set_aside() {
     drop(replica);
     assert!(
         !files.with(REPLACED).exists(),
-        "the deleted data was kept as a copy set aside"
+        "a stale copy of the history was kept aside"
     );
     let mut db = earlier.open("c", "x").unwrap();
-    let rows = db
-        .query("SELECT count(*) FROM sqlite_master WHERE name = 't'", &[])
-        .unwrap();
+    let rows = db.query("SELECT count(*) FROM t", &[]).unwrap();
     assert_eq!(
         rows.values,
-        vec![vec![wasmkeep_storage::SqlValue::Integer(0)]]
+        vec![vec![wasmkeep_storage::SqlValue::Integer(2)]]
     );
     drop(db);
     assert_eq!(hold.release().await, LeaseReturn::Released);

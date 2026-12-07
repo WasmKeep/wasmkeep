@@ -1973,10 +1973,7 @@ pub fn prepare_data_root(dir: &Path) -> std::io::Result<DataRoot> {
     match builder.create(dir) {
         Ok(()) => {
             // Fsynced into its parent, as every directory the node creates.
-            let parent = parent.unwrap_or(Path::new("."));
-            std::fs::File::open(parent).and_then(|d| d.sync_all())?;
-            #[cfg(feature = "fault-injection")]
-            crate::faults::note_dir_sync(parent);
+            crate::files::sync_dir(parent.unwrap_or(Path::new(".")))?;
             return Ok(DataRoot::Created);
         }
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}

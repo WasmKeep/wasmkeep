@@ -108,10 +108,7 @@ protects it.
     lists after acquiring, so it sees it.
   - *Local files* on another node (an earlier holder's) are used only if
     they are exactly the bucket's head (`Replica::restore`); after a
-    reset they are not. Being an exact copy of a position before the
-    reset, they are removed when the restore puts the new file in place,
-    not set aside as `<name>.db.replaced`: the deleted data does not stay
-    on that node.
+    reset they are not, and are set aside as `<name>.db.replaced`.
   - *Collection* erases only after the snapshot at the reset is
     acknowledged, with the holder's generation check of ADR 0012, and
     never deletes the reset or that snapshot.
