@@ -754,6 +754,156 @@ Why a statement failed.
 | `kind: sql-error-kind` |  |
 | `message: string` | Human-readable detail, usually SQLite's own message. |
 
+## `wasmkeep:connect@0.1.0`
+
+The `wasmkeep:connect` package: connectors, the external databases and
+brokers an app reaches through a pool the node keeps
+(docs/adr/0032-external-databases-and-brokers.md).
+
+The guest names a binding the app declares in `[connections]`; the node
+holds the URL, its credentials included, and never hands it to the
+guest. A package of its own, apart from `wasmkeep:actor`, so its value
+types can change while connectors are young without touching the actor
+package. Each later connector adds an interface, never a function to a
+shipped one.
+
+A component that imports nothing from this package links on a node of
+any release; one that imports it is deployed only once every node of the
+app carries connectors (the capability word `connect`).
+
+## Interface `connect/types`
+
+Errors every connector returns.
+
+### `connect-error` (variant)
+
+| Case | |
+| --- | --- |
+| `not-allowed(string)` | The binding does not exist, the caller's class is not listed, it has no URL, or the call is refused as asked (a statement that controls the transaction). |
+| `unavailable(string)` | No byte of this call can have reached the server: no connection in time, the connect refused (unreachable, TLS, authentication), the node too busy, or the node no longer holds this actor. Safe to retry. |
+| `timeout` | The deadline passed after the call was sent. Whatever the statement does may have happened, and may still happen. |
+| `unknown-outcome(string)` | The connection broke when a byte of the call may already have left. Whatever the statement does may have happened. |
+| `too-large` | The request or the answer passed a limit. A request over a limit is not sent. An answer over a limit: in `batch`, nothing is kept; in `query`, the statement ran and what it changed may have been kept, only its rows are lost. |
+
+## Interface `connect/postgres`
+
+PostgreSQL: one statement, or several in one transaction, on a pooled
+connection.
+
+### `value` (variant)
+
+A value, as a parameter or in a row. Types without a case travel
+as their text form (`text`), and Postgres casts a text parameter
+where the statement says so (`$1::inet`).
+
+| Case | |
+| --- | --- |
+| `null` |  |
+| `boolean(bool)` |  |
+| `int16(s16)` |  |
+| `int32(s32)` |  |
+| `int64(s64)` |  |
+| `float32(f32)` |  |
+| `float64(f64)` |  |
+| `text(string)` |  |
+| `bytea(list<u8>)` |  |
+| `numeric(string)` | Exact decimal text: `-12.50`, `NaN`. |
+| `uuid(string)` | `xxxxxxxx-xxxx-...`, lowercase. |
+| `json(string)` | `json` and `jsonb`, as text. |
+| `date(string)` | ISO 8601: `2026-11-14`, `13:05:00.25`. |
+| `time(string)` |  |
+| `timestamp(string)` | Without time zone, ISO 8601, microseconds. |
+| `timestamptz(s64)` | Microseconds since the Unix epoch, UTC. |
+| `other(tuple<u32, string>)` | A column of a type with no case above: its type OID and text. |
+
+### `column` (record)
+
+| Field | |
+| --- | --- |
+| `name: string` |  |
+| `type-oid: u32` | The type OID, as Postgres sends it. |
+
+### `rows` (record)
+
+| Field | |
+| --- | --- |
+| `columns: list<column>` |  |
+| `values: list<list<value>>` |  |
+
+### `statement` (record)
+
+| Field | |
+| --- | --- |
+| `sql: string` |  |
+| `params: list<value>` |  |
+| `rows: bool` | Answer rows (a `SELECT`, or `RETURNING`), else the count. |
+
+### `outcome` (variant)
+
+| Case | |
+| --- | --- |
+| `rows(rows)` |  |
+| `changed(u64)` |  |
+
+### `sql-error` (record)
+
+| Field | |
+| --- | --- |
+| `sqlstate: string` | The SQLSTATE code: `23505` for a unique violation. |
+| `message: string` |  |
+| `detail: option<string>` |  |
+| `statement: option<u32>` | The failed statement's index, in a batch. |
+
+### `error` (variant)
+
+| Case | |
+| --- | --- |
+| `sql(sql-error)` |  |
+| `connect(connect-error)` |  |
+
+### `options` (record)
+
+| Field | |
+| --- | --- |
+| `timeout-ms: option<u32>` | Milliseconds; default 5,000, never past the event's deadline. |
+
+### `query`
+
+```wit
+query: func(binding: string, sql: string, params: list<value>, options: options) -> result<rows, error>;
+```
+
+One statement that returns rows, on a pooled connection.
+
+| Rust | TypeScript | Python | C | Zig |
+| --- | --- | --- | --- | --- |
+| not yet | not yet | not yet | not yet | not yet |
+
+### `exec`
+
+```wit
+exec: func(binding: string, sql: string, params: list<value>, options: options) -> result<u64, error>;
+```
+
+One statement that returns no rows; returns the rows changed.
+
+| Rust | TypeScript | Python | C | Zig |
+| --- | --- | --- | --- | --- |
+| not yet | not yet | not yet | not yet | not yet |
+
+### `batch`
+
+```wit
+batch: func(binding: string, statements: list<statement>, options: options) -> result<list<outcome>, error>;
+```
+
+Several statements in one transaction, in order, with no code
+between them: all kept, or none. One outcome per statement.
+
+| Rust | TypeScript | Python | C | Zig |
+| --- | --- | --- | --- | --- |
+| not yet | not yet | not yet | not yet | not yet |
+
 ## Also available
 
 The `actor` world includes the standard `wasi:http/proxy` world: outbound HTTP (`wasi:http/outgoing-handler`), clocks, randomness and stdio (what an actor writes to stdout and stderr goes to the node's log, line by line, within `--guest-log-rate`), and the `wasi:io` streams `blobs` reads and writes files through. The `wasi:cli` interfaces most standard libraries import are present but empty: no arguments, environment or terminal. `wasi:filesystem` and `wasi:sockets`, which many toolchains import whether or not the code uses them, are linked but reach nothing: no directory is opened to the guest, and every socket and name lookup is refused. A component importing an interface the host does not provide is refused at deploy time.

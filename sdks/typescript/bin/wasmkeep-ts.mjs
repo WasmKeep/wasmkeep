@@ -7,8 +7,10 @@
 // implementing the `wasmkeep:actor/actor` world; with `--world front`, a
 // front whose default export is `defineFront({...})` (from
 // `@wasmkeep/sdk/front`), implementing `wasmkeep:actor/front`. Without
-// `@wasmkeep/sdk/blobs` (files), the world without files instead
-// (`actor-without-files`, `front-without-files`). By default with
+// `@wasmkeep/sdk/blobs` (files) or a connector (`wasmkeep:connect`), the
+// narrowest world that has what the code uses instead
+// (`actor-without-files`, `actor-without-connect`,
+// `actor-connect-without-files`, and the same for `front`). By default with
 // componentize-qjs (the QuickJS engine: small, and light per actor), or
 // with ComponentizeJS (StarlingMonkey, with Web APIs such as fetch, URL
 // and crypto) under `--engine starlingmonkey`. Either way the engine is
@@ -101,10 +103,16 @@ const bundle = await build({
 const source = bundle.outputFiles[0].text;
 // The engines import every interface of the world they build for, called
 // or not: a component that does not use files (`@wasmkeep/sdk/blobs`) is
-// built for the world without them, so it imports no `wasmkeep:actor/blobs`
-// and links on a node of any release (ADR 0030, decision 9).
+// built for a world without them, so it imports no `wasmkeep:actor/blobs`
+// and links on a node of any release (ADR 0030, decision 9). Connectors
+// (`wasmkeep:connect`, ADR 0032) the same way: a component that calls none
+// imports nothing from the package, and its deploy is not held back until
+// every node carries connectors.
 const usesFiles = /["']wasmkeep:actor\/blobs@/.test(source);
-const witWorld = usesFiles ? world : `${world}-without-files`;
+const usesConnect = /["']wasmkeep:connect\/[a-z-]+@/.test(source);
+const witWorld = usesFiles
+  ? usesConnect ? world : `${world}-without-connect`
+  : usesConnect ? `${world}-connect-without-files` : `${world}-without-files`;
 
 // Componentize with jco. QuickJS is built without component-model async
 // (`--backend-qjs-disable-async`): the host runs synchronous exports.

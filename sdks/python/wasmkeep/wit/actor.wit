@@ -420,11 +420,12 @@ interface blobs {
     link-upload: func(key: string, options: upload-options) -> result<upload-link, blob-error>;
 }
 
-/// WasmKeep's own part of the actor world, without files: everything of
-/// `actor-core` but `blobs`. A component built for it imports no `blobs`,
-/// so it links on a node of any release since `blobs` came
-/// (docs/adr/0030-files-and-static-assets.md); the TypeScript and Python
-/// builds target it unless the code uses files.
+/// WasmKeep's own part of the actor world, without files or connectors:
+/// everything of `actor-core` but `blobs` and `wasmkeep:connect`. A
+/// component built for it imports neither, so it links on a node of any
+/// release since `blobs` came (docs/adr/0030-files-and-static-assets.md);
+/// the TypeScript and Python builds target it unless the code uses files
+/// or a connector.
 world actor-base {
     import storage;
     import alarms;
@@ -469,10 +470,13 @@ world actor-base {
 }
 
 /// WasmKeep's own part of the actor world: what the host bindings and the
-/// guest SDK are generated from.
+/// guest SDK are generated from. Connectors are a package of their own
+/// (`wasmkeep:connect`, docs/adr/0032-external-databases-and-brokers.md);
+/// a component that calls none imports nothing from it.
 world actor-core {
     include actor-base;
     import blobs;
+    import wasmkeep:connect/postgres@0.1.0;
 }
 
 /// What actor and front components import beside WasmKeep's interfaces:
@@ -511,13 +515,31 @@ world actor {
     include guest-wasi;
 }
 
-/// World `actor` without files (`actor-base` instead of `actor-core`).
+/// World `actor` without files or connectors (`actor-base` instead of
+/// `actor-core`). The engines of the TypeScript and Python builds import
+/// every interface of the world they build for, called or not, so they
+/// pick the narrowest of these four worlds that has what the code uses.
 world actor-without-files {
     include actor-base;
     include guest-wasi;
 }
 
-/// A front's own imports without files: `front-core` but `blobs`.
+/// World `actor` without connectors: files, and no `wasmkeep:connect`.
+world actor-without-connect {
+    include actor-base;
+    import blobs;
+    include guest-wasi;
+}
+
+/// World `actor` without files: connectors, and no `blobs`.
+world actor-connect-without-files {
+    include actor-base;
+    import wasmkeep:connect/postgres@0.1.0;
+    include guest-wasi;
+}
+
+/// A front's own imports without files or connectors: `front-core` but
+/// `blobs` and `wasmkeep:connect`.
 world front-base {
     import actors;
     import calls;
@@ -530,10 +552,13 @@ world front-base {
 /// the app's actors with `actors.call` (or several at once with
 /// `calls.call-many`), as an inside caller, and reads its
 /// own values with `env.get`, and keeps files of its own with `blobs`.
+/// It reaches the app's connections listed for `_front` through
+/// `wasmkeep:connect`.
 /// Its `self-address` is `{ tenant, class: "_front", name: "main" }`.
 world front-core {
     include front-base;
     import blobs;
+    import wasmkeep:connect/postgres@0.1.0;
 }
 
 /// The world front components target: `front-core` plus `guest-wasi`. A
@@ -545,8 +570,23 @@ world front {
     include guest-wasi;
 }
 
-/// World `front` without files (`front-base` instead of `front-core`).
+/// World `front` without files or connectors (`front-base` instead of
+/// `front-core`).
 world front-without-files {
     include front-base;
+    include guest-wasi;
+}
+
+/// World `front` without connectors: files, and no `wasmkeep:connect`.
+world front-without-connect {
+    include front-base;
+    import blobs;
+    include guest-wasi;
+}
+
+/// World `front` without files: connectors, and no `blobs`.
+world front-connect-without-files {
+    include front-base;
+    import wasmkeep:connect/postgres@0.1.0;
     include guest-wasi;
 }

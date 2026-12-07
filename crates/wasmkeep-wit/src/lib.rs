@@ -55,12 +55,14 @@ mod front_generated {
             "wasmkeep:actor/calls": crate::generated::wasmkeep::actor::calls,
             "wasmkeep:actor/env": crate::generated::wasmkeep::actor::env,
             "wasmkeep:actor/blobs": crate::generated::wasmkeep::actor::blobs,
+            "wasmkeep:connect": crate::generated::wasmkeep::connect,
             "wasi:io": wasmtime_wasi::p2::bindings::io,
         },
     });
 }
 
-/// The `front-core` world's imports (`actors`, `calls`, `env` and `blobs`),
+/// The `front-core` world's imports (`actors`, `calls`, `env`, `blobs` and
+/// `wasmkeep:connect`),
 /// for linking a front. Its interfaces are those of [`ActorCore`]: one
 /// `Host` impl of each serves both.
 pub use front_generated::FrontCore;

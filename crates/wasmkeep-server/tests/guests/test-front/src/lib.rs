@@ -64,6 +64,8 @@ mod bindings {
             "wasi:io/error@0.2.12": wasip2::io::error,
             "wasi:io/poll@0.2.12": wasip2::io::poll,
             "wasi:io/streams@0.2.12": wasip2::io::streams,
+            "wasmkeep:connect/types@0.1.0": generate,
+            "wasmkeep:connect/postgres@0.1.0": generate,
         },
     });
 }

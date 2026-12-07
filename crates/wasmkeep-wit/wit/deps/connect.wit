@@ -1,0 +1,132 @@
+/// The `wasmkeep:connect` package: connectors, the external databases and
+/// brokers an app reaches through a pool the node keeps
+/// (docs/adr/0032-external-databases-and-brokers.md).
+///
+/// The guest names a binding the app declares in `[connections]`; the node
+/// holds the URL, its credentials included, and never hands it to the
+/// guest. A package of its own, apart from `wasmkeep:actor`, so its value
+/// types can change while connectors are young without touching the actor
+/// package. Each later connector adds an interface, never a function to a
+/// shipped one.
+///
+/// A component that imports nothing from this package links on a node of
+/// any release; one that imports it is deployed only once every node of the
+/// app carries connectors (the capability word `connect`).
+package wasmkeep:connect@0.1.0;
+
+/// Errors every connector returns.
+interface types {
+    variant connect-error {
+        /// The binding does not exist, the caller's class is not listed,
+        /// it has no URL, or the call is refused as asked (a statement
+        /// that controls the transaction).
+        not-allowed(string),
+        /// No byte of this call can have reached the server: no
+        /// connection in time, the connect refused (unreachable, TLS,
+        /// authentication), the node too busy, or the node no longer
+        /// holds this actor. Safe to retry.
+        unavailable(string),
+        /// The deadline passed after the call was sent. Whatever the
+        /// statement does may have happened, and may still happen.
+        timeout,
+        /// The connection broke when a byte of the call may already
+        /// have left. Whatever the statement does may have happened.
+        unknown-outcome(string),
+        /// The request or the answer passed a limit. A request over a
+        /// limit is not sent. An answer over a limit: in `batch`, nothing
+        /// is kept; in `query`, the statement ran and what it changed may
+        /// have been kept, only its rows are lost.
+        too-large,
+    }
+}
+
+/// PostgreSQL: one statement, or several in one transaction, on a pooled
+/// connection.
+interface postgres {
+    use types.{connect-error};
+
+    /// A value, as a parameter or in a row. Types without a case travel
+    /// as their text form (`text`), and Postgres casts a text parameter
+    /// where the statement says so (`$1::inet`).
+    variant value {
+        null,
+        boolean(bool),
+        int16(s16),
+        int32(s32),
+        int64(s64),
+        float32(f32),
+        float64(f64),
+        text(string),
+        bytea(list<u8>),
+        /// Exact decimal text: `-12.50`, `NaN`.
+        numeric(string),
+        /// `xxxxxxxx-xxxx-...`, lowercase.
+        uuid(string),
+        /// `json` and `jsonb`, as text.
+        json(string),
+        /// ISO 8601: `2026-11-14`, `13:05:00.25`.
+        date(string),
+        time(string),
+        /// Without time zone, ISO 8601, microseconds.
+        timestamp(string),
+        /// Microseconds since the Unix epoch, UTC.
+        timestamptz(s64),
+        /// A column of a type with no case above: its type OID and text.
+        other(tuple<u32, string>),
+    }
+
+    record column {
+        name: string,
+        /// The type OID, as Postgres sends it.
+        type-oid: u32,
+    }
+
+    record rows {
+        columns: list<column>,
+        values: list<list<value>>,
+    }
+
+    record statement {
+        sql: string,
+        params: list<value>,
+        /// Answer rows (a `SELECT`, or `RETURNING`), else the count.
+        rows: bool,
+    }
+
+    variant outcome {
+        rows(rows),
+        changed(u64),
+    }
+
+    record sql-error {
+        /// The SQLSTATE code: `23505` for a unique violation.
+        sqlstate: string,
+        message: string,
+        detail: option<string>,
+        /// The failed statement's index, in a batch.
+        statement: option<u32>,
+    }
+
+    variant error {
+        sql(sql-error),
+        connect(connect-error),
+    }
+
+    record options {
+        /// Milliseconds; default 5,000, never past the event's deadline.
+        timeout-ms: option<u32>,
+    }
+
+    /// One statement that returns rows, on a pooled connection.
+    query: func(binding: string, sql: string, params: list<value>, options: options)
+        -> result<rows, error>;
+
+    /// One statement that returns no rows; returns the rows changed.
+    exec: func(binding: string, sql: string, params: list<value>, options: options)
+        -> result<u64, error>;
+
+    /// Several statements in one transaction, in order, with no code
+    /// between them: all kept, or none. One outcome per statement.
+    batch: func(binding: string, statements: list<statement>, options: options)
+        -> result<list<outcome>, error>;
+}
