@@ -238,6 +238,15 @@ Still a **pre-alpha pre-release**.
 
 These are fixed in 0.12.1 unless a line says otherwise.
 
+- **A class whose writes are strict pays one bucket write per event,
+  and an object store has a write ceiling.** Each event's write is
+  uploaded before the next event runs, so its latency is the bucket's
+  write latency: about 75 ms to 0.3 s on a typical object store, and
+  much more once the cluster's writes exceed what the bucket takes
+  (measured at about 400 to 480 writes and deletes per second for one
+  bucket, beyond which every write slowed to 0.5 s or more). For actors
+  that write on every message, such as chat rooms, deploy the class
+  `batched`. Fixed in a later release by fewer bucket writes per event.
 - **Behind a load balancer, WebSocket sends can be refused with
   `backpressure` well below the app's ceiling.** The new queued-byte
   ceiling gives each client address an eighth of the app's, and behind a
@@ -247,28 +256,6 @@ These are fixed in 0.12.1 unless a line says otherwise.
   queued at the defaults. Nothing is lost. Until 0.12.1 makes the share a
   setting, raise `--max-queued-bytes-per-node` eightfold
   ([queued bytes](docs/reference/socket-limits.md#queued-bytes)).
-- **A client can hold connection slots on a node started with a
-  cluster.** A request to the reserved path `/_wasmkeep/hello` on the
-  public port whose body never arrives keeps its connection slot until
-  the client closes it; it is not rate limited, and
-  `--cluster-plaintext refuse` does not prevent it. Repeated up to
-  `--max-connections`, it keeps other clients waiting. No data is exposed
-  or changed; single-node servers without a cluster are not affected.
-  Present since 0.4.2. Until 0.12.1, make nodes' public ports reachable
-  only from the reverse proxy and the other nodes, and have the proxy
-  answer 404 for `/_wasmkeep/hello` (nodes send hellos to each other
-  directly, never through the proxy). A proxy that buffers request
-  bodies, as nginx does by default, also stops it; Caddy and HAProxy do
-  not by default, and the Caddy example in the
-  [front-door guide](docs/deploy/front-door.md) forwards `/_wasmkeep/*`,
-  so add the rule there.
-- **On a single node (no bucket), `exec-durable` of a statement that
-  changes no row does not make earlier commits durable.** An `UPDATE`
-  that matches nothing, or an insert with `ON CONFLICT DO NOTHING`,
-  returns without syncing, so commits made with `exec` before it can be
-  lost to a power loss or an OS crash. Clusters are not affected. Until
-  0.12.1, make the earlier writes durable with
-  `exec("BEGIN")`, the statements, then `exec-durable("COMMIT")`.
 - **`delete-self-durable` called from `on-alarm` on a single node (no
   bucket) brings the actor back.** The alarm's retry stays registered:
   the actor is created again, empty, about a second later, and `on-init`
