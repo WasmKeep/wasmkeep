@@ -23,28 +23,44 @@ pub(super) struct CollectRequest {
     pub(super) collector: crate::replica::Collector,
     pub(super) snapshot: wasmkeep_cluster::replication::SegmentId,
     pub(super) retention: Duration,
-    /// After a delete: retried a few times, since no later pass would come.
-    pub(super) erase: bool,
+    /// After a delete: retried a few times, since no later pass would come,
+    /// and owed to the idle pass if it does not finish ([`Erase`]).
+    pub(super) erase: Option<Erase>,
+}
+
+/// The erase after a delete (ADR 0028, section 3, step 6): what to tell
+/// the idle pass when it does not finish, so that the delete's own release
+/// queues a pass at a zero window instead of one a retention window later
+/// ([`Queue::owe_erase`](super::compaction::Queue::owe_erase)).
+#[derive(Clone)]
+pub(super) struct Erase {
+    pub(super) cluster: Arc<Cluster>,
+    /// The actor's ownership record key.
+    pub(super) key: String,
+}
+
+impl Erase {
+    /// For `address`, on a node with a bucket.
+    pub(super) fn of(cluster: &Arc<Cluster>, address: &ActorAddress) -> Self {
+        Self {
+            cluster: Arc::clone(cluster),
+            key: cluster.owner_key(address),
+        }
+    }
 }
 
 impl CollectRequest {
     pub(super) fn merge(self, other: Self) -> Self {
-        let (retention, erase) = (
-            self.retention.min(other.retention),
-            self.erase || other.erase,
-        );
-        let newer = if (other.snapshot.generation, other.snapshot.txid)
+        let retention = self.retention.min(other.retention);
+        let (mut newer, older) = if (other.snapshot.generation, other.snapshot.txid)
             >= (self.snapshot.generation, self.snapshot.txid)
         {
-            other
+            (other, self)
         } else {
-            self
+            (self, other)
         };
-        Self {
-            retention,
-            erase,
-            ..newer
-        }
+        newer.erase = newer.erase.or(older.erase);
+        Self { retention, ..newer }
     }
 }
 
@@ -78,7 +94,7 @@ pub(super) fn spawn_collection(
     tokio::spawn(async move {
         let mut request = request;
         loop {
-            run_collection(&address, &request).await;
+            collect_or_owe(&address, &request, None).await;
             let mut state = collection.state.lock().unwrap_or_else(|p| p.into_inner());
             match state.next.take() {
                 Some(next) => request = next,
@@ -91,8 +107,46 @@ pub(super) fn spawn_collection(
     });
 }
 
-pub(super) async fn run_collection(address: &ActorAddress, request: &CollectRequest) {
-    let attempts = if request.erase { ERASE_ATTEMPTS } else { 1 };
+/// [`run_collection`], cut at `budget` if one is given (a caller in the
+/// actor's mailbox: the erase must not hold it without a bound). An erase
+/// that did not finish, cut or out of attempts, is owed to the idle pass
+/// of the delete's own release ([`Erase`]).
+pub(super) async fn collect_or_owe(
+    address: &ActorAddress,
+    request: &CollectRequest,
+    budget: Option<Duration>,
+) -> bool {
+    let finished = match budget {
+        None => run_collection(address, request).await,
+        Some(budget) => {
+            if let Ok(finished) =
+                tokio::time::timeout(budget, run_collection(address, request)).await
+            {
+                finished
+            } else {
+                crate::metrics::inc(&crate::metrics::METRICS.history_collect_failures);
+                tracing::warn!(app = %crate::logging::app(address), actor = %crate::logging::actor(address), ?budget, erase = request.erase.is_some(), "collecting history cut at its budget");
+                false
+            }
+        }
+    };
+    if !finished && let Some(erase) = &request.erase {
+        erase
+            .cluster
+            .idle_passes
+            .owe_erase(&erase.key, request.snapshot);
+        tracing::info!(app = %crate::logging::app(address), actor = %crate::logging::actor(address), snapshot = ?request.snapshot, "the erase after a delete did not finish; the idle pass after its release finishes it");
+    }
+    finished
+}
+
+/// One collection pass (retried for an erase): whether it finished.
+pub(super) async fn run_collection(address: &ActorAddress, request: &CollectRequest) -> bool {
+    let attempts = if request.erase.is_some() {
+        ERASE_ATTEMPTS
+    } else {
+        1
+    };
     let mut wait = Duration::from_secs(1);
     for attempt in 1..=attempts {
         match request
@@ -102,14 +156,14 @@ pub(super) async fn run_collection(address: &ActorAddress, request: &CollectRequ
         {
             Ok(n) => {
                 tracing::debug!(app = %crate::logging::app(address), actor = %crate::logging::actor(address), snapshot = ?request.snapshot, deleted = n, "history collected");
-                return;
+                return true;
             }
             Err(e) => {
                 crate::metrics::inc(&crate::metrics::METRICS.history_collect_failures);
                 let last = attempt == attempts || !request.collector.lease_valid();
                 if last {
-                    tracing::warn!(app = %crate::logging::app(address), actor = %crate::logging::actor(address), error = %e, erase = request.erase, "collecting history failed; it is tried again after the next snapshot");
-                    return;
+                    tracing::warn!(app = %crate::logging::app(address), actor = %crate::logging::actor(address), error = %e, erase = request.erase.is_some(), "collecting history failed; it is tried again after the next snapshot");
+                    return false;
                 }
                 tracing::debug!(app = %crate::logging::app(address), actor = %crate::logging::actor(address), error = %e, "collecting history failed; retrying");
                 tokio::time::sleep(wait).await;
@@ -117,6 +171,7 @@ pub(super) async fn run_collection(address: &ActorAddress, request: &CollectRequ
             }
         }
     }
+    false
 }
 
 /// A snapshot of an actor's database as a fresh one is created (its

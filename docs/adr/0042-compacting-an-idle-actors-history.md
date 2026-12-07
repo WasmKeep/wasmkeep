@@ -751,3 +751,19 @@ oracles. This read-only wake uploads nothing: the writer's snapshot at
 At 200 seeds the data oracles remain satisfied, as expected for this
 benign mutation. The mismatched-delete count demonstrates that the
 scenario is reached.
+
+## Amendment: an erase owed by a delete (2026-12-06)
+
+A delete erases its actor's history at a zero window (ADR 0028). When
+that erase does not finish (out of attempts, or cut at the upload budget
+it now has, since it runs in the actor's mailbox), the delete's own
+release queues this actor's pass with two differences from section 3:
+it is due at once (past the clock skew bound) rather than one retention
+window later, and it deletes at a zero window. It is queued only while
+the release's acknowledged head is still the snapshot at the reset, so
+nothing written after the delete loses its window. The stub the delete
+left resident does not make that pass skip: the job checks it, and finds
+it neither held nor running. Everything else (the version check, the
+incarnation, the deadline, continuations) is unchanged. See
+[ADR 0028](0028-actors-that-end.md), section 3, step 6, for the cases
+the pass cannot cover.

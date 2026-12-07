@@ -232,7 +232,7 @@ async fn start_snapshot(
                     collector,
                     snapshot: position,
                     retention,
-                    erase: false,
+                    erase: None,
                 },
             );
         }

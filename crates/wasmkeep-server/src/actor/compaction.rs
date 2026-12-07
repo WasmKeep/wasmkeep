@@ -42,6 +42,15 @@
 //!
 //! Nothing is restored, activated or uploaded.
 //!
+//! **An erase owed by a delete.** A delete's erase that did not finish
+//! ([`Queue::owe_erase`]) makes the delete's own release queue its pass
+//! due at once (past the clock skew bound) and at a zero window
+//! ([`Entry::erase`]), only while that release's head is still the
+//! snapshot at the reset ([ADR 0028](../../../../docs/adr/0028-actors-that-end.md),
+//! section 3, step 6). The stub the delete left resident does not make
+//! that pass skip (the job checks it), and an actor in use puts it back as
+//! a passing obstacle does.
+//!
 //! **A pass stopped at its deadline continues.** What it did not delete
 //! is queued again ([`CONTINUE_AFTER`] later) as a continuation: the
 //! entry the pass's own release leaves, with the version that release
@@ -96,6 +105,7 @@ use crate::replica::{Collector, IdleCollected};
 use wasmkeep_cluster::lease::Version;
 use wasmkeep_cluster::node_lease::Hold;
 use wasmkeep_cluster::recorded_head::Position;
+use wasmkeep_cluster::replication::SegmentId;
 use wasmkeep_cluster::state_root::Family;
 
 /// Entries the queue keeps at most; then a new actor is refused.
@@ -165,6 +175,10 @@ pub(crate) struct Entry {
     /// Passes of this chain in a row, before this one, that stopped at
     /// the deadline having deleted nothing.
     pub(crate) fruitless: u32,
+    /// The release of a delete whose erase did not finish (ADR 0028,
+    /// section 3, step 6): the pass is due at once and deletes at a zero
+    /// window, as the erase would have ([`Queue::owe_erase`]).
+    pub(crate) erase: bool,
 }
 
 impl Entry {
@@ -186,6 +200,7 @@ impl Entry {
             attempts: 0,
             continued: 0,
             fruitless: 0,
+            erase: false,
         };
         assert_eq!(entry.generation, entry.snapshot_generation);
         assert_eq!(entry.continued, 0);
@@ -242,6 +257,9 @@ pub(crate) struct Queue {
     /// Tests: a pass's deletes in batches of `.0`, and its deadline after
     /// `.1` batches.
     limit: std::sync::Mutex<Option<(usize, usize)>>,
+    /// Erases after a delete that did not finish, by record key: the
+    /// position of the snapshot at the reset ([`Self::owe_erase`]).
+    owed: std::sync::Mutex<HashMap<String, SegmentId>>,
 }
 
 #[derive(Debug, Default)]
@@ -280,6 +298,42 @@ impl Queue {
         }
         self.changed.notify_one();
         true
+    }
+
+    /// The erase after a delete of `key` did not finish (its attempts ran
+    /// out, or it was cut at its budget): the release of the hold that
+    /// deleted, if it lands with its acknowledged head still at `snapshot`
+    /// (the snapshot at the reset: nothing written since), queues the
+    /// actor's pass due at once (past the clock skew bound) and at a zero
+    /// window ([`Entry::erase`]), instead of one a retention window later.
+    /// Bounded as the queue is; forgotten by any acquisition here.
+    pub(crate) fn owe_erase(&self, key: &str, snapshot: SegmentId) {
+        let mut owed = self.owed.lock().unwrap_or_else(|p| p.into_inner());
+        if owed.len() >= QUEUE_MAX && !owed.contains_key(key) {
+            drop(owed);
+            crate::metrics::inc(&crate::metrics::METRICS.idle_passes_dropped);
+            return;
+        }
+        owed.insert(key.to_owned(), snapshot);
+    }
+
+    /// Whether the release of `hold` finishes an erase owed for it: the
+    /// owed entry of its key is taken either way.
+    fn take_owed(&self, hold: &Hold) -> bool {
+        let Some(snapshot) = self
+            .owed
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&hold.key)
+        else {
+            return false;
+        };
+        snapshot.generation == hold.generation
+            && matches!(
+                hold.head.acknowledged,
+                Some(Position::Known { generation, txid, .. })
+                    if generation == snapshot.generation && txid == snapshot.txid
+            )
     }
 
     /// Recovery must not overwrite a release or an armed continuation.
@@ -342,6 +396,7 @@ impl Queue {
             q.by_key.clear();
             q.by_due.clear();
         }
+        self.owed.lock().unwrap_or_else(|p| p.into_inner()).clear();
         self.end_all_armed();
     }
 
@@ -353,6 +408,10 @@ impl Queue {
         // finds nothing armed, or has queued an entry `remove` forgets.
         self.end_armed(key, None);
         self.remove(key);
+        self.owed
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(key);
     }
 
     /// How many entries wait (tests).
@@ -594,6 +653,7 @@ impl Cluster {
     /// release landed in the pass or later in the background; one that
     /// cannot (no version, compaction off, the app refused) clears it.
     pub(crate) fn note_idle_release(&self, hold: &Hold, written: Option<Version>) {
+        let erase = self.idle_passes.take_owed(hold);
         let Some(version) = written else {
             self.idle_passes.end_armed(&hold.key, Some(hold.generation));
             return;
@@ -611,9 +671,14 @@ impl Cluster {
             return;
         }
         let now = now_ms();
-        let wait = u64::try_from(self.history_retention.as_millis())
-            .unwrap_or(u64::MAX)
-            .saturating_add(self.lease_config.max_skew_ms());
+        // A delete's erase that did not finish: due once the bucket's clock
+        // is surely past every object it would have deleted.
+        let window = if erase {
+            0
+        } else {
+            u64::try_from(self.history_retention.as_millis()).unwrap_or(u64::MAX)
+        };
+        let wait = window.saturating_add(self.lease_config.max_skew_ms());
         self.idle_passes.push(Entry {
             key: hold.key.clone(),
             generation: hold.generation,
@@ -624,6 +689,7 @@ impl Cluster {
             attempts: 0,
             continued: 0,
             fruitless: 0,
+            erase,
         });
     }
 
@@ -1062,12 +1128,15 @@ async fn compact_under(
     // The writer's generation: the released one for a first pass, the one
     // the chain began with for a continuation.
     let collector = Collector::idle(cluster, address, entry.snapshot_generation, hold.view());
+    // A delete's erase owed to this pass deletes as the erase would have.
+    let retention = if entry.erase {
+        Duration::ZERO
+    } else {
+        cluster.history_retention
+    };
     let mut wait = Duration::from_secs(1);
     for attempt in 1..=PASS_ATTEMPTS {
-        match collector
-            .collect_idle(cluster.history_retention, batch, &stop)
-            .await
-        {
+        match collector.collect_idle(retention, batch, &stop).await {
             Ok(IdleCollected::NoSnapshot) => return (Compacted::Nothing, None),
             Ok(IdleCollected::Collected {
                 deleted, left: 0, ..
@@ -1218,7 +1287,14 @@ fn retry_after(attempts: u32) -> Duration {
 /// Counts a pass's outcome, or puts its entry back for a passing obstacle
 /// while it has tries left.
 fn settle(cluster: &Cluster, mut entry: Entry, outcome: Compacted) {
-    if let Compacted::Retry(why) = &outcome
+    // A delete's erase is not given up for an actor in use here: an event
+    // that acquires it forgets the entry, and the version check drops it.
+    let why = match &outcome {
+        Compacted::Retry(why) => Some(why.as_str()),
+        Compacted::Busy if entry.erase => Some("in use on this node"),
+        _ => None,
+    };
+    if let Some(why) = why
         && entry.attempts < RETRIES
     {
         tracing::debug!(key = %crate::logging::text(&entry.key), %why, "idle pass: tried again later");
@@ -1281,7 +1357,10 @@ async fn pass_one(
     if let Some(why) = cluster.app_refusal() {
         return Compacted::Refused(why.into());
     }
-    if inner.mailboxes.contains(&address)
+    // A delete's erase is owed right after its release, while the stub it
+    // left is often still resident: the job checks that stub itself (held
+    // or running: busy).
+    if (inner.mailboxes.contains(&address) && !entry.erase)
         || cluster.holds_here(&address)
         || cluster.is_parked(&address)
         || inner.sockets.has_open(&address)
@@ -1391,6 +1470,7 @@ mod tests {
             attempts: 0,
             continued: 0,
             fruitless: 0,
+            erase: false,
         }
     }
 
@@ -1491,6 +1571,42 @@ mod tests {
             previous: None,
             head: Default::default(),
         }
+    }
+
+    /// The hold of `key` at `generation`, its acknowledged head at `txid`.
+    fn hold_at(key: &str, generation: u64, txid: u64) -> Hold {
+        let mut hold = hold(key, generation);
+        hold.head.acknowledged = Some(Position::Known {
+            generation,
+            txid,
+            checksum: 1,
+        });
+        hold
+    }
+
+    /// An erase owed after a delete is finished by that hold's release
+    /// only while its head is still the snapshot at the reset: a write
+    /// since keeps the ordinary window for what it wrote. Any acquisition
+    /// forgets it, and it is taken once.
+    #[test]
+    fn an_owed_erase_is_taken_only_by_the_deleting_holds_release_at_its_snapshot() {
+        let q = Queue::default();
+        let at = SegmentId {
+            generation: 4,
+            txid: 9,
+        };
+        q.owe_erase("k", at);
+        assert!(q.take_owed(&hold_at("k", 4, 9)));
+        assert!(!q.take_owed(&hold_at("k", 4, 9)), "taken once");
+        q.owe_erase("k", at);
+        assert!(!q.take_owed(&hold_at("k", 4, 10)), "written since");
+        q.owe_erase("k", at);
+        assert!(!q.take_owed(&hold_at("k", 5, 9)), "another hold");
+        q.owe_erase("k", at);
+        assert!(!q.take_owed(&hold("k", 4)), "unverified head");
+        q.owe_erase("k", at);
+        q.acquired("k");
+        assert!(!q.take_owed(&hold_at("k", 4, 9)), "acquired since");
     }
 
     #[test]

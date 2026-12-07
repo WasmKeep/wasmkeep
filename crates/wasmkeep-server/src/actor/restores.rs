@@ -573,7 +573,7 @@ impl ActorState {
                     collector: replica.collector(),
                     snapshot: head,
                     retention: cluster.history_retention,
-                    erase: false,
+                    erase: None,
                 };
                 run_collection(&address, &collection).await;
             }

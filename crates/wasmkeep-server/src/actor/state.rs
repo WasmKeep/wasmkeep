@@ -502,7 +502,7 @@ impl ActorState {
                     collector,
                     snapshot: position,
                     retention,
-                    erase: false,
+                    erase: None,
                 };
                 let collected =
                     tokio::time::timeout(budget, run_collection(&address, &request)).await;
@@ -1329,7 +1329,7 @@ impl ActorState {
                                     collector: replica.collector(),
                                     snapshot: replica.head(),
                                     retention: cluster.history_retention,
-                                    erase: false,
+                                    erase: None,
                                 },
                             );
                         }
@@ -1475,7 +1475,10 @@ impl ActorState {
                                     collector: replica.collector(),
                                     snapshot: replica.head(),
                                     retention: Duration::ZERO,
-                                    erase: true,
+                                    erase: self
+                                        .cluster
+                                        .as_ref()
+                                        .map(|c| Erase::of(c, &self.address)),
                                 };
                                 if files_removed && !erase_now {
                                     spawn_collection(
@@ -1486,8 +1489,12 @@ impl ActorState {
                                 } else {
                                     // The actor is given up right after
                                     // (below), which would stop a pass in
-                                    // the background: erase now.
-                                    run_collection(&self.address, &request).await;
+                                    // the background: erase now, within
+                                    // one upload budget (it holds the
+                                    // mailbox); what it does not finish
+                                    // is owed to the idle pass.
+                                    let budget = replica.upload_budget();
+                                    collect_or_owe(&self.address, &request, Some(budget)).await;
                                 }
                             }
                             Ok(false) => {}
@@ -1529,7 +1536,7 @@ impl ActorState {
 
     /// After a `delete-self-durable` whose reset is in the bucket (ADR
     /// 0028): the snapshot of the empty database at it, then the erase,
-    /// at once (the actor is given up right after).
+    /// at once and bounded (the actor is given up right after).
     async fn after_durable_delete(&mut self, empty: wasmkeep_storage::wal::Changes) {
         let Some(slot) = self.replica().cloned() else {
             return;
@@ -1544,10 +1551,13 @@ impl ActorState {
                     collector: replica.collector(),
                     snapshot: replica.head(),
                     retention: Duration::ZERO,
-                    erase: true,
+                    erase: self.cluster.as_ref().map(|c| Erase::of(c, &self.address)),
                 };
+                // Within one upload budget: it holds the mailbox. What it
+                // does not finish is owed to the idle pass.
+                let budget = replica.upload_budget();
                 drop(replica);
-                run_collection(&self.address, &request).await;
+                collect_or_owe(&self.address, &request, Some(budget)).await;
             }
             Ok(false) => {}
             // A bug, not the bucket (ADR 0034, section 7): already logged
@@ -1560,6 +1570,21 @@ impl ActorState {
         }
         if let Some(cluster) = &self.cluster {
             cluster.snapshot_waits.forget(&self.address);
+        }
+    }
+
+    /// Removes the actor's local files, its database closed.
+    fn remove_files(
+        &self,
+    ) -> impl std::future::Future<Output = Result<(), String>> + Send + 'static {
+        let storage = self.storage.clone();
+        let a = self.address.clone();
+        async move {
+            match tokio::task::spawn_blocking(move || storage.delete(a.class(), a.name())).await {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(e)) => Err(format!("{e:#}")),
+                Err(e) => Err(e.to_string()),
+            }
         }
     }
 
@@ -1604,17 +1629,12 @@ impl ActorState {
             let _ = live.store.data_mut().drain_db().await;
         }
         self.db = None; // close before removing the files
-        let storage = self.storage.clone();
-        let a = self.address.clone();
-        let removed =
-            tokio::task::spawn_blocking(move || storage.delete(a.class(), a.name())).await;
-        let files_removed = matches!(removed, Ok(Ok(())));
-        if !files_removed {
-            if self.replica().is_some() {
-                crate::traces::warn!(app = %crate::logging::named(&self.app_name), actor = %crate::logging::actor(&self.address), "deleting the actor database failed; the bucket records it empty anyway");
-            } else {
-                crate::traces::warn!(app = %crate::logging::named(&self.app_name), actor = %crate::logging::actor(&self.address), "deleting the actor database failed; its data stays on this node");
-            }
+        let removal_error = self.remove_files().await.err();
+        let files_removed = removal_error.is_none();
+        if let Some(e) = &removal_error
+            && self.replica().is_some()
+        {
+            crate::traces::warn!(app = %crate::logging::named(&self.app_name), actor = %crate::logging::actor(&self.address), error = %e, "deleting the actor database failed; the bucket records it empty anyway");
         }
         let recorded = self
             .replicate_delete(
@@ -1634,6 +1654,17 @@ impl ActorState {
             blobs
                 .remove_local(self.address.class(), self.address.name(), None)
                 .await;
+        }
+        // No bucket records the reset: the files that stay are the actor's
+        // only state, and its next event opens them (some of them may be
+        // gone: the WAL is removed before the database). The delete is not
+        // done (ADR 0028, section 1).
+        if let Some(e) = removal_error.filter(|_| self.replica().is_none()) {
+            crate::traces::error!(app = %crate::logging::named(&self.app_name), actor = %crate::logging::actor(&self.address), error = %e, "deleting the actor database failed; its files stay on this node, and the delete is not done");
+            self.live = None;
+            self.db = None;
+            self.release_hold();
+            return Err(format!("removing the actor's files: {e}"));
         }
         // Only once the delete is in the bucket.
         self.retire_alarm_entry(stale).await;
@@ -2140,11 +2171,12 @@ impl ActorState {
                 // (the local one still holds the old data until removed).
                 Some(Some(empty)) => {
                     self.db = None;
-                    let storage = self.storage.clone();
-                    let a = self.address.clone();
-                    let _ =
-                        tokio::task::spawn_blocking(move || storage.delete(a.class(), a.name()))
-                            .await;
+                    // The bucket holds the reset: files that stay are set
+                    // aside by the next restore (their sidecar no longer
+                    // matches), never served.
+                    if let Err(e) = self.remove_files().await {
+                        crate::traces::warn!(app = %crate::logging::named(&self.app_name), actor = %crate::logging::actor(&self.address), error = %e, "deleting the actor database failed after a durable delete; the bucket records it empty anyway");
+                    }
                     self.after_durable_delete(empty).await;
                     self.retire_alarm_entry(stale).await;
                     self.live = None;
@@ -2157,11 +2189,9 @@ impl ActorState {
                 // now).
                 Some(None) => {
                     self.db = None;
-                    let storage = self.storage.clone();
-                    let a = self.address.clone();
-                    let _ =
-                        tokio::task::spawn_blocking(move || storage.delete(a.class(), a.name()))
-                            .await;
+                    if let Err(e) = self.remove_files().await {
+                        crate::traces::error!(app = %crate::logging::named(&self.app_name), actor = %crate::logging::actor(&self.address), error = %e, "deleting the actor database failed after a durable delete; its files stay on this node");
+                    }
                 }
                 None => match self.delete_recorded(stale, carried, false).await {
                     Ok(()) => crate::metrics::deleted("self"),

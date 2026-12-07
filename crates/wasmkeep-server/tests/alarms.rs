@@ -304,6 +304,40 @@ async fn a_durable_delete_that_could_not_remove_the_files_is_not_ok_on_a_retry()
     assert_eq!(number(addr, "/durable").await, 0);
 }
 
+/// The value of the `how="self"` series of `metric`, 0 if absent.
+fn self_deletes(metric: &str) -> u64 {
+    let page = wasmkeep_server::metrics::render(wasmkeep_server::metrics::Gauges::default());
+    page.lines()
+        .filter(|l| l.starts_with(&format!("{metric}{{")) && l.contains("how=\"self\""))
+        .filter_map(|l| l.rsplit(' ').next()?.parse::<u64>().ok())
+        .sum()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_delete_self_whose_files_stay_on_one_node_is_not_done() {
+    // One node, no bucket: the files are the actor's only state. When they
+    // cannot be removed, the delete is a failure, never counted done.
+    let data = tempfile::tempdir().unwrap();
+    let (addr, _stop) = start(service(data.path(), Duration::from_secs(30))).await;
+    ok(addr, "POST", "/durable").await;
+    let (done, failed) = (
+        self_deletes("wasmkeep_actor_deletes_total"),
+        self_deletes("wasmkeep_actor_delete_failures_total"),
+    );
+    wasmkeep_storage::faults::fail_next("delete");
+    ok(addr, "POST", "/delete").await;
+    // The next event runs after the failed delete has been counted.
+    let _ = number(addr, "/durable").await;
+    assert_eq!(
+        (
+            self_deletes("wasmkeep_actor_deletes_total"),
+            self_deletes("wasmkeep_actor_delete_failures_total")
+        ),
+        (done, failed + 1),
+        "a delete whose files stayed was counted done"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_new_alarm_starts_its_backoff_afresh() {
     // An alarm fails five times (backoff 50, 100, 200, 400 ms ...); then a
