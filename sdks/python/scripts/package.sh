@@ -10,7 +10,8 @@
 # Needs `build`, `twine` and the build backend for ${PYTHON:-python3}:
 #   pip install --require-hashes -r scripts/requirements/packaging.txt
 # The build does not isolate itself, so it uses that hash-locked backend and
-# fetches nothing; installing the wheel afterwards fetches componentize-py.
+# fetches nothing. The fresh environment then gets componentize-py,
+# hash-checked against scripts/requirements/languages.txt.
 set -euo pipefail
 [ $# -eq 1 ] || { echo "usage: $0 OUT" >&2; exit 2; }
 python=${PYTHON:-python3}
@@ -44,10 +45,16 @@ for suffix in (".dist-info/licenses/LICENSE", ".dist-info/licenses/NOTICE"):
 print(f"wheel: {len(names)} files, all under wasmkeep/ or its metadata")
 PY
 
-# Install it alone in a fresh environment; componentize-py comes with it as
-# the wheel's requirement.
+# Install it alone in a fresh environment. Its one requirement,
+# componentize-py, comes from the hash-locked scripts/requirements/languages.txt
+# (its block alone), the wheel itself with --no-deps, then `pip check` fails
+# if the wheel requires anything that lock does not satisfy.
 "$python" -m venv "$out/venv"
-"$out/venv/bin/python" -m pip install --quiet --disable-pip-version-check "$wheel"
+awk '/^[a-z]/ { keep = ($1 ~ /^componentize-py==/) } keep' ../../scripts/requirements/languages.txt > "$out/requirements.txt"
+grep -q '^componentize-py==' "$out/requirements.txt" || { echo "no componentize-py in scripts/requirements/languages.txt" >&2; exit 1; }
+"$out/venv/bin/python" -m pip install --quiet --disable-pip-version-check --require-hashes --only-binary=:all: -r "$out/requirements.txt"
+"$out/venv/bin/python" -m pip install --quiet --disable-pip-version-check --no-deps "$wheel"
+"$out/venv/bin/python" -m pip check
 # Where the package landed, without importing it.
 pkg=$(cd "$out" && "$out/venv/bin/python" -c 'import importlib.util as u; print(u.find_spec("wasmkeep").submodule_search_locations[0])')
 case "$pkg/" in "$out/venv"/*) ;; *) echo "wasmkeep resolved to $pkg, not the environment" >&2; exit 1 ;; esac
