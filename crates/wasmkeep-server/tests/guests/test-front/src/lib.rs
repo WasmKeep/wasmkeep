@@ -322,6 +322,11 @@ impl wasip2::exports::http::incoming_handler::Guest for Front {
             if let Some(ms) = param(query, "delay").and_then(|v| v.parse().ok()) {
                 sleep_ms(ms);
             }
+            // `gate=URL`: accepts only once an outbound GET of URL answers,
+            // so a test knows the front is accepting and says when to end.
+            if let Some(url) = param(query, "gate") {
+                let _ = proxy(&url);
+            }
             respond(out, 200, &headers, "");
             return;
         }

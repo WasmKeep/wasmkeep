@@ -1163,9 +1163,12 @@ async fn start_deployed(channels: ChannelLimits) -> (Node, Runtime) {
     .unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
+    let mut loopback = wasmkeep_server::EgressPolicy::default();
+    loopback.allow.push("127.0.0.1/32".parse().unwrap());
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     let app = App {
-        front: Some(HttpComponent::deployed(&service)),
+        // The front's `gate` reaches the test over loopback.
+        front: Some(HttpComponent::deployed(&service).with_egress(loopback)),
         actors: Some(service.clone()),
     };
     tokio::spawn(wasmkeep_server::serve(listener, app.clone(), async {
@@ -1203,13 +1206,49 @@ async fn says_going(ws: &mut Ws, wait: Duration) -> bool {
     false
 }
 
+/// A gate for the front's `gate=URL`: signals `entered` when the front's
+/// GET arrives, and answers it only once `release` is sent.
+async fn gate() -> (
+    SocketAddr,
+    tokio::sync::oneshot::Receiver<()>,
+    tokio::sync::oneshot::Sender<()>,
+) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (entered, entered_rx) = tokio::sync::oneshot::channel();
+    let (release, release_rx) = tokio::sync::oneshot::channel::<()>();
+    tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut head = Vec::new();
+        let mut buf = [0u8; 1024];
+        while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+            let n = stream.read(&mut buf).await.unwrap();
+            assert!(n > 0, "the front's GET ends early");
+            head.extend_from_slice(&buf[..n]);
+        }
+        let _ = entered.send(());
+        let _ = release_rx.await;
+        let _ = stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .await;
+    });
+    (addr, entered_rx, release)
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_deploy_landing_while_the_front_accepts_tells_the_socket_going() {
     let (node, runtime) = start_deployed(quick()).await;
     let addr = node.addr;
-    // The front takes its time accepting; a deploy lands meanwhile.
-    let handshake = tokio::spawn(async move { connect(addr, "/chan?delay=800", &[]).await });
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    // The front is accepting, held at its gate, when a deploy lands; it
+    // answers only after.
+    let (gate, entered, release) = gate().await;
+    let path = format!("/chan?gate=http%3A%2F%2F{gate}%2F");
+    let handshake = tokio::spawn(async move { connect(addr, &path, &[]).await });
+    tokio::time::timeout(Duration::from_secs(10), entered)
+        .await
+        .expect("the front reaches its gate")
+        .unwrap();
     let component = guests::compile(&runtime, actor_wasm());
     node.service
         .apply_deployed(
@@ -1224,6 +1263,7 @@ async fn a_deploy_landing_while_the_front_accepts_tells_the_socket_going() {
             &wasmkeep_server::apps::limits::Policies::default(),
         )
         .unwrap();
+    release.send(()).unwrap();
     let (mut ws, protocol) = handshake.await.unwrap().unwrap();
     assert_eq!(protocol.as_deref(), Some("wasmkeep.channels.v1"));
     assert_eq!(next(&mut ws).await.control()["t"], "hello");
