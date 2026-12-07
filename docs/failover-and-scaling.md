@@ -32,10 +32,10 @@ On `SIGTERM` or Ctrl-C a node:
 4. lets each actor finish its queued events, for up to 10 s, and gives
    each actor up, waiting up to 3 s for those releases to reach the
    bucket;
-5. writes its own lease `released`, within about 6 s.
+5. writes its own lease `released`, within about 8 s.
 
 Each wait ends as soon as its work is done. Together they bound the
-whole stop at about 29 s. An actor is free as soon as it is
+whole stop at about 31 s. An actor is free as soon as it is
 given up: its next request starts it on another node at once, after that
 node has rebuilt the database from the bucket (unless its local copy is
 already current). Clients whose socket closed with 1012 open it again and

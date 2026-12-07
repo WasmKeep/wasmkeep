@@ -390,8 +390,9 @@ impl Cluster {
     /// then no more: `Ok(false)`, the lease possibly live, freed by a fence.
     /// The stop's limit ([`Self::node_lease_stop_limit`]) covers those two
     /// tries and the release after them. A stop asked before the first try
-    /// sends nothing.
-    async fn first_write(
+    /// sends nothing, and a write acknowledged under a stop publishes no
+    /// validity.
+    pub(super) async fn first_write(
         &self,
         lease: &mut NodeLease<ObjectStoreBucket, SystemClock>,
         expected: Option<&Version>,
@@ -409,7 +410,11 @@ impl Cluster {
             let attempt = Duration::from_millis(self.renewals.attempt_ms);
             match tokio::time::timeout(attempt, lease.start(expected)).await {
                 Ok(Ok(())) => {
-                    self.node_lease_written(lease);
+                    // Under a stop it is released at once: nothing may act
+                    // on it meanwhile (section 4 of ADR 0020).
+                    if !*stop.borrow() {
+                        self.node_lease_written(lease);
+                    }
                     return Ok(true);
                 }
                 Ok(Err(NodeLeaseError::Lost(cause))) => {

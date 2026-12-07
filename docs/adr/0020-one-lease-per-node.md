@@ -3076,3 +3076,70 @@ Not detected, and documented only:
   first 130,000 seeds (the known seeds first) held with this rule: no
   two owners, no generation for two holds. That search was not run again
   on the merged rules.
+
+## Amendment of 2026-12-07: a clean stop during the start
+
+Section 4 describes a clean stop of a running node: a renewal in flight
+finishes, then `released` is written. A stop can also reach the lease
+task while the node is still starting (`serve` stopped during its start
+check), before or during the node lease's first `live` write. Until
+this amendment the task dropped the whole start on a stop, the first
+write included, so a write that had landed, its answer still due, stayed
+live and nothing released it.
+
+### The rule
+
+- A stop during the checks before the first write (the bucket check, the
+  floors, the version guard, the identity check) ends the start, and
+  nothing is written.
+- A first write already sent is not cut: it finishes or times out, as a
+  renewal in flight does. If it is acknowledged, or a later try adopts
+  it, the node lease is released as in section 4. A first write
+  acknowledged under a stop publishes no validity: nothing may act on a
+  lease that is about to be released.
+- After a stop, a first-write try that got no answer is followed by
+  exactly one more, at once (no wait), to learn whether it landed (a
+  conflict whose re-read shows this instance's own `live` object adopts
+  it). Then no more `live` writes: if that try gets no answer either,
+  the start ends and the lease, if it landed, is left to a fence.
+- A stop asked before the first try is sent sends nothing.
+
+### The stop's limit
+
+The limit covers what is in flight, then the release (one attempt
+timeout and 1 s more): in flight is a renewal (one attempt timeout,
+`lease_attempt`) or, during the start, the first write and its one more
+try (two renewal attempts, `2 * attempt_ms`). It is the larger of the
+two plus the release: at the defaults 4 s + 2.67 s + 1 s, about 7.7 s
+(6.3 s before). The larger bound also covers a running node's last
+renewal that fits before its lease runs out, which `attempt_for` allows
+to take up to about 4 s and which the old limit did not.
+
+### What it leaves
+
+Two narrow cases leave a live lease that peers free only by fencing it
+(ttl plus grace after its write), as after a crash:
+
+- A first try fails at once (nothing landed), the stop arrives in the
+  wait, and the one more try lands but gets no answer: a live lease of a
+  node that never served, where the old code sent nothing after the
+  stop.
+- Both tries get no answer: the lease that may have landed is dated up
+  to one attempt later than the first try, so peers free the id that
+  much later.
+
+A start over its own id's `released` lease waits until that lease's
+`written_at` plus ttl plus grace; a try that lands after the stop dates
+it now, which costs the next start the same wait a landed-and-dropped
+write cost before.
+
+### Tests
+
+In `cluster::tests`: `a_stop_while_the_first_lease_write_answers_releases_it`,
+`a_stop_after_the_first_lease_write_timed_out_releases_it`,
+`a_stop_after_a_failed_first_try_creates_and_releases_the_lease`,
+`a_stop_while_the_first_lease_write_gets_no_answer_makes_one_more_try`,
+`a_stop_waits_for_two_slow_first_tries_and_a_slow_release`,
+`the_stop_limit_covers_two_first_tries_and_the_release`,
+`a_stop_before_the_first_try_sends_nothing`, and
+`a_stop_during_the_start_check_writes_no_lease`.
