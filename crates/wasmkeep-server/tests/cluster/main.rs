@@ -1091,6 +1091,9 @@ struct Flaky {
     lease_get_release: std::sync::Mutex<Option<oneshot::Receiver<()>>>,
     /// Listings of `control/` fail while set; everything else works.
     fail_control_list: Arc<AtomicBool>,
+    /// The next listing of exactly this prefix fails (a 5xx a later
+    /// listing gets past); taken back to `None` when it does.
+    fail_next_list_of: Arc<std::sync::Mutex<Option<String>>>,
     /// Fail membership reads without disrupting lease renewal or actor writes.
     fail_node_list: Arc<AtomicBool>,
     /// Every read of a lease object waits this many ms first.
@@ -1176,6 +1179,7 @@ impl Flaky {
             lease_held: Arc::default(),
             lease_get_release: std::sync::Mutex::default(),
             fail_control_list: Arc::default(),
+            fail_next_list_of: Arc::default(),
             fail_node_list: Arc::default(),
             delay_lease_get_ms: Arc::default(),
             delay_node_gets_ms: Arc::default(),
@@ -1705,7 +1709,16 @@ impl ObjectStore for Flaky {
     {
         use futures_util::StreamExt as _;
         let control = prefix.is_some_and(|p| p.as_ref().starts_with("control"));
-        if (control && self.fail_control_list.load(Ordering::SeqCst))
+        let armed = {
+            let mut armed = self.fail_next_list_of.lock().unwrap();
+            let hit = armed.is_some() && armed.as_deref() == prefix.map(|p| p.as_ref());
+            if hit {
+                *armed = None;
+            }
+            hit
+        };
+        if armed
+            || (control && self.fail_control_list.load(Ordering::SeqCst))
             || (prefix.is_some_and(|p| p.as_ref() == "nodes")
                 && self.fail_node_list.load(Ordering::SeqCst))
         {

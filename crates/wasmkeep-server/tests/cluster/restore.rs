@@ -1874,3 +1874,54 @@ async fn a_restore_at_the_floor_0_10_then_a_delete_and_recreate_keeps_generation
     );
     stop(c, follow).await;
 }
+
+/// A restore over a deleted actor reads when the delete came from the
+/// bucket's listing of the actor's history. One failed listing there is a
+/// passing bucket error: the request is kept (no `.refused`) and restores
+/// once the bucket answers again.
+#[tokio::test(flavor = "multi_thread")]
+async fn actor_restore_over_a_delete_survives_a_failed_history_listing() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let flaky = Arc::new(Flaky::new(store.clone(), Arc::new(AtomicBool::new(false))));
+    let seen: Arc<dyn ObjectStore> = flaky.clone();
+    let dir = tempfile::tempdir().unwrap();
+    let a = node_configured(
+        "restore-relist",
+        dir.path(),
+        &seen,
+        Duration::from_millis(200),
+        &["t"],
+        test_actor_wasm(),
+        Duration::from_secs(30),
+        "",
+        |_| {},
+    )
+    .await;
+    super::deletes::write(a.addr, "relist", 1).await;
+    let stage = actor_restore_stage(&store, "relist").await;
+    let r = send_runnable(a.addr, "POST", "/actor/t/relist/delete-durable", "").await;
+    assert_eq!(r.body.trim(), "deleted", "{}", r.body);
+    eventually("delete recorded", async || {
+        actor_restore_meta(&store, "relist", "replaced")
+            .await
+            .is_some_and(|m| m.starts_with("delete "))
+    })
+    .await;
+    assert_eq!(read(a.addr, "relist").await, "0");
+    let history = "state/default/default/actors/t/relist";
+    *flaky.fail_next_list_of.lock().unwrap() = Some(history.to_owned());
+    let key = actor_restore_submit(&store, "relist", "5555555555555555", &stage).await;
+    eventually("the restore read the delete's order", async || {
+        flaky.fail_next_list_of.lock().unwrap().is_none()
+    })
+    .await;
+    // `actor_restore_outcome` fails at once on a `.refused` outcome.
+    actor_restore_outcome(&store, &key, "done").await;
+    assert!(
+        store
+            .head(&Key::from(format!("{key}.refused")))
+            .await
+            .is_err()
+    );
+    assert_eq!(read(a.addr, "relist").await, "1");
+}

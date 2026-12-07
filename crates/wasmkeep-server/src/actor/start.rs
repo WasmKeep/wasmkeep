@@ -397,6 +397,8 @@ impl ActorService {
                 local_app_dir,
                 app_deleted: tokio::sync::watch::Sender::new(false),
                 tombstone_seen: std::sync::atomic::AtomicBool::new(false),
+                #[cfg(feature = "test-hooks")]
+                panic_next_request: std::sync::atomic::AtomicBool::new(false),
             }),
         };
         service.inner.rate_limiter.reconcile(
