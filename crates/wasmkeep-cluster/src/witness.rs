@@ -11,6 +11,13 @@
 //!   never replaced in place: every call names the id it expects, so a node
 //!   back with an empty disk answers as another store, never "nothing held".
 //!   A failed sync poisons the store until it is reopened.
+//! - A tenure is over, as far as the store can know, once a later tenure of
+//!   the same actor exists on it: that one named this store in its record,
+//!   which a record does only when it carries no pointer to an earlier
+//!   tenure (rule 4). The earlier tenure takes no append any more, and once
+//!   it holds nothing [`Store::retire`] removes its files. The newest
+//!   tenure of an actor is kept, sealed or not: it is what refuses a late
+//!   append, and what tells a seal at a head behind its landings so.
 //!
 //! A node keeps one store per data directory (`<data_dir>/witness/`) and
 //! answers the calls on its cluster port (the server's `cluster::witness`).
@@ -163,6 +170,9 @@ pub struct Store<D> {
     disk: D,
     id: StoreId,
     tenures: BTreeMap<(String, u64), Tenure>,
+    /// Tenures to retire: each holds nothing and is below a later tenure of
+    /// its actor ([`Store::retire`]).
+    passed: std::collections::BTreeSet<(String, u64)>,
     bytes: usize,
     capacity: usize,
     poisoned: bool,
@@ -200,6 +210,7 @@ impl<D: Disk> Store<D> {
             disk,
             id,
             tenures: BTreeMap::new(),
+            passed: std::collections::BTreeSet::new(),
             bytes: 0,
             capacity,
             poisoned: false,
@@ -330,6 +341,19 @@ impl<D: Disk> Store<D> {
                 }
             }
         }
+        // Tenures a later one of their actor passed, left by an earlier
+        // process or by a retirement cut short.
+        let mut newest: Option<(&str, u64)> = None;
+        for ((actor, generation), tenure) in store.tenures.iter().rev() {
+            match newest {
+                Some((a, n)) if a == actor => {
+                    if *generation < n && tenure.entries.is_empty() {
+                        store.passed.insert((actor.clone(), *generation));
+                    }
+                }
+                _ => newest = Some((actor, *generation)),
+            }
+        }
         Ok(store)
     }
 
@@ -358,6 +382,116 @@ impl<D: Disk> Store<D> {
 
     pub fn into_disk(self) -> D {
         self.disk
+    }
+
+    /// Whether the store holds exactly this segment: the replay of an
+    /// append it answered "held".
+    pub fn holds(&self, a: &Append) -> bool {
+        self.tenures
+            .get(&(a.actor.clone(), a.generation))
+            .and_then(|t| t.entries.get(&a.segment.txid))
+            == Some(a)
+    }
+
+    /// Whether the store keeps a tenure of an actor whose name starts with
+    /// `prefix` (an app's actors): it was named as their witness, and
+    /// asked. An actor's newest tenure is never retired, so this outlives
+    /// restarts.
+    pub fn witnessed(&self, prefix: &str) -> bool {
+        self.tenures
+            .range((prefix.to_owned(), 0)..)
+            .next()
+            .is_some_and(|((actor, _), _)| actor.starts_with(prefix))
+    }
+
+    /// The tenures on the store, the retired ones not counted.
+    pub fn tenures(&self) -> usize {
+        self.tenures.len()
+    }
+
+    /// The generation of the newest tenure of `actor` on the store.
+    fn newest(&self, actor: &str) -> Option<u64> {
+        self.tenures
+            .range((actor.to_owned(), 0)..=(actor.to_owned(), u64::MAX))
+            .next_back()
+            .map(|((_, generation), _)| *generation)
+    }
+
+    /// Whether a later tenure of `actor` than `generation` is on the store:
+    /// `generation` is over then (see the module's documentation).
+    fn is_passed(&self, actor: &str, generation: u64) -> bool {
+        self.newest(actor).is_some_and(|n| n > generation)
+    }
+
+    /// Queues for retirement the tenures of `actor` that hold nothing and
+    /// are below its newest.
+    fn pass(&mut self, actor: &str) {
+        let Some(newest) = self.newest(actor) else {
+            return;
+        };
+        let passed: Vec<u64> = self
+            .tenures
+            .range((actor.to_owned(), 0)..(actor.to_owned(), newest))
+            .filter(|(_, t)| t.entries.is_empty())
+            .map(|((_, generation), _)| *generation)
+            .collect();
+        for generation in passed {
+            self.passed.insert((actor.to_owned(), generation));
+        }
+    }
+
+    /// How many tenures wait for [`Store::retire`].
+    pub fn retirable(&self) -> usize {
+        self.passed.len()
+    }
+
+    /// Removes the files of one tenure that is over and holds nothing, and
+    /// forgets it: its actor and generation, or `None` if none waits. The
+    /// base goes last, so a retirement cut short leaves a tenure the store
+    /// opens and retires again. No answer waits for this: the caller runs
+    /// it between calls.
+    pub fn retire(&mut self) -> Result<Option<(String, u64)>, Error> {
+        if self.poisoned {
+            return Err(Error::Poisoned);
+        }
+        #[cfg(test)]
+        if self.mutation == Mutation::RetireNewest {
+            let empty = self.tenures.iter().filter(|(_, t)| t.entries.is_empty());
+            self.passed.extend(empty.map(|(key, _)| key.clone()));
+        }
+        while let Some(key) = self.passed.pop_first() {
+            let passed = self.is_passed(&key.0, key.1);
+            #[cfg(test)]
+            let passed = passed || self.mutation == Mutation::RetireNewest;
+            let Some(t) = self.tenures.get(&key).filter(|t| t.entries.is_empty()) else {
+                continue;
+            };
+            if !passed {
+                continue;
+            }
+            let prefix = prefix(&key.0, key.1);
+            let mut files = Vec::new();
+            if t.landed != t.base {
+                files.push("landed");
+            }
+            if t.sealed {
+                files.push("sealed");
+            }
+            files.push("base");
+            for file in files {
+                let result = self
+                    .disk
+                    .remove(&format!("{prefix}/{file}"))
+                    .and_then(|()| self.disk.sync_directory());
+                if let Err(e) = result {
+                    self.poisoned = true;
+                    return Err(e);
+                }
+            }
+            self.tenures.remove(&key);
+            return Ok(Some(key));
+        }
+        Ok(None)
     }
 
     /// Reject a wrong store identity or a poisoned disk before admission.
@@ -395,6 +529,14 @@ impl<D: Disk> Store<D> {
             return Err(Error::Invalid);
         }
         let key = (a.actor.clone(), a.generation);
+        // A tenure below a later one of its actor is over, whether its
+        // files are still here or retired: nothing more is held for it.
+        let passed = self.is_passed(&a.actor, a.generation);
+        #[cfg(test)]
+        let passed = passed && self.mutation != Mutation::AppendToPassed;
+        if passed {
+            return Err(Error::Sealed);
+        }
         if let Some(t) = self.tenures.get(&key) {
             let sealed = t.sealed;
             #[cfg(test)]
@@ -438,6 +580,7 @@ impl<D: Disk> Store<D> {
                     ..Tenure::default()
                 },
             );
+            self.pass(&a.actor);
         }
         self.persist(&format!("{prefix}/{}", segment_key(&a)), &a.bytes)?;
         self.bytes += a.bytes.len();
@@ -499,6 +642,8 @@ impl<D: Disk> Store<D> {
                 self.bytes -= a.bytes.len();
             }
         }
+        // A tenure already passed that this landing emptied.
+        self.pass(actor);
         Ok(())
     }
 
@@ -528,6 +673,14 @@ impl<D: Disk> Store<D> {
         let key = (actor.to_owned(), generation);
         let prefix = prefix(actor, generation);
         if !self.tenures.contains_key(&key) {
+            // A tenure below a later one of the actor, with no files here:
+            // retired, or never held. What it landed is no longer known, so
+            // no head is answered "nothing above it": the caller is behind
+            // (its record carried no pointer to this tenure by the time the
+            // later one named this store).
+            if self.is_passed(actor, generation) {
+                return Err(Error::Gap);
+            }
             self.persist(&format!("{prefix}/base"), &encode_position(head))?;
             self.tenures.insert(
                 key.clone(),
@@ -537,6 +690,7 @@ impl<D: Disk> Store<D> {
                     ..Tenure::default()
                 },
             );
+            self.pass(actor);
         }
         let t = &self.tenures[&key];
         let earlier = head.generation < generation && t.landed == t.base;
@@ -712,4 +866,10 @@ pub enum Mutation {
     EarlierHeadIsBehind,
     /// A tenure is held without bound.
     NoTenureCap,
+    /// A tenure that holds nothing is retired even when it is its actor's
+    /// newest: nothing is left to refuse a late append, or a seal at a head
+    /// behind what landed.
+    RetireNewest,
+    /// A tenure below a later one of its actor still takes appends.
+    AppendToPassed,
 }

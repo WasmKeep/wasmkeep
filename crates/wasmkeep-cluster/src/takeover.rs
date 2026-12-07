@@ -515,6 +515,65 @@ pub fn pointer(record: &OwnerRecord) -> Option<(NodeName, RecordStore, u64)> {
         .map(|w| (w.node, w.store, record.generation))
 }
 
+/// What the ownership records of an app say of one node as a witness
+/// ([`records_naming`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Naming {
+    /// Records whose pointer (their witness, or the tail they carry) names
+    /// the node, whatever its store id.
+    pub records: usize,
+    /// Objects that could not be read as a record: each may name it.
+    pub unreadable: usize,
+    /// The keys of the first few that name it, after the folder.
+    pub first: Vec<String>,
+}
+
+impl Naming {
+    /// Whether no record can name the node.
+    pub fn none(&self) -> bool {
+        self.records == 0 && self.unreadable == 0
+    }
+}
+
+/// Which ownership records under `owners` (an app's `owners/` folder, with
+/// its `/`) name `node` as their witness or as the witness of an earlier
+/// tenure: one listing and one read per record, as the removal of node
+/// leases and `actor accept-loss --node` read them. A takeover of such an
+/// actor after an unclean stop of its owner asks that node's store to seal,
+/// and waits while it does not answer, whether or not the store holds
+/// anything: a record names its witness even with an empty backlog. So a
+/// drained node is not done with while this finds a record.
+///
+/// # Errors
+/// The bucket did not answer.
+pub async fn records_naming<B: crate::store::Store>(
+    bucket: &B,
+    owners: &str,
+    node: &str,
+) -> Result<Naming, BucketError> {
+    let mut naming = Naming::default();
+    for meta in bucket.list(owners).await? {
+        // Gone since the listing: names nobody.
+        let Some((body, _)) = bucket.get(&meta.key).await? else {
+            continue;
+        };
+        match crate::node_lease::OwnerObject::decode(&body) {
+            None => naming.unreadable += 1,
+            Some(crate::node_lease::OwnerObject::Tombstone { .. }) => {}
+            Some(crate::node_lease::OwnerObject::Record(record)) => {
+                if pointer(&record).is_some_and(|(named, _, _)| named.as_str() == node) {
+                    naming.records += 1;
+                    if naming.first.len() < 10 {
+                        let name = meta.key.strip_prefix(owners).unwrap_or(&meta.key);
+                        naming.first.push(name.to_owned());
+                    }
+                }
+            }
+        }
+    }
+    Ok(naming)
+}
+
 /// Gives up the pointer of the record at `key` (the second amendment,
 /// "Accepting a loss"): read, judged and written conditionally on the
 /// version read. `names` says whether its pointer is the one asked about;
@@ -588,6 +647,70 @@ mod tests {
             parent,
             bytes: vec![txid as u8],
         }
+    }
+
+    /// A node is counted for every record that names it as its witness or
+    /// carries it as a tail, held or released, and for nothing else: not
+    /// for a record it holds, nor one that names another node.
+    #[tokio::test]
+    async fn records_naming_a_node_as_witness_are_counted() {
+        use crate::control::Keys as _;
+        use crate::object_store::ObjectStoreBucket;
+        let bucket = ObjectStoreBucket::new(
+            std::sync::Arc::new(object_store::memory::InMemory::new()),
+            "wk",
+        );
+        let owners = "state/acme/shop/owners/";
+        let witness = |node: &str| Witness {
+            node: NodeName::new(node).unwrap(),
+            store: RecordStore([7; 16]),
+        };
+        let record = |holder: Option<&str>, witness: Option<Witness>, tail: Option<Tail>| {
+            OwnerRecord {
+                holder: holder.map(|n| (n.to_owned(), "i".to_owned())),
+                generation: 3,
+                recorded: Some(RecordedHead {
+                    witness,
+                    tail,
+                    ..RecordedHead::UNKNOWN
+                }),
+            }
+            .encode()
+        };
+        let put = async |name: &str, body: Vec<u8>| {
+            bucket
+                .put_body(&format!("{owners}{name}"), body)
+                .await
+                .unwrap();
+        };
+        assert_eq!(
+            records_naming(&bucket, owners, "w").await.unwrap(),
+            Naming::default()
+        );
+        // Held elsewhere, naming it: the case a drain used to miss.
+        put("c/held", record(Some("a"), Some(witness("w")), None)).await;
+        // A tail carried by a released record.
+        put("c/tail", record(None, None, Some(tail(2)))).await;
+        // Held by it, naming another; naming nobody; another app's.
+        put("c/own", record(Some("w"), Some(witness("b")), None)).await;
+        put("c/plain", record(Some("a"), None, None)).await;
+        bucket
+            .put_body(
+                "state/acme/blog/owners/c/x",
+                record(Some("a"), Some(witness("w")), None),
+            )
+            .await
+            .unwrap();
+        let naming = records_naming(&bucket, owners, "w").await.unwrap();
+        assert_eq!((naming.records, naming.unreadable), (2, 0));
+        assert_eq!(naming.first, ["c/held", "c/tail"]);
+        assert!(!naming.none());
+        assert!(records_naming(&bucket, owners, "z").await.unwrap().none());
+        // What cannot be read may name any node.
+        put("c/junk", b"junk".to_vec()).await;
+        let naming = records_naming(&bucket, owners, "z").await.unwrap();
+        assert_eq!((naming.records, naming.unreadable), (0, 1));
+        assert!(!naming.none());
     }
 
     #[test]
