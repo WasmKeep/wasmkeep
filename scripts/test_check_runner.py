@@ -31,6 +31,9 @@ class Runner(unittest.TestCase):
         self.write('sim/Cargo.toml', '[package]\nname = "wasmkeep-sim"\n')
         self.write('sdks/python/test/run.sh', '#!/bin/sh\necho "python-sdk-tests" >> "$CALLS"\n', executable=True)
         self.write('sdks/c/test/run.sh', '#!/bin/sh\necho "c-sdk-tests" >> "$CALLS"\n', executable=True)
+        self.write('sdks/c/test/run-http.sh', '#!/bin/sh\necho "c-sdk-body-tests" >> "$CALLS"\n', executable=True)
+        self.write('sdks/d/test/run.sh', '#!/bin/sh\necho "d-sdk-body-tests" >> "$CALLS"\n', executable=True)
+        self.write('sdks/moonbit/test/run.sh', '#!/bin/sh\necho "moonbit-sdk-body-tests" >> "$CALLS"\n', executable=True)
         self.write('sdks/go/go.mod', '')
         self.write('sdks/typescript/node_modules/.keep', '')
         self.bin = self.root / 'bin'
@@ -55,6 +58,8 @@ esac
         self.env['TARGET_LIBDIR'] = str(self.root / 'target-libs')
         self.env.pop('CHECK_BASE', None)
         self.env.pop('FAIL_MATCH', None)
+        # The MoonBit body tests need a core bundled under MOON_HOME: none here.
+        self.env['MOON_HOME'] = str(self.root / 'no-moon')
         self.git('init', '-q')
         self.git('config', 'user.name', 'Test')
         self.git('config', 'user.email', 'test@example.invalid')
@@ -241,8 +246,12 @@ esac
                          'check-benchmark-paths.py --range ', 'flags=--cfg madsim seeds=200',
                          'cargo +1.97 check --workspace --all-targets --locked',
                          'cargo deny check', 'licenses.sh', 'cli-reference.sh', 'docs-site.sh',
-                         'npm test --silent', 'python-sdk-tests', 'c-sdk-tests', 'go vet ./...', 'go test ./...'):
+                         'npm test --silent', 'python-sdk-tests', 'c-sdk-tests', 'c-sdk-body-tests',
+                         'd-sdk-body-tests', 'go vet ./...', 'go test ./...'):
             self.assertIn(expected, calls)
+        # No MoonBit core bundled (MOON_HOME below): listed as not run.
+        self.assertNotIn('moonbit-sdk-body-tests', calls)
+        self.assertIn('the MoonBit SDK body tests', result.stdout)
         # Everything, the cluster suite over TLS included; the S3 suites and
         # what the gate never covers are listed as not run.
         self.assertIn('nextest run --workspace --locked flags=', calls)
@@ -268,9 +277,20 @@ esac
         self.assertIn('go test ./...', calls)
         self.assertNotIn('python-sdk-tests', calls)
         self.assertNotIn('c-sdk-tests', calls)
+        self.assertNotIn('c-sdk-body-tests', calls)
+        self.assertNotIn('d-sdk-body-tests', calls)
+        self.assertNotIn('moonbit-sdk-body-tests', calls)
         self.assertNotIn('npm test', calls)
         # Examples build on the SDKs, so the Rust suite runs too.
         self.assertIn('nextest run --workspace --locked', calls)
+
+    def test_d_sdk_change_runs_its_body_tests(self):
+        self.write('sdks/d/wasmkeep.d', '')
+        result, calls = self.run_check()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('d-sdk-body-tests', calls)
+        self.assertNotIn('c-sdk-tests', calls)
+        self.assertNotIn('go test ./...', calls)
 
     def test_go_wit_copy_must_match_the_host(self):
         self.write('crates/wasmkeep-wit/wit/actor.wit', 'world actor {}\n')

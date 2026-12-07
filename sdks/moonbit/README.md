@@ -98,8 +98,11 @@ and the key-value, queue and workflow clients.
 - [`examples/moonbit-chat-room`](https://github.com/WasmKeep/wasmkeep/tree/main/examples/moonbit-chat-room): the chat room.
 
 They pass the same black-box tests as the Rust examples
-(`crates/wasmkeep-server/tests/languages.rs` and `chat.rs`). The SDK has no
-unit tests of its own.
+(`crates/wasmkeep-server/tests/languages.rs` and `chat.rs`). `test/run.sh`
+builds a test actor and runs its request handler under Node against fake
+WASI HTTP imports (`sdks/test/fake-http.mjs`): body reads that end in
+failed trailers, broken streams and complete bodies. It needs what
+`build.sh` needs, and Node.
 
 ## License
 

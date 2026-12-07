@@ -19,14 +19,16 @@ Run `./scripts/check.sh` before committing:
 - Rust: formatting, Clippy and changed crates' tests plus their dependents.
 - Lease, replication or simulation changes: the deterministic simulation suite too.
 - Scripts: script tests and shell syntax checks; benchmark shell changes run preflight tests.
-- A guest SDK (`sdks/typescript`, `sdks/python`, `sdks/go`, `sdks/c`): its own
-  unit tests (`npm test`, `sdks/python/test/run.sh`, `go vet` and `go test`,
-  `sdks/c/test/run.sh` with the host's C compiler), plus the Rust
-  suite, since the examples build on it. A missing toolchain (no `go`, or no
-  `node_modules` until `npm ci`) is skipped with a note. The Zig SDK
-  (`sdks/zig`) wraps the C SDK and has no unit tests of its own; nor has
-  the D SDK (`sdks/d`) and the MoonBit SDK (`sdks/moonbit`), which their
-  examples cover.
+- A guest SDK (`sdks/typescript`, `sdks/python`, `sdks/go`, `sdks/c`,
+  `sdks/d`, `sdks/moonbit`): its own unit tests (`npm test`,
+  `sdks/python/test/run.sh`, `go vet` and `go test`, `sdks/c/test/run.sh`
+  with the host's C compiler and `sdks/c/test/run-http.sh`, and the D and
+  MoonBit body tests, `sdks/d/test/run.sh` and `sdks/moonbit/test/run.sh`,
+  under Node against `sdks/test/fake-http.mjs`), plus the Rust suite, since
+  the examples build on it. A missing toolchain (no `go`, no `wit-bindgen`,
+  no MoonBit core bundled, or no `node_modules` until `npm ci`) is skipped
+  with a note. The Zig SDK (`sdks/zig`) wraps the C SDK and has no unit
+  tests of its own.
 
 The base is the merge base with `origin/main`; fetch first. Set `CHECK_BASE` to
 an explicit PR base when needed. Checks include staged, unstaged and untracked

@@ -115,7 +115,7 @@ The guide is [Key-value and queues](../../docs/kv-and-queues.md#c); the
 jobs app is [`examples/c-jobs`](../../examples/c-jobs). `test/run.sh` runs
 the native unit tests of the framing, codecs, shard hash, read cache,
 workflow status and clients with the host's C compiler.
-`bash test/run-http.sh` tests body reads against fake WASI imports, including
+`test/run-http.sh` tests body reads against fake WASI imports, including
 broken streams, unavailable bodies, allocation failures and repeated reads.
 It needs `wit-bindgen` to generate the C declarations.
 
