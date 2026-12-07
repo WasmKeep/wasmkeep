@@ -181,3 +181,14 @@ pub(crate) fn note_dir_sync(dir: &std::path::Path) {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .push(dir.to_owned());
 }
+
+static SIDECAR_SYNCS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How many sidecars were written fsynced in this process so far.
+pub fn sidecar_syncs() -> u64 {
+    SIDECAR_SYNCS.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+pub(crate) fn note_sidecar_sync() {
+    SIDECAR_SYNCS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+}

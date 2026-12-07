@@ -19,16 +19,20 @@ In development; nothing is released from this section yet.
   `<name>.db.replaced`. A restore now removes a local file that is
   exactly a copy of a point of the history it replays (same position,
   same checksum, nothing in its WAL), and still sets aside any other.
-- **A restore cut short no longer loses the copy it set aside.** With no
-  database left to set aside (a crash after the copy was made), the
-  copy's WAL was removed; it is now kept. Each step of setting a file
-  aside and putting the new one in place is fsynced, and the new file's
-  sidecar is written before the file is renamed in.
+- **A copy a restore set aside is never lost to a later one.** A second
+  replacement used to overwrite `<name>.db.replaced` and remove its WAL;
+  later copies are now kept as `<name>.db.replaced.1`, `.replaced.2` and
+  on, until the actor is deleted. A restore cut short (a crash after the
+  copy was made) no longer touches the copy either. Each step of setting
+  a file aside and putting the new one in place is fsynced, and the new
+  file's sidecar is written, fsynced, before the file is renamed in.
 - **New directories survive a power loss.** The class and state
   directories created for an actor's first database, and those a
   restore creates, are now fsynced into their parents before any caller
   uses them, so a durable write's file cannot be lost with its
-  directory. So is a data directory the node creates.
+  directory, even when an earlier fsync failed part of the way. So is a
+  data directory the node creates. A slow fsync holds up only the
+  callers that need that directory.
 
 ### Changed
 

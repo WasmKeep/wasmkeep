@@ -5325,8 +5325,14 @@ async fn an_earlier_holders_file_on_the_history_is_removed_not_set_aside() {
     drop((db, replica));
     assert_eq!(hold.release().await, LeaseReturn::Released);
 
-    // Back on the earlier holder: its file is removed, not kept aside.
+    // Back on the earlier holder: its file is removed, not kept aside,
+    // and the new file's sidecar is fsynced before it is put in place.
+    let syncs = wasmkeep_storage::faults::sidecar_syncs();
     let (hold, replica) = restore(&earlier).await;
+    assert!(
+        wasmkeep_storage::faults::sidecar_syncs() > syncs,
+        "the installed file's sidecar was not fsynced"
+    );
     drop(replica);
     assert!(
         !files.with(REPLACED).exists(),

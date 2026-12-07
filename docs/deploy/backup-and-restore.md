@@ -715,8 +715,10 @@ also delete it. Start the nodes again when the check has passed.
    write the secrets again with `wasmkeep secrets reset`.
 3. **Move each node's data directory aside** (`--data-dir`), or decide to
    keep it knowingly. A node replaces a local database that is not at the
-   bucket's head, keeping the old file as `<name>.db.replaced` (one
-   generation only: a second replacement overwrites it); a file that
+   bucket's head, keeping the old file as `<name>.db.replaced` (a later
+   copy never replaces it: it is kept as `<name>.db.replaced.1`, then
+   `.2` and on, each with its `-wal`, until the actor is deleted or you
+   remove them); a file that
    is an exact copy of a point of the restored history is removed
    instead, since the bucket holds all of it. But for
    an actor the bucket knows nothing about, the local database becomes

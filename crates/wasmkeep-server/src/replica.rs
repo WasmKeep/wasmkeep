@@ -185,7 +185,13 @@ impl std::fmt::Debug for Replica {
 
 /// Records, beside the database, that the local file is at `head` with
 /// checksum `sum` ([`wasmkeep_storage::files::sidecar::write`]).
-fn write_sidecar(db_path: &Path, head: SegmentId, sum: DbChecksum) -> Result<(), ReplicaError> {
+/// `durable` fsyncs it before the rename (a restore's install).
+fn write_sidecar(
+    db_path: &Path,
+    head: SegmentId,
+    sum: DbChecksum,
+    durable: bool,
+) -> Result<(), ReplicaError> {
     use wasmkeep_storage::files::sidecar;
     sidecar::write(
         &wasmkeep_storage::ActorFiles::new(db_path),
@@ -194,6 +200,7 @@ fn write_sidecar(db_path: &Path, head: SegmentId, sum: DbChecksum) -> Result<(),
             txid: head.txid,
             checksum: sum.value(),
         },
+        durable,
     )
     .map_err(|e| ReplicaError::Local(format!("sidecar: {e}")))
 }

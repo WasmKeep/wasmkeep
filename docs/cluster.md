@@ -506,18 +506,19 @@ Each actor's database follows it from node to node (ADR 0007):
   replayed (an earlier holder's file of an actor that moved on): such a
   file holds nothing the bucket does not hold, and is removed. A file
   with no record of its bucket position, one changed since, or one at a
-  position the replayed history does not hold is kept. Only one
-  generation is kept: a second replacement of the same actor's file
-  overwrites the first `.replaced` copy. Deleting the actor removes it
-  with the rest of the actor's local files, and the node logs a warning
-  naming it.
+  position the replayed history does not hold is kept. A copy never
+  replaces another: a later one is kept as `<name>.db.replaced.1`,
+  then `.replaced.2` and on (each with its `-wal`), and the node logs a
+  warning naming it. They stay until the actor is deleted, which removes
+  them all with a warning naming each, or until an operator removes
+  them.
 
 **Joining a cluster with existing data:** the first node to touch an actor
 decides its history when the bucket is empty. Start the node that holds the
 existing databases first, and let it serve each actor once, before adding
-nodes. A database replaced by mistake can be recovered from `.replaced`,
-until a later replacement of that actor's file overwrites it or the actor
-is deleted, so copy it elsewhere before then.
+nodes. A database replaced by mistake can be recovered from `.replaced`
+(or a numbered `.replaced.<n>`), until the actor is deleted, so copy it
+elsewhere before then.
 
 ## Try it locally
 

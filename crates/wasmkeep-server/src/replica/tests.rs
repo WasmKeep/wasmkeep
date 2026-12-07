@@ -24,14 +24,20 @@ fn set_aside_never_leaves_an_older_wal_beside_the_newer_copy() {
         std::fs::read_to_string(at(".replaced-wal")).unwrap(),
         "first wal"
     );
-    // The second sets aside one without a WAL: the first one's WAL must
-    // not stay next to it, or SQLite would apply it on open.
+    // The second sets aside one without a WAL under a new name: the first
+    // one's WAL is kept with it, never next to the newer copy.
     std::fs::write(&db, "second").unwrap();
-    std::fs::write(at(".replaced-shm"), "stale").unwrap();
     set_aside(&db).unwrap();
-    assert_eq!(std::fs::read_to_string(at(".replaced")).unwrap(), "second");
-    assert!(!at(".replaced-wal").exists());
-    assert!(!at(".replaced-shm").exists());
+    assert_eq!(std::fs::read_to_string(at(".replaced")).unwrap(), "first");
+    assert_eq!(
+        std::fs::read_to_string(at(".replaced-wal")).unwrap(),
+        "first wal"
+    );
+    assert_eq!(
+        std::fs::read_to_string(at(".replaced.1")).unwrap(),
+        "second"
+    );
+    assert!(!at(".replaced.1-wal").exists());
 }
 
 /// What a restore removes rather than sets aside: only a file at a

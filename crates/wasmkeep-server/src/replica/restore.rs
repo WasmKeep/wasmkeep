@@ -1230,11 +1230,11 @@ impl Replica {
             let made_way = wasmkeep_storage::ActorFiles::new(&path)
                 .make_way(|at| on_history(&chain, at))
                 .map_err(|e| ReplicaError::Local(e.to_string()))?;
-            // The sidecar first: a crash before the rename leaves no file
-            // for it to vouch for, and one after leaves the new file
-            // vouched for (an exact copy of the history), which the next
-            // restore removes rather than sets aside over the copy kept.
-            write_sidecar(&path, head, sum)?;
+            // The sidecar first, fsynced: a crash before the rename leaves
+            // no file for it to vouch for, and one after leaves the new
+            // file vouched for (an exact copy of the history), which the
+            // next restore can remove rather than keep as a copy.
+            write_sidecar(&path, head, sum, true)?;
             std::fs::rename(&tmp, &path).map_err(|e| ReplicaError::Local(e.to_string()))?;
             wasmkeep_storage::files::sync_parent(&path)
                 .map_err(|e| ReplicaError::Local(e.to_string()))?;
