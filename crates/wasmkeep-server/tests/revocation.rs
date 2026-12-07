@@ -302,8 +302,16 @@ impl Reply {
 /// `Connection: close`: a node forwards the client's headers, and that one
 /// would keep it from pooling its connection to the owner.
 async fn send(addr: SocketAddr, method: &str, path: &str) -> Reply {
+    send_body(addr, method, path, "").await
+}
+
+/// [`send`], with a body.
+async fn send_body(addr: SocketAddr, method: &str, path: &str, body: &str) -> Reply {
     let mut stream = TcpStream::connect(addr).await.unwrap();
-    let req = format!("{method} {path} HTTP/1.1\r\nHost: t\r\nContent-Length: 0\r\n\r\n");
+    let req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: t\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
     stream.write_all(req.as_bytes()).await.unwrap();
     let mut raw = Vec::new();
     let mut buf = [0u8; 4096];
@@ -403,6 +411,146 @@ where
     }
 }
 
+/// How long `a` holds a hop whose sender's heartbeat is not live before
+/// it answers 403: the server's `PinSet::sender_wait`, the larger of
+/// `cluster_tls::LAPSED_WAIT` (3 s) and two heartbeat periods (200 ms
+/// here). The hop does not run meanwhile; it runs only if a heartbeat of
+/// the sender's that publishes the connection's pin is read in that time.
+const HELD: Duration = Duration::from_secs(3);
+
+/// `b`'s 503 for a request `a` never read: `a` refused `b`'s handshake.
+const UNREAD: &str = "the actor's node did not answer; retry";
+
+/// `a`'s 503 on a kept-alive connection whose pin is no longer live.
+const NOT_LIVE: &str = "not a live node's certificate";
+
+/// `a`'s 403 for a hop it held ([`HELD`]) and did not let in.
+const NOT_THE_SENDER: &str = "the hop's sender does not publish this connection's certificate";
+
+/// `a`'s 503 (outcome unknown) for a request it let in and ran, whose
+/// answer it withheld because `b`'s pin lapsed meanwhile.
+const WITHHELD: &str =
+    "the node's certificate stopped being live during the request; the request may have run";
+
+/// What `a`'s cluster port did with a request `b` passed on to it, read
+/// from the answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Hop {
+    /// `a` let it in: it ran, whether `a` answered it or withheld its
+    /// answer ([`WITHHELD`]).
+    Admitted,
+    /// Refused on a kept-alive connection ([`NOT_LIVE`]), which `a` then
+    /// closes.
+    KeptAlive,
+    /// Refused after `a` held it ([`NOT_THE_SENDER`]): `b`'s pin was
+    /// still live when `a` checked the connection and no longer when it
+    /// checked the sender, a moment later. The connection stays, and its
+    /// next request is refused as [`Hop::KeptAlive`].
+    Held,
+    /// Refused at `b`'s new handshake.
+    Handshake,
+    /// Known not to have run on `a`, by an answer that does not say how
+    /// `a` refused it (a refusal that reached `b` as a lost connection,
+    /// say). Only [`Visits`] can tell.
+    NotRun,
+    /// Anything else: says neither that `a` let it in nor that it refused,
+    /// so it may have run.
+    Other,
+}
+
+impl Hop {
+    /// A forwarded request's, from `b`'s answer to the client.
+    fn forwarded(r: &Reply) -> Self {
+        match (r.status, r.body.as_str()) {
+            (200, _) if r.node.as_deref() == Some("a") => Self::Admitted,
+            (503, WITHHELD) => Self::Admitted,
+            (503, NOT_LIVE) => Self::KeptAlive,
+            (403, NOT_THE_SENDER) => Self::Held,
+            (503, UNREAD) => Self::Handshake,
+            _ => Self::Other,
+        }
+    }
+}
+
+/// Sends `ask` (a request `b` passes on to `a`) again and again, 20 ms
+/// apart, until it gives something, and checks `a`'s trust in `b` against
+/// `bound` on the way. A request `a` refused, or that is known not to
+/// have run, is timed from `since` to the moment it was *sent*, never to
+/// the moment its answer came back: `a` may hold a refusal for [`HELD`]
+/// ([`Hop::Held`]), and that is how long the refusal takes to arrive, not
+/// how long `b` stayed trusted. A request that ran, or may have, is timed
+/// to the moment its answer was back, which is no earlier than it ran.
+///
+/// What is asserted:
+/// - `a` lets in nothing of `b`'s whose answer is back later than `bound`
+///   after the event (so none it would have held and then run);
+/// - the first request `a` refuses was sent within `bound`;
+/// - once `a` refused a request, it lets in none sent after it;
+/// - no answer back later than `bound` leaves open whether its request
+///   ran ([`Hop::Other`]).
+///
+/// Returns what `ask` gave, and when the request that gave it was sent.
+/// Every answer, the last included, must be back `bound + HELD + SLACK`
+/// after the event: after its first refusal `a` holds at most one request
+/// (the held connection's next one is refused at once), and each later
+/// answer is immediate.
+async fn until_refused<T, F, Fut>(
+    what: &str,
+    since: Instant,
+    bound: Duration,
+    mut ask: F,
+) -> (T, Duration)
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = (Hop, String, Option<T>)>,
+{
+    let mut refused: Option<Duration> = None;
+    loop {
+        let sent = since.elapsed();
+        let (hop, said, got) = ask().await;
+        let back = since.elapsed();
+        match hop {
+            Hop::Admitted => {
+                assert!(
+                    refused.is_none(),
+                    "{what}: a let in a request b sent {sent:?} after the event, after refusing \
+                     one sent {refused:?} after it: {said}"
+                );
+                assert!(
+                    back <= bound,
+                    "{what}: not revoked: a let in a request b sent {sent:?} after the event, \
+                     answered {back:?} after it (bound {bound:?}): {said}"
+                );
+            }
+            Hop::KeptAlive | Hop::Held | Hop::Handshake => {
+                let first = *refused.get_or_insert(sent);
+                assert!(
+                    first <= bound,
+                    "{what}: a's first refusal was of a request b sent {first:?} after the \
+                     event (bound {bound:?}): {said}"
+                );
+            }
+            Hop::NotRun => {}
+            Hop::Other => assert!(
+                back <= bound,
+                "{what}: not revoked: a request b sent {sent:?} after the event, answered \
+                 {back:?} after it, may have run, its answer neither a's nor a refusal \
+                 (bound {bound:?}): {said}"
+            ),
+        }
+        assert!(
+            since.elapsed() <= bound + HELD + SLACK,
+            "{what}: a refused b (first a request sent {refused:?} after the event) but the \
+             answer waited for had not come {:?} after the event; the last: {said}",
+            since.elapsed()
+        );
+        if let Some(got) = got {
+            return (got, sent);
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 /// A WebSocket to `name` through `relay`'s public port, echoing.
 async fn websocket(
     relay: SocketAddr,
@@ -431,6 +579,97 @@ fn cut_at(
             }
         }
     })
+}
+
+/// Requests for `on-a` sent through `b` that leave a trace on `a` when
+/// they run (`GET /visit` counts itself, durably, and answers the count),
+/// so that every answer is compared with what `a` did: an answer of
+/// `a`'s carries the count, and after any other `a` is asked itself, by a
+/// visit of its own.
+#[derive(Default)]
+struct Visits {
+    /// The visits `a` ran, as last known.
+    ran: std::sync::atomic::AtomicU64,
+}
+
+impl Visits {
+    /// One visit through `b`, for [`until_refused`]: done once `a`
+    /// refuses `b`'s handshake. What `a` did with it is read from the
+    /// answer and checked against `a`'s count: a request `a` refused, at
+    /// once or after holding it, did not run, and one whose answer does
+    /// not tell is [`Hop::Admitted`] if it ran and [`Hop::NotRun`] if not.
+    async fn ask(&self, a: SocketAddr, b: SocketAddr) -> (Hop, String, Option<()>) {
+        let r = send(b, "GET", "/actor/t/on-a/visit").await;
+        let said = format!("{} {}", r.status, r.body);
+        let before = self.ran.load(Ordering::SeqCst);
+        let hop = Hop::forwarded(&r);
+        if r.status == 200 && hop == Hop::Admitted {
+            let count = r.body.parse::<u64>().expect("a count of visits");
+            assert_eq!(count, before + 1, "a's count after one more visit");
+            self.ran.store(count, Ordering::SeqCst);
+            return (hop, said, None);
+        }
+        let own = send(a, "GET", "/actor/t/on-a/visit").await;
+        assert_eq!(
+            (own.status, own.node.as_deref()),
+            (200, Some("a")),
+            "{}",
+            own.body
+        );
+        let count = own.body.parse::<u64>().expect("a count of visits");
+        self.ran.store(count, Ordering::SeqCst);
+        // a's own visit, and b's if it ran.
+        let ran = match count.checked_sub(before) {
+            Some(1) => false,
+            Some(2) => true,
+            _ => panic!("a counts {count} visits, {before} before b's last one: {said}"),
+        };
+        let hop = match (hop, ran) {
+            (Hop::KeptAlive | Hop::Held | Hop::Handshake, true) => {
+                panic!("a ran a request of b's that it refused: {said}")
+            }
+            (Hop::Admitted, false) => panic!("a ran a request that left no trace: {said}"),
+            (Hop::Other | Hop::NotRun, false) => Hop::NotRun,
+            (Hop::Other | Hop::NotRun, true) => Hop::Admitted,
+            (hop, _) => hop,
+        };
+        (hop, said, (hop == Hop::Handshake).then_some(()))
+    }
+
+    /// At the end of a test, well after the last visit through `b`: `a`
+    /// ran none since (one that was still on its way when `a` was last
+    /// asked would show here).
+    async fn settled(&self, a: SocketAddr) {
+        let own = send(a, "GET", "/actor/t/on-a/visit").await;
+        assert_eq!(
+            (own.status, own.node.as_deref()),
+            (200, Some("a")),
+            "{}",
+            own.body
+        );
+        let count = own.body.parse::<u64>().expect("a count of visits");
+        assert_eq!(
+            count,
+            self.ran.load(Ordering::SeqCst) + 1,
+            "a ran a visit of b's after its answers were compared with its count"
+        );
+    }
+}
+
+/// How many WebSockets `on-a` opened, asked of `a` itself: the guest
+/// keeps a row for each (`/sql` answers `ok:` and the number of rows).
+async fn opened_on_a(a: SocketAddr) -> usize {
+    let r = send_body(a, "POST", "/actor/t/on-a/sql", "SELECT n FROM opened").await;
+    assert_eq!(
+        (r.status, r.node.as_deref()),
+        (200, Some("a")),
+        "{}",
+        r.body
+    );
+    r.body
+        .strip_prefix("ok:")
+        .and_then(|n| n.parse().ok())
+        .unwrap_or_else(|| panic!("a count of rows: {}", r.body))
 }
 
 /// An `actors.call` from `caller` (on `via`) to `to`'s `/sleep`, taking
@@ -679,21 +918,26 @@ async fn a_stops_trusting_b(how: Revoke) {
     // refused (a's own refusal, passed on by b), and the connection
     // closed...
     // (An answer withheld because trust lapsed while its request ran
-    // means the request was admitted: polling goes on.)
-    let (first, kept_alive) = within(
+    // means the request was admitted: polling goes on. So it does past a
+    // request a held and then refused, which leaves the connection open:
+    // the refusal looked for is the next one, on that connection.)
+    let (first, kept_alive) = until_refused(
         "b's kept-alive connection",
         since,
         bound,
         move || async move {
             let r = send(b_addr, "GET", "/actor/t/on-a/fired").await;
-            let admitted = r.status == 200 || r.header("x-wasmkeep-outcome").is_some();
-            (!admitted).then_some(r)
+            let hop = Hop::forwarded(&r);
+            let on = hop == Hop::Admitted
+                || hop == Hop::Held
+                || r.header("x-wasmkeep-outcome").is_some();
+            (hop, format!("{} {}", r.status, r.body), (!on).then_some(r))
         },
     )
     .await;
     assert_eq!(
         (first.status, first.body.as_str()),
-        (503, "not a live node's certificate"),
+        (503, NOT_LIVE),
         "not refused on the kept-alive connection"
     );
     // ...and b's new handshakes with a are refused (b's own 503, as a
@@ -702,7 +946,7 @@ async fn a_stops_trusting_b(how: Revoke) {
     let r = send(b.addr, "GET", "/actor/t/on-a/fired").await;
     assert_eq!(
         (r.status, r.body.as_str()),
-        (503, "the actor's node did not answer; retry"),
+        (503, UNREAD),
         "a new handshake from b was not refused: answered after {:?}, {:?} after the event; {}",
         asked.elapsed(),
         since.elapsed(),
@@ -723,6 +967,14 @@ async fn a_stops_trusting_b(how: Revoke) {
         .expect("the WebSocket b relays to a outlived b's trust")
         .unwrap()
         - since;
+
+    // Each cut is timed from the event, whatever the checks above took.
+    for (side, cut) in [("relay", relay_cut), ("owner", owner_cut)] {
+        assert!(
+            cut <= ws_bound,
+            "the WebSocket was cut on the {side} side {cut:?} after the event (bound {ws_bound:?})"
+        );
+    }
 
     // Calls in flight: the slow callee answers well after trust lapsed;
     // its answer is not delivered, either way.
@@ -1015,31 +1267,80 @@ async fn a_call_refused_at_the_handshake_is_sent_again_once_the_caller_is_live()
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 
-    // b's heartbeat stops reaching the bucket until a refuses b.
-    b.gate.beats.store(false, Ordering::SeqCst);
-    let (b_addr, since) = (b.addr, Instant::now());
-    within("a refusing b", since, HORIZON + SLACK, move || async move {
-        let r = send(b_addr, "GET", "/actor/t/on-a/fired").await;
-        (r.status == 503 && r.body == "the actor's node did not answer; retry").then_some(())
-    })
-    .await;
+    // b's own 503 for one of its actors once its node lease ran out (ttl
+    // less safety, ADR 0020: 800 ms after its last write here, twice the
+    // trust horizon). Both stages below need a to refuse b while b can
+    // still run the caller, a few hundred milliseconds in which a loaded
+    // machine, or a refusal a held for `HELD`, leaves no room. Then b says
+    // this of itself, which tells nothing about its call to a: b's
+    // heartbeat is let through until it is well again, and the stage runs
+    // once more, a few times at most. No other answer is tried again.
+    const LEASE_OUT: &str = "this node cannot run the actor now; retry";
+    const CALL: &str = "/actor/t/caller-b/call?to=t/on-a&path=/fired";
+    const TRIES: u32 = 5;
+    let b_addr = b.addr;
+    let visits = Visits::default();
+    let mut tries = 0;
+    let took = loop {
+        tries += 1;
+        // b's heartbeat stops reaching the bucket until a refuses b's
+        // handshakes. Each request asked meanwhile is one that leaves a
+        // trace on a if it runs: a runs those it lets in and no other,
+        // none it refused, held or not.
+        b.gate.beats.store(false, Ordering::SeqCst);
+        let since = Instant::now();
+        let (_, refused) = until_refused("a refusing b", since, HORIZON + SLACK, || {
+            visits.ask(a.addr, b_addr)
+        })
+        .await;
 
-    // The call goes out while a refuses b; b's heartbeat lands right after.
-    let asked = Instant::now();
-    let call = tokio::spawn(async move {
-        send(
-            b_addr,
-            "POST",
-            "/actor/t/caller-b/call?to=t/on-a&path=/fired",
-        )
-        .await
-        .body
-    });
-    tokio::time::sleep(Duration::from_millis(30)).await;
-    b.gate.beats.store(true, Ordering::SeqCst);
-    let body = call.await.unwrap();
-    let took = asked.elapsed();
-    assert!(body.starts_with("200:"), "b's call to a: {body}");
+        // The call goes out while a refuses b; b's heartbeat lands right
+        // after.
+        let asked = Instant::now();
+        let call = tokio::spawn(async move { send(b_addr, "POST", CALL).await });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        b.gate.beats.store(true, Ordering::SeqCst);
+        let r = call.await.unwrap();
+        let took = asked.elapsed();
+        if r.body.starts_with("200:") {
+            break took;
+        }
+        assert_eq!(
+            (r.status, r.body.as_str()),
+            (503, LEASE_OUT),
+            "b's call to a, try {tries} (a refused a handshake b began {refused:?} after its \
+             heartbeat stopped)"
+        );
+        assert!(
+            tries < TRIES,
+            "b's node lease ran out before its call {tries} times"
+        );
+        eprintln!(
+            "try {tries}: b's node lease ran out before its call (a refused a handshake b \
+             began {refused:?} after its heartbeat stopped); trying again"
+        );
+        // b is well again once it runs the caller and reaches a; its call
+        // pool is still empty (the call above never left b).
+        let started = Instant::now();
+        loop {
+            let own = send(b_addr, "GET", "/actor/t/caller-b/fired").await;
+            let ba = send(b_addr, "GET", "/actor/t/on-a/fired").await;
+            if (
+                own.status,
+                own.node.as_deref(),
+                ba.status,
+                ba.node.as_deref(),
+            ) == (200, Some("b"), 200, Some("a"))
+            {
+                break;
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(10),
+                "b was not well again: {own:?} {ba:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
     // Sent again: after b's heartbeat landed, two periods.
     assert!(
         took >= 2 * PERIOD,
@@ -1049,27 +1350,61 @@ async fn a_call_refused_at_the_handshake_is_sent_again_once_the_caller_is_live()
     // While b's heartbeat stays out of the bucket, the call fails, and
     // says why. (b's pooled connection to a is refused first, with a's
     // 503; then b handshakes again.)
-    b.gate.beats.store(false, Ordering::SeqCst);
-    let since = Instant::now();
-    let (body, _) = within(
-        "b's calls refused",
-        since,
-        HORIZON + SLACK,
-        move || async move {
-            let r = send(
-                b_addr,
-                "POST",
-                "/actor/t/caller-b/call?to=t/on-a&path=/fired",
-            )
-            .await;
-            r.body.starts_with("failed:").then_some(r.body)
-        },
-    )
-    .await;
-    assert_eq!(
-        body,
-        "failed:node a refused this node's certificate (this node's heartbeat is not live there)"
-    );
+    const REFUSED: &str =
+        "failed:node a refused this node's certificate (this node's heartbeat is not live there)";
+    let mut tries = 0;
+    loop {
+        tries += 1;
+        b.gate.beats.store(false, Ordering::SeqCst);
+        let since = Instant::now();
+        let (body, _) = until_refused(
+            "b's calls refused",
+            since,
+            HORIZON + SLACK,
+            move || async move {
+                let r = send(b_addr, "POST", CALL).await;
+                // What the caller got: a's answer as `status:body`, or
+                // why there was none.
+                // b's lease ran out: the caller did not run, so no call
+                // of its left b.
+                let lease_out = r.status == 503 && r.body == LEASE_OUT;
+                let hop = match r.body.split_once(':') {
+                    Some(("200", _)) | Some(("503", WITHHELD)) => Hop::Admitted,
+                    Some(("503", NOT_LIVE)) => Hop::KeptAlive,
+                    Some(("403", NOT_THE_SENDER)) => Hop::Held,
+                    _ if r.body == REFUSED => Hop::Handshake,
+                    _ if lease_out => Hop::NotRun,
+                    _ => Hop::Other,
+                };
+                let over = r.body.starts_with("failed:") || lease_out;
+                (hop, r.body.clone(), over.then_some(r.body))
+            },
+        )
+        .await;
+        if body != LEASE_OUT {
+            assert_eq!(body, REFUSED);
+            break;
+        }
+        assert!(
+            tries < TRIES,
+            "b's node lease ran out before its call failed {tries} times"
+        );
+        eprintln!("try {tries}: b's node lease ran out before its call failed; trying again");
+        b.gate.beats.store(true, Ordering::SeqCst);
+        let started = Instant::now();
+        loop {
+            let r = send(b_addr, "POST", CALL).await;
+            if r.body.starts_with("200:") {
+                break;
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(10),
+                "b was not well again: {r:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+    visits.settled(a.addr).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1113,17 +1448,20 @@ async fn an_upgrade_refused_at_the_handshake_is_sent_again_once_the_relay_is_liv
     // from a connection lost after a read the upgrade, and answers 503 at
     // once. Both stages below allow for that 503 and try again, within a
     // bound.
-    const UNREAD: &str = "the actor's node did not answer; retry";
     let b_addr = b.addr;
+    let visits = Visits::default();
+    // The upgrades a let in, as answered: at the end, the WebSockets a
+    // opened. And every answer, shown if the two differ.
+    let let_in = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let answers = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
     let mut tries = 0;
     let took = loop {
         tries += 1;
         // b's heartbeat stops reaching the bucket until a refuses b.
         b.gate.beats.store(false, Ordering::SeqCst);
         let since = Instant::now();
-        within("a refusing b", since, HORIZON + SLACK, move || async move {
-            let r = send(b_addr, "GET", "/actor/t/on-a/fired").await;
-            (r.status == 503 && r.body == UNREAD).then_some(())
+        until_refused("a refusing b", since, HORIZON + SLACK, || {
+            visits.ask(a.addr, b_addr)
         })
         .await;
 
@@ -1135,7 +1473,12 @@ async fn an_upgrade_refused_at_the_handshake_is_sent_again_once_the_relay_is_liv
         b.gate.beats.store(true, Ordering::SeqCst);
         let (status, body) = relayed.await.unwrap();
         let took = asked.elapsed();
+        answers
+            .lock()
+            .unwrap()
+            .push(format!("{status} {body} after {took:?} (try {tries})"));
         if status == 101 {
+            let_in.fetch_add(1, Ordering::SeqCst);
             break took;
         }
         // Anything but the 503 for a refusal b could not recognise fails
@@ -1166,22 +1509,58 @@ async fn an_upgrade_refused_at_the_handshake_is_sent_again_once_the_relay_is_liv
     // and the stage ends on a 503 that took the two periods. (That b then
     // gives up without sending the upgrade again is not seen from here:
     // a would refuse it too.) Every upgrade opens a connection: one that
-    // carried a WebSocket never goes back to b's pool.
+    // carried a WebSocket never goes back to b's pool. And a handshake a
+    // accepted just before b's pin lapsed carries an upgrade a then
+    // holds and refuses with its 403: timed from when it was sent, like
+    // the rest.
     b.gate.beats.store(false, Ordering::SeqCst);
     let since = Instant::now();
-    let (waited, at) = within(
+    let seen = (Arc::clone(&let_in), Arc::clone(&answers));
+    let (waited, at) = until_refused(
         "b's upgrades refused after the wait",
         since,
         HORIZON + SLACK + 2 * PERIOD,
-        move || async move {
-            let asked = Instant::now();
-            let (status, body) = upgrade(b_addr, "/actor/t/on-a/ws").await;
-            let waited = asked.elapsed();
-            (status == 503 && body == UNREAD && waited >= 2 * PERIOD).then_some(waited)
+        move || {
+            let (let_in, answers) = (Arc::clone(&seen.0), Arc::clone(&seen.1));
+            async move {
+                let asked = Instant::now();
+                let (status, body) = upgrade(b_addr, "/actor/t/on-a/ws").await;
+                let waited = asked.elapsed();
+                let hop = match (status, body.as_str()) {
+                    // Let in, its 101 withheld if b's pin lapsed while a
+                    // opened the WebSocket.
+                    (101, _) | (503, WITHHELD) => Hop::Admitted,
+                    (403, NOT_THE_SENDER) => Hop::Held,
+                    (503, UNREAD) if waited >= 2 * PERIOD => Hop::Handshake,
+                    // The 503 at once: a refusal b could not recognise, most
+                    // likely, which the answer does not say.
+                    _ => Hop::Other,
+                };
+                let said = format!("{status} {body} after {waited:?}");
+                if hop == Hop::Admitted {
+                    let_in.fetch_add(1, Ordering::SeqCst);
+                }
+                answers.lock().unwrap().push(said.clone());
+                (hop, said, (hop == Hop::Handshake).then_some(waited))
+            }
         },
     )
     .await;
     eprintln!("503 after a wait of {waited:?}, {at:?} after b's heartbeat stopped");
+    // b's 503 after a wait says a's handshake refused it, and so would a
+    // connection lost later: a itself says what it let in. Every
+    // WebSocket it opened is one whose upgrade was answered as let in,
+    // and it ran no visit since its count was last compared.
+    let opened = opened_on_a(a.addr).await;
+    let answers = answers.lock().unwrap().clone();
+    assert_eq!(
+        opened,
+        let_in.load(Ordering::SeqCst),
+        "the WebSockets a opened, and the upgrades answered as let in: {answers:#?}"
+    );
+    let withheld = answers.iter().filter(|a| a.contains(WITHHELD)).count();
+    eprintln!("a opened {opened} WebSockets, {withheld} of them with the 101 withheld");
+    visits.settled(a.addr).await;
 }
 
 /// ADR 0020, amendment of 2026-11-14: a node trusts a peer's pin on the
