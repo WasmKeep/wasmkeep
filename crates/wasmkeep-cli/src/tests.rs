@@ -1905,6 +1905,13 @@ fn actor_where_shows_the_owner_and_writes_nothing() {
         record(None).encode(),
     );
     let before = keys_of(&store);
+    // The owners' folders are never listed: each record's time comes from
+    // its own GET.
+    let unlisted: std::sync::Arc<dyn ObjectStore> = std::sync::Arc::new(FailingGet {
+        inner: std::sync::Arc::clone(&store),
+        key: Path::from("none"),
+        no_list: Some("wk/state/"),
+    });
     let super::Cli {
         command: super::Command::Actor(super::ActorCommand::Where(args)),
         ..
@@ -1931,7 +1938,7 @@ fn actor_where_shows_the_owner_and_writes_nothing() {
             minor: this.1,
         };
         super::actor_where::report_on(&args, Some(this), || {
-            Ok((std::sync::Arc::clone(&store), "wk".into()))
+            Ok((std::sync::Arc::clone(&unlisted), "wk".into()))
         })
         .unwrap()
     };
@@ -1950,7 +1957,7 @@ fn actor_where_shows_the_owner_and_writes_nothing() {
     assert_eq!(report.warnings, Vec::<String>::new());
     // A `wasmkeep` whose own version cannot be read still answers.
     let unread = super::actor_where::report_on(&args, None, || {
-        Ok((std::sync::Arc::clone(&store), "wk".into()))
+        Ok((std::sync::Arc::clone(&unlisted), "wk".into()))
     })
     .unwrap();
     assert!(unread.warnings.is_empty());
@@ -1984,6 +1991,49 @@ fn actor_where_shows_the_owner_and_writes_nothing() {
     assert_eq!(json[3]["placed"], false);
     // Read-only: not one key was written, changed or removed.
     assert_eq!(keys_of(&store), before);
+}
+
+/// `actor where` refuses an ownership record it cannot decode, naming it,
+/// rather than report the actor as not placed.
+#[test]
+fn actor_where_refuses_an_undecodable_record() {
+    use clap::Parser as _;
+    use object_store::{
+        ObjectStore, ObjectStoreExt as _, PutPayload, memory::InMemory, path::Path,
+    };
+    use wasmkeep_cluster::state_root::{Family, StateRoot};
+    let store: std::sync::Arc<dyn ObjectStore> = std::sync::Arc::new(InMemory::new());
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let key = StateRoot::new("wk", "acme", "shop").bucket_key(Family::Owners, "room/lobby");
+    rt.block_on(store.put(
+        &Path::from(key.clone()),
+        PutPayload::from(b"not a record".to_vec()),
+    ))
+    .unwrap();
+    let super::Cli {
+        command: super::Command::Actor(super::ActorCommand::Where(args)),
+        ..
+    } = super::Cli::try_parse_from([
+        "wasmkeep",
+        "actor",
+        "where",
+        "--app",
+        "acme/shop",
+        "--bucket",
+        "s3://b/wk",
+        "room/lobby",
+    ])
+    .unwrap()
+    else {
+        unreachable!()
+    };
+    let error = super::actor_where::report_on(&args, None, || {
+        Ok((std::sync::Arc::clone(&store), "wk".into()))
+    })
+    .unwrap_err()
+    .to_string();
+    assert!(error.contains("cannot be decoded"), "{error}");
+    assert!(error.contains("owners/room/lobby"), "{error}");
 }
 
 /// `control/changed` is overwritten without a condition, but a bucket may
@@ -2119,9 +2169,7 @@ fn accept_loss_by_node_gives_up_only_that_nodes_pointers() {
     else {
         unreachable!()
     };
-    let lines = rt
-        .block_on(super::accept_loss_on(&args, store.clone(), "wk"))
-        .unwrap();
+    let lines = accept_loss_lines(&rt, &args, &store).unwrap();
     let joined = lines.join("\n");
     assert_eq!(lines.len(), 3, "{joined}");
     assert!(
@@ -2151,8 +2199,239 @@ fn accept_loss_by_node_gives_up_only_that_nodes_pointers() {
         assert_eq!(&read(name), before, "{name}");
     }
     // Run again: nothing left of n3's but the live holder's.
-    let again = rt
-        .block_on(super::accept_loss_on(&args, store.clone(), "wk"))
-        .unwrap();
+    let again = accept_loss_lines(&rt, &args, &store).unwrap();
     assert_eq!(again.len(), 1, "{again:?}");
+}
+
+/// `actor accept-loss` on `store` (prefix `wk`), its lines collected.
+fn accept_loss_lines(
+    rt: &tokio::runtime::Runtime,
+    args: &super::AcceptLossArgs,
+    store: &std::sync::Arc<dyn object_store::ObjectStore>,
+) -> anyhow::Result<Vec<String>> {
+    let mut lines = Vec::new();
+    rt.block_on(super::accept_loss_on(args, store.clone(), "wk", &mut |l| {
+        lines.push(l.to_owned());
+        Ok(())
+    }))?;
+    Ok(lines)
+}
+
+/// A store whose every read of `key` fails, and that refuses a listing
+/// under `no_list` (a panic).
+#[derive(Debug)]
+struct FailingGet {
+    inner: std::sync::Arc<dyn object_store::ObjectStore>,
+    key: object_store::path::Path,
+    no_list: Option<&'static str>,
+}
+
+impl std::fmt::Display for FailingGet {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("store with a failing read")
+    }
+}
+
+#[async_trait::async_trait]
+impl object_store::ObjectStore for FailingGet {
+    async fn put_opts(
+        &self,
+        path: &object_store::path::Path,
+        payload: object_store::PutPayload,
+        opts: object_store::PutOptions,
+    ) -> object_store::Result<object_store::PutResult> {
+        self.inner.put_opts(path, payload, opts).await
+    }
+    async fn put_multipart_opts(
+        &self,
+        path: &object_store::path::Path,
+        opts: object_store::PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        self.inner.put_multipart_opts(path, opts).await
+    }
+    async fn get_opts(
+        &self,
+        path: &object_store::path::Path,
+        opts: object_store::GetOptions,
+    ) -> object_store::Result<object_store::GetResult> {
+        if *path == self.key {
+            return Err(object_store::Error::Generic {
+                store: "test",
+                source: "injected read failure".into(),
+            });
+        }
+        self.inner.get_opts(path, opts).await
+    }
+    fn list(
+        &self,
+        prefix: Option<&object_store::path::Path>,
+    ) -> futures_util::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+    {
+        if let (Some(no), Some(p)) = (self.no_list, prefix) {
+            assert!(!p.as_ref().starts_with(no), "listed {p}");
+        }
+        self.inner.list(prefix)
+    }
+    fn delete_stream(
+        &self,
+        paths: futures_util::stream::BoxStream<
+            'static,
+            object_store::Result<object_store::path::Path>,
+        >,
+    ) -> futures_util::stream::BoxStream<'static, object_store::Result<object_store::path::Path>>
+    {
+        self.inner.delete_stream(paths)
+    }
+    async fn list_with_delimiter(
+        &self,
+        prefix: Option<&object_store::path::Path>,
+    ) -> object_store::Result<object_store::ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+    async fn copy_opts(
+        &self,
+        from: &object_store::path::Path,
+        to: &object_store::path::Path,
+        opts: object_store::CopyOptions,
+    ) -> object_store::Result<()> {
+        self.inner.copy_opts(from, to, opts).await
+    }
+}
+
+/// An error at a later actor does not hide the losses already accepted:
+/// each one is given out as it is made, before the error.
+#[test]
+fn accept_loss_reports_each_change_before_a_later_error() {
+    use clap::Parser as _;
+    use object_store::{ObjectStore, ObjectStoreExt as _, memory::InMemory, path::Path};
+    use wasmkeep_cluster::node_lease::OwnerRecord;
+    use wasmkeep_cluster::recorded_head::{NodeName, RecordedHead, StoreId, Tail};
+    let inner: std::sync::Arc<dyn ObjectStore> = std::sync::Arc::new(InMemory::new());
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let key = |name: &str| Path::from(format!("wk/state/acme/shop/owners/c/{name}"));
+    let record = OwnerRecord {
+        holder: None,
+        generation: 5,
+        recorded: Some(RecordedHead {
+            tail: Some(Tail {
+                node: NodeName::new("n3").unwrap(),
+                store: StoreId([3; 16]),
+                generation: 4,
+            }),
+            ..RecordedHead::UNKNOWN
+        }),
+    };
+    rt.block_on(async {
+        for name in ["a", "b"] {
+            inner.put(&key(name), record.encode().into()).await.unwrap();
+        }
+    });
+    let store: std::sync::Arc<dyn ObjectStore> = std::sync::Arc::new(FailingGet {
+        inner,
+        key: key("b"),
+        no_list: None,
+    });
+    let super::Cli {
+        command: super::Command::Actor(super::ActorCommand::AcceptLoss(args)),
+        ..
+    } = super::Cli::try_parse_from([
+        "wasmkeep",
+        "actor",
+        "accept-loss",
+        "--app",
+        "acme/shop",
+        "--node",
+        "n3",
+        "--bucket",
+        "s3://b/wk",
+    ])
+    .unwrap()
+    else {
+        unreachable!()
+    };
+    let mut lines = Vec::new();
+    let result = rt.block_on(super::accept_loss_on(&args, store, "wk", &mut |l| {
+        lines.push(l.to_owned());
+        Ok(())
+    }));
+    let error = result.unwrap_err().to_string();
+    assert!(error.contains("c/b"), "{error}");
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(
+        lines[0].contains("c/a: gave up the writes of generation 4 that n3"),
+        "{lines:?}"
+    );
+}
+
+/// An output that cannot be written stops `actor accept-loss` before the
+/// next actor: a loss accepted with no line to record it is the last one,
+/// and the error carries the line it could not write.
+#[test]
+fn accept_loss_stops_at_a_failing_output() {
+    use clap::Parser as _;
+    use object_store::{ObjectStore, ObjectStoreExt as _, memory::InMemory, path::Path};
+    use wasmkeep_cluster::node_lease::OwnerRecord;
+    use wasmkeep_cluster::recorded_head::{NodeName, RecordedHead, StoreId, Tail};
+    let store: std::sync::Arc<dyn ObjectStore> = std::sync::Arc::new(InMemory::new());
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let key = |name: &str| Path::from(format!("wk/state/acme/shop/owners/c/{name}"));
+    let record = OwnerRecord {
+        holder: None,
+        generation: 5,
+        recorded: Some(RecordedHead {
+            tail: Some(Tail {
+                node: NodeName::new("n3").unwrap(),
+                store: StoreId([3; 16]),
+                generation: 4,
+            }),
+            ..RecordedHead::UNKNOWN
+        }),
+    };
+    rt.block_on(async {
+        for name in ["a", "b"] {
+            store.put(&key(name), record.encode().into()).await.unwrap();
+        }
+    });
+    let super::Cli {
+        command: super::Command::Actor(super::ActorCommand::AcceptLoss(args)),
+        ..
+    } = super::Cli::try_parse_from([
+        "wasmkeep",
+        "actor",
+        "accept-loss",
+        "--app",
+        "acme/shop",
+        "--node",
+        "n3",
+        "--bucket",
+        "s3://b/wk",
+    ])
+    .unwrap()
+    else {
+        unreachable!()
+    };
+    let mut calls = 0;
+    let result = rt.block_on(super::accept_loss_on(
+        &args,
+        store.clone(),
+        "wk",
+        &mut |_| {
+            calls += 1;
+            Err(std::io::Error::other("disk full"))
+        },
+    ));
+    let error = result.unwrap_err().to_string();
+    assert_eq!(calls, 1, "{error}");
+    assert!(error.contains("disk full"), "{error}");
+    assert!(
+        error.contains("c/a: gave up the writes of generation 4 that n3"),
+        "{error}"
+    );
+    let read = |name: &str| {
+        let body =
+            rt.block_on(async { store.get(&key(name)).await.unwrap().bytes().await.unwrap() });
+        OwnerRecord::decode(&body).unwrap()
+    };
+    assert_ne!(read("a"), record, "a's loss was accepted");
+    assert_eq!(read("b"), record, "b was not reached");
 }

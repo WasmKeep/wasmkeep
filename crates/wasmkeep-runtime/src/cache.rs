@@ -100,7 +100,8 @@ impl ComponentCache {
     /// An unreadable or incompatible cache entry is replaced, not returned
     /// as an error, and so is one others could have written or a symlink.
     /// In a cache directory others could write to, `wasm` is compiled
-    /// without the cache.
+    /// without the cache. A failure to store the artifact is logged, and
+    /// the component compiled is still returned.
     pub fn get_or_compile(&self, wasm: &[u8]) -> Result<Component, Error> {
         let dir = match checked::open_dir(&self.dir) {
             Ok(dir) => dir,
@@ -126,8 +127,16 @@ impl ComponentCache {
         let artifact = self.runtime.precompile(wasm)?;
         {
             let _maintenance = self.maintenance.lock().unwrap_or_else(|p| p.into_inner());
-            if artifact.len() as u64 <= MAX_CACHE_BYTES {
-                write_atomically(&self.dir, &path, &artifact, &mut temp_names())?;
+            // The compile succeeded: a cache that cannot store it costs a
+            // compile at the next start, not this one.
+            if artifact.len() as u64 <= MAX_CACHE_BYTES
+                && let Err(error) = write_atomically(&self.dir, &path, &artifact, &mut temp_names())
+            {
+                tracing::warn!(
+                    path = %path.display(),
+                    %error,
+                    "compiled component not cached; it is compiled again at the next start"
+                );
             }
             self.prune(&dir);
         }

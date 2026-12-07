@@ -119,10 +119,17 @@ pub(crate) fn run(mut project: Project, options: Options) -> anyhow::Result<()> 
     if options.no_huge_pages {
         crate::huge_pages(crate::HugePages::Off);
     }
-    project::run_builds(&project)?;
+    let builds = first_builds(&project)?;
     if let Some(assets) = &mut project.assets {
         assets.dir = assets.dir.canonicalize().context("assets directory")?;
     }
+    // Taken before the first load and the first assets scan: a change made
+    // since is seen by the first poll.
+    let seen = Seen {
+        builds,
+        inputs: fingerprint(inputs(&project).iter().map(PathBuf::as_path)),
+        assets: project.assets.as_ref().map(|a| asset_fingerprint(&a.dir)),
+    };
     let rt = wasmkeep_cli::serving_runtime()?;
     let _entered = rt.enter();
     let runtime = Runtime::new(&RuntimeConfig::default())?;
@@ -201,6 +208,7 @@ pub(crate) fn run(mut project: Project, options: Options) -> anyhow::Result<()> 
         );
         let watcher = tokio::spawn(watch(
             project,
+            seen,
             service.clone(),
             rules,
             options.poll,
@@ -318,20 +326,40 @@ impl Builds {
     }
 }
 
+/// Runs every item's build once, the `watch` fingerprints taken before it
+/// starts: an edit saved during the first build is a change for the first
+/// poll, so it is built too.
+fn first_builds(project: &Project) -> anyhow::Result<Builds> {
+    let builds = Builds::new(project);
+    project::run_builds(project)?;
+    Ok(builds)
+}
+
+/// What the watcher starts from, taken before the first build, load and
+/// assets scan.
+struct Seen {
+    builds: Builds,
+    inputs: Fingerprint,
+    assets: Option<Fingerprint>,
+}
+
 /// Polls each item's `watch` paths (a change runs its build) and the
 /// inputs (a change reloads the app). A failed build or reload keeps the
 /// previous version serving.
 async fn watch(
     project: Project,
+    seen: Seen,
     service: ActorService,
     rules: wasmkeep_server::AccessRules,
     poll: Duration,
     local_assets: Option<std::sync::Arc<wasmkeep_server::assets::Local>>,
 ) {
-    let mut builds = Builds::new(&project);
-    let mut seen_inputs = fingerprint(inputs(&project).iter().map(PathBuf::as_path));
+    let Seen {
+        mut builds,
+        inputs: mut seen_inputs,
+        assets: mut assets_seen,
+    } = seen;
     let requires = requires(&project);
-    let mut assets_seen = project.assets.as_ref().map(|a| asset_fingerprint(&a.dir));
     let mut seq = 1;
     loop {
         tokio::time::sleep(poll).await;
@@ -426,6 +454,26 @@ mod tests {
             .unwrap()
             .set_modified(t)
             .unwrap();
+    }
+
+    /// An edit saved while the first build runs (at start, before the
+    /// watcher) is built by the first poll.
+    #[cfg(unix)]
+    #[test]
+    fn an_edit_during_the_first_build_is_built_by_the_first_poll() {
+        let dir = tempfile::tempdir().unwrap();
+        let text = "[app]\ntenant='t'\nname='n'\n\
+                    [classes.a]\ncomponent='a.wasm'\nbuild='echo 2 > a/src'\nwatch=['a']\n";
+        std::fs::create_dir_all(dir.path().join("a")).unwrap();
+        touch(&dir.path().join("a/src"), 1);
+        let p = project::parse(text, &dir.path().join(project::FILE_NAME)).unwrap();
+        let mut builds = first_builds(&p).unwrap();
+        let mut ran = Vec::new();
+        assert!(builds.poll(&p, |w, _| {
+            ran.push(w.to_owned());
+            Ok(())
+        }));
+        assert_eq!(ran, ["class a"], "the edit during the first build");
     }
 
     #[test]

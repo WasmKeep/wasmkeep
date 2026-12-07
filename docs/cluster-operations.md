@@ -604,6 +604,8 @@ the node that owns it, whether that node is live (as `cluster status`
 counts it), and how long ago the record was written, which is when that
 node took the actor. An actor with no record, or one released by its
 owner (idle), is `not placed`: its next event claims it wherever it lands.
+A record the command cannot decode (written by a newer `wasmkeep`, or
+damaged) is an error naming its key, never `not placed`.
 Use it to check that two actors, a busy room and the pusher that feeds it,
 run on different nodes before and after an `actor move`. `--json` prints
 the same for scripts (`actor`, `app`, `placed`, `owner`, `live`,
@@ -695,8 +697,11 @@ the bucket's time for that lease), the command writes it one generation
 up, naming nobody, with no witness and no recorded head, and prints the
 actor, the node and store given up and the generation whose writes they
 may have held. A record held by a live node is left alone, and so is one
-that changed while it was read; run the command again. The actor's next
-event serves what the bucket holds. It cannot be undone.
+that changed while it was read; run the command again. Each actor's line
+is printed as its record is written, so an error at a later actor (the
+bucket not answering, say) still shows every change already made; run
+the command again for the rest. The actor's next event serves what the
+bucket holds. It cannot be undone.
 
 **The `witness` word.** Every node of 0.12 or later with a cluster
 listener announces `witness`, opens its witness store under

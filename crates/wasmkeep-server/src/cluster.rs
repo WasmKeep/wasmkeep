@@ -939,11 +939,7 @@ impl Cluster {
         // Random per runtime, published in every heartbeat (a second
         // process writing this id shows another one), so never the seed of
         // call nonces, which nobody can guess (`nonce_seed`).
-        let instance = random_hex(8).unwrap_or_else(|_| {
-            // No /dev/urandom: the process and the start time still make
-            // it unique to this run.
-            format!("{:08x}{:08x}", std::process::id(), now_ms() & 0xffff_ffff)
-        });
+        let instance = instance_id(random_hex(8))?;
         let membership = membership.with_instance(instance.clone());
         let refuse_plaintext = config.cluster_plaintext == ClusterPlaintext::Refuse;
         // The process's transport: made by its first (and only) app.
@@ -2788,12 +2784,19 @@ fn now_ms() -> u64 {
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
-/// `n` random bytes from the OS, as hex.
-fn random_hex(n: usize) -> std::io::Result<String> {
-    use std::io::Read;
+/// `n` random bytes from the operating system, as hex.
+fn random_hex(n: usize) -> Result<String, String> {
     let mut buf = vec![0u8; n];
-    std::fs::File::open("/dev/urandom")?.read_exact(&mut buf)?;
+    ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut buf)
+        .map_err(|_| "the operating system gave no random bytes".to_owned())?;
     Ok(buf.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// The runtime's instance id from random bytes, or the start fails: an id
+/// made of the process id and the clock could repeat one a peer still
+/// holds for an earlier run.
+fn instance_id(random: Result<String, String>) -> Result<String, crate::Error> {
+    random.map_err(|e| crate::Error::Config(format!("no randomness for the instance id: {e}")))
 }
 
 #[cfg(test)]

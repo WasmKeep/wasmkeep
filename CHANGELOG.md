@@ -38,6 +38,32 @@ In development; nothing is released from this section yet.
   file modes), the node makes no node links and logs why until
   `chmod 600` on the file.
 
+- **Resident pool of several apps.** When a process's pool was full and
+  no app above its resident floor had an idle resident (every app at its
+  floor, say), a wake-up waited for an idle timeout (503 until then); it
+  now evicts its own app's least recently active idle resident. The
+  default floor now shares what the apps' explicit `min-resident` floors
+  leave, so the floors can no longer add up to more than the process's
+  limit.
+- **Component cache.** A failure to store a compiled component in the
+  cache directory (a full disk, say) no longer fails the compile: it is
+  logged, and the component is compiled again at the next start.
+- **Cluster.** A node suspected after an event it did not take, before
+  any heartbeat named its process, was chosen again at the next refresh;
+  the suspicion now takes the first process seen. The process's instance
+  id comes from the operating system's randomness, and the start fails
+  without it rather than fall back to the process id and the clock. The
+  blob-link start proof names its probe folder from the same randomness.
+- **`wasmkeep actor accept-loss`** prints each actor's change as it is
+  made: an error at a later actor no longer hides the losses already
+  accepted, which cannot be undone.
+- **`wasmkeep actor where`** fails, naming the key, on an ownership
+  record it cannot decode, instead of reporting the actor as not placed;
+  and it reads a placed actor's time from the record's own read, instead
+  of listing its whole class folder.
+- **`wasmkeep dev`** takes the watchers' first fingerprints before the
+  first build: an edit saved while it runs is rebuilt.
+
 ## 0.12.0 (unreleased)
 
 In development; nothing is released from this section yet. Upgrading
