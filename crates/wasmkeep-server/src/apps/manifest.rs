@@ -496,6 +496,14 @@ impl Connection {
                 "connection {binding}: classes must name at least one class or `{FRONT}`"
             ));
         }
+        // Each class of a shared binding holds at most `pool - 1`
+        // connections (ADR 0032, section 7): a pool of 1 would leave none.
+        if self.pool < 2 && self.classes.len() > 1 {
+            return Err(format!(
+                "connection {binding}: pool must be at least 2 when several classes share it \
+                 (each holds at most pool - 1)"
+            ));
+        }
         Ok(())
     }
 

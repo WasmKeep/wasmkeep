@@ -2200,3 +2200,30 @@ fn witness_calls_require_the_floor_and_every_live_nodes_word() {
     assert_eq!(local.rule, Rule::Local);
     assert_eq!(local.since, v(0, 12));
 }
+
+/// A restore's refusal names what the gated manifest carries.
+#[test]
+fn a_restore_refusal_names_what_its_manifest_carries() {
+    for (number, carries) in [
+        (8, "apart-from or spread"),
+        (9, "`peer-held` class"),
+        (10, "a connection"),
+    ] {
+        let needs = FORMATS
+            .iter()
+            .find(|f| f.name == format!("wasmkeep-manifest {number}"))
+            .unwrap();
+        let e = restore_floor(
+            v(0, 13),
+            Ok(Some(v(0, 7))),
+            None,
+            Some(needs),
+            std::iter::empty::<&NodeInfo>(),
+        )
+        .unwrap_err();
+        assert!(
+            e.contains(&format!("wasmkeep-manifest {number} (")) && e.contains(carries),
+            "{e}"
+        );
+    }
+}
