@@ -16,7 +16,7 @@ class Runner(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
         (self.root / 'scripts').mkdir()
-        for name in ('check.sh', 'doctor.sh', 'release-notes.sh'):
+        for name in ('check.sh', 'doctor.sh', 'release-notes.sh', 'connect-suites.sh'):
             shutil.copy2(SCRIPTS / name, self.root / 'scripts' / name)
         self.write('CHANGELOG.md', '# Changelog\n\n## 1.2.3\n\nNotes.\n')
         for name in ('docs-site.sh', 'cli-reference.sh', 'licenses.sh', 's3-suites.sh', 'languages.sh',
@@ -37,7 +37,8 @@ class Runner(unittest.TestCase):
         self.bin.mkdir()
         stub = '''#!/bin/bash
 name=${0##*/}
-printf '%s %s flags=%s seeds=%s\\n' "$name" "$*" "${RUSTFLAGS:-}" "${WASMKEEP_SIM_SEEDS:-}" >> "$CALLS"
+printf '%s %s flags=%s seeds=%s pg=%s\\n' "$name" "$*" "${RUSTFLAGS:-}" "${WASMKEEP_SIM_SEEDS:-}" \
+  "${WASMKEEP_TEST_POSTGRES_URL:-}" >> "$CALLS"
 if [[ -n "${FAIL_MATCH:-}" && "$name $*" == *"$FAIL_MATCH"* ]]; then exit 9; fi
 case "$name $*" in
   'rustc --print target-libdir --target wasm32-wasip2') echo \"$TARGET_LIBDIR\" ;;
@@ -49,7 +50,12 @@ esac
         for name in ('cargo', 'rustup', 'rustc', 'mdbook', 'python3', 'go', 'npm', 'wasm-tools', 'wit-bindgen',
                      'clang', 'node', 'tinygo', 'wit-bindgen-go', 'componentize-py', 'ldc2'):
             self.write('bin/' + name, stub, executable=True)
-        self.env = {k: v for k, v in os.environ.items() if k != 'WASMKEEP_TEST_THREADS'}
+        # No container runtime unless a test gives one: the real docker or
+        # podman further on PATH is never reached.
+        for name in ('docker', 'podman'):
+            self.write('bin/' + name, '#!/bin/sh\necho "' + name + ' $*" >> "$CALLS"\nexit 1\n', executable=True)
+        self.env = {k: v for k, v in os.environ.items()
+                    if k not in ('WASMKEEP_TEST_THREADS', 'WASMKEEP_TEST_POSTGRES_URL')}
         self.env.update(PATH=str(self.bin) + os.pathsep + os.environ['PATH'], CALLS=str(self.root / 'calls'))
         self.write('target-libs/libcore-test.rlib', '')
         self.env['TARGET_LIBDIR'] = str(self.root / 'target-libs')
@@ -150,6 +156,89 @@ esac
         self.assertIn('s3-suites.sh', calls)
         self.assertNotIn('the S3 suites', result.stdout)
 
+    def docker(self, ready=True):
+        self.write('bin/docker', '''#!/bin/sh
+echo "docker $*" >> "$CALLS"
+case "$1" in
+  port) echo 127.0.0.1:55432 ;;
+  exec) [ -n "%s" ] || exit 1 ;;
+esac
+''' % ('ready' if ready else ''), executable=True)
+
+    def test_connect_without_a_runtime_is_listed_as_not_run(self):
+        result, calls = self.run_check('--connect')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('== not run', result.stdout)
+        self.assertIn('the PostgreSQL suites (no docker or podman answering', result.stdout)
+        self.assertNotIn('docker run', calls)
+        self.assertNotIn('nextest', calls)
+
+    def test_connect_starts_a_container_and_says_no_suites_yet(self):
+        self.docker()
+        result, calls = self.run_check('--connect')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('docker info', calls)
+        self.assertIn('-p 127.0.0.1::5432 docker.io/library/postgres:18.4', calls)
+        self.assertIn('docker rm -f wasmkeep-connect-', calls)
+        self.assertNotIn('nextest', calls)
+        self.assertIn('- no connect suites yet', result.stdout)
+        self.assertIn('selected checks passed', result.stdout)
+
+    def test_podman_when_docker_does_not_answer(self):
+        self.docker()
+        os.rename(self.bin / 'docker', self.bin / 'podman')
+        self.write('bin/podman', (self.bin / 'podman').read_text().replace('docker $*', 'podman $*'), executable=True)
+        self.write('bin/docker', '#!/bin/sh\necho "docker $*" >> "$CALLS"\nexit 1\n', executable=True)
+        result, calls = self.run_check('--connect')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('podman run', calls)
+        self.assertIn('podman rm -f', calls)
+        self.assertNotIn('docker run', calls)
+
+    def test_connect_runs_the_connect_suites_against_the_container(self):
+        self.docker()
+        self.write('crates/wasmkeep-server/tests/connect_postgres.rs', '')
+        self.write('crates/wasmkeep-server/tests/cluster/connect.rs', '')
+        result, calls = self.run_check('--connect')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('-p wasmkeep-server --locked --test connect_postgres --test cluster'
+                      ' -E binary(/^connect_/) | (binary(=cluster) & test(/^connect::/))', calls)
+        self.assertIn('pg=postgres://postgres:connect-test@127.0.0.1:55432/connect_test', calls)
+        self.assertNotIn('PostgreSQL suites', result.stdout.split('== not run')[-1])
+
+    def test_connect_uses_the_given_database_without_a_container(self):
+        self.docker()
+        self.write('crates/wasmkeep-server/tests/connect_postgres.rs', '')
+        self.env['WASMKEEP_TEST_POSTGRES_URL'] = 'postgres://u:secret@db.invalid/x'
+        result, calls = self.run_check('--connect')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn('\ndocker ', '\n' + calls)
+        self.assertIn('--test connect_postgres -E', calls)
+        self.assertIn('pg=postgres://u:secret@db.invalid/x', calls)
+        self.assertNotIn('secret', result.stdout + result.stderr)
+
+    def test_connect_failure_propagates_and_removes_the_container(self):
+        self.docker()
+        self.write('crates/wasmkeep-server/tests/connect_postgres.rs', '')
+        result, calls = self.run_check('--connect', fail='--test connect_postgres')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn('selected checks passed', result.stdout)
+        self.assertIn('docker rm -f wasmkeep-connect-', calls)
+
+    def test_without_connect_the_postgresql_suites_are_listed(self):
+        self.write('crates/wasmkeep-server/src/error.rs', '')
+        result, calls = self.run_check()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('the PostgreSQL suites (the connector): --connect', result.stdout)
+        self.assertNotIn('\ndocker ', '\n' + calls)
+        # A documentation change lists nothing gated on a database.
+        (self.root / 'crates/wasmkeep-server/src/error.rs').unlink()
+        (self.root / 'calls').unlink()
+        self.write('docs/note.md', 'A note\n')
+        result, _ = self.run_check()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn('PostgreSQL', result.stdout)
+
     def test_simulation_only_runs_real_simulation(self):
         self.write('sim/tests/example.rs', '')
         result, calls = self.run_check()
@@ -249,6 +338,8 @@ esac
         self.assertIn('== not run', result.stdout)
         self.assertIn('the S3 suites', result.stdout)
         self.assertIn('real-bucket soak', result.stdout)
+        self.assertIn('the PostgreSQL suites (the connector): --connect', result.stdout)
+        self.assertIn("the feed's PostgreSQL target tests (WASMKEEP_TEST_POSTGRES_URL unset)", result.stdout)
         self.assertIn('languages.sh', calls)
         self.assertNotIn('every language (CHECK_SKIP_LANGS=1)', result.stdout)
 

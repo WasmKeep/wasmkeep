@@ -41,8 +41,10 @@ workspace tests, scanner/runner tests, every guest SDK's unit tests,
 check, dependency checks and the full docs site, and builds every example and
 language whose tools are installed (the ones it skipped are listed as not run;
 `CHECK_SKIP_LANGS=1` skips them all). It does not replace CI's OS and
-architecture matrix, S3/failover tests (`--s3`), LTX Go conformance, or
-real-bucket durability validation. Run the relevant additional checks
+architecture matrix, S3/failover tests (`--s3`), the suites gated on a
+PostgreSQL (`--connect`: the database `WASMKEEP_TEST_POSTGRES_URL` names, or
+one started with docker or podman, else listed as not run), LTX Go
+conformance, or real-bucket durability validation. Run the relevant additional checks
 for changes in those areas. The light documentation check validates relative
 links and Markdown anchors, not remote links.
 
@@ -61,7 +63,7 @@ Actions) is split so that a pull request waits a minute or two, not ten:
   in progress.
 - **Nightly, and by hand before a release**: everything, which adds the
   test suites on Linux x86_64, arm64 and macOS, every language, and the S3
-  suites (`gh workflow run ci.yml --ref main`). A failure there is fixed
+  suites and the PostgreSQL suites (`gh workflow run ci.yml --ref main`). A failure there is fixed
   forward. A release needs a passing full run on its tagged commit
   ([releasing](docs/releasing.md)).
 - **The benchmark comparison** (base against the change) runs on a pull
