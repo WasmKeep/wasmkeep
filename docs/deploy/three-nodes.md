@@ -12,7 +12,8 @@ twelve hours and 35 kills on
 Read [Running a cluster](../cluster.md) for how ownership, forwarding and
 replication work. This page is the setup. Each node is installed as in
 [One server](single-node.md) (binary, user, systemd unit, directories);
-only the flags differ.
+only the flags differ, and the stop timeout: a cluster node needs
+`TimeoutStopSec=35` (see [stop timeouts](#operating-it)).
 
 > **Pre-alpha.** The cluster is tested in simulation, with real processes
 > against an S3 API, and against Cloudflare R2 and OVHcloud Object Storage

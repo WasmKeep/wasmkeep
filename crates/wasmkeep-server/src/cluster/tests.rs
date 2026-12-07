@@ -2678,8 +2678,9 @@ async fn a_stop_after_a_failed_first_try_creates_and_releases_the_lease() {
     })
     .await
     .expect("the first lease write was never tried");
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    assert!(store.get(&StorePath::from("nodes/a")).await.is_err());
+    // The stop, in the wait after the failed try (the next is 1 s away).
+    a.lease_stop.send_replace(true);
+    assert_eq!(gate.writes.load(std::sync::atomic::Ordering::SeqCst), 1);
     assert!(a.stop_node_lease(a.node_lease_stop_limit()).await);
     // The failed try, the one more (a create), the release.
     assert_eq!(gate.writes.load(std::sync::atomic::Ordering::SeqCst), 3);
