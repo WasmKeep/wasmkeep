@@ -1372,3 +1372,39 @@ async fn no_reserved_socket_means_no_connection_and_a_shared_pool_needs_two() {
         Err(Failure::NotAllowed(_))
     ));
 }
+
+#[tokio::test]
+async fn a_connect_dropped_before_its_first_poll_frees_its_slot() {
+    let s = server(Mode::Answer).await;
+    let c = connectors_for(opened(s.addr), &plain_url(s.addr), 2);
+    assert_eq!(
+        c.drop_an_unpolled_connect("c", "main").await,
+        Some((0, 0, 0))
+    );
+    // And the pool still serves.
+    assert!(c.call("c", far(), "main", select(), None).await.is_ok());
+}
+
+#[test]
+fn a_runtime_shut_down_with_a_connect_in_flight_frees_its_slot() {
+    // The call and its connect are both dropped when the runtime goes.
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (c, addr) = rt.block_on(async {
+        let s = server(Mode::SlowHello).await;
+        let c = Arc::new(connectors_for(opened(s.addr), &plain_url(s.addr), 2));
+        let call = {
+            let c = Arc::clone(&c);
+            tokio::spawn(async move { c.call("c", far(), "main", select(), None).await })
+        };
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(c.counts("main"), Some((0, 1, 0)));
+        drop(call);
+        (c, s.addr)
+    });
+    drop(rt);
+    let _ = addr;
+    assert_eq!(c.counts("main"), Some((0, 0, 0)));
+}
