@@ -7,6 +7,22 @@ command line; its notes say what changed and how to move.
 The text under a version's heading is its GitHub release text
 (`.github/workflows/release.yml` copies it).
 
+## 0.13.0 (unreleased)
+
+In development; nothing is released from this section yet.
+
+### Fixed
+
+- **Outbound limits hold per node with several apps.** `serve --node-file`
+  gave each app's runtime its own "per node" outbound budget, so twenty
+  apps could hold twenty times the node's 256 open requests and 32 name
+  lookups. The apps of one process now share one budget.
+- **A name with an address that never answers.** Outbound HTTP tried a
+  name's addresses one after the other, each with the whole connect
+  deadline, so an address that dropped packets used all of it and the
+  next was never tried. Each address now gets an equal share of the time
+  left.
+
 ## 0.12.0 (unreleased)
 
 In development; nothing is released from this section yet. Upgrading
