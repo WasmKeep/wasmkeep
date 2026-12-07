@@ -487,6 +487,89 @@ async fn an_unknown_outcome_stays_unknown_when_the_retry_cannot_connect() {
     }
 }
 
+/// A proxy to the database that makes two placements of one order overlap
+/// inside PostgreSQL. While armed, it forwards each order's insert at once
+/// and holds every `COMMIT` until two inserts have been forwarded and
+/// 300 ms have passed since the second: the second transaction's insert
+/// then waits on the first's uncommitted row, and goes on (to `DO
+/// NOTHING`) only once the first commits.
+struct Overlap {
+    addr: SocketAddr,
+    armed: Arc<AtomicBool>,
+    /// Inserts forwarded since armed, and when the second one was.
+    inserts: Arc<std::sync::Mutex<(usize, Option<std::time::Instant>)>>,
+}
+
+const INSERT_MARK: &[u8] = b"INSERT INTO wk_example_orders";
+
+fn contains(hay: &[u8], needle: &[u8]) -> bool {
+    hay.windows(needle.len())
+        .any(|w| w.eq_ignore_ascii_case(needle))
+}
+
+async fn overlap(db: SocketAddr) -> Overlap {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let armed = Arc::new(AtomicBool::new(false));
+    let inserts = Arc::new(std::sync::Mutex::new((0, None)));
+    let (armed2, inserts2) = (armed.clone(), inserts.clone());
+    tokio::spawn(async move {
+        loop {
+            let (client, _) = listener.accept().await.unwrap();
+            let server = TcpStream::connect(db).await.unwrap();
+            let (armed, inserts) = (armed2.clone(), inserts2.clone());
+            tokio::spawn(async move {
+                let (mut cr, mut cw) = client.into_split();
+                let (mut sr, mut sw) = server.into_split();
+                tokio::spawn(async move {
+                    let mut buf = vec![0_u8; 64 * 1024];
+                    while let Ok(n) = sr.read(&mut buf).await {
+                        if n == 0 || cw.write_all(&buf[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+                let mut buf = vec![0_u8; 64 * 1024];
+                loop {
+                    let n = match cr.read(&mut buf).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => n,
+                    };
+                    let chunk = &buf[..n];
+                    if armed.load(Ordering::SeqCst) {
+                        if contains(chunk, INSERT_MARK) {
+                            let mut i = inserts.lock().unwrap();
+                            i.0 += 1;
+                            if i.0 == 2 {
+                                i.1 = Some(std::time::Instant::now());
+                            }
+                        } else if contains(chunk, b"COMMIT") {
+                            let give_up = std::time::Instant::now() + Duration::from_secs(5);
+                            loop {
+                                let ready = inserts.lock().unwrap().1.is_some_and(|second| {
+                                    second.elapsed() >= Duration::from_millis(300)
+                                });
+                                if ready || std::time::Instant::now() >= give_up {
+                                    break;
+                                }
+                                tokio::time::sleep(Duration::from_millis(10)).await;
+                            }
+                        }
+                    }
+                    if sw.write_all(chunk).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    Overlap {
+        addr,
+        armed,
+        inserts,
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn copies_on_two_nodes_race_and_the_order_lands_once() {
     let (url, db) = database_or_skip!();
@@ -497,10 +580,12 @@ async fn copies_on_two_nodes_race_and_the_order_lands_once() {
         // Two nodes each running the same customer's actor: what an event
         // still running on a node that lost its hold looks like beside its
         // rerun on the next owner (there is no fencing).
+        let proxy = overlap(db).await;
+        let url = through(&url, proxy.addr);
         let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let nodes = [
-            start(a.path(), &wasm, &url, db, 4).await,
-            start(b.path(), &wasm, &url, db, 4).await,
+            start(a.path(), &wasm, &url, proxy.addr, 4).await,
+            start(b.path(), &wasm, &url, proxy.addr, 4).await,
         ];
         let run = unique(&format!("race-{lang}-"));
         let customer = format!("c-{run}");
@@ -508,31 +593,44 @@ async fn copies_on_two_nodes_race_and_the_order_lands_once() {
             send(nodes[0], "POST", &customer, "/setup", None, "").await,
             (200, "ready\n".into())
         );
-        for round in 0..5 {
+        for round in 0..3 {
             let key = format!("{run}-{round}");
-            let copies: Vec<_> = (0..6)
-                .map(|i| {
-                    let (node, customer, key) = (nodes[i % 2], customer.clone(), key.clone());
+            *proxy.inserts.lock().unwrap() = (0, None);
+            proxy.armed.store(true, Ordering::SeqCst);
+            let copies: Vec<_> = nodes
+                .iter()
+                .map(|&node| {
+                    let (customer, key) = (customer.clone(), key.clone());
                     tokio::spawn(async move {
                         send(node, "POST", &customer, "/orders", Some(&key), "jam").await
                     })
                 })
                 .collect();
-            let mut statuses = Vec::new();
+            let mut answers = Vec::new();
             for c in copies {
-                statuses.push(c.await.unwrap().0);
+                answers.push(c.await.unwrap());
             }
-            statuses.sort_unstable();
+            proxy.armed.store(false, Ordering::SeqCst);
+            // Both inserts reached the database before either committed.
+            let inserts = *proxy.inserts.lock().unwrap();
+            assert!(
+                inserts.0 == 2 && inserts.1.is_some(),
+                "{lang} round {round}: {inserts:?}"
+            );
+            answers.sort_unstable();
             assert_eq!(
-                statuses,
-                [200, 200, 200, 200, 200, 201],
+                answers,
+                [
+                    (200, format!("already placed {key}\n")),
+                    (201, format!("placed {key}\n"))
+                ],
                 "{lang} round {round}"
             );
         }
-        let want = (0..5)
+        let want = (0..3)
             .map(|r| format!("{run}-{r} jam\n"))
             .collect::<String>()
-            + "total 5\n";
+            + "total 3\n";
         for node in nodes {
             assert_eq!(
                 send(node, "GET", &customer, "/orders", None, "").await,

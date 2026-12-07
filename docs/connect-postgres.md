@@ -291,18 +291,24 @@ GRANT SELECT, INSERT, UPDATE ON orders, customers TO shop_orders;
     them.
 
   Whatever survives would pass from one actor to another. Do not install
-  such extensions or languages in the binding's database, or revoke the
-  role's access to them, and watch `pg_db_role_setting` for the role:
+  such extensions or languages in the binding's database, or take away
+  the role's way to call them, and watch `pg_db_role_setting` for the
+  role:
 
   ```sql
   REVOKE EXECUTE ON ALL FUNCTIONS IN SCHEMA dblink_schema FROM PUBLIC, shop_orders;
   REVOKE USAGE ON FOREIGN SERVER remote FROM shop_orders;
-  REVOKE USAGE ON LANGUAGE plpython3u FROM PUBLIC, shop_orders;
+  REVOKE EXECUTE ON FUNCTION cache_in_gd(text) FROM PUBLIC, shop_orders;  -- a PL/Python function
   SELECT setconfig FROM pg_db_role_setting WHERE setrole = 'shop_orders'::regrole;
   ```
 
-  (Functions are executable by `PUBLIC` by default, so revoke from
-  `PUBLIC` too, or install the extension in a schema the role cannot use.)
+  Functions are executable by `PUBLIC` by default, so revoke from
+  `PUBLIC` too (and from any role the binding's role is a member of), or
+  install the extension in a schema the role cannot use. Privileges on a
+  language decide who may create functions in it, not who may call them,
+  and an untrusted language (`plpython3u`, `plperlu`) is a superuser's
+  alone: what matters is `EXECUTE` on the functions already written in
+  it.
 - **Rights, and its connection limit.** Grant only the tables and
   operations its classes use, no `CREATE` on schemas it does not need, and
   no role membership that carries more. Set `CONNECTION LIMIT` from the
