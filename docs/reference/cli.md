@@ -202,6 +202,7 @@ Usage: `wasmkeep serve [OPTIONS] [COMPONENT]`
 | `--max-channel-bytes-per-socket <MAX_CHANNEL_BYTES_PER_SOCKET>` |  | Bytes one channel socket may hold queued toward its client, shared by its channels, each with a reserved share: default 16 MiB |
 | `--env <CLASS=FILE>` |  | Configuration and secrets for a class, as CLASS=FILE: `NAME=value` lines its actors read with `env.get` (see docs/concepts.md). |
 | `--front-env <FILE>` |  | The front's configuration and secrets on this node: `NAME=value` lines it reads with `env.get`, as --env gives a class's. |
+| `--connection <NAME=FILE>` |  | A connection's URL on this node, as NAME=FILE (ADR 0032): FILE holds the whole URL of the app's binding NAME, and wins over the app's `_connection` secret of that name. |
 | `--max-front-requests <N>` |  | Front requests running at once on this node; past it, 503 with `Retry-After: 1`. |
 | `--max-blob-bytes <BYTES>` | `1073741824` | One file's largest size, in bytes, for a streamed write of an actor's or the front's files (ADR 0030): at most 5 GiB, one presigned PUT's ceiling on S3. |
 | `--max-app-blob-bytes <BYTES>` |  | The app's stored-bytes limit (ADR 0030, section 7): once the hourly count of its files is over it, writes and upload links are refused with `quota-exceeded` until a count is under it again. |
@@ -583,7 +584,8 @@ Usage: `wasmkeep secrets set [OPTIONS] --bucket <BUCKET> --app <APP> --key <KEYS
 | `--nodes-have-new-key` |  | With two keys, the first seals: say every node already has it when it is not the key the current set is sealed with (a node without it answers 503 for the app) |
 | `--class <CLASS>` |  | The class, with NAME (value from stdin) |
 | `--front` |  | The front's secret NAME (ADR 0023), read with `env.get` by the app's front (value from stdin) |
-| `--file <FILE>` |  | Several secrets at once, in the sealed format (`<class> <name> <length>\n<value>\n` per secret; `_front` as the class for the front's) |
+| `--connection <NAME>` |  | The URL of the app's connection NAME (ADR 0032), from stdin: the whole `postgres://` URL, read by the node alone, never by `env.get`. |
+| `--file <FILE>` |  | Several secrets at once, in the sealed format (`<class> <name> <length>\n<value>\n` per secret; `_front` as the class for the front's, `_connection` for a connection's URL) |
 
 #### `wasmkeep secrets unset`
 
@@ -601,6 +603,7 @@ Usage: `wasmkeep secrets unset [OPTIONS] --bucket <BUCKET> --app <APP> --key <KE
 | `--nodes-have-new-key` |  | With two keys, the first seals: say every node already has it when it is not the key the current set is sealed with (a node without it answers 503 for the app) |
 | `--class <CLASS>` |  | The class |
 | `--front` |  | Remove the front's secrets (ADR 0023) instead of a class's |
+| `--connection` |  | Remove connections' URLs (ADR 0032): the names are bindings |
 
 #### `wasmkeep secrets list`
 

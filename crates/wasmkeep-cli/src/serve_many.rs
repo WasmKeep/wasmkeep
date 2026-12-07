@@ -240,6 +240,11 @@ async fn start_runtime(
     )?
     .sharing(&shared.egress_limits);
     let front_env = load_front_env(&args.front_env)?;
+    // This app's connection URLs (ADR 0032): read and checked, and refused
+    // by a build without the connector, naming the release that carries it.
+    if !crate::serve::load_connections(&args.connection)?.is_empty() {
+        crate::serve::refuse_unbuilt_connections(&format!("{tenant}/{name}: connection"))?;
+    }
     let app_ref = AppRef::new(Arc::clone(&shared.store), &shared.prefix, &tenant, &name);
     // A deleted app is never served, and this node's files of it go
     // (ADR 0028).
