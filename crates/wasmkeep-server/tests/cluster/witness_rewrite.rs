@@ -1,0 +1,259 @@
+//! ADR 0046, the holder's second write, on three real nodes: a tenure
+//! gets the level back without being released. A child of the takeover
+//! tests, whose rig it uses; like them it runs in the copy of the suite
+//! over TLS only (the witness answers on the cluster port).
+//!
+//! A hold tends its tenure only once the app's upgrade floor is at the
+//! release that adds it, which a node of an earlier release cannot read:
+//! these return at once in a build below it.
+//!
+//! - The witness restarted under writes: the level ends, the writes go on
+//!   at the bucket, and once the witness answers again under the same
+//!   store id the tenure is back at the level, its record untouched.
+//! - The witness's data directory replaced: its node comes back as
+//!   another store, the holder writes its record again naming a store
+//!   that is there, and once that is counted the owner is killed with
+//!   writes on the new witness only: the takeover serves every one, with
+//!   no `accept-loss`.
+
+use super::*;
+
+/// Whether this build tends its tenures once its floor is its own
+/// version.
+fn tends() -> bool {
+    wasmkeep_cluster::upgrade::this_minor()
+        .is_ok_and(|this| this >= wasmkeep_cluster::takeover::REWRITE_SINCE)
+}
+
+impl Trio {
+    /// Stops node `id`: its listeners closed.
+    async fn stop(&mut self, id: &str) {
+        let i = self.index(id);
+        stop_listening(self.nodes.remove(i)).await;
+    }
+
+    /// Starts node `id` again over `data` (its own directory: the same
+    /// witness store; another: an empty one), where [`Self::stop`] took it
+    /// from.
+    async fn start(&mut self, id: &str, data: &std::path::Path) {
+        let i = self.index(id);
+        let store: Arc<dyn ObjectStore> = Arc::clone(&self.flaky[i]) as Arc<dyn ObjectStore>;
+        let node = node_configured(
+            id,
+            data,
+            &store,
+            Duration::from_secs(30),
+            &["t"],
+            test_actor_wasm(),
+            Duration::from_secs(30),
+            "",
+            |config| {
+                no_placement(config);
+                config.peer_held.insert("t".into());
+            },
+        )
+        .await;
+        self.nodes.insert(i, node);
+    }
+}
+
+/// The rewrites that named a witness and are known to have landed, on
+/// `page`.
+fn rewrites_written(page: &str) -> u64 {
+    ["tail", "unnamed", "gone", "leaving", "silent"]
+        .iter()
+        .map(|why| {
+            value(
+                page,
+                &format!(
+                    "wasmkeep_witness_rewrites_total{{why=\"{why}\",to=\"witness\",outcome=\"written\"}}"
+                ),
+            )
+        })
+        .sum()
+}
+
+/// One more write on `a`, which must answer `expected`.
+async fn write_on_a(t: &Trio, expected: u32) {
+    let r = send(t.node("a").addr, "POST", PATH, "").await;
+    assert_eq!(
+        (r.status, r.body.trim(), r.node.as_deref()),
+        (200, expected.to_string().as_str(), Some("a")),
+        "{}",
+        r.body
+    );
+}
+
+/// Writes on `a` until `done` says so of the metrics page, at most
+/// `within`: the count of the last write.
+async fn writes_until(
+    t: &Trio,
+    mut next: u32,
+    within: Duration,
+    what: &str,
+    done: impl Fn(&str) -> bool,
+) -> u32 {
+    let started = std::time::Instant::now();
+    loop {
+        write_on_a(t, next).await;
+        let page = metrics_page().await;
+        if done(&page) {
+            return next;
+        }
+        next += 1;
+        assert!(started.elapsed() < within, "{what}:\n{page}");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restarted_witness_is_resumed_without_a_release() {
+    if !over_tls() || !tends() {
+        return;
+    }
+    let mut t = trio().await;
+    let (witness, _other) = owned_by_a(&t).await;
+    let before = record(&t.shared).await.unwrap();
+    assert_eq!(tenures(&metrics_page().await), (1, 0));
+    let page = metrics_page().await;
+    let resumes = value(&page, "wasmkeep_witness_resumes_total");
+    let rewrites = rewrites_written(&page);
+    // A tenure older than the wait before a first rewrite: a restart must
+    // not be taken for a witness that left.
+    tokio::time::sleep(Duration::from_secs(12)).await;
+    write_on_a(&t, 2).await;
+    // The witness's process stops: writes go on, at the bucket.
+    t.stop(witness).await;
+    let n = writes_until(
+        &t,
+        3,
+        Duration::from_secs(30),
+        "the tenure never turned strict",
+        |page| tenures(page) == (0, 1),
+    )
+    .await;
+    // It starts again over its own data directory: the same store.
+    let data = t._dirs[t.index(witness)].path().to_owned();
+    t.start(witness, &data).await;
+    let n = writes_until(
+        &t,
+        n + 1,
+        Duration::from_secs(60),
+        "the level never came back",
+        |page| tenures(page) == (1, 0),
+    )
+    .await;
+    // Back at the level with no release and no record write: the record
+    // is the one the tenure acquired with.
+    assert_eq!(record(&t.shared).await.unwrap(), before);
+    let page = metrics_page().await;
+    assert!(
+        value(&page, "wasmkeep_witness_resumes_total") > resumes,
+        "{page}"
+    );
+    assert_eq!(rewrites_written(&page), rewrites, "resumed, not rewritten");
+    // And it is the level: with the owner's uploads held, a write is
+    // acknowledged on the witness.
+    t.flaky[0].hold_wal_puts.send_replace(true);
+    let asked = std::time::Instant::now();
+    write_on_a(&t, n + 1).await;
+    assert!(
+        asked.elapsed() < Duration::from_secs(2),
+        "acknowledged on the witness, not the held bucket ({:?})",
+        asked.elapsed()
+    );
+    t.flaky[0].hold_wal_puts.send_replace(false);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replaced_witness_store_is_renamed_and_the_owner_killed() {
+    if !over_tls() || !tends() {
+        return;
+    }
+    let mut t = trio().await;
+    let (witness, _other) = owned_by_a(&t).await;
+    let before = record(&t.shared).await.unwrap();
+    let old = *before.witness().unwrap();
+    let written = rewrites_written;
+    let rewrites = written(&metrics_page().await);
+    // The witness's node comes back over an empty data directory: another
+    // store under the same node id.
+    t.stop(witness).await;
+    let fresh = tempfile::tempdir().unwrap();
+    t.start(witness, fresh.path()).await;
+    // Writes go on at the bucket until the holder has written its record
+    // again, and the level started on the store it names now.
+    let n = writes_until(
+        &t,
+        2,
+        Duration::from_secs(90),
+        "the record was never written again",
+        |page| written(page) > rewrites && tenures(page) == (1, 0),
+    )
+    .await;
+    let after = record(&t.shared).await.unwrap();
+    assert_eq!(
+        (after.holder.clone(), after.generation),
+        (before.holder.clone(), before.generation),
+        "the same tenure, not released"
+    );
+    let named = *after
+        .witness()
+        .unwrap_or_else(|| panic!("the record names no witness: {after:?}"));
+    assert_ne!(
+        named.store, old.store,
+        "the store that is gone is not named"
+    );
+    assert_eq!(after.tail(), None);
+    // The record says how far the tenure got when it was written again.
+    assert!(
+        matches!(
+            after.recorded.as_ref().map(|r| (r.head, r.set_at)),
+            Some((wasmkeep_cluster::recorded_head::Position::Known { generation, .. }, set_at))
+                if generation == before.generation && set_at == before.generation
+        ),
+        "{after:?}"
+    );
+    // Writes held by the new witness only, then the owner is lost.
+    t.flaky[0].hold_wal_puts.send_replace(true);
+    let mut last = n;
+    for _ in 0..3 {
+        last += 1;
+        let asked = std::time::Instant::now();
+        write_on_a(&t, last).await;
+        assert!(
+            asked.elapsed() < Duration::from_secs(2),
+            "acknowledged on the new witness, not the held bucket ({:?})",
+            asked.elapsed()
+        );
+    }
+    assert!(t.flaky[0].held_wal_puts.load(Ordering::SeqCst) > 0);
+    t.kill("a");
+    // A takeover seals the store the record names, uploads what it held
+    // and serves every acknowledged write: nobody accepted a loss.
+    let started = std::time::Instant::now();
+    let served = loop {
+        let mut served = None;
+        for node in ["b", "c"] {
+            let r = poll_get(t.node(node).addr, PATH).await;
+            if r.status == 200 && r.node.as_deref() == Some(node) {
+                served = Some(r);
+            }
+        }
+        if let Some(r) = served {
+            break r;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "nobody served x after its owner was lost"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    assert_eq!(
+        served.body.trim(),
+        last.to_string(),
+        "every acknowledged write survived"
+    );
+    assert!(logged(&["accept-loss", "gave up"]).is_empty());
+    drop(fresh);
+}
