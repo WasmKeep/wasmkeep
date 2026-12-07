@@ -596,7 +596,7 @@ impl<S: Send + 'static> Mailboxes<S> {
                     < self.inner.config.max_resident
             {
                 drop(actors);
-                pool.make_room(usize::from(!counted));
+                pool.make_room(Arc::as_ptr(&self.inner).cast::<()>(), usize::from(!counted));
                 return Err((MailboxError::Capacity(address.clone()), job));
             }
             // Slots already on their way back: actors asked to go that are

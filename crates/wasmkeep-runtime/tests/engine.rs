@@ -106,6 +106,22 @@ fn corrupt_cache_entry_is_recompiled() {
 }
 
 #[test]
+fn a_cache_write_failure_does_not_fail_the_compile() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = small_runtime();
+    let cache = ComponentCache::new(runtime.clone(), dir.path()).unwrap();
+    let wasm = answer_wasm();
+
+    // A non-empty directory where the artifact goes: storing it fails.
+    let path = cache.path_for(&wasm);
+    std::fs::create_dir(&path).unwrap();
+    std::fs::write(path.join("in-the-way"), b"x").unwrap();
+    let component = cache.get_or_compile(&wasm).unwrap();
+    assert_eq!(call_run(&runtime, &component), 42);
+    assert!(path.is_dir());
+}
+
+#[test]
 fn different_components_get_different_keys() {
     let dir = tempfile::tempdir().unwrap();
     let cache = ComponentCache::new(small_runtime(), dir.path()).unwrap();

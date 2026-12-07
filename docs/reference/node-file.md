@@ -155,7 +155,10 @@ several apps behind the process's three ports:
   batched uploads and restore reads: each app has an equal part, half of
   it a floor never lent; an app may use any capacity outside the other
   apps' unused floors, but takes nothing above its part while an app below
-  its own waits. `min-resident` sets an app's resident floor.
+  its own waits. `min-resident` sets an app's resident floor; an app
+  without one gets an equal part of half of what the set floors leave.
+  When the pool is full and no app above its floor has an idle resident,
+  a wake-up evicts its own app's least recently active idle resident.
 
 Health checks on the public port must send one of the app's configured
 hostnames, for example `Host: shop.example.com`, with

@@ -7,6 +7,23 @@ command line; its notes say what changed and how to move.
 The text under a version's heading is its GitHub release text
 (`.github/workflows/release.yml` copies it).
 
+## 0.13.0 (unreleased)
+
+In development; nothing is released from this section yet.
+
+### Fixed
+
+- **Resident pool of several apps.** When a process's pool was full and
+  no app above its resident floor had an idle resident (every app at its
+  floor, say), a wake-up waited for an idle timeout (503 until then); it
+  now evicts its own app's least recently active idle resident. The
+  default floor now shares what the apps' explicit `min-resident` floors
+  leave, so the floors can no longer add up to more than the process's
+  limit.
+- **Component cache.** A failure to store a compiled component in the
+  cache directory (a full disk, say) no longer fails the compile: it is
+  logged, and the component is compiled again at the next start.
+
 ## 0.12.0 (unreleased)
 
 In development; nothing is released from this section yet. Upgrading
