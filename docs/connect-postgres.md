@@ -271,24 +271,43 @@ GRANT SELECT, INSERT, UPDATE ON orders, customers TO shop_orders;
 - **No `pg_signal_backend`**, and no superuser: a role can end its own
   other sessions with `pg_terminate_backend`, which turns other calls of
   the same binding into `unknown-outcome`.
-- **No extension that keeps state per session.** After every call the
-  node sends `DISCARD ALL`, which resets what PostgreSQL's own session
-  holds (settings, temporary tables, prepared statements, advisory locks,
-  `LISTEN`), so nothing passes from one caller to the next. It does not
-  reset what an extension keeps for the session: a named `dblink`
-  connection, `postgres_fdw`'s cached remote connections, or the session
-  globals of a procedural language (PL/Python's `SD` and `GD`, PL/Perl's
-  `%_SHARED`). Those would pass from one actor to another. Do not install
-  them in the binding's database, or revoke the role's access:
+- **What `DISCARD ALL` does not reset.** After every call the node sends
+  `DISCARD ALL`, which resets what PostgreSQL's own session holds
+  (settings back to their defaults, temporary tables, prepared statements,
+  cached plans, advisory locks, `LISTEN`), so none of that passes from one
+  caller to the next. It does not reset:
+  - **what an extension keeps for the session**: a named `dblink`
+    connection, `postgres_fdw`'s cached remote connections, the session
+    globals of a procedural language (PL/Python's `SD` and `GD`, PL/Perl's
+    `%_SHARED`);
+  - **a library loaded with `LOAD`**, which stays loaded until the
+    connection closes (the node does not refuse `LOAD`; a role that is not
+    a superuser can load only from `$libdir/plugins`);
+  - **the role's own defaults**, `ALTER ROLE ... SET` (and
+    `ALTER DATABASE ... SET`): they are what `DISCARD ALL` returns to, and
+    a role may change its own (`ALTER ROLE CURRENT_USER SET work_mem =
+    ...`) for every later session of the binding. The node's startup
+    timeouts (below) are startup parameters, which take precedence over
+    them.
+
+  Whatever survives would pass from one actor to another. Do not install
+  such extensions or languages in the binding's database, or revoke the
+  role's access to them, and watch `pg_db_role_setting` for the role:
 
   ```sql
-  REVOKE EXECUTE ON ALL FUNCTIONS IN SCHEMA dblink_schema FROM shop_orders;
+  REVOKE EXECUTE ON ALL FUNCTIONS IN SCHEMA dblink_schema FROM PUBLIC, shop_orders;
   REVOKE USAGE ON FOREIGN SERVER remote FROM shop_orders;
-  REVOKE USAGE ON LANGUAGE plpython3u FROM shop_orders;
+  REVOKE USAGE ON LANGUAGE plpython3u FROM PUBLIC, shop_orders;
+  SELECT setconfig FROM pg_db_role_setting WHERE setrole = 'shop_orders'::regrole;
   ```
 
-  (Functions are executable by `PUBLIC` by default: revoke from `PUBLIC`
-  too, or install the extension in a schema the role cannot use.)
+  (Functions are executable by `PUBLIC` by default, so revoke from
+  `PUBLIC` too, or install the extension in a schema the role cannot use.)
+- **Rights, and its connection limit.** Grant only the tables and
+  operations its classes use, no `CREATE` on schemas it does not need, and
+  no role membership that carries more. Set `CONNECTION LIMIT` from the
+  pool: above 2 x nodes x `pool` (see [Pool sizing](#pool-sizing)), and
+  below what the server can take beside its other users.
 - A statement can change `statement_timeout` for the rest of its own call
   with `set_config`; the reset undoes it for the next caller.
 
@@ -326,9 +345,14 @@ GRANT SELECT, INSERT, UPDATE ON orders, customers TO shop_orders;
 
 Each connection starts with `statement_timeout` and
 `idle_in_transaction_session_timeout` set to the node's event wall time
-plus a second (31 s by default), as startup parameters, so a node that is
-killed or frozen leaves no statement running and no transaction open past
-them. Through a pooler that refuses startup parameters (PgBouncer, Neon's,
+plus a second (31 s by default), as startup parameters, a safeguard for
+a node that is killed or frozen. They bound less than they seem to:
+`statement_timeout` ends one statement, not the transaction (a batch of
+several statements can run longer), and
+`idle_in_transaction_session_timeout` measures time idle inside a
+transaction, not its whole life; a statement can also change both for the
+rest of its own call with `set_config`. The hard ceiling is the role's
+`CONNECTION LIMIT` above. Through a pooler that refuses startup parameters (PgBouncer, Neon's,
 Supavisor), the connect fails and is logged as `failed`: let the pooler
 ignore those two parameters (PgBouncer's `ignore_startup_parameters`) and
 set them on the role instead:

@@ -10,3 +10,5 @@ id:20|int64 1|0|missing|-
 id:20|int64 1|1|id|-
 a:23,a:23|int32 1;int32 2|0|a|int32 1
 Total:1700,total:1700|numeric 1.50;numeric 2.50|0|total|numeric 2.50
+__proto__:25,constructor:25|text a;text b|0|__proto__|text a
+__proto__:25,constructor:25|text a;text b|0|constructor|text b

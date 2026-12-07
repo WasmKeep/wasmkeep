@@ -38,18 +38,23 @@ const STORED = "SELECT customer, item FROM wk_example_orders WHERE key = $1";
 
 /** Runs `call` again while its error says a second run is harmless:
  * `unavailable` (nothing was sent), or an unknown outcome, only because
- * every write here is keyed. */
+ * every write here is keyed. Once an attempt's outcome is unknown, only a
+ * success settles it: a later `unavailable` or SQL error says nothing about
+ * that attempt, so the unknown outcome is what fails. */
 function withRetry<T>(call: () => T): T {
+  let unknown: pg.PgError | undefined;
   let last: unknown;
   for (let i = 0; i < ATTEMPTS; i++) {
     try {
       return call();
     } catch (e) {
-      if (!(e instanceof pg.PgError) || !(e.safeToRetry || e.unknownOutcome)) throw e;
-      last = e;
+      if (!(e instanceof pg.PgError)) throw e;
+      if (e.unknownOutcome) unknown ??= e;
+      else if (e.safeToRetry) last = e;
+      else throw unknown ?? e;
     }
   }
-  throw last;
+  throw unknown ?? last;
 }
 
 function failed(e: unknown): ActorResponse {

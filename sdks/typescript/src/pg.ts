@@ -304,7 +304,10 @@ export function objects(rows: Rows): Record<string, PgValue>[] {
   return rows.rows.map((row) => {
     const o: Record<string, PgValue> = {};
     rows.columns.forEach((c, i) => {
-      if (!Object.prototype.hasOwnProperty.call(o, c.name)) o[c.name] = row[i];
+      // Defined, not assigned: a column named `__proto__` is a column.
+      if (!Object.prototype.hasOwnProperty.call(o, c.name)) {
+        Object.defineProperty(o, c.name, { value: row[i], enumerable: true, writable: true, configurable: true });
+      }
     });
     return o;
   });

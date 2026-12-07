@@ -152,7 +152,11 @@ test("rows vectors: a value by row and column name, the first of that name", () 
     const rows = pg.query("main", "SELECT");
     const got = pg.get(rows, Number(row), name);
     assert.deepEqual(got, want === "-" ? undefined : pg.fromValue(wire(want)), line);
-    if (want !== "-") assert.deepEqual(pg.objects(rows)[Number(row)][name], got, line);
+    if (want !== "-") {
+      const o = pg.objects(rows)[Number(row)];
+      assert(Object.prototype.hasOwnProperty.call(o, name), line);
+      assert.deepEqual(Object.getOwnPropertyDescriptor(o, name)?.value, got, line);
+    }
   }
 });
 

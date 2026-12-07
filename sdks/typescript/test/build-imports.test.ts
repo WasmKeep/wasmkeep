@@ -41,12 +41,16 @@ const BLOBS = "wasmkeep:actor/blobs@0.2.0";
 const CONNECT = "wasmkeep:connect/";
 const connects = (got: string[]) => got.some((i) => i.startsWith(CONNECT));
 
-// Neither files nor a connector: the narrowest world, on both engines.
+// Neither files nor a connector: the narrowest world, on both engines. These
+// bundles use the main entries (`@wasmkeep/sdk`, `@wasmkeep/sdk/front`), so
+// they also show that neither re-exports the connector (`@wasmkeep/sdk/pg`).
 for (const engine of ["quickjs", "starlingmonkey"]) {
   for (const [fixture, world] of [
     ["plain-actor.js", "actor"],
     ["mapped-shard.ts", "actor"],
     ["plain-front.js", "front"],
+    ["main-entry-actor.js", "actor"],
+    ["main-entry-front.js", "front"],
   ]) {
     test(`${fixture} on ${engine} imports no blobs and no connector`, () => {
       const got = imports(fixture, world, engine);

@@ -102,8 +102,14 @@ fn component(lang: &str) -> Option<Vec<u8>> {
 }
 
 /// A node serving the example as class `orders`, its binding `main` at
-/// `url`, the connection allowed to `allow`.
-async fn start(data: &std::path::Path, wasm: &[u8], url: &str, allow: SocketAddr) -> SocketAddr {
+/// `url` with `pool` connections, the connection allowed to `allow`.
+async fn start(
+    data: &std::path::Path,
+    wasm: &[u8],
+    url: &str,
+    allow: SocketAddr,
+    pool: u32,
+) -> SocketAddr {
     let runtime = Runtime::new(&RuntimeConfig {
         max_instances: 32,
         ..RuntimeConfig::default()
@@ -121,7 +127,7 @@ async fn start(data: &std::path::Path, wasm: &[u8], url: &str, allow: SocketAddr
         "main".to_owned(),
         Connection {
             kind: "postgres".into(),
-            pool: 4,
+            pool,
             max_rows: 10_000,
             max_bytes: 1 << 20,
             classes: BTreeSet::from(["orders".to_owned()]),
@@ -259,7 +265,9 @@ async fn scenario(node: SocketAddr, customer: &str, run: &str) -> String {
         .0,
         400
     );
-    // Copies of one order racing: one places it, the others see it placed.
+    // Resends queued on one actor (its events run one at a time): one
+    // places the order, the others see it placed. Copies racing at the
+    // database are `copies_on_two_nodes_race_and_the_order_lands_once`.
     let k3 = format!("{run}-3");
     let racing: Vec<_> = (0..4)
         .map(|_| {
@@ -274,7 +282,7 @@ async fn scenario(node: SocketAddr, customer: &str, run: &str) -> String {
         statuses.push(r.await.unwrap().0);
     }
     statuses.sort_unstable();
-    assert_eq!(statuses, [200, 200, 200, 201], "racing copies");
+    assert_eq!(statuses, [200, 200, 200, 201], "queued resends");
     assert_eq!(
         step(
             "list",
@@ -294,7 +302,7 @@ async fn every_language_places_an_order_once_per_key_with_the_same_answers() {
             continue;
         };
         let dir = tempfile::tempdir().unwrap();
-        let node = start(dir.path(), &wasm, &url, db).await;
+        let node = start(dir.path(), &wasm, &url, db, 4).await;
         let run = unique(&format!("{lang}-"));
         answers.push((lang, scenario(node, &format!("c-{run}"), &run).await));
     }
@@ -309,10 +317,13 @@ async fn every_language_places_an_order_once_per_key_with_the_same_answers() {
 
 /// A proxy to the database that, once armed, lets one `COMMIT` through and
 /// then cuts that connection before its answer reaches the node: the
-/// commit lands, and the node sees an unknown outcome.
+/// commit lands, and the node sees an unknown outcome. While `refusing`,
+/// it closes every new connection before the startup, so a call that needs
+/// one is `unavailable`.
 struct CutAfterCommit {
     addr: SocketAddr,
     armed: Arc<AtomicBool>,
+    refusing: Arc<AtomicBool>,
     cuts: Arc<AtomicUsize>,
 }
 
@@ -320,11 +331,16 @@ async fn cut_after_commit(db: SocketAddr) -> CutAfterCommit {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let armed = Arc::new(AtomicBool::new(false));
+    let refusing = Arc::new(AtomicBool::new(false));
     let cuts = Arc::new(AtomicUsize::new(0));
-    let (armed2, cuts2) = (armed.clone(), cuts.clone());
+    let (armed2, refusing2, cuts2) = (armed.clone(), refusing.clone(), cuts.clone());
     tokio::spawn(async move {
         loop {
             let (client, _) = listener.accept().await.unwrap();
+            if refusing2.load(Ordering::SeqCst) {
+                drop(client);
+                continue;
+            }
             let server = TcpStream::connect(db).await.unwrap();
             let (armed, cuts) = (armed2.clone(), cuts2.clone());
             tokio::spawn(async move {
@@ -371,7 +387,12 @@ async fn cut_after_commit(db: SocketAddr) -> CutAfterCommit {
             });
         }
     });
-    CutAfterCommit { addr, armed, cuts }
+    CutAfterCommit {
+        addr,
+        armed,
+        refusing,
+        cuts,
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -383,7 +404,7 @@ async fn a_connection_cut_after_commit_is_retried_with_its_key_and_lands_once() 
         };
         let proxy = cut_after_commit(db).await;
         let dir = tempfile::tempdir().unwrap();
-        let node = start(dir.path(), &wasm, &through(&url, proxy.addr), proxy.addr).await;
+        let node = start(dir.path(), &wasm, &through(&url, proxy.addr), proxy.addr, 4).await;
         let run = unique(&format!("cut-{lang}-"));
         let customer = format!("c-{run}");
         assert_eq!(
@@ -409,5 +430,115 @@ async fn a_connection_cut_after_commit_is_retried_with_its_key_and_lands_once() 
             (200, format!("{run} tea\ntotal 1\n")),
             "{lang}: once"
         );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unknown_outcome_stays_unknown_when_the_retry_cannot_connect() {
+    let (url, db) = database_or_skip!();
+    for lang in ["rust", "quickjs", "starlingmonkey"] {
+        let Some(wasm) = component(lang) else {
+            continue;
+        };
+        let proxy = cut_after_commit(db).await;
+        let dir = tempfile::tempdir().unwrap();
+        // One connection: once it is cut, the retry needs a new one.
+        let node = start(dir.path(), &wasm, &through(&url, proxy.addr), proxy.addr, 1).await;
+        let run = unique(&format!("mixed-{lang}-"));
+        let customer = format!("c-{run}");
+        assert_eq!(
+            send(node, "POST", &customer, "/setup", None, "").await,
+            (200, "ready\n".into())
+        );
+        // The first attempt's COMMIT is cut (unknown outcome), the retry
+        // finds no connection (unavailable): the answer must not say that
+        // nothing was written.
+        proxy.armed.store(true, Ordering::SeqCst);
+        proxy.refusing.store(true, Ordering::SeqCst);
+        let (status, body) = send(node, "POST", &customer, "/orders", Some(&run), "tea").await;
+        assert_eq!(proxy.cuts.load(Ordering::SeqCst), 1, "{lang}: cut");
+        assert_eq!(status, 503, "{lang}: {body}");
+        assert!(
+            body.starts_with("outcome unknown (")
+                && body.ends_with("resend with the same Idempotency-Key\n"),
+            "{lang}: {body}"
+        );
+        // The client resends with the same key once the database is back:
+        // the order is there once (the cut COMMIT landed) or placed now.
+        proxy.refusing.store(false, Ordering::SeqCst);
+        let mut resent = (0, String::new());
+        for _ in 0..50 {
+            resent = send(node, "POST", &customer, "/orders", Some(&run), "tea").await;
+            if resent.0 != 503 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        assert!(
+            resent == (200, format!("already placed {run}\n"))
+                || resent == (201, format!("placed {run}\n")),
+            "{lang}: {resent:?}"
+        );
+        assert_eq!(
+            send(node, "GET", &customer, "/orders", None, "").await,
+            (200, format!("{run} tea\ntotal 1\n")),
+            "{lang}: once"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn copies_on_two_nodes_race_and_the_order_lands_once() {
+    let (url, db) = database_or_skip!();
+    for lang in ["rust", "quickjs", "starlingmonkey"] {
+        let Some(wasm) = component(lang) else {
+            continue;
+        };
+        // Two nodes each running the same customer's actor: what an event
+        // still running on a node that lost its hold looks like beside its
+        // rerun on the next owner (there is no fencing).
+        let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let nodes = [
+            start(a.path(), &wasm, &url, db, 4).await,
+            start(b.path(), &wasm, &url, db, 4).await,
+        ];
+        let run = unique(&format!("race-{lang}-"));
+        let customer = format!("c-{run}");
+        assert_eq!(
+            send(nodes[0], "POST", &customer, "/setup", None, "").await,
+            (200, "ready\n".into())
+        );
+        for round in 0..5 {
+            let key = format!("{run}-{round}");
+            let copies: Vec<_> = (0..6)
+                .map(|i| {
+                    let (node, customer, key) = (nodes[i % 2], customer.clone(), key.clone());
+                    tokio::spawn(async move {
+                        send(node, "POST", &customer, "/orders", Some(&key), "jam").await
+                    })
+                })
+                .collect();
+            let mut statuses = Vec::new();
+            for c in copies {
+                statuses.push(c.await.unwrap().0);
+            }
+            statuses.sort_unstable();
+            assert_eq!(
+                statuses,
+                [200, 200, 200, 200, 200, 201],
+                "{lang} round {round}"
+            );
+        }
+        let want = (0..5)
+            .map(|r| format!("{run}-{r} jam\n"))
+            .collect::<String>()
+            + "total 5\n";
+        for node in nodes {
+            assert_eq!(
+                send(node, "GET", &customer, "/orders", None, "").await,
+                (200, want.clone()),
+                "{lang}"
+            );
+        }
     }
 }

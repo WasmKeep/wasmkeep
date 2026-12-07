@@ -73,19 +73,25 @@ fn answer(status: u16, text: impl Into<String>) -> Answer {
     }
 }
 
-/// Runs `call` again while its error says a second run is harmless: always
-/// for `unavailable` (nothing was sent), and for an unknown outcome only
-/// because every write here is keyed.
+/// Runs `call` again while its error says a second run is harmless:
+/// always for `unavailable` (nothing was sent), and for an unknown outcome
+/// only because every write here is keyed. Once an attempt's outcome is
+/// unknown, only a success settles it: a later `unavailable` or SQL error
+/// says nothing about that attempt, so the unknown outcome is what fails.
 fn with_retry<T>(mut call: impl FnMut() -> Result<T, Error>) -> Result<T, Error> {
+    let mut unknown = None;
     let mut last = None;
     for _ in 0..ATTEMPTS {
         match call() {
             Ok(v) => return Ok(v),
-            Err(e) if e.is_safe_to_retry() || e.is_unknown_outcome() => last = Some(e),
-            Err(e) => return Err(e),
+            Err(e) if e.is_unknown_outcome() => {
+                unknown.get_or_insert(e);
+            }
+            Err(e) if e.is_safe_to_retry() => last = Some(e),
+            Err(e) => return Err(unknown.unwrap_or(e)),
         }
     }
-    Err(last.unwrap_or(Error::Timeout))
+    Err(unknown.or(last).unwrap_or(Error::Timeout))
 }
 
 fn failed(e: &Error) -> Answer {
