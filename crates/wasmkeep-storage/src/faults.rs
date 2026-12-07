@@ -163,3 +163,21 @@ pub fn local_syncs() -> u64 {
 pub(crate) fn note_local_sync() {
     LOCAL_SYNCS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 }
+
+static DIR_SYNCS: Mutex<Vec<std::path::PathBuf>> = Mutex::new(Vec::new());
+
+/// Every directory fsynced so far in this process because a directory was
+/// created in it ([`crate::files::create_dir_all_synced`]).
+pub fn dir_syncs() -> Vec<std::path::PathBuf> {
+    DIR_SYNCS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
+
+pub(crate) fn note_dir_sync(dir: &std::path::Path) {
+    DIR_SYNCS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(dir.to_owned());
+}

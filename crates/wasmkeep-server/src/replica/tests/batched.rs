@@ -90,7 +90,10 @@ async fn land(r: &mut Replica) -> Result<Applied, ReplicaError> {
 
 /// What the sidecar names: generation, txid, checksum.
 fn sidecar_of(r: &Replica) -> (u64, u64, u64) {
-    let text = std::fs::read_to_string(super::sidecar(&r.db_path)).unwrap();
+    let text = std::fs::read_to_string(
+        wasmkeep_storage::ActorFiles::new(&r.db_path).with(wasmkeep_storage::files::SIDECAR),
+    )
+    .unwrap();
     let v: Vec<u64> = text
         .split_whitespace()
         .map(|p| p.parse().unwrap())

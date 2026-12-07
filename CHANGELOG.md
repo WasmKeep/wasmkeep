@@ -7,6 +7,34 @@ command line; its notes say what changed and how to move.
 The text under a version's heading is its GitHub release text
 (`.github/workflows/release.yml` copies it).
 
+## 0.13.0 (unreleased)
+
+In development; nothing is released from this section yet.
+
+### Fixed
+
+- **A deleted actor's data no longer stays on a node that held it
+  earlier.** A node that held an actor before it moved kept its local
+  file; once the actor was deleted elsewhere, the node's next restore of
+  it kept that file, deleted data and all, as `<name>.db.replaced`. A
+  restore now removes a local file that is exactly a copy of a point the
+  bucket's history has passed (on it, or older than its oldest object),
+  and still sets aside any other (a file
+  from before a cluster, one changed outside replication, one at a
+  position the bucket does not hold).
+- **New directories survive a power loss.** The class and state
+  directories created for an actor's first database, and those a
+  restore creates, are now fsynced into their parents, so a durable
+  write's file cannot be lost with its directory. So is a data
+  directory the node creates.
+
+### Changed
+
+- The names of an actor's local files (the sidecar, the copy a restore
+  sets aside, a restore's temporary file) are built in one place, the
+  storage crate's `ActorFiles`, which now writes the sidecar and clears a
+  database's place for a restore.
+
 ## 0.12.0 (unreleased)
 
 In development; nothing is released from this section yet. Upgrading

@@ -194,10 +194,7 @@ impl Storage {
         crate::faults::pause("open");
         let path = self.db_path(class, name);
         if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir).map_err(|source| StorageError::Io {
-                path: dir.to_owned(),
-                source,
-            })?;
+            crate::files::create_dir_all_synced(dir)?;
         }
         let mut db = open_retrying(&path, &self.config)?;
         *self
@@ -732,9 +729,7 @@ impl ActorDb {
         let wal_stopped = Arc::new(AtomicBool::new(false));
         let cap = Arc::clone(&wal_cap);
         let stopped = Arc::clone(&wal_stopped);
-        let mut wal_path = path.as_os_str().to_owned();
-        wal_path.push("-wal");
-        let wal_path = PathBuf::from(wal_path);
+        let wal_path = crate::files::with_suffix(path, crate::files::WAL);
         conn.progress_handler(
             PROGRESS_STEPS,
             Some(move || {
@@ -1429,8 +1424,7 @@ impl ActorDb {
 
     /// Fsyncs the WAL file, so every commit written to it is on disk.
     fn sync_wal(&self) -> Result<(), SqlError> {
-        let mut wal = self.path.clone().into_os_string();
-        wal.push("-wal");
+        let wal = crate::files::with_suffix(&self.path, crate::files::WAL);
         let synced = std::fs::File::open(&wal).and_then(|f| f.sync_all());
         match synced {
             // No WAL: nothing written since the last checkpoint, which
@@ -1962,8 +1956,12 @@ pub enum DataRoot {
 /// # Errors
 /// It cannot be created or read.
 pub fn prepare_data_root(dir: &Path) -> std::io::Result<DataRoot> {
-    if let Some(parent) = dir.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent)?;
+    let parent = dir.parent().filter(|p| !p.as_os_str().is_empty());
+    if let Some(parent) = parent {
+        crate::files::create_dir_all_synced(parent).map_err(|e| match e {
+            StorageError::Io { source, .. } => source,
+            other => std::io::Error::other(other.to_string()),
+        })?;
     }
     #[allow(unused_mut)] // only Unix sets a mode
     let mut builder = std::fs::DirBuilder::new();
@@ -1973,7 +1971,14 @@ pub fn prepare_data_root(dir: &Path) -> std::io::Result<DataRoot> {
         builder.mode(0o700);
     }
     match builder.create(dir) {
-        Ok(()) => return Ok(DataRoot::Created),
+        Ok(()) => {
+            // Fsynced into its parent, as every directory the node creates.
+            let parent = parent.unwrap_or(Path::new("."));
+            std::fs::File::open(parent).and_then(|d| d.sync_all())?;
+            #[cfg(feature = "fault-injection")]
+            crate::faults::note_dir_sync(parent);
+            return Ok(DataRoot::Created);
+        }
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
         Err(e) => return Err(e),
     }

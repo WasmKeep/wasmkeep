@@ -6,6 +6,8 @@
 //! [`list_listed`].
 
 use super::*;
+use wasmkeep_storage::files::MadeWay;
+use wasmkeep_storage::files::sidecar::Sidecar;
 
 /// The encoded bytes of the segments a restore replays after its snapshot,
 /// from the listing's sizes: what a batched hold counts toward a snapshot
@@ -718,12 +720,15 @@ impl Replica {
     /// be restored, an error writing the file being built) leaves the
     /// local file and its sidecar as they were, and removes what it was
     /// building. A complete one is put in place in three local steps: the
-    /// file that was there is set aside and its sidecar removed
-    /// ([`set_aside`]), the new file is renamed in, its sidecar is
-    /// written. A restore that fails in one of these (a local disk
-    /// error) has changed the local files: the old file is at
-    /// `<db>.replaced`, and either no file is in place or the new one is,
-    /// without a sidecar. Neither is used as it is: a local file spares
+    /// file that was there is cleared away with its sidecar (removed if it
+    /// is an exact copy of a position the bucket's history has passed,
+    /// such as an earlier holder's file of an actor deleted since, and set
+    /// aside as `<db>.replaced` otherwise: [`superseded`],
+    /// [`wasmkeep_storage::ActorFiles::make_way`]), the new file is renamed
+    /// in, its sidecar is written. A restore that fails in one of these (a
+    /// local disk error) has changed the local files: the old file is gone
+    /// or at `<db>.replaced`, and either no file is in place or the new one
+    /// is, without a sidecar. Neither is used as it is: a local file spares
     /// the reads only when a sidecar names the chain's head and the
     /// file's checksum is the one the sidecar records
     /// ([`Self::local_is_at`]). So the next restore reads the bucket
@@ -1046,9 +1051,7 @@ impl Replica {
         let in_flight: OwnInFlight = Arc::default();
 
         let path = self.db_path.clone();
-        let mut tmp = path.as_os_str().to_owned();
-        tmp.push(".restore");
-        let tmp = PathBuf::from(tmp);
+        let tmp = wasmkeep_storage::ActorFiles::new(&path).restore_file();
         // Removed on every way out but success (errors, a cancelled event).
         let mut cleanup = RemoveOnDrop(Some(tmp.clone()));
         // Twice the node's cap: the bound is against hostile chains, while
@@ -1063,7 +1066,8 @@ impl Replica {
             tokio::task::spawn_blocking(move || {
                 // A node that never ran this actor has no directory for it yet.
                 if let Some(dir) = path.parent() {
-                    std::fs::create_dir_all(dir).map_err(|e| ReplicaError::Local(e.to_string()))?;
+                    wasmkeep_storage::files::create_dir_all_synced(dir)
+                        .map_err(|e| ReplicaError::Local(e.to_string()))?;
                 }
                 let _ = std::fs::remove_file(&tmp);
                 wasmkeep_storage::wal::Restorer::create(&tmp, max)
@@ -1220,19 +1224,52 @@ impl Replica {
             }
         }
         let head = plan.head();
-        let sum = tokio::task::spawn_blocking(move || {
+        let (sum, made_way) = tokio::task::spawn_blocking(move || {
             let sum = restorer
                 .finish()
                 .map_err(|e| ReplicaError::Restore(e.to_string()))?;
-            set_aside(&path).map_err(|e| ReplicaError::Local(e.to_string()))?;
+            let made_way = wasmkeep_storage::ActorFiles::new(&path)
+                .make_way(|at| superseded(&chain, at))
+                .map_err(|e| ReplicaError::Local(e.to_string()))?;
             std::fs::rename(&tmp, &path).map_err(|e| ReplicaError::Local(e.to_string()))?;
             write_sidecar(&path, head, sum)?;
-            Ok::<_, ReplicaError>(sum)
+            Ok::<_, ReplicaError>((sum, made_way))
         })
         .await
         .map_err(|e| ReplicaError::Local(e.to_string()))??;
         cleanup.0 = None; // renamed into place
+        match made_way {
+            MadeWay::Nothing => {}
+            MadeWay::Removed => {
+                tracing::info!(prefix = %crate::logging::text(&self.prefix), "removed an earlier copy of the bucket's history from local disk")
+            }
+            MadeWay::SetAside => {
+                tracing::info!(prefix = %crate::logging::text(&self.prefix), "set aside the local database it replaced, as it may hold data the bucket does not")
+            }
+        }
         tracing::info!(prefix = %crate::logging::text(&self.prefix), head = ?plan.head(), segments = plan.segments.len(), "restored from the bucket");
         Ok(sum)
     }
+}
+
+/// Whether the bucket's history, replayed as `chain` (each object's
+/// position and the database checksum after it), has passed the position a
+/// local file's sidecar records: that position is on the chain with the
+/// same checksum, or older than the chain's first object in both its
+/// generation and its transaction id (the history below that object was
+/// collected, or erased by a delete). Transaction ids only grow along a
+/// history, across generations too, so a position of a lower generation
+/// but a higher transaction id than the chain's start is on another
+/// history, not below it. Such a file holds nothing the bucket does not
+/// hold or erased on purpose, so a restore removes it rather than setting
+/// it aside. Any other position (another history: a bucket restored from
+/// a backup, a file changed outside replication) has not been passed.
+pub(super) fn superseded(chain: &[(SegmentId, Option<u64>)], at: &Sidecar) -> bool {
+    let Some((first, _)) = chain.first() else {
+        return false;
+    };
+    (at.generation <= first.generation && at.txid < first.txid)
+        || chain.iter().any(|(id, sum)| {
+            (id.generation, id.txid) == (at.generation, at.txid) && *sum == Some(at.checksum)
+        })
 }

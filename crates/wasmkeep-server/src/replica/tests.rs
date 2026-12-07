@@ -14,6 +14,7 @@ use super::*;
 fn set_aside_never_leaves_an_older_wal_beside_the_newer_copy() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("a.db");
+    let set_aside = |db: &Path| wasmkeep_storage::ActorFiles::new(db).set_aside();
     let at = |suffix: &str| dir.path().join(format!("a.db{suffix}"));
     // The first replacement sets aside a database with its WAL.
     std::fs::write(&db, "first").unwrap();
@@ -31,6 +32,49 @@ fn set_aside_never_leaves_an_older_wal_beside_the_newer_copy() {
     assert_eq!(std::fs::read_to_string(at(".replaced")).unwrap(), "second");
     assert!(!at(".replaced-wal").exists());
     assert!(!at(".replaced-shm").exists());
+}
+
+/// What a restore removes rather than sets aside: a file at a position
+/// on the replayed chain with the same checksum, or older than the chain's
+/// first object in generation and txid; not one off the chain otherwise,
+/// nor one at a position of the chain with another checksum.
+#[test]
+fn a_restore_removes_only_a_position_the_history_has_passed() {
+    use wasmkeep_storage::files::sidecar::Sidecar;
+    let at = |generation, txid, checksum| Sidecar {
+        generation,
+        txid,
+        checksum,
+    };
+    let id = |generation, txid| SegmentId { generation, txid };
+    let chain = [
+        (id(3, 10), Some(7)),
+        (id(3, 11), Some(8)),
+        (id(5, 12), Some(9)),
+    ];
+    assert!(restore::superseded(&chain, &at(3, 11, 8)), "on the chain");
+    assert!(
+        restore::superseded(&chain, &at(2, 9, 1)),
+        "before its start"
+    );
+    assert!(
+        restore::superseded(&chain, &at(3, 9, 1)),
+        "before its start"
+    );
+    assert!(
+        !restore::superseded(&chain, &at(3, 11, 1)),
+        "another checksum"
+    );
+    assert!(
+        !restore::superseded(&chain, &at(4, 20, 1)),
+        "another history"
+    );
+    assert!(!restore::superseded(&chain, &at(6, 1, 1)), "ahead of it");
+    assert!(
+        !restore::superseded(&chain, &at(2, 40, 1)),
+        "an older generation past the start's txid is another history"
+    );
+    assert!(!restore::superseded(&[], &at(1, 1, 1)), "no history");
 }
 
 async fn replica(dir: &Path) -> Replica {

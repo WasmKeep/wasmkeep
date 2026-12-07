@@ -570,6 +570,170 @@ fn a_sidecar_is_read_in_the_format_nodes_write() {
 }
 
 #[test]
+fn a_sidecar_is_written_whole_in_the_format_nodes_read() {
+    use wasmkeep_storage::files::sidecar::{self, Sidecar};
+    let dir = tempfile::tempdir().unwrap();
+    let files = ActorFiles::new(dir.path().join("a.db"));
+    let at = Sidecar {
+        generation: 3,
+        txid: 41,
+        checksum: u64::MAX,
+    };
+    sidecar::write(&files, at).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("a.db.replica")).unwrap(),
+        format!("3 41 {}\n", u64::MAX)
+    );
+    assert!(!dir.path().join("a.db.replica.tmp").exists());
+    assert_eq!(sidecar::read(&files), Some(at));
+}
+
+/// A database whose sidecar vouches for it, `checksum` (the file's own
+/// unless given), at generation 2, txid 7.
+fn vouched_database(dir: &tempfile::TempDir, checksum: Option<u64>) -> ActorFiles {
+    use wasmkeep_storage::files::sidecar::{self, Sidecar};
+    let s = storage(dir);
+    let path = {
+        let mut db = s.open("c", "a").unwrap();
+        db.exec("CREATE TABLE t (x)", &[]).unwrap();
+        db.exec("INSERT INTO t VALUES ('kept')", &[]).unwrap();
+        db.path().to_owned()
+    };
+    let files = ActorFiles::new(&path);
+    assert!(!files.with("-wal").exists(), "checkpointed at close");
+    let sum = wasmkeep_storage::wal::WalCapture::start(&path, 4096)
+        .unwrap()
+        .checksum()
+        .value();
+    sidecar::write(
+        &files,
+        Sidecar {
+            generation: 2,
+            txid: 7,
+            checksum: checksum.unwrap_or(sum),
+        },
+    )
+    .unwrap();
+    std::fs::write(files.with(".replaced"), "an older copy").unwrap();
+    files
+}
+
+/// A restore clears the database's place: an exact copy of a position
+/// the bucket's history has passed is removed, any other file set aside.
+/// A copy set aside earlier is kept when the database is removed.
+#[test]
+fn making_way_removes_only_an_exact_copy_the_history_has_passed() {
+    use wasmkeep_storage::files::MadeWay;
+    // An exact copy, passed: removed, with its sidecar.
+    let dir = tempfile::tempdir().unwrap();
+    let files = vouched_database(&dir, None);
+    let mut asked = None;
+    let made = files
+        .make_way(|at| {
+            asked = Some((at.generation, at.txid));
+            true
+        })
+        .unwrap();
+    assert_eq!((made, asked), (MadeWay::Removed, Some((2, 7))));
+    assert!(!files.db().exists() && !files.with(".replica").exists());
+    assert_eq!(
+        std::fs::read_to_string(files.with(".replaced")).unwrap(),
+        "an older copy"
+    );
+    // Nothing there now.
+    assert_eq!(files.make_way(|_| true).unwrap(), MadeWay::Nothing);
+
+    // An exact copy of a position the history has not passed: set aside.
+    let dir = tempfile::tempdir().unwrap();
+    let files = vouched_database(&dir, None);
+    assert_eq!(files.make_way(|_| false).unwrap(), MadeWay::SetAside);
+    assert!(!files.db().exists() && !files.with(".replica").exists());
+    assert_ne!(
+        std::fs::read(files.with(".replaced")).unwrap(),
+        b"an older copy"
+    );
+
+    // A file changed since its sidecar: set aside, whatever the position.
+    let dir = tempfile::tempdir().unwrap();
+    let files = vouched_database(&dir, Some(1));
+    assert_eq!(files.make_way(|_| true).unwrap(), MadeWay::SetAside);
+    assert!(files.with(".replaced").exists() && !files.db().exists());
+
+    // No sidecar (data from before a cluster): set aside.
+    let dir = tempfile::tempdir().unwrap();
+    let files = vouched_database(&dir, None);
+    std::fs::remove_file(files.with(".replica")).unwrap();
+    assert_eq!(files.make_way(|_| true).unwrap(), MadeWay::SetAside);
+    assert_ne!(
+        std::fs::read(files.with(".replaced")).unwrap(),
+        b"an older copy"
+    );
+}
+
+/// Opening an actor's first database creates its class directory (and
+/// the state directories above it) and fsyncs the parent of each one it
+/// created, so a power loss cannot forget the directory a durable write's
+/// file is in. A second actor of the class creates nothing and syncs no
+/// directory.
+#[cfg(feature = "fault-injection")]
+#[test]
+fn new_directories_are_fsynced_into_their_parents() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let ours = || -> Vec<std::path::PathBuf> {
+        wasmkeep_storage::faults::dir_syncs()
+            .into_iter()
+            .filter_map(|p| p.canonicalize().ok())
+            .filter(|p| p.starts_with(&root))
+            .collect()
+    };
+    let s = storage(&dir);
+    let class = s.db_path("c", "a").parent().unwrap().canonicalize().ok();
+    assert_eq!(class, None, "not created yet");
+    drop(s.open("c", "a").unwrap());
+    let class = s
+        .db_path("c", "a")
+        .parent()
+        .unwrap()
+        .canonicalize()
+        .unwrap();
+    let mut expected = Vec::new();
+    let mut at = class.as_path();
+    while at != root {
+        let parent = at.parent().unwrap();
+        expected.push(parent.to_owned());
+        at = parent;
+    }
+    let mut synced = ours();
+    synced.sort();
+    expected.sort();
+    assert_eq!(synced, expected);
+    assert!(synced.contains(&root) && synced.contains(&class.parent().unwrap().to_owned()));
+    drop(s.open("c", "b").unwrap());
+    assert_eq!(ours().len(), expected.len(), "nothing new to sync");
+}
+
+/// A data directory the node creates is fsynced into its parent, as are
+/// the missing parents created for it.
+#[cfg(feature = "fault-injection")]
+#[test]
+fn a_new_data_directory_is_fsynced_into_its_parent() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let data = root.join("srv").join("data");
+    assert_eq!(
+        wasmkeep_storage::prepare_data_root(&data).unwrap(),
+        wasmkeep_storage::DataRoot::Created
+    );
+    let mut synced: Vec<_> = wasmkeep_storage::faults::dir_syncs()
+        .into_iter()
+        .filter(|p| p.starts_with(&root))
+        .collect();
+    synced.sort();
+    assert_eq!(synced, vec![root.clone(), root.join("srv")]);
+}
+
+#[test]
 fn a_durable_delete_removes_the_wal_and_the_database() {
     let dir = tempfile::tempdir().unwrap();
     let s = storage(&dir);
