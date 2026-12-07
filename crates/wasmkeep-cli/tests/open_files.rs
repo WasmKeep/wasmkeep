@@ -238,7 +238,26 @@ fn a_low_open_files_limit_caps_residents_instead_of_failing() {
         page.body
             .contains("wasmkeep_socket_limit_requested 50000\n")
     );
-    assert!(page.body.contains("wasmkeep_socket_limit_effective 144\n"));
+    // What the 1,024 descriptors leave once the connectors' sockets are
+    // reserved (ADR 0032, section 8).
+    let (_, rest) = wasmkeep_server::fds::connector_reserve(1024, 1);
+    let sized = wasmkeep_server::fds::budget(
+        rest,
+        wasmkeep_server::fds::Budget {
+            public_connections: 10_000,
+            resident_actors: 900,
+            socket_sessions: 50_000,
+            ..Default::default()
+        },
+    );
+    assert!(
+        page.body.contains(&format!(
+            "wasmkeep_socket_limit_effective {}\n",
+            sized.socket_sessions
+        )),
+        "{}",
+        page.body
+    );
     let descriptors = DescriptorSampler::start(node.0.id());
     const ACTORS: usize = 2000;
     const CLIENTS: usize = 8;
@@ -279,16 +298,7 @@ fn a_low_open_files_limit_caps_residents_instead_of_failing() {
     }
     // The clients use only eight concurrent connections, covered by the
     // reserved headroom; assert the actor budget, not the OS hard ceiling.
-    let resident_limit = wasmkeep_server::fds::budget(
-        1024,
-        wasmkeep_server::fds::Budget {
-            public_connections: 10_000,
-            resident_actors: 900,
-            socket_sessions: 50_000,
-            ..Default::default()
-        },
-    )
-    .resident_actors;
+    let resident_limit = sized.resident_actors;
     let descriptor_budget = wasmkeep_server::fds::PER_ACTOR * resident_limit as u64
         + wasmkeep_server::fds::RESERVED
         + 2 * sockets.len() as u64;
