@@ -801,8 +801,9 @@ pub const CONNECT_SINCE: Minor = m(0, 13);
 /// manifest 10 and the `_connection` scope without them never announces
 /// `connect`, and refuses to write either, naming [`CONNECTIONS_RELEASE`].
 /// Set by the change that adds the host functions, and by nothing else:
-/// there is no flag or setting that turns it on.
-pub const CONNECTIONS_BUILT: bool = false;
+/// there is no flag or setting that turns it on. This build carries them
+/// (`wasmkeep-server`'s `connect` module).
+pub const CONNECTIONS_BUILT: bool = true;
 
 /// The release that carries connections, as a build without them names it
 /// ([`ConnectionsBlocked::NotBuilt`]). Always above this build's version
