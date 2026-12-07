@@ -620,21 +620,60 @@ impl Clock for SimClock {
     }
 }
 
-/// Key -> (body, version).
+/// Key -> (body, version). The version is a function of the body alone,
+/// as an entity tag can be: the same bytes written again have the version
+/// they had before.
 type Objects = Arc<Mutex<BTreeMap<String, (Vec<u8>, u64)>>>;
 
+/// The version of `body`: FNV-1a over its bytes.
+fn etag(body: &[u8]) -> u64 {
+    body.iter().fold(0xcbf2_9ce4_8422_2325, |h, b| {
+        (h ^ u64::from(*b)).wrapping_mul(0x0000_0100_0000_01b3)
+    })
+}
+
+/// How the bucket treats the next conditional replace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum Delivery {
+    /// Applied and answered.
+    #[default]
+    Prompt,
+    /// Applied and answered, and a copy of the same request (the client's
+    /// first try, which its retry overtook) is still in flight.
+    Twin,
+    /// Applied; the answer is lost.
+    ReplyLost,
+    /// Not applied when the client gives up on it: still in flight.
+    Abandoned,
+}
+
+/// A replace still in flight: it is judged when it lands.
+#[derive(Debug, Clone)]
+struct InFlight {
+    key: String,
+    body: Vec<u8>,
+    expected: u64,
+}
+
 /// An in-process bucket for records and node leases: each request takes
-/// 0..10 ms of madsim time.
+/// 0..10 ms of madsim time. A conditional write is judged on the version
+/// of the object when it lands, and a version is a function of the bytes
+/// ([`etag`]). A replace may leave a copy in flight ([`Delivery`]), which
+/// lands when the schedule says so ([`Mem::land_late`]) or never.
 #[derive(Clone)]
 struct Mem {
     objects: Objects,
     rng: Arc<Mutex<Rng>>,
+    next: Arc<Mutex<Delivery>>,
+    in_flight: Arc<Mutex<Vec<InFlight>>>,
 }
 impl Mem {
     fn new(seed: u64) -> Self {
         Self {
             objects: Arc::default(),
             rng: Arc::new(Mutex::new(Rng::new(seed ^ 0x0346))),
+            next: Arc::default(),
+            in_flight: Arc::default(),
         }
     }
     async fn pause(&self) {
@@ -642,9 +681,11 @@ impl Mem {
         sleep(Duration::from_millis(ms)).await;
     }
     fn put(&self, key: &str, body: Vec<u8>) -> Version {
-        let mut o = self.objects.lock().unwrap();
-        let v = o.values().map(|(_, v)| *v).max().unwrap_or(0) + 1;
-        o.insert(key.to_owned(), (body, v));
+        let v = etag(&body);
+        self.objects
+            .lock()
+            .unwrap()
+            .insert(key.to_owned(), (body, v));
         Version(v.to_string())
     }
     fn record(&self) -> Option<OwnerRecord> {
@@ -653,6 +694,35 @@ impl Mem {
             .unwrap()
             .get(KEY)
             .map(|(b, _)| OwnerRecord::decode(b).expect("every record written decodes"))
+    }
+    /// The next conditional replace is delivered as `delivery`.
+    fn deliver_next(&self, delivery: Delivery) {
+        *self.next.lock().unwrap() = delivery;
+    }
+    /// The replaces still in flight.
+    fn in_flight(&self) -> usize {
+        self.in_flight.lock().unwrap().len()
+    }
+    /// A replace judged as it lands: applied only if the object's version
+    /// is the one it names.
+    fn land(&self, key: &str, body: Vec<u8>, expected: u64) -> Result<Version, BucketError> {
+        let found = self.objects.lock().unwrap().get(key).map(|(_, v)| *v);
+        if found != Some(expected) {
+            return Err(BucketError::Conflict);
+        }
+        Ok(self.put(key, body))
+    }
+    /// Every replace still in flight lands now, in the order sent: how
+    /// many were applied.
+    fn land_late(&self) -> usize {
+        let late = std::mem::take(&mut *self.in_flight.lock().unwrap());
+        late.into_iter()
+            .filter(|w| self.land(&w.key, w.body.clone(), w.expected).is_ok())
+            .count()
+    }
+    /// Every replace still in flight is lost for good.
+    fn drop_late(&self) {
+        self.in_flight.lock().unwrap().clear();
     }
     /// `node`'s process is replaced (a restart under a new instance): every
     /// record naming its old instance is free at once.
@@ -690,17 +760,83 @@ impl Bucket for Mem {
         expected: &Version,
     ) -> Result<Version, BucketError> {
         self.pause().await;
-        let found = self
-            .objects
-            .lock()
-            .unwrap()
-            .get(key)
-            .map(|(_, v)| v.to_string());
-        if found.as_deref() != Some(expected.0.as_str()) {
+        let Ok(expected) = expected.0.parse::<u64>() else {
             return Err(BucketError::Conflict);
+        };
+        let delivery = std::mem::take(&mut *self.next.lock().unwrap());
+        let flying = InFlight {
+            key: key.to_owned(),
+            body: body.clone(),
+            expected,
+        };
+        match delivery {
+            Delivery::Prompt => self.land(key, body, expected),
+            Delivery::Twin => {
+                let landed = self.land(key, body, expected);
+                self.in_flight.lock().unwrap().push(flying);
+                landed
+            }
+            Delivery::ReplyLost => {
+                let _ = self.land(key, body, expected);
+                Err(BucketError::Unavailable("the answer was lost".into()))
+            }
+            Delivery::Abandoned => {
+                self.in_flight.lock().unwrap().push(flying);
+                Err(BucketError::Unavailable("no answer in time".into()))
+            }
         }
-        Ok(self.put(key, body))
     }
+}
+
+/// The bucket model can show the hazard the holder's second record write
+/// must avoid: with versions that are a function of the bytes, a write
+/// conditioned on bytes that came back lands on them, however late.
+#[test]
+fn the_model_bucket_lets_a_late_write_land_on_bytes_that_came_back() {
+    Runtime::with_seed_and_config(1, Default::default()).block_on(async {
+        let mem = Mem::new(1);
+        let (a, b) = (b"names A".to_vec(), b"names B".to_vec());
+        let at_a = mem.create("k", a.clone()).await.unwrap();
+        // The first try of A to B stays in flight; its retry lands.
+        mem.deliver_next(Delivery::Twin);
+        let at_b = mem.replace("k", b.clone(), &at_a).await.unwrap();
+        assert_eq!(mem.in_flight(), 1);
+        // B to A: the bytes of the first record, and its version.
+        assert_eq!(mem.replace("k", a.clone(), &at_b).await.unwrap(), at_a);
+        // The copy in flight was conditioned on those bytes: it lands.
+        assert_eq!(mem.land_late(), 1);
+        assert_eq!(mem.get("k").await.unwrap().unwrap().0, b);
+
+        // On bytes that never come back it never lands.
+        let c = b"names C".to_vec();
+        mem.deliver_next(Delivery::Twin);
+        let at_c = mem.replace("k", c.clone(), &at_b).await.unwrap();
+        mem.replace("k", b"names D".to_vec(), &at_c).await.unwrap();
+        assert_eq!(mem.land_late(), 0);
+
+        // An abandoned write lands late if nothing changed, and its answer
+        // was an error; a lost reply's write landed at once.
+        let mem = Mem::new(2);
+        let at_a = mem.create("k", a.clone()).await.unwrap();
+        mem.deliver_next(Delivery::Abandoned);
+        assert!(mem.replace("k", b.clone(), &at_a).await.is_err());
+        assert_eq!(mem.get("k").await.unwrap().unwrap().0, a);
+        assert_eq!(mem.land_late(), 1);
+        assert_eq!(mem.get("k").await.unwrap().unwrap().0, b);
+        mem.deliver_next(Delivery::ReplyLost);
+        assert!(mem.replace("k", c.clone(), &at_b).await.is_err());
+        assert_eq!(mem.get("k").await.unwrap().unwrap().0, c);
+        // And one that is lost for good never lands.
+        mem.deliver_next(Delivery::Abandoned);
+        assert!(
+            mem.replace("k", a.clone(), &Version(etag(&c).to_string()))
+                .await
+                .is_err()
+        );
+        mem.drop_late();
+        assert_eq!((mem.in_flight(), mem.land_late()), (0, 0));
+        assert_eq!(mem.get("k").await.unwrap().unwrap().0, c);
+    });
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -1764,6 +1900,15 @@ impl TakeState {
         let a = to_cw(a);
         self.history.upload(a.segment, a.parent, &a.bytes, now_ms());
     }
+    /// An upload by an owner that listings show late, as they may any
+    /// object: the bucket holds it from now, a listing only from the
+    /// returned time.
+    fn upload_lagged(&mut self, a: &Append) -> u64 {
+        let visible = self.visible();
+        let a = to_cw(a);
+        self.history.upload(a.segment, a.parent, &a.bytes, visible);
+        visible
+    }
     /// The store's node restarts: what its disk holds, reopened.
     fn restart(&mut self) {
         self.disk.crash();
@@ -1813,6 +1958,36 @@ fn seg(generation: u64, txid: u64, parent: Position, len: usize) -> Append {
         parent,
         bytes,
     }
+}
+
+/// The model's listings can be behind the bucket for an owner's upload
+/// too: the object is there, and a listing shows it only later.
+#[test]
+fn the_model_listing_can_be_behind_an_owners_upload() {
+    Runtime::with_seed_and_config(1, Default::default()).block_on(async {
+        START.with(|s| s.set(Some(madsim::time::Instant::now())));
+        let disk = MemoryDisk::default();
+        let mut state = TakeState {
+            store: open_store(disk.clone(), ID, Mutant::None),
+            disk,
+            store_up: true,
+            history: History::default(),
+            rng: Rng::new(7),
+            lag: 500,
+            last_visible: now_ms() + 200,
+            mutant: Mutant::None,
+        };
+        let first = seg(1, 1, Position::default(), 9);
+        state.upload(&first);
+        let second = seg(1, 2, first.segment, 9);
+        let visible = state.upload_lagged(&second);
+        assert!(visible > now_ms());
+        let chain = |s: &TakeState| History::chain(&s.history.listing_at(now_ms())).unwrap();
+        assert_eq!(chain(&state), vec![(1, 1)]);
+        assert!(state.history.holds_all(&BTreeSet::from([(1, 2)])));
+        sleep(Duration::from_millis(visible - now_ms())).await;
+        assert_eq!(chain(&state), vec![(1, 1), (1, 2)]);
+    });
 }
 
 /// One taker's view of the bucket and the store.
