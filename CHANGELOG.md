@@ -9,6 +9,27 @@ The text under a version's heading is its GitHub release text
 
 ## 0.13.0 (unreleased)
 
+### Changed
+
+- **A tenure gets its level back without a release**
+  (`writes = "peer-held"`). In 0.12 a tenure whose witness stopped
+  answering, one that took an actor over after an unclean stop, and one
+  acquired while no witness could be named acknowledged at the bucket
+  until the actor was next released. Once the upgrade to 0.13 is
+  finalized, the level comes back on the same witness when it answers
+  again, with nothing written to the bucket, and an owner whose witness
+  is gone, draining or away for 2 minutes, or that had none, writes its
+  ownership record again at the same generation to name a store that is
+  there. A record no longer keeps naming a node whose data directory was
+  replaced, so the wait after two failures (a witness's store lost, then
+  its owner) is left only for an owner lost before that write, which
+  comes within the pace described in
+  [cluster operations](docs/cluster-operations.md#a-tenure-that-gets-its-level-back).
+  New: `wasmkeep_witness_rewrites_total{why,to,outcome}`,
+  `wasmkeep_witness_resumes_total`, and the reason `spent` of
+  `wasmkeep_witness_tenures`. No new format and no capability word;
+  before the finalize a node holds its tenures as 0.12 does.
+
 ### Fixed
 
 - **A witness store no longer keeps every tenure for good**

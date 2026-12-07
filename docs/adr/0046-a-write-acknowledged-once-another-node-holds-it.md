@@ -2,7 +2,8 @@
 
 - Status: accepted (2026-11-30), built in `0.12` (the first build of
   section 3, as the amendments of 2026-12-01 cut it): a class opts in with
-  `writes = "peer-held"`. **Measured first, designed
+  `writes = "peer-held"`; a holder that names a witness again, in `0.13`
+  (amendment of 2026-12-07). **Measured first, designed
   second.** Measured on 2026-11-28 (section 2): both conditions are met,
   and the answer is to build in `0.12`. Section 1 was written before the
   run. Statements marked
@@ -169,7 +170,8 @@ version of the record.
 
 A witness that stops answering ends the level for that tenure: the
 owner falls back to the strict acknowledgement (never to less), and
-picks no other witness until it acquires again. A tenure without a
+picks no other witness until it acquires again (until `0.13`: amendment
+of 2026-12-07). A tenure without a
 live peer at acquisition has no witness and is strict throughout.
 
 ### 3.3 Takeover
@@ -326,7 +328,8 @@ until the actor is released cleanly. This is the level's backpressure;
 the remedy is a faster bucket or fewer writes. A deadline below the
 wall clock, answered with an error of its own, would change the error,
 not keep the actor (the write is committed locally and may still land);
-it is left for a later release.
+it is left for a later release. (The tenure's level itself comes back
+since `0.13`: amendment of 2026-12-07.)
 
 **The witness has a bound of its own.** A node holds at most 256 MiB
 of other nodes' backlogs, the size of its own budget of uploads in
@@ -483,7 +486,8 @@ was dropped because the bucket has it.
 **The cost.** After a takeover from a node that stopped uncleanly, the
 actor is strict until it is next released cleanly. Naming a new witness
 in the same tenure needs a second write of the record by its holder,
-which no hold makes today; it is left for a later release.
+which no hold made in `0.12`; a hold makes it since `0.13` (amendment of
+2026-12-07).
 
 **Accepting a loss** is one write per actor. The operator's command
 takes a record that names nobody, or whose holder is free by the
@@ -658,7 +662,7 @@ that would be the witness is suspected (it failed to take an event, for
 a heartbeat horizon) or missing from the peer list. The level is chosen
 at acquisition and kept for the tenure: a witness that becomes available
 later is named by the actor's next tenure, never by this one (section
-3.2), and a strict tenure is never weaker than the bucket. An idle
+3.2; since `0.13` by this one, amendment of 2026-12-07), and a strict tenure is never weaker than the bucket. An idle
 expiry names none. A record that names a witness the tenure does not
 start on (its level refused) is strict, and its hold is marked drained at
 every acknowledgement, since nothing of it is on the witness.
@@ -1005,8 +1009,9 @@ and a takeover after an unclean stop asks that store to seal (rule 1).
 A node that reported `drained` could therefore still be needed, and
 removing it left those actors waiting until `accept-loss`. Making a
 record stop naming its witness needs a second write of the record by
-its holder, which no hold makes (as the first amendment says of naming
-one); and holding back `drained` until every such tenure ends would
+its holder, which a hold makes since `0.13` (amendment of 2026-12-07:
+a record stops naming a node that drains without waiting for its
+actor's release); and holding back `drained` until every such tenure ends would
 stall a rolling upgrade behind actors that never hibernate, though a
 node that restarts with its data directory is the same store. So
 `drained` keeps its meaning, and the node says what it does not mean:
@@ -1031,6 +1036,255 @@ left. The replay of an append is found by its key, not by comparing
 every held segment, and what only reads the store's counts (the drain's
 pass, the gauges, a runtime's start and stop) no longer takes the lock
 that a call holds across its syncs.
+
+## Amendment (2026-12-07): a holder that names a witness again
+
+Until now a tenure chose its level when it acquired and kept it. A witness
+that restarted, a takeover after an unclean stop, or an acquisition made
+while the gate could not be read left the tenure strict until its actor
+was next released cleanly: after a rolling restart, every tenure whose witness
+had restarted. This amendment lets a tenure get the level back without
+being released. Built in `0.13`; "As built" below says where the build
+differs from the rules as first written.
+
+Two things can bring the level back. A **resume** uses the store the
+record already names and writes nothing to the bucket. A **rewrite** is a
+second write of the ownership record by its holder, at the same
+generation, naming another store or none.
+
+### What every acquisition already guarantees
+
+Every write that takes an ownership record (an acquisition, an idle
+expiry, an accepted loss) is conditional on the version returned by the
+read it decided on. On an S3 bucket that version is an entity tag, which
+can be a function of the object's bytes alone: the condition is "these
+bytes", not "no write since". That has been enough because a record's
+bytes never return to an earlier value: an acquisition raises the
+generation, and a release keeps it and names nobody.
+
+A rewrite keeps the generation, so it is the first write that could bring
+bytes back: a holder that named store A, then B, then A again would write
+the first record twice, and a delayed copy of its own first rewrite could
+then land on it and point the record at B while writes are acknowledged
+on A. The rules below keep the invariant instead of adding a counter to
+the record. They are lettered W1 to W8, apart from rules 1 to 7 of the
+amendment of 2026-12-01.
+
+### The rules
+
+- **W1. Only with the level off and nothing owed.** A tenure resumes or
+  rewrites only while it acknowledges at the bucket and its backlog is
+  empty: every segment it queued is in the bucket. So nothing
+  acknowledged is held only by a store the record is about to stop
+  naming.
+- **W2. The rewrite is a conditional write on the hold's own version**, as its
+  release is. A takeover that read the record before the rewrite fails
+  its condition once the rewrite has landed, and reads again; a rewrite
+  sent after a takeover landed fails its own, and the hold ends.
+- **W3. The rewrite keeps the generation.** The tenure's chain of segments
+  goes on, a store's seal is still of one actor at one generation, and a
+  takeover's tail is one store: the last one the record named.
+- **W4. A tenure never writes a record it wrote before.** It names each store
+  id at most once and writes "no witness" at most once, the record it
+  acquired with included. A tenure with no value left to write stays as
+  it is.
+- **W5. The order.** The holder tells the new store where the bucket's head is
+  (a `landed` call) and gets its answer under the store id it is about to
+  name; then it writes the record; only once that write is known to have
+  landed is a write acknowledged on the new store. Naming no witness is
+  the same write without the first step.
+- **W6. A rewrite whose answer is lost is sent again**, the same bytes on the
+  same condition, until it is confirmed or the record is another
+  holder's. Until then the tenure acknowledges at the bucket only, and
+  does not resume. Its release, if it comes first, takes the version of
+  the rewrite when it finds exactly those bytes, and writes neither
+  field: nothing was acknowledged on a witness since the backlog was
+  empty.
+- **W7. The rewritten record carries the tenure's acknowledged head** as its
+  recorded head (ADR 0035), set at the tenure's generation, as a lower
+  bound. Until now a held record kept what its hold inherited, and a
+  takeover learned the rest from the witness: a store refuses a head
+  behind what it was told landed. A rewrite moves the record to a store
+  that knows nothing of the tenure, so the record itself must say how far
+  the tenure got. A takeover inherits that head and does not restore
+  below it.
+- **W8. A store learns of a tenure only by an append**, and an append is sent
+  only after a record that carries no tail named that store. The call of
+  W5 creates nothing on a store that does not know the tenure. This
+  keeps the argument of the amendment of 2026-12-06: a tenure on a store
+  means every earlier tenure of that actor there is over.
+
+### When
+
+A tenure **resumes** when the store its record names answers again under
+the same id. It asks after 1, 2, 4, 8, 16, then every 30 s while that node
+is in the view, announces `witness` and is not draining. A level that ends
+again within a minute doubles the wait, up to 5 minutes.
+
+A tenure **rewrites** its record when:
+
+| What happened | The record then names |
+|---|---|
+| It acquired with a tail, resolved it, and its restore is verified | the witness chosen for it, or none |
+| It acquired with no witness, and one can be chosen now | that witness |
+| Its witness's node answers as another store (an empty or replaced data directory) | the witness chosen for it, or none |
+| Its witness's node drains or withholds the word, or has been out of the view for 2 minutes | the witness chosen for it, or none |
+| Its witness has not answered for 2 minutes and another node can be chosen | that node's store |
+
+The witness is chosen as at an acquisition (section 3.2), the store being
+left behind left out. A witness that is only silent, with no other node to
+choose, keeps its place in the record: it most often comes back, and the
+tenure resumes on it.
+
+At most one rewrite per tenure in 5 minutes, and the first no earlier than
+10 s into the tenure. A witness that flaps therefore leaves the
+tenure strict, which is never weaker than the bucket.
+
+### What a store keeps of a tenure it was dropped from
+
+What it keeps of any tenure: its directory, its base, its landing mark and
+its seal. It is told the tenure's last landing when the record stops
+naming it, so it holds no segment the bucket lacks. No takeover asks it
+again, so nothing rests on it: its bytes are in the bucket (W1) and
+its landing mark is in the record (W7). Nothing removes the
+tenure for having been dropped: it is the actor's newest tenure on that
+store until a later generation of the actor names the store, and is
+retired then (amendment of 2026-12-06).
+
+No counter of namings is kept. Across tenures the generation is that
+counter. Within one tenure a store is named at most once (W4), and a
+resume is not a naming: the record never stopped naming that store, so
+every takeover in between would have sealed it. Calls of one tenure on one
+store are ordered by their position, which the store already checks: its
+landing mark only rises, an append at or below it is refused, and an
+append must follow the head.
+
+### The gate
+
+Both are used only while the gate of `wasmkeep-owner 3` is open and the
+app's upgrade floor is at `0.13` or above. There is no new format and no
+new capability word: a rewritten record is a `wasmkeep-owner 3` record, or
+a version 2 record when it names no witness. Its recorded head uses the
+fields version 2 already has. Before the upgrade to `0.13`
+is finalized no holder rewrites and no tenure resumes, so a node of `0.12`
+sees nothing new.
+
+One answer of the store changes in `0.13`: a `landed` at a position of an
+earlier generation, for a tenure of which the store holds no segment, is
+answered as done and stores nothing. A holder that has written nothing in
+its tenure yet tells a store where the bucket is that way.
+
+### What changes for an operator
+
+- After a rolling restart, a tenure whose witness restarted is back at the
+  level some seconds after that node serves.
+- After a takeover from a node that stopped uncleanly, the actor is strict
+  only until the tail is resolved, not until its next clean release.
+- A record stops naming a node that drains, so the count a draining node
+  logs (amendment of 2026-12-06) reaches zero without waiting for each
+  actor to be released.
+- **The wait after two failures is shorter, not gone.** A witness whose
+  data directory is lost is replaced in the record within the pace above;
+  an owner lost before that rewrite landed still leaves a takeover that
+  waits for `wasmkeep actor accept-loss`. So does an owner and its witness
+  lost together, as before.
+- A tenure that has used every value it may write (two witnesses lost in
+  one tenure of a three-node cluster, without its owner restarting) stays
+  strict until its actor's next tenure, and is counted.
+
+Exported: rewrites by reason, by what they name and by outcome; resumes;
+and the tenure gauge's new strict reason for a tenure with nothing left to
+write.
+
+### As built
+
+- **The gate is beside the write.** `takeover::may_rewrite` is the rule
+  (the gate of `wasmkeep-owner 3` open and the floor at `0.13`), and
+  `Owners` is told the floor by whoever reads it and refuses a second
+  write until it was read there. A floor is never lowered, so one such
+  read stands; the gate of version 3 keeps its 10 s. A rewrite that names
+  no witness needs the floor only.
+- **A tenure names at most 8 stores** (W4): what it named is kept in the
+  hold, at a fixed size. A tenure with nothing left to write is counted
+  `spent`, and is asked again every 5 minutes: a node that joined since
+  is a store it has not named.
+- **A node out of the view is not a node that left.** A witness that
+  restarts is missing from its peers' view for some seconds, and a
+  rewrite spends a store the tenure can never name again. So a witness
+  out of the view is waited for 2 minutes, as a silent one is, and the
+  level resumes on it when it is back; only one that drains or withholds
+  the word is left at once.
+- **A tenure that names no witness has a backlog**, on a node whose floor
+  allows a rewrite: its level is off and its writes wait for the bucket,
+  as those of a tenure whose level ended do, instead of being uploaded
+  inline. That is what lets the level start when its record names a
+  store. An idle expiry's hold has none.
+- **The pace counts from the start of the task that tends the tenure**,
+  right after its restore, not from the acquisition. While the level is
+  on the task looks at its tenure when an answer ends the level, and
+  every 30 s for its witness's standing; while it is off, every second.
+- **One writer of a record at a time.** The rewrite is sent under the
+  actor's lock, which an acquisition and the resolver take. A hold that
+  ends while its rewrite is being sent is released after that lock is
+  free, at most one lease attempt later; the release then finds what the
+  rewrite did, by W6. The lock is for order, not for safety: a release
+  that lands first makes the rewrite fail its condition.
+- **A rewrite found to be another holder's** stops the tenure's uploads:
+  the actor is given up at its next boundary, and its release finds the
+  record superseded.
+- **Not built:** a rewrite for a parked hold (its actor is not running;
+  its record names its witness until the wake), and for a tenure whose
+  record names a witness its level did not start on (`refused`).
+
+Exported: `wasmkeep_witness_rewrites_total{why,to,outcome}`,
+`wasmkeep_witness_resumes_total`, and the reason `spent` of
+`wasmkeep_witness_tenures`.
+
+### Tested
+
+`sim/tests/madsim_witness.rs` gains the rewrite racing a takeover and a
+seal, the owner stopped on each side of the record write, a taker and an
+operator holding the record of before across two rewrites, a lost
+answer, a release during the attempt and one beside it, a resume with an
+append, an answer and a landing of before it arriving after, a tail
+resolved and dropped, and one store, another, the first again. Its
+record bucket has versions that are a function of the bytes and lets an
+abandoned write land late; its listings can be behind the bucket, and a
+taker proves the head its record carries with the real proof. Mutations
+it must catch, each in the case written for it: a rewrite with a backlog
+left (caught as a takeover that never serves: the record's head, W7,
+keeps it from serving short), an acquisition not conditional on the
+record read, an acknowledgement before the record names the store, a
+tenure that names a store twice, a rewrite that keeps the head of its
+acquisition, a store that creates a tenure when told of a landing, an
+acknowledgement while a rewrite is unresolved, an answer of an earlier
+level taken as the new one's, a release on the version its hold's own
+rewrite replaced, and a release sent beside that rewrite.
+`sim/tests/madsim_two_versions.rs` runs a `0.12` node, which never
+writes its record twice, beside a `0.13` one that does only above the
+floor, with the mutation of a node that does not ask it. On three nodes
+(`tests/cluster/witness_rewrite.rs`): a witness restarted under writes
+is resumed with its record untouched, and a witness whose data directory
+was replaced is left for a store that is there, after which the owner is
+cut off with writes on the new witness only and a takeover serves them
+all. The rewrite that drops a resolved tail is tested in the simulation
+only.
+
+### Alternatives
+
+- **A counter in the record** (`wasmkeep-owner 4`): bytes never repeat by
+  construction, and a tenure may return to a store. It is a new format
+  with its gate, for a case (a tenure that outlives two witnesses) not yet
+  observed. It replaces W4 if that case is.
+- **A new generation at each change of witness.** That is a release and an
+  acquisition: the actor stops and restores. It is what `0.12` does.
+- **Telling a dropped store to forget the tenure.** A late copy of that
+  call could reach a store named again, so it would need a counter the
+  store checks, in a new call body. Leaving the tenure to the rule of
+  2026-12-06 costs one small directory.
+- **Waiting out a lost answer, then resuming.** It rests the promise on a
+  bound on how long a request can stay in flight. Sending the same write
+  again does not.
 
 ## Not settled
 
