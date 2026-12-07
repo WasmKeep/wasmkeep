@@ -31,7 +31,8 @@
 //! its record and a level that comes back, on the real `Owners`, hold
 //! cell, backlog and store: the rewrite racing a takeover and a seal, the
 //! owner stopped on each side of the record write, a reader holding the
-//! record of before, an answer lost and a release during the attempt, a
+//! record of before, an answer lost and a release during and beside the
+//! attempt, a
 //! resume with calls of before it arriving after, a tail resolved and
 //! dropped, and witnesses that flap. Its record bucket has versions that
 //! are a function of the bytes and lets a write land late; its listings
@@ -678,6 +679,10 @@ struct Mem {
     next: Arc<Mutex<Delivery>>,
     in_flight: Arc<Mutex<Vec<InFlight>>>,
     stall: Arc<Mutex<Option<(String, u64)>>>,
+    /// The next replace takes this much longer to be judged (ms).
+    slow: Arc<Mutex<u64>>,
+    /// Replaces being sent now, and whether two ever were at once.
+    sending: Arc<Mutex<(u32, bool)>>,
 }
 impl Mem {
     fn new(seed: u64) -> Self {
@@ -687,6 +692,8 @@ impl Mem {
             next: Arc::default(),
             in_flight: Arc::default(),
             stall: Arc::default(),
+            slow: Arc::default(),
+            sending: Arc::default(),
         }
     }
     async fn pause(&self) {
@@ -716,6 +723,15 @@ impl Mem {
     /// was when it was read: a reader that holds bytes of before.
     fn stall_next_get(&self, key: &str, ms: u64) {
         *self.stall.lock().unwrap() = Some((key.to_owned(), ms));
+    }
+    /// The next replace is judged `ms` later: a write that is in flight
+    /// for a while before its answer.
+    fn slow_next_replace(&self, ms: u64) {
+        *self.slow.lock().unwrap() = ms;
+    }
+    /// Whether two replaces were ever being sent at once.
+    fn overlapped(&self) -> bool {
+        self.sending.lock().unwrap().1
     }
     /// The replaces still in flight.
     fn in_flight(&self) -> usize {
@@ -788,7 +804,17 @@ impl Bucket for Mem {
         body: Vec<u8>,
         expected: &Version,
     ) -> Result<Version, BucketError> {
+        {
+            let mut sending = self.sending.lock().unwrap();
+            sending.1 |= sending.0 > 0;
+            sending.0 += 1;
+        }
         self.pause().await;
+        let slow = std::mem::take(&mut *self.slow.lock().unwrap());
+        if slow > 0 {
+            sleep(Duration::from_millis(slow)).await;
+        }
+        self.sending.lock().unwrap().0 -= 1;
         let Ok(expected) = expected.0.parse::<u64>() else {
             return Err(BucketError::Conflict);
         };
@@ -3142,8 +3168,11 @@ enum RwCase {
     TailDropped,
     /// The level ends with segments queued: no rewrite until they landed.
     BacklogLeft,
+    /// The hold ends while its rewrite is being sent: its release waits
+    /// for that write, then finds what it wrote.
+    ReleaseRacesRewrite,
 }
-const RW_CASES: [RwCase; 11] = [
+const RW_CASES: [RwCase; 12] = [
     RwCase::Resume,
     RwCase::TakeoverRace,
     RwCase::SealRace,
@@ -3155,6 +3184,7 @@ const RW_CASES: [RwCase; 11] = [
     RwCase::ReleaseDuringAttempt,
     RwCase::TailDropped,
     RwCase::BacklogLeft,
+    RwCase::ReleaseRacesRewrite,
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3179,6 +3209,8 @@ enum RwMutant {
     NamingUnchecked,
     /// A release on a version its hold's own rewrite replaced.
     StaleRelease,
+    /// A release sent while its hold's rewrite is still being sent.
+    ReleaseDoesNotWait,
 }
 impl RwMutant {
     fn owner(self) -> OwnersFault {
@@ -3215,6 +3247,7 @@ impl RwMutant {
 const STALE_ENDED: &str = "an answer asked before a resume ended the level that came back";
 const NEVER_RELEASED: &str = "a record names a hold that ended, for good";
 const STALE_LANDED: &str = "a write conditioned on a record of before landed";
+const TWO_WRITERS: &str = "a release was sent while its hold's rewrite was being sent";
 
 #[derive(Debug, Default)]
 struct RwOut {
@@ -3246,6 +3279,8 @@ struct RwOut {
     served: usize,
     served_from_new: usize,
     tails_dropped: usize,
+    /// Releases that waited for their hold's rewrite, and found it landed.
+    waited: usize,
 }
 
 /// The stores and the actor's history.
@@ -4289,6 +4324,62 @@ fn rewrite_simulate(seed: u64, mutant: RwMutant) -> RwOut {
                 h.stop(&x);
                 x.taken_over("b", "j1").await;
             }
+            RwCase::ReleaseRacesRewrite => {
+                let mut h = Holder::first(&x, Some(a_ref)).await;
+                h.writes(&x, 1 + rng.below(3), 0);
+                h.level_ends(&x);
+                h.drain(&x);
+                let to = if rng.chance(70) { Some(b_ref) } else { None };
+                h.begin(&x, to).unwrap();
+                if to.is_some() {
+                    h.open(&x, ID_B).unwrap();
+                }
+                // The write is sent, and is a while in flight, as the node
+                // sends it: under the actor's lock, which the task holds
+                // until the write is judged.
+                let cell = Arc::new(Mutex::new(h.cell.lock().unwrap().take()));
+                x.mem.slow_next_replace(20 + rng.below(40));
+                let sending = {
+                    let (x, cell) = (x.clone(), Arc::clone(&cell));
+                    madsim::task::spawn(async move {
+                        let o = owners(&x.mem, "a", "i1", x.mutant.owner());
+                        o.rewrite(&cell, || true).await
+                    })
+                };
+                sleep(Duration::from_millis(1 + rng.below(8))).await;
+                // The hold ends meanwhile, the attempt in it, marked sent.
+                let held = hold_cell::end(&cell).unwrap();
+                assert!(held.head.peers.rewrite.is_some_and(|a| a.sent));
+                // Its release waits for the write being sent (the lock):
+                // one writer of a record at a time.
+                let mut sending = Some(sending);
+                if mutant != RwMutant::ReleaseDoesNotWait {
+                    assert_eq!(sending.take().unwrap().await.unwrap(), Rewritten::Written);
+                    x.count(|o| o.waited += 1);
+                }
+                let mut released = Released::Pending;
+                for _ in 0..ATTEMPTS {
+                    released = fresh(&h.o).release(&held).await;
+                    if released != Released::Pending {
+                        break;
+                    }
+                    sleep(Duration::from_millis(5)).await;
+                }
+                if let Some(sending) = sending {
+                    sending.await.unwrap();
+                }
+                if x.mem.overlapped() {
+                    x.violation(TWO_WRITERS);
+                }
+                // Either way the record names nobody and keeps no pointer:
+                // nothing was acknowledged on a witness since the attempt.
+                let record = x.mem.record().unwrap();
+                if released != Released::Released || record.holder.is_some() || record.carries() {
+                    assert_ne!(mutant, RwMutant::None, "{released:?} {record:?}");
+                    x.violation(NEVER_RELEASED);
+                }
+                x.taken_over("b", "j1").await;
+            }
         }
         std::mem::take(&mut *x.out.lock().unwrap())
     })
@@ -4328,6 +4419,7 @@ fn every_rewrite_keeps_what_was_acknowledged_or_waits() {
         total.served += out.served;
         total.served_from_new += out.served_from_new;
         total.tails_dropped += out.tails_dropped;
+        total.waited += out.waited;
     }
     // Every case ran, each on its share of the seeds, and each event the
     // cases are about happened: the test cannot pass empty.
@@ -4357,6 +4449,7 @@ fn every_rewrite_keeps_what_was_acknowledged_or_waits() {
             && total.stale_refused > 0
             && total.served_from_new > 0
             && total.tails_dropped > 0
+            && total.waited > 0
             && total.served as u64 >= count,
         "{total:?}"
     );
@@ -4448,5 +4541,16 @@ fn a_release_on_a_stale_version_is_caught() {
         RwMutant::StaleRelease,
         NEVER_RELEASED,
         RwCase::ReleaseDuringAttempt,
+    );
+}
+
+/// The node sends a hold's rewrite under the actor's lock, and the hold's
+/// release waits for it: the release is never sent beside it.
+#[test]
+fn a_release_beside_its_holds_rewrite_is_caught() {
+    rewrite_caught(
+        RwMutant::ReleaseDoesNotWait,
+        TWO_WRITERS,
+        RwCase::ReleaseRacesRewrite,
     );
 }
