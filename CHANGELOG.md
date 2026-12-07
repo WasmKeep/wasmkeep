@@ -142,7 +142,9 @@ Still a **pre-alpha pre-release**.
   then waited for its client's timeout instead of being refused and
   tried on another node. Its ports are now bound at once (a port in use
   still fails the start immediately) and listen once every app has
-  started, as a single-app `serve` already did.
+  started, as a single-app `serve` already did. On Linux a connection
+  sent while it starts is refused at once; on macOS it waits until the
+  ports listen.
 
 - A move or a drain's hand-over could close an actor's WebSocket clients
   twice with 1012: it gave up after 5 s while the sockets it had closed
