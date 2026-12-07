@@ -648,13 +648,45 @@ impl<D: Disk> Store<D> {
         at: Position,
     ) -> Result<(), Error> {
         self.ready(expected)?;
-        if !actor_valid(actor) || generation == 0 || !at.valid() || at.generation != generation {
+        if !actor_valid(actor) || generation == 0 || !at.valid() || at.generation > generation {
             return Err(Error::Invalid);
         }
         let key = (actor.to_owned(), generation);
+        // A store learns of a tenure only by an append (or a seal): being
+        // told where the bucket is creates nothing. A hold asks this of a
+        // store before its record names it, and a tenure here would pass
+        // the actor's earlier ones while a record may still carry a tail
+        // to one of them.
+        #[cfg(test)]
+        if self.mutation == Mutation::LandedCreates && !self.tenures.contains_key(&key) {
+            let prefix = prefix(actor, generation);
+            self.persist(&format!("{prefix}/base"), &encode_position(at))?;
+            self.tenures.insert(
+                key.clone(),
+                Tenure {
+                    base: at,
+                    landed: at,
+                    ..Tenure::default()
+                },
+            );
+            self.pass(actor);
+            return Ok(());
+        }
         let Some(t) = self.tenures.get(&key) else {
             return Ok(());
         };
+        // A position of an earlier generation: a hold that has landed
+        // nothing of its own generation yet says where the bucket is.
+        // Answered as done, nothing stored, while the store holds no
+        // segment of the tenure; with one, it is not a position of this
+        // tenure's chain.
+        if at.generation != generation {
+            return if t.entries.is_empty() {
+                Ok(())
+            } else {
+                Err(Error::Invalid)
+            };
+        }
         // Over and holding nothing: there is nothing to drop, and nothing
         // is written to a tenure that waits to be retired.
         if t.entries.is_empty() && self.is_passed(actor, generation) {
@@ -882,6 +914,10 @@ impl Owner {
     pub fn ended(&self) -> bool {
         self.ended
     }
+    /// Ends the level without an answer that does: its witness is leaving.
+    pub fn end(&mut self) {
+        self.ended = true;
+    }
     /// Called after the reply, under the future hold-cell lock. `valid` is
     /// checked now, never cached from before the witness round trip.
     pub fn decide(
@@ -930,4 +966,6 @@ pub enum Mutation {
     AppendToPassed,
     /// Forgetting an app's tenures removes none.
     ForgetKeeps,
+    /// A landing told for a tenure the store does not know creates it.
+    LandedCreates,
 }
