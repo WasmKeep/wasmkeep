@@ -69,6 +69,26 @@ impl ObjectStoreBucket {
         }
     }
 
+    /// The body at `key` and when it was last written, by the bucket's own
+    /// clock (ms since the epoch), from one GET; `None` if there is none.
+    pub async fn get_body_modified(
+        &self,
+        key: &str,
+    ) -> Result<Option<(Vec<u8>, u64)>, BucketError> {
+        match self.store.get(&self.path(key)).await {
+            Ok(r) => {
+                let modified = u64::try_from(r.meta.last_modified.timestamp_millis()).unwrap_or(0);
+                let body = r
+                    .bytes()
+                    .await
+                    .map_err(|e| BucketError::Unavailable(e.to_string()))?;
+                Ok(Some((body.to_vec(), modified)))
+            }
+            Err(object_store::Error::NotFound { .. }) => Ok(None),
+            Err(e) => Err(BucketError::Unavailable(e.to_string())),
+        }
+    }
+
     async fn put_mode(
         &self,
         key: &str,

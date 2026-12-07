@@ -29,6 +29,13 @@ In development; nothing is released from this section yet.
   id comes from the operating system's randomness, and the start fails
   without it rather than fall back to the process id and the clock. The
   blob-link start proof names its probe folder from the same randomness.
+- **`wasmkeep actor accept-loss`** prints each actor's change as it is
+  made: an error at a later actor no longer hides the losses already
+  accepted, which cannot be undone.
+- **`wasmkeep actor where`** fails, naming the key, on an ownership
+  record it cannot decode, instead of reporting the actor as not placed;
+  and it reads a placed actor's time from the record's own read, instead
+  of listing its whole class folder.
 
 ## 0.12.0 (unreleased)
 

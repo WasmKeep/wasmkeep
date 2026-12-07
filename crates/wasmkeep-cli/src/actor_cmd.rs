@@ -493,18 +493,24 @@ pub(super) fn actor_accept_loss(args: &AcceptLossArgs) -> anyhow::Result<()> {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    for line in rt.block_on(accept_loss_on(args, store, &prefix))? {
-        println!("{line}");
-    }
-    Ok(())
+    // Each change is printed as it is made: an error at a later actor must
+    // not hide what was already given up, which cannot be undone.
+    rt.block_on(accept_loss_on(args, store, &prefix, &mut |line| {
+        use std::io::Write as _;
+        let mut stdout = std::io::stdout().lock();
+        let _ = writeln!(stdout, "{line}");
+        let _ = stdout.flush();
+    }))
 }
 
-/// [`actor_accept_loss`] on `store`: what it did, one line per actor.
+/// [`actor_accept_loss`] on `store`: what it did, one line per actor,
+/// given to `out` as each actor is done.
 pub(super) async fn accept_loss_on(
     args: &AcceptLossArgs,
     store: std::sync::Arc<dyn object_store::ObjectStore>,
     prefix: &str,
-) -> anyhow::Result<Vec<String>> {
+    out: &mut dyn FnMut(String),
+) -> anyhow::Result<()> {
     use wasmkeep_cluster::state_root::{Family, StateRoot};
     use wasmkeep_cluster::takeover::{Loss, accept_loss, pointer};
     let ((tenant, app), one) = match (&args.actor, &args.node) {
@@ -550,7 +556,6 @@ pub(super) async fn accept_loss_on(
             .collect(),
     };
     let lease = wasmkeep_server::LeaseConfig::default_safe();
-    let mut lines = Vec::new();
     let mut named = 0;
     for key in keys {
         let actor = key.strip_prefix(&owners).unwrap_or(&key).to_owned();
@@ -568,7 +573,7 @@ pub(super) async fn accept_loss_on(
             Loss::Accepted(given) => {
                 named += 1;
                 let store: String = given.store.0.iter().map(|b| format!("{b:02x}")).collect();
-                lines.push(format!(
+                out(format!(
                     "{actor}: gave up the writes of generation {} that {} (store {store}) may hold; \
                      its record is now at generation {}, naming nobody, with no recorded head.",
                     given.generation,
@@ -578,22 +583,22 @@ pub(super) async fn accept_loss_on(
             }
             Loss::Held { node } => {
                 named += 1;
-                lines.push(format!(
+                out(format!(
                     "{actor}: left alone: its holder {node} is live (its takeover resolves the \
                      witness itself, or `wasmkeep cluster fence {node}` first)."
                 ));
             }
             Loss::Changed => {
                 named += 1;
-                lines.push(format!(
+                out(format!(
                     "{actor}: its record changed while it was checked: left alone; run the command again."
                 ));
             }
-            Loss::Corrupt => lines.push(format!("{actor}: its record cannot be read: left alone.")),
+            Loss::Corrupt => out(format!("{actor}: its record cannot be read: left alone.")),
             Loss::Absent if one.is_some() => {
-                lines.push(format!("{actor}: no ownership record: nothing to give up."));
+                out(format!("{actor}: no ownership record: nothing to give up."));
             }
-            Loss::NoPointer if one.is_some() => lines.push(format!(
+            Loss::NoPointer if one.is_some() => out(format!(
                 "{actor}: its record names no witness and carries no tail: nothing to give up."
             )),
             Loss::Absent | Loss::NoPointer | Loss::NotNamed => {}
@@ -602,11 +607,11 @@ pub(super) async fn accept_loss_on(
     if let Some(node) = &args.node
         && named == 0
     {
-        lines.push(format!(
+        out(format!(
             "No record of {tenant}/{app} names {node} as its witness or tail: nothing to give up."
         ));
     }
-    Ok(lines)
+    Ok(())
 }
 
 /// Whether a record naming `instance` of `node` is free by the evidence an
