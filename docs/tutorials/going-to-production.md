@@ -202,6 +202,11 @@ configurations; whichever you use, check:
   `scheme()` is `https` when the first `X-Forwarded-Proto` value is.
   `X-Forwarded-For` is the [client address](../deploy/front-door.md#client-addresses),
   which the load balancer must replace, never append to.
+- [ ] **The per-client queued-byte ceiling off**: behind the load balancer
+  every WebSocket has its address, so start the nodes with
+  `--max-queued-bytes-per-client 0` (**0.12.1 and later**), or every client
+  shares an eighth of the app's queued bytes
+  ([queued bytes](../reference/socket-limits.md#queued-bytes)).
 - [ ] **A WAF or rate limits**, if you want them, in front of the load
   balancer ([WAF and rate limits](../deploy/front-door.md#waf-and-rate-limits)).
 - [ ] **It answers through the load balancer**, from outside:

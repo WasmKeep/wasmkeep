@@ -38,6 +38,7 @@ fn socket_options_are_documented_in_help() {
     assert!(help.contains("--max-sockets-per-node"));
     assert!(help.contains("--max-sockets-per-app"));
     assert!(help.contains("Zero refuses all WebSockets"));
+    assert!(help.contains("--max-queued-bytes-per-client"), "{help}");
 }
 
 #[test]

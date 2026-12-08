@@ -945,6 +945,70 @@ async fn channels_without_credit_stay_within_the_queued_byte_budget() {
     assert_eq!(node.service.gauges().socket_queued_bytes, 0);
 }
 
+/// With the per-client ceiling off (behind a load balancer every client
+/// has its address), one client's channels hold past an eighth of the
+/// app's bytes, and no send is refused for its address.
+#[tokio::test(flavor = "multi_thread")]
+async fn channels_hold_past_the_client_share_when_it_is_off() {
+    const LIMIT: usize = 512 * 1024;
+    let node = start(quick(), |config| {
+        config.socket_budget =
+            wasmkeep_server::SocketBudget::with_queued_bytes(50_000, 50_000, LIMIT);
+        config.socket_limits.queued_bytes_per_client = Some(0);
+    })
+    .await;
+    let mut ws = channel_socket(&node).await;
+    let mut seen = Vec::new();
+    for c in 1..=8u32 {
+        ctl(
+            &mut ws,
+            json!({"t":"sub","c":c,"p":format!("/sub/q{c}"),"m":1}),
+        )
+        .await;
+        until(&mut ws, "open", c, &mut seen).await;
+    }
+    // Each channel's window takes its first echo, read here; the two
+    // rounds after it (320 KiB) wait, given no credit.
+    let chunk = "x".repeat(20 * 1024);
+    for c in 1..=8u32 {
+        data(&mut ws, c, &chunk).await;
+        loop {
+            match next(&mut ws).await {
+                Frame::Data(echoed, _, d) => {
+                    assert_eq!((echoed, d.len()), (c, chunk.len()));
+                    break;
+                }
+                Frame::Closed(..) => panic!("the socket closed"),
+                _ => {}
+            }
+        }
+    }
+    for _ in 0..2 {
+        for c in 1..=8u32 {
+            data(&mut ws, c, &chunk).await;
+        }
+    }
+    let want = 16 * chunk.len();
+    let started = std::time::Instant::now();
+    while node.service.gauges().socket_queued_bytes < want {
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "held {} of {want}, the client share is {}",
+            node.service.gauges().socket_queued_bytes,
+            LIMIT / 8
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    // Holding five times the client share is the proof that no send was
+    // refused for the address. `wasmkeep_socket_queue_refused_total` is
+    // process-wide: the test above, run beside this one, raises its
+    // `client` series, so it says nothing about this node.
+    assert!(node.service.gauges().socket_queued_bytes > LIMIT / 8);
+    drop(ws);
+    sessions_reach(&node, 0).await;
+    assert_eq!(node.service.gauges().socket_queued_bytes, 0);
+}
+
 /// An `unsub` reaches a local leg's actor with the client's code, even
 /// when the leg's writer is waiting for the channel's window.
 #[tokio::test(flavor = "multi_thread")]

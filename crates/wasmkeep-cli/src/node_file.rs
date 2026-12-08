@@ -72,6 +72,8 @@ pub(crate) struct Limits {
     pub(crate) max_sockets_per_node: Option<usize>,
     /// `max-queued-bytes-per-node`, as `--max-queued-bytes-per-node`.
     pub(crate) max_queued_bytes_per_node: Option<usize>,
+    /// `max-queued-bytes-per-client`, as `--max-queued-bytes-per-client`.
+    pub(crate) max_queued_bytes_per_client: Option<usize>,
     /// `max-channels-per-socket` and `max-channel-bytes-per-socket`, as
     /// their flags (ADR 0050).
     pub(crate) max_channels_per_socket: Option<usize>,
@@ -152,6 +154,7 @@ const LISTEN: &[&str] = &[
 const LIMITS: &[&str] = &[
     "max-sockets-per-node",
     "max-queued-bytes-per-node",
+    "max-queued-bytes-per-client",
     "max-channels-per-socket",
     "max-channel-bytes-per-socket",
     "sqlite-heap-bytes",
@@ -318,6 +321,8 @@ pub(crate) fn parse_any(text: &str, path: &Path) -> Result<NodeFile, String> {
         file.limits.max_sockets_per_node = count(&src, t, "max-sockets-per-node", "[limits]")?;
         file.limits.max_queued_bytes_per_node =
             count(&src, t, "max-queued-bytes-per-node", "[limits]")?;
+        file.limits.max_queued_bytes_per_client =
+            count(&src, t, "max-queued-bytes-per-client", "[limits]")?;
         file.limits.max_channels_per_socket =
             count(&src, t, "max-channels-per-socket", "[limits]")?;
         if let Some(n) = file.limits.max_channels_per_socket
@@ -857,6 +862,7 @@ impl NodeFile {
             limits: Limits {
                 max_sockets_per_node: args.max_sockets_per_node,
                 max_queued_bytes_per_node: args.max_queued_bytes_per_node,
+                max_queued_bytes_per_client: args.max_queued_bytes_per_client,
                 max_channels_per_socket: args.max_channels_per_socket,
                 max_channel_bytes_per_socket: args.max_channel_bytes_per_socket,
                 sqlite_heap_bytes: args.sqlite_heap_bytes,
@@ -976,6 +982,7 @@ impl NodeFile {
         args.metrics_hosts.clone_from(&self.listen.metrics_hosts);
         args.max_sockets_per_node = self.limits.max_sockets_per_node;
         args.max_queued_bytes_per_node = self.limits.max_queued_bytes_per_node;
+        args.max_queued_bytes_per_client = self.limits.max_queued_bytes_per_client;
         args.max_channels_per_socket = self.limits.max_channels_per_socket;
         args.max_channel_bytes_per_socket = self.limits.max_channel_bytes_per_socket;
         args.sqlite_heap_bytes = self.limits.sqlite_heap_bytes;

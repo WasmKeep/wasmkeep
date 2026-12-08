@@ -109,7 +109,8 @@ Finalizing alone does not change a class's write policy.
 Before the finalize at 0.12, a node may return to 0.11.x using the same
 drain, stop, install and start steps. Remove any 0.12-only node-file
 settings or flags first (`witness`, `max-channels-per-socket`,
-`max-channel-bytes-per-socket`, `max-queued-bytes-per-node`): unknown
+`max-channel-bytes-per-socket`, `max-queued-bytes-per-node`, and from
+0.12.1 `max-queued-bytes-per-client`): unknown
 configuration is refused. Until the finalize, no ownership record a 0.11
 node could meet names a witness: a `peer-held` deploy is refused, and
 other classes write what 0.11 reads.

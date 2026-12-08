@@ -96,7 +96,11 @@ IP addresses and `localhost`, see [monitoring](../monitoring.md#metrics)).
 `[limits]`: `max-sockets-per-node`, as `--max-sockets-per-node`,
 `max-queued-bytes-per-node`, as `--max-queued-bytes-per-node` (bytes all
 sockets may hold queued toward their clients, default 1 GiB, see
-[socket limits](socket-limits.md#queued-bytes)), `max-channels-per-socket`
+[socket limits](socket-limits.md#queued-bytes)), `max-queued-bytes-per-client`,
+as `--max-queued-bytes-per-client` (bytes one client address may hold
+queued, default an eighth of each app's, 0 for none: behind a load
+balancer; added in 0.12.1, remove it before going back to an earlier
+version), `max-channels-per-socket`
 and `max-channel-bytes-per-socket`, as their flags (channels, see
 [socket limits](socket-limits.md#channels); remove them before going back
 to a version before 0.12), and

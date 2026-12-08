@@ -371,6 +371,7 @@ async fn start_runtime(
         config.socket_limits.queued_bytes_per_app =
             Some(shared.socket_budget.queued_bytes().cap() / shared.apps);
     }
+    config.socket_limits.queued_bytes_per_client = args.max_queued_bytes_per_client;
     if let Some(n) = args.max_channels_per_socket {
         config.channels.per_socket = n;
     }
