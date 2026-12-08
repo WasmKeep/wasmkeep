@@ -956,6 +956,36 @@ impl ActorService {
         self.inner.rebalance.cold_joins()
     }
 
+    /// Tests: runs a rebalance pass of this node inside its next view
+    /// refresh in which node `node`, listed but not live until then, is
+    /// live again, where the refresh has worked out the new view and
+    /// published none of it.
+    #[cfg(feature = "test-hooks")]
+    pub fn pass_in_view_gap_for_tests(&self, node: &str) {
+        let Some(cluster) = &self.inner.cluster else {
+            return;
+        };
+        let inner = Arc::downgrade(&self.inner);
+        let weak = Arc::downgrade(cluster);
+        cluster.view_gap.arm(
+            node,
+            Box::new(move || {
+                if let (Some(inner), Some(cluster)) = (inner.upgrade(), weak.upgrade()) {
+                    rebalancing::pass_for_tests(&inner, &cluster);
+                }
+            }),
+        );
+    }
+
+    /// Tests: how many passes [`Self::pass_in_view_gap_for_tests`] ran.
+    #[cfg(feature = "test-hooks")]
+    pub fn view_gap_passes_for_tests(&self) -> u64 {
+        self.inner
+            .cluster
+            .as_ref()
+            .map_or(0, |c| c.view_gap.passes())
+    }
+
     /// Tests: this node suspects node `node`, as after an event it did not
     /// take: no actor is placed or taken there for a heartbeat horizon.
     #[cfg(feature = "test-hooks")]

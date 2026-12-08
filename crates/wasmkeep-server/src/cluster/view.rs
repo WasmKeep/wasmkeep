@@ -1131,7 +1131,7 @@ impl Cluster {
     /// of the heartbeats as last read: every node as last read (`all`),
     /// the same judged by their first read (`judged`), and those just read
     /// (`fresh`).
-    fn apply_view(&self, all: &[NodeInfo], judged: &[NodeInfo], fresh: &[String]) {
+    pub(super) fn apply_view(&self, all: &[NodeInfo], judged: &[NodeInfo], fresh: &[String]) {
         let now = now_ms();
         *self.known_nodes.lock().unwrap_or_else(|p| p.into_inner()) =
             all.iter().map(|n| n.id.clone()).collect();
@@ -1160,8 +1160,9 @@ impl Cluster {
         // Listed, of this app, but not live: stopped (released or fenced)
         // or gone quiet. The rebalance waits for them a while; a key
         // removed (`cluster forget`, the removal of released leases) is
-        // not listed, so it no longer counts.
-        *self.away_nodes.lock().unwrap_or_else(|p| p.into_inner()) = all
+        // not listed, so it no longer counts. Published with the peers,
+        // below.
+        let away: Vec<(String, u64)> = all
             .iter()
             .filter(|n| n.id != self.node_id && n.app == self.serves)
             .filter(|n| !nodes.iter().any(|l| l.id == n.id))
@@ -1213,10 +1214,25 @@ impl Cluster {
             .retain(|id, (_, instance)| {
                 keep_suspicion(peers.get(id).map(|p| p.instance.as_deref()), instance)
             });
+        #[cfg(feature = "test-hooks")]
+        {
+            let before = self
+                .away_nodes
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
+            self.view_gap.run_if_back(&before, &away);
+        }
+        // The live peers and the nodes listed but not live, published
+        // together under the view's lock, which the rebalance pass reads
+        // both under ([`Self::rebalance_view`]): a node coming back or
+        // going away is never in neither, which would pause nothing (ADR
+        // 0040, section 14, amendment of 2026-11-28).
         {
             let mut view = self.peers.write().unwrap_or_else(|p| p.into_inner());
             carry_first_seen(&view, &mut peers);
             *view = peers;
+            *self.away_nodes.lock().unwrap_or_else(|p| p.into_inner()) = away;
         }
         // The same bodies, for the requests kept until a dead node's
         // actors are free: no bucket request. Only those just read and
@@ -1610,6 +1626,115 @@ pub(crate) struct RebalancePeer {
     pub(crate) instance: Option<String>,
 }
 
+/// Tests: runs a rebalance pass inside the view refresh in which node
+/// `node`, away until then, is live again, where the refresh has worked
+/// out the new view and published none of it. One refresh only.
+#[cfg(feature = "test-hooks")]
+#[derive(Default)]
+pub(crate) struct ViewGap {
+    armed: Mutex<Option<(String, ViewGapPass)>>,
+    passes: std::sync::atomic::AtomicU64,
+}
+
+#[cfg(feature = "test-hooks")]
+type ViewGapPass = Box<dyn Fn() + Send + Sync>;
+
+#[cfg(feature = "test-hooks")]
+impl ViewGap {
+    /// Runs `pass` in the next refresh in which `node` comes back.
+    pub(crate) fn arm(&self, node: &str, pass: ViewGapPass) {
+        *self.armed.lock().unwrap_or_else(|p| p.into_inner()) = Some((node.to_owned(), pass));
+    }
+
+    /// How many passes ran in a refresh so far.
+    pub(crate) fn passes(&self) -> u64 {
+        self.passes.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn run_if_back(&self, before: &[(String, u64)], after: &[(String, u64)]) {
+        let pass = {
+            let mut armed = self.armed.lock().unwrap_or_else(|p| p.into_inner());
+            let back = armed.as_ref().is_some_and(|(node, _)| {
+                before.iter().any(|(n, _)| n == node) && !after.iter().any(|(n, _)| n == node)
+            });
+            if !back {
+                return;
+            }
+            armed.take()
+        };
+        if let Some((_, pass)) = pass {
+            pass();
+            self.passes
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        }
+    }
+}
+
+/// Tests: holds the next rebalance read ([`Cluster::rebalance_view`])
+/// between its read of the peers and its read of the nodes away, until
+/// the test releases it (at most 10 s).
+#[cfg(feature = "test-hooks")]
+#[derive(Default)]
+pub(crate) struct ReadGap {
+    state: Mutex<ReadGapState>,
+    changed: std::sync::Condvar,
+}
+
+#[cfg(feature = "test-hooks")]
+#[derive(Default)]
+struct ReadGapState {
+    armed: bool,
+    entered: bool,
+    released: bool,
+}
+
+#[cfg(feature = "test-hooks")]
+impl ReadGap {
+    /// Holds the next read.
+    #[cfg(test)]
+    pub(crate) fn arm(&self) {
+        *self.state.lock().unwrap_or_else(|p| p.into_inner()) = ReadGapState {
+            armed: true,
+            ..ReadGapState::default()
+        };
+    }
+
+    /// Whether a read reached the gap within `wait`.
+    #[cfg(test)]
+    pub(crate) fn entered_within(&self, wait: Duration) -> bool {
+        let s = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let (s, _) = self
+            .changed
+            .wait_timeout_while(s, wait, |s| !s.entered)
+            .unwrap_or_else(|p| p.into_inner());
+        s.entered
+    }
+
+    /// Lets the held read go on.
+    #[cfg(test)]
+    pub(crate) fn release(&self) {
+        self.state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .released = true;
+        self.changed.notify_all();
+    }
+
+    fn pause(&self) {
+        let mut s = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if !s.armed {
+            return;
+        }
+        s.armed = false;
+        s.entered = true;
+        self.changed.notify_all();
+        let _held = self
+            .changed
+            .wait_timeout_while(s, Duration::from_secs(10), |s| !s.released)
+            .unwrap_or_else(|p| p.into_inner());
+    }
+}
+
 /// A node of this node's app that is listed but not live, as the
 /// rebalance pass reads it (ADR 0040, section 14, amendment of
 /// 2026-11-28): how long since the last write of its node lease, on the
@@ -1641,6 +1766,19 @@ impl Cluster {
     /// The live peers of this node's app, with what the rebalance pass
     /// reads of each.
     pub(crate) fn rebalance_peers(&self) -> Vec<RebalancePeer> {
+        self.rebalance_view().0
+    }
+
+    /// What the rebalance pass reads of the view, from one refresh: the
+    /// live peers of this node's app ([`Self::rebalance_peers`]), and the
+    /// nodes of the app listed but not live: stopped, fenced, or whose
+    /// heartbeat went stale. The pass pauses while one of those wrote its
+    /// node lease less than [`wasmkeep_cluster::rebalance::Settings::away`]
+    /// ago: judged by that write's date, so a node that restarts reaches
+    /// the same answer as one that saw it stop. Both are read under the
+    /// view's lock, which a refresh publishes them under: a node coming
+    /// back is never read gone from the second and not yet in the first.
+    pub(crate) fn rebalance_view(&self) -> (Vec<RebalancePeer>, Vec<AwayNode>) {
         let draining = self
             .control
             .read()
@@ -1654,10 +1792,8 @@ impl Cluster {
             s.keys().cloned().collect()
         };
         let period = self.heartbeat_every;
-        let peers: Vec<RebalancePeer> = self
-            .peers
-            .read()
-            .unwrap_or_else(|p| p.into_inner())
+        let view = self.peers.read().unwrap_or_else(|p| p.into_inner());
+        let peers: Vec<RebalancePeer> = view
             .iter()
             .filter(|(id, peer)| **id != self.node_id && peer.app == self.serves)
             .map(|(id, peer)| RebalancePeer {
@@ -1665,7 +1801,7 @@ impl Cluster {
                 version: peer.version.clone(),
                 drain: peer.drain,
                 drain_requested: draining.contains(id),
-                reachable: true,
+                reachable: self.address_in(peer).is_some(),
                 serving_for: peer.serving_since.map(|s| s.elapsed()),
                 can_take: peer.can_take,
                 load: peer
@@ -1677,23 +1813,10 @@ impl Cluster {
                 instance: peer.instance.clone(),
             })
             .collect();
-        peers
-            .into_iter()
-            .map(|mut p| {
-                p.reachable = self.address_of(&p.node).is_some();
-                p
-            })
-            .collect()
-    }
-
-    /// The nodes of this node's app listed but not live: stopped, fenced,
-    /// or whose heartbeat went stale. The pass pauses while one of them
-    /// wrote its node lease less than [`wasmkeep_cluster::rebalance::Settings::away`]
-    /// ago: judged by that write's date, so a node that restarts reaches
-    /// the same answer as one that saw it stop.
-    pub(crate) fn rebalance_away(&self) -> Vec<AwayNode> {
-        let now = now_ms();
-        self.away_nodes
+        #[cfg(feature = "test-hooks")]
+        self.read_gap.pause();
+        let away = self
+            .away_nodes
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .iter()
@@ -1701,7 +1824,9 @@ impl Cluster {
                 node: node.clone(),
                 ago: Duration::from_millis(now.saturating_sub(*written_at)),
             })
-            .collect()
+            .collect();
+        drop(view);
+        (peers, away)
     }
 
     /// A spread actor's home (ADR 0040, section 14): the rendezvous choice

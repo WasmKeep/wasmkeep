@@ -7942,3 +7942,55 @@ fn the_instance_id_needs_randomness() {
     let refused = instance_id(Err("none".to_owned())).unwrap_err();
     assert!(refused.to_string().contains("instance id"), "{refused}");
 }
+
+/// A rebalance read takes the live peers and the nodes away from one
+/// refresh (ADR 0040, section 14, amendment of 2026-11-28): held between
+/// its two reads while a refresh publishes node a, stopped until then,
+/// live again, it finds a in one list or the other, never in neither
+/// (which would pause nothing). A read that let go of the view between
+/// them would see the refresh publish meanwhile.
+#[cfg(feature = "test-hooks")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rebalance_read_never_finds_a_returning_node_in_neither_list() {
+    use wasmkeep_cluster::node_lease::NodeState;
+    let b = node("b");
+    let info = |id: &str, state: NodeState| NodeInfo {
+        address: format!("http://{id}"),
+        app: b.serves.clone(),
+        written_at_ms: now_ms(),
+        lease: Some(state),
+        ..node_info(id)
+    };
+    let stopped = vec![info("a", NodeState::Released), info("c", NodeState::Live)];
+    b.apply_view(&stopped, &stopped, &["a".to_owned(), "c".to_owned()]);
+    let lists = |(peers, away): &(Vec<RebalancePeer>, Vec<AwayNode>)| {
+        (
+            peers.iter().any(|p| p.node == "a"),
+            away.iter().any(|g| g.node == "a"),
+        )
+    };
+    assert_eq!(lists(&b.rebalance_view()), (false, true), "a stopped");
+
+    let back = vec![info("a", NodeState::Live), info("c", NodeState::Live)];
+    b.read_gap.arm();
+    let reader = {
+        let b = Arc::clone(&b);
+        std::thread::spawn(move || b.rebalance_view())
+    };
+    assert!(b.read_gap.entered_within(Duration::from_secs(5)));
+    let writer = {
+        let b = Arc::clone(&b);
+        std::thread::spawn(move || b.apply_view(&back, &back, &["a".to_owned()]))
+    };
+    // A read that holds the view keeps the refresh waiting; one that let
+    // go of it sees the refresh end here.
+    let until = std::time::Instant::now() + Duration::from_secs(1);
+    while !writer.is_finished() && std::time::Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    b.read_gap.release();
+    let read = reader.join().unwrap();
+    writer.join().unwrap();
+    assert_ne!(lists(&read), (false, false), "a in neither list");
+    assert_eq!(lists(&b.rebalance_view()), (true, false), "a back");
+}

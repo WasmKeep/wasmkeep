@@ -1595,7 +1595,16 @@ ends on its target (a guard: it passes without the move check too, as
 the gap is short on an in-memory bucket); `tests/cluster/spread.rs`:
 the upgrading page's step with the drain withdrawn while the node is
 down moves nothing until it serves, then moves the edge once, straight
-home; a node stopped for good pauses the pass for the bound only (shortened);
+home; the same with a pass run inside the other node's view refresh,
+where it has worked out that the node is live again: that pass moves
+nothing (the refresh publishes the live peers and the nodes listed but
+not live together, and the pass reads both at once; before, a pass in
+that gap read the node in neither, paused nothing, and moved the edge to
+its home over the two others, where a take's stay kept it), and a unit
+test holds a pass's read between its two halves while such a refresh
+publishes, and finds the node in one list or the other (a read that let
+go of the view between them finds it in neither); a node
+stopped for good pauses the pass for the bound only (shortened);
 and a rejoin under clients that reconnect at once through both other
 nodes, the rejoined node on a slow bucket, ends with every edge home, no move
 or cold take failed, none ended `taken_elsewhere`, and each
