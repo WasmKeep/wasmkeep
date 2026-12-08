@@ -157,9 +157,10 @@ test("channels open on one socket, pending at a time, and flow within their wind
     // `pending` (2) at a time.
     assert.deepEqual(ws.frames().map(f => [f.t, f.c, f.p]), [["sub", 1, "/a"], ["sub", 2, "/b"]]);
     ws.control({ t: "open", c: 1 });
-    assert.deepEqual(ws.frames().slice(2).map(f => [f.t, f.c, f.p]), [], "c waits for an answer, not an open");
-    ws.control({ t: "refused", c: 2, s: 403, a: 0, r: "no" });
+    // An open frees a slot: c is sent at once.
     assert.deepEqual(ws.frames()[2], { t: "sub", c: 3, p: "/c", w: 65536, m: 4 });
+    ws.control({ t: "refused", c: 2, s: 403, a: 0, r: "no" });
+    assert.equal(ws.frames().length, 3);
     ws.control({ t: "open", c: 3 });
     // Data, and credit given back half a window at a time.
     ws.data(1, "x");
@@ -355,4 +356,88 @@ test("a node going down: each channel is subscribed once on the next socket", ()
     ws.control({ t: "open", c: 2 });
     clock.advance(60000);
     assert.deepEqual(ws.frames().filter(f => f.t === "sub").map(f => f.p), ["/a", "/b"], "one sub per channel");
+});
+
+const subs = (ws: FakeSocket) => ws.frames().filter(f => f.t === "sub").map(f => f.p);
+
+test("more channels than pending: every one opens as slots free", () => {
+    const { sockets, client } = harness();
+    const opened: string[] = [];
+    const paths = ["/a", "/b", "/c", "/d", "/e", "/f"];
+    for (const p of paths) client.subscribe(p, { onOpen: () => opened.push(p) });
+    const ws = sockets[0];
+    ws.accept(PROTOCOL);
+    ws.control({ ...hello, pending: 4 });
+    assert.deepEqual(subs(ws), paths.slice(0, 4));
+    ws.control({ t: "open", c: 1 });
+    assert.deepEqual(subs(ws), paths.slice(0, 5));
+    ws.control({ t: "open", c: 2 });
+    assert.deepEqual(subs(ws), paths);
+    for (const c of [3, 4, 5, 6]) ws.control({ t: "open", c });
+    assert.deepEqual(opened.sort(), paths);
+});
+
+test("an established channel that closes frees its slot for a queued one", () => {
+    const { sockets, client } = harness();
+    for (const p of ["/a", "/b", "/c"]) client.subscribe(p);
+    const ws = sockets[0];
+    ws.accept(PROTOCOL);
+    ws.control({ ...hello, pending: 1, max: 1 });
+    ws.control({ t: "open", c: 1 });
+    assert.deepEqual(subs(ws), ["/a"], "max 1: b waits for a room");
+    ws.control({ t: "closed", c: 1, code: 1000, r: "" });
+    assert.deepEqual(subs(ws), ["/a", "/b"]);
+});
+
+test("cancelling pending subscriptions releases each slot once", () => {
+    const { sockets, client } = harness();
+    const first = ["/a", "/b", "/c", "/d"].map(p => client.subscribe(p));
+    const ws = sockets[0];
+    ws.accept(PROTOCOL);
+    ws.control({ ...hello, pending: 4 });
+    assert.deepEqual(subs(ws), ["/a", "/b", "/c", "/d"]);
+    for (const ch of first) ch.close();
+    // The host answers each unsub with a closed for the pending sub.
+    for (const c of [1, 2, 3, 4]) ws.control({ t: "closed", c, code: 1000, r: "" });
+    // A repeated closed for a gone sub must not release a slot twice.
+    ws.control({ t: "closed", c: 1, code: 1000, r: "" });
+    const again = ["/e", "/f", "/g", "/h", "/i"].map(p => client.subscribe(p));
+    assert.deepEqual(subs(ws).slice(4), ["/e", "/f", "/g", "/h"], "four slots, no more, no fewer");
+    ws.control({ t: "open", c: 5 });
+    assert.deepEqual(subs(ws).slice(8), ["/i"]);
+    void again;
+});
+
+test("a pending subscription cancelled before its open still releases its slot once", () => {
+    const { sockets, client } = harness();
+    const a = client.subscribe("/a");
+    client.subscribe("/b");
+    client.subscribe("/c");
+    const ws = sockets[0];
+    ws.accept(PROTOCOL);
+    ws.control({ ...hello, pending: 2 });
+    a.close();
+    ws.control({ t: "open", c: 1 }); // crossed the unsub
+    assert.deepEqual(subs(ws), ["/a", "/b", "/c"]);
+    ws.control({ t: "closed", c: 1, code: 1000, r: "" });
+    ws.control({ t: "open", c: 2 });
+    ws.control({ t: "open", c: 3 });
+    client.subscribe("/d");
+    client.subscribe("/e");
+    client.subscribe("/f");
+    assert.deepEqual(subs(ws).slice(3), ["/d", "/e"], "pending 2: f waits");
+});
+
+test("a text message keeps its leading byte order mark", () => {
+    const { sockets, client } = harness();
+    const got: unknown[] = [];
+    client.subscribe("/a", { onMessage: d => got.push(d) });
+    const ws = sockets[0];
+    ws.accept(PROTOCOL);
+    ws.control(hello);
+    ws.control({ t: "open", c: 1 });
+    const frame = encodeData(1, new Uint8Array([0xef, 0xbb, 0xbf, 0x78]));
+    frame[0] = 1;
+    ws.onmessage?.({ data: frame.buffer });
+    assert.deepEqual(got, ["\ufeffx"]);
 });
