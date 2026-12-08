@@ -45,6 +45,16 @@ The text under a version's heading is its GitHub release text
   and refused every later split or merge of the shard as busy. It now
   answers `503 not durable: still uploading` until that end is in the
   bucket, as the first call does, in the Rust and TypeScript SDKs.
+- **TypeScript channels client: queued subscriptions start when a slot
+  frees.** With more channels subscribed at once than the socket's
+  `pending` (4 by default), the ones beyond it were sent only when
+  another channel was subscribed or refused. They are now sent as soon as
+  an `open`, a `refused` or a `closed` frees a slot.
+- **TypeScript channels client: cancelling a pending subscription no
+  longer leaks its slot.** Each pending slot is released exactly once, on
+  the host's first answer, whatever the channel's state by then.
+- **TypeScript channels client: a leading byte order mark in a text
+  message is kept**, as the plain-socket fallback already did.
 
 ## 0.12.0 (2026-12-07)
 
