@@ -7,6 +7,18 @@ command line; its notes say what changed and how to move.
 The text under a version's heading is its GitHub release text
 (`.github/workflows/release.yml` copies it).
 
+## 0.12.1 (unreleased)
+
+### Fixed
+
+- On a single node (no bucket), an actor that called
+  `delete-self-durable` from `on-alarm` was created again about a second
+  later: the alarm's bookkeeping after the handler found the database
+  closed, took it for unusable and retried the alarm, which opened a new
+  database and ran `on-init`. A delete in the alarm's event now ends it
+  with no retry, and the pending alarm stays cleared, as `actor.wit`
+  states.
+
 ## 0.12.0 (2026-12-07)
 
 **Writes held by a peer, channels, and sharding: a class can opt in to
