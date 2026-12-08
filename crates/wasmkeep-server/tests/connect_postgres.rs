@@ -90,7 +90,7 @@ impl<'a> Setup<'a> {
         Self {
             urls: BTreeMap::from([("main".to_owned(), url.to_owned())]),
             connections: BTreeMap::from([("main".to_owned(), connection(2, 100, 65_536))]),
-            allow: vec![format!("{}:{}", db.ip(), db.port()).parse().unwrap()],
+            allow: vec![db.to_string().parse().unwrap()],
             egress: EgressPolicy::default(),
             wall: Duration::from_secs(30),
             app: "shop",

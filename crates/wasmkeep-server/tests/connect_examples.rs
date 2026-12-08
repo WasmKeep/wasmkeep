@@ -131,9 +131,7 @@ async fn start(
     let mut config = ActorConfig::new(data);
     config.app = "orders".into();
     config.wall_per_event = Duration::from_secs(30);
-    config.connect = ConnectPolicy::allowing(vec![
-        format!("{}:{}", allow.ip(), allow.port()).parse().unwrap(),
-    ]);
+    config.connect = ConnectPolicy::allowing(vec![allow.to_string().parse().unwrap()]);
     config.connection_urls = BTreeMap::from([("main".to_owned(), url.to_owned())]);
     config.connections = BTreeMap::from([(
         "main".to_owned(),
@@ -573,8 +571,7 @@ async fn observer(data: &std::path::Path, url: &str, db: SocketAddr) -> SocketAd
     let component = guests::compile(&runtime, &wasm);
     let mut config = ActorConfig::new(data);
     config.app = "observer".into();
-    config.connect =
-        ConnectPolicy::allowing(vec![format!("{}:{}", db.ip(), db.port()).parse().unwrap()]);
+    config.connect = ConnectPolicy::allowing(vec![db.to_string().parse().unwrap()]);
     config.connection_urls = BTreeMap::from([("main".to_owned(), url.to_owned())]);
     config.connections = BTreeMap::from([(
         "main".to_owned(),

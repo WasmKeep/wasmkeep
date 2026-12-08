@@ -336,9 +336,7 @@ fn connectors_for(policy: ConnectPolicy, url: &str, pool: u32) -> AppConnectors 
 }
 
 fn opened(addr: SocketAddr) -> ConnectPolicy {
-    ConnectPolicy::allowing(vec![
-        format!("{}:{}", addr.ip(), addr.port()).parse().unwrap(),
-    ])
+    ConnectPolicy::allowing(vec![addr.to_string().parse().unwrap()])
 }
 
 fn plain_url(addr: SocketAddr) -> String {

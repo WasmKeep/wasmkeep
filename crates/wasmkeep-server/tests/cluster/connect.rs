@@ -72,9 +72,8 @@ fn connections(config: &mut ActorConfig, url: &str, db: SocketAddr) {
             format!("{url}&application_name=k2clusteradmin"),
         ),
     ]);
-    config.connect = wasmkeep_server::connect::ConnectPolicy::allowing(vec![
-        format!("{}:{}", db.ip(), db.port()).parse().unwrap(),
-    ]);
+    config.connect =
+        wasmkeep_server::connect::ConnectPolicy::allowing(vec![db.to_string().parse().unwrap()]);
 }
 
 /// POSTs `body` to `path` on `addr`.
