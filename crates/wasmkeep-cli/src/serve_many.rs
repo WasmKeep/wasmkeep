@@ -244,8 +244,8 @@ async fn start_runtime(
     // A deleted app is never served, and this node's files of it go
     // (ADR 0028).
     let local = wasmkeep_server::local_app_dir(&args.data_dir, &tenant, &name);
-    let blob_epoch = app_ref
-        .prepare_local(&local)
+    let (blob_epoch, witness_epoch) = app_ref
+        .prepare_local_and_witness(&local)
         .await
         .map_err(|e| anyhow::anyhow!("{e}"))?;
     let current = app_ref
@@ -258,6 +258,7 @@ async fn start_runtime(
     config.tenant = tenant.clone();
     config.app = name.clone();
     config.blob_epoch = blob_epoch;
+    config.witness_epoch = Some(witness_epoch);
     config.max_blob_bytes = args.max_blob_bytes;
     config.max_app_blob_bytes = args.max_app_blob_bytes;
     config.blob_links = wasmkeep_server::blobs::links::LinkSettings {

@@ -40,6 +40,12 @@ const DRAIN_WAIT: Duration = Duration::from_secs(30);
 /// rests on that, not on the guess: a stop that does not wait removes
 /// nothing.
 const QUIET: Duration = BACKLOG_AGE.saturating_add(ANSWER_WAIT);
+/// What the background removal of finished tenures waits between two of
+/// them, with the store's lock free.
+const RETIRE_PAUSE: Duration = Duration::from_millis(2);
+/// Where each app's epoch is kept, beside the store (not in it: the store
+/// reads every file under its own directory as a tenure's).
+const EPOCHS: &str = "witness-apps";
 
 type Stores = BTreeMap<PathBuf, Weak<NodeStore>>;
 static STORES: LazyLock<Mutex<Stores>> = LazyLock::new(Mutex::default);
@@ -48,7 +54,20 @@ static STORES: LazyLock<Mutex<Stores>> = LazyLock::new(Mutex::default);
 /// excludes a second process even when both start over the same directory.
 #[derive(Debug)]
 pub(crate) struct NodeStore {
+    /// The store's id: drawn once, never replaced.
+    id: StoreId,
+    /// The store and what its calls need. Held across a call's fsyncs, so
+    /// nothing that only reads a count takes it ([`Shares`]).
     state: Mutex<State>,
+    /// What the store holds, by app: read by the drain's passes, the
+    /// gauges and the runtimes' starts and stops without waiting behind a
+    /// call's fsyncs. Taken after `state` when both are held, and never
+    /// across a disk operation.
+    shares: Mutex<Shares>,
+    /// Whether a task is removing the tenures that are over.
+    retiring: std::sync::atomic::AtomicBool,
+    /// Whether a failed removal was logged.
+    retire_failed: std::sync::atomic::AtomicBool,
     changed: tokio::sync::Notify,
     /// Whether a process stop said which bytes it did not wait for: each
     /// app's runtime waits on the same store, and one line says it.
@@ -58,8 +77,6 @@ pub(crate) struct NodeStore {
 #[derive(Debug)]
 struct State {
     store: Store<RealDisk>,
-    apps: BTreeMap<String, usize>,
-    used: BTreeMap<String, usize>,
     receipts: BTreeMap<(u64, [u8; 32]), (String, Message)>,
     /// When each tenure (its prefixed actor and generation) last had a call
     /// in this process, kept for [`QUIET`]: what a waiting drain waits for.
@@ -69,6 +86,77 @@ struct State {
     fsync_ns: Arc<AtomicU64>,
 }
 
+/// The apps served over a store and the bytes it holds of each.
+#[derive(Debug, Default)]
+struct Shares {
+    apps: BTreeMap<String, usize>,
+    used: BTreeMap<String, usize>,
+    /// Every app's bytes: the store's own count, as of its last call.
+    bytes: usize,
+}
+
+impl NodeStore {
+    fn state(&self) -> std::sync::MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn shares(&self) -> std::sync::MutexGuard<'_, Shares> {
+        self.shares.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Removes the files of the tenures that are over and hold nothing
+    /// (`Store::retire`), one tenure per turn of the store's lock, so a
+    /// call waits behind one tenure's removal at most.
+    ///
+    /// `pause` between two turns: a `std` mutex is not fair, and a loop
+    /// that took it again at once could keep a call waiting past the
+    /// second its owner gives it. A removal that fails leaves that tenure
+    /// for the next start (the store goes on: `Store::retire`), and is
+    /// logged once per process.
+    fn retire(&self, pause: Duration) {
+        loop {
+            let retired = self.state().store.retire();
+            match retired {
+                Ok(Some((actor, generation))) => {
+                    tracing::debug!(actor = %crate::logging::text(&actor), generation, "a finished tenure was removed from the witness store");
+                }
+                // A poisoned store retires nothing more, and says so at
+                // every try: not a removal that failed.
+                Ok(None) | Err(Error::Poisoned) => return,
+                Err(error) => {
+                    if !self.retire_failed.swap(true, Ordering::Relaxed) {
+                        tracing::warn!(
+                            ?error,
+                            "removing a finished tenure from the witness store failed: its files stay until this node's next start, and the store goes on (logged once)"
+                        );
+                    }
+                }
+            }
+            if !pause.is_zero() {
+                std::thread::sleep(pause);
+            }
+        }
+    }
+
+    /// [`Self::retire`] off the caller's path: on a blocking thread of the
+    /// runtime, or at once without one. One task at a time; a tenure
+    /// queued while it ends is taken by the next call's.
+    fn retire_soon(self: &Arc<Self>) {
+        if self.retiring.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let node = Arc::clone(self);
+        let run = move |pause| {
+            node.retire(pause);
+            node.retiring.store(false, Ordering::Release);
+        };
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => drop(runtime.spawn_blocking(move || run(RETIRE_PAUSE))),
+            Err(_) => run(Duration::ZERO),
+        }
+    }
+}
+
 /// An app's membership lasts as long as its runtime. Orphan bytes remain
 /// charged to the node after its last runtime leaves; nothing sweeps them.
 #[derive(Debug)]
@@ -76,14 +164,48 @@ pub(crate) struct Witness {
     node: Arc<NodeStore>,
     app: String,
     draining: std::sync::atomic::AtomicBool,
+    /// Whether this node is asked to drain: an append is then refused, not
+    /// answered "no room" ([`Witness::set_node_draining`]).
+    node_draining: std::sync::atomic::AtomicBool,
     /// When the current drain first found the store holding this app's
     /// bytes, and whether what was left was reported.
     drain_waits: Mutex<Option<(tokio::time::Instant, bool)>>,
 }
 
 impl Witness {
+    /// Opens the store for `app` with no epoch: its tenures are kept as
+    /// they are.
+    #[cfg(test)]
     pub(crate) fn open(data: &Path, app: &str) -> Result<Self, crate::Error> {
-        Self::open_inner(data, app).map_err(|e| {
+        Self::open_at(data, app, None)
+    }
+
+    /// Opens the store for `app` at `epoch`, the app's identity since it
+    /// was last created ([`crate::apps::WitnessEpoch`]). The epoch the
+    /// store last served the app at is kept beside it; under another, the
+    /// app was deleted and created again since the store held its tenures:
+    /// they are of an app that is gone, and are removed before any call is
+    /// answered. The new app's generations start over, and an old tenure
+    /// of a higher generation would refuse its appends and answer its
+    /// seals "behind". A restore does not change this epoch, started or
+    /// called off: generations do not go down across one.
+    ///
+    /// With no epoch on record (a store written before one was kept), the
+    /// tenures are kept, unless the app was created again since this node
+    /// last prepared its local files: it has not served the app since, so
+    /// they are the earlier app's.
+    pub(crate) fn open_at(
+        data: &Path,
+        app: &str,
+        epoch: Option<&crate::apps::WitnessEpoch>,
+    ) -> Result<Self, crate::Error> {
+        let witness = Self::open_inner(data, app).and_then(|w| {
+            if let Some(epoch) = epoch {
+                w.settle_epoch(data, epoch)?;
+            }
+            Ok(w)
+        });
+        witness.map_err(|e| {
             crate::Error::Config(format!(
                 "cannot open witness store {}: {e:?}",
                 data.display()
@@ -113,56 +235,169 @@ impl Witness {
                     let app = app_of(&a.actor).ok_or(Error::Corrupt)?;
                     *used.entry(app.to_owned()).or_default() += a.bytes.len();
                 }
+                let over = store.retirable();
                 let node = Arc::new(NodeStore {
-                    state: Mutex::new(State {
-                        store,
+                    id: store.id(),
+                    shares: Mutex::new(Shares {
                         apps: BTreeMap::new(),
                         used,
+                        bytes: store.bytes(),
+                    }),
+                    state: Mutex::new(State {
+                        store,
                         receipts: BTreeMap::new(),
                         calls: BTreeMap::new(),
                         fsync_ns,
                     }),
+                    retiring: std::sync::atomic::AtomicBool::new(false),
+                    retire_failed: std::sync::atomic::AtomicBool::new(false),
                     changed: tokio::sync::Notify::new(),
                     unwaited_told: std::sync::atomic::AtomicBool::new(false),
                 });
                 stores.insert(root, Arc::downgrade(&node));
+                if over > 0 {
+                    tracing::info!(
+                        tenures = over,
+                        "the witness store holds finished tenures (each below a later tenure of its actor, with nothing held): removing them"
+                    );
+                    node.retire_soon();
+                }
                 node
             }
         };
-        *node
-            .state
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .apps
-            .entry(app.to_owned())
-            .or_default() += 1;
+        *node.shares().apps.entry(app.to_owned()).or_default() += 1;
         Ok(Self {
             node,
             app: app.to_owned(),
             draining: std::sync::atomic::AtomicBool::new(false),
+            node_draining: std::sync::atomic::AtomicBool::new(false),
             drain_waits: Mutex::new(None),
         })
     }
 
     pub(crate) fn id(&self) -> StoreId {
-        self.node
-            .state
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .store
-            .id()
+        self.node.id
+    }
+
+    /// Holds one segment of `actor` at `generation`, as an owner's append
+    /// would leave it.
+    #[cfg(test)]
+    pub(crate) fn hold_for_test(&self, actor: &str, generation: u64) {
+        use wasmkeep_cluster::witness::{Append, Position};
+        let held = self.apply(
+            Message::Append {
+                store: self.id(),
+                append: Append {
+                    actor: actor.into(),
+                    generation,
+                    segment: Position {
+                        generation,
+                        txid: 1,
+                    },
+                    parent: Position::default(),
+                    bytes: vec![7; 32],
+                },
+            },
+            None,
+        );
+        assert_eq!(held, Ok(Message::Held { store: self.id() }));
+    }
+
+    /// See [`Self::open_at`]. One app at a time in the process (a node
+    /// file starts its apps together), each with a temporary file of its
+    /// own.
+    fn settle_epoch(&self, data: &Path, epoch: &crate::apps::WitnessEpoch) -> Result<(), Error> {
+        let _one = STORES.lock().unwrap_or_else(|p| p.into_inner());
+        let data = fs::canonicalize(data).map_err(|_| Error::Disk)?;
+        let dir = data.join(EPOCHS);
+        let file = dir.join(format!("{}.epoch", self.app));
+        let known = match fs::read_to_string(&file) {
+            Ok(known) => Some(known),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(_) => return Err(Error::Disk),
+        };
+        // The finding is acted on, or moot, once the epoch is on record.
+        let acted = || match epoch.evidence.as_deref().map(fs::remove_file) {
+            Some(Err(e)) if e.kind() != std::io::ErrorKind::NotFound => Err(Error::Disk),
+            _ => Ok(()),
+        };
+        if known.as_deref() == Some(epoch.epoch.as_str()) {
+            return acted();
+        }
+        if known.is_some() || epoch.recreated_since {
+            let (tenures, bytes) = self.forget_app()?;
+            if tenures > 0 {
+                tracing::warn!(app = %crate::logging::named(&self.app), tenures, bytes, "the app was created again since this node's witness store last served it: what the store held of the earlier app was removed");
+            }
+        }
+        // The tenures first, the epoch after: cut between the two, the
+        // next start under a recorded epoch removes them again.
+        let parent = file.parent().ok_or(Error::Disk)?;
+        fs::create_dir_all(parent).map_err(|_| Error::Disk)?;
+        let name = file
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or(Error::Disk)?;
+        let temp = parent.join(format!(".{name}.pending"));
+        let sync = |dir: &Path| File::open(dir).and_then(|d| d.sync_all());
+        let written = File::create(&temp)
+            .and_then(|mut f| {
+                f.write_all(epoch.epoch.as_bytes())
+                    .and_then(|()| f.sync_all())
+            })
+            .and_then(|()| fs::rename(&temp, &file))
+            // The file's directory, and the ones this may have created,
+            // into the data directory.
+            .and_then(|()| sync(parent))
+            .and_then(|()| sync(&dir))
+            .and_then(|()| sync(&data));
+        written.map_err(|_| Error::Disk)?;
+        acted()
+    }
+
+    /// Removes everything the store holds of this app, tenure by tenure:
+    /// the app was deleted, or created again. Returns the tenures and the
+    /// bytes removed.
+    pub(crate) fn forget_app(&self) -> Result<(usize, usize), Error> {
+        let prefix = format!("{}/", self.app);
+        let mut tenures = 0;
+        let before = self.node.shares().used.get(&self.app).copied().unwrap_or(0);
+        loop {
+            let mut s = self.node.state();
+            let forgotten = s.store.forget(&prefix);
+            let bytes = s.store.bytes();
+            drop(s);
+            let mut shares = self.node.shares();
+            let left = shares.used.get(&self.app).copied().unwrap_or(0);
+            let now = left.saturating_sub(shares.bytes.saturating_sub(bytes));
+            shares.used.insert(self.app.clone(), now);
+            shares.bytes = bytes;
+            drop(shares);
+            match forgotten? {
+                Some(_) => tenures += 1,
+                None => break,
+            }
+        }
+        // Nothing of the app is left, whatever a call counted meanwhile.
+        self.node.shares().used.insert(self.app.clone(), 0);
+        self.node.changed.notify_waiters();
+        Ok((tenures, before))
     }
 
     pub(crate) fn empty(&self) -> bool {
-        self.node
-            .state
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .used
-            .get(&self.app)
-            .copied()
-            .unwrap_or(0)
-            == 0
+        self.node.shares().used.get(&self.app).copied().unwrap_or(0) == 0
+    }
+
+    /// Whether this node is asked to drain (not merely stopping). A
+    /// draining witness refuses an append instead of answering "no room":
+    /// the refusal ends the level for that tenure, whose writes then wait
+    /// for the bucket and leave nothing more here, where "no room" would
+    /// have every later write ask again, and be held again by a node
+    /// about to be removed if its drain were only slow. A replay of a held
+    /// append, landings and seals are answered as before.
+    pub(crate) fn set_node_draining(&self, draining: bool) {
+        self.node_draining
+            .store(draining, std::sync::atomic::Ordering::Release);
     }
 
     pub(crate) fn set_draining(&self, draining: bool) {
@@ -221,7 +456,7 @@ impl Witness {
     /// When the last tenure still live (holding bytes, of `app` if given,
     /// called about within [`QUIET`]) goes quiet; none if there is none.
     fn live_until(&self, app: Option<&str>) -> Option<tokio::time::Instant> {
-        let mut s = self.node.state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut s = self.node.state();
         let now = tokio::time::Instant::now();
         s.calls.retain(|_, at| *at + QUIET > now);
         let prefix = app.map(|a| format!("{a}/"));
@@ -239,14 +474,18 @@ impl Witness {
     }
 
     /// One pass of a node's drain: whether the store holds nothing more of
-    /// this app, without waiting. Bytes can stay behind for good (a
-    /// `landed` is best effort, and nothing sweeps a tenure the bucket
-    /// covers), so once the drain has found them for [`DRAIN_WAIT`] it
+    /// this app, without waiting. Bytes can stay behind (a `landed` is
+    /// best effort: an owner tells its last one again when its hold ends,
+    /// but an owner that was killed tells nothing, and nothing sweeps a
+    /// tenure the bucket covers), so once the drain has found them for [`DRAIN_WAIT`] it
     /// reports drained all the same, and says once what is left: their
     /// tenures wait for a takeover that seals them, or for the loss to be
     /// accepted, if their node is then removed.
     pub(crate) async fn drain_pass(&self) -> bool {
         self.set_draining(true);
+        // Behind a call in flight: an append admitted before the drain may
+        // be syncing, and the counts move only once it is held.
+        drop(self.node.state());
         if self.empty() {
             return true;
         }
@@ -266,7 +505,7 @@ impl Witness {
     /// What the store holds of `app` (of every app if none): its bytes, and
     /// its tenures as `actor@generation` (relative to `app` if given).
     fn held(&self, app: Option<&str>) -> (usize, String) {
-        let s = self.node.state.lock().unwrap_or_else(|p| p.into_inner());
+        let s = self.node.state();
         let prefix = app.map_or_else(String::new, |a| format!("{a}/"));
         let mut bytes = 0;
         let mut tenures: Vec<String> = s
@@ -305,7 +544,7 @@ impl Witness {
                 witness_answered(call, answer);
             }
         };
-        let mut s = self.node.state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut s = self.node.state();
         let now = now_ms();
         while s
             .receipts
@@ -353,6 +592,7 @@ impl Witness {
         // Left by the store's opening or an earlier call: not this call's.
         s.fsync_ns.store(0, Ordering::Relaxed);
         let append = matches!(message, Message::Append { .. });
+        let mut drain_refused = false;
         // Any call about a tenure, whatever its answer, says its owner (or
         // a takeover) is at work on it now.
         let tenure = match &message {
@@ -374,12 +614,21 @@ impl Witness {
         let result = match message {
             Message::Append { store, mut append } => {
                 append.actor = format!("{}/{}", self.app, append.actor);
-                let replay = s.store.entries().any(|a| a == &append);
+                let replay = s.store.holds(&append);
                 if let Err(error) = s.store.ready(store) {
                     Err(error)
                 } else if !replay
+                    && self
+                        .node_draining
+                        .load(std::sync::atomic::Ordering::Acquire)
+                {
+                    // Refused: the level ends for that tenure. A drain's
+                    // refusals are not the store's errors.
+                    drain_refused = true;
+                    Err(Error::Sealed)
+                } else if !replay
                     && (self.draining.load(std::sync::atomic::Ordering::Acquire)
-                        || !s.room(&self.app, append.bytes.len()))
+                        || !self.node.shares().room(&self.app, append.bytes.len()))
                 {
                     Ok(Message::NoRoom { store: id })
                 } else {
@@ -415,10 +664,14 @@ impl Witness {
             _ => return Err(StatusCode::BAD_REQUEST),
         };
         let after = s.store.bytes();
-        let used = s.used.entry(self.app.clone()).or_default();
-        *used = used
-            .saturating_add(after.saturating_sub(before))
-            .saturating_sub(before.saturating_sub(after));
+        {
+            let mut shares = self.node.shares();
+            shares.bytes = after;
+            let used = shares.used.entry(self.app.clone()).or_default();
+            *used = used
+                .saturating_add(after.saturating_sub(before))
+                .saturating_sub(before.saturating_sub(after));
+        }
         if call.is_some() {
             answered(answer_of(&result));
         }
@@ -429,7 +682,9 @@ impl Witness {
                 .observe(Duration::from_nanos(fsync));
         }
         let reply = result.unwrap_or_else(|_| {
-            crate::metrics::inc(&crate::metrics::METRICS.witness_errors);
+            if !drain_refused {
+                crate::metrics::inc(&crate::metrics::METRICS.witness_errors);
+            }
             Message::Failed { store: id }
         });
         if matches!(reply, Message::NoRoom { .. }) {
@@ -445,13 +700,19 @@ impl Witness {
                 );
             }
         }
+        let over = s.store.retirable() > 0;
         drop(s);
         self.node.changed.notify_waiters();
+        // After the answer is decided, never before it: a tenure this call
+        // passed or emptied is removed off its path.
+        if over {
+            self.node.retire_soon();
+        }
         Ok(reply)
     }
 }
 
-impl State {
+impl Shares {
     fn room(&self, app: &str, bytes: usize) -> bool {
         let part = STORE_BYTES / self.apps.len().max(1);
         let floor = part / 2;
@@ -463,8 +724,7 @@ impl State {
             .sum();
         // No waiter is parked: a refused append gets NoRoom immediately.
         // Like uploads, idle shares can be borrowed, never their floors.
-        self.store
-            .bytes()
+        self.bytes
             .checked_add(bytes)
             .and_then(|n| n.checked_add(reserved))
             .is_some_and(|n| n <= STORE_BYTES)
@@ -473,7 +733,7 @@ impl State {
 
 impl Drop for Witness {
     fn drop(&mut self) {
-        let mut s = self.node.state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut s = self.node.shares();
         if let Some(count) = s.apps.get_mut(&self.app) {
             *count -= 1;
             if *count == 0 {
@@ -527,8 +787,8 @@ pub(crate) fn gauges() -> (usize, usize) {
     let stores = STORES.lock().unwrap_or_else(|p| p.into_inner());
     let mut total = (0, 0);
     for node in stores.values().filter_map(Weak::upgrade) {
-        let s = node.state.lock().unwrap_or_else(|p| p.into_inner());
-        total.0 += s.store.bytes();
+        let s = node.shares();
+        total.0 += s.bytes;
         total.1 += s
             .used
             .iter()
@@ -543,7 +803,7 @@ pub(crate) fn gauges() -> (usize, usize) {
 pub(crate) fn each_share(mut f: impl FnMut(&str, usize, usize)) {
     let stores = STORES.lock().unwrap_or_else(|p| p.into_inner());
     for node in stores.values().filter_map(Weak::upgrade) {
-        let s = node.state.lock().unwrap_or_else(|p| p.into_inner());
+        let s = node.shares();
         let part = STORE_BYTES / s.apps.len().max(1);
         for app in s.apps.keys() {
             f(app, part, s.used.get(app).copied().unwrap_or(0));
@@ -657,13 +917,22 @@ impl Cluster {
 }
 
 /// Atomic replacement in the destination directory. Only committed names
-/// are read. Every parent is synced up through the data directory, so a
-/// newly created tenure and its wal directory survive with the file.
+/// are read. An installation or a removal syncs the one directory it
+/// changed, and the parent of each directory created since the last sync,
+/// so a newly created tenure and its wal directory survive with the file.
+/// (Every ancestor up to the data directory was synced for every file
+/// before: about eight directory syncs where one changed.) A start syncs
+/// each directory it reads once, which settles whatever a process that
+/// died between a rename and its sync left.
 #[derive(Debug)]
 struct RealDisk {
     root: PathBuf,
     _lock: File,
     pending: Option<Pending>,
+    /// Directories created whose parents are not synced yet.
+    unsynced: Vec<PathBuf>,
+    /// Directory syncs so far.
+    directory_syncs: u64,
     /// Nanoseconds spent in fsyncs (a file's, then its installation's and
     /// its parents'), added up until the store's state reads them.
     fsync_ns: Arc<AtomicU64>,
@@ -695,43 +964,107 @@ impl RealDisk {
             .open(root.join(".lock"))
             .map_err(|_| Error::Disk)?;
         lock.try_lock().map_err(|_| Error::Disk)?;
-        Ok(Self {
+        let mut disk = Self {
             root,
             _lock: lock,
             pending: None,
+            unsynced: Vec::new(),
+            directory_syncs: 0,
             fsync_ns,
-        })
+        };
+        // The store's own directory, in the data directory.
+        if let Some(data) = disk.root.parent().map(Path::to_path_buf) {
+            disk.sync_dir(&data)?;
+        }
+        Ok(disk)
     }
 
-    fn sync_parents(&self, key: &Path) -> Result<(), Error> {
-        let mut parent = key.parent();
-        while let Some(dir) = parent {
-            File::open(dir)
-                .and_then(|f| f.sync_all())
-                .map_err(|_| Error::Disk)?;
-            if Some(dir) == self.root.parent() {
-                break;
+    fn sync_dir(&mut self, dir: &Path) -> Result<(), Error> {
+        self.directory_syncs += 1;
+        File::open(dir)
+            .and_then(|f| f.sync_all())
+            .map_err(|_| Error::Disk)
+    }
+
+    /// Syncs `dir`, and the parent of every directory created since the
+    /// last sync (whichever file they were created for: a file that could
+    /// not be staged leaves its directories behind).
+    fn sync_changed(&mut self, dir: &Path) -> Result<(), Error> {
+        let mut dirs = vec![dir.to_path_buf()];
+        for created in std::mem::take(&mut self.unsynced) {
+            if let Some(parent) = created.parent()
+                && !dirs.iter().any(|d| d == parent)
+            {
+                dirs.push(parent.to_path_buf());
             }
-            parent = dir.parent();
+        }
+        for (n, dir) in dirs.iter().enumerate() {
+            if let Err(e) = self.sync_dir(dir) {
+                // Still owed: a failure the store survives (a finished
+                // tenure's removal) must not lose the link of a directory
+                // a later file is installed under. Each is a child of the
+                // directory it is synced into.
+                let owed = dirs[n.max(1)..].iter().map(|d| d.join(".owed"));
+                self.unsynced.extend(owed);
+                return Err(e);
+            }
         }
         Ok(())
+    }
+
+    /// After a tenure's last file went: removes its directory and every
+    /// directory above it that this leaves empty, below `tenures/`.
+    /// Returns the lowest directory left, the one that changed.
+    fn prune(&mut self, tenure: &Path) -> PathBuf {
+        let top = self.root.join("tenures");
+        // Left by a write that could not be staged; nothing is pending.
+        let _ = fs::remove_file(tenure.join("wal").join(".pending"));
+        let _ = fs::remove_dir(tenure.join("wal"));
+        let _ = fs::remove_file(tenure.join(".pending"));
+        let mut dir = tenure.to_path_buf();
+        while dir != top && dir != self.root && fs::remove_dir(&dir).is_ok() {
+            self.unsynced.retain(|d| !d.starts_with(&dir));
+            if !dir.pop() {
+                break;
+            }
+        }
+        dir
     }
 }
 impl Disk for RealDisk {
     fn files(&mut self) -> Result<BTreeMap<String, Vec<u8>>, Error> {
-        fn walk(root: &Path, dir: &Path, out: &mut BTreeMap<String, Vec<u8>>) -> Result<(), Error> {
+        /// Reads `dir` into `out`; whether it holds anything. A directory
+        /// below `tenures/` left empty (a retirement cut short) is removed.
+        fn walk(
+            root: &Path,
+            dir: &Path,
+            out: &mut BTreeMap<String, Vec<u8>>,
+            dirs: &mut Vec<PathBuf>,
+        ) -> Result<bool, Error> {
+            let mut any = false;
             for entry in fs::read_dir(dir).map_err(|_| Error::Disk)? {
                 let entry = entry.map_err(|_| Error::Disk)?;
                 let path = entry.path();
                 let name = entry.file_name();
                 let name = name.to_str().ok_or(Error::Corrupt)?;
                 let kind = entry.file_type().map_err(|_| Error::Disk)?;
-                if kind.is_file() && (name == ".pending" || (dir == root && name == ".lock")) {
+                if kind.is_file() && dir == root && name == ".lock" {
+                    continue;
+                }
+                if kind.is_file() && name == ".pending" {
+                    // Never installed, and nothing is pending at a start.
+                    any |= fs::remove_file(&path).is_err();
                     continue;
                 }
                 if kind.is_dir() {
-                    walk(root, &path, out)?;
+                    let kept = walk(root, &path, out, dirs)?;
+                    if !kept && dir != root && fs::remove_dir(&path).is_ok() {
+                        continue;
+                    }
+                    any = true;
+                    dirs.push(path);
                 } else if kind.is_file() {
+                    any = true;
                     let key = path
                         .strip_prefix(root)
                         .map_err(|_| Error::Corrupt)?
@@ -743,15 +1076,17 @@ impl Disk for RealDisk {
                     return Err(Error::Corrupt);
                 }
             }
-            Ok(())
+            Ok(any)
         }
         let mut out = BTreeMap::new();
-        walk(&self.root, &self.root, &mut out)?;
+        let mut dirs = vec![self.root.clone()];
+        walk(&self.root, &self.root, &mut out, &mut dirs)?;
         // A process can die after rename but before the directory fsync.
         // Stabilize every complete installation found on recovery before
-        // a replay can answer Held from the recovered state.
-        for key in out.keys() {
-            self.sync_parents(&self.root.join(key))?;
+        // a replay can answer Held from the recovered state: each
+        // directory once, whatever the number of files under it.
+        for dir in dirs {
+            self.sync_dir(&dir)?;
         }
         Ok(out)
     }
@@ -761,7 +1096,21 @@ impl Disk for RealDisk {
         }
         let key = self.root.join(key);
         let parent = key.parent().ok_or(Error::Invalid)?;
-        fs::create_dir_all(parent).map_err(|_| Error::Disk)?;
+        // Each directory created is remembered until its parent is synced.
+        let mut missing = Vec::new();
+        let mut dir = parent;
+        while !dir.exists() {
+            missing.push(dir.to_path_buf());
+            dir = dir.parent().ok_or(Error::Disk)?;
+        }
+        for dir in missing.into_iter().rev() {
+            match fs::create_dir(&dir) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(_) => return Err(Error::Disk),
+            }
+            self.unsynced.push(dir);
+        }
         let temp = parent.join(".pending");
         let mut file = OpenOptions::new()
             .create(true)
@@ -819,7 +1168,7 @@ impl RealDisk {
         }
     }
     fn sync_directory_timed(&mut self) -> Result<(), Error> {
-        let key = match self.pending.take().ok_or(Error::Disk)? {
+        let changed = match self.pending.take().ok_or(Error::Disk)? {
             Pending::Write {
                 key,
                 temp,
@@ -827,15 +1176,22 @@ impl RealDisk {
                 ..
             } => {
                 fs::rename(temp, &key).map_err(|_| Error::Disk)?;
-                key
+                key.parent().ok_or(Error::Disk)?.to_path_buf()
             }
             Pending::Remove(key) => {
                 fs::remove_file(&key).map_err(|_| Error::Disk)?;
-                key
+                let dir = key.parent().ok_or(Error::Disk)?;
+                // A tenure's base is the last of its files to go
+                // (`Store::retire`): its directory goes with it.
+                if key.file_name().is_some_and(|name| name == "base") {
+                    self.prune(dir)
+                } else {
+                    dir.to_path_buf()
+                }
             }
             _ => return Err(Error::Disk),
         };
-        self.sync_parents(&key)
+        self.sync_changed(&changed)
     }
 }
 
@@ -1097,7 +1453,7 @@ mod tests {
         let b = Witness::open(dir.path(), "t/b").unwrap();
         assert_eq!(a.id(), b.id());
         {
-            let s = a.node.state.lock().unwrap();
+            let s = a.node.shares();
             assert!(s.room("t/a", STORE_BYTES * 3 / 4));
             assert!(!s.room("t/a", STORE_BYTES * 3 / 4 + 1));
             assert!(!s.room("t/a", STORE_BYTES + 1));
@@ -1115,7 +1471,7 @@ mod tests {
         drop(b);
         let a = Witness::open(dir.path(), "t/a").unwrap();
         assert_eq!(gauges(), (64, 32));
-        assert_eq!(a.node.state.lock().unwrap().used["t/a"], 32);
+        assert_eq!(a.node.shares().used["t/a"], 32);
     }
 
     #[tokio::test]
@@ -1365,5 +1721,386 @@ mod tests {
             matches!(tail, Message::Tail { entries, .. } if entries.len() == 1 && entries[0].segment.txid == 1)
         );
         assert_eq!(w.node.state.lock().unwrap().store.bytes(), 32);
+    }
+
+    fn segment(id: StoreId, actor: &str, generation: u64, txid: u64) -> Message {
+        Message::Append {
+            store: id,
+            append: Append {
+                actor: actor.into(),
+                generation,
+                segment: Position { generation, txid },
+                parent: Position {
+                    generation: if txid == 1 { 0 } else { generation - 1 },
+                    txid: txid - 1,
+                },
+                bytes: vec![7; 32],
+            },
+        }
+    }
+    fn landed(id: StoreId, actor: &str, generation: u64, txid: u64) -> Message {
+        Message::Landed {
+            store: id,
+            actor: actor.into(),
+            generation,
+            head: Position { generation, txid },
+        }
+    }
+
+    /// A tenure that holds nothing is removed, directory and all, once a
+    /// later tenure of its actor is on the store; the store opens again
+    /// without it. Before, every acquisition left a directory for good.
+    #[test]
+    fn a_finished_tenure_is_removed_with_its_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let tenures = dir.path().join("witness/tenures/t/shop");
+        let w = Witness::open(dir.path(), "t/shop").unwrap();
+        let id = w.id();
+        for (actor, generations) in [("counter/a", 3), ("solo/x", 1)] {
+            for generation in 1..=generations {
+                assert_eq!(
+                    w.apply(segment(id, actor, generation, generation), None),
+                    Ok(Message::Held { store: id })
+                );
+                assert_eq!(
+                    w.apply(landed(id, actor, generation, generation), None),
+                    Ok(Message::LandedOk { store: id })
+                );
+            }
+        }
+        let kept = |name: &str| tenures.join(name).exists();
+        assert!(!kept("counter/a@0000000000000001"));
+        assert!(!kept("counter/a@0000000000000002"));
+        assert!(kept("counter/a@0000000000000003/base"));
+        assert!(kept("solo/x@0000000000000001/base"));
+        assert_eq!(w.node.state().store.tenures(), 2);
+        // A late append of a tenure that is over is refused.
+        assert_eq!(
+            w.apply(segment(id, "counter/a", 1, 2), None),
+            Ok(Message::Failed { store: id })
+        );
+        assert!(!kept("counter/a@0000000000000001"));
+        drop(w);
+        let w = Witness::open(dir.path(), "t/shop").unwrap();
+        assert_eq!(w.id(), id);
+        assert_eq!(w.node.state().store.tenures(), 2);
+        assert!(w.empty());
+    }
+
+    /// An app deleted and created again starts its generations over. The
+    /// store keeps the epoch it last served the app at: under another, what
+    /// it held of the earlier app is removed before any call, so the new
+    /// app's first tenure is held. Left there, the old tenure (generation
+    /// 9) refused every append of the new app below it.
+    #[test]
+    fn an_app_created_again_never_meets_its_old_tenures() {
+        let dir = tempfile::tempdir().unwrap();
+        let w = Witness::open_at(dir.path(), "t/shop", Some(&epoch("first"))).unwrap();
+        let other = Witness::open_at(dir.path(), "t/shop2", Some(&epoch("first"))).unwrap();
+        let id = w.id();
+        for generation in [8, 9] {
+            assert_eq!(
+                w.apply(segment(id, "counter/a", generation, generation), None),
+                Ok(Message::Held { store: id })
+            );
+        }
+        assert_eq!(
+            other.apply(segment(id, "counter/a", 9, 9), None),
+            Ok(Message::Held { store: id })
+        );
+        // The generation going down, with the old tenures there.
+        assert_eq!(
+            w.apply(segment(id, "counter/a", 1, 1), None),
+            Ok(Message::Failed { store: id })
+        );
+        drop(w);
+        // The same epoch: the same app, everything kept.
+        let w = Witness::open_at(dir.path(), "t/shop", Some(&epoch("first"))).unwrap();
+        assert!(!w.empty());
+        assert_eq!(w.node.state().store.tenures(), 3);
+        drop(w);
+        let w = Witness::open_at(dir.path(), "t/shop", Some(&epoch("second"))).unwrap();
+        assert!(w.empty());
+        assert_eq!(w.node.state().store.tenures(), 1, "the other app's");
+        assert!(!other.empty());
+        assert!(
+            !dir.path()
+                .join("witness/tenures/t/shop/counter/a@0000000000000009")
+                .exists()
+        );
+        assert_eq!(
+            w.apply(segment(id, "counter/a", 1, 1), None),
+            Ok(Message::Held { store: id })
+        );
+        let sealed = w.apply(
+            Message::Seal {
+                store: id,
+                actor: "counter/a".into(),
+                generation: 1,
+                head: Position::default(),
+            },
+            None,
+        );
+        assert!(matches!(sealed, Ok(Message::Tail { entries, .. }) if entries.len() == 1));
+        drop(w);
+        // Kept across a restart at the new epoch.
+        let w = Witness::open_at(dir.path(), "t/shop", Some(&epoch("second"))).unwrap();
+        assert!(!w.empty());
+        // A deleted app's tenures go when its node stops serving it.
+        assert_eq!(w.forget_app().unwrap(), (1, 32));
+        assert!(w.empty());
+        assert_eq!(w.node.state().store.tenures(), 1);
+    }
+
+    fn epoch(epoch: &str) -> crate::apps::WitnessEpoch {
+        crate::apps::WitnessEpoch {
+            epoch: epoch.into(),
+            recreated_since: false,
+            evidence: None,
+        }
+    }
+
+    /// A store with no epoch on record, on a node that has not served the
+    /// app since it was created again (its local marker differed from the
+    /// bucket's): what the store holds under the app's name is the earlier
+    /// app's, and goes. Another app's stays.
+    #[test]
+    fn a_store_with_no_epoch_forgets_an_app_created_again_since_the_node_served_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let w = Witness::open(dir.path(), "t/shop").unwrap();
+        let other = Witness::open(dir.path(), "t/shop2").unwrap();
+        let id = w.id();
+        w.apply(segment(id, "counter/a", 9, 9), None).unwrap();
+        other.apply(segment(id, "counter/a", 9, 9), None).unwrap();
+        drop(w);
+        let evidence = dir.path().join("evidence");
+        fs::write(&evidence, b"").unwrap();
+        let again = crate::apps::WitnessEpoch {
+            epoch: "second".into(),
+            recreated_since: true,
+            evidence: Some(evidence.clone()),
+        };
+        let w = Witness::open_at(dir.path(), "t/shop", Some(&again)).unwrap();
+        assert!(w.empty());
+        assert!(!other.empty());
+        assert!(!evidence.exists(), "acted on, and the epoch recorded");
+        assert_eq!(
+            w.apply(segment(id, "counter/a", 1, 1), None),
+            Ok(Message::Held { store: id })
+        );
+        drop(w);
+        // The epoch is on record now: the same answer again changes nothing.
+        let w = Witness::open_at(dir.path(), "t/shop", Some(&again)).unwrap();
+        assert!(!w.empty());
+    }
+
+    /// Two apps of one tenant started together (a node file starts its
+    /// apps at once) each record their own epoch. With one temporary file
+    /// for the tenant, one app's record could hold the other's epoch, and
+    /// its next start then removed everything the store held of it.
+    #[test]
+    fn two_apps_of_one_tenant_starting_together_keep_their_own_epochs() {
+        for round in 0..40 {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().to_path_buf();
+            let start = Arc::new(std::sync::Barrier::new(2));
+            let threads: Vec<_> = ["a", "b"]
+                .into_iter()
+                .map(|app| {
+                    let (path, start) = (path.clone(), Arc::clone(&start));
+                    std::thread::spawn(move || {
+                        start.wait();
+                        let name = format!("t/{app}");
+                        let w = Witness::open_at(&path, &name, Some(&epoch(app))).unwrap();
+                        let id = w.id();
+                        w.apply(segment(id, "counter/a", 1, 1), None).unwrap();
+                    })
+                })
+                .collect();
+            for t in threads {
+                t.join().unwrap();
+            }
+            for app in ["a", "b"] {
+                let record = path.join(format!("witness-apps/t/{app}.epoch"));
+                assert_eq!(fs::read_to_string(record).unwrap(), app, "round {round}");
+                let w = Witness::open_at(&path, &format!("t/{app}"), Some(&epoch(app))).unwrap();
+                assert!(!w.empty(), "round {round}: {app} lost what its store held");
+            }
+        }
+    }
+
+    /// A poisoned store ends the background removal of finished tenures
+    /// instead of being asked again every few milliseconds for good.
+    #[test]
+    fn retiring_stops_on_a_poisoned_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let w = Witness::open(dir.path(), "t/shop").unwrap();
+        let id = w.id();
+        // A directory where a base goes: the installation fails, and the
+        // store is poisoned.
+        let blocker = dir
+            .path()
+            .join("witness/tenures/t/shop/counter/a@0000000000000001/base");
+        fs::create_dir_all(blocker.join("in-the-way")).unwrap();
+        assert_eq!(
+            w.apply(append(id, 1), None),
+            Ok(Message::Failed { store: id })
+        );
+        assert_eq!(w.node.state().store.retire(), Err(Error::Poisoned));
+        let node = Arc::clone(&w.node);
+        let done = std::thread::spawn(move || node.retire(Duration::from_millis(1)));
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !done.is_finished() {
+            assert!(std::time::Instant::now() < deadline, "the loop never ended");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// A store that kept no epoch (written before one was kept) keeps its
+    /// tenures at its first start with one: they may hold writes a
+    /// takeover still needs.
+    #[test]
+    fn a_store_with_no_epoch_on_record_keeps_its_tenures() {
+        let dir = tempfile::tempdir().unwrap();
+        let w = Witness::open(dir.path(), "t/shop").unwrap();
+        let id = w.id();
+        w.apply(append(id, 1), None).unwrap();
+        drop(w);
+        let w = Witness::open_at(dir.path(), "t/shop", Some(&epoch("first"))).unwrap();
+        assert!(!w.empty());
+        drop(w);
+        let w = Witness::open_at(dir.path(), "t/shop", Some(&epoch("first"))).unwrap();
+        assert!(!w.empty());
+    }
+
+    /// A store left by a version that kept every tenure is cleaned at the
+    /// start, and an actor's last tenure takes its class's directory with
+    /// it only when nothing else is there.
+    #[test]
+    fn a_start_removes_the_tenures_an_earlier_version_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let w = Witness::open(dir.path(), "t/shop").unwrap();
+        let id = w.id();
+        drop(w);
+        let root = dir.path().join("witness/tenures/t/shop/counter");
+        let position = |g: u64, t: u64| format!("{g:016x} {t:016x}\n");
+        for generation in 1..=4_u64 {
+            let tenure = root.join(format!("a@{generation:016x}"));
+            fs::create_dir_all(tenure.join("wal")).unwrap();
+            fs::write(
+                tenure.join("base"),
+                position(generation - 1, generation - 1),
+            )
+            .unwrap();
+            fs::write(tenure.join("landed"), position(generation, generation)).unwrap();
+        }
+        // Left empty by a removal cut short.
+        fs::create_dir_all(
+            dir.path()
+                .join("witness/tenures/t/shop/gone/b@0000000000000001/wal"),
+        )
+        .unwrap();
+        let w = Witness::open(dir.path(), "t/shop").unwrap();
+        assert_eq!(w.id(), id);
+        assert_eq!(w.node.state().store.tenures(), 1);
+        let left: Vec<_> = fs::read_dir(&root)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert_eq!(left, ["a@0000000000000004"]);
+        assert!(!dir.path().join("witness/tenures/t/shop/gone").exists());
+    }
+
+    /// A node asked to drain refuses a new append (which ends the level
+    /// for that tenure: nothing more is held here), where it answered "no
+    /// room" and was asked again at every write. What it holds is still
+    /// answered: a replay, a landing, a seal.
+    #[test]
+    fn a_draining_node_refuses_new_appends_and_answers_for_what_it_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        let w = Witness::open(dir.path(), "t/shop").unwrap();
+        let id = w.id();
+        assert_eq!(
+            w.apply(append(id, 1), None),
+            Ok(Message::Held { store: id })
+        );
+        w.set_node_draining(true);
+        assert_eq!(
+            w.apply(segment(id, "counter/a", 1, 2), None),
+            Ok(Message::Failed { store: id })
+        );
+        assert_eq!(
+            w.apply(segment(id, "counter/b", 1, 1), None),
+            Ok(Message::Failed { store: id })
+        );
+        assert_eq!(
+            w.apply(append(id, 1), None),
+            Ok(Message::Held { store: id }),
+            "the replay of a held append"
+        );
+        assert_eq!(
+            w.apply(landed(id, "counter/a", 1, 1), None),
+            Ok(Message::LandedOk { store: id })
+        );
+        assert!(w.empty());
+        // A stop alone keeps the level: "no room".
+        w.set_node_draining(false);
+        w.set_draining(true);
+        assert_eq!(
+            w.apply(segment(id, "counter/b", 1, 1), None),
+            Ok(Message::NoRoom { store: id })
+        );
+        w.set_draining(false);
+        assert_eq!(
+            w.apply(segment(id, "counter/b", 1, 1), None),
+            Ok(Message::Held { store: id })
+        );
+    }
+
+    /// A file installed in a directory that exists syncs that directory
+    /// alone; a new tenure syncs each directory it created into its parent
+    /// once. Every ancestor up to the data directory was synced for every
+    /// file before.
+    #[test]
+    fn an_installation_syncs_only_the_directories_it_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("witness");
+        let mut disk = RealDisk::open(root.clone(), Arc::new(AtomicU64::new(0))).unwrap();
+        let install = |disk: &mut RealDisk, key: &str| {
+            let before = disk.directory_syncs;
+            disk.stage(key, b"x").unwrap();
+            disk.sync_file(key).unwrap();
+            disk.sync_directory().unwrap();
+            disk.directory_syncs - before
+        };
+        let tenure = "tenures/t/shop/counter/a@0000000000000001";
+        // The file's directory, and the parents of the five created.
+        assert_eq!(install(&mut disk, &format!("{tenure}/base")), 6);
+        assert_eq!(install(&mut disk, &format!("{tenure}/sealed")), 1);
+        // Its wal directory, into the tenure's.
+        assert_eq!(install(&mut disk, &format!("{tenure}/wal/1.ltx")), 2);
+        assert_eq!(install(&mut disk, &format!("{tenure}/wal/2.ltx")), 1);
+        let remove = |disk: &mut RealDisk, key: &str| {
+            let before = disk.directory_syncs;
+            disk.remove(key).unwrap();
+            disk.sync_directory().unwrap();
+            disk.directory_syncs - before
+        };
+        for file in ["wal/1.ltx", "wal/2.ltx", "sealed"] {
+            assert_eq!(remove(&mut disk, &format!("{tenure}/{file}")), 1);
+        }
+        assert!(root.join(tenure).join("wal").exists());
+        // The last file of the tenure: its directories go, up to the
+        // store's `tenures/`, which is the one synced.
+        assert_eq!(remove(&mut disk, &format!("{tenure}/base")), 1);
+        assert!(root.join("tenures").exists());
+        assert!(!root.join("tenures/t").exists());
+        // A start syncs each directory once, whatever it holds.
+        for n in 0..20 {
+            install(&mut disk, &format!("{tenure}/wal/{n}.ltx"));
+        }
+        let before = disk.directory_syncs;
+        assert_eq!(disk.files().unwrap().len(), 20);
+        assert_eq!(disk.directory_syncs - before, 7);
     }
 }

@@ -348,12 +348,17 @@ What it does not promise:
   holds everything. `wasmkeep actor accept-loss --node <id>` ends that
   wait, losing nothing in that case. Drain a node before you wipe its data
   directory, and keep the directory of a node you replace until its
-  actors have been taken over.
+  actors have been taken over. A drained node can still be named as the
+  witness of tenures held elsewhere: once drained it logs how many
+  ownership records name it, every minute, and its directory can go when
+  that count is zero
+  ([cluster operations](cluster-operations.md#an-actor-that-waits-for-its-witness)).
 - A backup or an export taken while writes are held only by the witness
   does not have them yet.
 - After a takeover from an unclean stop, the actor's tenure is strict
   until its next clean release, and a witness that is drained or upgraded
-  turns the tenures that named it strict until they end.
+  turns the tenures that named it strict until they end: a draining
+  witness refuses their next write, a stopped one does not answer it.
 
 A batched class does not use the witness: its `exec-durable` and `flush`
 keep the bucket's acknowledgement.

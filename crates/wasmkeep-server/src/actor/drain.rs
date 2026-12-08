@@ -196,6 +196,17 @@ impl ActorService {
         if self.inner.cluster.as_ref().is_some_and(|c| c.draining()) {
             return text_response(StatusCode::CONFLICT, "this node is draining\n");
         }
+        // `--no-alarms`: this node's timer fires nothing, so an alarm armed
+        // here would wait for another node's sweep to find it. Refused, the
+        // sender keeps it and offers it to another peer.
+        if self.inner.no_alarms {
+            let mut refused = text_response(StatusCode::CONFLICT, "this node fires no alarms\n");
+            refused.headers_mut().insert(
+                crate::cluster::NO_ALARMS,
+                hyper::header::HeaderValue::from_static("1"),
+            );
+            return refused;
+        }
         // An owner learned before the hand-over would make the alarm path
         // skip the actor as someone else's.
         self.inner.forget_owner(address);
@@ -227,6 +238,9 @@ pub(super) async fn drain_loop(service: std::sync::Weak<ServiceInner>, cluster: 
     let restoring = restores::Active::default();
     // Hand-overs under way, by actor.
     let handing = Handing::default();
+    // The records that name this node as their witness, counted while it
+    // is drained.
+    let named = Named::default();
     loop {
         tokio::time::sleep(every).await;
         let Some(inner) = service.upgrade() else {
@@ -242,6 +256,9 @@ pub(super) async fn drain_loop(service: std::sync::Weak<ServiceInner>, cluster: 
                         .shutting_down
                         .load(std::sync::atomic::Ordering::Acquire),
             );
+            // Asked to drain: an append is refused, which ends the level
+            // for its tenure, so nothing more is held here.
+            w.set_node_draining(cluster.draining());
         }
         // Draining or not: a draining node deletes the actors it holds.
         deletes::deletes_pass(&inner, &cluster, &deleting);
@@ -252,6 +269,7 @@ pub(super) async fn drain_loop(service: std::sync::Weak<ServiceInner>, cluster: 
         // Not draining: act on move requests instead (a drain already moves
         // every actor).
         if !cluster.draining() {
+            named.forget();
             moving::moves_pass(&inner, &cluster, &moving, &awaiting).await;
             continue;
         }
@@ -311,8 +329,17 @@ pub(super) async fn drain_loop(service: std::sync::Weak<ServiceInner>, cluster: 
             Some(w) => w.drain_pass().await,
             None => true,
         };
+        // With nothing left here, tenures held elsewhere may still name
+        // this node as their witness, with or without bytes on its store:
+        // counted before the node says `drained`, and said with it.
+        let counted = left > 0
+            || !cluster.nothing_pending()
+            || !witness_empty
+            || inner.witness.is_none()
+            || !inner.has_peer_held_class()
+            || named.counted(&cluster);
         let state = match (left, any_peer) {
-            (0, _) if cluster.nothing_pending() && witness_empty => DrainState::Drained,
+            (0, _) if cluster.nothing_pending() && witness_empty && counted => DrainState::Drained,
             (0, _) => DrainState::Draining,
             (_, true) => DrainState::Draining,
             (_, false) => DrainState::Stuck,
@@ -320,6 +347,116 @@ pub(super) async fn drain_loop(service: std::sync::Weak<ServiceInner>, cluster: 
         cluster.set_drain_state(state);
         drop(inner);
     }
+}
+
+impl ServiceInner {
+    /// Whether a class of the app's current version acknowledges on a
+    /// witness (`writes = "peer-held"`): only then can a record name one.
+    fn has_peer_held_class(&self) -> bool {
+        read(&self.classes)
+            .values()
+            .any(|c| c.writes == crate::apps::Writes::PeerHeld)
+    }
+}
+
+/// How often a drained node counts the records that name it as their
+/// witness: a listing and a read per record of the app.
+const NAMED_EVERY: Duration = Duration::from_secs(60);
+/// How long `drained` waits for the first count: a large app's can take
+/// longer, and is logged when it ends.
+const NAMED_WAIT: Duration = Duration::from_secs(30);
+
+/// The ownership records that name this node as their witness (ADR 0046),
+/// counted in the background while the node is drained with nothing else
+/// left. A drained node holds no actor, but the takeover of an actor whose
+/// record names it, after an unclean stop of that actor's owner, asks its
+/// store to seal, and waits while the store does not answer: such a node
+/// can be restarted, not removed. An app with no `peer-held` class counts
+/// nothing (no record of it names a witness, and the count reads every
+/// record of the app); one with such a class counts whether or not this
+/// node's store was ever asked to hold anything. `drained`
+/// keeps its meaning (no actor,
+/// no socket, no alarm left: a rolling upgrade waits for nothing more);
+/// what it does not mean is said in the log, with the count.
+#[derive(Default)]
+struct Named(Arc<std::sync::Mutex<NamedState>>);
+
+#[derive(Default)]
+struct NamedState {
+    /// When the first count of this drain started.
+    started: Option<tokio::time::Instant>,
+    running: bool,
+    /// When the last count ended.
+    ended: Option<tokio::time::Instant>,
+    /// What the last count found and said: records, unreadable objects.
+    said: Option<(usize, usize)>,
+}
+
+impl Named {
+    /// The node no longer drains: the next drain counts anew.
+    fn forget(&self) {
+        let mut s = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        *s = NamedState {
+            running: s.running,
+            ..NamedState::default()
+        };
+    }
+
+    /// Starts a count if one is due, and says whether `drained` may be
+    /// reported: a count of this drain ended, or the first has run for
+    /// [`NAMED_WAIT`].
+    fn counted(&self, cluster: &Arc<Cluster>) -> bool {
+        let now = tokio::time::Instant::now();
+        let mut s = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        let due = s
+            .ended
+            .is_none_or(|at| now.duration_since(at) >= NAMED_EVERY);
+        if due && !s.running {
+            s.running = true;
+            s.started.get_or_insert(now);
+            let (state, cluster) = (Arc::clone(&self.0), Arc::clone(cluster));
+            tokio::spawn(async move {
+                let found = cluster.records_naming_this_witness().await;
+                let mut s = state.lock().unwrap_or_else(|p| p.into_inner());
+                s.running = false;
+                if s.started.is_none() {
+                    return; // the drain ended meanwhile
+                }
+                s.ended = Some(tokio::time::Instant::now());
+                match found {
+                    Ok(naming) => {
+                        let now = (naming.records, naming.unreadable);
+                        if s.said != Some(now) {
+                            s.said = Some(now);
+                            said(&naming);
+                        }
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "the records that name this node as their witness could not be counted: keep its data directory until they are (counted again in a minute)");
+                    }
+                }
+            });
+        }
+        s.ended.is_some()
+            || s.started
+                .is_some_and(|at| now.duration_since(at) >= NAMED_WAIT)
+    }
+}
+
+/// Says what a count found, when it differs from the last one said.
+fn said(naming: &wasmkeep_cluster::takeover::Naming) {
+    if naming.none() {
+        tracing::info!(
+            "no ownership record names this node as its witness: no takeover waits for its witness store"
+        );
+        return;
+    }
+    tracing::warn!(
+        records = naming.records,
+        unreadable = naming.unreadable,
+        first = %crate::logging::text(&naming.first.join(" ")),
+        "ownership records still name this draining node as their witness: after an unclean stop of such an actor's owner, its takeover waits for this node's witness store (503) until the node is back with its data directory, or the loss is accepted. Restarting the node with its data directory is safe. Before removing it for good, wait for this count to reach zero (a record stops naming it at its actor's next clean release; counted again every minute) or keep its data directory"
+    );
 }
 
 /// The drain's hand-overs under way, each in its own task, at most
@@ -481,7 +618,9 @@ async fn hand_off(
 ) -> bool {
     // An actor kept apart from a companion goes to a peer that does not
     // hold it, if there is one (ADR 0041, amendment of 2026-11-22).
-    let avoid = ActorState::companion_owner(inner.companion(address), cluster).await;
+    let mut avoid = ActorState::companion_owner(inner.companion(address), cluster).await;
+    // And to one that fires alarms.
+    avoid.extend(cluster.no_alarm_peers());
     let Some(peer) = cluster.chosen_peer_apart(address, &avoid) else {
         inner.alarms.set_if_earlier(address.clone(), at);
         return false;
@@ -493,7 +632,7 @@ async fn hand_off(
         }
         Err(e) => {
             tracing::info!(app = %crate::logging::app(address), actor = %crate::logging::actor(address), %peer, error = %e, "alarm hand-off failed; kept here");
-            cluster.suspect(&peer);
+            cluster.alarm_refused(&peer, &e);
             inner.alarms.set_if_earlier(address.clone(), at);
             false
         }

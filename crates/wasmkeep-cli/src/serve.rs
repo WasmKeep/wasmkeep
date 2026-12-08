@@ -735,10 +735,11 @@ pub(super) fn serve(mut args: ServeArgs) -> anyhow::Result<()> {
             // go; after a `--recreate`, files from before the delete go
             // too (ADR 0028).
             let local = wasmkeep_server::local_app_dir(&args.data_dir, tenant, name);
-            let blob_epoch = rt
-                .block_on(app_ref.prepare_local(&local))
+            let (blob_epoch, witness_epoch) = rt
+                .block_on(app_ref.prepare_local_and_witness(&local))
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
             config.blob_epoch = blob_epoch;
+            config.witness_epoch = Some(witness_epoch);
             // Once per process (ADR 0030, section 4).
             config.blob_links.presigner = rt.block_on(wasmkeep_cli::blob_links::presigner(
                 args.blob_links,

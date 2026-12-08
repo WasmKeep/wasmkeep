@@ -65,6 +65,10 @@ pub(crate) use view::*;
 /// node (ADR 0014), not a request for the actor. Stripped from anything a
 /// guest or a client sends.
 pub(crate) const ALARM_HANDOFF: &str = "x-wasmkeep-alarm-handoff";
+/// On the 409 of a node that fires no alarms (`--no-alarms`): the sender
+/// leaves it out of alarm hand-offs, and does not take it for a node in
+/// trouble.
+pub(crate) const NO_ALARMS: &str = "x-wasmkeep-no-alarms";
 
 /// On a signed node call: take this actor now (ADR 0017), not a request
 /// for it. Stripped from anything a guest or a client sends.
@@ -579,6 +583,10 @@ pub(crate) struct Cluster {
     /// ends when the node's heartbeat shows another instance (ADR 0040,
     /// section 14, amendment of 2026-12-05).
     suspects: Mutex<HashMap<String, (u64, Option<String>)>>,
+    /// Peers that refused an alarm hand-off because they fire no alarms
+    /// (`--no-alarms`), until when, and the process that said so: left out
+    /// of alarm hand-offs only. Such a peer is healthy, and takes actors.
+    no_alarm_peers: Mutex<HashMap<String, (u64, Option<String>)>>,
     /// See [`Cluster::secrets_blocked`].
     secrets_blocked: std::sync::atomic::AtomicBool,
     /// Placement at wake-up is on ([`ClusterConfig::placement`]).
@@ -732,6 +740,9 @@ pub(crate) struct Peer {
     /// It reads `wasmkeep-owner 3` and answers the witness calls
     /// (heartbeat line 11, `witness`, ADR 0046).
     pub(crate) can_witness: bool,
+    /// Its witness store takes landings told outside the level (heartbeat
+    /// line 11, `witness-landings`).
+    pub(crate) can_witness_landings: bool,
     /// Its witness store's id, from its heartbeat (ADR 0046).
     pub(crate) witness_store: Option<wasmkeep_cluster::witness::StoreId>,
     /// Since when this node has seen it `serving` on line 9 without a
@@ -817,6 +828,7 @@ impl Peer {
             }),
             version: node.version.clone(),
             can_witness: node.can_witness,
+            can_witness_landings: node.can_witness_landings,
             witness_store: node.witness_store,
             serving_since: (node.drain == Some(DrainState::Serving))
                 .then(tokio::time::Instant::now),
@@ -1074,6 +1086,7 @@ impl Cluster {
             control_keys,
             control: RwLock::new(Control::default()),
             suspects: Mutex::new(HashMap::new()),
+            no_alarm_peers: Mutex::new(HashMap::new()),
             secrets_blocked: std::sync::atomic::AtomicBool::new(false),
             lease_config: config.lease,
             lease_every: lease_every(config.heartbeat, &config.lease),
@@ -2110,6 +2123,9 @@ impl Cluster {
         hop.answered(Some(response.status()));
         match response.status() {
             StatusCode::OK => Ok(()),
+            StatusCode::CONFLICT if response.headers().contains_key(NO_ALARMS) => Err(
+                HandOffError::NoAlarms(format!("node {peer} fires no alarms")),
+            ),
             // Not this peer's actor (another tenant, or a class it does
             // not serve): not a sign the peer is down.
             status @ (StatusCode::FORBIDDEN | StatusCode::NOT_FOUND) => Err(HandOffError::Refused(

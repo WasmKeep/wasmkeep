@@ -88,9 +88,10 @@ impl ActorService {
             .as_ref()
             .filter(|c| c.witness_enabled())
             .map(|c| {
-                let witness = Arc::new(crate::cluster::witness::Witness::open(
+                let witness = Arc::new(crate::cluster::witness::Witness::open_at(
                     &config.storage.data_dir,
                     c.serves(),
+                    config.witness_epoch.as_ref(),
                 )?);
                 c.witness_started(&witness);
                 Ok::<_, Error>(witness)
@@ -358,6 +359,7 @@ impl ActorService {
                 app_name,
                 _shares: shares,
                 witness,
+                no_alarms: config.no_alarms,
                 restoring: Default::default(),
                 tenant: config.tenant,
                 wall: config.wall_per_event,

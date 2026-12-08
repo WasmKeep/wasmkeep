@@ -318,6 +318,33 @@ const RECREATED: &str = "recreated";
 /// directory.
 const RECREATED_LOCAL: &str = ".recreated";
 
+/// What a node's witness store is told of its app at a start (ADR 0046):
+/// the store keeps nothing of an app that was deleted and created again,
+/// whose generations start over.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WitnessEpoch {
+    /// The app's identity since it was last created: from the `recreated`
+    /// marker alone. Not the epoch of its files, which a restore changes
+    /// too: generations do not go down across a restore, and a restore
+    /// that is called off must leave what a store holds.
+    pub epoch: String,
+    /// The app was created again since this node last prepared its local
+    /// files of it: the node has not served the app since, so what its
+    /// store holds under the app's name is the earlier app's. Only from a
+    /// local marker that is there and differs from the bucket's. A marker
+    /// that is missing proves nothing: the local files also go when a
+    /// restore fences the app, and that restore may be called off.
+    pub recreated_since: bool,
+    /// Where that finding is kept until the store has acted on it and
+    /// recorded the epoch, which removes it: a start that fails in
+    /// between (nothing deployed yet, a crash) must not use it up, since
+    /// the local marker is rewritten at once.
+    pub evidence: Option<std::path::PathBuf>,
+}
+
+/// The file [`WitnessEpoch::evidence`] names, in the app's local folder.
+const RECREATED_SINCE: &str = ".witness-recreated";
+
 impl AppRef {
     /// App `app` of `tenant`, under the bucket key prefix `prefix` (may be
     /// empty).
@@ -595,6 +622,18 @@ impl AppRef {
     /// # Errors
     /// [`DeployError::Deleted`], the bucket, or the local folder.
     pub async fn prepare_local(&self, local: &std::path::Path) -> Result<String, DeployError> {
+        Ok(self.prepare_local_and_witness(local).await?.0)
+    }
+
+    /// [`Self::prepare_local`], and what this node's witness store needs to
+    /// know of the app (ADR 0046): see [`WitnessEpoch`].
+    ///
+    /// # Errors
+    /// As [`Self::prepare_local`].
+    pub async fn prepare_local_and_witness(
+        &self,
+        local: &std::path::Path,
+    ) -> Result<(String, WitnessEpoch), DeployError> {
         let remove = |why: &str| {
             if local.exists() {
                 tracing::warn!(dir = %local.display(), "{why}: removing this node's local files of the app");
@@ -622,12 +661,19 @@ impl AppRef {
         // A local marker this node cannot read is an error, never a reason
         // to remove the app's files.
         let mut stale = false;
+        let mut recreated_since = false;
         for (file, value) in &markers {
             if let Some((body, _)) = value {
                 let ours = read_local_marker(&local.join(file))?;
-                stale |= !marker_matches(Some(body.as_slice()), ours.as_deref());
+                let differs = !marker_matches(Some(body.as_slice()), ours.as_deref());
+                stale |= differs;
+                recreated_since |= differs && ours.is_some() && *file == RECREATED_LOCAL;
             }
         }
+        // The `recreated` marker alone: a restore writes `restored` when
+        // it is prepared, and may be called off after.
+        let witness_epoch =
+            crate::blobs::epoch(markers[0].1.as_ref().map(|(body, _)| body.as_slice()), None);
         if stale {
             remove("the app was recreated or restored since this node last ran it")?;
             std::fs::create_dir_all(local).map_err(bucket)?;
@@ -637,7 +683,20 @@ impl AppRef {
                 }
             }
         }
-        Ok(epoch)
+        // Kept in the folder just prepared, or found there from a start
+        // that did not get as far as the store.
+        let evidence = local.join(RECREATED_SINCE);
+        if recreated_since {
+            std::fs::create_dir_all(local).map_err(bucket)?;
+            std::fs::write(&evidence, b"").map_err(bucket)?;
+        }
+        let recreated_since = recreated_since || evidence.exists();
+        let witness = WitnessEpoch {
+            epoch: witness_epoch,
+            recreated_since,
+            evidence: recreated_since.then_some(evidence),
+        };
+        Ok((epoch, witness))
     }
 
     async fn get(&self, key: &str) -> Result<Option<(Vec<u8>, UpdateVersion)>, DeployError> {

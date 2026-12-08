@@ -564,7 +564,12 @@ for it ("The gate opened, as built").
   reached the bucket without the witness holding it ("no room", too
   large, a reset or a first snapshot) leaves the witness's head behind
   the next append's parent, so the witness is told of that landing
-  before the next append; if it cannot be told, the level ends.
+  before the next append; if it cannot be told, the level ends. Once the
+  level ended no append follows, and a landing still owed is told in the
+  background like the others: the witness may hold that segment all the
+  same (its answer came late, or never). When the hold ends, the tenure's
+  last landing is told once more, for the ones that were lost
+  (amendment of 2026-12-06).
 - A write is acknowledged when the witness answered "held" within a
   second, the backlog counting its segment is within 4 MiB and 2 s, and
   the hold is still valid. Validity is read under the hold cell's lock
@@ -594,7 +599,8 @@ answer is bounded (about 13 MiB with its framing) and every node reads
 it; a call's body is bounded by one append of 4 MiB. A failed sync or
 installation poisons the store until it is reopened; a file it cannot
 stage fails that call only. A full replay record answers "no room",
-which keeps the level. A draining node takes no new appends and reports
+which keeps the level. A draining node refuses new appends, which ends
+the level for the tenures that ask (amendment of 2026-12-06), and reports
 drained once the store holds nothing more of the app, or after 30 s with
 bytes left, which it logs with their tenures.
 
@@ -608,12 +614,13 @@ held before this process) are not waited for; the stop logs them and
 leaves them where they are. The stop of an app's runtime waits the same
 way for that app's live tenures. Neither ever removes a file or changes
 the store's id: what a record's `witness` or `tail` names is still there
-for the seal of a later takeover, whatever the wait decided. Nothing yet
-removes a tenure the bucket already covers whose `landed` never arrived:
-a takeover tells a store of a landing only after uploading what its seal
-returned, and does not ask the store at all when a later generation
-covers the tail (rule 6), so such bytes stay on disk until a sweep is
-built.
+for the seal of a later takeover, whatever the wait decided. A tenure
+that is over and holds nothing is removed (amendment of 2026-12-06).
+Bytes of a tenure whose owner stopped uncleanly stay until a landing is
+told: a takeover tells a store of a landing only after uploading what its
+seal returned (best effort), and does not ask the store at all when a
+later generation covers the tail (rule 6), so such bytes can stay on disk
+until a sweep is built.
 
 What each end of such a hold does:
 
@@ -846,6 +853,184 @@ refusals beside a `0.11` node and before the finalize, the deploy after
 it, and the returning `0.11` node, which stops on the floor after the
 finalize and on manifest 9 once it is current (it reads the current
 manifest first), serving nothing either way.
+
+## Amendment (2026-12-06): when a store forgets a tenure
+
+The first build never removed anything but landed segments. A store kept
+a directory, its base and up to two more files for every tenure that
+ever named it, read and synced them all at every start, and kept for
+good the bytes of a tenure whose last landing it was not told. This
+amendment says when a tenure is over as far as its store can know, and
+what the owner and a draining witness do so that a store ends up empty.
+
+**When a tenure is over.** A store knows one thing about the records in
+the bucket: a call for a tenure of generation N comes from a hold whose
+record named this store at N (an append, from the owner; a seal, from a
+takeover whose record carries that tenure as its tail). A record names a
+witness only when it carries no tail (rule 4), and a tail is dropped
+only by resolving it (rules 2, 3 and 6) or by accepting its loss. So
+once a tenure of generation N of an actor is on a store, every earlier
+tenure of that actor on it is over: it ended with an empty backlog, or
+its tail was resolved, or its loss was accepted, before N was acquired.
+From then on, for a generation below the actor's newest on the store:
+
+- an append is refused, with the tenure's files there or not (a late
+  append of a superseded owner can no longer bring a tenure back);
+- a tenure that holds nothing is **retired**: its landing mark, its seal
+  and its base are removed, the base last, so that a removal cut short
+  leaves a tenure the store opens and retires again; then its directory,
+  and the directories above it that this leaves empty;
+- a seal of a tenure that holds nothing is answered "behind", never
+  "nothing held above this head", with its files there or not: what it
+  landed is no longer read from them (a removal cut short may have taken
+  the landing mark and left the base). No hold that may still restore
+  asks it (its record would carry that tail, and the later tenure could
+  not have named a witness);
+- a landing told to a tenure that holds nothing stores nothing.
+
+So nothing is written to a tenure that waits to be retired, and a
+removal that fails does not stop the store: that tenure's files stay
+until the node's next start, and the node logs it once.
+
+**Generations that start over.** The rule compares generations, and an
+app deleted and created again (`deploy --recreate`) starts them over,
+while the store on each node's disk outlives the app. Left there, an old
+tenure of a higher generation would refuse every append of the new app's
+actor of the same name and answer its seals "behind". So a store never
+keeps tenures across that:
+
+- A node that reads the app's tombstone, and stops serving it, removes
+  what its store holds of the app: a deleted app's writes are gone with
+  it, and they no longer count against what the store may hold.
+- Each store keeps, beside itself (`<data_dir>/witness-apps/`), the epoch
+  it last served each app at: a digest of the app's `recreated` marker
+  alone. At a start under another epoch it removes what it held of the
+  earlier app, bytes included, before it answers a call (a node that was
+  down through the delete).
+- A store with no epoch on record (written by 0.12.0) keeps its tenures,
+  unless the node's local copy of the marker is there and differs from
+  the bucket's: that node has not served the app since it was created
+  again. The finding is kept in the app's local folder until the store
+  has acted on it and recorded the epoch, so a start that fails in
+  between does not use it up.
+
+What this deliberately does not do:
+
+- *The epoch is not the one the app's files carry* (ADR 0030), which a
+  restore changes too. A restore writes its marker when it is prepared
+  and can be called off, with acknowledged writes still held on a
+  witness; and generations do not go down across a restore (ADR 0045).
+- *Nothing is removed when a node stops serving an app for any reason
+  but a tombstone it read.* A restore's fence stops the node the same
+  way, and removes its local files.
+- *A local marker that is missing proves nothing*, for that reason: the
+  node may have served the app up to a restore that was called off.
+- *The epoch is not part of the tenures' names.* A changed name would
+  hide what a store holds from the seal of a takeover across an upgrade.
+
+**What is left for an operator.** An app deleted and created again
+while a node ran 0.12.0, when that node was down through the delete (it
+read no tombstone) and has no local marker that differs: its store
+keeps the earlier app's tenures at its first start on this version.
+Actors of the new app that it witnesses under the same names are strict
+until their generation passes the old one, and a takeover that asks it
+to seal waits (503) until `wasmkeep actor accept-loss`. The release
+note says so.
+
+**What is kept, and why.**
+
+- *An actor's newest tenure on the store*, sealed or not, holding
+  something or not. Sealed and empty is not enough to retire it: a
+  takeover that sealed it, uploaded its tail and told the landing can
+  stop before its restore is verified, and the next one, with a listing
+  behind the bucket, must be answered "behind" (the tenure's landing
+  mark says so), not "nothing above your head". It is also what refuses
+  a late append of its generation. So a store keeps one small directory
+  per actor it witnessed, not one per acquisition.
+- *What a tenure still holds.* A retirement never removes a segment. The
+  argument above says the bucket holds what an earlier tenure
+  acknowledged (or that it was given up), so those bytes could go when a
+  later tenure passes them; removing bytes on an inference about records
+  the store never read is left out of this change, and is the sweep
+  still to build.
+
+Retirement runs after the call that made a tenure retirable has its
+answer, off its path, one tenure at a time; a start retires what an
+earlier version left. Two mutants of the store are caught by the
+simulation (`madsim_witness_retire`): one that retires an actor's newest
+tenure (a restore behind acknowledged writes), one that lets a tenure
+that is over take an append (the tenure comes back for good), and one
+that keeps the tenures of an app created again (its newest tenure is
+refused).
+
+**Landings a store was owed.** Two cases left bytes that nothing dropped:
+
+- A segment the witness held whose answer came after a second, or never:
+  the level ends, the owner's uploader lands the segment, and it counted
+  as "not held" (owed before the next append), but no append follows the
+  end of the level. Such a landing is now told in the background, like
+  the landing of a held segment: at the landing if the level has ended,
+  or when the answer that ends it comes.
+- A `landed` that was lost (it is best effort, in the background). When
+  the hold ends, for any reason, the owner tells the tenure's last
+  landing once more.
+
+Neither is waited for by any write. After the level ended the owner
+stops once it has told a landing at or past the last segment it asked
+the witness to hold: the store holds nothing later, and every later
+write of the tenure would otherwise cost it a call. A store told nothing
+still keeps the bytes (an owner killed, a witness unreachable at both
+moments): they count against its 256 MiB until a takeover seals and
+lands them.
+
+Both are sent only to a witness whose node announces a new capability
+word, `witness-landings`. The store of 0.12.0 could record a landing at
+its tenure's base and then refuse to open (fixed in 0.12.1, whose store
+answers such a landing without storing it), and these landings reach
+that case more often than the ones 0.12.0's owner sent. Beside a witness
+without the word, an owner tells exactly what 0.12.0 told.
+
+**A draining witness** refuses a new append instead of answering "no
+room". "No room" keeps the level, so every later write of the tenure
+asked again, and would be held again if the drain were cancelled or
+merely slow. The refusal ends the level for that tenure: its writes wait
+for the bucket and leave nothing more on a node that is leaving. A
+process that only stops still answers "no room" (it is back under the
+same store id within the tenure's life more often than not). A replay
+of a held append, landings and seals are answered as before.
+
+**`drained` and the records that name the node.** A record names its
+witness for the whole tenure, whether or not anything is on the store,
+and a takeover after an unclean stop asks that store to seal (rule 1).
+A node that reported `drained` could therefore still be needed, and
+removing it left those actors waiting until `accept-loss`. Making a
+record stop naming its witness needs a second write of the record by
+its holder, which no hold makes (as the first amendment says of naming
+one); and holding back `drained` until every such tenure ends would
+stall a rolling upgrade behind actors that never hibernate, though a
+node that restarts with its data directory is the same store. So
+`drained` keeps its meaning, and the node says what it does not mean:
+once it has nothing else left, it counts the app's ownership records
+whose witness or tail names it (one listing and one read per record),
+before it first reports `drained` (it waits 30 s at most for that
+count), and again every minute, logging the count when it changes. An
+app whose current version has no `peer-held` class counts nothing and
+pays no read; one that has such a class counts whether or not this
+node's store was ever asked to hold anything, since a record names its
+witness before its actor's first write.
+Removing a node waits for a count of zero; `wasmkeep cluster forget`
+already refuses a node a record names.
+
+**The store's syncs.** An installation or a removal synced every
+directory from the file's up to the data directory, about eight for a
+segment, under the store's one lock. It now syncs the directory it
+changed, and the parent of each directory created since the last sync
+(a new tenure's, once). A start syncs each directory it reads once,
+which settles what a process that died between a rename and its sync
+left. The replay of an append is found by its key, not by comparing
+every held segment, and what only reads the store's counts (the drain's
+pass, the gauges, a runtime's start and stop) no longer takes the lock
+that a call holds across its syncs.
 
 ## Not settled
 

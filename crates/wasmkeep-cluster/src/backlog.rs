@@ -32,7 +32,12 @@
 //!   that position, which the owner sends before its next append
 //!   ([`Queue::take_owed`]) while the level lasts. A landing of a segment
 //!   the witness held is told when it can be, at no write's expense, after
-//!   the level ended too.
+//!   the level ended too;
+//! - once the level ended no append follows, so a landing still owed is
+//!   told like the others ([`Queue::take_owed_after_end`]): the witness may
+//!   hold that segment all the same (its answer was late, or lost), and
+//!   would keep it for good. The end of the hold tells the last landing
+//!   once more ([`Queue::bucket_head`]), for the ones that were lost.
 //!
 //! [ADR 0046]: ../../../docs/adr/0046-a-write-acknowledged-once-another-node-holds-it.md
 
@@ -106,6 +111,8 @@ pub struct Queue<T> {
     /// The newest segment that reached the bucket without the witness
     /// holding it, not told yet.
     owed: Option<u64>,
+    /// The newest segment of this tenure the bucket is known to hold.
+    bucket_head: Option<u64>,
     #[cfg(madsim)]
     fault: Fault,
 }
@@ -126,6 +133,7 @@ impl<T> Queue<T> {
             stopped: None,
             refused: std::collections::BTreeSet::new(),
             owed: None,
+            bucket_head: None,
             #[cfg(madsim)]
             fault: Fault::None,
         }
@@ -321,6 +329,7 @@ impl<T> Queue<T> {
             return None;
         }
         let entry = self.entries.pop_front()?;
+        self.bucket_head = self.bucket_head.max(Some(txid));
         let held = entry.reply == Some(WitnessReply::Held);
         if !held {
             self.owe(txid);
@@ -353,13 +362,32 @@ impl<T> Queue<T> {
     /// nothing on the witness (a reset, a first snapshot): the witness is
     /// owed its landing before the next append.
     pub fn bypassed(&mut self, txid: u64) {
+        self.bucket_head = self.bucket_head.max(Some(txid));
         self.owe(txid);
     }
 
+    /// Owed after the level ended too: the witness may hold a segment whose
+    /// answer was late or lost, and drops it only when told.
     fn owe(&mut self, txid: u64) {
-        if !self.owner.ended() {
-            self.owed = Some(self.owed.map_or(txid, |o| o.max(txid)));
+        self.owed = Some(self.owed.map_or(txid, |o| o.max(txid)));
+    }
+
+    /// The landing the witness is owed once the level ended, taken: no
+    /// append follows, so the caller tells it in the background, as it
+    /// tells the landing of a segment the witness held. `None` while the
+    /// level lasts (it is told before the next append then).
+    pub fn take_owed_after_end(&mut self) -> Option<u64> {
+        if self.owner.ended() {
+            self.owed.take()
+        } else {
+            None
         }
+    }
+
+    /// The newest segment of this tenure the bucket is known to hold, if
+    /// any landed: what the end of the hold tells the witness once more.
+    pub fn bucket_head(&self) -> Option<u64> {
+        self.bucket_head
     }
 
     /// The landing the witness is owed before the next append, taken: the
@@ -568,5 +596,47 @@ mod tests {
         assert_eq!(ended.head.acknowledged, Some(at(1)));
         let tail = ended.head.peers.released_tail(3).unwrap().unwrap();
         assert_eq!(tail.generation, 3);
+    }
+
+    /// A segment that landed before its answer, and whose answer then came
+    /// too late: the level ended, so no append will carry the landing the
+    /// witness is owed. It is still owed, and taken to be told in the
+    /// background; while the level lasts it waits for the next append.
+    #[test]
+    fn a_landing_owed_when_the_level_ended_is_still_told() {
+        let c = cell();
+        let mut q = Queue::new();
+        q.push(1, at(1), 10, 0, ());
+        let landed = q.landed(&c, || true, 1).unwrap().unwrap();
+        assert!(!landed.held);
+        assert_eq!(q.take_owed_after_end(), None, "the level lasts");
+        let late = ANSWER_WAIT + Duration::from_millis(1);
+        q.answered(&c, || true, 1, WitnessReply::Held, late, 0);
+        assert!(q.level_ended());
+        assert_eq!(q.take_owed_after_end(), Some(1));
+        assert_eq!(q.take_owed_after_end(), None);
+        // After the level ended: owed at each landing the witness did not
+        // answer "held" for.
+        q.push(2, at(2), 10, 0, ());
+        q.landed(&c, || true, 2).unwrap().unwrap();
+        q.bypassed(3);
+        assert_eq!(q.take_owed_after_end(), Some(3));
+    }
+
+    /// The newest segment the bucket holds of the tenure, for the end of
+    /// the hold: landings and writes acknowledged by the bucket alone.
+    #[test]
+    fn the_bucket_head_follows_landings_and_bypasses() {
+        let c = cell();
+        let mut q = Queue::new();
+        assert_eq!(q.bucket_head(), None);
+        q.push(1, at(1), 10, 0, ());
+        q.push(2, at(2), 10, 0, ());
+        assert_eq!(q.bucket_head(), None);
+        q.landed(&c, || true, 1).unwrap().unwrap();
+        assert_eq!(q.bucket_head(), Some(1));
+        q.landed(&c, || true, 2).unwrap().unwrap();
+        q.bypassed(3);
+        assert_eq!(q.bucket_head(), Some(3));
     }
 }

@@ -942,6 +942,82 @@ async fn an_unreadable_local_marker_is_an_error_not_a_mismatch() {
     );
 }
 
+/// What a witness store is told of the app follows the `recreated` marker
+/// alone. A restore writes `restored` when it is prepared, and may be
+/// called off: it changes the epoch of the app's files, not the one a
+/// store is told, so the store keeps what it holds. A node whose local
+/// `recreated` marker differs from the bucket's has not served the app
+/// since it was created again, and says so, once.
+#[tokio::test]
+async fn a_restore_prepared_or_called_off_does_not_change_the_witness_epoch() {
+    let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let app = AppRef::new(Arc::clone(&store), "", "default", "shop");
+    let data = tempfile::tempdir().unwrap();
+    let local = data.path().join("app");
+    let (files, witness) = app.prepare_local_and_witness(&local).await.unwrap();
+    assert!(!witness.recreated_since);
+    // A restore is prepared: the files' epoch changes, the witness's not.
+    app.put_once("restored", b"r1".to_vec()).await.unwrap();
+    let (restored_files, restored) = app.prepare_local_and_witness(&local).await.unwrap();
+    assert_ne!(restored_files, files);
+    assert_eq!(restored.epoch, witness.epoch);
+    assert!(!restored.recreated_since);
+    // The app created again, with no local marker to compare: nothing is
+    // known of what this node served. Its local files also go when a
+    // restore fences the app, so a missing marker is not "not served".
+    app.put_once(RECREATED, b"one".to_vec()).await.unwrap();
+    let (_, first) = app.prepare_local_and_witness(&local).await.unwrap();
+    assert_ne!(first.epoch, witness.epoch);
+    assert!(!first.recreated_since);
+    assert_eq!(first.evidence, None);
+    // Created again once more: the local marker is there and differs.
+    store
+        .put(&app.path(RECREATED), b"two".to_vec().into())
+        .await
+        .unwrap();
+    let (_, again) = app.prepare_local_and_witness(&local).await.unwrap();
+    assert_ne!(again.epoch, first.epoch);
+    assert!(again.recreated_since);
+    // A start that fails before the store acts on it does not use it up,
+    // though the local marker is rewritten at once.
+    assert_eq!(std::fs::read(local.join(RECREATED_LOCAL)).unwrap(), b"two");
+    let (_, retried) = app.prepare_local_and_witness(&local).await.unwrap();
+    assert_eq!(retried, again);
+    std::fs::remove_file(again.evidence.unwrap()).unwrap();
+    let (_, served) = app.prepare_local_and_witness(&local).await.unwrap();
+    assert_eq!(served.epoch, again.epoch);
+    assert!(!served.recreated_since);
+}
+
+/// An app created again long ago and served since, on a store that kept no
+/// epoch (0.12.0). A restore is prepared, which fences the app (its nodes
+/// stop and remove their local files), then called off; the node is
+/// upgraded and starts. Its local marker is missing, not different: the
+/// store keeps what it holds, which may be acknowledged writes a takeover
+/// still needs.
+#[tokio::test]
+async fn a_restore_called_off_then_an_upgrade_keeps_what_the_store_holds() {
+    use crate::cluster::witness::Witness;
+    let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let app = AppRef::new(Arc::clone(&store), "", "default", "shop");
+    let data = tempfile::tempdir().unwrap();
+    let local = data.path().join("app");
+    app.put_once(RECREATED, b"one".to_vec()).await.unwrap();
+    app.prepare_local(&local).await.unwrap();
+    // As 0.12.0 opened it: no epoch on record.
+    let held = Witness::open_at(data.path(), "default/shop", None).unwrap();
+    held.hold_for_test("counter/a", 4);
+    assert!(!held.empty());
+    drop(held);
+    // The fence of the restore, as `stop_for_deleted_app` leaves the node.
+    std::fs::remove_dir_all(&local).unwrap();
+    app.put_once("restored", b"r1".to_vec()).await.unwrap();
+    let (_, witness) = app.prepare_local_and_witness(&local).await.unwrap();
+    assert!(!witness.recreated_since);
+    let w = Witness::open_at(data.path(), "default/shop", Some(&witness)).unwrap();
+    assert!(!w.empty(), "the store forgot what it held");
+}
+
 /// At start, too, a local marker this node cannot read is an error,
 /// never a reason to remove the app's local files: only a missing
 /// marker, or one with other bytes, is.
