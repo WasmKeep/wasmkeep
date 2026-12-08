@@ -1,0 +1,48 @@
+/* A fake actors.call for the Zig SDK's native tests (run.sh): counts the
+ * calls, keeps the last address and answers 404 (no such instance). */
+#include "wasmkeep_wire.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+
+int fake_calls;
+char fake_address[256];
+
+const char *wk_error(void) { return ""; }
+const char *wk_error_kind(void) { return ""; }
+int64_t wk_now_ms(void) { return 1000; }
+
+bool wk_call_with_headers(const char *address, const char *method, const char *path, const wk_header *headers,
+                          size_t count, const void *body, size_t body_len, wk_call_response *out) {
+  (void)method, (void)path, (void)headers, (void)count, (void)body, (void)body_len;
+  fake_calls++;
+  snprintf(fake_address, sizeof fake_address, "%s", address);
+  memset(out, 0, sizeof *out);
+  out->status = 404;
+  return true;
+}
+
+void wk_call_response_free(wk_call_response *r) {
+  free(r->raw_);
+  memset(r, 0, sizeof *r);
+}
+
+/* The queue's delivery handler (wasmkeep_kv.c) links against these; the
+ * tests here do not use it. */
+const char *wk_request_header(wk_request *req, const char *name) {
+  (void)req, (void)name;
+  return NULL;
+}
+wk_bytes wk_request_body(wk_request *req) {
+  (void)req;
+  return wk_bytes_of(NULL, 0);
+}
+wk_response wk_reply_static(uint16_t status, const char *content_type, const void *body, size_t len) {
+  (void)content_type, (void)body, (void)len;
+  wk_response r = {0};
+  r.status = status;
+  return r;
+}
+wk_response wk_reply_copy(uint16_t status, const char *content_type, const void *body, size_t len) {
+  return wk_reply_static(status, content_type, body, len);
+}

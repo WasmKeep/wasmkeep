@@ -27,7 +27,8 @@ fn fromBytes(b: c.wk_bytes) []const u8 {
 /// - `Unknown`: no instance with that id (never started, or deleted after
 ///   its retention);
 /// - `Finished`: the instance has finished, so it takes no more events;
-/// - `Call`: the call failed; the instance may or may not have recorded it;
+/// - `Call`: the call failed; the instance may or may not have recorded it
+///   (an id holding a NUL byte fails so, before any call);
 /// - `Refused`: the instance answered with an unexpected status (200: a
 ///   malformed status).
 pub const Error = error{ Unknown, Finished, Call, Refused };

@@ -43,7 +43,8 @@ typedef enum wk_workflow_error_kind {
   WK_WORKFLOW_UNKNOWN,
   /* The instance has finished, so it takes no more events. */
   WK_WORKFLOW_FINISHED,
-  /* The call failed: the instance may or may not have recorded it. */
+  /* The call failed: the instance may or may not have recorded it. Also an
+   * id holding a NUL byte, refused before any call (an invalid address). */
   WK_WORKFLOW_CALL,
   /* The instance answered with an unexpected status (`status`); a
    * malformed status counts as 200. */
