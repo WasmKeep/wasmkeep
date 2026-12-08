@@ -148,6 +148,14 @@ pub struct NodeInfo {
     /// its tenure's base and then refuse to open. Announced with
     /// `witness` by every node whose store answers one without storing it.
     pub can_witness_landings: bool,
+    /// It reads manifest format 10 (`connection` lines), opens a secrets
+    /// set with a `_connection` scope and links `wasmkeep:connect`
+    /// (heartbeat line 11, `connect`, ADR 0032, section 15): a version
+    /// with a connection, a set that gains its first `_connection` entry
+    /// and a component that imports the package are written only while
+    /// every live node of the app announces it. Announced only by a build
+    /// that carries the connector ([`crate::upgrade::CONNECTIONS_BUILT`]).
+    pub can_connect: bool,
     /// Durable store identity, independent of the capability gate.
     pub witness_store: Option<crate::witness::StoreId>,
     /// It has tracing on, so every hop it sends carries a `traceparent` it
@@ -441,6 +449,7 @@ impl NodeInfo {
             can_genfloor: words.can_genfloor,
             can_witness: words.can_witness,
             can_witness_landings: words.can_witness_landings,
+            can_connect: words.can_connect,
             witness_store: words.witness_store,
             can_trace: words.can_trace,
             process: words.process,
@@ -463,8 +472,8 @@ impl NodeInfo {
     /// The capability words this node announces on line 11, in order
     /// (`take`, `front`, `handoff`, `ends`, `flush`, `rate_limits`, `restore`,
     /// `actor-restore`, `recorded-head`, `multi-app`, `assets`, `blobs`,
-    /// `place`, `apart`, `genfloor`, `witness`, `witness-landings`, `traces`). Readers ignore words they do not
-    /// know.
+    /// `place`, `apart`, `genfloor`, `witness`, `witness-landings`, `connect`,
+    /// `traces`). Readers ignore words they do not know.
     pub fn capabilities(&self) -> impl Iterator<Item = &'static str> {
         [
             (self.can_take, "take"),
@@ -484,6 +493,7 @@ impl NodeInfo {
             (self.can_genfloor, "genfloor"),
             (self.can_witness, "witness"),
             (self.can_witness_landings, "witness-landings"),
+            (self.can_connect, "connect"),
             (self.can_trace, "traces"),
         ]
         .into_iter()
@@ -532,6 +542,7 @@ impl NodeInfo {
             can_genfloor: words.contains(&"genfloor"),
             can_witness: words.contains(&"witness"),
             can_witness_landings: words.contains(&"witness-landings"),
+            can_connect: words.contains(&"connect"),
             witness_store: words.iter().find_map(|w| {
                 let value = w.strip_prefix("witness-store=")?;
                 if value.len() != 32
@@ -877,6 +888,10 @@ impl<D: Directory, C: Clock> Membership<D, C> {
             // ADR 0046: announced once the whole feature is built.
             can_witness: self.witness_enabled(),
             can_witness_landings: self.witness_enabled(),
+            // ADR 0032, section 15: announced only by a build that carries
+            // the connector itself, never by one that only reads its
+            // manifest lines and secrets scope.
+            can_connect: crate::upgrade::CONNECTIONS_BUILT,
             witness_store: self.witness_store.get().copied(),
             can_trace: self.traces,
             process: self.process.clone(),
@@ -1237,6 +1252,7 @@ mod tests {
             can_genfloor: false,
             can_witness: false,
             can_witness_landings: false,
+            can_connect: false,
             witness_store: None,
             can_trace: false,
             process: None,
@@ -1298,6 +1314,7 @@ mod tests {
             can_genfloor: false,
             can_witness: false,
             can_witness_landings: false,
+            can_connect: false,
             witness_store: None,
             can_trace: false,
             process: None,
@@ -1576,6 +1593,7 @@ mod tests {
             can_genfloor: false,
             can_witness: false,
             can_witness_landings: false,
+            can_connect: false,
             witness_store: None,
             can_trace: false,
             process: None,
@@ -2138,6 +2156,7 @@ mod tests {
             can_genfloor: true,
             can_witness: false,
             can_witness_landings: false,
+            can_connect: false,
             witness_store: None,
             can_trace: false,
             ..loaded_node()
@@ -2196,6 +2215,37 @@ mod tests {
         };
         assert_eq!(traced.capabilities().last(), Some("traces"));
         assert!(!loaded_node().announces("traces"));
+        // `connect` (ADR 0032, section 15): read like the others, before
+        // `traces` on the line.
+        assert!(NodeInfo::words(Some("take connect")).can_connect);
+        assert!(!NodeInfo::words(Some("take witness")).can_connect);
+        let both = NodeInfo {
+            can_connect: true,
+            can_trace: true,
+            ..loaded_node()
+        };
+        let words: Vec<&str> = both.capabilities().collect();
+        assert_eq!(&words[words.len() - 2..], ["connect", "traces"]);
+    }
+
+    /// ADR 0032, section 15: a build without the connector's host
+    /// functions never announces `connect`, whatever else it reads, so no
+    /// version with a connection can be written beside it.
+    #[test]
+    fn connect_is_announced_only_by_a_build_with_the_connector() {
+        let mem = Mem::default();
+        let t = Cell::new(0);
+        let a = Membership::new(&mem, At(&t), "a", "http://x:1", 3_000, 0).unwrap();
+        a.set_witness_enabled(true);
+        assert_eq!(
+            a.info().announces("connect"),
+            crate::upgrade::CONNECTIONS_BUILT
+        );
+        let decoded = NodeInfo::decode(&a.info().encode()).unwrap();
+        assert_eq!(
+            decoded.announces("connect"),
+            crate::upgrade::CONNECTIONS_BUILT
+        );
     }
 
     #[test]

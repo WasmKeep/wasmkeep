@@ -60,7 +60,7 @@ pub(super) struct ServeArgs {
         "cluster_advertise", "metrics_listen", "metrics_hosts", "max_sockets_per_node", "max_sockets_per_app",
         "max_queued_bytes_per_node", "max_queued_bytes_per_client", "max_channels_per_socket", "max_channel_bytes_per_socket",
         "sqlite_heap_bytes",
-        "data_dir", "secrets_keys", "no_secrets", "env", "front_env", "access",
+        "data_dir", "secrets_keys", "no_secrets", "env", "front_env", "connection", "access",
         "allow_outbound", "allow_outbound_port", "outbound_ca", "max_front_requests",
         "front_cpu_budget_ms", "no_alarms", "blob_link_base", "max_app_blob_bytes",
     ])]
@@ -286,6 +286,13 @@ pub(super) struct ServeArgs {
     /// later files win.
     #[arg(long = "front-env", value_name = "FILE")]
     pub(super) front_env: Vec<PathBuf>,
+
+    /// A connection's URL on this node, as NAME=FILE (ADR 0032): FILE holds
+    /// the whole URL of the app's binding NAME, and wins over the app's
+    /// `_connection` secret of that name. Keep the file readable only by
+    /// the server's user. Repeatable; later files win.
+    #[arg(long = "connection", value_name = "NAME=FILE", value_parser = parse_connection)]
+    pub(super) connection: Vec<(String, PathBuf)>,
 
     /// Front requests running at once on this node; past it, 503 with
     /// `Retry-After: 1`. Their instances are kept from the pool: resident
@@ -519,6 +526,11 @@ pub(super) fn serve(mut args: ServeArgs) -> anyhow::Result<()> {
         args.front_env.is_empty() || args.component.is_some() || args.app.is_some(),
         "--front-env: no front is served (give a component, or --app)"
     );
+    // Read and checked before anything else is: a build without the
+    // connector refuses them, naming the release that carries it.
+    if !load_connections(&args.connection)?.is_empty() {
+        refuse_unbuilt_connections("--connection")?;
+    }
     anyhow::ensure!(
         args.component.is_some() || !args.actors.is_empty() || args.app.is_some(),
         "nothing to serve: give a component, --actor CLASS=PATH, --app, or a mix"
@@ -1237,6 +1249,116 @@ pub(super) async fn first_deploy(
             }
         }
     }
+}
+
+/// `--connection NAME=FILE` (ADR 0032, section 3).
+fn parse_connection(s: &str) -> Result<(String, PathBuf), String> {
+    let (name, path) = s
+        .split_once('=')
+        .ok_or_else(|| "expected NAME=FILE".to_owned())?;
+    if !wasmkeep_server::secrets::valid_binding(name) || path.is_empty() {
+        return Err("expected NAME=FILE, NAME a binding name ([a-z][a-z0-9_]{0,31})".to_owned());
+    }
+    Ok((name.to_owned(), PathBuf::from(path)))
+}
+
+/// The most a connection's URL file may hold.
+const MAX_URL_FILE: u64 = 64 * 1024;
+
+/// A node's or `wasmkeep dev`'s connections (ADR 0032, section 3), on a
+/// build without the connector: refused at start, naming the release that
+/// carries it, so a binding is never served as if it had no URL.
+pub(crate) fn refuse_unbuilt_connections(what: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        wasmkeep_cluster::upgrade::CONNECTIONS_BUILT,
+        "{what}: this `wasmkeep` ({}) does not carry connections; they arrive with WasmKeep {}",
+        wasmkeep_cluster::VERSION,
+        wasmkeep_cluster::upgrade::CONNECTIONS_RELEASE
+    );
+    Ok(())
+}
+
+/// Reads `--connection NAME=FILE` files (ADR 0032, section 3): each holds
+/// one URL (one trailing newline removed), checked against the closed
+/// grammar. Later files win by name. Errors name the binding, the file
+/// and the reason, never a part of the URL.
+pub(crate) fn load_connections(
+    files: &[(String, PathBuf)],
+) -> anyhow::Result<std::collections::BTreeMap<String, String>> {
+    let mut out = std::collections::BTreeMap::new();
+    for (binding, path) in files {
+        let shown = path.display();
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(
+            &mut std::io::Read::take(
+                std::fs::File::open(path)
+                    .map_err(|e| anyhow::anyhow!("--connection {binding}: {shown}: {e}"))?,
+                MAX_URL_FILE + 1,
+            ),
+            &mut bytes,
+        )
+        .map_err(|e| anyhow::anyhow!("--connection {binding}: {shown}: {e}"))?;
+        anyhow::ensure!(
+            bytes.len() as u64 <= MAX_URL_FILE,
+            "--connection {binding}: {shown}: larger than {MAX_URL_FILE} bytes"
+        );
+        let text = String::from_utf8(bytes)
+            .map_err(|_| anyhow::anyhow!("--connection {binding}: {shown}: not UTF-8"))?;
+        let url = text
+            .strip_suffix("\r\n")
+            .or_else(|| text.strip_suffix('\n'))
+            .unwrap_or(&text);
+        wasmkeep_server::secrets::check_connection_url(binding, url)
+            .map_err(|e| anyhow::anyhow!("--connection {binding}: {shown}: {e}"))?;
+        out.insert(binding.clone(), url.to_owned());
+    }
+    Ok(out)
+}
+
+/// Reads a file of `NAME=URL` lines (`[dev] connections`, ADR 0032,
+/// section 3): blank lines and `#` comments skipped, each URL checked
+/// against the closed grammar, a name given once. Errors name the line and
+/// the reason, never a part of a URL.
+pub(crate) fn read_connections_file(
+    path: &std::path::Path,
+) -> anyhow::Result<std::collections::BTreeMap<String, String>> {
+    let shown = path.display();
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(
+        &mut std::io::Read::take(
+            std::fs::File::open(path).map_err(|e| anyhow::anyhow!("{shown}: {e}"))?,
+            MAX_URL_FILE + 1,
+        ),
+        &mut bytes,
+    )
+    .map_err(|e| anyhow::anyhow!("{shown}: {e}"))?;
+    anyhow::ensure!(
+        bytes.len() as u64 <= MAX_URL_FILE,
+        "{shown}: larger than {MAX_URL_FILE} bytes"
+    );
+    let text = String::from_utf8(bytes).map_err(|_| anyhow::anyhow!("{shown}: not UTF-8"))?;
+    let mut out = std::collections::BTreeMap::new();
+    for (i, line) in text.lines().enumerate() {
+        let n = i + 1;
+        let line = line.trim_end_matches('\r');
+        if line.trim().is_empty() || line.trim_start().starts_with('#') {
+            continue;
+        }
+        let Some((name, url)) = line.split_once('=') else {
+            anyhow::bail!("{shown}:{n}: expected NAME=URL");
+        };
+        anyhow::ensure!(
+            wasmkeep_server::secrets::valid_binding(name),
+            "{shown}:{n}: the name is not a binding name ([a-z][a-z0-9_]{{0,31}})"
+        );
+        wasmkeep_server::secrets::check_connection_url(name, url)
+            .map_err(|e| anyhow::anyhow!("{shown}:{n}: {e}"))?;
+        anyhow::ensure!(
+            out.insert(name.to_owned(), url.to_owned()).is_none(),
+            "{shown}:{n}: connection {name} is given twice"
+        );
+    }
+    Ok(out)
 }
 
 fn trace_ratio(value: &str) -> Result<f64, String> {

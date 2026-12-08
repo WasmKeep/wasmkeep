@@ -19,6 +19,7 @@ fn two_classes() -> Manifest {
         peer_held: std::collections::BTreeSet::new(),
         placing: Default::default(),
         limits: Default::default(),
+        connections: BTreeMap::new(),
     }
 }
 
@@ -853,6 +854,7 @@ fn a_front_makes_format_3_and_a_new_version() {
         peer_held: std::collections::BTreeSet::new(),
         placing: Default::default(),
         limits: Default::default(),
+        connections: BTreeMap::new(),
     };
     assert_eq!(alone.format(), "wasmkeep-manifest 3\nfront main 44\n");
     assert_eq!(Manifest::parse(&alone.format()), Some(alone));
@@ -1066,4 +1068,358 @@ fn a_tombstone_is_read_by_its_id_line_alone() {
         assert_eq!(tombstone_id(later), Some("0a1b"), "{later:?}");
     }
     assert_eq!(tombstone_id("wasmkeep-app-deleted 1\nby ops\nat 5\n"), None);
+}
+
+/// A connection of `kind` for `classes`, with the defaults.
+fn connection(kind: &str, classes: &[&str]) -> Connection {
+    Connection {
+        kind: kind.into(),
+        pool: DEFAULT_POOL,
+        max_rows: MAX_ROWS,
+        max_bytes: MAX_BYTES,
+        classes: classes.iter().map(|c| (*c).to_owned()).collect(),
+    }
+}
+
+/// ADR 0032, section 3: a connection makes format 10, one line per
+/// binding in name order, classes in name order, every field written, and
+/// reads back; without one the version keeps its format, bytes and id.
+#[test]
+fn a_connection_makes_format_10_and_reads_back() {
+    let mut m = two_classes();
+    let before = (m.format(), m.version_id());
+    m.connections
+        .insert("main".into(), connection("postgres", &["counter", "chat"]));
+    assert_eq!(m.format_number(), 10);
+    let text = m.format();
+    assert!(text.starts_with("wasmkeep-manifest 10\n"), "{text}");
+    assert!(
+        text.ends_with("connection main postgres 5 10000 8388608 chat,counter\n"),
+        "{text}"
+    );
+    assert_ne!(m.version_id(), before.1);
+    assert_eq!(Manifest::parse(&text), Some(m.clone()));
+    // Beside every line formats 2 to 9 carry, two bindings, the front.
+    m.peer_held.insert("counter".into());
+    m.batched.insert("chat".into());
+    m.placing.apart.insert("chat".into(), "counter".into());
+    m.front = Some("33".into());
+    m.connections.insert(
+        "cache".into(),
+        Connection {
+            pool: 2,
+            max_rows: 10,
+            max_bytes: 1024,
+            ..connection("postgres", &["_front"])
+        },
+    );
+    let text = m.format();
+    assert!(text.starts_with("wasmkeep-manifest 10\n"), "{text}");
+    assert!(
+        text.contains("connection cache postgres 2 10 1024 _front\nconnection main "),
+        "{text}"
+    );
+    assert_eq!(Manifest::parse(&text), Some(m.clone()));
+    // No connection: the version is what it was.
+    let mut m = two_classes();
+    m.connections
+        .insert("main".into(), connection("postgres", &["chat"]));
+    m.connections.clear();
+    assert_eq!((m.format(), m.version_id()), before);
+    let mut nine = two_classes();
+    nine.peer_held.insert("chat".into());
+    assert_eq!(nine.format_number(), 9);
+}
+
+/// ADR 0032, section 3: a line the reader cannot parse, a binding named
+/// twice or a class the manifest does not define makes the manifest
+/// unreadable, as every other line does.
+#[test]
+fn connection_lines_are_refused_where_they_do_not_belong() {
+    let head = "wasmkeep-manifest 10\nclass chat 11\nclass counter 22\n";
+    let ok = format!("{head}connection main postgres 5 10000 8388608 chat,counter\n");
+    assert!(Manifest::parse(&ok).is_some());
+    let front = "wasmkeep-manifest 10\nclass chat 11\nfront main 33\n\
+                 connection main postgres 5 10000 8388608 _front,chat\n";
+    assert!(Manifest::parse(front).is_some());
+    let line = |rest: &str| format!("{head}connection {rest}\n");
+    let mut bad = vec![
+        // Below format 10.
+        "wasmkeep-manifest 9\nclass chat 11\nwrites chat peer-held\n\
+         connection main postgres 5 10000 8388608 chat\n"
+            .to_owned(),
+        "wasmkeep-manifest 2\nclass chat 11\nconnection main postgres 5 10000 8388608 chat\n"
+            .to_owned(),
+        // Format 10 says it for a connection.
+        head.to_owned(),
+        // The front's scope without a front.
+        line("main postgres 5 10000 8388608 _front"),
+        // Twice, a class it does not define.
+        format!(
+            "{head}connection main postgres 5 10000 8388608 chat\n\
+             connection main postgres 5 10000 8388608 chat\n"
+        ),
+        line("main postgres 5 10000 8388608 other"),
+        // Fields missing or extra, empty or unsorted classes.
+        line("main postgres 5 10000 8388608"),
+        line("main postgres 5 10000 8388608 chat extra"),
+        line("main postgres 5 10000 8388608 "),
+        line("main postgres 5 10000 8388608 counter,chat"),
+        line("main postgres 5 10000 8388608 chat,chat"),
+        line("main postgres 5 10000 8388608 chat,"),
+        // A kind this version does not carry, or no kind at all.
+        line("main redis 5 10000 8388608 chat"),
+        line("main Postgres 5 10000 8388608 chat"),
+        // Caps above the defaults, a zero, a number not canonical.
+        line("main postgres 5 10001 8388608 chat"),
+        line("main postgres 5 10000 8388609 chat"),
+        line("main postgres 0 10000 8388608 chat"),
+        line("main postgres 1025 10000 8388608 chat"),
+        line("main postgres 05 10000 8388608 chat"),
+        line("main postgres +5 10000 8388608 chat"),
+        // A name that is no binding name.
+        line("Main postgres 5 10000 8388608 chat"),
+        line("ma-in postgres 5 10000 8388608 chat"),
+        line("1main postgres 5 10000 8388608 chat"),
+        line(&format!("{} postgres 5 10000 8388608 chat", "a".repeat(33))),
+        // Two spaces.
+        line("main  postgres 5 10000 8388608 chat"),
+    ];
+    // A ninth binding.
+    let mut nine = head.to_owned();
+    for i in 0..9 {
+        nine.push_str(&format!("connection b{i} postgres 5 10000 8388608 chat\n"));
+    }
+    bad.push(nine);
+    for bad in bad {
+        assert_eq!(Manifest::parse(&bad), None, "{bad}");
+    }
+    let mut eight = head.to_owned();
+    for i in 0..8 {
+        eight.push_str(&format!("connection b{i} postgres 5 10000 8388608 chat\n"));
+    }
+    assert!(Manifest::parse(&eight).is_some());
+}
+
+/// ADR 0032, section 15: a deploy of a version with a connection is
+/// refused beside a live node without `connect` (named, a 0.12 node and a
+/// 0.13 node built without the connector alike), then below the floor at
+/// 0.13, naming `finalize`; accepted after it. A node run without the
+/// witness capability does not block it, unless the version also has a
+/// `peer-held` class. The writer is a `wasmkeep` of 0.13 that carries the
+/// connector.
+#[tokio::test]
+async fn format_10_names_the_node_the_floor_and_the_finalize() {
+    use wasmkeep_cluster::app_format::floor::{self, Minor};
+    let thirteen = Minor {
+        major: 0,
+        minor: 13,
+    };
+    let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let app = AppRef::new(Arc::clone(&store), "", "default", "shop")
+        .as_version(thirteen)
+        .with_connections_built(true);
+    let mut m = two_classes();
+    m.connections
+        .insert("main".into(), connection("postgres", &["counter"]));
+    let every = "take front handoff ends flush rate_limits assets blobs apart recorded-head";
+    let with = format!("{every} witness connect");
+    let set_floor = async |at: Minor| {
+        store
+            .put(
+                &"formats/default/shop/floor".into(),
+                floor::encode(at).into(),
+            )
+            .await
+            .unwrap();
+    };
+    set_floor(Minor {
+        major: 0,
+        minor: 12,
+    })
+    .await;
+    heartbeat_of(&store, "n", "0.13.0", &with).await;
+    // Beside a node of 0.12: named, though the floor blocks too.
+    heartbeat_of(&store, "old", "0.12.1", &format!("{every} witness")).await;
+    let e = app.check_readers(&m).await.unwrap_err().to_string();
+    assert!(
+        e.contains("old (0.12.1)") && e.contains("Upgrade each to 0.13") && e.contains("connect"),
+        "{e}"
+    );
+    // A node of 0.13 without the word: built without the connector.
+    heartbeat_of(&store, "old", "0.13.0", &format!("{every} witness")).await;
+    let e = app.check_readers(&m).await.unwrap_err().to_string();
+    assert!(
+        e.contains("old (0.13.0)") && e.contains("does not carry connections"),
+        "{e}"
+    );
+    // Every node announces it: the floor and the finalize.
+    heartbeat_of(&store, "old", "0.13.0", &with).await;
+    let e = app.check_readers(&m).await.unwrap_err().to_string();
+    assert!(
+        e.contains("upgrade floor at 0.13, and it is 0.12")
+            && e.contains("cluster upgrade finalize"),
+        "{e}"
+    );
+    // Finalized: accepted, beside a node run with `--no-witness` too.
+    set_floor(thirteen).await;
+    app.check_readers(&m).await.unwrap();
+    heartbeat_of(&store, "old", "0.13.0", &format!("{every} connect")).await;
+    app.check_readers(&m).await.unwrap();
+    // With a `peer-held` class as well, that node blocks: `witness`.
+    let mut both = m.clone();
+    both.peer_held.insert("chat".into());
+    assert_eq!(both.format_number(), 10);
+    let e = app.check_readers(&both).await.unwrap_err().to_string();
+    assert!(e.contains("old (0.13.0)") && e.contains("witness"), "{e}");
+    // Each feature its own word, not the manifest's highest number: beside
+    // a 0.12 node that announces `witness`, a version with both a
+    // `peer-held` class and a connection is refused, naming it.
+    heartbeat_of(&store, "old", "0.12.1", &format!("{every} witness")).await;
+    let e = app.check_readers(&both).await.unwrap_err().to_string();
+    assert!(e.contains("old (0.12.1)") && e.contains("`connect`"), "{e}");
+    heartbeat_of(&store, "old", "0.13.0", &format!("{every} connect")).await;
+    // A word of manifest 8 missing.
+    heartbeat_of(
+        &store,
+        "old",
+        "0.13.0",
+        "take front handoff ends flush connect",
+    )
+    .await;
+    let e = app.check_readers(&m).await.unwrap_err().to_string();
+    assert!(
+        e.contains("wasmkeep-manifest 10") && e.contains("`apart`"),
+        "{e}"
+    );
+    // Without the line the version is not format 10: the node without the
+    // word reads it as before.
+    heartbeat_of(&store, "old", "0.13.0", every).await;
+    app.check_readers(&two_classes()).await.unwrap();
+}
+
+/// ADR 0032, section 15: a `wasmkeep` without the connector refuses a
+/// version with a connection, naming the release that carries it, even
+/// on an app finalized at 0.13 whose nodes all announce `connect`; this
+/// build is such a `wasmkeep` until the connector lands. Its nodes refuse
+/// it too: none announces the word.
+#[tokio::test]
+async fn a_build_without_the_connector_refuses_a_connection_naming_the_release() {
+    use wasmkeep_cluster::app_format::floor::{self, Minor};
+    use wasmkeep_cluster::upgrade::{CONNECTIONS_BUILT, CONNECTIONS_RELEASE};
+    let thirteen = Minor {
+        major: 0,
+        minor: 13,
+    };
+    let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    store
+        .put(
+            &"formats/default/shop/floor".into(),
+            floor::encode(thirteen).into(),
+        )
+        .await
+        .unwrap();
+    let every =
+        "take front handoff ends flush rate_limits assets blobs apart recorded-head witness";
+    heartbeat_of(&store, "n", "0.13.0", &format!("{every} connect")).await;
+    let mut m = two_classes();
+    m.connections
+        .insert("main".into(), connection("postgres", &["counter"]));
+    let release = format!("arrive with WasmKeep {CONNECTIONS_RELEASE}");
+    let without = AppRef::new(Arc::clone(&store), "", "default", "shop")
+        .as_version(thirteen)
+        .with_connections_built(false);
+    let e = without.check_readers(&m).await.unwrap_err().to_string();
+    assert!(
+        e.contains("does not carry connections") && e.contains(&release),
+        "{e}"
+    );
+    // A node of 0.13 built without the connector announces no `connect`:
+    // named, with the release.
+    heartbeat_of(&store, "n", "0.13.0", every).await;
+    let e = without.check_readers(&m).await.unwrap_err().to_string();
+    assert!(e.contains("n (0.13.0)") && e.contains(&release), "{e}");
+    // This build's own writer, as every command builds it.
+    let own = AppRef::new(Arc::clone(&store), "", "default", "shop").as_version(thirteen);
+    if !CONNECTIONS_BUILT {
+        let e = own.check_readers(&m).await.unwrap_err().to_string();
+        assert!(e.contains(&release), "{e}");
+    }
+}
+
+/// ADR 0032, section 15: a component that imports `wasmkeep:connect` is
+/// refused at deploy while a live node lacks `connect`, whether or not the
+/// version declares a connection; one that imports nothing of it is not.
+#[tokio::test]
+async fn an_import_of_the_connect_package_is_gated() {
+    use wasmkeep_cluster::app_format::floor::{self, Minor};
+    let thirteen = Minor {
+        major: 0,
+        minor: 13,
+    };
+    let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    store
+        .put(
+            &"formats/default/shop/floor".into(),
+            floor::encode(thirteen).into(),
+        )
+        .await
+        .unwrap();
+    let app = AppRef::new(Arc::clone(&store), "", "default", "shop")
+        .as_version(thirteen)
+        .with_connections_built(true);
+    let every = "take front handoff ends flush rate_limits assets blobs apart recorded-head";
+    heartbeat_of(&store, "n", "0.13.0", every).await;
+    let importing = StorageImports {
+        connect: true,
+        ..StorageImports::default()
+    };
+    let given = [("counter".to_owned(), importing)];
+    let e = app
+        .check_imports(None, &given, &[])
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        e.contains("class counter")
+            && e.contains("imports `wasmkeep:connect`")
+            && e.contains("n (0.13.0)"),
+        "{e}"
+    );
+    let plain = [("counter".to_owned(), StorageImports::default())];
+    app.check_imports(None, &plain, &[]).await.unwrap();
+    heartbeat_of(&store, "n", "0.13.0", &format!("{every} connect")).await;
+    app.check_imports(None, &given, &[]).await.unwrap();
+}
+
+/// ADR 0032, section 15: a real component importing `wasmkeep:connect`,
+/// given to a deploy, is refused by the gate, naming what blocks it, and
+/// never reaches the link check, which a build without the connector
+/// fails.
+#[tokio::test]
+async fn a_deploy_of_a_component_importing_connect_names_the_gate() {
+    let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let app = AppRef::new(Arc::clone(&store), "", "default", "shop");
+    let runtime = Runtime::new(&wasmkeep_runtime::RuntimeConfig::default()).unwrap();
+    let wasm =
+        wat::parse_str(r#"(component (import "wasmkeep:connect/postgres@0.1.0" (instance)))"#)
+            .unwrap();
+    let component = runtime.compile(&wasm).unwrap();
+    assert!(StorageImports::of(&runtime, &component).connect);
+    let changes = Changes {
+        classes: Some(vec![("counter".into(), wasm)]),
+        ..Changes::default()
+    };
+    let e = app
+        .deploy_changes(&runtime, changes)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        e.contains("class counter") && e.contains("imports `wasmkeep:connect`"),
+        "{e}"
+    );
+    if !wasmkeep_cluster::upgrade::CONNECTIONS_BUILT {
+        assert!(e.contains("does not carry connections"), "{e}");
+    }
 }

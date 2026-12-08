@@ -30,6 +30,10 @@ pub(crate) struct Project {
     pub(crate) classes: BTreeMap<String, Class>,
     pub(crate) dev: Dev,
     pub(crate) limits: wasmkeep_server::apps::limits::Policies,
+    /// `[connections.<binding>]` (ADR 0032, section 3), by binding name:
+    /// a kind, the classes that may use it and its caps. The URL is a
+    /// secret, never in the file.
+    pub(crate) connections: BTreeMap<String, wasmkeep_server::apps::Connection>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -83,9 +87,21 @@ pub(crate) struct Dev {
     /// default, `.env.local`, read only if it exists).
     pub(crate) env: PathBuf,
     pub(crate) env_named: bool,
+    /// `connections`: a file of `NAME=URL` lines, the connections' URLs
+    /// for `wasmkeep dev` (ADR 0032, section 3); kept out of version
+    /// control, like `env`, and never configuration.
+    pub(crate) connections: Option<PathBuf>,
 }
 
-const TOP: &[&str] = &["app", "front", "classes", "dev", "limits", "assets"];
+const TOP: &[&str] = &[
+    "app",
+    "front",
+    "classes",
+    "dev",
+    "limits",
+    "assets",
+    "connections",
+];
 const APP: &[&str] = &["tenant", "name"];
 const FRONT: &[&str] = &["component", "build", "config", "requires", "watch"];
 const CLASS: &[&str] = &[
@@ -100,7 +116,8 @@ const CLASS: &[&str] = &[
     "apart-from",
     "spread",
 ];
-const DEV: &[&str] = &["port", "data-dir", "env"];
+const DEV: &[&str] = &["port", "data-dir", "env", "connections"];
+const CONNECTION: &[&str] = &["kind", "classes", "pool", "max-rows", "max-bytes"];
 
 /// A position in the file, for errors: `path:line:column`.
 pub(crate) struct Source<'a> {
@@ -417,6 +434,7 @@ fn parse_inner(text: &str, path: &Path, app_only: bool) -> Result<Project, Strin
                 env: dir.join(".env.local"),
                 ..Dev::default()
             },
+            connections: BTreeMap::new(),
         });
     }
 
@@ -607,6 +625,7 @@ fn parse_inner(text: &str, path: &Path, app_only: bool) -> Result<Project, Strin
     } else {
         None
     };
+    let connections = connections(&src, root, front.is_some(), &classes)?;
     if front.is_none() && classes.is_empty() && assets.is_none() {
         return Err(format!(
             "{}: nothing to deploy: give [front] or at least one [classes.<name>]",
@@ -643,6 +662,7 @@ fn parse_inner(text: &str, path: &Path, app_only: bool) -> Result<Project, Strin
             dev.env = resolve(&dir, &env);
             dev.env_named = true;
         }
+        dev.connections = string(&src, t, "connections", "[dev]")?.map(|p| resolve(&dir, &p));
     }
 
     // The local values file is never configuration: configuration is
@@ -658,6 +678,16 @@ fn parse_inner(text: &str, path: &Path, app_only: bool) -> Result<Project, Strin
                  stored in the bucket in the clear; give it a file of its own",
                 path.display(),
                 dev.env.display()
+            ));
+        }
+        if let (Some(config), Some(urls)) = (item.config.as_deref(), dev.connections.as_deref())
+            && lexical(config) == lexical(urls)
+        {
+            return Err(format!(
+                "{}: {what} config is {}, the [dev] connections file of URLs: configuration is \
+                 stored in the bucket in the clear; give it a file of its own",
+                path.display(),
+                urls.display()
             ));
         }
     }
@@ -717,7 +747,110 @@ fn parse_inner(text: &str, path: &Path, app_only: bool) -> Result<Project, Strin
         classes,
         limits,
         dev,
+        connections,
     })
+}
+
+/// `[connections.<binding>]` (ADR 0032, section 3): `kind` and `classes`
+/// required, `pool`, `max-rows` and `max-bytes` optional, any other key
+/// refused. A class listed must be one of the file's, or `_front` beside a
+/// `[front]`; at most eight bindings.
+fn connections(
+    src: &Source<'_>,
+    root: &Table<'_>,
+    has_front: bool,
+    classes: &BTreeMap<String, Class>,
+) -> Result<BTreeMap<String, wasmkeep_server::apps::Connection>, String> {
+    use wasmkeep_server::apps::{Connection, DEFAULT_POOL, MAX_BYTES, MAX_CONNECTIONS, MAX_ROWS};
+    let mut out = BTreeMap::new();
+    let Some(t) = table(src, root, "connections")? else {
+        return Ok(out);
+    };
+    for (name, value) in t {
+        let binding = name.get_ref().as_ref();
+        let what = format!("[connections.{binding}]");
+        if !wasmkeep_server::secrets::valid_binding(binding) {
+            return src.err(
+                name.span(),
+                format!(
+                    "{what}: a binding name is [a-z][a-z0-9_]{{0,31}} (no `-`: it is also the \
+                     name of the connection's secret)"
+                ),
+            );
+        }
+        let ct = table(src, t, binding)?.ok_or_else(|| format!("{what}: expected a table"))?;
+        known_keys(src, ct, &what, CONNECTION)?;
+        let kind = string(src, ct, "kind", &what)?
+            .ok_or_else(|| format!("{}: {what} kind is required", src.at(value.span())))?;
+        let listed = strings(src, ct, "classes", &what)?;
+        if listed.is_empty() {
+            return src.err(
+                value.span(),
+                format!("{what} classes is required: the classes that may use it, or `_front`"),
+            );
+        }
+        let mut set = BTreeSet::new();
+        for (class, span) in listed {
+            let known = classes.contains_key(&class) || (has_front && class == crate::FRONT_SCOPE);
+            if !known {
+                return src.err(
+                    span,
+                    format!(
+                        "{what} classes: {class:?} is not a class of this file{}",
+                        if class == crate::FRONT_SCOPE {
+                            " (there is no [front])"
+                        } else {
+                            ""
+                        }
+                    ),
+                );
+            }
+            set.insert(class);
+        }
+        let number = |key: &str, default: u64, most: u64| -> Result<u64, String> {
+            let Some((k, v)) = get(ct, key) else {
+                return Ok(default);
+            };
+            let n = match v.get_ref() {
+                DeValue::Integer(i) => {
+                    let digits = i.as_str().replace('_', "");
+                    u64::from_str_radix(digits.trim_start_matches('+'), i.radix()).ok()
+                }
+                _ => None,
+            };
+            match n {
+                Some(n) if (1..=most).contains(&n) => Ok(n),
+                _ => src.err(
+                    k.span().start..v.span().end,
+                    format!("{what} {key}: expected a number from 1 to {most}"),
+                ),
+            }
+        };
+        let pool = number(
+            "pool",
+            u64::from(DEFAULT_POOL),
+            u64::from(wasmkeep_server::apps::MAX_POOL),
+        )?;
+        let connection = Connection {
+            kind,
+            pool: u32::try_from(pool).unwrap_or(DEFAULT_POOL),
+            max_rows: number("max-rows", MAX_ROWS, MAX_ROWS)?,
+            max_bytes: number("max-bytes", MAX_BYTES, MAX_BYTES)?,
+            classes: set,
+        };
+        if let Err(why) = connection.check(binding) {
+            let span = get(ct, "kind").map_or(value.span(), |(_, v)| v.span());
+            return src.err(span, why);
+        }
+        out.insert(binding.to_owned(), connection);
+    }
+    if out.len() > MAX_CONNECTIONS {
+        return src.err(
+            get(root, "connections").map_or(0..0, |(k, _)| k.span()),
+            format!("[connections]: at most {MAX_CONNECTIONS} bindings"),
+        );
+    }
+    Ok(out)
 }
 
 /// Reads and parses the project file at `path`.
@@ -984,6 +1117,7 @@ pub(crate) fn to_changes(project: &Project, parts: Parts) -> wasmkeep_server::ap
     };
     let mut changes = Changes::whole(front, classes);
     changes.limits = Some(project.limits.clone());
+    changes.connections = Some(project.connections.clone());
     changes
 }
 
@@ -1672,5 +1806,127 @@ env = ".env.dev"
             .unwrap_err()
             .to_string();
         assert!(err.contains("the build of class t failed"), "{err}");
+    }
+
+    /// ADR 0032, section 3: `[connections.<binding>]` takes `kind` and
+    /// `classes`, required, and `pool`, `max-rows` and `max-bytes`; a class
+    /// listed must be the file's, or `_front` beside a `[front]`; the deploy
+    /// replaces the version's connections with the file's.
+    #[test]
+    fn connections_are_bindings_with_a_kind_and_classes() {
+        let base = "[app]\ntenant = \"acme\"\nname = \"shop\"\n\
+                    [front]\ncomponent = \"f.wasm\"\n\
+                    [classes.orders]\ncomponent = \"o.wasm\"\n";
+        let p = parse_ok(base);
+        assert!(p.connections.is_empty());
+        let p = parse_ok(&format!(
+            "{base}[connections.main]\nkind = \"postgres\"\nclasses = [\"orders\", \"_front\"]\n\
+             [connections.slow]\nkind = \"postgres\"\nclasses = [\"orders\"]\npool = 2\n\
+             max-rows = 100\nmax-bytes = 1024\n"
+        ));
+        let main = &p.connections["main"];
+        assert_eq!(main.kind, "postgres");
+        assert_eq!(main.pool, wasmkeep_server::apps::DEFAULT_POOL);
+        assert_eq!(main.max_rows, wasmkeep_server::apps::MAX_ROWS);
+        assert_eq!(main.max_bytes, wasmkeep_server::apps::MAX_BYTES);
+        assert_eq!(
+            main.classes.iter().map(String::as_str).collect::<Vec<_>>(),
+            ["_front", "orders"]
+        );
+        let slow = &p.connections["slow"];
+        assert_eq!((slow.pool, slow.max_rows, slow.max_bytes), (2, 100, 1024));
+        let parts = Parts {
+            front: Some(Vec::new()),
+            classes: vec![("orders".into(), Vec::new())],
+            config: BTreeMap::new(),
+        };
+        assert_eq!(
+            to_changes(&p, parts).connections.as_ref(),
+            Some(&p.connections)
+        );
+        for (bad, says) in [
+            (
+                "[connections.main]\nclasses = [\"orders\"]\n",
+                "kind is required",
+            ),
+            (
+                "[connections.main]\nkind = \"postgres\"\n",
+                "classes is required",
+            ),
+            (
+                "[connections.main]\nkind = \"postgres\"\nclasses = []\n",
+                "classes is required",
+            ),
+            (
+                "[connections.main]\nkind = \"redis\"\nclasses = [\"orders\"]\n",
+                "not built yet",
+            ),
+            (
+                "[connections.main]\nkind = \"oracle\"\nclasses = [\"orders\"]\n",
+                "unknown kind",
+            ),
+            (
+                "[connections.main]\nkind = \"postgres\"\nclasses = [\"other\"]\n",
+                "not a class",
+            ),
+            (
+                "[connections.main]\nkind = \"postgres\"\nclasses = [\"orders\"]\npool = 0\n",
+                "pool",
+            ),
+            (
+                "[connections.main]\nkind = \"postgres\"\nclasses = [\"orders\"]\nmax-rows = 10001\n",
+                "max-rows",
+            ),
+            (
+                "[connections.main]\nkind = \"postgres\"\nclasses = [\"orders\"]\nmax-bytes = 8388609\n",
+                "max-bytes",
+            ),
+            (
+                "[connections.main]\nkind = \"postgres\"\nclasses = [\"orders\"]\nurl = \"x\"\n",
+                "unknown key",
+            ),
+            (
+                "[connections.main]\nkind = \"postgres\"\nclasses = [\"orders\"]\ntransaction-timeout-ms = 5\n",
+                "unknown key",
+            ),
+            (
+                "[connections.ma-in]\nkind = \"postgres\"\nclasses = [\"orders\"]\n",
+                "binding name",
+            ),
+            (
+                "[connections.Main]\nkind = \"postgres\"\nclasses = [\"orders\"]\n",
+                "binding name",
+            ),
+        ] {
+            let e = parse_err(&format!("{base}{bad}"));
+            assert!(e.contains(says), "{bad}: {e}");
+        }
+        // `_front` without a front.
+        let e = parse_err(
+            "[app]\ntenant = \"acme\"\nname = \"shop\"\n[classes.orders]\ncomponent = \"o.wasm\"\n\
+             [connections.main]\nkind = \"postgres\"\nclasses = [\"_front\"]\n",
+        );
+        assert!(e.contains("there is no [front]"), "{e}");
+        // At most eight.
+        let mut nine = base.to_owned();
+        for i in 0..9 {
+            nine.push_str(&format!(
+                "[connections.b{i}]\nkind = \"postgres\"\nclasses = [\"orders\"]\n"
+            ));
+        }
+        assert!(parse_err(&nine).contains("at most 8"));
+        // `[dev] connections`: a file of URLs, never configuration.
+        let p = parse_ok(&format!(
+            "{base}[dev]\nconnections = \".connections.local\"\n"
+        ));
+        assert_eq!(
+            p.dev.connections.as_deref(),
+            Some(Path::new("app/.connections.local"))
+        );
+        let e = parse_err(
+            "[app]\ntenant = \"acme\"\nname = \"shop\"\n[classes.orders]\ncomponent = \"o.wasm\"\n\
+             config = \"urls\"\n[dev]\nconnections = \"urls\"\n",
+        );
+        assert!(e.contains("[dev] connections file"), "{e}");
     }
 }

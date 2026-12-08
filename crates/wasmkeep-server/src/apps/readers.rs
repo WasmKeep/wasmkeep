@@ -400,6 +400,22 @@ impl AppRef {
     ) -> Result<(), DeployError> {
         let number = manifest.format_number();
         let app = self.name();
+        // A connection (manifest format 10, ADR 0032, section 15): the
+        // live nodes without `connect` named first, then a `wasmkeep`
+        // without the connector, then the floor, then the rest of the
+        // gate. Its words depend on the content: a version that also has a
+        // `peer-held` class passes the check below too, and only then
+        // needs `witness`.
+        if !manifest.connections.is_empty() {
+            upgrade::connections(
+                upgrade::ConnectionUse::Deploy,
+                self.connections_built(),
+                wasmkeep_cluster::VERSION,
+                readers.floor().clone(),
+                readers.live(),
+            )
+            .map_err(|e| DeployError::Refused(format!("{app}: {e}")))?;
+        }
         // A `peer-held` class (manifest format 9, ADR 0046): the live
         // nodes without `witness` named first (beside a node of the
         // version before, the floor is always below the format's), then
@@ -413,6 +429,8 @@ impl AppRef {
             })?;
             upgrade::peer_held(readers.floor().clone(), readers.live(), format)
                 .map_err(|e| DeployError::Refused(format!("{app}: {e}")))?;
+        }
+        if !manifest.connections.is_empty() || !manifest.peer_held.is_empty() {
             return self
                 .this_minor()
                 .and_then(|this| readers.writer(this))
@@ -686,11 +704,18 @@ impl AppRef {
     ) -> Result<(), DeployError> {
         let needs_any = given
             .iter()
-            .any(|(_, i)| i.flush || i.delete_self_durable || i.blobs);
+            .any(|(_, i)| i.flush || i.delete_self_durable || i.blobs || i.connect);
         if !needs_any && kept.is_empty() {
             return Ok(());
         }
         let readers = self.readers().await?;
+        // An import of `wasmkeep:connect` (ADR 0032, section 15), whether
+        // or not the version declares a connection: refused while a live
+        // node lacks `connect`, this `wasmkeep` lacks the connector, or the
+        // floor is below its version. Checked on the components given; a
+        // kept one is read below only when a node lacks another word, and
+        // was written past this check.
+        self.check_connect_imports(&readers, given.iter())?;
         if readers.without(&["flush", "ends", "blobs"]).is_empty() {
             return Ok(());
         }
@@ -724,6 +749,7 @@ impl AppRef {
                 .map(|(c, _)| c.as_str())
                 .collect()
         };
+        self.check_connect_imports(&readers, imports.iter())?;
         let (flush, ends) = (classes(|i| i.flush), classes(|i| i.delete_self_durable));
         let blobs = classes(|i| i.blobs);
         let app = format!("{}/{}", self.tenant, self.app);
@@ -770,6 +796,48 @@ impl AppRef {
             }
         }
         Ok(())
+    }
+}
+
+impl AppRef {
+    /// [`Self::check_connect_imports`] on the live nodes as read now, only
+    /// when one of `imports` imports `wasmkeep:connect`: what a deploy runs
+    /// before the link check, so a component a build without the connector
+    /// cannot link is refused with what blocks it, not a link error.
+    pub(super) async fn check_connect_imports_early(
+        &self,
+        imports: &[(String, StorageImports)],
+    ) -> Result<(), DeployError> {
+        if !imports.iter().any(|(_, i)| i.connect) {
+            return Ok(());
+        }
+        let readers = self.readers().await?;
+        self.check_connect_imports(&readers, imports.iter())
+    }
+
+    /// Refuses `imports` when one of them imports `wasmkeep:connect` and
+    /// [`upgrade::connections`] says no (ADR 0032, section 15).
+    fn check_connect_imports<'a>(
+        &self,
+        readers: &Readers,
+        mut imports: impl Iterator<Item = &'a (String, StorageImports)>,
+    ) -> Result<(), DeployError> {
+        let Some((class, _)) = imports.find(|(_, i)| i.connect) else {
+            return Ok(());
+        };
+        let who = if class == FRONT {
+            "the front".to_owned()
+        } else {
+            format!("class {class}")
+        };
+        upgrade::connections(
+            upgrade::ConnectionUse::Import,
+            self.connections_built(),
+            wasmkeep_cluster::VERSION,
+            readers.floor().clone(),
+            readers.live(),
+        )
+        .map_err(|e| DeployError::Refused(format!("{}: {who}: {e}", self.name())))
     }
 }
 

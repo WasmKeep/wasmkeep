@@ -51,7 +51,8 @@ pub use delete::{DeleteApp, LATE_WRITES, delete_app};
 pub use diff::Diff;
 pub use follow::slow_follower_compiles;
 pub use manifest::{
-    Changes, Current, FrontChange, Manifest, Part, Version, VersionFront, format_config,
+    CONNECTION_KINDS, Changes, Connection, Current, DEFAULT_POOL, FrontChange, MAX_BYTES,
+    MAX_CONNECTIONS, MAX_POOL, MAX_ROWS, Manifest, Part, Version, VersionFront, format_config,
 };
 pub use readers::{Readers, RestoreCheck, live_nodes};
 
@@ -305,6 +306,10 @@ pub struct AppRef {
     /// The minor version this writer acts as, when it is not this build's
     /// ([`AppRef::as_version`]).
     writer: Option<wasmkeep_cluster::app_format::floor::Minor>,
+    /// Whether this writer carries the connector (ADR 0032, section 15):
+    /// this build's [`wasmkeep_cluster::upgrade::CONNECTIONS_BUILT`], which
+    /// only this crate's tests change.
+    connections_built: bool,
 }
 
 /// The app's tombstone, under `apps/<t>/<a>/` (ADR 0028, section 5).
@@ -362,7 +367,24 @@ impl AppRef {
             tenant: tenant.to_owned(),
             app: app.to_owned(),
             writer: None,
+            connections_built: wasmkeep_cluster::upgrade::CONNECTIONS_BUILT,
         }
+    }
+
+    /// The same app, written to by a `wasmkeep` that carries the connector
+    /// or not, whatever this build is: for this crate's tests only, so no
+    /// command can write a connection a build without the connector
+    /// cannot serve.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn with_connections_built(mut self, built: bool) -> Self {
+        self.connections_built = built;
+        self
+    }
+
+    /// Whether this writer carries the connector ([`Self::connections_built`]).
+    pub(crate) fn connections_built(&self) -> bool {
+        self.connections_built
     }
 
     /// The same app, written to as a `wasmkeep` of minor version `minor`
@@ -961,6 +983,9 @@ pub struct StorageImports {
     /// `wasmkeep:actor/blobs`, any function of it: a node announcing
     /// `blobs` (ADR 0030, section 11).
     pub blobs: bool,
+    /// Any interface of `wasmkeep:connect`: a node announcing `connect`,
+    /// on an app finalized at its version (ADR 0032, section 15).
+    pub connect: bool,
 }
 
 impl StorageImports {
@@ -978,6 +1003,10 @@ impl StorageImports {
             };
             if name.starts_with("wasmkeep:actor/blobs@") {
                 found.blobs = true;
+                continue;
+            }
+            if name.starts_with("wasmkeep:connect/") {
+                found.connect = true;
                 continue;
             }
             if !name.starts_with("wasmkeep:actor/storage@") {
