@@ -38,6 +38,13 @@ The text under a version's heading is its GitHub release text
   and sends were refused with `backpressure` (`scope="client"`) past it;
   start such nodes with `--max-queued-bytes-per-client 0`. The default is
   unchanged. See [socket limits](docs/reference/socket-limits.md#queued-bytes).
+- **Shard changes (preview): a retried `done` or `drop` waits for the
+  target's flush.** A target that had already ended a change answered a
+  retry at once, even while the commit that ended it was still uploading;
+  if that node was then lost, the restored target held the change again
+  and refused every later split or merge of the shard as busy. It now
+  answers `503 not durable: still uploading` until that end is in the
+  bucket, as the first call does, in the Rust and TypeScript SDKs.
 
 ## 0.12.0 (2026-12-07)
 
