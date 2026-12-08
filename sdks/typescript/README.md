@@ -374,6 +374,57 @@ either talks to the other
 A TypeScript database spends more of the event's CPU budget encoding
 answers than a Rust one; prefer the Rust class for large answers.
 
+## PostgreSQL
+
+`@wasmkeep/sdk/pg` reaches an external PostgreSQL through a binding the
+app declares in `[connections]` (the guide is `docs/connect-postgres.md`
+in the repository, the design ADR 0032; new in `0.13.0`). The node holds
+the URL and its password; the code names the binding. Actors and fronts
+alike:
+
+```ts
+import * as pg from "@wasmkeep/sdk/pg";
+
+const rows = pg.query("main", "SELECT id, total FROM orders WHERE customer = $1", [customer]);
+pg.objects(rows);                                     // [{ id: 1n, total: "12.50" }, ...]
+pg.exec("main", "DELETE FROM carts WHERE customer = $1", [customer]);       // rows changed
+pg.batch("main", [                                    // one transaction: all kept, or none
+  pg.execStmt("INSERT INTO orders (key, customer) VALUES ($1, $2) ON CONFLICT (key) DO NOTHING", [key, customer]),
+  pg.queryStmt("SELECT customer FROM orders WHERE key = $1", [key]),
+], { timeoutMs: 500 });
+```
+
+- **Its own module**, never re-exported by `@wasmkeep/sdk` or
+  `@wasmkeep/sdk/front`: `wasmkeep-ts build` builds a component that does
+  not import it for a world without `wasmkeep:connect`, so it links on a
+  node of any release.
+- **Parameters**: `null` and `undefined` are NULL, a boolean `bool`, a
+  whole number up to 2^53 - 1 `int8`, any other number `float8`, a
+  `bigint` `int8`, a string `text` (cast where the statement says,
+  `$1::inet`), bytes `bytea`, a `Date` `timestamptz`; `pg.numeric`,
+  `pg.uuid`, `pg.json`, `pg.date`, `pg.time`, `pg.timestamp`,
+  `pg.timestamptz`, `pg.int16`, `pg.int32`, `pg.float32` and `pg.float64`
+  name the others.
+- **Rows**: `{ columns: [{ name, typeOid }], rows }`; `int8` and
+  `timestamptz` (microseconds since the epoch) come back as `bigint`,
+  `int2`, `int4` and floats as numbers, `numeric` as exact text, `bytea`
+  as a `Uint8Array`, the rest as text. `pg.get(rows, i, "name")` and
+  `pg.objects(rows)` take the first column of a repeated name.
+- **Errors** throw `pg.PgError`, with `kind` (`sql`, `not-allowed`,
+  `unavailable`, `timeout`, `unknown-outcome`, `too-large`), `sqlstate`
+  and `statement` for `sql`, and two answers: `safeToRetry` (nothing of
+  the call reached the server: `unavailable`) and `unknownOutcome` (what
+  it changes may have been kept: `timeout`, `unknown-outcome`, and
+  `too-large` after `query` or `exec`; after `batch`, nothing was kept).
+
+**The host never sends a statement twice**, and an event can run again
+(a client's retry, an alarm, a failover), so a write must be safe to run
+twice: key it with a unique column and `ON CONFLICT DO NOTHING`, with a
+key from the caller's request (never a counter in the actor's database),
+and make every statement of a batch keyed. `examples/ts-pg` shows one. The
+Rust SDK's `pg` module has the same functions, and both pass the same
+vectors (`crates/wasmkeep-sdk/src/pg/*-vectors.txt`).
+
 ## How it works
 
 `wasmkeep-ts build` bundles your code with esbuild and turns it into a

@@ -1,0 +1,25 @@
+# ADR 0032, section 10: each error the host answers, what the SDKs call it,
+# whether what the call changes may have been kept ("unknown outcome"),
+# whether nothing of it reached the server ("safe to retry"), and the
+# error's text. Both SDKs read this file (crates/wasmkeep-sdk/src/pg/tests.rs
+# and sdks/typescript/test/pg.test.ts).
+# call|tag|text|sqlstate|statement|detail|kind|unknown|retry|display
+# "-" is none. A SQL error's text is its message.
+query|sql|duplicate key value violates unique constraint "orders_pkey"|23505|-|Key (key)=(a) already exists.|sql|no|no|sql 23505: duplicate key value violates unique constraint "orders_pkey"
+exec|sql|relation "nope" does not exist|42P01|-|-|sql|no|no|sql 42P01: relation "nope" does not exist
+batch|sql|duplicate key value violates unique constraint "orders_pkey"|23505|2|Key (key)=(a) already exists.|sql|no|no|sql 23505 at statement 2: duplicate key value violates unique constraint "orders_pkey"
+batch|sql|could not serialize access due to concurrent update|40001|0|-|sql|no|no|sql 40001 at statement 0: could not serialize access due to concurrent update
+query|not-allowed|connection main has no URL|-|-|-|not-allowed|no|no|not allowed: connection main has no URL
+exec|not-allowed|statement controls the transaction|-|-|-|not-allowed|no|no|not allowed: statement controls the transaction
+query|unavailable|pool busy|-|-|-|unavailable|no|yes|unavailable: pool busy
+exec|unavailable|node busy|-|-|-|unavailable|no|yes|unavailable: node busy
+batch|unavailable|not held|-|-|-|unavailable|no|yes|unavailable: not held
+query|timeout|-|-|-|-|timeout|yes|no|timeout: the call may have run
+exec|timeout|-|-|-|-|timeout|yes|no|timeout: the call may have run
+batch|timeout|-|-|-|-|timeout|yes|no|timeout: the call may have run
+query|unknown-outcome|connection lost|-|-|-|unknown-outcome|yes|no|unknown outcome: connection lost
+exec|unknown-outcome|connection lost|-|-|-|unknown-outcome|yes|no|unknown outcome: connection lost
+batch|unknown-outcome|connection lost after commit|-|-|-|unknown-outcome|yes|no|unknown outcome: connection lost after commit
+query|too-large|-|-|-|-|too-large|yes|no|too large: the statement may have run
+exec|too-large|-|-|-|-|too-large|yes|no|too large: the statement may have run
+batch|too-large|-|-|-|-|too-large|no|no|too large: nothing of the batch was kept

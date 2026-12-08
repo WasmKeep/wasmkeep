@@ -1,0 +1,26 @@
+# The project file (docs/project-file.md): `wasmkeep dev` runs this app
+# locally against a PostgreSQL on this machine, `wasmkeep deploy` deploys it.
+
+[app]
+tenant = "acme"
+name = "orders"
+
+[classes.orders]
+component = "orders.wasm"
+build = "npm run build"
+# Clients call it directly (there is no front): each customer is an actor.
+access = "open"
+watch = ["src"]
+
+# The binding the actor names (docs/connect-postgres.md). The file holds
+# no host and no password: the URL is a secret (`wasmkeep secrets set
+# --connection main` in a deploy, the [dev] connections file locally).
+[connections.main]
+kind = "postgres"
+classes = ["orders"]
+pool = 5
+
+[dev]
+port = 8080
+# `main=postgres://...` lines; keep the file out of version control.
+connections = ".connections.local"

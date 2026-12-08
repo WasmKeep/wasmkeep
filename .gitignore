@@ -26,3 +26,4 @@ CLAUDE.local.md
 
 # wasmkeep dev local values (ADR 0026)
 .env.local
+.connections.local
