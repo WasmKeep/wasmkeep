@@ -2,6 +2,12 @@
 
 - Status: accepted
 - Date: 2026-11-02
+- Note (2026-12-08): the CLA check is now an in-repo workflow
+  (`.github/workflows/cla.yml`) with the same comment-to-sign flow and the
+  same signature store, because from 2026-12-02 GitHub blocks
+  `pull_request_target`, which the CLA Assistant Lite action needs, on public
+  repositories by default. It checks every commit author, not only the pull
+  request's author.
 
 ## Context
 
