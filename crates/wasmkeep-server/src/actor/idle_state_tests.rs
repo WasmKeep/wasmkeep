@@ -384,6 +384,61 @@ async fn a_strict_stop_waits_for_an_idle_snapshot_uploading_by_its_deadline() {
     }
 }
 
+/// M1: a strict stop that cancels an idle snapshot before its request
+/// starts sends none. The upload is held after its encoding, before it
+/// looks for a cancel; the stop's first poll cancels the flight and waits
+/// for it, and only then is the upload let go. It sees the cancel, so no
+/// snapshot reaches the bucket, and the stop is ready once the flight has
+/// ended, with nothing left recorded.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_strict_stop_that_cancels_an_idle_snapshot_before_its_request_sends_none() {
+    let f = fixture().await;
+    let address = ActorAddress::new("t", "c", "cancelled").unwrap();
+    let c = f.ctl.clone();
+    let (outcome, uploading, held) = f
+        .mailboxes
+        .submit(&address, move |s: &mut ActorState| {
+            Box::pin(async move {
+                let f = &c;
+                restored_strict(s, true).await;
+                let open = f.cluster.periodic_flights.hold_before_request_for_tests();
+                write(s).await;
+                let cut = tokio::time::timeout(
+                    Duration::from_millis(200),
+                    s.before_drop(DropCause::Idle),
+                )
+                .await;
+                assert!(cut.is_err(), "the step ended with its upload held");
+                assert!(f.cluster.periodic_flights.uploading(&s.address));
+                let mut stop = s.before_drop(DropCause::Stop {
+                    deadline: Some(tokio::time::Instant::now() + Duration::from_secs(10)),
+                    flush: true,
+                });
+                let first =
+                    std::future::poll_fn(|cx| std::task::Poll::Ready(stop.as_mut().poll(cx))).await;
+                assert!(first.is_pending(), "the stop did not wait for the upload");
+                open.send_replace(true);
+                let outcome = stop.await;
+                (
+                    outcome,
+                    f.cluster.periodic_flights.uploading(&s.address),
+                    s.held.is_some(),
+                )
+            })
+        })
+        .await
+        .unwrap();
+    assert_eq!(outcome, StepOutcome::Ready);
+    assert!(!uploading, "the flight is still recorded");
+    assert!(held, "released by the drop, after the step");
+    assert_eq!(
+        f.ctl.snapshots("cancelled").await,
+        vec![1],
+        "the cancelled snapshot was sent"
+    );
+    f.mailboxes.hibernate(&address);
+}
+
 /// S2: a hold under which no guest event ran (a delete's fence, a blob
 /// sweep) takes no idle snapshot, though it wrote the head; one that ran
 /// an event does.

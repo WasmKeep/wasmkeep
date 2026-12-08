@@ -198,6 +198,10 @@ pub(crate) struct PeriodicFlights(std::sync::Mutex<PeriodicFlightsInner>);
 struct PeriodicFlightsInner {
     next: u64,
     flights: std::collections::HashMap<ActorAddress, PeriodicFlight>,
+    /// Where uploads wait before their request, while a test holds them
+    /// ([`PeriodicFlights::hold_before_request_for_tests`]).
+    #[cfg(test)]
+    before_request: Option<watch::Receiver<bool>>,
 }
 
 #[derive(Debug)]
@@ -266,6 +270,25 @@ impl PeriodicFlights {
     pub(crate) fn cancel(&self, address: &ActorAddress) {
         if let Some(f) = self.inner().flights.get(address) {
             f.cancelled.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// Holds every upload of this node, once encoded, before it looks for
+    /// a cancel and sends its request, until the returned sender sends
+    /// `true` (tests of a cancel seen before the request).
+    #[cfg(test)]
+    pub(crate) fn hold_before_request_for_tests(&self) -> watch::Sender<bool> {
+        let (open, held) = watch::channel(false);
+        self.inner().before_request = Some(held);
+        open
+    }
+
+    /// Waits while a test holds uploads before their request.
+    #[cfg(test)]
+    async fn before_request(&self) {
+        let held = self.inner().before_request.clone();
+        if let Some(mut open) = held {
+            let _ = open.wait_for(|open| *open).await;
         }
     }
 }
@@ -357,6 +380,8 @@ impl PeriodicSnapshot {
             all.to_ltx(1, position.txid.max(1), crate::alarm::now_ms_i64())
         })
         .await;
+        #[cfg(test)]
+        record.flights.before_request().await;
         let result = match encoded {
             // Its hold ended without its barrier before the request: none.
             Ok(Ok(_)) if cancelled.load(std::sync::atomic::Ordering::SeqCst) => {

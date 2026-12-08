@@ -334,6 +334,16 @@ impl ActorState {
                         self.give_up_at_stop();
                         return StepOutcome::GaveUp;
                     }
+                    // `Ready` means the local flight settled, not that the
+                    // bucket is quiet: an upload whose one attempt
+                    // (`put_once`) timed out ended as `Failed`, but its
+                    // request may still land later. That is harmless for an
+                    // idle snapshot: it is compaction only, a copy at the
+                    // head of segments already acknowledged, so a restore
+                    // finds the same database with or without it; and
+                    // collection follows only an upload that ended
+                    // `Created` or `Existed`, never one that failed, so
+                    // nothing is erased on its account.
                     return StepOutcome::Ready;
                 }
                 if let Some(finish) = self.idle_snapshot(false).await {
