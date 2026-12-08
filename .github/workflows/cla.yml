@@ -188,12 +188,18 @@ jobs:
               exit 0
             fi
             status=$(grep -o 'HTTP [0-9][0-9][0-9]' put.err | tail -n 1 | cut -d' ' -f2 || true)
+            conflict=false
             case "$status" in
-              409|422)
-                # The file changed since it was read (sha mismatch).
-                echo "The signature file changed since it was read (HTTP $status); trying again."
-                sleep $((attempt * 2 + RANDOM % 3))
-                ;;
+              409) conflict=true ;;
+              422) grep -qi 'sha' put.err && conflict=true ;;
+            esac
+            if [ "$conflict" = true ]; then
+              # The file changed since it was read (sha mismatch).
+              echo "The signature file changed since it was read (HTTP $status); trying again."
+              sleep $((attempt * 2 + RANDOM % 3))
+              continue
+            fi
+            case "$status" in
               403|404)
                 echo "::error::Could not record the signature of $NAME: HTTP $status. The token cannot write $SIGNATURES_PATH on $SIGNATURES_BRANCH (missing permission, branch protection, or no such branch)."
                 cat put.err >&2
@@ -206,7 +212,8 @@ jobs:
                 ;;
             esac
           done
-          echo "::error::Could not record the signature of $NAME: the signature file kept changing; comment the phrase again."
+          echo "::error::Could not record the signature of $NAME: the update still conflicted (HTTP $status) after 6 attempts; comment the phrase again."
+          cat put.err >&2
           exit 1
 
       - name: Re-run the pull request's check
