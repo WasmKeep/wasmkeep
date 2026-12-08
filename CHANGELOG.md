@@ -69,6 +69,13 @@ The text under a version's heading is its GitHub release text
   clean stop can take about 31 s: give a cluster node a stop timeout of
   35 s (`TimeoutStopSec=35`, `--stop-timeout 35`,
   `terminationGracePeriodSeconds: 35`); the compose file now sets it.
+- **A wake-up that would be placed on another node gives up a body that
+  does not come.** Such a request (and one kept beside the actor's
+  companion) is read into memory, up to 64 KiB, before anything runs, and
+  that read had no deadline: a client that declared a body and never sent
+  it held its connection, and a connection slot, until it closed the
+  connection itself. The body must now arrive within 30 s; otherwise the
+  request is answered `400` and its connection closed.
 
 ## 0.12.0 (2026-12-07)
 
