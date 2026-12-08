@@ -23,12 +23,15 @@
 import { call } from "./call";
 import { MapClient } from "./kv-map-client";
 export { MapClient, type MapEntry, type MapExpect, type MapPutOptions } from "./kv-map-client";
+export { READ_CACHE_BYTES, READ_CACHE_ENTRIES } from "./wire";
 export { defineMapped, mapped, KvStore, MAX_MAPPED_VALUE, type MappedOptions, type KeyOp } from "./kv-mapped";
 import {
   type Entry,
   type Expect,
   MAX_KEY_LEN,
   ReadCache,
+  READ_CACHE_BYTES,
+  READ_CACHE_ENTRIES,
   Reader,
   decodeEntry,
   decodeKeys,
@@ -115,7 +118,7 @@ function checkKey(key: Uint8Array): void {
 }
 
 // One per instance: lost with it (hibernation, a failed event, a deploy).
-const CACHE = new ReadCache(4096);
+const CACHE = new ReadCache(READ_CACHE_ENTRIES, READ_CACHE_BYTES);
 
 /** Reaches the shards of one class. Cheap to create; keep one per class. */
 export class Client {
@@ -135,7 +138,11 @@ export class Client {
   /** Serve `get` from an in-memory cache in this actor's instance when the
    * entry was read less than `maxAgeMs` ago. This actor's own writes
    * through the client update the cache, so it reads its own writes; other
-   * actors' writes show up within `maxAgeMs`. Returns this client. */
+   * actors' writes show up within `maxAgeMs`. The cache is shared by the
+   * instance's clients of a class: a write through any of them, cached or
+   * not, drops the key's cached entry first. It holds at most
+   * `READ_CACHE_ENTRIES` entries and `READ_CACHE_BYTES` bytes; a larger
+   * value is not cached. Returns this client. */
   withReadCache(maxAgeMs: number): this {
     this.cacheMs = Number(toU64(maxAgeMs));
     return this;
@@ -145,22 +152,28 @@ export class Client {
     return `${this.class}/${shardName(shardFor(key, this.shards))}`;
   }
 
+  /** The class, a NUL, then the key's bytes, one per character. */
   private cacheKey(key: Uint8Array): string {
-    return `${this.class}\0${hex(key)}`;
+    return `${this.class}\0${String.fromCharCode(...key)}`;
   }
 
   private remember(key: Uint8Array, entry: Entry | undefined): void {
     if (this.cacheMs > 0) CACHE.insert(this.cacheKey(key), Date.now(), entry);
   }
 
-  private forget(key: Uint8Array): void {
-    if (this.cacheMs > 0) CACHE.remove(this.cacheKey(key));
+  /** Drops the key's cached entry, whether or not this client caches: the
+   * cache is shared by the instance's clients of the class. Every write
+   * calls it before it is sent, so no outcome (a failed call, a refusal, a
+   * malformed reply) leaves an older value cached. */
+  private invalidate(key: Uint8Array): void {
+    CACHE.remove(this.cacheKey(key));
   }
 
   /** The entry at `key` (`undefined` if absent or expired), from the read
    * cache if one is set and fresh. */
   get(key: string | Uint8Array): Entry | undefined {
     const k = toBytes(key);
+    checkKey(k);
     if (this.cacheMs > 0) {
       const hit = CACHE.get(this.cacheKey(k), Date.now(), this.cacheMs);
       if (hit !== undefined) return hit.entry;
@@ -206,12 +219,10 @@ export class Client {
       [DURABLE, options.durable === false ? "0" : "1"],
     ];
     if (options.ttlMs !== undefined) headers.push([TTL, toU64(options.ttlMs).toString()]);
+    this.invalidate(k);
     const sent = Date.now();
     const r = call(this.address(k), "PUT", `${PREFIX}/k/${hex(k)}`, headers, v);
-    if ("error" in r) {
-      this.forget(k);
-      throw new KvError("call", r.error);
-    }
+    if ("error" in r) throw new KvError("call", r.error);
     if (r.reply.status === 200) {
       const raw = new Reader(r.reply.body).u64();
       if (raw === undefined || raw > BigInt(Number.MAX_SAFE_INTEGER)) throw badReply();
@@ -221,7 +232,6 @@ export class Client {
       this.remember(k, entry);
       return version;
     }
-    this.forget(k);
     if (r.reply.status === 409) throw new KvError("conflict");
     throw refused(r.reply.status, r.reply.body);
   }
@@ -241,18 +251,15 @@ export class Client {
     const k = toBytes(key);
     checkKey(k);
     const headers: [string, string][] = [[EXPECT, encodeExpect(expect)]];
+    this.invalidate(k);
     const r = call(this.address(k), "DELETE", `${PREFIX}/k/${hex(k)}`, headers, new Uint8Array());
-    if ("error" in r) {
-      this.forget(k);
-      throw new KvError("call", r.error);
-    }
+    if ("error" in r) throw new KvError("call", r.error);
     if (r.reply.status === 200) {
       const removed = new Reader(r.reply.body).u64();
       if (removed === undefined) throw badReply();
       this.remember(k, undefined);
       return removed === 1n;
     }
-    this.forget(k);
     if (r.reply.status === 409) throw new KvError("conflict");
     throw refused(r.reply.status, r.reply.body);
   }

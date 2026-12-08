@@ -217,7 +217,7 @@ static void test_merge(void) {
 }
 
 static void test_cache(void) {
-  wk_kv_cache *c = wk_kv_cache_new(2);
+  wk_kv_cache *c = wk_kv_cache_new(2, 1 << 20);
   wk_kv_entry e1 = {B(""), 1, 0}, got;
   wk_kv_cache_insert(c, "k", 1, 100, &e1);
   CHECK(wk_kv_cache_get(c, "k", 1, 150, 100, &got) == 1 && got.version == 1);
@@ -247,6 +247,43 @@ static void test_cache(void) {
   wk_kv_cache_insert(c, "k", 1, 500, &e1);
   CHECK(wk_kv_cache_get(c, "k", 1, 400, 100, &got) == 1);
   wk_kv_entry_free(&got);
+  wk_kv_cache_free(c);
+}
+
+static void test_cache_bytes(void) {
+  static const char zeros[100];
+  wk_kv_entry got;
+  wk_kv_entry e39 = {wk_bytes_of(zeros, 39), 1, 0}, e39x = {wk_bytes_of(zeros, 39), 1, 50};
+  wk_kv_entry e19 = {wk_bytes_of(zeros, 19), 1, 0}, e49 = {wk_bytes_of(zeros, 49), 1, 0},
+              e100 = {wk_bytes_of(zeros, 100), 1, 0};
+  /* 100 bytes: each entry counts its key (1 byte) and its value. */
+  wk_kv_cache *c = wk_kv_cache_new(100, 100);
+  wk_kv_cache_insert(c, "a", 1, 0, &e39);
+  wk_kv_cache_insert(c, "b", 1, 0, &e39x);
+  CHECK(wk_kv_cache_bytes(c) == 80);
+  /* Replacing an entry counts only the new one. */
+  wk_kv_cache_insert(c, "a", 1, 0, &e19);
+  CHECK(wk_kv_cache_bytes(c) == 60);
+  /* Over the budget: the expired entry goes first. */
+  wk_kv_cache_insert(c, "c", 1, 60, &e49);
+  CHECK(wk_kv_cache_bytes(c) == 70);
+  CHECK(wk_kv_cache_get(c, "a", 1, 60, 100, &got) == 1); /* a live entry stays */
+  wk_kv_entry_free(&got);
+  CHECK(wk_kv_cache_get(c, "b", 1, 60, 100, &got) == -1);
+  /* Still over once the expired ones are gone: everything goes. */
+  wk_kv_cache_insert(c, "d", 1, 60, &e39);
+  CHECK(wk_kv_cache_bytes(c) == 40 && wk_kv_cache_size(c) == 1);
+  /* A value larger than the budget is not cached, and the key's older
+   * entry is dropped rather than served. */
+  wk_kv_cache_insert(c, "d", 1, 60, &e100);
+  CHECK(wk_kv_cache_get(c, "d", 1, 61, 100, &got) == -1);
+  CHECK(wk_kv_cache_bytes(c) == 0 && wk_kv_cache_size(c) == 0);
+  /* Removing gives the bytes back; an absence counts its key. */
+  wk_kv_cache_insert(c, "gone", 4, 60, NULL);
+  CHECK(wk_kv_cache_bytes(c) == 4);
+  wk_kv_cache_remove(c, "gone", 4);
+  CHECK(wk_kv_cache_bytes(c) == 0);
+  CHECK(WK_KV_READ_CACHE_ENTRIES == 4096 && WK_KV_READ_CACHE_BYTES == 4 * 1024 * 1024);
   wk_kv_cache_free(c);
 }
 
@@ -603,6 +640,55 @@ static void test_read_cache(void) {
   /* A client without a cache never uses it. */
   wk_kv plain = wk_kv_client("cached", 2);
   CHECK(wk_kv_get(&plain, B("flag"), &got, &err) == 0 && fake.calls == 3);
+}
+
+/* Every write drops the shared cached entry first: through a client
+ * without a cache too, and whatever the outcome. */
+static void test_writes_invalidate(void) {
+  wk_kv cached = wk_kv_with_read_cache(wk_kv_client("invalidate", 1), 60000);
+  wk_kv plain = wk_kv_client("invalidate", 1);
+  wk_kv_error err;
+  wk_kv_entry got;
+  wk_kv_entry one = {B("one"), 1, 0};
+  fake_reset(200);
+  wk_kv_encode_entry(&fake.reply, &one);
+  CHECK(wk_kv_get(&cached, B("k"), &got, &err) == 1 && fake.calls == 1);
+  wk_kv_entry_free(&got);
+  CHECK(wk_kv_get(&cached, B("k"), &got, &err) == 1 && fake.calls == 1); /* served from the cache */
+  wk_kv_entry_free(&got);
+#define ASKS_AGAIN()                                                     \
+  do {                                                                   \
+    fake_reset(200);                                                     \
+    wk_kv_encode_entry(&fake.reply, &one);                               \
+    CHECK(wk_kv_get(&cached, B("k"), &got, &err) == 1 && fake.calls == 1); \
+    wk_kv_entry_free(&got);                                              \
+  } while (0)
+  /* A client without a cache writes. */
+  fake_reset(200);
+  wk_write_u64(&fake.reply, 2);
+  CHECK(wk_kv_put(&plain, B("k"), B("x"), NULL, &err));
+  ASKS_AGAIN();
+  fake_reset(200);
+  wk_write_u64(&fake.reply, 1);
+  CHECK(wk_kv_delete(&plain, B("k"), NULL, &err));
+  ASKS_AGAIN();
+  /* A malformed acknowledgement, a refusal and a failed call. */
+  fake_reset(200);
+  CHECK(!wk_kv_put(&cached, B("k"), B("x"), NULL, &err) && err.kind == WK_KV_REFUSED);
+  ASKS_AGAIN();
+  fake_reset(200);
+  CHECK(!wk_kv_delete(&plain, B("k"), NULL, &err) && err.kind == WK_KV_REFUSED);
+  ASKS_AGAIN();
+  fake_reset(500);
+  CHECK(!wk_kv_put(&plain, B("k"), B("x"), NULL, &err));
+  ASKS_AGAIN();
+  fake_reset(200);
+  fake.fail = true;
+  fake.fail_kind = "timeout";
+  fake.fail_message = "timed out";
+  CHECK(!wk_kv_put(&plain, B("k"), B("x"), NULL, &err) && err.kind == WK_KV_CALL);
+  ASKS_AGAIN();
+#undef ASKS_AGAIN
 }
 
 static void test_queue_client(void) {
@@ -1003,12 +1089,14 @@ int main(void) {
   test_entries_and_keys();
   test_merge();
   test_cache();
+  test_cache_bytes();
   test_queue_frames();
   test_settlement_bytes();
   test_malformed();
   test_utf8();
   test_kv_client();
   test_read_cache();
+  test_writes_invalidate();
   test_queue_client();
   test_delivery();
   test_workflow_status();

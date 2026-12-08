@@ -1,9 +1,11 @@
 //! Test app for ADR 0049: the key-value store on a map, its shards' check,
 //! the routed client, and changes (a split under writes, a merge interrupted
 //! by a restart, `setup` through splits) on a real node. The `/test/ranges`
-//! control sets a shard's rows directly, for the refusal checks only.
+//! control sets a shard's rows directly, for the refusal checks only. The
+//! `fixed` class serves the fixed-count shard, for the TTL checks of both
+//! shard handlers.
 use wasmkeep_sdk::directory::{self, Entry, Map};
-use wasmkeep_sdk::kv::{self, Client, Error, Route};
+use wasmkeep_sdk::kv::{self, Client, Error, PutOptions, Route};
 use wasmkeep_sdk::shard::{self, Admin};
 use wasmkeep_sdk::{Actor, actors, http, params, storage};
 
@@ -22,12 +24,16 @@ impl Actor for Guest {
         match actors::self_address().class.as_str() {
             "directory" => directory::handler::init().map_err(err),
             "kv" => kv::mapped::init().map_err(err),
+            "fixed" => kv::shard::init().map_err(err),
             _ => Ok(()),
         }
     }
     fn on_alarm() -> Result<(), String> {
         if actors::self_address().class == "kv" {
             kv::mapped::on_alarm_with(&mut matrix::Hook::new(), &matrix::config()).map_err(err)?;
+        }
+        if actors::self_address().class == "fixed" {
+            kv::shard::on_alarm().map_err(err)?;
         }
         Ok(())
     }
@@ -428,6 +434,67 @@ fn after_restart() -> Result<(), String> {
     Ok(())
 }
 
+/// One shard handler's TTL header, by request: a malformed one is answered
+/// `400` and leaves the row as it was; the largest one is stored as the
+/// largest SQLite integer, still an expiry. `shard` and `path` reach the
+/// shard that holds the keys directly.
+fn ttl_on(
+    shard: &str,
+    path: &str,
+    get: impl Fn(&str) -> Result<Option<kv::Entry>, Error>,
+    put: impl Fn(&str, &[u8], PutOptions) -> Result<u64, Error>,
+) -> Result<(), String> {
+    let ttl = |ms| PutOptions {
+        ttl_ms: Some(ms),
+        ..PutOptions::default()
+    };
+    put("ttl:a", b"old", ttl(60_000)).map_err(err)?;
+    let before = get("ttl:a").map_err(err)?;
+    expect(before.as_ref().map(|e| e.expires_at.is_some()), Some(true))?;
+    let hex: String = "ttl:a".bytes().map(|b| format!("{b:02x}")).collect();
+    for bad in ["abc", "-1", "1.5", "18446744073709551616"] {
+        let r = actors::call(
+            shard,
+            &actors::Request {
+                method: "PUT".into(),
+                path: format!("{path}{hex}"),
+                headers: vec![("x-wasmkeep-kv-ttl-ms".into(), bad.into())],
+                body: b"new".to_vec(),
+            },
+        )
+        .map_err(err)?;
+        expect(
+            (bad, r.status, r.body),
+            (bad, 400, b"bad ttl header\n".to_vec()),
+        )?;
+        expect(get("ttl:a").map_err(err)?, before.clone())?;
+    }
+    put("ttl:max", b"far", ttl(u64::MAX)).map_err(err)?;
+    expect(
+        get("ttl:max").map_err(err)?.map(|e| e.expires_at),
+        Some(Some(i64::MAX as u64)),
+    )?;
+    Ok(())
+}
+
+fn ttl() -> Result<(), String> {
+    let fixed = Client::new("fixed", 1);
+    ttl_on(
+        "fixed/shard-0",
+        "/wasmkeep-kv/v1/k/",
+        |k| fixed.get(k),
+        |k, v, o| fixed.put_with(k, v, o),
+    )?;
+    expect(Admin::new("kv", "ttl").setup(1), Ok::<u64, shard::Error>(1))?;
+    let mapped = Client::on_map("kv", "ttl");
+    ttl_on(
+        "kv/ttl.0",
+        "/wasmkeep-shard/v1/kv/k/",
+        |k| mapped.get(k),
+        |k, v, o| mapped.put_with(k, v, o),
+    )
+}
+
 /// A fixture on a shard: replaces its ranges and its map version.
 fn set_ranges(spec: &str) -> Result<(), String> {
     let (version, ranges) = spec.split_once('/').ok_or("bad spec")?;
@@ -484,6 +551,7 @@ impl http::Guest for Guest {
             return api::handle(r, o);
         }
         let result = match (a.class.as_str(), path.strip_prefix("/test/")) {
+            ("fixed", _) => return kv::shard::handle(r, o),
             ("kv", Some(rest)) => match rest.strip_prefix("ranges/") {
                 Some(spec) => set_ranges(spec),
                 None if rest == "block" => storage::exec_durable(
@@ -515,6 +583,7 @@ impl http::Guest for Guest {
                 "two" => two(),
                 "closed" => closed(),
                 "after-restart" => after_restart(),
+                "ttl" => ttl(),
                 _ => Err("unknown command".into()),
             },
             _ => Err("not found".into()),

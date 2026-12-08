@@ -202,6 +202,39 @@ pub fn shard_name(index: u32) -> String {
     format!("shard-{index}")
 }
 
+/// What a [`Client`] needs from the host: calls to the shards and the wall
+/// clock. A seam, so the client's cache handling runs in unit tests.
+trait ClientIo {
+    fn call(
+        &mut self,
+        address: &str,
+        method: &str,
+        path: String,
+        headers: Vec<(String, String)>,
+        body: Vec<u8>,
+    ) -> Result<crate::actors::Response, String>;
+    fn now_ms(&mut self) -> u64;
+}
+
+/// The live [`ClientIo`]: `actors.call` and the host's clock.
+struct HostIo;
+
+impl ClientIo for HostIo {
+    fn call(
+        &mut self,
+        address: &str,
+        method: &str,
+        path: String,
+        headers: Vec<(String, String)>,
+        body: Vec<u8>,
+    ) -> Result<crate::actors::Response, String> {
+        wire::call(address, method, path, headers, body)
+    }
+    fn now_ms(&mut self) -> u64 {
+        now_ms()
+    }
+}
+
 /// Reaches the shards of one class. Cheap to create; keep one per class.
 #[derive(Debug, Clone)]
 pub struct Client {
@@ -225,8 +258,11 @@ impl Client {
     /// instance when the entry was read less than `max_age_ms` ago. This
     /// actor's own writes through the client update the cache, so it reads
     /// its own writes; other actors' writes show up within `max_age_ms`.
-    /// The cache is lost with the instance (hibernation, a failed event,
-    /// a deploy).
+    /// The cache is shared by the instance's clients of a class: a write
+    /// through any of them, cached or not, drops the key's cached entry
+    /// first. It holds at most [`READ_CACHE_ENTRIES`] entries and
+    /// [`READ_CACHE_BYTES`] bytes; a larger value is not cached. The cache
+    /// is lost with the instance (hibernation, a failed event, a deploy).
     pub fn with_read_cache(mut self, max_age_ms: u64) -> Self {
         self.cache_ms = max_age_ms;
         self
@@ -243,44 +279,54 @@ impl Client {
         k
     }
 
-    fn remember(&self, key: &[u8], entry: Option<Entry>) {
+    fn remember(&self, key: &[u8], now: u64, entry: Option<Entry>) {
         if self.cache_ms > 0 {
-            CACHE.with(|c| c.borrow_mut().insert(self.cache_key(key), now_ms(), entry));
+            CACHE.with(|c| c.borrow_mut().insert(self.cache_key(key), now, entry));
         }
     }
 
-    fn forget(&self, key: &[u8]) {
-        if self.cache_ms > 0 {
-            CACHE.with(|c| c.borrow_mut().remove(&self.cache_key(key)));
-        }
+    /// Drops the key's cached entry, whether or not this client caches:
+    /// the cache is shared by the instance's clients of the class. Every
+    /// write calls it before it is sent, so no outcome (a failed call, a
+    /// refusal, a malformed reply) leaves an older value cached.
+    fn invalidate(&self, key: &[u8]) {
+        CACHE.with(|c| c.borrow_mut().remove(&self.cache_key(key)));
     }
 
     /// The entry at `key`, from the read cache if one is set and fresh.
     pub fn get(&self, key: impl AsRef<[u8]>) -> Result<Option<Entry>, Error> {
-        let key = key.as_ref();
+        self.get_on(&mut HostIo, key.as_ref())
+    }
+
+    fn get_on(&self, io: &mut impl ClientIo, key: &[u8]) -> Result<Option<Entry>, Error> {
         if self.cache_ms > 0 {
-            let now = now_ms();
+            let now = io.now_ms();
             let hit = CACHE.with(|c| c.borrow().get(&self.cache_key(key), now, self.cache_ms));
             if let Some(entry) = hit {
                 return Ok(entry);
             }
         }
-        self.get_fresh(key)
+        self.get_fresh_on(io, key)
     }
 
     /// The entry at `key`, always asking the shard.
     pub fn get_fresh(&self, key: impl AsRef<[u8]>) -> Result<Option<Entry>, Error> {
-        let key = key.as_ref();
+        self.get_fresh_on(&mut HostIo, key.as_ref())
+    }
+
+    fn get_fresh_on(&self, io: &mut impl ClientIo, key: &[u8]) -> Result<Option<Entry>, Error> {
         check_key(key)?;
         let path = format!("{PREFIX}/k/{}", wire::hex(key));
-        let response = wire::call(&self.address(key), "GET", path, Vec::new(), Vec::new())
+        let response = io
+            .call(&self.address(key), "GET", path, Vec::new(), Vec::new())
             .map_err(Error::Call)?;
         let entry = match response.status {
             200 => Some(decode_entry(&response.body).ok_or_else(bad_reply)?),
             404 => None,
             s => return Err(refused(s, &response.body)),
         };
-        self.remember(key, entry.clone());
+        let now = io.now_ms();
+        self.remember(key, now, entry.clone());
         Ok(entry)
     }
 
@@ -315,7 +361,16 @@ impl Client {
         value: impl AsRef<[u8]>,
         options: PutOptions,
     ) -> Result<u64, Error> {
-        let (key, value) = (key.as_ref(), value.as_ref());
+        self.put_on(&mut HostIo, key.as_ref(), value.as_ref(), options)
+    }
+
+    fn put_on(
+        &self,
+        io: &mut impl ClientIo,
+        key: &[u8],
+        value: &[u8],
+        options: PutOptions,
+    ) -> Result<u64, Error> {
         check_key(key)?;
         let mut headers = vec![
             (EXPECT.to_owned(), options.expect.encode()),
@@ -328,18 +383,19 @@ impl Client {
             headers.push((TTL.to_owned(), ttl.to_string()));
         }
         let path = format!("{PREFIX}/k/{}", wire::hex(key));
-        let sent = now_ms();
-        let response = wire::call(&self.address(key), "PUT", path, headers, value.to_vec());
-        let response = response.map_err(|e| {
-            self.forget(key);
-            Error::Call(e)
-        })?;
+        self.invalidate(key);
+        let sent = io.now_ms();
+        let response = io
+            .call(&self.address(key), "PUT", path, headers, value.to_vec())
+            .map_err(Error::Call)?;
         match response.status {
             200 => {
                 let version = Reader::new(&response.body).u64().ok_or_else(bad_reply)?;
                 let expires_at = options.ttl_ms.map(|t| sent.saturating_add(t));
+                let now = io.now_ms();
                 self.remember(
                     key,
+                    now,
                     Some(Entry {
                         value: value.to_vec(),
                         version,
@@ -348,52 +404,39 @@ impl Client {
                 );
                 Ok(version)
             }
-            409 => {
-                self.forget(key);
-                Err(Error::Conflict)
-            }
-            s => {
-                self.forget(key);
-                Err(refused(s, &response.body))
-            }
+            409 => Err(Error::Conflict),
+            s => Err(refused(s, &response.body)),
         }
     }
 
     /// Removes `key`; `true` if it was there.
     pub fn delete(&self, key: impl AsRef<[u8]>) -> Result<bool, Error> {
-        self.delete_with(key, Expect::Any)
+        self.delete_on(&mut HostIo, key.as_ref(), Expect::Any)
     }
 
     /// Removes `key` only if it holds `version`; [`Error::Conflict`]
     /// otherwise.
     pub fn delete_if(&self, key: impl AsRef<[u8]>, version: u64) -> Result<bool, Error> {
-        self.delete_with(key, Expect::Version(version))
+        self.delete_on(&mut HostIo, key.as_ref(), Expect::Version(version))
     }
 
-    fn delete_with(&self, key: impl AsRef<[u8]>, expect: Expect) -> Result<bool, Error> {
-        let key = key.as_ref();
+    fn delete_on(&self, io: &mut impl ClientIo, key: &[u8], expect: Expect) -> Result<bool, Error> {
         check_key(key)?;
         let path = format!("{PREFIX}/k/{}", wire::hex(key));
         let headers = vec![(EXPECT.to_owned(), expect.encode())];
-        let response = wire::call(&self.address(key), "DELETE", path, headers, Vec::new());
-        let response = response.map_err(|e| {
-            self.forget(key);
-            Error::Call(e)
-        })?;
+        self.invalidate(key);
+        let response = io
+            .call(&self.address(key), "DELETE", path, headers, Vec::new())
+            .map_err(Error::Call)?;
         match response.status {
             200 => {
                 let removed = Reader::new(&response.body).u64().ok_or_else(bad_reply)? == 1;
-                self.remember(key, None);
+                let now = io.now_ms();
+                self.remember(key, now, None);
                 Ok(removed)
             }
-            409 => {
-                self.forget(key);
-                Err(Error::Conflict)
-            }
-            s => {
-                self.forget(key);
-                Err(refused(s, &response.body))
-            }
+            409 => Err(Error::Conflict),
+            s => Err(refused(s, &response.body)),
         }
     }
 
@@ -731,6 +774,25 @@ fn check_key(key: &[u8]) -> Result<(), Error> {
     Ok(())
 }
 
+/// The TTL header of a write. Absent, the key does not expire; present, it
+/// must be a whole number of milliseconds that fits in 64 bits, or the
+/// write is answered `400` instead of being stored without expiry.
+pub(crate) fn ttl_header(headers: &[(String, String)]) -> Result<Option<u64>, (u16, Vec<u8>)> {
+    match wire::header(headers, TTL) {
+        None => Ok(None),
+        Some(t) => t
+            .parse()
+            .map(Some)
+            .map_err(|_| (400, b"bad ttl header\n".to_vec())),
+    }
+}
+
+/// An expiry as the table stores it: past SQLite's integer range it is
+/// kept at the largest one, still an expiry rather than none.
+fn stored_expiry(at: Option<u64>) -> Option<i64> {
+    at.map(|t| i64::try_from(t).unwrap_or(i64::MAX))
+}
+
 fn bad_reply() -> Error {
     Error::Refused(200, "malformed reply from shard".into())
 }
@@ -786,23 +848,43 @@ fn decode_keys(buf: &[u8]) -> Option<Vec<Vec<u8>>> {
     r.is_empty().then_some(keys)
 }
 
+/// The most entries an instance's read cache holds (cached absences
+/// included).
+pub const READ_CACHE_ENTRIES: usize = 4096;
+
+/// The most bytes an instance's read cache holds: each entry counts its
+/// cache key (the class, one byte, the key) plus its value. A value whose
+/// entry alone is larger is not cached.
+pub const READ_CACHE_BYTES: usize = 4 * 1024 * 1024;
+
 thread_local! {
-    static CACHE: RefCell<ReadCache> = RefCell::new(ReadCache::new(4096));
+    static CACHE: RefCell<ReadCache> =
+        RefCell::new(ReadCache::new(READ_CACHE_ENTRIES, READ_CACHE_BYTES));
 }
 
-/// A bounded map of recent reads. When full, expired entries go first,
+/// A bounded map of recent reads: at most `capacity` entries and `budget`
+/// bytes. When an insert would pass either bound, expired entries go first,
 /// then everything: simple, and a full cache is refilled by the next reads.
 #[derive(Debug)]
 struct ReadCache {
     entries: HashMap<Vec<u8>, (u64, Option<Entry>)>,
     capacity: usize,
+    budget: usize,
+    bytes: usize,
+}
+
+/// The bytes one cached entry counts against the budget.
+fn cost(key: &[u8], entry: Option<&Entry>) -> usize {
+    key.len().saturating_add(entry.map_or(0, |e| e.value.len()))
 }
 
 impl ReadCache {
-    fn new(capacity: usize) -> Self {
+    fn new(capacity: usize, budget: usize) -> Self {
         Self {
             entries: HashMap::new(),
             capacity,
+            budget,
+            bytes: 0,
         }
     }
 
@@ -819,21 +901,38 @@ impl ReadCache {
         }
     }
 
+    /// Keeps `entry` (`None`: absent) as read at `now`. An entry larger than
+    /// the whole budget is not kept, and the key's older entry is dropped.
     fn insert(&mut self, key: Vec<u8>, now: u64, entry: Option<Entry>) {
-        if self.entries.len() >= self.capacity && !self.entries.contains_key(&key) {
+        self.remove(&key);
+        let size = cost(&key, entry.as_ref());
+        if size > self.budget {
+            return;
+        }
+        let full = |c: &Self| c.entries.len() >= c.capacity || c.bytes + size > c.budget;
+        if full(self) {
             self.entries.retain(|_, (_, e)| {
                 e.as_ref()
                     .is_none_or(|e| e.expires_at.is_none_or(|t| t > now))
             });
-            if self.entries.len() >= self.capacity {
+            self.bytes = self
+                .entries
+                .iter()
+                .map(|(k, (_, e))| cost(k, e.as_ref()))
+                .sum();
+            if full(self) {
                 self.entries.clear();
+                self.bytes = 0;
             }
         }
+        self.bytes += size;
         self.entries.insert(key, (now, entry));
     }
 
     fn remove(&mut self, key: &[u8]) {
-        self.entries.remove(key);
+        if let Some((_, e)) = self.entries.remove(key) {
+            self.bytes -= cost(key, e.as_ref());
+        }
     }
 }
 
@@ -1018,7 +1117,7 @@ pub mod shard {
             return Err(Error::Conflict);
         }
         let version = next_version(t)?;
-        let expires = expires_at.and_then(|t| i64::try_from(t).ok());
+        let expires = stored_expiry(expires_at);
         let version_i = i64::try_from(version).unwrap_or(i64::MAX);
         if t.mapped {
             let point = crate::directory::point(key).to_be_bytes().to_vec();
@@ -1230,7 +1329,10 @@ pub mod shard {
                     let Some(value) = http::read_body(request, MAX_BODY) else {
                         return (413, b"value too large\n".to_vec());
                     };
-                    let ttl_ms = wire::header(&headers, TTL).and_then(|t| t.parse().ok());
+                    let ttl_ms = match ttl_header(&headers) {
+                        Ok(ttl) => ttl,
+                        Err(reply) => return reply,
+                    };
                     let options = PutOptions {
                         expect,
                         ttl_ms,
@@ -1403,7 +1505,7 @@ mod tests {
 
     #[test]
     fn read_cache_ages_expires_and_stays_bounded() {
-        let mut c = ReadCache::new(2);
+        let mut c = ReadCache::new(2, 1 << 20);
         let e = |v: u64, exp: Option<u64>| Entry {
             value: vec![],
             version: v,
@@ -1427,5 +1529,166 @@ mod tests {
         assert_eq!(c.get(b"third", 141, 100), Some(Some(e(3, None))));
         c.remove(b"third");
         assert_eq!(c.get(b"third", 141, 100), None);
+    }
+
+    #[test]
+    fn read_cache_is_bounded_by_bytes() {
+        let e = |len: usize, exp: Option<u64>| Entry {
+            value: vec![7; len],
+            version: 1,
+            expires_at: exp,
+        };
+        // 100 bytes: each entry counts its key (1 byte) and its value.
+        let mut c = ReadCache::new(100, 100);
+        c.insert(b"a".to_vec(), 0, Some(e(39, None)));
+        c.insert(b"b".to_vec(), 0, Some(e(39, Some(50))));
+        assert_eq!(c.bytes, 80);
+        // Replacing an entry counts only the new one.
+        c.insert(b"a".to_vec(), 0, Some(e(19, None)));
+        assert_eq!(c.bytes, 60);
+        // Over the budget: the expired entry goes first.
+        c.insert(b"c".to_vec(), 60, Some(e(49, None)));
+        assert_eq!(c.bytes, 70);
+        assert!(c.get(b"a", 60, 100).is_some(), "a live entry stays");
+        assert!(c.get(b"b", 60, 100).is_none());
+        // Still over once the expired ones are gone: everything goes.
+        c.insert(b"d".to_vec(), 60, Some(e(39, None)));
+        assert_eq!(c.entries.len(), 1);
+        assert_eq!(c.bytes, 40);
+        // A value larger than the budget is not cached, and the key's older
+        // entry is dropped rather than served.
+        c.insert(b"d".to_vec(), 60, Some(e(100, None)));
+        assert_eq!(c.get(b"d", 61, 100), None);
+        assert_eq!(c.bytes, 0);
+        // Removing gives the bytes back; an absence counts its key.
+        c.insert(b"gone".to_vec(), 60, None);
+        assert_eq!(c.bytes, 4);
+        c.remove(b"gone");
+        assert_eq!(c.bytes, 0);
+    }
+
+    /// A shard stand-in: answers from a queue, at a fixed time.
+    struct FakeIo(std::collections::VecDeque<Result<crate::actors::Response, String>>);
+
+    impl FakeIo {
+        fn reply(&mut self, status: u16, body: Vec<u8>) -> &mut Self {
+            self.0.push_back(Ok(crate::actors::Response {
+                status,
+                headers: Vec::new(),
+                body,
+            }));
+            self
+        }
+        fn entry(&mut self, value: &[u8], version: u64) -> &mut Self {
+            self.reply(
+                200,
+                encode_entry(&Entry {
+                    value: value.to_vec(),
+                    version,
+                    expires_at: None,
+                }),
+            )
+        }
+        fn version(&mut self, v: u64) -> &mut Self {
+            let mut w = Writer::default();
+            w.u64(v);
+            self.reply(200, w.finish())
+        }
+    }
+
+    impl ClientIo for FakeIo {
+        fn call(
+            &mut self,
+            _: &str,
+            _: &str,
+            _: String,
+            _: Vec<(String, String)>,
+            _: Vec<u8>,
+        ) -> Result<crate::actors::Response, String> {
+            self.0.pop_front().expect("an unexpected call")
+        }
+        fn now_ms(&mut self) -> u64 {
+            1000
+        }
+    }
+
+    #[test]
+    fn every_write_drops_the_shared_cached_entry() {
+        let mut io = FakeIo(Default::default());
+        let cached = Client::new("invalidate-test", 1).with_read_cache(60_000);
+        let plain = Client::new("invalidate-test", 1);
+        let value = |io: &mut FakeIo| cached.get_on(io, b"k").unwrap().unwrap().value;
+
+        io.entry(b"one", 1);
+        assert_eq!(value(&mut io), b"one");
+        assert_eq!(value(&mut io), b"one", "served from the cache");
+
+        // A client without a cache writes: the shared entry is dropped.
+        io.version(2);
+        assert_eq!(
+            plain.put_on(&mut io, b"k", b"two", PutOptions::default()),
+            Ok(2)
+        );
+        io.entry(b"two", 2);
+        assert_eq!(value(&mut io), b"two");
+        io.version(1);
+        assert_eq!(plain.delete_on(&mut io, b"k", Expect::Any), Ok(true));
+        io.entry(b"three", 3);
+        assert_eq!(value(&mut io), b"three");
+
+        // A malformed acknowledgement, a refusal and a failed call drop it too.
+        io.reply(200, Vec::new());
+        assert!(
+            cached
+                .put_on(&mut io, b"k", b"x", PutOptions::default())
+                .is_err()
+        );
+        io.entry(b"four", 4);
+        assert_eq!(value(&mut io), b"four");
+        io.reply(200, Vec::new());
+        assert!(plain.delete_on(&mut io, b"k", Expect::Any).is_err());
+        io.entry(b"five", 5);
+        assert_eq!(value(&mut io), b"five");
+        io.reply(500, b"boom".to_vec());
+        assert!(
+            plain
+                .put_on(&mut io, b"k", b"x", PutOptions::default())
+                .is_err()
+        );
+        io.entry(b"six", 6);
+        assert_eq!(value(&mut io), b"six");
+        io.0.push_back(Err("timed out".into()));
+        assert!(
+            plain
+                .put_on(&mut io, b"k", b"x", PutOptions::default())
+                .is_err()
+        );
+        io.entry(b"seven", 7);
+        assert_eq!(value(&mut io), b"seven");
+
+        // This client's own writes still go through the cache.
+        io.version(8);
+        assert_eq!(
+            cached.put_on(&mut io, b"k", b"mine", PutOptions::default()),
+            Ok(8)
+        );
+        assert_eq!(value(&mut io), b"mine");
+        assert!(io.0.is_empty());
+    }
+
+    #[test]
+    fn a_present_ttl_must_be_a_u64() {
+        let h = |v: &str| vec![(TTL.to_owned(), v.to_owned())];
+        assert_eq!(ttl_header(&[]), Ok(None));
+        assert_eq!(ttl_header(&h("60000")), Ok(Some(60_000)));
+        assert_eq!(ttl_header(&h("0")), Ok(Some(0)));
+        assert_eq!(ttl_header(&h("18446744073709551615")), Ok(Some(u64::MAX)));
+        for bad in ["18446744073709551616", "abc", "", "-1", "1.5", " 5"] {
+            assert_eq!(ttl_header(&h(bad)).map_err(|e| e.0), Err(400), "{bad:?}");
+        }
+        // A far expiry is still an expiry once stored.
+        assert_eq!(stored_expiry(None), None);
+        assert_eq!(stored_expiry(Some(5)), Some(5));
+        assert_eq!(stored_expiry(Some(u64::MAX)), Some(i64::MAX));
     }
 }

@@ -343,3 +343,62 @@ func TestReadCacheServesGetAndFollowsThisClientsWrites(t *testing.T) {
 		t.Fatal("expired in the cache")
 	}
 }
+
+func TestEveryWriteDropsTheSharedCachedEntry(t *testing.T) {
+	value := "one"
+	var reply func() answer
+	c, _ := fake(func(r request) answer {
+		if r.method == "GET" {
+			return ok(encodeEntry(&Entry{Value: []byte(value), Version: 1}))
+		}
+		return reply()
+	})
+	cached := New("invalidate-test", 1, c).WithReadCache(60_000)
+	plain := New("invalidate-test", 1, c)
+	read := func() string {
+		t.Helper()
+		e, err := cached.Get("k")
+		if err != nil || e == nil {
+			t.Fatal(e, err)
+		}
+		return string(e.Value)
+	}
+	step := func(what string, write func() error, wantErr bool, next string) {
+		t.Helper()
+		if err := write(); (err != nil) != wantErr {
+			t.Fatal(what, err)
+		}
+		value = next
+		if got := read(); got != next {
+			t.Fatalf("%s left %q cached", what, got)
+		}
+	}
+	put := func(cl *Client) func() error {
+		return func() error { _, err := cl.Put("k", []byte("x")); return err }
+	}
+	del := func(cl *Client) func() error {
+		return func() error { _, err := cl.Delete("k"); return err }
+	}
+	if read() != "one" {
+		t.Fatal("first read")
+	}
+	value = "two"
+	if read() != "one" {
+		t.Fatal("served from the cache")
+	}
+	// A client without a cache writes: the shared entry is dropped.
+	reply = func() answer { return ok(u64(1)) }
+	step("a put without a cache", put(plain), false, "three")
+	step("a delete without a cache", del(plain), false, "four")
+	// A malformed acknowledgement and a refusal drop it too.
+	reply = func() answer { return ok(nil) }
+	step("a malformed put acknowledgement", put(cached), true, "five")
+	step("a malformed delete acknowledgement", del(plain), true, "six")
+	reply = func() answer { return status(500, "boom") }
+	step("a refused put", put(plain), true, "seven")
+	// And a failed call.
+	failing := New("invalidate-test", 1, func(string, string, string, [][2]string, []byte) (uint16, []byte, error) {
+		return 0, nil, call.Failure("x", "timeout", "")
+	})
+	step("a failed call", put(failing), true, "eight")
+}

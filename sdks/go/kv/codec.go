@@ -162,16 +162,36 @@ type cached struct {
 	entry *Entry
 }
 
-// readCache is a bounded map of recent reads. When full, expired entries
-// go first, then everything: simple, and a full cache is refilled by the
-// next reads.
+// ReadCacheEntries is the most entries an instance's read cache holds
+// (cached absences included).
+const ReadCacheEntries = 4096
+
+// ReadCacheBytes is the most bytes an instance's read cache holds: each
+// entry counts its cache key (the class, one byte, the key) plus its value.
+// A value whose entry alone is larger is not cached.
+const ReadCacheBytes = 4 * 1024 * 1024
+
+// readCache is a bounded map of recent reads: at most capacity entries and
+// budget bytes. When an insert would pass either bound, expired entries go
+// first, then everything: simple, and a full cache is refilled by the next
+// reads.
 type readCache struct {
 	capacity int
+	budget   int
+	bytes    int
 	entries  map[string]cached
 }
 
-func newReadCache(capacity int) *readCache {
-	return &readCache{capacity: capacity, entries: map[string]cached{}}
+func newReadCache(capacity, budget int) *readCache {
+	return &readCache{capacity: capacity, budget: budget, entries: map[string]cached{}}
+}
+
+// cost is the bytes one cached entry counts against the budget.
+func cost(key string, entry *Entry) int {
+	if entry == nil {
+		return len(key)
+	}
+	return len(key) + len(entry.Value)
 }
 
 // get returns the entry (nil: a cached absence) and true if it was read
@@ -196,21 +216,33 @@ func (c *readCache) get(key string, now, maxAge uint64) (*Entry, bool) {
 	return e.clone(), true
 }
 
-// insert keeps a copy of entry (nil: absent), read at now.
+// insert keeps a copy of entry (nil: absent), read at now. An entry larger
+// than the whole budget is not kept, and the key's older entry is dropped.
 func (c *readCache) insert(key string, now uint64, entry *Entry) {
-	if _, ok := c.entries[key]; !ok && len(c.entries) >= c.capacity {
+	c.remove(key)
+	size := cost(key, entry)
+	if size > c.budget {
+		return
+	}
+	full := func() bool { return len(c.entries) >= c.capacity || c.bytes+size > c.budget }
+	if full() {
 		for k, v := range c.entries {
 			if v.entry != nil && v.entry.ExpiresAt != 0 && v.entry.ExpiresAt <= now {
-				delete(c.entries, k)
+				c.remove(k)
 			}
 		}
-		if len(c.entries) >= c.capacity {
+		if full() {
 			c.entries = map[string]cached{}
+			c.bytes = 0
 		}
 	}
+	c.bytes += size
 	c.entries[key] = cached{at: now, entry: entry.clone()}
 }
 
 func (c *readCache) remove(key string) {
-	delete(c.entries, key)
+	if v, ok := c.entries[key]; ok {
+		delete(c.entries, key)
+		c.bytes -= cost(key, v.entry)
+	}
 }

@@ -124,7 +124,7 @@ func TestPagesMergeInByteOrder(t *testing.T) {
 }
 
 func TestReadCacheAgesExpiresAndStaysBounded(t *testing.T) {
-	c := newReadCache(2)
+	c := newReadCache(2, 1<<20)
 	e := func(v, exp uint64) *Entry { return &Entry{Value: []byte{}, Version: v, ExpiresAt: exp} }
 	check := func(key string, now uint64, wantHit bool, want *Entry) {
 		t.Helper()
@@ -165,5 +165,50 @@ func TestReadCacheAgesExpiresAndStaysBounded(t *testing.T) {
 	again, _ := c.get("copy", 101, 100)
 	if string(again.Value) != "abc" {
 		t.Fatalf("aliased: %q", again.Value)
+	}
+}
+
+func TestReadCacheIsBoundedByBytes(t *testing.T) {
+	e := func(n int, exp uint64) *Entry { return &Entry{Value: make([]byte, n), Version: 1, ExpiresAt: exp} }
+	// 100 bytes: each entry counts its key (1 byte) and its value.
+	c := newReadCache(100, 100)
+	want := func(bytes, entries int) {
+		t.Helper()
+		if c.bytes != bytes || len(c.entries) != entries {
+			t.Fatalf("%d bytes in %d entries, want %d in %d", c.bytes, len(c.entries), bytes, entries)
+		}
+	}
+	c.insert("a", 0, e(39, 0))
+	c.insert("b", 0, e(39, 50))
+	want(80, 2)
+	// Replacing an entry counts only the new one.
+	c.insert("a", 0, e(19, 0))
+	want(60, 2)
+	// Over the budget: the expired entry goes first.
+	c.insert("c", 60, e(49, 0))
+	want(70, 2)
+	if _, hit := c.get("a", 60, 100); !hit {
+		t.Fatal("a live entry stays")
+	}
+	if _, hit := c.get("b", 60, 100); hit {
+		t.Fatal("the expired entry went")
+	}
+	// Still over once the expired ones are gone: everything goes.
+	c.insert("d", 60, e(39, 0))
+	want(40, 1)
+	// A value larger than the budget is not cached, and the key's older
+	// entry is dropped rather than served.
+	c.insert("d", 60, e(100, 0))
+	if _, hit := c.get("d", 61, 100); hit {
+		t.Fatal("an oversized value was cached")
+	}
+	want(0, 0)
+	// Removing gives the bytes back; an absence counts its key.
+	c.insert("gone", 60, nil)
+	want(4, 1)
+	c.remove("gone")
+	want(0, 0)
+	if ReadCacheBytes != 4*1024*1024 || ReadCacheEntries != 4096 {
+		t.Fatal("the bounds are the other SDKs' bounds")
 	}
 }

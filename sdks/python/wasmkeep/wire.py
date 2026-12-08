@@ -239,13 +239,31 @@ def merge_pages(pages: Sequence[Sequence[bytes]], limit: int) -> List[bytes]:
     return sorted(k for page in pages for k in page)[:limit]
 
 
-class ReadCache:
-    """A bounded map of recent reads. When full, expired entries go first,
-    then everything: simple, and a full cache is refilled by the next
-    reads."""
+READ_CACHE_ENTRIES = 4096
+"""The most entries an instance's KV read cache holds (cached absences
+included)."""
 
-    def __init__(self, capacity: int) -> None:
+READ_CACHE_BYTES = 4 * 1024 * 1024
+"""The most bytes an instance's KV read cache holds: each entry counts its
+cache key (the class, one byte, the key) plus its value. A value whose entry
+alone is larger is not cached."""
+
+
+def _cost(key: bytes, entry: Optional[Entry]) -> int:
+    return len(key) + (0 if entry is None else len(entry.value))
+
+
+class ReadCache:
+    """A bounded map of recent reads: at most `capacity` entries and
+    `budget` bytes. When an insert would pass either bound, expired entries
+    go first, then everything: simple, and a full cache is refilled by the
+    next reads."""
+
+    def __init__(self, capacity: int, budget: int = READ_CACHE_BYTES) -> None:
         self.capacity = capacity
+        self.budget = budget
+        self.bytes = 0
+        """The bytes the entries count."""
         self.entries: Dict[bytes, Tuple[int, Optional[Entry]]] = {}
 
     def get(self, key: bytes, now: int, max_age: int) -> Tuple[bool, Optional[Entry]]:
@@ -261,19 +279,34 @@ class ReadCache:
         return (True, e)
 
     def insert(self, key: bytes, now: int, entry: Optional[Entry]) -> None:
-        if len(self.entries) >= self.capacity and key not in self.entries:
+        """Keeps `entry` (None: absent) as read at `now`. An entry larger
+        than the whole budget is not kept, and the key's older entry is
+        dropped."""
+        self.remove(key)
+        size = _cost(key, entry)
+        if size > self.budget:
+            return
+
+        def full() -> bool:
+            return len(self.entries) >= self.capacity or self.bytes + size > self.budget
+
+        if full():
             for k in [
                 k
                 for k, (_, e) in self.entries.items()
                 if e is not None and e.expires_at is not None and e.expires_at <= now
             ]:
-                del self.entries[k]
-            if len(self.entries) >= self.capacity:
+                self.remove(k)
+            if full():
                 self.entries.clear()
+                self.bytes = 0
+        self.bytes += size
         self.entries[key] = (now, entry)
 
     def remove(self, key: bytes) -> None:
-        self.entries.pop(key, None)
+        hit = self.entries.pop(key, None)
+        if hit is not None:
+            self.bytes -= _cost(key, hit[1])
 
 
 # -------------------------------------------------------------------- queue

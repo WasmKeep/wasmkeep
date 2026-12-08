@@ -1,7 +1,8 @@
 //! ADR 0049: the shard's ownership check, its durable ranges, the routed
 //! key-value client and changes, with real guests on one node: a split under
 //! writes, a merge interrupted by a stop of the node and resumed after its
-//! restart, and `setup` through splits.
+//! restart, and `setup` through splits. Also the TTL header of both Rust
+//! shard handlers, the fixed-count one and the mapped one, by request.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use std::{net::SocketAddr, time::Duration};
 use tokio::{
@@ -32,12 +33,12 @@ async fn start(data: &std::path::Path, guest: &[u8]) -> Server {
     })
     .unwrap();
     let component = guests::compile(&runtime, guest);
-    let classes = ["kv", "directory", "driver"]
+    let classes = ["kv", "directory", "driver", "fixed"]
         .into_iter()
         .map(|name| (name.into(), component.clone(), guest.to_vec()))
         .collect();
     let mut config = ActorConfig::new(data);
-    for class in ["kv", "directory"] {
+    for class in ["kv", "directory", "fixed"] {
         config
             .access
             .set(class, wasmkeep_server::access::Access::Internal);
@@ -134,5 +135,14 @@ async fn shards_serve_only_their_own_ranges_and_the_client_follows_the_map() {
     let server = start(data.path(), &guest).await;
     command(server.addr, "await-merged").await;
     command(server.addr, "setup-shape").await;
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn both_shard_handlers_refuse_a_bad_ttl_and_clamp_the_largest() {
+    let guest = guests::build_guest("../wasmkeep-sdk/tests/shard-guest", "shard_guest");
+    let data = tempfile::tempdir().unwrap();
+    let server = start(data.path(), &guest).await;
+    command(server.addr, "ttl").await;
     server.stop().await;
 }
