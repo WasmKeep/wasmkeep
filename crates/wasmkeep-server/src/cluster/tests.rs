@@ -7790,3 +7790,35 @@ async fn idle_sweep_loop_elects_one_node_and_recovers_a_pass() {
     assert_eq!(a.idle_passes.entries()[0].key, key);
     assert!(b.idle_passes.entries().is_empty());
 }
+
+/// A suspicion recorded before any heartbeat named the suspect's instance
+/// takes the first instance seen and stays; one of another instance (the
+/// node restarted) is dropped.
+#[test]
+fn a_suspicion_without_an_instance_takes_the_first_one_seen() {
+    use super::view::keep_suspicion;
+    let mut suspected = None;
+    assert!(keep_suspicion(Some(Some("i1")), &mut suspected));
+    assert_eq!(suspected.as_deref(), Some("i1"));
+    // The next refresh, same instance: still suspected.
+    assert!(keep_suspicion(Some(Some("i1")), &mut suspected));
+    // The node restarted: chosen again at once.
+    assert!(!keep_suspicion(Some(Some("i2")), &mut suspected));
+    // Gone from the peer list, or a heartbeat naming no instance: kept.
+    let mut none = None;
+    assert!(keep_suspicion(None, &mut none));
+    assert!(keep_suspicion(Some(None), &mut none));
+    assert_eq!(none, None);
+}
+
+/// The instance id comes from the operating system's randomness, and the
+/// start fails without it rather than fall back to the pid and the clock.
+#[test]
+fn the_instance_id_needs_randomness() {
+    let id = instance_id(random_hex(8)).unwrap();
+    assert_eq!(id.len(), 16);
+    assert!(id.chars().all(|c| c.is_ascii_hexdigit()));
+    assert_ne!(id, instance_id(random_hex(8)).unwrap());
+    let refused = instance_id(Err("none".to_owned())).unwrap_err();
+    assert!(refused.to_string().contains("instance id"), "{refused}");
+}

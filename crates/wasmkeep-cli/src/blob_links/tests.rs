@@ -400,3 +400,13 @@ async fn link_errors_leave_the_signed_url_out() {
     let e = body(r).await.unwrap_err();
     assert!(!e.0.contains("deadbeefmarker"), "{e}");
 }
+
+/// Probe folders are named from the operating system's randomness: 128
+/// bits, different at each call.
+#[test]
+fn probe_folders_are_random() {
+    let a = random_hex().unwrap();
+    assert_eq!(a.len(), 32);
+    assert!(a.chars().all(|c| c.is_ascii_hexdigit()));
+    assert_ne!(a, random_hex().unwrap());
+}

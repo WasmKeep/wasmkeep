@@ -1,9 +1,11 @@
 //! A resident limit shared by several mailboxes (ADR 0038, section 8): the
 //! apps of one process draw their residents from one pool, sized from the
-//! instance pool. Each member has a floor (by default the limit divided by
-//! twice the number of members); when the pool is full, a wake-up evicts
-//! the least recently active idle resident of a member above its floor,
-//! whichever member that is, and waits only when none exists.
+//! instance pool. Each member has a floor (by default what the explicit
+//! floors leave of the limit, divided by twice the number of members
+//! without one); when the pool is full, a wake-up evicts the least
+//! recently active idle resident of a member above its floor, whichever
+//! member that is, else one of its own member's idle residents, and waits
+//! only when neither exists.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -74,7 +76,11 @@ impl ResidentPool {
     fn members(&self) -> Vec<(Arc<dyn Member>, usize)> {
         let mut members = self.members.lock().unwrap_or_else(|p| p.into_inner());
         members.retain(|(m, _)| m.strong_count() > 0);
-        let default = self.limit / (2 * members.len().max(1));
+        // The default floor shares what the explicit floors leave, so the
+        // floors never add up to more than the limit.
+        let explicit: usize = members.iter().filter_map(|(_, floor)| *floor).sum();
+        let defaulted = members.iter().filter(|(_, floor)| floor.is_none()).count();
+        let default = self.limit.saturating_sub(explicit) / (2 * defaulted.max(1));
         members
             .iter()
             .filter_map(|(m, floor)| Some((m.upgrade()?, floor.unwrap_or(default))))
@@ -90,12 +96,14 @@ impl ResidentPool {
             .map_or(0, |(_, floor)| floor)
     }
 
-    /// Called by a member whose wake-up found the pool full (`extra`: that
-    /// caller, if it is not counted among the waiters): evicts the least
-    /// recently active idle resident of a member above its floor, unless
-    /// enough slots are already on their way back for the waiters. Called
-    /// with no member's registry locked.
-    pub(crate) fn make_room(&self, extra: usize) {
+    /// Called by the member `caller` (by its address) whose wake-up found
+    /// the pool full (`extra`: that caller, if it is not counted among the
+    /// waiters): evicts the least recently active idle resident of a member
+    /// above its floor, else the caller's own least recently active idle
+    /// resident (taking nothing from another member), unless enough slots
+    /// are already on their way back for the waiters. Called with no
+    /// member's registry locked.
+    pub(crate) fn make_room(&self, caller: *const (), extra: usize) {
         let members = self.members();
         let returning: usize = members.iter().map(|(m, _)| m.returning()).sum();
         let demand: usize = members.iter().map(|(m, _)| m.waiting()).sum::<usize>() + extra;
@@ -108,6 +116,17 @@ impl ResidentPool {
             .filter_map(|(m, _)| Some((m.oldest_idle()?, m)))
             .min_by_key(|(last, _)| *last);
         if let Some((_, m)) = victim {
+            m.evict_oldest();
+            return;
+        }
+        // No member above its floor has an idle resident (every member at
+        // its floor, say): the caller may still trade one of its own idle
+        // residents for the new one, rather than wait for an idle timeout.
+        if let Some((m, _)) = members
+            .iter()
+            .find(|(m, _)| std::ptr::eq(Arc::as_ptr(m).cast::<()>(), caller))
+            && m.oldest_idle().is_some()
+        {
             m.evict_oldest();
         }
     }

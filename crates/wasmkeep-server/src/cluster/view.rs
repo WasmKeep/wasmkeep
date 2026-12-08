@@ -1153,9 +1153,7 @@ impl Cluster {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .retain(|id, (_, instance)| {
-                peers
-                    .get(id)
-                    .is_none_or(|p| p.instance.is_none() || p.instance == *instance)
+                keep_suspicion(peers.get(id).map(|p| p.instance.as_deref()), instance)
             });
         {
             let mut view = self.peers.write().unwrap_or_else(|p| p.into_inner());
@@ -1491,6 +1489,22 @@ impl Cluster {
 /// this version: upgrades stop every node. Another app of any tenant is
 /// fine (each app's state has its own root), and nodes that predate the
 /// app line are left to the start guard of ADR 0020.
+/// Whether a suspicion of the instance `suspected` is kept, given the
+/// suspect's heartbeat just read (`None`: not in the peer list; then its
+/// instance, if it names one). A suspicion recorded before any heartbeat
+/// named an instance takes the first one seen, rather than being dropped
+/// as if the node had restarted.
+pub(crate) fn keep_suspicion(seen: Option<Option<&str>>, suspected: &mut Option<String>) -> bool {
+    match (seen, suspected.as_deref()) {
+        (None | Some(None), _) => true,
+        (Some(Some(now)), None) => {
+            *suspected = Some(now.to_owned());
+            true
+        }
+        (Some(Some(now)), Some(then)) => now == then,
+    }
+}
+
 pub(crate) fn older_nodes(me: &str, nodes: &[NodeInfo]) -> Vec<String> {
     nodes
         .iter()
