@@ -582,18 +582,20 @@ async fn init_parks_then(then: &str) {
     let wasm = rust_guest();
     let (addr, service) = start_service(data.path(), &wasm, local).await;
     let n = wasmkeep_server::egress::PER_ACTOR_REQUESTS;
-    let port = stalling.port();
-    let (armed, _) = get_from_guest(
-        addr,
-        &format!("/init-park?port={port}&n={n}&then={then}&alarm=500"),
-    )
-    .await;
-    assert_eq!(armed.trim_end(), "armed");
     // A new version (same code, a custom section appended): its `on-init`
-    // runs in the alarm's delivery, the first event after it.
+    // runs in the alarm's delivery, the first event after it. Compiled
+    // before the alarm is set: a cold compile can outlast it, and the
+    // alarm would then run on the old version, without on-init.
     let mut v2 = wasm.clone();
     v2.extend_from_slice(b"\x00\x0a\x07versionv2");
     let component = guests::compile(service.runtime(), &v2);
+    let port = stalling.port();
+    let (armed, _) = get_from_guest(
+        addr,
+        &format!("/init-park?port={port}&n={n}&then={then}&alarm=2000"),
+    )
+    .await;
+    assert_eq!(armed.trim_end(), "armed");
     service.replace_class("t", &component, &v2).unwrap();
     // No event reaches the actor before init has parked them all.
     let deadline = Instant::now() + Duration::from_secs(10);
