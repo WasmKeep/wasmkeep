@@ -1118,6 +1118,16 @@ impl ActorState {
             return;
         };
         live.start_event("request");
+        #[cfg(feature = "test-hooks")]
+        let panic_after_guest = self
+            .service
+            .get()
+            .and_then(std::sync::Weak::upgrade)
+            .is_some_and(|inner| {
+                inner
+                    .panic_next_request
+                    .swap(false, std::sync::atomic::Ordering::SeqCst)
+            });
 
         let outcome = async {
             let req = live
@@ -1129,6 +1139,8 @@ impl ActorState {
             let out = live.store.data_mut().response_outparam(out_tx)?;
             let forward = async move {
                 let result = match out_rx.await {
+                    #[cfg(feature = "test-hooks")]
+                    Ok(Ok(_)) if panic_after_guest => request_panic_for_tests(),
                     Ok(Ok(response)) => Outcome::Served(response),
                     Ok(Err(code)) => Outcome::Failed(format!("guest error code: {code:?}")),
                     Err(_) => Outcome::Failed("guest did not set a response".to_owned()),
@@ -2236,4 +2248,12 @@ impl ActorState {
         }
         named
     }
+}
+
+/// The panic of [`crate::ActorService::panic_next_request_for_tests`]: a
+/// host bug part way through a request event, on purpose.
+#[cfg(feature = "test-hooks")]
+#[allow(clippy::panic)]
+fn request_panic_for_tests() -> ! {
+    panic!("test hook: a request event panics after its guest answered")
 }

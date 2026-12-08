@@ -871,3 +871,58 @@ async fn an_alarm_on_a_full_node_is_never_placed() {
     }
     panic!("the alarm was due before the socket took its actor's slot, twice");
 }
+
+/// A placed request that panicked on its receiver after its durable
+/// write (a host bug, the mailbox answering `Gone`) may have run there:
+/// the client gets a 500 with the outcome unknown, the receiver never
+/// marks it as not run, and its sender never runs it a second time.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_placed_request_that_panicked_is_not_run_again() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let dirs = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let a = placing_node("a", dirs.0.path(), &store, 10).await;
+    let b = placing_node("b", dirs.1.path(), &store, 10).await;
+    settle().await;
+    b.service.panic_next_request_for_tests();
+    let mut panicked = None;
+    for i in 0..9 {
+        let name = format!("p{i}");
+        let r = send(a.addr, "POST", &format!("/actor/t/{name}/durable"), "").await;
+        if r.status == 200 && r.node.as_deref() == Some("a") {
+            assert_eq!(r.body.trim(), "1", "{name}");
+            continue;
+        }
+        panicked = Some((name, r));
+        break;
+    }
+    let (name, r) = panicked.expect("nothing was placed on b");
+    assert!(
+        !b.service.request_panic_pending_for_tests(),
+        "b never ran the request: {}",
+        r.head
+    );
+    assert_eq!(r.status, 500, "{}: {}", r.head, r.body);
+    assert_eq!(
+        r.header("x-wasmkeep-outcome").as_deref(),
+        Some("unknown"),
+        "{}",
+        r.head
+    );
+    assert_eq!(r.header("x-wasmkeep-placed"), None, "{}", r.head);
+    // b took it as placed and did not mark it as not run; a did not run
+    // it after a refusal (both nodes share this process's metrics).
+    let received = |o: &str| {
+        metric(&format!(
+            r#"wasmkeep_placements_received_total{{{APP},outcome="{o}"}}"#
+        ))
+    };
+    let sent = |o: &str| {
+        metric(&format!(
+            r#"wasmkeep_placements_total{{{APP},kind="request",outcome="{o}"}}"#
+        ))
+    };
+    assert_eq!((received("acquired"), received("refused")), (1, 0));
+    assert_eq!((sent("placed"), sent("refused")), (1, 0));
+    // Its one write landed, once (the panic dropped b's hold of it).
+    assert_eq!(super::deletes::read(a.addr, &name).await, "1");
+}

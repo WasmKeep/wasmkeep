@@ -170,3 +170,55 @@ async fn a_wake_during_the_expiry_wins() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
+
+/// An expiry job that finds an alarm the listing missed (its index entry
+/// gone) keeps the actor and arms the alarm on the node that collects: no
+/// other node's timer has it, and no sweep would find it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_alarm_the_listing_missed_is_armed_by_the_expiry() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+    let idle = Duration::from_millis(200);
+    let limit = Duration::from_secs(1);
+    let _a = expiring("a", dirs[0].path(), &store, idle, limit).await;
+    let b = expiring("b", dirs[1].path(), &store, idle, limit).await;
+    settle().await;
+    write(b.addr, "unlisted", 2).await;
+    let r = send(b.addr, "POST", "/actor/t/unlisted/alarm?in=5000", "").await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    eventually("indexed", async || {
+        !index_entries_for(&store, "unlisted").await.is_empty()
+    })
+    .await;
+    eventually("hibernated", async || b.service.resident() == 0).await;
+    // The node that set the alarm stops (its timer with it), and the
+    // index loses the entry: only the actor's database has the alarm.
+    stop_listening(b).await;
+    {
+        use object_store::ObjectStoreExt as _;
+        for key in index_entries_for(&store, "unlisted").await {
+            store
+                .delete(&object_store::path::Path::from(key))
+                .await
+                .unwrap();
+        }
+    }
+    // No request to the actor from here on: any event would arm the alarm
+    // itself. Until it is due, the alarm keeps the actor.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(
+        !deleted(&store, "unlisted").await,
+        "an actor with an alarm expired"
+    );
+    // Once delivered (and cleared), the actor is idle with no alarm, and
+    // the next passes delete it. An alarm never armed would keep it for
+    // good.
+    let started = std::time::Instant::now();
+    while !deleted(&store, "unlisted").await {
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "the alarm the listing missed was never delivered"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}

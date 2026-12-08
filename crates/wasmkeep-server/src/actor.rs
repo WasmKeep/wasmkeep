@@ -524,6 +524,10 @@ struct ServiceInner {
     tombstone_seen: std::sync::atomic::AtomicBool,
     /// The app's files (ADR 0030), in the bucket or on this node's disk.
     blobs: Arc<crate::blobs::Blobs>,
+    /// The next request event here panics once its guest set a response,
+    /// before the response is handed back (test hooks).
+    #[cfg(feature = "test-hooks")]
+    panic_next_request: std::sync::atomic::AtomicBool,
 }
 
 impl ServiceInner {
@@ -885,6 +889,25 @@ impl ActorService {
             return false;
         };
         matches!(self.take_here(&address).await, moving::Taken::Held)
+    }
+
+    /// Tests: the next request event this node runs panics after its
+    /// guest set a response (any durable write in it landed), before the
+    /// response is handed back: a host bug part way through an event.
+    #[cfg(feature = "test-hooks")]
+    pub fn panic_next_request_for_tests(&self) {
+        self.inner
+            .panic_next_request
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Tests: whether the request event armed by
+    /// [`Self::panic_next_request_for_tests`] is still to come.
+    #[cfg(feature = "test-hooks")]
+    pub fn request_panic_pending_for_tests(&self) -> bool {
+        self.inner
+            .panic_next_request
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Tests: how long ago this node recorded a take of actor `class/name`
