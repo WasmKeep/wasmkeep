@@ -157,8 +157,9 @@ pub struct EgressPolicy {
     pub allow: Vec<IpRange>,
     /// Ports in [`BAD_PORTS`] guests may reach anyway (a mail relay).
     allow_ports: Vec<u16>,
-    /// Node-wide budgets, shared by every actor using this policy.
-    limits: Arc<NodeLimits>,
+    /// Node-wide budgets, shared by every actor using this policy (and
+    /// by other policies given the same [`NodeLimits`]).
+    limits: NodeLimits,
     /// Certificate authorities trusted besides the public ones (a private
     /// CA for an internal API).
     extra_roots: Vec<rustls::pki_types::CertificateDer<'static>>,
@@ -173,10 +174,24 @@ impl Default for EgressPolicy {
     }
 }
 
-#[derive(Debug)]
-struct NodeLimits {
+/// The node's outbound budgets: requests open at once and name lookups in
+/// flight. Every policy built with [`EgressPolicy::allowing`] has its own;
+/// a process serving several apps gives each app's policy the same one
+/// ([`EgressPolicy::sharing`]), so the node's limit holds for the process
+/// and not once per app. Clones share the budgets.
+#[derive(Debug, Clone)]
+pub struct NodeLimits {
     requests: Arc<tokio::sync::Semaphore>,
     lookups: Arc<tokio::sync::Semaphore>,
+}
+
+impl Default for NodeLimits {
+    fn default() -> Self {
+        Self {
+            requests: Arc::new(tokio::sync::Semaphore::new(PER_NODE_REQUESTS)),
+            lookups: Arc::new(tokio::sync::Semaphore::new(PER_NODE_LOOKUPS)),
+        }
+    }
 }
 
 impl EgressPolicy {
@@ -185,13 +200,18 @@ impl EgressPolicy {
         Self {
             allow,
             allow_ports: Vec::new(),
-            limits: Arc::new(NodeLimits {
-                requests: Arc::new(tokio::sync::Semaphore::new(PER_NODE_REQUESTS)),
-                lookups: Arc::new(tokio::sync::Semaphore::new(PER_NODE_LOOKUPS)),
-            }),
+            limits: NodeLimits::default(),
             extra_roots: Vec::new(),
             tls: Arc::default(),
         }
+    }
+
+    /// Takes its node budgets from `limits` instead of its own: every app
+    /// a process serves draws on the same requests and lookups.
+    #[must_use]
+    pub fn sharing(mut self, limits: &NodeLimits) -> Self {
+        self.limits = limits.clone();
+        self
     }
 
     /// Also trusts these certificate authorities for HTTPS (DER), besides
@@ -492,12 +512,32 @@ async fn connect(
         tracing::debug!(host, addresses = ?addrs, "outbound request refused: no allowed address");
         return Err(dns_error());
     }
+    connect_first(&allowed, deadline, TcpStream::connect).await
+}
+
+/// Connects to the first of `addrs` that answers before `deadline`. Each
+/// address gets an equal share of the time left (the last one all of it),
+/// so one that never answers cannot spend the whole deadline.
+async fn connect_first<S, F>(
+    addrs: &[SocketAddr],
+    deadline: tokio::time::Instant,
+    mut connect: impl FnMut(SocketAddr) -> F,
+) -> Result<S, Error>
+where
+    F: Future<Output = std::io::Result<S>>,
+{
     let mut last = Error::ConnectionRefused;
-    for addr in allowed {
-        match tokio::time::timeout_at(deadline, TcpStream::connect(addr)).await {
+    for (i, &addr) in addrs.iter().enumerate() {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return Err(Error::ConnectionTimeout);
+        }
+        let left = u32::try_from(addrs.len() - i).unwrap_or(u32::MAX);
+        let until = now + (deadline - now) / left;
+        match tokio::time::timeout_at(until, connect(addr)).await {
             Ok(Ok(stream)) => return Ok(stream),
             Ok(Err(e)) => last = Error::Connect(e),
-            Err(_) => return Err(Error::ConnectionTimeout),
+            Err(_) => last = Error::ConnectionTimeout,
         }
     }
     Err(last)
@@ -986,6 +1026,69 @@ mod tests {
         let fresh = Pin::from(other.send_request(request(), None, Box::new(async { Ok(()) })));
         assert!(!matches!(fresh.await, Err(Error::ConnectionLimitReached)));
         drop(held);
+    }
+
+    #[tokio::test]
+    async fn policies_sharing_node_limits_share_one_budget() {
+        // A process serving several apps gives each app's policy the same
+        // node budgets: the node's limit holds once, not once per app.
+        let limits = NodeLimits::default();
+        let allow = || vec!["127.0.0.1".parse().unwrap()];
+        let first = Arc::new(EgressPolicy::allowing(allow()).sharing(&limits));
+        let second = Arc::new(EgressPolicy::allowing(allow()).sharing(&limits));
+        let request = || {
+            ::http::Request::builder()
+                .uri("http://127.0.0.1:9999/")
+                .body(
+                    http_body_util::Empty::<Bytes>::new()
+                        .map_err(|never| match never {})
+                        .boxed_unsync(),
+                )
+                .unwrap()
+        };
+        // Fill the node's budget through the first app, PER_ACTOR_REQUESTS
+        // actors at a time.
+        let mut held = Vec::new();
+        for _ in 0..PER_NODE_REQUESTS / PER_ACTOR_REQUESTS {
+            let mut hooks = EgressHooks::new(Arc::clone(&first));
+            for _ in 0..PER_ACTOR_REQUESTS {
+                held.push(hooks.send_request(request(), None, Box::new(async { Ok(()) })));
+            }
+        }
+        let mut other_app = EgressHooks::new(Arc::clone(&second));
+        let refused =
+            Pin::from(other_app.send_request(request(), None, Box::new(async { Ok(()) })));
+        assert!(matches!(refused.await, Err(Error::ConnectionLimitReached)));
+        // A policy with its own budgets is not held back by them.
+        let mut alone = EgressHooks::new(Arc::new(EgressPolicy::allowing(allow())));
+        let fresh = Pin::from(alone.send_request(request(), None, Box::new(async { Ok(()) })));
+        assert!(!matches!(fresh.await, Err(Error::ConnectionLimitReached)));
+        drop(held);
+    }
+
+    #[tokio::test]
+    async fn an_address_that_never_answers_leaves_time_for_the_next() {
+        let silent: SocketAddr = "192.0.2.1:80".parse().unwrap();
+        let answers: SocketAddr = "192.0.2.2:80".parse().unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(600);
+        let connected = connect_first(&[silent, answers], deadline, |addr| async move {
+            if addr == silent {
+                std::future::pending::<()>().await;
+            }
+            Ok(addr)
+        })
+        .await;
+        assert_eq!(connected.ok(), Some(answers));
+        assert!(tokio::time::Instant::now() < deadline);
+
+        // When none answers, the whole deadline is spent and no more.
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(300);
+        let failed = connect_first(&[silent, silent], deadline, |_| async {
+            std::future::pending::<std::io::Result<()>>().await
+        })
+        .await;
+        assert!(matches!(failed, Err(Error::ConnectionTimeout)));
+        assert!(tokio::time::Instant::now() >= deadline);
     }
 
     #[test]

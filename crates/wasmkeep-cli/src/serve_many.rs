@@ -38,6 +38,8 @@ struct Shared {
     /// Presigns downloads when the start proof passed, once per process
     /// (ADR 0030, section 4): every app runtime, a restarted one included.
     presigner: Option<Arc<dyn object_store::signer::Signer>>,
+    /// The node's outbound budgets, shared by every app's policy.
+    egress_limits: wasmkeep_server::egress::NodeLimits,
 }
 
 /// Serves the apps `file` lists, `base` holding the process's flags.
@@ -150,6 +152,7 @@ pub(crate) fn serve_many(file: &NodeFile, base: &ServeArgs) -> anyhow::Result<()
         store,
         prefix,
         bucket: bucket.clone(),
+        egress_limits: wasmkeep_server::egress::NodeLimits::default(),
     });
     let mut specs = Vec::new();
     for (i, (mut args, hostnames)) in entries.into_iter().enumerate() {
@@ -234,7 +237,8 @@ async fn start_runtime(
         args.allow_outbound.clone(),
         args.allow_outbound_port.clone(),
         &args.outbound_ca,
-    )?;
+    )?
+    .sharing(&shared.egress_limits);
     let front_env = load_front_env(&args.front_env)?;
     let app_ref = AppRef::new(Arc::clone(&shared.store), &shared.prefix, &tenant, &name);
     // A deleted app is never served, and this node's files of it go
