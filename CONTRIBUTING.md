@@ -132,8 +132,9 @@ filesystem paths only.
 ## Contributor agreement
 
 Contributions need a signed **Contributor License Agreement** ([CLA.md](CLA.md)).
-On your first pull request, the CLA check asks you to sign by posting one
-comment; that covers all your later contributions. You keep the copyright in your work; the
+On your first pull request, the CLA check fails until you sign by posting
+one comment (the check's summary gives the exact text); that covers all
+your later contributions. You keep the copyright in your work; the
 CLA lets the project ship it under Apache-2.0 and also under commercial
 licenses ([ADR 0004](docs/adr/0004-cla-for-dual-licensing.md) explains why).
 
