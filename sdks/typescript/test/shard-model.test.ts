@@ -298,3 +298,58 @@ test('keeper remembers busy and old requests; late pages cannot recreate an ende
         w.close();
     }
 });
+function targetAt(w: World, source: string, step: string): [string, Uint8Array] {
+    for (let i = 0; i < 2000; i++) {
+        const c = loadChange(w.env(source));
+        if (c?.peer !== undefined && c.op !== undefined && loadChange(w.env(c.peer))?.step === step)
+            return [c.peer, u64s(c.op)];
+        assert(w.step(), 'the change ended first');
+    }
+    throw new Error('the target never reached ' + step);
+}
+test('a retried done is answered only once the end is in the bucket', () => {
+    const w = new World();
+    try {
+        const source = w.start(split), [target, op] = targetAt(w, source, 'open');
+        w.uploading = true;
+        assert.equal(w.deliver(source, target, 'done', op).status, 503);
+        assert.equal(loadChange(w.env(target)), undefined, 'committed, not in the bucket');
+        assert.equal(w.deliver(source, target, 'done', op).status, 503, 'a retry answered before the end landed');
+        w.uploading = false;
+        assert.equal(w.deliver(source, target, 'done', op).status, 200);
+        w.restart(target);
+        assert.equal(loadChange(w.env(target)), undefined, 'the restored target holds it');
+        w.finish();
+        assert.equal(w.directory.map.entries.length, 2);
+    }
+    finally {
+        w.close();
+    }
+});
+test('a retried drop is answered only once the end is in the bucket', () => {
+    const w = new World(100, 16);
+    try {
+        const source = w.start(split), [target, op] = targetAt(w, source, 'incoming');
+        const request = loadChange(w.env(source))!.request;
+        assert.equal(w.deliver('driver/main', source, 'cancel', new Writer().u64(0n).bytes(request).finish()).status, 200);
+        w.uploading = true;
+        let refused = 0;
+        for (let i = 0; i < 40; i++) {
+            const r = w.deliver(source, target, 'drop', op);
+            assert(!(r.status === 200 && hex(r.body) === hex(u64s(1n))), 'a drop answered ended before the end landed');
+            refused += r.status === 503 ? 1 : 0;
+        }
+        assert.equal(loadChange(w.env(target)), undefined, 'ended here, not in the bucket');
+        assert(refused >= 2, 'the end was retried');
+        w.uploading = false;
+        const r = w.deliver(source, target, 'drop', op);
+        assert.deepEqual([r.status, hex(r.body)], [200, hex(u64s(1n))]);
+        w.restart(target);
+        assert.equal(loadChange(w.env(target)), undefined, 'the restored target holds it');
+        w.finish();
+        assert.equal(w.directory.map.entries.length, 1);
+    }
+    finally {
+        w.close();
+    }
+});

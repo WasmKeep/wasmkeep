@@ -473,8 +473,10 @@ function targetOpen(env: Env, caller: string, body: Uint8Array): Reply {
 function targetDrop(env: Env, store: Store, c: Config, caller: string, body: Uint8Array): Reply {
     const batch = Math.max(c.cleanRows, 1), op = one(body)[0];
     let r = targetRow(env, caller, op);
+    // Ended here: a retry answers once that end is in the bucket, as the first
+    // call does, or the source would end a change a restored target still holds.
     if (!r)
-        return { status: 200, body: u64s(1n) };
+        return flush(env) ? { status: 200, body: u64s(1n) } : textReply(503, 'not durable: still uploading');
     if ('status' in r) {
         if (r.status !== 404)
             return r;
@@ -495,8 +497,9 @@ function targetDrop(env: Env, store: Store, c: Config, caller: string, body: Uin
 }
 function targetDone(env: Env, caller: string, body: Uint8Array): Reply {
     const op = one(body)[0], r = targetRow(env, caller, op);
+    // Ended here: answered once that end is in the bucket (`targetDrop`).
     if (!r)
-        return textReply(200, 'done');
+        return flush(env) ? textReply(200, 'done') : textReply(503, 'not durable: still uploading');
     if ('status' in r)
         return r.status === 404 ? textReply(409, 'stale: no such change here') : r;
     if (r.step !== 'open')
