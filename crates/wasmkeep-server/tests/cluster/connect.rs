@@ -15,7 +15,11 @@ use super::*;
 
 use std::collections::{BTreeMap, BTreeSet};
 
-/// The test database's URL with `sslmode=disable`, and its address.
+/// The test database's URL with `sslmode=disable`, and its address. The
+/// URL names that address, not its host: a host such as `localhost` can
+/// resolve to an address the database does not listen on (`::1` first,
+/// while it answers on 127.0.0.1 only), and the connection is allowed to
+/// this one address alone.
 fn database() -> Option<(String, SocketAddr)> {
     let url = std::env::var("WASMKEEP_TEST_POSTGRES_URL").ok()?;
     let url = if url.contains("sslmode=") {
@@ -25,13 +29,21 @@ fn database() -> Option<(String, SocketAddr)> {
     } else {
         format!("{url}?sslmode=disable")
     };
-    let rest = url.split_once("://").unwrap().1;
-    let host_port = rest.rsplit_once('@').unwrap().1.split('/').next().unwrap();
-    let addr = std::net::ToSocketAddrs::to_socket_addrs(host_port)
+    let (scheme, rest) = url.split_once("://").unwrap();
+    let (user, after) = rest.rsplit_once('@').unwrap();
+    let host_port = after.split('/').next().unwrap();
+    let path = &after[host_port.len()..];
+    let addrs: Vec<SocketAddr> = std::net::ToSocketAddrs::to_socket_addrs(host_port)
         .unwrap()
-        .next()
-        .unwrap();
-    Some((url, addr))
+        .collect();
+    let addr = addrs
+        .iter()
+        .copied()
+        .find(|a| {
+            std::net::TcpStream::connect_timeout(a, std::time::Duration::from_secs(2)).is_ok()
+        })
+        .unwrap_or(addrs[0]);
+    Some((format!("{scheme}://{user}@{addr}{path}"), addr))
 }
 
 fn pg_actor_wasm() -> &'static [u8] {

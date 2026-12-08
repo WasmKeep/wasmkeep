@@ -43,16 +43,28 @@ fn database() -> Option<(String, SocketAddr)> {
         format!("{url}?sslmode=disable")
     };
     let addr = host_port(&url);
-    Some((url, addr))
+    // The URL names that address, not its host: a host such as `localhost`
+    // can resolve to an address the database does not listen on (`::1`
+    // first, while it answers on 127.0.0.1 only), and the connection is
+    // allowed to this one address alone.
+    Some((through(&url, addr), addr))
 }
 
+/// The address of the URL's host the database answers on (the first one
+/// resolved if none does).
 fn host_port(url: &str) -> SocketAddr {
     let rest = url.split_once("://").unwrap().1;
     let host_port = rest.rsplit_once('@').unwrap().1.split('/').next().unwrap();
-    std::net::ToSocketAddrs::to_socket_addrs(host_port)
+    let addrs: Vec<SocketAddr> = std::net::ToSocketAddrs::to_socket_addrs(host_port)
         .unwrap()
-        .next()
-        .unwrap()
+        .collect();
+    addrs
+        .iter()
+        .copied()
+        .find(|a| {
+            std::net::TcpStream::connect_timeout(a, std::time::Duration::from_secs(2)).is_ok()
+        })
+        .unwrap_or(addrs[0])
 }
 
 /// `url` pointed at `to` instead of its own host and port.
