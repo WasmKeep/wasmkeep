@@ -1189,6 +1189,62 @@ async fn a_deleted_actors_history_is_collected_down_to_two_objects() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn an_erase_after_a_delete_that_hangs_is_cut_and_finished_by_the_idle_pass() {
+    // A durable delete's erase runs in the actor's mailbox. Every history
+    // delete it sends hangs: the erase is cut at its budget (it would hold
+    // the mailbox for good), and the idle pass after the delete's release
+    // finishes it at once, not a retention window (an hour here) later.
+    let shared: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let flaky = Arc::new(Flaky::new(
+        Arc::clone(&shared),
+        Arc::new(AtomicBool::new(false)),
+    ));
+    let store: Arc<dyn ObjectStore> = Arc::clone(&flaky) as Arc<dyn ObjectStore>;
+    let da = tempfile::tempdir().unwrap();
+    let a = node_retaining("a", da.path(), &store, Some(Duration::from_secs(3600))).await;
+    settle().await;
+    for _ in 0..10 {
+        assert_eq!(
+            send(a.addr, "POST", "/actor/t/gone/durable", "")
+                .await
+                .status,
+            200
+        );
+    }
+    flaky.hang_history_deletes.store(true, Ordering::SeqCst);
+    let deleting = tokio::spawn({
+        let addr = a.addr;
+        async move { send(addr, "POST", "/actor/t/gone/delete-durable", "").await }
+    });
+    eventually("the erase sent a history delete", async || {
+        flaky.history_deletes_hung.load(Ordering::SeqCst) > 0
+    })
+    .await;
+    // Deletes sent from now on are applied; the ones sent so far never are.
+    flaky.hang_history_deletes.store(false, Ordering::SeqCst);
+    let r = tokio::time::timeout(Duration::from_secs(60), deleting)
+        .await
+        .expect("the delete never answered")
+        .unwrap();
+    assert_eq!((r.status, r.body.trim()), (200, "deleted"));
+    let started = std::time::Instant::now();
+    loop {
+        let keys = actor_keys(&shared, "gone").await;
+        if keys.len() == 2 {
+            assert!(keys.iter().any(|k| k.contains("/snapshot/")), "{keys:?}");
+            assert!(keys.iter().any(|k| k.contains("/wal/")), "{keys:?}");
+            break;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(60),
+            "the erase was never finished: {} objects",
+            keys.len()
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_delete_whose_local_files_cannot_be_removed_still_records_an_empty_actor() {
     // The actor deletes itself, and removing its database file fails on
     // this node. The bucket must still record the empty database, not the

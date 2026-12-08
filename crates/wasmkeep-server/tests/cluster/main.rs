@@ -1345,6 +1345,10 @@ struct Flaky {
     restore_requests_ended_without_outcome: Arc<std::sync::atomic::AtomicU32>,
     /// Keep operator deletes pending while another replacement commits.
     hide_delete_requests: Arc<AtomicBool>,
+    /// Deletes of history objects (`/wal/`, `/snapshot/`) sent while set
+    /// never answer and are not applied; `history_deletes_hung` counts them.
+    hang_history_deletes: Arc<AtomicBool>,
+    history_deletes_hung: Arc<std::sync::atomic::AtomicU32>,
     /// Listings of ownership records (`.../owners/...`, an idle-expiry
     /// pass, ADR 0028) are taken, then handed back only this many ms later.
     delay_owner_lists_ms: Arc<std::sync::atomic::AtomicU64>,
@@ -1377,6 +1381,8 @@ impl Flaky {
             lost_owner_release_replies: Arc::default(),
             slow_owner_release_replies: Arc::default(),
             hang_wal_puts: Arc::default(),
+            hang_history_deletes: Arc::default(),
+            history_deletes_hung: Arc::default(),
             fail_released: Arc::default(),
             fail_puts_of: Arc::default(),
             hang_snapshot_puts: Arc::default(),
@@ -1876,6 +1882,8 @@ impl ObjectStore for Flaky {
     {
         use futures_util::StreamExt as _;
         let refuse = Arc::clone(&self.fail_request_deletes);
+        let hang = Arc::clone(&self.hang_history_deletes);
+        let hung = Arc::clone(&self.history_deletes_hung);
         let delay = Arc::clone(&self.delay_alarm_deletes_ms);
         let unannounced = Arc::clone(&self.restore_requests_ended_without_outcome);
         let (inner, hold, held, applied, release) = (
@@ -1888,6 +1896,8 @@ impl ObjectStore for Flaky {
         locations
             .then(move |location| {
                 let refuse = Arc::clone(&refuse);
+                let hang = hang.load(Ordering::SeqCst);
+                let hung = Arc::clone(&hung);
                 let delay = delay.load(Ordering::SeqCst);
                 let unannounced = Arc::clone(&unannounced);
                 let (inner, hold, held, applied, mut release) = (
@@ -1899,6 +1909,12 @@ impl ObjectStore for Flaky {
                 );
                 async move {
                     let path = location?;
+                    if hang
+                        && (path.as_ref().contains("/wal/") || path.as_ref().contains("/snapshot/"))
+                    {
+                        hung.fetch_add(1, Ordering::SeqCst);
+                        std::future::pending::<()>().await;
+                    }
                     if delay > 0 && path.as_ref().starts_with(&test_key(Family::Alarms, "")) {
                         tokio::time::sleep(Duration::from_millis(delay)).await;
                     }

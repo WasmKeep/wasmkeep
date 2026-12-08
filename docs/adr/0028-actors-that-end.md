@@ -141,7 +141,13 @@ inside its call, so that the answer can follow it:
   database) and fsyncs the directory. If that fails it answers
   `internal`, storage stays refused (the database is closed), a retry
   removes the files again and answers by its own outcome, and the end of
-  the event removes them as `delete-self` does.
+  the event removes them as `delete-self` does. On a single node a
+  `delete-self` whose files cannot be removed is not done: no bucket
+  records an empty actor, so the files that stay are its state and its
+  next event opens them (perhaps without their WAL, which goes first).
+  It is logged as an error and counted in
+  `wasmkeep_actor_delete_failures_total{how="self"}`, never in the deletes
+  done.
 - **After `ok`** the actor is deleted. Storage calls later in the same
   event are refused with `not-allowed` ("deleted in this event"),
   `get-alarm` returns none and `set-alarm` and `clear-alarm` do nothing.
@@ -246,9 +252,26 @@ instance, no `on-init`):
    request's **outcome** beside it, `<id>.done` (`<id>.absent` for no such
    actor), then deletes the request, then hibernates the stub (the hold is
    released). If the outcome cannot be written, the request stays for the
-   next pass. The snapshot and the erase follow; a failure there leaves
-   old history objects in the bucket, which no restore uses, until the
-   actor writes again (`wasmkeep_history_collect_failures_total`).
+   next pass. The snapshot at the reset and the erase are made before the
+   actor is given up, the erase bounded by one upload budget, since it
+   holds the actor's mailbox. A failed snapshot leaves old history
+   objects in the bucket, which no restore uses, until the actor writes
+   again (`wasmkeep_history_collect_failures_total`). An erase that does
+   not finish, out of attempts or cut at its budget, is owed to the idle
+   pass (ADR 0042) that the delete's own release queues: due at once
+   (past the clock skew bound) and deleting at a zero window, as the
+   erase would have, not one retention window later. It is owed only if
+   that release's acknowledged head is still the snapshot at the reset;
+   a write since keeps the ordinary window for what it wrote. The same
+   holds after `delete-self` and `delete-self-durable`. The idle pass
+   cannot finish it when idle compaction is off, when the class has an
+   idle limit (so never after an idle expiry), when its queue is full,
+   when the node restarts first (the queue is in memory), when the
+   release's answer is lost (it never learns the version it wrote), when
+   the release landed before the erase gave up (a `delete-self` whose
+   files went erases in the background while the actor stays resident),
+   or when the actor is acquired again first: the history then stays
+   until the actor writes again and a later snapshot collects it.
    Outcomes remain readable and expire after the request TTL (one hour).
 
 **By the actor's state:**

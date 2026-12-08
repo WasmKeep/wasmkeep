@@ -17,6 +17,18 @@ pub(crate) struct Collector {
 }
 
 impl Collector {
+    /// A collector of the history under `prefix` in `store`, for a hold of
+    /// `generation` that stays valid (tests elsewhere in the crate).
+    #[cfg(test)]
+    pub(crate) fn for_tests(store: Arc<dyn ObjectStore>, prefix: &str, generation: u64) -> Self {
+        Self {
+            store,
+            prefix: prefix.into(),
+            generation,
+            lease: LeaseView::always_valid(generation),
+        }
+    }
+
     /// The owner's generation.
     pub(crate) fn generation(&self) -> u64 {
         self.generation
@@ -152,9 +164,10 @@ impl Collector {
             // The stream outlives the batch: it takes its own copies.
             let owned: Vec<StorePath> = batch.to_vec();
             let locations = futures_util::stream::iter(owned.into_iter().map(Ok)).boxed();
-            let results: Vec<object_store::Result<StorePath>> =
-                self.store.delete_stream(locations).collect().await;
-            for r in results {
+            // Each result taken as the stream yields it: a pass cut short
+            // (a caller's budget) still counts what was deleted before.
+            let mut results = self.store.delete_stream(locations);
+            while let Some(r) = results.next().await {
                 match r {
                     Ok(_) | Err(object_store::Error::NotFound { .. }) => {
                         deleted += 1;
