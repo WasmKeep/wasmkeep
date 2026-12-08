@@ -280,6 +280,40 @@ async fn a_durable_delete_whose_upload_fails_says_so_and_keeps_the_data() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_durable_delete_in_on_alarm_leaves_no_alarm() {
+    // `delete-self-durable` from `on-alarm`, returning or failing after
+    // it: the delete stands, no alarm is left pending or indexed, and
+    // nothing runs again.
+    let (store, a, b, _dirs) = two_nodes(Duration::from_secs(30)).await;
+    for (name, mode) in [("ondel", ""), ("ondelfail", "=fail")] {
+        write(a.addr, name, 2).await;
+        let r = send(
+            a.addr,
+            "POST",
+            &format!("/actor/t/{name}/delete-on-alarm?durable{mode}"),
+            "",
+        )
+        .await;
+        assert_eq!(r.status, 200, "{}", r.body);
+        let r = send(a.addr, "POST", &format!("/actor/t/{name}/alarm?in=0"), "").await;
+        assert_eq!(r.status, 200, "{}", r.body);
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        wait_unindexed(&store, name, Duration::from_secs(5)).await;
+        for node in [&a, &b] {
+            assert_eq!(
+                read(node.addr, name).await,
+                "0",
+                "{name}: the data came back"
+            );
+            for (path, want) in [("alarm", "none"), ("attempts", "0")] {
+                let r = send(node.addr, "GET", &format!("/actor/t/{name}/{path}"), "").await;
+                assert_eq!((r.status, r.body.trim()), (200, want), "{name} {path}");
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn storage_is_refused_after_a_durable_delete_in_the_same_event() {
     let (_store, a, b, _dirs) = two_nodes(Duration::from_secs(30)).await;
     write(a.addr, "then", 2).await;
