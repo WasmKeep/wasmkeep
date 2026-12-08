@@ -99,7 +99,7 @@ sockets may hold queued toward their clients, default 1 GiB, see
 [socket limits](socket-limits.md#queued-bytes)), `max-queued-bytes-per-client`,
 as `--max-queued-bytes-per-client` (bytes one client address may hold
 queued, default an eighth of each app's, 0 for none: behind a load
-balancer; added in 0.12.1, remove it before going back to an earlier
+balancer; added in 0.13.0, remove it before going back to an earlier
 version), `max-channels-per-socket`
 and `max-channel-bytes-per-socket`, as their flags (channels, see
 [socket limits](socket-limits.md#channels); remove them before going back

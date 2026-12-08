@@ -985,7 +985,7 @@ lands them.
 
 Both are sent only to a witness whose node announces a new capability
 word, `witness-landings`. The store of 0.12.0 could record a landing at
-its tenure's base and then refuse to open (fixed in 0.12.1, whose store
+its tenure's base and then refuse to open (fixed in 0.13.0, whose store
 answers such a landing without storing it), and these landings reach
 that case more often than the ones 0.12.0's owner sent. Beside a witness
 without the word, an owner tells exactly what 0.12.0 told.
