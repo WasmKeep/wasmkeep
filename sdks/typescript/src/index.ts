@@ -28,10 +28,8 @@ import "./text";
 import "./console";
 import { explainMissing } from "./engines";
 import { describeError } from "./errors";
-import * as wkStorage from "wasmkeep:actor/storage@0.2.0";
 import * as wkAlarms from "wasmkeep:actor/alarms@0.2.0";
 import * as wkSockets from "wasmkeep:actor/websockets@0.2.0";
-import type { Value } from "wasmkeep:actor/types@0.2.0";
 import type { IncomingRequest, ResponseOutparam } from "wasi:http/types@0.2.12";
 import { release, respond, toRequest } from "./handler";
 import type { ActorRequest, ActorResponse } from "./request";
@@ -56,111 +54,7 @@ export * as http from "./http";
 
 // ---------------------------------------------------------------- storage
 
-/** A value bound to or read from SQL. Integers that do not fit a JS number
- * exactly are `bigint`. */
-export type SqlValue = null | number | bigint | string | Uint8Array | boolean;
-
-/** One row, by column name. */
-export type Row = Record<string, SqlValue>;
-
-/** A failed SQL statement. `kind` is one of: syntax, constraint, bind,
- * multiple-statements, quota-exceeded, not-allowed, internal. */
-export class SqlError extends Error {
-  constructor(
-    readonly kind: string,
-    message: string,
-  ) {
-    super(message);
-    this.name = "SqlError";
-  }
-}
-
-function toValue(v: SqlValue): Value {
-  if (v === null || v === undefined) return { tag: "null" };
-  if (typeof v === "boolean") return { tag: "integer", val: v ? 1n : 0n };
-  if (typeof v === "bigint") return { tag: "integer", val: v };
-  if (typeof v === "number") {
-    return Number.isInteger(v) ? { tag: "integer", val: BigInt(v) } : { tag: "real", val: v };
-  }
-  if (typeof v === "string") return { tag: "text", val: v };
-  return { tag: "blob", val: v };
-}
-
-function fromValue(v: Value): SqlValue {
-  switch (v.tag) {
-    case "null":
-      return null;
-    case "integer":
-      return v.val >= BigInt(Number.MIN_SAFE_INTEGER) && v.val <= BigInt(Number.MAX_SAFE_INTEGER)
-        ? Number(v.val)
-        : v.val;
-    case "real":
-      return v.val;
-    case "text":
-      return v.val;
-    case "blob":
-      return v.val;
-  }
-}
-
-function sql<T>(f: () => T): T {
-  try {
-    return f();
-  } catch (e) {
-    // jco throws WIT errors as an object whose `payload` is the error value.
-    const p = (e as { payload?: { kind?: string; message?: string } }).payload;
-    if (p && typeof p.message === "string") throw new SqlError(p.kind ?? "internal", p.message);
-    throw e;
-  }
-}
-
-/** The actor's private SQLite database. */
-export const storage = {
-  /** Runs a statement that returns no rows; returns the rows changed. */
-  exec(statement: string, ...params: SqlValue[]): number {
-    return Number(sql(() => wkStorage.exec(statement, params.map(toValue))));
-  },
-  /** Like `exec`, but returns only once the write is durable (replicated to
-   * the cluster's bucket, or fsynced on a single node). Inside a transaction
-   * it takes only `COMMIT` (or `END`), which makes the whole transaction
-   * durable. */
-  execDurable(statement: string, ...params: SqlValue[]): number {
-    return Number(sql(() => wkStorage.execDurable(statement, params.map(toValue))));
-  },
-  /** Runs a statement and returns its rows as objects. */
-  query(statement: string, ...params: SqlValue[]): Row[] {
-    const rows = sql(() => wkStorage.query(statement, params.map(toValue)));
-    return rows.values.map((values) => {
-      const row: Row = {};
-      rows.columns.forEach((c, i) => (row[c] = fromValue(values[i])));
-      return row;
-    });
-  },
-  /** Deletes this actor once the current event ends. */
-  deleteSelf(): void {
-    wkStorage.deleteSelf();
-  },
-  /** Deletes this actor now, and returns only once the delete is durable
-   * (recorded in the cluster's bucket, or the files removed and fsynced on
-   * a single node). Later storage calls in the same event throw
-   * `not-allowed`. Throws a `SqlError`: `not-allowed` inside a transaction
-   * (nothing changed), `internal` when the delete is not known to be
-   * durable (calling it again is safe). */
-  deleteSelfDurable(): void {
-    sql(() => wkStorage.deleteSelfDurable());
-  },
-  /** Returns once every write this actor committed before the call is
-   * durable (in the cluster's bucket, or fsynced on a single node), without
-   * running a statement. Throws a `SqlError`: `not-allowed` inside a
-   * transaction, `internal` when those writes are not known to be durable
-   * (fail the request; a message starting `not durable: still uploading`
-   * means the writes stay committed and usually become durable soon after).
-   * Needs a node of the same release: a component built with this SDK
-   * imports it even when it never calls it. */
-  flush(): void {
-    sql(() => wkStorage.flush());
-  },
-};
+export { storage, SqlError, type Row, type SqlValue } from "./storage";
 
 // ----------------------------------------------------------------- alarms
 

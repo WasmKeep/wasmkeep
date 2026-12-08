@@ -6,7 +6,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { decodeStatus, delay, encodeStatus, settings, type Status } from "../src/workflow-wire";
 import { FetchError, splitUrl } from "../src/url";
-import { hex } from "../src/wire";
+import { hex, Writer } from "../src/wire";
 
 test("the status encodes as the Rust SDK encodes it", () => {
   const s: Status = { state: "waiting", wakeAt: 42, waitingFor: ["approved", "paid"], positions: 3 };
@@ -17,6 +17,25 @@ test("the status encodes as the Rust SDK encodes it", () => {
   assert.equal(back?.state, "completed");
   assert.deepEqual(back?.output, new Uint8Array());
   assert.equal(decodeStatus(new TextEncoder().encode("junk")), undefined);
+});
+
+test("the status decodes text strictly, as the other SDKs: a BOM is kept, malformed UTF-8 refused", () => {
+  const bom = new Uint8Array([0xef, 0xbb, 0xbf]);
+  const raw = (state: Uint8Array, names: Uint8Array, error = new Uint8Array()) =>
+    new Writer().bytes(state).u64(0).bytes(names).u64(0).bytes(new Uint8Array()).bytes(error).u64(1).finish();
+  const utf8 = (s: string) => new TextEncoder().encode(s);
+  const withBom = (s: string) => new Uint8Array([...bom, ...utf8(s)]);
+  // A name that starts with a BOM keeps it.
+  assert.deepEqual(decodeStatus(encodeStatus({ state: "waiting", waitingFor: ["\uFEFFpaid", "sent"], positions: 1 }))?.waitingFor, ["\uFEFFpaid", "sent"]);
+  assert.deepEqual(decodeStatus(raw(utf8("waiting"), withBom("paid")))?.waitingFor, ["\uFEFFpaid"]);
+  assert.equal(decodeStatus(raw(utf8("running"), new Uint8Array(), withBom("why")))?.error, "\uFEFFwhy");
+  // A state with a BOM is no state.
+  assert.equal(decodeStatus(raw(withBom("running"), new Uint8Array())), undefined);
+  // Malformed UTF-8 in any text field makes the status malformed.
+  const bad = new Uint8Array([0x70, 0xff, 0x61]);
+  assert.equal(decodeStatus(raw(bad, new Uint8Array())), undefined);
+  assert.equal(decodeStatus(raw(utf8("waiting"), bad)), undefined);
+  assert.equal(decodeStatus(raw(utf8("failed"), new Uint8Array(), bad)), undefined);
 });
 
 test("backoff doubles up to its cap", () => {
