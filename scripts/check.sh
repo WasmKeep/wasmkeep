@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
 # Quick checks follow changed files; --full is the local pre-merge code gate.
 # --s3 runs the suites gated on an S3 bucket (moto unless WASMKEEP_TEST_S3_BUCKET
-# and the AWS_* variables already name one). --deep runs every simulation
+# and the AWS_* variables already name one). --connect runs the suites gated
+# on a PostgreSQL (scripts/connect-suites.sh: the database
+# WASMKEEP_TEST_POSTGRES_URL names, or one it starts with docker or podman,
+# else listed as not run). --deep runs every simulation
 # for CHECK_DEEP_SEEDS seeds (20,000 by default), one at a time, in release
 # mode at low priority (about half an hour at 20,000 on an 8-core desktop:
 # about 11 s of tests at 200 seeds), logging to target/deep/.
@@ -15,13 +18,15 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 full=false
 s3=false
+connect=false
 deep=false
 for arg in "$@"; do
   case "$arg" in
     --full) full=true ;;
     --s3) s3=true ;;
+    --connect) connect=true ;;
     --deep) deep=true ;;
-    *) echo "usage: $0 [--full] [--s3] [--deep] (WASMKEEP_TEST_THREADS=N caps nextest's threads)" >&2; exit 2 ;;
+    *) echo "usage: $0 [--full] [--s3] [--connect] [--deep] (WASMKEEP_TEST_THREADS=N caps nextest's threads)" >&2; exit 2 ;;
   esac
 done
 threads=()
@@ -343,6 +348,20 @@ if $s3; then
   ./scripts/s3-suites.sh
 elif $full || $rust; then
   skip 'the S3 suites (s3, failover, cluster_tls, cluster_status, deploy_config, cluster_diagnose, cluster files/assets/feed): --s3'
+fi
+if $connect; then
+  step 'PostgreSQL suites'
+  connect_skipped=$(mktemp)
+  CONNECT_SKIPPED="$connect_skipped" ./scripts/connect-suites.sh
+  while IFS= read -r line; do not_run+=("$line"); done < "$connect_skipped"
+  rm -f "$connect_skipped"
+elif $full || $rust; then
+  skip 'the PostgreSQL suites (the connector): --connect'
+fi
+# The feed's PostgreSQL target tests, wherever the nextest run above selects
+# the CLI, pass without a database when the variable is unset: say so.
+if { $full || $rust; } && [ -z "${WASMKEEP_TEST_POSTGRES_URL:-}" ]; then
+  skip "the feed's PostgreSQL target tests, where selected (WASMKEEP_TEST_POSTGRES_URL unset)"
 fi
 if $full; then
   # Every example and every language against the same tests, as the CI's
