@@ -482,19 +482,27 @@ impl EgressHooks {
 }
 
 /// Runs `fut` until the event that started it ends; then it is dropped,
-/// with what it holds (its permits, its connection), and fails.
+/// with what it holds (its permits, its connection), and gives `cut`.
 async fn within_event<T>(
     fut: impl Future<Output = Result<T, Error>>,
     event_end: impl Future<Output = ()>,
+    cut: impl FnOnce() -> Result<T, Error>,
 ) -> Result<T, Error> {
     tokio::select! {
         biased;
         () = event_end => {
             tracing::debug!("outbound request cut: the event that sent it ended");
-            Err(Error::InternalError(Some("the event that sent this request ended".into())))
+            cut()
         }
         out = fut => out,
     }
+}
+
+/// What a request still waiting for its head gives when its event ends.
+fn event_ended<T>() -> Result<T, Error> {
+    Err(Error::InternalError(Some(
+        "the event that sent this request ended".into(),
+    )))
 }
 
 type SendResult = wasmtime_wasi_http::Result<(
@@ -552,6 +560,11 @@ impl WasiHttpHooks for EgressHooks {
                         io.await
                     },
                     io_ends,
+                    // The connection is dropped either way; `wasi:http`
+                    // logs a worker's error as a warning, and a cut is
+                    // expected, not a fault. The kept body reads as an
+                    // error, its connection gone.
+                    || Ok(()),
                 );
                 Ok((
                     response.map(BodyExt::boxed_unsync),
@@ -559,6 +572,7 @@ impl WasiHttpHooks for EgressHooks {
                 ))
             },
             sending_ends,
+            event_ended,
         ))
     }
 }
@@ -1335,10 +1349,8 @@ mod tests {
             Pin::from(pending).await,
             Err(Error::InternalError(Some(_)))
         ));
-        assert!(matches!(
-            worker.await.unwrap(),
-            Err(Error::InternalError(Some(_)))
-        ));
+        // The worker ends, quietly: wasi:http would log an error.
+        assert!(matches!(worker.await.unwrap(), Ok(())));
         assert_eq!(held(&hooks), 0);
         assert_eq!(policy.app.requests.available_permits(), PER_NODE_REQUESTS);
         assert_eq!(

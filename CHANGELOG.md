@@ -400,6 +400,13 @@ The text under a version's heading is its GitHub release text
   `drained`. The peer now answers 409, and the sender offers the alarm to
   another node, keeping it until one that fires alarms takes it; the peer
   is left out of alarm hand-offs only, and still takes actors.
+- **Cluster: the rebalance pass no longer moves an actor while a stopped
+  node comes back.** A node becoming live again was published to the
+  live peers and taken off the nodes away in two steps, and the pass read
+  the two lists apart, so a pass in between could find the node in
+  neither, not pause, and move an actor to its home over the other nodes
+  (ADR 0040, section 14: nothing moves while a stopped node may come
+  back). Both lists are now published and read together.
 - **Tests and simulations.**
   - The simulations read their seed count through one parser
     (`wasmkeep_sim::seeds`): `WASMKEEP_SIM_SEEDS=0` ran no seed and passed,
