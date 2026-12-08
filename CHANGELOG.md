@@ -31,6 +31,14 @@ In development; nothing is released from this section yet.
   `wasmkeep_connect_calls_total`, `wasmkeep_connect_call_seconds`,
   `wasmkeep_connect_pool_connections`,
   `wasmkeep_connect_pool_wait_seconds`, `wasmkeep_connect_connects_total`.
+- **The `[dev] connections` file is never published or served.** In
+  project mode, a deploy refuses the file of URLs under any name (a hard
+  link at any depth included, judged on each file the asset scan opens),
+  and refuses a scan during which it is replaced; `wasmkeep dev` checks
+  every asset read, so an asset replaced by a link to it is not served.
+  `wasmkeep deploy --assets DIR` with flags only (no project file) is not
+  filtered. Asset scans now need Unix (Linux or macOS) for deploy, as
+  they already did for `wasmkeep dev`.
 - **Narrower worlds for TypeScript and Python builds.** The engines import
   every interface of the world they build for, so `actor-without-files`
   and `front-without-files` now leave out connectors too, and

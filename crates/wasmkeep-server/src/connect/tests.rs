@@ -70,6 +70,8 @@ struct Seen {
     closed: AtomicUsize,
     /// Startup messages received.
     startups: AtomicUsize,
+    /// Messages received after the handshake.
+    messages: AtomicUsize,
 }
 
 struct Server {
@@ -213,6 +215,7 @@ async fn run_session<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
         let len = socket.read_u32().await? as usize;
         let mut body = vec![0u8; len - 4];
         socket.read_exact(&mut body).await?;
+        seen.messages.fetch_add(1, Ordering::SeqCst);
         match mode {
             Mode::Stall | Mode::NoKey => continue,
             Mode::Cut => return Ok(()),
@@ -708,11 +711,11 @@ async fn a_batch_cut_inside_leaves_nothing_committed() {
         let c = Arc::clone(&c);
         tokio::spawn(async move { c.call("c", far(), "main", work, None).await })
     };
+    // The server has the batch's first message: the cut is inside it.
     eventually("the batch sent", || {
-        s.seen.accepted.load(Ordering::SeqCst) == 1 && c.counts("main") == Some((0, 1, 0))
+        s.seen.messages.load(Ordering::SeqCst) >= 1 && c.counts("main") == Some((0, 1, 0))
     })
     .await;
-    tokio::time::sleep(Duration::from_millis(50)).await;
     call.abort();
     let _ = call.await;
     eventually("the cancel", || s.seen.cancels.load(Ordering::SeqCst) == 1).await;
@@ -1399,6 +1402,7 @@ async fn a_connect_aborted_before_its_first_poll_frees_its_slot_and_its_attempt(
     assert_eq!(seen.counts, Some((0, 0, 0)));
     assert_eq!((seen.sockets_during, seen.sockets_after), (4, 4));
     assert_eq!(s.seen.accepted.load(Ordering::SeqCst), 0, "never ran");
+    assert!(seen.next_checkout, "the next checkout takes the attempt");
     // The binding's next connect is not held back by a lost attempt.
     assert!(c.call("c", far(), "main", select(), None).await.is_ok());
 }
@@ -1422,7 +1426,31 @@ async fn a_connect_aborted_mid_handshake_returns_its_socket_and_slot() {
     .await;
     assert_eq!(seen.sockets_after, 4, "and gave it back");
     assert_eq!(seen.counts, Some((0, 0, 0)));
-    assert!(!seen.attempting_after);
+    assert!(!seen.attempting_before && !seen.attempting_after);
+    assert!(seen.next_checkout);
+}
+
+#[tokio::test]
+async fn a_backoff_retry_aborted_mid_handshake_gives_back_its_attempt() {
+    // The binding is failing: the slot carries its one attempt (the retry
+    // after the backoff), and the abort comes inside that retry's handshake.
+    let s = server(Mode::HeldHello).await;
+    let c = connectors_for(opened(s.addr).with_sockets(4), &plain_url(s.addr), 2);
+    let startups = &s.seen.startups;
+    let in_handshake = || startups.load(Ordering::SeqCst) == 1;
+    let seen = c
+        .abort_a_connect("c", "main", true, Some(&in_handshake))
+        .await;
+    assert!(seen.attempting_before, "the retry held the attempt");
+    assert_eq!(seen.sockets_during, 3, "the retry held a socket");
+    eventually("the server saw the connection close", || {
+        s.seen.closed.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    assert!(!seen.attempting_after, "the attempt is given back");
+    assert_eq!(seen.sockets_after, 4, "and the socket");
+    assert_eq!(seen.counts, Some((0, 0, 0)));
+    assert!(seen.next_checkout, "the next retry is not held back");
 }
 
 #[test]
@@ -1433,7 +1461,7 @@ fn a_runtime_shut_down_with_a_connect_in_flight_frees_its_slot() {
         .build()
         .unwrap();
     let (c, addr) = rt.block_on(async {
-        let s = server(Mode::SlowHello).await;
+        let s = server(Mode::HeldHello).await;
         let c = Arc::new(connectors_for(
             opened(s.addr).with_sockets(4),
             &plain_url(s.addr),
@@ -1443,9 +1471,10 @@ fn a_runtime_shut_down_with_a_connect_in_flight_frees_its_slot() {
             let c = Arc::clone(&c);
             tokio::spawn(async move { c.call("c", far(), "main", select(), None).await })
         };
-        // In the handshake: the server has the connection, the slot is taken.
+        // In the handshake: the server holds the startup message unanswered,
+        // and the slot is taken.
         eventually("in the handshake", || {
-            s.seen.accepted.load(Ordering::SeqCst) == 1 && c.counts("main") == Some((0, 1, 0))
+            s.seen.startups.load(Ordering::SeqCst) == 1 && c.counts("main") == Some((0, 1, 0))
         })
         .await;
         drop(call);

@@ -246,19 +246,21 @@ The `[dev] connections` file holds passwords and is never deployed: keep
 it out of version control, as `.env.local`. A deploy is refused when it is
 a `config` file (by any path or link), or inside the `[assets]` directory;
 the asset scan also refuses any file that is the same file under another
-name (a hard link), at any depth. That check reads files' identities,
-which needs Unix: elsewhere, a deploy of a project whose `[dev]
-connections` file exists is refused. Two limits of these checks, both
-about a developer's own file on their own machine:
+name (a hard link), at any depth, judged on each file it opens. The file
+is held open from the start of the scan, and a deploy during which it is
+replaced (or appears) is refused: run it again. A path there that cannot
+be read, other than a missing file, refuses the deploy.
 
-- The file is identified when a deploy or a `wasmkeep dev` scan starts.
-  Do not replace it (a new file under the same name) while a deploy runs
-  or while `wasmkeep dev` serves: a replacement is a new file the running
-  scan does not know.
-- `wasmkeep dev` serves assets by name, reading each file when it is
-  asked for. A file of the assets directory replaced by a link to the URL
-  file after a scan is served as it is until the next scan (on the next
-  change it sees), on the local listener.
+`wasmkeep dev` leaves the file out of the assets it serves, and checks
+every read: a file of the assets directory replaced by a link to the URL
+file between two scans is refused, not served. Each URL file it has seen
+at that path stays refused until it stops, a replaced one included.
+
+These protections apply in project mode, to the file the project file
+names. `wasmkeep deploy --assets DIR` with flags only (no project file)
+knows of no `[dev] connections` file and filters nothing beyond the
+rules of [static assets](static-assets.md). Asset scans need Unix (Linux
+or macOS), for both commands.
 
 ## `wasmkeep deploy`
 

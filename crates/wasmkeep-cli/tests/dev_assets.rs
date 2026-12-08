@@ -49,3 +49,43 @@ fn dev_assets_build_watch_live_disk_and_refused_names() {
     std::fs::remove_file(dev.dir.join("public/new.txt")).unwrap();
     until("/new.txt", (404, "not found\n"));
 }
+
+/// An indexed asset replaced by a hard link to the `[dev] connections` file
+/// of URLs between two scans is never served: the read is judged on the
+/// file it opens, not on the last scan. The poll is long enough that no
+/// scan runs between the replacement and the requests.
+#[test]
+fn an_asset_replaced_by_a_link_to_the_url_file_is_not_served_before_the_next_scan() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join("project");
+    std::fs::create_dir_all(dir.join("public")).unwrap();
+    std::fs::write(dir.join("public/index.html"), "first").unwrap();
+    std::fs::write(dir.join("public/other.txt"), "other").unwrap();
+    std::fs::write(
+        dir.join("db.urls"),
+        "main=postgres://u:hunter2@127.0.0.1/d\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("wasmkeep.toml"),
+        "[app]\ntenant='acme'\nname='site'\n[assets]\ndir='public'\n[dev]\nconnections='db.urls'\n",
+    )
+    .unwrap();
+    let dev = support::start_dev(temp, dir, 600_000, Duration::from_secs(20));
+    let get = |path: &str| support::request(dev.addr, "GET", path, "", "").unwrap();
+    assert_eq!(get("/other.txt"), (200, "other".into()));
+    // Swapped in atomically, as an editor saves: the scan never sees it.
+    std::fs::hard_link(dev.dir.join("db.urls"), dev.dir.join("public/swap")).unwrap();
+    std::fs::rename(
+        dev.dir.join("public/swap"),
+        dev.dir.join("public/other.txt"),
+    )
+    .unwrap();
+    for _ in 0..5 {
+        let (status, body) = get("/other.txt");
+        assert_ne!(status, 200, "{body}");
+        assert!(!body.contains("hunter2"), "{body}");
+    }
+    // The other assets still serve.
+    assert_eq!(get("/").0, 200);
+}

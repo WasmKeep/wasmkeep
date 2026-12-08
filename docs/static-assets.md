@@ -84,6 +84,10 @@ Accept-Encoding and have their own ETag.
 
 ## Files and types
 
+Scanning an assets directory needs Unix (Linux or macOS): each entry is
+opened relative to its directory without following links, and the file
+read is the one checked. Elsewhere, a deploy with assets is refused.
+
 Deploy refuses symlinks and non-regular files, reserved top-level `actor`
 and `_wasmkeep` names, invalid UTF-8, control characters, backslashes and
 traversal segments. DIR itself may be a symlink. Dotfiles are skipped,

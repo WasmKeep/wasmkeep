@@ -419,18 +419,33 @@ fn start_opening(
     class: &str,
 ) -> (tokio::task::JoinHandle<()>, Opening) {
     let (tx, rx) = tokio::sync::oneshot::channel();
-    let slot = SlotGuard {
-        pool: Arc::clone(pool),
-        class: class.to_owned(),
-        armed: true,
-    };
-    let task = tokio::spawn(opening(policy.clone(), Arc::clone(pool), slot, tx));
+    let (policy, task_pool) = (policy.clone(), Arc::clone(pool));
+    let task = spawn_holding_slot(pool, class, move |slot| {
+        opening(policy, task_pool, slot, tx)
+    });
     let waiting = Opening {
         rx: Some(rx),
         pool: Arc::clone(pool),
         class: class.to_owned(),
     };
     (task, waiting)
+}
+
+/// Spawns `body` with the guard of the slot `class` holds in `pool`, built
+/// before the spawn and moved into the task: however the task ends
+/// (finished, panicked, aborted, never polled, or dropped with its
+/// runtime), the slot is freed unless `body` disarmed it.
+fn spawn_holding_slot<F, Fut>(pool: &Arc<Pool>, class: &str, body: F) -> tokio::task::JoinHandle<()>
+where
+    F: FnOnce(SlotGuard) -> Fut,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    let slot = SlotGuard {
+        pool: Arc::clone(pool),
+        class: class.to_owned(),
+        armed: true,
+    };
+    tokio::spawn(body(slot))
 }
 
 /// A connect on its own, holding a slot of `pool` for `class`: hands the
@@ -1017,6 +1032,9 @@ pub(super) struct Aborted {
     pub(super) sockets_during: usize,
     pub(super) sockets_after: usize,
     pub(super) counts: Option<(usize, usize, usize)>,
+    /// The next checkout after the abort got a new connection's slot (and,
+    /// on a failing binding, its one attempt) at once.
+    pub(super) next_checkout: bool,
 }
 
 #[cfg(test)]
@@ -1076,18 +1094,40 @@ impl AppConnectors {
         drop(waiting);
         // One lock at a time: `counts` takes the pool's lock too.
         let attempting_after = lock(&pool.state).attempting;
+        let sockets_after = self.policy.sockets.available_permits();
+        let counts = self.counts(binding);
+        let next = tokio::time::timeout(
+            Duration::from_secs(5),
+            pool.checkout(
+                class,
+                connection.classes.len() > 1,
+                Instant::now() + Duration::from_secs(1),
+            ),
+        )
+        .await;
+        let next_checkout = matches!(next, Ok(Ok(Lease::New)));
+        if next_checkout {
+            // Given back as an opening task would on a failure.
+            drop(SlotGuard {
+                pool: Arc::clone(&pool),
+                class: class.to_owned(),
+                armed: true,
+            });
+        }
         Aborted {
             attempting_before,
             sockets_during,
-            sockets_after: self.policy.sockets.available_permits(),
+            sockets_after,
             attempting_after,
-            counts: self.counts(binding),
+            counts,
+            next_checkout,
         }
     }
 
     /// Takes a slot of `binding` for a new connection as a call does, with
-    /// the binding failing so the slot carries its one attempt, moves its
-    /// guard into a task as [`start_opening`] does, and panics in that task.
+    /// the binding failing so the slot carries its one attempt, spawns a
+    /// task through [`spawn_holding_slot`] (the path [`start_opening`]
+    /// takes), and panics in that task.
     /// Returns whether the task panicked and the pool's state after it.
     #[allow(clippy::panic)]
     pub(super) async fn panic_holding_a_slot(
@@ -1111,12 +1151,7 @@ impl AppConnectors {
             .unwrap();
         assert!(matches!(lease, Lease::New));
         let attempting_before = lock(&pool.state).attempting;
-        let slot = SlotGuard {
-            pool: Arc::clone(&pool),
-            class: class.to_owned(),
-            armed: true,
-        };
-        let task = tokio::spawn(async move {
+        let task = spawn_holding_slot(&pool, class, |slot| async move {
             let _slot = slot;
             tokio::task::yield_now().await;
             panic!("a connect task panics");
