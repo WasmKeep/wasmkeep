@@ -152,6 +152,22 @@ impl Ctl {
         tokio::time::Instant::now() + after
     }
 
+    /// Waits for the snapshot's upload to reach the shut gate (each one
+    /// waiting there holds a receiver of it): its request is under way, so
+    /// a stop that cancels the flight can no longer keep it from being
+    /// sent. Until then the upload's task may still be encoding, however
+    /// long the step before it was given.
+    async fn upload_at_the_gate(&self) {
+        let started = std::time::Instant::now();
+        while self.gated.open.receiver_count() == 0 {
+            assert!(
+                started.elapsed() < Duration::from_secs(30),
+                "the upload never reached the gate"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
     /// The transaction ids of `name`'s snapshots in the bucket.
     async fn snapshots(&self, name: &str) -> Vec<u64> {
         let mut found: Vec<u64> = self
@@ -227,6 +243,7 @@ async fn cut_step(f: &Ctl, s: &mut ActorState) {
         tokio::time::timeout(Duration::from_millis(200), s.before_drop(DropCause::Idle)).await;
     assert!(cut.is_err(), "the step ended with its upload held");
     assert!(f.cluster.periodic_flights.uploading(&s.address));
+    f.upload_at_the_gate().await;
 }
 
 fn idle_snapshots_counted(outcome: &str) -> u64 {
