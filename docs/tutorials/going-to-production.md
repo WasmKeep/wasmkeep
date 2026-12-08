@@ -127,7 +127,7 @@ the systemd unit and the flags. Check each machine against them:
 - [ ] Clocks synchronised (NTP): the leases are measured on each node's
   clock and tolerate up to 1 s of skew, and `cluster diagnose` reports
   the skew it found.
-- [ ] A stop timeout of 30 s (`TimeoutStopSec=30`), so a clean stop can
+- [ ] A stop timeout of 35 s (`TimeoutStopSec=35`), so a clean stop can
   hand its actors over ([stop timeouts](../deploy/three-nodes.md#operating-it)).
 - [ ] A private network between the nodes: only the load balancer
   reaches the client port (`--listen`), only the other nodes reach the

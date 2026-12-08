@@ -12,7 +12,8 @@ twelve hours and 35 kills on
 Read [Running a cluster](../cluster.md) for how ownership, forwarding and
 replication work. This page is the setup. Each node is installed as in
 [One server](single-node.md) (binary, user, systemd unit, directories);
-only the flags differ.
+only the flags differ, and the stop timeout: a cluster node needs
+`TimeoutStopSec=35` (see [stop timeouts](#operating-it)).
 
 > **Pre-alpha.** The cluster is tested in simulation, with real processes
 > against an S3 API, and against Cloudflare R2 and OVHcloud Object Storage
@@ -262,12 +263,20 @@ it exits with 1 if no node is live. See
   a peer fences its heartbeat (15 to about 21 s after its last write) and
   a restore, and their alarms arrive
   later still ([measured](../benchmarks.md#three-nodes-against-a-real-bucket)).
-- **Stop timeouts**: a clean stop can take up to about 29 s (10 s for
+- **Stop timeouts**: a clean stop can take up to about 31 s (10 s for
   in-flight requests, 10 s for actors to finish their queued events, 3 s
-  for the handover to reach the bucket, about 6 s for the node to release
-  its own lease). Allow 30 s: `TimeoutStopSec=30` in systemd,
-  `--stop-timeout 30` for Docker (its default is 10 s),
-  `terminationGracePeriodSeconds: 30` in Kubernetes. A node killed earlier
+  for the handover to reach the bucket, about 8 s for the node to release
+  its own lease, when a lease write is in flight and the bucket answers
+  slowly). That is the sum of those steps, not a bound on every stop:
+  releasing rooms that hibernated with sockets open can add up to 3 s,
+  and the witness drain of a node holding `peer-held` writes up to 10 s.
+  Allow 35 s, which leaves a margin over that sum:
+  `TimeoutStopSec=35` in systemd, `--stop-timeout 35` for Docker (its
+  default is 10 s), `terminationGracePeriodSeconds: 35` in Kubernetes.
+  A clean stop logs `node lease released` last; if that line is missing
+  and the service manager logged a kill (systemd: `State 'stop-sigterm'
+  timed out. Killing.`), raise the timeout, to 50 s with `peer-held`
+  classes. A node killed earlier
   is treated as a crash, which is safe, only slower.
 - **Losing a node**: nothing to do. Its actors move on their next request;
   writes acknowledged by `exec-durable` are in the bucket, a plain `exec`'s

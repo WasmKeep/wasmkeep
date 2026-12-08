@@ -146,6 +146,54 @@ fn a_node_started_before_the_first_deploy_waits_for_it() {
     });
 }
 
+/// `serve`'s stop is latched: a SIGTERM that arrives once the wait for the
+/// first deploy has ended, while the start goes on and nothing waits for a
+/// signal, still stops the start's next step and the serving scope. A
+/// fresh listener made after the signal would miss it (tokio drops a
+/// signal no listener waits for once its handler is installed).
+#[cfg(unix)]
+#[test]
+fn a_stop_signal_during_the_start_after_the_first_deploy_is_kept() {
+    use std::time::Duration;
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let stop = super::Stop::new();
+        // Not listening yet: a step runs alone.
+        assert_eq!(stop.or(async { 1 }).await, Some(1));
+        // The wait for the first deploy listens, then ends: a deploy landed.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), stop.wait())
+                .await
+                .is_err()
+        );
+        assert!(!stop.fired());
+        // A SIGTERM during the start, nothing waiting for it.
+        let killed = std::process::Command::new("kill")
+            .args(["-TERM", &std::process::id().to_string()])
+            .status()
+            .unwrap();
+        assert!(killed.success());
+        // The start goes on meanwhile: the runtime takes the signal in.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        // The start's next step (the start check, say) is cut short.
+        let step = stop.or(std::future::pending::<()>());
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(10), step)
+                .await
+                .expect("the start's step was not stopped"),
+            None
+        );
+        assert!(stop.fired());
+        // And the serving scope's stop resolves at once.
+        tokio::time::timeout(Duration::from_secs(1), stop.wait())
+            .await
+            .expect("the serving scope's stop did not resolve");
+    });
+}
+
 /// `actor move` runs the start check `serve` runs (ADR 0022): it
 /// refuses a tenant whose state is still in the layout before 0.4.0,
 /// naming the 0.8.1 migrate command, and writes nothing.

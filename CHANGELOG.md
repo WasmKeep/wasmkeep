@@ -55,6 +55,20 @@ The text under a version's heading is its GitHub release text
   the host's first answer, whatever the channel's state by then.
 - **TypeScript channels client: a leading byte order mark in a text
   message is kept**, as the plain-socket fallback already did.
+- A SIGTERM (or Ctrl-C) received by `serve --app` while it started,
+  after waiting for the app's first deploy, was ignored: the node went
+  on to serve and was later killed by its service manager, an unclean
+  stop whose leases peers had to fence. The stop is now kept from the
+  wait on, ends the start (the version read, the secrets read, the start
+  check, which waits a lease ttl after an unclean stop, and the front's
+  test instantiation), and shuts the node down cleanly, its node lease
+  released or never written. A clean stop that reaches a cluster node
+  while its first lease write is in flight now lets that write finish
+  and releases it, where it left the lease live for peers to fence. The
+  release of a node's own lease can take about 8 s (6 s before), so a
+  clean stop can take about 31 s: give a cluster node a stop timeout of
+  35 s (`TimeoutStopSec=35`, `--stop-timeout 35`,
+  `terminationGracePeriodSeconds: 35`); the compose file now sets it.
 
 ## 0.12.0 (2026-12-07)
 

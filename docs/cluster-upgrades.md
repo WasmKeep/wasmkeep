@@ -204,8 +204,9 @@ versions before 0.8.1 follows the rule [above](#upgrading-wasmkeep).
 
 1. `wasmkeep cluster status --bucket ...`: note the nodes it lists as live.
 2. Stop every node cleanly (`systemctl stop wasmkeep`, `SIGTERM`). Each
-   finishes its requests and releases its actors; a clean stop takes up to
-   about 29 s.
+   finishes its requests and releases its actors; a clean stop usually
+   ends within about 31 s, more on a node with `peer-held` classes
+   ([stop timeouts](deploy/three-nodes.md#operating-it)).
 3. Wait until `cluster status` exits with 1 (no live node), about 10 s after
    the last stop. A node still listed as live is still running the old
    binary: stop it first. This check does not depend on version strings.
