@@ -29,6 +29,15 @@ The text under a version's heading is its GitHub release text
   The landing is removed from the store when nothing it holds depends on
   it, so the warning shows once; it is kept while segments held on the
   witness still follow it, until the next landing replaces it.
+- **WebSocket queued bytes behind a load balancer.** The ceiling on the
+  bytes one client address's sockets may hold queued (an eighth of the
+  app's) is now a setting: `serve --max-queued-bytes-per-client N`, or
+  `max-queued-bytes-per-client` under `[limits]` in a node file, with 0
+  turning it off. Behind a load balancer every socket has the balancer's
+  address, so all clients shared that eighth (128 MiB at the defaults)
+  and sends were refused with `backpressure` (`scope="client"`) past it;
+  start such nodes with `--max-queued-bytes-per-client 0`. The default is
+  unchanged. See [socket limits](docs/reference/socket-limits.md#queued-bytes).
 
 ## 0.12.0 (2026-12-07)
 
