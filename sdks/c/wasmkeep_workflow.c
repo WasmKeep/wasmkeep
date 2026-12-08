@@ -32,9 +32,31 @@ wk_workflow wk_workflow_client(const char *class_name) {
   return wf;
 }
 
+/* An id holding a NUL: actors.call takes the address as a C string here, so
+ * it would be cut at the NUL and reach another instance (`order-42\0x`
+ * would cancel `order-42`). The host refuses control characters in a name,
+ * so this fails as the call would: WK_WORKFLOW_CALL, invalid address, with
+ * each NUL written `\0`. Nothing is called. */
+static bool nul_in_id(const wk_workflow *wf, wk_bytes id, wk_workflow_error *err) {
+  if (!id.len || !memchr(id.ptr, 0, id.len)) return false;
+  if (!err) return true;
+  fail(err, WK_WORKFLOW_CALL, 0, "");
+  size_t cap = sizeof err->message;
+  int n = snprintf(err->message, cap, "invalid address %s/", wf->class_name);
+  size_t at = n < 0 ? 0 : (size_t)n;
+  for (size_t i = 0; i < id.len && at + 2 < cap; i++) {
+    if (id.ptr[i]) err->message[at++] = id.ptr[i];
+    else err->message[at++] = '\\', err->message[at++] = '0';
+  }
+  if (at < cap) snprintf(err->message + at, cap - at, ": name must not contain / or control characters");
+  else err->message[cap - 1] = 0;
+  return true;
+}
+
 /* One call to `<class>/<id>`: true with a 200 answer in *r (free it). */
 static bool call(const wk_workflow *wf, wk_bytes id, const char *method, const char *path, wk_bytes body,
                  wk_call_response *r, wk_workflow_error *err) {
+  if (nul_in_id(wf, id, err)) return false;
   size_t class_len = strlen(wf->class_name);
   char *address = malloc(class_len + 1 + id.len + 1);
   if (!address) abort();

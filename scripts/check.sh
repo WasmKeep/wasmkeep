@@ -136,7 +136,7 @@ PYTHON
 rust=false; everything=false; simulation=false; scripts=false; preflight=false
 workflows=false; room_harness=false; ledger_check=false; channels_check=false
 channels_room=false; shard_check=false
-packages=(); sdk_ts=false; sdk_py=false; sdk_go=false; sdk_c=false
+packages=(); sdk_ts=false; sdk_py=false; sdk_go=false; sdk_c=false; sdk_zig=false
 for path in "${changed[@]}"; do
   case "$path" in
     Cargo.toml|Cargo.lock|rust-toolchain.toml|.cargo/*|examples/*|sdks/*|wit/*|crates/wasmkeep-wit/*)
@@ -160,6 +160,7 @@ for path in "${changed[@]}"; do
     sdks/python/*) sdk_py=true ;;
     sdks/go/*) sdk_go=true ;;
     sdks/c/*) sdk_c=true ;;
+    sdks/zig/*) sdk_zig=true ;;
   esac
   case "$path" in bench/*.sh) preflight=true ;; esac
   case "$path" in bench/ledger_check.py|bench/test_ledger_check.py) ledger_check=true ;; esac
@@ -216,7 +217,7 @@ if $full || $room_harness; then
   if [ -d sdks/typescript/node_modules ]; then step 'room harness tests'; node --test bench/test/*.test.mjs
   else skip 'the room harness tests (run npm ci in sdks/typescript)'; fi
 fi
-if $full || $sdk_ts || $sdk_py || $sdk_go || $sdk_c; then
+if $full || $sdk_ts || $sdk_py || $sdk_go || $sdk_c || $sdk_zig; then
   step 'SDK unit tests'
   if $full || $sdk_ts; then
     if [ -d sdks/typescript/node_modules ]; then (cd sdks/typescript && npm test --silent)
@@ -225,6 +226,11 @@ if $full || $sdk_ts || $sdk_py || $sdk_go || $sdk_c; then
   if $full || $sdk_py; then sdks/python/test/run.sh; fi
   # The C SDK's pure parts and clients, natively (the Zig SDK wraps them).
   if $full || $sdk_c; then sdks/c/test/run.sh; fi
+  # The Zig SDK's clients over the C SDK, natively.
+  if [ -f sdks/zig/test/run.sh ] && { $full || $sdk_c || $sdk_zig; }; then
+    if command -v zig >/dev/null 2>&1; then sdks/zig/test/run.sh
+    else skip 'Zig (zig not installed)'; fi
+  fi
   if $full || $sdk_go; then
     if command -v go >/dev/null 2>&1; then (cd sdks/go && go vet ./... && go test ./...)
     else skip 'Go (go not installed)'; fi

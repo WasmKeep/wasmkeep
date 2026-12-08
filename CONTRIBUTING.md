@@ -24,9 +24,10 @@ Run `./scripts/check.sh` before committing:
   `sdks/c/test/run.sh` with the host's C compiler), plus the Rust
   suite, since the examples build on it. A missing toolchain (no `go`, or no
   `node_modules` until `npm ci`) is skipped with a note. The Zig SDK
-  (`sdks/zig`) wraps the C SDK and has no unit tests of its own; nor has
-  the D SDK (`sdks/d`) and the MoonBit SDK (`sdks/moonbit`), which their
-  examples cover.
+  (`sdks/zig`) wraps the C SDK; `sdks/zig/test/run.sh` runs its clients
+  over the C SDK natively (with Zig 0.17, on a change to either). The D
+  SDK (`sdks/d`) and the MoonBit SDK (`sdks/moonbit`) have no unit tests
+  of their own: their examples cover them.
 
 The base is the merge base with `origin/main`; fetch first. Set `CHECK_BASE` to
 an explicit PR base when needed. Checks include staged, unstaged and untracked

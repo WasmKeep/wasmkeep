@@ -974,6 +974,25 @@ static void test_workflow_client(void) {
   fake.fail_message = "bad name";
   CHECK(!wk_workflow_send_event(&orders, B("a/b"), B("e"), B(""), &err) && err.kind == WK_WORKFLOW_CALL);
   CHECK_STR(err.message, "invalid address orders/a/b: bad name");
+
+  /* An id with a NUL is refused before any call: as a C string it would
+   * address another instance (`order-42`). */
+  fake_reset(200);
+  wk_bytes nul_id = wk_bytes_of("order-42\0suffix", 15);
+  CHECK(!wk_workflow_cancel(&orders, nul_id, &s, &err) && err.kind == WK_WORKFLOW_CALL);
+  CHECK_STR(err.message, "invalid address orders/order-42\\0suffix: name must not contain / or control characters");
+  CHECK(!wk_workflow_start(&orders, nul_id, B(""), &s, &err) && err.kind == WK_WORKFLOW_CALL);
+  CHECK(!wk_workflow_get_status(&orders, nul_id, &s, &err) && err.kind == WK_WORKFLOW_CALL);
+  CHECK(!wk_workflow_send_event(&orders, nul_id, B("e"), B(""), &err) && err.kind == WK_WORKFLOW_CALL);
+  CHECK(!wk_workflow_cancel(&orders, wk_bytes_of("\0", 1), &s, NULL)); /* no error wanted */
+  CHECK(fake.calls == 0);
+  /* A long id is cut to the message, still NUL-terminated. */
+  static char long_id[600];
+  memset(long_id, 'a', sizeof long_id);
+  long_id[300] = 0;
+  CHECK(!wk_workflow_cancel(&orders, wk_bytes_of(long_id, sizeof long_id), &s, &err));
+  CHECK(strlen(err.message) == sizeof err.message - 1);
+  CHECK(fake.calls == 0);
 }
 
 int main(void) {

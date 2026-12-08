@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# Native unit tests of the Zig SDK's clients over the C SDK and a fake
+# actors.call (sdks/zig/test/fake_call.c). Needs only Zig 0.17.
+#   ZIG="python -m ziglang" ./run.sh to use the pip package.
+set -euo pipefail
+cd "$(dirname "$0")"
+ZIG=${ZIG:-zig}
+C=../../c
+out=$(mktemp -d)
+trap 'rm -rf "$out"' EXIT
+$ZIG translate-c -lc -I "$C" "$C/wasmkeep.h" > "$out/wasmkeep_c.zig"
+$ZIG test -lc -I "$C" fake_call.c "$C/wasmkeep_wire.c" "$C/wasmkeep_kv.c" "$C/wasmkeep_workflow.c" \
+  --dep workflow -Mroot=workflow_test.zig \
+  --dep wasmkeep_c -Mworkflow=../workflow.zig \
+  -Mwasmkeep_c="$out/wasmkeep_c.zig"

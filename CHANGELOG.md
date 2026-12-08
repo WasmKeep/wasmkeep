@@ -76,6 +76,10 @@ The text under a version's heading is its GitHub release text
   it held its connection, and a connection slot, until it closed the
   connection itself. The body must now arrive within 30 s; otherwise the
   request is answered `400` and its connection closed.
+- The C SDK's workflow client (and the Zig SDK over it) cut an instance id
+  at a NUL byte, so `order-42\0suffix` started, signalled or cancelled the
+  instance `order-42`; such an id now fails as an invalid address before
+  any call.
 
 ## 0.12.0 (2026-12-07)
 
