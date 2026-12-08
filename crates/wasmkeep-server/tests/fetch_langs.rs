@@ -163,6 +163,15 @@ async fn server_counting() -> (SocketAddr, Arc<InFlight>) {
 }
 
 async fn start(data: &Path, wasm: &[u8], egress: EgressPolicy) -> SocketAddr {
+    start_service(data, wasm, egress).await.0
+}
+
+/// [`start`], with the service (actors stay resident for a minute).
+async fn start_service(
+    data: &Path,
+    wasm: &[u8],
+    egress: EgressPolicy,
+) -> (SocketAddr, ActorService) {
     let runtime = Runtime::new(&RuntimeConfig {
         max_instances: 8,
         ..RuntimeConfig::default()
@@ -171,6 +180,7 @@ async fn start(data: &Path, wasm: &[u8], egress: EgressPolicy) -> SocketAddr {
     let component = guests::compile(&runtime, wasm);
     let mut config = ActorConfig::new(data);
     config.egress = egress;
+    config.mailbox.idle_timeout = Duration::from_secs(60);
     let service = ActorService::new(
         runtime,
         config,
@@ -181,10 +191,10 @@ async fn start(data: &Path, wasm: &[u8], egress: EgressPolicy) -> SocketAddr {
     let addr = listener.local_addr().unwrap();
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     std::mem::forget(stop); // serve for the rest of the test process
-    tokio::spawn(wasmkeep_server::serve(listener, service, async {
+    tokio::spawn(wasmkeep_server::serve(listener, service.clone(), async {
         let _ = stopped.await;
     }));
-    addr
+    (addr, service)
 }
 
 /// Percent-encodes `s` for a query string.
@@ -485,18 +495,20 @@ async fn rust() {
 }
 
 /// A server that answers every request with a head and the first bytes of
-/// a body it never finishes, and counts the connections the client closed.
-async fn stalling_server() -> (SocketAddr, Arc<AtomicUsize>) {
+/// a body it never finishes, and counts the heads it sent and the
+/// connections the client closed.
+async fn stalling_server() -> (SocketAddr, Arc<AtomicUsize>, Arc<AtomicUsize>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
+    let served = Arc::new(AtomicUsize::new(0));
     let closed = Arc::new(AtomicUsize::new(0));
-    let count = Arc::clone(&closed);
+    let (heads, count) = (Arc::clone(&served), Arc::clone(&closed));
     tokio::spawn(async move {
         loop {
             let Ok((mut stream, _)) = listener.accept().await else {
                 return;
             };
-            let count = Arc::clone(&count);
+            let (heads, count) = (Arc::clone(&heads), Arc::clone(&count));
             tokio::spawn(async move {
                 let mut head = Vec::new();
                 let mut buf = [0u8; 1024];
@@ -510,6 +522,7 @@ async fn stalling_server() -> (SocketAddr, Arc<AtomicUsize>) {
                 if stream.write_all(reply.as_bytes()).await.is_err() {
                     return;
                 }
+                heads.fetch_add(1, Ordering::SeqCst);
                 // Stall: the rest of the body never comes. Wait for the
                 // client to hang up.
                 while let Ok(n) = stream.read(&mut buf).await {
@@ -521,7 +534,7 @@ async fn stalling_server() -> (SocketAddr, Arc<AtomicUsize>) {
             });
         }
     });
-    (addr, closed)
+    (addr, served, closed)
 }
 
 /// An actor that keeps its responses in a global past the event, their
@@ -530,7 +543,7 @@ async fn stalling_server() -> (SocketAddr, Arc<AtomicUsize>) {
 /// again.
 #[tokio::test(flavor = "multi_thread")]
 async fn responses_kept_past_their_event_give_their_slots_back() {
-    let (stalling, closed) = stalling_server().await;
+    let (stalling, _, closed) = stalling_server().await;
     let ok = server().await;
     let data = tempfile::tempdir().unwrap();
     let local = EgressPolicy::allowing(vec!["127.0.0.1".parse().unwrap()]);
@@ -554,6 +567,79 @@ async fn responses_kept_past_their_event_give_their_slots_back() {
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+}
+
+/// `on-init` run by an alarm's delivery parks responses whose bodies a
+/// server stalls, then clears the alarm (`then` = `clear`) or moves it
+/// later (`later`): the delivery ends there, without running `on-alarm`.
+/// Init's event still ends: its requests are cut and the actor's next
+/// event can send.
+async fn init_parks_then(then: &str) {
+    let (stalling, served, closed) = stalling_server().await;
+    let ok = server().await;
+    let data = tempfile::tempdir().unwrap();
+    let local = EgressPolicy::allowing(vec!["127.0.0.1".parse().unwrap()]);
+    let wasm = rust_guest();
+    let (addr, service) = start_service(data.path(), &wasm, local).await;
+    let n = wasmkeep_server::egress::PER_ACTOR_REQUESTS;
+    let port = stalling.port();
+    let (armed, _) = get_from_guest(
+        addr,
+        &format!("/init-park?port={port}&n={n}&then={then}&alarm=500"),
+    )
+    .await;
+    assert_eq!(armed.trim_end(), "armed");
+    // A new version (same code, a custom section appended): its `on-init`
+    // runs in the alarm's delivery, the first event after it.
+    let mut v2 = wasm.clone();
+    v2.extend_from_slice(b"\x00\x0a\x07versionv2");
+    let component = guests::compile(service.runtime(), &v2);
+    service.replace_class("t", &component, &v2).unwrap();
+    // No event reaches the actor before init has parked them all.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while served.load(Ordering::SeqCst) < n {
+        assert!(
+            Instant::now() < deadline,
+            "{} of {n} responses parked",
+            served.load(Ordering::SeqCst)
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // Then the connections close, as init's event ended.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while closed.load(Ordering::SeqCst) < n && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        fetch_from_guest(addr, &format!("http://{ok}/ok"), 0).await,
+        "200:hello",
+        "{then}: the next event can send"
+    );
+    assert_eq!(
+        closed.load(Ordering::SeqCst),
+        n,
+        "{then}: connections closed"
+    );
+    // The delivery took the clear/postpone return: init ran for v2, the
+    // alarm handler never did.
+    assert_eq!(get_from_guest(addr, "/inits").await.0.trim_end(), "2");
+    assert_eq!(get_from_guest(addr, "/attempts").await.0.trim_end(), "0");
+    let (alarm, _) = get_from_guest(addr, "/alarm").await;
+    if then == "clear" {
+        assert_eq!(alarm.trim_end(), "none");
+    } else {
+        assert_ne!(alarm.trim_end(), "none");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn init_that_clears_the_alarm_ends_its_outbound_requests() {
+    init_parks_then("clear").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn init_that_postpones_the_alarm_ends_its_outbound_requests() {
+    init_parks_then("later").await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

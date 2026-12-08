@@ -2058,6 +2058,10 @@ impl ActorState {
             Err(cut) => Err(format!("on-init {cut}")),
         };
         if outcome.is_ok() {
+            // `finish` does not run for a successful init (an alarm whose
+            // delivery it cleared or postponed returns without one): its
+            // outbound requests end here, as every other event's do there.
+            live.store.data_mut().egress.end_event();
             let version = self.class.version.clone();
             let recorded = version.clone();
             with_db(&mut live.store, move |db| {

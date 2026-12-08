@@ -80,6 +80,10 @@
 //!   requests (a GET, or a POST of N bytes when N > 0) with
 //!   `http::fetch_all`, one answer per line as `/fetch` words it; with
 //!   `seq=1`, one `http::fetch` after the other instead
+//! - `GET /init-park?port=P&n=N&then=clear|later&alarm=MS`: sets an alarm
+//!   MS from now and arms the next `on-init` (the next version's) to park
+//!   N responses from `127.0.0.1:P/stall` as `/fetch-park` does, then
+//!   clear the alarm (`clear`) or move it an hour out
 //! - `GET /env?name=N`: `env.get(N)`, and whether WASI saw N
 //! - `POST /fields?n=N&bytes=B`: holds N `wasi:http` `fields` of one
 //!   B-byte header each, then drops them; answers `held N`, or `err:E` for
@@ -168,6 +172,19 @@ impl Actor for TestActor {
         if actors::self_address().name.starts_with("alarm-on-init") && alarms::get_alarm().is_none()
         {
             alarms::set_alarm(now_ms() + 1_500);
+        }
+        // Armed by `GET /init-park`: once, park responses, then clear or
+        // postpone the alarm.
+        let port = get("init_park_port");
+        if port > 0 {
+            set("init_park_port", 0);
+            let n = usize::try_from(get("init_park_n")).unwrap_or(0);
+            fetch_park(&format!("http://127.0.0.1:{port}/stall"), n)?;
+            if get("init_park_then") == 1 {
+                alarms::clear_alarm();
+            } else {
+                alarms::set_alarm(now_ms() + 3_600_000);
+            }
         }
         Ok(())
     }
@@ -805,6 +822,14 @@ impl http::Guest for TestActor {
                     .map(|u| percent_decode(&u))
                     .unwrap_or_default();
                 fetch_raw(&url).unwrap_or_else(|e| format!("error: {e}"))
+            }
+            (Method::Get, "/init-park") => {
+                set("init_park_port", num("port"));
+                set("init_park_n", num("n"));
+                let then = i64::from(query_param(&full, "then").as_deref() == Some("clear"));
+                set("init_park_then", then);
+                alarms::set_alarm(now_ms() + u64::try_from(num("alarm")).unwrap_or(0));
+                "armed".to_owned()
             }
             (Method::Get, "/fetch-park") => {
                 let url = query_param(&full, "url")
