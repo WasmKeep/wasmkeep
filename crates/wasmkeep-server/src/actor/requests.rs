@@ -422,7 +422,7 @@ impl ActorService {
             let (parts, body) = req.into_parts();
             let max = usize::try_from(crate::cluster::MAX_PLACED_BODY).unwrap_or(usize::MAX);
             let read = http_body_util::BodyExt::collect(http_body_util::Limited::new(body, max));
-            let Ok(body) = read.await else {
+            let Ok(Ok(body)) = tokio::time::timeout(PLACED_BODY_TIMEOUT, read).await else {
                 return Ok(text_response(
                     StatusCode::BAD_REQUEST,
                     "request body unreadable or too large\n",
@@ -432,13 +432,12 @@ impl ActorService {
                 .run_buffered(cluster, address, parts, body.to_bytes(), chain, outside)
                 .await);
         }
-        // Read into memory, so that a refusal can run it here (section 6).
-        // No deadline of its own: the server's limits apply, as to a body
-        // streamed to the actor here.
+        // Read into memory, so that a refusal can run it here (section 6),
+        // within [`PLACED_BODY_TIMEOUT`]: nothing runs before it has come.
         let (parts, body) = req.into_parts();
         let max = usize::try_from(crate::cluster::MAX_PLACED_BODY).unwrap_or(usize::MAX);
         let read = http_body_util::BodyExt::collect(http_body_util::Limited::new(body, max));
-        let Ok(body) = read.await else {
+        let Ok(Ok(body)) = tokio::time::timeout(PLACED_BODY_TIMEOUT, read).await else {
             return Ok(text_response(
                 StatusCode::BAD_REQUEST,
                 "request body unreadable or too large\n",

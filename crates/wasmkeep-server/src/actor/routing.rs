@@ -619,6 +619,12 @@ pub(super) use crate::cluster::HOP_BY_HOP;
 /// Longest a node's signed call may take to send its body.
 pub(super) const SIGNED_BODY_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Longest a client's request may take to send its body when it is read
+/// into memory before anything runs: a wake-up that would be placed, or
+/// one kept beside the actor's companion (at most
+/// [`crate::cluster::MAX_PLACED_BODY`] either way).
+pub(super) const PLACED_BODY_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Headers one call may carry. The callee gets them as its request's,
 /// which no `fields` size check covers, so a call is held to a client's
 /// request head (`crate::http::MAX_REQUEST_HEADERS`), less room for the

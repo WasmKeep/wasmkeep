@@ -703,6 +703,64 @@ async fn a_call_the_receiver_finds_fuller_runs_here() {
     fuller_then_run_here(true).await;
 }
 
+/// A wake-up that would be placed reads its body into memory before
+/// anything runs; a body that never comes is given up after a deadline,
+/// and the request is answered and its connection closed, so it holds no
+/// connection slot. A kept wake-up streams as ever and is answered at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_placed_wake_up_whose_body_never_comes_releases_its_connection() {
+    // The peer has no cluster listener: plain HTTP only.
+    if over_tls() {
+        return;
+    }
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let data = tempfile::tempdir().unwrap();
+    let a = placing_node("a", data.path(), &store, 10).await;
+    // Over the floor: wake-ups are placed once a lighter peer is seen.
+    for name in ["x0", "x1", "x2"] {
+        assert_eq!(wake(&a, name).await.status, 200);
+    }
+    let fake = fake_peer(&store, Answer::Serve).await;
+    wake_until_hop(&a, &fake, "w", 0).await;
+    // Past the time a peer that just took one is left alone.
+    settle().await;
+    for i in 0..60 {
+        let name = format!("s{i}");
+        let mut tcp = TcpStream::connect(a.addr).await.unwrap();
+        let head =
+            format!("POST /actor/t/{name}/fired HTTP/1.1\r\nHost: t\r\nContent-Length: 1\r\n\r\n");
+        tcp.write_all(head.as_bytes()).await.unwrap();
+        // The answer's head, whichever way it went: a kept wake-up is
+        // answered by the actor without reading the body, a placed one
+        // once the body is given up.
+        let mut raw = Vec::new();
+        tokio::time::timeout(Duration::from_secs(45), async {
+            while !raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                let mut chunk = [0u8; 1024];
+                match tcp.read(&mut chunk).await.unwrap() {
+                    0 => break,
+                    n => raw.extend_from_slice(&chunk[..n]),
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{name}: not answered"));
+        let text = String::from_utf8_lossy(&raw).to_string();
+        if text.starts_with("HTTP/1.1 200") {
+            continue;
+        }
+        assert!(text.starts_with("HTTP/1.1 400"), "{name}: {text}");
+        // And the connection closes: it holds no slot.
+        tokio::time::timeout(Duration::from_secs(5), tcp.read_to_end(&mut raw))
+            .await
+            .unwrap_or_else(|_| panic!("{name}: answered but not closed"))
+            .unwrap();
+        assert_eq!(fake.hops().len(), 1, "a body never sent was placed");
+        return;
+    }
+    panic!("no wake-up would be placed");
+}
+
 /// A WebSocket upgrade for an actor not in memory on a node at its
 /// resident limit, asked again while the node answers that it has no
 /// room yet. Admission waits 250 ms for an idle actor to hibernate and
