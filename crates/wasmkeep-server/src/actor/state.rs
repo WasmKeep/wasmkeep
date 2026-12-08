@@ -954,6 +954,18 @@ impl ActorState {
                     }
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
+                // Its directory durable before a restore puts a file in it.
+                let prepared = {
+                    let (storage, a) = (self.storage.clone(), self.address.clone());
+                    tokio::task::spawn_blocking(move || storage.prepare_dir(a.class(), a.name()))
+                        .await
+                };
+                if !matches!(prepared, Ok(Ok(()))) {
+                    self.release_hold();
+                    return Err(OwnershipError::Unavailable(format!(
+                        "the actor's directory could not be made durable: {prepared:?}"
+                    )));
+                }
                 match Replica::restore(
                     &cluster,
                     &self.address,

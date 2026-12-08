@@ -562,7 +562,7 @@ impl Replica {
     pub(super) async fn record(&mut self, sum: DbChecksum) -> Result<(), ReplicaError> {
         self.checksum = sum;
         let (path, head) = (self.db_path.clone(), self.head);
-        tokio::task::spawn_blocking(move || write_sidecar(&path, head, sum))
+        tokio::task::spawn_blocking(move || write_sidecar(&path, head, sum, false))
             .await
             .map_err(|e| ReplicaError::Local(e.to_string()))?
     }

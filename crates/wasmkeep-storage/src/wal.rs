@@ -187,8 +187,7 @@ impl WalCapture {
                 page_sums.push(page_checksum(pgno, page));
             }
         }
-        let mut wal_path = db_path.as_os_str().to_owned();
-        wal_path.push("-wal");
+        let wal_path = crate::files::with_suffix(db_path, crate::files::WAL);
         static NEXT_SESSION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let session = NEXT_SESSION
             .try_update(
@@ -200,7 +199,7 @@ impl WalCapture {
         Ok(Self {
             session,
             db_path: db_path.to_owned(),
-            wal_path: PathBuf::from(wal_path).into(),
+            wal_path: wal_path.into(),
             page_size,
             page_sums,
             db,

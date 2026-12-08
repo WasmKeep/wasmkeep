@@ -14,6 +14,7 @@ use super::*;
 fn set_aside_never_leaves_an_older_wal_beside_the_newer_copy() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("a.db");
+    let set_aside = |db: &Path| wasmkeep_storage::ActorFiles::new(db).set_aside();
     let at = |suffix: &str| dir.path().join(format!("a.db{suffix}"));
     // The first replacement sets aside a database with its WAL.
     std::fs::write(&db, "first").unwrap();
@@ -23,14 +24,54 @@ fn set_aside_never_leaves_an_older_wal_beside_the_newer_copy() {
         std::fs::read_to_string(at(".replaced-wal")).unwrap(),
         "first wal"
     );
-    // The second sets aside one without a WAL: the first one's WAL must
-    // not stay next to it, or SQLite would apply it on open.
+    // The second sets aside one without a WAL under a new name: the first
+    // one's WAL is kept with it, never next to the newer copy.
     std::fs::write(&db, "second").unwrap();
-    std::fs::write(at(".replaced-shm"), "stale").unwrap();
     set_aside(&db).unwrap();
-    assert_eq!(std::fs::read_to_string(at(".replaced")).unwrap(), "second");
-    assert!(!at(".replaced-wal").exists());
-    assert!(!at(".replaced-shm").exists());
+    assert_eq!(std::fs::read_to_string(at(".replaced")).unwrap(), "first");
+    assert_eq!(
+        std::fs::read_to_string(at(".replaced-wal")).unwrap(),
+        "first wal"
+    );
+    assert_eq!(
+        std::fs::read_to_string(at(".replaced.1")).unwrap(),
+        "second"
+    );
+    assert!(!at(".replaced.1-wal").exists());
+}
+
+/// What a restore removes rather than sets aside: only a file at a
+/// position of the replayed chain with the same checksum. A position
+/// below the chain proves nothing: a bucket restored from an earlier
+/// point has another history below its start.
+#[test]
+fn a_restore_removes_only_a_position_the_history_holds() {
+    use wasmkeep_storage::files::sidecar::Sidecar;
+    let at = |generation, txid, checksum| Sidecar {
+        generation,
+        txid,
+        checksum,
+    };
+    let id = |generation, txid| SegmentId { generation, txid };
+    let chain = [
+        (id(3, 10), Some(7)),
+        (id(3, 11), Some(8)),
+        (id(5, 12), Some(9)),
+    ];
+    assert!(restore::on_history(&chain, &at(3, 11, 8)), "on the chain");
+    assert!(restore::on_history(&chain, &at(3, 10, 7)), "its start");
+    assert!(!restore::on_history(&chain, &at(2, 9, 1)), "below it");
+    assert!(!restore::on_history(&chain, &at(3, 9, 1)), "below it");
+    assert!(
+        !restore::on_history(&chain, &at(3, 11, 1)),
+        "another checksum"
+    );
+    assert!(
+        !restore::on_history(&chain, &at(4, 20, 1)),
+        "another history"
+    );
+    assert!(!restore::on_history(&chain, &at(6, 1, 1)), "ahead of it");
+    assert!(!restore::on_history(&[], &at(1, 1, 1)), "no history");
 }
 
 async fn replica(dir: &Path) -> Replica {

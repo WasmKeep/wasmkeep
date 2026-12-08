@@ -5796,6 +5796,113 @@ async fn a_conflicting_local_file_is_set_aside_and_downloaded() {
     .await
     .expect("set aside and downloaded, not refused");
     assert_eq!(restored.verified_head(), h);
+    assert!(
+        wasmkeep_storage::ActorFiles::new(&path)
+            .with(wasmkeep_storage::files::REPLACED)
+            .exists(),
+        "a file changed outside replication is kept aside"
+    );
+}
+
+/// A node that held an actor earlier keeps its file when the actor moves
+/// on. When the actor comes back to it, the restore removes that file (an
+/// exact copy of a position of the history it replays) instead of keeping
+/// a stale copy as `<db>.replaced`.
+#[tokio::test]
+async fn an_earlier_holders_file_on_the_history_is_removed_not_set_aside() {
+    use crate::replica::{Replica, SnapshotKind};
+    use wasmkeep_cluster::app_format;
+    use wasmkeep_storage::files::{REPLACED, SIDECAR};
+    use wasmkeep_storage::{ActorFiles, Storage, StorageConfig};
+    let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    store
+        .put(
+            &StorePath::from(app_format::key("", "t", "default")),
+            app_format::ENABLED_BODY.to_vec().into(),
+        )
+        .await
+        .unwrap();
+    let a = stall_tolerant_node("a", &store);
+    a.identity().await.unwrap();
+    wait_lease_valid(&a).await;
+    let x = ActorAddress::new("t", "c", "x").unwrap();
+    let storage_in = |dir: &std::path::Path| {
+        Storage::new(
+            StorageConfig::new(dir),
+            crate::state_dir(&StateRoot::new("", "t", "default")),
+        )
+    };
+    let restore = async |storage: &Storage| {
+        let hold = LeaseHold::acquire(&a, &x).await.unwrap();
+        let replica = Replica::restore(
+            &a,
+            &x,
+            hold.view(),
+            hold.generation().unwrap(),
+            storage.db_path("c", "x"),
+            1 << 30,
+        )
+        .await
+        .unwrap();
+        (hold, replica)
+    };
+
+    // The earlier holder writes a row and lets the actor go.
+    let earlier_dir = tempfile::tempdir().unwrap();
+    let earlier = storage_in(earlier_dir.path());
+    let (hold, mut replica) = restore(&earlier).await;
+    let mut db = earlier.open("c", "x").unwrap();
+    db.exec("CREATE TABLE t(v)", &[]).unwrap();
+    db.start_capture().unwrap();
+    replica
+        .ship_snapshot(&db.snapshot().unwrap(), SnapshotKind::First)
+        .await
+        .unwrap();
+    db.exec("INSERT INTO t VALUES ('secret')", &[]).unwrap();
+    replica
+        .ship(&db.take_changes().unwrap().unwrap())
+        .await
+        .unwrap();
+    drop((db, replica));
+    assert_eq!(hold.release().await, LeaseReturn::Released);
+    let files = ActorFiles::new(earlier.db_path("c", "x"));
+    assert!(files.with(SIDECAR).exists());
+
+    // Another node (another data directory) takes it and writes on.
+    let other_dir = tempfile::tempdir().unwrap();
+    let other = storage_in(other_dir.path());
+    let (hold, mut replica) = restore(&other).await;
+    let mut db = other.open("c", "x").unwrap();
+    db.start_capture().unwrap();
+    db.exec("INSERT INTO t VALUES ('later')", &[]).unwrap();
+    replica
+        .ship(&db.take_changes().unwrap().unwrap())
+        .await
+        .unwrap();
+    drop((db, replica));
+    assert_eq!(hold.release().await, LeaseReturn::Released);
+
+    // Back on the earlier holder: its file is removed, not kept aside,
+    // and the new file's sidecar is fsynced before it is put in place.
+    let syncs = wasmkeep_storage::faults::sidecar_syncs();
+    let (hold, replica) = restore(&earlier).await;
+    assert!(
+        wasmkeep_storage::faults::sidecar_syncs() > syncs,
+        "the installed file's sidecar was not fsynced"
+    );
+    drop(replica);
+    assert!(
+        !files.with(REPLACED).exists(),
+        "a stale copy of the history was kept aside"
+    );
+    let mut db = earlier.open("c", "x").unwrap();
+    let rows = db.query("SELECT count(*) FROM t", &[]).unwrap();
+    assert_eq!(
+        rows.values,
+        vec![vec![wasmkeep_storage::SqlValue::Integer(2)]]
+    );
+    drop(db);
+    assert_eq!(hold.release().await, LeaseReturn::Released);
 }
 
 /// ADR 0035 follow-up S6: with a recorded floor to reach, a missing link

@@ -570,6 +570,497 @@ fn a_sidecar_is_read_in_the_format_nodes_write() {
 }
 
 #[test]
+fn a_sidecar_is_written_whole_in_the_format_nodes_read() {
+    use wasmkeep_storage::files::sidecar::{self, Sidecar};
+    let dir = tempfile::tempdir().unwrap();
+    let files = ActorFiles::new(dir.path().join("a.db"));
+    let at = Sidecar {
+        generation: 3,
+        txid: 41,
+        checksum: u64::MAX,
+    };
+    sidecar::write(&files, at, false).unwrap();
+    #[cfg(feature = "fault-injection")]
+    let before = wasmkeep_storage::faults::sidecar_syncs();
+    sidecar::write(&files, at, true).unwrap();
+    #[cfg(feature = "fault-injection")]
+    assert_eq!(wasmkeep_storage::faults::sidecar_syncs(), before + 1);
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("a.db.replica")).unwrap(),
+        format!("3 41 {}\n", u64::MAX)
+    );
+    assert!(!dir.path().join("a.db.replica.tmp").exists());
+    assert_eq!(sidecar::read(&files), Some(at));
+}
+
+/// A database whose sidecar vouches for it, `checksum` (the file's own
+/// unless given), at generation 2, txid 7.
+fn vouched_database(dir: &tempfile::TempDir, checksum: Option<u64>) -> ActorFiles {
+    use wasmkeep_storage::files::sidecar::{self, Sidecar};
+    let s = storage(dir);
+    let path = {
+        let mut db = s.open("c", "a").unwrap();
+        db.exec("CREATE TABLE t (x)", &[]).unwrap();
+        db.exec("INSERT INTO t VALUES ('kept')", &[]).unwrap();
+        db.path().to_owned()
+    };
+    let files = ActorFiles::new(&path);
+    assert!(!files.with("-wal").exists(), "checkpointed at close");
+    let sum = wasmkeep_storage::wal::WalCapture::start(&path, 4096)
+        .unwrap()
+        .checksum()
+        .value();
+    sidecar::write(
+        &files,
+        Sidecar {
+            generation: 2,
+            txid: 7,
+            checksum: checksum.unwrap_or(sum),
+        },
+        false,
+    )
+    .unwrap();
+    std::fs::write(files.with(".replaced"), "an older copy").unwrap();
+    files
+}
+
+/// A restore clears the database's place: an exact copy of a position
+/// the bucket's history has passed is removed, any other file set aside.
+/// A copy set aside earlier is kept when the database is removed.
+#[test]
+fn making_way_removes_only_an_exact_copy_the_history_has_passed() {
+    use wasmkeep_storage::files::MadeWay;
+    // An exact copy, passed: removed, with its sidecar.
+    let dir = tempfile::tempdir().unwrap();
+    let files = vouched_database(&dir, None);
+    let mut asked = None;
+    let made = files
+        .make_way(|at| {
+            asked = Some((at.generation, at.txid));
+            true
+        })
+        .unwrap();
+    assert_eq!((made, asked), (MadeWay::Removed, Some((2, 7))));
+    assert!(!files.db().exists() && !files.with(".replica").exists());
+    assert_eq!(
+        std::fs::read_to_string(files.with(".replaced")).unwrap(),
+        "an older copy"
+    );
+    // Nothing there now.
+    assert_eq!(files.make_way(|_| true).unwrap(), MadeWay::Nothing);
+
+    // An exact copy of a position the history has not passed: set aside.
+    let dir = tempfile::tempdir().unwrap();
+    let files = vouched_database(&dir, None);
+    assert_eq!(files.make_way(|_| false).unwrap(), MadeWay::SetAside);
+    assert!(!files.db().exists() && !files.with(".replica").exists());
+    assert_eq!(
+        std::fs::read(files.with(".replaced")).unwrap(),
+        b"an older copy",
+        "a copy never replaces another"
+    );
+    assert!(files.with(".replaced.1").exists());
+
+    // A file changed since its sidecar: set aside, whatever the position.
+    let dir = tempfile::tempdir().unwrap();
+    let files = vouched_database(&dir, Some(1));
+    assert_eq!(files.make_way(|_| true).unwrap(), MadeWay::SetAside);
+    assert!(files.with(".replaced").exists() && !files.db().exists());
+
+    // No sidecar (data from before a cluster): set aside.
+    let dir = tempfile::tempdir().unwrap();
+    let files = vouched_database(&dir, None);
+    std::fs::remove_file(files.with(".replica")).unwrap();
+    assert_eq!(files.make_way(|_| true).unwrap(), MadeWay::SetAside);
+    assert!(files.with(".replaced.1").exists());
+}
+
+/// Opening an actor's first database creates its class directory (and
+/// the state directories above it) and fsyncs the parent of each one it
+/// created, so a power loss cannot forget the directory a durable write's
+/// file is in. A second actor of the class creates nothing and syncs no
+/// directory.
+#[cfg(feature = "fault-injection")]
+#[test]
+fn new_directories_are_fsynced_into_their_parents() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let ours = || -> Vec<std::path::PathBuf> {
+        wasmkeep_storage::faults::dir_syncs()
+            .into_iter()
+            .filter_map(|p| p.canonicalize().ok())
+            .filter(|p| p.starts_with(&root))
+            .collect()
+    };
+    let s = storage(&dir);
+    let class = s.db_path("c", "a").parent().unwrap().canonicalize().ok();
+    assert_eq!(class, None, "not created yet");
+    drop(s.open("c", "a").unwrap());
+    let class = s
+        .db_path("c", "a")
+        .parent()
+        .unwrap()
+        .canonicalize()
+        .unwrap();
+    let mut expected = Vec::new();
+    let mut at = class.as_path();
+    while at != root {
+        let parent = at.parent().unwrap();
+        expected.push(parent.to_owned());
+        at = parent;
+    }
+    let mut synced = ours();
+    synced.sort();
+    expected.sort();
+    assert_eq!(synced, expected);
+    assert!(synced.contains(&root) && synced.contains(&class.parent().unwrap().to_owned()));
+    drop(s.open("c", "b").unwrap());
+    assert_eq!(ours().len(), expected.len(), "nothing new to sync");
+}
+
+/// A WAL that cannot be read is not taken for an absent one: the file is
+/// not an exact copy, so it is neither reused nor removed.
+#[cfg(unix)]
+#[test]
+fn an_unreadable_wal_is_not_an_absent_one() {
+    use wasmkeep_storage::files::MadeWay;
+    let dir = tempfile::tempdir().unwrap();
+    let files = vouched_database(&dir, None);
+    // A WAL whose metadata cannot be read (a symlink loop: ELOOP).
+    let wal = files.with("-wal");
+    std::os::unix::fs::symlink(&wal, &wal).unwrap();
+    assert!(matches!(
+        std::fs::metadata(&wal).map_err(|e| e.kind()),
+        Err(k) if k != std::io::ErrorKind::NotFound
+    ));
+    assert_eq!(
+        wasmkeep_storage::local_is_at(files.db(), 2, 7),
+        None,
+        "not reused"
+    );
+    assert_eq!(files.make_way(|_| true).unwrap(), MadeWay::SetAside);
+    assert!(files.with(".replaced").exists());
+}
+
+/// With no database to set aside (a crash after the copy was made, before
+/// the new file was put in place), the copy set aside before stays whole,
+/// its WAL included; a WAL left without its database joins the copy.
+#[test]
+fn setting_aside_nothing_keeps_the_copy_and_its_wal() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = ActorFiles::new(dir.path().join("a.db"));
+    std::fs::write(files.with(".replaced"), "copy").unwrap();
+    std::fs::write(files.with(".replaced-wal"), "acknowledged writes").unwrap();
+    files.set_aside().unwrap();
+    assert_eq!(
+        std::fs::read_to_string(files.with(".replaced-wal")).unwrap(),
+        "acknowledged writes"
+    );
+    assert_eq!(
+        std::fs::read_to_string(files.with(".replaced")).unwrap(),
+        "copy"
+    );
+    assert_eq!(
+        files.make_way(|_| true).unwrap(),
+        wasmkeep_storage::files::MadeWay::Nothing
+    );
+    assert!(files.with(".replaced-wal").exists());
+
+    // Cut between the two renames: the copy is made, its WAL not yet.
+    std::fs::remove_file(files.with(".replaced-wal")).unwrap();
+    std::fs::write(files.with("-wal"), "its wal").unwrap();
+    files.set_aside().unwrap();
+    assert_eq!(
+        std::fs::read_to_string(files.with(".replaced-wal")).unwrap(),
+        "its wal"
+    );
+    assert!(!files.with("-wal").exists());
+
+    // A WAL with no database beside another copy's WAL: both kept.
+    std::fs::write(files.with("-wal"), "stray").unwrap();
+    assert!(files.set_aside().is_err());
+    assert!(files.with("-wal").exists() && files.with(".replaced-wal").exists());
+}
+
+/// A copy set aside never replaces an earlier one, its WAL included: the
+/// next is numbered. The actor's delete removes them all.
+#[test]
+fn a_copy_set_aside_never_replaces_another() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = ActorFiles::new(dir.path().join("a.db"));
+    std::fs::write(files.with(".replaced"), "first").unwrap();
+    std::fs::write(files.with(".replaced-wal"), "first's writes").unwrap();
+    std::fs::write(files.db(), "second").unwrap();
+    std::fs::write(files.with("-wal"), "second's writes").unwrap();
+    files.set_aside().unwrap();
+    let read = |s: &str| std::fs::read_to_string(files.with(s)).unwrap();
+    assert_eq!(read(".replaced"), "first");
+    assert_eq!(read(".replaced-wal"), "first's writes");
+    assert_eq!(read(".replaced.1"), "second");
+    assert_eq!(read(".replaced.1-wal"), "second's writes");
+    std::fs::write(files.db(), "third").unwrap();
+    files.set_aside().unwrap();
+    assert_eq!(read(".replaced.2"), "third");
+    let numbers: Vec<u64> = files
+        .copies()
+        .unwrap()
+        .into_iter()
+        .map(|(n, _)| n)
+        .collect();
+    assert_eq!(numbers, [0, 1, 2]);
+    // Another actor's file is never taken for a copy.
+    std::fs::write(dir.path().join("a.db.replaced.1.db"), "another actor").unwrap();
+    assert_eq!(files.copies().unwrap().len(), 3);
+    files.delete(true).unwrap();
+    let mut left: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    left.sort();
+    assert_eq!(left, ["a.db.replaced.1.db"]);
+}
+
+/// A directory synced only part of the way (its parent synced, the next
+/// one up failing) is not taken as durable by the retry: every directory
+/// above a pending one is synced again.
+#[cfg(feature = "fault-injection")]
+#[test]
+fn a_retry_after_a_partial_sync_syncs_the_rest() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let class = root.join("state").join("c");
+    let ours = || -> Vec<std::path::PathBuf> {
+        wasmkeep_storage::faults::dir_syncs()
+            .into_iter()
+            .filter(|p| p.starts_with(&root))
+            .collect()
+    };
+    // Syncing `state` (for `c`) works; syncing `root` (for `state`) fails.
+    wasmkeep_storage::faults::fail_next(&format!("dir_sync:{}", root.display()));
+    assert!(wasmkeep_storage::files::create_dir_all_synced(&class, &root).is_err());
+    assert_eq!(ours(), [root.join("state")]);
+    wasmkeep_storage::files::create_dir_all_synced(&class, &root).unwrap();
+    assert!(
+        ours().contains(&root),
+        "the retry synced the rest: {:?}",
+        ours()
+    );
+}
+
+/// A slow directory fsync holds up only its own caller: a directory
+/// already durable, and another one being created, go on meanwhile.
+#[cfg(feature = "fault-injection")]
+#[test]
+fn a_slow_directory_sync_blocks_no_other_caller() {
+    use std::time::{Duration, Instant};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let known = root.join("known");
+    wasmkeep_storage::files::create_dir_all_synced(&known, &root).unwrap();
+    wasmkeep_storage::faults::hold_next("dir_sync");
+    let slow = {
+        let (path, root) = (root.join("slow"), root.clone());
+        std::thread::spawn(move || wasmkeep_storage::files::create_dir_all_synced(&path, &root))
+    };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !wasmkeep_storage::faults::held("dir_sync") {
+        assert!(Instant::now() < deadline, "the slow sync never started");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let others = {
+        let (known, other, root) = (known.clone(), root.join("other"), root.clone());
+        std::thread::spawn(move || {
+            wasmkeep_storage::files::create_dir_all_synced(&known, &root).unwrap();
+            wasmkeep_storage::files::create_dir_all_synced(&other, &root).unwrap();
+        })
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !others.is_finished() {
+        assert!(
+            Instant::now() < deadline,
+            "a slow fsync held up other callers"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    others.join().unwrap();
+    wasmkeep_storage::faults::release("dir_sync");
+    slow.join().unwrap().unwrap();
+}
+
+/// A directory whose parent's fsync failed is synced by the next call,
+/// although it exists by then: existing is not the same as durable.
+#[cfg(feature = "fault-injection")]
+#[test]
+fn a_directory_whose_sync_failed_is_synced_by_the_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let class = root.join("state").join("c");
+    let ours = || -> Vec<std::path::PathBuf> {
+        wasmkeep_storage::faults::dir_syncs()
+            .into_iter()
+            .filter(|p| p.starts_with(&root))
+            .collect()
+    };
+    wasmkeep_storage::faults::fail_next("dir_sync");
+    assert!(wasmkeep_storage::files::create_dir_all_synced(&class, &root).is_err());
+    assert!(class.is_dir(), "created, not yet durable");
+    assert_eq!(ours(), Vec::<std::path::PathBuf>::new());
+    wasmkeep_storage::files::create_dir_all_synced(&class, &root).unwrap();
+    let mut synced = ours();
+    synced.sort();
+    assert_eq!(synced, vec![root.clone(), root.join("state")]);
+    wasmkeep_storage::files::create_dir_all_synced(&class, &root).unwrap();
+    assert_eq!(ours().len(), 2, "durable now: nothing to sync again");
+}
+
+/// What a new process finds on disk is not known to be durable: an
+/// earlier one may have created the directories and stopped before its
+/// fsyncs. The first open of an actor after a restart syncs its directory
+/// and every one above it up to the data directory, existing or not; the
+/// next open of the class syncs nothing. A start syncs the data
+/// directory's parent too, though the data directory exists.
+#[cfg(feature = "fault-injection")]
+#[test]
+fn a_restart_syncs_existing_directories_up_to_the_data_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let ours = || -> Vec<std::path::PathBuf> {
+        wasmkeep_storage::faults::dir_syncs()
+            .into_iter()
+            .filter(|p| p.starts_with(&root))
+            .collect()
+    };
+    let s = rooted(StorageConfig::new(&root));
+    drop(s.open("c", "a").unwrap());
+    let first = ours().len();
+    assert!(first >= 2, "{:?}", ours());
+    // A new process: the directories exist, nothing is known.
+    wasmkeep_storage::faults::forget_known_dirs();
+    let s = rooted(StorageConfig::new(&root));
+    drop(s.open("c", "b").unwrap());
+    let again = ours();
+    assert_eq!(
+        again.len(),
+        2 * first,
+        "every directory synced again: {again:?}"
+    );
+    assert_eq!(again[first..], again[..first]);
+    drop(s.open("c", "d").unwrap());
+    assert_eq!(ours().len(), 2 * first, "known now");
+
+    // The data directory, found at a start, is synced into its parent.
+    let data = root.join("data");
+    std::fs::create_dir(&data).unwrap();
+    let before = ours().len();
+    assert_ne!(
+        wasmkeep_storage::prepare_data_root(&data).unwrap(),
+        wasmkeep_storage::DataRoot::Created
+    );
+    assert_eq!(&ours()[before..], std::slice::from_ref(&root));
+}
+
+/// A start syncs the data directory and every directory above it, though
+/// they exist: an earlier start that created them may have failed or
+/// stopped before its fsyncs.
+#[cfg(feature = "fault-injection")]
+#[test]
+fn a_start_after_a_failed_sync_syncs_the_whole_chain() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let data = root.join("new").join("data");
+    wasmkeep_storage::faults::fail_next(&format!("dir_sync:{}", root.display()));
+    assert!(wasmkeep_storage::prepare_data_root(&data).is_err());
+    let before = wasmkeep_storage::faults::dir_syncs().len();
+    // The next start finds every directory there.
+    wasmkeep_storage::prepare_data_root(&data).unwrap();
+    let synced = wasmkeep_storage::faults::dir_syncs()[before..].to_vec();
+    for d in [
+        root.join("new"),
+        root.clone(),
+        root.parent().unwrap().to_owned(),
+    ] {
+        assert!(
+            synced.contains(&d),
+            "{} not synced: {synced:?}",
+            d.display()
+        );
+    }
+    assert!(synced.contains(&std::path::PathBuf::from("/")));
+}
+
+/// An ancestor this account may not open, holding an entry this account
+/// owns (which an earlier start may have created), fails the start, then
+/// and on every retry: that entry's durability cannot be established.
+#[cfg(unix)]
+#[test]
+fn an_unreadable_parent_of_an_own_directory_fails_the_start() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    let locked = dir.path().canonicalize().unwrap().join("locked");
+    std::fs::create_dir(&locked).unwrap();
+    // Writable and searchable, but not readable.
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o300)).unwrap();
+    let privileged = std::fs::File::open(&locked).is_ok();
+    let data = locked.join("new").join("data");
+    let first = wasmkeep_storage::prepare_data_root(&data);
+    let retry = wasmkeep_storage::prepare_data_root(&data);
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+    if privileged {
+        return; // this account may read any directory
+    }
+    for r in [first, retry] {
+        let e = r.expect_err("an unsyncable parent of an own directory must fail the start");
+        assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied, "{e}");
+    }
+    assert!(data.is_dir());
+}
+
+/// Through a symlink in the configured path, a start syncs the directories
+/// that really hold the entries.
+#[cfg(all(feature = "fault-injection", unix))]
+#[test]
+fn a_start_through_a_symlink_syncs_the_real_chain() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    std::fs::create_dir_all(root.join("real").join("new")).unwrap();
+    std::os::unix::fs::symlink(root.join("real"), root.join("link")).unwrap();
+    let before = wasmkeep_storage::faults::dir_syncs().len();
+    wasmkeep_storage::prepare_data_root(&root.join("link").join("new").join("data")).unwrap();
+    let synced = wasmkeep_storage::faults::dir_syncs()[before..].to_vec();
+    for d in [
+        root.join("real").join("new"),
+        root.join("real"),
+        root.clone(),
+    ] {
+        assert!(
+            synced.contains(&d),
+            "{} not synced: {synced:?}",
+            d.display()
+        );
+    }
+}
+
+/// A data directory the node creates is fsynced into its parent, as are
+/// the missing parents created for it.
+#[cfg(feature = "fault-injection")]
+#[test]
+fn a_new_data_directory_is_fsynced_into_its_parent() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let data = root.join("srv").join("data");
+    assert_eq!(
+        wasmkeep_storage::prepare_data_root(&data).unwrap(),
+        wasmkeep_storage::DataRoot::Created
+    );
+    let mut synced: Vec<_> = wasmkeep_storage::faults::dir_syncs()
+        .into_iter()
+        .filter(|p| p.starts_with(&root))
+        .collect();
+    synced.sort();
+    assert_eq!(synced, vec![root.clone(), root.join("srv")]);
+}
+
+#[test]
 fn a_durable_delete_removes_the_wal_and_the_database() {
     let dir = tempfile::tempdir().unwrap();
     let s = storage(&dir);

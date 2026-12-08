@@ -972,8 +972,9 @@ impl Replica {
         while let Some(sequence) = self.batched.sidecar_due {
             if self.batched.sidecar_write.is_none() {
                 let (path, head, sum) = (self.db_path.clone(), self.head, self.checksum);
-                let write =
-                    tokio::task::spawn_blocking(move || super::write_sidecar(&path, head, sum));
+                let write = tokio::task::spawn_blocking(move || {
+                    super::write_sidecar(&path, head, sum, false)
+                });
                 self.batched.sidecar_write = Some((head, write));
             }
             let Some((written, write)) = self.batched.sidecar_write.as_mut() else {
