@@ -152,6 +152,22 @@ impl Ctl {
         tokio::time::Instant::now() + after
     }
 
+    /// Waits for the snapshot's upload to reach the shut gate (each one
+    /// waiting there holds a receiver of it): its request is under way, so
+    /// a stop that cancels the flight can no longer keep it from being
+    /// sent. Until then the upload's task may still be encoding, however
+    /// long the step before it was given.
+    async fn upload_at_the_gate(&self) {
+        let started = std::time::Instant::now();
+        while self.gated.open.receiver_count() == 0 {
+            assert!(
+                started.elapsed() < Duration::from_secs(30),
+                "the upload never reached the gate"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
     /// The transaction ids of `name`'s snapshots in the bucket.
     async fn snapshots(&self, name: &str) -> Vec<u64> {
         let mut found: Vec<u64> = self
@@ -227,6 +243,7 @@ async fn cut_step(f: &Ctl, s: &mut ActorState) {
         tokio::time::timeout(Duration::from_millis(200), s.before_drop(DropCause::Idle)).await;
     assert!(cut.is_err(), "the step ended with its upload held");
     assert!(f.cluster.periodic_flights.uploading(&s.address));
+    f.upload_at_the_gate().await;
 }
 
 fn idle_snapshots_counted(outcome: &str) -> u64 {
@@ -365,6 +382,61 @@ async fn a_strict_stop_waits_for_an_idle_snapshot_uploading_by_its_deadline() {
         f.ctl.gated.open.send_replace(true);
         f.mailboxes.hibernate(&address);
     }
+}
+
+/// M1: a strict stop that cancels an idle snapshot before its request
+/// starts sends none. The upload is held after its encoding, before it
+/// looks for a cancel; the stop's first poll cancels the flight and waits
+/// for it, and only then is the upload let go. It sees the cancel, so no
+/// snapshot reaches the bucket, and the stop is ready once the flight has
+/// ended, with nothing left recorded.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_strict_stop_that_cancels_an_idle_snapshot_before_its_request_sends_none() {
+    let f = fixture().await;
+    let address = ActorAddress::new("t", "c", "cancelled").unwrap();
+    let c = f.ctl.clone();
+    let (outcome, uploading, held) = f
+        .mailboxes
+        .submit(&address, move |s: &mut ActorState| {
+            Box::pin(async move {
+                let f = &c;
+                restored_strict(s, true).await;
+                let open = f.cluster.periodic_flights.hold_before_request_for_tests();
+                write(s).await;
+                let cut = tokio::time::timeout(
+                    Duration::from_millis(200),
+                    s.before_drop(DropCause::Idle),
+                )
+                .await;
+                assert!(cut.is_err(), "the step ended with its upload held");
+                assert!(f.cluster.periodic_flights.uploading(&s.address));
+                let mut stop = s.before_drop(DropCause::Stop {
+                    deadline: Some(tokio::time::Instant::now() + Duration::from_secs(10)),
+                    flush: true,
+                });
+                let first =
+                    std::future::poll_fn(|cx| std::task::Poll::Ready(stop.as_mut().poll(cx))).await;
+                assert!(first.is_pending(), "the stop did not wait for the upload");
+                open.send_replace(true);
+                let outcome = stop.await;
+                (
+                    outcome,
+                    f.cluster.periodic_flights.uploading(&s.address),
+                    s.held.is_some(),
+                )
+            })
+        })
+        .await
+        .unwrap();
+    assert_eq!(outcome, StepOutcome::Ready);
+    assert!(!uploading, "the flight is still recorded");
+    assert!(held, "released by the drop, after the step");
+    assert_eq!(
+        f.ctl.snapshots("cancelled").await,
+        vec![1],
+        "the cancelled snapshot was sent"
+    );
+    f.mailboxes.hibernate(&address);
 }
 
 /// S2: a hold under which no guest event ran (a delete's fence, a blob
