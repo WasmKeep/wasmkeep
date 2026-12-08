@@ -409,9 +409,6 @@ impl From<ConnectFailure> for OpenError {
     }
 }
 
-/// A connect on its own, holding a slot of `pool` for `class`: hands the
-/// connection to the call waiting for it, or puts it idle when that call
-/// has gone; on a failure, frees the slot and counts the failure.
 /// Spawns the connect for a slot of `pool` that `class` holds: the task,
 /// and what the call waits on. The slot's guard is built here and moved
 /// into the task, so a task dropped before its first poll (aborted, or the
@@ -436,6 +433,10 @@ fn start_opening(
     (task, waiting)
 }
 
+/// A connect on its own, holding a slot of `pool` for `class`: hands the
+/// connection to the call waiting for it, or puts it idle when that call
+/// has gone; on a failure, frees the slot and counts the failure.
+///
 /// `slot` frees the slot (and the binding's one attempt while failing)
 /// however the task ends, a panic, a cancelled task or one never polled
 /// included; it is disarmed once the slot passed to the caller or went
@@ -1082,6 +1083,52 @@ impl AppConnectors {
             attempting_after,
             counts: self.counts(binding),
         }
+    }
+
+    /// Takes a slot of `binding` for a new connection as a call does, with
+    /// the binding failing so the slot carries its one attempt, moves its
+    /// guard into a task as [`start_opening`] does, and panics in that task.
+    /// Returns whether the task panicked and the pool's state after it.
+    #[allow(clippy::panic)]
+    pub(super) async fn panic_holding_a_slot(
+        &self,
+        class: &str,
+        binding: &str,
+    ) -> (bool, bool, bool, Option<(usize, usize, usize)>) {
+        let (pool, connection) = self.pool_for(class, binding).unwrap();
+        {
+            let mut state = lock(&pool.state);
+            state.backoff_until = Some(Instant::now());
+            state.backoff = MIN_BACKOFF;
+        }
+        let lease = pool
+            .checkout(
+                class,
+                connection.classes.len() > 1,
+                Instant::now() + MAX_WAIT,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(lease, Lease::New));
+        let attempting_before = lock(&pool.state).attempting;
+        let slot = SlotGuard {
+            pool: Arc::clone(&pool),
+            class: class.to_owned(),
+            armed: true,
+        };
+        let task = tokio::spawn(async move {
+            let _slot = slot;
+            tokio::task::yield_now().await;
+            panic!("a connect task panics");
+        });
+        let panicked = task.await.is_err_and(|e| e.is_panic());
+        let attempting_after = lock(&pool.state).attempting;
+        (
+            panicked,
+            attempting_before,
+            attempting_after,
+            self.counts(binding),
+        )
     }
 
     /// Connector sockets of the policy not in use.

@@ -1456,3 +1456,16 @@ fn a_runtime_shut_down_with_a_connect_in_flight_frees_its_slot() {
     assert_eq!(c.counts("main"), Some((0, 0, 0)));
     assert_eq!(c.sockets_available(), 4, "the handshake's socket is back");
 }
+
+#[tokio::test]
+async fn a_connect_task_that_panics_frees_its_slot_and_its_attempt() {
+    let s = server(Mode::Answer).await;
+    let c = connectors_for(opened(s.addr).with_sockets(4), &plain_url(s.addr), 2);
+    let (panicked, before, after, counts) = c.panic_holding_a_slot("c", "main").await;
+    assert!(panicked);
+    assert!(before, "the slot held the binding's attempt");
+    assert!(!after, "the attempt is given back");
+    assert_eq!(counts, Some((0, 0, 0)));
+    // The binding's next connect is not held back by a lost slot.
+    assert!(c.call("c", far(), "main", select(), None).await.is_ok());
+}
