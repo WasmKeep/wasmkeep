@@ -463,9 +463,10 @@ impl EgressHooks {
         }
     }
 
-    /// Ends the event: every outbound request it sent and left open is cut
-    /// and gives its permits back. A response or body the guest still
-    /// holds reads as an error from then on.
+    /// Ends the event: every outbound request it sent and left open is cut:
+    /// its connection closes and gives its permits back. A body the guest
+    /// still holds keeps what had already arrived; reading past it fails
+    /// if the server had not finished sending.
     pub fn end_event(&self) {
         self.events.send_modify(|n| *n = n.wrapping_add(1));
     }
@@ -562,8 +563,8 @@ impl WasiHttpHooks for EgressHooks {
                     io_ends,
                     // The connection is dropped either way; `wasi:http`
                     // logs a worker's error as a warning, and a cut is
-                    // expected, not a fault. The kept body reads as an
-                    // error, its connection gone.
+                    // expected, not a fault. A kept body that was not
+                    // complete fails when read past what had arrived.
                     || Ok(()),
                 );
                 Ok((
@@ -1357,7 +1358,7 @@ mod tests {
             policy.limits.requests.available_permits(),
             PER_NODE_REQUESTS
         );
-        // The connection was closed, and the kept body reads as an error.
+        // The connection was closed, and the kept body, incomplete, fails.
         tokio::time::timeout(Duration::from_secs(5), closed_rx)
             .await
             .unwrap()

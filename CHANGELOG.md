@@ -222,8 +222,9 @@ The text under a version's heading is its GitHub release text
   its slots held for as long as the actor stayed resident: an actor
   could hold its 16 slots, and a few such actors the node's, with
   responses whose bodies a server stalled. At the end of each event the
-  requests it left open are now cut, giving their slots back; a response
-  or body kept past it reads as an error.
+  requests it left open are now cut: their connections close and give
+  their slots back, and a kept body the server had not finished sending
+  fails when read (what had already arrived can still be read).
 - **A name with an address that never answers.** Outbound HTTP tried a
   name's addresses one after the other, each with the whole connect
   deadline, so an address that dropped packets used all of it and the
