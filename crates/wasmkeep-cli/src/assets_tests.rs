@@ -239,7 +239,7 @@ fn a_hard_link_to_the_url_file_is_refused_at_any_depth() {
     let e = scan_excluding(&web, Index::default(), &[urls.as_path()])
         .unwrap_err()
         .to_string();
-    assert!(e.contains("[dev] connections file"), "{e}");
+    assert!(e.contains("[dev] file (env or connections)"), "{e}");
     // Without the guard the same directory scans (the link is a file).
     assert!(scan(&web, Index::default()).is_ok());
     // `wasmkeep dev` serves the rest and leaves it out.

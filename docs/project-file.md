@@ -251,13 +251,17 @@ is held open from the start of the scan, and a deploy during which it is
 replaced (or appears) is refused: run it again. A path there that cannot
 be read, other than a missing file, refuses the deploy.
 
-`wasmkeep dev` leaves the file out of the assets it serves, and checks
-every read: a file of the assets directory replaced by a link to the URL
-file between two scans is refused, not served. Each URL file it has seen
-at that path stays refused until it stops, a replaced one included.
+The `[dev] env` file of local values is kept out of the assets the same
+way: the asset scan refuses it under any name, as above.
 
-These protections apply in project mode, to the file the project file
-names. `wasmkeep deploy --assets DIR` with flags only (no project file)
+`wasmkeep dev` leaves both files out of the assets it serves, with a
+warning, and checks every read: a file of the assets directory replaced
+by a link to one of them between two scans is refused, not served. Each
+file it has seen at those paths stays refused until it stops, a replaced
+one included.
+
+These protections apply in project mode, to the files the project file
+names (`[dev] env` defaults to `.env.local`). `wasmkeep deploy --assets DIR` with flags only (no project file)
 knows of no `[dev] connections` file and filters nothing beyond the
 rules of [static assets](static-assets.md). Asset scans need Unix (Linux
 or macOS), for both commands.

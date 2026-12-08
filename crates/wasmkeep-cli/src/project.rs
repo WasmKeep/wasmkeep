@@ -78,6 +78,15 @@ pub(crate) struct Class {
     pub(crate) spread: Option<bool>,
 }
 
+/// The files a project never publishes as assets, under any name: the
+/// `[dev] env` file of local values and the `[dev] connections` file of
+/// URLs, both of which hold secrets.
+pub(crate) fn never_published(project: &Project) -> Vec<&Path> {
+    std::iter::once(project.dev.env.as_path())
+        .chain(project.dev.connections.as_deref())
+        .collect()
+}
+
 /// `[dev]`: for `wasmkeep dev` only.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(crate) struct Dev {

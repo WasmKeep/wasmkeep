@@ -58,7 +58,7 @@ impl Walk {
             use std::os::unix::fs::MetadataExt as _;
             ensure!(
                 !self.forbidden.contains(&(meta.dev(), meta.ino())),
-                "{name}: this is the [dev] connections file of URLs, which holds passwords; \
+                "{name}: this is a [dev] file (env or connections), which holds secrets; \
                  it is never published"
             );
         }
@@ -189,7 +189,7 @@ impl<'a> Protected<'a> {
             let now = identity(p)?.map(|(_, id)| id);
             ensure!(
                 now == before.as_ref().map(|(_, id)| *id),
-                "{}: the [dev] connections file changed during the asset scan; run it again",
+                "{}: a [dev] env or connections file changed during the asset scan; run it again",
                 p.display()
             );
         }

@@ -159,15 +159,10 @@ fn dev_budget(limit: Option<u64>, pool: usize) -> DevBudget {
     }
 }
 
-/// Files `wasmkeep dev` never serves as assets: the `[dev] connections`
-/// file of URLs.
+/// Files `wasmkeep dev` never serves as assets: the `[dev] env` and
+/// `[dev] connections` files.
 fn dev_never(project: &Project) -> Vec<&std::path::Path> {
-    project
-        .dev
-        .connections
-        .iter()
-        .map(|c| c.as_path())
-        .collect()
+    project::never_published(project)
 }
 
 /// What the dev listener admits: the budget's public connections, not the
@@ -211,7 +206,7 @@ fn dev_scan(
             return Ok(scan);
         }
     }
-    anyhow::bail!("the [dev] connections file kept changing during the asset scan")
+    anyhow::bail!("a [dev] env or connections file kept changing during the asset scan")
 }
 
 pub(crate) fn run(mut project: Project, options: Options) -> anyhow::Result<()> {

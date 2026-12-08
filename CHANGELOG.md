@@ -31,11 +31,14 @@ In development; nothing is released from this section yet.
   `wasmkeep_connect_calls_total`, `wasmkeep_connect_call_seconds`,
   `wasmkeep_connect_pool_connections`,
   `wasmkeep_connect_pool_wait_seconds`, `wasmkeep_connect_connects_total`.
-- **The `[dev] connections` file is never published or served.** In
-  project mode, a deploy refuses the file of URLs under any name (a hard
-  link at any depth included, judged on each file the asset scan opens),
-  and refuses a scan during which it is replaced; `wasmkeep dev` checks
-  every asset read, so an asset replaced by a link to it is not served.
+- **The `[dev] env` and `[dev] connections` files are never published
+  or served.** In project mode, a deploy refuses either file (local
+  values, URLs) under any name (a hard link at any depth included, judged
+  on each file the asset scan opens), and refuses a scan during which one
+  is replaced; `wasmkeep dev` leaves them out with a warning and checks
+  every asset read, so an asset replaced by a link to one is not served.
+  An `[assets]` directory holding the `[dev] env` file was published
+  before.
   `wasmkeep deploy --assets DIR` with flags only (no project file) is not
   filtered. Asset scans now need Unix (Linux or macOS) for deploy, as
   they already did for `wasmkeep dev`.

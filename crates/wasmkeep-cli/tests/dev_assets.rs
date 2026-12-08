@@ -89,3 +89,47 @@ fn an_asset_replaced_by_a_link_to_the_url_file_is_not_served_before_the_next_sca
     // The other assets still serve.
     assert_eq!(get("/").0, 200);
 }
+
+/// `wasmkeep dev` leaves the `[dev] env` file out of the assets (with a
+/// warning) and refuses it on read: an asset replaced by a hard link to it
+/// between scans is not served.
+#[test]
+fn dev_never_serves_the_dev_env_file() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join("project");
+    std::fs::create_dir_all(dir.join("public")).unwrap();
+    std::fs::write(dir.join("public/index.html"), "first").unwrap();
+    std::fs::write(dir.join("public/other.txt"), "other").unwrap();
+    std::fs::write(dir.join("public/local.env"), "SECRET=hunter2\n").unwrap();
+    // Local values must not be readable by other users.
+    std::fs::set_permissions(
+        dir.join("public/local.env"),
+        std::os::unix::fs::PermissionsExt::from_mode(0o600),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("wasmkeep.toml"),
+        "[app]\ntenant='acme'\nname='site'\n[assets]\ndir='public'\n[dev]\nenv='public/local.env'\n",
+    )
+    .unwrap();
+    let dev = support::start_dev(temp, dir, 600_000, Duration::from_secs(20));
+    let get = |path: &str| support::request(dev.addr, "GET", path, "", "").unwrap();
+    let (status, body) = get("/local.env");
+    assert_eq!(status, 404, "{body}");
+    assert!(dev.log().contains("local.env"), "{}", dev.log());
+    assert_eq!(get("/other.txt"), (200, "other".into()));
+    std::fs::hard_link(
+        dev.dir.join("public/local.env"),
+        dev.dir.join("public/swap"),
+    )
+    .unwrap();
+    std::fs::rename(
+        dev.dir.join("public/swap"),
+        dev.dir.join("public/other.txt"),
+    )
+    .unwrap();
+    let (status, body) = get("/other.txt");
+    assert_ne!(status, 200, "{body}");
+    assert!(!body.contains("hunter2"), "{body}");
+    assert_eq!(get("/").0, 200);
+}
