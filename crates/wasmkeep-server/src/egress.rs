@@ -42,7 +42,12 @@ pub const PER_NODE_REQUESTS: usize = 256;
 /// Name lookups in flight on the node. Lookups run on the blocking thread
 /// pool and cannot be cancelled; bounding them keeps a slow name server
 /// from starving the pool other work needs (opening databases).
-const PER_NODE_LOOKUPS: usize = 32;
+pub const PER_NODE_LOOKUPS: usize = 32;
+/// Name lookups one actor (one store) may have in flight at once. A lookup
+/// keeps its permits until its blocking thread returns, even after the
+/// request gave up on it, so a store cannot start a fifth while four are
+/// still resolving.
+pub const PER_ACTOR_LOOKUPS: usize = 4;
 /// Addresses tried per request.
 const MAX_ADDRESSES: usize = 4;
 /// Bytes of a response's head (status line and headers) on the wire; past
@@ -160,6 +165,11 @@ pub struct EgressPolicy {
     /// Node-wide budgets, shared by every actor using this policy (and
     /// by other policies given the same [`NodeLimits`]).
     limits: NodeLimits,
+    /// This app's share of the node's budgets, taken before the node's:
+    /// with several apps sharing [`NodeLimits`], one app cannot hold all
+    /// of them. Clones of the policy (the app's classes and its front)
+    /// share it.
+    app: AppShare,
     /// Certificate authorities trusted besides the public ones (a private
     /// CA for an internal API).
     extra_roots: Vec<rustls::pki_types::CertificateDer<'static>>,
@@ -183,6 +193,10 @@ impl Default for EgressPolicy {
 pub struct NodeLimits {
     requests: Arc<tokio::sync::Semaphore>,
     lookups: Arc<tokio::sync::Semaphore>,
+    /// How much of each budget one app may hold: all of it while one app
+    /// draws on them, half once several do ([`NodeLimits::shared_by`]).
+    app_requests: usize,
+    app_lookups: usize,
 }
 
 impl Default for NodeLimits {
@@ -190,27 +204,63 @@ impl Default for NodeLimits {
         Self {
             requests: Arc::new(tokio::sync::Semaphore::new(PER_NODE_REQUESTS)),
             lookups: Arc::new(tokio::sync::Semaphore::new(PER_NODE_LOOKUPS)),
+            app_requests: PER_NODE_REQUESTS,
+            app_lookups: PER_NODE_LOOKUPS,
         }
     }
+}
+
+impl NodeLimits {
+    /// Budgets for a process serving `apps` apps: with more than one, each
+    /// app may hold at most half of the node's requests and lookups, so
+    /// one app cannot refuse outbound HTTP to every other.
+    #[must_use]
+    pub fn shared_by(apps: usize) -> Self {
+        let mut limits = Self::default();
+        if apps > 1 {
+            limits.app_requests = PER_NODE_REQUESTS / 2;
+            limits.app_lookups = PER_NODE_LOOKUPS / 2;
+        }
+        limits
+    }
+
+    /// A fresh app share of these budgets.
+    fn app_share(&self) -> AppShare {
+        AppShare {
+            requests: Arc::new(tokio::sync::Semaphore::new(self.app_requests)),
+            lookups: Arc::new(tokio::sync::Semaphore::new(self.app_lookups)),
+        }
+    }
+}
+
+/// One app's share of the node's outbound budgets.
+#[derive(Debug, Clone)]
+struct AppShare {
+    requests: Arc<tokio::sync::Semaphore>,
+    lookups: Arc<tokio::sync::Semaphore>,
 }
 
 impl EgressPolicy {
     /// Public addresses plus `allow`.
     pub fn allowing(allow: Vec<IpRange>) -> Self {
+        let limits = NodeLimits::default();
         Self {
             allow,
             allow_ports: Vec::new(),
-            limits: NodeLimits::default(),
+            app: limits.app_share(),
+            limits,
             extra_roots: Vec::new(),
             tls: Arc::default(),
         }
     }
 
     /// Takes its node budgets from `limits` instead of its own: every app
-    /// a process serves draws on the same requests and lookups.
+    /// a process serves draws on the same requests and lookups, each app
+    /// (each policy given them) within its own share of them.
     #[must_use]
     pub fn sharing(mut self, limits: &NodeLimits) -> Self {
         self.limits = limits.clone();
+        self.app = limits.app_share();
         self
     }
 
@@ -369,12 +419,24 @@ pub(crate) fn guest_wasi_builder() -> wasmtime_wasi::WasiCtxBuilder {
 }
 
 /// `wasi:http` hooks that send guests' outbound requests under a policy.
-/// One per store (actor instance): it carries that store's request budget.
+/// One per store (actor instance): it carries that store's request and
+/// lookup budgets.
+///
+/// A request lasts no longer than the event that sent it: at the event's
+/// end ([`EgressHooks::end_event`]) every request it left open is cut,
+/// whether still connecting or with its response or body still held by
+/// the guest, and gives its permits back. A store stays resident between
+/// events, so a response the guest kept in a global would otherwise hold
+/// its budgets for as long as the actor stays resident.
 #[derive(Debug, Clone)]
 pub struct EgressHooks {
     pub(crate) replica_stop: Option<tokio::sync::watch::Receiver<Option<crate::replica::Stop>>>,
     policy: Arc<EgressPolicy>,
     requests: Arc<tokio::sync::Semaphore>,
+    lookups: Arc<tokio::sync::Semaphore>,
+    /// Bumped at each event's end; a request ends once it moves past the
+    /// value it was sent under.
+    events: Arc<tokio::sync::watch::Sender<u64>>,
 }
 
 impl Default for EgressHooks {
@@ -390,7 +452,42 @@ impl EgressHooks {
             policy,
             replica_stop: None,
             requests: Arc::new(tokio::sync::Semaphore::new(PER_ACTOR_REQUESTS)),
+            lookups: Arc::new(tokio::sync::Semaphore::new(PER_ACTOR_LOOKUPS)),
+            events: Arc::new(tokio::sync::watch::channel(0).0),
         }
+    }
+
+    /// Ends the event: every outbound request it sent and left open is cut
+    /// and gives its permits back. A response or body the guest still
+    /// holds reads as an error from then on.
+    pub fn end_event(&self) {
+        self.events.send_modify(|n| *n = n.wrapping_add(1));
+    }
+
+    /// Resolves once the event current now has ended (or the hooks are
+    /// gone).
+    fn event_end(&self) -> impl Future<Output = ()> + Send + 'static {
+        let mut events = self.events.subscribe();
+        let now = *events.borrow_and_update();
+        async move {
+            let _ = events.wait_for(|n| *n != now).await;
+        }
+    }
+}
+
+/// Runs `fut` until the event that started it ends; then it is dropped,
+/// with what it holds (its permits, its connection), and fails.
+async fn within_event<T>(
+    fut: impl Future<Output = Result<T, Error>>,
+    event_end: impl Future<Output = ()>,
+) -> Result<T, Error> {
+    tokio::select! {
+        biased;
+        () = event_end => {
+            tracing::debug!("outbound request cut: the event that sent it ended");
+            Err(Error::InternalError(Some("the event that sent this request ended".into())))
+        }
+        out = fut => out,
     }
 }
 
@@ -421,30 +518,42 @@ impl WasiHttpHooks for EgressHooks {
             });
         }
         let policy = Arc::clone(&self.policy);
-        // Both budgets are taken now, or the request fails at once; they are
-        // held until the connection is done (the response body read or
-        // dropped), not just until the response head arrives.
+        // The store's, the app's and the node's budgets are taken now, in
+        // that order, or the request fails at once; they are held until the
+        // connection is done (the response body read or dropped, or the
+        // event over), not just until the response head arrives.
         let permits = Arc::clone(&self.requests)
             .try_acquire_owned()
             .and_then(|mine| {
+                let app = Arc::clone(&policy.app.requests).try_acquire_owned()?;
                 let node = Arc::clone(&policy.limits.requests).try_acquire_owned()?;
-                Ok((mine, node))
+                Ok((mine, app, node))
             });
-        Box::new(async move {
-            let Ok(permits) = permits else {
-                tracing::debug!("outbound request refused: too many in flight");
-                return Err(Error::ConnectionLimitReached);
-            };
-            let (response, io) = send(&policy, request, options).await?;
-            let io = async move {
-                let _permits = permits;
-                io.await
-            };
-            Ok((
-                response.map(BodyExt::boxed_unsync),
-                Box::new(io) as Box<dyn Future<Output = Result<(), Error>> + Send>,
-            ))
-        })
+        let lookups = Arc::clone(&self.lookups);
+        // Both the wait for the head and the connection's worker end with
+        // the event: the guest may keep the future or the response past it.
+        let (sending_ends, io_ends) = (self.event_end(), self.event_end());
+        Box::new(within_event(
+            async move {
+                let Ok(permits) = permits else {
+                    tracing::debug!("outbound request refused: too many in flight");
+                    return Err(Error::ConnectionLimitReached);
+                };
+                let (response, io) = send(&policy, &lookups, request, options).await?;
+                let io = within_event(
+                    async move {
+                        let _permits = permits;
+                        io.await
+                    },
+                    io_ends,
+                );
+                Ok((
+                    response.map(BodyExt::boxed_unsync),
+                    Box::new(io) as Box<dyn Future<Output = Result<(), Error>> + Send>,
+                ))
+            },
+            sending_ends,
+        ))
     }
 }
 
@@ -458,11 +567,12 @@ fn dns_error() -> Error {
     }
 }
 
-/// Resolves `host` (bounded by the node's lookup budget), keeps the
-/// addresses the policy allows, and connects to the first that answers,
-/// all within `timeout`.
+/// Resolves `host` (bounded by the store's, the app's and the node's
+/// lookup budgets), keeps the addresses the policy allows, and connects to
+/// the first that answers, all within `timeout`.
 async fn connect(
     policy: &EgressPolicy,
+    store_lookups: &Arc<tokio::sync::Semaphore>,
     host: &str,
     port: u16,
     timeout: Duration,
@@ -483,15 +593,22 @@ async fn connect(
             .map_err(|_| Error::ConnectionTimeout)?
             .map_err(Error::Connect);
     }
-    // The lookup holds a node permit until its blocking thread finishes,
-    // even if this request gives up waiting for it.
-    let permit =
-        tokio::time::timeout_at(deadline, Arc::clone(&policy.limits.lookups).acquire_owned())
-            .await
-            .map_err(|_| Error::ConnectionTimeout)?
-            .map_err(|_| dns_error())?;
+    // The lookup holds its permits until its blocking thread finishes, even
+    // if this request gives up waiting for it. The store's and the app's
+    // are taken before queueing for the node's, so a store or an app with
+    // lookups stuck on a slow name server waits behind its own, not ahead
+    // of everyone else's.
+    let permits = tokio::time::timeout_at(deadline, async {
+        let store = Arc::clone(store_lookups).acquire_owned().await?;
+        let app = Arc::clone(&policy.app.lookups).acquire_owned().await?;
+        let node = Arc::clone(&policy.limits.lookups).acquire_owned().await?;
+        Ok::<_, tokio::sync::AcquireError>((store, app, node))
+    })
+    .await
+    .map_err(|_| Error::ConnectionTimeout)?
+    .map_err(|_| dns_error())?;
     let lookup = tokio::task::spawn_blocking(move || {
-        let _permit = permit;
+        let _permits = permits;
         std::net::ToSocketAddrs::to_socket_addrs(&(bare.as_str(), port))
             .map(Iterator::collect::<Vec<_>>)
     });
@@ -545,6 +662,7 @@ where
 
 async fn send(
     policy: &EgressPolicy,
+    lookups: &Arc<tokio::sync::Semaphore>,
     mut req: ::http::Request<WasiBody>,
     options: Option<RequestOptions>,
 ) -> Result<
@@ -572,7 +690,7 @@ async fn send(
         tracing::debug!(host, port, "outbound request refused: port blocked");
         return Err(Error::HttpRequestDenied);
     }
-    let tcp = connect(policy, &host, port, connect_timeout).await?;
+    let tcp = connect(policy, lookups, &host, port, connect_timeout).await?;
     let stream: Box<dyn Stream> = if use_tls {
         let connector = tokio_rustls::TlsConnector::from(policy.tls_config()?);
         let bare = host.trim_start_matches('[').trim_end_matches(']');
@@ -1028,42 +1146,216 @@ mod tests {
         drop(held);
     }
 
+    fn request_to(url: &str) -> ::http::Request<WasiBody> {
+        ::http::Request::builder()
+            .uri(url)
+            .body(
+                http_body_util::Empty::<Bytes>::new()
+                    .map_err(|never| match never {})
+                    .boxed_unsync(),
+            )
+            .unwrap()
+    }
+
     #[tokio::test]
     async fn policies_sharing_node_limits_share_one_budget() {
         // A process serving several apps gives each app's policy the same
-        // node budgets: the node's limit holds once, not once per app.
-        let limits = NodeLimits::default();
+        // node budgets: the node's limit holds once, not once per app, and
+        // each app holds at most its share of it.
+        let limits = NodeLimits::shared_by(3);
         let allow = || vec!["127.0.0.1".parse().unwrap()];
-        let first = Arc::new(EgressPolicy::allowing(allow()).sharing(&limits));
-        let second = Arc::new(EgressPolicy::allowing(allow()).sharing(&limits));
-        let request = || {
-            ::http::Request::builder()
-                .uri("http://127.0.0.1:9999/")
-                .body(
-                    http_body_util::Empty::<Bytes>::new()
-                        .map_err(|never| match never {})
-                        .boxed_unsync(),
-                )
-                .unwrap()
-        };
-        // Fill the node's budget through the first app, PER_ACTOR_REQUESTS
-        // actors at a time.
+        let apps: Vec<Arc<EgressPolicy>> = (0..3)
+            .map(|_| Arc::new(EgressPolicy::allowing(allow()).sharing(&limits)))
+            .collect();
+        let request = || request_to("http://127.0.0.1:9999/");
+        // The first app fills its share, PER_ACTOR_REQUESTS actors at a
+        // time; one request more is refused.
+        let share = PER_NODE_REQUESTS / 2;
         let mut held = Vec::new();
-        for _ in 0..PER_NODE_REQUESTS / PER_ACTOR_REQUESTS {
-            let mut hooks = EgressHooks::new(Arc::clone(&first));
+        for _ in 0..share / PER_ACTOR_REQUESTS {
+            let mut hooks = EgressHooks::new(Arc::clone(&apps[0]));
             for _ in 0..PER_ACTOR_REQUESTS {
                 held.push(hooks.send_request(request(), None, Box::new(async { Ok(()) })));
             }
         }
-        let mut other_app = EgressHooks::new(Arc::clone(&second));
-        let refused =
-            Pin::from(other_app.send_request(request(), None, Box::new(async { Ok(()) })));
+        let mut more = EgressHooks::new(Arc::clone(&apps[0]));
+        let refused = Pin::from(more.send_request(request(), None, Box::new(async { Ok(()) })));
         assert!(matches!(refused.await, Err(Error::ConnectionLimitReached)));
+        // A clone of its policy (its front, another class) is the same app.
+        let mut front = EgressHooks::new(Arc::new((*apps[0]).clone()));
+        let refused = Pin::from(front.send_request(request(), None, Box::new(async { Ok(()) })));
+        assert!(matches!(refused.await, Err(Error::ConnectionLimitReached)));
+        // The second app still sends: it fills the rest of the node.
+        for _ in 0..share / PER_ACTOR_REQUESTS {
+            let mut hooks = EgressHooks::new(Arc::clone(&apps[1]));
+            for _ in 0..PER_ACTOR_REQUESTS {
+                let sent = hooks.send_request(request(), None, Box::new(async { Ok(()) }));
+                held.push(sent);
+            }
+        }
+        // Now the node's budget is spent: the third app is refused.
+        let mut third = EgressHooks::new(Arc::clone(&apps[2]));
+        let refused = Pin::from(third.send_request(request(), None, Box::new(async { Ok(()) })));
+        assert!(matches!(refused.await, Err(Error::ConnectionLimitReached)));
+        assert_eq!(limits.requests.available_permits(), 0);
         // A policy with its own budgets is not held back by them.
         let mut alone = EgressHooks::new(Arc::new(EgressPolicy::allowing(allow())));
         let fresh = Pin::from(alone.send_request(request(), None, Box::new(async { Ok(()) })));
         assert!(!matches!(fresh.await, Err(Error::ConnectionLimitReached)));
         drop(held);
+    }
+
+    #[test]
+    fn one_app_keeps_the_whole_node_budget() {
+        let limits = NodeLimits::shared_by(1);
+        let policy = EgressPolicy::allowing(Vec::new()).sharing(&limits);
+        assert_eq!(policy.app.requests.available_permits(), PER_NODE_REQUESTS);
+        assert_eq!(policy.app.lookups.available_permits(), PER_NODE_LOOKUPS);
+        let policy = EgressPolicy::allowing(Vec::new()).sharing(&NodeLimits::shared_by(2));
+        assert_eq!(
+            policy.app.requests.available_permits(),
+            PER_NODE_REQUESTS / 2
+        );
+        assert_eq!(policy.app.lookups.available_permits(), PER_NODE_LOOKUPS / 2);
+    }
+
+    /// A request by name to `localhost` (which resolves to 127.0.0.1,
+    /// allowed here, where nothing listens on port 2) through `hooks`,
+    /// with a short connect deadline: its error.
+    async fn lookup_through(hooks: &mut EgressHooks) -> Option<Error> {
+        let options = RequestOptions {
+            connect_timeout: Some(Duration::from_millis(200)),
+            first_byte_timeout: None,
+            between_bytes_timeout: None,
+        };
+        Pin::from(hooks.send_request(
+            request_to("http://localhost:2/"),
+            Some(options),
+            Box::new(async { Ok(()) }),
+        ))
+        .await
+        .err()
+    }
+
+    #[tokio::test]
+    async fn lookups_are_bounded_per_store_and_per_app() {
+        let limits = NodeLimits::shared_by(2);
+        let allow = || vec!["127.0.0.1".parse().unwrap(), "::1".parse().unwrap()];
+        let first = Arc::new(EgressPolicy::allowing(allow()).sharing(&limits));
+        let second = Arc::new(EgressPolicy::allowing(allow()).sharing(&limits));
+        // A store whose lookups are all in flight (stuck on a slow name
+        // server) waits for one of them, up to its deadline.
+        let mut stuck = EgressHooks::new(Arc::clone(&first));
+        let held = Arc::clone(&stuck.lookups)
+            .acquire_many_owned(u32::try_from(PER_ACTOR_LOOKUPS).unwrap())
+            .await
+            .unwrap();
+        assert!(matches!(
+            lookup_through(&mut stuck).await,
+            Some(Error::ConnectionTimeout)
+        ));
+        drop(held);
+        // So does every store of an app whose share is all in flight...
+        let held = Arc::clone(&first.app.lookups)
+            .acquire_many_owned(u32::try_from(PER_NODE_LOOKUPS / 2).unwrap())
+            .await
+            .unwrap();
+        let mut sibling = EgressHooks::new(Arc::clone(&first));
+        assert!(matches!(
+            lookup_through(&mut sibling).await,
+            Some(Error::ConnectionTimeout)
+        ));
+        // ...but another app's lookups go on.
+        let mut other = EgressHooks::new(Arc::clone(&second));
+        assert!(!matches!(
+            lookup_through(&mut other).await,
+            Some(Error::ConnectionTimeout)
+        ));
+        drop(held);
+    }
+
+    /// A response the guest keeps past its event, its body stalled, gives
+    /// its permits back when the event ends, and its body then fails.
+    #[tokio::test]
+    async fn the_end_of_an_event_cuts_the_requests_it_left_open() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (closed_tx, closed_rx) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut head = Vec::new();
+            let mut buf = [0u8; 1024];
+            while !head.ends_with(b"\r\n\r\n") {
+                let n = stream.read(&mut buf).await.unwrap();
+                head.extend_from_slice(&buf[..n]);
+            }
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 100\r\n\r\npart")
+                .await
+                .unwrap();
+            // The rest never comes; wait for the client to hang up.
+            while stream.read(&mut buf).await.is_ok_and(|n| n > 0) {}
+            let _ = closed_tx.send(());
+        });
+        let policy = Arc::new(EgressPolicy::allowing(vec!["127.0.0.1".parse().unwrap()]));
+        let mut hooks = EgressHooks::new(Arc::clone(&policy));
+        let url = format!("http://127.0.0.1:{port}/");
+        let (response, worker) =
+            Pin::from(hooks.send_request(request_to(&url), None, Box::new(async { Ok(()) })))
+                .await
+                .unwrap();
+        // As wasi:http does: the connection's worker runs on its own task
+        // for as long as the guest holds the response.
+        let worker = tokio::spawn(Pin::from(worker));
+        // Nothing reads the body: a guest that keeps the response in a
+        // global between events.
+        let held = |hooks: &EgressHooks| PER_ACTOR_REQUESTS - hooks.requests.available_permits();
+        assert_eq!(held(&hooks), 1);
+        assert_eq!(
+            policy.app.requests.available_permits(),
+            PER_NODE_REQUESTS - 1
+        );
+        // A request still waiting for its head when the event ends is cut
+        // too.
+        let pending = hooks.send_request(
+            request_to("http://127.0.0.1:2/"),
+            None,
+            Box::new(async { Ok(()) }),
+        );
+        assert_eq!(held(&hooks), 2);
+        hooks.end_event();
+        assert!(matches!(
+            Pin::from(pending).await,
+            Err(Error::InternalError(Some(_)))
+        ));
+        assert!(matches!(
+            worker.await.unwrap(),
+            Err(Error::InternalError(Some(_)))
+        ));
+        assert_eq!(held(&hooks), 0);
+        assert_eq!(policy.app.requests.available_permits(), PER_NODE_REQUESTS);
+        assert_eq!(
+            policy.limits.requests.available_permits(),
+            PER_NODE_REQUESTS
+        );
+        // The connection was closed, and the kept body reads as an error.
+        tokio::time::timeout(Duration::from_secs(5), closed_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(response.into_body().collect().await.is_err());
+        server.await.unwrap();
+        // The next event sends as before.
+        let next = Pin::from(hooks.send_request(
+            request_to("http://127.0.0.1:2/"),
+            None,
+            Box::new(async { Ok(()) }),
+        ));
+        assert!(!matches!(
+            next.await,
+            Err(Error::ConnectionLimitReached | Error::InternalError(_))
+        ));
     }
 
     #[tokio::test]

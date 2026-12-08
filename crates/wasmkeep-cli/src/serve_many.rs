@@ -152,7 +152,7 @@ pub(crate) fn serve_many(file: &NodeFile, base: &ServeArgs) -> anyhow::Result<()
         store,
         prefix,
         bucket: bucket.clone(),
-        egress_limits: wasmkeep_server::egress::NodeLimits::default(),
+        egress_limits: wasmkeep_server::egress::NodeLimits::shared_by(file.apps.len()),
     });
     let mut specs = Vec::new();
     for (i, (mut args, hostnames)) in entries.into_iter().enumerate() {

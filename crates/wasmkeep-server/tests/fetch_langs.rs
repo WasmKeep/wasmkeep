@@ -484,6 +484,78 @@ async fn rust() {
     check("rust", &answers(&rust_guest()).await);
 }
 
+/// A server that answers every request with a head and the first bytes of
+/// a body it never finishes, and counts the connections the client closed.
+async fn stalling_server() -> (SocketAddr, Arc<AtomicUsize>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let closed = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&closed);
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            let count = Arc::clone(&count);
+            tokio::spawn(async move {
+                let mut head = Vec::new();
+                let mut buf = [0u8; 1024];
+                while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match stream.read(&mut buf).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => head.extend_from_slice(&buf[..n]),
+                    }
+                }
+                let reply = "HTTP/1.1 200 OK\r\ncontent-length: 100\r\n\r\npart";
+                if stream.write_all(reply.as_bytes()).await.is_err() {
+                    return;
+                }
+                // Stall: the rest of the body never comes. Wait for the
+                // client to hang up.
+                while let Ok(n) = stream.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                }
+                count.fetch_add(1, Ordering::SeqCst);
+            });
+        }
+    });
+    (addr, closed)
+}
+
+/// An actor that keeps its responses in a global past the event, their
+/// bodies stalled, does not keep its outbound slots: the event's end cuts
+/// those requests (their connections close) and its next event can send
+/// again.
+#[tokio::test(flavor = "multi_thread")]
+async fn responses_kept_past_their_event_give_their_slots_back() {
+    let (stalling, closed) = stalling_server().await;
+    let ok = server().await;
+    let data = tempfile::tempdir().unwrap();
+    let local = EgressPolicy::allowing(vec!["127.0.0.1".parse().unwrap()]);
+    let addr = start(data.path(), &rust_guest(), local).await;
+    let n = wasmkeep_server::egress::PER_ACTOR_REQUESTS;
+    let url = encode(&format!("http://{stalling}/stall"));
+    let (parked, _) = get_from_guest(addr, &format!("/fetch-park?url={url}&n={n}")).await;
+    assert_eq!(parked.trim_end(), format!("parked {n}"));
+    // The store's whole budget was held by those responses; the event is
+    // over, so it is free again.
+    assert_eq!(
+        fetch_from_guest(addr, &format!("http://{ok}/ok"), 0).await,
+        "200:hello"
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while closed.load(Ordering::SeqCst) < n {
+        assert!(
+            Instant::now() < deadline,
+            "{} of {n} parked connections closed",
+            closed.load(Ordering::SeqCst)
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn rust_batches() {
     let wasm = rust_guest();

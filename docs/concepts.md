@@ -550,9 +550,15 @@ for every actor on the node.
 
 Each actor may have 16 outbound requests open at once (256 per node), and
 each step (connect, first byte, between bytes) waits at most 60 s (30 s
-unless the guest asks otherwise). A handler waits for each request it
+unless the guest asks otherwise). Name lookups are bounded too: 4 in
+flight per actor, 32 per node. A process serving several apps
+(`serve --node-file`) shares the node's budgets between them, each app
+holding at most half of each. A handler waits for each request it
 sends; to have several open at once, it sends them as one batch with its
 SDK's helper ([per language](languages.md#several-outbound-requests-at-once)).
+A request lasts no longer than the event that sent it: when the event
+ends, a request still open (a response or body the guest kept in a
+global and did not finish reading) is cut and reads as an error.
 
 ## Socket capacity
 

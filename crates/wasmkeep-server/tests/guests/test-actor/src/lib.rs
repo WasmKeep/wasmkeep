@@ -357,6 +357,44 @@ fn fetch_raw(url: &str) -> Result<String, String> {
     ))
 }
 
+thread_local! {
+    /// Responses `/fetch-park` keeps past its event, bodies never read.
+    static PARKED: std::cell::RefCell<Vec<wasmkeep_sdk::wasi::http::types::IncomingResponse>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Sends `n` GETs of `url`, waits for each response's head and keeps the
+/// responses in a global, their bodies unread, past the event: what an
+/// actor holding outbound slots across events would do.
+fn fetch_park(url: &str, n: usize) -> Result<String, String> {
+    use wasmkeep_sdk::wasi::http::{outgoing_handler, types};
+    let (_, rest) = url.split_once("://").ok_or("no scheme")?;
+    let (authority, path) = rest.find('/').map_or((rest, "/"), |i| rest.split_at(i));
+    for _ in 0..n {
+        let request = types::OutgoingRequest::new(types::Fields::new());
+        request
+            .set_scheme(Some(&types::Scheme::Http))
+            .map_err(|()| "scheme")?;
+        request
+            .set_authority(Some(authority))
+            .map_err(|()| "authority")?;
+        request
+            .set_path_with_query(Some(path))
+            .map_err(|()| "path")?;
+        let body = request.body().map_err(|()| "body")?;
+        types::OutgoingBody::finish(body, None).map_err(|e| format!("{e:?}"))?;
+        let pending = outgoing_handler::handle(request, None).map_err(|e| format!("{e:?}"))?;
+        pending.subscribe().block();
+        let response = pending
+            .get()
+            .ok_or("no answer")?
+            .map_err(|()| "taken")?
+            .map_err(|e| format!("{e:?}"))?;
+        PARKED.with(|p| p.borrow_mut().push(response));
+    }
+    Ok(format!("parked {}", PARKED.with(|p| p.borrow().len())))
+}
+
 fn query_param(path: &str, key: &str) -> Option<String> {
     let query = path.split_once('?')?.1;
     query
@@ -767,6 +805,15 @@ impl http::Guest for TestActor {
                     .map(|u| percent_decode(&u))
                     .unwrap_or_default();
                 fetch_raw(&url).unwrap_or_else(|e| format!("error: {e}"))
+            }
+            (Method::Get, "/fetch-park") => {
+                let url = query_param(&full, "url")
+                    .map(|u| percent_decode(&u))
+                    .unwrap_or_default();
+                let n = query_param(&full, "n")
+                    .and_then(|n| n.parse().ok())
+                    .unwrap_or(1);
+                fetch_park(&url, n).unwrap_or_else(|e| format!("error: {e}"))
             }
             (Method::Get, "/fetch-all") => {
                 let query = full.split_once('?').map_or("", |(_, q)| q);

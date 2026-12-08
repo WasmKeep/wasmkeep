@@ -2055,6 +2055,10 @@ impl ActorState {
         // The event's file streams stop now, and a write it left open
         // gives back its spool file and budget (ADR 0030, section 3).
         host.blob.end_event();
+        // Outbound requests it left open are cut and give back their
+        // permits: a response kept in a global must not hold the store's,
+        // the app's and the node's budgets while the actor stays resident.
+        host.egress.end_event();
         // A single node's durable delete that could not remove the files:
         // removed now, as for `delete-self`.
         let durable = host
