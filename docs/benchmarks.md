@@ -11,6 +11,12 @@ identifies the build that was measured; it is a label, not a commit in this
 repository. Anyone can rerun it and get their own file; numbers that do not come from
 such a file do not belong in the docs.
 
+**Which release.** Each section names the build it measured and the
+release that build belongs to. Most single-node rows predate the first
+release (0.1.0, tagged on 2026-11-10); the kill soak on a real bucket was
+last run on 0.6.0; the latest three-node figures are the big room and
+counter runs on [0.10.0](#a-big-room-on-three-nodes-0100).
+
 **Hardware:** a shared cloud container (KVM, 4 vCPU Xeon @ 2.10 GHz, 16 GB),
 Rust 1.99.1, Wasmtime 50.0.1, Node 22, workerd 2026-10-16. A shared VM is
 noisy (we saw ±30% between runs on some rows), so read these as orders of
@@ -26,6 +32,9 @@ Publishable comparisons belong on dedicated
 hardware: see the [benchmark showdown](../ROADMAP.md#stretch-goal-the-benchmark-showdown).
 
 ## WasmKeep against workerd, the same counter
+
+**Measured before 0.1.0** (builds `ae5416c`, `351ea57` and `dec1a82`,
+2026-11-05 and 06).
 
 The same actor in three runtimes: one counter object per name, its value in
 SQLite, `GET` reads and `POST` increments.
@@ -109,6 +118,10 @@ a different picture:
   These are next for the comparison harness.
 
 ## WasmKeep against celld, every write in a bucket
+
+**Measured on 0.2.0 code** (`488369d` and `e3856a5`, both in 0.2.0); the
+figure that names `f163ba0` is a build of 2026-11-10, between 0.1.0 and
+0.2.0.
 
 [celld](https://github.com/denoland/celld) runs Durable Objects on a
 bucket: each object's SQLite changes go to S3, much like WasmKeep's
@@ -214,6 +227,9 @@ waits less. celld does not wait.
   not wait (51 ms above).
 
 ## Three nodes: WasmKeep against celld
+
+**Measured on 0.2.0 code** (`c556110`, in 0.2.0); the figure that names
+`d2dea43` is a build of 2026-11-10, between 0.1.0 and 0.2.0.
 
 Three nodes of each runtime sharing one bucket, run by
 [`bench/cluster.sh`](../bench/cluster.sh) (`compare --cluster`): the same
@@ -385,6 +401,9 @@ what is left of each write once the disk is taken out.
 
 ## The same counter in every language
 
+**Measured before 0.1.0** (builds `ae5416c` and `351ea57`, 2026-11-05 and
+06).
+
 The same actor contract (read, increment, persist) in every guest language
 WasmKeep supports, each runtime its own server process driven by the same
 client as above. From
@@ -441,6 +460,8 @@ request: Rust 215 µs, Zig 214, C 222, Go 364, TypeScript on StarlingMonkey
 
 ## TypeScript on QuickJS against StarlingMonkey
 
+**Measured before 0.1.0** (builds `351ea57` and `dec1a82`, 2026-11-06).
+
 The same TypeScript counter ([`examples/ts-counter`](../examples/ts-counter)),
 one source file built twice: with QuickJS, the default engine since
 [ADR 0018](adr/0018-quickjs-the-default-typescript-engine.md)
@@ -492,6 +513,8 @@ and `js_work` rows within 7%.
 
 ## Between nodes: plain HTTP against mutual TLS
 
+**Measured before 0.1.0** (builds `b07a9d7` and `d8e9ab7`, 2026-11-05).
+
 What a hop between two nodes costs, and what [mutual TLS between
 nodes](cluster.md) adds to it
 ([ADR 0011](adr/0011-node-to-node-mtls.md)). From
@@ -541,6 +564,8 @@ either way: read the TLS cost as a range, not a decimal.
   nodes, and many clients at once, are not measured yet.
 
 ## Restore against history length
+
+**Measured before 0.1.0** (builds `4c8b21a` and `cd48f41`, 2026-11-05).
 
 How long a node takes to restore an actor it has never run (as on
 failover, or when an actor wakes on another node) as the actor's history
@@ -624,6 +649,9 @@ the only snapshot is the first one, with no segment at its position.
   default) are tested in `tests/cluster/`, not timed here.
 
 ## Restart and alarm recovery against actor count
+
+**Measured before 0.1.0** (builds `4c10a33` and, for alarm recovery,
+`9c495b4`, 2026-11-05).
 
 How a node's restart and the recovery of a dead node's alarms scale with
 the number of actors. From
@@ -738,6 +766,8 @@ handler fails or re-arms itself.
 
 ## Workflow replay against recorded steps
 
+**Measured before 0.1.0** (build `30e68a8`, 2026-11-06).
+
 Every event that moves a workflow forward replays its recorded steps from
 the top ([ADR 0019](adr/0019-workflows-as-an-sdk-pattern.md)), so its cost
 grows with them, against the event's 50 ms CPU budget.
@@ -773,6 +803,13 @@ node, tmpfs).
   workflow once replay about 12.5 million positions in all.
 
 ## Three nodes against a real bucket
+
+**Measured before 0.1.0** (builds `0f2986f`, `c3d50ba`, `a72fbac` and
+`82dab617`, 2026-11-07 and 08; each run below says whether it used
+per-actor or node leases), except the subsections below that name a
+release. The kill soak was last run on 0.6.0; later releases were measured
+on the [big room](#a-big-room-on-three-nodes-0100) and
+[counter](#durable-counter-writes-and-wake-from-idle) runs.
 
 [`crates/wasmkeep-cli/tests/soak.rs`](../crates/wasmkeep-cli/tests/soak.rs),
 run by `bench/soak.sh`: three `wasmkeep serve` nodes with the default lease
@@ -949,7 +986,7 @@ From [`…-0f2986f-soak-r2.csv`](../bench/results/2026-11-07-0f2986f-soak-r2.csv
 
 ### Two hours, strict and batched
 
-**Measured on `57b76c2`.** The same
+**Measured on `57b76c2` (0.5.0).** The same
 three OVH VPS and bucket as above, commit `57b76c2`, two hours each
 (7,203 s), 39 kills each, one run with every class strict and one with
 the soak's class batched (`SOAK_WRITES=batched`,
@@ -998,7 +1035,8 @@ and
 
 ### Two hours on 0.6.0, two apps per process
 
-**Measured on `14f7ea2`.** The same three OVH VPS and bucket, the same
+**Measured on `14f7ea2` (0.6.0).** The same three OVH VPS and bucket, the
+same
 cadence (two hours, 7,203 s, 39 kills each), one strict run and one
 batched run as above, but every node serving **two apps in one process**
 ([ADR 0038](adr/0038-several-apps-per-process.md)).
@@ -1058,7 +1096,7 @@ and
 
 ### A node coming back, with and without placement
 
-**Measured on `14f7ea2`.** Placement at wake-up
+**Measured on `14f7ea2` (0.6.0).** Placement at wake-up
 ([ADR 0041](adr/0041-placement-at-wake-up.md)) sends an actor nobody holds
 to a lighter node when it wakes. Three OVH VPS behind a load balancer that
 hashes the actor's path, one node taken down and brought back while
@@ -1119,7 +1157,7 @@ requests charges nothing for it.
 **The old model and the 0.6.0 measurement.** The earlier
 [documented cadence](cluster.md#what-an-idle-cluster-asks-of-the-bucket)
 predicted 0.333 PUT, about 0.1 LIST and 2.333 GET per node-second.
-Three nodes on `14f7ea2`, with a bucket on loopback, were measured for ten
+Three nodes on `14f7ea2` (0.6.0), with a bucket on loopback, were measured for ten
 minutes (600 s) at rest, once with one app per process and once with two,
 using `wasmkeep_bucket_requests_total`
 ([`…-14f7ea2-idle-bucket-requests-loopback-3nodes-10min.csv`](../bench/results/2026-11-18-14f7ea2-idle-bucket-requests-loopback-3nodes-10min.csv)).
@@ -1133,7 +1171,7 @@ Per process and second, nodes a / b / c:
 | GET answered not found | 1.978 / 1.805 / 1.982 | 3.903 / 3.665 / 3.773 | |
 | DELETE | 0 | 0 | 0 |
 
-**Source accounting on `3b94b1c`: the model omitted safety reads.**
+**Source accounting on `3b94b1c` (0.7.0): the model omitted safety reads.**
 The original CSV's producing script is not in the repository. The repeat
 uses [`bench/idle-requests.py`](../bench/idle-requests.py): three local
 processes, a disposable moto 5.2.5 bucket, the counter deploy, default
@@ -1231,6 +1269,8 @@ billing measurement (client retries and pagination can add wire calls).
 
 ## The change feed at 100,000 actors
 
+**Measured on `14f7ea2` (0.6.0).**
+
 How long one poll of [the change feed](change-feed.md)
 ([ADR 0039](adr/0039-the-change-feed.md)) takes on a large app. From
 [`bench/results/2026-11-18-14f7ea2-feed-100k-actors-ovh-bucket.csv`](../bench/results/2026-11-18-14f7ea2-feed-100k-actors-ovh-bucket.csv)
@@ -1264,6 +1304,8 @@ history objects (two per actor), polled three times.
   memory (530 MB at its peak); later polls hold about a tenth of that.
 
 ## A restore drill against a real bucket
+
+**Measured on `14f7ea2` (0.6.0).**
 
 How long [the automated restore drill](deploy/backup-and-restore.md#automated-fixture-drill)
 takes against a real bucket: a backup of a small fixture app made while it
@@ -1307,6 +1349,8 @@ and
 
 ## The allocator: system against mimalloc
 
+**Measured before 0.1.0** (builds `6063067` and `59f01e8`, 2026-11-07).
+
 The same suite on the same workstation, twice in a row: `main` as it is
 (commit `6063067`, glibc's allocator) and with mimalloc as the server's
 global allocator (commit `59f01e8`, an experiment that was not adopted).
@@ -1338,6 +1382,8 @@ and [`2026-11-07-59f01e8.csv`](../bench/results/2026-11-07-59f01e8.csv).
 
 ## Portable builds
 
+**Measured before 0.1.0** (build `529fd96`, 2026-11-07).
+
 One commit (`529fd96`) built four ways, each run as the Rust counter's
 server by `bench/compare`, interleaved, three rounds; medians, from
 [`2026-11-07-529fd96-portable-builds.csv`](../bench/results/2026-11-07-529fd96-portable-builds.csv).
@@ -1366,6 +1412,9 @@ Native is `cargo build --release` on the workstation (it needs glibc
   all of them alike.
 
 ## WasmKeep on its own
+
+**Measured before 0.1.0** (build `db85998`, 2026-11-04; the failover row
+`7060271`, 2026-11-03).
 
 | | Median |
 | --- | --- |
@@ -1455,6 +1504,8 @@ one room past 1,000 needs those limits raised first, a server change of its
 own.
 
 ### A workstation trial
+
+**Measured on `699ebec`**, a build of 2026-11-14 between 0.4.1 and 0.5.0.
 
 These are workstation figures that prove the harness works, not fleet
 results: one desktop (16 cores) ran the node, moto and the load over
@@ -1863,7 +1914,7 @@ request:
 
 ## Local room-memory recovery
 
-A baseline diagnostic at `7b0b544` on Linux/glibc attributed retained room
+A baseline diagnostic at `7b0b544` (0.7.0) on Linux/glibc attributed retained room
 memory to the allocator: `malloc_info` reported about **222 MiB free inside
 32 arenas**. A manual `malloc_trim(0)` reduced RSS from approximately
 **225 to 90 MiB**. This diagnoses allocator retention; it does not prove

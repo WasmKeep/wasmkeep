@@ -27,8 +27,8 @@ own machines.**
 > writes may be lost. Not yet carrying real users' traffic: not
 > production-ready. See [Status](#status) and the [roadmap](ROADMAP.md).
 >
-> **Scale, as measured so far** (one workstation, data in RAM, in-memory
-> bucket; [benchmarks](docs/benchmarks.md#restart-and-alarm-recovery-against-actor-count)):
+> **Scale, as measured so far** (before 0.1.0, builds of 2026-11-05; one
+> workstation, data in RAM, in-memory bucket; [benchmarks](docs/benchmarks.md#restart-and-alarm-recovery-against-actor-count)):
 > a node with 100,000 actors on its disk serves 4 ms after a restart and
 > re-arms their alarms within 12 s; the 10,000 pending alarms of a node
 > that dies fire on the others within about 4 minutes at default timings
@@ -115,7 +115,7 @@ two and walks through each pattern.
 
 | | Language of your code | Stateful actors | Self-hosted, with failover | Wake / cold start |
 | --- | --- | --- | --- | --- |
-| **WasmKeep** | Any WASI 0.2 component (Rust, TypeScript, Python, C, Zig, Go today) | Yes, SQLite per actor | Yes: nodes on one S3 bucket, actors free on another node 15 to about 21 s after a node dies, then the restore | ~1 ms wake, ~20 µs instantiate |
+| **WasmKeep** | Any WASI 0.2 component (Rust, TypeScript, Python, C, Zig, Go today) | Yes, SQLite per actor | Yes: nodes on one S3 bucket, actors free on another node 15 to about 21 s after a node dies, then the restore | ~1 ms wake, ~20 µs instantiate (measured before 0.1.0) |
 | Cloudflare Workers + Durable Objects | JS/TS; Rust, Python and others via Wasm inside a JavaScript isolate | Yes | No (the managed platform); `workerd` runs locally, distributed DOs in progress | ms |
 | [celld](https://daily.dev/posts/celld-self-hosted-distributed-durable-objects-sxggesxkd.md) | JavaScript | Yes, SQLite per cell | Yes (alpha), S3 as coordinator | ~4 ms wake |
 | [Rivet](https://rivet.dev) | Mostly JS/TS | Yes | Yes | ms |
@@ -303,20 +303,23 @@ WasmKeep is young and **pre-alpha**: its releases so far, `0.1.0`,
 - **Measured on real infrastructure**: three-node soaks against Cloudflare
   R2 and OVHcloud Object Storage, from a desktop and from three VPS next
   to the bucket, 36 nodes killed under load without losing or duplicating
-  an acknowledged durable write
+  an acknowledged durable write (builds from before 0.1.0)
   ([benchmarks](docs/benchmarks.md#three-nodes-against-a-real-bucket)).
 - **On node leases** (one lease per node, which replaced one per actor:
   [ADR 0020](docs/adr/0020-one-lease-per-node.md)): a twelve-hour soak
+  before 0.1.0 (build `82dab617`)
   with no acknowledged durable writes lost or duplicated over 35 kills,
   writable again in 18.2 s at the median, 24.4 s at p99. Those historical
   runs included a 90 s recovery (most of it a 56 s restore) and durable
   write p99 about 1.7 times that of per-actor leases, measured side by side
   ([benchmarks](docs/benchmarks.md#three-nodes-against-a-real-bucket)).
   After the upload and restore fixes, the 0.4.2 candidate
-  (`563cb94`) ran for two hours: 39 kills, 378,472 acknowledged durable
+  (`563cb94`, in 0.4.2) ran for two hours: 39 kills, 378,472 acknowledged durable
   writes, none lost or duplicated; writable again at 17.4 s median,
   22.5 s p99 and 29.0 s maximum. One plain write was lost, as the contract
   permits ([result CSV](bench/results/2026-11-14-563cb94-soak-ovh-bhs-3vps-2h-0.4.2-rc.csv)).
+  The kill soak was last run on 0.6.0
+  ([benchmarks](docs/benchmarks.md#two-hours-on-060-two-apps-per-process)).
 - **Not yet**: weeks of real traffic, a run against AWS S3. What is left is on the [roadmap](ROADMAP.md).
 
 Do not trust it with data you care about yet.
