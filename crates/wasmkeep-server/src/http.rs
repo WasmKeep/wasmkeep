@@ -1328,6 +1328,79 @@ mod tests {
         TcpListener::bind(address).await.unwrap();
     }
 
+    /// The public port of a process serving several apps: an answer given
+    /// before any app admitted the connection closes it, so it never holds
+    /// a place outside every app's share; an admitted connection stays.
+    #[tokio::test]
+    async fn an_answer_before_admission_closes_the_connection() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        // The app stays starting: its answers are 503s, after admission.
+        let table = Arc::new(apps::AppTable::new(
+            &[("acme/shop".to_owned(), vec!["shop.test".to_owned()])],
+            8,
+        ));
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let task = tokio::spawn(serve_served(
+            listener,
+            None,
+            Served::Table(table),
+            async {
+                let _ = stopped.await;
+            },
+            ServeLimits::default(),
+        ));
+        let read_all = |mut stream: tokio::net::TcpStream| async move {
+            let mut raw = Vec::new();
+            tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut raw))
+                .await
+                .expect("the connection was kept open")
+                .unwrap();
+            String::from_utf8(raw).unwrap()
+        };
+        for (head, status) in [
+            ("GET /_wasmkeep/health HTTP/1.1\r\n\r\n", "200"),
+            ("GET / HTTP/1.1\r\nHost: other.test\r\n\r\n", "421"),
+            ("GET / HTTP/1.1\r\nHost: [::1]junk\r\n\r\n", "400"),
+            ("GET / HTTP/1.1\r\n\r\n", "400"),
+            ("GET / HTTP/1.0\r\n\r\n", "421"),
+        ] {
+            let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+            stream.write_all(head.as_bytes()).await.unwrap();
+            let raw = read_all(stream).await;
+            assert!(
+                raw.get(8..13) == Some(&*format!(" {status} ")),
+                "{head:?}: {raw}"
+            );
+            assert!(
+                raw.to_ascii_lowercase()
+                    .contains("\r\nconnection: close\r\n"),
+                "{head:?}: {raw}"
+            );
+        }
+        // Admitted by its first request, a connection is the app's: the
+        // health check and a refused host on it keep it open.
+        let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+        stream
+            .write_all(
+                b"GET / HTTP/1.1\r\nHost: shop.test\r\n\r\n\
+                  GET /_wasmkeep/health HTTP/1.1\r\n\r\n\
+                  GET / HTTP/1.1\r\nHost: other.test\r\n\r\n\
+                  GET /_wasmkeep/health HTTP/1.1\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let raw = read_all(stream).await;
+        let statuses: Vec<&str> = raw
+            .match_indices("HTTP/1.1 ")
+            .map(|(i, _)| &raw[i + 9..i + 12])
+            .collect();
+        assert_eq!(statuses, ["503", "200", "421", "200"], "{raw}");
+        stop.send(()).unwrap();
+        task.await.unwrap().unwrap();
+    }
+
     fn target(uri: &str) -> Option<Option<ActorTarget>> {
         ActorTarget::parse(&uri.parse().unwrap())
     }

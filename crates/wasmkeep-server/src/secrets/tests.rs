@@ -302,6 +302,20 @@ fn debug_and_errors_never_show_a_name_value_or_key() {
     }
 }
 
+/// A FIFO named as the key file is refused at once: opening it must not
+/// wait for a writer and hold the start.
+#[cfg(unix)]
+#[test]
+fn a_fifo_key_file_is_refused_without_blocking() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("secrets.key");
+    crate::fds::fifo::make(&path);
+    let loaded = crate::fds::fifo::within_seconds(move || {
+        matches!(SecretsKey::load(&path), Err(SecretsError::BadKey(_)))
+    });
+    assert_eq!(loaded, Some(true), "the load blocked, or took the FIFO");
+}
+
 #[test]
 fn key_files_are_strict_and_private() {
     let dir = tempfile::tempdir().unwrap();

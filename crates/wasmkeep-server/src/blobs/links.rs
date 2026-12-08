@@ -61,11 +61,11 @@ pub fn check_base(base: &str) -> Result<String, String> {
         .or_else(|| base.strip_prefix("http://"))
         .ok_or_else(bad)?;
     let authority = rest.strip_suffix('/').unwrap_or(rest);
-    if authority.is_empty()
-        || !authority
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':' | b'[' | b']'))
-    {
+    // The whole authority: a host, then at most a port of 1 to 65,535.
+    let whole = !authority.contains('_')
+        && crate::http::apps::split_authority(authority)
+            .is_some_and(|(_, port)| port.is_none_or(|p| p.parse::<u16>().is_ok_and(|p| p != 0)));
+    if !whole {
         return Err(bad());
     }
     Ok(base.strip_suffix('/').unwrap_or(base).to_owned())
@@ -301,13 +301,37 @@ fn remove_stale_temporaries(app_dir: &std::path::Path) {
     }
 }
 
-/// The key file at `path`, if there is one, checked to be 32 bytes.
+/// The key file at `path`, if there is one: a regular file (opened
+/// without blocking, checked on the open file), readable by its owner
+/// only, of 32 bytes. It signs every node link of the app, so one its
+/// group or others can read is refused, as the secrets key is.
 fn read_key(path: &std::path::Path) -> Result<Option<Vec<u8>>, String> {
-    match std::fs::read(path) {
-        Ok(k) if k.len() == 32 => Ok(Some(k)),
-        Ok(_) => Err(format!("{} is not 32 bytes", path.display())),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(format!("{}: {e}", path.display())),
+    let shown = path.display();
+    let (file, meta) = match crate::fds::open_regular(path) {
+        Ok(opened) => opened,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("{shown}: {e}")),
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = meta.permissions().mode();
+        if mode & 0o077 != 0 {
+            return Err(format!(
+                "{shown} is open to its group or others (mode {:o}); it signs node links \
+                 (chmod 600 FILE)",
+                mode & 0o777
+            ));
+        }
+    }
+    let not_32 = || format!("{shown} is not 32 bytes");
+    if meta.len() != 32 {
+        return Err(not_32());
+    }
+    match crate::fds::read_at_most(file, 32) {
+        Ok(Some(k)) if k.len() == 32 => Ok(Some(k)),
+        Ok(_) => Err(not_32()),
+        Err(e) => Err(format!("{shown}: {e}")),
     }
 }
 
@@ -446,10 +470,60 @@ mod tests {
         let k = local_key(tmp.path()).unwrap();
         assert_eq!(k.len(), 32);
         assert_eq!(local_key(tmp.path()).unwrap(), k, "kept across starts");
-        for short in [&b""[..], &[7u8; 31][..], &[7u8; 33][..]] {
+        for short in [
+            &b""[..],
+            &[7u8; 31][..],
+            &[7u8; 33][..],
+            &[7u8; 1 << 20][..],
+        ] {
             std::fs::write(tmp.path().join(".blob-link-key"), short).unwrap();
             assert!(local_key(tmp.path()).is_err(), "{} bytes", short.len());
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_key_file_others_can_read_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let k = local_key(tmp.path()).unwrap();
+        let path = tmp.path().join(".blob-link-key");
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        for mode in [0o640, 0o604, 0o620, 0o644] {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            let e = local_key(tmp.path()).unwrap_err();
+            assert!(e.contains("chmod 600"), "{e}");
+        }
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o400)).unwrap();
+        assert_eq!(local_key(tmp.path()).unwrap(), k);
+    }
+
+    /// A FIFO or a directory named as the key file is refused at once,
+    /// never waited on and never replaced.
+    #[cfg(unix)]
+    #[test]
+    fn a_key_file_that_is_not_a_file_is_refused_without_blocking() {
+        let tmp = tempfile::tempdir().unwrap();
+        crate::fds::fifo::make(&tmp.path().join(".blob-link-key"));
+        let dir = tmp.path().to_owned();
+        let read = crate::fds::fifo::within_seconds(move || local_key(&dir).is_err());
+        assert_eq!(read, Some(true), "the read blocked, or took the FIFO");
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir(tmp.path().join(".blob-link-key")).unwrap();
+        assert!(local_key(tmp.path()).is_err());
+    }
+
+    /// A key file as a start writes it: readable by its owner only.
+    fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+        use std::io::Write as _;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        options.open(path)?.write_all(bytes)
     }
 
     fn no_links(_: &std::path::Path, _: &std::path::Path) -> std::io::Result<()> {
@@ -476,7 +550,7 @@ mod tests {
         // Another start publishes its key, then this one's link is
         // refused (a file system without hard links).
         let k = local_key_with(tmp.path(), |_, to| {
-            std::fs::write(to, theirs)?;
+            write_private(to, &theirs)?;
             no_links(to, to)
         })
         .unwrap();
@@ -542,6 +616,14 @@ mod tests {
             check_base("http://10.0.0.1:8080").unwrap(),
             "http://10.0.0.1:8080"
         );
+        for good in [
+            "https://[::1]:8443",
+            "https://[::1]",
+            "https://shop.example.com.:443",
+            "http://localhost:65535",
+        ] {
+            assert_eq!(check_base(good).unwrap(), good);
+        }
         for bad in [
             "shop.example.com",
             "ftp://x",
@@ -550,6 +632,24 @@ mod tests {
             "https://u@x",
             "https://x?q",
             "https://x#f",
+            "https://:",
+            "https://:80",
+            "https://x:",
+            "https://x:0",
+            "https://x:65536",
+            "https://x:80:90",
+            "https://x:http",
+            "https://[",
+            "https://[]",
+            "https://[::1]junk",
+            "https://[::1]:",
+            "https://[x]",
+            "https://.",
+            "https://x..y",
+            "https://x_y",
+            "https://x y",
+            "https:///",
+            "https://x//",
         ] {
             assert!(check_base(bad).is_err(), "{bad}");
         }

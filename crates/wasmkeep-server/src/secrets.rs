@@ -114,15 +114,19 @@ impl SecretsKey {
 
     /// Reads a key file. One its group or others can read is refused.
     pub fn load(path: &Path) -> Result<Self, SecretsError> {
-        use std::io::Read as _;
         let shown = path.display().to_string();
         let io = |e: std::io::Error| SecretsError::Io(format!("{shown}: {e}"));
         // Checked on the open file, then read from it: the path cannot be
-        // swapped in between. Symlinks are followed: the target's mode
-        // counts (a Kubernetes secret mounted 0644 is refused).
-        let file = std::fs::File::open(path).map_err(io)?;
-        let meta = file.metadata().map_err(io)?;
-        if !meta.is_file() || meta.len() > 256 {
+        // swapped in between, and a FIFO or a device never blocks the
+        // start. Symlinks are followed: the target's mode counts (a
+        // Kubernetes secret mounted 0644 is refused).
+        let (file, meta) = match crate::fds::open_regular(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => {
+                return Err(SecretsError::BadKey(shown));
+            }
+            opened => opened.map_err(io)?,
+        };
+        if meta.len() > 256 {
             return Err(SecretsError::BadKey(shown));
         }
         #[cfg(unix)]
@@ -132,8 +136,10 @@ impl SecretsKey {
                 return Err(SecretsError::KeyFileOpen(shown));
             }
         }
-        let mut text = String::new();
-        file.take(257).read_to_string(&mut text).map_err(io)?;
+        let bytes = crate::fds::read_at_most(file, 256)
+            .map_err(io)?
+            .ok_or_else(|| SecretsError::BadKey(shown.clone()))?;
+        let text = String::from_utf8(bytes).map_err(|_| SecretsError::BadKey(shown.clone()))?;
         Self::from_text(&text, &shown)
     }
 
