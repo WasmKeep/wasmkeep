@@ -99,10 +99,7 @@ const DISCOVERY: Duration = Duration::from_secs(15);
 const RELIST_MS: [u64; 9] = [100, 200, 400, 800, 1_600, 1_600, 1_600, 1_600, 1_600];
 
 fn seeds() -> u64 {
-    std::env::var("WASMKEEP_SIM_SEEDS")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(200)
+    wasmkeep_sim::seeds()
 }
 
 thread_local! {

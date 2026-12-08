@@ -322,10 +322,7 @@ fn broken(o: &Outcome) -> Option<String> {
 }
 
 fn seeds() -> u64 {
-    std::env::var("WASMKEEP_SIM_SEEDS")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(100)
+    wasmkeep_sim::seeds_or(100)
 }
 
 #[test]

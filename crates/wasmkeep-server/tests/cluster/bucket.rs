@@ -61,19 +61,27 @@ async fn takeover_time(
 }
 
 /// A restore reads a few objects ahead (12-hour soak: one restore of 55
-/// objects took 56 s, each read about a second, one after another). Here
-/// every segment read takes 300 ms: 30 in turn would take 9 s on top of
-/// the takeover; read ahead, about a second.
+/// objects took 56 s, each read about a second, one after another), so
+/// slow reads do not add up. Proved by overlap, not by a wall time that
+/// also counts the takeover: every segment read takes 300 ms, and the
+/// first four each wait until all four are in flight, which reads made
+/// one after another never are.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_restore_reads_ahead_so_slow_reads_do_not_add_up() {
+    let flaky = std::sync::Mutex::new(None);
     let (took, reads) = takeover_time("/actor/t/ahead/durable", 30, |f| {
         f.delay_wal_get_ms.store(300, Ordering::SeqCst);
+        f.meet_wal_gets.store(4, Ordering::SeqCst);
+        *flaky.lock().unwrap() = Some((Arc::clone(&f.wal_gets_met), Arc::clone(&f.wal_gets_peak)));
     })
     .await;
-    // The takeover itself (a's lease) takes about 2 s with these timings;
-    // 30 reads in turn would add 9 s, read ahead about 1.2 s.
+    let (met, peak) = flaky.lock().unwrap().take().unwrap();
     assert!(reads.len() >= 30, "{reads:?}");
-    assert!(took < Duration::from_secs(7), "{took:?}");
+    assert!(
+        met.load(Ordering::SeqCst),
+        "four segment reads were never in flight at once (at most {}), in {took:?}",
+        peak.load(Ordering::SeqCst)
+    );
 }
 
 /// One node's restores together read at most 32 objects at once, however

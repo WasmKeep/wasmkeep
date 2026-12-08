@@ -47,6 +47,7 @@ async fn following(id: &str, data: &Path, store: &Arc<dyn ObjectStore>) -> (Node
         .into_iter()
         .map(|(name, bytes)| (name, runtime.compile(&bytes).unwrap(), bytes))
         .collect();
+    after_stopped(data).await;
     let mut config = ActorConfig::new(data);
     config.access = version.access;
     config.placing = version.placing;
@@ -64,15 +65,16 @@ async fn following(id: &str, data: &Path, store: &Arc<dyn ObjectStore>) -> (Node
     service.set_deploy_seq(current.seq);
     tokio::spawn(app.follow(service.clone(), Duration::from_millis(100)));
     let (stop, stopped) = oneshot::channel::<()>();
-    spawn_serve(listener, cluster_port, service.clone(), async {
+    let served = spawn_serve(listener, cluster_port, service.clone(), async {
         let _ = stopped.await;
     });
+    let serving = Serving::new(stop, Some(served), id, data, &service);
     service.node_id_checked().await.unwrap();
     (
         Node {
             addr,
             service: service.clone(),
-            _stop: stop,
+            _stop: serving,
             cluster: cluster_addr,
         },
         service,

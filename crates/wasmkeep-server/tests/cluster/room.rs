@@ -104,6 +104,7 @@ async fn scaling_room_node(
     let front =
         wasmkeep_server::HttpComponent::new(runtime.clone(), &guests::compile(&runtime, front))
             .unwrap();
+    after_stopped(data).await;
     let mut config = ActorConfig::new(data);
     config.mailbox.idle_timeout = Duration::from_secs(600);
     for class in CLASSES {
@@ -127,7 +128,7 @@ async fn scaling_room_node(
     )
     .unwrap();
     let (stop, stopped) = oneshot::channel::<()>();
-    spawn_serve(
+    let served = spawn_serve(
         listener,
         cluster_port,
         wasmkeep_server::App {
@@ -138,11 +139,12 @@ async fn scaling_room_node(
             let _ = stopped.await;
         },
     );
+    let serving = Serving::new(stop, Some(served), id, data, &service);
     let _ = service.node_id_checked().await;
     Node {
         addr,
         service,
-        _stop: stop,
+        _stop: serving,
         cluster: cluster_addr,
     }
 }

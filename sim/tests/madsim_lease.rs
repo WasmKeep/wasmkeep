@@ -243,10 +243,7 @@ fn simulate(
 }
 
 fn seeds() -> u64 {
-    std::env::var("WASMKEEP_SIM_SEEDS")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(200)
+    wasmkeep_sim::seeds()
 }
 
 /// ttl 1 s, grace 500 ms, safety 200 ms: tolerates 350 ms of skew.

@@ -26,6 +26,7 @@ async fn room_node(id: &str, data: &Path, store: &Arc<dyn ObjectStore>, idle: Du
     })
     .unwrap();
     let component = guests::compile(&runtime, test_actor_wasm());
+    after_stopped(data).await;
     let mut config = ActorConfig::new(data);
     config.mailbox.idle_timeout = idle;
     let mut rules = wasmkeep_server::AccessRules::default();
@@ -63,7 +64,7 @@ async fn room_node(id: &str, data: &Path, store: &Arc<dyn ObjectStore>, idle: Du
     let stopped = async {
         let _ = stopped.await;
     };
-    match cluster_port {
+    let served = match cluster_port {
         Some(cluster) => tokio::spawn(wasmkeep_server::serve_with_cluster_listener(
             listener,
             cluster,
@@ -73,11 +74,12 @@ async fn room_node(id: &str, data: &Path, store: &Arc<dyn ObjectStore>, idle: Du
         )),
         None => tokio::spawn(wasmkeep_server::serve(listener, app, stopped)),
     };
+    let serving = Serving::new(stop, Some(served), id, data, &service);
     let _ = service.node_id_checked().await;
     Node {
         addr,
         service,
-        _stop: stop,
+        _stop: serving,
         cluster: cluster_addr,
     }
 }

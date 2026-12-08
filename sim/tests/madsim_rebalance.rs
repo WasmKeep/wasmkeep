@@ -69,10 +69,7 @@ const BASE: &str = "0.10.0";
 const OTHER: &str = "0.11.0";
 
 fn seeds() -> u64 {
-    std::env::var("WASMKEEP_SIM_SEEDS")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(200)
+    wasmkeep_sim::seeds()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

@@ -228,10 +228,148 @@ fn spawn_serve(
 struct Node {
     addr: SocketAddr,
     service: ActorService,
-    _stop: oneshot::Sender<()>,
+    _stop: Serving,
     /// The cluster listener's address when peers talk over TLS (a port
     /// of its own); `None` when they use `addr`.
     cluster: Option<SocketAddr>,
+}
+
+/// A node's server: the signal that stops it, and its task. Dropped (the
+/// node stopped or killed), it signals the stop and leaves the task to
+/// end in the background, as a killed process's last requests would; a
+/// node started again on the same data directory first waits for it
+/// ([`after_stopped`]), so the two never run side by side.
+struct Serving {
+    stop: Option<oneshot::Sender<()>>,
+    task: Option<tokio::task::JoinHandle<Result<(), wasmkeep_server::Error>>>,
+    data: std::path::PathBuf,
+    /// What [`settle`] looks at while the node lives (a node in a cluster).
+    _seen: Option<Arc<(String, ActorService)>>,
+}
+
+type ServerTask = tokio::task::JoinHandle<Result<(), wasmkeep_server::Error>>;
+
+/// The nodes this test started, for [`settle`]: gone once their node is
+/// dropped. Shared by every task and thread of the test, as a node moves
+/// between them; nextest runs each test in a process of its own, so this
+/// is the test's alone.
+static STARTED: std::sync::Mutex<Vec<std::sync::Weak<(String, ActorService)>>> =
+    std::sync::Mutex::new(Vec::new());
+/// The servers of the nodes this test dropped, by data directory, until a
+/// node started again there has waited for them; shared like [`STARTED`].
+static STOPPING: std::sync::Mutex<Vec<(std::path::PathBuf, ServerTask)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// A registry above, whatever a test that panicked holding it left.
+fn registry<T>(r: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    r.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+impl Serving {
+    /// The server of node `id` on `data`, `task` serving `service`,
+    /// stopped by `stop`.
+    fn new(
+        stop: oneshot::Sender<()>,
+        task: Option<ServerTask>,
+        id: &str,
+        data: &Path,
+        service: &ActorService,
+    ) -> Self {
+        let seen = Arc::new((id.to_owned(), service.clone()));
+        let mut started = registry(&STARTED);
+        started.retain(|n| n.strong_count() > 0);
+        started.push(Arc::downgrade(&seen));
+        drop(started);
+        Self {
+            stop: Some(stop),
+            task,
+            data: data.to_owned(),
+            _seen: Some(seen),
+        }
+    }
+
+    /// The server of a node outside any cluster, which [`settle`] ignores.
+    fn alone(stop: oneshot::Sender<()>, task: ServerTask, data: &Path) -> Self {
+        Self {
+            stop: Some(stop),
+            task: Some(task),
+            data: data.to_owned(),
+            _seen: None,
+        }
+    }
+}
+
+impl Drop for Serving {
+    fn drop(&mut self) {
+        drop(self.stop.take());
+        if let Some(task) = self.task.take() {
+            let data = std::mem::take(&mut self.data);
+            registry(&STOPPING).push((data, task));
+        }
+    }
+}
+
+/// Waits (30 s at most) until every server this test stopped on `data`
+/// has ended: its connections, and the actors it stopped and released.
+/// Called before a node starts on `data`.
+async fn after_stopped(data: &Path) {
+    let tasks: Vec<ServerTask> = {
+        let mut stopping = registry(&STOPPING);
+        let (here, others) = std::mem::take(&mut *stopping)
+            .into_iter()
+            .partition(|(d, _)| d == data);
+        *stopping = others;
+        here.into_iter().map(|(_, task)| task).collect()
+    };
+    for task in tasks {
+        tokio::time::timeout(Duration::from_secs(30), task)
+            .await
+            .expect("a stopped node's server still runs on the data directory after 30 s")
+            .expect("the stopped node's server task")
+            .expect("the stopped node's server");
+    }
+}
+
+/// How many servers stopped on `data` a node started there would still
+/// wait for ([`after_stopped`]).
+fn stopping_on(data: &Path) -> usize {
+    registry(&STOPPING)
+        .iter()
+        .filter(|(d, _)| d == data)
+        .count()
+}
+
+/// Whether [`settle`] looks at node `id`.
+fn settles(id: &str) -> bool {
+    registry(&STARTED)
+        .iter()
+        .filter_map(std::sync::Weak::upgrade)
+        .any(|n| n.0 == id)
+}
+
+/// A node started and stopped on tasks other than the test's own (on
+/// other threads, here): [`settle`] still looks at it while it lives, and
+/// the node started again on its data directory, on the test's task,
+/// still waits for its server's end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_node_stopped_on_another_task_is_waited_for_where_it_starts_again() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let dir = tempfile::tempdir().unwrap();
+    let idle = Duration::from_secs(30);
+    let data = dir.path().to_owned();
+    let a = {
+        let (data, store) = (data.clone(), Arc::clone(&store));
+        tokio::spawn(async move { node("a", &data, &store, idle).await })
+            .await
+            .unwrap()
+    };
+    assert!(settles("a"), "a node started on another task is settled");
+    tokio::spawn(async move { drop(a) }).await.unwrap();
+    assert!(!settles("a"), "a stopped node is not settled");
+    assert_eq!(stopping_on(&data), 1, "the server stopped on another task");
+    let again = node("a", &data, &store, idle).await;
+    assert_eq!(stopping_on(&data), 0, "the restart waited for it");
+    drop(again);
 }
 
 /// The address `listener` is bound to, if there is one.
@@ -672,6 +810,7 @@ async fn start_node_pooled(
     })
     .unwrap();
     let component = runtime.compile(wasm).unwrap();
+    after_stopped(data).await;
     let mut config = ActorConfig::new(data);
     config.mailbox.idle_timeout = idle;
     config.wall_per_event = wall;
@@ -721,7 +860,7 @@ async fn start_node_pooled(
     let service = ActorService::new(runtime, config, classes).unwrap();
 
     let (stop, stopped) = oneshot::channel::<()>();
-    spawn_serve(listener, cluster_port, service.clone(), async {
+    let served = spawn_serve(listener, cluster_port, service.clone(), async {
         let _ = stopped.await;
     });
     // The start check (ttl plus grace, ADR 0020) and the first node lease
@@ -732,8 +871,8 @@ async fn start_node_pooled(
     (
         Node {
             addr,
+            _stop: Serving::new(stop, Some(served), id, data, &service),
             service,
-            _stop: stop,
             cluster: cluster_addr,
         },
         accepted,
@@ -858,8 +997,19 @@ async fn exchange(addr: SocketAddr, req: &str) -> Reply {
     })
 }
 
-/// [`exchange`], or why no reply came.
+/// How long one exchange may take, from connecting to the reply's end:
+/// past every answer a node gives in these tests (a takeover, a restore,
+/// a failover wait), short of the runner's own limit on a hung test.
+const EXCHANGE_LIMIT: Duration = Duration::from_secs(60);
+
+/// [`exchange`], or why no reply came, within [`EXCHANGE_LIMIT`].
 async fn try_exchange(addr: SocketAddr, req: &str) -> Result<Reply, String> {
+    tokio::time::timeout(EXCHANGE_LIMIT, try_exchange_unbounded(addr, req))
+        .await
+        .unwrap_or_else(|_| Err(format!("no whole reply within {EXCHANGE_LIMIT:?}")))
+}
+
+async fn try_exchange_unbounded(addr: SocketAddr, req: &str) -> Result<Reply, String> {
     let mut stream = TcpStream::connect(addr)
         .await
         .map_err(|e| format!("connecting: {e}"))?;
@@ -957,14 +1107,37 @@ fn dechunk(body: &str) -> String {
     out
 }
 
-/// Waits until both nodes have seen each other's heartbeat.
+/// Waits until the nodes this test started and still runs have seen each
+/// other's heartbeat, as each node's view shows: at least the 400 ms that
+/// three heartbeats take in these timings (some tests also count on that
+/// time for an upload to land), and longer on a loaded machine, up to 3 s.
+/// Nodes that cannot see each other (separate clusters) just take the 3 s.
 async fn settle() {
+    let started = std::time::Instant::now();
     tokio::time::sleep(Duration::from_millis(400)).await;
+    while started.elapsed() < Duration::from_secs(3) && !all_seen() {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Whether every live node this test started sees every other one.
+fn all_seen() -> bool {
+    let nodes: Vec<_> = registry(&STARTED)
+        .iter()
+        .filter_map(std::sync::Weak::upgrade)
+        .collect();
+    nodes.iter().all(|seer| {
+        nodes
+            .iter()
+            .filter(|peer| peer.0 != seer.0)
+            .all(|peer| seer.1.peer_seen_for_tests(&peer.0).is_some())
+    })
 }
 
 /// Stops `node` and waits until its port refuses connections: dropping
 /// it only signals the server, which a loaded machine (the full test
-/// suite) can let accept a request or two more.
+/// suite) can let accept a request or two more. A node started again on
+/// its data directory waits for the server's end ([`after_stopped`]).
 async fn stop_listening(node: Node) {
     // Over TLS, peers reach the node on its cluster port, which closes
     // apart from the public one: wait for both, or a peer can still be
@@ -1076,6 +1249,12 @@ struct Flaky {
     /// Segment reads waiting out `delay_wal_get_ms` now, and the most at once.
     wal_gets_now: Arc<std::sync::atomic::AtomicU32>,
     wal_gets_peak: Arc<std::sync::atomic::AtomicU32>,
+    /// The first this-many delayed segment reads each wait (10 s at most)
+    /// until all of them are in flight: a barrier only reads made side by
+    /// side pass. `wal_gets_met` turns true when they all were.
+    meet_wal_gets: Arc<std::sync::atomic::AtomicU32>,
+    wal_gets_arrived: tokio::sync::watch::Sender<u32>,
+    wal_gets_met: Arc<AtomicBool>,
     /// Segment reads, per key: how many times each was read.
     wal_gets: Arc<std::sync::Mutex<std::collections::HashMap<String, u32>>>,
     /// Every conditional write is applied as a plain overwrite: a store
@@ -1231,6 +1410,9 @@ impl Flaky {
             wal_gets: Arc::default(),
             wal_gets_now: Arc::default(),
             wal_gets_peak: Arc::default(),
+            meet_wal_gets: Arc::default(),
+            wal_gets_arrived: tokio::sync::watch::channel(0).0,
+            wal_gets_met: Arc::default(),
             ignore_conditions: Arc::default(),
             hold_alarm_deletes: Arc::default(),
             held: Arc::default(),
@@ -1272,7 +1454,66 @@ impl std::fmt::Display for Flaky {
     }
 }
 
+/// A read counted in `now` (and the most at once in `peak`) while it
+/// lives: a read cancelled half-way is not counted on.
+struct Counted<'a>(&'a std::sync::atomic::AtomicU32);
+
+impl<'a> Counted<'a> {
+    fn new(now: &'a std::sync::atomic::AtomicU32, peak: &std::sync::atomic::AtomicU32) -> Self {
+        let at = now.fetch_add(1, Ordering::SeqCst) + 1;
+        peak.fetch_max(at, Ordering::SeqCst);
+        Self(now)
+    }
+}
+
+impl Drop for Counted<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// A delayed segment read cancelled half-way is no longer counted: the
+/// peak of reads at once counts reads in flight, not abandoned ones.
+#[tokio::test]
+async fn a_cancelled_delayed_read_is_not_counted_in_flight() {
+    use object_store::ObjectStoreExt as _;
+    let flaky = Flaky::new(Arc::new(InMemory::new()), Arc::default());
+    let at = object_store::path::Path::from("actors/t/c/a/wal/1");
+    flaky.inner.put(&at, vec![1u8].into()).await.unwrap();
+    flaky.delay_wal_get_ms.store(60_000, Ordering::SeqCst);
+    let read = tokio::time::timeout(Duration::from_millis(100), flaky.get(&at)).await;
+    assert!(read.is_err(), "the read was cancelled");
+    assert_eq!(flaky.wal_gets_peak.load(Ordering::SeqCst), 1);
+    assert_eq!(flaky.wal_gets_now.load(Ordering::SeqCst), 0);
+}
+
 impl Flaky {
+    /// Holds each of the first `meet_wal_gets` delayed segment reads until
+    /// all of them are in flight, 10 s at most.
+    async fn meet_wal_gets(&self) {
+        let meet = self.meet_wal_gets.load(Ordering::SeqCst);
+        if meet == 0 {
+            return;
+        }
+        let mut arrived = 0;
+        self.wal_gets_arrived.send_modify(|n| {
+            *n += 1;
+            arrived = *n;
+        });
+        if arrived > meet {
+            return;
+        }
+        let mut seen = self.wal_gets_arrived.subscribe();
+        let met = tokio::time::timeout(Duration::from_secs(10), seen.wait_for(|n| *n >= meet))
+            .await
+            .is_ok();
+        // Met only if they are all still in flight now: a read that gave up
+        // waiting has left, and a later one arriving is no overlap.
+        if met && self.wal_gets_now.load(Ordering::SeqCst) >= meet {
+            self.wal_gets_met.store(true, Ordering::SeqCst);
+        }
+    }
+
     fn check(&self) -> object_store::Result<()> {
         if self.down.load(Ordering::SeqCst) {
             return Err(object_store::Error::Generic {
@@ -1569,10 +1810,11 @@ impl ObjectStore for Flaky {
             }
             let delay = self.delay_wal_get_ms.load(Ordering::SeqCst);
             if delay > 0 {
-                let now = self.wal_gets_now.fetch_add(1, Ordering::SeqCst) + 1;
-                self.wal_gets_peak.fetch_max(now, Ordering::SeqCst);
+                // Counted while it waits, a read cancelled meanwhile (a
+                // restore that gave it up) included.
+                let _counted = Counted::new(&self.wal_gets_now, &self.wal_gets_peak);
+                self.meet_wal_gets().await;
                 tokio::time::sleep(Duration::from_millis(delay)).await;
-                self.wal_gets_now.fetch_sub(1, Ordering::SeqCst);
             }
             if self
                 .trickle_wal_gets
@@ -2003,11 +2245,17 @@ async fn announce_intent(store: &Arc<dyn ObjectStore>) {
         .unwrap();
 }
 
-/// Waits (10 s at most) until `cond` holds.
+/// Waits (10 s at most) until `cond` holds, a check that never ends
+/// included.
 async fn eventually(what: &str, mut cond: impl AsyncFnMut() -> bool) {
-    let started = std::time::Instant::now();
-    while !cond().await {
-        assert!(started.elapsed() < Duration::from_secs(10), "never: {what}");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        match tokio::time::timeout_at(deadline, cond()).await {
+            Ok(true) => return,
+            Ok(false) => {}
+            Err(_) => panic!("never: {what} (a check still running at the deadline)"),
+        }
+        assert!(tokio::time::Instant::now() < deadline, "never: {what}");
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
@@ -2180,6 +2428,7 @@ async fn node_app_leased(
         .into_iter()
         .map(|(name, bytes)| (name, runtime.compile(&bytes).unwrap(), bytes))
         .collect();
+    after_stopped(data).await;
     let mut config = ActorConfig::new(data);
     config.access = version.access;
     config.config = version.config;
@@ -2199,7 +2448,7 @@ async fn node_app_leased(
     service.set_deploy_seq(current.seq);
     tokio::spawn(app.follow(service.clone(), follow));
     let (stop, stopped) = oneshot::channel::<()>();
-    spawn_serve(listener, cluster_port, service.clone(), async {
+    let served = spawn_serve(listener, cluster_port, service.clone(), async {
         let _ = stopped.await;
     });
     // The start check (ttl plus grace, ADR 0020) and the first node lease
@@ -2211,7 +2460,7 @@ async fn node_app_leased(
         Node {
             addr,
             service: service.clone(),
-            _stop: stop,
+            _stop: Serving::new(stop, Some(served), id, data, &service),
             cluster: cluster_addr,
         },
         service,
@@ -2340,6 +2589,7 @@ async fn long_lease_node(
     })
     .unwrap();
     let component = runtime.compile(counter_wasm()).unwrap();
+    after_stopped(data).await;
     let mut config = ActorConfig::new(data);
     let mut cluster = ClusterConfig::new(id, advertised(addr), Arc::clone(store));
     cluster.lease = LeaseConfig::new(10_000, 1_000, 200, 100).unwrap();

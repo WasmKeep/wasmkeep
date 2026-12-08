@@ -253,8 +253,71 @@ impl Turn {
     /// for a place after it is not, as the first was not.
     async fn pause(&mut self, pause: std::time::Duration) -> Result<(), ReplicaError> {
         self.held = None;
+        #[cfg(test)]
+        let paused = PAUSE_GATE.enter();
         tokio::time::sleep(pause).await;
+        #[cfg(test)]
+        {
+            PAUSE_GATE.passed().await;
+            drop(paused);
+        }
         self.take().await
+    }
+}
+
+/// The reads pausing without their place ([`Turn::pause`]), and a gate a
+/// test closes to hold them there past their pause: a test that acts
+/// while reads pause does not race the pause's timer. Process-wide, as
+/// the limits are; nextest runs each test in a process of its own.
+#[cfg(test)]
+pub(super) struct PauseGate {
+    pausing: std::sync::atomic::AtomicUsize,
+    closed: std::sync::atomic::AtomicBool,
+}
+
+#[cfg(test)]
+pub(super) static PAUSE_GATE: PauseGate = PauseGate {
+    pausing: std::sync::atomic::AtomicUsize::new(0),
+    closed: std::sync::atomic::AtomicBool::new(false),
+};
+
+#[cfg(test)]
+impl PauseGate {
+    /// Holds reads that end their pause until [`PauseGate::open`].
+    pub(super) fn close(&self) {
+        self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub(super) fn open(&self) {
+        self.closed
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// The reads pausing (or held at the gate) now.
+    pub(super) fn pausing(&self) -> usize {
+        self.pausing.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// A read pausing until the guard is dropped (its pause over, or the
+    /// read cancelled).
+    fn enter(&'static self) -> impl Drop {
+        struct Paused(&'static PauseGate);
+        impl Drop for Paused {
+            fn drop(&mut self) {
+                self.0
+                    .pausing
+                    .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        self.pausing
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Paused(self)
+    }
+
+    async fn passed(&self) {
+        while self.closed.load(std::sync::atomic::Ordering::SeqCst) {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
     }
 }
 
