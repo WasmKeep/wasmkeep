@@ -1104,6 +1104,57 @@ pub(super) fn render_with(m: &Metrics, gauges: Gauges, identities: &[Identity]) 
         &m.front_calls,
         &FRONT_CALL_OUTCOMES,
     );
+    // Connectors (ADR 0032, section 11): a binding the deployed version
+    // declares, or one fixed label; never a part of a URL.
+    for (name, help, family) in [
+        (
+            "wasmkeep_connect_calls_total",
+            "Connector calls, by tenant, app, binding, kind and outcome.",
+            &m.connect_calls,
+        ),
+        (
+            "wasmkeep_connect_connects_total",
+            "Connections a connector opened or failed to open, by tenant, app, binding and outcome.",
+            &m.connect_connects,
+        ),
+    ] {
+        head(&mut out, name, "counter", help);
+        family.each(|labels, value| {
+            let _ = writeln!(out, "{name}{{{labels}}} {}", value.load(Ordering::Relaxed));
+        });
+    }
+    head(
+        &mut out,
+        "wasmkeep_connect_pool_connections",
+        "gauge",
+        "Connections of a binding's pool on this node, by tenant, app, binding and state.",
+    );
+    m.connect_pool_connections.each(|labels, value| {
+        let _ = writeln!(
+            out,
+            "wasmkeep_connect_pool_connections{{{labels}}} {}",
+            value.load(Ordering::Relaxed).max(0)
+        );
+    });
+    for (name, help, family) in [
+        (
+            "wasmkeep_connect_call_seconds",
+            "How long connector calls took, waiting for a connection included, by tenant, app, binding and kind.",
+            &m.connect_call_seconds,
+        ),
+        (
+            "wasmkeep_connect_pool_wait_seconds",
+            "How long connector calls waited for a connection, by tenant, app and binding.",
+            &m.connect_pool_wait_seconds,
+        ),
+    ] {
+        head(&mut out, name, "histogram", help);
+        family.each(|labels, h| {
+            if h.count.load(Ordering::Relaxed) > 0 {
+                h.render(&mut out, name, labels);
+            }
+        });
+    }
     head(
         &mut out,
         "wasmkeep_admission_refused_total",

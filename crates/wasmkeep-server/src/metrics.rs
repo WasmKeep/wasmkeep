@@ -770,6 +770,70 @@ pub(crate) struct Metrics {
     /// Requests, WebSocket upgrades and actor calls refused before their
     /// event ran, by [`Refusal`].
     pub(crate) admission_refused: [AtomicU64; Refusal::ALL.len()],
+    /// Connector calls (ADR 0032, section 11), by binding, kind and
+    /// outcome ([`CONNECT_CALL_OUTCOMES`]), under their app's labels.
+    pub(crate) connect_calls: Family<AtomicU64>,
+    /// How long connector calls took, waiting for a connection included.
+    pub(crate) connect_call_seconds: Family<Histogram>,
+    /// Pool connections by binding and state (`idle`, `in_use`,
+    /// `closing`): a gauge kept by deltas, so two pools of one binding
+    /// overlapping during a rotation add up.
+    pub(crate) connect_pool_connections: Family<std::sync::atomic::AtomicI64>,
+    /// How long connector calls waited for a connection.
+    pub(crate) connect_pool_wait_seconds: Family<Histogram>,
+    /// Connects, by binding and outcome (`ok`, `refused`, `tls`, `auth`,
+    /// `failed`).
+    pub(crate) connect_connects: Family<AtomicU64>,
+}
+
+/// The `outcome` of `wasmkeep_connect_calls_total` (ADR 0032, section 11).
+pub(crate) const CONNECT_CALL_OUTCOMES: [&str; 7] = [
+    "ok",
+    "error",
+    "not_allowed",
+    "unavailable",
+    "timeout",
+    "unknown_outcome",
+    "too_large",
+];
+
+/// One connector call of `app` ([`app_labels`]) on `binding` (a declared
+/// one, or the fixed label for any other name), ended with `outcome`
+/// after `elapsed`. No part of a URL, no SQL, ever.
+pub(crate) fn connect_call(app: &str, binding: &str, kind: &str, outcome: &str, elapsed: Duration) {
+    debug_assert!(CONNECT_CALL_OUTCOMES.contains(&outcome), "{outcome}");
+    inc(&METRICS.connect_calls.get_in(
+        app,
+        &[("binding", binding), ("kind", kind), ("outcome", outcome)],
+    ));
+    METRICS
+        .connect_call_seconds
+        .get_in(app, &[("binding", binding), ("kind", kind)])
+        .observe(elapsed);
+}
+
+/// How long a connector call of `app` waited for a connection of
+/// `binding`.
+pub(crate) fn connect_pool_wait(app: &str, binding: &str, waited: Duration) {
+    METRICS
+        .connect_pool_wait_seconds
+        .get_in(app, &[("binding", binding)])
+        .observe(waited);
+}
+
+/// `delta` connections of `binding` entered (or left, negative) `state`.
+pub(crate) fn connect_pool(app: &str, binding: &str, state: &str, delta: i64) {
+    METRICS
+        .connect_pool_connections
+        .get_in(app, &[("binding", binding), ("state", state)])
+        .fetch_add(delta, Ordering::Relaxed);
+}
+
+/// One connect of `binding`, ended with `outcome`.
+pub(crate) fn connect_connect(app: &str, binding: &str, outcome: &str) {
+    inc(&METRICS
+        .connect_connects
+        .get_in(app, &[("binding", binding), ("outcome", outcome)]));
 }
 
 /// Why an event was refused before it ran: the fixed `reason` label of

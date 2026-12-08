@@ -391,6 +391,15 @@ impl SecretSet {
             .map(String::as_str)
     }
 
+    /// Every connection's URL by binding (scope `_connection`), for the
+    /// connector alone. Never log them, never hand them to a guest.
+    pub(crate) fn connections(&self) -> BTreeMap<String, String> {
+        self.classes
+            .get(CONNECTION_SCOPE)
+            .map(|v| v.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+            .unwrap_or_default()
+    }
+
     /// Whether the set has a `_connection` entry (ADR 0032, section 15),
     /// which nodes from before the scope cannot read: such a node fails to
     /// open the whole set.
@@ -578,6 +587,42 @@ pub fn valid_binding(name: &str) -> bool {
 /// [`SecretsError::BadConnection`], naming `binding` and the reason from
 /// a fixed list, never a part of the URL.
 pub fn check_connection_url(binding: &str, url: &str) -> Result<(), SecretsError> {
+    parse_connection_url(binding, url).map(|_| ())
+}
+
+/// A connection's URL, parsed by [`parse_connection_url`]: what the
+/// connector opens (ADR 0032, section 9). Its `Debug` shows no part of it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ConnectionUrl {
+    /// The user, percent-decoded.
+    pub user: String,
+    /// The password, percent-decoded.
+    pub password: String,
+    /// The host: a name, or an IP literal without brackets.
+    pub host: String,
+    /// The port, 5432 when the URL gives none.
+    pub port: u16,
+    /// The database, percent-decoded.
+    pub database: String,
+    /// `sslmode=disable`: plain TCP. Every other mode is `verify-full`.
+    pub plain: bool,
+    /// `application_name`, if given.
+    pub application_name: Option<String>,
+    /// `connect_timeout` in seconds, if given.
+    pub connect_timeout: Option<u64>,
+}
+
+impl std::fmt::Debug for ConnectionUrl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ConnectionUrl(..)")
+    }
+}
+
+/// [`check_connection_url`], returning the parts the connector opens.
+///
+/// # Errors
+/// As [`check_connection_url`].
+pub fn parse_connection_url(binding: &str, url: &str) -> Result<ConnectionUrl, SecretsError> {
     let refuse =
         |why: &str| SecretsError::BadConnection(format!("connection {binding}: the URL {why}"));
     let rest = if let Some(rest) = url
@@ -675,6 +720,7 @@ pub fn check_connection_url(binding: &str, url: &str) -> Result<(), SecretsError
         return Err(refuse("has a port that is not 1 to 65535"));
     }
     let mut seen: Vec<&str> = Vec::new();
+    let (mut plain, mut application_name, mut connect_timeout) = (false, None, None);
     for pair in query.into_iter().flat_map(|q| q.split('&')) {
         let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
         let value = decoded(value).ok_or_else(|| refuse("has a parameter that does not decode"))?;
@@ -712,8 +758,28 @@ pub fn check_connection_url(binding: &str, url: &str) -> Result<(), SecretsError
             return Err(refuse(&format!("gives {known} twice")));
         }
         seen.push(known);
+        match known {
+            "sslmode" => plain = value == "disable",
+            "application_name" => application_name = Some(value),
+            _ => {
+                connect_timeout = Some(
+                    value
+                        .parse::<u64>()
+                        .map_err(|_| refuse("has a connect_timeout that is not a number"))?,
+                );
+            }
+        }
     }
-    Ok(())
+    Ok(ConnectionUrl {
+        user,
+        password,
+        host: name.to_owned(),
+        port: port.map_or(5432, |p| p.parse().unwrap_or(5432)),
+        database,
+        plain,
+        application_name,
+        connect_timeout,
+    })
 }
 
 /// `part` percent-decoded, or `None` if an escape is malformed, the result

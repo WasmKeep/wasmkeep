@@ -40,6 +40,9 @@ struct Shared {
     presigner: Option<Arc<dyn object_store::signer::Signer>>,
     /// The node's outbound budgets, shared by every app's policy.
     egress_limits: wasmkeep_server::egress::NodeLimits,
+    /// The connectors' budgets (calls in flight, lookups), one for the
+    /// process, shared by every app's policy.
+    connect_budget: wasmkeep_server::connect::ConnectPolicy,
 }
 
 /// Serves the apps `file` lists, `base` holding the process's flags.
@@ -84,12 +87,20 @@ pub(crate) fn serve_many(file: &NodeFile, base: &ServeArgs) -> anyhow::Result<()
         resident_actors: wanted_resident,
         socket_sessions: requested_sockets,
     };
+    // The connectors' sockets of every app come off the limit first (ADR
+    // 0032, section 8), one budget for the process.
+    let mut connector_sockets =
+        wasmkeep_server::fds::CONNECTOR_SOCKETS_PER_APP * file.apps.len() as u64;
     let effective = match wasmkeep_server::fds::raise_open_files_limit(1 << 20) {
-        Some(limit) => wasmkeep_server::fds::budget_with_socket_priority(
-            limit,
-            requested,
-            file.limits.max_sockets_per_node.is_some(),
-        ),
+        Some(limit) => {
+            let (sockets, limit) = wasmkeep_server::fds::connector_reserve(limit, file.apps.len());
+            connector_sockets = sockets;
+            wasmkeep_server::fds::budget_with_socket_priority(
+                limit,
+                requested,
+                file.limits.max_sockets_per_node.is_some(),
+            )
+        }
         None => requested,
     };
     if effective != requested {
@@ -153,6 +164,8 @@ pub(crate) fn serve_many(file: &NodeFile, base: &ServeArgs) -> anyhow::Result<()
         prefix,
         bucket: bucket.clone(),
         egress_limits: wasmkeep_server::egress::NodeLimits::shared_by(file.apps.len()),
+        connect_budget: wasmkeep_server::connect::ConnectPolicy::default()
+            .with_sockets(connector_sockets),
     });
     let mut specs = Vec::new();
     for (i, (mut args, hostnames)) in entries.into_iter().enumerate() {
@@ -242,9 +255,18 @@ async fn start_runtime(
     let front_env = load_front_env(&args.front_env)?;
     // This app's connection URLs (ADR 0032): read and checked, and refused
     // by a build without the connector, naming the release that carries it.
-    if !crate::serve::load_connections(&args.connection)?.is_empty() {
+    let connection_urls = crate::serve::load_connections(&args.connection)?;
+    if !connection_urls.is_empty() {
         crate::serve::refuse_unbuilt_connections(&format!("{tenant}/{name}: connection"))?;
     }
+    // Its own ranges, the process's budgets (ADR 0038).
+    let connect = crate::connect_policy(
+        args.allow_connection.clone(),
+        args.allow_outbound_port.clone(),
+        &args.outbound_ca,
+    )?
+    .sharing(&shared.connect_budget)
+    .one_of(shared.apps);
     let app_ref = AppRef::new(Arc::clone(&shared.store), &shared.prefix, &tenant, &name);
     // A deleted app is never served, and this node's files of it go
     // (ADR 0028).
@@ -271,6 +293,9 @@ async fn start_runtime(
         base: args.blob_link_base.clone(),
     };
     config.egress = egress.clone();
+    config.connect = connect;
+    config.connection_urls = connection_urls;
+    config.connections = deployed.connections.clone();
     config.guest_log = shared.guest_log.clone();
     config.storage.max_sql_cpu_per_event = std::time::Duration::from_millis(args.sql_cpu_budget_ms);
     config.storage.sqlite_heap_bytes = args

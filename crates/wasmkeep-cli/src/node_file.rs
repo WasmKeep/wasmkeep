@@ -103,6 +103,9 @@ pub(crate) struct AppEntry {
     /// the app's table, never of the process.
     pub(crate) connection: Vec<(String, PathBuf)>,
     pub(crate) access: Vec<(String, String)>,
+    /// `allow-connection = ["RANGE[:PORT]", ...]` (ADR 0032, section 9):
+    /// what this app's connections may reach beyond public addresses.
+    pub(crate) allow_connection: Vec<wasmkeep_server::connect::AllowConnection>,
     pub(crate) allow_outbound: Vec<wasmkeep_server::IpRange>,
     pub(crate) allow_outbound_port: Vec<u16>,
     pub(crate) outbound_ca: Vec<PathBuf>,
@@ -173,6 +176,7 @@ const APP: &[&str] = &[
     "front-env",
     "connection",
     "access",
+    "allow-connection",
     "allow-outbound",
     "allow-outbound-port",
     "outbound-ca",
@@ -531,6 +535,14 @@ pub(crate) fn parse_any(text: &str, path: &Path) -> Result<NodeFile, String> {
                     return src.err(mode.span(), format!("{what} access {class_str}: {e}"));
                 }
                 a.access.push((class_str.to_owned(), spec.to_string()));
+            }
+        }
+        for (range, span) in crate::project::strings(&src, t, "allow-connection", what)? {
+            match range.parse() {
+                Ok(r) => a.allow_connection.push(r),
+                Err(e) => {
+                    return src.err(span, format!("{what} allow-connection {range:?}: {e}"));
+                }
             }
         }
         for (range, span) in crate::project::strings(&src, t, "allow-outbound", what)? {
@@ -909,6 +921,7 @@ impl NodeFile {
                 front_env: args.front_env.clone(),
                 connection: args.connection.clone(),
                 access: args.access.clone(),
+                allow_connection: args.allow_connection.clone(),
                 allow_outbound: args.allow_outbound.clone(),
                 allow_outbound_port: args.allow_outbound_port.clone(),
                 outbound_ca: args.outbound_ca.clone(),
@@ -1026,6 +1039,7 @@ impl NodeFile {
         args.front_env.clone_from(&a.front_env);
         args.connection.clone_from(&a.connection);
         args.access.clone_from(&a.access);
+        args.allow_connection.clone_from(&a.allow_connection);
         args.allow_outbound.clone_from(&a.allow_outbound);
         args.allow_outbound_port.clone_from(&a.allow_outbound_port);
         args.outbound_ca.clone_from(&a.outbound_ca);

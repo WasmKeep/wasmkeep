@@ -101,7 +101,7 @@
 #   stop on the gated manifest it cannot read (8 beside v0.8.x, 9 beside
 #   v0.11.x), else on the floor.
 #   It needs a pinned SHA-256.
-#   MIXED_VERSION_CONNECTOR (default absent): whether the new side carries
+#   MIXED_VERSION_CONNECTOR (default enabled, as this build carries it): whether the new side carries
 #   the connector of ADR 0032 (`enabled`) or only reads its manifest lines
 #   and secrets scope (`absent`). From 0.13 beside 0.12.x, a deploy with
 #   `[connections]` and a `secrets set --connection` are refused beside
@@ -261,7 +261,7 @@ fi
 gate_manifest=0
 gate_peer_held=0
 gate_connect=0
-connector=${MIXED_VERSION_CONNECTOR:-absent}
+connector=${MIXED_VERSION_CONNECTOR:-enabled}
 case $connector in enabled|absent) ;; *) echo "MIXED_VERSION_CONNECTOR is enabled or absent, not '$connector'" >&2; exit 2 ;; esac
 if [ $gated = 1 ]; then
   minor_ge "$old_minor" 0.9 || gate_manifest=1

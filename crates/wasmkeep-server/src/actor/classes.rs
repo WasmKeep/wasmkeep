@@ -106,6 +106,18 @@ pub(super) fn actor_linker(runtime: &Runtime) -> Result<Linker<ActorHost>, Error
             .map_err(Error::linker)?;
         blobs::add_to_linker::<ActorHost, HasSelf<ActorHost>>(&mut linker, get)
             .map_err(Error::linker)?;
+        // Connectors (ADR 0032): linked for every class; a component that
+        // imports nothing from the package is unaffected.
+        wasmkeep_wit::wasmkeep::connect::types::add_to_linker::<ActorHost, HasSelf<ActorHost>>(
+            &mut linker,
+            get,
+        )
+        .map_err(Error::linker)?;
+        wasmkeep_wit::wasmkeep::connect::postgres::add_to_linker::<ActorHost, HasSelf<ActorHost>>(
+            &mut linker,
+            get,
+        )
+        .map_err(Error::linker)?;
     }
     Ok(linker)
 }

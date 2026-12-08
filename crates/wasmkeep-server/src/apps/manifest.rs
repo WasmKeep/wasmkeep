@@ -286,6 +286,8 @@ pub struct Version {
     /// The version's front (ADR 0023), if it has one. Its values are not
     /// in `config` and `requires`, which hold classes only.
     pub front: Option<VersionFront>,
+    /// Its connections (ADR 0032, section 3), by binding.
+    pub connections: BTreeMap<String, Connection>,
 }
 
 /// A version's front as the bucket holds it. Its `Debug` shows sizes and
@@ -492,6 +494,14 @@ impl Connection {
         if self.classes.is_empty() {
             return Err(format!(
                 "connection {binding}: classes must name at least one class or `{FRONT}`"
+            ));
+        }
+        // Each class of a shared binding holds at most `pool - 1`
+        // connections (ADR 0032, section 7): a pool of 1 would leave none.
+        if self.pool < 2 && self.classes.len() > 1 {
+            return Err(format!(
+                "connection {binding}: pool must be at least 2 when several classes share it \
+                 (each holds at most pool - 1)"
             ));
         }
         Ok(())

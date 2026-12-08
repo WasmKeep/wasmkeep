@@ -22,6 +22,10 @@ use wit_parser::{
 /// listed here (and implemented in the SDKs). An empty name: that SDK does
 /// not have it yet.
 const SDK_NAMES: &[(&str, [&str; 5])] = &[
+    // Connectors (ADR 0032): Rust and TypeScript first, in their own change.
+    ("connect/postgres.query", ["", "", "", "", ""]),
+    ("connect/postgres.exec", ["", "", "", "", ""]),
+    ("connect/postgres.batch", ["", "", "", "", ""]),
     // Files (ADR 0030): Rust and TypeScript first, TypeScript without
     // streams; "" is "not yet".
     ("blobs.head", ["blobs::head", "blobs.head", "", "", ""]),
@@ -522,6 +526,29 @@ fn generate() -> String {
     let types = &resolve.interfaces[package.interfaces["types"]];
     interface(&mut out, &resolve, "types", types);
 
+    // Connectors: a package of their own (ADR 0032), imported by the same
+    // world; a component that calls none imports nothing from it.
+    for (_, other) in resolve.packages.iter() {
+        if other.name.namespace != "wasmkeep" || other.name.name == package.name.name {
+            continue;
+        }
+        writeln!(
+            out,
+            "## `{}:{}@{}`\n",
+            other.name.namespace,
+            other.name.name,
+            other.name.version.as_ref().unwrap(),
+        )
+        .unwrap();
+        docs(&mut out, &other.docs);
+        for (name, id) in &other.interfaces {
+            if imported.contains(id) || name == "types" {
+                let shown = format!("{}/{name}", other.name.name);
+                interface(&mut out, &resolve, &shown, &resolve.interfaces[*id]);
+            }
+        }
+    }
+
     out.push_str(
         "## Also available\n\n\
          The `actor` world includes the standard `wasi:http/proxy` world: \
@@ -554,12 +581,23 @@ fn function_keys() -> BTreeSet<String> {
     for item in world.imports.values() {
         if let WorldItem::Interface { id, .. } = item {
             let iface = &resolve.interfaces[*id];
-            if iface.package != Some(package_id) {
+            let Some(owner) = iface.package else {
+                continue;
+            };
+            let owner = &resolve.packages[owner];
+            if owner.name.namespace != "wasmkeep" {
                 continue;
             }
+            // Connectors' interfaces are named with their package
+            // (`connect/postgres.query`), as the page heads them.
+            let prefix = if iface.package == Some(package_id) {
+                String::new()
+            } else {
+                format!("{}/", owner.name.name)
+            };
             for f in iface.functions.values() {
                 keys.insert(format!(
-                    "{}.{}",
+                    "{prefix}{}.{}",
                     iface.name.as_deref().unwrap(),
                     display_name(f)
                 ));
@@ -603,7 +641,7 @@ fn items(resolve: &Resolve, world: &str) -> (BTreeSet<String>, BTreeSet<String>)
     let package = resolve
         .packages
         .iter()
-        .find(|(_, p)| p.name.namespace == "wasmkeep")
+        .find(|(_, p)| p.name.namespace == "wasmkeep" && p.name.name == "actor")
         .map(|(_, p)| p)
         .unwrap();
     let w = &resolve.worlds[package.worlds[world]];
@@ -617,28 +655,43 @@ fn items(resolve: &Resolve, world: &str) -> (BTreeSet<String>, BTreeSet<String>)
     )
 }
 
-/// The worlds without files are the worlds with them, but `blobs` (and, in
-/// the core worlds, the `wasi:io` interfaces only `blobs` brings): what
-/// TypeScript and Python builds target unless the code uses files.
+/// The narrow worlds are the full ones less `blobs` (and, in the core
+/// worlds, the `wasi:io` interfaces only `blobs` brings), less
+/// `wasmkeep:connect`, or less both: what TypeScript and Python builds
+/// target unless the code uses files or a connector. An actor that uses
+/// neither imports exactly what it imported before connectors came, so it
+/// still links on a node of an earlier release (ADR 0032, section 4).
 #[test]
-fn the_worlds_without_files_lack_only_blobs() {
+fn the_narrow_worlds_lack_only_files_and_connectors() {
     let (resolve, _) = load();
-    let blobs = "wasmkeep:actor/blobs@0.2.0".to_owned();
+    let blobs = ["wasmkeep:actor/blobs@0.2.0"];
     let io = [
         "wasi:io/error@0.2.12",
         "wasi:io/poll@0.2.12",
         "wasi:io/streams@0.2.12",
     ];
-    for (with, without, extra) in [
-        ("actor", "actor-without-files", &[][..]),
-        ("front", "front-without-files", &[][..]),
-        ("actor-core", "actor-base", &io[..]),
-        ("front-core", "front-base", &io[..]),
+    let connect = [
+        "wasmkeep:connect/types@0.1.0",
+        "wasmkeep:connect/postgres@0.1.0",
+    ];
+    let set = |parts: &[&[&str]]| -> BTreeSet<String> {
+        parts
+            .iter()
+            .flat_map(|p| p.iter().map(|s| (*s).to_owned()))
+            .collect()
+    };
+    for (with, without, gone) in [
+        ("actor", "actor-without-files", set(&[&blobs, &connect])),
+        ("actor", "actor-without-connect", set(&[&connect])),
+        ("actor", "actor-connect-without-files", set(&[&blobs])),
+        ("front", "front-without-files", set(&[&blobs, &connect])),
+        ("front", "front-without-connect", set(&[&connect])),
+        ("front", "front-connect-without-files", set(&[&blobs])),
+        ("actor-core", "actor-base", set(&[&blobs, &io, &connect])),
+        ("front-core", "front-base", set(&[&blobs, &io, &connect])),
     ] {
         let (imports, exports) = items(&resolve, with);
         let (imports_without, exports_without) = items(&resolve, without);
-        let mut gone: BTreeSet<String> = extra.iter().map(|s| (*s).to_owned()).collect();
-        gone.insert(blobs.clone());
         let missing: BTreeSet<String> = imports.difference(&imports_without).cloned().collect();
         assert_eq!(missing, gone, "{with} - {without}");
         assert!(

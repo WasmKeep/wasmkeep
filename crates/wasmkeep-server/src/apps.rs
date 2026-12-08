@@ -872,6 +872,7 @@ impl AppRef {
             placing: manifest.placing.clone(),
             limits: manifest.limits.clone(),
             front,
+            connections: manifest.connections.clone(),
         })
     }
 

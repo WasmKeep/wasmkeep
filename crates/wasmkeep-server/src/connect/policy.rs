@@ -1,0 +1,389 @@
+//! Where a connector may connect (ADR 0032, section 9).
+//!
+//! A binding reaches public addresses, and the private ones the operator
+//! names with `--allow-connection RANGE[:PORT]`. `--allow-outbound` is not
+//! consulted: opening a database's subnet to connections opens nothing to
+//! guests' HTTP requests, and an HTTP range does not become reachable by a
+//! binding. The host resolves the name itself, keeps the allowed addresses
+//! and connects to the checked one, on every connect, as outbound HTTP does
+//! (`egress.rs`): a name whose answer changes between a check and a
+//! connect (DNS rebinding) cannot slip a private address through. Plain
+//! TCP (`sslmode=disable`) is allowed only to an address inside an
+//! `--allow-connection` range: a private network the operator opened,
+//! never the internet.
+
+use std::net::{IpAddr, SocketAddr};
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+
+use tokio::net::TcpStream;
+
+use crate::egress::{BAD_PORTS, IpRange, is_public};
+
+/// Calls in flight per node, every binding of every app (ADR 0032,
+/// section 8).
+pub const PER_NODE_CALLS: usize = 256;
+/// Name lookups in flight per node for connectors.
+const PER_NODE_LOOKUPS: usize = 32;
+/// Addresses of one name tried, at most.
+const MAX_ADDRESSES: usize = 4;
+/// Connections per binding a node holds at most, whatever the version asks
+/// (`--max-connections-per-binding`, ADR 0032, section 7).
+pub const DEFAULT_MAX_PER_BINDING: u32 = 32;
+/// A call's longest timeout, the event's wall: what `statement_timeout`
+/// is set from (plus a second).
+const DEFAULT_MAX_CALL: Duration = Duration::from_secs(30);
+
+/// One `--allow-connection` value: a range, and the one port it opens, or
+/// every port.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AllowConnection {
+    range: IpRange,
+    port: Option<u16>,
+}
+
+impl AllowConnection {
+    fn contains(&self, addr: SocketAddr) -> bool {
+        self.range.contains_ip(addr.ip()) && self.port.is_none_or(|p| p == addr.port())
+    }
+}
+
+impl std::str::FromStr for AllowConnection {
+    type Err = String;
+
+    /// `10.0.0.0/8`, `10.0.0.5:5432`, `10.1.0.0/16:5432`, `fd00::/8`, or
+    /// `[fd00::/8]:5432` (an IPv6 range with a port, in brackets).
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let bad_port = || format!("{s}: the port must be 1 to 65535");
+        let port_of = |p: &str| {
+            p.bytes()
+                .all(|b| b.is_ascii_digit())
+                .then(|| p.parse::<u16>().ok())
+                .flatten()
+                .filter(|p| *p > 0)
+                .ok_or_else(bad_port)
+        };
+        if let Some(rest) = s.strip_prefix('[') {
+            let (range, after) = rest
+                .split_once(']')
+                .ok_or_else(|| format!("{s}: a `[` without its `]`"))?;
+            let port = match after {
+                "" => None,
+                p => {
+                    Some(port_of(p.strip_prefix(':').ok_or_else(|| {
+                        format!("{s}: expected `:PORT` after `]`")
+                    })?)?)
+                }
+            };
+            return Ok(Self {
+                range: range.parse()?,
+                port,
+            });
+        }
+        // An IPv6 range without brackets has no port.
+        if s.matches(':').count() > 1 {
+            return Ok(Self {
+                range: s.parse()?,
+                port: None,
+            });
+        }
+        match s.split_once(':') {
+            Some((range, port)) => Ok(Self {
+                range: range.parse()?,
+                port: Some(port_of(port)?),
+            }),
+            None => Ok(Self {
+                range: s.parse()?,
+                port: None,
+            }),
+        }
+    }
+}
+
+impl std::fmt::Display for AllowConnection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.port {
+            Some(p) => write!(f, "[{}]:{p}", self.range),
+            None => write!(f, "{}", self.range),
+        }
+    }
+}
+
+/// A name lookup: the host's resolver, or a test's.
+pub(crate) type Resolver = Arc<dyn Fn(&str, u16) -> std::io::Result<Vec<SocketAddr>> + Send + Sync>;
+
+/// Which addresses connectors may reach, and the node's connector budgets.
+/// Clones share the budgets: a process serving several apps gives each the
+/// same policy.
+#[derive(Clone)]
+pub struct ConnectPolicy {
+    allow: Vec<AllowConnection>,
+    allow_ports: Vec<u16>,
+    extra_roots: Vec<rustls::pki_types::CertificateDer<'static>>,
+    tls: Arc<OnceLock<Result<Arc<rustls::ClientConfig>, String>>>,
+    pub(crate) max_per_binding: u32,
+    pub(crate) max_call: Duration,
+    pub(crate) calls: Arc<tokio::sync::Semaphore>,
+    /// This app's part of `calls` in a process serving several apps.
+    pub(crate) app_calls: Arc<tokio::sync::Semaphore>,
+    /// The process's connector sockets: every pool connection, of every
+    /// app and every pool generation, holds one through `closing` (its
+    /// cancel's connection uses it). Reserved from the descriptor budget
+    /// at start (`fds::connector_reserve`).
+    pub(crate) sockets: Arc<tokio::sync::Semaphore>,
+    lookups: Arc<tokio::sync::Semaphore>,
+    resolver: Option<Resolver>,
+}
+
+impl std::fmt::Debug for ConnectPolicy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConnectPolicy")
+            .field("allow", &self.allow)
+            .field("allow_ports", &self.allow_ports)
+            .field("max_per_binding", &self.max_per_binding)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Default for ConnectPolicy {
+    fn default() -> Self {
+        Self::allowing(Vec::new())
+    }
+}
+
+/// Why a connect failed, for the operator's log and
+/// `wasmkeep_connect_connects_total` (`refused`, `tls`, `auth`, `failed`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ConnectFailure {
+    /// No address of the name is allowed, or the port is blocked, or plain
+    /// TCP to an address outside the `--allow-connection` ranges.
+    Refused,
+    /// The TLS handshake failed, or the server does not speak TLS.
+    Tls,
+    /// The server refused the credentials, or asked for a password in a
+    /// way this host does not answer (cleartext or MD5 over plain TCP).
+    Auth,
+    /// Unreachable, timed out, or a protocol error.
+    Failed,
+}
+
+impl ConnectFailure {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Refused => "refused",
+            Self::Tls => "tls",
+            Self::Auth => "auth",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+impl ConnectPolicy {
+    /// Public addresses plus the `allow` ranges.
+    pub fn allowing(allow: Vec<AllowConnection>) -> Self {
+        Self {
+            allow,
+            allow_ports: Vec::new(),
+            extra_roots: Vec::new(),
+            tls: Arc::default(),
+            max_per_binding: DEFAULT_MAX_PER_BINDING,
+            max_call: DEFAULT_MAX_CALL,
+            calls: Arc::new(tokio::sync::Semaphore::new(PER_NODE_CALLS)),
+            app_calls: Arc::new(tokio::sync::Semaphore::new(PER_NODE_CALLS)),
+            sockets: Arc::new(tokio::sync::Semaphore::new(
+                usize::try_from(crate::fds::CONNECTOR_SOCKETS_PER_APP).unwrap_or(usize::MAX),
+            )),
+            lookups: Arc::new(tokio::sync::Semaphore::new(PER_NODE_LOOKUPS)),
+            resolver: None,
+        }
+    }
+
+    /// Takes its node budgets (calls in flight, lookups) from `other`: every
+    /// app a process serves draws on the same ones (ADR 0038).
+    #[must_use]
+    pub fn sharing(mut self, other: &Self) -> Self {
+        self.calls = Arc::clone(&other.calls);
+        self.lookups = Arc::clone(&other.lookups);
+        self.sockets = Arc::clone(&other.sockets);
+        self
+    }
+
+    /// Holds at most `n` connector sockets in the process (what
+    /// `fds::connector_reserve` reserved).
+    #[must_use]
+    pub fn with_sockets(mut self, n: u64) -> Self {
+        // Zero is zero: no socket the descriptor budget did not reserve.
+        self.sockets = Arc::new(tokio::sync::Semaphore::new(
+            usize::try_from(n)
+                .unwrap_or(usize::MAX)
+                .min(tokio::sync::Semaphore::MAX_PERMITS),
+        ));
+        self
+    }
+
+    /// This app's part of the node's calls in flight, in a process serving
+    /// `apps` apps: an equal part each, so one app cannot take the calls
+    /// of the others (ADR 0038). Not lent between apps.
+    #[must_use]
+    pub fn one_of(mut self, apps: usize) -> Self {
+        let share = (PER_NODE_CALLS / apps.max(1)).max(1);
+        self.app_calls = Arc::new(tokio::sync::Semaphore::new(share));
+        self
+    }
+
+    /// Also allows these ports, which outbound HTTP's blocked list would
+    /// refuse (`--allow-outbound-port` lifts it for both).
+    #[must_use]
+    pub fn allowing_ports(mut self, ports: Vec<u16>) -> Self {
+        self.allow_ports.extend(ports);
+        self
+    }
+
+    /// Also trusts these certificate authorities (`--outbound-ca`).
+    #[must_use]
+    pub fn trusting(mut self, roots: Vec<rustls::pki_types::CertificateDer<'static>>) -> Self {
+        self.extra_roots.extend(roots);
+        self.tls = Arc::default();
+        self
+    }
+
+    /// The longest a call may run, the event's wall: `statement_timeout`
+    /// is this plus a second.
+    #[must_use]
+    pub fn with_max_call(mut self, wall: Duration) -> Self {
+        self.max_call = wall;
+        self
+    }
+
+    /// Holds at most `n` connections per binding, whatever a version asks.
+    #[must_use]
+    pub fn with_max_per_binding(mut self, n: u32) -> Self {
+        self.max_per_binding = n.max(1);
+        self
+    }
+
+    /// Resolves names with `resolver` instead of the system's (tests).
+    #[doc(hidden)]
+    #[must_use]
+    pub fn resolving_with(
+        mut self,
+        resolver: impl Fn(&str, u16) -> std::io::Result<Vec<SocketAddr>> + Send + Sync + 'static,
+    ) -> Self {
+        self.resolver = Some(Arc::new(resolver));
+        self
+    }
+
+    /// The ranges opened with `--allow-connection`.
+    pub fn allowed(&self) -> &[AllowConnection] {
+        &self.allow
+    }
+
+    /// Whether a connection to `addr` is allowed: inside an
+    /// `--allow-connection` range (with its port), or public on a port
+    /// that is not blocked. Plain TCP (`plain`) only inside a range.
+    pub(crate) fn permits(&self, addr: SocketAddr, plain: bool) -> bool {
+        // The blocked ports apply inside an opened range too.
+        if !self.permits_port(addr.port()) {
+            return false;
+        }
+        if self.allow.iter().any(|a| a.contains(addr)) {
+            return true;
+        }
+        !plain && is_public(addr.ip())
+    }
+
+    fn permits_port(&self, port: u16) -> bool {
+        !BAD_PORTS.contains(&port) || self.allow_ports.contains(&port)
+    }
+
+    /// The TLS client configuration: public roots plus `--outbound-ca`.
+    pub(crate) fn tls_config(&self) -> Result<Arc<rustls::ClientConfig>, String> {
+        self.tls
+            .get_or_init(|| {
+                let mut roots = rustls::RootCertStore {
+                    roots: webpki_roots::TLS_SERVER_ROOTS.into(),
+                };
+                for cert in &self.extra_roots {
+                    roots.add(cert.clone()).map_err(|e| e.to_string())?;
+                }
+                let config = rustls::ClientConfig::builder_with_provider(Arc::new(
+                    rustls::crypto::ring::default_provider(),
+                ))
+                .with_safe_default_protocol_versions()
+                .map_err(|e| e.to_string())?
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+                Ok(Arc::new(config))
+            })
+            .clone()
+    }
+
+    /// Resolves `host` (bounded by the node's lookup budget), keeps the
+    /// addresses this policy allows, and connects to the first that
+    /// answers before `deadline`. Returns the stream and the address it
+    /// was checked for, where the cancel request of the same connection
+    /// goes without a second lookup.
+    pub(crate) async fn connect(
+        &self,
+        host: &str,
+        port: u16,
+        plain: bool,
+        deadline: tokio::time::Instant,
+    ) -> Result<(TcpStream, SocketAddr), ConnectFailure> {
+        let addrs: Vec<SocketAddr> = if let Ok(ip) = host.parse::<IpAddr>() {
+            vec![SocketAddr::new(ip, port)]
+        } else {
+            let permit =
+                tokio::time::timeout_at(deadline, Arc::clone(&self.lookups).acquire_owned())
+                    .await
+                    .map_err(|_| ConnectFailure::Failed)?
+                    .map_err(|_| ConnectFailure::Failed)?;
+            let name = host.to_owned();
+            let resolver = self.resolver.clone();
+            let lookup = tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                match resolver {
+                    Some(r) => r(&name, port),
+                    None => std::net::ToSocketAddrs::to_socket_addrs(&(name.as_str(), port))
+                        .map(Iterator::collect),
+                }
+            });
+            tokio::time::timeout_at(deadline, lookup)
+                .await
+                .map_err(|_| ConnectFailure::Failed)?
+                .map_err(|_| ConnectFailure::Failed)?
+                .map_err(|_| ConnectFailure::Failed)?
+        };
+        let allowed: Vec<SocketAddr> = addrs
+            .iter()
+            .copied()
+            .filter(|a| self.permits(*a, plain))
+            .take(MAX_ADDRESSES)
+            .collect();
+        if allowed.is_empty() {
+            return Err(ConnectFailure::Refused);
+        }
+        let mut last = ConnectFailure::Failed;
+        for (i, &addr) in allowed.iter().enumerate() {
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                break;
+            }
+            // An equal share of the time left for each address, so one
+            // that never answers cannot spend the whole deadline.
+            let left = u32::try_from(allowed.len() - i).unwrap_or(u32::MAX);
+            let until = now + (deadline - now) / left;
+            // The check is on this address, and this address is what the
+            // socket connects to: nothing resolves the name again.
+            debug_assert!(self.permits(addr, plain));
+            match tokio::time::timeout_at(until, TcpStream::connect(addr)).await {
+                Ok(Ok(stream)) => {
+                    let _ = stream.set_nodelay(true);
+                    return Ok((stream, addr));
+                }
+                Ok(Err(_)) | Err(_) => last = ConnectFailure::Failed,
+            }
+        }
+        Err(last)
+    }
+}

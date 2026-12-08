@@ -114,6 +114,7 @@ impl ActorService {
         let factory_cluster = cluster.clone();
         // Its work is recorded under its app (ADR 0038, section 9).
         let app_labels = crate::metrics::app_labels(root.tenant(), root.app());
+        let connect_labels = Arc::clone(&app_labels);
         let factory_app_labels = Arc::clone(&app_labels);
         let app_name: Arc<str> = Arc::from(format!("{}/{}", root.tenant(), root.app()));
         let factory_app_name = Arc::clone(&app_name);
@@ -386,6 +387,16 @@ impl ActorService {
                 deploy_behind: std::sync::atomic::AtomicBool::new(false),
                 deployed_config: std::sync::RwLock::new(config.config.clone()),
                 secrets: std::sync::RwLock::new(Arc::new(config.secrets.clone())),
+                connectors: {
+                    let connectors = crate::connect::AppConnectors::new(
+                        Arc::clone(&connect_labels),
+                        config.connect.clone().with_max_call(config.wall_per_event),
+                        config.connection_urls.clone(),
+                    );
+                    connectors.set_sealed(config.secrets.connections());
+                    connectors.set_bindings(config.connections.clone());
+                    Arc::new(connectors)
+                },
                 secrets_blocked,
                 moves,
                 rebalance: Default::default(),

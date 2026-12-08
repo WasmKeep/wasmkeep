@@ -78,6 +78,15 @@ pub(crate) struct Class {
     pub(crate) spread: Option<bool>,
 }
 
+/// The files a project never publishes as assets, under any name: the
+/// `[dev] env` file of local values and the `[dev] connections` file of
+/// URLs, both of which hold secrets.
+pub(crate) fn never_published(project: &Project) -> Vec<&Path> {
+    std::iter::once(project.dev.env.as_path())
+        .chain(project.dev.connections.as_deref())
+        .collect()
+}
+
 /// `[dev]`: for `wasmkeep dev` only.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(crate) struct Dev {
@@ -315,6 +324,40 @@ fn not_local_values(project: &Project, what: &str, config: &Path) -> anyhow::Res
         project.path.display(),
         config.display(),
         project.dev.env.display()
+    );
+    if let Some(urls) = &project.dev.connections {
+        anyhow::ensure!(
+            !same_file(config, urls),
+            "{}: {what} config is {}, the [dev] connections file of URLs ({}): configuration \
+             is stored in the bucket in the clear; give it a file of its own",
+            project.path.display(),
+            config.display(),
+            urls.display()
+        );
+    }
+    Ok(())
+}
+
+/// Refuses a deploy whose `[dev] connections` file is inside the `[assets]`
+/// directory: assets are served to anyone, and the file holds passwords
+/// (ADR 0032, section 3). Judged on the real paths, links followed.
+fn connections_not_published(project: &Project) -> anyhow::Result<()> {
+    let (Some(urls), Some(assets)) = (&project.dev.connections, &project.assets) else {
+        return Ok(());
+    };
+    let real = |p: &Path| p.canonicalize().unwrap_or_else(|_| lexical(p));
+    let (urls_real, assets_real) = (real(urls), real(&assets.dir));
+    // A hard link to it elsewhere in the directory is caught by the asset
+    // scan itself, on each file it opens (`assets::scan_excluding`).
+    let inside =
+        urls_real.starts_with(&assets_real) || lexical(urls).starts_with(lexical(&assets.dir));
+    anyhow::ensure!(
+        !inside,
+        "{}: the [dev] connections file {} is inside the [assets] directory {}, whose files \
+         are served to anyone: move it out (it holds the connections' passwords)",
+        project.path.display(),
+        urls.display(),
+        assets.dir.display()
     );
     Ok(())
 }
@@ -1036,6 +1079,7 @@ pub(crate) fn placing(classes: &BTreeMap<String, Class>) -> wasmkeep_cluster::pl
 /// Reads every component and configuration file the project names.
 /// `warn` gets each configuration name that looks like a secret.
 pub(crate) fn read_parts(project: &Project, warn: &mut dyn FnMut(String)) -> anyhow::Result<Parts> {
+    connections_not_published(project)?;
     let read = |path: &Path, what: &str| {
         std::fs::read(path)
             .with_context(|| format!("reading {what}'s component {}", path.display()))
@@ -1928,5 +1972,30 @@ env = ".env.dev"
              config = \"urls\"\n[dev]\nconnections = \"urls\"\n",
         );
         assert!(e.contains("[dev] connections file"), "{e}");
+    }
+
+    /// The `[dev] connections` file is never published: not inside the
+    /// `[assets]` directory, and not a configuration file through a link.
+    #[cfg(unix)]
+    #[test]
+    fn the_dev_connections_file_is_never_deployed() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("web")).unwrap();
+        std::fs::write(root.join("web/db.urls"), "main=postgres://u:p@h/d\n").unwrap();
+        std::fs::write(root.join("o.wasm"), b"\0asm").unwrap();
+        let text = "[app]\ntenant = \"acme\"\nname = \"shop\"\n[classes.orders]\ncomponent = \"o.wasm\"\n\
+                    [assets]\ndir = \"web\"\n[dev]\nconnections = \"web/db.urls\"\n";
+        let p = parse(text, &root.join("wasmkeep.toml")).unwrap();
+        let e = read_parts(&p, &mut |_| {}).err().unwrap().to_string();
+        assert!(e.contains("inside the [assets] directory"), "{e}");
+        // A configuration file that is the connections file through a link.
+        std::fs::write(root.join("urls"), "main=postgres://u:p@h/d\n").unwrap();
+        std::os::unix::fs::symlink(root.join("urls"), root.join("orders.env")).unwrap();
+        let text = "[app]\ntenant = \"acme\"\nname = \"shop\"\n[classes.orders]\ncomponent = \"o.wasm\"\n\
+                    config = \"orders.env\"\n[dev]\nconnections = \"urls\"\n";
+        let p = parse(text, &root.join("wasmkeep.toml")).unwrap();
+        let e = read_parts(&p, &mut |_| {}).err().unwrap().to_string();
+        assert!(e.contains("[dev] connections file of URLs"), "{e}");
     }
 }

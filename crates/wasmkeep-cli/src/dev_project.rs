@@ -115,6 +115,100 @@ fn requires(project: &Project) -> BTreeMap<String, std::collections::BTreeSet<St
         .collect()
 }
 
+/// WebSockets `wasmkeep dev` asks for, as a node's default.
+const DEV_SOCKETS: usize = 50_000;
+
+/// What `wasmkeep dev` serves, from the open-files `limit` (if known) and
+/// the instance pool: the connectors' sockets first, then the rest sized as
+/// a node sizes it ([`wasmkeep_server::fds::budget`]).
+#[derive(Debug, PartialEq, Eq)]
+struct DevBudget {
+    connector_sockets: u64,
+    public_connections: usize,
+    resident_actors: usize,
+    front_requests: usize,
+    socket_sessions: usize,
+}
+
+fn dev_budget(limit: Option<u64>, pool: usize) -> DevBudget {
+    let front = wasmkeep_server::fds::default_front_requests(pool).max(1);
+    let requested = wasmkeep_server::fds::Budget {
+        public_connections: wasmkeep_server::ServeLimits::default().max_connections,
+        cluster_connections: 0,
+        resident_actors: wasmkeep_server::fds::resident_limit(pool, front),
+        socket_sessions: DEV_SOCKETS,
+    };
+    let Some(limit) = limit else {
+        return DevBudget {
+            connector_sockets: wasmkeep_server::fds::CONNECTOR_SOCKETS_PER_APP,
+            public_connections: requested.public_connections,
+            resident_actors: requested.resident_actors,
+            front_requests: front,
+            socket_sessions: requested.socket_sessions,
+        };
+    };
+    let (connector_sockets, rest) = wasmkeep_server::fds::connector_reserve(limit, 1);
+    let effective = wasmkeep_server::fds::budget(rest, requested);
+    DevBudget {
+        connector_sockets,
+        public_connections: effective.public_connections.max(1),
+        resident_actors: effective.resident_actors.max(1),
+        // A front request holds a client connection: no more than those.
+        front_requests: front.min(effective.public_connections).max(1),
+        socket_sessions: effective.socket_sessions,
+    }
+}
+
+/// Files `wasmkeep dev` never serves as assets: the `[dev] env` and
+/// `[dev] connections` files.
+fn dev_never(project: &Project) -> Vec<&std::path::Path> {
+    project::never_published(project)
+}
+
+/// What the dev listener admits: the budget's public connections, not the
+/// node default.
+fn dev_serve_limits(sized: &DevBudget) -> wasmkeep_server::ServeLimits {
+    wasmkeep_server::ServeLimits {
+        max_connections: sized.public_connections,
+        ..wasmkeep_server::ServeLimits::default()
+    }
+}
+
+/// Scans the assets `local` serves, the `never` files protected first.
+/// `local` keeps every file it has seen at those paths (each held open)
+/// and refuses it on each read, so an asset replaced by a link to one
+/// between scans is not served either. A file replaced at one of those
+/// paths during the scan is protected too, and the scan runs again.
+fn dev_scan(
+    local: &wasmkeep_server::assets::Local,
+    rules: &wasmkeep_server::assets::Index,
+    never: &[&std::path::Path],
+) -> anyhow::Result<crate::assets::Scan> {
+    let protect = || -> anyhow::Result<usize> {
+        for path in never {
+            local.protect(path).with_context(|| {
+                format!(
+                    "{}: cannot read it to keep it out of the assets",
+                    path.display()
+                )
+            })?;
+        }
+        Ok(local.protected().len())
+    };
+    for _ in 0..3 {
+        let before = protect()?;
+        let scan = crate::assets::scan_dev_at_excluding(
+            &local.directory()?,
+            rules.clone(),
+            &local.protected(),
+        )?;
+        if protect()? == before {
+            return Ok(scan);
+        }
+    }
+    anyhow::bail!("a [dev] env or connections file kept changing during the asset scan")
+}
+
 pub(crate) fn run(mut project: Project, options: Options) -> anyhow::Result<()> {
     // Connections (ADR 0032): the URLs file read and checked, then refused
     // by a build without the connector, naming the release that carries it.
@@ -154,6 +248,21 @@ pub(crate) fn run(mut project: Project, options: Options) -> anyhow::Result<()> 
     config.tenant = project.tenant.clone();
     config.app = project.name.clone();
     config.egress = options.egress.clone();
+    // Connections (ADR 0032): `wasmkeep dev` reaches a database on this
+    // machine over plain TCP (loopback is opened), and public ones over
+    // verified TLS; any other private address is refused, as on a node
+    // without `--allow-connection`.
+    // Its connector sockets come off the open-files limit first, and what
+    // is left sizes what it serves, as on a node.
+    let pool = usize::try_from(runtime.max_instances()).unwrap_or(usize::MAX);
+    let sized = dev_budget(wasmkeep_server::fds::raise_open_files_limit(1 << 20), pool);
+    config.connect =
+        wasmkeep_server::connect::ConnectPolicy::allowing(crate::serve::dev_connection_ranges())
+            .with_sockets(sized.connector_sockets);
+    config.mailbox.max_resident = config.mailbox.max_resident.min(sized.resident_actors);
+    config.socket_budget = wasmkeep_server::SocketBudget::new(DEV_SOCKETS, sized.socket_sessions);
+    config.connection_urls = urls;
+    config.connections = project.connections.clone();
     config.guest_log = options.guest_log.clone();
     let mut env = wasmkeep_server::ActorEnv::default();
     for name in project.classes.keys() {
@@ -173,15 +282,14 @@ pub(crate) fn run(mut project: Project, options: Options) -> anyhow::Result<()> 
         .as_ref()
         .map(|assets| {
             let local = wasmkeep_server::assets::Local::new(&assets.dir, assets.rules.clone())?;
-            let scan = crate::assets::scan_dev_at(&local.directory()?, assets.rules.clone())?;
+            let scan = dev_scan(&local, &assets.rules, &dev_never(&project))?;
             scan.print();
             local.replace(scan.bundle.index);
             Ok::<_, anyhow::Error>(local)
         })
         .transpose()?;
     let local_assets = config.local_assets.clone();
-    let pool = usize::try_from(runtime.max_instances()).unwrap_or(usize::MAX);
-    let front_requests = wasmkeep_server::fds::default_front_requests(pool).max(1);
+    let front_requests = sized.front_requests;
     config.max_front_requests = Some(front_requests);
     let service = ActorService::new(runtime, config, loaded.classes)?;
     let front = HttpComponent::deployed(&service)
@@ -233,7 +341,7 @@ pub(crate) fn run(mut project: Project, options: Options) -> anyhow::Result<()> 
                 crate::stop_signal().await;
                 tracing::info!("shutting down");
             },
-            wasmkeep_server::ServeLimits::default(),
+            dev_serve_limits(&sized),
         )
         .await;
         watcher.abort();
@@ -385,7 +493,7 @@ async fn watch(
             if now != assets_seen {
                 assets_seen = now;
                 match tokio::task::block_in_place(|| {
-                    crate::assets::scan_dev_at(&local.directory()?, assets.rules.clone())
+                    dev_scan(local, &assets.rules, &dev_never(&project))
                 }) {
                     Ok(scan) => {
                         scan.print();
@@ -441,8 +549,82 @@ async fn watch(
 
 #[cfg(test)]
 mod tests {
+
+    /// `wasmkeep dev` takes its connector sockets off the limit first, and
+    /// sizes residents, front requests and WebSockets from what is left.
+    #[test]
+    fn dev_sizes_what_it_serves_from_what_the_connectors_leave() {
+        let roomy = dev_budget(Some(1 << 20), 64);
+        assert_eq!(
+            roomy.connector_sockets,
+            wasmkeep_server::fds::CONNECTOR_SOCKETS_PER_APP
+        );
+        let tight = dev_budget(Some(2048), 64);
+        let (reserved, rest) = wasmkeep_server::fds::connector_reserve(2048, 1);
+        assert_eq!(tight.connector_sockets, reserved);
+        let node = wasmkeep_server::fds::budget(
+            rest,
+            wasmkeep_server::fds::Budget {
+                public_connections: wasmkeep_server::ServeLimits::default().max_connections,
+                cluster_connections: 0,
+                resident_actors: wasmkeep_server::fds::resident_limit(64, 7),
+                socket_sessions: DEV_SOCKETS,
+            },
+        );
+        assert_eq!(tight.socket_sessions, node.socket_sessions);
+        assert_eq!(tight.resident_actors, node.resident_actors.max(1));
+        // The limits handed to the listener admit what the budget leaves,
+        // not the node default, and everything together fits the limit,
+        // the reserve included.
+        let limits = dev_serve_limits(&tight);
+        assert!(limits.max_connections < wasmkeep_server::ServeLimits::default().max_connections);
+        assert_eq!(limits.max_connections, tight.public_connections);
+        assert_eq!(
+            dev_serve_limits(&roomy).max_connections,
+            wasmkeep_server::ServeLimits::default().max_connections
+        );
+        let used = tight.connector_sockets
+            + wasmkeep_server::fds::RESERVED
+            + limits.max_connections as u64
+            + tight.resident_actors as u64 * wasmkeep_server::fds::PER_ACTOR
+            + tight.socket_sessions as u64 * 2;
+        assert!(used <= 2048, "{used}");
+        assert!(tight.socket_sessions < DEV_SOCKETS);
+    }
     use super::*;
     use std::time::SystemTime;
+
+    /// Each scan protects the file now at the `[dev] connections` path and
+    /// keeps the ones seen before: a link to a replaced URL file is still
+    /// left out, and still refused on read.
+    #[cfg(unix)]
+    #[test]
+    fn dev_keeps_every_url_file_it_has_seen_out_of_the_assets() {
+        let root = tempfile::tempdir().unwrap();
+        let urls = root.path().join("db.urls");
+        std::fs::write(&urls, "main=postgres://u:old@h/d\n").unwrap();
+        let web = root.path().join("web");
+        std::fs::create_dir_all(&web).unwrap();
+        std::fs::write(web.join("index.html"), "hi").unwrap();
+        let rules = wasmkeep_server::assets::Index::default();
+        let local = wasmkeep_server::assets::Local::new(&web, rules.clone()).unwrap();
+        let never = [urls.as_path()];
+        dev_scan(&local, &rules, &never).unwrap();
+        assert_eq!(local.protected().len(), 1);
+        // The old file kept under another name, then the URL file replaced.
+        std::fs::hard_link(&urls, web.join("old.txt")).unwrap();
+        std::fs::write(root.path().join("new.urls"), "main=postgres://u:new@h/d\n").unwrap();
+        std::fs::rename(root.path().join("new.urls"), &urls).unwrap();
+        std::fs::hard_link(&urls, web.join("new.txt")).unwrap();
+        let scan = dev_scan(&local, &rules, &never).unwrap();
+        assert_eq!(local.protected().len(), 2);
+        let files = &scan.bundle.index.files;
+        assert!(files.contains_key("index.html"));
+        assert!(!files.contains_key("old.txt") && !files.contains_key("new.txt"));
+        // A path that cannot be read (not a missing file) refuses the scan.
+        let bad = root.path().join("db.urls/x");
+        assert!(dev_scan(&local, &rules, &[bad.as_path()]).is_err());
+    }
 
     /// Two items watching `a/` and `b/`, each with a build.
     fn two_items(dir: &Path) -> Project {

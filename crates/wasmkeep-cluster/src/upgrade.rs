@@ -801,8 +801,9 @@ pub const CONNECT_SINCE: Minor = m(0, 13);
 /// manifest 10 and the `_connection` scope without them never announces
 /// `connect`, and refuses to write either, naming [`CONNECTIONS_RELEASE`].
 /// Set by the change that adds the host functions, and by nothing else:
-/// there is no flag or setting that turns it on.
-pub const CONNECTIONS_BUILT: bool = false;
+/// there is no flag or setting that turns it on. This build carries them
+/// (`wasmkeep-server`'s `connect` module).
+pub const CONNECTIONS_BUILT: bool = true;
 
 /// The release that carries connections, as a build without them names it
 /// ([`ConnectionsBlocked::NotBuilt`]). Always above this build's version
@@ -2255,6 +2256,16 @@ pub enum RestoreFloor {
     CreateIfNew(Minor),
 }
 
+/// What a gated manifest format carries, for a refusal that names it.
+fn manifest_content(name: &str) -> &'static str {
+    match name {
+        "wasmkeep-manifest 8" => "a per-class placement key, apart-from or spread",
+        "wasmkeep-manifest 9" => "a `peer-held` class",
+        "wasmkeep-manifest 10" => "a connection",
+        _ => "a line older nodes cannot read",
+    }
+}
+
 /// The floor a whole-app restore leaves in its target (ADR 0043, section
 /// 3, "A restore"). An app's floor is only ever raised, across a restore
 /// too: the target ends on the higher of the floor it has (`existing`)
@@ -2305,10 +2316,10 @@ pub fn restore_floor<'a>(
     };
     let needs = format.since;
     let what = format!(
-        "the backup holds a version in {} (a per-class placement key, apart-from or \
-         spread), which needs the app's upgrade floor at {needs}, and the restored app's \
-         would be {floor}",
-        format.name
+        "the backup holds a version in {} ({}), which needs the app's upgrade floor at \
+         {needs}, and the restored app's would be {floor}",
+        format.name,
+        manifest_content(format.name)
     );
     if existing.is_some() || archived.is_some() {
         return Err(format!(

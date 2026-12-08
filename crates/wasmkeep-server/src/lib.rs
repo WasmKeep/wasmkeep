@@ -17,6 +17,7 @@ pub mod blobs;
 mod channels;
 mod cluster;
 mod cluster_tls;
+pub mod connect;
 mod counted_store;
 pub mod egress;
 pub mod env;

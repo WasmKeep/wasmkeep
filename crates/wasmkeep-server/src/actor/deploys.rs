@@ -19,6 +19,21 @@ impl ActorService {
         Ok(())
     }
 
+    /// The deployed version's connections (ADR 0032, section 3), swapped
+    /// in with it: a call checks the binding, its classes and its caps as
+    /// they are when it starts.
+    pub fn apply_connections(
+        &self,
+        connections: std::collections::BTreeMap<String, crate::apps::Connection>,
+    ) {
+        self.inner.connectors.set_bindings(connections);
+    }
+
+    /// The app's connectors, for its front.
+    pub(crate) fn connectors(&self) -> Arc<crate::connect::AppConnectors> {
+        Arc::clone(&self.inner.connectors)
+    }
+
     /// The deploy sequence this node runs (0 if its classes were not
     /// deployed with `wasmkeep deploy`).
     pub fn deploy_seq(&self) -> u64 {
@@ -297,6 +312,9 @@ impl ActorService {
     /// instances at their next event (the database is kept, `on-init` does
     /// not rerun); an event under way keeps the values it started with.
     pub fn apply_secrets(&self, secrets: crate::secrets::SecretSet) {
+        // A connection whose URL changed gets a new pool (ADR 0032,
+        // section 7).
+        self.inner.connectors.set_sealed(secrets.connections());
         let secrets = Arc::new(secrets);
         // Under the class lock, as `apply_version` does (see there).
         let mut map = self
