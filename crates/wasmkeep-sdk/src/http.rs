@@ -102,17 +102,63 @@ pub fn request_headers(request: &IncomingRequest) -> crate::headers::Headers {
 }
 
 /// Reads the whole request body, up to `limit` bytes. `None` if the body
-/// was already consumed, could not be read, or is longer than `limit`.
+/// was already consumed, could not be read, is longer than `limit`, or
+/// broke off: a stream that ends is a complete body only if its trailers
+/// (`incoming-body.finish`) report no error.
 pub fn read_body(request: &IncomingRequest, limit: usize) -> Option<Vec<u8>> {
+    use wasip2::http::types::IncomingBody;
     let body = request.consume().ok()?;
-    let mut stream = body.stream().ok()?;
+    let Ok(stream) = body.stream() else {
+        drop(body);
+        return None;
+    };
+    let mut body = Some(body);
+    let read = read_checked(stream, limit, |stream| {
+        drop(stream);
+        let Some(body) = body.take() else {
+            return false;
+        };
+        let trailers = IncomingBody::finish(body);
+        let got = match trailers.get() {
+            Some(got) => Some(got),
+            None => {
+                trailers.subscribe().block();
+                trailers.get()
+            }
+        };
+        // Trailers received are the future's child: dropped first.
+        let complete = body_completed(got);
+        drop(trailers);
+        complete
+    });
+    // Not finished (over the limit or broken): the stream is gone already,
+    // so the body can go.
+    drop(body);
+    read
+}
+
+/// Reads `stream` to its end, up to `limit` bytes, then asks `completed`
+/// (handed the stream, to drop it first) whether the body ended well.
+/// `None` on a read error, past `limit`, or if it did not.
+fn read_checked<R: std::io::Read>(
+    mut stream: R,
+    limit: usize,
+    completed: impl FnOnce(R) -> bool,
+) -> Option<Vec<u8>> {
     let mut buf = Vec::new();
-    let read = (&mut stream)
-        .take(limit as u64 + 1)
-        .read_to_end(&mut buf)
-        .ok()?;
-    drop(stream);
-    (read <= limit).then_some(buf)
+    let read = (&mut stream).take(limit as u64 + 1).read_to_end(&mut buf);
+    match read {
+        Ok(read) if read <= limit => completed(stream).then_some(buf),
+        _ => None,
+    }
+}
+
+/// Whether a request body's `future-trailers` result says it ended well:
+/// not when it never came, was already taken, or carries an error.
+fn body_completed<T>(
+    got: Option<Result<Result<Option<T>, wasip2::http::types::ErrorCode>, ()>>,
+) -> bool {
+    matches!(got, Some(Ok(Ok(_))))
 }
 
 /// The request method as an uppercase string.
@@ -687,5 +733,40 @@ fn advance(state: &mut State, url: &str, limit: usize) {
             }
             State::Queued(_) | State::Refused(_) | State::Done(_) => return,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{body_completed, read_checked};
+    use wasip2::http::types::ErrorCode;
+
+    #[test]
+    fn a_body_is_complete_only_if_its_trailers_report_no_error() {
+        assert!(body_completed::<()>(Some(Ok(Ok(None)))));
+        assert!(body_completed(Some(Ok(Ok(Some(()))))));
+        assert!(!body_completed::<()>(Some(Ok(Err(
+            ErrorCode::HttpProtocolError
+        )))));
+        assert!(!body_completed::<()>(Some(Err(()))));
+        assert!(!body_completed::<()>(None));
+    }
+
+    #[test]
+    fn a_body_whose_completion_failed_is_not_returned() {
+        let read = |completed: bool| read_checked(&b"partial"[..], 64, |_| completed);
+        assert_eq!(read(true).as_deref(), Some(&b"partial"[..]));
+        assert_eq!(read(false), None);
+    }
+
+    #[test]
+    fn a_body_over_the_limit_is_not_finished() {
+        let mut asked = false;
+        let read = read_checked(&b"too long"[..], 4, |_| {
+            asked = true;
+            true
+        });
+        assert_eq!(read, None);
+        assert!(!asked);
     }
 }

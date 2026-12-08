@@ -87,7 +87,10 @@ func message(_ uint64, data []byte, binary bool) {
 func fetch(req *wasmkeep.Request) wasmkeep.Response {
 	switch req.Method {
 	case "POST":
-		body := req.Body()
+		body, err := req.ReadBody()
+		if err != nil {
+			return wasmkeep.Text(400, "could not read the request\n")
+		}
 		text := ""
 		if len(body) <= 4096 && utf8.Valid(body) {
 			text = strings.Trim(string(body), " \t\n\v\f\r")

@@ -98,7 +98,8 @@ app memory with the same lifetime. `replyText` does not copy its text: pass
 a literal or arena memory.
 
 Body reads cache either the complete body or a failure; they never return
-a failed stream's partial bytes. `body()` and `text()` trap on failure;
+a failed stream's partial bytes, nor a body whose completion the host
+reported as failed. `body()` and `text()` trap on failure;
 use `readBody(out bytes)` to handle it explicitly.
 
 Not in the D SDK yet: outbound HTTP, one request or
@@ -112,8 +113,11 @@ directly), and the key-value, queue and workflow clients.
 - [`examples/d-chat-room`](https://github.com/WasmKeep/wasmkeep/tree/main/examples/d-chat-room): the chat room.
 
 They pass the same black-box tests as the Rust examples
-(`crates/wasmkeep-server/tests/languages.rs` and `chat.rs`). The SDK has no
-unit tests of its own.
+(`crates/wasmkeep-server/tests/languages.rs` and `chat.rs`). `test/run.sh`
+builds a test actor and runs its request handler under Node against fake
+WASI HTTP imports (`sdks/test/fake-http.mjs`): body reads that end in
+failed trailers, broken streams and complete bodies. It needs what the
+examples need, and Node.
 
 ## License
 

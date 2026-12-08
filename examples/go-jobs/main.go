@@ -117,7 +117,7 @@ func failure(err error) response {
 	return text(502, err.Error()+"\n")
 }
 
-func kvRoute(req *wasmkeep.Request, key string) response {
+func kvRoute(req *wasmkeep.Request, body []byte, key string) response {
 	match, hasMatch := req.LookupHeader("if-match")
 	version, hasVersion := number(strings.ReplaceAll(match, `"`, ""), hasMatch)
 	if hasMatch && !hasVersion {
@@ -153,13 +153,13 @@ func kvRoute(req *wasmkeep.Request, key string) response {
 			} else if absent {
 				expect = kv.Absent()
 			}
-			v, err = store.PutWith(key, req.Body(), kv.PutOptions{Expect: expect, TTLMs: ttl})
+			v, err = store.PutWith(key, body, kv.PutOptions{Expect: expect, TTLMs: ttl})
 		case hasVersion:
-			v, err = store.CompareAndSet(key, kv.Version(version), req.Body())
+			v, err = store.CompareAndSet(key, kv.Version(version), body)
 		case absent:
-			v, err = store.CompareAndSet(key, kv.Absent(), req.Body())
+			v, err = store.CompareAndSet(key, kv.Absent(), body)
 		default:
-			v, err = store.Put(key, req.Body())
+			v, err = store.Put(key, body)
 		}
 		if err != nil {
 			return failure(err)
@@ -328,14 +328,14 @@ func orderReply(s *workflow.Status, err error) response {
 
 // orderRoute is `/orders/<id>[/approve|/cancel]`; rest is what follows
 // `/orders/`.
-func orderRoute(req *wasmkeep.Request, rest string) response {
+func orderRoute(req *wasmkeep.Request, body []byte, rest string) response {
 	id, action, _ := strings.Cut(rest, "/")
 	if id == "" {
 		return text(404, "not found\n")
 	}
 	switch {
 	case action == "" && req.Method == "POST":
-		return orderReply(orders.Start(id, req.Body()))
+		return orderReply(orders.Start(id, body))
 	case action == "" && req.Method == "GET":
 		return orderReply(orders.Status(id))
 	case action == "approve" && req.Method == "POST":
@@ -366,7 +366,7 @@ func route(req *wasmkeep.Request) response {
 	case path == "/kv" && get:
 		return list(req.Path)
 	case strings.HasPrefix(path, "/kv/") && len(path) > 4:
-		return kvRoute(req, path[4:])
+		return kvRoute(req, body, path[4:])
 	case path == "/jobs" && post:
 		return send(jobs, body)
 	case path == "/jobs/stats" && get:
@@ -384,7 +384,7 @@ func route(req *wasmkeep.Request) response {
 	case path == "/inbox/ack" && post:
 		return ack(req.Path)
 	case strings.HasPrefix(path, "/orders/"):
-		return orderRoute(req, strings.Trim(path[len("/orders/"):], "/"))
+		return orderRoute(req, body, strings.Trim(path[len("/orders/"):], "/"))
 	}
 	return text(404, "see the README for routes\n")
 }

@@ -10,6 +10,9 @@ import (
 	"errors"
 	"testing"
 
+	"go.bytecodealliance.org/cm"
+
+	httptypes "github.com/wasmkeep/wasmkeep/sdks/go/internal/gen/wasi/http/types"
 	"github.com/wasmkeep/wasmkeep/sdks/go/internal/gen/wasmkeep/actor/types"
 )
 
@@ -111,6 +114,49 @@ func TestRequest(t *testing.T) {
 	}
 	if b, err := r.ReadBody(); err != nil || string(b) != "body" {
 		t.Error("ReadBody")
+	}
+}
+
+func TestBrokenBodyIsNeverPartial(t *testing.T) {
+	saved := readIncoming
+	defer func() { readIncoming = saved }()
+	readIncoming = func(httptypes.IncomingRequest) ([]byte, error) {
+		return []byte("partial"), errIncomplete
+	}
+	r := &Request{Method: "POST", Path: "/", live: true}
+	if b, err := r.ReadBody(); b != nil || !errors.Is(err, errIncomplete) {
+		t.Fatalf("ReadBody = %q, %v; want nil and the error", b, err)
+	}
+	for name, read := range map[string]func(){"Body": func() { r.Body() }, "Text": func() { _ = r.Text() }} {
+		func() {
+			defer func() {
+				if recover() == nil {
+					t.Errorf("%s returned on a broken body; want a panic", name)
+				}
+			}()
+			read()
+		}()
+	}
+}
+
+func TestBodyCompletion(t *testing.T) {
+	type inner = cm.Result[httptypes.ErrorCodeShape, cm.Option[httptypes.Trailers], httptypes.ErrorCode]
+	type outer = cm.Result[inner, inner, struct{}]
+	if _, err := bodyCompletion(cm.Some(cm.OK[outer](cm.OK[inner](cm.None[httptypes.Trailers]())))); err != nil {
+		t.Errorf("no trailers, no error: %v", err)
+	}
+	got, err := bodyCompletion(cm.Some(cm.OK[outer](cm.OK[inner](cm.Some(httptypes.Trailers(7))))))
+	if err != nil || got == nil || *got != 7 {
+		t.Errorf("trailers received: %v, %v", got, err)
+	}
+	for name, c := range map[string]bodyTrailers{
+		"failed":        cm.Some(cm.OK[outer](cm.Err[inner](httptypes.ErrorCodeHTTPProtocolError()))),
+		"already taken": cm.Some(cm.Err[outer](struct{}{})),
+		"never came":    cm.None[outer](),
+	} {
+		if got, err := bodyCompletion(c); got != nil || !errors.Is(err, errIncomplete) {
+			t.Errorf("%s: %v, %v; want the incomplete-body error", name, got, err)
+		}
 	}
 }
 

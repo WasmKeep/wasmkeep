@@ -651,6 +651,14 @@ jobs:
           for ex in examples/d-*/; do "$ex/build.sh"; done
           for ex in examples/moonbit-*/; do "$ex/build.sh"; done
           for ex in examples/csharp-*/; do "$ex/build.sh"; done
+      # The C, D and MoonBit request-body readers over fake WASI imports:
+      # a body whose trailers report an error is not a complete one.
+      - name: C, D and MoonBit SDKs (body reader tests)
+        run: |
+          sdks/c/test/run.sh
+          sdks/c/test/run-http.sh
+          sdks/d/test/run.sh
+          sdks/moonbit/test/run.sh
       # The Python SDK as a package: its unit tests, its WIT copy against the
       # host's, then the wheel built, checked and installed alone in a fresh
       # environment. The counter built from that installed wheel replaces the

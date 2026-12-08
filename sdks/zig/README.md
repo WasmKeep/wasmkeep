@@ -68,7 +68,8 @@ of 0.57 MB, measured with huge pages on).
 | `wk.deleteSelf()`, `wk.nowMs()` | |
 
 Body reads cache either the complete body or a failure; they never return
-a failed stream's partial bytes. The compatibility helper `req.body()`
+a failed stream's partial bytes, nor a body whose completion the host
+reported as failed. The compatibility helper `req.body()`
 panics on failure; use `try req.readBody()` to propagate it or `catch` to
 handle it explicitly.
 

@@ -9,7 +9,7 @@
 # S3 suites and the languages included (--test-threads N), for a loaded or small machine; unset, nextest picks.
 # Whatever a run does not cover is listed at the end under "not run", so a
 # green run says what it skipped.
-# The guest SDKs' own unit tests (TypeScript, Python, Go, C) run when their files change (or with --full),
+# The guest SDKs' own unit tests (TypeScript, Python, Go, C, D, MoonBit) run when their files change (or with --full),
 # each skipped with a note when its toolchain is missing.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -136,7 +136,7 @@ PYTHON
 rust=false; everything=false; simulation=false; scripts=false; preflight=false
 workflows=false; room_harness=false; ledger_check=false; channels_check=false
 channels_room=false; shard_check=false
-packages=(); sdk_ts=false; sdk_py=false; sdk_go=false; sdk_c=false; sdk_zig=false
+packages=(); sdk_ts=false; sdk_py=false; sdk_go=false; sdk_c=false; sdk_zig=false; sdk_d=false; sdk_moonbit=false
 for path in "${changed[@]}"; do
   case "$path" in
     Cargo.toml|Cargo.lock|rust-toolchain.toml|.cargo/*|examples/*|sdks/*|wit/*|crates/wasmkeep-wit/*)
@@ -161,6 +161,10 @@ for path in "${changed[@]}"; do
     sdks/go/*) sdk_go=true ;;
     sdks/c/*) sdk_c=true ;;
     sdks/zig/*) sdk_zig=true ;;
+    sdks/d/*) sdk_d=true ;;
+    sdks/moonbit/*) sdk_moonbit=true ;;
+    # The fake host the D and MoonBit body tests run under.
+    sdks/test/*) sdk_d=true; sdk_moonbit=true ;;
   esac
   case "$path" in bench/*.sh) preflight=true ;; esac
   case "$path" in bench/ledger_check.py|bench/test_ledger_check.py) ledger_check=true ;; esac
@@ -217,7 +221,7 @@ if $full || $room_harness; then
   if [ -d sdks/typescript/node_modules ]; then step 'room harness tests'; node --test bench/test/*.test.mjs
   else skip 'the room harness tests (run npm ci in sdks/typescript)'; fi
 fi
-if $full || $sdk_ts || $sdk_py || $sdk_go || $sdk_c || $sdk_zig; then
+if $full || $sdk_ts || $sdk_py || $sdk_go || $sdk_c || $sdk_zig || $sdk_d || $sdk_moonbit; then
   step 'SDK unit tests'
   if $full || $sdk_ts; then
     if [ -d sdks/typescript/node_modules ]; then (cd sdks/typescript && npm test --silent)
@@ -225,11 +229,29 @@ if $full || $sdk_ts || $sdk_py || $sdk_go || $sdk_c || $sdk_zig; then
   fi
   if $full || $sdk_py; then sdks/python/test/run.sh; fi
   # The C SDK's pure parts and clients, natively (the Zig SDK wraps them).
-  if $full || $sdk_c; then sdks/c/test/run.sh; fi
+  if $full || $sdk_c; then
+    sdks/c/test/run.sh
+    # The request-body reader over fake WASI imports, with generated declarations.
+    if command -v wit-bindgen >/dev/null 2>&1; then sdks/c/test/run-http.sh
+    else skip 'the C SDK body tests (wit-bindgen not installed)'; fi
+  fi
   # The Zig SDK's clients over the C SDK, natively.
   if [ -f sdks/zig/test/run.sh ] && { $full || $sdk_c || $sdk_zig; }; then
     if command -v zig >/dev/null 2>&1; then sdks/zig/test/run.sh
     else skip 'Zig (zig not installed)'; fi
+  fi
+  # The D and MoonBit request-body readers, built as core modules and run
+  # under Node against a fake host (sdks/test/fake-http.mjs).
+  if $full || $sdk_d; then
+    if command -v ldc2 >/dev/null 2>&1 && command -v clang >/dev/null 2>&1 \
+      && command -v wit-bindgen >/dev/null 2>&1 && command -v node >/dev/null 2>&1; then sdks/d/test/run.sh
+    else skip 'the D SDK body tests (ldc2, clang, wit-bindgen and node)'; fi
+  fi
+  if $full || $sdk_moonbit; then
+    if command -v moon >/dev/null 2>&1 && [ -d "${MOON_HOME:-$HOME/.moon}/lib/core/_build/wasm/release/bundle" ] \
+      && command -v wit-bindgen >/dev/null 2>&1 && command -v wasm-tools >/dev/null 2>&1 \
+      && command -v node >/dev/null 2>&1; then sdks/moonbit/test/run.sh
+    else skip 'the MoonBit SDK body tests (moon with its core bundled for wasm, wit-bindgen, wasm-tools and node)'; fi
   fi
   if $full || $sdk_go; then
     if command -v go >/dev/null 2>&1; then (cd sdks/go && go vet ./... && go test ./...)

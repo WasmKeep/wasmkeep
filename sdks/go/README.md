@@ -108,6 +108,12 @@ line at the release's version; it fails while the line still names
 | `Self()` | This actor's `Address` (`Tenant`, `Class`, `Name`) |
 | `DeleteSelf()`, `NowMs()` | |
 
+Body reads cache either the complete body or a failure; they never return
+part of a body, whether its stream broke off or the host reported its
+completion as failed. `ReadBody()` returns `nil` and the error; `Body()`
+and `Text()` panic on failure, so use `ReadBody()` to answer it yourself
+(a 400, say).
+
 A panic in a hook traps the instance: the event fails, as an error does.
 The full documentation is in the package comments (`go doc ./wasmkeep`).
 

@@ -15,7 +15,12 @@ static void *body_realloc(void *ptr, size_t n) {
 #undef realloc
 
 static unsigned reads, consumes, stream_drops, body_drops, error_drops, chunk_frees;
+static unsigned finishes, gets, blocks, pollable_drops, trailers_drops, fields_drops, code_frees;
 static bool fail_consume, fail_open, fail_read, empty_body;
+/* What the body's future-trailers gets: ready at once or after a block,
+ * with trailers, failed, already taken, or never ready. */
+enum completion { DONE, DONE_WITH_TRAILERS, DONE_AFTER_BLOCK, FAILED, TAKEN, NEVER };
+static enum completion completion;
 
 bool wasi_http_types_method_incoming_request_consume(
     wasi_http_types_borrow_incoming_request_t self, wasi_http_types_own_incoming_body_t *out) {
@@ -73,10 +78,52 @@ void wasi_io_error_error_drop_own(wasi_io_error_own_error_t h) { (void)h; error_
 void wasi_io_streams_stream_error_free(wasi_io_streams_stream_error_t *err) { (void)err; }
 void actor_list_u8_free(actor_list_u8_t *chunk) { free(chunk->ptr); chunk_frees++; }
 
+wasi_http_types_own_future_trailers_t wasi_http_types_static_incoming_body_finish(wasi_http_types_own_incoming_body_t h) {
+  (void)h;
+  assert(stream_drops == 1 && body_drops == 0);
+  finishes++;
+  body_drops++; /* the body is taken */
+  return (wasi_http_types_own_future_trailers_t){3};
+}
+wasi_http_types_borrow_future_trailers_t wasi_http_types_borrow_future_trailers(wasi_http_types_own_future_trailers_t h) {
+  return (wasi_http_types_borrow_future_trailers_t){h.__handle};
+}
+bool wasi_http_types_method_future_trailers_get(
+    wasi_http_types_borrow_future_trailers_t self, wasi_http_types_result_result_option_own_trailers_error_code_void_t *ret) {
+  (void)self;
+  assert(trailers_drops == 0);
+  gets++;
+  if (completion == NEVER || (completion == DONE_AFTER_BLOCK && blocks == 0)) return false;
+  memset(ret, 0, sizeof *ret);
+  ret->is_err = completion == TAKEN;
+  ret->val.ok.is_err = completion == FAILED;
+  if (completion == FAILED) ret->val.ok.val.err.tag = WASI_HTTP_TYPES_ERROR_CODE_CONNECTION_TERMINATED;
+  if (completion == DONE_WITH_TRAILERS) ret->val.ok.val.ok = (wasi_http_types_option_own_trailers_t){true, {4}};
+  return true;
+}
+wasi_http_types_own_pollable_t wasi_http_types_method_future_trailers_subscribe(wasi_http_types_borrow_future_trailers_t self) {
+  (void)self;
+  return (wasi_http_types_own_pollable_t){5};
+}
+wasi_io_poll_borrow_pollable_t wasi_io_poll_borrow_pollable(wasi_io_poll_own_pollable_t h) {
+  return (wasi_io_poll_borrow_pollable_t){h.__handle};
+}
+void wasi_io_poll_method_pollable_block(wasi_io_poll_borrow_pollable_t self) { (void)self; blocks++; }
+void wasi_io_poll_pollable_drop_own(wasi_io_poll_own_pollable_t h) { (void)h; pollable_drops++; }
+void wasi_http_types_fields_drop_own(wasi_http_types_own_fields_t h) {
+  (void)h;
+  assert(trailers_drops == 0);
+  fields_drops++;
+}
+void wasi_http_types_error_code_free(wasi_http_types_error_code_t *ptr) { (void)ptr; code_frees++; }
+void wasi_http_types_future_trailers_drop_own(wasi_http_types_own_future_trailers_t h) { (void)h; trailers_drops++; }
+
 static void reset(void) {
   allocations = fail_allocation = 0;
   reads = consumes = stream_drops = body_drops = error_drops = chunk_frees = 0;
+  finishes = gets = blocks = pollable_drops = trailers_drops = fields_drops = code_frees = 0;
   fail_consume = fail_open = fail_read = empty_body = false;
+  completion = DONE;
 }
 
 static void check_failure(void) {
@@ -107,7 +154,34 @@ int main(void) {
     assert(strcmp(out.ptr, empty ? "" : "onetwo") == 0);
     assert(wk_request_body_read(&req, &out) && consumes == 1);
     assert(stream_drops == 1 && body_drops == 1 && error_drops == 0);
+    assert(finishes == 1 && trailers_drops == 1);
     free(state.body);
+  }
+  /* Trailers received are released before their future; a future not yet
+   * ready is waited for. */
+  reset(); completion = DONE_WITH_TRAILERS;
+  {
+    request_state state = {0};
+    wk_request req = {.raw_ = &state};
+    wk_bytes out;
+    assert(wk_request_body_read(&req, &out) && out.len == 6);
+    assert(fields_drops == 1 && trailers_drops == 1 && blocks == 0);
+    free(state.body);
+  }
+  reset(); completion = DONE_AFTER_BLOCK;
+  {
+    request_state state = {0};
+    wk_request req = {.raw_ = &state};
+    wk_bytes out;
+    assert(wk_request_body_read(&req, &out) && out.len == 6);
+    assert(blocks == 1 && pollable_drops == 1 && gets == 2 && trailers_drops == 1);
+    free(state.body);
+  }
+  /* A stream that ended but whose completion failed is not a body. */
+  for (enum completion c = FAILED; c <= NEVER; c++) {
+    reset(); completion = c; check_failure();
+    assert(finishes == 1 && trailers_drops == 1 && fields_drops == 0);
+    assert(code_frees == (c == FAILED ? 1u : 0u));
   }
   reset(); fail_consume = true; check_failure();
   reset(); fail_open = true; check_failure();
