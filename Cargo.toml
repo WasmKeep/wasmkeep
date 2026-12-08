@@ -61,7 +61,7 @@ anyhow = "=1.0.104"
 thiserror = "=2.0.21"
 object_store = { version = "=0.14.2", default-features = false }
 # JSON in tests (the Watch example's API); already in the tree via wasmtime.
-serde_json = "=1.0.154"
+serde_json = "=1.0.156"
 # HTTPS client for the opt-in usage ping; already in the tree via object_store (same features).
 reqwest = { version = "=0.13.5", default-features = false, features = ["rustls"] }
 lz4_flex = { version = "=0.14.0", default-features = false, features = ["std", "safe-encode", "safe-decode", "checked-decode"] }
