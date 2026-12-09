@@ -86,9 +86,6 @@ The text under a version's heading is its GitHub release text
   files, scripts) at `main`, not at the release it was built from, so a
   released page could point at an example that had changed or moved since.
   The links now name the release's tag, the files the build checked.
-
-### Fixed
-
 - `wasmkeep deploy --rollback --writes CLASS=MODE` is refused before
   the bucket is read, like `--access`, `--config` and the other flags
   that say what a version is. It was accepted and ignored: the rollback
