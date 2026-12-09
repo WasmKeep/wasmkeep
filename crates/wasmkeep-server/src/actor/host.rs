@@ -1020,6 +1020,86 @@ impl env::Host for ActorHost {
     }
 }
 
+impl wasmkeep_wit::wasmkeep::connect::types::Host for ActorHost {}
+
+impl ActorHost {
+    /// One connector call of this actor (ADR 0032, section 5): refused as
+    /// `unavailable("not held")` once this node stopped replicating the
+    /// actor; otherwise run under its class and its event's call deadline.
+    async fn connect(
+        &mut self,
+        binding: &str,
+        work: crate::connect::pool::Work,
+        options: &pg::Options,
+    ) -> Result<crate::connect::pool::Answer, pg::Error> {
+        if self.replication_stopped() {
+            return Err(crate::connect::not_held());
+        }
+        let Some(ctx) = self.call.clone() else {
+            return Err(crate::connect::not_held());
+        };
+        let connectors = ctx
+            .service
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade)
+            .map(|inner| Arc::clone(&inner.connectors));
+        crate::connect::call(
+            connectors,
+            ctx.me.class(),
+            ctx.deadline,
+            binding,
+            work,
+            options,
+        )
+        .await
+    }
+}
+
+use wasmkeep_wit::wasmkeep::connect::postgres as pg;
+
+impl pg::Host for ActorHost {
+    async fn query(
+        &mut self,
+        binding: String,
+        sql: String,
+        params: Vec<pg::Value>,
+        options: pg::Options,
+    ) -> wasmtime::Result<Result<pg::Rows, pg::Error>> {
+        let work = crate::connect::pool::Work::Query(crate::connect::statement(sql, params, true));
+        Ok(self
+            .connect(&binding, work, &options)
+            .await
+            .map(crate::connect::rows))
+    }
+
+    async fn exec(
+        &mut self,
+        binding: String,
+        sql: String,
+        params: Vec<pg::Value>,
+        options: pg::Options,
+    ) -> wasmtime::Result<Result<u64, pg::Error>> {
+        let work = crate::connect::pool::Work::Exec(crate::connect::statement(sql, params, false));
+        Ok(self
+            .connect(&binding, work, &options)
+            .await
+            .map(crate::connect::changed))
+    }
+
+    async fn batch(
+        &mut self,
+        binding: String,
+        statements: Vec<pg::Statement>,
+        options: pg::Options,
+    ) -> wasmtime::Result<Result<Vec<pg::Outcome>, pg::Error>> {
+        let work = crate::connect::pool::Work::Batch(statements);
+        Ok(self
+            .connect(&binding, work, &options)
+            .await
+            .map(crate::connect::outcomes))
+    }
+}
+
 impl websockets::Host for ActorHost {
     async fn send(
         &mut self,

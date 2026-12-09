@@ -24,6 +24,18 @@ fn not_run(mut response: Response<HyperOutgoingBody>) -> Response<HyperOutgoingB
     response
 }
 
+/// Whether a mailbox error means the event never reached the actor: the
+/// node stopping (`Closed`), no resident slot (`Capacity`), or the actor's
+/// state could not be created (`Init`). `Gone` is not among them: the
+/// event may have panicked part way, after a durable write, so a placed
+/// event's sender must not run it a second time.
+pub(super) fn never_ran(e: &MailboxError) -> bool {
+    matches!(
+        e,
+        MailboxError::Closed(_) | MailboxError::Capacity(_) | MailboxError::Init { .. }
+    )
+}
+
 /// Whether an outside request may be placed (ADR 0041, section 1): it
 /// did not come from another node, and its body is absent or declared at
 /// [`crate::cluster::MAX_PLACED_BODY`] or less, so it can be read into
@@ -827,7 +839,7 @@ impl ActorService {
                     crate::metrics::refused(crate::metrics::Refusal::Overloaded);
                     text_response(StatusCode::TOO_MANY_REQUESTS, "actor overloaded\n")
                 }
-                Ok(Err(e)) => {
+                Ok(Err(e)) if never_ran(&e) => {
                     crate::traces::warn!(app = %crate::logging::named(&self.inner.app_name), actor = %crate::logging::actor(&address), error = %e, "event not run");
                     crate::metrics::refused(crate::metrics::Refusal::Unavailable);
                     // Not run (the mailboxes closed: a stop): a placed
@@ -838,8 +850,9 @@ impl ActorService {
                     ))
                 }
                 // The event started and ended with no response: cut by
-                // its wall or a lease lapse, or a trap. A durable write in
-                // it may have landed: the outcome is unknown.
+                // its wall or a lease lapse, a trap, or a panic (`Gone`:
+                // it may have partly run). A durable write in it may have
+                // landed: the outcome is unknown.
                 _ => crate::cluster::mark_unknown(text_response(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "actor error\n",

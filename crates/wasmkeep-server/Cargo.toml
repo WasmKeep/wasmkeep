@@ -52,7 +52,14 @@ rcgen.workspace = true
 http-body-util.workspace = true
 bytes.workspace = true
 # block_in_place for a batched capture off an instance (ADR 0034); no new crate.
-tokio = { workspace = true, features = ["rt-multi-thread", "net", "fs"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "net", "fs", "io-util"] }
+# The PostgreSQL wire format and SCRAM-SHA-256 of rust-postgres, without its
+# connection driver, so the connector keeps the socket, the authentication
+# methods, the result format and the reads under the caps (ADR 0032, section
+# 12). Already in the tree through the CLI's tokio-postgres.
+postgres-protocol = "=0.6.12"
+# Reads postgres-protocol's message bodies; already in the tree through it.
+fallible-iterator = "=0.2.0"
 tracing.workspace = true
 thiserror.workspace = true
 # The index of an actor's files on a node without a bucket (ADR 0030, section 2); already in the tree through wasmkeep-storage.

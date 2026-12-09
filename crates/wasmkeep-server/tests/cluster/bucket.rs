@@ -61,19 +61,27 @@ async fn takeover_time(
 }
 
 /// A restore reads a few objects ahead (12-hour soak: one restore of 55
-/// objects took 56 s, each read about a second, one after another). Here
-/// every segment read takes 300 ms: 30 in turn would take 9 s on top of
-/// the takeover; read ahead, about a second.
+/// objects took 56 s, each read about a second, one after another), so
+/// slow reads do not add up. Proved by overlap, not by a wall time that
+/// also counts the takeover: every segment read takes 300 ms, and the
+/// first four each wait until all four are in flight, which reads made
+/// one after another never are.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_restore_reads_ahead_so_slow_reads_do_not_add_up() {
+    let flaky = std::sync::Mutex::new(None);
     let (took, reads) = takeover_time("/actor/t/ahead/durable", 30, |f| {
         f.delay_wal_get_ms.store(300, Ordering::SeqCst);
+        f.meet_wal_gets.store(4, Ordering::SeqCst);
+        *flaky.lock().unwrap() = Some((Arc::clone(&f.wal_gets_met), Arc::clone(&f.wal_gets_peak)));
     })
     .await;
-    // The takeover itself (a's lease) takes about 2 s with these timings;
-    // 30 reads in turn would add 9 s, read ahead about 1.2 s.
+    let (met, peak) = flaky.lock().unwrap().take().unwrap();
     assert!(reads.len() >= 30, "{reads:?}");
-    assert!(took < Duration::from_secs(7), "{took:?}");
+    assert!(
+        met.load(Ordering::SeqCst),
+        "four segment reads were never in flight at once (at most {}), in {took:?}",
+        peak.load(Ordering::SeqCst)
+    );
 }
 
 /// One node's restores together read at most 32 objects at once, however
@@ -533,11 +541,10 @@ async fn slow_reads_that_add_up_past_the_deadline_end_a_restore() {
 /// A restore that fails once its database is complete, while putting it
 /// in place, is the one failure that changes the node's files: the file
 /// that was there has been set aside (`<db>.replaced`) and its sidecar
-/// removed. Here the sidecar of the new file cannot be written. Nothing
-/// then says the file in place is the bucket's, so the next restore
-/// trusts nothing local, reads the history again and serves every write;
-/// the file set aside by the first is replaced by the copy the first
-/// left in place (one generation is kept).
+/// removed. Here the sidecar of the new file cannot be written, which
+/// happens before the new file is renamed in: no file is left in place,
+/// so the next restore reads the history again and serves every write,
+/// and the file set aside by the first stays as it was.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_restore_that_fails_putting_its_file_in_place_is_redone_from_the_bucket() {
     let path = "/actor/t/aside/durable";
@@ -569,7 +576,11 @@ async fn a_restore_that_fails_putting_its_file_in_place_is_redone_from_the_bucke
     std::fs::remove_dir(file(".replica.tmp")).unwrap();
     restores_cleanly(&b, path, 5).await;
     assert!(file(".replica").exists());
-    assert_ne!(std::fs::read(file(".replaced")).unwrap(), b"what was there");
+    assert_eq!(
+        std::fs::read(file(".replaced")).unwrap(),
+        b"what was there",
+        "the copy set aside is kept"
+    );
 }
 
 /// `actors` actors that a wrote about 0.86 MiB of incompressible data
@@ -1172,6 +1183,62 @@ async fn a_deleted_actors_history_is_collected_down_to_two_objects() {
             "{} {}",
             r.status,
             r.body
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_erase_after_a_delete_that_hangs_is_cut_and_finished_by_the_idle_pass() {
+    // A durable delete's erase runs in the actor's mailbox. Every history
+    // delete it sends hangs: the erase is cut at its budget (it would hold
+    // the mailbox for good), and the idle pass after the delete's release
+    // finishes it at once, not a retention window (an hour here) later.
+    let shared: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let flaky = Arc::new(Flaky::new(
+        Arc::clone(&shared),
+        Arc::new(AtomicBool::new(false)),
+    ));
+    let store: Arc<dyn ObjectStore> = Arc::clone(&flaky) as Arc<dyn ObjectStore>;
+    let da = tempfile::tempdir().unwrap();
+    let a = node_retaining("a", da.path(), &store, Some(Duration::from_secs(3600))).await;
+    settle().await;
+    for _ in 0..10 {
+        assert_eq!(
+            send(a.addr, "POST", "/actor/t/gone/durable", "")
+                .await
+                .status,
+            200
+        );
+    }
+    flaky.hang_history_deletes.store(true, Ordering::SeqCst);
+    let deleting = tokio::spawn({
+        let addr = a.addr;
+        async move { send(addr, "POST", "/actor/t/gone/delete-durable", "").await }
+    });
+    eventually("the erase sent a history delete", async || {
+        flaky.history_deletes_hung.load(Ordering::SeqCst) > 0
+    })
+    .await;
+    // Deletes sent from now on are applied; the ones sent so far never are.
+    flaky.hang_history_deletes.store(false, Ordering::SeqCst);
+    let r = tokio::time::timeout(Duration::from_secs(60), deleting)
+        .await
+        .expect("the delete never answered")
+        .unwrap();
+    assert_eq!((r.status, r.body.trim()), (200, "deleted"));
+    let started = std::time::Instant::now();
+    loop {
+        let keys = actor_keys(&shared, "gone").await;
+        if keys.len() == 2 {
+            assert!(keys.iter().any(|k| k.contains("/snapshot/")), "{keys:?}");
+            assert!(keys.iter().any(|k| k.contains("/wal/")), "{keys:?}");
+            break;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(60),
+            "the erase was never finished: {} objects",
+            keys.len()
         );
         tokio::time::sleep(Duration::from_millis(200)).await;
     }

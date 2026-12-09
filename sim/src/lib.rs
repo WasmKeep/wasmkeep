@@ -23,7 +23,7 @@
 //! RUSTFLAGS="--cfg madsim" cargo test -p wasmkeep-sim --target-dir target/madsim
 //! ```
 //!
-//! `WASMKEEP_SIM_SEEDS` sets the number of seeds (default 200).
+//! `WASMKEEP_SIM_SEEDS` sets the number of seeds (default 200; [`seeds`]).
 
 #![forbid(unsafe_code)]
 
@@ -31,3 +31,65 @@ pub mod check;
 pub mod driver;
 pub mod node;
 pub mod rng;
+
+/// The number of seeds a simulation runs: `WASMKEEP_SIM_SEEDS`, or
+/// `default` when it is unset. Every simulation reads it through here.
+///
+/// # Panics
+///
+/// When `WASMKEEP_SIM_SEEDS` is set to anything but a positive number
+/// ([`parse_seeds`]): a run asked for zero seeds, or for a count it cannot
+/// read, would otherwise check nothing, or something else, and pass.
+#[allow(clippy::panic)] // a simulation's setup: a bad count ends the run
+pub fn seeds_or(default: u64) -> u64 {
+    let raw = std::env::var_os("WASMKEEP_SIM_SEEDS");
+    let raw = raw.as_ref().map(|r| {
+        r.to_str()
+            .unwrap_or_else(|| panic!("WASMKEEP_SIM_SEEDS is not text: {r:?}"))
+    });
+    parse_seeds(raw, default).unwrap_or_else(|e| panic!("{e}"))
+}
+
+/// [`seeds_or`] with the usual default of 200 seeds.
+pub fn seeds() -> u64 {
+    seeds_or(200)
+}
+
+/// A seed count as `WASMKEEP_SIM_SEEDS` gives it (`None`: unset, so
+/// `default`). Zero, an empty value and anything that is not a whole
+/// number are refused.
+///
+/// # Errors
+///
+/// Why `raw` is not a seed count.
+pub fn parse_seeds(raw: Option<&str>, default: u64) -> Result<u64, String> {
+    let Some(raw) = raw else {
+        return Ok(default);
+    };
+    match raw.trim().parse::<u64>() {
+        Ok(0) => Err("WASMKEEP_SIM_SEEDS=0 would run no seed at all".to_owned()),
+        Ok(n) => Ok(n),
+        Err(e) => Err(format!(
+            "WASMKEEP_SIM_SEEDS={raw:?} is not a seed count: {e}"
+        )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_seeds;
+
+    #[test]
+    fn a_seed_count_is_a_positive_number_or_the_default() {
+        assert_eq!(parse_seeds(None, 200), Ok(200));
+        assert_eq!(parse_seeds(None, 100), Ok(100));
+        assert_eq!(parse_seeds(Some("20000"), 200), Ok(20_000));
+        assert_eq!(parse_seeds(Some(" 7 "), 200), Ok(7));
+        for refused in ["0", "", "two", "-1", "1e3", "200 seeds"] {
+            assert!(
+                parse_seeds(Some(refused), 200).is_err(),
+                "{refused:?} was taken for a seed count"
+            );
+        }
+    }
+}

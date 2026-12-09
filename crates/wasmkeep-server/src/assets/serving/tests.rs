@@ -600,6 +600,46 @@ async fn review_dev_edits_between_polls_have_current_length() {
     }
 }
 
+/// A protected file is refused on the descriptor that is read: an indexed
+/// asset replaced by a hard link to it between scans is not served.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_dev_asset_replaced_by_a_link_to_a_protected_file_is_not_served() {
+    let dir = tempfile::tempdir().unwrap();
+    let web = dir.path().join("web");
+    std::fs::create_dir_all(&web).unwrap();
+    let secret = dir.path().join("db.urls");
+    std::fs::write(&secret, b"main=postgres://u:hunter2@h/d").unwrap();
+    let mut index = Index::default();
+    index.files.insert(
+        "a.txt".into(),
+        File {
+            content_type: "text/plain".into(),
+            identity: Content {
+                digest: digest(b"plain"),
+                size: 5,
+            },
+            br: None,
+            gzip: None,
+        },
+    );
+    std::fs::write(web.join("a.txt"), b"plain").unwrap();
+    let local = Local::new(&web, index).unwrap();
+    local.protect(&secret).unwrap();
+    local.protect(&dir.path().join("missing.urls")).unwrap();
+    assert_eq!(local.protected().len(), 1);
+    let state = State::new(None, dir.path().join("unused"), Cache::new(0), "".into())
+        .with_local(Some(local));
+    let r = response(&state, "GET", "/a.txt", &[]).await;
+    assert_eq!(r.status(), 200);
+    std::fs::hard_link(&secret, web.join("swap")).unwrap();
+    std::fs::rename(web.join("swap"), web.join("a.txt")).unwrap();
+    let r = response(&state, "GET", "/a.txt", &[]).await;
+    assert_ne!(r.status(), 200);
+    let body = r.into_body().collect().await.unwrap().to_bytes();
+    assert!(!String::from_utf8_lossy(&body).contains("hunter2"));
+}
+
 #[test]
 fn review_register_hashes_without_shared_lock() {
     let dir = tempfile::tempdir().unwrap();

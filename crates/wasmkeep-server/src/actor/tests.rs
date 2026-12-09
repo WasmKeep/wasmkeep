@@ -237,3 +237,21 @@ async fn an_event_a_stopping_node_never_ran_is_marked_not_run() {
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert!(response.extensions().get::<requests::NotRun>().is_some());
 }
+
+/// An event that panicked (`Gone`) may have partly run, a durable write
+/// included: it is never taken as not run, so a placed event's sender does
+/// not run it a second time. The node stopping, no slot, or a state that
+/// could not be created: those never reached the actor.
+#[test]
+fn a_panicked_event_is_not_taken_as_not_run() {
+    let address = ActorAddress::new("default", "t", "x").unwrap();
+    assert!(!requests::never_ran(&MailboxError::Gone(address.clone())));
+    assert!(requests::never_ran(&MailboxError::Closed(address.clone())));
+    assert!(requests::never_ran(&MailboxError::Capacity(
+        address.clone()
+    )));
+    assert!(requests::never_ran(&MailboxError::Init {
+        address,
+        source: "no state".into(),
+    }));
+}

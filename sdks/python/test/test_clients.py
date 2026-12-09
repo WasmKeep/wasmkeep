@@ -240,6 +240,45 @@ class KvClient(unittest.TestCase):
         self.assertIsNotNone(hit.expires_at)
         self.assertTrue(now + 5_000 <= hit.expires_at <= int(time.time() * 1000) + 5_000)
 
+    def test_every_write_drops_the_shared_cached_entry(self):
+        state = {"value": b"one", "reply": lambda: ok(u64(1))}
+
+        def answer(_a, r):
+            if r.method == "GET":
+                return ok(encode_entry(Entry(state["value"], 1)))
+            return state["reply"]()
+
+        host(answer)
+        cached = kv.Client("invalidate-test", 1).with_read_cache(60_000)
+        plain = kv.Client("invalidate-test", 1)
+
+        def read():
+            return cached.get("k").value
+
+        def step(write, nxt):
+            write()
+            state["value"] = nxt
+            self.assertEqual(read(), nxt)
+
+        self.assertEqual(read(), b"one")
+        state["value"] = b"two"
+        self.assertEqual(read(), b"one", "served from the cache")
+        # A client without a cache writes: the shared entry is dropped.
+        step(lambda: plain.put("k", "x"), b"three")
+        step(lambda: plain.delete("k"), b"four")
+        # A malformed acknowledgement, a refusal and a failed call drop it too.
+        state["reply"] = lambda: ok(b"")
+        step(lambda: self.assertKvError(lambda: cached.put("k", "x"), "refused", status=200), b"five")
+        step(lambda: self.assertKvError(lambda: plain.delete("k"), "refused", status=200), b"six")
+        state["reply"] = lambda: status(500, "boom")
+        step(lambda: self.assertKvError(lambda: plain.put("k", "x"), "refused", status=500), b"seven")
+
+        def failed():
+            raise fail("timeout")
+
+        state["reply"] = failed
+        step(lambda: self.assertKvError(lambda: plain.put("k", "x"), "call"), b"eight")
+
 
 class QueueClient(unittest.TestCase):
     def assertQueueError(self, f, kind, message=None, status=None):

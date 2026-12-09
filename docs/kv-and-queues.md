@@ -63,10 +63,19 @@ let page = kv.list("user:", None, 100)?;    // keys with that prefix, in byte or
 - **Versions** change on every write and are never reused within a shard,
   even after a delete.
 - **Expiry**: an expired key reads as absent; the shard's alarm deletes it.
+  A TTL header that is present but not a whole number of milliseconds
+  that fits in 64 bits is answered `400`: the write is refused rather than
+  stored without expiry.
 - **Read cache**: `Client::with_read_cache(ms)` serves `get` from memory
   in the caller's instance for up to `ms`; the caller's own writes through
-  that client update it; `get_fresh` skips it. It is lost with the
-  instance (hibernation, a failed event, a deploy).
+  that client update it; `get_fresh` skips it. The cache is shared by the
+  instance's clients of a class, and every write to a key, through any of
+  them (with or without a cache, whatever its outcome), drops the key's
+  cached entry before it is sent. It holds at most 4,096 entries and 4 MiB
+  (each entry counts its class, key and value); a larger value is not
+  cached, and when an insert would pass either bound, expired entries go
+  first, then everything. Every SDK uses the same bounds and rule. It is
+  lost with the instance (hibernation, a failed event, a deploy).
 - For a shard with code of its own (extra checks, other tables), call the
   functions in `kv::shard` from your handler instead of exporting `Shard`.
 
@@ -387,7 +396,11 @@ for _, m := range messages {
 
 // A push consumer, in the Fetch hook:
 if queue.IsDelivery(req.Method, req.Path) {
-	reply := queue.HandleDelivery(queue.CallerFrom(req.Headers), req.Body(),
+	body, err := req.ReadBody()
+	if err != nil {
+		return wasmkeep.Text(400, "could not read the request\n")
+	}
+	reply := queue.HandleDelivery(queue.CallerFrom(req.Headers), body,
 		func(_ string, m queue.Message) queue.Outcome { return queue.Ack() }) // or queue.Retry(), queue.RetryAfter(500)
 	return wasmkeep.Bytes(reply.Status, reply.ContentType, reply.Body)
 }

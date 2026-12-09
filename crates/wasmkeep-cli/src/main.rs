@@ -334,6 +334,31 @@ fn parse_cluster_advertise(s: &str) -> Result<String, String> {
     Ok(s.to_owned())
 }
 
+/// The connections' policy (ADR 0032, section 9): public addresses plus
+/// the `--allow-connection` ranges, never the outbound ones; the blocked
+/// ports lifted by `--allow-outbound-port`; public CAs plus the
+/// `--outbound-ca` files.
+fn connect_policy(
+    allow: Vec<wasmkeep_server::connect::AllowConnection>,
+    ports: Vec<u16>,
+    cas: &[PathBuf],
+) -> anyhow::Result<wasmkeep_server::connect::ConnectPolicy> {
+    let mut roots = Vec::new();
+    for path in cas {
+        roots.extend(
+            wasmkeep_server::egress::read_ca_file(path)
+                .map_err(|e| anyhow::anyhow!("--outbound-ca: {e}"))?,
+        );
+    }
+    if !allow.is_empty() {
+        let ranges: Vec<String> = allow.iter().map(ToString::to_string).collect();
+        tracing::info!(allowed = %ranges.join(", "), "connections may also reach these ranges");
+    }
+    Ok(wasmkeep_server::connect::ConnectPolicy::allowing(allow)
+        .allowing_ports(ports)
+        .trusting(roots))
+}
+
 /// The outbound policy: public addresses plus `allow`, public CAs plus the
 /// `--outbound-ca` files.
 fn egress_policy(

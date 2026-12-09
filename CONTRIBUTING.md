@@ -19,15 +19,17 @@ Run `./scripts/check.sh` before committing:
 - Rust: formatting, Clippy and changed crates' tests plus their dependents.
 - Lease, replication or simulation changes: the deterministic simulation suite too.
 - Scripts: script tests and shell syntax checks; benchmark shell changes run preflight tests.
-- A guest SDK (`sdks/typescript`, `sdks/python`, `sdks/go`, `sdks/c`): its own
-  unit tests (`npm test`, `sdks/python/test/run.sh`, `go vet` and `go test`,
-  `sdks/c/test/run.sh` with the host's C compiler), plus the Rust
-  suite, since the examples build on it. A missing toolchain (no `go`, or no
-  `node_modules` until `npm ci`) is skipped with a note. The Zig SDK
-  (`sdks/zig`) wraps the C SDK; `sdks/zig/test/run.sh` runs its clients
-  over the C SDK natively (with Zig 0.17, on a change to either). The D
-  SDK (`sdks/d`) and the MoonBit SDK (`sdks/moonbit`) have no unit tests
-  of their own: their examples cover them.
+- A guest SDK (`sdks/typescript`, `sdks/python`, `sdks/go`, `sdks/c`,
+  `sdks/d`, `sdks/moonbit`): its own unit tests (`npm test`,
+  `sdks/python/test/run.sh`, `go vet` and `go test`, `sdks/c/test/run.sh`
+  with the host's C compiler and `sdks/c/test/run-http.sh`, and the D and
+  MoonBit body tests, `sdks/d/test/run.sh` and `sdks/moonbit/test/run.sh`,
+  under Node against `sdks/test/fake-http.mjs`), plus the Rust suite, since
+  the examples build on it. A missing toolchain (no `go`, no `wit-bindgen`,
+  no MoonBit core bundled, or no `node_modules` until `npm ci`) is skipped
+  with a note. The Zig SDK (`sdks/zig`) wraps the C SDK;
+  `sdks/zig/test/run.sh` runs its clients over the C SDK natively (with
+  Zig 0.17, on a change to either).
 
 The base is the merge base with `origin/main`; fetch first. Set `CHECK_BASE` to
 an explicit PR base when needed. Checks include staged, unstaged and untracked
@@ -42,8 +44,10 @@ workspace tests, scanner/runner tests, every guest SDK's unit tests,
 check, dependency checks and the full docs site, and builds every example and
 language whose tools are installed (the ones it skipped are listed as not run;
 `CHECK_SKIP_LANGS=1` skips them all). It does not replace CI's OS and
-architecture matrix, S3/failover tests (`--s3`), LTX Go conformance, or
-real-bucket durability validation. Run the relevant additional checks
+architecture matrix, S3/failover tests (`--s3`), the suites gated on a
+PostgreSQL (`--connect`: the database `WASMKEEP_TEST_POSTGRES_URL` names, or
+one started with docker or podman, else listed as not run), LTX Go
+conformance, or real-bucket durability validation. Run the relevant additional checks
 for changes in those areas. The light documentation check validates relative
 links and Markdown anchors, not remote links.
 
@@ -62,7 +66,7 @@ Actions) is split so that a pull request waits a minute or two, not ten:
   in progress.
 - **Nightly, and by hand before a release**: everything, which adds the
   test suites on Linux x86_64, arm64 and macOS, every language, and the S3
-  suites (`gh workflow run ci.yml --ref main`). A failure there is fixed
+  suites and the PostgreSQL suites (`gh workflow run ci.yml --ref main`). A failure there is fixed
   forward. A release needs a passing full run on its tagged commit
   ([releasing](docs/releasing.md)).
 - **The benchmark comparison** (base against the change) runs on a pull

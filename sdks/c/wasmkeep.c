@@ -347,12 +347,38 @@ typedef struct request_state {
   char *header_value; /* the last value wk_request_header returned */
 } request_state;
 
+/* Whether a request body whose stream ended is complete: its trailers came
+ * with no error. The trailers received, then the future, are released. */
+static bool body_completed(wasi_http_types_own_future_trailers_t trailers) {
+  wasi_http_types_borrow_future_trailers_t borrowed = wasi_http_types_borrow_future_trailers(trailers);
+  wasi_http_types_result_result_option_own_trailers_error_code_void_t got;
+  bool ready = wasi_http_types_method_future_trailers_get(borrowed, &got);
+  if (!ready) {
+    wasi_http_types_own_pollable_t pollable = wasi_http_types_method_future_trailers_subscribe(borrowed);
+    wasi_io_poll_method_pollable_block(wasi_io_poll_borrow_pollable(pollable));
+    wasi_io_poll_pollable_drop_own(pollable);
+    ready = wasi_http_types_method_future_trailers_get(borrowed, &got);
+  }
+  bool ok = false;
+  if (ready && !got.is_err) {
+    if (got.val.ok.is_err) {
+      wasi_http_types_error_code_free(&got.val.ok.val.err);
+    } else {
+      ok = true;
+      if (got.val.ok.val.ok.is_some) wasi_http_types_fields_drop_own(got.val.ok.val.ok.val);
+    }
+  }
+  wasi_http_types_future_trailers_drop_own(trailers);
+  return ok;
+}
+
 bool wk_request_body_read(wk_request *req, wk_bytes *out) {
   request_state *st = req->raw_;
   *out = (wk_bytes){0};
   if (!st->body_read) {
     st->body_read = true;
     wasi_http_types_own_incoming_body_t body;
+    bool finished = false;
     if (wasi_http_types_method_incoming_request_consume(wasi_http_types_borrow_incoming_request(st->handle), &body)) {
       wasi_http_types_own_input_stream_t stream;
       if (wasi_http_types_method_incoming_body_stream(wasi_http_types_borrow_incoming_body(body), &stream)) {
@@ -383,10 +409,16 @@ bool wk_request_body_read(wk_request *req, wk_bytes *out) {
           actor_list_u8_free(&chunk);
         }
         wasi_io_streams_input_stream_drop_own(stream);
+        if (!st->body_error) {
+          /* The stream ended: the body is complete only if its trailers say so. */
+          finished = true; /* finish takes the body */
+          if (!body_completed(wasi_http_types_static_incoming_body_finish(body)))
+            st->body_error = "request body read failed";
+        }
       } else {
         st->body_error = "request body stream unavailable";
       }
-      wasi_http_types_incoming_body_drop_own(body);
+      if (!finished) wasi_http_types_incoming_body_drop_own(body);
     } else {
       st->body_error = "request body unavailable";
     }

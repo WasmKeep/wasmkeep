@@ -122,11 +122,9 @@ in_every_language!(
     the_operator_s_motd_greets_each_newcomer,
 );
 
-/// A body that breaks before its end is an error in the SDKs whose body
-/// accessors tell a broken stream from its end. Not run here: the C, Zig,
-/// D and MoonBit SDKs still read a broken body as a shorter one, and the
-/// Go room reads `Body()`, which gives what arrived (`ReadBody()` gives
-/// the error).
+/// A body that breaks before its end is an error in every SDK: a broken
+/// stream, or one that ends with its trailers reporting an error, is not
+/// a shorter body.
 mod a_broken_body {
     macro_rules! rooms {
         ($($module:ident: $room:expr),* $(,)?) => {$(
@@ -143,6 +141,11 @@ mod a_broken_body {
         typescript_room: super::ts_room(),
         typescript_starlingmonkey_room: super::ts_starlingmonkey_room(),
         python_room: super::py_room(),
+        c_room: super::c_room(),
+        zig_room: super::zig_room(),
+        go_room: super::go_room(),
+        d_room: super::d_room(),
+        moonbit_room: super::moonbit_room(),
     );
 }
 

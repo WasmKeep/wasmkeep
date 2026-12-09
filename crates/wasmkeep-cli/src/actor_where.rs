@@ -8,7 +8,6 @@ use std::sync::Arc;
 use clap::Args;
 use object_store::ObjectStore;
 use serde_json::{Value, json};
-use wasmkeep_cluster::control::Keys as _;
 use wasmkeep_cluster::membership::{self, NodeInfo};
 use wasmkeep_cluster::node_lease::OwnerRecord;
 use wasmkeep_cluster::object_store::ObjectStoreBucket;
@@ -184,25 +183,27 @@ pub(crate) fn report_on(
             Family::Owners,
             &format!("{class}/{}", wasmkeep_storage::encode_segment(&name)),
         );
-        let body = rt
-            .block_on(keys.get_body(&key))
+        // One GET: the record, and its time by the bucket's clock.
+        let read = rt
+            .block_on(keys.get_body_modified(&key))
             .map_err(|e| anyhow::anyhow!("reading {key}: {e}"))?;
-        let holder = body
-            .as_deref()
-            .and_then(OwnerRecord::decode)
-            .and_then(|r| r.holder)
-            .map(|(node, _)| node);
-        let since_ms = match holder {
-            None => None,
-            Some(_) => rt
-                // Listed by its folder: a listing of a key itself shows only
-                // what is under it.
-                .block_on(
-                    keys.list_keys(&format!("{}/", key.rsplit_once('/').map_or("", |(f, _)| f))),
-                )
-                .map_err(|e| anyhow::anyhow!("listing {key}: {e}"))?
-                .into_iter()
-                .find_map(|(k, at)| (k == key).then_some(at)),
+        // Absent and released are "not placed"; a record that cannot be
+        // decoded (written by a newer version, or damaged) is an error,
+        // never reported as not placed.
+        let (holder, since_ms) = match read {
+            None => (None, None),
+            Some((body, modified)) => {
+                let record = OwnerRecord::decode(&body).ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "{tenant}/{app} {class}/{name}: its ownership record {key} cannot be \
+                         decoded (written by a newer wasmkeep, or damaged)"
+                    )
+                })?;
+                match record.holder {
+                    Some((node, _)) => (Some(node), Some(modified)),
+                    None => (None, None),
+                }
+            }
         };
         let live = holder.as_ref().map(|id| {
             nodes

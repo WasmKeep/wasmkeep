@@ -293,7 +293,14 @@ struct wk_kv_cache {
   cache_node *buckets[CACHE_BUCKETS];
   size_t size;
   size_t capacity;
+  size_t budget;
+  size_t bytes;
 };
+
+/* The bytes one cached entry counts against the budget. */
+static size_t cost(size_t key_len, const wk_kv_entry *entry) {
+  return key_len + (entry ? entry->value.len : 0);
+}
 
 static size_t bucket(const void *key, size_t len) {
   return wk_kv_shard_for(wk_bytes_of(key, len), CACHE_BUCKETS);
@@ -309,16 +316,18 @@ static cache_node **find(wk_kv_cache *c, const void *key, size_t len) {
 static void drop(wk_kv_cache *c, cache_node **at) {
   cache_node *n = *at;
   *at = n->next;
+  c->bytes -= cost(n->len, n->present ? &n->entry : NULL);
   free(n->key);
   wk_kv_entry_free(&n->entry);
   free(n);
   c->size--;
 }
 
-wk_kv_cache *wk_kv_cache_new(size_t capacity) {
+wk_kv_cache *wk_kv_cache_new(size_t capacity, size_t budget) {
   wk_kv_cache *c = calloc(1, sizeof *c);
   if (!c) abort();
   c->capacity = capacity;
+  c->budget = budget;
   return c;
 }
 
@@ -330,6 +339,8 @@ void wk_kv_cache_free(wk_kv_cache *c) {
 }
 
 size_t wk_kv_cache_size(const wk_kv_cache *c) { return c->size; }
+
+size_t wk_kv_cache_bytes(const wk_kv_cache *c) { return c->bytes; }
 
 static bool expired(const cache_node *n, uint64_t now) {
   return n->present && n->entry.expires_at != 0 && n->entry.expires_at <= now;
@@ -348,9 +359,15 @@ int wk_kv_cache_get(const wk_kv_cache *c, const void *key, size_t len, uint64_t 
   return 1;
 }
 
+static bool cache_full(const wk_kv_cache *c, size_t size) {
+  return c->size >= c->capacity || c->bytes + size > c->budget;
+}
+
 void wk_kv_cache_insert(wk_kv_cache *c, const void *key, size_t len, uint64_t now, const wk_kv_entry *entry) {
-  cache_node **at = find(c, key, len);
-  if (!*at && c->size >= c->capacity) {
+  wk_kv_cache_remove(c, key, len);
+  size_t size = cost(len, entry);
+  if (size > c->budget) return;
+  if (cache_full(c, size)) {
     for (size_t i = 0; i < CACHE_BUCKETS; i++) {
       cache_node **p = &c->buckets[i];
       while (*p) {
@@ -358,24 +375,20 @@ void wk_kv_cache_insert(wk_kv_cache *c, const void *key, size_t len, uint64_t no
         else p = &(*p)->next;
       }
     }
-    if (c->size >= c->capacity) {
+    if (cache_full(c, size)) {
       for (size_t i = 0; i < CACHE_BUCKETS; i++)
         while (c->buckets[i]) drop(c, &c->buckets[i]);
     }
-    at = find(c, key, len);
   }
-  cache_node *n = *at;
-  if (n) {
-    wk_kv_entry_free(&n->entry);
-  } else {
-    n = calloc(1, sizeof *n);
-    if (!n) abort();
-    n->key = xrealloc(NULL, len);
-    if (len) memcpy(n->key, key, len);
-    n->len = len;
-    *at = n;
-    c->size++;
-  }
+  cache_node **at = find(c, key, len);
+  cache_node *n = calloc(1, sizeof *n);
+  if (!n) abort();
+  n->key = xrealloc(NULL, len);
+  if (len) memcpy(n->key, key, len);
+  n->len = len;
+  *at = n;
+  c->size++;
+  c->bytes += size;
   n->at = now;
   n->present = entry != NULL;
   if (entry) {

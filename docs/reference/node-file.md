@@ -99,7 +99,7 @@ sockets may hold queued toward their clients, default 1 GiB, see
 [socket limits](socket-limits.md#queued-bytes)), `max-queued-bytes-per-client`,
 as `--max-queued-bytes-per-client` (bytes one client address may hold
 queued, default an eighth of each app's, 0 for none: behind a load
-balancer; added in 0.12.1, remove it before going back to an earlier
+balancer; added in 0.13.0, remove it before going back to an earlier
 version), `max-channels-per-socket`
 and `max-channel-bytes-per-socket`, as their flags (channels, see
 [socket limits](socket-limits.md#channels); remove them before going back
@@ -121,6 +121,7 @@ app of the file.
 | `env` (table by class), `front-env` | `--env CLASS=FILE`, `--front-env` |
 | `access` (table by class) | `--access CLASS=MODE`, until access rules are deployed |
 | `allow-outbound`, `allow-outbound-port`, `outbound-ca` | the egress flags |
+| `allow-connection` | `--allow-connection`: what this app's connections may reach beyond public addresses ([ADR 0032](../adr/0032-external-databases-and-brokers.md)) |
 | `no-alarms` | `--no-alarms` |
 | `max-front-requests`, `front-cpu-budget-ms` | the front limits |
 | `max-sockets` | `--max-sockets-per-app` |
@@ -159,7 +160,10 @@ several apps behind the process's three ports:
   batched uploads and restore reads: each app has an equal part, half of
   it a floor never lent; an app may use any capacity outside the other
   apps' unused floors, but takes nothing above its part while an app below
-  its own waits. `min-resident` sets an app's resident floor.
+  its own waits. `min-resident` sets an app's resident floor; an app
+  without one gets an equal part of half of what the set floors leave.
+  When the pool is full and no app above its floor has an idle resident,
+  a wake-up evicts its own app's least recently active idle resident.
 
 Health checks on the public port must send one of the app's configured
 hostnames, for example `Host: shop.example.com`, with

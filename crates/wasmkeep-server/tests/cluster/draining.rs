@@ -680,16 +680,27 @@ async fn a_draining_node_stops_choosing_a_peer_that_is_down() {
     );
 
     stop_listening(b).await; // its heartbeat is still live for seconds
-    let mut failed = 0;
+    // A stopped node refuses new connections but ends the ones it has in
+    // the background: `a` may reuse its pooled one and be answered by `b`
+    // once more, before the next request finds `b` down.
+    let (mut failed, mut by_b) = (0, 0);
+    let mut last = None;
     for i in 0..5 {
         let r = send(a.addr, "GET", &format!("/actor/t/later-{i}/fired"), "").await;
-        if r.status == 200 {
-            assert_eq!(r.node.as_deref(), Some("a"), "{}", r.body);
-        } else {
-            failed += 1;
+        match (r.status, r.node.as_deref()) {
+            (200, Some("a")) => {}
+            (200, Some("b")) => by_b += 1,
+            (200, other) => panic!("answered by {other:?}: {}", r.body),
+            _ => failed += 1,
         }
+        last = Some((r.status, r.node));
     }
     assert!(failed <= 1, "{failed} of 5 requests failed");
+    assert!(
+        by_b <= 1,
+        "{by_b} of 5 requests answered by the stopped node"
+    );
+    assert_eq!(last, Some((200, Some("a".to_owned()))));
 }
 
 /// ADR 0014: with no other node to take its actors, a draining node claims

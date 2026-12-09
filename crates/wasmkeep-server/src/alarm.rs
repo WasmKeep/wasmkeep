@@ -19,6 +19,23 @@ use tokio::sync::{mpsc, oneshot};
 /// again (with the admission backoff) before its registration is given up:
 /// the actor's next event or the sweep delivers the alarm then.
 pub(crate) const MAX_DROPPED_REDELIVERIES: u32 = 6;
+
+/// How many deliveries may be in flight at once (handed to the mailbox and
+/// not yet ended). Due alarms beyond it wait in the timer, in due order,
+/// until a delivery ends: after a restart or an outage, thousands of
+/// overdue alarms would otherwise each start a task and read their actor's
+/// record at once.
+pub(crate) const MAX_DELIVERIES_IN_FLIGHT: usize = 256;
+
+/// The longest the timer sleeps before it looks at the clock again. Its
+/// sleep runs on the monotonic clock while due times are wall-clock times:
+/// a machine suspended for an hour would otherwise deliver an alarm up to
+/// that late.
+const MAX_SLEEP: Duration = Duration::from_secs(30);
+
+/// One of the [`MAX_DELIVERIES_IN_FLIGHT`] places: held by a delivery until
+/// it ends.
+pub(crate) type DeliverySlot = tokio::sync::OwnedSemaphorePermit;
 use wasmkeep_runtime::ActorAddress;
 
 enum Cmd {
@@ -381,11 +398,9 @@ impl Timer {
     }
 
     fn wait(&self, now: u64) -> Duration {
-        self.due
-            .first()
-            .map_or(Duration::from_secs(3600), |(at, _)| {
-                Duration::from_millis(at.saturating_sub(now))
-            })
+        self.due.first().map_or(MAX_SLEEP, |(at, _)| {
+            Duration::from_millis(at.saturating_sub(now)).min(MAX_SLEEP)
+        })
     }
 
     fn pop_due(&mut self, now: u64) -> Option<(ActorAddress, Delivery)> {
@@ -407,26 +422,42 @@ impl Timer {
 /// Starts the timer task; `fire` is called for each due actor with its
 /// original due-time hint (once per registration: the actor's next event
 /// re-registers it if still pending, unless this delivery is for the same
-/// time; then its completion does).
-pub(crate) fn spawn(fire: impl Fn(ActorAddress, Delivery) + Send + 'static) -> AlarmHandle {
+/// time; then its completion does), and a slot that the delivery holds
+/// until it ends: at most [`MAX_DELIVERIES_IN_FLIGHT`] are in flight.
+pub(crate) fn spawn(
+    fire: impl Fn(ActorAddress, Delivery, DeliverySlot) + Send + 'static,
+) -> AlarmHandle {
+    spawn_bounded(MAX_DELIVERIES_IN_FLIGHT, fire)
+}
+
+/// [`spawn`], with at most `limit` deliveries in flight.
+fn spawn_bounded(
+    limit: usize,
+    fire: impl Fn(ActorAddress, Delivery, DeliverySlot) + Send + 'static,
+) -> AlarmHandle {
     let (tx, mut rx) = mpsc::unbounded_channel();
     let mut timer = Timer::default();
     #[cfg(test)]
     let admission_retries = std::sync::Arc::clone(&timer.admission_retries);
+    let slots = std::sync::Arc::new(tokio::sync::Semaphore::new(limit));
     tokio::spawn(async move {
         loop {
             let wait = timer.wait(now_ms());
+            // Something is due: wait for a slot (all may be taken), not
+            // for the clock.
+            let due = wait.is_zero();
             tokio::select! {
                 cmd = rx.recv() => match cmd {
                     None => return, // every handle dropped
                     Some(cmd) => timer.apply(cmd, now_ms()),
                 },
-                () = tokio::time::sleep(wait) => {
-                    let now = now_ms();
-                    while let Some((address, hint)) = timer.pop_due(now) {
-                        fire(address, hint);
+                slot = std::sync::Arc::clone(&slots).acquire_owned(), if due => {
+                    let Ok(slot) = slot else { return };
+                    if let Some((address, delivery)) = timer.pop_due(now_ms()) {
+                        fire(address, delivery, slot);
                     }
                 }
+                () = tokio::time::sleep(wait), if !due => {}
             }
         }
     });
@@ -450,7 +481,7 @@ mod tests {
     #[tokio::test]
     async fn an_earlier_time_replaces_a_later_one_and_not_the_reverse() {
         let (tx, mut fired) = mpsc::unbounded_channel();
-        let timer = spawn(move |address, at| {
+        let timer = spawn(move |address, at, _slot| {
             let _ = tx.send((address, at));
         });
         // A stale entry a week out must not hold back an overdue alarm.
@@ -779,7 +810,7 @@ mod tests {
     async fn pending_tells_which_sweeps_would_change_nothing() {
         // The sweep counts only entries it would deliver: one in
         // flight, backing off or registered soon is not counted again.
-        let timer = spawn(|_, _| {});
+        let timer = spawn(|_, _, _| {});
         let other = ActorAddress::new("t", "c", "other").unwrap();
         let soon = ActorAddress::new("t", "c", "soon").unwrap();
         let now = now_ms();
@@ -799,6 +830,50 @@ mod tests {
         assert_eq!(
             timer.pending(asked, Duration::from_secs(1)).await,
             [true, false, false]
+        );
+    }
+
+    #[test]
+    fn the_timer_never_sleeps_long_past_a_wall_clock_deadline() {
+        let mut timer = Timer::default();
+        assert!(timer.wait(0) <= MAX_SLEEP);
+        timer.apply(Cmd::Set(addr(), 7 * 24 * 3_600_000), 0);
+        assert_eq!(timer.wait(0), MAX_SLEEP);
+        assert_eq!(timer.wait(7 * 24 * 3_600_000 - 5), Duration::from_millis(5));
+    }
+
+    #[tokio::test]
+    async fn deliveries_in_flight_are_bounded() {
+        let (tx, mut fired) = mpsc::unbounded_channel();
+        let timer = spawn_bounded(2, move |address, _, slot| {
+            let _ = tx.send((address, slot));
+        });
+        let now = now_ms();
+        for i in 0..5 {
+            timer.set(ActorAddress::new("t", "c", format!("a{i}")).unwrap(), now);
+        }
+        let next = async |fired: &mut mpsc::UnboundedReceiver<(ActorAddress, DeliverySlot)>| {
+            tokio::time::timeout(Duration::from_secs(1), fired.recv())
+                .await
+                .unwrap()
+                .unwrap()
+        };
+        let first = next(&mut fired).await;
+        let _second = next(&mut fired).await;
+        // Both places taken: the other three wait.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), fired.recv())
+                .await
+                .is_err(),
+            "a third delivery started while two were in flight"
+        );
+        // One ends: the next starts.
+        drop(first);
+        let _third = next(&mut fired).await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), fired.recv())
+                .await
+                .is_err()
         );
     }
 }

@@ -81,7 +81,8 @@ or response holding them are freed. The parameter macros use the GNU `##`
 extension (clang and GCC); `wk_exec_v` and friends take an array instead.
 
 Body reads cache either the complete body or a failure; they never return
-a failed stream's partial bytes. The compatibility helper
+a failed stream's partial bytes, nor a body whose completion the host
+reported as failed. The compatibility helper
 `wk_request_body(req)` aborts on failure. Use `wk_request_body_read` to
 handle stream and allocation errors explicitly.
 
@@ -114,7 +115,7 @@ The guide is [Key-value and queues](../../docs/kv-and-queues.md#c); the
 jobs app is [`examples/c-jobs`](../../examples/c-jobs). `test/run.sh` runs
 the native unit tests of the framing, codecs, shard hash, read cache,
 workflow status and clients with the host's C compiler.
-`bash test/run-http.sh` tests body reads against fake WASI imports, including
+`test/run-http.sh` tests body reads against fake WASI imports, including
 broken streams, unavailable bodies, allocation failures and repeated reads.
 It needs `wit-bindgen` to generate the C declarations.
 

@@ -51,7 +51,8 @@ pub use delete::{DeleteApp, LATE_WRITES, delete_app};
 pub use diff::Diff;
 pub use follow::slow_follower_compiles;
 pub use manifest::{
-    Changes, Current, FrontChange, Manifest, Part, Version, VersionFront, format_config,
+    CONNECTION_KINDS, Changes, Connection, Current, DEFAULT_POOL, FrontChange, MAX_BYTES,
+    MAX_CONNECTIONS, MAX_POOL, MAX_ROWS, Manifest, Part, Version, VersionFront, format_config,
 };
 pub use readers::{Readers, RestoreCheck, live_nodes};
 
@@ -305,6 +306,10 @@ pub struct AppRef {
     /// The minor version this writer acts as, when it is not this build's
     /// ([`AppRef::as_version`]).
     writer: Option<wasmkeep_cluster::app_format::floor::Minor>,
+    /// Whether this writer carries the connector (ADR 0032, section 15):
+    /// this build's [`wasmkeep_cluster::upgrade::CONNECTIONS_BUILT`], which
+    /// only this crate's tests change.
+    connections_built: bool,
 }
 
 /// The app's tombstone, under `apps/<t>/<a>/` (ADR 0028, section 5).
@@ -317,6 +322,33 @@ const RECREATED: &str = "recreated";
 /// The local copy of [`RECREATED`], in the app's folder under the data
 /// directory.
 const RECREATED_LOCAL: &str = ".recreated";
+
+/// What a node's witness store is told of its app at a start (ADR 0046):
+/// the store keeps nothing of an app that was deleted and created again,
+/// whose generations start over.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WitnessEpoch {
+    /// The app's identity since it was last created: from the `recreated`
+    /// marker alone. Not the epoch of its files, which a restore changes
+    /// too: generations do not go down across a restore, and a restore
+    /// that is called off must leave what a store holds.
+    pub epoch: String,
+    /// The app was created again since this node last prepared its local
+    /// files of it: the node has not served the app since, so what its
+    /// store holds under the app's name is the earlier app's. Only from a
+    /// local marker that is there and differs from the bucket's. A marker
+    /// that is missing proves nothing: the local files also go when a
+    /// restore fences the app, and that restore may be called off.
+    pub recreated_since: bool,
+    /// Where that finding is kept until the store has acted on it and
+    /// recorded the epoch, which removes it: a start that fails in
+    /// between (nothing deployed yet, a crash) must not use it up, since
+    /// the local marker is rewritten at once.
+    pub evidence: Option<std::path::PathBuf>,
+}
+
+/// The file [`WitnessEpoch::evidence`] names, in the app's local folder.
+const RECREATED_SINCE: &str = ".witness-recreated";
 
 impl AppRef {
     /// App `app` of `tenant`, under the bucket key prefix `prefix` (may be
@@ -335,7 +367,24 @@ impl AppRef {
             tenant: tenant.to_owned(),
             app: app.to_owned(),
             writer: None,
+            connections_built: wasmkeep_cluster::upgrade::CONNECTIONS_BUILT,
         }
+    }
+
+    /// The same app, written to by a `wasmkeep` that carries the connector
+    /// or not, whatever this build is: for this crate's tests only, so no
+    /// command can write a connection a build without the connector
+    /// cannot serve.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn with_connections_built(mut self, built: bool) -> Self {
+        self.connections_built = built;
+        self
+    }
+
+    /// Whether this writer carries the connector ([`Self::connections_built`]).
+    pub(crate) fn connections_built(&self) -> bool {
+        self.connections_built
     }
 
     /// The same app, written to as a `wasmkeep` of minor version `minor`
@@ -595,6 +644,18 @@ impl AppRef {
     /// # Errors
     /// [`DeployError::Deleted`], the bucket, or the local folder.
     pub async fn prepare_local(&self, local: &std::path::Path) -> Result<String, DeployError> {
+        Ok(self.prepare_local_and_witness(local).await?.0)
+    }
+
+    /// [`Self::prepare_local`], and what this node's witness store needs to
+    /// know of the app (ADR 0046): see [`WitnessEpoch`].
+    ///
+    /// # Errors
+    /// As [`Self::prepare_local`].
+    pub async fn prepare_local_and_witness(
+        &self,
+        local: &std::path::Path,
+    ) -> Result<(String, WitnessEpoch), DeployError> {
         let remove = |why: &str| {
             if local.exists() {
                 tracing::warn!(dir = %local.display(), "{why}: removing this node's local files of the app");
@@ -622,12 +683,19 @@ impl AppRef {
         // A local marker this node cannot read is an error, never a reason
         // to remove the app's files.
         let mut stale = false;
+        let mut recreated_since = false;
         for (file, value) in &markers {
             if let Some((body, _)) = value {
                 let ours = read_local_marker(&local.join(file))?;
-                stale |= !marker_matches(Some(body.as_slice()), ours.as_deref());
+                let differs = !marker_matches(Some(body.as_slice()), ours.as_deref());
+                stale |= differs;
+                recreated_since |= differs && ours.is_some() && *file == RECREATED_LOCAL;
             }
         }
+        // The `recreated` marker alone: a restore writes `restored` when
+        // it is prepared, and may be called off after.
+        let witness_epoch =
+            crate::blobs::epoch(markers[0].1.as_ref().map(|(body, _)| body.as_slice()), None);
         if stale {
             remove("the app was recreated or restored since this node last ran it")?;
             std::fs::create_dir_all(local).map_err(bucket)?;
@@ -637,7 +705,20 @@ impl AppRef {
                 }
             }
         }
-        Ok(epoch)
+        // Kept in the folder just prepared, or found there from a start
+        // that did not get as far as the store.
+        let evidence = local.join(RECREATED_SINCE);
+        if recreated_since {
+            std::fs::create_dir_all(local).map_err(bucket)?;
+            std::fs::write(&evidence, b"").map_err(bucket)?;
+        }
+        let recreated_since = recreated_since || evidence.exists();
+        let witness = WitnessEpoch {
+            epoch: witness_epoch,
+            recreated_since,
+            evidence: recreated_since.then_some(evidence),
+        };
+        Ok((epoch, witness))
     }
 
     async fn get(&self, key: &str) -> Result<Option<(Vec<u8>, UpdateVersion)>, DeployError> {
@@ -791,6 +872,7 @@ impl AppRef {
             placing: manifest.placing.clone(),
             limits: manifest.limits.clone(),
             front,
+            connections: manifest.connections.clone(),
         })
     }
 
@@ -902,6 +984,9 @@ pub struct StorageImports {
     /// `wasmkeep:actor/blobs`, any function of it: a node announcing
     /// `blobs` (ADR 0030, section 11).
     pub blobs: bool,
+    /// Any interface of `wasmkeep:connect`: a node announcing `connect`,
+    /// on an app finalized at its version (ADR 0032, section 15).
+    pub connect: bool,
 }
 
 impl StorageImports {
@@ -919,6 +1004,10 @@ impl StorageImports {
             };
             if name.starts_with("wasmkeep:actor/blobs@") {
                 found.blobs = true;
+                continue;
+            }
+            if name.starts_with("wasmkeep:connect/") {
+                found.connect = true;
                 continue;
             }
             if !name.starts_with("wasmkeep:actor/storage@") {

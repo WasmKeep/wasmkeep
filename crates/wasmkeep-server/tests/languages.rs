@@ -22,7 +22,32 @@ use wasmkeep_server::{ActorConfig, ActorService};
 #[path = "support/guests.rs"]
 mod guests;
 
-async fn start(data: &Path, wasm: &[u8]) -> (SocketAddr, ActorService, oneshot::Sender<()>) {
+/// A server on a data directory: its address, its service, and what
+/// stops it.
+struct Server {
+    addr: SocketAddr,
+    service: ActorService,
+    stop: oneshot::Sender<()>,
+    serving: tokio::task::JoinHandle<Result<(), wasmkeep_server::Error>>,
+}
+
+impl Server {
+    /// Stops the server and waits until it has ended and its actors are
+    /// dropped (their databases closed): only then may another server
+    /// open the same data directory.
+    async fn stop(self) {
+        drop(self.stop);
+        tokio::time::timeout(Duration::from_secs(30), self.serving)
+            .await
+            .expect("the server still runs 30 s after its stop")
+            .expect("the server task")
+            .expect("the server");
+        // `serve` stops the actors before it returns.
+        assert_eq!(self.service.resident(), 0, "an actor outlived the stop");
+    }
+}
+
+async fn start(data: &Path, wasm: &[u8]) -> Server {
     let runtime = Runtime::new(&RuntimeConfig {
         max_instances: 16,
         ..RuntimeConfig::default()
@@ -40,10 +65,15 @@ async fn start(data: &Path, wasm: &[u8]) -> (SocketAddr, ActorService, oneshot::
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let (stop, stopped) = oneshot::channel::<()>();
-    tokio::spawn(wasmkeep_server::serve(listener, service.clone(), async {
+    let serving = tokio::spawn(wasmkeep_server::serve(listener, service.clone(), async {
         let _ = stopped.await;
     }));
-    (addr, service, stop)
+    Server {
+        addr,
+        service,
+        stop,
+        serving,
+    }
 }
 
 async fn send(addr: SocketAddr, method: &str, path: &str) -> (u16, String) {
@@ -71,7 +101,8 @@ async fn send(addr: SocketAddr, method: &str, path: &str) -> (u16, String) {
 /// restart of the server.
 async fn counter_contract(lang: &str, wasm: &[u8]) {
     let data = tempfile::tempdir().unwrap();
-    let (addr, service, stop) = start(data.path(), wasm).await;
+    let server = start(data.path(), wasm).await;
+    let (addr, service) = (server.addr, server.service.clone());
 
     assert_eq!(
         send(addr, "GET", "/actor/counter/a").await,
@@ -114,10 +145,12 @@ async fn counter_contract(lang: &str, wasm: &[u8]) {
         "{lang}: after hibernation"
     );
 
-    // A restart: a new server on the same data directory.
-    drop(stop);
+    // A restart: a new server on the same data directory, once the old
+    // one has ended.
     drop(service);
-    let (addr, _service, _stop) = start(data.path(), wasm).await;
+    server.stop().await;
+    let server = start(data.path(), wasm).await;
+    let addr = server.addr;
     assert_eq!(
         send(addr, "POST", "/actor/counter/a").await,
         (200, "3".into()),
@@ -129,7 +162,8 @@ async fn counter_contract(lang: &str, wasm: &[u8]) {
 /// The Python and MoonBit fixtures throw a secret-bearing error here.
 async fn exception_contract(lang: &str, wasm: &[u8]) {
     let data = tempfile::tempdir().unwrap();
-    let (addr, _service, _stop) = start(data.path(), wasm).await;
+    let server = start(data.path(), wasm).await;
+    let addr = server.addr;
     assert_eq!(
         send(addr, "GET", "/actor/counter/a/__test_exception").await,
         (500, "actor error".into()),

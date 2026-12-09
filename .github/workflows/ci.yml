@@ -253,12 +253,14 @@ jobs:
 
   # Three jobs, not a matrix: a matrix skipped as a whole reports one check
   # under its unexpanded name, and each of these names is a required check.
-  # 60 minutes: the full suite took 44 of 45 here. A limit costs the queue
-  # nothing until a run hangs; splitting the TLS copy of the cluster suite
-  # into its own job would take a second runner and a second build.
+  # 90 minutes: the full suite took 44 of 45 here, then 51 after the
+  # connector suites, and two runs on slow runners were stopped at 60 with
+  # nothing failing. A limit costs the queue nothing until a run hangs;
+  # splitting the TLS copy of the cluster suite into its own job would take
+  # a second runner and a second build.
   test-linux:
     name: test (ubuntu-latest)
-    timeout-minutes: 60
+    timeout-minutes: 90
     needs: changes
     if: ${{ !cancelled() && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && needs.changes.result != 'skipped' && (needs.changes.result != 'success' || needs.changes.outputs.code != 'false') }}
     runs-on: ubuntu-latest
@@ -473,6 +475,44 @@ jobs:
       - name: S3 suites and the backup-restore drill
         run: ./scripts/s3-suites.sh
 
+  connect:
+    # The suites gated on a PostgreSQL (ADR 0032's connector), against the
+    # same service as the test job's feed target. scripts/connect-suites.sh
+    # is the one list of what runs (the same as `scripts/check.sh
+    # --connect`); until the connector's suites exist it says so and passes.
+    # Not a required check.
+    name: connect (PostgreSQL)
+    timeout-minutes: 45
+    needs: changes
+    if: ${{ !cancelled() && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && needs.changes.result != 'skipped' && (needs.changes.result != 'success' || needs.changes.outputs.code != 'false') }}
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:18.4
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: feed-test
+          POSTGRES_DB: feed_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d feed_test"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      WASMKEEP_TEST_POSTGRES_URL: postgres://postgres:feed-test@localhost:5432/feed_test
+      # A dispatched or scheduled run has no pull request base: compare
+      # with this commit, so check.sh runs its light checks and --connect.
+      CHECK_BASE: HEAD
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
+        with:
+          tool: cargo-nextest@0.9.151
+      - run: ./scripts/check.sh --connect
+
   ltx:
     name: LTX conformance (Go reference)
     timeout-minutes: 15
@@ -536,6 +576,7 @@ jobs:
             examples/workflows/app
             examples/db/database
             examples/db/app
+            examples/pg
             examples/todo-front/todos
             examples/todo-front/front
             crates/wasmkeep-server/tests/guests/test-actor
@@ -651,6 +692,14 @@ jobs:
           for ex in examples/d-*/; do "$ex/build.sh"; done
           for ex in examples/moonbit-*/; do "$ex/build.sh"; done
           for ex in examples/csharp-*/; do "$ex/build.sh"; done
+      # The C, D and MoonBit request-body readers over fake WASI imports:
+      # a body whose trailers report an error is not a complete one.
+      - name: C, D and MoonBit SDKs (body reader tests)
+        run: |
+          sdks/c/test/run.sh
+          sdks/c/test/run-http.sh
+          sdks/d/test/run.sh
+          sdks/moonbit/test/run.sh
       # The Python SDK as a package: its unit tests, its WIT copy against the
       # host's, then the wheel built, checked and installed alone in a fresh
       # environment. The counter built from that installed wheel replaces the
@@ -726,6 +775,7 @@ jobs:
             examples/workflows/app
             examples/db/database
             examples/db/app
+            examples/pg
             examples/todo-front/todos
             examples/todo-front/front
       - uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3

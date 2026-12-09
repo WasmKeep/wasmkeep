@@ -62,12 +62,13 @@ impl std::fmt::Display for Failed {
     }
 }
 
-/// A probe folder no other run uses.
-fn random_hex() -> String {
-    let t = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default();
-    format!("{:016x}{:08x}", t.as_nanos() as u64, std::process::id())
+/// A probe folder no other run uses: 16 random bytes from the operating
+/// system, as hex (the clock and the process id alone repeat across
+/// machines starting together).
+fn random_hex() -> Result<String, Failed> {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).map_err(|e| Failed(format!("OS randomness: {e}")))?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
 /// The start proof: signs download links for the link endpoint and sends
@@ -82,7 +83,7 @@ pub async fn prove(
     prefix: &str,
     http: &reqwest::Client,
 ) -> Result<(), Failed> {
-    let base = format!("{}probe/blob-links/{}", with_slash(prefix), random_hex());
+    let base = format!("{}probe/blob-links/{}", with_slash(prefix), random_hex()?);
     let (a, b) = (
         Path::from(format!("{base}/a")),
         Path::from(format!("{base}/b")),
@@ -236,11 +237,13 @@ pub async fn checks(
             .await
             .map(|()| "the signed type and name, one key only, no changed parameter".into()),
     )];
-    let path = Path::from(format!(
-        "{}probe/blob-links/{}/e",
-        with_slash(prefix),
-        random_hex()
-    ));
+    let path = match random_hex() {
+        Ok(probe) => Path::from(format!("{}probe/blob-links/{probe}/e", with_slash(prefix))),
+        Err(e) => {
+            out.push(("presigned-expiry", Err(e)));
+            return out;
+        }
+    };
     let expired = async {
         store
             .put(&path, PutPayload::from_static(b"e"))

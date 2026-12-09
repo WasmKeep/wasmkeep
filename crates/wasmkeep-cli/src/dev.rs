@@ -181,15 +181,14 @@ pub(crate) fn run(options: DevOptions) -> anyhow::Result<()> {
     let _entered = rt.enter();
     let runtime = Runtime::new(&RuntimeConfig::default())?;
 
-    let mut classes = Vec::new();
-    for p in &projects {
+    let (classes, seen) = first_builds(&projects, |p| {
         tracing::info!(class = %p.class, dir = %p.dir.display(), "building");
         let wasm = p
             .build()
             .with_context(|| format!("building {}", p.dir.display()))?;
         let component = runtime.compile(&wasm)?;
-        classes.push((p.class.clone(), component, wasm));
-    }
+        Ok((p.class.clone(), component, wasm))
+    })?;
     wasmkeep_cli::prepare_data_root(&options.data_dir)?;
     let mut config = ActorConfig::new(&options.data_dir);
     config.egress = options.egress.clone();
@@ -220,7 +219,7 @@ pub(crate) fn run(options: DevOptions) -> anyhow::Result<()> {
         }
         tracing::info!("watching for changes (Ctrl-C to stop)");
 
-        let watcher = tokio::spawn(watch(projects, service.clone(), options.poll));
+        let watcher = tokio::spawn(watch(projects, seen, service.clone(), options.poll));
         let served = wasmkeep_server::serve(listener, service, async {
             crate::stop_signal().await;
             tracing::info!("shutting down");
@@ -231,10 +230,25 @@ pub(crate) fn run(options: DevOptions) -> anyhow::Result<()> {
     })
 }
 
-/// Polls each project; on a change, rebuilds and swaps the class. A failed
-/// build keeps the previous version serving.
-async fn watch(projects: Vec<Project>, service: ActorService, poll: Duration) {
-    let mut seen: Vec<_> = projects.iter().map(Project::fingerprint).collect();
+/// Builds each project once, with `build`, each one's fingerprint taken
+/// before its build starts: an edit saved during the first build is a
+/// change for the watcher's first poll, so it is rebuilt.
+fn first_builds<T>(
+    projects: &[Project],
+    mut build: impl FnMut(&Project) -> anyhow::Result<T>,
+) -> anyhow::Result<(Vec<T>, Vec<u64>)> {
+    let seen: Vec<_> = projects.iter().map(Project::fingerprint).collect();
+    let built = projects
+        .iter()
+        .map(&mut build)
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    Ok((built, seen))
+}
+
+/// Polls each project from the fingerprints `seen` before the first build;
+/// on a change, rebuilds and swaps the class. A failed build keeps the
+/// previous version serving.
+async fn watch(projects: Vec<Project>, mut seen: Vec<u64>, service: ActorService, poll: Duration) {
     loop {
         tokio::time::sleep(poll).await;
         for (i, project) in projects.iter().enumerate() {
@@ -364,6 +378,27 @@ mod tests {
     }
 
     #[cfg(unix)]
+    /// An edit saved while the first build runs is a change for the first
+    /// poll: the baseline is taken before the build.
+    #[test]
+    fn an_edit_during_the_first_build_is_a_change() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("src")).unwrap();
+        std::fs::write(dir.path().join("src/lib.rs"), "// 1").unwrap();
+        let projects = vec![Project {
+            dir: dir.path().to_path_buf(),
+            class: "c".into(),
+            package_id: "c".into(),
+        }];
+        let (built, seen) = first_builds(&projects, |p| {
+            std::fs::write(p.dir.join("src/lib.rs"), "// edited during the build").unwrap();
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(built.len(), 1);
+        assert_ne!(seen[0], projects[0].fingerprint(), "the edit is a change");
+    }
+
     #[test]
     fn fingerprints_do_not_follow_symlink_cycles() {
         let dir = tempfile::tempdir().unwrap();

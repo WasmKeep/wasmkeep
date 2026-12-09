@@ -440,10 +440,7 @@ fn check(w: &World) -> Result<(), String> {
 }
 
 fn seeds() -> u64 {
-    std::env::var("WASMKEEP_SIM_SEEDS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(500)
+    wasmkeep_sim::seeds_or(500)
 }
 
 #[test]

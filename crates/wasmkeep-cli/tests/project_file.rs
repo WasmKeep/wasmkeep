@@ -427,3 +427,56 @@ fn dev_rebuilds_on_watch_and_a_failed_build_keeps_the_previous_version() {
     });
     assert_eq!(request(addr, "GET", "/actor/c/x", "", "").unwrap().0, 200);
 }
+
+/// The `[dev] env` file of local values is never published: inside the
+/// assets directory, or there under another name (a hard link), the deploy
+/// is refused before the bucket is opened.
+#[test]
+fn a_deploy_refuses_the_dev_env_file_among_the_assets() {
+    let text = "[app]\ntenant = \"acme\"\nname = \"site\"\n[assets]\ndir = \"public\"\n\
+                [dev]\nenv = \"public/local.env\"\n";
+    let dir = project(text);
+    std::fs::create_dir_all(dir.path().join("public")).unwrap();
+    std::fs::write(dir.path().join("public/index.html"), "hi").unwrap();
+    std::fs::write(dir.path().join("public/local.env"), "SECRET=hunter2\n").unwrap();
+    std::fs::set_permissions(
+        dir.path().join("public/local.env"),
+        std::os::unix::fs::PermissionsExt::from_mode(0o600),
+    )
+    .unwrap();
+    let (ok, out) = wasmkeep(dir.path(), &["deploy", "--bucket", NO_BUCKET]);
+    assert!(!ok && !reached_the_bucket(&out), "{out}");
+    assert!(
+        out.contains("local.env") && out.contains("[dev] file (env or connections)"),
+        "{out}"
+    );
+
+    // Kept outside, hard-linked in under an innocent name, deep down.
+    let text = "[app]\ntenant = \"acme\"\nname = \"site\"\n[assets]\ndir = \"public\"\n\
+                [dev]\nenv = \"local.env\"\n";
+    let dir = project(text);
+    std::fs::create_dir_all(dir.path().join("public/a/b/c")).unwrap();
+    std::fs::write(dir.path().join("public/index.html"), "hi").unwrap();
+    std::fs::write(dir.path().join("local.env"), "SECRET=hunter2\n").unwrap();
+    std::fs::set_permissions(
+        dir.path().join("local.env"),
+        std::os::unix::fs::PermissionsExt::from_mode(0o600),
+    )
+    .unwrap();
+    std::fs::hard_link(
+        dir.path().join("local.env"),
+        dir.path().join("public/a/b/c/notes.txt"),
+    )
+    .unwrap();
+    let (ok, out) = wasmkeep(dir.path(), &["deploy", "--bucket", NO_BUCKET]);
+    assert!(!ok && !reached_the_bucket(&out), "{out}");
+    assert!(
+        out.contains("notes.txt") && out.contains("[dev] file (env or connections)"),
+        "{out}"
+    );
+
+    // Without the link, the same project goes on to the bucket.
+    std::fs::remove_file(dir.path().join("public/a/b/c/notes.txt")).unwrap();
+    let (ok, out) = wasmkeep(dir.path(), &["deploy", "--bucket", NO_BUCKET]);
+    assert!(!ok && reached_the_bucket(&out), "{out}");
+}

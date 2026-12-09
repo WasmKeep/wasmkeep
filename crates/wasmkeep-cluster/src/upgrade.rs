@@ -300,6 +300,18 @@ pub const GENERATION_FLOOR: Format = row(
     "the_generation_floor_is_absent_exact_or_refused",
 );
 
+/// The row of the `_connection` secrets scope (ADR 0032, section 15): a
+/// set that gains its first `_connection` entry is written only when the
+/// app's floor is at the version that introduced it and every live node
+/// of the app announces `connect`. The set has no header of its own; a
+/// reader without the scope fails to open the whole set.
+pub const CONNECTION_SECRETS: Format = row(
+    "secrets scope _connection",
+    CONNECT_SINCE,
+    Rule::Gate(&["connect"]),
+    "a_connection_entry_is_refused_by_a_reader_without_the_scope",
+);
+
 /// The gate table (ADR 0043, section 2), as data. A test fails when a
 /// `wasmkeep-<name> <n>` literal exists in the crates without a row here.
 /// `since` is the first release whose tree holds the form.
@@ -440,6 +452,25 @@ pub const FORMATS: &[Format] = &[
         ]),
         "manifests_with_unknown_or_inconsistent_lines_are_refused",
     ),
+    // A version with a connection (`connection <binding> ...`, ADR 0032,
+    // section 3). Its words depend on its content: `connect` and the words
+    // of manifest 8 always, `witness` only if it also has a `peer-held`
+    // class, which [`peer_held`] checks on row 9. Written only for a
+    // version that has a connection ([`connections`]).
+    row(
+        "wasmkeep-manifest 10",
+        CONNECT_SINCE,
+        Rule::Gate(&[
+            "connect",
+            "apart",
+            "assets",
+            "rate_limits",
+            "flush",
+            "ends",
+            "front",
+        ]),
+        "manifests_with_unknown_or_inconsistent_lines_are_refused",
+    ),
     row(
         "current",
         m(0, 4),
@@ -458,6 +489,7 @@ pub const FORMATS: &[Format] = &[
         Rule::Gate(&[]),
         "an_object_under_another_header_is_refused",
     ),
+    CONNECTION_SECRETS,
     row(
         "wasmkeep-app-deleted 1",
         m(0, 4),
@@ -576,7 +608,7 @@ pub fn format(name: &str) -> Option<&'static Format> {
     FORMATS.iter().find(|f| f.name == name)
 }
 
-/// The deploy manifest's row for format `number` (1 to 9 today).
+/// The deploy manifest's row for format `number` (1 to 10 today).
 pub fn manifest_format(number: u8) -> Option<&'static Format> {
     format(&format!("wasmkeep-manifest {number}"))
 }
@@ -758,6 +790,204 @@ pub fn peer_held<'a>(
     }
     gate(row, floor, live)?;
     Ok(())
+}
+
+/// The version of manifest 10, of the `_connection` secrets scope and of
+/// the word `connect` (ADR 0032, section 15).
+pub const CONNECT_SINCE: Minor = m(0, 13);
+
+/// Whether this build carries the connector itself: the `wasmkeep:connect`
+/// host functions and the pool behind them (ADR 0032). A build that reads
+/// manifest 10 and the `_connection` scope without them never announces
+/// `connect`, and refuses to write either, naming [`CONNECTIONS_RELEASE`].
+/// Set by the change that adds the host functions, and by nothing else:
+/// there is no flag or setting that turns it on. This build carries them
+/// (`wasmkeep-server`'s `connect` module).
+pub const CONNECTIONS_BUILT: bool = true;
+
+/// The release that carries connections, as a build without them names it
+/// ([`ConnectionsBlocked::NotBuilt`]). Always above this build's version
+/// while [`CONNECTIONS_BUILT`] is off (a test holds it there).
+pub const CONNECTIONS_RELEASE: Minor = m(0, 13);
+
+/// What a connection gate is asked about (ADR 0032, section 15), as its
+/// refusal names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnectionUse {
+    /// A version with a `connection` line (manifest 10).
+    Deploy,
+    /// A secrets set that gains its first `_connection` entry.
+    Secrets,
+    /// A component that imports an interface of `wasmkeep:connect`.
+    Import,
+}
+
+impl std::fmt::Display for ConnectionUse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Deploy => "a version with a connection (`[connections]`, manifest format 10)",
+            Self::Secrets => "a `_connection` secret (the URL of a connection)",
+            Self::Import => "a component that imports `wasmkeep:connect`",
+        })
+    }
+}
+
+/// Why a connection may not be written now ([`connections`], ADR 0032,
+/// section 15). Each names what to do; none names a URL or a part of one.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ConnectionsBlocked {
+    /// Live nodes of the app do not announce `connect`: `older` run a
+    /// version before the word (each `id (version)`), `quiet` run one at
+    /// or after it built without the connector.
+    #[error("{}", connection_nodes(*what, older, quiet))]
+    Nodes {
+        /// What was asked.
+        what: ConnectionUse,
+        /// Below the word's version, each `id (version)`.
+        older: Vec<String>,
+        /// At or above it, without the word, each `id (version)`.
+        quiet: Vec<String>,
+    },
+    /// This `wasmkeep` does not carry the connector.
+    #[error(
+        "{what} needs a `wasmkeep` that carries connections, and this one ({this}) does not \
+         carry connections: they arrive with WasmKeep {release}. Nothing was written"
+    )]
+    NotBuilt {
+        /// What was asked.
+        what: ConnectionUse,
+        /// This build's version.
+        this: &'static str,
+        /// [`CONNECTIONS_RELEASE`].
+        release: Minor,
+    },
+    /// The app's floor is below the version of manifest 10.
+    #[error(
+        "{what} needs the app's upgrade floor at {needs}, and it is {floor}: once every node \
+         runs {needs} or later, run `wasmkeep cluster upgrade finalize`, then try again"
+    )]
+    Floor {
+        /// What was asked.
+        what: ConnectionUse,
+        /// The version that introduced manifest 10.
+        needs: Minor,
+        /// The floor in force.
+        floor: Minor,
+    },
+    /// The rest of the format's gate (its other words, an unreadable
+    /// floor).
+    #[error(transparent)]
+    Gate(#[from] Blocked),
+}
+
+/// [`ConnectionsBlocked::Nodes`]'s sentence.
+fn connection_nodes(what: ConnectionUse, older: &[String], quiet: &[String]) -> String {
+    let mut out = format!("{what} needs every live node of the app to announce `connect`");
+    if !older.is_empty() {
+        out.push_str(&format!(
+            "; older nodes without it: {}. Upgrade each to {} or later (or stop it)",
+            older.join(", "),
+            CONNECT_SINCE.max(CONNECTIONS_RELEASE)
+        ));
+    }
+    if !quiet.is_empty() {
+        out.push_str(&format!(
+            "; nodes whose build does not carry connections: {}. They arrive with \
+             WasmKeep {CONNECTIONS_RELEASE}: run such a build on each (or stop it)",
+            quiet.join(", ")
+        ));
+    }
+    out.push_str(", then try again");
+    out
+}
+
+/// Whether `what` may be written now (ADR 0032, section 15), from whether
+/// the asking `wasmkeep` carries the connector (`built`: this build's is
+/// [`CONNECTIONS_BUILT`]; `this` names its version), the app's floor and
+/// its live nodes as read. In this order, so that each refusal names what
+/// blocks first: every live node of the app announcing `connect` (a node
+/// of a version before the word is named, as is one built without the
+/// connector), this `wasmkeep` carrying it, the floor at the version of
+/// manifest 10, then the rest of manifest 10's gate (the words of manifest
+/// 8; a version with a connection needs `witness` only if it also has a
+/// `peer-held` class, which [`peer_held`] checks).
+///
+/// Every live node counts, one run without the app's secrets included: it
+/// still reads the manifest. A node run without the witness capability
+/// does not block: `witness` is not among the words.
+///
+/// # Errors
+/// What blocks, and what to do.
+pub fn connections<'a>(
+    what: ConnectionUse,
+    built: bool,
+    this: &'static str,
+    floor: Result<Option<Minor>, floor::Unknown>,
+    live: impl IntoIterator<Item = &'a NodeInfo> + Clone,
+) -> Result<(), ConnectionsBlocked> {
+    let (mut older, mut quiet) = (Vec::new(), Vec::new());
+    for n in live.clone() {
+        if n.announces("connect") {
+            continue;
+        }
+        let named = format!("{} ({})", n.id, n.version);
+        match Minor::of_node_version(&n.version) {
+            Some(v) if v >= CONNECT_SINCE => quiet.push(named),
+            _ => older.push(named),
+        }
+    }
+    if !older.is_empty() || !quiet.is_empty() {
+        return Err(ConnectionsBlocked::Nodes { what, older, quiet });
+    }
+    if !built {
+        return Err(ConnectionsBlocked::NotBuilt {
+            what,
+            this,
+            release: CONNECTIONS_RELEASE,
+        });
+    }
+    let in_force = floor::in_force(
+        floor
+            .clone()
+            .map_err(|e| Blocked::FloorUnreadable { len: e.len })?,
+    );
+    if in_force < CONNECT_SINCE {
+        return Err(ConnectionsBlocked::Floor {
+            what,
+            needs: CONNECT_SINCE,
+            floor: in_force,
+        });
+    }
+    let row = match what {
+        ConnectionUse::Secrets => &CONNECTION_SECRETS,
+        ConnectionUse::Deploy | ConnectionUse::Import => {
+            manifest_format(10).ok_or(Blocked::FloorUnreadable { len: 0 })?
+        }
+    };
+    gate(row, floor, live)?;
+    Ok(())
+}
+
+/// [`connections`] for a secrets write (ADR 0032, section 15): refused
+/// only for a resulting set that has a `_connection` entry (`has`) when
+/// the set before had none (`had`). A set that already has one is not
+/// refused, as for `_front`: refusing would only block a repair. There is
+/// no `--force`.
+///
+/// # Errors
+/// What blocks, and what to do.
+pub fn connection_secrets<'a>(
+    had: bool,
+    has: bool,
+    built: bool,
+    this: &'static str,
+    floor: Result<Option<Minor>, floor::Unknown>,
+    live: impl IntoIterator<Item = &'a NodeInfo> + Clone,
+) -> Result<(), ConnectionsBlocked> {
+    if had || !has {
+        return Ok(());
+    }
+    connections(ConnectionUse::Secrets, built, this, floor, live)
 }
 
 /// The ids of the nodes among `live` that do not announce every word of
@@ -2026,6 +2256,16 @@ pub enum RestoreFloor {
     CreateIfNew(Minor),
 }
 
+/// What a gated manifest format carries, for a refusal that names it.
+fn manifest_content(name: &str) -> &'static str {
+    match name {
+        "wasmkeep-manifest 8" => "a per-class placement key, apart-from or spread",
+        "wasmkeep-manifest 9" => "a `peer-held` class",
+        "wasmkeep-manifest 10" => "a connection",
+        _ => "a line older nodes cannot read",
+    }
+}
+
 /// The floor a whole-app restore leaves in its target (ADR 0043, section
 /// 3, "A restore"). An app's floor is only ever raised, across a restore
 /// too: the target ends on the higher of the floor it has (`existing`)
@@ -2076,10 +2316,10 @@ pub fn restore_floor<'a>(
     };
     let needs = format.since;
     let what = format!(
-        "the backup holds a version in {} (a per-class placement key, apart-from or \
-         spread), which needs the app's upgrade floor at {needs}, and the restored app's \
-         would be {floor}",
-        format.name
+        "the backup holds a version in {} ({}), which needs the app's upgrade floor at \
+         {needs}, and the restored app's would be {floor}",
+        format.name,
+        manifest_content(format.name)
     );
     if existing.is_some() || archived.is_some() {
         return Err(format!(

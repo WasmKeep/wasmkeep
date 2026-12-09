@@ -49,7 +49,7 @@ TinyGo against the WIT the module ships (`wit/`), and serve it (see also
 
 ```bash
 go mod init hits
-go get github.com/wasmkeep/wasmkeep/sdks/go@v0.12.0
+go get github.com/wasmkeep/wasmkeep/sdks/go@v0.13.0
 go mod tidy   # records the module's one dependency
 SDK=$(go list -m -f '{{.Dir}}' github.com/wasmkeep/wasmkeep/sdks/go)
 tinygo build -target=wasip2 -no-debug -opt=2 \
@@ -67,7 +67,7 @@ program uses them (the host provides them inert: no directories).
 ## Install
 
 Add the module to an app at the version of the WasmKeep release it runs
-on, as above (`go get github.com/wasmkeep/wasmkeep/sdks/go@v0.12.0`, then
+on, as above (`go get github.com/wasmkeep/wasmkeep/sdks/go@v0.13.0`, then
 `go mod tidy` once the app imports a package).
 
 The module carries the same version number as the server (in the
@@ -107,6 +107,12 @@ line at the release's version; it fails while the line still names
 | `Env(name)` | The class's configuration value or secret (`deploy --config`, `secrets set`, `serve --env`; last wins), and whether it is set |
 | `Self()` | This actor's `Address` (`Tenant`, `Class`, `Name`) |
 | `DeleteSelf()`, `NowMs()` | |
+
+Body reads cache either the complete body or a failure; they never return
+part of a body, whether its stream broke off or the host reported its
+completion as failed. `ReadBody()` returns `nil` and the error; `Body()`
+and `Text()` panic on failure, so use `ReadBody()` to answer it yourself
+(a 400, say).
 
 A panic in a hook traps the instance: the event fails, as an error does.
 The full documentation is in the package comments (`go doc ./wasmkeep`).

@@ -1,0 +1,26 @@
+# A value in a row, and what each SDK reads it as.
+# wire|class|text
+# class: null; bool; int (Rust as_i64; TypeScript number for int16 and
+# int32, bigint for int64 and timestamptz); float (Rust as_f64, TypeScript
+# number); text (Rust as_str, TypeScript string); bytes (hex; Rust
+# as_bytes, TypeScript Uint8Array).
+null|null|-
+boolean true|bool|true
+boolean false|bool|false
+int16 -7|int|-7
+int32 123456|int|123456
+int64 -9000000000|int|-9000000000
+int64 9223372036854775807|int|9223372036854775807
+timestamptz 1763125500123456|int|1763125500123456
+float32 1.5|float|1.5
+float64 -2.25|float|-2.25
+float64 NaN|float|NaN
+text héllo|text|héllo
+numeric -12.50|text|-12.50
+uuid a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11|text|a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11
+json {"a": [1, 2]}|text|{"a": [1, 2]}
+date 2026-11-14|text|2026-11-14
+time 13:05:00.25|text|13:05:00.25
+timestamp 2026-11-14 13:05:00.123456|text|2026-11-14 13:05:00.123456
+other 869 10.0.0.1|text|10.0.0.1
+bytea 0001feff|bytes|0001feff

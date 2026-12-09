@@ -523,10 +523,7 @@ fn timed(
 }
 #[test]
 fn seeded_paused_old_holder_and_unanswered_requests_across_two_restores() {
-    let seeds: u64 = std::env::var("WASMKEEP_SIM_SEEDS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(200);
+    let seeds: u64 = wasmkeep_sim::seeds();
     for seed in 0..seeds {
         let mut rng = Rng::new(seed.wrapping_mul(0x9e37_79b9));
         let holder = if rng.chance(50) {

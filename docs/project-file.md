@@ -233,6 +233,7 @@ for matching, headers, limits, the type table, repair and collection.
 | `port` | `8080` | on `127.0.0.1`; `--listen` overrides it |
 | `data-dir` | `.wasmkeep/dev` beside the file | actor databases; `--data-dir` overrides it |
 | `env` | `.env.local` (read if it exists) | local values, `NAME=value` lines, for the front and every class |
+| `connections` | none | the [connections'](adr/0032-external-databases-and-brokers.md) URLs for `wasmkeep dev`, `NAME=URL` lines; `wasmkeep dev` opens the loopback to them |
 
 There is no key for a value, a secret or a bucket. Configuration goes in
 the files `config` names; secrets go in the bucket with `wasmkeep secrets
@@ -240,6 +241,30 @@ set` ([Secrets in the bucket](cluster-deploying.md#secrets-in-the-bucket)); loca
 values go in `.env.local`, which belongs in `.gitignore` (a `config` that
 names the `[dev] env` file, by any path or link, is refused). The bucket is
 `deploy --bucket`, so one file deploys to staging and production alike.
+
+The `[dev] connections` file holds passwords and is never deployed: keep
+it out of version control, as `.env.local`. A deploy is refused when it is
+a `config` file (by any path or link), or inside the `[assets]` directory;
+the asset scan also refuses any file that is the same file under another
+name (a hard link), at any depth, judged on each file it opens. The file
+is held open from the start of the scan, and a deploy during which it is
+replaced (or appears) is refused: run it again. A path there that cannot
+be read, other than a missing file, refuses the deploy.
+
+The `[dev] env` file of local values is kept out of the assets the same
+way: the asset scan refuses it under any name, as above.
+
+`wasmkeep dev` leaves both files out of the assets it serves, with a
+warning, and checks every read: a file of the assets directory replaced
+by a link to one of them between two scans is refused, not served. Each
+file it has seen at those paths stays refused until it stops, a replaced
+one included.
+
+These protections apply in project mode, to the files the project file
+names (`[dev] env` defaults to `.env.local`). `wasmkeep deploy --assets DIR` with flags only (no project file)
+knows of no `[dev] connections` file and filters nothing beyond the
+rules of [static assets](static-assets.md). Asset scans need Unix (Linux
+or macOS), for both commands.
 
 ## `wasmkeep deploy`
 

@@ -358,14 +358,21 @@ With several apps, the public port routes by hostname only:
   then, so that no two parts of the stack can disagree). On HTTP/1.0
   without `Host`, 421. On HTTP/2, `:authority`, and a `Host` beside it
   must match it, or 400.
-- The authority is normalized (lowercase, the port and a trailing dot
-  removed) and looked up in the node file's table, which maps each
-  hostname to one app. An unknown host answers **421 Misdirected
-  Request**; it never falls into a default app.
+- The authority is parsed whole: an IPv6 literal in brackets or a name
+  of dot-separated labels (letters, digits, `-`, `_`), then at most `:`
+  and digits. Anything else (user information, characters after the
+  bracket, a second colon, an empty label) answers 400, never read past.
+  It is normalized (lowercase, the port and a trailing dot removed) and
+  looked up in the node file's table, which maps each hostname to one
+  app. An unknown host answers **421 Misdirected Request**; it never
+  falls into a default app.
 - A connection belongs to the app of its first request, and counts in
   that app's connection share (section 8); a later request on it naming
   another app's host answers 421. Connections that have not sent a
-  first request are bounded by the header read timeout.
+  first request are bounded by the header read timeout. An answer given
+  before any app admitted the connection (the process's health, a
+  refused authority, an unknown host) carries `Connection: close`: such
+  a connection is in no app's share, so it is never kept open.
 - `Forwarded` and `X-Forwarded-Host` are ignored for routing. A trusted
   proxy setting may come later (open questions).
 - The app is attached before admission (rate limits, sockets, body
@@ -409,13 +416,16 @@ logs and metrics report each app's requested and effective ceiling.
 **Residents.** The resident limit is computed once for the process from
 the instance pool, as `fds::resident_limit` does today, and all apps'
 residents count against it. Each app has a floor, `min-resident`
-(default: the limit divided by twice the number of apps, so half the
-pool is reserved evenly and half is shared), and an optional cap,
-`max-resident`. When the limit is full, a wake-up evicts the least
-recently active **idle** resident of any app that is above its floor; an
-app below its floor may always evict an idle resident of an app above
-its own. A wake-up waits, as today, only when no such idle resident
-exists. Choice: eviction across apps with floors, rather than fixed
+(default: what the explicit floors leave of the limit, divided by twice
+the number of apps without one, so half of it is reserved evenly and
+half is shared, and the floors never add up to more than the limit), and
+an optional cap, `max-resident`. When the limit is full, a wake-up evicts
+the least recently active **idle** resident of any app that is above its
+floor; an app below its floor may always evict an idle resident of an
+app above its own. When no app above its floor has an idle resident, a
+wake-up evicts the least recently active idle resident of its own app
+instead (since 0.13.0; before, it waited for an idle timeout). A wake-up waits, as
+today, only when no such idle resident exists. Choice: eviction across apps with floors, rather than fixed
 per-app pools, because fixed pools leave capacity idle in one app while
 another hibernates actors it needs; the floor keeps one busy app from
 holding every slot.

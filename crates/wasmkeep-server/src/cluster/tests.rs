@@ -108,6 +108,8 @@ fn only_nodes_of_the_version_before_are_refused() {
         can_apart: false,
         can_genfloor: false,
         can_witness: false,
+        can_witness_landings: false,
+        can_connect: false,
         witness_store: None,
         can_trace: false,
         process: None,
@@ -850,6 +852,7 @@ async fn only_serving_peers_of_the_same_app_that_are_not_draining_are_chosen() {
         seen: None,
         version: String::new(),
         can_witness: false,
+        can_witness_landings: false,
         witness_store: None,
         serving_since: None,
     };
@@ -921,6 +924,7 @@ async fn only_nodes_that_deliver_this_apps_alarms_share_the_sweep() {
         seen: None,
         version: String::new(),
         can_witness: false,
+        can_witness_landings: false,
         witness_store: None,
         serving_since: None,
     };
@@ -982,6 +986,7 @@ async fn live_nodes_split_the_alarm_sweep_between_them() {
             seen: None,
             version: String::new(),
             can_witness: false,
+            can_witness_landings: false,
             witness_store: None,
             serving_since: None,
         };
@@ -1061,6 +1066,7 @@ async fn a_tls_node_publishes_its_pin_and_is_ready_a_period_later() {
                     seen: None,
                     version: String::new(),
                     can_witness: false,
+                    can_witness_landings: false,
                     witness_store: None,
                     serving_since: None,
                 },
@@ -1082,6 +1088,7 @@ async fn a_tls_node_publishes_its_pin_and_is_ready_a_period_later() {
                     seen: None,
                     version: String::new(),
                     can_witness: false,
+                    can_witness_landings: false,
                     witness_store: None,
                     serving_since: None,
                 },
@@ -1103,6 +1110,7 @@ async fn a_tls_node_publishes_its_pin_and_is_ready_a_period_later() {
                     seen: None,
                     version: String::new(),
                     can_witness: false,
+                    can_witness_landings: false,
                     witness_store: None,
                     serving_since: None,
                 },
@@ -1208,6 +1216,7 @@ async fn refuse_mode_never_reaches_a_peer_in_plaintext() {
                 seen: None,
                 version: String::new(),
                 can_witness: false,
+                can_witness_landings: false,
                 witness_store: None,
                 serving_since: None,
             },
@@ -1229,6 +1238,7 @@ async fn refuse_mode_never_reaches_a_peer_in_plaintext() {
                 seen: None,
                 version: String::new(),
                 can_witness: false,
+                can_witness_landings: false,
                 witness_store: None,
                 serving_since: None,
             },
@@ -3887,6 +3897,8 @@ async fn a_node_lease_dated_ahead_is_logged() {
         can_apart: false,
         can_genfloor: false,
         can_witness: false,
+        can_witness_landings: false,
+        can_connect: false,
         witness_store: None,
         can_trace: false,
         process: None,
@@ -4063,6 +4075,8 @@ fn listed(id: &str, state: wasmkeep_cluster::node_lease::NodeState, age: Duratio
         can_apart: false,
         can_genfloor: false,
         can_witness: false,
+        can_witness_landings: false,
+        can_connect: false,
         witness_store: None,
         can_trace: false,
         process: None,
@@ -5796,6 +5810,113 @@ async fn a_conflicting_local_file_is_set_aside_and_downloaded() {
     .await
     .expect("set aside and downloaded, not refused");
     assert_eq!(restored.verified_head(), h);
+    assert!(
+        wasmkeep_storage::ActorFiles::new(&path)
+            .with(wasmkeep_storage::files::REPLACED)
+            .exists(),
+        "a file changed outside replication is kept aside"
+    );
+}
+
+/// A node that held an actor earlier keeps its file when the actor moves
+/// on. When the actor comes back to it, the restore removes that file (an
+/// exact copy of a position of the history it replays) instead of keeping
+/// a stale copy as `<db>.replaced`.
+#[tokio::test]
+async fn an_earlier_holders_file_on_the_history_is_removed_not_set_aside() {
+    use crate::replica::{Replica, SnapshotKind};
+    use wasmkeep_cluster::app_format;
+    use wasmkeep_storage::files::{REPLACED, SIDECAR};
+    use wasmkeep_storage::{ActorFiles, Storage, StorageConfig};
+    let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    store
+        .put(
+            &StorePath::from(app_format::key("", "t", "default")),
+            app_format::ENABLED_BODY.to_vec().into(),
+        )
+        .await
+        .unwrap();
+    let a = stall_tolerant_node("a", &store);
+    a.identity().await.unwrap();
+    wait_lease_valid(&a).await;
+    let x = ActorAddress::new("t", "c", "x").unwrap();
+    let storage_in = |dir: &std::path::Path| {
+        Storage::new(
+            StorageConfig::new(dir),
+            crate::state_dir(&StateRoot::new("", "t", "default")),
+        )
+    };
+    let restore = async |storage: &Storage| {
+        let hold = LeaseHold::acquire(&a, &x).await.unwrap();
+        let replica = Replica::restore(
+            &a,
+            &x,
+            hold.view(),
+            hold.generation().unwrap(),
+            storage.db_path("c", "x"),
+            1 << 30,
+        )
+        .await
+        .unwrap();
+        (hold, replica)
+    };
+
+    // The earlier holder writes a row and lets the actor go.
+    let earlier_dir = tempfile::tempdir().unwrap();
+    let earlier = storage_in(earlier_dir.path());
+    let (hold, mut replica) = restore(&earlier).await;
+    let mut db = earlier.open("c", "x").unwrap();
+    db.exec("CREATE TABLE t(v)", &[]).unwrap();
+    db.start_capture().unwrap();
+    replica
+        .ship_snapshot(&db.snapshot().unwrap(), SnapshotKind::First)
+        .await
+        .unwrap();
+    db.exec("INSERT INTO t VALUES ('secret')", &[]).unwrap();
+    replica
+        .ship(&db.take_changes().unwrap().unwrap())
+        .await
+        .unwrap();
+    drop((db, replica));
+    assert_eq!(hold.release().await, LeaseReturn::Released);
+    let files = ActorFiles::new(earlier.db_path("c", "x"));
+    assert!(files.with(SIDECAR).exists());
+
+    // Another node (another data directory) takes it and writes on.
+    let other_dir = tempfile::tempdir().unwrap();
+    let other = storage_in(other_dir.path());
+    let (hold, mut replica) = restore(&other).await;
+    let mut db = other.open("c", "x").unwrap();
+    db.start_capture().unwrap();
+    db.exec("INSERT INTO t VALUES ('later')", &[]).unwrap();
+    replica
+        .ship(&db.take_changes().unwrap().unwrap())
+        .await
+        .unwrap();
+    drop((db, replica));
+    assert_eq!(hold.release().await, LeaseReturn::Released);
+
+    // Back on the earlier holder: its file is removed, not kept aside,
+    // and the new file's sidecar is fsynced before it is put in place.
+    let syncs = wasmkeep_storage::faults::sidecar_syncs();
+    let (hold, replica) = restore(&earlier).await;
+    assert!(
+        wasmkeep_storage::faults::sidecar_syncs() > syncs,
+        "the installed file's sidecar was not fsynced"
+    );
+    drop(replica);
+    assert!(
+        !files.with(REPLACED).exists(),
+        "a stale copy of the history was kept aside"
+    );
+    let mut db = earlier.open("c", "x").unwrap();
+    let rows = db.query("SELECT count(*) FROM t", &[]).unwrap();
+    assert_eq!(
+        rows.values,
+        vec![vec![wasmkeep_storage::SqlValue::Integer(2)]]
+    );
+    drop(db);
+    assert_eq!(hold.release().await, LeaseReturn::Released);
 }
 
 /// ADR 0035 follow-up S6: with a recorded floor to reach, a missing link
@@ -6113,6 +6234,8 @@ fn node_info(id: &str) -> NodeInfo {
         can_apart: false,
         can_genfloor: false,
         can_witness: false,
+        can_witness_landings: false,
+        can_connect: false,
         witness_store: None,
         can_trace: false,
         process: None,
@@ -7452,6 +7575,7 @@ async fn pending_pass_release(name: &str) -> PassReleasePending {
             attempts: 0,
             continued: 1,
             fruitless: 0,
+            erase: false,
         },
     );
     gate.refuse_owner_releases
@@ -7789,4 +7913,88 @@ async fn idle_sweep_loop_elects_one_node_and_recovers_a_pass() {
     assert_eq!(a.idle_passes.entries().len(), 1);
     assert_eq!(a.idle_passes.entries()[0].key, key);
     assert!(b.idle_passes.entries().is_empty());
+}
+
+/// A suspicion recorded before any heartbeat named the suspect's instance
+/// takes the first instance seen and stays; one of another instance (the
+/// node restarted) is dropped.
+#[test]
+fn a_suspicion_without_an_instance_takes_the_first_one_seen() {
+    use super::view::keep_suspicion;
+    let mut suspected = None;
+    assert!(keep_suspicion(Some(Some("i1")), &mut suspected));
+    assert_eq!(suspected.as_deref(), Some("i1"));
+    // The next refresh, same instance: still suspected.
+    assert!(keep_suspicion(Some(Some("i1")), &mut suspected));
+    // The node restarted: chosen again at once.
+    assert!(!keep_suspicion(Some(Some("i2")), &mut suspected));
+    // Gone from the peer list, or a heartbeat naming no instance: kept.
+    let mut none = None;
+    assert!(keep_suspicion(None, &mut none));
+    assert!(keep_suspicion(Some(None), &mut none));
+    assert_eq!(none, None);
+}
+
+/// The instance id comes from the operating system's randomness, and the
+/// start fails without it rather than fall back to the pid and the clock.
+#[test]
+fn the_instance_id_needs_randomness() {
+    let id = instance_id(random_hex(8)).unwrap();
+    assert_eq!(id.len(), 16);
+    assert!(id.chars().all(|c| c.is_ascii_hexdigit()));
+    assert_ne!(id, instance_id(random_hex(8)).unwrap());
+    let refused = instance_id(Err("none".to_owned())).unwrap_err();
+    assert!(refused.to_string().contains("instance id"), "{refused}");
+}
+
+/// A rebalance read takes the live peers and the nodes away from one
+/// refresh (ADR 0040, section 14, amendment of 2026-11-28): held between
+/// its two reads while a refresh publishes node a, stopped until then,
+/// live again, it finds a in one list or the other, never in neither
+/// (which would pause nothing). A read that let go of the view between
+/// them would see the refresh publish meanwhile.
+#[cfg(feature = "test-hooks")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rebalance_read_never_finds_a_returning_node_in_neither_list() {
+    use wasmkeep_cluster::node_lease::NodeState;
+    let b = node("b");
+    let info = |id: &str, state: NodeState| NodeInfo {
+        address: format!("http://{id}"),
+        app: b.serves.clone(),
+        written_at_ms: now_ms(),
+        lease: Some(state),
+        ..node_info(id)
+    };
+    let stopped = vec![info("a", NodeState::Released), info("c", NodeState::Live)];
+    b.apply_view(&stopped, &stopped, &["a".to_owned(), "c".to_owned()]);
+    let lists = |(peers, away): &(Vec<RebalancePeer>, Vec<AwayNode>)| {
+        (
+            peers.iter().any(|p| p.node == "a"),
+            away.iter().any(|g| g.node == "a"),
+        )
+    };
+    assert_eq!(lists(&b.rebalance_view()), (false, true), "a stopped");
+
+    let back = vec![info("a", NodeState::Live), info("c", NodeState::Live)];
+    b.read_gap.arm();
+    let reader = {
+        let b = Arc::clone(&b);
+        std::thread::spawn(move || b.rebalance_view())
+    };
+    assert!(b.read_gap.entered_within(Duration::from_secs(5)));
+    let writer = {
+        let b = Arc::clone(&b);
+        std::thread::spawn(move || b.apply_view(&back, &back, &["a".to_owned()]))
+    };
+    // A read that holds the view keeps the refresh waiting; one that let
+    // go of it sees the refresh end here.
+    let until = std::time::Instant::now() + Duration::from_secs(1);
+    while !writer.is_finished() && std::time::Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    b.read_gap.release();
+    let read = reader.join().unwrap();
+    writer.join().unwrap();
+    assert_ne!(lists(&read), (false, false), "a in neither list");
+    assert_eq!(lists(&b.rebalance_view()), (true, false), "a back");
 }

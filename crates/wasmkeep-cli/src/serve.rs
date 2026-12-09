@@ -60,8 +60,8 @@ pub(super) struct ServeArgs {
         "cluster_advertise", "metrics_listen", "metrics_hosts", "max_sockets_per_node", "max_sockets_per_app",
         "max_queued_bytes_per_node", "max_queued_bytes_per_client", "max_channels_per_socket", "max_channel_bytes_per_socket",
         "sqlite_heap_bytes",
-        "data_dir", "secrets_keys", "no_secrets", "env", "front_env", "access",
-        "allow_outbound", "allow_outbound_port", "outbound_ca", "max_front_requests",
+        "data_dir", "secrets_keys", "no_secrets", "env", "front_env", "connection", "access",
+        "allow_connection", "allow_outbound", "allow_outbound_port", "outbound_ca", "max_front_requests",
         "front_cpu_budget_ms", "no_alarms", "blob_link_base", "max_app_blob_bytes",
     ])]
     pub(super) node_file: Option<PathBuf>,
@@ -208,6 +208,15 @@ pub(super) struct ServeArgs {
     #[arg(long = "allow-outbound", value_name = "CIDR")]
     pub(super) allow_outbound: Vec<wasmkeep_server::IpRange>,
 
+    /// Let the app's connections (ADR 0032) reach this non-public range,
+    /// and only this port of it if one is given: `10.0.0.0/8`,
+    /// `10.0.0.5:5432`, `[fd00::/8]:5432`. Repeatable. By default a
+    /// connection reaches public addresses only, over verified TLS; plain
+    /// TCP (`sslmode=disable`) only inside these ranges. `--allow-outbound`
+    /// does not open a range to connections, nor this one to outbound HTTP.
+    #[arg(long = "allow-connection", value_name = "RANGE[:PORT]")]
+    pub(super) allow_connection: Vec<wasmkeep_server::connect::AllowConnection>,
+
     /// Let actors' outbound HTTP use this port. By default the ports
     /// browsers block (the Fetch standard's list: mail such as 25, 465 and
     /// 587, FTP, SSH, IRC and other non-HTTP services) are refused, since a
@@ -286,6 +295,13 @@ pub(super) struct ServeArgs {
     /// later files win.
     #[arg(long = "front-env", value_name = "FILE")]
     pub(super) front_env: Vec<PathBuf>,
+
+    /// A connection's URL on this node, as NAME=FILE (ADR 0032): FILE holds
+    /// the whole URL of the app's binding NAME, and wins over the app's
+    /// `_connection` secret of that name. Keep the file readable only by
+    /// the server's user. Repeatable; later files win.
+    #[arg(long = "connection", value_name = "NAME=FILE", value_parser = parse_connection)]
+    pub(super) connection: Vec<(String, PathBuf)>,
 
     /// Front requests running at once on this node; past it, 503 with
     /// `Retry-After: 1`. Their instances are kept from the pool: resident
@@ -519,6 +535,12 @@ pub(super) fn serve(mut args: ServeArgs) -> anyhow::Result<()> {
         args.front_env.is_empty() || args.component.is_some() || args.app.is_some(),
         "--front-env: no front is served (give a component, or --app)"
     );
+    // Read and checked before anything else is: a build without the
+    // connector refuses them, naming the release that carries it.
+    let connection_urls = load_connections(&args.connection)?;
+    if !connection_urls.is_empty() {
+        refuse_unbuilt_connections("--connection")?;
+    }
     anyhow::ensure!(
         args.component.is_some() || !args.actors.is_empty() || args.app.is_some(),
         "nothing to serve: give a component, --actor CLASS=PATH, --app, or a mix"
@@ -575,8 +597,15 @@ pub(super) fn serve(mut args: ServeArgs) -> anyhow::Result<()> {
         resident_actors: if serves_actors { wanted_resident } else { 0 },
         socket_sessions: if serves_actors { requested_sockets } else { 0 },
     };
+    // The connectors' sockets come off the limit first (ADR 0032, section
+    // 8): the app's pools, every generation, cancels included.
+    let connector_apps = usize::from(serves_actors);
+    let mut connector_sockets =
+        wasmkeep_server::fds::CONNECTOR_SOCKETS_PER_APP * connector_apps as u64;
     let effective = match wasmkeep_server::fds::raise_open_files_limit(1 << 20) {
         Some(limit) => {
+            let (sockets, limit) = wasmkeep_server::fds::connector_reserve(limit, connector_apps);
+            connector_sockets = sockets;
             let effective = wasmkeep_server::fds::budget_with_socket_priority(
                 limit,
                 requested,
@@ -681,6 +710,12 @@ pub(super) fn serve(mut args: ServeArgs) -> anyhow::Result<()> {
         let ranges: Vec<String> = egress.allow.iter().map(ToString::to_string).collect();
         tracing::info!(allowed = %ranges.join(", "), "outbound HTTP may also reach these ranges");
     }
+    let connect = crate::connect_policy(
+        args.allow_connection.clone(),
+        args.allow_outbound_port.clone(),
+        &args.outbound_ca,
+    )?
+    .with_sockets(connector_sockets);
     let mut app = App::default();
     // The process's listeners, shutdown and transport to other nodes
     // (ADR 0038): one app.
@@ -719,6 +754,8 @@ pub(super) fn serve(mut args: ServeArgs) -> anyhow::Result<()> {
         // version's own.
         let mut deployed_rules = None;
         config.egress = egress.clone();
+        config.connect = connect.clone();
+        config.connection_urls = connection_urls.clone();
         config.guest_log = guest_log.clone();
         config.storage.max_sql_cpu_per_event =
             std::time::Duration::from_millis(args.sql_cpu_budget_ms);
@@ -735,10 +772,11 @@ pub(super) fn serve(mut args: ServeArgs) -> anyhow::Result<()> {
             // go; after a `--recreate`, files from before the delete go
             // too (ADR 0028).
             let local = wasmkeep_server::local_app_dir(&args.data_dir, tenant, name);
-            let blob_epoch = rt
-                .block_on(app_ref.prepare_local(&local))
+            let (blob_epoch, witness_epoch) = rt
+                .block_on(app_ref.prepare_local_and_witness(&local))
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
             config.blob_epoch = blob_epoch;
+            config.witness_epoch = Some(witness_epoch);
             // Once per process (ADR 0030, section 4).
             config.blob_links.presigner = rt.block_on(wasmkeep_cli::blob_links::presigner(
                 args.blob_links,
@@ -779,6 +817,7 @@ pub(super) fn serve(mut args: ServeArgs) -> anyhow::Result<()> {
             config.requires = deployed.requires;
             config.batched = deployed.batched;
             config.peer_held = deployed.peer_held;
+            config.connections = deployed.connections;
             config.placing = deployed.placing;
             config.limits = deployed.limits;
             config.assets = deployed.assets;
@@ -1236,6 +1275,126 @@ pub(super) async fn first_deploy(
             }
         }
     }
+}
+
+/// `--connection NAME=FILE` (ADR 0032, section 3).
+fn parse_connection(s: &str) -> Result<(String, PathBuf), String> {
+    let (name, path) = s
+        .split_once('=')
+        .ok_or_else(|| "expected NAME=FILE".to_owned())?;
+    if !wasmkeep_server::secrets::valid_binding(name) || path.is_empty() {
+        return Err("expected NAME=FILE, NAME a binding name ([a-z][a-z0-9_]{0,31})".to_owned());
+    }
+    Ok((name.to_owned(), PathBuf::from(path)))
+}
+
+/// The most a connection's URL file may hold.
+const MAX_URL_FILE: u64 = 64 * 1024;
+
+/// What `wasmkeep dev` opens to connections by default (ADR 0032, build
+/// question 4): this machine's loopback, so a local database over plain
+/// TCP works with no flag.
+pub(crate) fn dev_connection_ranges() -> Vec<wasmkeep_server::connect::AllowConnection> {
+    ["127.0.0.0/8", "::1"]
+        .iter()
+        .filter_map(|r| r.parse().ok())
+        .collect()
+}
+
+/// A node's or `wasmkeep dev`'s connections (ADR 0032, section 3), on a
+/// build without the connector: refused at start, naming the release that
+/// carries it, so a binding is never served as if it had no URL.
+pub(crate) fn refuse_unbuilt_connections(what: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        wasmkeep_cluster::upgrade::CONNECTIONS_BUILT,
+        "{what}: this `wasmkeep` ({}) does not carry connections; they arrive with WasmKeep {}",
+        wasmkeep_cluster::VERSION,
+        wasmkeep_cluster::upgrade::CONNECTIONS_RELEASE
+    );
+    Ok(())
+}
+
+/// Reads `--connection NAME=FILE` files (ADR 0032, section 3): each holds
+/// one URL (one trailing newline removed), checked against the closed
+/// grammar. Later files win by name. Errors name the binding, the file
+/// and the reason, never a part of the URL.
+pub(crate) fn load_connections(
+    files: &[(String, PathBuf)],
+) -> anyhow::Result<std::collections::BTreeMap<String, String>> {
+    let mut out = std::collections::BTreeMap::new();
+    for (binding, path) in files {
+        let shown = path.display();
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(
+            &mut std::io::Read::take(
+                std::fs::File::open(path)
+                    .map_err(|e| anyhow::anyhow!("--connection {binding}: {shown}: {e}"))?,
+                MAX_URL_FILE + 1,
+            ),
+            &mut bytes,
+        )
+        .map_err(|e| anyhow::anyhow!("--connection {binding}: {shown}: {e}"))?;
+        anyhow::ensure!(
+            bytes.len() as u64 <= MAX_URL_FILE,
+            "--connection {binding}: {shown}: larger than {MAX_URL_FILE} bytes"
+        );
+        let text = String::from_utf8(bytes)
+            .map_err(|_| anyhow::anyhow!("--connection {binding}: {shown}: not UTF-8"))?;
+        let url = text
+            .strip_suffix("\r\n")
+            .or_else(|| text.strip_suffix('\n'))
+            .unwrap_or(&text);
+        wasmkeep_server::secrets::check_connection_url(binding, url)
+            .map_err(|e| anyhow::anyhow!("--connection {binding}: {shown}: {e}"))?;
+        out.insert(binding.clone(), url.to_owned());
+    }
+    Ok(out)
+}
+
+/// Reads a file of `NAME=URL` lines (`[dev] connections`, ADR 0032,
+/// section 3): blank lines and `#` comments skipped, each URL checked
+/// against the closed grammar, a name given once. Errors name the line and
+/// the reason, never a part of a URL.
+pub(crate) fn read_connections_file(
+    path: &std::path::Path,
+) -> anyhow::Result<std::collections::BTreeMap<String, String>> {
+    let shown = path.display();
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(
+        &mut std::io::Read::take(
+            std::fs::File::open(path).map_err(|e| anyhow::anyhow!("{shown}: {e}"))?,
+            MAX_URL_FILE + 1,
+        ),
+        &mut bytes,
+    )
+    .map_err(|e| anyhow::anyhow!("{shown}: {e}"))?;
+    anyhow::ensure!(
+        bytes.len() as u64 <= MAX_URL_FILE,
+        "{shown}: larger than {MAX_URL_FILE} bytes"
+    );
+    let text = String::from_utf8(bytes).map_err(|_| anyhow::anyhow!("{shown}: not UTF-8"))?;
+    let mut out = std::collections::BTreeMap::new();
+    for (i, line) in text.lines().enumerate() {
+        let n = i + 1;
+        let line = line.trim_end_matches('\r');
+        if line.trim().is_empty() || line.trim_start().starts_with('#') {
+            continue;
+        }
+        let Some((name, url)) = line.split_once('=') else {
+            anyhow::bail!("{shown}:{n}: expected NAME=URL");
+        };
+        anyhow::ensure!(
+            wasmkeep_server::secrets::valid_binding(name),
+            "{shown}:{n}: the name is not a binding name ([a-z][a-z0-9_]{{0,31}})"
+        );
+        wasmkeep_server::secrets::check_connection_url(name, url)
+            .map_err(|e| anyhow::anyhow!("{shown}:{n}: {e}"))?;
+        anyhow::ensure!(
+            out.insert(name.to_owned(), url.to_owned()).is_none(),
+            "{shown}:{n}: connection {name} is given twice"
+        );
+    }
+    Ok(out)
 }
 
 fn trace_ratio(value: &str) -> Result<f64, String> {

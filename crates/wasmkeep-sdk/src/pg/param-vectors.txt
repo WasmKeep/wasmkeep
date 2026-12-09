@@ -1,0 +1,34 @@
+# A parameter as written in each language, and the value it binds as.
+# native|wire
+# bool: a boolean; int: a whole number (Rust i64, TypeScript number);
+# big: Rust i64, TypeScript bigint; float: a number that is not whole (Rust
+# f64, TypeScript number); text; bytes (hex); none (Rust None, TypeScript
+# null and undefined). Any other name is a typed value, built with the
+# SDK's constructor of that name (Rust: the `Value` case of that name).
+# A wire value is its case, a space, and its payload as text (bytea in hex,
+# other as OID, a space, text).
+bool true|boolean true
+bool false|boolean false
+int 42|int64 42
+int -7|int64 -7
+int 0|int64 0
+int 9007199254740991|int64 9007199254740991
+big 9223372036854775807|int64 9223372036854775807
+big -9223372036854775808|int64 -9223372036854775808
+float 1.5|float64 1.5
+float -2.25|float64 -2.25
+text héllo|text héllo
+text a;b, c|text a;b, c
+bytes 00ff01|bytea 00ff01
+none|null
+int16 -7|int16 -7
+int32 123456|int32 123456
+float32 1.5|float32 1.5
+float64 2|float64 2
+numeric -12.50|numeric -12.50
+uuid a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11|uuid a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11
+json {"a": [1, 2]}|json {"a": [1, 2]}
+date 2026-11-14|date 2026-11-14
+time 13:05:00.25|time 13:05:00.25
+timestamp 2026-11-14 13:05:00.123456|timestamp 2026-11-14 13:05:00.123456
+timestamptz 1763125500123456|timestamptz 1763125500123456

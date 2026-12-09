@@ -78,7 +78,7 @@ impl AppRef {
                     service.set_deploy_behind(false);
                 }
                 Err(DeployError::Deleted(_)) => {
-                    service.stop_for_deleted_app().await;
+                    self.stop(&service).await;
                     return;
                 }
                 Err(e) => {
@@ -131,7 +131,7 @@ impl AppRef {
                 return true;
             }
             if matches!(self.still_ours(service.local_app_dir()).await, Ok(false)) {
-                service.stop_for_deleted_app().await;
+                self.stop(service).await;
                 return false;
             }
         }
@@ -153,7 +153,7 @@ impl AppRef {
                     return true;
                 }
                 Ok(false) => {
-                    service.stop_for_deleted_app().await;
+                    self.stop(service).await;
                     return false;
                 }
                 Err(e) => {
@@ -161,6 +161,19 @@ impl AppRef {
                     tokio::time::sleep(Duration::from_secs(1)).await;
                 }
             }
+        }
+    }
+
+    /// Stops `service` for an app that is no longer this node's. Only a
+    /// tombstone read now says the app was deleted, and lets the node's
+    /// witness store drop what it holds of it; a restore's fence, a marker
+    /// that changed or a tombstone that cannot be read leave the store as
+    /// it is.
+    async fn stop(&self, service: &ActorService) {
+        if matches!(self.tombstone().await, Ok(Some(_))) {
+            service.stop_for_tombstoned_app().await;
+        } else {
+            service.stop_for_deleted_app().await;
         }
     }
 
@@ -223,6 +236,7 @@ impl AppRef {
             placing,
             limits,
             front,
+            connections,
         } = self
             .version_from_manifest(&current.version, &manifest)
             .await?;
@@ -260,6 +274,7 @@ impl AppRef {
                     DeployError::Invalid(name, e.to_string())
                 }
             })?;
+        service.apply_connections(connections);
         service.set_expiry(&expire);
         tracing::info!(version = %current.version, seq = current.seq, "now running the deployed version");
         Ok(true)

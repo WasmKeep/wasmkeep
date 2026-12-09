@@ -88,9 +88,10 @@ impl ActorService {
             .as_ref()
             .filter(|c| c.witness_enabled())
             .map(|c| {
-                let witness = Arc::new(crate::cluster::witness::Witness::open(
+                let witness = Arc::new(crate::cluster::witness::Witness::open_at(
                     &config.storage.data_dir,
                     c.serves(),
+                    config.witness_epoch.as_ref(),
                 )?);
                 c.witness_started(&witness);
                 Ok::<_, Error>(witness)
@@ -113,6 +114,7 @@ impl ActorService {
         let factory_cluster = cluster.clone();
         // Its work is recorded under its app (ADR 0038, section 9).
         let app_labels = crate::metrics::app_labels(root.tenant(), root.app());
+        let connect_labels = Arc::clone(&app_labels);
         let factory_app_labels = Arc::clone(&app_labels);
         let app_name: Arc<str> = Arc::from(format!("{}/{}", root.tenant(), root.app()));
         let factory_app_name = Arc::clone(&app_name);
@@ -148,14 +150,14 @@ impl ActorService {
             let slot: ServiceSlot = Arc::new(std::sync::OnceLock::new());
             let target = Arc::clone(&slot);
             let no_alarms = config.no_alarms;
-            let handle = alarm::spawn(move |address, at| {
+            let handle = alarm::spawn(move |address, at, slot| {
                 // `--no-alarms`: nothing is delivered; the alarm stays
                 // committed (and indexed) for a node that fires them.
                 if no_alarms {
                     return;
                 }
                 if let Some(inner) = target.get().and_then(std::sync::Weak::upgrade) {
-                    ActorService { inner }.fire_alarm(address, at);
+                    ActorService { inner }.fire_alarm(address, at, slot);
                 }
             });
             (handle, slot)
@@ -358,6 +360,7 @@ impl ActorService {
                 app_name,
                 _shares: shares,
                 witness,
+                no_alarms: config.no_alarms,
                 restoring: Default::default(),
                 tenant: config.tenant,
                 wall: config.wall_per_event,
@@ -384,6 +387,16 @@ impl ActorService {
                 deploy_behind: std::sync::atomic::AtomicBool::new(false),
                 deployed_config: std::sync::RwLock::new(config.config.clone()),
                 secrets: std::sync::RwLock::new(Arc::new(config.secrets.clone())),
+                connectors: {
+                    let connectors = crate::connect::AppConnectors::new(
+                        Arc::clone(&connect_labels),
+                        config.connect.clone().with_max_call(config.wall_per_event),
+                        config.connection_urls.clone(),
+                    );
+                    connectors.set_sealed(config.secrets.connections());
+                    connectors.set_bindings(config.connections.clone());
+                    Arc::new(connectors)
+                },
                 secrets_blocked,
                 moves,
                 rebalance: Default::default(),
@@ -397,6 +410,8 @@ impl ActorService {
                 local_app_dir,
                 app_deleted: tokio::sync::watch::Sender::new(false),
                 tombstone_seen: std::sync::atomic::AtomicBool::new(false),
+                #[cfg(feature = "test-hooks")]
+                panic_next_request: std::sync::atomic::AtomicBool::new(false),
             }),
         };
         service.inner.rate_limiter.reconcile(
@@ -524,10 +539,17 @@ impl ActorService {
     /// An actor another node owns is left to it (it has the alarm, committed
     /// and indexed). At capacity the delivery waits for a slot like a
     /// request does, so the slot an eviction frees is not always taken by
-    /// someone else first.
-    pub(super) fn fire_alarm(&self, address: ActorAddress, delivery: Delivery) {
+    /// someone else first. `slot` is held until the delivery ends, which
+    /// bounds the deliveries in flight.
+    pub(super) fn fire_alarm(
+        &self,
+        address: ActorAddress,
+        delivery: Delivery,
+        slot: alarm::DeliverySlot,
+    ) {
         let inner = Arc::clone(&self.inner);
         tokio::spawn(async move {
+            let _slot = slot;
             let route = inner.cold_route(&address).await;
             if let Cold::Owner(owner) = route {
                 inner.recheck_if_handing_over(&address, &owner);

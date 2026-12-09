@@ -6,6 +6,7 @@ use super::{ROOTED_TOKEN, Writes, hex, limits};
 use crate::access::AccessRules;
 use crate::actor::FRONT_CLASS as FRONT;
 use crate::env::Vars;
+use crate::secrets::valid_binding;
 
 /// What `current` points at.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -121,6 +122,9 @@ pub struct Changes {
     /// from the project file, ADR 0026); else `open` is written as
     /// absence, as flag deploys write it.
     pub every_rule: bool,
+    /// The version's connections (ADR 0032, section 3): `None` keeps the
+    /// current ones, `Some` replaces them all (empty removes them).
+    pub connections: Option<BTreeMap<String, Connection>>,
 }
 
 /// A part of a whole version (a deploy from the project file, ADR 0026):
@@ -282,6 +286,8 @@ pub struct Version {
     /// The version's front (ADR 0023), if it has one. Its values are not
     /// in `config` and `requires`, which hold classes only.
     pub front: Option<VersionFront>,
+    /// Its connections (ADR 0032, section 3), by binding.
+    pub connections: BTreeMap<String, Connection>,
 }
 
 /// A version's front as the bucket holds it. Its `Debug` shows sizes and
@@ -398,6 +404,174 @@ pub struct Manifest {
     pub placing: wasmkeep_cluster::placement::Asked,
     /// Node-local ingress policies (ADR 0036).
     pub limits: limits::Policies,
+    /// The version's connections by binding name (`connection <binding>
+    /// <kind> <pool> <max-rows> <max-bytes> <class,...>`, ADR 0032, section
+    /// 3): written in format 10 only, so a version without one keeps its
+    /// format, bytes and id. The URL is a secret and never in the manifest.
+    pub connections: BTreeMap<String, Connection>,
+}
+
+/// The connection kinds this version carries (ADR 0032, section 2); the
+/// others are refused by name until their own change brings them.
+pub const CONNECTION_KINDS: &[&str] = &["postgres"];
+/// The kinds the record plans, refused with a sentence of their own.
+pub(super) const PLANNED_KINDS: &[&str] = &["redis", "mysql", "nats"];
+/// At most this many connections in a version (ADR 0032, section 3).
+pub const MAX_CONNECTIONS: usize = 8;
+/// A binding's pool when the file says nothing (ADR 0032, section 7).
+pub const DEFAULT_POOL: u32 = 5;
+/// The largest `pool` a version may ask for; a node holds at most its own
+/// per-binding limit whatever the version asks (ADR 0032, section 7).
+pub const MAX_POOL: u32 = 1024;
+/// The row cap of an answer, and the most a binding may ask for (ADR
+/// 0032, section 8).
+pub const MAX_ROWS: u64 = 10_000;
+/// The byte cap of an answer, and the most a binding may ask for (ADR
+/// 0032, section 8).
+pub const MAX_BYTES: u64 = 8 * 1024 * 1024;
+
+/// One connection of a version (ADR 0032, section 3): what kind, who may
+/// use it and its caps. Its URL is the app's `_connection` secret of the
+/// same name, or a node's own value; never here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Connection {
+    /// One of [`CONNECTION_KINDS`].
+    pub kind: String,
+    /// Connections per node, 1 to [`MAX_POOL`].
+    pub pool: u32,
+    /// Rows in an answer, 1 to [`MAX_ROWS`].
+    pub max_rows: u64,
+    /// Bytes in an answer, 1 to [`MAX_BYTES`].
+    pub max_bytes: u64,
+    /// The classes that may use it, and `_front` for the front; never
+    /// empty.
+    pub classes: std::collections::BTreeSet<String>,
+}
+
+impl Connection {
+    /// Checks one connection on its own (`binding` names it in the
+    /// error): its name, kind and caps and a non-empty list of classes.
+    /// Whether its classes exist is the version's to say.
+    ///
+    /// # Errors
+    /// What is wrong, naming the binding.
+    pub fn check(&self, binding: &str) -> Result<(), String> {
+        if !valid_binding(binding) {
+            return Err(format!(
+                "connection {binding:?}: a binding name is [a-z][a-z0-9_]{{0,31}} (no `-`)"
+            ));
+        }
+        if !CONNECTION_KINDS.contains(&self.kind.as_str()) {
+            return Err(if PLANNED_KINDS.contains(&self.kind.as_str()) {
+                format!(
+                    "connection {binding}: kind `{}` is not built yet; this version carries {}",
+                    self.kind,
+                    CONNECTION_KINDS.join(", ")
+                )
+            } else {
+                format!(
+                    "connection {binding}: unknown kind `{}`; this version carries {}",
+                    self.kind,
+                    CONNECTION_KINDS.join(", ")
+                )
+            });
+        }
+        if !(1..=MAX_POOL).contains(&self.pool) {
+            return Err(format!(
+                "connection {binding}: pool must be 1 to {MAX_POOL}"
+            ));
+        }
+        if !(1..=MAX_ROWS).contains(&self.max_rows) {
+            return Err(format!(
+                "connection {binding}: max-rows must be 1 to {MAX_ROWS}, the default"
+            ));
+        }
+        if !(1..=MAX_BYTES).contains(&self.max_bytes) {
+            return Err(format!(
+                "connection {binding}: max-bytes must be 1 to {MAX_BYTES}, the default"
+            ));
+        }
+        if self.classes.is_empty() {
+            return Err(format!(
+                "connection {binding}: classes must name at least one class or `{FRONT}`"
+            ));
+        }
+        // Each class of a shared binding holds at most `pool - 1`
+        // connections (ADR 0032, section 7): a pool of 1 would leave none.
+        if self.pool < 2 && self.classes.len() > 1 {
+            return Err(format!(
+                "connection {binding}: pool must be at least 2 when several classes share it \
+                 (each holds at most pool - 1)"
+            ));
+        }
+        Ok(())
+    }
+
+    /// Its manifest line, every field written, classes in name order.
+    fn line(&self, binding: &str) -> String {
+        let classes: Vec<&str> = self.classes.iter().map(String::as_str).collect();
+        format!(
+            "connection {binding} {} {} {} {} {}\n",
+            self.kind,
+            self.pool,
+            self.max_rows,
+            self.max_bytes,
+            classes.join(",")
+        )
+    }
+
+    /// Reads a `connection` line: `(binding, connection)`, or `None` if it
+    /// is not exactly one, every number in its canonical form.
+    fn from_line(line: &str) -> Option<(String, Self)> {
+        let mut parts = line.split(' ');
+        let (
+            Some("connection"),
+            Some(binding),
+            Some(kind),
+            Some(pool),
+            Some(rows),
+            Some(bytes),
+            Some(classes),
+            None,
+        ) = (
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+        )
+        else {
+            return None;
+        };
+        let number = |text: &str| -> Option<u64> {
+            let canonical = !text.is_empty()
+                && text.bytes().all(|b| b.is_ascii_digit())
+                && !text.starts_with('0');
+            canonical.then(|| text.parse().ok()).flatten()
+        };
+        let mut set = std::collections::BTreeSet::new();
+        let mut last: Option<&str> = None;
+        for class in classes.split(',') {
+            // In name order, each once: one spelling per version.
+            if class.is_empty() || last.is_some_and(|l| l >= class) {
+                return None;
+            }
+            last = Some(class);
+            set.insert(class.to_owned());
+        }
+        let connection = Self {
+            kind: kind.to_owned(),
+            pool: u32::try_from(number(pool)?).ok()?,
+            max_rows: number(rows)?,
+            max_bytes: number(bytes)?,
+            classes: set,
+        };
+        connection.check(binding).ok()?;
+        Some((binding.to_owned(), connection))
+    }
 }
 
 impl Manifest {
@@ -449,6 +623,9 @@ impl Manifest {
             let on = if *on { "on" } else { "off" };
             out.push_str(&format!("spread {class} {on}\n"));
         }
+        for (binding, connection) in &self.connections {
+            out.push_str(&connection.line(binding));
+        }
         out
     }
 
@@ -463,7 +640,8 @@ impl Manifest {
         hex(&Sha256::digest(text.as_bytes()))[..16].to_owned()
     }
 
-    /// 9 with a `peer-held` class (ADR 0046); 8 with a per-class placement
+    /// 10 with a connection (ADR 0032, section 3); 9 with a `peer-held`
+    /// class (ADR 0046); 8 with a per-class placement
     /// key (ADR 0043, section 2), the first number behind the upgrade
     /// floor; 7 with static assets;
     /// 6 with ingress policies (ADR 0036); 5 with a batched class (ADR
@@ -473,7 +651,9 @@ impl Manifest {
     /// ADR 0013, kept as the minimal one), else 2.
     #[must_use]
     pub fn format_number(&self) -> u8 {
-        if !self.peer_held.is_empty() {
+        if !self.connections.is_empty() {
+            10
+        } else if !self.peer_held.is_empty() {
             9
         } else if !self.placing.is_empty() {
             8
@@ -516,6 +696,7 @@ impl Manifest {
             "wasmkeep-manifest 7" => 7,
             "wasmkeep-manifest 8" => 8,
             "wasmkeep-manifest 9" => 9,
+            "wasmkeep-manifest 10" => 10,
             _ => return None,
         };
         let mut manifest = Self {
@@ -531,8 +712,17 @@ impl Manifest {
             peer_held: std::collections::BTreeSet::new(),
             placing: Default::default(),
             limits: Default::default(),
+            connections: BTreeMap::new(),
         };
         for line in lines {
+            // A connection (ADR 0032, section 3), once per binding.
+            if line.starts_with("connection ") {
+                let (binding, connection) = Connection::from_line(line)?;
+                if format < 10 || manifest.connections.insert(binding, connection).is_some() {
+                    return None;
+                }
+                continue;
+            }
             if line.starts_with("limit ") {
                 if format < 6 {
                     return None;
@@ -608,7 +798,8 @@ impl Manifest {
                     manifest.batched.insert(n.to_owned());
                 }
                 // A class acknowledged on a witness (ADR 0046), once per
-                // class, never also batched.
+                // class, never also batched. Manifest 10 has every line of
+                // 9.
                 (Some("writes"), Some(n), Some("peer-held"), None)
                     if format >= 9 && !manifest.peer_held.contains(n) =>
                 {
@@ -650,6 +841,9 @@ impl Manifest {
         // Format 9 says it for a `peer-held` class, and a class has one
         // mode of writes.
         if format == 9 && manifest.peer_held.is_empty()
+            // Format 10 says it for a connection, at most eight of them.
+            || format == 10 && manifest.connections.is_empty()
+            || manifest.connections.len() > MAX_CONNECTIONS
             || manifest
                 .peer_held
                 .iter()
@@ -671,6 +865,10 @@ impl Manifest {
             || !manifest.peer_held.iter().all(known)
             || !manifest.config.keys().all(scoped)
             || !manifest.requires.keys().all(scoped)
+            || !manifest
+                .connections
+                .values()
+                .all(|c| c.classes.iter().all(scoped))
         {
             return None;
         }

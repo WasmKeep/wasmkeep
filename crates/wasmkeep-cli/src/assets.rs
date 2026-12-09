@@ -44,10 +44,25 @@ struct Walk {
     warnings: Vec<String>,
     errors: Vec<String>,
     total: u64,
+    /// Files never published under any name, by identity (device and
+    /// inode): the `[dev] connections` file of URLs (ADR 0032, section 3).
+    /// Judged on each file the walk opens, so a hard link at any depth is
+    /// caught.
+    forbidden: Vec<(u64, u64)>,
 }
 impl Walk {
     fn take(&mut self, name: String, file: std::fs::File) -> anyhow::Result<()> {
-        let size = file.metadata()?.len();
+        let meta = file.metadata()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            ensure!(
+                !self.forbidden.contains(&(meta.dev(), meta.ino())),
+                "{name}: this is a [dev] file (env or connections), which holds secrets; \
+                 it is never published"
+            );
+        }
+        let size = meta.len();
         ensure!(size <= MAX_FILE, "{name}: file exceeds 25 MiB");
         ensure!(self.files.len() < MAX_FILES, "more than 20,000 asset files");
         ensure!(self.total + size <= MAX_TOTAL, "assets exceed 512 MiB");
@@ -121,61 +136,135 @@ fn walk(dir: &std::fs::File, prefix: &str, out: &mut Walk) -> anyhow::Result<()>
     Ok(())
 }
 
-#[cfg(not(unix))]
-fn walk_path(dir: &Path, prefix: &str, out: &mut Walk) -> anyhow::Result<()> {
-    for entry in std::fs::read_dir(dir)? {
-        let entry = entry?;
-        let name = format!(
-            "{prefix}{}",
-            entry
-                .file_name()
-                .to_str()
-                .context("asset name is not UTF-8")?
-        );
-        ensure!(valid_name(&name), "invalid or reserved asset name {name:?}");
-        let kind = entry.file_type()?;
-        ensure!(
-            kind.is_file() || kind.is_dir(),
-            "{name}: symlink or non-regular file"
-        );
-        if skipped(&name) {
-            out.skipped.push(name);
-            continue;
-        }
-        if kind.is_dir() {
-            walk_path(&entry.path(), &format!("{name}/"), out)?;
-        } else {
-            out.take(name, std::fs::File::open(entry.path())?)?;
-        }
-    }
-    Ok(())
+pub(crate) fn scan(dir: &Path, rules: Index) -> anyhow::Result<Scan> {
+    scan_inner(dir, rules, false, &[])
 }
 
-pub(crate) fn scan(dir: &Path, rules: Index) -> anyhow::Result<Scan> {
-    scan_inner(dir, rules, false)
+/// [`scan`], refusing any file that is one of `never` under any name (a
+/// hard link included): the files a project keeps out of every deploy.
+pub(crate) fn scan_excluding(dir: &Path, rules: Index, never: &[&Path]) -> anyhow::Result<Scan> {
+    scan_inner(dir, rules, false, never)
 }
+
 #[cfg(test)]
 pub(crate) fn scan_dev(dir: &Path, rules: Index) -> anyhow::Result<Scan> {
-    scan_inner(dir, rules, true)
+    scan_inner(dir, rules, true, &[])
 }
-fn scan_inner(dir: &Path, mut rules: Index, dev: bool) -> anyhow::Result<Scan> {
+
+/// The files a scan refuses, each held open while it runs (its inode
+/// cannot be reused), with the identity (device, inode) it had when the
+/// scan started. [`Protected::unchanged`] tells a replacement during the
+/// scan, which refuses it.
+#[cfg(unix)]
+struct Protected<'a> {
+    files: Vec<(&'a Path, Option<Held>)>,
+}
+
+/// A protected file held open, with its identity (device, inode).
+#[cfg(unix)]
+type Held = (std::fs::File, (u64, u64));
+
+#[cfg(unix)]
+impl<'a> Protected<'a> {
+    /// A path that does not exist protects nothing (until one appears, which
+    /// [`Self::unchanged`] refuses); any other failure to read it refuses
+    /// the scan rather than drop the protection.
+    fn open(paths: &[&'a Path]) -> anyhow::Result<Self> {
+        let mut files = Vec::new();
+        for p in paths {
+            files.push((*p, identity(p)?));
+        }
+        Ok(Self { files })
+    }
+    fn ids(&self) -> Vec<(u64, u64)> {
+        self.files
+            .iter()
+            .filter_map(|(_, f)| f.as_ref().map(|(_, id)| *id))
+            .collect()
+    }
+    /// Whether each path still names the file it named when the scan
+    /// started (or is still missing).
+    fn unchanged(&self) -> anyhow::Result<()> {
+        for (p, before) in &self.files {
+            let now = identity(p)?.map(|(_, id)| id);
+            ensure!(
+                now == before.as_ref().map(|(_, id)| *id),
+                "{}: a [dev] env or connections file changed during the asset scan; run it again",
+                p.display()
+            );
+        }
+        Ok(())
+    }
+}
+
+/// `path`'s file, open, with its identity; `None` if nothing is there.
+#[cfg(unix)]
+fn identity(path: &Path) -> anyhow::Result<Option<Held>> {
+    use rustix::fs::{Mode, OFlags, open};
+    use std::os::unix::fs::MetadataExt as _;
+    let file = match open(
+        path,
+        OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => std::fs::File::from(fd),
+        Err(e) if e == rustix::io::Errno::NOENT => return Ok(None),
+        Err(e) => anyhow::bail!(
+            "{}: cannot read it to keep it out of the assets: {e}",
+            path.display()
+        ),
+    };
+    let meta = file.metadata().with_context(|| {
+        format!(
+            "{}: cannot read it to keep it out of the assets",
+            path.display()
+        )
+    })?;
+    let id = (meta.dev(), meta.ino());
+    Ok(Some((file, id)))
+}
+
+// The walk opens every entry relative to its directory's descriptor with
+// NOFOLLOW, and judges the file it read; that needs Unix (Linux, macOS).
+// Elsewhere an asset scan is refused, as `wasmkeep dev` refuses it.
+#[cfg(unix)]
+fn scan_inner(dir: &Path, mut rules: Index, dev: bool, never: &[&Path]) -> anyhow::Result<Scan> {
     rules.validate_rules().map_err(anyhow::Error::msg)?;
     rules.files.clear();
     let root = dir
         .canonicalize()
         .with_context(|| format!("assets directory {}", dir.display()))?;
     ensure!(root.is_dir(), "assets DIR must be a directory");
-    let mut found = Walk::default();
-    #[cfg(unix)]
+    let protected = Protected::open(never)?;
+    let mut found = Walk {
+        forbidden: protected.ids(),
+        ..Walk::default()
+    };
     walk(&std::fs::File::open(&root)?, "", &mut found)?;
-    #[cfg(not(unix))]
-    walk_path(&root, "", &mut found)?;
+    protected.unchanged()?;
     finish_scan(found, rules, dev)
 }
 
-pub(crate) fn scan_dev_at(root: &std::fs::File, rules: Index) -> anyhow::Result<Scan> {
+#[cfg(not(unix))]
+fn scan_inner(_dir: &Path, _rules: Index, _dev: bool, _never: &[&Path]) -> anyhow::Result<Scan> {
+    anyhow::bail!(
+        "safe asset scanning requires Unix (Linux or macOS): it opens each file relative \
+         to its directory without following links, and checks the file it read"
+    )
+}
+
+/// Scans the open assets directory for `wasmkeep dev`, leaving out (with a
+/// warning) any file whose identity (device, inode) is one of `never`.
+pub(crate) fn scan_dev_at_excluding(
+    root: &std::fs::File,
+    rules: Index,
+    never: &[(u64, u64)],
+) -> anyhow::Result<Scan> {
     rules.validate_rules().map_err(anyhow::Error::msg)?;
-    let mut found = Walk::default();
+    let mut found = Walk {
+        forbidden: never.to_vec(),
+        ..Walk::default()
+    };
     #[cfg(unix)]
     walk(root, "", &mut found)?;
     #[cfg(not(unix))]

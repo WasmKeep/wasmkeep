@@ -27,6 +27,7 @@ pub(super) async fn front_node(
     })
     .unwrap();
     let component = guests::compile(&runtime, test_actor_wasm());
+    after_stopped(data).await;
     let mut config = ActorConfig::new(data);
     let mut cluster = ClusterConfig::new(id, advertised(addr), Arc::clone(store));
     cluster.lease = LeaseConfig::new(1_000, 200, 200, 100).unwrap();
@@ -56,7 +57,7 @@ pub(super) async fn front_node(
     let stopped = async {
         let _ = stopped.await;
     };
-    match cluster_port {
+    let served = match cluster_port {
         Some(cluster) => tokio::spawn(wasmkeep_server::serve_with_cluster_listener(
             listener,
             cluster,
@@ -66,11 +67,12 @@ pub(super) async fn front_node(
         )),
         None => tokio::spawn(wasmkeep_server::serve(listener, app, stopped)),
     };
+    let serving = Serving::new(stop, Some(served), id, data, &service);
     let _ = service.node_id_checked().await;
     Node {
         addr,
         service,
-        _stop: stop,
+        _stop: serving,
         cluster: cluster_addr,
     }
 }

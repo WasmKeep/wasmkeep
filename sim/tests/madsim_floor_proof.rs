@@ -34,10 +34,7 @@ use wasmkeep_cluster::replication::{
 use wasmkeep_sim::rng::Rng;
 
 fn seeds() -> u64 {
-    std::env::var("WASMKEEP_SIM_SEEDS")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(200)
+    wasmkeep_sim::seeds()
 }
 
 /// The checksum after an object: the true history's, or a branch's own.
@@ -519,48 +516,10 @@ fn eviction_and_all_ingress_routes_share_refusal_cooldown() {
     }
 }
 
-/// Case 9 cancellation at blocking boundaries. No pretend GET deadline:
-/// caller cancellation drops discovery even when a permit/GET never returns.
-#[test]
-fn cancellation_drops_queued_hung_and_backing_off_discovery() {
-    use std::sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    };
-    use std::time::Duration;
-    struct Dropped(Arc<AtomicUsize>);
-    impl Drop for Dropped {
-        fn drop(&mut self) {
-            self.0.fetch_add(1, Ordering::SeqCst);
-        }
-    }
-    for seed in 0..seeds() {
-        madsim::runtime::Runtime::with_seed_and_config(seed, Default::default()).block_on(async {
-            for stage in ["permit queue", "hung GET", "backoff", "replay"] {
-                let entered = Arc::new(AtomicUsize::new(0));
-                let dropped = Arc::new(AtomicUsize::new(0));
-                let uploads = Arc::new(AtomicUsize::new(0));
-                let (e, d, u) = (entered.clone(), dropped.clone(), uploads.clone());
-                let work = madsim::task::spawn(async move {
-                    let _guard = Dropped(d);
-                    e.store(1, Ordering::SeqCst);
-                    if matches!(stage, "permit queue" | "hung GET") {
-                        std::future::pending::<()>().await;
-                    } else {
-                        madsim::time::sleep(Duration::from_secs(30)).await;
-                    }
-                    u.fetch_add(1, Ordering::SeqCst);
-                });
-                madsim::time::sleep(Duration::from_millis(1 + seed % 50)).await;
-                assert_eq!(entered.load(Ordering::SeqCst), 1, "{stage} must be reached");
-                work.abort();
-                assert!(work.await.is_err());
-                assert_eq!(dropped.load(Ordering::SeqCst), 1);
-                assert_eq!(uploads.load(Ordering::SeqCst), 0);
-            }
-        });
-    }
-}
+// Case 9, cancellation at blocking boundaries, runs on the server's own
+// restore instead (`a_cancelled_restore_gives_back_its_places_and_its_reads_stop`
+// in the server's replica tests): this crate cannot reach that code, and a
+// model task aborted here would check the runtime, not discovery.
 
 // ADR 0042, Tests, "Other sims": after an idle pass, an acquirer proves
 // the recorded head at its exact position. Each seed writes an actor's

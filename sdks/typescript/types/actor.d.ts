@@ -26,6 +26,8 @@
 /// <reference path="./interfaces/wasmkeep-actor-storage.d.ts" />
 /// <reference path="./interfaces/wasmkeep-actor-types.d.ts" />
 /// <reference path="./interfaces/wasmkeep-actor-websockets.d.ts" />
+/// <reference path="./interfaces/wasmkeep-connect-postgres.d.ts" />
+/// <reference path="./interfaces/wasmkeep-connect-types.d.ts" />
 declare module 'wasmkeep:actor/actor@0.2.0' {
   export type Message = import('wasmkeep:actor/websockets@0.2.0').Message;
   export type * as WasiCliEnvironment0212 from 'wasi:cli/environment@0.2.12'; // import wasi:cli/environment@0.2.12
@@ -55,6 +57,8 @@ declare module 'wasmkeep:actor/actor@0.2.0' {
   export type * as WasmkeepActorStorage020 from 'wasmkeep:actor/storage@0.2.0'; // import wasmkeep:actor/storage@0.2.0
   export type * as WasmkeepActorTypes020 from 'wasmkeep:actor/types@0.2.0'; // import wasmkeep:actor/types@0.2.0
   export type * as WasmkeepActorWebsockets020 from 'wasmkeep:actor/websockets@0.2.0'; // import wasmkeep:actor/websockets@0.2.0
+  export type * as WasmkeepConnectPostgres010 from 'wasmkeep:connect/postgres@0.1.0'; // import wasmkeep:connect/postgres@0.1.0
+  export type * as WasmkeepConnectTypes010 from 'wasmkeep:connect/types@0.1.0'; // import wasmkeep:connect/types@0.1.0
   export * as incomingHandler from 'wasi:http/incoming-handler@0.2.12'; // export wasi:http/incoming-handler@0.2.12
   /**
   * Runs before the first event an instance handles with this component

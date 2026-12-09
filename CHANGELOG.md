@@ -7,7 +7,87 @@ command line; its notes say what changed and how to move.
 The text under a version's heading is its GitHub release text
 (`.github/workflows/release.yml` copies it).
 
-## 0.12.1 (unreleased)
+## 0.13.0 (2026-12-08)
+
+**A PostgreSQL connector: an app declares a database in `[connections]`,
+and its actors and front query it through a pool the node keeps, the URL
+never in the guest, with SDK functions in Rust and TypeScript that say
+whether a failed call is safe to retry.** Also: a witness store that
+cleans up after itself, a node that 0.12.0 left unable to open its
+witness store starts again, outbound HTTP bounded per event and per app,
+the queued bytes of one client address as a setting for nodes behind a
+load balancer, and the fixes of a review of the whole project. The fifth
+rolling upgrade, from 0.12.x: run `wasmkeep cluster upgrade finalize`
+while every node still runs 0.12.x, then move one node at a time. The
+steps are in [upgrading to 0.13.0](docs/deploy/upgrading-to-0.13.md).
+Still a **pre-alpha pre-release**.
+
+### Added
+
+- **A PostgreSQL connector** ([ADR 0032](docs/adr/0032-external-databases-and-brokers.md)).
+  A new WIT package, `wasmkeep:connect@0.1.0`, gives actors and the front
+  `postgres.query`, `postgres.exec` and `postgres.batch` (several
+  statements in one transaction) on a binding the app declares in
+  `[connections]`. The node keeps the URL (a `_connection` secret, or
+  `--connection NAME=FILE`) and a pool per app and binding, at most `pool`
+  connections, reset with `DISCARD ALL` after every call; a connection
+  whose state is unknown is closed, never reused. Answers are read under
+  their row and byte caps; a failure is `unavailable` only when nothing
+  was sent, else `timeout` or `unknown-outcome`. A connection reaches
+  public addresses over verified TLS, and private ones only inside an
+  `--allow-connection RANGE[:PORT]` range (per app in a node file),
+  checked on the address connected to; `--allow-outbound` does not open
+  a range to connections. `wasmkeep dev` opens the loopback. The URL is in
+  no log line, metric, trace or error. Metrics:
+  `wasmkeep_connect_calls_total`, `wasmkeep_connect_call_seconds`,
+  `wasmkeep_connect_pool_connections`,
+  `wasmkeep_connect_pool_wait_seconds`, `wasmkeep_connect_connects_total`.
+- **The connector in the Rust and TypeScript SDKs**: `wasmkeep_sdk::pg`
+  and `@wasmkeep/sdk/pg` (a module of its own, so a TypeScript component
+  that does not import it still builds for a world without
+  `wasmkeep:connect`), with `query`, `exec`, `batch`, typed parameters
+  and rows, and errors that say whether the call is safe to retry
+  (`unavailable`) or its outcome is unknown (`timeout`, `unknown-outcome`,
+  `too-large` after a single statement). Both pass the same vectors.
+  Examples: `examples/pg` and `examples/ts-pg`, an order placed once per
+  `Idempotency-Key`, safe to retry. The guide,
+  [PostgreSQL through a connection](docs/connect-postgres.md), states the
+  failure model (at least once, unknown outcomes, how to key a write,
+  what a kill inside a batch leaves), `--allow-connection`, URL rotation,
+  the database role (no extension that keeps state per session, since
+  `DISCARD ALL` does not reset it) and pool sizing.
+- **Narrower worlds for TypeScript and Python builds.** The engines import
+  every interface of the world they build for, so `actor-without-files`
+  and `front-without-files` now leave out connectors too, and
+  `actor-without-connect`, `actor-connect-without-files` and their front
+  twins carry one of the two: an actor that uses neither still imports
+  exactly what it did and links on a node of an earlier release. A
+  component generating bindings for `actor-core` or `front-core` with
+  wit-bindgen's `with` map names the two `wasmkeep:connect` interfaces
+  (`generate`, or a path).
+- **The `[dev] env` and `[dev] connections` files are never published
+  or served.** In project mode, a deploy refuses either file (local
+  values, URLs) under any name (a hard link at any depth included, judged
+  on each file the asset scan opens), and refuses a scan during which one
+  is replaced; `wasmkeep dev` leaves them out with a warning and checks
+  every asset read, so an asset replaced by a link to one is not served.
+  An `[assets]` directory holding the `[dev] env` file was published
+  before.
+  `wasmkeep deploy --assets DIR` with flags only (no project file) is not
+  filtered. Asset scans now need Unix (Linux or macOS) for deploy, as
+  they already did for `wasmkeep dev`.
+
+### Changed
+
+- The names of an actor's local files (the sidecar, the copy a restore
+  sets aside, a restore's temporary file) are built in one place, the
+  storage crate's `ActorFiles`, which now writes the sidecar and clears a
+  database's place for a restore.
+- The witness store syncs only the directory a call changed (and the
+  parent of each directory it created) instead of every directory up to
+  the data directory, about eight per segment, and finds the replay of an
+  append by its key. The drain's passes, the gauges and a runtime's start no longer wait
+  behind a witness call's syncs.
 
 ### Fixed
 
@@ -25,7 +105,7 @@ The text under a version's heading is its GitHub release text
   owed) stored it, and the node then refused to open its store, so none
   of its apps started. Such a landing is now answered without being
   stored. A store already written that way by 0.12.0 opens, and the node
-  logs each tenure concerned: upgrade the node to 0.12.1 and start it.
+  logs each tenure concerned: upgrade the node to 0.13.0 and start it.
   The landing is removed from the store when nothing it holds depends on
   it, so the warning shows once; it is kept while segments held on the
   witness still follow it, until the next landing replaces it.
@@ -80,6 +160,344 @@ The text under a version's heading is its GitHub release text
   at a NUL byte, so `order-42\0suffix` started, signalled or cancelled the
   instance `order-42`; such an id now fails as an invalid address before
   any call.
+- **The public port of a process serving several apps closes a
+  connection it answered before admitting it.** The process's health
+  check, a refused authority and an unknown host are answered before the
+  connection belongs to any app; the answer now carries
+  `Connection: close`, so such a connection no longer holds a place on
+  the port outside every app's share of connections. A connection an app
+  has admitted stays open as before.
+- **The authority is read whole or refused.** Characters after an IPv6
+  literal's closing bracket (`[::1]junk`), a second colon, a port that is
+  not digits, an empty label and characters a hostname does not have are
+  refused with 400 instead of being dropped. An empty port (`host:`)
+  stays accepted, as HTTP allows. `blob-link-base` (`--blob-link-base`)
+  is checked the same way and needs a host, and a port of 1 to 65,535 if
+  it gives one: `https://:` and `https://host:` are refused at start.
+- **Key files are opened without blocking and checked on the open
+  file.** The secrets key (`--secrets-key`) is no longer opened blocking
+  before its type is checked: a FIFO in its place is refused at once
+  instead of holding the start. The node-link key file of a node without
+  a bucket is read the same way, bounded to its 32 bytes, and refused if
+  it is not a regular file or if its group or others can open it. A
+  start creates it readable by its owner only; if it was copied or
+  changed since (or the data directory is on a filesystem that keeps no
+  file modes), the node makes no node links and logs why until
+  `chmod 600` on the file.
+- **Resident pool of several apps.** When a process's pool was full and
+  no app above its resident floor had an idle resident (every app at its
+  floor, say), a wake-up waited for an idle timeout (503 until then); it
+  now evicts its own app's least recently active idle resident. The
+  default floor now shares what the apps' explicit `min-resident` floors
+  leave, so the floors can no longer add up to more than the process's
+  limit.
+- **Component cache.** A failure to store a compiled component in the
+  cache directory (a full disk, say) no longer fails the compile: it is
+  logged, and the component is compiled again at the next start.
+- **Cluster.** A node suspected after an event it did not take, before
+  any heartbeat named its process, was chosen again at the next refresh;
+  the suspicion now takes the first process seen. The process's instance
+  id comes from the operating system's randomness, and the start fails
+  without it rather than fall back to the process id and the clock. The
+  blob-link start proof names its probe folder from the same randomness.
+- **`wasmkeep actor accept-loss`** prints each actor's change as it is
+  made: an error at a later actor no longer hides the losses already
+  accepted, which cannot be undone.
+- **`wasmkeep actor where`** fails, naming the key, on an ownership
+  record it cannot decode, instead of reporting the actor as not placed;
+  and it reads a placed actor's time from the record's own read, instead
+  of listing its whole class folder.
+- **`wasmkeep dev`** takes the watchers' first fingerprints before the
+  first build: an edit saved while it runs is rebuilt.
+- **Request bodies whose completion failed are no longer read as
+  complete.** When a request body's stream ended, the Rust, Go, Python,
+  C (and so Zig), D and MoonBit SDKs released its trailers unchecked, so
+  a body the host reported as failed at its end reached the handler as
+  if whole. They now wait for the trailers and treat an error there as
+  a body that broke off, the same failure a broken stream already gave
+  (TypeScript already did this).
+- **Go: `Request.Body()` and `Text()` fail closed.** They returned what
+  had arrived of a body that broke off. They now panic on failure, like
+  the D, C and Zig helpers, and `ReadBody()` returns `nil` with its error
+  instead of the partial bytes. The `go-chat-room` example stored a
+  partial body as a message; it and `go-jobs` now use `ReadBody()` and
+  answer 400 when the body broke off.
+- **Outbound limits hold per node with several apps, and each app has a
+  share.** `serve --node-file` gave each app's runtime its own "per node"
+  outbound budget, so twenty apps could hold twenty times the node's 256
+  open requests and 32 name lookups. The apps of one process now share
+  one budget, and with more than one app each may hold at most half of
+  it, so one app cannot refuse outbound HTTP to the others. Name lookups
+  are also bounded per actor (4 in flight), and a lookup counts against
+  its actor's and its app's share until it returns.
+- **An outbound request ends with its event.** A response (or its body)
+  an actor kept in a global past the event kept its connection open and
+  its slots held for as long as the actor stayed resident: an actor
+  could hold its 16 slots, and a few such actors the node's, with
+  responses whose bodies a server stalled. At the end of each event the
+  requests it left open are now cut: their connections close and give
+  their slots back, and a kept body the server had not finished sending
+  fails when read (what had already arrived can still be read).
+- **A name with an address that never answers.** Outbound HTTP tried a
+  name's addresses one after the other, each with the whole connect
+  deadline, so an address that dropped packets used all of it and the
+  next was never tried. Each address now gets an equal share of the time
+  left.
+- **A channel socket accepted while a deploy lands.** A channel handshake
+  recorded the front deploy serving when the socket was set up, not the
+  one whose front accepted it. A deploy landing while the old front was
+  still answering left that socket on the old front's paths and kept
+  headers until it reconnected, never told `going`. The socket now
+  records the deploy that accepted it, and is told `going` like any
+  other socket of the old deploy.
+- **Watch example: an alert is kept until the hub takes it.** The
+  monitor recorded its new state before telling the hub, so when the call
+  failed the retried alarm saw no change and the alert was lost. It now
+  keeps the alert with the state change, in one durable transaction, and
+  sends it again on each alarm until the hub acknowledges it. Each alert
+  carries the monitor's next number, under a random epoch drawn once per
+  monitor, and the hub takes each number once,
+  so alerts sent again after a move to a node that missed their drop are
+  not alerted twice. Kept alerts go in bounded batches, the alarm pulled
+  forward (without a check) until none are left, so a backlog larger than
+  one query's result still drains.
+- **A restore no longer keeps a stale copy it can prove is in the
+  bucket.** A node that held an actor earlier kept its local file, and
+  its next restore of that actor set the file aside as
+  `<name>.db.replaced`. A restore now removes a local file that is
+  exactly a copy of a point of the history it replays (same position,
+  same checksum, nothing in its WAL), and still sets aside any other.
+- **A copy a restore set aside is never lost to a later one.** A second
+  replacement used to overwrite `<name>.db.replaced` and remove its WAL;
+  later copies are now kept as `<name>.db.replaced.1`, `.replaced.2` and
+  on, until the actor is deleted. A restore cut short (a crash after the
+  copy was made) no longer touches the copy either. Each step of setting
+  a file aside and putting the new one in place is fsynced, and the new
+  file's sidecar is written, fsynced, before the file is renamed in.
+- **New directories survive a power loss.** The class and state
+  directories created for an actor's first database, and those a
+  restore creates, are now fsynced into their parents before any caller
+  uses them, so a durable write's file cannot be lost with its
+  directory, even when an earlier fsync failed part of the way or an
+  earlier process stopped before it: the first time a process meets a
+  directory, it syncs it and every one above it up to the data
+  directory. At every start, the data directory and each directory
+  above it are synced into their parents; a start fails when it cannot
+  open one that holds a directory of its own. A slow fsync holds up only the
+  callers that need that directory.
+- **KV read cache: every write drops the key's cached entry.** The read
+  cache is shared by an instance's clients of a class, but a write
+  through a client without a cache left the cached value in place, and so
+  did a write whose acknowledgement was malformed: the cached client then
+  served the old value for up to its max age. Every write now drops the
+  key's entry before it is sent, in the Rust, TypeScript, Go, Python and
+  C (and so Zig) SDKs.
+- **KV read cache: bounded by bytes, not only entries.** The cache held up
+  to 4,096 entries of any size, so large values could keep tens of
+  megabytes in an instance. It now also holds at most 4 MiB of keys and
+  values; a value larger than that is not cached, and an insert that
+  would pass either bound drops expired entries first, then everything.
+  The same bounds and rule in every SDK.
+- **KV shards: a malformed TTL is refused.** A TTL header that was not a
+  whole number of milliseconds fitting in 64 bits (`abc`, `-1`, a number
+  past 2^64 - 1) was read as no TTL, so a write meant to expire was kept
+  forever. The fixed-count shard, the mapped shard and the TypeScript
+  mapped shard now answer `400 bad ttl header`. An expiry past SQLite's
+  integer range is stored as the largest one, as the mapped shard already
+  did, instead of as none (the TypeScript mapped shard answered `500`).
+- **A delete whose files stay on a single node is not reported done.**
+  Without a bucket, a `delete-self` whose local files could not be
+  removed was counted as a delete done, and the actor's next event opened
+  the old files. It is now logged as an error and counted in
+  `wasmkeep_actor_delete_failures_total{how="self"}`. The removals at the
+  end of a `delete-self-durable` event are logged when they fail, instead
+  of being ignored.
+- **The erase after a delete is bounded, and finished soon when it
+  fails.** The erase of an actor's history that runs in its mailbox (an
+  operator delete, an idle expiry, `delete-self-durable` in a cluster, a
+  delete whose local files stayed) is cut at one upload budget instead of
+  holding the mailbox as long as the bucket hangs. An erase that does not
+  finish is now completed by the idle pass that the delete's release
+  queues, due at once and at a zero window, instead of a retention window
+  later (not for classes with an idle limit, which the idle pass never
+  compacts). See [ADR 0028](docs/adr/0028-actors-that-end.md), step 6 of the
+  operator delete.
+- **A request whose event panicked is no longer run twice.** An event
+  that panicked in the host may have partly run, a durable write
+  included, but its answer was marked as not run: a request placed on
+  another node was then run a second time by the node that placed it.
+  It is now answered 500 with the outcome unknown, like an event cut by
+  its time limit.
+- **Alarm deliveries are bounded.** After a restart or an outage, every
+  overdue alarm started its own delivery at once, each reading its
+  actor's record. At most 256 deliveries are now in flight; the others
+  wait in due order.
+- **An alarm is no longer late after a machine suspends.** The timer
+  slept on the monotonic clock until a wall-clock due time; it now looks
+  at the clock again at least every 30 s.
+- **Idle expiry arms an alarm its listing missed.** An expiry job that
+  found an alarm in the actor's database but not in the alarm index kept
+  the actor and armed nothing, so the alarm might never fire. It now
+  arms it on the node that holds the actor.
+- **An operator restore is retried on a passing bucket error.** A
+  restore over a deleted actor reads when the delete came from the
+  bucket's listing; a listing that failed or stalled ended the restore
+  as refused. It is now retried; evidence that is missing for good still
+  refuses it.
+- **TypeScript SDK: `wasmkeep-ts build` keeps its bundle in a temporary
+  directory of its own.** It wrote `.wasmkeep-actor.js` next to the output
+  file, so two builds into one directory overwrote each other's bundle, and
+  a failed build left the file behind. Each build now uses its own
+  directory, removed however the build ends (an interrupt included), and
+  never touches other files in the output directory.
+- **TypeScript SDK: a column named `__proto__` is kept in object rows.**
+  `storage.query` and `db.objects` assigned it through the prototype's
+  setter, so the column was lost. It is now an own field of the row, like
+  any other column; rows keep their ordinary prototype.
+- **TypeScript SDK: `storage` binds numbers as `db.Client` does.** The
+  actor's own `storage` bound any whole number as an integer, the database
+  client only a safe integer (at most 2^53 - 1 either way), so `2 ** 53`
+  was an INTEGER locally and a REAL through `db.Client`, and a number such
+  as `1e20` failed to bind locally. Both now share one converter: a safe
+  integer is an integer, any other number a real. Pass a `bigint` to bind
+  a larger integer exactly. Code that bound a whole number of 2^53 or more
+  as a `number` to `storage` now binds a real.
+- **TypeScript SDK: the workflow status is decoded strictly.** `Client`
+  decoding a status replaced malformed UTF-8 and dropped a leading BOM, so
+  an event name could change. As in the Rust, Go and Python SDKs, a BOM is
+  now kept and malformed text makes the status malformed
+  (`WorkflowError("refused")`).
+- **A witness store no longer keeps every tenure for good**
+  (`writes = "peer-held"`). A node's witness store kept a directory and
+  up to three files for each acquisition of each actor it witnessed, and
+  read and synced them all at every start. A tenure that holds nothing is
+  now removed, with its directory, once a later tenure of the same actor
+  is on the store; an actor's newest tenure there is kept. A store
+  written by 0.12 is cleaned at the node's first start. A tenure that is
+  over takes no late append. What a store holds of an app is removed when
+  its node reads the app's tombstone, and at a node's first start after
+  the app was deleted and created again (its generations start over); a
+  restore removes nothing. **Upgrading from 0.12.0:** if a `peer-held`
+  app was deleted and created again (`deploy --recreate`) while a node
+  ran 0.12.0, that node's store may still hold the earlier app's
+  tenures: actors of the same names are then acknowledged at the bucket
+  until their generation passes the old one, and one whose takeover
+  waits for that node (503, `wasmkeep_witness_takeover_waits_total`)
+  needs `wasmkeep actor accept-loss`.
+- **A witness is told the landings it was owed.** A segment the witness
+  held but answered for too late (the level then ends for that tenure),
+  or a landing whose message was lost, stayed on the witness for good and
+  counted against its 256 MiB, after which `peer-held` classes fell back
+  to the bucket's latency with no error. The owner now tells such a
+  landing once the level has ended, and the tenure's last landing once
+  more when its hold ends, to a witness that announces the new
+  `witness-landings` capability word (every node from this version). A
+  witness of 0.12.0 is told what 0.12.0 told it.
+- **A draining witness ends the level instead of answering "no room".**
+  Tenures that named a draining node asked it again at every write. It
+  now refuses the append, and their writes wait for the bucket until the
+  tenure ends, leaving nothing more on the node. A process that only
+  stops is unchanged.
+- **A drained node says whether records still name it as their
+  witness.** `drained` meant no actor, socket or alarm was left, but
+  tenures held on other nodes could still name the node as their witness,
+  and removing it left those actors waiting (503) after an unclean stop of
+  their owner, until `wasmkeep actor accept-loss`. Once it has nothing
+  else left, a draining node now counts the ownership records that name
+  it, logs the count (again every minute, when it changes), and logs when
+  none does. Restarting a drained node with its data directory was and is
+  safe; remove one only when that count is zero. See
+  [cluster operations](docs/cluster-operations.md#an-actor-that-waits-for-its-witness).
+- **A node started with `--no-alarms` refuses alarm hand-offs.** A
+  draining node could hand an alarm to a peer that fires none: the alarm
+  then waited for another node's sweep, and the draining node reported
+  `drained`. The peer now answers 409, and the sender offers the alarm to
+  another node, keeping it until one that fires alarms takes it; the peer
+  is left out of alarm hand-offs only, and still takes actors.
+- **Cluster: the rebalance pass no longer moves an actor while a stopped
+  node comes back.** A node becoming live again was published to the
+  live peers and taken off the nodes away in two steps, and the pass read
+  the two lists apart, so a pass in between could find the node in
+  neither, not pause, and move an actor to its home over the other nodes
+  (ADR 0040, section 14: nothing moves while a stopped node may come
+  back). Both lists are now published and read together.
+- **The PostgreSQL examples' `/setup` survives two actors creating the
+  tables at once.** `examples/pg` and `examples/ts-pg` ignored a lost
+  `CREATE TABLE IF NOT EXISTS` race when PostgreSQL reported the table
+  (42P07) or its catalog row (23505), but failed when it reported the
+  table's row type (42710). All three are now taken as "already there".
+- **Tests and simulations.**
+  - The simulations read their seed count through one parser
+    (`wasmkeep_sim::seeds`): `WASMKEEP_SIM_SEEDS=0` ran no seed and passed,
+    and a value that is not a number silently ran the default count. Both
+    now end the run with the reason.
+  - The backup simulation takes in the replication model alone, from a
+    support file, instead of the whole replication simulation: its binary
+    no longer registers and reruns the 28 replication tests.
+  - The cancellation of a restore is tested on the server's own restore:
+    cancelled while a read waits for a slot, while a read hangs, while a
+    refused read pauses before its resend, and while the discovery of a
+    recorded head pauses before listing again, it gives back every place
+    under the node's limits on reads, and asks the bucket nothing more. The
+    simulation it replaces aborted a task of its own and never ran the
+    discovery code.
+  - The test that a channel's message reaches only its own channel sends a
+    distinct payload on each channel, the same channel number on two
+    sockets, and counts every echo within a quiet window: it stopped at
+    each socket's first frame, so a message delivered twice or to another
+    channel as well still passed.
+  - The tests of a hibernation whose drop step an event cancels wait for
+    the step to say it started, instead of sleeping 100 ms and assuming it.
+  - Two batched-upload tests no longer race sleeps against the scheduler:
+    the hand-off test holds its step at a gate until the wait for it is
+    dropped, and the budget's order test polls the first reservation until
+    it waits.
+  - The cluster tests keep each node's server task: a node started again
+    on a data directory first waits for the server of the node stopped
+    there to end (its connections, the actors it stops and releases).
+    Dropping the node only signalled the stop, so the two could run side
+    by side on one directory. The language contract's restart waits the
+    same way.
+  - One exchange with a node in the cluster tests is bounded (60 s), and
+    `eventually` bounds a check that never ends, not only the loop around
+    it.
+  - `settle` in the cluster tests waits until each node it started sees
+    the others in its view (at least the 400 ms it slept before, at most
+    3 s), instead of a fixed sleep.
+  - The test bucket's count of segment reads in flight is kept by a guard:
+    a read cancelled half-way stayed counted and inflated the peak.
+  - The read-ahead test proves that a restore's reads overlap (the first
+    four segment reads each wait until all four are in flight) instead of
+    judging a seven-second wall time that also counted the takeover.
+
+### Security
+
+- serde_json 1.0.156 for
+  [RUSTSEC-2026-0659](https://rustsec.org/advisories/RUSTSEC-2026-0659.html)
+  (serde_json before 1.0.156), in the workspace and every lockfile.
+
+### Known issues
+
+These are fixed in 0.13.1 unless a line says otherwise.
+
+- **A class whose writes are strict pays one bucket write per event,
+  and an object store has a write ceiling**, as in 0.12.0: for actors
+  that write on every message, deploy the class `batched`. Fixed in a
+  later release by fewer bucket writes per event.
+- **`peer-held` classes: a tenure that lost its witness stays strict
+  until its actor is released.** A witness that restarted, a takeover
+  after an unclean stop, or an acquisition made while no witness could
+  be named leaves the tenure acknowledging at the bucket (its latency,
+  no error) until the actor next hibernates or moves. 0.13.1 gives the
+  tenure its level back without a release.
+- **Outbound HTTP: an event that starts right after one that kept
+  requests open can be refused `connection limit reached`** while the
+  previous event's request slots are still being released. Retry the
+  request.
+- **A successful `on-init` keeps its blob streams until the actor's next
+  event**: an upload it left open stays staged, charged to the app's
+  and node's budgets, until then. Nothing is published or lost: the next
+  event abandons it first.
 
 ## 0.12.0 (2026-12-07)
 
@@ -310,7 +728,7 @@ Still a **pre-alpha pre-release**.
 
 ### Known issues
 
-These are fixed in 0.12.1 unless a line says otherwise.
+These are fixed in 0.13.0 unless a line says otherwise.
 
 - **A class whose writes are strict pays one bucket write per event,
   and an object store has a write ceiling.** Each event's write is
@@ -327,17 +745,17 @@ These are fixed in 0.12.1 unless a line says otherwise.
   balancer every socket has the balancer's address, so all clients share
   that eighth: sends are refused with `backpressure`
   (`wasmkeep_socket_queue_refused_total{scope="client"}`) at 128 MiB
-  queued at the defaults. Nothing is lost. Until 0.12.1 makes the share a
+  queued at the defaults. Nothing is lost. Until 0.13.0 makes the share a
   setting, raise `--max-queued-bytes-per-node` eightfold
   ([queued bytes](docs/reference/socket-limits.md#queued-bytes)).
 - **`delete-self-durable` called from `on-alarm` on a single node (no
   bucket) brings the actor back.** The alarm's retry stays registered:
   the actor is created again, empty, about a second later, and `on-init`
-  runs. Until 0.12.1, call `delete-self` from `on-alarm` on a single
+  runs. Until 0.13.0, call `delete-self` from `on-alarm` on a single
   node. Clusters are not affected. Present since 0.4.
 - **`peer-held` classes: a witness can store a landing that its store
   then refuses to open.** In a rare ordering around a takeover, the node
-  then does not start ("cannot open witness store"). 0.12.1 prevents it
+  then does not start ("cannot open witness store"). 0.13.0 prevents it
   and opens a store already in that state: upgrade that node. Until then
   leave it stopped and keep its data directory. Do not start it with
   `--no-witness`: while a node without `witness` is live, no node of the
@@ -350,13 +768,13 @@ These are fixed in 0.12.1 unless a line says otherwise.
   then acknowledge at the bucket, with no error. A node that was drained
   may still be named as witness by tenures acquired before the drain:
   keep its data directory until those actors have hibernated once.
-  Fixed in a later 0.12.x
+  Fixed in 0.13.0
   ([writes held by a peer](docs/what-saved-means.md#opt-in-to-writes-held-by-a-peer)).
 - **TypeScript channels client: subscriptions beyond `pending` wait.**
   When more channels are subscribed at once than the socket's `pending`
   (4 by default), those beyond it are sent only when another channel is
   subscribed, refused or closed. A channel cancelled before it opened
-  also keeps its pending slot. Until 0.12.1, subscribe at most four
+  also keeps its pending slot. Until 0.13.0, subscribe at most four
   channels at a time and the next ones from `onOpen`.
 - **Sharding (preview): a shard can refuse later splits and merges as
   busy.** If a target shard's node is lost just after a split or merge

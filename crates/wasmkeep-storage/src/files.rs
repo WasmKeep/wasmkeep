@@ -2,15 +2,14 @@
 //!
 //! Beside the database `<db>` sit its WAL and shared memory (`-wal`,
 //! `-shm`), the replica sidecar recording which bucket position the file
-//! is at (`.replica`, written through `.replica.tmp`), the copy a restore
-//! set aside (`.replaced`, `.replaced-wal`, `.replaced-shm`) and a
-//! restore's temporary file (`.restore`). [`ActorFiles`] knows them all,
-//! so a delete removes every one.
-//!
-//! The server still builds these names itself where it writes them (the
-//! sidecar, the copy set aside, the restore's temporary file); until those
-//! writers move here, the storage tests pin each name by its literal
-//! spelling.
+//! is at (`.replica`, written through `.replica.tmp`), the copies restores
+//! set aside (`.replaced`, `.replaced-wal`, `.replaced-shm`, then
+//! `.replaced.<n>` with its own `-wal` and `-shm`) and a restore's
+//! temporary file (`.restore`). [`ActorFiles`] knows them all
+//! and is the only place their names are built: a delete removes every
+//! one, [`sidecar::write`] writes the sidecar, and [`ActorFiles::make_way`]
+//! clears the place of a database a restore is about to put in. The
+//! storage tests pin each name by its literal spelling.
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
@@ -61,6 +60,140 @@ pub fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(p)
 }
 
+/// The suffix of the copy numbered `n` ([`ActorFiles::copies`]).
+fn copy_suffix(n: u64) -> String {
+    if n == 0 {
+        REPLACED.to_owned()
+    } else {
+        format!("{REPLACED}.{n}")
+    }
+}
+
+/// What [`ActorFiles::make_way`] did with the database in place.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MadeWay {
+    /// There was none.
+    Nothing,
+    /// A copy of the bucket's history the bucket has passed: removed.
+    Removed,
+    /// Set aside as [`REPLACED`].
+    SetAside,
+}
+
+fn remove_if_present(path: &Path) -> std::io::Result<()> {
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
+/// Directories this process made durable up to their data root:
+/// [`create_dir_all_synced`] returns at once for these. Nothing else is
+/// trusted, whether it existed before the process or not: a directory an
+/// earlier process created may never have been synced into its parent. The
+/// lock is held for lookups only, never across an fsync.
+static KNOWN: std::sync::Mutex<Option<std::collections::HashSet<PathBuf>>> =
+    std::sync::Mutex::new(None);
+
+fn known() -> std::sync::MutexGuard<'static, Option<std::collections::HashSet<PathBuf>>> {
+    KNOWN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Forgets every directory this process made durable, as a new process
+/// would start (tests of what a restart finds).
+#[cfg(feature = "fault-injection")]
+pub(crate) fn forget_known() {
+    *known() = None;
+}
+
+/// Fsyncs the directory `dir`.
+pub(crate) fn sync_dir(dir: &Path) -> std::io::Result<()> {
+    #[cfg(feature = "fault-injection")]
+    {
+        crate::faults::pause("dir_sync");
+        if crate::faults::take("dir_sync")
+            || crate::faults::take(&format!("dir_sync:{}", dir.display()))
+        {
+            return Err(std::io::Error::other("injected"));
+        }
+    }
+    std::fs::File::open(dir).and_then(|d| d.sync_all())?;
+    #[cfg(feature = "fault-injection")]
+    crate::faults::note_dir_sync(dir);
+    Ok(())
+}
+
+/// Fsyncs the directory holding `path`, so a rename or creation of
+/// `path` survives a power loss.
+pub fn sync_parent(path: &Path) -> std::io::Result<()> {
+    match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => sync_dir(p),
+        _ => sync_dir(Path::new(".")),
+    }
+}
+
+/// Creates `dir` and any missing parent below `root` (the data
+/// directory), and makes each directory from `dir` up to `root` durable in
+/// its parent, so a power loss cannot forget a directory a durable write
+/// put a file in.
+///
+/// The first time a process meets a directory, it fsyncs the parent of
+/// that directory and of every directory above it up to `root` (`root`
+/// included, as the parent of the topmost), whether they existed before or
+/// not: a directory left by an earlier process, which crashed before its
+/// fsync or met an fsync error, is visible but not known to be durable.
+/// Only then is it known, and later calls cost a lookup. A failed fsync
+/// leaves it unknown, so the next call syncs again; concurrent callers
+/// each sync what is not known yet, and none holds a lock across an fsync,
+/// so a slow one holds up only the callers that need those directories.
+/// `root` itself is made durable in its own parent by
+/// [`crate::prepare_data_root`]. A `dir` outside `root` is synced up to the
+/// filesystem's root.
+pub fn create_dir_all_synced(dir: &Path, root: &Path) -> Result<(), StorageError> {
+    let io = |path: &Path| {
+        let path = path.to_owned();
+        move |source| StorageError::Io { path, source }
+    };
+    let is_known = known().get_or_insert_with(Default::default).contains(dir);
+    if is_known {
+        if dir.is_dir() {
+            return Ok(());
+        }
+        // Removed since (an app's directory deleted): made again below.
+        if let Some(k) = known().as_mut() {
+            k.remove(dir);
+        }
+    }
+    // The directories to make durable, the deepest first: every one up
+    // to the root, or to the first one known.
+    let todo: Vec<PathBuf> = {
+        let mut guard = known();
+        let k = guard.get_or_insert_with(Default::default);
+        let mut todo = Vec::new();
+        let mut at = Some(dir);
+        while let Some(x) = at {
+            if x.as_os_str().is_empty() || x == root || k.contains(x) {
+                break;
+            }
+            todo.push(x.to_owned());
+            at = x.parent();
+        }
+        todo
+    };
+    std::fs::create_dir_all(dir).map_err(io(dir))?;
+    for x in &todo {
+        let parent = match x.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        sync_dir(parent).map_err(io(parent))?;
+    }
+    known().get_or_insert_with(Default::default).extend(todo);
+    Ok(())
+}
+
 /// One actor's local files, named after its database path.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActorFiles {
@@ -83,6 +216,148 @@ impl ActorFiles {
         with_suffix(&self.db, suffix)
     }
 
+    /// The file a restore builds the database in ([`RESTORE`]), renamed
+    /// over the database once complete.
+    pub fn restore_file(&self) -> PathBuf {
+        self.with(RESTORE)
+    }
+
+    /// Clears the database's place for a file a restore built, and says
+    /// what it did with the database that was there.
+    ///
+    /// A database that is exactly a copy of a position of the bucket's
+    /// history (its sidecar parses, its WAL is known to be empty or absent
+    /// and its checksum is the one the sidecar records), a position the
+    /// history the restore replayed holds with that same checksum
+    /// (`on_history`, given the sidecar, says so), is removed with its
+    /// WAL, shared memory and sidecar: the bucket holds everything it
+    /// holds. Any other database (no sidecar, a file changed since its
+    /// sidecar was written, a WAL that is not known to be empty, a
+    /// position the replayed history does not hold) may hold data found
+    /// nowhere else, and is set aside ([`Self::set_aside`]). The database
+    /// must not be open. A copy set aside before is kept when the database
+    /// is removed, and when there is no database to set aside.
+    pub fn make_way(
+        &self,
+        on_history: impl FnOnce(&sidecar::Sidecar) -> bool,
+    ) -> std::io::Result<MadeWay> {
+        if !self.db.exists() {
+            self.set_aside()?;
+            return Ok(MadeWay::Nothing);
+        }
+        if crate::local::exact_copy(self, on_history).is_some() {
+            // The sidecar goes before the file it vouches for.
+            for suffix in [SIDECAR, WAL, SHM, ""] {
+                remove_if_present(&self.with(suffix))?;
+            }
+            return Ok(MadeWay::Removed);
+        }
+        self.set_aside()?;
+        Ok(MadeWay::SetAside)
+    }
+
+    /// The copies restores set aside, oldest first: [`REPLACED`] then
+    /// `.replaced.<n>` by `n`, each named by its suffix and the number
+    /// (0 for [`REPLACED`]). A copy is there if its main file, WAL or
+    /// shared memory is. No directory: none.
+    pub fn copies(&self) -> std::io::Result<Vec<(u64, String)>> {
+        let (Some(dir), Some(name)) = (self.db.parent(), self.db.file_name()) else {
+            return Ok(Vec::new());
+        };
+        let dir = if dir.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            dir
+        };
+        let entries = match std::fs::read_dir(dir) {
+            Ok(e) => e,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e),
+        };
+        let name = name.to_string_lossy();
+        let mut found = std::collections::BTreeSet::new();
+        for entry in entries {
+            let entry = entry?.file_name();
+            let Some(rest) = entry.to_str().and_then(|e| e.strip_prefix(&*name)) else {
+                continue;
+            };
+            let rest = rest
+                .strip_suffix(WAL)
+                .or_else(|| rest.strip_suffix(SHM))
+                .unwrap_or(rest);
+            if rest == REPLACED {
+                found.insert(0);
+            } else if let Some(n) = rest
+                .strip_prefix(REPLACED)
+                .and_then(|r| r.strip_prefix('.'))
+                && !n.is_empty()
+                && n.bytes().all(|b| b.is_ascii_digit())
+                && let Ok(n) = n.parse::<u64>()
+                && n > 0
+            {
+                found.insert(n);
+            }
+        }
+        Ok(found.into_iter().map(|n| (n, copy_suffix(n))).collect())
+    }
+
+    /// Moves the database out of the way as a copy instead of deleting it:
+    /// it may hold data found nowhere else (from before the node joined a
+    /// cluster, or a history the bucket no longer has). The first copy is
+    /// [`REPLACED`] (its WAL [`REPLACED_WAL`]); a copy never replaces
+    /// another, so later ones are `.replaced.1`, `.replaced.2` and on
+    /// (`.replaced.<n>-wal` beside each), until the actor is deleted or an
+    /// operator removes them. The database's shared memory and sidecar are
+    /// removed. Absent files are not an error.
+    ///
+    /// Each step is fsynced into the directory before the next, so a crash
+    /// leaves a state the next call finishes. With no database (a crash
+    /// moved it already, or there never was one) no copy is touched. A WAL
+    /// left without its database (a crash between the two renames) belongs
+    /// to the newest copy and joins it; beside that copy's own WAL it is an
+    /// error, so that neither is lost.
+    pub fn set_aside(&self) -> std::io::Result<()> {
+        let dir = match self.db.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p.to_owned(),
+            _ => PathBuf::from("."),
+        };
+        let exists = |path: &Path| -> std::io::Result<bool> {
+            match std::fs::symlink_metadata(path) {
+                Ok(_) => Ok(true),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+                Err(e) => Err(e),
+            }
+        };
+        if exists(&self.db)? {
+            let next = self.copies()?.last().map_or(0, |(n, _)| n + 1);
+            let copy = self.with(&copy_suffix(next));
+            std::fs::rename(&self.db, &copy)?;
+            sync_dir(&dir)?;
+            if next > 0 {
+                tracing::warn!(path = %copy.display(), "a restore kept another copy of a local database beside the earlier ones");
+            }
+        }
+        if exists(&self.with(WAL))? {
+            let newest = self
+                .copies()?
+                .last()
+                .map_or_else(|| REPLACED.to_owned(), |(_, s)| s.clone());
+            let target = with_suffix(&self.with(&newest), WAL);
+            if exists(&target)? {
+                return Err(std::io::Error::other(format!(
+                    "{} has no database, beside the WAL of the copy set aside before; both kept",
+                    self.with(WAL).display()
+                )));
+            }
+            std::fs::rename(self.with(WAL), target)?;
+            sync_dir(&dir)?;
+        }
+        for gone in [SHM, SIDECAR] {
+            remove_if_present(&self.with(gone))?;
+        }
+        Ok(())
+    }
+
     /// Removes every file of the set, in [`DELETE_ORDER`]; an absent file
     /// is not an error. The first file that cannot be removed stops the
     /// delete with its error, before the files after it in the order, so
@@ -90,9 +365,23 @@ impl ActorFiles {
     /// `sync`, the directory is fsynced once the files are gone. The
     /// database must not be open.
     ///
-    /// A `.replaced` copy (data a restore replaced, possibly never in the
-    /// bucket) goes with the rest, with a warning naming it.
+    /// The copies restores set aside (data a restore replaced, possibly
+    /// never in the bucket: [`Self::copies`]) go with the rest, with a
+    /// warning naming each.
     pub fn delete(&self, sync: bool) -> Result<(), StorageError> {
+        let io = |path: PathBuf| move |source| StorageError::Io { path, source };
+        let numbered = self.copies().map_err(io(self.db.clone()))?;
+        for (n, suffix) in numbered.into_iter().filter(|(n, _)| *n > 0) {
+            let copy = self.with(&suffix);
+            for file in [
+                with_suffix(&copy, WAL),
+                with_suffix(&copy, SHM),
+                copy.clone(),
+            ] {
+                remove_if_present(&file).map_err(io(file.clone()))?;
+            }
+            tracing::warn!(path = %copy.display(), n, "the actor's delete removed a copy a restore had set aside");
+        }
         for suffix in DELETE_ORDER {
             let file = self.with(suffix);
             match std::fs::remove_file(&file) {
@@ -124,7 +413,7 @@ impl ActorFiles {
 
 /// The replica sidecar: which bucket position the local file is at.
 pub mod sidecar {
-    use super::{ActorFiles, SIDECAR};
+    use super::{ActorFiles, SIDECAR, SIDECAR_TMP};
 
     /// A sidecar's content.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -151,5 +440,31 @@ pub mod sidecar {
             txid,
             checksum,
         })
+    }
+
+    /// Writes the sidecar beside `files`' database: through
+    /// [`SIDECAR_TMP`], renamed over [`SIDECAR`]. With `durable`, the
+    /// temporary file is fsynced before the rename, so the sidecar that
+    /// lands is whole: a restore putting a new database in place needs that,
+    /// or a power loss could leave the database with a sidecar that no
+    /// longer identifies it, and the next restore would keep it as a copy
+    /// instead of removing it. Without, nothing is fsynced: the sidecar
+    /// written before every acknowledged write is only a hint, trusted when
+    /// the database's checksum matches the one it records, so one a power
+    /// loss empties, loses or rolls back costs a download, never a wrong
+    /// file.
+    pub fn write(files: &ActorFiles, at: Sidecar, durable: bool) -> std::io::Result<()> {
+        let tmp = files.with(SIDECAR_TMP);
+        let text = format!("{} {} {}\n", at.generation, at.txid, at.checksum);
+        if durable {
+            let mut f = std::fs::File::create(&tmp)?;
+            std::io::Write::write_all(&mut f, text.as_bytes())?;
+            f.sync_all()?;
+            #[cfg(feature = "fault-injection")]
+            crate::faults::note_sidecar_sync();
+        } else {
+            std::fs::write(&tmp, text)?;
+        }
+        std::fs::rename(&tmp, files.with(SIDECAR))
     }
 }

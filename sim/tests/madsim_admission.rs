@@ -111,15 +111,7 @@ fn simulate(seed: u64) -> Outcome {
 
 #[test]
 fn admission_stays_bounded_until_detached_resources_close() {
-    let seeds = std::env::var("WASMKEEP_SIM_SEEDS")
-        .ok()
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(200);
-    assert!(
-        seeds > 0,
-        "the admission simulation needs at least one seed"
-    );
-    for seed in 0..seeds {
+    for seed in 0..wasmkeep_sim::seeds() {
         let outcome = simulate(seed);
         assert!(outcome.admitted > 3, "seed {seed}: slots were never reused");
         assert!(

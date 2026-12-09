@@ -86,6 +86,7 @@ impl Diff {
             peer_held: std::collections::BTreeSet::new(),
             placing: Default::default(),
             limits: Default::default(),
+            connections: BTreeMap::new(),
         };
         let empty = Settings::default();
         let (bm, bs) = before.unwrap_or((&empty_manifest, &empty));

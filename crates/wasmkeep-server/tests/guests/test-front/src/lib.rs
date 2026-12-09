@@ -64,6 +64,8 @@ mod bindings {
             "wasi:io/error@0.2.12": wasip2::io::error,
             "wasi:io/poll@0.2.12": wasip2::io::poll,
             "wasi:io/streams@0.2.12": wasip2::io::streams,
+            "wasmkeep:connect/types@0.1.0": generate,
+            "wasmkeep:connect/postgres@0.1.0": generate,
         },
     });
 }
@@ -317,6 +319,15 @@ impl wasip2::exports::http::incoming_handler::Guest for Front {
             if param(query, "refuse").is_some() {
                 respond(out, 403, &[], "no channels for you");
                 return;
+            }
+            // `delay=MS`: accepts only after MS (no CPU).
+            if let Some(ms) = param(query, "delay").and_then(|v| v.parse().ok()) {
+                sleep_ms(ms);
+            }
+            // `gate=URL`: accepts only once an outbound GET of URL answers,
+            // so a test knows the front is accepting and says when to end.
+            if let Some(url) = param(query, "gate") {
+                let _ = proxy(&url);
             }
             respond(out, 200, &headers, "");
             return;

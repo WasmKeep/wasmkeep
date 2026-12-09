@@ -227,6 +227,74 @@ impl env::Host for FrontHost {
     }
 }
 
+use wasmkeep_wit::wasmkeep::connect::postgres as pg;
+
+impl wasmkeep_wit::wasmkeep::connect::types::Host for FrontHost {}
+
+impl FrontHost {
+    /// One connector call of the front (ADR 0032, section 5): as class
+    /// `_front`, on its app's pools, given up with the request's margin
+    /// left. A front has no hold and is not checked for one.
+    async fn connect(
+        &mut self,
+        binding: &str,
+        work: crate::connect::pool::Work,
+        options: &pg::Options,
+    ) -> Result<crate::connect::pool::Answer, pg::Error> {
+        let now = tokio::time::Instant::now();
+        let deadline = self
+            .deadline
+            .saturating_duration_since(now)
+            .checked_sub(CALL_MARGIN)
+            .map_or(now, |left| now + left);
+        let connectors = self.actors.as_ref().map(ActorService::connectors);
+        crate::connect::call(connectors, FRONT_CLASS, deadline, binding, work, options).await
+    }
+}
+
+impl pg::Host for FrontHost {
+    async fn query(
+        &mut self,
+        binding: String,
+        sql: String,
+        params: Vec<pg::Value>,
+        options: pg::Options,
+    ) -> wasmtime::Result<Result<pg::Rows, pg::Error>> {
+        let work = crate::connect::pool::Work::Query(crate::connect::statement(sql, params, true));
+        Ok(self
+            .connect(&binding, work, &options)
+            .await
+            .map(crate::connect::rows))
+    }
+
+    async fn exec(
+        &mut self,
+        binding: String,
+        sql: String,
+        params: Vec<pg::Value>,
+        options: pg::Options,
+    ) -> wasmtime::Result<Result<u64, pg::Error>> {
+        let work = crate::connect::pool::Work::Exec(crate::connect::statement(sql, params, false));
+        Ok(self
+            .connect(&binding, work, &options)
+            .await
+            .map(crate::connect::changed))
+    }
+
+    async fn batch(
+        &mut self,
+        binding: String,
+        statements: Vec<pg::Statement>,
+        options: pg::Options,
+    ) -> wasmtime::Result<Result<Vec<pg::Outcome>, pg::Error>> {
+        let work = crate::connect::pool::Work::Batch(statements);
+        Ok(self
+            .connect(&binding, work, &options)
+            .await
+            .map(crate::connect::outcomes))
+    }
+}
+
 /// Calls from the fronts of a node waiting on each actor, for the
 /// per-actor bound, and in all, for the node's bound (ADR 0025). An entry
 /// goes at zero: names come from URLs.
@@ -392,6 +460,18 @@ impl FrontVersion {
                 .map_err(Error::linker)?;
             blobs::add_to_linker::<FrontHost, HasSelf<FrontHost>>(&mut linker, get)
                 .map_err(Error::linker)?;
+            // Connectors (ADR 0032): the app's connections listed for
+            // `_front`.
+            wasmkeep_wit::wasmkeep::connect::types::add_to_linker::<FrontHost, HasSelf<FrontHost>>(
+                &mut linker,
+                get,
+            )
+            .map_err(Error::linker)?;
+            wasmkeep_wit::wasmkeep::connect::postgres::add_to_linker::<
+                FrontHost,
+                HasSelf<FrontHost>,
+            >(&mut linker, get)
+            .map_err(Error::linker)?;
         }
         let instance_pre = runtime
             .instantiate_pre(&linker, component)
@@ -840,6 +920,10 @@ impl HttpComponent {
         let head = req.method() == hyper::Method::HEAD;
         let took = Arc::clone(&app);
         let observe = move || crate::metrics::front_request_took(&took, started.elapsed());
+        // A channel socket records the deploy that accepted it, not the one
+        // serving when it is set up: a deploy landing while this version
+        // runs then tells the socket `going`, as one landing later would.
+        let accepted_by = Arc::clone(&version.config);
         match self.try_handle(req, actors, slot, version).await {
             Ok((mut response, running)) => {
                 // wasmtime-wasi-http lets a guest set any status: never an
@@ -959,11 +1043,19 @@ impl HttpComponent {
                             else {
                                 return internal_error();
                             };
+                            // Only the service's own front is compared with
+                            // its deploys; another front has none.
+                            let deploy = if Arc::ptr_eq(&self.version, &actors.front_slot()) {
+                                Some(accepted_by)
+                            } else {
+                                actors.front_deploy()
+                            };
                             let handshake = crate::channels::socket_handshake(
                                 &upgrade.headers,
                                 accept,
                                 peer,
                                 actors,
+                                deploy,
                             );
                             return crate::channels::accept_socket(
                                 &key,

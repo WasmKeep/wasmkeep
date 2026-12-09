@@ -197,6 +197,11 @@ or the other way round. It checks names only; types, labels and meanings are kep
 | `wasmkeep_front_fuel` | histogram | app | Wasmtime fuel units each front request consumed; excludes host work. |
 | `wasmkeep_front_slots_in_use` | gauge | none | Front requests running now. |
 | `wasmkeep_front_calls_total` | counter | app, `outcome` (`ok`, `busy`, `timeout`, `failed`) | `actors.call` from the front. |
+| `wasmkeep_connect_calls_total` | counter | app, `binding`, `kind`, `outcome` (`ok`, `error`, `not_allowed`, `unavailable`, `timeout`, `unknown_outcome`, `too_large`) | Connector calls. |
+| `wasmkeep_connect_call_seconds` | histogram | app, `binding`, `kind` | How long connector calls took. |
+| `wasmkeep_connect_pool_connections` | gauge | app, `binding`, `state` (`idle`, `in_use`, `closing`) | A binding's pool connections. |
+| `wasmkeep_connect_pool_wait_seconds` | histogram | app, `binding` | Waits for a connection. |
+| `wasmkeep_connect_connects_total` | counter | app, `binding`, `outcome` (`ok`, `refused`, `tls`, `auth`, `failed`) | Connections opened or not. |
 | `wasmkeep_asset_requests_total` | counter | app, `outcome` | Static asset requests. |
 | `wasmkeep_asset_fetches_total` | counter | app, `outcome` | Asset fetches from the bucket. |
 | `wasmkeep_asset_bytes_total` | counter | app, `encoding` | Asset bytes served. |

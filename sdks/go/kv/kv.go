@@ -114,7 +114,7 @@ func checkKey(key string) error {
 }
 
 // One per instance: lost with it (hibernation, a failed event, a deploy).
-var cache = newReadCache(4096)
+var cache = newReadCache(ReadCacheEntries, ReadCacheBytes)
 
 // nowMs is the wall clock in ms since the Unix epoch (a variable, so the
 // tests can move it).
@@ -157,7 +157,10 @@ func New(class string, shards uint32, c call.Caller) *Client {
 // actor's instance when the entry was read less than maxAgeMs ago. This
 // actor's own writes through the client update the cache, so it reads its
 // own writes; other actors' writes show up within maxAgeMs. The cache is
-// lost with the instance. Returns the client.
+// shared by the instance's clients of a class: a write through any of
+// them, cached or not, drops the key's cached entry first. It holds at most
+// [ReadCacheEntries] entries and [ReadCacheBytes] bytes; a larger value is
+// not cached. The cache is lost with the instance. Returns the client.
 func (c *Client) WithReadCache(maxAgeMs uint64) *Client {
 	c.cacheMs = maxAgeMs
 	return c
@@ -183,10 +186,12 @@ func (c *Client) remember(key string, entry *Entry) {
 	}
 }
 
-func (c *Client) forget(key string) {
-	if c.cacheMs > 0 {
-		cache.remove(c.cacheKey(key))
-	}
+// invalidate drops the key's cached entry, whether or not this client
+// caches: the cache is shared by the instance's clients of the class. Every
+// write calls it before it is sent, so no outcome (a failed call, a
+// refusal, a malformed reply) leaves an older value cached.
+func (c *Client) invalidate(key string) {
+	cache.remove(c.cacheKey(key))
 }
 
 // Get returns the entry at key (nil if absent or expired), from the read
@@ -253,10 +258,10 @@ func (c *Client) PutWith(key string, value []byte, options PutOptions) (uint64, 
 	if value == nil {
 		value = []byte{}
 	}
+	c.invalidate(key)
 	sent := nowMs()
 	status, body, err := c.call(c.address(key), "PUT", prefix+"/k/"+wire.Hex([]byte(key)), headers, value)
 	if err != nil {
-		c.forget(key)
 		return 0, callFailed(err)
 	}
 	switch status {
@@ -272,10 +277,8 @@ func (c *Client) PutWith(key string, value []byte, options PutOptions) (uint64, 
 		c.remember(key, entry)
 		return version, nil
 	case 409:
-		c.forget(key)
 		return 0, ErrConflict
 	}
-	c.forget(key)
 	return 0, refused(status, body)
 }
 
@@ -302,9 +305,9 @@ func (c *Client) deleteWith(key string, expect Expect) (bool, error) {
 		return false, err
 	}
 	headers := [][2]string{{hdrExpect, expect.encode()}}
+	c.invalidate(key)
 	status, body, err := c.call(c.address(key), "DELETE", prefix+"/k/"+wire.Hex([]byte(key)), headers, []byte{})
 	if err != nil {
-		c.forget(key)
 		return false, callFailed(err)
 	}
 	switch status {
@@ -316,10 +319,8 @@ func (c *Client) deleteWith(key string, expect Expect) (bool, error) {
 		c.remember(key, nil)
 		return removed == 1, nil
 	case 409:
-		c.forget(key)
 		return false, ErrConflict
 	}
-	c.forget(key)
 	return false, refused(status, body)
 }
 

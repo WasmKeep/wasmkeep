@@ -1,7 +1,8 @@
 //! A resident limit shared by the mailboxes of several apps (ADR 0038,
 //! section 8): residents of every app count against one pool; when it is
 //! full, a wake-up evicts the least recently active idle resident of an
-//! app above its floor, and waits only when none exists.
+//! app above its floor, else one of its own app's idle residents, and
+//! waits only when neither exists.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test code
 
@@ -104,13 +105,56 @@ async fn residents_of_every_app_count_against_one_pool() {
     fill(&a, &["1", "2"]).await;
     fill(&b, &["1"]).await;
     assert_eq!(pool.used(), 3);
-    // Both at their floor: no one evicts, a new name waits.
-    assert!(
-        b.submit_wait(&addr("2"), Duration::from_millis(200), touch)
-            .await
-            .is_err()
-    );
+    // Both at their floor: A is never evicted for B, and B trades its own
+    // idle resident for the new name.
+    b.submit_wait(&addr("2"), Duration::from_secs(5), touch)
+        .await
+        .expect("B evicted its own idle resident");
     assert_eq!(b_live.load(Ordering::SeqCst), 1);
+    assert_eq!(pool.used(), 3);
+    for n in ["1", "2"] {
+        a.submit(&addr(n), touch).await.unwrap();
+    }
+    assert_eq!(pool.used(), 3, "A kept both of its residents");
+}
+
+/// Every member at its floor and the pool full: a wake-up evicts its own
+/// member's least recently active idle resident at once, rather than wait
+/// for an idle timeout.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_member_at_its_floor_in_a_full_pool_evicts_its_own_oldest_idle_resident() {
+    let pool = ResidentPool::new(4);
+    let (a, a_live) = app(&pool, Some(2));
+    let (b, b_live) = app(&pool, Some(2));
+    fill(&a, &["1", "2"]).await;
+    fill(&b, &["1", "2"]).await;
+    assert_eq!(pool.used(), 4);
+    a.submit_wait(&addr("3"), Duration::from_secs(5), touch)
+        .await
+        .expect("A got a slot without waiting for an idle timeout");
+    assert_eq!(a_live.load(Ordering::SeqCst), 2);
+    assert_eq!(b_live.load(Ordering::SeqCst), 2, "B kept its floor");
+    // The one A evicted was its oldest: "2" and "3" stay resident.
+    for n in ["2", "3"] {
+        a.submit(&addr(n), touch).await.unwrap();
+    }
+    assert_eq!(a_live.load(Ordering::SeqCst), 2);
+}
+
+/// Default floors share what the explicit floors leave of the limit: the
+/// floors never add up to more than the limit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn default_floors_share_what_explicit_floors_leave() {
+    let pool = ResidentPool::new(100);
+    let (a, _) = app(&pool, Some(80));
+    let (b, _) = app(&pool, None);
+    let (c, _) = app(&pool, None);
+    let floors: Vec<usize> = [&a, &b, &c]
+        .iter()
+        .map(|m| m.resident_share().floor)
+        .collect();
+    assert_eq!(floors, vec![80, 5, 5]);
+    assert!(floors.iter().sum::<usize>() <= pool.limit());
 }
 
 /// An app at its own `max-resident` under a larger pool: a waiting wake-up

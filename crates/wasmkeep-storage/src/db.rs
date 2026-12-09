@@ -188,16 +188,24 @@ impl Storage {
             .join(format!("{}.db", encode_segment(name)))
     }
 
+    /// Creates the directory of an actor's database if needed and makes
+    /// it durable up to the data directory
+    /// ([`crate::files::create_dir_all_synced`]): before a restore puts
+    /// the actor's file there.
+    pub fn prepare_dir(&self, class: &str, name: &str) -> Result<(), StorageError> {
+        match self.db_path(class, name).parent() {
+            Some(dir) => crate::files::create_dir_all_synced(dir, &self.config.data_dir),
+            None => Ok(()),
+        }
+    }
+
     /// Opens (creating if needed) an actor's database.
     pub fn open(&self, class: &str, name: &str) -> Result<ActorDb, StorageError> {
         #[cfg(feature = "fault-injection")]
         crate::faults::pause("open");
         let path = self.db_path(class, name);
         if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir).map_err(|source| StorageError::Io {
-                path: dir.to_owned(),
-                source,
-            })?;
+            crate::files::create_dir_all_synced(dir, &self.config.data_dir)?;
         }
         let mut db = open_retrying(&path, &self.config)?;
         *self
@@ -732,9 +740,7 @@ impl ActorDb {
         let wal_stopped = Arc::new(AtomicBool::new(false));
         let cap = Arc::clone(&wal_cap);
         let stopped = Arc::clone(&wal_stopped);
-        let mut wal_path = path.as_os_str().to_owned();
-        wal_path.push("-wal");
-        let wal_path = PathBuf::from(wal_path);
+        let wal_path = crate::files::with_suffix(path, crate::files::WAL);
         conn.progress_handler(
             PROGRESS_STEPS,
             Some(move || {
@@ -1438,8 +1444,7 @@ impl ActorDb {
 
     /// Fsyncs the WAL file, so every commit written to it is on disk.
     fn sync_wal(&self) -> Result<(), SqlError> {
-        let mut wal = self.path.clone().into_os_string();
-        wal.push("-wal");
+        let wal = crate::files::with_suffix(&self.path, crate::files::WAL);
         let synced = std::fs::File::open(&wal).and_then(|f| f.sync_all());
         #[cfg(feature = "fault-injection")]
         if synced.is_ok() {
@@ -1967,6 +1972,49 @@ pub enum DataRoot {
     Loose(u32),
 }
 
+/// Fsyncs every directory above `dir`, up to the filesystem's root. The
+/// chain is the resolved one, so a symlink in the configured path leads to
+/// the directories that really hold the entries.
+///
+/// An ancestor this account may not open is skipped only when the entry
+/// it holds belongs to another account: this process cannot have created
+/// that entry, so whoever did is trusted to have made it durable. When the
+/// entry is this account's own (an earlier start may have created it and
+/// stopped before its fsync), the start fails rather than trust it.
+fn sync_ancestors(dir: &Path) -> std::io::Result<()> {
+    let dir = std::fs::canonicalize(dir)?;
+    let mut child: &Path = &dir;
+    let mut at = dir.parent();
+    while let Some(d) = at {
+        match crate::files::sync_dir(d) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && foreign(child) => {
+                tracing::debug!(dir = %d.display(), "cannot open a directory above the data directory to fsync it; its entry belongs to another account");
+            }
+            Err(e) => return Err(e),
+        }
+        child = d;
+        at = d.parent();
+    }
+    Ok(())
+}
+
+/// Whether `path` is known to belong to another account than this
+/// process's effective one. Unknown counts as ours.
+fn foreign(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        std::fs::symlink_metadata(path)
+            .is_ok_and(|m| m.uid() != rustix::process::geteuid().as_raw())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        false
+    }
+}
+
 /// Creates the data directory for this account alone if it does not exist
 /// yet. An existing one is never changed: it is reported [`DataRoot::Loose`]
 /// when its group or other accounts can read it. Only the directory itself
@@ -1975,7 +2023,8 @@ pub enum DataRoot {
 /// # Errors
 /// It cannot be created or read.
 pub fn prepare_data_root(dir: &Path) -> std::io::Result<DataRoot> {
-    if let Some(parent) = dir.parent().filter(|p| !p.as_os_str().is_empty()) {
+    let parent = dir.parent().filter(|p| !p.as_os_str().is_empty());
+    if let Some(parent) = parent {
         std::fs::create_dir_all(parent)?;
     }
     #[allow(unused_mut)] // only Unix sets a mode
@@ -1985,10 +2034,18 @@ pub fn prepare_data_root(dir: &Path) -> std::io::Result<DataRoot> {
         use std::os::unix::fs::DirBuilderExt;
         builder.mode(0o700);
     }
-    match builder.create(dir) {
-        Ok(()) => return Ok(DataRoot::Created),
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+    let created = match builder.create(dir) {
+        Ok(()) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => false,
         Err(e) => return Err(e),
+    };
+    // At every start, created now or found, the data directory and each
+    // directory above it are fsynced into their parents, up to the
+    // filesystem's root: an earlier start may have created some of them
+    // and stopped before its fsyncs. A handful of fsyncs, once per start.
+    sync_ancestors(dir)?;
+    if created {
+        return Ok(DataRoot::Created);
     }
     let meta = std::fs::metadata(dir)?;
     if !meta.is_dir() {

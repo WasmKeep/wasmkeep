@@ -598,7 +598,8 @@ async fn shop_trio(shared: &Arc<dyn ObjectStore>) -> Trio {
 
 /// ADR 0046, the gate opened: on an app finalized at the previous minor
 /// version, with every node of this build, a deploy of a `peer-held`
-/// class is refused naming the floor; after `cluster upgrade finalize` it
+/// class is refused naming the floor while that floor is below the
+/// release that brought `peer-held` (0.12); after `cluster upgrade finalize` it
 /// is accepted (manifest format 9), the nodes follow it, the class's next
 /// tenure names a witness, and the owner killed under writes loses no
 /// acknowledged write. Without a cluster listener no node announces
@@ -647,22 +648,33 @@ async fn a_peer_held_class_deployed_after_the_finalize_loses_nothing() {
         writes: vec![("t".into(), Writes::PeerHeld)],
         ..Changes::default()
     };
-    let e = app.deploy_changes(&rt, peer_held()).await.unwrap_err();
-    if !over_tls() {
-        // No cluster listener: no node announces the word.
-        let e = e.to_string();
+    // The floor gates the class only while it is below the release that
+    // brought `peer-held`: on a later build, the previous minor's floor
+    // already lets it through, and the deploy is made after the finalize.
+    let gated = before < upgrade::PEER_HELD_SINCE;
+    if !over_tls() || gated {
+        let e = app
+            .deploy_changes(&rt, peer_held())
+            .await
+            .unwrap_err()
+            .to_string();
+        if !over_tls() {
+            // No cluster listener: no node announces the word.
+            assert!(
+                ["a (", "b (", "c ("].iter().all(|n| e.contains(n))
+                    && e.contains("cluster listener"),
+                "{e}"
+            );
+            return;
+        }
         assert!(
-            ["a (", "b (", "c ("].iter().all(|n| e.contains(n)) && e.contains("cluster listener"),
+            e.contains(&format!(
+                "upgrade floor at {}, and it is {before}",
+                upgrade::PEER_HELD_SINCE
+            )) && e.contains("cluster upgrade finalize"),
             "{e}"
         );
-        return;
     }
-    let e = e.to_string();
-    assert!(
-        e.contains(&format!("upgrade floor at {this}, and it is {before}"))
-            && e.contains("cluster upgrade finalize"),
-        "{e}"
-    );
     assert_eq!(app.current().await.unwrap().unwrap(), strict.current);
     // The finalize, as `wasmkeep cluster upgrade finalize --yes` writes it.
     let bucket = wasmkeep_cluster::object_store::ObjectStoreBucket::new(Arc::clone(&shared), "");
@@ -768,4 +780,50 @@ async fn a_withheld_word_closes_the_gate() {
     let rec = record(&t.shared).await.unwrap();
     assert_eq!(rec.witness(), None, "the gate is closed: {rec:?}");
     assert!(!rec.carries(), "{rec:?}");
+}
+
+/// The segments under a node's witness store.
+fn held_segments(dir: &std::path::Path) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    entries
+        .map(|e| e.unwrap().path())
+        .map(|p| {
+            if p.is_dir() {
+                held_segments(&p)
+            } else {
+                usize::from(p.extension().is_some_and(|e| e == "ltx"))
+            }
+        })
+        .sum()
+}
+
+/// A node stops serving its app for a restore's fence as it does for a
+/// delete, and a restore can be called off: what its witness store holds
+/// (here writes acknowledged on it that the bucket lacks) stays. Only the
+/// stop for a tombstone that was read removes it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restore_fence_keeps_what_the_witness_holds_and_a_tombstone_drops_it() {
+    if !over_tls() {
+        return;
+    }
+    for tombstoned in [false, true] {
+        let t = trio().await;
+        let (w, _) = owned_by_a(&t).await;
+        backlog_on_a(&t, 3).await;
+        let store = t._dirs[t.index(w)].path().join("witness");
+        assert!(held_segments(&store) > 0, "nothing held on {w}");
+        let service = &t.node(w).service;
+        if tombstoned {
+            service.stop_for_tombstoned_app().await;
+            assert_eq!(held_segments(&store), 0, "a deleted app's writes stayed");
+        } else {
+            service.stop_for_deleted_app().await;
+            assert!(
+                held_segments(&store) > 0,
+                "the fence removed acknowledged writes"
+            );
+        }
+    }
 }

@@ -472,7 +472,8 @@ Each actor's database follows it from node to node (ADR 0007):
   database is complete changes nothing on the node: the database is built
   beside the local file and put in its place only when complete. If
   putting it in place fails (an error of the local disk), the file that
-  was there has already been moved to `<name>.db.replaced`, and the node
+  was there has already been removed or moved to `<name>.db.replaced`
+  (see below), and the node
   is left with no file for the actor or with the new one unmarked. Either
   way the next restore starts again from a fresh listing and reads the
   bucket: a node uses a local file as it is only after checking it
@@ -500,18 +501,24 @@ Each actor's database follows it from node to node (ADR 0007):
   overdue by more than a lease period plus grace, so an alarm whose node
   died still fires ([ADR 0009](adr/0009-alarms-in-a-cluster.md)).
 - When a node rebuilds a database from the bucket, the local file it
-  replaces is kept as `<name>.db.replaced` rather than deleted. Only
-  one generation is kept: a second replacement of the same actor's file
-  overwrites the first `.replaced` copy. Deleting the actor removes it
-  with the rest of the actor's local files, and the node logs a warning
-  naming it.
+  replaces is kept as `<name>.db.replaced` rather than deleted, unless
+  it is exactly a copy the node made of a point of the history it just
+  replayed (an earlier holder's file of an actor that moved on): such a
+  file holds nothing the bucket does not hold, and is removed. A file
+  with no record of its bucket position, one changed since, or one at a
+  position the replayed history does not hold is kept. A copy never
+  replaces another: a later one is kept as `<name>.db.replaced.1`,
+  then `.replaced.2` and on (each with its `-wal`), and the node logs a
+  warning naming it. They stay until the actor is deleted, which removes
+  them all with a warning naming each, or until an operator removes
+  them.
 
 **Joining a cluster with existing data:** the first node to touch an actor
 decides its history when the bucket is empty. Start the node that holds the
 existing databases first, and let it serve each actor once, before adding
-nodes. A database replaced by mistake can be recovered from `.replaced`,
-until a later replacement of that actor's file overwrites it or the actor
-is deleted, so copy it elsewhere before then.
+nodes. A database replaced by mistake can be recovered from `.replaced`
+(or a numbered `.replaced.<n>`), until the actor is deleted, so copy it
+elsewhere before then.
 
 ## Try it locally
 

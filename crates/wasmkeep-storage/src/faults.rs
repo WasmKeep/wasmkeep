@@ -176,3 +176,38 @@ pub fn wal_syncs() -> u64 {
 pub(crate) fn note_wal_sync() {
     WAL_SYNCS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 }
+
+static DIR_SYNCS: Mutex<Vec<std::path::PathBuf>> = Mutex::new(Vec::new());
+
+/// Every directory fsynced so far in this process because a directory was
+/// created in it ([`crate::files::create_dir_all_synced`]).
+pub fn dir_syncs() -> Vec<std::path::PathBuf> {
+    DIR_SYNCS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
+
+pub(crate) fn note_dir_sync(dir: &std::path::Path) {
+    DIR_SYNCS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(dir.to_owned());
+}
+
+static SIDECAR_SYNCS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How many sidecars were written fsynced in this process so far.
+pub fn sidecar_syncs() -> u64 {
+    SIDECAR_SYNCS.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+pub(crate) fn note_sidecar_sync() {
+    SIDECAR_SYNCS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Forgets which directories this process made durable, as a new process
+/// starts: the next access to each syncs it again up to its data root.
+pub fn forget_known_dirs() {
+    crate::files::forget_known();
+}

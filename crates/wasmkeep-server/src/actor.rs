@@ -166,6 +166,17 @@ pub struct ActorConfig {
     /// Which addresses actors' outbound HTTP may reach: public ones, plus
     /// the ranges this allows.
     pub egress: crate::egress::EgressPolicy,
+    /// Which addresses the app's connections may reach (ADR 0032, section
+    /// 9): public ones, plus the `--allow-connection` ranges; never the
+    /// outbound ranges.
+    pub connect: crate::connect::ConnectPolicy,
+    /// The app's connections from this node's files (`--connection`,
+    /// `[dev] connections`), by binding: they win over the sealed ones.
+    /// Never logged.
+    pub connection_urls: std::collections::BTreeMap<String, String>,
+    /// The connections of the version the node starts with (ADR 0032,
+    /// section 3); each deployed version brings its own.
+    pub connections: std::collections::BTreeMap<String, crate::apps::Connection>,
     /// How much of what actors print reaches the node's log.
     pub guest_log: crate::guest_log::GuestLog,
     /// Each class's values from this node's files (`--env`: configuration
@@ -237,6 +248,10 @@ pub struct ActorConfig {
     /// [`crate::apps::AppRef::prepare_local`] returns it). By default the
     /// epoch of an app with neither marker.
     pub blob_epoch: String,
+    /// What this node's witness store is told of the app
+    /// ([`crate::apps::AppRef::prepare_local_and_witness`]). `None`: the
+    /// store keeps what it holds.
+    pub witness_epoch: Option<crate::apps::WitnessEpoch>,
     /// How this app runtime makes links (ADR 0030, section 4): the
     /// process's start proof decides whether downloads are presigned, and
     /// the node file or the flags give node links' base.
@@ -286,6 +301,9 @@ impl std::fmt::Debug for ActorConfig {
             resident_pool,
             min_resident,
             egress,
+            connect,
+            connection_urls,
+            connections,
             guest_log,
             env,
             config,
@@ -308,6 +326,7 @@ impl std::fmt::Debug for ActorConfig {
             assets_cache,
             cluster,
             blob_epoch,
+            witness_epoch,
             blob_links,
             max_blob_bytes,
             max_app_blob_bytes,
@@ -336,6 +355,12 @@ impl std::fmt::Debug for ActorConfig {
             .field("resident_pool", resident_pool)
             .field("min_resident", min_resident)
             .field("egress", egress)
+            .field("connect", connect)
+            .field(
+                "connection_urls",
+                &connection_urls.keys().collect::<Vec<_>>(),
+            )
+            .field("connections", connections)
             .field("guest_log", guest_log)
             // Counts per class only.
             .field("env", env)
@@ -361,6 +386,7 @@ impl std::fmt::Debug for ActorConfig {
             .field("assets_cache", assets_cache)
             .field("cluster", cluster)
             .field("blob_epoch", blob_epoch)
+            .field("witness_epoch", witness_epoch)
             .field("blob_links", blob_links)
             .field("max_blob_bytes", max_blob_bytes)
             .field("max_app_blob_bytes", max_app_blob_bytes)
@@ -391,6 +417,9 @@ impl ActorConfig {
             min_resident: None,
             cluster: None,
             egress: crate::egress::EgressPolicy::default(),
+            connect: crate::connect::ConnectPolicy::default(),
+            connection_urls: std::collections::BTreeMap::new(),
+            connections: std::collections::BTreeMap::new(),
             guest_log: crate::guest_log::GuestLog::default(),
             env: crate::env::ActorEnv::default(),
             config: std::collections::BTreeMap::new(),
@@ -412,6 +441,7 @@ impl ActorConfig {
             local_assets: None,
             assets_cache: crate::assets::default_cache(),
             blob_epoch: crate::blobs::epoch(None, None),
+            witness_epoch: None,
             blob_links: crate::blobs::links::LinkSettings::default(),
             max_blob_bytes: crate::blobs::DEFAULT_MAX_FILE,
             max_app_blob_bytes: None,
@@ -438,6 +468,8 @@ struct ServiceInner {
     /// while it is served.
     _shares: Vec<crate::shares::Member>,
     witness: Option<Arc<crate::cluster::witness::Witness>>,
+    /// [`ActorConfig::no_alarms`]: this node's timer fires nothing.
+    no_alarms: bool,
     restoring: std::sync::Mutex<std::collections::HashMap<ActorAddress, usize>>,
     tenant: String,
     wall: Duration,
@@ -485,6 +517,9 @@ struct ServiceInner {
     deployed_config: std::sync::RwLock<std::collections::BTreeMap<String, crate::env::Vars>>,
     /// The app's secrets as last opened (ADR 0016).
     secrets: std::sync::RwLock<Arc<crate::secrets::SecretSet>>,
+    /// The app's connections and their pools (ADR 0032): shared by its
+    /// actors and its front, and by nothing else.
+    connectors: Arc<crate::connect::AppConnectors>,
     /// This node cannot open the app's current secrets (ADR 0016):
     /// readiness fails and events are refused (without a cluster; with one,
     /// `Cluster::secrets_blocked` also drains it). Shared with every
@@ -524,6 +559,10 @@ struct ServiceInner {
     tombstone_seen: std::sync::atomic::AtomicBool,
     /// The app's files (ADR 0030), in the bucket or on this node's disk.
     blobs: Arc<crate::blobs::Blobs>,
+    /// The next request event here panics once its guest set a response,
+    /// before the response is handed back (test hooks).
+    #[cfg(feature = "test-hooks")]
+    panic_next_request: std::sync::atomic::AtomicBool,
 }
 
 impl ServiceInner {
@@ -737,6 +776,8 @@ impl ActorService {
     pub async fn shutdown(&self, limit: Duration) {
         self.stop_actors(limit, true, 1012, "node shutting down")
             .await;
+        // No event runs any more: the pools close (ADR 0032, section 7).
+        self.inner.connectors.close_all();
     }
 
     /// [`Self::shutdown`], its sockets closed with `code` and `reason`.
@@ -887,6 +928,25 @@ impl ActorService {
         matches!(self.take_here(&address).await, moving::Taken::Held)
     }
 
+    /// Tests: the next request event this node runs panics after its
+    /// guest set a response (any durable write in it landed), before the
+    /// response is handed back: a host bug part way through an event.
+    #[cfg(feature = "test-hooks")]
+    pub fn panic_next_request_for_tests(&self) {
+        self.inner
+            .panic_next_request
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Tests: whether the request event armed by
+    /// [`Self::panic_next_request_for_tests`] is still to come.
+    #[cfg(feature = "test-hooks")]
+    pub fn request_panic_pending_for_tests(&self) -> bool {
+        self.inner
+            .panic_next_request
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     /// Tests: how long ago this node recorded a take of actor `class/name`
     /// of the default tenant that still holds back the rebalance (ADR
     /// 0040, section 14, rule 7), if one does.
@@ -922,6 +982,36 @@ impl ActorService {
     #[cfg(feature = "test-hooks")]
     pub fn cold_joins_for_tests(&self) -> u64 {
         self.inner.rebalance.cold_joins()
+    }
+
+    /// Tests: runs a rebalance pass of this node inside its next view
+    /// refresh in which node `node`, listed but not live until then, is
+    /// live again, where the refresh has worked out the new view and
+    /// published none of it.
+    #[cfg(feature = "test-hooks")]
+    pub fn pass_in_view_gap_for_tests(&self, node: &str) {
+        let Some(cluster) = &self.inner.cluster else {
+            return;
+        };
+        let inner = Arc::downgrade(&self.inner);
+        let weak = Arc::downgrade(cluster);
+        cluster.view_gap.arm(
+            node,
+            Box::new(move || {
+                if let (Some(inner), Some(cluster)) = (inner.upgrade(), weak.upgrade()) {
+                    rebalancing::pass_for_tests(&inner, &cluster);
+                }
+            }),
+        );
+    }
+
+    /// Tests: how many passes [`Self::pass_in_view_gap_for_tests`] ran.
+    #[cfg(feature = "test-hooks")]
+    pub fn view_gap_passes_for_tests(&self) -> u64 {
+        self.inner
+            .cluster
+            .as_ref()
+            .map_or(0, |c| c.view_gap.passes())
     }
 
     /// Tests: this node suspects node `node`, as after an event it did not
@@ -1079,7 +1169,24 @@ impl ActorService {
     /// released (it is no longer live, which `app delete` waits for), and
     /// its local files of the app are removed. [`Self::app_deleted`]
     /// resolves after.
+    ///
+    /// What this node's witness store holds of the app is kept: this stop
+    /// is also the fence of a restore, which may be called off with
+    /// acknowledged writes still held there
+    /// ([`Self::stop_for_tombstoned_app`] is the stop that removes it).
     pub async fn stop_for_deleted_app(&self) {
+        self.stop_serving_app(false).await;
+    }
+
+    /// [`Self::stop_for_deleted_app`] when the app's tombstone was read:
+    /// the app and its writes are gone, so what this node's witness store
+    /// holds of it goes too, and no longer counts against what the store
+    /// may hold.
+    pub async fn stop_for_tombstoned_app(&self) {
+        self.stop_serving_app(true).await;
+    }
+
+    async fn stop_serving_app(&self, tombstoned: bool) {
         if *self.inner.app_deleted.borrow() {
             return;
         }
@@ -1093,6 +1200,17 @@ impl ActorService {
         self.begin_shutdown();
         self.stop_actors(crate::http::SHUTDOWN_GRACE, false, 1001, "app deleted")
             .await;
+        // Every pool of the app closes before the node stops serving it
+        // (ADR 0032, section 7).
+        self.inner.connectors.close_all();
+        if let Some(witness) = self.inner.witness.clone().filter(|_| tombstoned) {
+            let forgotten = tokio::task::spawn_blocking(move || witness.forget_app()).await;
+            if !matches!(forgotten, Ok(Ok(_))) {
+                tracing::warn!(
+                    "removing the deleted app's tenures from this node's witness store failed; they go when an app of this name is created again"
+                );
+            }
+        }
         // No new database is opened past the closed mailboxes.
         let dir = self.inner.local_app_dir.clone();
         let removed = tokio::task::spawn_blocking(move || {

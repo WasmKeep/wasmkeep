@@ -52,6 +52,8 @@ enum Mode {
     NoRoom,
     Error,
     Silent,
+    /// The store holds the segment, and its answer never comes.
+    HeldUnanswered,
 }
 
 /// The witness: the real store, answering as `mode` says; `on_append`
@@ -64,6 +66,8 @@ struct Witness {
     landed: SyncMutex<Vec<u64>>,
     /// `landed` never answers.
     landed_silent: std::sync::atomic::AtomicBool,
+    /// A witness of 0.12.0: it does not announce `witness-landings`.
+    old: std::sync::atomic::AtomicBool,
     on_append: SyncMutex<Option<Box<dyn Fn() + Send + Sync>>>,
 }
 
@@ -90,6 +94,9 @@ impl Witness {
 }
 
 impl WitnessCalls for Arc<Witness> {
+    fn takes_late_landings(&self, _: rh::Witness) -> bool {
+        !self.old.load(SeqCst)
+    }
     fn append(
         &self,
         _: rh::Witness,
@@ -114,6 +121,11 @@ impl WitnessCalls for Arc<Witness> {
                 Mode::NoRoom => Ok(Answer::NoRoom),
                 Mode::Error => Err("disk".into()),
                 Mode::Silent => std::future::pending().await,
+                Mode::HeldUnanswered => {
+                    let held = me.store.lock().unwrap().as_mut().unwrap().append(STORE, a);
+                    assert_eq!(held, Ok(Answer::Held));
+                    std::future::pending().await
+                }
             }
         })
     }
@@ -507,6 +519,80 @@ async fn what_the_witness_held_when_the_level_ended_is_dropped_once_landed() {
         assert!(started.elapsed() < PATIENCE, "the witness was never told");
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
+}
+
+/// A witness that held a segment but whose answer never came: the level
+/// ends, and no append follows to carry that segment's landing. It is told
+/// all the same, or the witness would keep the bytes for good.
+#[tokio::test]
+async fn a_segment_held_with_no_answer_is_dropped_once_landed() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut r, _store, w) = peer_held(dir.path(), LeaseView::always_valid(1)).await;
+    w.set(Mode::HeldUnanswered);
+    r.ship(&step(0, 1)).await.unwrap();
+    assert_eq!(w.appends.load(SeqCst), 1);
+    let started = std::time::Instant::now();
+    while w.held_bytes() > 0 {
+        assert!(
+            started.elapsed() < PATIENCE,
+            "the witness was never told of the landing it was owed"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(w.landed.lock().unwrap().as_slice(), [1]);
+    // That landing is the last segment the witness was asked to hold: it
+    // holds nothing later, and the tenure's later writes cost it no call.
+    for n in 1..4 {
+        r.ship(&step(n, 1)).await.unwrap();
+    }
+    assert!(r.drain_backlog(None).await.unwrap());
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(w.appends.load(SeqCst), 1);
+    assert_eq!(w.landed.lock().unwrap().as_slice(), [1]);
+}
+
+/// A witness that does not announce `witness-landings` (0.12.0) is told
+/// nothing outside the level: neither a landing owed after the level
+/// ended, nor the last one at the end of the hold. Its store could record
+/// such a landing at its tenure's base, and then refuse to open.
+#[tokio::test]
+async fn a_witness_without_the_word_is_told_no_landing_outside_the_level() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut r, _store, w) = peer_held(dir.path(), LeaseView::always_valid(1)).await;
+    w.old.store(true, SeqCst);
+    w.set(Mode::HeldUnanswered);
+    r.ship(&step(0, 1)).await.unwrap();
+    r.ship(&step(1, 1)).await.unwrap();
+    assert!(r.drain_backlog(None).await.unwrap());
+    drop(r);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(w.landed.lock().unwrap().is_empty());
+    assert!(w.held_bytes() > 0, "as with an owner of 0.12.0");
+}
+
+/// A landing the witness never heard of (its `landed` got no answer) is
+/// told once more when the hold ends: nothing else of the tenure would
+/// drop those bytes.
+#[tokio::test]
+async fn the_end_of_the_hold_tells_the_last_landing_once_more() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut r, _store, w) = peer_held(dir.path(), LeaseView::always_valid(1)).await;
+    w.landed_silent.store(true, SeqCst);
+    r.ship(&step(0, 1)).await.unwrap();
+    r.ship(&step(1, 1)).await.unwrap();
+    assert!(r.drain_backlog(None).await.unwrap());
+    assert!(w.held_bytes() > 0, "the landings were lost");
+    w.landed_silent.store(false, SeqCst);
+    drop(r);
+    let started = std::time::Instant::now();
+    while w.held_bytes() > 0 {
+        assert!(
+            started.elapsed() < PATIENCE,
+            "the end of the hold told the witness nothing"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(w.landed.lock().unwrap().as_slice(), [2]);
 }
 
 /// A reset goes to the bucket alone: the witness is told it landed before

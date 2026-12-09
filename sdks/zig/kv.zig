@@ -144,7 +144,10 @@ pub const Client = struct {
     }
 
     /// Serve `get` from this instance's cache for up to `max_age_ms`;
-    /// this actor's own writes through the client update it.
+    /// this actor's own writes through the client update it. Any write to
+    /// a key, through a client with or without a cache, drops its cached
+    /// entry first. The cache holds at most 4,096 entries and 4 MiB; a
+    /// larger value is not cached.
     pub fn withReadCache(self: Client, max_age_ms: u64) Client {
         var out = self;
         out.raw.cache_ms = max_age_ms;

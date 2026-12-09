@@ -430,10 +430,16 @@ pub(super) fn tick(inner: &Arc<ServiceInner>, cluster: &Arc<Cluster>, awaiting: 
     kick(inner, cluster, awaiting);
 }
 
+/// Tests: one pass, outside the drain loop.
+#[cfg(feature = "test-hooks")]
+pub(super) fn pass_for_tests(inner: &Arc<ServiceInner>, cluster: &Arc<Cluster>) {
+    kick(inner, cluster, &Awaiting::default());
+}
+
 /// Decides, and starts the moves that may start now.
 fn kick(inner: &Arc<ServiceInner>, cluster: &Arc<Cluster>, awaiting: &Awaiting) {
-    let peers = cluster.rebalance_peers();
-    let gone = cluster.rebalance_away();
+    // One refresh's peers and nodes away, never one of each.
+    let (peers, gone) = cluster.rebalance_view();
     let away: Vec<(&str, Duration)> = gone.iter().map(|g| (g.node.as_str(), g.ago)).collect();
     let held = held_spread(inner, cluster);
     #[cfg(feature = "test-hooks")]

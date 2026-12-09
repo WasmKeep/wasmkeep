@@ -101,6 +101,15 @@
 #   stop on the gated manifest it cannot read (8 beside v0.8.x, 9 beside
 #   v0.11.x), else on the floor.
 #   It needs a pinned SHA-256.
+#   MIXED_VERSION_CONNECTOR (default enabled, as this build carries it): whether the new side carries
+#   the connector of ADR 0032 (`enabled`) or only reads its manifest lines
+#   and secrets scope (`absent`). From 0.13 beside 0.12.x, a deploy with
+#   `[connections]` and a `secrets set --connection` are refused beside
+#   the old node, naming it and `connect`; before the finalize they are
+#   refused naming the floor (enabled) or the release that carries the
+#   connector (absent); after it the deploy is accepted in manifest format
+#   10 and the returning old node stops on it (enabled), or refused again
+#   naming the release (absent).
 #   MIXED_VERSION_PORT_BASE (default 18100): client ports BASE+1..4,
 #   cluster ports BASE+11..14, metrics BASE+21..24 (the fourth: node d,
 #   of the side app), moto BASE+50, BASE+60 for the env file probe and
@@ -251,10 +260,16 @@ fi
 # Gate the format introduced by the new minor version.
 gate_manifest=0
 gate_peer_held=0
+gate_connect=0
+connector=${MIXED_VERSION_CONNECTOR:-enabled}
+case $connector in enabled|absent) ;; *) echo "MIXED_VERSION_CONNECTOR is enabled or absent, not '$connector'" >&2; exit 2 ;; esac
 if [ $gated = 1 ]; then
   minor_ge "$old_minor" 0.9 || gate_manifest=1
   # Writes held by a peer (ADR 0046, manifest 9): from 0.12.
   if minor_ge "$new_minor" 0.12 && ! minor_ge "$old_minor" 0.12; then gate_peer_held=1; fi
+  # Connections (ADR 0032, manifest 10 and the `_connection` scope): from
+  # 0.13.
+  if minor_ge "$new_minor" 0.13 && ! minor_ge "$old_minor" 0.13; then gate_connect=1; fi
 fi
 # This checkout's nodes read no per-actor marker, whatever version they
 # report (ADR 0045, section 6, as built in 0.11): they refuse an app whose
@@ -1111,10 +1126,11 @@ drain_room() { # drain_room ID
 # is removed), without the keys, or with them: `fan` kept apart from
 # `feed`, and `leaf` spread. With the keys the version is manifest format
 # 8, the first format behind the upgrade floor (ADR 0043, section 2).
-project_file() { # project_file DIR KEYS (0 or 1) [HELD (0 or 1)]
-  local apart="" spread="" held=""
+project_file() { # project_file DIR KEYS (0 or 1) [HELD (0 or 1)] [CONNECTION (0 or 1)]
+  local apart="" spread="" held="" connection=""
   [ "$2" = 0 ] || { apart='apart-from = "feed"'; spread='spread = true'; }
   [ "${3:-0}" = 0 ] || held='writes = "peer-held"'
+  [ "${4:-0}" = 0 ] || connection=$'[connections.main]\nkind = "postgres"\nclasses = ["t"]'
   mkdir -p "$1"
   cat > "$1/wasmkeep.toml" <<EOF
 [app]
@@ -1160,6 +1176,8 @@ component = "$new_room"
 
 [classes.relay]
 component = "$new_room"
+
+$connection
 EOF
 }
 # A deploy of the file with the keys, which must be refused and change
@@ -1188,6 +1206,41 @@ held_refused() { # held_refused NAME
   else
     fail "a deploy with writes = \"peer-held\" on a cluster of $(versions): exit $RC, current '$before' -> '$after': $OUT"
   fi
+}
+# A deploy of the file with a connection (manifest 10, ADR 0032), which
+# must be refused and change nothing: its message in OUT.
+connection_refused() { # connection_refused NAME
+  local before after
+  before=$(current)
+  run_cli "$1" new deploy --project "$run/project/connection" --bucket "$BUCKET" --yes
+  after=$(current)
+  if [ "$RC" != 0 ] && [ -n "$before" ] && [ "$after" = "$before" ]; then
+    pass "a deploy with [connections] is refused on a cluster of $(versions), nothing deployed: $OUT"
+  else
+    fail "a deploy with [connections] on a cluster of $(versions): exit $RC, current '$before' -> '$after': $OUT"
+  fi
+}
+# A `secrets set --connection` (the `_connection` scope, ADR 0032), which
+# must be refused and seal nothing: its message in OUT.
+connection_secret_refused() { # connection_secret_refused NAME
+  printf 'postgres://mv:mv-secret@127.0.0.1:5432/mv?sslmode=disable\n' > "$run/connection.in"
+  RUN_STDIN="$run/connection.in" run_cli "$1" new secrets set --app "$APP" --bucket "$BUCKET" \
+    --key "$run/etc/secrets.key" --connection main
+  if [ "$RC" != 0 ]; then pass "secrets set --connection is refused on a cluster of $(versions): $OUT"
+  else fail "secrets set --connection was accepted on a cluster of $(versions): $OUT"; fi
+  case $OUT in *mv-secret*) fail "the refusal of secrets set --connection shows the URL's password" ;; esac
+}
+# The refusal of a connection before the finalize, with every node new:
+# the floor and `finalize` with the connector, the release that carries it
+# without.
+connection_unfinalized_ok() { # connection_unfinalized_ok WHAT
+  if [ "$connector" = enabled ]; then
+    if [[ $OUT == *"upgrade floor at $new_minor, and it is $old_minor"* ]] && [[ $OUT == *"cluster upgrade finalize"* ]]; then
+      pass "with every node new the $1 refusal names the floor ($old_minor) and \`cluster upgrade finalize\`"
+    else fail "with every node new the $1 refusal does not name the floor $old_minor and finalize: $OUT"; fi
+  elif [[ $OUT == *"does not carry connections"* ]] && [[ $OUT == *"arrive with WasmKeep"* ]]; then
+    pass "connector absent: with every node new the $1 refusal names the release that carries it"
+  else fail "connector absent: the $1 refusal does not name the release that carries it: $OUT"; fi
 }
 # Only strict writes so far (ADR 0046): no ownership record of the counter
 # class names a witness, nor carries one (version 3), so a node of the old
@@ -1689,6 +1742,7 @@ if [ $gated = 1 ]; then
   project_file "$run/project/plain" 0
   project_file "$run/project/keys" 1
   project_file "$run/project/held" 1 1
+  project_file "$run/project/connection" 0 0 1
   # The file without the keys is the app as it is: accepted beside the old
   # node, in a format it reads.
   run_cli deploy-file-plain new deploy --project "$run/project/plain" --bucket "$BUCKET" --yes
@@ -1714,6 +1768,20 @@ if [ $gated = 1 ]; then
       gate_names=${gate_names:+$gate_names and }"the peer-held deploy's refusal"
     else fail "the peer-held deploy's refusal beside c ($old_label) does not name it and \`witness\`: $OUT"; fi
     strict_only "beside a live $old_short node"
+  fi
+  if [ $gate_connect = 1 ]; then
+    # Manifest 10 and the `_connection` scope beside the old node: refused,
+    # naming it and the word it lacks, whether or not the new side carries
+    # the connector.
+    connection_refused deploy-connection-mixed
+    if [[ $OUT == *"c ($old_label"* ]] && [[ $OUT == *"connect"* ]]; then
+      pass "the connection deploy's refusal names node c ($old_label) and the word \`connect\`"
+      gate_names=${gate_names:+$gate_names and }"the connection deploy's refusal"
+    else fail "the connection deploy's refusal beside c ($old_label) does not name it and \`connect\`: $OUT"; fi
+    connection_secret_refused secrets-connection-mixed
+    if [[ $OUT == *"c ($old_label"* ]] && [[ $OUT == *"connect"* ]]; then
+      pass "the _connection secret's refusal names node c ($old_label) and the word \`connect\`"
+    else fail "the _connection secret's refusal beside c ($old_label) does not name it and \`connect\`: $OUT"; fi
   fi
   # What the refusal sends the operator to: refused too, naming the node.
   run_cli finalize-mixed new cluster upgrade finalize --bucket "$BUCKET" --app "$APP" --yes
@@ -1841,6 +1909,12 @@ if [ $gated = 1 ]; then
     else fail "with every node new the peer-held deploy's refusal does not name the floor $old_minor and finalize: $OUT"; fi
     strict_only "before the finalize"
   fi
+  if [ $gate_connect = 1 ]; then
+    connection_refused deploy-connection-unfinalized
+    connection_unfinalized_ok "connection deploy's"
+    connection_secret_refused secrets-connection-unfinalized
+    connection_unfinalized_ok "_connection secret's"
+  fi
   # Without the keys a fan wakes beside its feed: the control of what the
   # keys change.
   beside=""
@@ -1943,6 +2017,36 @@ if [ $gated = 1 ]; then
     old_node_returns "after the peer-held deploy" manifest
     check_all
     retries
+  fi
+
+  # ---------------------------------------------------------------- connections
+  # ADR 0032: after the finalize, a deploy with a connection is accepted in
+  # manifest format 10 when the new side carries the connector, and a
+  # returning old node stops on that manifest, never ready; without the
+  # connector it is still refused, naming the release that carries it.
+  if [ $gate_connect = 1 ]; then
+    phase=gate
+    begin connection-deploy
+    if [ "$connector" = enabled ]; then
+      before=$(current)
+      run_cli deploy-connection new deploy --project "$run/project/connection" --bucket "$BUCKET" --yes
+      after=$(current)
+      if [ $finalized = 1 ] && [ "$RC" = 0 ] && [ "${after#* }" = 10 ] && [ "$after" != "$before" ]; then
+        pass "after the finalize the connection deploy is accepted, in manifest format 10"
+      else fail "the connection deploy after the finalize: exit $RC, current '$before' -> '$after': $OUT"; fi
+      check_all
+      retries
+      phase="old-node"
+      begin "returning-$old_short-connection"
+      old_node_returns "after the connection deploy" manifest
+      check_all
+      retries
+    else
+      connection_refused deploy-connection-finalized
+      if [[ $OUT == *"does not carry connections"* ]] && [[ $OUT == *"arrive with WasmKeep"* ]]; then
+        pass "connector absent: after the finalize the connection deploy is refused, naming the release that carries it"
+      else fail "connector absent: after the finalize the connection deploy's refusal does not name the release: $OUT"; fi
+    fi
   fi
 
   # ---------------------------------------------------------------- the returning old node, again

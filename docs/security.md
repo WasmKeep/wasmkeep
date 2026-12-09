@@ -42,7 +42,7 @@ under `crates/`). Per-node and per-app limits are local to a node's process.
 | Guest | `actors.call` headers, path and headers, chain | 96, 62 KiB, 16 callers | `wasmkeep-server/src/actor/routing.rs` (`MAX_CALL_*`) |
 | Guest | Event CPU, SQL CPU, wall clock | 50 ms, 2 s, 30 s | `wasmkeep-server/src/actor.rs` (`wall_per_event`), `wasmkeep-storage/src/db.rs` (`max_sql_cpu_per_event`); the front's CPU is `front.rs` (`DEFAULT_CPU_BUDGET`) |
 | Guest | Log lines: per instance, per app, per process | 50, 1,000, 5,000 a second; 4,096 bytes a line | `wasmkeep-server/src/guest_log.rs` |
-| Actor | Outbound HTTP in flight | 16 (256 per node) | [concepts](concepts.md) |
+| Actor | Outbound HTTP in flight, name lookups | 16 (256 per node), 4 (32 per node); half of each node budget per app with several apps; none past the event | [concepts](concepts.md) |
 | Actor | Database size, value, query result | 1 GiB, 16 MiB, 16 MiB | `wasmkeep-storage/src/db.rs` (`max_db_bytes`, `max_value_bytes`, `max_result_bytes`) |
 | Actor | Write-ahead log between captures | 256 MiB | `db.rs` (`max_wal_bytes`) |
 | Statement | Compiled instructions (`quota-exceeded`) | 2,000,000 | `db.rs` (`GUEST_MAX_VDBE_OPS`) |
@@ -149,7 +149,10 @@ for unknown names), `existing:NAME,...`, or `internal` (actors only).
   SMTP 25, 465 and 587, FTP, SSH, IRC and other non-HTTP services), since
   a crafted HTTP request can drive some of those servers;
   `--allow-outbound-port` opens one. 16 requests in flight per actor, 256
-  per node.
+  per node, and 4 name lookups per actor, 32 per node; with several apps
+  in one process each app holds at most half of the node's. A request
+  is cut when the event that sent it ends, so a response kept past it
+  holds no slot.
 - What a guest prints reaches the node's log within a line rate: 50 a
   second per instance by default (`--guest-log-rate`), 1,000 per app and
   5,000 per process on top of it; past a rate, lines are dropped and
@@ -241,8 +244,9 @@ for unknown names), `existing:NAME,...`, or `internal` (actors only).
   byte as it is written, an instance has at most 16 open at once, and
   one left open goes when its event ends. A whole-file `put` (16 MiB at
   most) is outside these budgets. Without a bucket, the node-link key
-  file is written whole and linked into place, and refused unless it is
-  32 bytes.
+  file is written whole and linked into place, readable by its owner
+  only, and refused unless it is a regular file of 32 bytes that its
+  group and others cannot open.
 
 **Between nodes** (`crates/wasmkeep-server/src/cluster.rs`)
 - Calls carry an HMAC-SHA256 signature (secret from the bucket, never sent)

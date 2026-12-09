@@ -6,6 +6,8 @@
 //! [`list_listed`].
 
 use super::*;
+use wasmkeep_storage::files::MadeWay;
+use wasmkeep_storage::files::sidecar::Sidecar;
 
 /// The encoded bytes of the segments a restore replays after its snapshot,
 /// from the listing's sizes: what a batched hold counts toward a snapshot
@@ -253,8 +255,71 @@ impl Turn {
     /// for a place after it is not, as the first was not.
     async fn pause(&mut self, pause: std::time::Duration) -> Result<(), ReplicaError> {
         self.held = None;
+        #[cfg(test)]
+        let paused = PAUSE_GATE.enter();
         tokio::time::sleep(pause).await;
+        #[cfg(test)]
+        {
+            PAUSE_GATE.passed().await;
+            drop(paused);
+        }
         self.take().await
+    }
+}
+
+/// The reads pausing without their place ([`Turn::pause`]), and a gate a
+/// test closes to hold them there past their pause: a test that acts
+/// while reads pause does not race the pause's timer. Process-wide, as
+/// the limits are; nextest runs each test in a process of its own.
+#[cfg(test)]
+pub(super) struct PauseGate {
+    pausing: std::sync::atomic::AtomicUsize,
+    closed: std::sync::atomic::AtomicBool,
+}
+
+#[cfg(test)]
+pub(super) static PAUSE_GATE: PauseGate = PauseGate {
+    pausing: std::sync::atomic::AtomicUsize::new(0),
+    closed: std::sync::atomic::AtomicBool::new(false),
+};
+
+#[cfg(test)]
+impl PauseGate {
+    /// Holds reads that end their pause until [`PauseGate::open`].
+    pub(super) fn close(&self) {
+        self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub(super) fn open(&self) {
+        self.closed
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// The reads pausing (or held at the gate) now.
+    pub(super) fn pausing(&self) -> usize {
+        self.pausing.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// A read pausing until the guard is dropped (its pause over, or the
+    /// read cancelled).
+    fn enter(&'static self) -> impl Drop {
+        struct Paused(&'static PauseGate);
+        impl Drop for Paused {
+            fn drop(&mut self) {
+                self.0
+                    .pausing
+                    .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        self.pausing
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Paused(self)
+    }
+
+    async fn passed(&self) {
+        while self.closed.load(std::sync::atomic::Ordering::SeqCst) {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
     }
 }
 
@@ -718,19 +783,21 @@ impl Replica {
     /// be restored, an error writing the file being built) leaves the
     /// local file and its sidecar as they were, and removes what it was
     /// building. A complete one is put in place in three local steps: the
-    /// file that was there is set aside and its sidecar removed
-    /// ([`set_aside`]), the new file is renamed in, its sidecar is
-    /// written. A restore that fails in one of these (a local disk
-    /// error) has changed the local files: the old file is at
-    /// `<db>.replaced`, and either no file is in place or the new one is,
-    /// without a sidecar. Neither is used as it is: a local file spares
-    /// the reads only when a sidecar names the chain's head and the
-    /// file's checksum is the one the sidecar records
-    /// ([`Self::local_is_at`]). So the next restore reads the bucket
-    /// again, as after any failure: it starts from a fresh listing and
-    /// trusts nothing of this one. If the new file was in place, that
-    /// next restore sets it aside in turn, over the file set aside
-    /// before (one generation is kept). A failed restore is counted in
+    /// file that was there is cleared away with its sidecar (removed if it
+    /// is an exact copy of a position of the history just replayed, such
+    /// as an earlier holder's file of an actor that moved on, and set
+    /// aside as `<db>.replaced` otherwise: [`on_history`],
+    /// [`wasmkeep_storage::ActorFiles::make_way`]), the new file's sidecar
+    /// is written, the new file is renamed in and the directory fsynced. A
+    /// restore that fails in one of these (a local disk error) has
+    /// changed the local files: the old file is gone or at
+    /// `<db>.replaced`, and either no file is in place (a sidecar alone
+    /// vouches for nothing) or the new one is, complete and vouched for by
+    /// its sidecar, as after a restore that succeeded. The next restore
+    /// starts again from a fresh listing and trusts a local file only as
+    /// any restore does ([`Self::local_is_at`], [`on_history`]); with no
+    /// file in place, the copy set aside before stays. A failed restore is
+    /// counted in
     /// `wasmkeep_restore_failures_total`.
     pub(crate) async fn restore(
         cluster: &Cluster,
@@ -1046,9 +1113,7 @@ impl Replica {
         let in_flight: OwnInFlight = Arc::default();
 
         let path = self.db_path.clone();
-        let mut tmp = path.as_os_str().to_owned();
-        tmp.push(".restore");
-        let tmp = PathBuf::from(tmp);
+        let tmp = wasmkeep_storage::ActorFiles::new(&path).restore_file();
         // Removed on every way out but success (errors, a cancelled event).
         let mut cleanup = RemoveOnDrop(Some(tmp.clone()));
         // Twice the node's cap: the bound is against hostile chains, while
@@ -1061,7 +1126,10 @@ impl Replica {
         let mut restorer = {
             let (path, tmp) = (path.clone(), tmp.clone());
             tokio::task::spawn_blocking(move || {
-                // A node that never ran this actor has no directory for it yet.
+                // A node that never ran this actor has no directory for it
+                // yet. The actor made it durable up to the data directory
+                // before the restore (`Storage::prepare_dir`); this only
+                // covers callers that did not.
                 if let Some(dir) = path.parent() {
                     std::fs::create_dir_all(dir).map_err(|e| ReplicaError::Local(e.to_string()))?;
                 }
@@ -1220,19 +1288,49 @@ impl Replica {
             }
         }
         let head = plan.head();
-        let sum = tokio::task::spawn_blocking(move || {
+        let (sum, made_way) = tokio::task::spawn_blocking(move || {
             let sum = restorer
                 .finish()
                 .map_err(|e| ReplicaError::Restore(e.to_string()))?;
-            set_aside(&path).map_err(|e| ReplicaError::Local(e.to_string()))?;
+            let made_way = wasmkeep_storage::ActorFiles::new(&path)
+                .make_way(|at| on_history(&chain, at))
+                .map_err(|e| ReplicaError::Local(e.to_string()))?;
+            // The sidecar first, fsynced: a crash before the rename leaves
+            // no file for it to vouch for, and one after leaves the new
+            // file vouched for (an exact copy of the history), which the
+            // next restore can remove rather than keep as a copy.
+            write_sidecar(&path, head, sum, true)?;
             std::fs::rename(&tmp, &path).map_err(|e| ReplicaError::Local(e.to_string()))?;
-            write_sidecar(&path, head, sum)?;
-            Ok::<_, ReplicaError>(sum)
+            wasmkeep_storage::files::sync_parent(&path)
+                .map_err(|e| ReplicaError::Local(e.to_string()))?;
+            Ok::<_, ReplicaError>((sum, made_way))
         })
         .await
         .map_err(|e| ReplicaError::Local(e.to_string()))??;
         cleanup.0 = None; // renamed into place
+        match made_way {
+            MadeWay::Nothing => {}
+            MadeWay::Removed => {
+                tracing::info!(prefix = %crate::logging::text(&self.prefix), "removed an earlier copy of the bucket's history from local disk")
+            }
+            MadeWay::SetAside => {
+                tracing::info!(prefix = %crate::logging::text(&self.prefix), "set aside the local database it replaced, as it may hold data the bucket does not")
+            }
+        }
         tracing::info!(prefix = %crate::logging::text(&self.prefix), head = ?plan.head(), segments = plan.segments.len(), "restored from the bucket");
         Ok(sum)
     }
+}
+
+/// Whether the bucket's history, replayed as `chain` (each object's
+/// position and the database checksum after it), holds the position a
+/// local file's sidecar records, with the same checksum: the file then
+/// holds nothing the bucket does not hold, so a restore removes it rather
+/// than setting it aside. A position below the chain proves nothing (a
+/// bucket restored from an earlier point has another history below its
+/// start), so such a file is set aside, as is any other.
+pub(super) fn on_history(chain: &[(SegmentId, Option<u64>)], at: &Sidecar) -> bool {
+    chain.iter().any(|(id, sum)| {
+        (id.generation, id.txid) == (at.generation, at.txid) && *sum == Some(at.checksum)
+    })
 }

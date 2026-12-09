@@ -1,8 +1,15 @@
 //! Paginated archive reader sharing the replication model's live owners.
 #![cfg(madsim)]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-#[path = "madsim_replication.rs"]
-mod replication;
+#[path = "support/bucket.rs"]
+mod bucket;
+#[path = "support/runtime.rs"]
+mod runtime;
+/// The replication model alone, without the replication tests.
+#[allow(dead_code, unused_imports)]
+mod replication {
+    include!("support/replication.rs");
+}
 use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex},
@@ -233,10 +240,7 @@ fn run(seed: u64, broken: Unsafe) -> Reader {
     Arc::try_unwrap(reader).ok().unwrap().into_inner().unwrap()
 }
 fn seeds() -> u64 {
-    std::env::var("WASMKEEP_SIM_SEEDS")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(200)
+    wasmkeep_sim::seeds()
 }
 #[test]
 fn concurrent_archive_reader() {

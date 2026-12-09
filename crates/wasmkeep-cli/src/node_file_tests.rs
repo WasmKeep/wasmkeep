@@ -32,6 +32,7 @@ front-cpu-budget-ms = 50
 max-app-blob-bytes = 1073741824
 allow-outbound = ["127.0.0.1/32"]
 allow-outbound-port = [587]
+allow-connection = ["10.1.0.0/16:5432"]
 outbound-ca = ["ca/internal.pem"]
 front-env = ["env/shop-front.env"]
 
@@ -113,6 +114,7 @@ fn the_adr_example_parses_every_field_with_paths_from_the_file() {
     assert_eq!(a.max_app_blob_bytes, Some(1 << 30));
     assert_eq!(a.allow_outbound, ["127.0.0.1/32".parse().unwrap()]);
     assert_eq!(a.allow_outbound_port, [587]);
+    assert_eq!(a.allow_connection, ["10.1.0.0/16:5432".parse().unwrap()]);
     assert_eq!(a.outbound_ca, [dir.join("ca/internal.pem")]);
     assert_eq!(a.front_env, [dir.join("env/shop-front.env")]);
     assert_eq!(
@@ -224,6 +226,7 @@ fn invalid_values_are_refused_naming_the_field() {
         ("max-app-blob-bytes = \"1G\"", "max-app-blob-bytes"),
         ("allow-outbound = [\"not-a-range\"]", "allow-outbound"),
         ("allow-outbound-port = [0]", "allow-outbound-port"),
+        ("allow-connection = [\"10.0.0.0/8:0\"]", "allow-connection"),
         ("allow-outbound-port = [70000]", "allow-outbound-port"),
         ("no-alarms = \"yes\"", "no-alarms"),
         ("blob-link-base = \"shop.example.com\"", "blob-link-base"),
@@ -989,4 +992,62 @@ fn idle_sweep_is_a_process_switch_on_by_default() {
     assert!(e.contains("idle-sweep"), "{e}");
     assert!(serve(&["--no-idle-sweep"]).unwrap().no_idle_sweep);
     assert!(!serve(&[]).unwrap().no_idle_sweep);
+}
+
+/// ADR 0032, section 3: `connection` is a key of an app's table, never of
+/// the process, mapping a binding to the file of its URL, as
+/// `--connection NAME=FILE` gives it; a name that is not a binding name
+/// and a value that is not a file are refused.
+#[test]
+fn connection_is_an_app_key_naming_a_file_per_binding() {
+    let f = parse(
+        &format!(
+            "{LISTEN}{}",
+            app(
+                "acme/shop",
+                "shop-1",
+                "[app.connection]\nmain = \"pg/main.url\"\n"
+            )
+        ),
+        at(),
+    )
+    .unwrap();
+    assert_eq!(
+        f.apps[0].connection,
+        [(
+            "main".to_owned(),
+            PathBuf::from("/etc/wasmkeep/pg/main.url")
+        )]
+    );
+    assert_eq!(
+        through_file(&f).connection,
+        [(
+            "main".to_owned(),
+            PathBuf::from("/etc/wasmkeep/pg/main.url")
+        )]
+    );
+    let e = err(&format!(
+        "{LISTEN}{}",
+        app("acme/shop", "shop-1", "[app.connection]\nma-in = \"x\"\n")
+    ));
+    assert!(e.contains("binding name"), "{e}");
+    let e = err(&format!(
+        "{LISTEN}{}",
+        app("acme/shop", "shop-1", "[app.connection]\nmain = 1\n")
+    ));
+    assert!(e.contains("expected a file name"), "{e}");
+    let e = err(&format!(
+        "[process]\nconnection = {{ main = \"x\" }}\n{LISTEN}{}",
+        app("acme/shop", "shop-1", "")
+    ));
+    assert!(e.contains("connection"), "{e}");
+    // The flag, and its grammar.
+    let args = serve(&["--connection", "main=/run/pg.url"]).unwrap();
+    assert_eq!(
+        args.connection,
+        [("main".to_owned(), PathBuf::from("/run/pg.url"))]
+    );
+    for bad in ["main", "Main=x", "main=", "ma-in=x"] {
+        assert!(serve(&["--connection", bad]).is_err(), "{bad}");
+    }
 }

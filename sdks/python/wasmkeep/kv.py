@@ -23,6 +23,8 @@ from typing import Dict, List, Optional
 from ._call import CallFailed, call
 from .wire import (
     MAX_KEY_LEN,
+    READ_CACHE_BYTES,
+    READ_CACHE_ENTRIES,
     U64_MAX,
     Data,
     Entry,
@@ -45,6 +47,8 @@ from .wire import (
 
 __all__ = [
     "MAX_KEY_LEN",
+    "READ_CACHE_BYTES",
+    "READ_CACHE_ENTRIES",
     "Client",
     "Entry",
     "Expect",
@@ -110,7 +114,7 @@ def _now_ms() -> int:
 
 
 # One per instance: lost with it (hibernation, a failed event, a deploy).
-_CACHE = ReadCache(4096)
+_CACHE = ReadCache(READ_CACHE_ENTRIES, READ_CACHE_BYTES)
 
 
 class Client:
@@ -129,7 +133,11 @@ class Client:
         the entry was read less than `max_age_ms` ago. This actor's own
         writes through the client update the cache, so it reads its own
         writes; other actors' writes show up within `max_age_ms`. The cache
-        is lost with the instance (hibernation, a failed event, a deploy).
+        is shared by the instance's clients of a class: a write through any
+        of them, cached or not, drops the key's cached entry first. It holds
+        at most `READ_CACHE_ENTRIES` entries and `READ_CACHE_BYTES` bytes; a
+        larger value is not cached. The cache is lost with the instance
+        (hibernation, a failed event, a deploy).
         Returns this client."""
         self._cache_ms = check_u64(max_age_ms, "max_age_ms")
         return self
@@ -144,16 +152,19 @@ class Client:
         if self._cache_ms > 0:
             _CACHE.insert(self._cache_key(key), _now_ms(), entry)
 
-    def _forget(self, key: bytes) -> None:
-        if self._cache_ms > 0:
-            _CACHE.remove(self._cache_key(key))
+    def _invalidate(self, key: bytes) -> None:
+        # Whether or not this client caches: the cache is shared by the
+        # instance's clients of the class. Every write calls it before it is
+        # sent, so no outcome (a failed call, a refusal, a malformed reply)
+        # leaves an older value cached.
+        _CACHE.remove(self._cache_key(key))
 
     def _call(self, key: bytes, method: str, headers: Dict[str, str], body: bytes):
+        if method != "GET":
+            self._invalidate(key)
         try:
             return call(self._address(key), method, f"{_PREFIX}/k/{hex(key)}", headers, body)
         except CallFailed as e:
-            if method != "GET":
-                self._forget(key)
             raise KvError("call", str(e)) from None
 
     def get(self, key: Data) -> Optional[Entry]:
@@ -223,7 +234,6 @@ class Client:
             expires_at = None if ttl_ms is None else min(sent + ttl_ms, U64_MAX)
             self._remember(k, Entry(v, version, expires_at))
             return version
-        self._forget(k)
         if status == 409:
             raise KvError("conflict")
         raise _refused(status, body)
@@ -247,7 +257,6 @@ class Client:
                 raise _bad_reply()
             self._remember(k, None)
             return removed == 1
-        self._forget(k)
         if status == 409:
             raise KvError("conflict")
         raise _refused(status, body)

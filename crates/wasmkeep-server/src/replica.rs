@@ -183,58 +183,26 @@ impl std::fmt::Debug for Replica {
     }
 }
 
-/// The sidecar recording which bucket position the local file is at.
-fn sidecar(db_path: &Path) -> PathBuf {
-    let mut p = db_path.as_os_str().to_owned();
-    p.push(".replica");
-    p.into()
-}
-
-fn write_sidecar(db_path: &Path, head: SegmentId, sum: DbChecksum) -> Result<(), ReplicaError> {
-    let tmp = {
-        let mut p = sidecar(db_path).into_os_string();
-        p.push(".tmp");
-        PathBuf::from(p)
-    };
-    std::fs::write(
-        &tmp,
-        format!("{} {} {}\n", head.generation, head.txid, sum.value()),
+/// Records, beside the database, that the local file is at `head` with
+/// checksum `sum` ([`wasmkeep_storage::files::sidecar::write`]).
+/// `durable` fsyncs it before the rename (a restore's install).
+fn write_sidecar(
+    db_path: &Path,
+    head: SegmentId,
+    sum: DbChecksum,
+    durable: bool,
+) -> Result<(), ReplicaError> {
+    use wasmkeep_storage::files::sidecar;
+    sidecar::write(
+        &wasmkeep_storage::ActorFiles::new(db_path),
+        sidecar::Sidecar {
+            generation: head.generation,
+            txid: head.txid,
+            checksum: sum.value(),
+        },
+        durable,
     )
-    .and_then(|()| std::fs::rename(&tmp, sidecar(db_path)))
     .map_err(|e| ReplicaError::Local(format!("sidecar: {e}")))
-}
-
-/// Moves a database the bucket is about to replace out of the way, as
-/// `<db>.replaced` (with its WAL as `<db>.replaced-wal`), instead of
-/// deleting it: it may hold data from before the node joined a cluster.
-/// One generation of it is kept: the previous copy's WAL and shared
-/// memory are removed first, so an older WAL never sits beside a newer
-/// copy (SQLite would apply it when the copy is opened).
-fn set_aside(db_path: &Path) -> std::io::Result<()> {
-    let with = |suffix: &str| {
-        let mut p = db_path.as_os_str().to_owned();
-        p.push(suffix);
-        PathBuf::from(p)
-    };
-    for gone in [".replaced-wal", ".replaced-shm"] {
-        match std::fs::remove_file(with(gone)) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
-            _ => {}
-        }
-    }
-    for (from, to) in [("", ".replaced"), ("-wal", ".replaced-wal")] {
-        match std::fs::rename(with(from), with(to)) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
-            _ => {}
-        }
-    }
-    for gone in ["-shm", ".replica"] {
-        match std::fs::remove_file(with(gone)) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
-            _ => {}
-        }
-    }
-    Ok(())
 }
 
 impl Replica {
@@ -336,7 +304,7 @@ impl Replica {
         let mut listing = self.store.list(Some(&base));
         while let Some(meta) = tokio::time::timeout(self.upload_idle, listing.next())
             .await
-            .map_err(|_| invalid())?
+            .map_err(|_| ReplicaError::Bucket("listing the actor's history stalled".into()))?
         {
             let meta = meta.map_err(|e| ReplicaError::Bucket(e.to_string()))?;
             let Some(key) = meta.location.as_ref().strip_prefix(&encoded) else {

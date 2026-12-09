@@ -302,6 +302,20 @@ fn debug_and_errors_never_show_a_name_value_or_key() {
     }
 }
 
+/// A FIFO named as the key file is refused at once: opening it must not
+/// wait for a writer and hold the start.
+#[cfg(unix)]
+#[test]
+fn a_fifo_key_file_is_refused_without_blocking() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("secrets.key");
+    crate::fds::fifo::make(&path);
+    let loaded = crate::fds::fifo::within_seconds(move || {
+        matches!(SecretsKey::load(&path), Err(SecretsError::BadKey(_)))
+    });
+    assert_eq!(loaded, Some(true), "the load blocked, or took the FIFO");
+}
+
 #[test]
 fn key_files_are_strict_and_private() {
     let dir = tempfile::tempdir().unwrap();
@@ -372,5 +386,210 @@ fn an_object_under_another_header_is_refused() {
             open(std::slice::from_ref(&key), &place(), 1, other.as_bytes()).is_err(),
             "{later}"
         );
+    }
+}
+
+/// A URL whose user, password, host and database are distinctive, so a
+/// test can look for each part in what it is shown.
+const SENTINEL: &str =
+    "postgres://zq7user:Zq7Secret%40pw@zq7host.example:5432/zq7db?sslmode=verify-full";
+
+/// The parts of [`SENTINEL`] no message may show.
+const SENTINEL_PARTS: &[&str] = &["zq7user", "Zq7Secret", "zq7host", "zq7db", "%40pw"];
+
+/// ADR 0032, section 15: a set with a `_connection` entry cannot be opened
+/// by a reader from before the scope, as any underscore scope it does not
+/// know makes the whole set unreadable (here `_other` stands for it); this
+/// version reads the scope, and the gate keeps the entry from an older
+/// reader.
+#[test]
+fn a_connection_entry_is_refused_by_a_reader_without_the_scope() {
+    assert!(SecretSet::decode(b"_other main 3\nabc\n").is_err());
+    let back = SecretSet::decode(b"_connection main 3\nabc\napi KEY 1\nx\n").unwrap();
+    assert!(back.has_connection());
+    assert_eq!(back.connection("main"), Some("abc"));
+    assert_eq!(back.class("api").unwrap()["KEY"], "x");
+    // The name is a binding name: no `-`, lowercase, at most 32 bytes.
+    for bad in ["Main", "ma-in", "1main", "", &"a".repeat(33)] {
+        let mut s = SecretSet::default();
+        assert!(s.set(CONNECTION_SCOPE, bad, "v").is_err(), "{bad:?}");
+    }
+    let mut s = SecretSet::default();
+    s.set(CONNECTION_SCOPE, &"a".repeat(32), "v").unwrap();
+}
+
+/// ADR 0032, section 3: `env.get` never returns a connection's URL, in
+/// any class or the front: the scope is never a class's values.
+#[test]
+fn a_connection_url_is_never_a_class_value() {
+    let mut s = set();
+    s.set(CONNECTION_SCOPE, "main", SENTINEL).unwrap();
+    s.set(FRONT_SCOPE, "TOKEN", "t").unwrap();
+    assert_eq!(s.class(CONNECTION_SCOPE), None);
+    for scope in ["api", "web", FRONT_SCOPE] {
+        let values = s.class(scope).unwrap();
+        assert!(values.values().all(|v| v != SENTINEL), "{scope}");
+    }
+    assert_eq!(s.connection("main"), Some(SENTINEL));
+    assert_eq!(s.connection("other"), None);
+    // Listed by name, never by value; sealed and opened like the others.
+    assert!(
+        s.names()
+            .iter()
+            .any(|(c, n)| c == CONNECTION_SCOPE && n == &["main"])
+    );
+    let key = SecretsKey::generate().unwrap();
+    let object = seal(&key, &place(), 4, &s).unwrap();
+    assert_eq!(open(&[key], &place(), 4, &object).unwrap(), s);
+    let shown = format!("{s:?}");
+    for part in SENTINEL_PARTS {
+        assert!(!shown.contains(part), "{shown}");
+    }
+    // The last entry removed: no scope left.
+    assert!(s.unset(CONNECTION_SCOPE, "main"));
+    assert!(!s.has_connection());
+    // Copied whole by `set_all`.
+    let mut one = SecretSet::default();
+    one.set(CONNECTION_SCOPE, "main", SENTINEL).unwrap();
+    let mut t = set();
+    t.set_all(&one).unwrap();
+    assert_eq!(t.connection("main"), Some(SENTINEL));
+}
+
+/// ADR 0032, section 9: the closed grammar of a connection's URL, and a
+/// refusal that names the binding and the reason, never a part of the URL.
+#[test]
+fn a_connection_url_follows_the_closed_grammar_and_is_never_quoted() {
+    for ok in [
+        SENTINEL,
+        "postgres://u:p@db/app",
+        "postgresql://u:p@db.internal:6543/app",
+        "postgres://u:p@10.0.0.5/app",
+        "postgres://u:p@[2001:db8::1]:5432/app",
+        "postgres://u:p@[::1]/app",
+        "postgres://u:p%3Aq@db/app%2Dx",
+        "postgres://u:p@db/app?sslmode=disable",
+        "postgres://u:p@db/app?sslmode=require&application_name=shop&connect_timeout=5",
+        "postgres://u:p@db/app?sslmode=verify-ca",
+    ] {
+        check_connection_url("main", ok).unwrap_or_else(|e| panic!("{ok}: {e}"));
+    }
+    for (bad, why) in [
+        ("mysql://zq7user:Zq7Secret@zq7host/zq7db", "kind"),
+        ("redis://zq7host:6379", "kind"),
+        ("http://zq7user:Zq7Secret@zq7host/zq7db", "postgres://"),
+        ("zq7host", "postgres://"),
+        ("postgres://zq7user:Zq7Secret@zq7host", "no database"),
+        ("postgres://zq7user:Zq7Secret@zq7host/", "one database"),
+        (
+            "postgres://zq7user:Zq7Secret@zq7host/zq7db/x",
+            "one database",
+        ),
+        ("postgres://zq7host/zq7db", "no user"),
+        ("postgres://zq7user@zq7host/zq7db", "no password"),
+        ("postgres://zq7user:@zq7host/zq7db", "no password"),
+        ("postgres://:Zq7Secret@zq7host/zq7db", "no user"),
+        (
+            "postgres://zq7user:Zq7@Secret@zq7host/zq7db",
+            "percent-encode",
+        ),
+        (
+            "postgres://zq7user:Zq7Secret@zq7host,zq7alt/zq7db",
+            "several hosts",
+        ),
+        ("postgres://zq7user:Zq7Secret@%2Ftmp/zq7db", "path as host"),
+        ("postgres://zq7user:Zq7Secret@/zq7db", "no host"),
+        ("postgres://zq7user:Zq7Secret@zq7_host/zq7db", "not a name"),
+        ("postgres://zq7user:Zq7Secret@zq7host:0/zq7db", "port"),
+        ("postgres://zq7user:Zq7Secret@zq7host:99999/zq7db", "port"),
+        ("postgres://zq7user:Zq7Secret@zq7host:/zq7db", "port"),
+        ("postgres://zq7user:Zq7Secret@[zq7host]/zq7db", "IPv6"),
+        ("postgres://zq7user:Zq7Secret@[::1/zq7db", "closing bracket"),
+        (
+            "postgres://zq7user:Zq7Secret@[::1]x/zq7db",
+            "after its IPv6",
+        ),
+        (
+            "postgres://zq7user:Zq7Secret@zq7host/zq7db?host=x",
+            "host as a parameter",
+        ),
+        (
+            "postgres://zq7user:Zq7Secret@zq7host/zq7db?hostaddr=x",
+            "host as a parameter",
+        ),
+        (
+            "postgres://zq7user:Zq7Secret@zq7host/zq7db?options=x",
+            "options",
+        ),
+        (
+            "postgres://zq7user:Zq7Secret@zq7host/zq7db?sslrootcert=x",
+            "sslrootcert",
+        ),
+        (
+            "postgres://zq7user:Zq7Secret@zq7host/zq7db?zq7param=x",
+            "unknown parameter",
+        ),
+        (
+            "postgres://zq7user:Zq7Secret@zq7host/zq7db?sslmode=prefer",
+            "sslmode",
+        ),
+        (
+            "postgres://zq7user:Zq7Secret@zq7host/zq7db?sslmode=disable&sslmode=disable",
+            "twice",
+        ),
+        (
+            "postgres://zq7user:Zq7Secret@zq7host/zq7db?connect_timeout=zq7",
+            "connect_timeout",
+        ),
+        (
+            "postgres://zq7user:Zq7Secret@zq7host/zq7db#zq7frag",
+            "fragment",
+        ),
+        (
+            "postgres://zq7user:Zq7%00Secret@zq7host/zq7db",
+            "does not decode",
+        ),
+        (
+            "postgres://zq7user%0A:Zq7Secret@zq7host/zq7db",
+            "does not decode",
+        ),
+        (
+            "postgres://zq7user:Zq7Secret%zz@zq7host/zq7db",
+            "does not decode",
+        ),
+        (
+            "postgres://zq7user:Zq7Secret@zq7host/zq7db?application_name=%07",
+            "does not decode",
+        ),
+    ] {
+        let e = check_connection_url("main", bad).unwrap_err().to_string();
+        assert!(e.starts_with("connection main: the URL "), "{bad}: {e}");
+        assert!(e.contains(why), "{bad}: {e}");
+        for part in SENTINEL_PARTS
+            .iter()
+            .chain(&["Zq7", "zq7param", "zq7frag", "zq7alt", "tmp"])
+        {
+            assert!(!e.contains(part), "{bad}: {e}");
+        }
+    }
+    // What a write runs on what it was given: every `_connection` entry.
+    let mut s = set();
+    s.set(CONNECTION_SCOPE, "main", SENTINEL).unwrap();
+    s.check_connections().unwrap();
+    s.set(
+        CONNECTION_SCOPE,
+        "other",
+        "postgres://zq7user:Zq7Secret@zq7host/zq7db?x=1",
+    )
+    .unwrap();
+    let e = s.check_connections().unwrap_err().to_string();
+    assert!(e.starts_with("connection other: "), "{e}");
+    // A set that does not decode says which entry, never the URL.
+    let e =
+        SecretSet::decode(format!("_connection Ma {}\n{SENTINEL}\n", SENTINEL.len()).as_bytes())
+            .unwrap_err()
+            .to_string();
+    for part in SENTINEL_PARTS {
+        assert!(!e.contains(part), "{e}");
     }
 }

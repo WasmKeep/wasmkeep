@@ -63,10 +63,7 @@ const KEY: &str = "owners/t/c/a";
 const EPOCH_MS: u64 = 1_000_000;
 
 fn seeds() -> u64 {
-    std::env::var("WASMKEEP_SIM_SEEDS")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(200)
+    wasmkeep_sim::seeds()
 }
 
 thread_local! {
@@ -886,6 +883,8 @@ async fn format_lifecycle(seed: u64, erase_format: bool, allow_v1: bool) -> bool
         can_apart: false,
         can_genfloor: false,
         can_witness: false,
+        can_witness_landings: false,
+        can_connect: false,
         witness_store: None,
         can_trace: false,
         process: None,

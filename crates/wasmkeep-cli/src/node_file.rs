@@ -98,7 +98,14 @@ pub(crate) struct AppEntry {
     pub(crate) no_secrets: bool,
     pub(crate) env: Vec<(String, PathBuf)>,
     pub(crate) front_env: Vec<PathBuf>,
+    /// `connection = { NAME = "FILE" }` (ADR 0032, section 3): this app's
+    /// connection URLs on this node, as `--connection NAME=FILE`; a key of
+    /// the app's table, never of the process.
+    pub(crate) connection: Vec<(String, PathBuf)>,
     pub(crate) access: Vec<(String, String)>,
+    /// `allow-connection = ["RANGE[:PORT]", ...]` (ADR 0032, section 9):
+    /// what this app's connections may reach beyond public addresses.
+    pub(crate) allow_connection: Vec<wasmkeep_server::connect::AllowConnection>,
     pub(crate) allow_outbound: Vec<wasmkeep_server::IpRange>,
     pub(crate) allow_outbound_port: Vec<u16>,
     pub(crate) outbound_ca: Vec<PathBuf>,
@@ -167,7 +174,9 @@ const APP: &[&str] = &[
     "no-secrets",
     "env",
     "front-env",
+    "connection",
     "access",
+    "allow-connection",
     "allow-outbound",
     "allow-outbound-port",
     "outbound-ca",
@@ -488,6 +497,31 @@ pub(crate) fn parse_any(text: &str, path: &Path) -> Result<NodeFile, String> {
             .into_iter()
             .map(|(p, _)| dir.join(p))
             .collect();
+        if let Some(connection) = table(&src, t, "connection")? {
+            for (binding, file) in connection {
+                let name = binding.get_ref().as_ref();
+                if !wasmkeep_server::secrets::valid_binding(name) {
+                    return src.err(
+                        binding.span(),
+                        format!(
+                            "{what} connection: {name:?} is not a binding name \
+                             ([a-z][a-z0-9_]{{0,31}})"
+                        ),
+                    );
+                }
+                match file.get_ref() {
+                    DeValue::String(f) if !f.is_empty() => {
+                        a.connection.push((name.to_owned(), dir.join(f.as_ref())));
+                    }
+                    _ => {
+                        return src.err(
+                            file.span(),
+                            format!("{what} connection {name}: expected a file name"),
+                        );
+                    }
+                }
+            }
+        }
         if let Some(access) = table(&src, t, "access")? {
             for (class, mode) in access {
                 let class_str = class.get_ref().as_ref();
@@ -501,6 +535,14 @@ pub(crate) fn parse_any(text: &str, path: &Path) -> Result<NodeFile, String> {
                     return src.err(mode.span(), format!("{what} access {class_str}: {e}"));
                 }
                 a.access.push((class_str.to_owned(), spec.to_string()));
+            }
+        }
+        for (range, span) in crate::project::strings(&src, t, "allow-connection", what)? {
+            match range.parse() {
+                Ok(r) => a.allow_connection.push(r),
+                Err(e) => {
+                    return src.err(span, format!("{what} allow-connection {range:?}: {e}"));
+                }
             }
         }
         for (range, span) in crate::project::strings(&src, t, "allow-outbound", what)? {
@@ -877,7 +919,9 @@ impl NodeFile {
                 no_secrets: args.no_secrets,
                 env: args.env.clone(),
                 front_env: args.front_env.clone(),
+                connection: args.connection.clone(),
                 access: args.access.clone(),
+                allow_connection: args.allow_connection.clone(),
                 allow_outbound: args.allow_outbound.clone(),
                 allow_outbound_port: args.allow_outbound_port.clone(),
                 outbound_ca: args.outbound_ca.clone(),
@@ -993,7 +1037,9 @@ impl NodeFile {
         args.no_secrets = a.no_secrets;
         args.env.clone_from(&a.env);
         args.front_env.clone_from(&a.front_env);
+        args.connection.clone_from(&a.connection);
         args.access.clone_from(&a.access);
+        args.allow_connection.clone_from(&a.allow_connection);
         args.allow_outbound.clone_from(&a.allow_outbound);
         args.allow_outbound_port.clone_from(&a.allow_outbound_port);
         args.outbound_ca.clone_from(&a.outbound_ca);

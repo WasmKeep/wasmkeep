@@ -62,6 +62,7 @@ rust_examples=(
   'workflows/app|workflows_app|actor'
   'db/database|db_database|actor'
   'db/app|db_app|actor'
+  'pg||actor'
   'todo-front/todos|todo_todos|actor'
   'todo-front/front|todo_front|front'
 )

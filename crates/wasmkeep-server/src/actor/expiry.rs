@@ -90,8 +90,11 @@ impl ActorState {
             Err(e) => return Expired::Refused(format!("reading the database: {e}")),
         };
         // An alarm is activity to come: the alarm listing missed it (an
-        // entry not written, or written since), the database did not.
-        if alarm.is_some() {
+        // entry not written, or written since), the database did not. This
+        // node holds the actor now, and no other node's timer may have the
+        // alarm: arm it here, or nothing would deliver it.
+        if let Some(at) = alarm {
+            self.alarms.set_if_earlier(self.address.clone(), at);
             return Expired::Kept("alarm");
         }
         // A socket opened while the job acquired (its upgrade waits behind

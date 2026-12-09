@@ -43,6 +43,13 @@ components.
 
 ### Alert delivery semantics
 
+A monitor keeps the alert for a state change in the same transaction as
+the change, durable before the alert is sent, and sends its kept alerts
+to the hub on every alarm, in bounded batches, until the hub acknowledges
+them: a failed call to the hub delays an alert but does not lose it.
+Each alert carries the monitor's next number, and the hub takes each
+number once: a monitor that moves to a node that missed the drop of
+alerts the hub took sends them again, and none is alerted twice.
 The hub durably records each monitor's state change before sending a webhook.
 Repeated reports of its last recorded state are skipped, even if an alarm retry
 uses a new timestamp. A later up/down transition is a new alert, and each

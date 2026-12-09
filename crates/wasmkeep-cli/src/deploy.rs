@@ -352,7 +352,10 @@ pub(super) fn deploy(args: DeployArgs) -> anyhow::Result<()> {
                 let parts = project::read_parts(p, &mut |w| eprintln!("warning: {w}"))?;
                 let mut changes = project::to_changes(p, parts);
                 if let Some(assets) = &p.assets {
-                    let scan = assets::scan(&assets.dir, assets.rules.clone())?;
+                    // The [dev] env and connections files are never
+                    // published, under any name.
+                    let never = project::never_published(p);
+                    let scan = assets::scan_excluding(&assets.dir, assets.rules.clone(), &never)?;
                     changes.assets = wasmkeep_server::assets::Change::Set(scan.bundle.clone());
                     asset_scan = Some(scan);
                 }
@@ -517,6 +520,8 @@ pub(super) fn deploy(args: DeployArgs) -> anyhow::Result<()> {
                 args.writes.clone()
             },
             every_rule: false,
+            // Kept: only the project file sets them (ADR 0032, section 3).
+            connections: None,
         };
         rt.block_on(app_ref.deploy_changes_with(&runtime, changes, |diff| {
             asset_plan(diff, asset_scan.as_ref(), args.yes)

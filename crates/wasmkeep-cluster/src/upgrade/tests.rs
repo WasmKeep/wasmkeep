@@ -127,6 +127,194 @@ fn a_peer_held_deploy_names_what_blocks_it() {
     assert_eq!(peer_held(Ok(Some(v(0, 13))), [&new], rh), Ok(()));
 }
 
+/// ADR 0032, section 15: manifest 10 has its row, since the version of
+/// the word `connect`, gated on it and the words of manifest 8, never on
+/// `witness`; the `_connection` scope has its own row on the same word.
+#[test]
+fn manifest_10_and_the_connection_scope_have_their_rows() {
+    let ten = manifest_format(10).unwrap();
+    assert_eq!(ten.since, CONNECT_SINCE);
+    assert_eq!(ten.since, v(0, 13));
+    let Rule::Gate(words) = ten.rule else {
+        panic!("manifest 10 is gated");
+    };
+    assert_eq!(words[0], "connect");
+    assert!(!words.contains(&"witness"), "{words:?}");
+    let Rule::Gate(eight) = manifest_format(8).unwrap().rule else {
+        panic!("manifest 8 is gated");
+    };
+    assert_eq!(&words[1..], eight);
+    let scope = format("secrets scope _connection").unwrap();
+    assert_eq!(*scope, CONNECTION_SECRETS);
+    assert_eq!(scope.since, CONNECT_SINCE);
+    assert_eq!(scope.rule, Rule::Gate(&["connect"]));
+}
+
+/// A build without the connector names a release that is still to come,
+/// so a build of that release without it fails here until the name moves.
+#[test]
+fn a_build_without_the_connector_names_a_later_release() {
+    if !CONNECTIONS_BUILT {
+        assert!(CONNECTIONS_RELEASE > this_minor().unwrap());
+    }
+    assert!(CONNECTIONS_RELEASE >= CONNECT_SINCE);
+}
+
+/// ADR 0032, section 15: a version with a connection, a set's first
+/// `_connection` entry and an import of the package are refused beside a
+/// live node without `connect` (named, a node of 0.12 and one of 0.13
+/// built without the connector alike, whatever the floor), then by a
+/// `wasmkeep` without the connector (naming the release that carries it),
+/// then below the floor, then on the rest of manifest 10's gate; accepted
+/// once all hold. A node without `witness` does not block.
+#[test]
+fn a_connections_write_names_what_blocks_it() {
+    let every = "take front ends flush rate_limits assets apart recorded-head";
+    let new = node("new", "0.13.0", "live", &format!("{every} witness connect"));
+    let unwitnessed = node("nowit", "0.13.0", "live", &format!("{every} connect"));
+    let old = node("old", "0.12.1", "live", &format!("{every} witness"));
+    let quiet = node("quiet", "0.13.0", "live", &format!("{every} witness"));
+    for what in [
+        ConnectionUse::Deploy,
+        ConnectionUse::Secrets,
+        ConnectionUse::Import,
+    ] {
+        // Beside a 0.12 node: named before the floor, which cannot be 0.13.
+        let e = connections(what, true, "0.13.0", Ok(Some(v(0, 12))), [&new, &old]).unwrap_err();
+        assert_eq!(
+            e,
+            ConnectionsBlocked::Nodes {
+                what,
+                older: vec!["old (0.12.1)".into()],
+                quiet: vec![],
+            }
+        );
+        let text = e.to_string();
+        assert!(
+            text.contains("old (0.12.1)")
+                && text.contains("Upgrade each to 0.13")
+                && text.contains("`connect`"),
+            "{text}"
+        );
+        // A node of 0.13 built without the connector: named, with the
+        // release that carries it.
+        let e = connections(what, true, "0.13.0", Ok(Some(v(0, 13))), [&new, &quiet]).unwrap_err();
+        let text = e.to_string();
+        assert!(
+            text.contains("quiet (0.13.0)")
+                && text.contains(&format!("arrive with WasmKeep {CONNECTIONS_RELEASE}")),
+            "{text}"
+        );
+        // Every node announces it, and this `wasmkeep` lacks the connector.
+        let e = connections(what, false, "0.13.0", Ok(Some(v(0, 13))), [&new]).unwrap_err();
+        assert_eq!(
+            e,
+            ConnectionsBlocked::NotBuilt {
+                what,
+                this: "0.13.0",
+                release: CONNECTIONS_RELEASE,
+            }
+        );
+        assert!(
+            e.to_string()
+                .contains(&format!("arrive with WasmKeep {CONNECTIONS_RELEASE}")),
+            "{e}"
+        );
+        // Every node new, not finalized: the floor and the finalize.
+        for floor in [None, Some(v(0, 12))] {
+            let e = connections(what, true, "0.13.0", Ok(floor), [&new]).unwrap_err();
+            assert!(
+                matches!(e, ConnectionsBlocked::Floor { needs, .. } if needs == v(0, 13)),
+                "{e}"
+            );
+            assert!(e.to_string().contains("cluster upgrade finalize"), "{e}");
+        }
+        assert!(matches!(
+            connections(what, true, "0.13.0", Err(Unknown { len: 2 }), [&new]),
+            Err(ConnectionsBlocked::Gate(Blocked::FloorUnreadable {
+                len: 2
+            }))
+        ));
+        // Finalized: accepted, a node without `witness` included.
+        assert_eq!(
+            connections(
+                what,
+                true,
+                "0.13.0",
+                Ok(Some(v(0, 13))),
+                [&new, &unwitnessed]
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            connections(what, true, "0.14.0", Ok(Some(v(0, 14))), [&new]),
+            Ok(())
+        );
+    }
+    // The rest of the deploy's gate: a word of manifest 8.
+    let apartless = node(
+        "apartless",
+        "0.13.0",
+        "live",
+        "take front ends flush rate_limits assets connect",
+    );
+    assert!(matches!(
+        connections(
+            ConnectionUse::Deploy,
+            true,
+            "0.13.0",
+            Ok(Some(v(0, 13))),
+            [&new, &apartless]
+        ),
+        Err(ConnectionsBlocked::Gate(Blocked::Nodes {
+            word: "apart",
+            ..
+        }))
+    ));
+    // The scope needs `connect` alone.
+    assert_eq!(
+        connections(
+            ConnectionUse::Secrets,
+            true,
+            "0.13.0",
+            Ok(Some(v(0, 13))),
+            [&new, &apartless]
+        ),
+        Ok(())
+    );
+}
+
+/// ADR 0032, section 15: a secrets write is refused only when the set
+/// gains its first `_connection` entry; a set that had one, and a set
+/// without one, are written as before.
+#[test]
+fn only_a_sets_first_connection_entry_is_gated() {
+    let old = node("old", "0.12.1", "live", "take front");
+    let floor = Ok(Some(v(0, 12)));
+    assert_eq!(
+        connection_secrets(false, false, false, "0.13.0", floor.clone(), [&old]),
+        Ok(())
+    );
+    assert_eq!(
+        connection_secrets(true, true, false, "0.13.0", floor.clone(), [&old]),
+        Ok(())
+    );
+    assert!(matches!(
+        connection_secrets(false, true, true, "0.13.0", floor, [&old]),
+        Err(ConnectionsBlocked::Nodes {
+            what: ConnectionUse::Secrets,
+            ..
+        })
+    ));
+    assert!(matches!(
+        connection_secrets(false, true, false, "0.13.0", Ok(Some(v(0, 13))), []),
+        Err(ConnectionsBlocked::NotBuilt {
+            what: ConnectionUse::Secrets,
+            ..
+        })
+    ));
+}
+
 /// ADR 0043, section 5: a node of N beside N-2, N-1, N, N+1 and N+2,
 /// another major version, and a version line that does not parse. Run for
 /// this build's version and for others, so the next version bump keeps it.
@@ -1643,8 +1831,8 @@ fn every_format_constant_has_a_row_in_the_gate_table() {
         "format constants with no row in wasmkeep_cluster::upgrade::FORMATS (ADR 0043, \
          section 2): {missing:#?}"
     );
-    // The manifest's writer formats its number: 1 to 9 are its decoder's.
-    for number in 1..=9 {
+    // The manifest's writer formats its number: 1 to 10 are its decoder's.
+    for number in 1..=10 {
         assert!(seen.contains(&format!("wasmkeep-manifest {number}")));
     }
     for row in FORMATS {
@@ -2011,4 +2199,31 @@ fn witness_calls_require_the_floor_and_every_live_nodes_word() {
     let local = format("wasmkeep-witness-store 1").unwrap();
     assert_eq!(local.rule, Rule::Local);
     assert_eq!(local.since, v(0, 12));
+}
+
+/// A restore's refusal names what the gated manifest carries.
+#[test]
+fn a_restore_refusal_names_what_its_manifest_carries() {
+    for (number, carries) in [
+        (8, "apart-from or spread"),
+        (9, "`peer-held` class"),
+        (10, "a connection"),
+    ] {
+        let needs = FORMATS
+            .iter()
+            .find(|f| f.name == format!("wasmkeep-manifest {number}"))
+            .unwrap();
+        let e = restore_floor(
+            v(0, 13),
+            Ok(Some(v(0, 7))),
+            None,
+            Some(needs),
+            std::iter::empty::<&NodeInfo>(),
+        )
+        .unwrap_err();
+        assert!(
+            e.contains(&format!("wasmkeep-manifest {number} (")) && e.contains(carries),
+            "{e}"
+        );
+    }
 }

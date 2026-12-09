@@ -65,6 +65,10 @@ pub(crate) use view::*;
 /// node (ADR 0014), not a request for the actor. Stripped from anything a
 /// guest or a client sends.
 pub(crate) const ALARM_HANDOFF: &str = "x-wasmkeep-alarm-handoff";
+/// On the 409 of a node that fires no alarms (`--no-alarms`): the sender
+/// leaves it out of alarm hand-offs, and does not take it for a node in
+/// trouble.
+pub(crate) const NO_ALARMS: &str = "x-wasmkeep-no-alarms";
 
 /// On a signed node call: take this actor now (ADR 0017), not a request
 /// for it. Stripped from anything a guest or a client sends.
@@ -579,6 +583,10 @@ pub(crate) struct Cluster {
     /// ends when the node's heartbeat shows another instance (ADR 0040,
     /// section 14, amendment of 2026-12-05).
     suspects: Mutex<HashMap<String, (u64, Option<String>)>>,
+    /// Peers that refused an alarm hand-off because they fire no alarms
+    /// (`--no-alarms`), until when, and the process that said so: left out
+    /// of alarm hand-offs only. Such a peer is healthy, and takes actors.
+    no_alarm_peers: Mutex<HashMap<String, (u64, Option<String>)>>,
     /// See [`Cluster::secrets_blocked`].
     secrets_blocked: std::sync::atomic::AtomicBool,
     /// Placement at wake-up is on ([`ClusterConfig::placement`]).
@@ -642,6 +650,14 @@ pub(crate) struct Cluster {
     /// the `written_at` of that write: the rebalance pass waits for them
     /// (ADR 0040, section 14, amendment of 2026-11-28).
     away_nodes: Mutex<Vec<(String, u64)>>,
+    /// Tests: holds a view refresh where a stopped node comes back
+    /// ([`view::ViewGap`]).
+    #[cfg(feature = "test-hooks")]
+    pub(crate) view_gap: view::ViewGap,
+    /// Tests: holds a rebalance read between its two reads
+    /// ([`view::ReadGap`]).
+    #[cfg(feature = "test-hooks")]
+    pub(crate) read_gap: view::ReadGap,
     /// Node ids a signed call named that this node holds no live heartbeat
     /// of, for [`view::join_read_loop`].
     reads_wanted: tokio::sync::mpsc::UnboundedSender<String>,
@@ -732,6 +748,9 @@ pub(crate) struct Peer {
     /// It reads `wasmkeep-owner 3` and answers the witness calls
     /// (heartbeat line 11, `witness`, ADR 0046).
     pub(crate) can_witness: bool,
+    /// Its witness store takes landings told outside the level (heartbeat
+    /// line 11, `witness-landings`).
+    pub(crate) can_witness_landings: bool,
     /// Its witness store's id, from its heartbeat (ADR 0046).
     pub(crate) witness_store: Option<wasmkeep_cluster::witness::StoreId>,
     /// Since when this node has seen it `serving` on line 9 without a
@@ -817,6 +836,7 @@ impl Peer {
             }),
             version: node.version.clone(),
             can_witness: node.can_witness,
+            can_witness_landings: node.can_witness_landings,
             witness_store: node.witness_store,
             serving_since: (node.drain == Some(DrainState::Serving))
                 .then(tokio::time::Instant::now),
@@ -939,11 +959,7 @@ impl Cluster {
         // Random per runtime, published in every heartbeat (a second
         // process writing this id shows another one), so never the seed of
         // call nonces, which nobody can guess (`nonce_seed`).
-        let instance = random_hex(8).unwrap_or_else(|_| {
-            // No /dev/urandom: the process and the start time still make
-            // it unique to this run.
-            format!("{:08x}{:08x}", std::process::id(), now_ms() & 0xffff_ffff)
-        });
+        let instance = instance_id(random_hex(8))?;
         let membership = membership.with_instance(instance.clone());
         let refuse_plaintext = config.cluster_plaintext == ClusterPlaintext::Refuse;
         // The process's transport: made by its first (and only) app.
@@ -1078,6 +1094,7 @@ impl Cluster {
             control_keys,
             control: RwLock::new(Control::default()),
             suspects: Mutex::new(HashMap::new()),
+            no_alarm_peers: Mutex::new(HashMap::new()),
             secrets_blocked: std::sync::atomic::AtomicBool::new(false),
             lease_config: config.lease,
             lease_every: lease_every(config.heartbeat, &config.lease),
@@ -1107,6 +1124,10 @@ impl Cluster {
             trust_ends: Mutex::new(HashMap::new()),
             stopped_nodes: Mutex::default(),
             away_nodes: Mutex::default(),
+            #[cfg(feature = "test-hooks")]
+            view_gap: view::ViewGap::default(),
+            #[cfg(feature = "test-hooks")]
+            read_gap: view::ReadGap::default(),
             reads_wanted,
             heartbeat_read_attempt: heartbeat_read_attempt(config.heartbeat, &config.lease),
             slowest_read_ms: std::sync::atomic::AtomicU64::new(0),
@@ -2114,6 +2135,9 @@ impl Cluster {
         hop.answered(Some(response.status()));
         match response.status() {
             StatusCode::OK => Ok(()),
+            StatusCode::CONFLICT if response.headers().contains_key(NO_ALARMS) => Err(
+                HandOffError::NoAlarms(format!("node {peer} fires no alarms")),
+            ),
             // Not this peer's actor (another tenant, or a class it does
             // not serve): not a sign the peer is down.
             status @ (StatusCode::FORBIDDEN | StatusCode::NOT_FOUND) => Err(HandOffError::Refused(
@@ -2685,6 +2709,11 @@ impl Cluster {
             }
             return None;
         };
+        self.address_in(peer)
+    }
+
+    /// [`Self::address_of`] for a peer of the view at hand.
+    fn address_in(&self, peer: &Peer) -> Option<String> {
         match (&self.transport.tls, &peer.tls) {
             (Some(_), Some(tls)) => Some(tls.clone()),
             _ if self.refuse_plaintext => None,
@@ -2788,12 +2817,19 @@ fn now_ms() -> u64 {
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
-/// `n` random bytes from the OS, as hex.
-fn random_hex(n: usize) -> std::io::Result<String> {
-    use std::io::Read;
+/// `n` random bytes from the operating system, as hex.
+fn random_hex(n: usize) -> Result<String, String> {
     let mut buf = vec![0u8; n];
-    std::fs::File::open("/dev/urandom")?.read_exact(&mut buf)?;
+    ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut buf)
+        .map_err(|_| "the operating system gave no random bytes".to_owned())?;
     Ok(buf.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// The runtime's instance id from random bytes, or the start fails: an id
+/// made of the process id and the clock could repeat one a peer still
+/// holds for an earlier run.
+fn instance_id(random: Result<String, String>) -> Result<String, crate::Error> {
+    random.map_err(|e| crate::Error::Config(format!("no randomness for the instance id: {e}")))
 }
 
 #[cfg(test)]

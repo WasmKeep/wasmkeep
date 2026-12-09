@@ -78,11 +78,21 @@ pub(crate) struct SetArgs {
     /// app's front (value from stdin).
     #[arg(long, requires = "name", conflicts_with = "file")]
     front: bool,
+    /// The URL of the app's connection NAME (ADR 0032), from stdin: the
+    /// whole `postgres://` URL, read by the node alone, never by `env.get`.
+    /// Refused until the app's upgrade is finalized at the version that
+    /// introduced connections and every live node announces `connect`.
+    #[arg(
+        long,
+        value_name = "NAME",
+        conflicts_with_all = ["file", "front", "class", "name"]
+    )]
+    connection: Option<String>,
     /// The secret's name (its value is read from stdin).
     name: Option<String>,
     /// Several secrets at once, in the sealed format
     /// (`<class> <name> <length>\n<value>\n` per secret; `_front` as the
-    /// class for the front's).
+    /// class for the front's, `_connection` for a connection's URL).
     #[arg(long)]
     file: Option<PathBuf>,
 }
@@ -92,11 +102,18 @@ pub(crate) struct UnsetArgs {
     #[command(flatten)]
     app: MutationArgs,
     /// The class.
-    #[arg(long, required_unless_present = "front", conflicts_with = "front")]
+    #[arg(
+        long,
+        required_unless_present_any = ["front", "connection"],
+        conflicts_with_all = ["front", "connection"]
+    )]
     class: Option<String>,
     /// Remove the front's secrets (ADR 0023) instead of a class's.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "connection")]
     front: bool,
+    /// Remove connections' URLs (ADR 0032): the names are bindings.
+    #[arg(long)]
+    connection: bool,
     /// The names to remove.
     #[arg(required = true)]
     names: Vec<String>,
@@ -288,6 +305,31 @@ fn refuse_front(
     Ok(())
 }
 
+/// Refuses a set that gains its first `_connection` entry (`had`: the set
+/// before had one) unless the app's floor is at the version that
+/// introduced the scope, every live node of the app announces `connect`
+/// (one run without the app's secrets too: it still reads the manifest)
+/// and this `wasmkeep` carries the connector (ADR 0032, section 15). No
+/// `--force`: one entry an older node cannot check makes it fail to open
+/// the whole set, refuse every event and drain.
+fn refuse_connection(
+    had: bool,
+    set: &SecretSet,
+    readers: &wasmkeep_server::apps::Readers,
+    tenant: &str,
+    app: &str,
+) -> anyhow::Result<()> {
+    wasmkeep_cluster::upgrade::connection_secrets(
+        had,
+        set.has_connection(),
+        wasmkeep_cluster::upgrade::CONNECTIONS_BUILT,
+        wasmkeep_cluster::VERSION,
+        readers.floor().clone(),
+        readers.live(),
+    )
+    .map_err(|e| anyhow::anyhow!("{tenant}/{app}: {e} (this check has no --force)"))
+}
+
 /// Refuses a change while a node of the app would not see it, unless
 /// `--force`.
 fn check_nodes(args: &MutationArgs) -> anyhow::Result<()> {
@@ -437,34 +479,45 @@ pub(crate) fn run(command: SecretsCommand) -> anyhow::Result<()> {
                 (None, true) => Some(wasmkeep_server::secrets::FRONT_SCOPE),
                 _ => None,
             };
-            let changes = match (scope, &args.name, &args.file) {
-                (Some(scope), Some(name), None) => {
+            let changes = match (scope, &args.name, &args.file, &args.connection) {
+                (Some(scope), Some(name), None, None) => {
                     let mut one = SecretSet::default();
                     one.set(scope, name, &value_from(std::io::stdin().lock())?)?;
                     one
                 }
-                (None, None, Some(file)) => read_set(file)?,
+                (None, None, None, Some(binding)) => {
+                    let mut one = SecretSet::default();
+                    one.set(
+                        wasmkeep_server::secrets::CONNECTION_SCOPE,
+                        binding,
+                        &value_from(std::io::stdin().lock())?,
+                    )?;
+                    one
+                }
+                (None, None, Some(file), None) => read_set(file)?,
                 _ => anyhow::bail!(
-                    "give --class CLASS NAME or --front NAME (value on stdin), or --file"
+                    "give --class CLASS NAME, --front NAME or --connection NAME (value on \
+                     stdin), or --file"
                 ),
             };
+            // Each URL against the closed grammar (ADR 0032, section 9),
+            // before anything is read from the bucket.
+            changes.check_connections()?;
             check_nodes(&args.app)?;
             let keys = load_keys(&args.app.common.keys)?;
             let (tenant, app) = &args.app.common.app;
             let lacking = nodes_without_front(&args.app.common.bucket, tenant, app)?;
+            let readers = readers(&args.app.common.bucket, tenant, app)?;
             let store = store_for(&args.app.common.bucket, tenant, app)?;
             let seq = runtime()?.block_on(async {
                 first_key_is_current(&store, &keys, args.app.nodes_have_new_key).await?;
                 let seq = store
                     .change(&keys, &keys[0], |set| {
                         let had = set.has_front();
-                        for (class, names) in changes.names() {
-                            let vars = changes.class(&class).cloned().unwrap_or_default();
-                            for name in names {
-                                set.set(&class, &name, &vars[&name])?;
-                            }
-                        }
-                        refuse_front(had, set, &lacking, tenant, app)
+                        let had_connection = set.has_connection();
+                        set.set_all(&changes)?;
+                        refuse_front(had, set, &lacking, tenant, app)?;
+                        refuse_connection(had_connection, set, &readers, tenant, app)
                     })
                     .await??;
                 tidy(&store).await;
@@ -479,9 +532,10 @@ pub(crate) fn run(command: SecretsCommand) -> anyhow::Result<()> {
             check_nodes(&args.app)?;
             let keys = load_keys(&args.app.common.keys)?;
             let (tenant, app) = &args.app.common.app;
-            let scope = match &args.class {
-                Some(class) => class.as_str(),
-                None => wasmkeep_server::secrets::FRONT_SCOPE,
+            let scope = match (&args.class, args.connection) {
+                (Some(class), _) => class.as_str(),
+                (None, true) => wasmkeep_server::secrets::CONNECTION_SCOPE,
+                (None, false) => wasmkeep_server::secrets::FRONT_SCOPE,
             };
             // Removing adds no `_front` entry: no front check (ADR 0023);
             // removing the last one is the way out.
@@ -518,6 +572,8 @@ pub(crate) fn run(command: SecretsCommand) -> anyhow::Result<()> {
                     for (class, names) in set.names() {
                         let shown = if class == wasmkeep_server::secrets::FRONT_SCOPE {
                             format!("{class} (the front)")
+                        } else if class == wasmkeep_server::secrets::CONNECTION_SCOPE {
+                            format!("{class} (connection URLs)")
                         } else {
                             class
                         };
@@ -580,6 +636,7 @@ pub(crate) fn run(command: SecretsCommand) -> anyhow::Result<()> {
             }
             let new = SecretsKey::load(&args.new_key)?;
             let set = read_set(&args.from)?;
+            set.check_connections()?;
             let (tenant, app) = &args.app;
             // The current set cannot be opened (its key is lost): judged on
             // the set written alone.
@@ -587,6 +644,13 @@ pub(crate) fn run(command: SecretsCommand) -> anyhow::Result<()> {
                 false,
                 &set,
                 &nodes_without_front(&args.bucket, tenant, app)?,
+                tenant,
+                app,
+            )?;
+            refuse_connection(
+                false,
+                &set,
+                &readers(&args.bucket, tenant, app)?,
                 tenant,
                 app,
             )?;
@@ -836,5 +900,118 @@ mod tests {
         assert_eq!(value_from(&b"sk_123"[..]).unwrap(), "sk_123");
         assert_eq!(value_from(&b"two\n\n"[..]).unwrap(), "two\n");
         assert!(value_from(&b"\xff"[..]).is_err());
+    }
+}
+
+/// ADR 0032, section 9: a connection's URL is in no message the command
+/// line prints, refused or accepted, on any path that reads one: a secret
+/// given to `secrets set`, a node's `--connection` file, `[dev]
+/// connections`, the gate's refusals and every `Debug` of what holds one.
+#[cfg(test)]
+mod connection_tests {
+    #![allow(clippy::unwrap_used)] // test code
+
+    use super::refuse_connection;
+    use wasmkeep_server::secrets::{CONNECTION_SCOPE, SecretSet};
+
+    const GOOD: &str =
+        "postgres://zq7user:Zq7Secret@zq7host.example:5432/zq7db?sslmode=verify-full";
+    const BAD: &str = "postgres://zq7user:Zq7Secret@zq7host.example/zq7db?zq7opt=1";
+    const PARTS: &[&str] = &["zq7user", "Zq7Secret", "zq7host", "zq7db", "zq7opt"];
+
+    fn clean(shown: &str) {
+        for part in PARTS {
+            assert!(!shown.contains(part), "{shown}");
+        }
+    }
+
+    fn readers(
+        words: &str,
+        version: &str,
+        floor: Option<(u32, u32)>,
+    ) -> wasmkeep_server::apps::Readers {
+        let body = format!(
+            "wasmkeep-node 3\nlive t\n1\nn\nhttp://n\n{version}\nacme/shop\n\n\nserving\nsecrets\n{words}\n"
+        );
+        let node = wasmkeep_cluster::membership::NodeInfo::decode(body.as_bytes()).unwrap();
+        let floor =
+            floor.map(|(major, minor)| wasmkeep_cluster::app_format::floor::Minor { major, minor });
+        wasmkeep_server::apps::Readers::of("acme/shop".into(), Ok(floor), vec![node])
+    }
+
+    #[test]
+    fn a_connection_url_is_in_no_message() {
+        let mut set = SecretSet::default();
+        set.set(CONNECTION_SCOPE, "main", GOOD).unwrap();
+        clean(&format!("{set:?}"));
+        // The gate: refused beside a node without the word, by a build
+        // without the connector, and below the floor; never the URL.
+        for readers in [
+            readers("take front", "0.12.0", Some((0, 12))),
+            readers("take front connect", "0.13.0", Some((0, 12))),
+        ] {
+            let e = refuse_connection(false, &set, &readers, "acme", "shop").unwrap_err();
+            let e = format!("{e:#} {e:?}");
+            assert!(e.contains("no --force"), "{e}");
+            clean(&e);
+        }
+        // A set that had one is not refused; one without one neither.
+        let readers = readers("take front", "0.12.0", Some((0, 12)));
+        refuse_connection(true, &set, &readers, "acme", "shop").unwrap();
+        refuse_connection(false, &SecretSet::default(), &readers, "acme", "shop").unwrap();
+        // The grammar's refusal.
+        let mut bad = SecretSet::default();
+        bad.set(CONNECTION_SCOPE, "main", BAD).unwrap();
+        let e = bad.check_connections().unwrap_err();
+        clean(&format!("{e} {e:?}"));
+        // A node's `--connection` file and `[dev] connections`.
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("main.url");
+        std::fs::write(&file, format!("{BAD}\n")).unwrap();
+        let e = crate::serve::load_connections(&[("main".into(), file.clone())]).unwrap_err();
+        let e = format!("{e:#} {e:?}");
+        assert!(
+            e.contains("connection main") && e.contains("unknown parameter"),
+            "{e}"
+        );
+        clean(&e);
+        std::fs::write(&file, format!("{GOOD}\n")).unwrap();
+        let read = crate::serve::load_connections(&[("main".into(), file.clone())]).unwrap();
+        assert_eq!(read["main"], GOOD);
+        let urls = dir.path().join(".connections.local");
+        for (text, says) in [
+            (format!("# urls\nmain={GOOD}\n\nother={BAD}\n"), ":4:"),
+            (format!("main={GOOD}\nmain={GOOD}\n"), "twice"),
+            (format!("Main={GOOD}\n"), "binding name"),
+            (format!("{GOOD}\n"), "binding name"),
+            ("zq7user\n".to_owned(), "NAME=URL"),
+        ] {
+            std::fs::write(&urls, text).unwrap();
+            let e = crate::serve::read_connections_file(&urls).unwrap_err();
+            let e = format!("{e:#} {e:?}");
+            assert!(e.contains(says), "{e}");
+            clean(&e);
+        }
+        std::fs::write(&urls, format!("main={GOOD}\r\n")).unwrap();
+        assert_eq!(
+            crate::serve::read_connections_file(&urls).unwrap()["main"],
+            GOOD
+        );
+    }
+
+    /// A build without the connector refuses connections on a node and in
+    /// `wasmkeep dev`, naming the release that carries them.
+    #[test]
+    fn a_build_without_the_connector_refuses_them_at_start() {
+        use wasmkeep_cluster::upgrade::{CONNECTIONS_BUILT, CONNECTIONS_RELEASE};
+        let refused = crate::serve::refuse_unbuilt_connections("--connection");
+        assert_eq!(refused.is_ok(), CONNECTIONS_BUILT);
+        if let Err(e) = refused {
+            let e = e.to_string();
+            assert!(
+                e.contains(&format!("arrive with WasmKeep {CONNECTIONS_RELEASE}")),
+                "{e}"
+            );
+        }
     }
 }

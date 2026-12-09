@@ -1,0 +1,1180 @@
+//! An app's connectors: its bindings, their URLs and one pool per binding
+//! (ADR 0032, sections 7 and 8).
+//!
+//! An [`AppConnectors`] belongs to one app's service: the app's actors and
+//! its front share it, and nothing else does. Two apps never share a pool,
+//! a connection or a URL, even with the same binding name and URL.
+//!
+//! A pool holds at most `pool` connections (idle, in use or closing), the
+//! version's `pool` within the node's per-binding limit. A connection goes
+//! back to the pool only after its call ended with the server ready and
+//! `DISCARD ALL` done; any other end (a timeout, a cap passed, a broken or
+//! cut call) closes it, sends the cancel, and keeps its slot counted as
+//! `closing` until the cancel connection was answered or
+//! `statement_timeout` passed.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, Weak};
+use std::time::Duration;
+
+use tokio::time::Instant;
+use wasmkeep_wit::wasmkeep::connect::postgres::{Outcome, Rows, Statement};
+
+use super::policy::{ConnectFailure, ConnectPolicy};
+use super::wire::{self, Conn, ReadError, Route, Startup};
+use super::{CONNECT_FAILED, Failure, sql};
+use crate::apps::Connection;
+use crate::secrets::{ConnectionUrl, parse_connection_url};
+
+/// A call's timeout when it asks for none (ADR 0032, section 8).
+const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
+/// The longest a call waits for a connection (ADR 0032, section 7).
+const MAX_WAIT: Duration = Duration::from_secs(1);
+/// An idle connection is closed after this long.
+pub(super) const IDLE_CLOSE: Duration = Duration::from_secs(60);
+/// The request cap: SQL and parameters (ADR 0032, section 8).
+pub(super) const MAX_REQUEST: usize = 4 * 1024 * 1024;
+/// Statements in a `batch`, at most.
+pub(super) const MAX_STATEMENTS: usize = 100;
+/// The first wait after a failed connect, doubled to [`MAX_BACKOFF`].
+const MIN_BACKOFF: Duration = Duration::from_millis(100);
+const MAX_BACKOFF: Duration = Duration::from_secs(10);
+/// A connect's own timeout when the URL gives no `connect_timeout`.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// The `binding` label of a name the deployed version does not declare.
+pub(crate) const UNDECLARED: &str = "_undeclared";
+
+/// What a call asks for.
+pub(crate) enum Work {
+    /// One statement that returns rows.
+    Query(Statement),
+    /// One statement that returns no rows.
+    Exec(Statement),
+    /// Several statements in one transaction.
+    Batch(Vec<Statement>),
+}
+
+impl Work {
+    fn statements(&self) -> &[Statement] {
+        match self {
+            Self::Query(s) | Self::Exec(s) => std::slice::from_ref(s),
+            Self::Batch(s) => s,
+        }
+    }
+}
+
+/// What a call answered.
+#[derive(Debug)]
+pub(crate) enum Answer {
+    Rows(Rows),
+    Changed(u64),
+    Batch(Vec<Outcome>),
+}
+
+/// One app's bindings, URLs and pools.
+pub(crate) struct AppConnectors {
+    /// The app's metric labels ([`crate::metrics::app_labels`]).
+    app: Arc<str>,
+    policy: ConnectPolicy,
+    /// URLs from this node's files (`--connection`, `[dev] connections`):
+    /// they win over the sealed ones by name.
+    node_urls: BTreeMap<String, String>,
+    state: Mutex<State>,
+}
+
+#[derive(Default)]
+struct State {
+    /// The deployed version's connections.
+    bindings: BTreeMap<String, Connection>,
+    /// The app's sealed URLs (`_connection` secrets).
+    sealed: BTreeMap<String, String>,
+    pools: HashMap<String, Arc<Pool>>,
+    /// Bindings already reported without a URL.
+    warned: BTreeSet<String>,
+}
+
+impl std::fmt::Debug for AppConnectors {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AppConnectors")
+            .field("app", &self.app)
+            .field("node_urls", &self.node_urls.keys().collect::<Vec<_>>())
+            .finish_non_exhaustive()
+    }
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+impl AppConnectors {
+    /// An app's connectors under `policy`, with this node's own URLs.
+    pub(crate) fn new(
+        app: Arc<str>,
+        policy: ConnectPolicy,
+        node_urls: BTreeMap<String, String>,
+    ) -> Self {
+        Self {
+            app,
+            policy,
+            node_urls,
+            state: Mutex::default(),
+        }
+    }
+
+    /// The deployed version's connections, swapped in with it. A pool
+    /// whose binding is gone is retired: it takes no new call and closes
+    /// once its calls ended. A changed `pool` or class list applies from
+    /// the next call.
+    pub(crate) fn set_bindings(&self, bindings: BTreeMap<String, Connection>) {
+        let mut state = lock(&self.state);
+        state.bindings = bindings;
+        let gone: Vec<String> = state
+            .pools
+            .keys()
+            .filter(|b| !state.bindings.contains_key(*b))
+            .cloned()
+            .collect();
+        for binding in gone {
+            if let Some(pool) = state.pools.remove(&binding) {
+                pool.retire();
+            }
+        }
+    }
+
+    /// The app's secrets changed: a binding whose URL changed gets a new
+    /// pool at its next call, and the old one is retired; one whose URL
+    /// stayed keeps its pool.
+    pub(crate) fn set_sealed(&self, sealed: BTreeMap<String, String>) {
+        let mut state = lock(&self.state);
+        state.sealed = sealed;
+        let mut stale = Vec::new();
+        for (binding, pool) in &state.pools {
+            let url = self.node_urls.get(binding).or(state.sealed.get(binding));
+            if url.is_none_or(|u| parse_connection_url(binding, u).ok().as_ref() != Some(&pool.url))
+            {
+                stale.push(binding.clone());
+            }
+        }
+        for binding in stale {
+            if let Some(pool) = state.pools.remove(&binding) {
+                pool.retire();
+            }
+            state.warned.remove(&binding);
+        }
+    }
+
+    /// Closes every pool (the app's tombstone, or the service stopping).
+    pub(crate) fn close_all(&self) {
+        let mut state = lock(&self.state);
+        for (_, pool) in state.pools.drain() {
+            pool.retire();
+        }
+    }
+
+    /// The `binding` label for `name`: itself if the deployed version
+    /// declares it, else one fixed label (ADR 0032, section 9).
+    fn label<'a>(&self, name: &'a str) -> &'a str {
+        if lock(&self.state).bindings.contains_key(name) {
+            name
+        } else {
+            UNDECLARED
+        }
+    }
+
+    /// The binding's pool and caps for `class`, or why the call is refused.
+    fn pool_for(&self, class: &str, binding: &str) -> Result<(Arc<Pool>, Connection), Failure> {
+        let mut state = lock(&self.state);
+        let Some(connection) = state.bindings.get(binding).cloned() else {
+            return Err(Failure::NotAllowed(format!(
+                "no connection named {binding} in the deployed version"
+            )));
+        };
+        if !connection.classes.contains(class) {
+            return Err(Failure::NotAllowed(format!(
+                "class {class} is not listed for connection {binding}"
+            )));
+        }
+        let Some(url) = self
+            .node_urls
+            .get(binding)
+            .or(state.sealed.get(binding))
+            .cloned()
+        else {
+            if state.warned.insert(binding.to_owned()) {
+                tracing::warn!(app = %self.app, binding, "connection {binding} has no URL: its calls fail until one is set (`wasmkeep secrets set --connection {binding}`)");
+            }
+            return Err(Failure::NotAllowed(format!(
+                "connection {binding} has no URL"
+            )));
+        };
+        let url = parse_connection_url(binding, &url).map_err(|e| {
+            if state.warned.insert(binding.to_owned()) {
+                tracing::warn!(app = %self.app, binding, "{e}");
+            }
+            Failure::NotAllowed(format!("connection {binding}: its URL is refused"))
+        })?;
+        let size = usize::try_from(connection.pool.min(self.policy.max_per_binding))
+            .unwrap_or(1)
+            .max(1);
+        // Each class of a shared binding holds at most `pool - 1`: a pool
+        // of 1 after the node's limit would leave a class none, or let one
+        // take it whole.
+        if size < 2 && connection.classes.len() > 1 {
+            return Err(Failure::NotAllowed(format!(
+                "connection {binding}: a pool of 1 cannot be shared by several classes"
+            )));
+        }
+        if let Some(pool) = state.pools.get(binding)
+            && pool.url == url
+            && pool.size == size
+        {
+            return Ok((Arc::clone(pool), connection));
+        }
+        let pool = Pool::new(
+            Arc::clone(&self.app),
+            binding,
+            url,
+            size,
+            self.policy.max_call + Duration::from_secs(1),
+        );
+        if let Some(old) = state.pools.insert(binding.to_owned(), Arc::clone(&pool)) {
+            old.retire();
+        }
+        Ok((pool, connection))
+    }
+
+    /// Runs one call for `class`, whose event's calls must end by
+    /// `deadline`: refused, run, and counted.
+    pub(crate) async fn call(
+        &self,
+        class: &str,
+        deadline: Instant,
+        binding: &str,
+        work: Work,
+        timeout_ms: Option<u32>,
+    ) -> Result<Answer, Failure> {
+        let started = std::time::Instant::now();
+        let label = self.label(binding);
+        // A call dropped before it answered (its event was stopped) is
+        // still counted: as an unknown outcome, which it is.
+        let mut record = Recorded {
+            app: &self.app,
+            binding: label,
+            started,
+            outcome: None,
+        };
+        let mut span = crate::traces::connect(label, "postgres");
+        let result = span
+            .run(self.run(class, deadline, binding, work, timeout_ms, started))
+            .await;
+        let outcome = match &result {
+            Ok(_) => "ok",
+            Err(f) => f.outcome(),
+        };
+        span.attribute("outcome", outcome);
+        record.outcome = Some(outcome);
+        drop(record);
+        result
+    }
+
+    async fn run(
+        &self,
+        class: &str,
+        deadline: Instant,
+        binding: &str,
+        work: Work,
+        timeout_ms: Option<u32>,
+        started: std::time::Instant,
+    ) -> Result<Answer, Failure> {
+        let (pool, connection) = self.pool_for(class, binding)?;
+        check_request(&work)?;
+        if let Work::Batch(s) = &work
+            && s.is_empty()
+        {
+            return Ok(Answer::Batch(Vec::new()));
+        }
+        let now = Instant::now();
+        if deadline <= now {
+            return Err(Failure::Timeout);
+        }
+        let asked = timeout_ms.map_or(DEFAULT_TIMEOUT, |ms| Duration::from_millis(u64::from(ms)));
+        // No time asked for: nothing is sent.
+        if asked.is_zero() {
+            return Err(Failure::Timeout);
+        }
+        let end = deadline.min(now + asked);
+        // The node's budget, from asking for a connection until the answer
+        // is read.
+        let Ok(_node) = Arc::clone(&self.policy.calls).try_acquire_owned() else {
+            return Err(Failure::Unavailable("node busy".into()));
+        };
+        // This app's part of it, in a process serving several (ADR 0038):
+        // one app cannot take the others' calls.
+        let Ok(_app) = Arc::clone(&self.policy.app_calls).try_acquire_owned() else {
+            return Err(Failure::Unavailable("node busy".into()));
+        };
+        let multi = connection.classes.len() > 1;
+        let lease = pool.checkout(class, multi, end.min(now + MAX_WAIT)).await;
+        crate::metrics::connect_pool_wait(&self.app, binding, started.elapsed());
+        let lease = lease?;
+        let mut call = InFlight {
+            pool: Arc::clone(&pool),
+            class: class.to_owned(),
+            conn: None,
+            sent: false,
+            committing: false,
+            finished: false,
+        };
+        match lease {
+            Lease::Idle(conn) => call.conn = Some(conn),
+            Lease::New => {
+                // The connect runs on its own, under its own connect timeout,
+                // and owns the slot until it hands the connection over: a
+                // call whose deadline comes first answers `unavailable`, and
+                // the connection, once open, goes idle for the next call. A
+                // deadline cut is never counted as a failed connect.
+                call.finished = true;
+                let (_task, mut waiting) = start_opening(&self.policy, &pool, class);
+                let opened = match waiting.rx.as_mut() {
+                    Some(rx) => tokio::time::timeout_at(end, rx).await,
+                    None => return Err(Failure::Unavailable(CONNECT_FAILED.into())),
+                };
+                match opened {
+                    Ok(Ok(Ok(conn))) => {
+                        waiting.rx = None;
+                        call.finished = false;
+                        call.conn = Some(conn);
+                    }
+                    Ok(Ok(Err(failure))) => return Err(failure),
+                    Ok(Err(_)) => return Err(Failure::Unavailable(CONNECT_FAILED.into())),
+                    Err(_) => return Err(Failure::Unavailable("no connection in time".into())),
+                }
+            }
+        }
+        let caps = (connection.max_rows, connection.max_bytes);
+        let ran = tokio::time::timeout_at(end, call.run(&work, caps)).await;
+        match ran {
+            Err(_) => {
+                let sent = call.sent;
+                call.abandon();
+                Err(if sent {
+                    Failure::Timeout
+                } else {
+                    Failure::Unavailable("no connection in time".into())
+                })
+            }
+            Ok(Ok((answer, reusable))) => {
+                call.finish(reusable);
+                answer
+            }
+            Ok(Err(e)) => {
+                let committing = call.committing;
+                call.abandon();
+                Err(match e {
+                    // Once COMMIT may have left, nothing promises the batch
+                    // was not kept.
+                    _ if committing => Failure::Unknown(
+                        "the answer to COMMIT was lost: the batch may have been kept".into(),
+                    ),
+                    ReadError::TooLarge => Failure::TooLarge,
+                    ReadError::Broken if matches!(work, Work::Batch(_)) => {
+                        Failure::Unknown(
+                            "the connection broke before COMMIT was sent: the server rolls the batch back"
+                                .into(),
+                        )
+                    }
+                    ReadError::Broken => Failure::Unknown("the connection broke".into()),
+                    ReadError::Protocol => {
+                        Failure::Unknown("the server's answer did not follow the protocol".into())
+                    }
+                })
+            }
+        }
+    }
+}
+
+/// Why a connect gave no connection.
+enum OpenError {
+    /// The node's connector sockets are all in use: not the server's fault,
+    /// and no backoff.
+    Busy,
+    /// The connect failed.
+    Failed(ConnectFailure),
+}
+
+impl From<ConnectFailure> for OpenError {
+    fn from(f: ConnectFailure) -> Self {
+        Self::Failed(f)
+    }
+}
+
+/// Spawns the connect for a slot of `pool` that `class` holds: the task,
+/// and what the call waits on. The slot's guard is built here and moved
+/// into the task, so a task dropped before its first poll (aborted, or the
+/// runtime shutting down) still frees the slot.
+fn start_opening(
+    policy: &ConnectPolicy,
+    pool: &Arc<Pool>,
+    class: &str,
+) -> (tokio::task::JoinHandle<()>, Opening) {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let (policy, task_pool) = (policy.clone(), Arc::clone(pool));
+    let task = spawn_holding_slot(pool, class, move |slot| {
+        opening(policy, task_pool, slot, tx)
+    });
+    let waiting = Opening {
+        rx: Some(rx),
+        pool: Arc::clone(pool),
+        class: class.to_owned(),
+    };
+    (task, waiting)
+}
+
+/// Spawns `body` with the guard of the slot `class` holds in `pool`, built
+/// before the spawn and moved into the task: however the task ends
+/// (finished, panicked, aborted, never polled, or dropped with its
+/// runtime), the slot is freed unless `body` disarmed it.
+fn spawn_holding_slot<F, Fut>(pool: &Arc<Pool>, class: &str, body: F) -> tokio::task::JoinHandle<()>
+where
+    F: FnOnce(SlotGuard) -> Fut,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    let slot = SlotGuard {
+        pool: Arc::clone(pool),
+        class: class.to_owned(),
+        armed: true,
+    };
+    tokio::spawn(body(slot))
+}
+
+/// A connect on its own, holding a slot of `pool` for `class`: hands the
+/// connection to the call waiting for it, or puts it idle when that call
+/// has gone; on a failure, frees the slot and counts the failure.
+///
+/// `slot` frees the slot (and the binding's one attempt while failing)
+/// however the task ends, a panic, a cancelled task or one never polled
+/// included; it is disarmed once the slot passed to the caller or went
+/// back to the pool.
+async fn opening(
+    policy: ConnectPolicy,
+    pool: Arc<Pool>,
+    mut slot: SlotGuard,
+    tx: tokio::sync::oneshot::Sender<Result<Conn, Failure>>,
+) {
+    let class = slot.class.clone();
+    match open(&policy, &pool).await {
+        Ok(conn) => {
+            pool.connected();
+            slot.armed = false;
+            if let Err(Ok(conn)) = tx.send(Ok(conn)) {
+                pool.release(&class, Some(conn));
+            }
+        }
+        Err(OpenError::Busy) => {
+            drop(slot);
+            let _ = tx.send(Err(Failure::Unavailable("node busy".into())));
+        }
+        Err(OpenError::Failed(why)) => {
+            pool.failed_connect(why);
+            drop(slot);
+            let _ = tx.send(Err(Failure::Unavailable(CONNECT_FAILED.into())));
+        }
+    }
+}
+
+/// A pool slot a task holds: freed when the task ends without handing it on.
+struct SlotGuard {
+    pool: Arc<Pool>,
+    class: String,
+    armed: bool,
+}
+
+impl Drop for SlotGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            lock(&self.pool.state).attempting = false;
+            self.pool.release(&self.class, None);
+        }
+    }
+}
+
+/// A `closing` slot a task holds: freed when the task ends, however.
+struct ClosingGuard {
+    pool: Arc<Pool>,
+    class: String,
+}
+
+impl Drop for ClosingGuard {
+    fn drop(&mut self) {
+        self.pool.closed(&self.class);
+    }
+}
+
+/// A call waiting for its connect. Dropped (its deadline passed, or its
+/// event was stopped) after the connection was sent but before it was
+/// taken, it puts the connection idle, so the slot is never lost.
+struct Opening {
+    rx: Option<tokio::sync::oneshot::Receiver<Result<Conn, Failure>>>,
+    pool: Arc<Pool>,
+    class: String,
+}
+
+impl Drop for Opening {
+    fn drop(&mut self) {
+        if let Some(mut rx) = self.rx.take() {
+            rx.close();
+            if let Ok(Ok(conn)) = rx.try_recv() {
+                self.pool.release(&self.class, Some(conn));
+            }
+        }
+    }
+}
+
+/// Opens one connection for `pool` under its own connect timeout: a socket
+/// of the node's connector budget, the address checked by the policy, TLS
+/// verified unless plain, authentication.
+async fn open(policy: &ConnectPolicy, pool: &Pool) -> Result<Conn, OpenError> {
+    // Held by the connection for its life, through `closing`.
+    let Ok(socket) = Arc::clone(&policy.sockets).try_acquire_owned() else {
+        return Err(OpenError::Busy);
+    };
+    let url = &pool.url;
+    let own = url
+        .connect_timeout
+        .filter(|s| *s > 0)
+        .map_or(CONNECT_TIMEOUT, |s| Duration::from_secs(s.min(60)));
+    let deadline = Instant::now() + own;
+    {
+        let (tcp, addr) = policy
+            .connect(&url.host, url.port, url.plain, deadline)
+            .await?;
+        let tls = if url.plain {
+            None
+        } else {
+            let config = policy.tls_config().map_err(|_| ConnectFailure::Tls)?;
+            let name = match url.host.parse::<std::net::IpAddr>() {
+                Ok(ip) => rustls::pki_types::ServerName::from(ip),
+                Err(_) => rustls::pki_types::ServerName::try_from(url.host.clone())
+                    .map_err(|_| ConnectFailure::Tls)?,
+            };
+            Some((config, name))
+        };
+        let route = Route { addr, tls };
+        let startup = Startup {
+            user: &url.user,
+            password: &url.password,
+            database: &url.database,
+            application_name: url.application_name.as_deref(),
+            server_timeout_ms: u64::try_from(
+                (policy.max_call + Duration::from_secs(1)).as_millis(),
+            )
+            .unwrap_or(u64::MAX),
+            plain: url.plain,
+        };
+        let io = tokio::time::timeout_at(deadline, wire::secure(tcp, route.tls.as_ref()))
+            .await
+            .map_err(|_| ConnectFailure::Failed)??;
+        let mut conn = tokio::time::timeout_at(deadline, Conn::start(io, route, &startup))
+            .await
+            .map_err(|_| ConnectFailure::Failed)??;
+        conn.socket = Some(socket);
+        Ok(conn)
+    }
+}
+
+/// Counts one call when it ends, answered or dropped.
+struct Recorded<'a> {
+    app: &'a str,
+    binding: &'a str,
+    started: std::time::Instant,
+    outcome: Option<&'static str>,
+}
+
+impl Drop for Recorded<'_> {
+    fn drop(&mut self) {
+        let outcome = self.outcome.unwrap_or("unknown_outcome");
+        crate::metrics::connect_call(
+            self.app,
+            self.binding,
+            "postgres",
+            outcome,
+            self.started.elapsed(),
+        );
+    }
+}
+
+/// Refuses a request before anything is sent: a statement that controls
+/// the transaction or the session, too many statements, too many
+/// parameters, or more than [`MAX_REQUEST`] bytes of SQL and parameters.
+fn check_request(work: &Work) -> Result<(), Failure> {
+    let statements = work.statements();
+    if statements.len() > MAX_STATEMENTS {
+        return Err(Failure::TooLarge);
+    }
+    let in_batch = matches!(work, Work::Batch(_));
+    let mut bytes = 0usize;
+    for statement in statements {
+        if let Some(why) = sql::refused(&statement.sql, in_batch) {
+            return Err(Failure::NotAllowed(why));
+        }
+        // The protocol carries SQL as a NUL-terminated string.
+        if statement.sql.contains('\0') {
+            return Err(Failure::NotAllowed(
+                "a statement may not hold a NUL byte".into(),
+            ));
+        }
+        if statement.params.len() > usize::from(u16::MAX) {
+            return Err(Failure::TooLarge);
+        }
+        bytes = bytes.saturating_add(statement.sql.len());
+        for p in &statement.params {
+            bytes = bytes.saturating_add(sql::param_len(p));
+        }
+    }
+    if bytes > MAX_REQUEST {
+        return Err(Failure::TooLarge);
+    }
+    Ok(())
+}
+
+/// A call holding a pool slot. Dropped before it finished (the event was
+/// stopped: its wall, its lease, a trap), it closes the connection and
+/// sends the cancel, as a timeout does.
+struct InFlight {
+    pool: Arc<Pool>,
+    class: String,
+    conn: Option<Conn>,
+    /// A byte of the call may have left.
+    sent: bool,
+    /// A batch's `COMMIT` may have left.
+    committing: bool,
+    finished: bool,
+}
+
+impl InFlight {
+    async fn run(
+        &mut self,
+        work: &Work,
+        caps: (u64, u64),
+    ) -> Result<(Result<Answer, Failure>, bool), ReadError> {
+        let conn = self.conn.as_mut().ok_or(ReadError::Broken)?;
+        match work {
+            Work::Query(s) | Work::Exec(s) => {
+                let keep = matches!(work, Work::Query(_));
+                let statement = Statement {
+                    sql: s.sql.clone(),
+                    params: s.params.clone(),
+                    rows: keep,
+                };
+                let (answer, reusable) = conn.run_one(&statement, caps, &mut self.sent).await?;
+                let answer = match answer {
+                    Ok(Outcome::Rows(rows)) => Ok(Answer::Rows(rows)),
+                    Ok(Outcome::Changed(n)) => Ok(Answer::Changed(n)),
+                    Err(e) => Err(Failure::Sql(e)),
+                };
+                Ok((answer, reusable))
+            }
+            Work::Batch(statements) => {
+                let (answer, reusable) = conn
+                    .run_batch(statements, caps, &mut self.sent, &mut self.committing)
+                    .await?;
+                Ok((answer.map(Answer::Batch).map_err(Failure::Sql), reusable))
+            }
+        }
+    }
+
+    /// The call ended with the server ready: the connection goes back to
+    /// the pool if its reset succeeded, else it is closed.
+    fn finish(mut self, reusable: bool) {
+        self.finished = true;
+        let conn = self.conn.take().filter(|_| reusable);
+        self.pool.release(&self.class, conn);
+    }
+
+    /// The call ended with the connection in an unknown state.
+    fn abandon(mut self) {
+        self.abandon_now();
+    }
+
+    fn abandon_now(&mut self) {
+        if self.finished {
+            return;
+        }
+        self.finished = true;
+        match self.conn.take() {
+            Some(conn) if self.sent => self.pool.close_cancelling(&self.class, conn),
+            _ => self.pool.release(&self.class, None),
+        }
+    }
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        self.abandon_now();
+    }
+}
+
+/// What a checkout hands out: an idle connection, or a slot to open one in.
+enum Lease {
+    Idle(Conn),
+    New,
+}
+
+/// One binding's connections on this node, for one URL.
+pub(super) struct Pool {
+    app: Arc<str>,
+    binding: String,
+    pub(super) url: ConnectionUrl,
+    pub(super) size: usize,
+    /// `statement_timeout`: how long a statement the host gave up on may
+    /// still run on the server.
+    server_timeout: Duration,
+    state: Mutex<PoolState>,
+    changed: tokio::sync::Notify,
+    retired: AtomicBool,
+}
+
+#[derive(Default)]
+struct PoolState {
+    idle: Vec<Conn>,
+    in_use: usize,
+    closing: usize,
+    by_class: HashMap<String, usize>,
+    waiting: usize,
+    /// After a failed connect: no attempt before this.
+    backoff_until: Option<Instant>,
+    backoff: Duration,
+    /// While connects fail, one attempt at a time.
+    attempting: bool,
+    /// The last failure logged, so a failure is logged once per change.
+    logged: Option<ConnectFailure>,
+}
+
+impl PoolState {
+    fn open(&self) -> usize {
+        self.idle.len() + self.in_use + self.closing
+    }
+}
+
+impl Pool {
+    fn new(
+        app: Arc<str>,
+        binding: &str,
+        url: ConnectionUrl,
+        size: usize,
+        server_timeout: Duration,
+    ) -> Arc<Self> {
+        let pool = Arc::new(Self {
+            app,
+            binding: binding.to_owned(),
+            url,
+            size,
+            server_timeout,
+            state: Mutex::default(),
+            changed: tokio::sync::Notify::new(),
+            retired: AtomicBool::new(false),
+        });
+        // Idle connections close after a minute, so a quiet cluster holds
+        // none.
+        let weak = Arc::downgrade(&pool);
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(reap(weak));
+        }
+        pool
+    }
+
+    fn gauge(&self, state: &str, delta: i64) {
+        crate::metrics::connect_pool(&self.app, &self.binding, state, delta);
+    }
+
+    /// Waits for a slot until `until`.
+    async fn checkout(&self, class: &str, multi: bool, until: Instant) -> Result<Lease, Failure> {
+        let class_cap = if multi {
+            (self.size - 1).max(1)
+        } else {
+            self.size
+        };
+
+        // Counted among the waiters from its first wait until it leaves,
+        // however it leaves: a call dropped while it waits included.
+        let mut queue = Queued {
+            pool: self,
+            queued: false,
+        };
+        loop {
+            let notified = self.changed.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let mut state = lock(&self.state);
+                if self.retired.load(Ordering::SeqCst) {
+                    queue.leave(&mut state);
+                    return Err(Failure::Unavailable("pool busy".into()));
+                }
+                let held = state.by_class.get(class).copied().unwrap_or(0);
+                if held < class_cap {
+                    while let Some(mut conn) = state.idle.pop() {
+                        self.gauge("idle", -1);
+                        if conn.idle_since.elapsed() < IDLE_CLOSE && conn.is_clean() {
+                            state.in_use += 1;
+                            *state.by_class.entry(class.to_owned()).or_default() += 1;
+                            queue.leave(&mut state);
+                            self.gauge("in_use", 1);
+                            return Ok(Lease::Idle(conn));
+                        }
+                        wire::discard(conn);
+                    }
+                    if state.open() < self.size {
+                        let now = Instant::now();
+                        if state.backoff_until.is_some_and(|t| t > now) || state.attempting {
+                            queue.leave(&mut state);
+                            return Err(Failure::Unavailable(CONNECT_FAILED.into()));
+                        }
+                        if state.backoff_until.is_some() {
+                            state.attempting = true;
+                        }
+                        state.in_use += 1;
+                        *state.by_class.entry(class.to_owned()).or_default() += 1;
+                        queue.leave(&mut state);
+                        self.gauge("in_use", 1);
+                        return Ok(Lease::New);
+                    }
+                }
+                if !queue.queued {
+                    if state.waiting >= 4 * self.size {
+                        return Err(Failure::Unavailable("pool busy".into()));
+                    }
+                    state.waiting += 1;
+                    queue.queued = true;
+                }
+            }
+            if tokio::time::timeout_at(until, notified).await.is_err() {
+                return Err(Failure::Unavailable("pool busy".into()));
+            }
+        }
+    }
+
+    /// A call's slot back, with its connection to keep (`Some`) or closed.
+    fn release(&self, class: &str, conn: Option<Conn>) {
+        let mut state = lock(&self.state);
+        state.in_use -= 1;
+        self.gauge("in_use", -1);
+        if let Some(n) = state.by_class.get_mut(class) {
+            *n -= 1;
+        }
+        if let Some(mut conn) = conn
+            && !self.retired.load(Ordering::SeqCst)
+        {
+            conn.idle_since = Instant::now();
+            state.idle.push(conn);
+            self.gauge("idle", 1);
+        }
+        drop(state);
+        self.changed.notify_waiters();
+    }
+
+    /// A call's connection in an unknown state: closed at once, never
+    /// reused, the cancel sent for whatever it was running, and its slot
+    /// counted `closing` until the cancel connection was answered or
+    /// `statement_timeout` passed (ADR 0032, section 7).
+    fn close_cancelling(self: &Arc<Self>, class: &str, conn: Conn) {
+        {
+            let mut state = lock(&self.state);
+            // Still counted against its class while it closes: a class
+            // cannot take a shared pool whole through closing slots.
+            state.in_use -= 1;
+            state.closing += 1;
+        }
+        self.gauge("in_use", -1);
+        self.gauge("closing", 1);
+        let owned = class.to_owned();
+        let route: Route = conn.route.clone();
+        let key = conn.cancel_key();
+        // The connection's socket of the node's budget stays taken until
+        // the slot leaves `closing`: the cancel's connection uses it.
+        let mut conn = conn;
+        let socket = conn.socket.take();
+        wire::discard(conn);
+        let pool = Arc::clone(self);
+        let until = self.server_timeout;
+        let guard = ClosingGuard {
+            pool: Arc::clone(&pool),
+            class: owned,
+        };
+        let done = async move {
+            let _guard = guard;
+            // Freed early only once the server answered the cancel; a cancel
+            // that could not be sent (no key, refused, TLS) keeps the slot
+            // until the statement's own timeout has passed.
+            let started = tokio::time::Instant::now();
+            let answered = match key {
+                Some(key) => matches!(
+                    tokio::time::timeout(until, wire::cancel(&route, key)).await,
+                    Ok(true)
+                ),
+                None => false,
+            };
+            if !answered {
+                tokio::time::sleep_until(started + until).await;
+            }
+            drop(socket);
+        };
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) => {
+                handle.spawn(done);
+            }
+            // The future is dropped unrun: its guard frees the slot.
+            Err(_) => drop(done),
+        }
+    }
+
+    /// A closing slot of `class` is free.
+    fn closed(&self, class: &str) {
+        {
+            let mut state = lock(&self.state);
+            state.closing -= 1;
+            if let Some(n) = state.by_class.get_mut(class) {
+                *n -= 1;
+            }
+        }
+        self.gauge("closing", -1);
+        self.changed.notify_waiters();
+    }
+
+    fn connected(&self) {
+        let mut state = lock(&self.state);
+        state.backoff_until = None;
+        state.backoff = Duration::ZERO;
+        state.attempting = false;
+        state.logged = None;
+        drop(state);
+        crate::metrics::connect_connect(&self.app, &self.binding, "ok");
+    }
+
+    fn failed_connect(&self, why: ConnectFailure) {
+        let mut state = lock(&self.state);
+        state.backoff = (state.backoff * 2).clamp(MIN_BACKOFF, MAX_BACKOFF);
+        state.backoff_until = Some(Instant::now() + state.backoff);
+        state.attempting = false;
+        let log = state.logged != Some(why);
+        state.logged = Some(why);
+        drop(state);
+        crate::metrics::connect_connect(&self.app, &self.binding, why.label());
+        if log {
+            // The binding and the cause, never a part of the URL.
+            tracing::warn!(app = %self.app, binding = %self.binding, cause = why.label(), "connection {} could not be opened ({}); retried with backoff", self.binding, why.label());
+        }
+    }
+
+    /// Takes no new call, closes its idle connections at once; calls
+    /// running finish and their connections close.
+    fn retire(&self) {
+        self.retired.store(true, Ordering::SeqCst);
+        let idle = std::mem::take(&mut lock(&self.state).idle);
+        self.gauge("idle", -i64::try_from(idle.len()).unwrap_or(0));
+        drop(idle);
+        self.changed.notify_waiters();
+    }
+}
+
+/// A checkout counted among its pool's waiters.
+struct Queued<'a> {
+    pool: &'a Pool,
+    queued: bool,
+}
+
+impl Queued<'_> {
+    fn leave(&mut self, state: &mut PoolState) {
+        if self.queued {
+            state.waiting -= 1;
+            self.queued = false;
+        }
+    }
+}
+
+impl Drop for Queued<'_> {
+    fn drop(&mut self) {
+        if self.queued {
+            lock(&self.pool.state).waiting -= 1;
+        }
+    }
+}
+
+async fn reap(pool: Weak<Pool>) {
+    loop {
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        let Some(pool) = pool.upgrade() else {
+            return;
+        };
+        let stale: Vec<Conn> = {
+            let mut state = lock(&pool.state);
+            let (stale, kept): (Vec<Conn>, Vec<Conn>) = std::mem::take(&mut state.idle)
+                .into_iter()
+                .partition(|c| c.idle_since.elapsed() >= IDLE_CLOSE);
+            state.idle = kept;
+            stale
+        };
+        pool.gauge("idle", -i64::try_from(stale.len()).unwrap_or(0));
+        drop(stale);
+        if pool.retired.load(Ordering::SeqCst) {
+            return;
+        }
+    }
+}
+
+/// What [`AppConnectors::abort_a_connect`] saw.
+#[cfg(test)]
+#[derive(Debug)]
+pub(super) struct Aborted {
+    pub(super) attempting_before: bool,
+    pub(super) attempting_after: bool,
+    pub(super) sockets_during: usize,
+    pub(super) sockets_after: usize,
+    pub(super) counts: Option<(usize, usize, usize)>,
+    /// The next checkout after the abort got a new connection's slot (and,
+    /// on a failing binding, its one attempt) at once.
+    pub(super) next_checkout: bool,
+}
+
+#[cfg(test)]
+impl AppConnectors {
+    /// Connections this app's pool of `binding` holds: (idle, in use,
+    /// closing).
+    pub(super) fn counts(&self, binding: &str) -> Option<(usize, usize, usize)> {
+        let state = lock(&self.state);
+        let pool = state.pools.get(binding)?;
+        let p = lock(&pool.state);
+        Some((p.idle.len(), p.in_use, p.closing))
+    }
+
+    /// Takes a slot of `binding` for a new connection as a call does (with
+    /// the binding failing, so the slot carries its one attempt, when
+    /// `failing`), starts its connect through the production spawn path, and
+    /// aborts the task once `reached` holds (`None`: before its first poll).
+    pub(super) async fn abort_a_connect(
+        &self,
+        class: &str,
+        binding: &str,
+        failing: bool,
+        reached: Option<&(dyn Fn() -> bool + Sync)>,
+    ) -> Aborted {
+        let (pool, connection) = self.pool_for(class, binding).unwrap();
+        if failing {
+            // A connect failed and its wait has passed: the next takes the
+            // binding's one attempt.
+            let mut state = lock(&pool.state);
+            state.backoff_until = Some(Instant::now());
+            state.backoff = MIN_BACKOFF;
+        }
+        let lease = pool
+            .checkout(
+                class,
+                connection.classes.len() > 1,
+                Instant::now() + MAX_WAIT,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(lease, Lease::New));
+        let attempting_before = lock(&pool.state).attempting;
+        let (task, waiting) = start_opening(&self.policy, &pool, class);
+        if let Some(reached) = reached {
+            let until = Instant::now() + Duration::from_secs(10);
+            while !reached() {
+                assert!(
+                    Instant::now() < until,
+                    "the connect never reached its point"
+                );
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+        let sockets_during = self.policy.sockets.available_permits();
+        task.abort();
+        let _ = task.await;
+        drop(waiting);
+        // One lock at a time: `counts` takes the pool's lock too.
+        let attempting_after = lock(&pool.state).attempting;
+        let sockets_after = self.policy.sockets.available_permits();
+        let counts = self.counts(binding);
+        let next = tokio::time::timeout(
+            Duration::from_secs(5),
+            pool.checkout(
+                class,
+                connection.classes.len() > 1,
+                Instant::now() + Duration::from_secs(1),
+            ),
+        )
+        .await;
+        let next_checkout = matches!(next, Ok(Ok(Lease::New)));
+        if next_checkout {
+            // Given back as an opening task would on a failure.
+            drop(SlotGuard {
+                pool: Arc::clone(&pool),
+                class: class.to_owned(),
+                armed: true,
+            });
+        }
+        Aborted {
+            attempting_before,
+            sockets_during,
+            sockets_after,
+            attempting_after,
+            counts,
+            next_checkout,
+        }
+    }
+
+    /// Takes a slot of `binding` for a new connection as a call does, with
+    /// the binding failing so the slot carries its one attempt, spawns a
+    /// task through [`spawn_holding_slot`] (the path [`start_opening`]
+    /// takes), and panics in that task.
+    /// Returns whether the task panicked and the pool's state after it.
+    #[allow(clippy::panic)]
+    pub(super) async fn panic_holding_a_slot(
+        &self,
+        class: &str,
+        binding: &str,
+    ) -> (bool, bool, bool, Option<(usize, usize, usize)>) {
+        let (pool, connection) = self.pool_for(class, binding).unwrap();
+        {
+            let mut state = lock(&pool.state);
+            state.backoff_until = Some(Instant::now());
+            state.backoff = MIN_BACKOFF;
+        }
+        let lease = pool
+            .checkout(
+                class,
+                connection.classes.len() > 1,
+                Instant::now() + MAX_WAIT,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(lease, Lease::New));
+        let attempting_before = lock(&pool.state).attempting;
+        let task = spawn_holding_slot(&pool, class, |slot| async move {
+            let _slot = slot;
+            tokio::task::yield_now().await;
+            panic!("a connect task panics");
+        });
+        let panicked = task.await.is_err_and(|e| e.is_panic());
+        let attempting_after = lock(&pool.state).attempting;
+        (
+            panicked,
+            attempting_before,
+            attempting_after,
+            self.counts(binding),
+        )
+    }
+
+    /// Connector sockets of the policy not in use.
+    pub(super) fn sockets_available(&self) -> usize {
+        self.policy.sockets.available_permits()
+    }
+
+    /// Calls waiting for a connection of `binding`.
+    pub(super) fn waiting(&self, binding: &str) -> Option<usize> {
+        let state = lock(&self.state);
+        let pool = state.pools.get(binding)?;
+        Some(lock(&pool.state).waiting)
+    }
+}

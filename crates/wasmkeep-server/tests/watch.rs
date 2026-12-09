@@ -110,12 +110,13 @@ async fn start_with(
     allow: Vec<wasmkeep_server::IpRange>,
     env: ActorEnv,
 ) -> (SocketAddr, oneshot::Sender<()>) {
-    let runtime = Runtime::new(&RuntimeConfig {
-        max_instances: 16,
-        ..RuntimeConfig::default()
-    })
-    .unwrap();
-    let classes = vec![
+    let (addr, stop, _) = start_service(data, allow, env).await;
+    (addr, stop)
+}
+
+/// The watch classes, compiled for `runtime`.
+fn classes(runtime: &Runtime) -> Vec<(String, wasmtime::component::Component, Vec<u8>)> {
+    vec![
         (
             "monitor".to_owned(),
             runtime.compile(monitor_wasm()).unwrap(),
@@ -126,7 +127,21 @@ async fn start_with(
             runtime.compile(hub_wasm()).unwrap(),
             hub_wasm().to_vec(),
         ),
-    ];
+    ]
+}
+
+/// `start_with`, also giving the service, for deploys.
+async fn start_service(
+    data: &std::path::Path,
+    allow: Vec<wasmkeep_server::IpRange>,
+    env: ActorEnv,
+) -> (SocketAddr, oneshot::Sender<()>, ActorService) {
+    let runtime = Runtime::new(&RuntimeConfig {
+        max_instances: 16,
+        ..RuntimeConfig::default()
+    })
+    .unwrap();
+    let classes = classes(&runtime);
     let mut config = ActorConfig::new(data);
     config.alarm_retry_initial = Duration::from_millis(100);
     config.egress = wasmkeep_server::EgressPolicy::allowing(allow);
@@ -141,10 +156,10 @@ async fn start_with(
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let (stop, stopped) = oneshot::channel::<()>();
-    tokio::spawn(wasmkeep_server::serve(listener, service, async {
+    tokio::spawn(wasmkeep_server::serve(listener, service.clone(), async {
         let _ = stopped.await;
     }));
-    (addr, stop)
+    (addr, stop, service)
 }
 
 async fn request(addr: SocketAddr, method: &str, path: &str, body: &str) -> (u16, String) {
@@ -331,6 +346,274 @@ async fn a_monitor_alerts_once_per_change_through_the_webhook() {
     // Only monitors may raise alerts.
     let (s, _) = request(addr, "POST", "/actor/hub/main/alert", "{}").await;
     assert_eq!(s, 403);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_alert_the_hub_could_not_take_is_sent_again() {
+    let data = tempfile::tempdir().unwrap();
+    let target_status = Arc::new(AtomicU16::new(200));
+    let (target, _) = http_server(Arc::clone(&target_status)).await;
+    let (webhook, alerts) = http_server(Arc::new(AtomicU16::new(204))).await;
+    let (addr, _stop, service) = start_service(
+        data.path(),
+        vec!["127.0.0.1".parse().unwrap()],
+        ActorEnv::default(),
+    )
+    .await;
+    let (s, _) = request(
+        addr,
+        "PUT",
+        "/actor/hub/main/webhook",
+        &format!("http://{webhook}/hook"),
+    )
+    .await;
+    assert_eq!(s, 200);
+    let spec = format!(r#"{{"url":"http://{target}/health","every_s":1,"timeout_ms":1000}}"#);
+    let (s, body) = request(addr, "PUT", "/actor/hub/main/monitors/api", &spec).await;
+    assert_eq!(s, 200, "{body}");
+    let state = || async {
+        let (_, status) = request(addr, "GET", "/actor/monitor/api/", "").await;
+        let v: serde_json::Value = serde_json::from_str(&status).unwrap();
+        v["state"].as_str().unwrap_or_default().to_owned()
+    };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while state().await != "up" {
+        assert!(Instant::now() < deadline, "the monitor comes up");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    // The hub cannot be reached (its class is not deployed) when the
+    // target goes down: the monitor records the change, but its call fails.
+    let monitor_only: Vec<_> = classes(service.runtime())
+        .into_iter()
+        .filter(|(class, _, _)| class == "monitor")
+        .collect();
+    service.apply_deploy(2, &monitor_only).unwrap();
+    target_status.store(500, Ordering::SeqCst);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while state().await != "down" {
+        assert!(Instant::now() < deadline, "the monitor goes down");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    // A few more failed attempts.
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    assert!(alerts.lock().unwrap().is_empty());
+
+    // The hub is back: the kept alert reaches it, and the webhook, once.
+    service
+        .apply_deploy(3, &classes(service.runtime()))
+        .unwrap();
+    wait_for("the kept down alert", Duration::from_secs(10), || {
+        !alerts.lock().unwrap().is_empty()
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    let sent = alerts.lock().unwrap().clone();
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert!(sent[0].contains("DOWN"), "{}", sent[0]);
+    let (_, log) = request(addr, "GET", "/actor/hub/main/alerts", "").await;
+    let log: serde_json::Value = serde_json::from_str(&log).unwrap();
+    let log = log.as_array().unwrap();
+    assert_eq!(log.len(), 1, "{log:?}");
+    assert_eq!(log[0]["state"], "down", "{log:?}");
+}
+
+/// Where monitor `api` keeps its database.
+fn monitor_db(data: &std::path::Path) -> std::path::PathBuf {
+    data.join("state/default/default/actors/monitor/api.db")
+}
+
+/// A monitor's field, read through `GET /`.
+async fn monitor_field(addr: SocketAddr, field: &str) -> serde_json::Value {
+    let (_, status) = request(addr, "GET", "/actor/monitor/api/", "").await;
+    let v: serde_json::Value = serde_json::from_str(&status).unwrap_or_default();
+    v[field].clone()
+}
+
+/// Waits until `GET /` on monitor `api` says `field` is `want`.
+async fn wait_monitor(addr: SocketAddr, field: &str, want: serde_json::Value, limit: Duration) {
+    let started = Instant::now();
+    loop {
+        let got = monitor_field(addr, field).await;
+        if got == want {
+            return;
+        }
+        assert!(
+            started.elapsed() < limit,
+            "monitor {field} is {want} within {limit:?} (still {got})"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// The hub's alert log.
+async fn alert_log(addr: SocketAddr) -> Vec<serde_json::Value> {
+    let (_, log) = request(addr, "GET", "/actor/hub/main/alerts", "").await;
+    let log: serde_json::Value = serde_json::from_str(&log).unwrap();
+    log.as_array().unwrap().clone()
+}
+
+/// Stops a node cleanly, its actors flushed and dropped.
+async fn stop_service(stop: oneshot::Sender<()>, service: ActorService) {
+    service.shutdown(Duration::from_secs(5)).await;
+    let _ = stop.send(());
+    drop(service);
+}
+
+/// A monitor's alert as it keeps it for the hub, numbered `seq` in `epoch`.
+fn kept_alert(url: &str, state: &str, at: i64, detail: &str, epoch: &str, seq: i64) -> String {
+    serde_json::json!({
+        "id": "api", "url": url, "state": state, "at": at, "detail": detail,
+        "epoch": epoch, "seq": seq,
+    })
+    .to_string()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn alerts_the_hub_took_are_not_alerted_again_when_replayed() {
+    let data = tempfile::tempdir().unwrap();
+    let target_status = Arc::new(AtomicU16::new(200));
+    let (target, _) = http_server(Arc::clone(&target_status)).await;
+    let (webhook, alerts) = http_server(Arc::new(AtomicU16::new(204))).await;
+    let allow = || vec!["127.0.0.1".parse().unwrap()];
+    let (addr, stop, service) = start_service(data.path(), allow(), ActorEnv::default()).await;
+    let (s, _) = request(
+        addr,
+        "PUT",
+        "/actor/hub/main/webhook",
+        &format!("http://{webhook}/hook"),
+    )
+    .await;
+    assert_eq!(s, 200);
+    let url = format!("http://{target}/health");
+    let spec = format!(r#"{{"url":"{url}","every_s":1,"timeout_ms":1000}}"#);
+    let (s, body) = request(addr, "PUT", "/actor/hub/main/monitors/api", &spec).await;
+    assert_eq!(s, 200, "{body}");
+    let limit = Duration::from_secs(10);
+    wait_monitor(addr, "state", "up".into(), limit).await;
+    target_status.store(500, Ordering::SeqCst);
+    wait_monitor(addr, "state", "down".into(), limit).await;
+    target_status.store(200, Ordering::SeqCst);
+    wait_monitor(addr, "state", "up".into(), limit).await;
+    wait_monitor(addr, "pending", 0.into(), limit).await;
+    wait_for("both alerts delivered", limit, || {
+        alerts.lock().unwrap().len() == 2
+    })
+    .await;
+    assert_eq!(alert_log(addr).await.len(), 2);
+    stop_service(stop, service).await;
+
+    // The node is lost before the monitor's deletes of the alerts the hub
+    // took are durable: on the node that takes over, both are kept again.
+    {
+        let db = rusqlite::Connection::open(monitor_db(data.path())).unwrap();
+        let epoch: String = db
+            .query_row("SELECT v FROM state WHERE k = 'alert_epoch'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        for (state, seq) in [("down", 1), ("up", 2)] {
+            db.execute(
+                "INSERT INTO outbox (body) VALUES (?1)",
+                [kept_alert(&url, state, 1, "", &epoch, seq)],
+            )
+            .unwrap();
+        }
+    }
+    let (addr, _stop, _service) = start_service(data.path(), allow(), ActorEnv::default()).await;
+    wait_monitor(addr, "pending", 0.into(), limit).await;
+    // Deliveries are the hub's next event: give them time to show.
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    let log = alert_log(addr).await;
+    assert_eq!(log.len(), 2, "replayed alerts are taken once: {log:?}");
+    let sent = alerts.lock().unwrap().clone();
+    assert_eq!(sent.len(), 2, "{sent:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_monitor_made_again_is_not_held_to_its_predecessors_numbers() {
+    let data = tempfile::tempdir().unwrap();
+    let target_status = Arc::new(AtomicU16::new(200));
+    let (target, _) = http_server(Arc::clone(&target_status)).await;
+    let (webhook, alerts) = http_server(Arc::new(AtomicU16::new(204))).await;
+    let allow = || vec!["127.0.0.1".parse().unwrap()];
+    let (addr, stop, service) = start_service(data.path(), allow(), ActorEnv::default()).await;
+    let (s, _) = request(
+        addr,
+        "PUT",
+        "/actor/hub/main/webhook",
+        &format!("http://{webhook}/hook"),
+    )
+    .await;
+    assert_eq!(s, 200);
+    let url = format!("http://{target}/health");
+    let spec = format!(r#"{{"url":"{url}","every_s":1,"timeout_ms":1000}}"#);
+    let (s, body) = request(addr, "PUT", "/actor/hub/main/monitors/api", &spec).await;
+    assert_eq!(s, 200, "{body}");
+    let limit = Duration::from_secs(10);
+    wait_monitor(addr, "state", "up".into(), limit).await;
+    stop_service(stop, service).await;
+
+    // The hub kept a predecessor's high numbers under this id: its delete
+    // of them was lost with a node.
+    {
+        let db = rusqlite::Connection::open(
+            data.path().join("state/default/default/actors/hub/main.db"),
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO taken (id, epoch, seq) VALUES ('api', 'gone', 100)",
+            [],
+        )
+        .unwrap();
+    }
+    let (addr, _stop, _service) = start_service(data.path(), allow(), ActorEnv::default()).await;
+    target_status.store(500, Ordering::SeqCst);
+    wait_monitor(addr, "state", "down".into(), limit).await;
+    wait_monitor(addr, "pending", 0.into(), limit).await;
+    wait_for("the down alert delivered", limit, || {
+        !alerts.lock().unwrap().is_empty()
+    })
+    .await;
+    let log = alert_log(addr).await;
+    assert_eq!(log.len(), 1, "{log:?}");
+    assert_eq!(log[0]["state"], "down", "{log:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_backlog_larger_than_one_query_result_still_drains() {
+    let data = tempfile::tempdir().unwrap();
+    let (target, _) = http_server(Arc::new(AtomicU16::new(200))).await;
+    let allow = || vec!["127.0.0.1".parse().unwrap()];
+    let (addr, stop, service) = start_service(data.path(), allow(), ActorEnv::default()).await;
+    let url = format!("http://{target}/health");
+    let spec = format!(r#"{{"url":"{url}","every_s":1,"timeout_ms":1000}}"#);
+    let (s, body) = request(addr, "PUT", "/actor/hub/main/monitors/api", &spec).await;
+    assert_eq!(s, 200, "{body}");
+    let limit = Duration::from_secs(10);
+    wait_monitor(addr, "state", "up".into(), limit).await;
+    stop_service(stop, service).await;
+
+    // Alerts kept while the hub was away, more than one query may return
+    // (16 MiB): each as large as the hub takes.
+    {
+        let mut db = rusqlite::Connection::open(monitor_db(data.path())).unwrap();
+        let tx = db.transaction().unwrap();
+        let detail = "x".repeat(15_000);
+        for seq in 1..=1_200 {
+            tx.execute(
+                "INSERT INTO outbox (body) VALUES (?1)",
+                [kept_alert(&url, "up", seq, &detail, "seeded", seq)],
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+    }
+    let (addr, _stop, _service) = start_service(data.path(), allow(), ActorEnv::default()).await;
+    wait_monitor(addr, "pending", 0.into(), Duration::from_secs(60)).await;
+    // The hub took the first; the rest repeat its state.
+    let log = alert_log(addr).await;
+    assert_eq!(log.len(), 1, "{log:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

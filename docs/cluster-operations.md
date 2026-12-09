@@ -604,6 +604,8 @@ the node that owns it, whether that node is live (as `cluster status`
 counts it), and how long ago the record was written, which is when that
 node took the actor. An actor with no record, or one released by its
 owner (idle), is `not placed`: its next event claims it wherever it lands.
+A record the command cannot decode (written by a newer `wasmkeep`, or
+damaged) is an error naming its key, never `not placed`.
 Use it to check that two actors, a busy room and the pusher that feeds it,
 run on different nodes before and after an `actor move`. `--json` prints
 the same for scripts (`actor`, `app`, `placed`, `owner`, `live`,
@@ -695,8 +697,11 @@ the bucket's time for that lease), the command writes it one generation
 up, naming nobody, with no witness and no recorded head, and prints the
 actor, the node and store given up and the generation whose writes they
 may have held. A record held by a live node is left alone, and so is one
-that changed while it was read; run the command again. The actor's next
-event serves what the bucket holds. It cannot be undone.
+that changed while it was read; run the command again. Each actor's line
+is printed as its record is written, so an error at a later actor (the
+bucket not answering, say) still shows every change already made; run
+the command again for the rest. The actor's next event serves what the
+bucket holds. It cannot be undone.
 
 **The `witness` word.** Every node of 0.12 or later with a cluster
 listener announces `witness`, opens its witness store under
@@ -729,13 +734,57 @@ as above, which loses what those witnesses hold and the bucket does not.
 A gate read open is trusted for 10 s at most; then it is read again
 before such a record is written.
 
-**Draining a witness.** A node that drains stops taking new appends at
-once and keeps answering seals and landings. It reports `drained` once
-the store holds nothing more of the app, or after 30 s with bytes left
-(a landing that never reached it, for instance), and then logs those
-bytes and their tenures. Keep its data directory until their actors are
-next taken over (the takeover seals them there) or their loss is
-accepted.
+**Draining a witness.** A node that drains refuses new appends at once,
+which ends the level for the tenures that ask (their writes wait for the
+bucket until they end), and keeps answering seals and landings. It
+reports `drained` once the store holds nothing more of the app, or after
+30 s with bytes left (a landing that never reached it, for instance),
+and then logs those bytes and their tenures.
+
+**`drained` does not mean the node can be removed.** A drained node
+holds no actor, but tenures held on other nodes may still name it as
+their witness: a record names its witness for the whole tenure, with or
+without writes on it. If such an actor's owner then stops uncleanly, its
+takeover asks this node's store to seal, and waits (503) while the store
+does not answer. So:
+
+- **Restarting or upgrading** a drained node, with its data directory, is
+  safe: it comes back as the same store.
+- **Before removing a node for good**, read its log. Once drained, it
+  counts the app's ownership records that name it as their witness, or as
+  the witness of an earlier tenure, and says so: a warning with the
+  count and the first few actors, or `no ownership record names this node
+  as its witness`. It counts again every minute and logs when the count
+  changes. A record stops naming the node at its actor's next clean
+  release (a hibernation, a move, its owner's drain or clean stop), and
+  no new tenure names a draining node. Remove the node when the count is
+  zero, or keep its data directory until then; `wasmkeep cluster forget`
+  refuses a node that a record still names.
+- If the node is already gone, with its data directory, `wasmkeep actor
+  accept-loss --node <id>` ends the wait of the actors that named it
+  ([above](#an-actor-that-waits-for-its-witness)).
+
+The count is one listing of the app's `owners/` folder and one read per
+record, as the removal of node leases reads them. An app whose current
+version has no `peer-held` class does not count, and logs neither line.
+
+**What a store keeps.** A tenure's directory under
+`<data_dir>/witness/tenures/` is removed once it holds nothing and a
+later tenure of the same actor is on the store; an actor's newest tenure
+there is kept, a few small files. A store written by 0.12.0, which kept
+every tenure, is cleaned at the node's first start on a later version.
+What a store holds of an app goes when its node reads the app's
+tombstone, and at a node's first start after the app was deleted and
+created again (`deploy --recreate`): the store keeps beside it, under
+`<data_dir>/witness-apps/`, which creation of the app it last served. A
+restore removes nothing from a store, prepared, done or called off.
+
+**Landings told outside the level** (after a tenure's level ended, and
+once more when its hold ends) are sent only to a witness that announces
+`witness-landings` on its heartbeat, which every node from this version
+does. Beside a witness of 0.12.0 an owner tells what 0.12.0 told, and
+that witness keeps the bytes of such a tenure until it is upgraded and
+the next tenure of the actor passes it.
 
 `wasmkeep cluster forget` and the removal of released node leases keep
 the lease of a node that a record names as its witness, as they keep the
@@ -828,7 +877,10 @@ wasmkeep app delete --app acme/legacy --bucket s3://acme-wasmkeep/prod
    else is left under the two prefixes, and not within 40 s of the
    delete. A node whose data directory still
    holds files of the app from before the delete (it was down throughout)
-   removes them before it serves the new app.
+   removes them before it serves the new app, and so does its witness
+   store with what it held of the deleted app's actors (ADR 0046). A
+   node that was serving the app when it was deleted removed that when
+   it read the tombstone.
 
 The command refuses before writing anything if a live node of the app
 runs a version that ignores a tombstone (its heartbeat lacks `ends`), and

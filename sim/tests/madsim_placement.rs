@@ -29,10 +29,7 @@ const HORIZON_MS: u64 = 9000;
 const IDLE_MS: u64 = 6000;
 const NAMES: [&str; 4] = ["a", "b", "c", "joining"];
 fn seeds() -> u64 {
-    std::env::var("WASMKEEP_SIM_SEEDS")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(200)
+    wasmkeep_sim::seeds()
 }
 fn load(actors: u64, capacity: u64) -> RoomLoad {
     RoomLoad {

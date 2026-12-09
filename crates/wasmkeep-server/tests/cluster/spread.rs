@@ -2078,6 +2078,58 @@ async fn nothing_moves_while_a_stopped_node_may_come_back() {
     drop((back, nodes));
 }
 
+/// The view refresh in which a stopped node is live again publishes its
+/// two halves at once: a pass never reads the node gone from the nodes
+/// listed but not live yet not among the live peers, which paused
+/// nothing, so the edge, whose home over b and c is c, moved there and
+/// stayed (a take's stay) instead of moving once, straight to a. b runs a
+/// pass inside the refresh, where it has worked out the new view.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_pass_reads_a_returning_node_half_published() {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter("warn,wasmkeep_server::actor=debug")
+        .with_test_writer()
+        .try_init();
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let mut nodes = three_with(&store, &dirs, None).await;
+    let edge = edge_homed(&["a", "b", "c"], "a", &["b", "c"], "c");
+    let moved = metric(MOVED);
+    edge_on_b_while_a_stops(&store, &mut nodes, &edge).await;
+    // a was removed: nodes[0] is b.
+    let b = &nodes[0];
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    b.service.pass_in_view_gap_for_tests("a");
+    let back = room_node("a", dirs[0].path(), &store, |_| {}).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while b.service.view_gap_passes_for_tests() == 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "b never saw a come back"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // A move that pass started ends within milliseconds. A later pass may
+    // move the edge to a once a settled, never to c.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_ne!(
+        holder(&store, "edge", &edge).await.as_deref(),
+        Some("c"),
+        "moved by a pass in the gap of b's view refresh"
+    );
+    wait_drain_line(&store, "a", "serving").await;
+    all_home(
+        &store,
+        std::slice::from_ref(&edge),
+        &["a", "b", "c"],
+        Duration::from_secs(10),
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(metric(MOVED), moved + 1, "moved once, to its home");
+    drop((back, nodes));
+}
+
 /// A node stopped for good pauses the rebalance only for the away bound
 /// (ADR 0040, section 14, amendment of 2026-11-28): past it, an edge away
 /// from its home over the nodes left moves there, and none ends there

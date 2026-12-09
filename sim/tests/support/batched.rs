@@ -2146,10 +2146,7 @@ impl World {
 }
 
 pub(crate) fn seeds() -> u64 {
-    std::env::var("WASMKEEP_SIM_SEEDS")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(200)
+    wasmkeep_sim::seeds()
 }
 
 /// Each seed exercises all workloads; random actor order, node placement,

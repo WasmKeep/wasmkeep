@@ -46,6 +46,7 @@ try:
     from wit_world.imports.streams import StreamError_Closed
     from wit_world.imports.wasi_http_types import (
         Fields,
+        IncomingBody,
         Method_Other,
         OutgoingBody,
         OutgoingResponse,
@@ -78,7 +79,7 @@ except ModuleNotFoundError as _missing:
         """Never raised out here: only the host fails a call."""
 
     Ok = _exports = _actors = _alarms = _env = _storage = _ws = _Outside()
-    StreamError_Closed = Fields = Method_Other = OutgoingBody = _Outside()
+    StreamError_Closed = Fields = IncomingBody = Method_Other = OutgoingBody = _Outside()
     OutgoingResponse = ResponseOutparam = _Outside()
     Value_Blob = Value_Integer = Value_Null = Value_Real = Value_Text = _Outside()
 
@@ -103,7 +104,7 @@ __all__ = [
 ]
 
 # The package's version, as in pyproject.toml (test/test_package.py checks it).
-__version__ = "0.12.0"
+__version__ = "0.13.0"
 # The version of the `wasmkeep:actor` WIT package in wasmkeep/wit: the
 # interface the SDK is written against, which changes less often.
 WIT_VERSION = "0.2.0"
@@ -401,8 +402,16 @@ def json(value: Any, status: int = 200) -> Response:
     return Response(_json.dumps(value), status, {"content-type": "application/json"})
 
 
+class _IncompleteBody(Exception):
+    """A request body whose completion the host reported as failed."""
+
+
 def _read_all(incoming) -> bytes:
+    """The whole body. A broken stream raises its error; a stream that ended
+    is the body's end only if its trailers report no error, else this
+    raises too: never a part of the body."""
     body = incoming.consume()
+    finished = False
     try:
         stream = body.stream()
         try:
@@ -414,11 +423,32 @@ def _read_all(incoming) -> bytes:
                     if isinstance(e.value, StreamError_Closed):
                         break
                     raise
-            return b"".join(chunks)
         finally:
             stream.__exit__(None, None, None)
+        # Takes the body, so it is not released again below.
+        finished = True
+        trailers = IncomingBody.finish(body)
+        try:
+            got = trailers.get()
+            if got is None:
+                ready = trailers.subscribe()
+                try:
+                    ready.block()
+                finally:
+                    ready.__exit__(None, None, None)
+                got = trailers.get()
+            complete = isinstance(got, Ok) and isinstance(got.value, Ok)
+            # Trailers received are the future's child: released first.
+            if complete and got.value.value is not None:
+                got.value.value.__exit__(None, None, None)
+        finally:
+            trailers.__exit__(None, None, None)
+        if not complete:
+            raise _IncompleteBody("the request body broke off before its end")
+        return b"".join(chunks)
     finally:
-        body.__exit__(None, None, None)
+        if not finished:
+            body.__exit__(None, None, None)
 
 
 def _response_fields(r: Response) -> List[Tuple[str, bytes]]:

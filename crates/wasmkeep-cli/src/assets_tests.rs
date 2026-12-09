@@ -218,3 +218,79 @@ fn review_compression_backend_and_version_contract() {
     assert!(docs.contains("compressed variants depend on the CLI version"));
     assert!(docs.contains("unchanged deploy into a changed deploy"));
 }
+
+/// The `[dev] connections` file is never published: a hard link to it at
+/// any depth of the assets directory (here 80 directories down) is refused
+/// at deploy and left out by `wasmkeep dev`, on the file the scan opens.
+#[cfg(unix)]
+#[test]
+fn a_hard_link_to_the_url_file_is_refused_at_any_depth() {
+    let root = tempfile::tempdir().unwrap();
+    let urls = root.path().join("db.urls");
+    std::fs::write(&urls, "main=postgres://u:p@h/d\n").unwrap();
+    let web = root.path().join("web");
+    let mut deep = web.clone();
+    for _ in 0..80 {
+        deep.push("d");
+    }
+    std::fs::create_dir_all(&deep).unwrap();
+    put(&web, "index.html", b"<p>hi</p>");
+    std::fs::hard_link(&urls, deep.join("notes.txt")).unwrap();
+    let e = scan_excluding(&web, Index::default(), &[urls.as_path()])
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("[dev] file (env or connections)"), "{e}");
+    // Without the guard the same directory scans (the link is a file).
+    assert!(scan(&web, Index::default()).is_ok());
+    // `wasmkeep dev` serves the rest and leaves it out.
+    let dir = std::fs::File::open(&web).unwrap();
+    let id = {
+        use std::os::unix::fs::MetadataExt as _;
+        let m = std::fs::metadata(&urls).unwrap();
+        (m.dev(), m.ino())
+    };
+    let served = scan_dev_at_excluding(&dir, Index::default(), &[id]).unwrap();
+    assert!(
+        !served
+            .bundle
+            .index
+            .files
+            .keys()
+            .any(|k| k.ends_with("notes.txt"))
+    );
+    assert!(served.bundle.index.files.contains_key("index.html"));
+}
+
+/// The protected files are held open from the start of a deploy scan, and
+/// a scan during which one of them is replaced (or appears) is refused;
+/// a protected path that cannot be read, other than a missing one, refuses
+/// the scan.
+#[cfg(unix)]
+#[test]
+fn a_url_file_replaced_during_the_scan_or_unreadable_refuses_it() {
+    let root = tempfile::tempdir().unwrap();
+    let urls = root.path().join("db.urls");
+    std::fs::write(&urls, "main=postgres://u:p@h/d\n").unwrap();
+    let held = Protected::open(&[urls.as_path()]).unwrap();
+    assert_eq!(held.ids().len(), 1);
+    held.unchanged().unwrap();
+    std::fs::write(root.path().join("next"), "main=postgres://u:q@h/d\n").unwrap();
+    std::fs::rename(root.path().join("next"), &urls).unwrap();
+    let e = held.unchanged().unwrap_err().to_string();
+    assert!(e.contains("changed during the asset scan"), "{e}");
+    // Missing when the scan starts, there when it ends.
+    let later = root.path().join("later.urls");
+    let held = Protected::open(&[later.as_path()]).unwrap();
+    assert!(held.ids().is_empty());
+    std::fs::write(&later, "main=postgres://u:p@h/d\n").unwrap();
+    assert!(held.unchanged().is_err());
+    // Not a missing file: the scan is refused, not run unprotected.
+    let web = root.path().join("web");
+    std::fs::create_dir_all(&web).unwrap();
+    put(&web, "index.html", b"hi");
+    let bad = urls.join("x");
+    let e = scan_excluding(&web, Index::default(), &[bad.as_path()])
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("cannot read it"), "{e}");
+}

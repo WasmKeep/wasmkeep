@@ -263,12 +263,30 @@ export function mergePages(pages: Uint8Array[][], limit: number): Uint8Array[] {
   return pages.flat().sort(compareBytes).slice(0, limit);
 }
 
-/** A bounded map of recent reads. When full, expired entries go first,
+/** The most entries an instance's KV read cache holds (cached absences
+ * included). */
+export const READ_CACHE_ENTRIES = 4096;
+
+/** The most bytes an instance's KV read cache holds: each entry counts its
+ * cache key plus its value. A value whose entry alone is larger is not
+ * cached. */
+export const READ_CACHE_BYTES = 4 * 1024 * 1024;
+
+/** The bytes one cached entry counts against the budget. Cache keys are
+ * binary strings, one byte per character. */
+function cost(key: string, entry: Entry | undefined): number {
+  return key.length + (entry?.value.length ?? 0);
+}
+
+/** A bounded map of recent reads: at most `capacity` entries and `budget`
+ * bytes. When an insert would pass either bound, expired entries go first,
  * then everything: simple, and a full cache is refilled by the next reads. */
 export class ReadCache {
   readonly entries = new Map<string, { at: number; entry: Entry | undefined }>();
+  /** The bytes the entries count. */
+  bytes = 0;
 
-  constructor(readonly capacity: number) {}
+  constructor(readonly capacity: number, readonly budget: number = READ_CACHE_BYTES) {}
 
   /** `{ entry }` if read less than `maxAge` ago (an entry that expired since
    * reads as absent); `undefined` on a miss. A miss differs from a cached
@@ -281,18 +299,32 @@ export class ReadCache {
     return { entry: { ...e, value: e.value.slice() } };
   }
 
+  /** Keeps `entry` (`undefined`: absent) as read at `now`. An entry larger
+   * than the whole budget is not kept, and the key's older entry is
+   * dropped. */
   insert(key: string, now: number, entry: Entry | undefined): void {
-    if (this.entries.size >= this.capacity && !this.entries.has(key)) {
+    this.remove(key);
+    const size = cost(key, entry);
+    if (size > this.budget) return;
+    const full = () => this.entries.size >= this.capacity || this.bytes + size > this.budget;
+    if (full()) {
       for (const [k, { entry: e }] of this.entries) {
-        if (e !== undefined && e.expiresAt !== undefined && e.expiresAt <= now) this.entries.delete(k);
+        if (e !== undefined && e.expiresAt !== undefined && e.expiresAt <= now) this.remove(k);
       }
-      if (this.entries.size >= this.capacity) this.entries.clear();
+      if (full()) {
+        this.entries.clear();
+        this.bytes = 0;
+      }
     }
+    this.bytes += size;
     this.entries.set(key, { at: now, entry });
   }
 
   remove(key: string): void {
+    const hit = this.entries.get(key);
+    if (hit === undefined) return;
     this.entries.delete(key);
+    this.bytes -= cost(key, hit.entry);
   }
 }
 

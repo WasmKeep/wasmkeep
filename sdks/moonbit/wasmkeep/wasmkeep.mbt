@@ -617,8 +617,37 @@ fn read_body(handle : @http.IncomingRequest) -> Bytes raise {
     }
   }
   stream.drop()
-  @http.IncomingBody::finish(body).drop()
+  // The stream ended: the body is complete only if its trailers say so.
+  guard body_completed(@http.IncomingBody::finish(body)) else {
+    fail("request body read failed: incomplete")
+  }
   buf.to_bytes()
+}
+
+///|
+/// Whether a request body whose stream ended is complete: its trailers came
+/// with no error. The trailers received, then the future, are released.
+fn body_completed(trailers : @http.FutureTrailers) -> Bool {
+  let got = match trailers.get() {
+    Some(got) => Some(got)
+    None => {
+      let ready = trailers.subscribe()
+      ready.block()
+      ready.drop()
+      trailers.get()
+    }
+  }
+  let ok = match got {
+    // Trailers received are the future's child: dropped first.
+    Some(Ok(Ok(Some(fields)))) => {
+      fields.drop()
+      true
+    }
+    Some(Ok(Ok(None))) => true
+    _ => false
+  }
+  trailers.drop()
+  ok
 }
 
 ///|

@@ -7,17 +7,21 @@
 // implementing the `wasmkeep:actor/actor` world; with `--world front`, a
 // front whose default export is `defineFront({...})` (from
 // `@wasmkeep/sdk/front`), implementing `wasmkeep:actor/front`. Without
-// `@wasmkeep/sdk/blobs` (files), the world without files instead
-// (`actor-without-files`, `front-without-files`). By default with
+// `@wasmkeep/sdk/blobs` (files) or a connector (`wasmkeep:connect`), the
+// narrowest world that has what the code uses instead
+// (`actor-without-files`, `actor-without-connect`,
+// `actor-connect-without-files`, and the same for `front`). By default with
 // componentize-qjs (the QuickJS engine: small, and light per actor), or
 // with ComponentizeJS (StarlingMonkey, with Web APIs such as fetch, URL
 // and crypto) under `--engine starlingmonkey`. Either way the engine is
 // pre-initialized with your code.
 
 import { build } from "esbuild";
-import { execFileSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import { createRequire } from "node:module";
-import { readFile, rm, writeFile } from "node:fs/promises";
+import { rmSync } from "node:fs";
+import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { constants, tmpdir } from "node:os";
 import { dirname, resolve, join, basename } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -94,45 +98,126 @@ const bundle = await build({
     "@wasmkeep/sdk/contracts": join(sdkRoot, "src", "pure.ts"),
     "@wasmkeep/sdk/room-client": join(sdkRoot, "src", "room-client.ts"),
     "@wasmkeep/sdk/blobs": join(sdkRoot, "src", "blobs.ts"),
-    "@wasmkeep/sdk": join(sdkRoot, "src", "index.ts"),
+    "@wasmkeep/sdk/pg": join(sdkRoot, "src", "pg.ts"),
+    "@wasmkeep/sdk":join(sdkRoot, "src", "index.ts"),
   },
   logLevel: "warning",
 });
 const source = bundle.outputFiles[0].text;
 // The engines import every interface of the world they build for, called
 // or not: a component that does not use files (`@wasmkeep/sdk/blobs`) is
-// built for the world without them, so it imports no `wasmkeep:actor/blobs`
-// and links on a node of any release (ADR 0030, decision 9).
+// built for a world without them, so it imports no `wasmkeep:actor/blobs`
+// and links on a node of any release (ADR 0030, decision 9). Connectors
+// (`wasmkeep:connect`, ADR 0032) the same way: a component that calls none
+// imports nothing from the package, and its deploy is not held back until
+// every node carries connectors.
 const usesFiles = /["']wasmkeep:actor\/blobs@/.test(source);
-const witWorld = usesFiles ? world : `${world}-without-files`;
+const usesConnect = /["']wasmkeep:connect\/[a-z-]+@/.test(source);
+const witWorld = usesFiles
+  ? usesConnect ? world : `${world}-without-connect`
+  : usesConnect ? `${world}-connect-without-files` : `${world}-without-files`;
 
 // Componentize with jco. QuickJS is built without component-model async
 // (`--backend-qjs-disable-async`): the host runs synchronous exports.
-const sourcePath = join(dirname(out), ".wasmkeep-actor.js");
+// The bundle goes in a directory of its own, so builds running at the same
+// time (into one output directory or not) never share it; it is removed on
+// every way out, `process.exit` included (which skips `finally`).
+const work = await mkdtemp(join(tmpdir(), "wasmkeep-ts-"));
+process.on("exit", () => rmSync(work, { recursive: true, force: true }));
+// An interrupted build exits as the signal would, through the cleanup. While
+// jco runs, the signal goes to it first, and to the processes it starts
+// (StarlingMonkey's Wizer): jco runs in a process group of its own, and the
+// signal goes to the group. The build exits once jco has, and what is left
+// of the group is killed and gone, so nothing reads the bundle after it is
+// removed or writes the output after the build is gone. A second signal, or
+// jco still running after a grace period, kills the group outright; either
+// way the build still waits for it.
+const ownGroup = process.platform !== "win32";
+let jcoChild;
+let jcoResult;
+let shutdown;
+const killGraceMs = 5000;
+function signalJco(sig) {
+  try {
+    if (ownGroup) process.kill(-jcoChild.pid, sig);
+    else jcoChild.kill(sig);
+  } catch {
+    // Already gone.
+  }
+}
+/** Whether a process of jco's group still runs (on Windows, jco is waited for alone). */
+function jcoGroupAlive() {
+  if (!ownGroup) return false;
+  try {
+    process.kill(-jcoChild.pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+async function stop(sig, code) {
+  signalJco(sig);
+  setTimeout(() => signalJco("SIGKILL"), killGraceMs).unref();
+  await jcoResult;
+  signalJco("SIGKILL");
+  const deadline = Date.now() + killGraceMs;
+  while (jcoGroupAlive() && Date.now() < deadline) await new Promise((r) => setTimeout(r, 20));
+  process.exit(code);
+}
+for (const sig of ["SIGINT", "SIGTERM", "SIGHUP"]) {
+  process.on(sig, () => {
+    if (jcoChild?.pid === undefined) process.exit(128 + constants.signals[sig]);
+    if (shutdown !== undefined) signalJco("SIGKILL");
+    else shutdown = stop(sig, 128 + constants.signals[sig]);
+  });
+}
+// The bundle, and jco's own temporary files (ComponentizeJS keeps some), in
+// sibling directories: ComponentizeJS fails to load a bundle from a parent of
+// its own directory.
+const jcoTemp = join(work, "tmp");
+await mkdir(jcoTemp);
+await mkdir(join(work, "src"));
+const sourcePath = join(work, "src", ".wasmkeep-actor.js");
 await writeFile(sourcePath, source);
-try {
-  // The CLI script next to the package's main module (dist/api.js).
-  const jco = join(dirname(require.resolve("@bytecodealliance/jco")), "jco.js");
-  execFileSync(
-    process.execPath,
-    [
-      jco,
-      "componentize",
-      sourcePath,
-      "--wit",
-      join(sdkRoot, "wit"),
-      "--world-name",
-      witWorld,
-      ...(engine === "quickjs" ? ["--backend", "quickjs", "--backend-qjs-disable-async"] : []),
-      "-o",
-      out,
-    ],
-    { stdio: ["ignore", "ignore", "pipe"] },
-  );
-} catch (e) {
+// The CLI script next to the package's main module (dist/api.js).
+const jco = join(dirname(require.resolve("@bytecodealliance/jco")), "jco.js");
+const jcoArgs = [
+  jco,
+  "componentize",
+  sourcePath,
+  "--wit",
+  join(sdkRoot, "wit"),
+  "--world-name",
+  witWorld,
+  ...(engine === "quickjs" ? ["--backend", "quickjs", "--backend-qjs-disable-async"] : []),
+  "-o",
+  out,
+];
+jcoResult = new Promise((done) => {
+  // Asynchronous, so the signal handlers above run while jco does. Its
+  // temporary files go in the build's directory, so they are removed with
+  // it, even if jco is killed.
+  jcoChild = spawn(process.execPath, jcoArgs, {
+    stdio: ["ignore", "ignore", "pipe"],
+    detached: ownGroup,
+    env: { ...process.env, TMPDIR: jcoTemp, TEMP: jcoTemp, TMP: jcoTemp },
+  });
+  const stderr = [];
+  jcoChild.stderr.on("data", (chunk) => stderr.push(chunk));
+  jcoChild.on("error", (error) => done({ ok: false, stderr: `${error.message}\n` }));
+  jcoChild.on("close", (code) => done({ ok: code === 0, stderr: Buffer.concat(stderr).toString() }));
+});
+const result = await jcoResult;
+/** Exits with `code`, unless interrupted: then the shutdown exits, once jco and what it started are gone. */
+async function exitBuild(code) {
+  if (shutdown !== undefined) await shutdown;
+  process.exit(code);
+}
+if (shutdown !== undefined) await shutdown;
+if (!result.ok) {
   // jco's own error (pre-initialization ran the actor's module code), then
   // which engine has the global it names, if that is why.
-  const output = String(e.stderr ?? "");
+  const output = result.stderr;
   process.stderr.write(output);
   // A front that imports the actor world (`@wasmkeep/sdk` rather than
   // `@wasmkeep/sdk/front`, or storage, alarms or WebSockets directly).
@@ -140,14 +225,12 @@ try {
     console.error(
       "\nerror: a front imports only actors and env: import from @wasmkeep/sdk/front, not @wasmkeep/sdk",
     );
-    process.exit(1);
+    await exitBuild(1);
   }
   const engines = await enginesModule();
   const name = engines.missingOnQuickjs(output);
   if (engine === "quickjs" && name !== undefined) console.error(`\nerror: ${engines.engineHint(name)}`);
-  process.exit(1);
-} finally {
-  await rm(sourcePath, { force: true });
+  await exitBuild(1);
 }
 const component = await readFile(out);
 

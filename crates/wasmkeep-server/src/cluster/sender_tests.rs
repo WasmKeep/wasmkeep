@@ -43,6 +43,7 @@ pub(super) fn peer(app: &str) -> Peer {
         seen: None,
         version: String::new(),
         can_witness: false,
+        can_witness_landings: false,
         witness_store: None,
         serving_since: None,
     }
@@ -484,6 +485,8 @@ async fn a_live_node_without_multi_app_makes_several_apps_not_ready() {
         can_apart: false,
         can_genfloor: false,
         can_witness: false,
+        can_witness_landings: false,
+        can_connect: false,
         witness_store: None,
         can_trace: false,
         process: None,

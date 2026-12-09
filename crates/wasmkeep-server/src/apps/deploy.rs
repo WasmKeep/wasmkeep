@@ -121,7 +121,7 @@ impl AppRef {
     async fn write(
         &self,
         runtime: &Runtime,
-        changes: Changes,
+        mut changes: Changes,
         exact: Option<Settings>,
         plan: &mut (dyn FnMut(&Diff) -> bool + Send),
     ) -> Result<Deployed, DeployError> {
@@ -142,22 +142,29 @@ impl AppRef {
                     .map_err(|e| DeployError::Invalid(name.clone(), format!("{e:#}")))?;
                 compiled.push((name.clone(), component));
             }
-            ActorService::validate(runtime, &compiled)
-                .map_err(|(name, e)| DeployError::Invalid(name, e))?;
             for (name, component) in &compiled {
                 imports.push((name.clone(), StorageImports::of(runtime, component)));
             }
+            // An import of `wasmkeep:connect` (ADR 0032, section 15) is
+            // judged before the link check, which a build without the
+            // connector fails: the refusal says what blocks it.
+            self.check_connect_imports_early(&imports).await?;
+            ActorService::validate(runtime, &compiled)
+                .map_err(|(name, e)| DeployError::Invalid(name, e))?;
         }
         // The front is checked before anything is written too (ADR 0023).
         if let FrontChange::Set(bytes) = &changes.front {
             let component = runtime
                 .compile(bytes)
                 .map_err(|e| DeployError::Front(format!("{e:#}")))?;
+            let front_imports = StorageImports::of(runtime, &component);
+            self.check_connect_imports_early(&[(FRONT.to_owned(), front_imports)])
+                .await?;
             crate::front::validate(runtime, &component)
                 .await
                 .map_err(|e| DeployError::Front(error_chain(&e)))?;
             // A front that keeps files needs `blobs` as a class does.
-            imports.push((FRONT.to_owned(), StorageImports::of(runtime, &component)));
+            imports.push((FRONT.to_owned(), front_imports));
         }
 
         let read = self.read_current().await?;
@@ -486,6 +493,35 @@ impl AppRef {
         placing
             .check(|c| table.contains_key(c))
             .map_err(|(class, why)| DeployError::Invalid(class, why))?;
+        // The connections (ADR 0032, section 3): replaced when given, else
+        // kept; each checked, and each class it lists one this version has.
+        let connections = match changes.connections.take() {
+            Some(given) => given,
+            None => base
+                .as_ref()
+                .map(|(_, m, _)| m.connections.clone())
+                .unwrap_or_default(),
+        };
+        if connections.len() > super::manifest::MAX_CONNECTIONS {
+            return Err(DeployError::Refused(format!(
+                "{}: at most {} connections in a version",
+                self.name(),
+                super::manifest::MAX_CONNECTIONS
+            )));
+        }
+        for (binding, connection) in &connections {
+            connection
+                .check(binding)
+                .map_err(|why| DeployError::Refused(format!("{}: {why}", self.name())))?;
+            for class in &connection.classes {
+                if !table.contains_key(class) && !(has_front && class == FRONT) {
+                    return Err(DeployError::Invalid(
+                        class.clone(),
+                        format!("connection {binding} lists a class this version does not have"),
+                    ));
+                }
+            }
+        }
         let mut manifest = Manifest {
             assets,
             previous: None,
@@ -498,6 +534,7 @@ impl AppRef {
             batched,
             peer_held,
             placing,
+            connections,
             limits: changes.limits.clone().unwrap_or_else(|| {
                 base.as_ref()
                     .map(|(_, m, _)| m.limits.clone())

@@ -341,10 +341,7 @@ fn simulate(seed: u64) -> Outcome {
 }
 
 fn seeds() -> u64 {
-    std::env::var("WASMKEEP_SIM_SEEDS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(200)
+    wasmkeep_sim::seeds()
 }
 
 #[test]
