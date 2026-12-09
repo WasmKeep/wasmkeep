@@ -38,6 +38,26 @@ The text under a version's heading is its GitHub release text
   second write of its record, only while that store's node announces the
   word, so 0.13.0 and 0.13.1 nodes can run side by side in either
   direction; it gates no format.
+- **A body kept past its event reads nothing more.** Outbound HTTP: in
+  0.13.0 a response body an actor kept in a global past its event could
+  still be read in a later event up to what had arrived, and in full if
+  the server had sent it all. Reading it in a later event now fails,
+  like reading past what had arrived did; only the rest of a chunk the
+  guest had started reading in its own event can still come out. Read a
+  response within the event that sent its request.
+
+### Fixed
+
+- **Outbound HTTP: the event right after one that kept requests open is
+  no longer refused `connection limit reached`.** The end of an event now
+  gives back its open requests' slots itself, rather than when each
+  request's connection was next polled; the connections close right
+  after.
+- **A successful `on-init` ends its blob streams.** An upload it left
+  open is abandoned at the end of init, its staged file deleted and its
+  budget given back, as at the end of every other event, rather than at
+  the actor's next event. This also covers an alarm whose `on-init`
+  clears or postpones it, so that `on-alarm` does not run.
 
 ## 0.13.0 (2026-12-08)
 

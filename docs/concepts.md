@@ -558,9 +558,11 @@ sends; to have several open at once, it sends them as one batch with its
 SDK's helper ([per language](languages.md#several-outbound-requests-at-once)).
 A request lasts no longer than the event that sent it: when the event
 ends, a request still open (a response or body the guest kept in a
-global and did not finish reading) is cut. Its connection closes and
-gives its slot back; reading a kept body the server had not finished
-sending fails, while what had already arrived can still be read.
+global and did not finish reading) is cut. Its slot comes back at once,
+so the next event can send, and its connection closes. A kept body
+reads nothing more: reading it in a later event fails, even when the
+server had sent it all (only the rest of a chunk the guest had started
+reading in its own event can still come out).
 
 ## Socket capacity
 

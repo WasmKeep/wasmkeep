@@ -742,6 +742,90 @@ async fn a_streamed_write_left_open_goes_when_its_event_ends() {
     assert_eq!(r.status, 404, "{}", r.body);
 }
 
+/// `on-init` run by an alarm's delivery leaves a streamed write open, then
+/// clears the alarm (`then` = `clear`) or moves it later (`later`): the
+/// delivery ends there, without `on-alarm` or any `finish`. Init's event
+/// still ends: the write's spool file goes then, not at the actor's next
+/// event.
+async fn init_leaves_a_write_open_then(then: &str) {
+    if over_tls() {
+        return;
+    }
+    let d = tempfile::tempdir().unwrap();
+    let wasm = files_rust_wasm();
+    let node = class_node(None, d.path(), "files", wasm).await;
+    let under = |dir: &str| {
+        walk(d.path())
+            .into_iter()
+            .filter(|p| p.iter().any(|c| c == "blobs"))
+            .filter(|p| p.parent().and_then(|p| p.file_name()) == Some(dir.as_ref()))
+            .count()
+    };
+    // A new version (same code, a custom section appended): its `on-init`
+    // runs in the alarm's delivery. Compiled before the alarm is set, so
+    // the alarm cannot run on the old version.
+    let mut v2 = wasm.to_vec();
+    v2.extend_from_slice(b"\x00\x0a\x07versionv2");
+    let component = guests::compile(node.service.runtime(), &v2);
+    let r = call(
+        node.addr,
+        "POST",
+        &format!("/actor/files/bob/init-open?n=300000&then={then}&alarm=2000"),
+        "",
+        b"",
+    )
+    .await;
+    assert_eq!((r.status, r.body.as_str()), (200, "armed"));
+    node.service
+        .replace_class("files", &component, &v2)
+        .unwrap();
+    // No event reaches the actor until the assertions: any would end
+    // init's streams itself. Init's last file says it has run.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while under("f") == 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "{then}: on-init did not run"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // Well within the idle timeout (30 s), which would end them too.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while under("tmp") > 0 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        under("tmp"),
+        0,
+        "{then}: the write init left open outlived its event"
+    );
+    // The delivery took the clear/postpone return.
+    let r = call(node.addr, "GET", "/actor/files/bob/alarm", "", b"").await;
+    let alarm = if then == "clear" { "none" } else { "set" };
+    assert_eq!((r.status, r.body.as_str()), (200, alarm));
+    let r = call(node.addr, "GET", "/actor/files/bob/info/init-open", "", b"").await;
+    assert_eq!(r.status, 404, "{}", r.body);
+    let r = call(
+        node.addr,
+        "GET",
+        "/actor/files/bob/files/init-done",
+        "",
+        b"",
+    )
+    .await;
+    assert_eq!((r.status, r.body.as_str()), (200, "done"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn init_that_clears_the_alarm_ends_its_open_write() {
+    init_leaves_a_write_open_then("clear").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn init_that_postpones_the_alarm_ends_its_open_write() {
+    init_leaves_a_write_open_then("later").await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn the_typescript_sdk_keeps_files_on_quickjs() {
     if let Some(wasm) = files_ts_wasm("files.wasm") {

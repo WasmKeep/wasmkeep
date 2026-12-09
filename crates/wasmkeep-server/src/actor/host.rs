@@ -528,6 +528,18 @@ impl ActorHost {
         }
         Ok(())
     }
+
+    /// Ends what an event left open outside the database, at the end of
+    /// every event, `finish` or not (a successful `on-init` has none).
+    pub(super) fn end_event_streams(&mut self) {
+        // The event's file streams stop now, and a write it left open
+        // gives back its spool file and budget (ADR 0030, section 3).
+        self.blob.end_event();
+        // Outbound requests it left open are cut and give back their
+        // permits: a response kept in a global must not hold the store's,
+        // the app's and the node's budgets while the actor stays resident.
+        self.egress.end_event();
+    }
 }
 
 impl WasiView for ActorHost {

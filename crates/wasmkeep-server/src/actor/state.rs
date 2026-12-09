@@ -2067,8 +2067,9 @@ impl ActorState {
         if outcome.is_ok() {
             // `finish` does not run for a successful init (an alarm whose
             // delivery it cleared or postponed returns without one): its
-            // outbound requests end here, as every other event's do there.
-            live.store.data_mut().egress.end_event();
+            // file streams and outbound requests end here, as every other
+            // event's do there, not at the actor's next event.
+            live.store.data_mut().end_event_streams();
             let version = self.class.version.clone();
             let recorded = version.clone();
             with_db(&mut live.store, move |db| {
@@ -2123,13 +2124,7 @@ impl ActorState {
         let delete = live.store.data().delete_requested;
         // `delete-self-durable` already recorded the delete (ADR 0028).
         let host = live.store.data_mut();
-        // The event's file streams stop now, and a write it left open
-        // gives back its spool file and budget (ADR 0030, section 3).
-        host.blob.end_event();
-        // Outbound requests it left open are cut and give back their
-        // permits: a response kept in a global must not hold the store's,
-        // the app's and the node's budgets while the actor stays resident.
-        host.egress.end_event();
+        host.end_event_streams();
         // A single node's durable delete that could not remove the files:
         // removed now, as for `delete-self`.
         let durable = host
