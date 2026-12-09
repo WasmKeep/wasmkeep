@@ -708,7 +708,22 @@ bucket holds. It cannot be undone.
 From 0.13.1, once the upgrade to 0.13 is finalized (`wasmkeep cluster
 upgrade finalize`), a tenure of a `peer-held` class that lost its level gets it
 back without its actor being released. Before the finalize nothing below
-happens: a node holds its tenures as 0.12 and 0.13.0 do.
+happens: a node holds its tenures as 0.12 and 0.13.0 do. A node of
+0.13.0 never does it, and may run beside nodes of 0.13.1 above that
+floor, in either direction.
+
+**Beside nodes of 0.13.0.** A tenure that has landed nothing of its own
+yet (it just took the actor over, or acquired, and its level ended before
+its first write reached the bucket) tells a store where the bucket is
+with a position of the tenure before it. The store of 0.13.0 refuses
+that. Every node of 0.13.1 announces `witness-open` on its heartbeat, and
+such a tenure asks only a store whose node announces it now: it does not
+resume on a node of 0.13.0 (it stays strict, and is not counted as
+silent, until its first write lands or that node is upgraded), and a
+rewrite does not name one. Once a write of the tenure has landed, a node
+of 0.13.0 is asked like any other. In the moment after a node goes back
+to 0.13.0 a holder may still see the word, and one such try fails as it
+did in 0.13.0.
 
 - **Its witness answers again** under the same store id (a restart, an
   upgrade, a network cut): the owner tells it where the bucket is and

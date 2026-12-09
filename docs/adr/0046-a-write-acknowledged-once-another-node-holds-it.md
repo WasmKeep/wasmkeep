@@ -1162,17 +1162,42 @@ append must follow the head.
 ### The gate
 
 Both are used only while the gate of `wasmkeep-owner 3` is open and the
-app's upgrade floor is at `0.13` or above. There is no new format and no
-new capability word: a rewritten record is a `wasmkeep-owner 3` record, or
-a version 2 record when it names no witness. Its recorded head uses the
-fields version 2 already has. Before the upgrade to `0.13`
-is finalized no holder rewrites and no tenure resumes, so a node of `0.12`
-sees nothing new.
+app's upgrade floor is at `0.13` or above. There is no new format: a
+rewritten record is a `wasmkeep-owner 3` record, or a version 2 record
+when it names no witness. Its recorded head uses the fields version 2
+already has. Before the upgrade to `0.13` is finalized no holder rewrites
+and no tenure resumes, so a node of `0.12` sees nothing new.
 
-One answer of the store changes in `0.13`: a `landed` at a position of an
-earlier generation, for a tenure of which the store holds no segment, is
-answered as done and stores nothing. A holder that has written nothing in
-its tenure yet tells a store where the bucket is that way.
+One answer of the store changes in `0.13.1`: a `landed` at a position of
+an earlier generation, for a tenure of which the store holds no segment,
+is answered as done and stores nothing. A holder that has written nothing
+in its tenure yet tells a store where the bucket is that way. The store
+of `0.13.0` refuses such a position, and the floor does not fence it: an
+app finalized at `0.13` may run `0.13.0` beside `0.13.1`, and a node may
+go back to `0.13.0`. So every node of `0.13.1` announces a capability
+word, **`witness-open`**, beside `witness-landings`: "my store answers
+`landed` at a position of an earlier generation than the tenure's". It
+gates no format (ADR 0043, section 1, allows such a word in a patch
+release). A holder tells a store such a position only while that store's
+node announces the word in its view, read at each try and never kept:
+
+- **A resume** whose position is of an earlier generation, on a store
+  whose node does not announce it, is not asked: no call, so no silence
+  is counted against the store and it is not left for being silent. The
+  tenure stays strict until a write of its own generation lands, or the
+  node announces the word.
+- **A rewrite** leaves such stores out of the candidates it chooses from
+  while its position is of an earlier generation. With none left it does
+  what it does with no candidate: nothing for a tenure that names none or
+  a witness that is only silent, "no witness" for a tail to drop or a
+  witness that is gone or leaving.
+- **An acquisition and a takeover** are unchanged: an acquisition tells
+  the store nothing, and a takeover tells it only positions of the
+  tail's own generation.
+
+A holder's view can trail a node going back to `0.13.0` by a heartbeat:
+one such open may still reach the store of `0.13.0` in that window, and
+fails as it did before the word (it is counted as a silent answer).
 
 ### What changes for an operator
 
@@ -1232,6 +1257,11 @@ write.
 - **A rewrite found to be another holder's** stops the tenure's uploads:
   the actor is given up at its next boundary, and its release finds the
   record superseded.
+- **`witness-open` is read at each action** (`takeover::opens`): before
+  a resume, from the peer view (`WitnessCalls::opens_earlier`), and over
+  each candidate of a rewrite (`Cluster::rewrite_candidates`), whose
+  position is the one step 3 then sends (the hold's acknowledged head).
+  The list an acquisition chooses from is not narrowed.
 - **Not built:** a rewrite for a parked hold (its actor is not running;
   its record names its witness until the wake), and for a tenure whose
   record names a witness its level did not start on (`refused`).
@@ -1262,7 +1292,13 @@ level taken as the new one's, a release on the version its hold's own
 rewrite replaced, and a release sent beside that rewrite.
 `sim/tests/madsim_two_versions.rs` runs a `0.12` node, which never
 writes its record twice, beside a `0.13` one that does only above the
-floor, with the mutation of a node that does not ask it. On three nodes
+floor, with the mutation of a node that does not ask it, and `0.13.0`
+beside `0.13.1` above a floor at `0.13`, three nodes rolled down and up
+one at a time under tenures that resume, rewrite and are taken over by
+either build, the store of `0.13.0` modelled as refusing a position of an
+earlier generation: no such position reaches a store whose node lacks
+`witness-open`, and nothing acknowledged is lost at a takeover, with the
+mutation of a holder that ignores the word. On three nodes
 (`tests/cluster/witness_rewrite.rs`): a witness restarted under writes
 is resumed with its record untouched, and a witness whose data directory
 was replaced is left for a store that is there, after which the owner is
