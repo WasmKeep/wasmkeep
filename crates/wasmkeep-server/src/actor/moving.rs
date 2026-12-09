@@ -311,6 +311,10 @@ impl ActorState {
             .insert(self.address.clone(), drain::Move { target, until_ms });
         self.live = None;
         self.db = None;
+        // A strict hold whose snapshot is still uploading past the
+        // deadline is moved anyway: that upload sends no request it has
+        // not started (#472).
+        self.cancel_periodic_upload();
         let Some(hold) = self.held.take() else {
             self.end_move();
             return MoveOut::NotHeld;

@@ -17,12 +17,26 @@
 //! event arriving elsewhere is forwarded here and queued after it: it finds
 //! a new, empty actor. An actor resident here, parked here, or with a
 //! socket here is never a candidate's job's victim: those are activity.
+//!
+//! A deleted actor keeps its ownership record (ADR 0028), which names
+//! nobody and so looks idle again one limit later. A job that restores a
+//! delete's own empty database, nothing written since, and finds its
+//! history down to the reset and the snapshot at it, deletes nothing
+//! (`Kept("deleted")`); the version the release of that hold writes is
+//! remembered ([`DeletedRecords`]), and later passes skip the record while
+//! it is that version. A history with more left (an erase that failed or
+//! was lost, an upload that landed after it) is deleted again: for a class
+//! with an idle limit, which the idle sweep leaves out, that visit is the
+//! retry.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use super::*;
 use crate::cluster::RECORD_CHANGED;
-use wasmkeep_cluster::expiry::{Listed, MAX_PER_PASS, PARALLEL, candidates};
+use wasmkeep_cluster::expiry::{Listed, MAX_PER_PASS, PARALLEL, candidates, deleted_at_head};
+use wasmkeep_cluster::node_lease::Hold;
+use wasmkeep_cluster::replication::{Listing, SegmentId};
+use wasmkeep_cluster::state_root::Family;
 
 /// How long a pass waits for one job (the events queued before it, an
 /// acquire and a restore).
@@ -32,6 +46,96 @@ const EXPIRE_WAIT: Duration = Duration::from_secs(60);
 /// (then forgotten, and listed again).
 const SKIPPED_MAX: usize = 100_000;
 
+/// Records remembered as an empty, deleted actor's, at most this many
+/// (then forgotten, each found deleted again once).
+const DELETED_MAX: usize = 100_000;
+
+/// What [`DeletedRecords`] knows of one ownership record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Mark {
+    /// The expiry job of the hold at `generation` found the actor deleted
+    /// and its history compact: the release of that hold is remembered if
+    /// it acknowledged nothing of its own.
+    Expect { generation: u64 },
+    /// The version the release of the hold at `generation` wrote, its
+    /// database the delete's: idle expiry skips the record while it is
+    /// listed so.
+    Released { version: String, generation: u64 },
+}
+
+/// Ownership records of actors this node's idle expiry deleted or found
+/// deleted (#471), by record key: in memory, so after a restart each is
+/// found deleted once more, at the cost of an acquisition and a restore.
+#[derive(Debug, Default)]
+pub(crate) struct DeletedRecords {
+    marks: std::sync::Mutex<HashMap<String, Mark>>,
+}
+
+impl DeletedRecords {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, Mark>> {
+        self.marks.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn expect(&self, key: String, generation: u64) {
+        let mut marks = self.lock();
+        if marks.len() >= DELETED_MAX && !marks.contains_key(&key) {
+            marks.clear();
+        }
+        marks.insert(key, Mark::Expect { generation });
+    }
+
+    /// Whether `listed` (a listing's `ETag`) is the version a release of
+    /// `key` wrote while its actor was deleted.
+    pub(crate) fn is_deleted(&self, key: &str, listed: &str) -> bool {
+        matches!(
+            self.lock().get(key),
+            Some(Mark::Released { version, .. }) if crate::cluster::same_version(listed, version)
+        )
+    }
+
+    /// A release of `hold` landed, `written` the version it wrote. For a
+    /// remembered record: the version is kept if the actor is surely still
+    /// the delete's, and the record forgotten otherwise. Surely: the hold
+    /// acknowledged nothing of its own and keeps no tail, and it is the
+    /// hold the job expected, or the very next acquisition after the
+    /// remembered release (generation one more: nobody held the actor in
+    /// between, so nothing was written since), as a delete's second erase
+    /// is. A hold of a later generation may follow writes by another node,
+    /// or by this one with a release whose answer was lost.
+    pub(crate) fn released(&self, hold: &Hold, written: Option<&wasmkeep_cluster::lease::Version>) {
+        let mut marks = self.lock();
+        let Some(mark) = marks.get(&hold.key) else {
+            return;
+        };
+        let wrote = super::compaction::wrote(hold);
+        // A release that keeps a tail (ADR 0046) points at acknowledged
+        // writes the bucket may lack: the actor may have state again.
+        let tail = !matches!(hold.head.peers.released_tail(hold.generation), Ok(None));
+        let still = !tail
+            && !wrote
+            && match mark {
+                Mark::Expect { generation } => *generation == hold.generation,
+                Mark::Released { generation, .. } => {
+                    generation.checked_add(1) == Some(hold.generation)
+                }
+            };
+        match written {
+            Some(version) if still => {
+                marks.insert(
+                    hold.key.clone(),
+                    Mark::Released {
+                        version: version.0.clone(),
+                        generation: hold.generation,
+                    },
+                );
+            }
+            _ => {
+                marks.remove(&hold.key);
+            }
+        }
+    }
+}
+
 /// What an expiry job did.
 #[derive(Debug)]
 pub(super) enum Expired {
@@ -40,8 +144,8 @@ pub(super) enum Expired {
     /// Not deleted: the record changed since the listing (a wake), or
     /// names a holder.
     Changed,
-    /// Not deleted, and why (`alarm`, `socket`, `active`): a label of
-    /// `wasmkeep_expiry_kept_total`.
+    /// Not deleted, and why (`alarm`, `socket`, `active`, `deleted`): a
+    /// label of `wasmkeep_expiry_kept_total`.
     Kept(&'static str),
     /// Not deleted: refused or failed (the bucket, the restore).
     Refused(String),
@@ -102,6 +206,32 @@ impl ActorState {
         if self.sockets.reserved_by(&self.address) > 0 {
             return Expired::Kept("socket");
         }
+        let key = cluster.owner_key(&self.address);
+        let Some(generation) = self.hold_generation() else {
+            return Expired::Refused("the actor is not held".into());
+        };
+        // Already deleted (by an earlier expiry, `delete-self` or `actor
+        // delete`), nothing written since, and nothing left below the reset
+        // in the bucket: nothing to delete again. Anything left (an erase
+        // that failed or was lost, a late landing) is deleted again below.
+        let head = match self.replica() {
+            Some(slot) => slot.lock().await.head(),
+            None => return Expired::Refused("no replication for the actor".into()),
+        };
+        let replaced = match self.restore_meta("replaced").await {
+            Ok(replaced) => replaced,
+            Err(e) => return Expired::Refused(format!("reading the database: {e}")),
+        };
+        if deleted_at_head(replaced.as_deref(), head) {
+            match compact_at(&cluster, &self.address, head).await {
+                Ok(true) => {
+                    cluster.expired_deleted.expect(key, generation);
+                    return Expired::Kept("deleted");
+                }
+                Ok(false) => {}
+                Err(e) => return Expired::Refused(format!("listing the history: {e}")),
+            }
+        }
         // The operator delete's marker is carried over, as `delete-self`
         // carries it: a request left behind never deletes a later actor.
         match self.delete_recorded(stale, marker, true).await {
@@ -115,6 +245,25 @@ impl ActorState {
             }
         }
     }
+}
+
+/// Whether `address`'s history in the bucket is only what a delete leaves:
+/// the reset at `head` and the snapshot at it, nothing else.
+async fn compact_at(
+    cluster: &Cluster,
+    address: &ActorAddress,
+    head: SegmentId,
+) -> Result<bool, String> {
+    let prefix = format!("{}/", cluster.history_key(address));
+    let listed = crate::replica::list_listed(&cluster.store, &prefix, Some(cluster.lease_attempt))
+        .await
+        .map_err(|e| e.to_string())?;
+    let listing = Listing::from_keys(listed.iter().map(|(key, _)| key.as_str()));
+    Ok(
+        listed.len() == listing.segments.len() + listing.snapshots.len()
+            && listing.segments.iter().all(|s| s.id == head)
+            && listing.snapshots.iter().all(|s| *s == head),
+    )
 }
 
 /// Every pass period, while this node collects: one pass per class with a
@@ -208,10 +357,16 @@ async fn pass(
             .filter(|(c, _)| c == class)
             .map(|(_, n)| n.clone())
             .collect();
+        let folder = cluster.state_root().key(Family::Owners, class);
         let chosen = candidates(
             listed,
             &with_alarm,
-            |l| skipped.contains(&(class.clone(), l.name.clone(), l.version.clone())),
+            |l| {
+                skipped.contains(&(class.clone(), l.name.clone(), l.version.clone()))
+                    || cluster
+                        .expired_deleted
+                        .is_deleted(&format!("{folder}/{}", l.name), &l.version)
+            },
             now,
             idle_ms,
             budget,

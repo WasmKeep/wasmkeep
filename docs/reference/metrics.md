@@ -88,7 +88,7 @@ or the other way round. It checks names only; types, labels and meanings are kep
 | `wasmkeep_actor_delete_failures_total` | counter | `how` (same values) | Actor deletes that failed to be recorded (the data stays). |
 | `wasmkeep_expiry_passes_total` | counter | none | Idle-expiry passes this node ran as the collecting node. |
 | `wasmkeep_expiry_candidates_total` | counter | none | Idle actors the expiry passes found and acted on. |
-| `wasmkeep_expiry_kept_total` | counter | `reason` (`changed`, `alarm`, `socket`, `active`, `failed`) | Idle-expiry candidates kept. |
+| `wasmkeep_expiry_kept_total` | counter | `reason` (`changed`, `alarm`, `socket`, `active`, `deleted`, `failed`) | Idle-expiry candidates kept. |
 
 ## Cluster, leases and failover
 

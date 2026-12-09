@@ -289,14 +289,25 @@ impl ObjectStoreBucket {
     /// addresses the same object again (a listed location given to it as
     /// is would be escaped twice).
     fn written_key(&self, location: &Path) -> Option<String> {
-        let rel = location.as_ref().strip_prefix(&self.encoded_prefix())?;
-        Some(
-            rel.split('/')
-                .map(percent_decode)
-                .collect::<Vec<_>>()
-                .join("/"),
-        )
+        written_key(&self.encoded_prefix(), location)
     }
+}
+
+/// A location an `object_store` listing gave, as the key it was written
+/// with: relative to `encoded_prefix` (the prefix as the store spells it,
+/// with its `/`, or empty), each segment unescaped. A listed location
+/// spells a `%` in a segment as `%25`, so an escaped actor name such as
+/// `%52oom` (the name `Room`) is listed as `%2552oom`; this gives back
+/// `%52oom`. `None` when the location is not under the prefix.
+#[must_use]
+pub fn written_key(encoded_prefix: &str, location: &Path) -> Option<String> {
+    let rel = location.as_ref().strip_prefix(encoded_prefix)?;
+    Some(
+        rel.split('/')
+            .map(percent_decode)
+            .collect::<Vec<_>>()
+            .join("/"),
+    )
 }
 
 /// Undoes `object_store`'s escaping of one path segment (`%XX`).

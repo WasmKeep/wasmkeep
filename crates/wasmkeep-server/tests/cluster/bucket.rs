@@ -1201,7 +1201,24 @@ async fn an_erase_after_a_delete_that_hangs_is_cut_and_finished_by_the_idle_pass
     ));
     let store: Arc<dyn ObjectStore> = Arc::clone(&flaky) as Arc<dyn ObjectStore>;
     let da = tempfile::tempdir().unwrap();
-    let a = node_retaining("a", da.path(), &store, Some(Duration::from_secs(3600))).await;
+    // A delete owes its erase once more `late_landing` after its release
+    // (#472): 30 s as built, a second here.
+    let a = node_configured(
+        "a",
+        da.path(),
+        &store,
+        Duration::from_secs(30),
+        &["t"],
+        test_actor_wasm(),
+        Duration::from_secs(30),
+        "",
+        |config| {
+            let cluster = config.cluster.as_mut().unwrap();
+            cluster.history_retention = Duration::from_secs(3600);
+            cluster.late_landing = Duration::from_secs(1);
+        },
+    )
+    .await;
     settle().await;
     for _ in 0..10 {
         assert_eq!(

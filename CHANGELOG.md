@@ -87,6 +87,46 @@ The text under a version's heading is its GitHub release text
   released page could point at an example that had changed or moved since.
   The links now name the release's tag, the files the build checked.
 
+### Fixed
+
+- **A snapshot upload given up on could land after a delete's erase**
+  (#472). A hibernation's idle snapshot, or a batched hold's periodic
+  one, has one attempt, given up at its bound while the bucket may still
+  complete the request. A delete right after waited for that attempt,
+  erased the history, and the request could then land: the deleted
+  database was back in the bucket, read by no restore but readable,
+  until the address was used again (for ever for one never used again,
+  and always for a class with an idle limit). Every delete now erases
+  once more, 30 s after its release (the bucket client's request
+  timeout, plus the clock skew bound), through the idle pass it already
+  owed an unfinished erase, now also for a class with an idle limit. A
+  strict hold handed over or moved while its snapshot is still uploading
+  cancels that upload first. Not covered: nodes with idle compaction off,
+  and an actor woken again within those 30 s. No format changes.
+- **Idle expiry deleted already-deleted actors again every limit
+  period** (#471). A deleted actor keeps its ownership record, which
+  looks idle again one limit later: each period the collecting node
+  acquired it, restored the empty database and deleted it again (a new
+  reset, snapshot and erase), counted it in
+  `wasmkeep_actor_deletes_total{how="expired"}`, and spent the pass's
+  budget of 100 on dead actors before live ones. The job now recognises
+  a delete's own empty database with its history down to the reset and
+  the snapshot at it, deletes nothing and counts the new reason `deleted`
+  of `wasmkeep_expiry_kept_total`, and the collecting node skips the
+  record while it is unchanged (remembered in memory: a restart costs
+  each such record one more acquisition). A history with more left (an
+  erase that failed) is deleted again, which erases it. No data was
+  lost: only empty actors were deleted again.
+- **The idle sweep judged the wrong actor when a name has an escaped
+  byte** (#477). For an actor whose name has an uppercase letter, `@`,
+  `:`, a space or a non-ASCII byte (`Room`, `user@example.com`), the
+  sweep that recovers lost idle passes (ADR 0042) read the listing's
+  spelling of the record's key as the name, judged the history of
+  another actor (`%52oom` for `Room`), found it compact and never queued
+  the real one, whose history stayed at up to 64 segments until its next
+  write. It now reads each listed key back as it was written, the key a
+  release queues its own pass under. No data was lost.
+
 ## 0.13.0 (2026-12-08)
 
 **A PostgreSQL connector: an app declares a database in `[connections]`,
