@@ -976,6 +976,51 @@ async fn download_links_serve_the_file_with_the_headers_of_section_8() {
     assert_eq!(call(b.addr, "GET", &path, "", b"").await.status, 404);
 }
 
+/// A node link is held to the app's ingress rules like any client
+/// request (#485): the reserved path answers before the usual admission,
+/// so it is charged on its own, before storage is read, and no node
+/// header a client sends exempts it.
+#[tokio::test(flavor = "multi_thread")]
+async fn node_links_are_charged_to_the_ingress_rules() {
+    let data = tempfile::tempdir().unwrap();
+    let a = class_node_with(None, data.path(), "blob", blob_actor_wasm(), |config| {
+        config.limits = [(
+            "files".to_owned(),
+            wasmkeep_server::apps::limits::Policy::parse(
+                "GET /_wasmkeep/blobs/*",
+                "ip",
+                None,
+                "1/h",
+                1,
+            )
+            .unwrap(),
+        )]
+        .into();
+    })
+    .await;
+    let r = call(
+        a.addr,
+        "PUT",
+        &format!("{A}/b/pic.png?type=image/png"),
+        "",
+        b"PNG",
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let path = make_link(&a, "/link/pic.png").await;
+    let r = call(a.addr, "GET", &path, "", b"").await;
+    assert_eq!((r.status, r.body.as_str()), (200, "PNG"));
+    for forged in [
+        "",
+        "x-wasmkeep-forwarded: 1\r\nx-wasmkeep-app: default/default\r\n",
+        "x-wasmkeep-admitted: 127.0.0.1\r\n",
+    ] {
+        let r = call(a.addr, "GET", &path, forged, b"").await;
+        assert_eq!(r.status, 429, "{forged:?}: {}", r.body);
+        assert!(r.header("retry-after").is_some(), "{forged:?}");
+    }
+}
+
 async fn put_raw(addr: SocketAddr, path: &str, headers: &str, body: &[u8]) -> Reply {
     let mut req = format!("PUT {path} HTTP/1.1\r\nHost: t\r\n{headers}Connection: close\r\n\r\n")
         .into_bytes();
