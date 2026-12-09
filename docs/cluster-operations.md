@@ -395,6 +395,21 @@ stopped nodes stay, and `wasmkeep_node_lease_removals_total{outcome="blocked"}`
 rises on the node that would remove them. `cluster forget` is still the
 way for an app with no live node, or with `--no-lease-removal`.
 
+**What the removal costs.** Before it removes a lease, the removing node
+reads every ownership record of every app under the prefix, as `cluster
+forget` does: one listing of `owners/` per app (1,000 keys a page) and
+one read per record, one at a time, in a single round. That is about
+1,000 listings and 1,000,000 reads for an app with a million actors (at
+10 ms a read, close to three hours), and the cost grows with the actors
+ever created in every app sharing the prefix, not with the leases due.
+A lease that some record still names is checked again ten minutes after
+the scan ends, in full, for as long as that record stays; a scan that
+fails starts again from the beginning in the next round. In a bucket
+with that many actors, removals effectively stop and the reads become a
+steady load: turn the removal off on every node of the app
+(`--no-lease-removal`) and run `wasmkeep cluster forget <node>` at a
+quiet time instead (issue #478).
+
 ## After an upgrade
 
 When every node runs the new version, check these, in this order. The
@@ -927,6 +942,19 @@ runs a version from before (its heartbeat lacks the word `ends`).
   expiry acquires it (the record changes, nothing is deleted) or is
   forwarded to the expiring node and queued after it, and finds a new,
   empty actor, as any event after the expiry would.
+- **Ceilings.** Each pass lists the whole alarm index and the whole of
+  `owners/<class>/` for every class with a limit, on one node, into
+  memory, and ends at most 100 actors, oldest first: about 14,400 a day.
+  An app whose classes with a limit create more than about 10 actors a
+  minute that go idle for good falls behind, and the backlog only grows;
+  a million records is about 1,000 listing pages per pass, six passes an
+  hour, whatever the number due. `wasmkeep_expiry_candidates_total`
+  counts the actors a pass chose (at most 100), not those past their
+  limit, so a steady 100 per pass is the sign of a backlog. The idle
+  sweep has the same shape (one listing of all of `owners/` every
+  30 minutes, at most 500 queued per round,
+  [cost](cluster.md#how-it-works)). Issue #479 tracks listing with a
+  resume point instead.
 - **One node, no cluster**: nothing expires (there are no ownership
   records to list). A name longer than about 200 bytes once encoded (its
   record key holds a hash) is never expired.
