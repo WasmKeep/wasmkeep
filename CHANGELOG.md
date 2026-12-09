@@ -60,6 +60,11 @@ The text under a version's heading is its GitHub release text
   budget given back, as at the end of every other event, rather than at
   the actor's next event. This also covers an alarm whose `on-init`
   clears or postpones it, so that `on-alarm` does not run.
+- **D SDK: an unsigned SQL parameter past `long.max` is refused.**
+  `exec`, `execDurable` and `query` turned a `ulong` such as `ulong.max`
+  into a negative INTEGER (`-1`) and ran the statement. They now return
+  a `bind` error (`parameter N: out of range for an SQLite integer`)
+  without running it, as the Go SDK does.
 
 ### Fixed
 
