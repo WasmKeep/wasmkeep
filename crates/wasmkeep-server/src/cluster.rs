@@ -751,6 +751,9 @@ pub(crate) struct Peer {
     /// Its witness store takes landings told outside the level (heartbeat
     /// line 11, `witness-landings`).
     pub(crate) can_witness_landings: bool,
+    /// Its witness store answers `landed` at a position of an earlier
+    /// generation than the tenure's (heartbeat line 11, `witness-open`).
+    pub(crate) can_witness_open: bool,
     /// Its witness store's id, from its heartbeat (ADR 0046).
     pub(crate) witness_store: Option<wasmkeep_cluster::witness::StoreId>,
     /// Since when this node has seen it `serving` on line 9 without a
@@ -837,6 +840,7 @@ impl Peer {
             version: node.version.clone(),
             can_witness: node.can_witness,
             can_witness_landings: node.can_witness_landings,
+            can_witness_open: node.can_witness_open,
             witness_store: node.witness_store,
             serving_since: (node.drain == Some(DrainState::Serving))
                 .then(tokio::time::Instant::now),

@@ -38,6 +38,9 @@ impl WitnessCalls for Holds {
     fn takes_late_landings(&self, _: wasmkeep_cluster::recorded_head::Witness) -> bool {
         true
     }
+    fn opens_earlier(&self, _: rh::Witness) -> bool {
+        true
+    }
     fn append(
         &self,
         _: rh::Witness,

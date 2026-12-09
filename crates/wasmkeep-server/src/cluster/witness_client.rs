@@ -338,6 +338,12 @@ impl crate::replica::WitnessCalls for NodeWitness {
             .is_some_and(|p| p.can_witness_landings)
     }
 
+    fn opens_earlier(&self, witness: Named) -> bool {
+        self.0
+            .upgrade()
+            .is_some_and(|cluster| cluster.opens_earlier(witness.node.as_str()))
+    }
+
     fn append(&self, witness: Named, append: Append) -> BoxFuture<'static, Result<Answer, String>> {
         let cluster = self.0.clone();
         Box::pin(async move {

@@ -1272,7 +1272,7 @@ impl Cluster {
 
     /// The nodes a tenure of this node may name as its witness, each with
     /// the store id it publishes.
-    fn witness_candidates(&self) -> Vec<(String, wasmkeep_cluster::witness::StoreId)> {
+    pub(super) fn witness_candidates(&self) -> Vec<(String, wasmkeep_cluster::witness::StoreId)> {
         let eligible = self.eligible_peers();
         let peers = self.peers.read().unwrap_or_else(|p| p.into_inner());
         eligible
@@ -1285,6 +1285,33 @@ impl Cluster {
                     .map(|store| (id.clone(), store))
             })
             .collect()
+    }
+
+    /// Whether `node`'s witness store answers an open at a position of an
+    /// earlier generation than the tenure's: it announces `witness-open`
+    /// in this node's view now (a store of 0.13.0 refuses one).
+    pub(crate) fn opens_earlier(&self, node: &str) -> bool {
+        let peers = self.peers.read().unwrap_or_else(|p| p.into_inner());
+        peers.get(node).is_some_and(|p| p.can_witness_open)
+    }
+
+    /// The candidates a second write of the record of a tenure
+    /// `generation` may name, told where the bucket is at `at`
+    /// ([`Self::open_position`]): the ones an acquisition may name, less
+    /// those whose store would refuse `at` (a position of an earlier
+    /// generation to a node that does not announce `witness-open`). The
+    /// list an acquisition chooses from is not narrowed: it tells the
+    /// store nothing.
+    pub(crate) fn rewrite_candidates(
+        &self,
+        generation: u64,
+        at: wasmkeep_cluster::witness::Position,
+    ) -> Vec<(String, wasmkeep_cluster::witness::StoreId)> {
+        let mut candidates = self.witness_candidates();
+        candidates.retain(|(node, _)| {
+            wasmkeep_cluster::takeover::opens(generation, at, self.opens_earlier(node))
+        });
+        candidates
     }
 
     /// Whether this node tends its tenures (ADR 0046, the holder's second
@@ -1305,8 +1332,10 @@ impl Cluster {
     /// the holder's second write), for `request`:
     ///
     /// 1. the store to name is chosen as at an acquisition, the stores
-    ///    this tenure named before and the one it leaves left out; none
-    ///    for a tail to drop or a witness that is gone with no other;
+    ///    this tenure named before and the one it leaves left out, and
+    ///    so is a store step 3 would ask a position it refuses (one of an
+    ///    earlier generation, to a node without `witness-open`); none for
+    ///    a tail to drop or a witness that is gone with no other;
     /// 2. under the actor's lock, which an acquisition and the resolver
     ///    take, and under the backlog's (`request.settled`), the hold
     ///    records its attempt, with its acknowledged head;
@@ -1348,7 +1377,8 @@ impl Cluster {
             let candidate = gate
                 .then(|| {
                     crate::cluster::witness_actor(&address)?;
-                    let candidates = self.witness_candidates();
+                    let (generation, at) = Self::open_position(&lease)?;
+                    let candidates = self.rewrite_candidates(generation, at);
                     wasmkeep_cluster::takeover::choose_witness_again(
                         &encode_address(&address),
                         &self.node_id,
@@ -1430,6 +1460,23 @@ impl Cluster {
         }
     }
 
+    /// The hold's generation, and where the bucket is for it as an open
+    /// tells a store: its acknowledged head (a position of an earlier
+    /// generation, or none, while nothing of its own has landed). `None`:
+    /// the hold ended.
+    fn open_position(lease: &LeaseView) -> Option<(u64, wasmkeep_cluster::witness::Position)> {
+        use wasmkeep_cluster::witness::Position as At;
+        let cell = lease.cell.lock().unwrap_or_else(|p| p.into_inner());
+        let hold = cell.as_ref()?;
+        let at = match hold.head.acknowledged {
+            Some(Position::Known {
+                generation, txid, ..
+            }) => At { generation, txid },
+            _ => At::default(),
+        };
+        Some((hold.generation, at))
+    }
+
     /// Tells `witness`'s store where the bucket is for the hold's tenure,
     /// answered under its id within a second: asked before a record names
     /// that store.
@@ -1440,20 +1487,9 @@ impl Cluster {
         witness: wasmkeep_cluster::recorded_head::Witness,
     ) -> Result<(), wasmkeep_cluster::takeover::Silence> {
         use wasmkeep_cluster::takeover::Silence;
-        use wasmkeep_cluster::witness::Position as At;
         let gone = || Silence::NoAnswer("the hold ended".into());
         let actor = crate::cluster::witness_actor(address).ok_or_else(gone)?;
-        let (generation, head) = {
-            let cell = lease.cell.lock().unwrap_or_else(|p| p.into_inner());
-            let hold = cell.as_ref().ok_or_else(gone)?;
-            (hold.generation, hold.head.acknowledged)
-        };
-        let at = match head {
-            Some(Position::Known {
-                generation, txid, ..
-            }) => At { generation, txid },
-            _ => At::default(),
-        };
+        let (generation, at) = Self::open_position(lease).ok_or_else(gone)?;
         self.witness_landed(
             witness.node.as_str(),
             wasmkeep_cluster::witness::StoreId(witness.store.0),

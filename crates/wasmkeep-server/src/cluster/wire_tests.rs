@@ -233,6 +233,7 @@ async fn sender(base: &str) -> Arc<Cluster> {
             version: String::new(),
             can_witness: false,
             can_witness_landings: false,
+            can_witness_open: false,
             witness_store: None,
             serving_since: None,
         },

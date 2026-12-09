@@ -806,6 +806,7 @@ mod tests {
             can_genfloor: false,
             can_witness: false,
             can_witness_landings: false,
+            can_witness_open: false,
             can_connect: false,
             witness_store: None,
             can_trace: false,

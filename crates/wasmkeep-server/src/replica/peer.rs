@@ -53,6 +53,10 @@
 //!   starts the level on the store the record then names. Never with a
 //!   backlog, never while a rewrite is unresolved, and only once the app's
 //!   upgrade floor allows it ([`WitnessCalls::tends`]).
+//!   A tenure that has landed nothing of its own generation yet tells a
+//!   store a position of an earlier generation, which the store of
+//!   0.13.0 refuses: it resumes on, or names, only a store whose node
+//!   announces `witness-open` now (`wasmkeep_cluster::takeover::opens`).
 //!
 //! The witness's calls are behind [`WitnessCalls`]: the node's client is
 //! `cluster::witness_client`, tests use doubles. The witness is named in
@@ -84,6 +88,11 @@ pub(crate) trait WitnessCalls: Send + Sync + std::fmt::Debug {
     /// `witness-landings` now. A witness of 0.12.0 does not, and is told
     /// only what that version's owner told it.
     fn takes_late_landings(&self, witness: Witness) -> bool;
+    /// Whether `witness`'s store answers an open at a position of an
+    /// earlier generation than the tenure's: its node announces
+    /// `witness-open` now. Read at each try, never kept: a node may roll
+    /// back to 0.13.0, whose store refuses one.
+    fn opens_earlier(&self, witness: Witness) -> bool;
     /// Asks `witness` to hold `append`.
     fn append(
         &self,
@@ -1041,6 +1050,18 @@ impl Tended {
             let Some(at) = self.bucket_head(told) else {
                 return Ok(false);
             };
+            // A tenure that has landed nothing of its own generation yet
+            // asks only a store that answers such a position: one of
+            // 0.13.0 would refuse it, and be taken for silent. Not asked,
+            // nothing counted: it stays strict until a write of its own
+            // generation lands, or the store's node announces the word.
+            if !wasmkeep_cluster::takeover::opens(
+                self.generation,
+                at,
+                self.calls.opens_earlier(witness),
+            ) {
+                return Ok(false);
+            }
             let opened = self
                 .calls
                 .open(witness, self.actor.clone(), self.generation, at);

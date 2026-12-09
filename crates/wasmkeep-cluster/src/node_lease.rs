@@ -2755,7 +2755,10 @@ impl<B: Bucket, C: Clock> Owners<B, C> {
     /// ever called by a reader of the floor. Once it was read at or above
     /// [`crate::takeover::REWRITE_SINCE`], this process's holds may write
     /// their records a second time and take their levels back
-    /// ([`Self::may_rewrite`]): a floor is never lowered.
+    /// ([`Self::may_rewrite`]): a floor is never lowered. The floor does
+    /// not tell 0.13.0 from 0.13.1, and a node may go back to 0.13.0: what
+    /// a store of 0.13.0 refuses is decided at each action instead
+    /// ([`crate::takeover::opens`]), never kept here.
     pub fn set_floor(&self, floor: Option<crate::app_format::floor::Minor>) {
         if crate::takeover::may_rewrite(floor, true) {
             self.rewrite_floor
