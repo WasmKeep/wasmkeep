@@ -1672,6 +1672,7 @@ impl Cluster {
     /// for its idle pass (ADR 0042, section 3).
     fn release_landed(&self, hold: &Hold, written: Option<wasmkeep_cluster::lease::Version>) {
         self.pending.release_landed(hold);
+        self.expired_deleted.released(hold, written.as_ref());
         self.note_idle_release(hold, written);
     }
 

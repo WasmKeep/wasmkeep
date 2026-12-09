@@ -263,9 +263,13 @@ instance, no `on-init`):
    erase would have, not one retention window later. It is owed only if
    that release's acknowledged head is still the snapshot at the reset;
    a write since keeps the ordinary window for what it wrote. The same
-   holds after `delete-self` and `delete-self-durable`. The idle pass
-   cannot finish it when idle compaction is off, when the class has an
-   idle limit (so never after an idle expiry), when its queue is full,
+   holds after `delete-self` and `delete-self-durable`. From 0.13.1 every
+   delete owes that pass, its erase finished or not, and it is due
+   `late_landing` (30 s) after the release rather than at once: an upload
+   given up on before the delete (a snapshot's one attempt past its
+   bound) may still land after the erase, and the pass removes it (ADR
+   0042, amendment of 2026-12-09). The idle pass
+   cannot finish it when idle compaction is off, when its queue is full,
    when the node restarts first (the queue is in memory), when the
    release's answer is lost (it never learns the version it wrote), when
    the release landed before the erase gave up (a `delete-self` whose

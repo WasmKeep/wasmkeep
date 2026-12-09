@@ -1421,8 +1421,8 @@ pub(crate) fn blob_links_mode(presigned: bool) {
 }
 
 /// `reason` of `wasmkeep_expiry_kept_total` (ADR 0028).
-pub(crate) const EXPIRY_KEPT_REASONS: [&str; 5] =
-    ["changed", "alarm", "socket", "active", "failed"];
+pub(crate) const EXPIRY_KEPT_REASONS: [&str; 6] =
+    ["changed", "alarm", "socket", "active", "deleted", "failed"];
 /// `read` of `wasmkeep_websocket_sweep_unreadable_total`.
 pub(crate) const SWEEP_UNREADABLE_READS: [&str; 2] = ["owner", "parked"];
 /// `reason` of `wasmkeep_parked_releases_total`.

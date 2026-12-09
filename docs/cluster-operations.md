@@ -915,6 +915,14 @@ runs a version from before (its heartbeat lacks the word `ends`).
   listed, restores it, checks its database for an alarm, then deletes it
   as `delete-self` does (the database and its history in the bucket, an
   empty database recorded at the head).
+- **An actor already deleted** (by an earlier expiry, `delete-self` or
+  `actor delete`) keeps its ownership record, which names nobody and so
+  looks idle again one limit later. The job finds the delete's own empty
+  database at the head, deletes nothing and counts
+  `wasmkeep_expiry_kept_total{reason="deleted"}`; the collecting node
+  then skips that record while it is unchanged. It remembers that in
+  memory only: after a restart, or when another node takes over the
+  collection, each such record costs one more acquisition and restore.
 - **An event arriving meanwhile** either wakes the actor before the
   expiry acquires it (the record changes, nothing is deleted) or is
   forwarded to the expiring node and queued after it, and finds a new,

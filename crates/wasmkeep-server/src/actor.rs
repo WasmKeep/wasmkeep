@@ -54,6 +54,7 @@ mod deploys;
 mod disk;
 mod drain;
 mod expiry;
+pub(crate) use expiry::DeletedRecords;
 mod held;
 mod host;
 pub(crate) mod idle_sweep;

@@ -300,12 +300,15 @@ impl Queue {
         true
     }
 
-    /// The erase after a delete of `key` did not finish (its attempts ran
-    /// out, or it was cut at its budget): the release of the hold that
-    /// deleted, if it lands with its acknowledged head still at `snapshot`
-    /// (the snapshot at the reset: nothing written since), queues the
-    /// actor's pass due at once (past the clock skew bound) and at a zero
-    /// window ([`Entry::erase`]), instead of one a retention window later.
+    /// A delete of `key` erased its history (or tried to: its attempts ran
+    /// out, or it was cut at its budget). Owed by every delete, since an
+    /// upload given up on before it may land after its erase: the release
+    /// of the hold that deleted, if it lands with its acknowledged head
+    /// still at `snapshot` (the snapshot at the reset: nothing written
+    /// since), queues the actor's pass at a zero window
+    /// ([`Entry::erase`]), due once such an upload can no longer land
+    /// (`late_landing`, past the clock skew bound), instead of one a
+    /// retention window later. Also for a class with an idle limit.
     /// Bounded as the queue is; forgotten by any acquisition here. The
     /// newest reset owed wins: an older delete's erase that gives up later
     /// never replaces it.
@@ -681,10 +684,11 @@ impl Cluster {
             return;
         }
         let now = now_ms();
-        // A delete's erase that did not finish: due once the bucket's clock
-        // is surely past every object it would have deleted.
+        // A delete's erase, owed by every delete: due once the bucket's
+        // clock is surely past every object it would have deleted, and
+        // once an upload given up on before the delete can no longer land.
         let window = if erase {
-            0
+            u64::try_from(self.late_landing.as_millis()).unwrap_or(u64::MAX)
         } else {
             u64::try_from(self.history_retention.as_millis()).unwrap_or(u64::MAX)
         };
@@ -1337,12 +1341,14 @@ async fn pass_one(
     // record carries no idle origin; a version 2 one does, but the node
     // that collects reads it only for actors it refused or judged itself.
     // Either way the pass would restart the actor's idle clock: a class
-    // with an idle limit is never compacted.
-    if inner
-        .expiry
-        .read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .contains_key(address.class())
+    // with an idle limit is never compacted. A delete's erase is the
+    // exception: its actor is empty, and nothing is left to expire.
+    if !entry.erase
+        && inner
+            .expiry
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(address.class())
     {
         return Compacted::Refused("the class has an idle limit".into());
     }

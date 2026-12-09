@@ -66,9 +66,11 @@ impl UploadTarget {
     /// to the client, which may send it again after an error answer),
     /// given up after `bound` and not called again, then the
     /// acknowledgement rule as
-    /// in [`Self::put_bounded`]. What is given up may still land; nothing
-    /// depends on it. A create refused as existing counts as "already
-    /// there" only if the object is seen within the same bound.
+    /// in [`Self::put_bounded`]. What is given up may still land: no
+    /// restore depends on it, and a delete's second erase removes one
+    /// that lands after the delete's own erase (`ClusterConfig::late_landing`).
+    /// A create refused as existing counts as "already there" only if the
+    /// object is seen within the same bound.
     pub(super) async fn put_once(
         &self,
         key: &str,
@@ -479,7 +481,9 @@ impl Replica {
     pub(crate) async fn ship_reset(&mut self, all: Changes) -> Result<(), ReplicaError> {
         // A periodic snapshot still uploading ends first: one that landed
         // after the reset (and the erasure after it) would bring back what
-        // the reset erases.
+        // the reset erases. One whose attempt was given up counts as ended
+        // although its request may still land: the delete's second erase
+        // covers that (`ClusterConfig::late_landing`).
         self.settle_periodic_upload().await;
         self.finish_sidecar().await?;
         if let Some(reason) = &self.failed {
