@@ -7,6 +7,31 @@ command line; its notes say what changed and how to move.
 The text under a version's heading is its GitHub release text
 (`.github/workflows/release.yml` copies it).
 
+## 0.13.1 (unreleased)
+
+### Changed
+
+- **A tenure gets its level back without a release**
+  (`writes = "peer-held"`). In 0.12 and 0.13.0 a tenure whose witness
+  stopped answering, one that took an actor over after an unclean stop,
+  and one acquired while no witness could be named acknowledged at the
+  bucket until the actor was next released. Once the upgrade to 0.13 is
+  finalized, the level comes back on the same witness when it answers
+  again, with nothing written to the bucket, and an owner whose witness
+  is gone, draining or away for 2 minutes, or that had none, writes its
+  ownership record again at the same generation to name a store that is
+  there. A record whose owner is running then stops naming a node whose
+  data directory was replaced, so the wait after two failures (a
+  witness's store lost, then its owner) is narrower, not gone: it is
+  left for an owner lost before that write, for an actor that hibernated
+  with sockets open, and for a tenure with nothing left to name. When an
+  owner may write, and what keeps it from it, is in
+  [cluster operations](docs/cluster-operations.md#a-tenure-that-gets-its-level-back).
+  New: `wasmkeep_witness_rewrites_total{why,to,outcome}`,
+  `wasmkeep_witness_resumes_total`, and the reason `spent` of
+  `wasmkeep_witness_tenures`. No new format and no capability word;
+  before the finalize a node holds its tenures as 0.12 does.
+
 ## 0.13.0 (2026-12-08)
 
 **A PostgreSQL connector: an app declares a database in `[connections]`,
@@ -88,29 +113,6 @@ Still a **pre-alpha pre-release**.
   the data directory, about eight per segment, and finds the replay of an
   append by its key. The drain's passes, the gauges and a runtime's start no longer wait
   behind a witness call's syncs.
-
-### Changed
-
-- **A tenure gets its level back without a release**
-  (`writes = "peer-held"`). In 0.12 a tenure whose witness stopped
-  answering, one that took an actor over after an unclean stop, and one
-  acquired while no witness could be named acknowledged at the bucket
-  until the actor was next released. Once the upgrade to 0.13 is
-  finalized, the level comes back on the same witness when it answers
-  again, with nothing written to the bucket, and an owner whose witness
-  is gone, draining or away for 2 minutes, or that had none, writes its
-  ownership record again at the same generation to name a store that is
-  there. A record whose owner is running then stops naming a node whose
-  data directory was replaced, so the wait after two failures (a
-  witness's store lost, then its owner) is narrower, not gone: it is
-  left for an owner lost before that write, for an actor that hibernated
-  with sockets open, and for a tenure with nothing left to name. When an
-  owner may write, and what keeps it from it, is in
-  [cluster operations](docs/cluster-operations.md#a-tenure-that-gets-its-level-back).
-  New: `wasmkeep_witness_rewrites_total{why,to,outcome}`,
-  `wasmkeep_witness_resumes_total`, and the reason `spent` of
-  `wasmkeep_witness_tenures`. No new format and no capability word;
-  before the finalize a node holds its tenures as 0.12 does.
 
 ### Fixed
 

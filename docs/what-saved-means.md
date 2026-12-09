@@ -297,10 +297,10 @@ the highest rendezvous weight for the actor among the live nodes that
 announce the word, the owner left out. A tenure with no such node is
 strict throughout, and so is one acquired while the node could not
 confirm that every live node announces the word (on a slow bucket, the
-first acquisitions after a node starts can be). In 0.12 a tenure keeps
-the level it started with: a witness that becomes available later is
-named at the actor's next tenure. Since 0.13, once the upgrade is
-finalized, a tenure gets the level back without being released: on the
+first acquisitions after a node starts can be). In 0.12 and 0.13.0 a
+tenure keeps the level it started with: a witness that becomes available
+later is named at the actor's next tenure. Since 0.13.1, once the
+upgrade to 0.13 is finalized, a tenure gets the level back without being released: on the
 same witness when it answers again, or on another one that its owner
 writes into the record
 ([cluster operations](cluster-operations.md#a-tenure-that-gets-its-level-back)).
@@ -357,8 +357,8 @@ What it does not promise:
   no sooner than 10 s into a tenure and at most once in 5 minutes for
   one tenure, and for a witness that is only silent or away, after
   2 minutes; a tenure that has named every store it may (`spent`) keeps
-  the record it has. In 0.12, and until the upgrade to 0.13 is
-  finalized, a record keeps naming its witness until the actor's next
+  the record it has. In 0.12 and 0.13.0, and until the upgrade to 0.13
+  is finalized, a record keeps naming its witness until the actor's next
   clean release. Drain a node before you wipe its data
   directory, and keep the directory of a node you replace until its
   actors have been taken over. A drained node can still be named as the
@@ -373,8 +373,8 @@ What it does not promise:
   of its own, some seconds later; a witness that is drained or upgraded
   turns the tenures that named it strict until it answers again or
   another is named: a draining witness refuses their next write, a
-  stopped one does not answer it. In 0.12, and until the upgrade to 0.13
-  is finalized, both last until the actor's next clean release.
+  stopped one does not answer it. In 0.12 and 0.13.0, and until the
+  upgrade to 0.13 is finalized, both last until the actor's next clean release.
 
 A batched class does not use the witness: its `exec-durable` and `flush`
 keep the bucket's acknowledgement.

@@ -705,10 +705,10 @@ bucket holds. It cannot be undone.
 
 ### A tenure that gets its level back
 
-From 0.13, once the upgrade is finalized (`wasmkeep cluster upgrade
-finalize`), a tenure of a `peer-held` class that lost its level gets it
+From 0.13.1, once the upgrade to 0.13 is finalized (`wasmkeep cluster
+upgrade finalize`), a tenure of a `peer-held` class that lost its level gets it
 back without its actor being released. Before the finalize nothing below
-happens: a node holds its tenures as 0.12 does.
+happens: a node holds its tenures as 0.12 and 0.13.0 do.
 
 - **Its witness answers again** under the same store id (a restart, an
   upgrade, a network cut): the owner tells it where the bucket is and
@@ -769,7 +769,7 @@ directory is lost stays in the record until its owner has written the
 record again, which the pace above allows but does not promise by a
 given time, and which the three kinds of tenure above do not do. An
 owner lost before then leaves a takeover that waits for that store, as
-in 0.12, and `wasmkeep actor accept-loss` ends it. So does an owner lost
+in 0.12 and 0.13.0, and `wasmkeep actor accept-loss` ends it. So does an owner lost
 together with its witness.
 
 **The `witness` word.** Every node of 0.12 or later with a cluster

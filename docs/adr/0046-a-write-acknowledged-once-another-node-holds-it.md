@@ -1044,7 +1044,7 @@ that restarted, a takeover after an unclean stop, or an acquisition made
 while the gate could not be read left the tenure strict until its actor
 was next released cleanly: after a rolling restart, every tenure whose witness
 had restarted. This amendment lets a tenure get the level back without
-being released. Built in `0.13`; "As built" below says where the build
+being released. Built in `0.13.1`; "As built" below says where the build
 differs from the rules as first written.
 
 Two things can bring the level back. A **resume** uses the store the
