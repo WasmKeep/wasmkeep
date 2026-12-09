@@ -267,10 +267,15 @@ def check_lock(before, after, old, new):
         pa, pb = tomllib.loads(before).get('package', []), tomllib.loads(after).get('package', [])
     except tomllib.TOMLDecodeError as error:
         return [f'not a lockfile: {error}']
-    expected = [dict(p, version=new) if 'source' not in p and own_package(f'name = "{p.get("name")}"')
-                and p.get('version') == old else p for p in pa]
-    if expected != pb:
-        errors.append('the packages differ in more than their WasmKeep versions')
+    if len(pa) != len(pb):
+        return ['a package was added or removed']
+    for x, y in zip(pa, pb):
+        if x == y:
+            continue
+        if ('source' not in x and own_package(f'name = "{x.get("name")}"') and x.get('version') == old
+                and y == dict(x, version=new)):
+            continue
+        errors.append(f'package {x.get("name")} {x.get("version")} differs in more than its version')
     return errors
 
 
