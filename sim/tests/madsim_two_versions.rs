@@ -45,6 +45,25 @@
 //! the real `takeover::may_rewrite` decides. Invariant: no record is
 //! written a second time by its holder before the upgrade is finalized.
 //! Mutation that must fail: a node that does not ask the floor.
+//!
+//! A third schedule ([`open_simulate`]) runs `0.13.0` beside `0.13.1`
+//! above a floor at `0.13`, which does not tell them apart: three nodes
+//! roll down and up one at a time, each keeping its witness store, a
+//! `0.13.1` node announcing `witness-open` (the patch is modelled by its
+//! word; the version line names `0.13.0` for both). The store of a
+//! `0.13.0` node is the real store wrapped as that release's: it refuses a
+//! landing at a position of an earlier generation than the tenure's. A
+//! `0.13.1` holder takes its level back and writes its record again on
+//! the real `Owners` (`rewriting`, `rewrite`), asking a store to open at
+//! a position of an earlier generation only where the real
+//! `takeover::opens` allows it, over the word decoded from that node's
+//! heartbeat at the action; a `0.13.0` holder does neither. Takers of
+//! either build acquire with the real `acquire_naming` and resolve a tail
+//! with the real `takeover::resolve`. Invariants: no acknowledged write is
+//! missing after a takeover; no position of an earlier generation reaches
+//! a store whose node lacks the word (seen at the store); a `0.13.0`
+//! holder never writes its record twice. Mutation that must fail: a
+//! holder that ignores the word.
 #![cfg(madsim)]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -1320,11 +1339,13 @@ struct RewriteOutcome {
 /// A tenure: its holder's slot, its `Owners` and its hold's cell.
 type Tenure = (usize, Owners<Mem, SimClock>, Mutex<Option<Hold>>);
 
-/// A heartbeat of node `id` at `version`, announcing `witness`.
-fn heartbeat(id: &str, version: Minor, live: bool, now: u64) -> NodeInfo {
+/// A heartbeat of node `id` at `version`, announcing `witness` and
+/// `words` (a patch release is told by the words it adds: the version
+/// line names the minor's `.0`).
+fn heartbeat(id: &str, version: Minor, live: bool, now: u64, words: &str) -> NodeInfo {
     let state = if live { "live" } else { "released" };
     let body = format!(
-        "wasmkeep-node 3\n{state} beef\n{now}\n{id}\nhttp://{id}\n{version}.0\n{APP}\n\n\nserving\n\ntake front ends flush rate_limits assets apart recorded-head genfloor witness\n",
+        "wasmkeep-node 3\n{state} beef\n{now}\n{id}\nhttp://{id}\n{version}.0\n{APP}\n\n\nserving\n\ntake front ends flush rate_limits assets apart recorded-head genfloor witness {words}\n",
     );
     NodeInfo::decode(body.as_bytes()).expect("a heartbeat")
 }
@@ -1365,7 +1386,7 @@ fn rewrite_simulate(seed: u64, below_floor: bool) -> RewriteOutcome {
             let infos: Vec<NodeInfo> = ids
                 .iter()
                 .zip(versions)
-                .map(|(id, v)| heartbeat(id, v, true, now))
+                .map(|(id, v)| heartbeat(id, v, true, now, ""))
                 .collect();
             let row = upgrade::format(OWNER_HEADER_V3).expect("version 3 has a row");
             let gate = upgrade::gate(row, Ok(floor), infos.iter()).is_ok();
@@ -1529,4 +1550,579 @@ fn a_rewrite_below_the_floor_is_caught() {
         caught > 0,
         "a holder that does not ask the floor was never caught"
     );
+}
+
+// ---------------------------------------------------------------------
+// `0.13.0` beside `0.13.1` above a floor at `0.13`: a store that refuses
+// a position of an earlier generation.
+// ---------------------------------------------------------------------
+
+const EARLIER_TO_WORDLESS: &str =
+    "a position of an earlier generation reached a store whose node lacks witness-open";
+const LOST_AT_TAKEOVER: &str = "an acknowledged write is missing after a takeover";
+const OLD_HOLDER_REWROTE: &str = "a 0.13.0 holder wrote its record a second time or resumed";
+
+/// A node of the app at `0.13`: its build (`patch`: 0.13.1, which
+/// announces `witness-open`), its process, and its witness store, which
+/// outlives a restart at either build (its data directory). The store is
+/// the real one; at 0.13.0 it is wrapped as that release's was
+/// ([`Rolled::landed`]).
+struct Patched {
+    id: &'static str,
+    patch: bool,
+    instance: u32,
+    store: Store<witness_disk::MemoryDisk>,
+}
+
+impl Patched {
+    fn instance_name(&self) -> String {
+        format!("{}-{}", self.id, self.instance)
+    }
+    /// Its heartbeat, as a holder's view decodes it at each action.
+    fn info(&self) -> NodeInfo {
+        let words = if self.patch {
+            "witness-landings witness-open"
+        } else {
+            "witness-landings"
+        };
+        heartbeat(self.id, V13, true, SimClock.now_ms(), words)
+    }
+}
+
+#[derive(Debug, Default)]
+struct OpenOutcome {
+    violation: Option<&'static str>,
+    resumes: usize,
+    /// Resumes not asked: a head of an earlier generation, a store whose
+    /// node lacks the word.
+    resumes_skipped: usize,
+    rewrites: usize,
+    /// Rewrites whose choice left out a store whose node lacks the word.
+    candidates_skipped: usize,
+    /// Opens of a store whose node lacks the word, at a head of the
+    /// tenure's own generation (a rewrite naming it, or a resume).
+    wordless_own: usize,
+    takeovers_old: usize,
+    takeovers_new: usize,
+    old_tenures: usize,
+    rolls_down: usize,
+}
+
+/// The holder's tenure.
+struct Holding {
+    node: usize,
+    /// Its node's build when it acquired: a node that restarts ends it.
+    patch: bool,
+    owners: Owners<Mem, SimClock>,
+    cell: Mutex<Option<Hold>>,
+    generation: u64,
+    /// The node whose store its level is on, while it is.
+    level: Option<usize>,
+    /// Acknowledged on the witness, not yet in the bucket.
+    backlog: Vec<Append>,
+}
+
+impl Holding {
+    fn peers(&self) -> hold_cell::Peers {
+        self.cell.lock().unwrap().as_ref().unwrap().head.peers
+    }
+    /// Where the bucket is, as an open tells a store: the acknowledged
+    /// head (generation 0 for an empty history), as the node reads it.
+    fn open_at(&self) -> Position {
+        match self
+            .cell
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .head
+            .acknowledged
+        {
+            Some(rh::Position::Known {
+                generation, txid, ..
+            }) => Position { generation, txid },
+            _ => Position::default(),
+        }
+    }
+}
+
+struct Rolled {
+    mem: Mem,
+    nodes: Vec<Patched>,
+    objects: BTreeMap<(u64, u64), (Position, Vec<u8>)>,
+    chain: Vec<(u64, u64)>,
+    acknowledged: BTreeSet<(u64, u64)>,
+    /// The mutation: a holder that asks no node for the word.
+    ignores_word: bool,
+    out: OpenOutcome,
+}
+
+impl Rolled {
+    fn upload(&mut self, a: &Append) {
+        let key = (a.segment.generation, a.segment.txid);
+        if let Some((_, found)) = self.objects.get(&key) {
+            assert_eq!(found, &a.bytes, "same bytes under the same key");
+        } else {
+            self.objects.insert(key, (a.parent, a.bytes.clone()));
+        }
+        self.chain = plan_restore(&self.listing())
+            .expect("one history")
+            .segments
+            .iter()
+            .map(|s| (s.generation, s.txid))
+            .collect();
+    }
+
+    fn listing(&self) -> Listing {
+        Listing {
+            segments: self
+                .objects
+                .iter()
+                .map(|(&(generation, txid), (parent, _))| rp::Segment {
+                    id: rp::SegmentId { generation, txid },
+                    parent_generation: parent.generation,
+                })
+                .collect(),
+            snapshots: vec![],
+        }
+    }
+
+    fn head(&self) -> rh::Position {
+        self.chain
+            .last()
+            .map_or(rh::Position::Empty, |&(generation, txid)| {
+                rh::Position::Known {
+                    generation,
+                    txid,
+                    checksum: txid,
+                }
+            })
+    }
+
+    fn node_of(&self, w: rh::Witness) -> Option<usize> {
+        self.nodes
+            .iter()
+            .position(|n| n.id == w.node.as_str() && n.store.id().0 == w.store.0)
+    }
+
+    /// Node `n`'s store told the bucket holds `generation` up to `at`,
+    /// whoever tells it. At 0.13.0 the store refused a position of an
+    /// earlier generation (`at.generation != generation`); that one
+    /// reaches it at all is the violation, seen where it lands.
+    fn landed(&mut self, n: usize, generation: u64, at: Position) -> bool {
+        let node = &mut self.nodes[n];
+        if !node.patch && at.generation != generation {
+            self.out.violation.get_or_insert(EARLIER_TO_WORDLESS);
+            return false;
+        }
+        let id = node.store.id();
+        node.store.landed(id, ACTOR, generation, at).is_ok()
+    }
+
+    /// Node `i` restarts at the other build, keeping its store. A tenure
+    /// it holds ends with its process; a level on its store ends (its node
+    /// is seen leaving).
+    fn roll(&mut self, i: usize, held: &mut Option<Holding>) {
+        if held.as_ref().is_some_and(|h| h.node == i) {
+            *held = None;
+        }
+        if let Some(h) = held.as_mut()
+            && h.level == Some(i)
+        {
+            h.level = None;
+        }
+        let node = &mut self.nodes[i];
+        self.out.rolls_down += usize::from(node.patch);
+        node.patch = !node.patch;
+        node.instance += 1;
+        self.mem.lease(node.id, &node.instance_name());
+    }
+
+    /// Node `i` acquires the actor, naming its witness by the real choice
+    /// (or none), and resolves a tail it carries with the real steps,
+    /// whichever its build: nothing changes at a takeover.
+    async fn take(&mut self, i: usize, rng: &mut Rng) -> Option<Holding> {
+        let (id, patch) = (self.nodes[i].id, self.nodes[i].patch);
+        let owners = owners(&self.mem, id, &self.nodes[i].instance_name(), Broken::None);
+        owners.set_witness_format(true);
+        owners.set_floor(Some(V13));
+        let candidates: Vec<(&str, StoreId)> =
+            self.nodes.iter().map(|n| (n.id, n.store.id())).collect();
+        let witness =
+            takeover::choose_witness("acme/counter/a", id, candidates).filter(|_| rng.chance(80));
+        let naming = Naming {
+            witness,
+            drained_own: None,
+        };
+        let hold = owners
+            .acquire_naming(KEY, || true, async || Ok(1), |_, _| Ok(None), naming)
+            .await
+            .ok()?;
+        let generation = hold.generation;
+        let cell = Mutex::new(Some(hold));
+        let tail = cell.lock().unwrap().as_ref().unwrap().head.peers.tail;
+        if let Some(tail) = tail {
+            let resolved = takeover::resolve(&tail, ACTOR, &mut RolledCalls(self), || {
+                hold_cell::resolved(&cell, || true)
+            })
+            .await;
+            assert!(resolved.is_ok(), "every store answers: {resolved:?}");
+            if patch {
+                self.out.takeovers_new += 1;
+            } else {
+                self.out.takeovers_old += 1;
+            }
+        }
+        if self.acknowledged.iter().any(|k| !self.chain.contains(k)) {
+            self.out.violation.get_or_insert(LOST_AT_TAKEOVER);
+            return None;
+        }
+        hold_cell::verify(&cell, || true, self.head()).unwrap();
+        self.out.old_tenures += usize::from(!patch);
+        let level = cell
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .head
+            .peers
+            .witness
+            .and_then(|w| self.node_of(w));
+        Some(Holding {
+            node: i,
+            patch,
+            owners,
+            cell,
+            generation,
+            level,
+            backlog: Vec::new(),
+        })
+    }
+
+    /// One write: held by the store its level is on, else at the bucket
+    /// (what the witness held lands first, and the level ends).
+    fn write(&mut self, h: &mut Holding) {
+        let (g, t) = self.chain.last().copied().unwrap_or((0, 0));
+        let parent = h.backlog.last().map_or(
+            Position {
+                generation: g,
+                txid: t,
+            },
+            |a| a.segment,
+        );
+        let segment = Position {
+            generation: h.generation,
+            txid: parent.txid + 1,
+        };
+        let append = Append {
+            actor: ACTOR.into(),
+            generation: h.generation,
+            segment,
+            parent,
+            bytes: segment.txid.to_be_bytes().to_vec(),
+        };
+        let head = rh::Position::Known {
+            generation: segment.generation,
+            txid: segment.txid,
+            checksum: segment.txid,
+        };
+        let held = h.level.is_some_and(|n| {
+            let id = self.nodes[n].store.id();
+            self.nodes[n].store.append(id, append.clone()) == Ok(witness::Answer::Held)
+        });
+        if held {
+            hold_cell::acknowledge_on_witness(&h.cell, || true, Some(head)).unwrap();
+            h.backlog.push(append);
+        } else {
+            h.level = None;
+            self.drain(h);
+            self.upload(&append);
+            hold_cell::acknowledge(&h.cell, || true, Some(head)).unwrap();
+        }
+        self.acknowledged.insert((segment.generation, segment.txid));
+    }
+
+    /// The backlog lands, in order, and the store the record names is told.
+    fn drain(&mut self, h: &mut Holding) {
+        let backlog = std::mem::take(&mut h.backlog);
+        for a in &backlog {
+            self.upload(a);
+        }
+        if let (Some(last), Some(n)) = (
+            backlog.last(),
+            h.peers().witness.and_then(|w| self.node_of(w)),
+        ) {
+            self.landed(n, h.generation, last.segment);
+        }
+        hold_cell::drained(&h.cell).unwrap();
+    }
+
+    /// Whether the holder asks node `n`'s store to open at `at`: the real
+    /// predicate over the word its heartbeat carries now.
+    fn opens(&self, h: &Holding, n: usize, at: Position) -> bool {
+        self.ignores_word
+            || takeover::opens(h.generation, at, self.nodes[n].info().can_witness_open)
+    }
+
+    /// The level comes back on the store the record names (0.13.1 only).
+    fn resume(&mut self, h: &mut Holding) {
+        let Some(n) = h.peers().witness.and_then(|w| self.node_of(w)) else {
+            return;
+        };
+        if h.level.is_some() || !h.patch {
+            return;
+        }
+        self.drain(h);
+        let at = h.open_at();
+        if !self.opens(h, n, at) {
+            self.out.resumes_skipped += 1;
+            return;
+        }
+        if self.landed(n, h.generation, at) {
+            self.out.wordless_own += usize::from(!self.nodes[n].patch);
+            self.out.resumes += 1;
+            h.level = Some(n);
+        }
+    }
+
+    /// The holder's second write of its record (0.13.1 only), on the real
+    /// `Owners`: the store chosen over the candidates the predicate
+    /// leaves, the stores the tenure named and the one it leaves left out;
+    /// none for a witness to leave with no other, nothing for a tenure
+    /// that names none.
+    async fn rewrite(&mut self, h: &mut Holding) {
+        if h.level.is_some() || !h.patch {
+            return;
+        }
+        self.drain(h);
+        let peers = h.peers();
+        let at = h.open_at();
+        let holder = self.nodes[h.node].id;
+        let all: Vec<usize> = (0..self.nodes.len()).filter(|&n| n != h.node).collect();
+        let open: Vec<usize> = all
+            .iter()
+            .copied()
+            .filter(|&n| self.opens(h, n, at))
+            .collect();
+        let to = takeover::choose_witness_again(
+            "acme/counter/a",
+            holder,
+            open.iter()
+                .map(|&n| (self.nodes[n].id, self.nodes[n].store.id())),
+            &peers.named,
+            peers.witness.map(|w| w.store),
+        );
+        if to.is_none() && peers.witness.is_none() && peers.tail.is_none() {
+            return;
+        }
+        if h.owners.rewriting(&h.cell, || true, to).is_err() {
+            return;
+        }
+        let n = to.and_then(|w| self.node_of(w));
+        if let Some(n) = n
+            && !self.landed(n, h.generation, at)
+        {
+            assert!(hold_cell::rewrite_dropped(&h.cell));
+            return;
+        }
+        if h.owners.rewrite(&h.cell, || true).await != Rewritten::Written {
+            return;
+        }
+        if !h.patch {
+            self.out.violation.get_or_insert(OLD_HOLDER_REWROTE);
+        }
+        self.out.rewrites += 1;
+        self.out.candidates_skipped += usize::from(open.len() < all.len());
+        self.out.wordless_own += usize::from(n.is_some_and(|n| !self.nodes[n].patch));
+        h.level = n;
+    }
+
+    /// The tenure ends: drained, with a backlog (a tail), or its process
+    /// stops (the record keeps naming its witness).
+    async fn end(&mut self, mut h: Holding, rng: &mut Rng) {
+        let how = rng.below(3);
+        if how == 0 {
+            self.drain(&mut h);
+        }
+        let released = if how == 2 {
+            false
+        } else {
+            let hold = hold_cell::end(&h.cell).unwrap();
+            h.owners.release(&hold).await == Released::Released
+        };
+        if !released {
+            let node = &mut self.nodes[h.node];
+            node.instance += 1;
+            self.mem.lease(node.id, &node.instance_name());
+        }
+    }
+}
+
+/// A resolution's calls, to the store the tail names.
+struct RolledCalls<'a>(&'a mut Rolled);
+impl takeover::TailCalls for RolledCalls<'_> {
+    async fn listing(&mut self) -> Result<Listing, String> {
+        Ok(self.0.listing())
+    }
+    async fn seal(
+        &mut self,
+        tail: &rh::Tail,
+        head: Position,
+    ) -> Result<takeover::Sealed, takeover::Silence> {
+        let store = takeover::store_of(tail);
+        let n = self
+            .0
+            .nodes
+            .iter()
+            .position(|n| n.id == tail.node.as_str())
+            .unwrap();
+        match self.0.nodes[n]
+            .store
+            .seal(store, ACTOR, tail.generation, head)
+        {
+            Ok(entries) => takeover::sealed(Message::Tail { store, entries }, store),
+            Err(e) => Err(takeover::Silence::Failed(format!("{e:?}"))),
+        }
+    }
+    async fn upload(&mut self, append: &Append) -> Result<(), String> {
+        self.0.upload(append);
+        Ok(())
+    }
+    async fn landed(&mut self, tail: &rh::Tail, at: Position) -> Result<(), takeover::Silence> {
+        let n = self
+            .0
+            .nodes
+            .iter()
+            .position(|n| n.id == tail.node.as_str())
+            .unwrap();
+        if self.0.landed(n, tail.generation, at) {
+            Ok(())
+        } else {
+            Err(takeover::Silence::Failed("refused".into()))
+        }
+    }
+}
+
+/// Three nodes at `0.13` above a floor at `0.13`, each `0.13.0` or
+/// `0.13.1`, roll down and up one at a time under one actor's tenures. A
+/// `0.13.1` holder takes its level back and writes its record again on
+/// the real `Owners`, asking a store to open at a position of an earlier
+/// generation only where the real `takeover::opens` allows it, over the
+/// word the store's node's heartbeat carries at that moment; a `0.13.0`
+/// holder does neither. Takers of either build resolve a tail with the
+/// real `takeover::resolve`. With `ignores_word` the holder asks no node
+/// for the word.
+fn open_simulate(seed: u64, ignores_word: bool) -> OpenOutcome {
+    Runtime::with_seed_and_config(seed, Default::default()).block_on(async move {
+        START.with(|s| s.set(Some(madsim::time::Instant::now())));
+        let mut rng = Rng::new(seed ^ 0x0131);
+        let mem = Mem {
+            objects: Arc::default(),
+            rng: Arc::new(Mutex::new(Rng::new(seed ^ 0x1310))),
+        };
+        let nodes = ["a", "b", "c"]
+            .into_iter()
+            .zip(1u8..)
+            .map(|(id, n)| Patched {
+                id,
+                patch: rng.chance(50),
+                instance: 0,
+                store: Store::open(
+                    witness_disk::MemoryDisk::default(),
+                    StoreId([n; 16]),
+                    witness::STORE_BYTES,
+                )
+                .unwrap(),
+            })
+            .collect();
+        let mut w = Rolled {
+            mem: mem.clone(),
+            nodes,
+            objects: BTreeMap::new(),
+            chain: Vec::new(),
+            acknowledged: BTreeSet::new(),
+            ignores_word,
+            out: OpenOutcome::default(),
+        };
+        for n in &w.nodes {
+            mem.lease(n.id, &n.instance_name());
+        }
+        let mut held: Option<Holding> = None;
+        for _ in 0..80 {
+            if w.out.violation.is_some() {
+                break;
+            }
+            sleep(Duration::from_millis(rng.below(300))).await;
+            let action = rng.below(12);
+            if action < 2 {
+                let i = rng.below(3) as usize;
+                w.roll(i, &mut held);
+                continue;
+            }
+            let Some(h) = held.as_mut() else {
+                if action < 6 {
+                    let i = rng.below(3) as usize;
+                    held = w.take(i, &mut rng).await;
+                }
+                continue;
+            };
+            match action {
+                2..=4 => w.write(h),
+                5 => w.drain(h),
+                // Its witness errs, or is seen leaving: the level ends.
+                6 => h.level = None,
+                7 | 8 => w.resume(h),
+                9 | 10 => w.rewrite(h).await,
+                _ => {
+                    let h = held.take().unwrap();
+                    w.end(h, &mut rng).await;
+                }
+            }
+        }
+        w.out
+    })
+}
+
+#[test]
+fn a_store_of_0_13_0_is_asked_no_position_it_refuses() {
+    let count = seeds();
+    let mut total = OpenOutcome::default();
+    for seed in 0..count {
+        let out = open_simulate(seed, false);
+        assert!(out.violation.is_none(), "seed {seed}: {out:?}");
+        total.resumes += out.resumes;
+        total.resumes_skipped += out.resumes_skipped;
+        total.rewrites += out.rewrites;
+        total.candidates_skipped += out.candidates_skipped;
+        total.wordless_own += out.wordless_own;
+        total.takeovers_old += out.takeovers_old;
+        total.takeovers_new += out.takeovers_new;
+        total.old_tenures += out.old_tenures;
+        total.rolls_down += out.rolls_down;
+    }
+    assert!(
+        total.resumes > 0
+            && total.resumes_skipped > 0
+            && total.rewrites > 0
+            && total.candidates_skipped > 0
+            && total.wordless_own > 0
+            && total.takeovers_old > 0
+            && total.takeovers_new > 0
+            && total.old_tenures > 0
+            && total.rolls_down > 0,
+        "{total:?}"
+    );
+    eprintln!("0.13.0 beside 0.13.1: {count} seeds; {total:?}");
+}
+
+#[test]
+fn a_holder_that_ignores_the_word_is_caught() {
+    let caught = (0..seeds())
+        .filter(|&seed| open_simulate(seed, true).violation == Some(EARLIER_TO_WORDLESS))
+        .count();
+    assert!(
+        caught > 0,
+        "a holder that ignores the word was never caught"
+    );
+    eprintln!("a holder that ignores the word: caught in {caught} seeds");
 }
