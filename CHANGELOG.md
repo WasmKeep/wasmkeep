@@ -60,6 +60,31 @@ The text under a version's heading is its GitHub release text
   budget given back, as at the end of every other event, rather than at
   the actor's next event. This also covers an alarm whose `on-init`
   clears or postpones it, so that `on-alarm` does not run.
+- **Node links are charged to the app's ingress rules** (#485). A rule
+  matching `/_wasmkeep/blobs/` (or a catch-all `/*`) never applied to a
+  download or upload link: the reserved path answered before admission,
+  so every request reached storage. A link is now admitted on the port
+  it arrives on before it reads or uploads anything, keyed on its own
+  connection, and no node header a client sends exempts it.
+- **An invalid WebSocket handshake no longer runs the actor's open hook**
+  (#486). The hook runs before the 101, and an HTTP/1.0 upgrade (which
+  cannot be upgraded) or a malformed key ran it before failing. An
+  upgrade at `/actor/`, and one the front hands off, now needs HTTP/1.1,
+  `Connection` naming `upgrade`, one `Upgrade: websocket`, one
+  `Sec-WebSocket-Version: 13` and one key that is the Base64 of 16
+  bytes; anything else answers `400 bad websocket upgrade` before the
+  actor is woken. A client that sent an upgrade without
+  `Connection: upgrade` now gets that 400.
+- **A deploy keeps the bytes of every name the preceding version declared
+  immutable** (#487). Removing or narrowing an `immutable` prefix let a
+  changed file through at a name browsers cache for a year; the check
+  now reads the preceding version's prefixes as well as the new ones.
+- **A relayed WebSocket upgrade suspects its peer as a request does**
+  (#481): an answer that proves the peer alive (its actor's error, an
+  owner it saw elsewhere) no longer takes it out of choice.
+- An actor's store is built with its class's egress hooks from the
+  start, not a throwaway policy with its own node budget replaced
+  afterwards (#476).
 
 ### Fixed
 
