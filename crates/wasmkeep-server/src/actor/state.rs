@@ -1580,9 +1580,6 @@ impl ActorState {
         result
     }
 
-    /// After a `delete-self-durable` whose reset is in the bucket (ADR
-    /// 0028): the snapshot of the empty database at it, then the erase,
-    /// at once and bounded (the actor is given up right after).
     /// After the snapshot at a delete's reset at `head`, before its erase:
     /// an upload given up on (an idle or periodic snapshot's one attempt,
     /// on this node or an earlier holder's) may land after the erase lists
@@ -1598,6 +1595,9 @@ impl ActorState {
         }
     }
 
+    /// After a `delete-self-durable` whose reset is in the bucket (ADR
+    /// 0028): the snapshot of the empty database at it, then the erase,
+    /// at once and bounded (the actor is given up right after).
     async fn after_durable_delete(&mut self, empty: wasmkeep_storage::wal::Changes) {
         let Some(slot) = self.replica().cloned() else {
             return;

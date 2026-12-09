@@ -42,11 +42,12 @@
 //!
 //! Nothing is restored, activated or uploaded.
 //!
-//! **An erase owed by a delete.** A delete's erase that did not finish
-//! ([`Queue::owe_erase`]) makes the delete's own release queue its pass
-//! due at once (past the clock skew bound) and at a zero window
-//! ([`Entry::erase`]), only while that release's head is still the
-//! snapshot at the reset ([ADR 0028](../../../../docs/adr/0028-actors-that-end.md),
+//! **An erase owed by a delete.** Every delete, its erase finished or not
+//! ([`Queue::owe_erase`]), makes the delete's own release queue its pass
+//! due once an upload given up on before it can no longer land
+//! (`late_landing`, past the clock skew bound) and at a zero window
+//! ([`Entry::erase`]), also for a class with an idle limit, only while
+//! that release's head is still the snapshot at the reset ([ADR 0028](../../../../docs/adr/0028-actors-that-end.md),
 //! section 3, step 6). The stub the delete left resident does not make
 //! that pass skip (the job checks it), and an actor in use puts it back as
 //! a passing obstacle does.
@@ -175,9 +176,9 @@ pub(crate) struct Entry {
     /// Passes of this chain in a row, before this one, that stopped at
     /// the deadline having deleted nothing.
     pub(crate) fruitless: u32,
-    /// The release of a delete whose erase did not finish (ADR 0028,
-    /// section 3, step 6): the pass is due at once and deletes at a zero
-    /// window, as the erase would have ([`Queue::owe_erase`]).
+    /// The release of a delete (ADR 0028, section 3, step 6): the pass is
+    /// due `late_landing` after it and deletes at a zero window, as the
+    /// erase did, once more, or finishes it ([`Queue::owe_erase`]).
     pub(crate) erase: bool,
 }
 
@@ -257,7 +258,7 @@ pub(crate) struct Queue {
     /// Tests: a pass's deletes in batches of `.0`, and its deadline after
     /// `.1` batches.
     limit: std::sync::Mutex<Option<(usize, usize)>>,
-    /// Erases after a delete that did not finish, by record key: the
+    /// Erases owed by deletes (every delete owes one), by record key: the
     /// position of the snapshot at the reset ([`Self::owe_erase`]).
     owed: std::sync::Mutex<HashMap<String, SegmentId>>,
 }
