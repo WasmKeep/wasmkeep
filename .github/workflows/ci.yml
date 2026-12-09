@@ -272,19 +272,29 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
-  # Three jobs, not a matrix: a matrix skipped as a whole reports one check
-  # under its unexpanded name, and each of these names is a required check.
-  # 90 minutes: the full suite took 44 of 45 here, then 51 after the
-  # connector suites, and two runs on slow runners were stopped at 60 with
-  # nothing failing. A limit costs the queue nothing until a run hangs;
-  # splitting the TLS copy of the cluster suite into its own job would take
-  # a second runner and a second build.
-  test-linux:
-    name: test (ubuntu-latest)
+  # Three required checks, each one job by its old name: a matrix skipped as
+  # a whole reports one check under its unexpanded name, and each of these
+  # names is a required check. The two Linux suites run as matrices of four
+  # shards (`--partition count:K/4`, nextest), and the jobs "test
+  # (ubuntu-latest)" and "test (ubuntu-24.04-arm)" pass only when every
+  # shard did. One job each took 51 to 53 minutes, most of it running the
+  # tests; each shard builds the workspace again (from a cache all four
+  # share, saved by the first on main) and runs a quarter of them.
+  # `--no-fail-fast`: a full run reports every failing test, not the first.
+  # 90 minutes per shard on x86_64, as the whole suite had: the full suite
+  # took 44 of 45 here, then 51 after the connector suites, and two runs on
+  # slow runners were stopped at 60 with nothing failing. A limit costs the
+  # queue nothing until a run hangs.
+  test-linux-shard:
+    name: test (ubuntu-latest, shard ${{ matrix.shard }}/4)
     timeout-minutes: 90
     needs: changes
     if: ${{ !cancelled() && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && needs.changes.result != 'skipped' && (needs.changes.result != 'success' || needs.changes.outputs.code != 'false') }}
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
     services:
       postgres:
         image: postgres:18.4
@@ -303,7 +313,8 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          shared-key: test-linux
+          save-if: ${{ github.ref == 'refs/heads/main' && matrix.shard == 1 }}
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 26
@@ -318,23 +329,40 @@ jobs:
       # Nightly and dispatched runs (the only ones this job has) run all of
       # the cluster suite's TLS copy; the `pr` profile (.config/nextest.toml)
       # is for a pull request run by hand.
-      - run: cargo nextest run --workspace --locked --no-tests=pass ${{ github.event_name == 'pull_request' && '--profile pr' || '' }}
+      - run: cargo nextest run --workspace --locked --no-tests=pass --no-fail-fast --partition "count:${{ matrix.shard }}/4" ${{ github.event_name == 'pull_request' && '--profile pr' || '' }}
 
-  test-linux-arm:
-    name: test (ubuntu-24.04-arm)
-    # The whole workspace on the arm64 runner took 40 to 45 minutes in the
-    # dispatched and nightly runs of early December, and was cancelled at
-    # 45 with every test so far passing (3,450 of 3,627 in one run). Still
+  test-linux:
+    name: test (ubuntu-latest)
+    needs: [changes, test-linux-shard]
+    if: ${{ !cancelled() && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && needs.changes.result != 'skipped' && (needs.changes.result != 'success' || needs.changes.outputs.code != 'false') }}
+    timeout-minutes: 5
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          RESULT: ${{ needs.test-linux-shard.result }}
+        run: |
+          [ "$RESULT" = success ] || { echo "::error::the shards of test (ubuntu-latest): $RESULT"; exit 1; }
+          echo "every shard passed"
+
+  test-linux-arm-shard:
+    name: test (ubuntu-24.04-arm, shard ${{ matrix.shard }}/4)
+    # The whole workspace on the arm64 runner took 40 to 51 minutes in one
+    # job; a shard runs a quarter of the tests after the same build. Still
     # ended if it hangs.
     timeout-minutes: 60
     needs: changes
     if: ${{ !cancelled() && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && needs.changes.result != 'skipped' && (needs.changes.result != 'success' || needs.changes.outputs.code != 'false') }}
     runs-on: ubuntu-24.04-arm
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          shared-key: test-linux-arm
+          save-if: ${{ github.ref == 'refs/heads/main' && matrix.shard == 1 }}
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 26
@@ -349,7 +377,20 @@ jobs:
       # Nightly and dispatched runs (the only ones this job has) run all of
       # the cluster suite's TLS copy; the `pr` profile (.config/nextest.toml)
       # is for a pull request run by hand.
-      - run: cargo nextest run --workspace --locked --no-tests=pass ${{ github.event_name == 'pull_request' && '--profile pr' || '' }}
+      - run: cargo nextest run --workspace --locked --no-tests=pass --no-fail-fast --partition "count:${{ matrix.shard }}/4" ${{ github.event_name == 'pull_request' && '--profile pr' || '' }}
+
+  test-linux-arm:
+    name: test (ubuntu-24.04-arm)
+    needs: [changes, test-linux-arm-shard]
+    if: ${{ !cancelled() && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && needs.changes.result != 'skipped' && (needs.changes.result != 'success' || needs.changes.outputs.code != 'false') }}
+    timeout-minutes: 5
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          RESULT: ${{ needs.test-linux-arm-shard.result }}
+        run: |
+          [ "$RESULT" = success ] || { echo "::error::the shards of test (ubuntu-24.04-arm): $RESULT"; exit 1; }
+          echo "every shard passed"
 
   # Not on pull requests or pushes: macOS is no release target and has no
   # code path of its own, its runners are the scarcest, and this is the
@@ -386,7 +427,7 @@ jobs:
       # 2 s on this throwaway runner (Linux has 28,232 ports and 60 s).
       - name: More ephemeral ports, shorter TIME_WAIT
         run: sudo sysctl -w net.inet.ip.portrange.first=16384 net.inet.ip.portrange.hifirst=16384 net.inet.tcp.msl=1000
-      - run: cargo nextest run --workspace --locked --no-tests=pass --profile macos
+      - run: cargo nextest run --workspace --locked --no-tests=pass --no-fail-fast --profile macos
 
   msrv:
     name: MSRV
