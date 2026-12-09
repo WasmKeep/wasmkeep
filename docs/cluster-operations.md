@@ -1014,3 +1014,38 @@ nothing removed; run it again (it goes on where it stopped). `--force`
 removes the data anyway: only after `wasmkeep cluster fence` of each node
 still listed. A delete cannot be undone, except from a bucket that keeps
 old versions ([backup and restore](deploy/backup-and-restore.md)).
+
+## What the bucket keeps for good
+
+History collection, version collection and the removal of released node
+leases keep most of the bucket bounded by the live actors, the recent
+versions and the live nodes ([ADR 0012](adr/0012-bucket-garbage-collection.md)).
+Three kinds of object are not collected by anything yet. They are small
+each, but they grow with use, not with what is live, so size them:
+
+- **Three objects per actor that ever ended.** A delete (`delete-self`,
+  `wasmkeep actor delete`, idle expiry) erases the actor's history but
+  keeps its reset segment, the snapshot under it and its ownership
+  record, so that a later actor at the same address starts at a higher
+  generation. An app that ends 10,000 short-lived actors a day adds about
+  30,000 objects a day, and every scan of the app's ownership records
+  (idle expiry, the removal of released node leases) reads all of them.
+  Prefer reusing addresses (one actor per user, not per session) where
+  the design allows it.
+- **Versions a deploy left outside the chain of rollbacks.** Old versions
+  are deleted only along the current version's chain of previous
+  versions. A version you rolled back from, the directory of a deploy
+  that failed, and every version behind a manifest that cannot be read
+  stay, with their Wasm components.
+- **The leases of nodes that did not stop cleanly.** The live nodes
+  remove a node lease a day after a clean stop (once the app's upgrade
+  to 0.9 is finalized); a lease left by a crash
+  and fenced (by `wasmkeep cluster fence` or `cluster upgrade finalize`)
+  stays, and `wasmkeep cluster forget` refuses it. Reuse node ids across
+  restarts (the same id for the same machine or volume) so that a crash
+  adds no new object; a node that picks a new id at each start leaves one
+  per crash, and every node lists them all.
+
+All three go with the app (`wasmkeep app delete`). Rules to collect the
+first two may come later; until then the provider's own listing or
+inventory of the bucket shows how many there are.

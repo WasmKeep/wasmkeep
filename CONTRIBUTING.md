@@ -136,16 +136,27 @@ filesystem paths only.
 ## Contributor agreement
 
 Contributions need a signed **Contributor License Agreement** ([CLA.md](CLA.md)).
-The CLA check requires every commit author of a pull request to have
-signed, and each commit's author email must be linked to a GitHub account.
-To sign, post this exact comment on the pull request (once; it covers all
-your later contributions):
+The CLA check, the commit status `cla/verified`, requires every commit
+author of a pull request, and its opener, to have signed, and each
+commit's author email must be linked to a GitHub account. A co-author
+named in a `Co-authored-by:` trailer must have signed too, and the
+trailer must use their GitHub no-reply address
+(`ID+login@users.noreply.github.com`, shown in their GitHub email
+settings), the only address the check can map to an account; otherwise
+remove the trailer. To sign, post
+this exact comment on the pull request (once; it covers all your later
+contributions):
 
     I have read the CLA Document and I hereby sign the CLA
 
-The check then runs again; comment `recheck` to run it yourself. You keep
-the copyright in your work; the
-CLA lets the project ship it under Apache-2.0 and also under commercial
+The check then runs again on every open pull request you opened,
+authored or co-authored a commit in; comment `recheck` to run it yourself (after linking
+an email, say). If the check fails, its Details link says who has not
+signed and what to do. It runs from the base branch and never runs a pull
+request's code, so a change to the workflow or its script takes effect
+only once merged.
+
+You keep the copyright in your work; the CLA lets the project ship it under Apache-2.0 and also under commercial
 licenses ([ADR 0004](docs/adr/0004-cla-for-dual-licensing.md) explains why).
 
 ## License

@@ -898,7 +898,8 @@ exports OTLP over HTTP with protobuf to the collector's standard traces path. `-
 trace on a node: a request from outside, an alarm, and each socket
 message or close. The
 matching node-file settings are `[process]` `otlp-endpoint`, `trace-sample`
-and `trace-trust-incoming`. Collector credentials belong in
+and `trace-trust-incoming`; a key set in the file wins over its flag
+([the node file](reference/node-file.md#fields)). Collector credentials belong in
 `OTEL_EXPORTER_OTLP_HEADERS`, not the node file.
 
 An incoming `traceparent` keeps its trace id. Its sampled flag is ignored

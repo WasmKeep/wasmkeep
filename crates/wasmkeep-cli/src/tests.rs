@@ -1063,6 +1063,9 @@ fn idle_limits_and_app_delete_parse() {
         assert!(deploy(&["--expire-after-idle", bad]).is_err(), "{bad}");
     }
     assert!(deploy(&["--rollback", "--expire-after-idle", "c=1h"]).is_err());
+    // A rollback restores the previous version's write modes as they were
+    // (issue #488): --writes beside it is refused, not ignored.
+    assert!(deploy(&["--rollback", "--writes", "orders=strict"]).is_err());
     assert!(deploy(&["--recreate", "--actor", "c=c.wasm"]).is_ok());
     assert!(deploy(&["--recreate", "--rollback"]).is_err());
     // `app delete --app T/A --bucket ...`, with its wait and --force.

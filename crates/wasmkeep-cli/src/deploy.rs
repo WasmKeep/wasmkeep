@@ -110,6 +110,7 @@ pub(super) struct DeployArgs {
             "front", "no_front", "front_config", "front_requires",
             "expire_after_idle", "assets", "no_assets", "assets_not_found",
             "assets_front_first", "assets_immutable", "assets_verify",
+            "writes",
         ]
     )]
     rollback: bool,
