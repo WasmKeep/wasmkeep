@@ -79,6 +79,9 @@ The text under a version's heading is its GitHub release text
   immutable** (#487). Removing or narrowing an `immutable` prefix let a
   changed file through at a name browsers cache for a year; the check
   now reads the preceding version's prefixes as well as the new ones.
+  The protection reaches back one deploy only: a deploy that drops the
+  prefix and keeps the bytes, followed by one that changes them, is
+  still accepted (#487 stays open for that).
 - **A relayed WebSocket upgrade suspects its peer as a request does**
   (#481): an answer that proves the peer alive (its actor's error, an
   owner it saw elsewhere) no longer takes it out of choice.
