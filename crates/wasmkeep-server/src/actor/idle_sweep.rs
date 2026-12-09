@@ -9,6 +9,7 @@ use futures_util::StreamExt as _;
 use object_store::{ObjectMeta, ObjectStoreExt as _, path::Path};
 use wasmkeep_cluster::lease::Version;
 use wasmkeep_cluster::node_lease::OwnerRecord;
+use wasmkeep_cluster::object_store::written_key;
 use wasmkeep_cluster::replication::{Listing, idle_collectable};
 use wasmkeep_cluster::state_root::Family;
 
@@ -103,17 +104,14 @@ impl Sweep {
         } else {
             format!("{bucket_prefix}/")
         };
+        // Keys are kept as written (each segment unescaped), the form a
+        // release queues its entry under and `address_of` decodes: a
+        // listed location escapes a `%` of an escaped name once more.
         let present: HashSet<_> = listed
             .iter()
-            .filter_map(|m| {
-                Some((
-                    m.location.as_ref().strip_prefix(bucket_prefix.as_str())?,
-                    m.e_tag.as_deref()?,
-                ))
-            })
+            .filter_map(|m| Some((written_key(&bucket_prefix, &m.location)?, m.e_tag.clone()?)))
             .collect();
-        self.skipped
-            .retain(|(key, etag)| present.contains(&(key.as_str(), etag.as_str())));
+        self.skipped.retain(|entry| present.contains(entry));
         // Unvisited records come before repeaters (including records without
         // ETags and passes that never acquired). Wrap only after the tail.
         if let Some(cursor) = &self.cursor {
@@ -127,11 +125,7 @@ impl Sweep {
                 if modified(&meta).saturating_add(age) >= now {
                     return None;
                 }
-                let key = meta
-                    .location
-                    .as_ref()
-                    .strip_prefix(bucket_prefix.as_str())?
-                    .to_owned();
+                let key = written_key(&bucket_prefix, &meta.location)?;
                 let Some(address) = address_of(inner, cluster, &key) else {
                     count("skipped");
                     return None;
@@ -593,6 +587,40 @@ pub(crate) mod tests {
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].key, key);
         assert!(!key.starts_with("p/"));
+    }
+
+    /// A name with an escaped byte (`Room` is written `%52oom`, which the
+    /// store lists as `%2552oom`) is judged as itself, not as the actor
+    /// `%52oom`, and queued under the key a release would use (#477).
+    #[tokio::test]
+    async fn idle_sweep_judges_a_name_with_an_escaped_byte_as_itself() {
+        let mut config = ClusterConfig::new(
+            "b",
+            "http://b",
+            Arc::new(object_store::memory::InMemory::new()),
+        );
+        config.prefix = "p".into();
+        let (_dir, service, cluster) = fixture_with(config);
+        let key = released(&cluster, "Room").await;
+        assert!(key.ends_with("/%52oom"), "{key}");
+        let mut sweep = Sweep::default();
+        let now = now_ms() + 3_600_000;
+        sweep.round(&service.inner, &cluster, now).await;
+        let entries = cluster.idle_passes.entries();
+        assert_eq!(entries.len(), 1, "the actor Room is queued");
+        assert_eq!(entries[0].key, key);
+        assert!(sweep.skipped.is_empty());
+        // The release's own entry is recognised as the same one.
+        cluster.idle_passes.clear();
+        cluster.idle_passes.push(Entry::first_pass(
+            key.clone(),
+            1,
+            Version("v".into()),
+            0,
+            now,
+        ));
+        sweep.round(&service.inner, &cluster, now).await;
+        assert_eq!(cluster.idle_passes.len(), 1);
     }
 
     #[tokio::test]

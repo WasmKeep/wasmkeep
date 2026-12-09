@@ -39,6 +39,18 @@ The text under a version's heading is its GitHub release text
   word, so 0.13.0 and 0.13.1 nodes can run side by side in either
   direction; it gates no format.
 
+### Fixed
+
+- **The idle sweep judged the wrong actor when a name has an escaped
+  byte** (#477). For an actor whose name has an uppercase letter, `@`,
+  `:`, a space or a non-ASCII byte (`Room`, `user@example.com`), the
+  sweep that recovers lost idle passes (ADR 0042) read the listing's
+  spelling of the record's key as the name, judged the history of
+  another actor (`%52oom` for `Room`), found it compact and never queued
+  the real one, whose history stayed at up to 64 segments until its next
+  write. It now reads each listed key back as it was written, the key a
+  release queues its own pass under. No data was lost.
+
 ## 0.13.0 (2026-12-08)
 
 **A PostgreSQL connector: an app declares a database in `[connections]`,
