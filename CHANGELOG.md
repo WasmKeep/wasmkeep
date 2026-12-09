@@ -30,8 +30,9 @@ The text under a version's heading is its GitHub release text
   New: `wasmkeep_witness_rewrites_total{why,to,outcome}`,
   `wasmkeep_witness_resumes_total`, and the reason `spent` of
   `wasmkeep_witness_tenures`. No new format; before the finalize a node
-  holds its tenures as 0.12 does. Every node of 0.13.1 announces a new
-  capability word, `witness-open`: its witness store answers a holder
+  holds its tenures as 0.12 does. A node of 0.13.1 that announces
+  `witness` (a cluster listener, and not `--no-witness`) also announces a
+  new capability word, `witness-open`: its witness store answers a holder
   that has landed nothing of its own generation yet, where the store of
   0.13.0 refuses it. Such a holder resumes on a store, or names it in a
   second write of its record, only while that store's node announces the

@@ -63,7 +63,11 @@
 //! missing after a takeover; no position of an earlier generation reaches
 //! a store whose node lacks the word (seen at the store); a `0.13.0`
 //! holder never writes its record twice. Mutation that must fail: a
-//! holder that ignores the word.
+//! holder that ignores the word. This schedule models the rule (its holder
+//! is the simulation's, calling `takeover::opens` itself); the node's own
+//! gates, before a resume and on a rewrite's choice and send, are covered
+//! by tests that observe its outgoing witness calls
+//! (`replica::tests::peer` and `cluster::tests` in `wasmkeep-server`).
 #![cfg(madsim)]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 

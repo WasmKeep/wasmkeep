@@ -716,7 +716,8 @@ floor, in either direction.
 yet (it just took the actor over, or acquired, and its level ended before
 its first write reached the bucket) tells a store where the bucket is
 with a position of the tenure before it. The store of 0.13.0 refuses
-that. Every node of 0.13.1 announces `witness-open` on its heartbeat, and
+that. A node of 0.13.1 that announces `witness` also announces
+`witness-open` on its heartbeat, and
 such a tenure asks only a store whose node announces it now: it does not
 resume on a node of 0.13.0 (it stays strict, and is not counted as
 silent, until its first write lands or that node is upgraded), and a

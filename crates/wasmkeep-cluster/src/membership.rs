@@ -154,7 +154,9 @@ pub struct NodeInfo {
     /// names that store in a second write of its record (heartbeat line
     /// 11, `witness-open`). A holder sends such a position only to a store
     /// whose node announces it now: the store of 0.13.0 refuses it.
-    /// Announced with `witness-landings` by every node from 0.13.1.
+    /// Announced with `witness` and `witness-landings`, from 0.13.1: only
+    /// by a node with a cluster listener whose configuration does not
+    /// withhold the witness.
     pub can_witness_open: bool,
     /// It reads manifest format 10 (`connection` lines), opens a secrets
     /// set with a `_connection` scope and links `wasmkeep:connect`

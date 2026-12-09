@@ -1174,8 +1174,10 @@ is answered as done and stores nothing. A holder that has written nothing
 in its tenure yet tells a store where the bucket is that way. The store
 of `0.13.0` refuses such a position, and the floor does not fence it: an
 app finalized at `0.13` may run `0.13.0` beside `0.13.1`, and a node may
-go back to `0.13.0`. So every node of `0.13.1` announces a capability
-word, **`witness-open`**, beside `witness-landings`: "my store answers
+go back to `0.13.0`. So a node of `0.13.1` announces a capability word,
+**`witness-open`**, wherever it announces `witness` and
+`witness-landings` (a cluster listener, the witness not withheld): "my
+store answers
 `landed` at a position of an earlier generation than the tenure's". It
 gates no format (ADR 0043, section 1, allows such a word in a patch
 release). A holder tells a store such a position only while that store's
@@ -1261,7 +1263,11 @@ write.
   a resume, from the peer view (`WitnessCalls::opens_earlier`), and over
   each candidate of a rewrite (`Cluster::rewrite_candidates`), whose
   position is the one step 3 then sends (the hold's acknowledged head).
-  The list an acquisition chooses from is not narrowed.
+  Step 3 reads the word again on the live view, against the position it
+  sends, after the waits for the actor's lock and the backlog: a node that
+  went back to `0.13.0` meanwhile is sent nothing, the attempt is
+  forgotten as one whose store did not answer, and the next try chooses
+  without it. The list an acquisition chooses from is not narrowed.
 - **Not built:** a rewrite for a parked hold (its actor is not running;
   its record names its witness until the wake), and for a tenure whose
   record names a witness its level did not start on (`refused`).
