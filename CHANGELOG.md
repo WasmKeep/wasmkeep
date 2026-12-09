@@ -64,12 +64,6 @@ The text under a version's heading is its GitHub release text
   files, scripts) at `main`, not at the release it was built from, so a
   released page could point at an example that had changed or moved since.
   The links now name the release's tag, the files the build checked.
-- **CI: the full run's Linux test suites run in four shards each**, on
-  x86_64 and arm64 (`cargo nextest run --partition count:K/4`), where one
-  job took 51 to 53 minutes. The checks `test (ubuntu-latest)` and
-  `test (ubuntu-24.04-arm)` remain, and pass only when every shard did.
-  Every full test run, macOS included, now reports all failing tests
-  instead of stopping at the first (`--no-fail-fast`).
 
 ## 0.13.0 (2026-12-08)
 
