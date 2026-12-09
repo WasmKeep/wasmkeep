@@ -463,7 +463,10 @@ impl ActorService {
                         let response = cluster
                             .forward_upgrade(&peer, req, opener, permit, self.inner.close_wait)
                             .await;
-                        if sent && response.status().is_server_error() {
+                        // As a request's: an answer that proves the peer
+                        // alive (its actor's error, an owner it saw
+                        // elsewhere) suspects nobody.
+                        if sent && super::routing::peer_failed(&response) {
                             cluster.suspect(&peer);
                         }
                         return response;
