@@ -73,9 +73,12 @@ licenses, so it asks for a CLA.
   one pull request on demand.
 - **Concurrency.** Signatures queue in one group and are never cancelled
   or replaced; evaluations have a group per pull request.
-- **What the repository settings add** (applied by the maintainer):
-  `cla/verified` as a required status on `main`, code-owner review on
-  `main`, and protection of the `cla-signatures` branch.
+- **What the repository settings add** (applied by the maintainer, in
+  this order): an Actions policy that allows `pull_request_target` (until
+  then the check's runs end in a startup failure, while signing and
+  `recheck`, which run on comments, work), `cla/verified` as a required
+  status on `main`, code-owner review on `main`, and protection of the
+  `cla-signatures` branch.
 
 ## Consequences
 

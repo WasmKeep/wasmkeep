@@ -7,8 +7,8 @@
 #   cla.sh check PR     evaluate one pull request and publish the commit
 #                       status `cla/verified` on its head commit
 #   cla.sh sign         record the commenter's signature, then evaluate the
-#                       open pull requests the commenter opened or authored
-#                       a commit in
+#                       pull request signed on and the other open ones the
+#                       commenter opened or authored a commit in
 #
 # Environment: GH_TOKEN, REPO (owner/name), SCRIPT_REF (the commit the
 # workflow runs from), SIGNATURES_BRANCH, SIGNATURES_PATH, CLA_PATH,
@@ -263,19 +263,24 @@ record() {
   return 1
 }
 
-# The open pull requests the signer opened or authored a commit in, the one
-# signed on first.
+# The other open pull requests the signer opened or authored a commit in,
+# one per line in $work/signer_prs. Each listing is read
+# whole before it is searched; a listing that fails fails the run.
 signer_prs() {
-  echo "$PR"
+  : > "$work/signer_prs"
   gh api --paginate "repos/$REPO/pulls?state=open&per_page=100" \
     --jq '.[] | "\(.number) \(.user.id)"' > "$work/open.txt"
   local number opener
   while read -r number opener; do
     [ "$number" = "$PR" ] && continue
-    if [ "$opener" = "$USER_ID" ] \
-        || gh api --paginate "repos/$REPO/pulls/$number/commits?per_page=100" --jq '.[].author.id // empty' \
-           | grep -qx "$USER_ID"; then
-      echo "$number"
+    if [ "$opener" = "$USER_ID" ]; then
+      echo "$number" >> "$work/signer_prs"
+      continue
+    fi
+    gh api --paginate "repos/$REPO/pulls/$number/commits?per_page=100" \
+      --jq '.[].author.id // empty' > "$work/authors.txt"
+    if grep -qx "$USER_ID" "$work/authors.txt"; then
+      echo "$number" >> "$work/signer_prs"
     fi
   done < "$work/open.txt"
 }
@@ -290,10 +295,13 @@ case "${1:-}" in
       exit 0
     fi
     record
+    # The pull request signed on first, then the signer's others.
     rc=0
-    for n in $(signer_prs); do
-      evaluate "$n" || rc=1
-    done
+    evaluate "$PR" || rc=1
+    signer_prs
+    while read -r n; do
+      evaluate "$n" < /dev/null || rc=1
+    done < "$work/signer_prs"
     exit "$rc"
     ;;
   *)
