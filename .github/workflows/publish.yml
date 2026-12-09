@@ -17,7 +17,8 @@ name: publish
 #   each registry what it already has. A failure here stops everything
 #   before anything is published.
 # - The three publishing jobs build nothing and run no package's code: each
-#   takes the files `packages` built and uploads them. Only they hold the
+#   takes the files `packages` built and uploads them. The npm job also
+#   runs scripts/npm-dist-tag.py again, alone, to check its tag still holds. Only they hold the
 #   identity the registries trust, behind the `registries` environment. A
 #   registry that already has the version starts no job and asks for no
 #   approval.

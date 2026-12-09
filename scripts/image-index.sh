@@ -19,11 +19,18 @@
 # exactly the digests of the directory: the comparison alone, for its tests.
 set -euo pipefail
 
-# The index's platform digests and the directory's, sorted, one per line.
+# The directory's digests, one per line, as an index names them.
+built() {
+  local f
+  for f in "$1"/*; do [ -f "$f" ] && echo "sha256:${f##*/}"; done
+  return 0
+}
+
+# The index's platform digests and the directory's, sorted, compared.
 same() {
   local have want
   have=$(jq -r '.manifests[]?.digest' "$1" | sort)
-  want=$(find "$2" -maxdepth 1 -type f -printf 'sha256:%f\n' | sort)
+  want=$(built "$2" | sort)
   [ -n "$want" ] && [ "$have" = "$want" ]
 }
 
@@ -35,7 +42,7 @@ fi
 
 [ $# = 4 ] || { echo "usage: $0 <image> <tag> <digests dir> <signing identity>" >&2; exit 2; }
 image=$1 tag=$2 digests=$3 identity=$4
-[ "$(find "$digests" -maxdepth 1 -type f | wc -l)" = 2 ] || {
+[ "$(built "$digests" | wc -l)" = 2 ] || {
   echo "::error::expected two platform digests"; ls "$digests"; exit 1; }
 
 existing=$(mktemp)
@@ -44,13 +51,13 @@ if [ "$tag" != dev ] && docker buildx imagetools inspect "$image:$tag" --raw > "
   if ! same "$existing" "$digests"; then
     echo "::error::$image:$tag exists already, with other images: a published version's image is not replaced (delete the tag by hand if it never was released)"
     echo "the tag holds:"; jq -r '.manifests[]?.digest' "$existing"
-    echo "this run built:"; find "$digests" -maxdepth 1 -type f -printf 'sha256:%f\n'
+    echo "this run built:"; built "$digests"
     exit 1
   fi
   echo "::notice::$image:$tag exists already with this run's images: resuming at its signature"
 else
-  # shellcheck disable=SC2046 # one argument per digest
-  docker buildx imagetools create -t "$image:$tag" $(find "$digests" -maxdepth 1 -type f -printf "$image@sha256:%f ")
+  mapfile -t sources < <(built "$digests" | sed "s|^|$image@|")
+  docker buildx imagetools create -t "$image:$tag" "${sources[@]}"
 fi
 digest=$(docker buildx imagetools inspect "$image:$tag" --format '{{json .Manifest}}' | jq -r .digest)
 docker buildx imagetools inspect "$image@$digest"
