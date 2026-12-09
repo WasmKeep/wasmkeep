@@ -275,8 +275,10 @@ instance, no `on-init`):
    the release landed before the erase gave up (a `delete-self` whose
    files went erases in the background while the actor stays resident),
    or when the actor is acquired again first: the history then stays
-   until the actor writes again and a later snapshot collects it.
-   Outcomes remain readable and expire after the request TTL (one hour).
+   until the actor writes again and a later snapshot collects it. For a
+   class with an idle limit, the next idle expiry visit deletes the actor
+   again while anything is left below the reset (ADR 0042, amendment of
+   2026-12-09). Outcomes remain readable and expire after the request TTL (one hour).
 
 **By the actor's state:**
 

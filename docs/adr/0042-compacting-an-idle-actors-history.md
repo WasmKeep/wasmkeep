@@ -793,10 +793,22 @@ snapshot is still uploading now cancels that upload first, so a request
 not yet sent is never sent.
 
 The cost is one pass per delete: a record read, an acquisition, a
-listing and a release, and the deletes of whatever landed. What it does
-not cover, as before: idle compaction off (the switch still stops every
-pass), a full queue, a restart before the pass, a release whose answer
-is lost, and an actor acquired again first (a wake within the delay
-drops the pass; what landed then stays until a later snapshot of the
-actor collects it). No format changes: the pass, its entry and the
+listing and a release, and the deletes of whatever landed. What the pass
+does not cover: idle compaction off (the switch still stops every pass),
+a full queue, a restart before the pass, a release whose answer is lost,
+and an actor acquired again first (a wake within the delay drops the
+pass; what landed then stays until a later snapshot of the actor
+collects it).
+
+For a class with an idle limit, which the idle sweep leaves out, the
+retry is idle expiry (#471). An expiry job that restores a delete's own
+empty database at the head keeps the actor as deleted only if the
+actor's history is down to the reset and the snapshot at it; with
+anything else left (an erase that failed or was lost, a late landing
+after the second erase, a snapshot after the delete that failed) it
+deletes the actor again, which erases at a zero window, one limit after
+the record was last written. Only a visit that found the history compact
+is remembered, so later passes skip the record. For a class without a
+limit, what the pass misses stays until a later snapshot of the actor
+collects it, as before. No format changes: the pass, its entry and the
 record are those of the previous amendment.

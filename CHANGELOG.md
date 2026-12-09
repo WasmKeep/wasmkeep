@@ -62,10 +62,12 @@ The text under a version's heading is its GitHub release text
   reset, snapshot and erase), counted it in
   `wasmkeep_actor_deletes_total{how="expired"}`, and spent the pass's
   budget of 100 on dead actors before live ones. The job now recognises
-  a delete's own empty database, deletes nothing and counts the new
-  reason `deleted` of `wasmkeep_expiry_kept_total`, and the collecting
-  node skips the record while it is unchanged (remembered in memory: a
-  restart costs each such record one more acquisition). No data was
+  a delete's own empty database with its history down to the reset and
+  the snapshot at it, deletes nothing and counts the new reason `deleted`
+  of `wasmkeep_expiry_kept_total`, and the collecting node skips the
+  record while it is unchanged (remembered in memory: a restart costs
+  each such record one more acquisition). A history with more left (an
+  erase that failed) is deleted again, which erases it. No data was
   lost: only empty actors were deleted again.
 - **The idle sweep judged the wrong actor when a name has an escaped
   byte** (#477). For an actor whose name has an uppercase letter, `@`,

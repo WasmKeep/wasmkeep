@@ -22,6 +22,18 @@ async fn expiring(
     idle: Duration,
     limit: Duration,
 ) -> Node {
+    expiring_with(id, data, store, idle, limit, LATE_LANDING).await
+}
+
+/// [`expiring`], a delete's second erase `late` after its release.
+async fn expiring_with(
+    id: &str,
+    data: &Path,
+    store: &Arc<dyn ObjectStore>,
+    idle: Duration,
+    limit: Duration,
+    late: Duration,
+) -> Node {
     node_configured(
         id,
         data,
@@ -36,7 +48,7 @@ async fn expiring(
             let cluster = config.cluster.as_mut().unwrap();
             cluster.expiry_every = PASS;
             // A delete's second erase comes this long after its release.
-            cluster.late_landing = LATE_LANDING;
+            cluster.late_landing = late;
         },
     )
     .await
@@ -330,4 +342,82 @@ async fn an_upload_landing_after_a_deletes_erase_is_erased_again() {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     }
+}
+
+/// The collecting node remembers a deleted actor's record (#471). The
+/// actor is then written again from another node, and the collecting
+/// node only reads it: that read's release must not be taken for the
+/// deleted actor's, or the actor, with data again, would never expire.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_actor_written_again_after_its_delete_still_expires() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+    let idle = Duration::from_millis(200);
+    let limit = Duration::from_secs(1);
+    let a = expiring("a", dirs[0].path(), &store, idle, limit).await;
+    let b = expiring("b", dirs[1].path(), &store, idle, limit).await;
+    settle().await;
+    write(b.addr, "again", 2).await;
+    eventually("expired", async || deleted(&store, "again").await).await;
+    // Its second erase, then a visit that finds it deleted and compact:
+    // remembered on the collecting node from then on.
+    tokio::time::sleep(limit * 4).await;
+    // Written again elsewhere, then only read on the collecting node.
+    write(b.addr, "again", 3).await;
+    eventually("hibernated on b", async || b.service.resident() == 0).await;
+    let r = poll_get(a.addr, "/actor/t/again/durable").await;
+    assert_eq!((r.status, r.body.trim()), (200, "3"), "{:?}", r.node);
+    assert_eq!(r.node.as_deref(), Some("a"), "the read ran elsewhere");
+    let started = std::time::Instant::now();
+    while !deleted(&store, "again").await {
+        assert!(
+            started.elapsed() < Duration::from_secs(15),
+            "the actor written again never expired: {:?}",
+            actor_keys(&store, "again").await
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(read(b.addr, "again").await, "0");
+}
+
+/// An object left below a delete's reset (an erase that failed, or was
+/// lost, and no second erase: a class with an idle limit has no idle
+/// sweep to retry it) is erased by the next expiry visit, which deletes
+/// the actor again instead of keeping it as deleted.
+#[tokio::test(flavor = "multi_thread")]
+async fn history_left_under_a_deleted_head_is_erased_by_the_next_expiry() {
+    use object_store::ObjectStoreExt as _;
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+    let idle = Duration::from_millis(200);
+    let limit = Duration::from_secs(1);
+    // No second erase within the test.
+    let late = Duration::from_secs(600);
+    let _a = expiring_with("a", dirs[0].path(), &store, idle, limit, late).await;
+    let b = expiring_with("b", dirs[1].path(), &store, idle, limit, late).await;
+    settle().await;
+    write(b.addr, "left", 3).await;
+    let old = actor_keys(&store, "left").await;
+    let r = send(b.addr, "POST", "/actor/t/left/delete-durable", "").await;
+    assert_eq!((r.status, r.body.trim()), (200, "deleted"));
+    eventually("deleted", async || deleted(&store, "left").await).await;
+    let now = actor_keys(&store, "left").await;
+    let leftover = old.iter().find(|k| !now.contains(k)).unwrap();
+    store
+        .put(
+            &object_store::path::Path::from(leftover.as_str()),
+            vec![0].into(),
+        )
+        .await
+        .unwrap();
+    let started = std::time::Instant::now();
+    while actor_keys(&store, "left").await.contains(leftover) {
+        assert!(
+            started.elapsed() < Duration::from_secs(15),
+            "the leftover stayed: {:?}",
+            actor_keys(&store, "left").await
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    eventually("deleted", async || deleted(&store, "left").await).await;
 }
