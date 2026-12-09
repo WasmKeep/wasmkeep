@@ -637,9 +637,15 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
+      contents: read    # scripts/image-index.sh
       packages: write   # the index and its signature
       id-token: write   # keyless signing: the workflow's OIDC identity
     steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts/image-index.sh
+          sparse-checkout-cone-mode: false
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: image-digest-*
@@ -656,22 +662,14 @@ jobs:
         run: |
           image=ghcr.io/${GITHUB_REPOSITORY,,}
           if [ "$REF_TYPE" = tag ]; then tag=${REF_NAME#v}; else tag=dev; fi
-          [ "$(ls digests | wc -l)" = 2 ] || { echo "::error::expected two platform digests"; ls digests; exit 1; }
           echo "$GH_TOKEN" | docker login ghcr.io -u "$ACTOR" --password-stdin
-          # A version's tag is written once: a second run of a tag's workflow
-          # must not point X.Y.Z at another image. (`dev` moves.)
-          if [ "$REF_TYPE" = tag ] && docker buildx imagetools inspect "$image:$tag" > /dev/null 2>&1; then
-            echo "::error::$image:$tag exists already: a published version's image is not replaced (delete the tag by hand if it never was released)"
-            exit 1
-          fi
-          docker buildx imagetools create -t "$image:$tag" $(printf "$image@sha256:%s " $(ls digests))
-          digest=$(docker buildx imagetools inspect "$image:$tag" --format '{{json .Manifest}}' | jq -r .digest)
-          docker buildx imagetools inspect "$image@$digest"
-          cosign sign --yes "$image@$digest"
-          cosign verify "$image@$digest" --certificate-identity "$IDENTITY" \
-            --certificate-oidc-issuer https://token.actions.githubusercontent.com > /dev/null
+          # A version's tag is written once (`dev` moves).
+          # A run stopped between the tag and the signature resumes on
+          # "Re-run failed jobs", which reuses this attempt's digests: the
+          # script signs an existing index of exactly these images, and
+          # refuses any other.
           echo "### Image" >> "$GITHUB_STEP_SUMMARY"
-          echo "\`$image:$tag\` = \`$image@$digest\` (signed)" >> "$GITHUB_STEP_SUMMARY"
+          scripts/image-index.sh "$image" "$tag" digests "$IDENTITY"
 
   # The toolchain image, per platform: like image-build, but the image a
   # release pushes is the image tested: built and pushed by digest, then
@@ -751,9 +749,15 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
+      contents: read    # scripts/image-index.sh
       packages: write   # the index and its signature
       id-token: write   # keyless signing: the workflow's OIDC identity
     steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts/image-index.sh
+          sparse-checkout-cone-mode: false
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: toolchain-digest-*
@@ -770,18 +774,11 @@ jobs:
         run: |
           image=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/toolchain
           if [ "$REF_TYPE" = tag ]; then tag=${REF_NAME#v}; else tag=dev; fi
-          [ "$(ls digests | wc -l)" = 2 ] || { echo "::error::expected two platform digests"; ls digests; exit 1; }
           echo "$GH_TOKEN" | docker login ghcr.io -u "$ACTOR" --password-stdin
           # Written once, as the server image's version tag.
-          if [ "$REF_TYPE" = tag ] && docker buildx imagetools inspect "$image:$tag" > /dev/null 2>&1; then
-            echo "::error::$image:$tag exists already: a published version's image is not replaced (delete the tag by hand if it never was released)"
-            exit 1
-          fi
-          docker buildx imagetools create -t "$image:$tag" $(printf "$image@sha256:%s " $(ls digests))
-          digest=$(docker buildx imagetools inspect "$image:$tag" --format '{{json .Manifest}}' | jq -r .digest)
-          docker buildx imagetools inspect "$image@$digest"
-          cosign sign --yes "$image@$digest"
-          cosign verify "$image@$digest" --certificate-identity "$IDENTITY" \
-            --certificate-oidc-issuer https://token.actions.githubusercontent.com > /dev/null
+          # A run stopped between the tag and the signature resumes on
+          # "Re-run failed jobs", which reuses this attempt's digests: the
+          # script signs an existing index of exactly these images, and
+          # refuses any other.
           echo "### Toolchain image" >> "$GITHUB_STEP_SUMMARY"
-          echo "\`$image:$tag\` = \`$image@$digest\` (signed)" >> "$GITHUB_STEP_SUMMARY"
+          scripts/image-index.sh "$image" "$tag" digests "$IDENTITY"

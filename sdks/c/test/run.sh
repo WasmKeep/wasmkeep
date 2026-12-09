@@ -8,9 +8,18 @@ cd "$(dirname "$0")"
 CC=${CC:-cc}
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
-# Sanitizers when the compiler has them; plain -O1 otherwise.
+# Sanitizers when the compiler has them; plain -O1 otherwise, said in the
+# output. WASMKEEP_C_SANITIZERS=required (CI) fails instead.
 san=(-fsanitize=address,undefined -fno-omit-frame-pointer)
-if ! echo 'int main(void){return 0;}' | "$CC" -x c - "${san[@]}" -o "$out/probe" 2>/dev/null; then san=(); fi
+if echo 'int main(void){return 0;}' | "$CC" -x c - "${san[@]}" -o "$out/probe" 2>/dev/null; then
+  echo "C SDK unit tests: $CC, with the address and undefined-behaviour sanitizers"
+elif [ "${WASMKEEP_C_SANITIZERS:-}" = required ]; then
+  echo "C SDK unit tests: $CC cannot build with -fsanitize=address,undefined" >&2
+  exit 1
+else
+  echo "C SDK unit tests: $CC has no sanitizers, plain build"
+  san=()
+fi
 "$CC" -std=c11 -O1 -g -Wall -Wextra -Werror -I.. "${san[@]}" \
   wire_test.c ../wasmkeep_wire.c ../wasmkeep_kv.c ../wasmkeep_workflow.c -o "$out/wire_test"
 "$out/wire_test"

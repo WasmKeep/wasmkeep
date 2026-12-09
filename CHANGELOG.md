@@ -61,6 +61,32 @@ The text under a version's heading is its GitHub release text
   the actor's next event. This also covers an alarm whose `on-init`
   clears or postpones it, so that `on-alarm` does not run.
 
+### Fixed
+
+- **A patch of an older line could not be published to npm.** The
+  release workflow published `@wasmkeep/sdk` without a distribution tag,
+  and npm refuses a version lower than its newest stable one without
+  one, after crates.io and PyPI may already have taken it. The workflow
+  now picks the tag before anything is published, and its log says which:
+  `latest` for a version at least as high as every stable one on npm,
+  `release-X.Y` for an older line's patch (0.12.2 after 0.13.0), so
+  `latest` never moves back, and `next` for a pre-release. It asks again
+  just before publishing, and stops if the answer changed.
+- A release whose image was tagged but not signed (the signing failed, or
+  the job was cancelled) can be finished with "Re-run failed jobs": when
+  the version's tag holds exactly the images that run built, the job
+  signs and verifies it instead of stopping at the existing tag. A tag
+  that holds other images is still refused. The same holds for the
+  toolchain image.
+- The C SDK's native unit tests (`sdks/c/test/run.sh`, with the address
+  and undefined-behaviour sanitizers) run on every pull request that
+  changes code, in a job of their own, not only in the nightly full run;
+  the run fails if the sanitizers are missing.
+- The docs site linked files of the repository (examples, deployment
+  files, scripts) at `main`, not at the release it was built from, so a
+  released page could point at an example that had changed or moved since.
+  The links now name the release's tag, the files the build checked.
+
 ## 0.13.0 (2026-12-08)
 
 **A PostgreSQL connector: an app declares a database in `[connections]`,

@@ -56,6 +56,12 @@ registry.
    registry that lacks the version wait for a reviewer. Before approving,
    look at the run: it is `publish.yml`, started by the release, on the
    tag. Approving publishes: a version on a registry stays there for good.
+   On npm the run picks the distribution tag itself, and its log and
+   summary say which (`scripts/npm-dist-tag.py`): `latest` for a version at
+   least as high as every stable one on npm, `release-X.Y` for an older
+   line's patch, so that `latest` never moves back, and `next` for a
+   pre-release. The npm job asks again just before it publishes, and stops
+   if the answer changed meanwhile. crates.io and PyPI have no such tag.
 5. **Check from outside.** https://docs.wasmkeep.dev shows the new
    version's docs once `docs.yml` has run (it builds only from a verified
    signed release tag). In an empty directory: `cargo add wasmkeep-sdk`,
@@ -79,7 +85,10 @@ release branch instead:
 - Run the [mixed-version check](#the-mixed-version-check) on that commit,
   then push both tags as in step 2.
 - The tag runs the branch's own copy of the workflows: backport a
-  workflow fix to the branch before tagging.
+  workflow fix to the branch before tagging. A patch of an older line
+  than the newest on npm needs the `publish.yml` of 0.13.1 or later, which
+  picks an npm distribution tag: an older copy publishes without one, and
+  npm refuses the version while crates.io and PyPI take it.
 - `docs.yml` publishes the patch's docs as the site, since the site shows
   the latest release.
 - Afterwards, forward-port the release's `CHANGELOG.md` section and the
@@ -246,6 +255,14 @@ to `PINNED_SHA256` at the top of the script and make it the default
 - **A registry refused, or an approval was rejected or ran out**: use
   "Re-run failed jobs" on the run, or run the workflow by hand on the tag
   (Run workflow, with the tag as the ref). It publishes the same files.
+- **The image was tagged, but not signed** (`cosign` failed, or the job
+  was cancelled): use "Re-run failed jobs" within a day, while the run's
+  image digests are kept. The version's tag already holds exactly those
+  images, so the job signs and verifies it
+  (`scripts/image-index.sh`). A new run builds the images again, with
+  other digests, and is refused: a version's image is never replaced. Past
+  the day, delete the unsigned tag by hand if it was never released, and
+  run the workflow again.
 - **Running `release.yml` by hand** (a dry run, or again on a tag) works
   from a `v<version>` tag or from `main` only: the workflow signs and pushes
   images with its own identity, so it refuses any other ref. The signed
@@ -254,8 +271,11 @@ to `PINNED_SHA256` at the top of the script and make it the default
 - **`publish.yml` itself is wrong at the tag**: it cannot be fixed for
   that tag, since a run always uses the tag's own copy. Publish what is
   missing by hand from a checkout of the tag (`cargo publish`,
-  `npm publish`, `twine upload`), and fix the workflow for the next
-  release.
+  `npm publish --tag <tag>`, `twine upload`), and fix the workflow for the
+  next release. The npm tag is what
+  `python3 scripts/npm-dist-tag.py <version> <packument>` prints, with
+  the registry's document for the package
+  (`curl -o packument.json https://registry.npmjs.org/@wasmkeep%2fsdk`).
 
 Either way a registry that has the version starts no job and asks for no
 approval, and PyPI is asked file by file, so a release that got its wheel

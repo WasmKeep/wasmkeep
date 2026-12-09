@@ -17,7 +17,8 @@ name: publish
 #   each registry what it already has. A failure here stops everything
 #   before anything is published.
 # - The three publishing jobs build nothing and run no package's code: each
-#   takes the files `packages` built and uploads them. Only they hold the
+#   takes the files `packages` built and uploads them. The npm job also
+#   runs scripts/npm-dist-tag.py again, alone, to check its tag still holds. Only they hold the
 #   identity the registries trust, behind the `registries` environment. A
 #   registry that already has the version starts no job and asks for no
 #   approval.
@@ -168,6 +169,7 @@ jobs:
       pypi: ${{ steps.have.outputs.pypi }}
       crates: ${{ steps.have.outputs.crates }}
       npm: ${{ steps.have.outputs.npm }}
+      npm-tag: ${{ steps.have.outputs.npm-tag }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -232,6 +234,19 @@ jobs:
               *) echo "::error::$registry answered $code"; exit 1 ;;
             esac
           done
+          # npm: the distribution tag, chosen here and not by npm. npm refuses
+          # an older line's patch without one, and `latest` must not move back
+          # to it (scripts/npm-dist-tag.py). crates.io and PyPI have no tags:
+          # their newest version is the highest one, whatever was published last.
+          code=$(status "https://registry.npmjs.org/@wasmkeep%2fsdk" packument.json)
+          case "$code" in
+            200) tag=$(python3 -I scripts/npm-dist-tag.py "$VERSION" packument.json) ;;
+            404) tag=$(python3 -I scripts/npm-dist-tag.py "$VERSION") ;;
+            *) echo "::error::npm answered $code for the package"; exit 1 ;;
+          esac
+          echo "npm-tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "::notice::npm: @wasmkeep/sdk $VERSION is published under the dist-tag $tag"
+          echo "npm: \`@wasmkeep/sdk@$VERSION\` under the dist-tag \`$tag\`" >> "$GITHUB_STEP_SUMMARY"
           cat "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
@@ -300,7 +315,29 @@ jobs:
       contents: read
     env:
       VERSION: ${{ needs.gate.outputs.version }}
+      NPM_TAG: ${{ needs.packages.outputs.npm-tag }}
     steps:
+      # The script that chose the tag, alone: the approval can come long
+      # after `packages` asked npm, and an explicit `--tag latest` skips
+      # npm's own check that latest does not move back.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts/npm-dist-tag.py
+          sparse-checkout-cone-mode: false
+      - name: the dist-tag still holds
+        run: |
+          [[ $NPM_TAG =~ ^(latest|next|release-[0-9]+\.[0-9]+)$ ]] || {
+            echo "::error::no usable dist-tag from the packages job: '$NPM_TAG'"; exit 1; }
+          code=$(curl -s -o packument.json -w '%{http_code}' -A 'wasmkeep-release-workflow' \
+            "https://registry.npmjs.org/@wasmkeep%2fsdk")
+          case "$code" in
+            200) now=$(python3 -I scripts/npm-dist-tag.py "$VERSION" packument.json) ;;
+            404) now=$(python3 -I scripts/npm-dist-tag.py "$VERSION") ;;
+            *) echo "::error::npm answered $code for the package"; exit 1 ;;
+          esac
+          [ "$now" = "$NPM_TAG" ] || {
+            echo "::error::npm changed since the packages job: $VERSION now takes the dist-tag $now, not $NPM_TAG. Run this workflow again"; exit 1; }
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 24
@@ -319,7 +356,8 @@ jobs:
           ' "$(npm --version)"
           # "./": npm reads a bare "dist/x.tgz" as the GitHub repository
           # dist/x.tgz and tries to clone it.
-          npm publish "./dist/wasmkeep-sdk-$VERSION.tgz"
+          echo "publishing @wasmkeep/sdk $VERSION under the dist-tag $NPM_TAG"
+          npm publish "./dist/wasmkeep-sdk-$VERSION.tgz" --tag "$NPM_TAG"
 
   # The Go module has no registry: its version is a tag of this repository,
   # sdks/go/vX.Y.Z, pushed signed with the release's tag. This checks it is
