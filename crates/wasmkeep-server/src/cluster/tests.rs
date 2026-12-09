@@ -997,6 +997,122 @@ async fn a_rewrite_skips_a_store_without_witness_open_for_an_earlier_head() {
     );
 }
 
+/// The rewrite path itself (`rewrite_hold`), its outgoing witness calls
+/// observed: a tenure that has landed nothing of its own generation asks a
+/// store announcing `witness-open` to open at its restored head (of an
+/// earlier generation). When that node stops announcing the word while
+/// the rewrite waits for the backlog (it went back to 0.13.0), the
+/// position it would send is not sent: no call reaches that store, the
+/// attempt is forgotten, and nothing is named. A store whose node does not
+/// announce the word is not chosen: with another that does, the rewrite
+/// asks that one, even where an acquisition would choose the first.
+#[tokio::test]
+async fn a_rewrite_sends_no_earlier_position_to_a_store_without_witness_open() {
+    use crate::replica::{Outcome, Rewrite, Why};
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    use wasmkeep_cluster::witness::{StoreId, codec::Message};
+    let peer = |store: u8, open: bool| Peer {
+        plain: Some("http://x".into()),
+        tls: Some("https://x:7443".into()),
+        app: "t/default".into(),
+        drain: Some(DrainState::Serving),
+        can_take: false,
+        can_handoff: false,
+        can_end: false,
+        can_blobs: false,
+        instance: None,
+        can_place: false,
+        traces: false,
+        seen: None,
+        version: "0.13.0".into(),
+        can_witness: true,
+        can_witness_landings: true,
+        can_witness_open: open,
+        witness_store: Some(StoreId([store; 16])),
+        serving_since: None,
+    };
+    let address = ActorAddress::new("t", "room", "a").unwrap();
+    // The calls sent to each node at a position of an earlier generation.
+    let earlier = |sent: &[(String, Message)], to: &str| {
+        sent.iter()
+            .filter(|(node, m)| {
+                node == to
+                    && matches!(m, Message::Landed { generation, head, .. } if head.generation != *generation)
+            })
+            .count()
+    };
+    // `withdraw`: the node whose word goes while the rewrite waits for the
+    // backlog. The peers here do not answer, so nothing is ever named.
+    let run = async |peers: Vec<(&str, Peer)>, withdraw: Option<&'static str>| {
+        let me = node("me");
+        me.membership.set_witness_enabled(true);
+        me.owners
+            .set_floor(Some(wasmkeep_cluster::takeover::REWRITE_SINCE));
+        me.owners.set_witness_format(true);
+        me.owners.set_recorded_head(true);
+        *me.witness_gate.lock().unwrap() = Some((tokio::time::Instant::now(), true));
+        *me.peers.write().unwrap() = peers
+            .into_iter()
+            .map(|(n, p)| (n.to_owned(), p))
+            .collect::<HashMap<_, _>>();
+        let acquisition = me
+            .choose_witness(&address)
+            .map(|w| w.node.as_str().to_owned());
+        // Restored at the empty history: its head is of generation 0.
+        let lease = LeaseView::always_valid(5);
+        lease.set_recorded();
+        let waits = Arc::clone(&me);
+        let withdrawn = Arc::new(AtomicBool::new(false));
+        let seen = Arc::clone(&withdrawn);
+        let request = Rewrite {
+            address: address.clone(),
+            lease: lease.clone(),
+            why: Why::Unnamed,
+            settled: Arc::new(move |first| {
+                if let Some(node) = withdraw {
+                    waits
+                        .peers
+                        .write()
+                        .unwrap()
+                        .get_mut(node)
+                        .unwrap()
+                        .can_witness_open = false;
+                    seen.store(true, SeqCst);
+                }
+                Box::pin(async move { first() })
+            }),
+        };
+        let outcome = me.rewrite_hold(request).await;
+        let sent = me.witness_sent.lock().unwrap().clone();
+        assert_eq!(lease.peers().and_then(|p| p.rewrite), None, "forgotten");
+        assert_eq!(outcome, Outcome::Not);
+        (sent, withdrawn.load(SeqCst), acquisition)
+    };
+    // Announced throughout: asked.
+    let (sent, _, _) = run(vec![("w", peer(3, true))], None).await;
+    assert_eq!((earlier(&sent, "w"), sent.len()), (1, 1), "{sent:?}");
+    // Withdrawn during the wait: chosen, then not asked.
+    let (sent, withdrawn, _) = run(vec![("w", peer(3, true))], Some("w")).await;
+    assert!(withdrawn);
+    assert!(sent.is_empty(), "{sent:?}");
+    // Never announced: not chosen, nothing asked.
+    let (sent, _, _) = run(vec![("w", peer(3, false))], None).await;
+    assert!(sent.is_empty(), "{sent:?}");
+    // Two stores, the one an acquisition would choose without the word:
+    // the rewrite asks the other.
+    // (Node `new` is the one this key's rendezvous prefers; here it runs
+    // 0.13.0.)
+    let (old, new) = (("old", peer(1, true)), ("new", peer(2, false)));
+    let (sent, _, acquisition) = run(vec![old, new], None).await;
+    assert_eq!(
+        acquisition.as_deref(),
+        Some("new"),
+        "this key's rendezvous prefers the store without the word"
+    );
+    assert_eq!(earlier(&sent, "new"), 0, "{sent:?}");
+    assert_eq!(earlier(&sent, "old"), 1, "{sent:?}");
+}
+
 #[tokio::test]
 async fn only_nodes_that_deliver_this_apps_alarms_share_the_sweep() {
     let me = node("me"); // serves `t/`

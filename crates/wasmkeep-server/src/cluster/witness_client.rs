@@ -67,6 +67,11 @@ impl Cluster {
         message: Message,
         wait: Duration,
     ) -> Result<Message, String> {
+        #[cfg(test)]
+        self.witness_sent
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push((node.to_owned(), message.clone()));
         let call = super::witness::call_of(&message);
         let mut span = crate::traces::witness(
             call.map_or("other", |c| crate::metrics::WITNESS_CALLS[c as usize]),

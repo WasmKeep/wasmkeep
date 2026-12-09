@@ -458,6 +458,9 @@ pub(crate) struct Cluster {
     witness_gate: Mutex<Option<(tokio::time::Instant, bool)>>,
     /// This node's own witness store, once open.
     local_witness: std::sync::OnceLock<std::sync::Weak<witness::Witness>>,
+    /// Every witness call this node sent, with its node (unit tests).
+    #[cfg(test)]
+    pub(crate) witness_sent: Mutex<Vec<(String, wasmkeep_cluster::witness::codec::Message)>>,
     /// Pending releases, unresolved acquires, live holds, locks per actor.
     pub(crate) pending: Pending,
     /// Ownership records a sweep judgement released with their idle origin
@@ -1026,6 +1029,8 @@ impl Cluster {
             .with_reads(Arc::clone(&transport.lease_reads)),
             witness_gate: Mutex::new(None),
             local_witness: std::sync::OnceLock::new(),
+            #[cfg(test)]
+            witness_sent: Mutex::default(),
             pending: Pending::default(),
             judged: std::sync::Mutex::default(),
             membership,

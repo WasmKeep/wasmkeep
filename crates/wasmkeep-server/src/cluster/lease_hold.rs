@@ -1417,10 +1417,20 @@ impl Cluster {
                 Err(_) => return Outcome::Not,
             }
             if let Some(witness) = to {
-                let opened = self.open_for(&lease, &address, witness).await;
-                if opened.is_err() {
-                    hold_cell::rewrite_dropped(&lease.cell);
-                    return Outcome::Not;
+                match self.open_for(&lease, &address, witness).await {
+                    Ok(Opened::Answered) => {}
+                    // Its node no longer announces `witness-open` (it went
+                    // back to 0.13.0 while this waited for the lock or the
+                    // backlog): nothing was sent, so nothing counts against
+                    // that store, and the attempt is forgotten. The tenure
+                    // asks again at the pace of `Not`, and that choice,
+                    // over the view then, leaves the store out: with no
+                    // other candidate it does what it does with none. A
+                    // store that did not answer is forgotten the same way.
+                    Ok(Opened::NotAsked) | Err(_) => {
+                        hold_cell::rewrite_dropped(&lease.cell);
+                        return Outcome::Not;
+                    }
                 }
             }
         }
@@ -1479,17 +1489,27 @@ impl Cluster {
 
     /// Tells `witness`'s store where the bucket is for the hold's tenure,
     /// answered under its id within a second: asked before a record names
-    /// that store.
+    /// that store. The candidates were chosen by `witness-open` before the
+    /// waits for the actor's lock and the backlog; the word is read again
+    /// here, on the live view, against the position this call sends:
+    /// [`Opened::NotAsked`] if it no longer allows it, with nothing sent.
     async fn open_for(
         &self,
         lease: &LeaseView,
         address: &ActorAddress,
         witness: wasmkeep_cluster::recorded_head::Witness,
-    ) -> Result<(), wasmkeep_cluster::takeover::Silence> {
+    ) -> Result<Opened, wasmkeep_cluster::takeover::Silence> {
         use wasmkeep_cluster::takeover::Silence;
         let gone = || Silence::NoAnswer("the hold ended".into());
         let actor = crate::cluster::witness_actor(address).ok_or_else(gone)?;
         let (generation, at) = Self::open_position(lease).ok_or_else(gone)?;
+        if !wasmkeep_cluster::takeover::opens(
+            generation,
+            at,
+            self.opens_earlier(witness.node.as_str()),
+        ) {
+            return Ok(Opened::NotAsked);
+        }
         self.witness_landed(
             witness.node.as_str(),
             wasmkeep_cluster::witness::StoreId(witness.store.0),
@@ -1499,6 +1519,7 @@ impl Cluster {
             wasmkeep_cluster::witness::ANSWER_WAIT,
         )
         .await
+        .map(|()| Opened::Answered)
     }
 
     /// A sweep judgement released `address` carrying its idle origin: the
@@ -2062,6 +2083,16 @@ pub(super) async fn pending_loop(cluster: Weak<Cluster>) {
     }
 }
 
+/// What an open asked before a second write of a record did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Opened {
+    /// The store answered under the id about to be named.
+    Answered,
+    /// Not sent: the position is of an earlier generation and the store's
+    /// node no longer announces `witness-open`.
+    NotAsked,
+}
+
 /// Whether a hold is still valid, without owning it.
 #[derive(Debug, Clone)]
 pub(crate) struct LeaseView {
@@ -2194,6 +2225,15 @@ impl LeaseView {
     /// Marks the hold drained if `backlog` is empty (ADR 0046, rule 5).
     pub(crate) fn drained_if_empty<T>(&self, backlog: &wasmkeep_cluster::backlog::Queue<T>) {
         backlog.drained_if_empty(&self.cell);
+    }
+
+    /// The hold's record is of the recorded-head format (tests of a
+    /// second write, which needs it).
+    #[cfg(test)]
+    pub(crate) fn set_recorded(&self) {
+        if let Some(hold) = self.cell.lock().unwrap_or_else(|p| p.into_inner()).as_mut() {
+            hold.head.recorded = true;
+        }
     }
 
     /// Names `witness` as this hold's (ADR 0046, section 3.2), in the hold
