@@ -2516,6 +2516,38 @@ pub enum OwnersFault {
     NamedUndrained,
     /// The gate as last read is trusted however long ago it was read.
     FormatNeverStale,
+    /// An acquisition whose conditional write met a conflict reads the
+    /// version again and writes the same body on it: not conditional on
+    /// the record it decided on.
+    AcquireUnconditional,
+    /// A tenure writes a pointer it wrote before.
+    NamesAgain,
+    /// A rewritten record keeps the head its hold inherited.
+    RewriteKeepsHead,
+    /// A record is written again while acknowledged writes may be on its
+    /// witness only.
+    RewriteWithBacklog,
+    /// A release that meets a conflict does not look for its hold's own
+    /// rewrite.
+    ReleaseIgnoresAttempt,
+}
+
+/// What a hold's second write of its record did ([`Owners::rewrite`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Rewritten {
+    /// Known to have landed: the record is the attempt, and the hold took
+    /// it (or ended meanwhile, and its release finds it).
+    Written,
+    /// The record is another holder's, released, or gone: the hold is
+    /// over.
+    Superseded,
+    /// Not known: the record may be the old one or the new one. The same
+    /// write is sent again; until then nothing is acknowledged on any
+    /// witness.
+    Unresolved,
+    /// Nothing was sent: the hold ended or is not valid, carries no
+    /// attempt, or its record may not be written now.
+    NotSent,
 }
 
 /// How long the gate of `wasmkeep-owner 3`, as last read, may stand for
@@ -2541,6 +2573,11 @@ pub struct Owners<B, C> {
     witness_format: std::sync::atomic::AtomicBool,
     /// When (this process's clock, ms) the gate was last read open.
     witness_format_at: std::sync::atomic::AtomicU64,
+    /// The app's upgrade floor was read at or above the release in which
+    /// a holder writes its record a second time
+    /// ([`crate::takeover::REWRITE_SINCE`]). A floor never goes down, so
+    /// once read there it stays.
+    rewrite_floor: std::sync::atomic::AtomicBool,
     /// A simulation's deliberate fault.
     #[cfg(madsim)]
     fault: OwnersFault,
@@ -2570,6 +2607,7 @@ impl<B: Bucket, C: Clock> Owners<B, C> {
             recorded_head: std::sync::atomic::AtomicBool::new(false),
             witness_format: std::sync::atomic::AtomicBool::new(false),
             witness_format_at: std::sync::atomic::AtomicU64::new(0),
+            rewrite_floor: std::sync::atomic::AtomicBool::new(false),
             reads: std::sync::Arc::default(),
             #[cfg(madsim)]
             fault: OwnersFault::None,
@@ -2711,6 +2749,33 @@ impl<B: Bucket, C: Clock> Owners<B, C> {
             .store(self.clock.now_ms(), std::sync::atomic::Ordering::SeqCst);
         self.witness_format
             .store(open, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// The app's upgrade floor as just read (`None`: none recorded). Only
+    /// ever called by a reader of the floor. Once it was read at or above
+    /// [`crate::takeover::REWRITE_SINCE`], this process's holds may write
+    /// their records a second time and take their levels back
+    /// ([`Self::may_rewrite`]): a floor is never lowered. The floor does
+    /// not tell 0.13.0 from 0.13.1, and a node may go back to 0.13.0: what
+    /// a store of 0.13.0 refuses is decided at each action instead
+    /// ([`crate::takeover::opens`]), never kept here.
+    pub fn set_floor(&self, floor: Option<crate::app_format::floor::Minor>) {
+        if crate::takeover::may_rewrite(floor, true) {
+            self.rewrite_floor
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// Whether a hold of this process may write its record a second time
+    /// now ([`crate::takeover::may_rewrite`]), to name a witness
+    /// (`names_witness`) or none, or take its level back on the store its
+    /// record names (as naming one): the app's floor was read at 0.13 or
+    /// above and, to name a witness or resume on one, the gate of
+    /// `wasmkeep-owner 3` reads open now. A record that names none is a
+    /// version 2 record, which needs no gate beyond the floor.
+    pub fn may_rewrite(&self, names_witness: bool) -> bool {
+        self.rewrite_floor.load(std::sync::atomic::Ordering::SeqCst)
+            && (!names_witness || self.witness_format())
     }
 
     /// Whether a record carrying a witness or a tail may be written: the
@@ -2860,6 +2925,10 @@ impl<B: Bucket, C: Clock> Owners<B, C> {
                     witness: attempted.witness().copied(),
                     tail: attempted.tail().copied(),
                     drained: attempted.witness().is_some() && self.named_drained(),
+                    named: crate::hold_cell::Named::acquired(
+                        attempted.witness().copied(),
+                        attempted.tail().copied(),
+                    ),
                     ..Default::default()
                 },
             },
@@ -2995,6 +3064,20 @@ impl<B: Bucket, C: Clock> Owners<B, C> {
                     .bucket
                     .replace(key, checked(&attempted)?, &version)
                     .await;
+                #[cfg(madsim)]
+                let written = match written {
+                    Err(BucketError::Conflict)
+                        if self.fault == OwnersFault::AcquireUnconditional =>
+                    {
+                        match self.bucket.get(key).await {
+                            Ok(Some((_, now))) => {
+                                self.bucket.replace(key, attempted.encode(), &now).await
+                            }
+                            _ => Err(BucketError::Conflict),
+                        }
+                    }
+                    written => written,
+                };
                 (generation, Some((version, record)), written)
             }
         };
@@ -3229,12 +3312,188 @@ impl<B: Bucket, C: Clock> Owners<B, C> {
         }) else {
             return (Released::Pending, None);
         };
-        match self.bucket.replace(&hold.key, body, &hold.version).await {
+        match self
+            .bucket
+            .replace(&hold.key, body.clone(), &hold.version)
+            .await
+        {
             Ok(version) => (Released::Released, Some(version)),
             Err(BucketError::Unavailable(_)) => (Released::Pending, None),
             Err(BucketError::Conflict) => {
+                // The hold was writing its own record again, and that write
+                // landed with the hold not knowing: the record is exactly
+                // the attempt, under a version the hold never took. The
+                // release is sent again on that version. It writes what it
+                // would have: nothing was acknowledged on a witness since
+                // the attempt started.
+                if let Some(version) = self.attempt_landed(hold).await {
+                    return match self.bucket.replace(&hold.key, body, &version).await {
+                        Ok(version) => (Released::Released, Some(version)),
+                        Err(BucketError::Unavailable(_)) => (Released::Pending, None),
+                        Err(BucketError::Conflict) => {
+                            (self.still_this_hold(&hold.key, hold.generation).await, None)
+                        }
+                    };
+                }
                 (self.still_this_hold(&hold.key, hold.generation).await, None)
             }
+        }
+    }
+
+    /// The record a hold at `generation` writes over its own for
+    /// `attempt`: this holder, the same generation, the attempt's pointer
+    /// and head. The head is a lower bound set at the hold's generation: a
+    /// takeover inherits it, and does not restore below it.
+    fn rewritten(&self, generation: u64, attempt: &crate::hold_cell::Attempt) -> OwnerRecord {
+        self.mine(
+            generation,
+            Some(RecordedHead {
+                head: attempt.head,
+                set_at: generation,
+                completeness: crate::recorded_head::Completeness::LowerBound,
+                idle_since_ms: attempt.idle_since_ms,
+                witness: attempt.witness,
+                tail: None,
+            }),
+        )
+    }
+
+    /// The version of the record at `hold`'s key if it is exactly the
+    /// record `hold` was writing over its own (one read): only that write
+    /// gives those bytes, since a tenure never writes a record twice.
+    async fn attempt_landed(&self, hold: &Hold) -> Option<Version> {
+        #[cfg(madsim)]
+        if self.fault == OwnersFault::ReleaseIgnoresAttempt {
+            return None;
+        }
+        let attempt = hold.head.peers.rewrite.filter(|a| a.sent)?;
+        let body = checked(&self.rewritten(hold.generation, &attempt)).ok()?;
+        match self.bucket.get(&hold.key).await {
+            Ok(Some((found, version))) if found == body => Some(version),
+            _ => None,
+        }
+    }
+
+    /// The first step of a hold's second write of its record (ADR 0046,
+    /// the holder's second write): the hold in `cell` records that it is
+    /// about to name `witness`, or none, at its own generation
+    /// ([`crate::hold_cell::rewriting`]), with its acknowledged head as
+    /// the record's. Nothing is sent. The caller holds the backlog's lock,
+    /// if the tenure has one, and saw it allow this
+    /// ([`crate::backlog::Queue::rewritable`]).
+    ///
+    /// # Errors
+    /// Why not: see [`crate::hold_cell::NoRewrite`]. Any rewrite needs the
+    /// recorded-head format and the app's floor read at 0.13 or above
+    /// ([`Self::may_rewrite`]); one that names a witness also needs the
+    /// gate of `wasmkeep-owner 3` read open, and never names this node.
+    pub fn rewriting(
+        &self,
+        cell: &std::sync::Mutex<Option<Hold>>,
+        valid: impl FnOnce() -> bool,
+        witness: Option<crate::recorded_head::Witness>,
+    ) -> Result<crate::hold_cell::Attempt, crate::hold_cell::NoRewrite> {
+        use crate::hold_cell::NoRewrite;
+        if !self.recorded_head()
+            || !self.may_rewrite(witness.is_some())
+            || witness.is_some_and(|w| w.node.as_str() == self.node)
+        {
+            return Err(NoRewrite::Gate);
+        }
+        #[cfg(madsim)]
+        {
+            crate::hold_cell::rewriting_with(
+                cell,
+                valid,
+                witness,
+                crate::hold_cell::RewriteFault {
+                    names_again: self.fault == OwnersFault::NamesAgain,
+                    keeps_head: self.fault == OwnersFault::RewriteKeepsHead,
+                    with_backlog: self.fault == OwnersFault::RewriteWithBacklog,
+                },
+            )
+        }
+        #[cfg(not(madsim))]
+        crate::hold_cell::rewriting(cell, valid, witness)
+    }
+
+    /// Sends the attempt the hold in `cell` recorded ([`Self::rewriting`]):
+    /// one conditional write on the hold's own version, as its release is,
+    /// `lease_valid` asked right before it. A takeover that read the
+    /// record before this write fails its condition once this landed; this
+    /// write fails its own once a takeover landed.
+    ///
+    /// The answer, or one read back, decides: the write's own answer or
+    /// exactly the attempted bytes confirm it, and the hold takes the new
+    /// version and pointer ([`crate::hold_cell::renamed`]); a record of
+    /// another holder, a released one or none ends the hold; anything else
+    /// is unresolved, and the caller sends this again: the same bytes on
+    /// the same condition, since the attempt and the hold's version are
+    /// unchanged. Whichever copy lands first makes every other fail, as
+    /// the tenure never writes the old record's bytes again.
+    pub async fn rewrite(
+        &self,
+        cell: &std::sync::Mutex<Option<Hold>>,
+        lease_valid: impl Fn() -> bool,
+    ) -> Rewritten {
+        let peek = |cell: &std::sync::Mutex<Option<Hold>>| {
+            cell.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_ref()
+                .and_then(|h| h.head.peers.rewrite.map(|a| (h.generation, a)))
+        };
+        let Some((generation, attempt)) = peek(cell) else {
+            return Rewritten::NotSent;
+        };
+        if !self.recorded_head() || !self.may_rewrite(attempt.witness.is_some()) {
+            return Rewritten::NotSent;
+        }
+        let Ok(body) = checked(&self.rewritten(generation, &attempt)) else {
+            return Rewritten::NotSent;
+        };
+        let Ok(hold) = crate::hold_cell::rewrite_sending(cell, &lease_valid) else {
+            return Rewritten::NotSent;
+        };
+        // One writer of a hold's record at a time (the caller's lock): the
+        // attempt marked sent is the one read above.
+        let same = hold
+            .head
+            .peers
+            .rewrite
+            .is_some_and(|a| a.witness == attempt.witness && a.head == attempt.head);
+        if !same || hold.generation != generation {
+            return Rewritten::Unresolved;
+        }
+        let confirmed = |version: Version| {
+            // Late: the hold ended meanwhile, with the attempt in it.
+            let _ = crate::hold_cell::renamed(cell, version);
+            Rewritten::Written
+        };
+        match self
+            .bucket
+            .replace(&hold.key, body.clone(), &hold.version)
+            .await
+        {
+            Ok(version) => confirmed(version),
+            Err(_) => match self.bucket.get(&hold.key).await {
+                Ok(Some((found, version))) if found == body => confirmed(version),
+                Ok(Some((found, _))) => match OwnerRecord::decode(&found) {
+                    Some(r)
+                        if r.generation == hold.generation
+                            && r.holder
+                                .as_ref()
+                                .is_some_and(|(n, i)| n == &self.node && i == &self.instance) =>
+                    {
+                        Rewritten::Unresolved
+                    }
+                    Some(_) => Rewritten::Superseded,
+                    // Not a record (a migration's tombstone, bytes no reader
+                    // decodes): proof of nothing.
+                    None => Rewritten::Unresolved,
+                },
+                Ok(None) => Rewritten::Superseded,
+                Err(_) => Rewritten::Unresolved,
+            },
         }
     }
 
@@ -6780,7 +7039,7 @@ mod tests {
         use super::*;
         use crate::hold_cell::{self, Peers};
         use crate::lease::tests::{At, Mem, run};
-        use crate::recorded_head::{StoreId, Witness};
+        use crate::recorded_head::{Position, StoreId, Witness};
         use std::cell::Cell;
         use std::sync::Mutex;
 
@@ -6834,7 +7093,50 @@ mod tests {
             let a = Owners::new(mem, At(t), "a", "i1", "nodes/", cfg());
             a.set_recorded_head(true);
             a.set_witness_format(true);
+            a.set_floor(Some(crate::takeover::REWRITE_SINCE));
             a
+        }
+
+        /// Below the floor of the release that adds it, a hold never
+        /// writes its record twice: it behaves as the release before.
+        #[test]
+        fn nothing_is_rewritten_below_the_floor() {
+            use crate::app_format::floor::Minor;
+            use crate::hold_cell::NoRewrite;
+            let mem = Mem::default();
+            let t = Cell::new(1_000);
+            let mut lease = NodeLease::new(&mem, At(&t), "nodes/b", "i2", cfg());
+            run(lease.start(None)).unwrap();
+            let a = Owners::new(&mem, At(&t), "a", "i1", "nodes/", cfg());
+            a.set_recorded_head(true);
+            a.set_witness_format(true);
+            let cell = held(&a);
+            let before = bytes(&mem);
+            for floor in [
+                None,
+                Some(Minor {
+                    major: 0,
+                    minor: 12,
+                }),
+            ] {
+                a.set_floor(floor);
+                for to in [Some(other()), None] {
+                    assert_eq!(a.rewriting(&cell, || true, to), Err(NoRewrite::Gate));
+                }
+                assert_eq!(run(a.rewrite(&cell, || true)), Rewritten::NotSent);
+            }
+            assert_eq!(bytes(&mem), before);
+            assert!(!crate::takeover::may_rewrite(None, true));
+            assert!(!crate::takeover::may_rewrite(
+                Some(crate::takeover::REWRITE_SINCE),
+                false
+            ));
+            // At the floor: it may. A floor read lower later changes
+            // nothing: a floor never goes down.
+            a.set_floor(Some(crate::takeover::REWRITE_SINCE));
+            a.set_floor(None);
+            a.rewriting(&cell, || true, Some(other())).unwrap();
+            assert_eq!(run(a.rewrite(&cell, || true)), Rewritten::Written);
         }
 
         #[test]
@@ -7293,7 +7595,13 @@ mod tests {
                     b"wasmkeep-owner 1\na i1\n4\n"
                 };
                 assert_eq!(bytes(&mem), taken);
-                assert_eq!(hold.head.peers, Peers::default());
+                assert_eq!(
+                    hold.head.peers,
+                    Peers {
+                        named: hold_cell::Named::acquired(None, None),
+                        ..Peers::default()
+                    }
+                );
             }
         }
 
@@ -7308,6 +7616,250 @@ mod tests {
             assert_eq!(acquired_tail(Some(&released_tail)), Some(tail(4)));
             let plain = record(Some(("b", "i")), 4, None, None);
             assert_eq!(acquired_tail(Some(&plain)), None);
+        }
+
+        fn other() -> Witness {
+            Witness {
+                node: crate::recorded_head::NodeName::new("v").unwrap(),
+                store: StoreId([9; 16]),
+            }
+        }
+
+        /// A verified hold of `a` naming [`witness`], in its cell.
+        fn held(a: &Owners<&Mem, At<'_>>) -> Mutex<Option<Hold>> {
+            let hold = named(
+                a,
+                Naming {
+                    witness: Some(witness()),
+                    drained_own: None,
+                },
+            )
+            .unwrap();
+            let cell = Mutex::new(Some(hold));
+            hold_cell::verify(&cell, || true, Position::Empty).unwrap();
+            cell
+        }
+
+        fn version(mem: &Mem) -> Version {
+            run(mem.get("owners/x")).unwrap().unwrap().1
+        }
+
+        /// The holder's second write is one conditional write on the
+        /// hold's own version, at its generation: a reader of the record
+        /// of before fails its condition once it landed, and it fails its
+        /// own once another holder's write landed.
+        #[test]
+        fn a_rewrite_is_conditional_on_the_holds_version() {
+            let mem = Mem::default();
+            let t = Cell::new(1_000);
+            let a = setup(&mem, &t);
+            let cell = held(&a);
+            let (before, generation) = (version(&mem), read(&mem).generation);
+            a.rewriting(&cell, || true, Some(other())).unwrap();
+            assert_eq!(run(a.rewrite(&cell, || true)), Rewritten::Written);
+            let after = read(&mem);
+            assert_eq!(after.generation, generation);
+            assert_eq!(after.witness(), Some(&other()));
+            assert_eq!(after.tail(), None);
+            {
+                let guard = cell.lock().unwrap();
+                let hold = guard.as_ref().unwrap();
+                assert_eq!(hold.version, version(&mem));
+                assert_eq!(hold.head.peers.witness, Some(other()));
+                assert!(hold.head.peers.drained && hold.head.peers.rewrite.is_none());
+            }
+            // A takeover decided on the record of before: its write fails.
+            let taken = record(
+                Some(("b", "i2")),
+                generation + 1,
+                None,
+                Some(tail(generation)),
+            );
+            assert_eq!(
+                run((&mem).replace("owners/x", taken.encode(), &before)),
+                Err(BucketError::Conflict)
+            );
+            // Another holder's record landed first: the rewrite fails its
+            // condition, and the hold is over.
+            a.rewriting(&cell, || true, None).unwrap();
+            mem.overwrite("owners/x", Some(&taken.encode()));
+            assert_eq!(run(a.rewrite(&cell, || true)), Rewritten::Superseded);
+            assert_eq!(read(&mem), taken);
+        }
+
+        /// A tenure names each store at most once and "no witness" at
+        /// most once, the record it acquired with included: no record of
+        /// one tenure is written twice.
+        #[test]
+        fn a_tenure_never_writes_a_record_twice() {
+            use crate::hold_cell::NoRewrite;
+            let mem = Mem::default();
+            let t = Cell::new(1_000);
+            let a = setup(&mem, &t);
+            let cell = held(&a);
+            assert_eq!(
+                a.rewriting(&cell, || true, Some(witness())),
+                Err(NoRewrite::Same)
+            );
+            a.rewriting(&cell, || true, Some(other())).unwrap();
+            // One attempt at a time.
+            assert_eq!(
+                a.rewriting(&cell, || true, None),
+                Err(NoRewrite::Unresolved)
+            );
+            assert_eq!(run(a.rewrite(&cell, || true)), Rewritten::Written);
+            // Back to the store it acquired with: never.
+            assert_eq!(
+                a.rewriting(&cell, || true, Some(witness())),
+                Err(NoRewrite::Spent)
+            );
+            a.rewriting(&cell, || true, None).unwrap();
+            assert_eq!(run(a.rewrite(&cell, || true)), Rewritten::Written);
+            assert!(!read(&mem).carries());
+            for again in [Some(witness()), Some(other())] {
+                assert_eq!(a.rewriting(&cell, || true, again), Err(NoRewrite::Spent));
+            }
+            assert_eq!(a.rewriting(&cell, || true, None), Err(NoRewrite::Same));
+            // An attempt nothing was sent for is forgotten, pointer and all:
+            // the store it would have named may be named later.
+            let third = Witness {
+                node: crate::recorded_head::NodeName::new("u").unwrap(),
+                store: StoreId([5; 16]),
+            };
+            a.rewriting(&cell, || true, Some(third)).unwrap();
+            assert!(hold_cell::rewrite_dropped(&cell));
+            a.rewriting(&cell, || true, Some(third)).unwrap();
+            // Once sent, it is not: the record may be it.
+            assert_eq!(run(a.rewrite(&cell, || false)), Rewritten::NotSent);
+            assert!(hold_cell::rewrite_dropped(&cell));
+            a.rewriting(&cell, || true, Some(third)).unwrap();
+            hold_cell::rewrite_sending(&cell, || true).unwrap();
+            assert!(!hold_cell::rewrite_dropped(&cell));
+            // A node never names itself, and names nothing with the gate
+            // closed.
+            let cell = held_again(&a, &mem);
+            let own = Witness {
+                node: crate::recorded_head::NodeName::new("a").unwrap(),
+                store: StoreId([4; 16]),
+            };
+            assert_eq!(a.rewriting(&cell, || true, Some(own)), Err(NoRewrite::Gate));
+            a.set_witness_format(false);
+            assert_eq!(
+                a.rewriting(&cell, || true, Some(other())),
+                Err(NoRewrite::Gate)
+            );
+            a.rewriting(&cell, || true, None).unwrap();
+        }
+
+        /// The record freed (as if its holder's process was replaced) and
+        /// acquired again by `a`, naming [`witness`].
+        fn held_again(a: &Owners<&Mem, At<'_>>, mem: &Mem) -> Mutex<Option<Hold>> {
+            let generation = read(mem).generation;
+            mem.overwrite(
+                "owners/x",
+                Some(&record(None, generation, None, None).encode()),
+            );
+            held(a)
+        }
+
+        /// The rewritten record carries the tenure's acknowledged head, as
+        /// a lower bound set at the tenure's generation: the store it
+        /// leaves was the only other one to know how far the tenure got.
+        #[test]
+        fn a_rewrite_records_the_acknowledged_head() {
+            let mem = Mem::default();
+            let t = Cell::new(1_000);
+            let a = setup(&mem, &t);
+            let cell = held(&a);
+            let generation = read(&mem).generation;
+            let head = Position::Known {
+                generation,
+                txid: 5,
+                checksum: 35,
+            };
+            hold_cell::acknowledge(&cell, || true, Some(head)).unwrap();
+            let attempt = a.rewriting(&cell, || true, Some(other())).unwrap();
+            assert_eq!(attempt.head, head);
+            // Acknowledged at the bucket since: the attempt is unchanged,
+            // and so are the bytes sent.
+            let later = Position::Known {
+                generation,
+                txid: 6,
+                checksum: 42,
+            };
+            hold_cell::acknowledge(&cell, || true, Some(later)).unwrap();
+            assert_eq!(run(a.rewrite(&cell, || true)), Rewritten::Written);
+            let recorded = read(&mem).recorded.unwrap();
+            assert_eq!(recorded.head, head);
+            assert_eq!(recorded.set_at, generation);
+            assert_eq!(
+                recorded.completeness,
+                crate::recorded_head::Completeness::LowerBound
+            );
+            // A takeover inherits it.
+            let record = read(&mem);
+            assert_eq!(
+                Requirement::of_record(&record),
+                Some(Requirement {
+                    head,
+                    set_at: generation,
+                    completeness: crate::recorded_head::Completeness::LowerBound,
+                })
+            );
+            // An unverified hold has no head to record.
+            let cell = Mutex::new(hold_cell::end(&cell).map(|mut hold| {
+                hold.head.acknowledged = None;
+                hold
+            }));
+            assert_eq!(
+                a.rewriting(&cell, || true, None),
+                Err(crate::hold_cell::NoRewrite::NotReady)
+            );
+        }
+
+        /// A rewrite that landed with its hold not knowing: the hold's
+        /// release meets a conflict on the version it has, finds exactly
+        /// the bytes it was writing, and is sent again on their version.
+        #[test]
+        fn a_release_adopts_a_rewrite_whose_answer_was_lost() {
+            let mem = Mem::default();
+            let t = Cell::new(1_000);
+            let a = setup(&mem, &t);
+            let cell = held(&a);
+            let generation = read(&mem).generation;
+            a.rewriting(&cell, || true, Some(other())).unwrap();
+            // The hold as it leaves its cell while the write is in flight.
+            let ended = hold_cell::rewrite_sending(&cell, || true).unwrap();
+            assert_eq!(run(a.rewrite(&cell, || true)), Rewritten::Written);
+            assert_ne!(ended.version, version(&mem));
+            assert_eq!(run(a.release(&ended)), Released::Released);
+            let released = read(&mem);
+            assert_eq!(
+                (released.holder.clone(), released.generation),
+                (None, generation)
+            );
+            assert!(!released.carries());
+            // Released first, the write then finds another record: it
+            // never lands, and the release needs no second try.
+            let cell = held(&a);
+            a.rewriting(&cell, || true, Some(other())).unwrap();
+            let ended = hold_cell::rewrite_sending(&cell, || true).unwrap();
+            assert_eq!(run(a.release(&ended)), Released::Released);
+            assert_eq!(run(a.rewrite(&cell, || true)), Rewritten::Superseded);
+            // A read back that finds the attempt confirms it: the answer of
+            // the write itself was lost.
+            let cell = held(&a);
+            a.rewriting(&cell, || true, Some(other())).unwrap();
+            mem.lose_next_reply.set(true);
+            assert_eq!(run(a.rewrite(&cell, || true)), Rewritten::Written);
+            assert_eq!(read(&mem).witness(), Some(&other()));
+            // One whose record is still its hold's of before is not
+            // resolved, and is sent again as it was.
+            let cell = held_again(&a, &mem);
+            a.rewriting(&cell, || true, Some(other())).unwrap();
+            mem.refuse_next_write.set(true);
+            assert_eq!(run(a.rewrite(&cell, || true)), Rewritten::Unresolved);
+            assert_eq!(run(a.rewrite(&cell, || true)), Rewritten::Written);
         }
     }
 }

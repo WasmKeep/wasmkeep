@@ -297,9 +297,13 @@ the highest rendezvous weight for the actor among the live nodes that
 announce the word, the owner left out. A tenure with no such node is
 strict throughout, and so is one acquired while the node could not
 confirm that every live node announces the word (on a slow bucket, the
-first acquisitions after a node starts can be). A tenure keeps the level
-it started with: a witness that becomes available later is named at the
-actor's next tenure.
+first acquisitions after a node starts can be). In 0.12 and 0.13.0 a
+tenure keeps the level it started with: a witness that becomes available
+later is named at the actor's next tenure. Since 0.13.1, once the
+upgrade to 0.13 is finalized, a tenure gets the level back without being released: on the
+same witness when it answers again, or on another one that its owner
+writes into the record
+([cluster operations](cluster-operations.md#a-tenure-that-gets-its-level-back)).
 
 What each call means in a `peer-held` class:
 
@@ -307,8 +311,9 @@ What each call means in a `peer-held` class:
   for the witness, while it answers within a second and the actor's writes
   not yet in the bucket stay within 4 MiB and 2 s. Past either bound, or
   once the witness stops answering, they wait for the bucket as a strict
-  class's do; a tenure whose witness stopped answering stays strict until
-  it ends.
+  class's do, until the witness answers again or another is named (in
+  0.12, and before the upgrade to 0.13 is finalized, until the tenure
+  ends).
 - Such a wait has no deadline of its own: under a sustained backlog (a
   bucket slower than the actor's writes), a write can wait until the
   event's wall-clock limit (30 s by default). The event then fails with
@@ -340,13 +345,21 @@ What it does not promise:
   operator gives them up with `wasmkeep actor accept-loss`
   ([cluster operations](cluster-operations.md#an-actor-that-waits-for-its-witness)).
 - **Two failures in sequence** can stop an actor that owes nothing. A
-  record keeps naming its witness after the backlog emptied, and a record
-  left by an unclean stop keeps naming the earlier witness until the
-  actor's next clean release. If that witness's data directory is lost for
-  good (a replaced disk, a wiped node) and later the owner stops uncleanly,
-  the takeover waits for a store that never comes back, though the bucket
-  holds everything. `wasmkeep actor accept-loss --node <id>` ends that
-  wait, losing nothing in that case. Drain a node before you wipe its data
+  record keeps naming its witness after the backlog emptied. If that
+  witness's data directory is lost for good (a replaced disk, a wiped
+  node) and later the owner stops uncleanly, the takeover waits for a
+  store that never comes back, though the bucket holds everything.
+  `wasmkeep actor accept-loss --node <id>` ends that wait, losing nothing
+  in that case. Since 0.13 this window is narrower, not closed: an owner
+  whose witness comes back as another store, drains, or stays away writes
+  its record again to name a store that is there, or none, so only an
+  owner lost before that write landed leaves the wait. That write comes
+  no sooner than 10 s into a tenure and at most once in 5 minutes for
+  one tenure, and for a witness that is only silent or away, after
+  2 minutes; a tenure that has named every store it may (`spent`) keeps
+  the record it has. In 0.12 and 0.13.0, and until the upgrade to 0.13
+  is finalized, a record keeps naming its witness until the actor's next
+  clean release. Drain a node before you wipe its data
   directory, and keep the directory of a node you replace until its
   actors have been taken over. A drained node can still be named as the
   witness of tenures held elsewhere: once drained it logs how many
@@ -356,9 +369,12 @@ What it does not promise:
 - A backup or an export taken while writes are held only by the witness
   does not have them yet.
 - After a takeover from an unclean stop, the actor's tenure is strict
-  until its next clean release, and a witness that is drained or upgraded
-  turns the tenures that named it strict until they end: a draining
-  witness refuses their next write, a stopped one does not answer it.
+  until it has resolved what the earlier witness held and named a witness
+  of its own, some seconds later; a witness that is drained or upgraded
+  turns the tenures that named it strict until it answers again or
+  another is named: a draining witness refuses their next write, a
+  stopped one does not answer it. In 0.12 and 0.13.0, and until the
+  upgrade to 0.13 is finalized, both last until the actor's next clean release.
 
 A batched class does not use the witness: its `exec-durable` and `flush`
 keep the bucket's acknowledgement.

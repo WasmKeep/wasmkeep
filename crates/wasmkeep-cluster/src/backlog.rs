@@ -37,7 +37,15 @@
 //!   told like the others ([`Queue::take_owed_after_end`]): the witness may
 //!   hold that segment all the same (its answer was late, or lost), and
 //!   would keep it for good. The end of the hold tells the last landing
-//!   once more ([`Queue::bucket_head`]), for the ones that were lost.
+//!   once more ([`Queue::bucket_head`]), for the ones that were lost;
+//! - a level that ended can come back (ADR 0046, the holder's second
+//!   write): on the same store once it was told where the bucket is
+//!   ([`Queue::resume`]), or on the store a rewritten record names
+//!   ([`Queue::renamed`]). Both only with every segment queued in the
+//!   bucket, and never while a rewrite of the record is unresolved. Each
+//!   raises the backlog's naming number ([`Queue::naming`]): an answer
+//!   asked under an earlier number neither acknowledges nor ends the level
+//!   ([`Queue::answered_under`]).
 //!
 //! [ADR 0046]: ../../../docs/adr/0046-a-write-acknowledged-once-another-node-holds-it.md
 
@@ -67,6 +75,32 @@ pub enum Fault {
     /// The witness is never told, before the next append, of a segment
     /// that reached the bucket without it.
     OwedDropped,
+    /// A level comes back, and a record is written again, with segments
+    /// still queued.
+    WithBacklog,
+    /// A level comes back while a rewrite of the record is unresolved.
+    LevelDuringAttempt,
+    /// An answer asked under an earlier naming number is taken as one of
+    /// this level.
+    NamingUnchecked,
+}
+
+/// Why a level does not come back now, or a record is not written again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotNow {
+    /// Segments are still queued, or the uploads stopped: acknowledged
+    /// writes may be on the witness only.
+    Backlog,
+    /// The level has not ended.
+    LevelOn,
+    /// The bucket's head moved since the store was told where it is: the
+    /// next append would not follow the store's head.
+    Moved,
+    /// A rewrite of the record is unresolved: the record may name either
+    /// store.
+    Unresolved,
+    /// The hold names no witness, ended, or is no longer valid.
+    Late,
 }
 
 /// One segment of the backlog.
@@ -113,6 +147,8 @@ pub struct Queue<T> {
     owed: Option<u64>,
     /// The newest segment of this tenure the bucket is known to hold.
     bucket_head: Option<u64>,
+    /// Raised each time the level comes back.
+    naming: u64,
     #[cfg(madsim)]
     fault: Fault,
 }
@@ -134,6 +170,7 @@ impl<T> Queue<T> {
             refused: std::collections::BTreeSet::new(),
             owed: None,
             bucket_head: None,
+            naming: 0,
             #[cfg(madsim)]
             fault: Fault::None,
         }
@@ -215,6 +252,155 @@ impl<T> Queue<T> {
     /// Whether segment `txid` is still queued (not landed).
     pub fn holds(&self, txid: u64) -> bool {
         self.entries.iter().any(|e| e.txid == txid)
+    }
+
+    /// The backlog's naming number: raised each time the level comes back
+    /// ([`Self::resume`], [`Self::renamed`]). A caller reads it when it
+    /// asks the witness, and gives it back with the answer
+    /// ([`Self::answered_under`]).
+    pub fn naming(&self) -> u64 {
+        self.naming
+    }
+
+    /// Whether every segment queued is in the bucket and the uploads go
+    /// on: nothing this tenure acknowledged is on its witness only.
+    pub fn settled(&self) -> bool {
+        #[cfg(madsim)]
+        if self.fault == Fault::WithBacklog {
+            return self.stopped.is_none();
+        }
+        self.entries.is_empty() && self.stopped.is_none()
+    }
+
+    /// Whether the hold may write its record again now (ADR 0046): only
+    /// with the level off and every segment queued in the bucket. The
+    /// caller keeps this backlog's lock until the hold recorded its
+    /// attempt ([`hold_cell::rewriting`]).
+    ///
+    /// # Errors
+    /// [`NotNow::LevelOn`] or [`NotNow::Backlog`].
+    pub fn rewritable(&self) -> Result<(), NotNow> {
+        if !self.owner.ended() {
+            return Err(NotNow::LevelOn);
+        }
+        if !self.settled() {
+            return Err(NotNow::Backlog);
+        }
+        Ok(())
+    }
+
+    /// Ends the level on purpose: its witness is leaving (it drains, or
+    /// withdrew the word). Every later write waits for the bucket, as
+    /// after a witness that did not answer.
+    pub fn end_level(&mut self) {
+        self.owner.end();
+    }
+
+    /// [`Self::answered`] for an answer asked under naming number
+    /// `naming`. One of an earlier number was asked of a level that ended
+    /// since: it neither acknowledges nor ends the level that came back.
+    /// Its write waits for its landing, or was acknowledged there.
+    #[allow(clippy::too_many_arguments)]
+    pub fn answered_under(
+        &mut self,
+        naming: u64,
+        cell: &Mutex<Option<Hold>>,
+        valid: impl FnOnce() -> bool,
+        txid: u64,
+        reply: WitnessReply,
+        elapsed: Duration,
+        now_ms: u64,
+    ) -> Decision {
+        let stale = naming != self.naming;
+        #[cfg(madsim)]
+        let stale = stale && self.fault != Fault::NamingUnchecked;
+        if stale {
+            return match self.index(txid) {
+                Some(_) => Decision::Wait,
+                None => self.after_landing(txid, Decision::Bucket),
+            };
+        }
+        self.answered(cell, valid, txid, reply, elapsed, now_ms)
+    }
+
+    /// The level comes back on the store the record names throughout
+    /// (ADR 0046, a resume), which was just told the bucket holds the
+    /// tenure up to `told` (`None`: nothing of this tenure landed, and it
+    /// was told the hold's head of an earlier generation) and answered
+    /// under its id. Under `cell`'s lock with `valid` checked there.
+    /// The new naming number.
+    ///
+    /// # Errors
+    /// [`NotNow`]: the level has not ended, segments are queued or the
+    /// uploads stopped, the bucket's head moved past `told` (the store's
+    /// head would not be the next append's parent), the hold names no
+    /// witness, ended or is not valid, or a rewrite of its record is
+    /// unresolved.
+    pub fn resume(
+        &mut self,
+        cell: &Mutex<Option<Hold>>,
+        valid: impl FnOnce() -> bool,
+        told: Option<u64>,
+    ) -> Result<u64, NotNow> {
+        if !self.owner.ended() {
+            return Err(NotNow::LevelOn);
+        }
+        if self.bucket_head != told {
+            return Err(NotNow::Moved);
+        }
+        self.reopen(cell, valid)
+    }
+
+    /// The level starts on the store a rewritten record names (ADR 0046):
+    /// the hold took the new record ([`hold_cell::renamed`]), and nothing
+    /// of the tenure is on that store. Under `cell`'s lock with `valid`
+    /// checked there. The new naming number.
+    ///
+    /// # Errors
+    /// [`NotNow`], as [`Self::resume`] but for the bucket's head: a store
+    /// that holds nothing of the tenure takes any parent.
+    pub fn renamed(
+        &mut self,
+        cell: &Mutex<Option<Hold>>,
+        valid: impl FnOnce() -> bool,
+    ) -> Result<u64, NotNow> {
+        self.reopen(cell, valid)
+    }
+
+    fn reopen(
+        &mut self,
+        cell: &Mutex<Option<Hold>>,
+        valid: impl FnOnce() -> bool,
+    ) -> Result<u64, NotNow> {
+        if !self.settled() {
+            return Err(NotNow::Backlog);
+        }
+        {
+            let guard = cell
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(hold) = guard.as_ref() else {
+                return Err(NotNow::Late);
+            };
+            if !valid() || hold.head.acknowledged.is_none() {
+                return Err(NotNow::Late);
+            }
+            let peers = &hold.head.peers;
+            let unresolved = peers.rewrite.is_some();
+            #[cfg(madsim)]
+            let unresolved = unresolved && self.fault != Fault::LevelDuringAttempt;
+            if unresolved {
+                return Err(NotNow::Unresolved);
+            }
+            if peers.witness.is_none() || peers.tail.is_some() {
+                return Err(NotNow::Late);
+            }
+        }
+        self.owner = Owner::default();
+        // The store was told where the bucket is: nothing is owed.
+        self.owed = None;
+        self.naming += 1;
+        Ok(self.naming)
     }
 
     /// The witness answered `reply` for segment `txid`, `elapsed` after it
@@ -638,5 +824,79 @@ mod tests {
         q.landed(&c, || true, 2).unwrap().unwrap();
         q.bypassed(3);
         assert_eq!(q.bucket_head(), Some(3));
+    }
+
+    /// A level that ended comes back only with every segment in the
+    /// bucket, the store told where the bucket is now, and no rewrite of
+    /// the record unresolved; an answer asked before it came back neither
+    /// acknowledges nor ends it.
+    #[test]
+    fn a_reopened_level_ignores_answers_of_before() {
+        let c = cell();
+        let mut q = Queue::new();
+        let ms = Duration::from_millis(5);
+        assert_eq!(q.resume(&c, || true, None), Err(NotNow::LevelOn));
+        assert_eq!(q.rewritable(), Err(NotNow::LevelOn));
+        q.push(1, at(1), 10, 0, ());
+        let before = q.naming();
+        // No answer in time: the level ends, the write waits.
+        assert_eq!(
+            q.answered_under(
+                before,
+                &c,
+                || true,
+                1,
+                WitnessReply::Pending,
+                ANSWER_WAIT,
+                5
+            ),
+            Decision::Wait
+        );
+        assert!(q.level_ended());
+        assert_eq!(q.resume(&c, || true, None), Err(NotNow::Backlog));
+        assert_eq!(q.rewritable(), Err(NotNow::Backlog));
+        assert!(q.landed(&c, || true, 1).unwrap().unwrap().acknowledged);
+        assert_eq!(q.rewritable(), Ok(()));
+        // The store was told a head the bucket has passed, or none.
+        assert_eq!(q.resume(&c, || true, None), Err(NotNow::Moved));
+        // A hold that is no longer valid, or is writing its record again.
+        assert_eq!(q.resume(&c, || false, Some(1)), Err(NotNow::Late));
+        let attempt = crate::hold_cell::Attempt {
+            witness: None,
+            head: at(1),
+            idle_since_ms: None,
+            sent: true,
+        };
+        c.lock().unwrap().as_mut().unwrap().head.peers.rewrite = Some(attempt);
+        assert_eq!(q.resume(&c, || true, Some(1)), Err(NotNow::Unresolved));
+        assert_eq!(q.renamed(&c, || true), Err(NotNow::Unresolved));
+        c.lock().unwrap().as_mut().unwrap().head.peers.rewrite = None;
+        let after = q.resume(&c, || true, Some(1)).unwrap();
+        assert_ne!(after, before);
+        assert!(!q.level_ended());
+        // The answer of before, an error: dropped.
+        assert_eq!(
+            q.answered_under(before, &c, || true, 1, WitnessReply::Failed, ms, 9),
+            Decision::Bucket
+        );
+        assert!(!q.level_ended());
+        // A write of the level that came back.
+        q.push(2, at(2), 10, 10, ());
+        assert_eq!(
+            q.answered_under(after, &c, || true, 2, WitnessReply::Held, ms, 15),
+            Decision::PeerHeld
+        );
+        assert_eq!(head(&c), (Some(at(2)), false));
+        // A stale "held" for a segment still queued acknowledges nothing.
+        q.push(3, at(3), 10, 16, ());
+        assert_eq!(
+            q.answered_under(before, &c, || true, 3, WitnessReply::Held, ms, 20),
+            Decision::Wait
+        );
+        assert_eq!(head(&c), (Some(at(2)), false));
+        // Ended on purpose (its witness is leaving): as any end.
+        q.end_level();
+        assert!(q.level_ended());
+        assert_eq!(q.rewritable(), Err(NotNow::Backlog));
     }
 }

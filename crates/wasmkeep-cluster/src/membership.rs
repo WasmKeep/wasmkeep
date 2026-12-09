@@ -148,6 +148,16 @@ pub struct NodeInfo {
     /// its tenure's base and then refuse to open. Announced with
     /// `witness` by every node whose store answers one without storing it.
     pub can_witness_landings: bool,
+    /// Its witness store answers `landed` at a position of an earlier
+    /// generation than the tenure's, which a hold that has landed nothing
+    /// of its own generation yet sends when it takes its level back or
+    /// names that store in a second write of its record (heartbeat line
+    /// 11, `witness-open`). A holder sends such a position only to a store
+    /// whose node announces it now: the store of 0.13.0 refuses it.
+    /// Announced with `witness` and `witness-landings`, from 0.13.1: only
+    /// by a node with a cluster listener whose configuration does not
+    /// withhold the witness.
+    pub can_witness_open: bool,
     /// It reads manifest format 10 (`connection` lines), opens a secrets
     /// set with a `_connection` scope and links `wasmkeep:connect`
     /// (heartbeat line 11, `connect`, ADR 0032, section 15): a version
@@ -449,6 +459,7 @@ impl NodeInfo {
             can_genfloor: words.can_genfloor,
             can_witness: words.can_witness,
             can_witness_landings: words.can_witness_landings,
+            can_witness_open: words.can_witness_open,
             can_connect: words.can_connect,
             witness_store: words.witness_store,
             can_trace: words.can_trace,
@@ -472,8 +483,9 @@ impl NodeInfo {
     /// The capability words this node announces on line 11, in order
     /// (`take`, `front`, `handoff`, `ends`, `flush`, `rate_limits`, `restore`,
     /// `actor-restore`, `recorded-head`, `multi-app`, `assets`, `blobs`,
-    /// `place`, `apart`, `genfloor`, `witness`, `witness-landings`, `connect`,
-    /// `traces`). Readers ignore words they do not know.
+    /// `place`, `apart`, `genfloor`, `witness`, `witness-landings`,
+    /// `witness-open`, `connect`, `traces`). Readers ignore words they do
+    /// not know.
     pub fn capabilities(&self) -> impl Iterator<Item = &'static str> {
         [
             (self.can_take, "take"),
@@ -493,6 +505,7 @@ impl NodeInfo {
             (self.can_genfloor, "genfloor"),
             (self.can_witness, "witness"),
             (self.can_witness_landings, "witness-landings"),
+            (self.can_witness_open, "witness-open"),
             (self.can_connect, "connect"),
             (self.can_trace, "traces"),
         ]
@@ -542,6 +555,7 @@ impl NodeInfo {
             can_genfloor: words.contains(&"genfloor"),
             can_witness: words.contains(&"witness"),
             can_witness_landings: words.contains(&"witness-landings"),
+            can_witness_open: words.contains(&"witness-open"),
             can_connect: words.contains(&"connect"),
             witness_store: words.iter().find_map(|w| {
                 let value = w.strip_prefix("witness-store=")?;
@@ -888,6 +902,7 @@ impl<D: Directory, C: Clock> Membership<D, C> {
             // ADR 0046: announced once the whole feature is built.
             can_witness: self.witness_enabled(),
             can_witness_landings: self.witness_enabled(),
+            can_witness_open: self.witness_enabled(),
             // ADR 0032, section 15: announced only by a build that carries
             // the connector itself, never by one that only reads its
             // manifest lines and secrets scope.
@@ -1252,6 +1267,7 @@ mod tests {
             can_genfloor: false,
             can_witness: false,
             can_witness_landings: false,
+            can_witness_open: false,
             can_connect: false,
             witness_store: None,
             can_trace: false,
@@ -1314,6 +1330,7 @@ mod tests {
             can_genfloor: false,
             can_witness: false,
             can_witness_landings: false,
+            can_witness_open: false,
             can_connect: false,
             witness_store: None,
             can_trace: false,
@@ -1593,6 +1610,7 @@ mod tests {
             can_genfloor: false,
             can_witness: false,
             can_witness_landings: false,
+            can_witness_open: false,
             can_connect: false,
             witness_store: None,
             can_trace: false,
@@ -2156,6 +2174,7 @@ mod tests {
             can_genfloor: true,
             can_witness: false,
             can_witness_landings: false,
+            can_witness_open: false,
             can_connect: false,
             witness_store: None,
             can_trace: false,
@@ -2246,6 +2265,33 @@ mod tests {
             decoded.announces("connect"),
             crate::upgrade::CONNECTIONS_BUILT
         );
+    }
+
+    /// `witness-open` (ADR 0046, amendment of 2026-12-08): announced with
+    /// `witness-landings` by a node with the witness on, read back from
+    /// its heartbeat, after `witness-landings` on the line; a heartbeat
+    /// without the word (a node of 0.13.0) reads as not announcing it.
+    #[test]
+    fn witness_open_is_announced_with_witness_landings_and_reads_back() {
+        let mem = Mem::default();
+        let t = Cell::new(0);
+        let a = Membership::new(&mem, At(&t), "a", "http://x:1", 3_000, 0).unwrap();
+        assert!(!a.info().announces("witness-open"), "the witness is off");
+        a.set_witness_enabled(true);
+        let info = a.info();
+        assert!(info.can_witness_landings && info.can_witness_open);
+        let words: Vec<&str> = info.capabilities().collect();
+        let at = |w: &str| words.iter().position(|x| *x == w).unwrap();
+        assert_eq!(at("witness-open"), at("witness-landings") + 1);
+        let decoded = NodeInfo::decode(&info.encode()).unwrap();
+        assert!(decoded.can_witness_open);
+        assert!(decoded.announces("witness-open"));
+        assert!(
+            NodeInfo::words(Some("take witness witness-landings witness-open")).can_witness_open
+        );
+        let old = NodeInfo::words(Some("take witness witness-landings"));
+        assert!(old.can_witness_landings && !old.can_witness_open);
+        assert!(!NodeInfo::words(Some("take witness-opens")).can_witness_open);
     }
 
     #[test]

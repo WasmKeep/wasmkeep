@@ -15,7 +15,10 @@ use wasmkeep_storage::wal::Changes;
 
 use super::{PutFaults, faulty};
 use crate::cluster::LeaseView;
-use crate::replica::{EMPTY, PeerLevel, Replica, ReplicaError, UPLOAD_IDLE, WitnessCalls};
+use crate::replica::{
+    EMPTY, Outcome, PeerLevel, Replica, ReplicaError, Rewrite, Standing, UPLOAD_IDLE, Why,
+    WitnessCalls,
+};
 use std::sync::Arc;
 
 /// A disk that never fails: what the store's own tests cover is not
@@ -64,11 +67,25 @@ struct Witness {
     mode: SyncMutex<Option<Mode>>,
     appends: std::sync::atomic::AtomicU32,
     landed: SyncMutex<Vec<u64>>,
+    /// Every position a `landed` was told, with its tenure's generation.
+    told: SyncMutex<Vec<(u64, wire::Position)>>,
+    /// A store of 0.13.0: its node does not announce `witness-open`, and
+    /// it refuses a landing at a position of an earlier generation than
+    /// the tenure's.
+    v0_13_0: std::sync::atomic::AtomicBool,
+    /// How often the owner asked whether it announces `witness-open`.
+    open_asked: std::sync::atomic::AtomicU32,
     /// `landed` never answers.
     landed_silent: std::sync::atomic::AtomicBool,
     /// A witness of 0.12.0: it does not announce `witness-landings`.
     old: std::sync::atomic::AtomicBool,
     on_append: SyncMutex<Option<Box<dyn Fn() + Send + Sync>>>,
+    /// The owner's node tends its tenures (the app's floor allows it).
+    tends: std::sync::atomic::AtomicBool,
+    /// Its node publishes another store id.
+    other_store: std::sync::atomic::AtomicBool,
+    /// The rewrites the owner asked its node for.
+    rewrites: SyncMutex<Vec<Why>>,
 }
 
 impl std::fmt::Debug for Witness {
@@ -96,6 +113,28 @@ impl Witness {
 impl WitnessCalls for Arc<Witness> {
     fn takes_late_landings(&self, _: rh::Witness) -> bool {
         !self.old.load(SeqCst)
+    }
+    fn opens_earlier(&self, _: rh::Witness) -> bool {
+        self.open_asked.fetch_add(1, SeqCst);
+        !self.v0_13_0.load(SeqCst)
+    }
+    fn tends(&self) -> bool {
+        self.tends.load(SeqCst)
+    }
+    fn may_resume(&self) -> BoxFuture<'static, bool> {
+        let tends = self.tends.load(SeqCst);
+        Box::pin(async move { tends })
+    }
+    fn standing(&self, _: rh::Witness) -> Standing {
+        if self.other_store.load(SeqCst) {
+            Standing::OtherStore
+        } else {
+            Standing::Here
+        }
+    }
+    fn rewrite(&self, request: Rewrite) -> BoxFuture<'static, Outcome> {
+        self.rewrites.lock().unwrap().push(request.why);
+        Box::pin(async { Outcome::Not })
     }
     fn append(
         &self,
@@ -142,6 +181,10 @@ impl WitnessCalls for Arc<Witness> {
                 return std::future::pending().await;
             }
             me.landed.lock().unwrap().push(at.txid);
+            me.told.lock().unwrap().push((generation, at));
+            if me.v0_13_0.load(SeqCst) && at.generation != generation {
+                return Err("Invalid".into());
+            }
             me.store
                 .lock()
                 .unwrap()
@@ -711,4 +754,222 @@ async fn the_tenure_gauge_follows_the_level() {
     let strict_class = r.tenure_mark(app, false);
     assert_eq!(tenures(app), (0, [1, 0, 1, 0]));
     drop((unnamed, refused, strict_class));
+}
+
+/// [`peer_held`], on a node that tends its tenures.
+async fn tended(dir: &std::path::Path) -> (Replica, Arc<PutFaults>, Arc<Witness>) {
+    let (mut r, store) = faulty(dir, 0, 0).await;
+    r.upload_idle = UPLOAD_IDLE;
+    r.head = EMPTY;
+    r.checksum = DbChecksum::from_value(0);
+    r.db_path = dir.join("a.db");
+    let view = LeaseView::always_valid(1);
+    assert!(view.name_witness(witness_ref()));
+    r.lease = view;
+    let w = Witness::new();
+    w.tends.store(true, SeqCst);
+    let level = PeerLevel {
+        witness: witness_ref(),
+        calls: Arc::new(Arc::clone(&w)),
+    };
+    assert!(r.start_peer_held(level));
+    (r, store, w)
+}
+
+/// A witness that errs ends the level; once it answers again, under the
+/// same store id, the level comes back with nothing written to the
+/// record: the store is told where the bucket is, and the next write is
+/// acknowledged on it. Below the floor that allows it (a node that does
+/// not tend), the level stays off for the tenure, as before.
+#[tokio::test]
+async fn a_level_that_ended_comes_back_on_the_witness_the_record_names() {
+    let app = "tenant=\"gauge\",app=\"resume\"";
+    let dir = tempfile::tempdir().unwrap();
+    let (mut r, store, w) = tended(dir.path()).await;
+    let _mark = r.tenure_mark(app, true);
+    r.ship(&step(0, 1)).await.unwrap();
+    w.set(Mode::Error);
+    r.ship(&step(1, 1)).await.unwrap();
+    assert_eq!(tenures(app).0, 0, "the level ended");
+    let asked = w.appends.load(SeqCst);
+    r.ship(&step(2, 1)).await.unwrap();
+    assert_eq!(w.appends.load(SeqCst), asked, "strict while it is off");
+    // The witness answers again.
+    w.set(Mode::Store);
+    let started = std::time::Instant::now();
+    while tenures(app).0 == 0 {
+        assert!(started.elapsed() < PATIENCE, "the level never came back");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    // It was told where the bucket is: the tenure's last landing.
+    assert_eq!(w.landed.lock().unwrap().last(), Some(&3));
+    // The next write is acknowledged on it, the bucket held still.
+    store.gate_next.store(100, SeqCst);
+    tokio::time::timeout(Duration::from_secs(2), r.ship(&step(3, 1)))
+        .await
+        .expect("acknowledged on the witness, not the held bucket")
+        .unwrap();
+    assert_eq!(w.appends.load(SeqCst), asked + 1);
+    assert!(w.held_bytes() > 0);
+    assert_eq!(r.lease.acknowledged_head(), Some(at(4)));
+    store.open_gate();
+    drop(r);
+
+    // A node that does not tend: the level stays off.
+    let app = "tenant=\"gauge\",app=\"no-resume\"";
+    let dir = tempfile::tempdir().unwrap();
+    let (mut r, _store, w) = peer_held(dir.path(), LeaseView::always_valid(1)).await;
+    let _mark = r.tenure_mark(app, true);
+    w.set(Mode::Error);
+    r.ship(&step(0, 1)).await.unwrap();
+    w.set(Mode::Store);
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(tenures(app), (0, [0, 0, 0, 1]));
+}
+
+/// A tenure whose witness's node publishes another store id, or whose
+/// record names no witness, asks its node to write the record again; and
+/// a tenure that names none acknowledges at the bucket meanwhile, counted
+/// as `unnamed`.
+#[tokio::test]
+async fn a_tenure_asks_for_its_record_to_be_written_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut r, _store, w) = tended(dir.path()).await;
+    r.ship(&step(0, 1)).await.unwrap();
+    // Its node came back with another disk: no more is asked of that
+    // store, and the node is asked for a rewrite.
+    w.other_store.store(true, SeqCst);
+    let started = std::time::Instant::now();
+    while w.rewrites.lock().unwrap().is_empty() {
+        assert!(started.elapsed() < PATIENCE, "no rewrite was asked");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(w.rewrites.lock().unwrap()[0], Why::Gone);
+    let asked = w.appends.load(SeqCst);
+    r.ship(&step(1, 1)).await.unwrap();
+    assert_eq!(w.appends.load(SeqCst), asked, "the level is off");
+    drop(r);
+
+    // A tenure that names no witness, tended: strict, and asking.
+    let app = "tenant=\"gauge\",app=\"tended\"";
+    let dir = tempfile::tempdir().unwrap();
+    let (mut r, _store) = faulty(dir.path(), 0, 0).await;
+    r.upload_idle = UPLOAD_IDLE;
+    r.head = EMPTY;
+    r.checksum = DbChecksum::from_value(0);
+    r.db_path = dir.path().join("a.db");
+    r.lease = LeaseView::always_valid(1);
+    let w = Witness::new();
+    // Not below the floor.
+    assert!(!r.start_tended(Arc::new(Arc::clone(&w))));
+    w.tends.store(true, SeqCst);
+    assert!(r.start_tended(Arc::new(Arc::clone(&w))));
+    let _mark = r.tenure_mark(app, true);
+    assert_eq!(tenures(app), (0, [1, 0, 0, 0]));
+    r.ship(&step(0, 1)).await.unwrap();
+    assert_eq!(w.appends.load(SeqCst), 0);
+    assert_eq!(r.lease.acknowledged_head(), Some(at(1)));
+    let started = std::time::Instant::now();
+    while w.rewrites.lock().unwrap().is_empty() {
+        assert!(started.elapsed() < PATIENCE, "no rewrite was asked");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(w.rewrites.lock().unwrap()[0], Why::Unnamed);
+}
+
+/// Ends the level of a tenure with no write: its witness's node is seen
+/// publishing another store id, then its own again (as a node that
+/// rolled is seen leaving and back). The tenure has landed nothing.
+async fn level_ended_with_no_write(app: &str, w: &Witness) {
+    w.other_store.store(true, SeqCst);
+    let started = std::time::Instant::now();
+    while tenures(app).0 != 0 {
+        assert!(started.elapsed() < PATIENCE, "the level never ended");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    w.other_store.store(false, SeqCst);
+}
+
+/// Waits until the tenure's level is back on.
+async fn level_back(app: &str) {
+    let started = std::time::Instant::now();
+    while tenures(app).0 == 0 {
+        assert!(started.elapsed() < PATIENCE, "the level never came back");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// A store of 0.13.0 refuses a landing at a position of an earlier
+/// generation than the tenure's. A tenure that has landed nothing of its
+/// own generation does not ask it to open there: no call, so no silence,
+/// no rewrite for `silent` however long it waits, and the tenure stays
+/// strict. Once one write of its own generation has landed, it opens on
+/// that same store.
+#[tokio::test]
+async fn a_store_of_0_13_0_is_not_asked_a_position_it_refuses() {
+    let app = "tenant=\"gauge\",app=\"open-0-13-0\"";
+    let dir = tempfile::tempdir().unwrap();
+    let (mut r, _store, w) = tended(dir.path()).await;
+    let _mark = r.tenure_mark(app, true);
+    w.v0_13_0.store(true, SeqCst);
+    level_ended_with_no_write(app, &w).await;
+    // Past the silence that would name another store, on paused time.
+    let asked = w.open_asked.load(SeqCst);
+    tokio::time::pause();
+    tokio::time::sleep(crate::replica::peer::SILENT_FOR + Duration::from_secs(30)).await;
+    tokio::time::resume();
+    assert!(
+        w.open_asked.load(SeqCst) > asked + 30,
+        "the tenure was looked at all along"
+    );
+    assert!(w.told.lock().unwrap().is_empty(), "no open was asked");
+    assert!(
+        !w.rewrites.lock().unwrap().contains(&Why::Silent),
+        "taken for silent: {:?}",
+        w.rewrites.lock().unwrap()
+    );
+    assert_eq!(tenures(app).0, 0, "strict meanwhile");
+    // One write of its own generation lands (at the bucket, the level
+    // being off): the store is asked there, and the level comes back.
+    r.ship(&step(0, 1)).await.unwrap();
+    level_back(app).await;
+    let told = w.told.lock().unwrap().clone();
+    let own = wire::Position {
+        generation: 1,
+        txid: 1,
+    };
+    assert!(
+        !told.is_empty() && told.iter().all(|t| *t == (1, own)),
+        "{told:?}"
+    );
+    drop(r);
+}
+
+/// The same tenure on a store whose node then announces `witness-open`
+/// (rolled up to 0.13.1): read again at each try, so the open goes ahead
+/// at the position of an earlier generation, and the level comes back.
+#[tokio::test]
+async fn a_store_that_comes_to_announce_witness_open_is_asked_to_open() {
+    let app = "tenant=\"gauge\",app=\"open-rolled-up\"";
+    let dir = tempfile::tempdir().unwrap();
+    let (r, _store, w) = tended(dir.path()).await;
+    let _mark = r.tenure_mark(app, true);
+    w.v0_13_0.store(true, SeqCst);
+    level_ended_with_no_write(app, &w).await;
+    let asked = w.open_asked.load(SeqCst);
+    let started = std::time::Instant::now();
+    while w.open_asked.load(SeqCst) < asked + 2 {
+        assert!(started.elapsed() < PATIENCE, "never looked at");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(w.told.lock().unwrap().is_empty());
+    assert_eq!(tenures(app).0, 0);
+    w.v0_13_0.store(false, SeqCst);
+    level_back(app).await;
+    assert_eq!(
+        w.told.lock().unwrap().as_slice(),
+        [(1, wire::Position::default())],
+        "told the restored head, of an earlier generation"
+    );
+    drop(r);
 }

@@ -24,7 +24,9 @@ pub(super) use wasmkeep_cluster::holds::PendingEntry;
 use wasmkeep_cluster::holds::{Parked, Retried, Validity};
 use wasmkeep_cluster::local_heads::{LocalHeads, Requirement};
 use wasmkeep_cluster::node_lease::OwnerRecord;
-use wasmkeep_cluster::node_lease::{AcquireError, Hold, Naming, Released, WITNESS_FORMAT_TTL_MS};
+use wasmkeep_cluster::node_lease::{
+    AcquireError, Hold, Naming, Released, Rewritten, WITNESS_FORMAT_TTL_MS,
+};
 use wasmkeep_cluster::recorded_head::Position;
 
 use super::*;
@@ -1032,6 +1034,7 @@ impl LeaseHold {
         let cluster = Arc::clone(&self.cluster);
         drop(self); // finds no hold: sends nothing
         let _in_flight = InFlight::start(&cluster.pending.in_flight);
+        cluster.after_rewrite(&hold).await;
         cluster.gate_for_release(&hold).await;
         let deadline = tokio::time::Instant::now() + RELEASE_TRIES;
         loop {
@@ -1202,6 +1205,24 @@ impl Cluster {
         }
     }
 
+    /// Before a release of a hold that was writing its record again when
+    /// it ended (ADR 0046, the holder's second write): that write is sent
+    /// under the actor's lock, and the release waits for the lock, at most
+    /// one lease attempt, so that a record has one writer at a time. The
+    /// lock is not kept: the write is over, or outlived the wait. Either
+    /// way the release then finds what the rewrite did (a conflict on the
+    /// hold's version, and exactly the attempted bytes: sent again on
+    /// their version). A hold with no attempt sent waits for nothing.
+    /// Never called by a release that holds the actor's lock itself (a
+    /// parked record's): no rewrite is being sent while it does.
+    async fn after_rewrite(&self, hold: &Hold) {
+        if !hold.head.peers.rewrite.is_some_and(|a| a.sent) {
+            return;
+        }
+        let lock = self.pending.lock_of(&hold.key);
+        let _ = tokio::time::timeout(self.lease_attempt, lock.lock()).await;
+    }
+
     /// [`Self::witness_gate`]'s read: `None` without an answer.
     async fn read_witness_gate(&self) -> Option<bool> {
         if !self.witness_enabled() || !self.owners.recorded_head() {
@@ -1212,6 +1233,9 @@ impl Cluster {
             FloorRead::Refused(_) => return Some(false),
             FloorRead::NoAnswer(_) => return None,
         };
+        // The floor as read: at the release that adds it, this node's
+        // holds may write their records a second time (ADR 0046).
+        self.owners.set_floor(floor);
         let listed = tokio::time::timeout(
             self.lease_attempt,
             wasmkeep_cluster::upgrade::list_nodes(&self.control_keys),
@@ -1238,25 +1262,264 @@ impl Cluster {
         address: &ActorAddress,
     ) -> Option<wasmkeep_cluster::recorded_head::Witness> {
         crate::cluster::witness_actor(address)?;
-        let eligible = self.eligible_peers();
-        let candidates: Vec<(String, wasmkeep_cluster::witness::StoreId)> = {
-            let peers = self.peers.read().unwrap_or_else(|p| p.into_inner());
-            eligible
-                .iter()
-                .filter_map(|id| {
-                    let p = peers.get(id)?;
-                    (p.can_witness && p.tls.is_some())
-                        .then_some(())
-                        .and(p.witness_store)
-                        .map(|store| (id.clone(), store))
-                })
-                .collect()
-        };
+        let candidates = self.witness_candidates();
         wasmkeep_cluster::takeover::choose_witness(
             &encode_address(address),
             &self.node_id,
             candidates.iter().map(|(n, s)| (n.as_str(), *s)),
         )
+    }
+
+    /// The nodes a tenure of this node may name as its witness, each with
+    /// the store id it publishes.
+    pub(super) fn witness_candidates(&self) -> Vec<(String, wasmkeep_cluster::witness::StoreId)> {
+        let eligible = self.eligible_peers();
+        let peers = self.peers.read().unwrap_or_else(|p| p.into_inner());
+        eligible
+            .iter()
+            .filter_map(|id| {
+                let p = peers.get(id)?;
+                (p.can_witness && p.tls.is_some())
+                    .then_some(())
+                    .and(p.witness_store)
+                    .map(|store| (id.clone(), store))
+            })
+            .collect()
+    }
+
+    /// Whether `node`'s witness store answers an open at a position of an
+    /// earlier generation than the tenure's: it announces `witness-open`
+    /// in this node's view now (a store of 0.13.0 refuses one).
+    pub(crate) fn opens_earlier(&self, node: &str) -> bool {
+        let peers = self.peers.read().unwrap_or_else(|p| p.into_inner());
+        peers.get(node).is_some_and(|p| p.can_witness_open)
+    }
+
+    /// The candidates a second write of the record of a tenure
+    /// `generation` may name, told where the bucket is at `at`
+    /// ([`Self::open_position`]): the ones an acquisition may name, less
+    /// those whose store would refuse `at` (a position of an earlier
+    /// generation to a node that does not announce `witness-open`). The
+    /// list an acquisition chooses from is not narrowed: it tells the
+    /// store nothing.
+    pub(crate) fn rewrite_candidates(
+        &self,
+        generation: u64,
+        at: wasmkeep_cluster::witness::Position,
+    ) -> Vec<(String, wasmkeep_cluster::witness::StoreId)> {
+        let mut candidates = self.witness_candidates();
+        candidates.retain(|(node, _)| {
+            wasmkeep_cluster::takeover::opens(generation, at, self.opens_earlier(node))
+        });
+        candidates
+    }
+
+    /// Whether this node tends its tenures (ADR 0046, the holder's second
+    /// write): it announces `witness`, and read the app's upgrade floor at
+    /// the release that adds it. Below it a hold never writes its record
+    /// twice and never takes its level back, as the release before.
+    pub(crate) fn tends(&self) -> bool {
+        self.witness_enabled() && self.owners.may_rewrite(false)
+    }
+
+    /// Whether a level may come back now: [`Self::tends`], and the gate of
+    /// `wasmkeep-owner 3` reads open (read again if its last read is old).
+    pub(crate) async fn may_resume(&self) -> bool {
+        self.witness_enabled() && self.witness_gate(false).await && self.owners.may_rewrite(true)
+    }
+
+    /// Writes a hold's record a second time, at its generation (ADR 0046,
+    /// the holder's second write), for `request`:
+    ///
+    /// 1. the store to name is chosen as at an acquisition, the stores
+    ///    this tenure named before and the one it leaves left out, and
+    ///    so is a store step 3 would ask a position it refuses (one of an
+    ///    earlier generation, to a node without `witness-open`); none for
+    ///    a tail to drop or a witness that is gone with no other;
+    /// 2. under the actor's lock, which an acquisition and the resolver
+    ///    take, and under the backlog's (`request.settled`), the hold
+    ///    records its attempt, with its acknowledged head;
+    /// 3. the new store is told where the bucket is and answers under the
+    ///    id about to be named (an attempt whose store does not answer is
+    ///    forgotten: nothing was sent);
+    /// 4. the record is written, conditionally on the hold's version.
+    ///
+    /// A hold that already carries an attempt sends it again, unchanged.
+    /// Nothing is acknowledged on the new store by this call: the level
+    /// starts once the hold took the record.
+    pub(crate) async fn rewrite_hold(
+        self: &Arc<Self>,
+        request: crate::replica::Rewrite,
+    ) -> crate::replica::Outcome {
+        use crate::replica::{Outcome, Why};
+        use wasmkeep_cluster::hold_cell::NoRewrite;
+        let crate::replica::Rewrite {
+            address,
+            lease,
+            why,
+            settled,
+        } = request;
+        let Some(peers) = lease.peers() else {
+            return Outcome::Not;
+        };
+        if !self.tends() {
+            return Outcome::Not;
+        }
+        let gate = self.witness_gate(false).await && self.owners.may_rewrite(true);
+        let valid = || lease.validity.valid_in(lease.epoch);
+        let mut to = peers.rewrite.and_then(|a| a.witness);
+        let resend = peers.rewrite.is_some();
+        if !resend {
+            let leaving = match why {
+                Why::Gone | Why::Leaving | Why::Silent => peers.witness.map(|w| w.store),
+                Why::Tail | Why::Unnamed => None,
+            };
+            let candidate = gate
+                .then(|| {
+                    crate::cluster::witness_actor(&address)?;
+                    let (generation, at) = Self::open_position(&lease)?;
+                    let candidates = self.rewrite_candidates(generation, at);
+                    wasmkeep_cluster::takeover::choose_witness_again(
+                        &encode_address(&address),
+                        &self.node_id,
+                        candidates.iter().map(|(n, s)| (n.as_str(), *s)),
+                        &peers.named,
+                        leaving,
+                    )
+                })
+                .flatten();
+            to = match (why, candidate) {
+                (_, Some(witness)) => Some(witness),
+                // Nothing to gain by writing "no witness" over a record
+                // that names none, nor over a witness that is only silent:
+                // it most often comes back.
+                (Why::Unnamed | Why::Silent, None) => return Outcome::Not,
+                (Why::Tail | Why::Gone | Why::Leaving, None) => None,
+            };
+        }
+        let key = self.owner_key(&address);
+        let lock = self.pending.lock_of(&key);
+        let _locked = lock.lock().await;
+        if !resend {
+            let first: crate::replica::FirstStep = {
+                let (cluster, lease) = (Arc::clone(self), lease.clone());
+                Arc::new(move || {
+                    cluster.owners.rewriting(
+                        &lease.cell,
+                        || lease.validity.valid_in(lease.epoch),
+                        to,
+                    )
+                })
+            };
+            match settled(first).await {
+                Ok(_) => {}
+                Err(NoRewrite::Spent) => return Outcome::Spent,
+                Err(_) => return Outcome::Not,
+            }
+            if let Some(witness) = to {
+                match self.open_for(&lease, &address, witness).await {
+                    Ok(Opened::Answered) => {}
+                    // Its node no longer announces `witness-open` (it went
+                    // back to 0.13.0 while this waited for the lock or the
+                    // backlog): nothing was sent, so nothing counts against
+                    // that store, and the attempt is forgotten. The tenure
+                    // asks again at the pace of `Not`, and that choice,
+                    // over the view then, leaves the store out: with no
+                    // other candidate it does what it does with none. A
+                    // store that did not answer is forgotten the same way.
+                    Ok(Opened::NotAsked) | Err(_) => {
+                        hold_cell::rewrite_dropped(&lease.cell);
+                        return Outcome::Not;
+                    }
+                }
+            }
+        }
+        let sent =
+            tokio::time::timeout(self.lease_attempt, self.owners.rewrite(&lease.cell, valid))
+                .await
+                .unwrap_or(Rewritten::Unresolved);
+        let named = if to.is_some() { "witness" } else { "none" };
+        let app = crate::logging::named(self.serves());
+        let actor = crate::logging::actor(&address);
+        match sent {
+            Rewritten::Written => {
+                crate::metrics::witness_rewrite(why.as_str(), named, "written");
+                tracing::info!(app = %app, actor = %actor, why = why.as_str(), witness = to.map(|w| w.node.as_str().to_owned()).as_deref().unwrap_or("-"), "wrote the actor's ownership record again, at its generation: it names another witness, or none");
+                Outcome::Written
+            }
+            Rewritten::Superseded => {
+                crate::metrics::witness_rewrite(why.as_str(), named, "conflict");
+                Outcome::Superseded
+            }
+            Rewritten::Unresolved => {
+                if !resend {
+                    crate::metrics::witness_rewrite(why.as_str(), named, "unresolved");
+                    tracing::warn!(app = %app, actor = %actor, why = why.as_str(), "the second write of the actor's ownership record has no answer: sent again until it is known; its writes wait for the bucket meanwhile");
+                }
+                Outcome::Unresolved
+            }
+            // Nothing was sent (this node's lease, the gate): an attempt
+            // never sent is forgotten, one sent before stays unresolved.
+            Rewritten::NotSent => {
+                if hold_cell::rewrite_dropped(&lease.cell) {
+                    Outcome::Not
+                } else {
+                    Outcome::Unresolved
+                }
+            }
+        }
+    }
+
+    /// The hold's generation, and where the bucket is for it as an open
+    /// tells a store: its acknowledged head (a position of an earlier
+    /// generation, or none, while nothing of its own has landed). `None`:
+    /// the hold ended.
+    fn open_position(lease: &LeaseView) -> Option<(u64, wasmkeep_cluster::witness::Position)> {
+        use wasmkeep_cluster::witness::Position as At;
+        let cell = lease.cell.lock().unwrap_or_else(|p| p.into_inner());
+        let hold = cell.as_ref()?;
+        let at = match hold.head.acknowledged {
+            Some(Position::Known {
+                generation, txid, ..
+            }) => At { generation, txid },
+            _ => At::default(),
+        };
+        Some((hold.generation, at))
+    }
+
+    /// Tells `witness`'s store where the bucket is for the hold's tenure,
+    /// answered under its id within a second: asked before a record names
+    /// that store. The candidates were chosen by `witness-open` before the
+    /// waits for the actor's lock and the backlog; the word is read again
+    /// here, on the live view, against the position this call sends:
+    /// [`Opened::NotAsked`] if it no longer allows it, with nothing sent.
+    async fn open_for(
+        &self,
+        lease: &LeaseView,
+        address: &ActorAddress,
+        witness: wasmkeep_cluster::recorded_head::Witness,
+    ) -> Result<Opened, wasmkeep_cluster::takeover::Silence> {
+        use wasmkeep_cluster::takeover::Silence;
+        let gone = || Silence::NoAnswer("the hold ended".into());
+        let actor = crate::cluster::witness_actor(address).ok_or_else(gone)?;
+        let (generation, at) = Self::open_position(lease).ok_or_else(gone)?;
+        if !wasmkeep_cluster::takeover::opens(
+            generation,
+            at,
+            self.opens_earlier(witness.node.as_str()),
+        ) {
+            return Ok(Opened::NotAsked);
+        }
+        self.witness_landed(
+            witness.node.as_str(),
+            wasmkeep_cluster::witness::StoreId(witness.store.0),
+            &actor,
+            generation,
+            at,
+            wasmkeep_cluster::witness::ANSWER_WAIT,
+        )
+        .await
+        .map(|()| Opened::Answered)
     }
 
     /// A sweep judgement released `address` carrying its idle origin: the
@@ -1444,6 +1707,14 @@ impl Cluster {
     /// Sends a release once; if it did not land, it waits in the pending
     /// set.
     async fn release_or_park(&self, hold: Hold) -> LeaseReturn {
+        self.after_rewrite(&hold).await;
+        self.release_or_keep(hold).await
+    }
+
+    /// [`Self::release_or_park`] for a caller that holds the actor's lock
+    /// (a parked record's release): no rewrite of the hold is being sent,
+    /// so there is none to wait for.
+    async fn release_or_keep(&self, hold: Hold) -> LeaseReturn {
         match self.send_release(&hold).await {
             Released::Released => LeaseReturn::Released,
             Released::Superseded => LeaseReturn::Superseded,
@@ -1541,7 +1812,7 @@ impl Cluster {
         let hold = self.pending.take_parked(&key, None)?;
         crate::metrics::parked_released(reason, 1);
         tracing::debug!(app = %crate::logging::named(&self.serves), actor = %crate::logging::actor(address), reason, "released a parked record");
-        Some(self.release_or_park(hold).await)
+        Some(self.release_or_keep(hold).await)
     }
 
     /// Releases every parked record (a drain, a clean stop).
@@ -1705,6 +1976,7 @@ impl Cluster {
                     // landed (its frozen head's entry ends) from one
                     // superseded (it stays, ADR 0035 section 2).
                     PendingEntry::Release(hold) => {
+                        self.after_rewrite(&hold).await;
                         let (sent, written) = tokio::time::timeout(
                             self.lease_attempt,
                             self.owners.release_written(&hold),
@@ -1811,6 +2083,16 @@ pub(super) async fn pending_loop(cluster: Weak<Cluster>) {
     }
 }
 
+/// What an open asked before a second write of a record did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Opened {
+    /// The store answered under the id about to be named.
+    Answered,
+    /// Not sent: the position is of an earlier generation and the store's
+    /// node no longer announces `witness-open`.
+    NotAsked,
+}
+
 /// Whether a hold is still valid, without owning it.
 #[derive(Debug, Clone)]
 pub(crate) struct LeaseView {
@@ -1861,20 +2143,25 @@ impl LeaseView {
         hold_cell::acknowledge(&self.cell, || validity.valid_in(epoch), advance)
     }
 
-    /// The witness answered for segment `txid` of `backlog` (ADR 0046):
-    /// decided with the hold's validity read under its cell's lock, after
-    /// the round trip ([`Queue::answered`](wasmkeep_cluster::backlog::Queue::answered)).
-    /// The caller holds the backlog's lock, taken before the cell's.
-    pub(crate) fn answered<T>(
+    /// The witness answered for segment `txid` of `backlog` (ADR 0046),
+    /// asked under the backlog's naming number `naming`: decided with the
+    /// hold's validity read under its cell's lock, after the round trip
+    /// ([`Queue::answered_under`](wasmkeep_cluster::backlog::Queue::answered_under)).
+    /// An answer asked before the level ended and came back is not this
+    /// level's. The caller holds the backlog's lock, taken before the
+    /// cell's.
+    pub(crate) fn answered_under<T>(
         &self,
         backlog: &mut wasmkeep_cluster::backlog::Queue<T>,
+        naming: u64,
         txid: u64,
         reply: wasmkeep_cluster::witness::WitnessReply,
         elapsed: Duration,
         now_ms: u64,
     ) -> wasmkeep_cluster::witness::Decision {
         let (validity, epoch) = (&self.validity, self.epoch);
-        backlog.answered(
+        backlog.answered_under(
+            naming,
             &self.cell,
             || validity.valid_in(epoch),
             txid,
@@ -1882,6 +2169,28 @@ impl LeaseView {
             elapsed,
             now_ms,
         )
+    }
+
+    /// The level of `backlog` comes back on the store the hold's record
+    /// names, which was just told the bucket holds the tenure up to `told`
+    /// ([`Queue::resume`](wasmkeep_cluster::backlog::Queue::resume)).
+    pub(crate) fn resume<T>(
+        &self,
+        backlog: &mut wasmkeep_cluster::backlog::Queue<T>,
+        told: Option<u64>,
+    ) -> Result<u64, wasmkeep_cluster::backlog::NotNow> {
+        let (validity, epoch) = (&self.validity, self.epoch);
+        backlog.resume(&self.cell, || validity.valid_in(epoch), told)
+    }
+
+    /// The level of `backlog` starts on the store a rewritten record names
+    /// ([`Queue::renamed`](wasmkeep_cluster::backlog::Queue::renamed)).
+    pub(crate) fn renamed<T>(
+        &self,
+        backlog: &mut wasmkeep_cluster::backlog::Queue<T>,
+    ) -> Result<u64, wasmkeep_cluster::backlog::NotNow> {
+        let (validity, epoch) = (&self.validity, self.epoch);
+        backlog.renamed(&self.cell, || validity.valid_in(epoch))
     }
 
     /// Segment `txid` of `backlog` judged again after the backlog changed
@@ -1916,6 +2225,15 @@ impl LeaseView {
     /// Marks the hold drained if `backlog` is empty (ADR 0046, rule 5).
     pub(crate) fn drained_if_empty<T>(&self, backlog: &wasmkeep_cluster::backlog::Queue<T>) {
         backlog.drained_if_empty(&self.cell);
+    }
+
+    /// The hold's record is of the recorded-head format (tests of a
+    /// second write, which needs it).
+    #[cfg(test)]
+    pub(crate) fn set_recorded(&self) {
+        if let Some(hold) = self.cell.lock().unwrap_or_else(|p| p.into_inner()).as_mut() {
+            hold.head.recorded = true;
+        }
     }
 
     /// Names `witness` as this hold's (ADR 0046, section 3.2), in the hold
@@ -1962,8 +2280,7 @@ impl LeaseView {
     }
 
     /// The hold's acknowledged head while it lives (`None`: ended, or not
-    /// verified yet). Tests.
-    #[cfg(test)]
+    /// verified yet).
     pub(crate) fn acknowledged_head(&self) -> Option<Position> {
         self.cell
             .lock()

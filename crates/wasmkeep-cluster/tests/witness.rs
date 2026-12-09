@@ -870,3 +870,48 @@ fn an_actor_never_meets_the_stores_own_files() {
     long.actor = format!("t/shop/counter/{}", "x".repeat(COMPONENT_BYTES + 1));
     assert_eq!(s.append(ID, long), Err(Error::Invalid));
 }
+
+/// A holder tells a store where the bucket is before its record names
+/// that store, and before it has landed anything of its own generation:
+/// a position of an earlier generation. Answered as done, and nothing is
+/// stored: a tenure appears on a store only at an append or a seal, so
+/// being told creates none, and passes none of the actor's earlier
+/// tenures.
+#[test]
+fn a_landing_of_an_earlier_generation_opens_nothing() {
+    let disk = MemoryDisk::default();
+    let mut s = open(disk.clone());
+    let before = |disk: &MemoryDisk| disk.0.lock().unwrap().durable.clone();
+    // An earlier tenure of the actor, with a segment the bucket lacks.
+    let held = segment(1, 1, Position::default(), 9);
+    assert_eq!(s.append(ID, held.clone()), Ok(Answer::Held));
+    let files = before(&disk);
+    // A hold at generation 3, restored at that segment, tells the store.
+    assert_eq!(s.landed(ID, ACTOR, 3, held.segment), Ok(()));
+    // And one restored at nothing.
+    assert_eq!(s.landed(ID, ACTOR, 3, Position::default()), Ok(()));
+    assert_eq!(s.tenures(), 1);
+    assert_eq!(before(&disk), files);
+    // The earlier tenure is not passed: its seal still returns what it
+    // holds.
+    assert_eq!(
+        s.seal(ID, ACTOR, 1, Position::default()).unwrap(),
+        vec![held.clone()]
+    );
+    // A position of a later generation than the tenure's is still refused.
+    let later = Position {
+        generation: 4,
+        txid: 2,
+    };
+    assert_eq!(s.landed(ID, ACTOR, 3, later), Err(Error::Invalid));
+    // Once the store holds a segment of the tenure, a position of an
+    // earlier generation is not one of its chain.
+    let first = segment(3, 2, held.segment, 9);
+    assert_eq!(s.append(ID, first.clone()), Ok(Answer::Held));
+    assert_eq!(s.landed(ID, ACTOR, 3, held.segment), Err(Error::Invalid));
+    // Landed, the tenure holds nothing: told again, done, nothing stored.
+    s.landed(ID, ACTOR, 3, first.segment).unwrap();
+    let files = before(&disk);
+    assert_eq!(s.landed(ID, ACTOR, 3, held.segment), Ok(()));
+    assert_eq!(before(&disk), files);
+}

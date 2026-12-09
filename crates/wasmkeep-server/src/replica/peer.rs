@@ -42,6 +42,22 @@
 //!   for an empty backlog first ([`Replica::drain_backlog`]): their
 //!   meaning does not change.
 //!
+//! - A level that ended comes back (ADR 0046, the holder's second write).
+//!   Each tenure of the level has a task that tends it ([`tend`]): once
+//!   the backlog is empty it asks the store the record names where the
+//!   bucket is told ([`WitnessCalls::open`]) and, answered under the same
+//!   id, turns the level on again with no record write (a resume); when
+//!   that store is gone, leaving or silent for too long, or the tenure
+//!   was acquired with a tail it resolved or with no witness, it asks
+//!   the node to write the record again ([`WitnessCalls::rewrite`]), and
+//!   starts the level on the store the record then names. Never with a
+//!   backlog, never while a rewrite is unresolved, and only once the app's
+//!   upgrade floor allows it ([`WitnessCalls::tends`]).
+//!   A tenure that has landed nothing of its own generation yet tells a
+//!   store a position of an earlier generation, which the store of
+//!   0.13.0 refuses: it resumes on, or names, only a store whose node
+//!   announces `witness-open` now (`wasmkeep_cluster::takeover::opens`).
+//!
 //! The witness's calls are behind [`WitnessCalls`]: the node's client is
 //! `cluster::witness_client`, tests use doubles. The witness is named in
 //! the record at acquisition (`LeaseHold::acquire_for`), and the takeover
@@ -56,6 +72,7 @@ use std::time::Duration;
 
 use futures_util::future::BoxFuture;
 use wasmkeep_cluster::backlog::Queue;
+use wasmkeep_cluster::hold_cell::{Attempt, NoRewrite};
 use wasmkeep_cluster::recorded_head::Witness;
 use wasmkeep_cluster::witness::{self as wire, ANSWER_WAIT, Answer, Decision, WitnessReply};
 
@@ -71,6 +88,11 @@ pub(crate) trait WitnessCalls: Send + Sync + std::fmt::Debug {
     /// `witness-landings` now. A witness of 0.12.0 does not, and is told
     /// only what that version's owner told it.
     fn takes_late_landings(&self, witness: Witness) -> bool;
+    /// Whether `witness`'s store answers an open at a position of an
+    /// earlier generation than the tenure's: its node announces
+    /// `witness-open` now. Read at each try, never kept: a node may roll
+    /// back to 0.13.0, whose store refuses one.
+    fn opens_earlier(&self, witness: Witness) -> bool;
     /// Asks `witness` to hold `append`.
     fn append(
         &self,
@@ -86,7 +108,168 @@ pub(crate) trait WitnessCalls: Send + Sync + std::fmt::Debug {
         generation: u64,
         at: wire::Position,
     ) -> BoxFuture<'static, Result<(), String>>;
+    /// Whether this node tends its tenures at all (ADR 0046, the holder's
+    /// second write): the app's upgrade floor was read at the release
+    /// that adds it. Below it a tenure keeps the level it started with,
+    /// as the release before does.
+    fn tends(&self) -> bool {
+        false
+    }
+    /// Whether a level may come back now: [`Self::tends`], and the gate of
+    /// `wasmkeep-owner 3` reads open.
+    fn may_resume(&self) -> BoxFuture<'static, bool> {
+        Box::pin(async { false })
+    }
+    /// What this node's view says of the store `witness` names.
+    fn standing(&self, witness: Witness) -> Standing {
+        let _ = witness;
+        Standing::Here
+    }
+    /// Tells `witness` where the bucket is for `actor`'s tenure
+    /// `generation` (`at` may be of an earlier generation, for a tenure
+    /// that has landed nothing yet) and waits for its answer under its
+    /// id: what a holder asks before its level comes back there. It
+    /// creates nothing on a store that does not know the tenure.
+    fn open(
+        &self,
+        witness: Witness,
+        actor: String,
+        generation: u64,
+        at: wire::Position,
+    ) -> BoxFuture<'static, Result<(), Unopened>> {
+        let told = self.landed(witness, actor, generation, at);
+        Box::pin(async move { told.await.map_err(|_| Unopened::Silent) })
+    }
+    /// Writes the hold's record again, for `request` (the node's part:
+    /// the gate, the choice of the store, the actor's lock, the write).
+    fn rewrite(&self, request: Rewrite) -> BoxFuture<'static, Outcome> {
+        let _ = request;
+        Box::pin(async { Outcome::Not })
+    }
 }
+
+/// What a node's view says of the store a record names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Standing {
+    /// Its node is there, announces `witness`, publishes that store id
+    /// and is not draining.
+    Here,
+    /// Its node publishes another store id: an empty or replaced data
+    /// directory.
+    OtherStore,
+    /// Its node is in the view and drains, or withholds the word.
+    Leaving,
+    /// Its node is not in the view: stopped, restarting, or gone. Told
+    /// apart from leaving only by how long it lasts ([`SILENT_FOR`]).
+    Away,
+}
+
+/// Why a store did not take an open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Unopened {
+    /// Another store answered under its node.
+    OtherStore,
+    /// No answer, or an error.
+    Silent,
+}
+
+/// Why a hold writes its record again, as
+/// `wasmkeep_witness_rewrites_total` labels it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Why {
+    /// It acquired with a tail, resolved it, and its restore is verified.
+    Tail,
+    /// It acquired with no witness.
+    Unnamed,
+    /// Its witness's node answers as another store.
+    Gone,
+    /// Its witness's node drains, withholds the word, or left.
+    Leaving,
+    /// Its witness has not answered for [`SILENT_FOR`].
+    Silent,
+}
+
+impl Why {
+    /// The label's value.
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Tail => "tail",
+            Self::Unnamed => "unnamed",
+            Self::Gone => "gone",
+            Self::Leaving => "leaving",
+            Self::Silent => "silent",
+        }
+    }
+}
+
+/// The first step of a rewrite, run under the backlog's lock once the
+/// backlog allows it: what [`Rewrite::settled`] is given.
+pub(crate) type FirstStep = Arc<dyn Fn() -> Result<Attempt, NoRewrite> + Send + Sync>;
+
+/// What a tenure asks of its node to write its record again.
+#[derive(Clone)]
+pub(crate) struct Rewrite {
+    /// The actor.
+    pub(crate) address: ActorAddress,
+    /// Its hold.
+    pub(crate) lease: LeaseView,
+    /// Why.
+    pub(crate) why: Why,
+    /// Runs the first step under the backlog's lock, with no await
+    /// between the backlog's check (the level off, every segment queued in
+    /// the bucket) and the hold recording its attempt. It waits a little
+    /// for such a moment: a busy actor's backlog is empty between two
+    /// writes only.
+    #[allow(clippy::type_complexity)]
+    pub(crate) settled: Arc<
+        dyn Fn(FirstStep) -> BoxFuture<'static, Result<Attempt, NoRewrite>> + Send + Sync + 'static,
+    >,
+}
+
+impl std::fmt::Debug for Rewrite {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Rewrite")
+            .field("address", &self.address)
+            .field("why", &self.why)
+            .finish_non_exhaustive()
+    }
+}
+
+/// What a rewrite did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Outcome {
+    /// The record is the new one, and the hold took it.
+    Written,
+    /// Not known: the same write is sent again.
+    Unresolved,
+    /// The record is another holder's: the hold is over.
+    Superseded,
+    /// The tenure has no value left to write.
+    Spent,
+    /// Nothing was written: the gate, no store to name, a store that did
+    /// not answer, a backlog.
+    Not,
+}
+
+/// How long a witness may be silent before another is named in its place.
+pub(crate) const SILENT_FOR: Duration = Duration::from_secs(120);
+/// The shortest time between two rewrites of one tenure, and from the
+/// start of a tenure to its first.
+const REWRITE_EVERY: Duration = Duration::from_secs(300);
+/// Unit tests do not wait ten seconds for it.
+const REWRITE_FIRST: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
+/// A resume is tried 1, 2, 4, 8 and 16 s after the level ended, then at
+/// this pace.
+const RESUME_PACE: Duration = Duration::from_secs(30);
+/// A level that ended sooner than this after a resume doubles the wait
+/// before the next one, up to [`REWRITE_EVERY`]; one that lasted this
+/// long resets it.
+const LEVEL_SETTLED: Duration = Duration::from_secs(60);
+/// How often a tenure is looked at while its level is off.
+const TEND_EVERY: Duration = Duration::from_secs(1);
+/// And while its level is on, when nothing says it ended: only its
+/// witness's standing can have changed. Unit tests do not wait for it.
+const LEVEL_ON_EVERY: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 30 });
 
 /// A tenure's level (ADR 0046): its witness and the calls that reach it.
 /// Fixed for the hold, set when it is acquired.
@@ -133,6 +316,17 @@ struct Shared {
     /// the level ended: the witness holds nothing later, so the landings
     /// that follow are not told.
     late_told: std::sync::atomic::AtomicBool,
+    /// The store the level appends to: the witness the hold's record
+    /// names, once the level started on it. `None`: a tenure that names
+    /// none (yet).
+    witness: SyncMutex<Option<Witness>>,
+    /// The tenure has no value left to write in its record.
+    spent: std::sync::atomic::AtomicBool,
+    /// The record carried a tail when the tenure started, not dropped yet.
+    tail: std::sync::atomic::AtomicBool,
+    /// Told when an answer of the witness ended the level: the task that
+    /// tends the tenure looks at it then, not at every write.
+    ended: tokio::sync::Notify,
 }
 
 impl Shared {
@@ -148,6 +342,72 @@ impl Shared {
 
     fn bump(&self) {
         self.changed.send_modify(|n| *n = n.wrapping_add(1));
+    }
+
+    fn witness(&self) -> Option<Witness> {
+        *self
+            .witness
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Runs `then` under the backlog's lock, now and again at each change
+    /// of the backlog, until it gives an answer or `within` has passed
+    /// (`None`). A tenure whose level is off has an empty backlog between
+    /// two writes: this is how the moment is caught.
+    async fn when<R>(
+        &self,
+        within: Duration,
+        mut then: impl FnMut(&mut Queue<Queued>) -> Option<R>,
+    ) -> Option<R> {
+        let mut changes = self.changed.subscribe();
+        let deadline = tokio::time::Instant::now() + within;
+        loop {
+            if let Some(answer) = then(&mut self.queue()) {
+                return Some(answer);
+            }
+            match tokio::time::timeout_at(deadline, changes.changed()).await {
+                Ok(Ok(())) => {}
+                _ => return None,
+            }
+        }
+    }
+
+    /// The level starts on `witness` (or the tenure names none): nothing
+    /// was asked of that store yet.
+    fn set_witness(&self, witness: Option<Witness>) {
+        use std::sync::atomic::Ordering::Relaxed;
+        *self
+            .witness
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = witness;
+        self.asked.store(false, Relaxed);
+        self.last_asked.store(0, Relaxed);
+        self.late_told.store(false, Relaxed);
+    }
+
+    /// Why the tenure is strict now, or `None` at the level.
+    fn strict(&self) -> Option<&'static str> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let queue = self.queue();
+        let off = queue.level_ended() || queue.stopped().is_some();
+        drop(queue);
+        if !off {
+            return None;
+        }
+        Some(if self.witness().is_some() {
+            if self.spent.load(Relaxed) {
+                "spent"
+            } else {
+                "ended"
+            }
+        } else if self.tail.load(Relaxed) {
+            "tail"
+        } else if self.spent.load(Relaxed) {
+            "spent"
+        } else {
+            "unnamed"
+        })
     }
 }
 
@@ -180,8 +440,11 @@ pub(crate) fn backlog_gauges() -> (usize, u64) {
 /// withholds the word), `tail` (it carried a tail: rule 4), `refused` (its
 /// record names a witness the level did not start on), `ended` (the
 /// witness failed or went silent, or the uploads stopped, during the
-/// tenure).
-const STRICT_REASONS: [&str; 4] = ["unnamed", "tail", "refused", "ended"];
+/// tenure), `spent` (the level is off and the tenure has no value left to
+/// write in its record: it named every store it may, and "no witness"). A
+/// tenure that is tended moves between them, and to the level, as its
+/// record is written again or its level comes back.
+const STRICT_REASONS: [&str; 5] = ["unnamed", "tail", "refused", "ended", "spent"];
 
 /// One resident tenure, for `wasmkeep_witness_tenures`: made when the hold
 /// is restored, kept by the hold, gone with it. Nothing on a write's path
@@ -216,8 +479,7 @@ impl TenureMark {
         };
         // A level whose backlog is gone with its hold: not resident.
         let shared = backlog.upgrade()?;
-        let queue = shared.queue();
-        Some((queue.level_ended() || queue.stopped().is_some()).then_some("ended"))
+        Some(shared.strict())
     }
 }
 
@@ -275,18 +537,24 @@ pub(crate) fn tenure_gauges() -> Vec<(String, u64)> {
 /// it (no upload outlives the hold that started it).
 #[derive(Debug)]
 pub(super) struct Peer {
-    level: PeerLevel,
+    /// How the owner reaches a witness.
+    calls: Arc<dyn WitnessCalls>,
     /// The actor as the witness names it: its history prefix.
     actor: String,
     /// The tenure's generation.
     generation: u64,
     shared: Arc<Shared>,
     uploader: tokio::task::JoinHandle<()>,
+    /// The task that brings the level back, if the node tends.
+    tender: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl Drop for Peer {
     fn drop(&mut self) {
         self.uploader.abort();
+        if let Some(tender) = &self.tender {
+            tender.abort();
+        }
         // The end of the hold: the last landing told once more. A `landed`
         // is best effort, and one that was lost left bytes on the witness
         // that nothing else of this tenure will drop.
@@ -296,10 +564,12 @@ impl Drop for Peer {
         let Some(txid) = self.shared.queue().bucket_head() else {
             return;
         };
-        if self.level.calls.takes_late_landings(self.level.witness)
-            && tokio::runtime::Handle::try_current().is_ok()
+        let Some(witness) = self.shared.witness() else {
+            return;
+        };
+        if self.calls.takes_late_landings(witness) && tokio::runtime::Handle::try_current().is_ok()
         {
-            tell_landed(&self.level, &self.actor, self.generation, txid);
+            tell_landed(&self.calls, witness, &self.actor, self.generation, txid);
         }
     }
 }
@@ -308,23 +578,38 @@ impl Drop for Peer {
 /// witness that takes one, and only until a landing at or past the last
 /// segment it was asked to hold has been told (it holds nothing later, and
 /// every later write of the tenure would otherwise cost it a call).
-fn tell_late(shared: &Shared, level: &PeerLevel, actor: &str, generation: u64, txid: u64) {
+fn tell_late(
+    shared: &Shared,
+    calls: &Arc<dyn WitnessCalls>,
+    actor: &str,
+    generation: u64,
+    txid: u64,
+) {
     use std::sync::atomic::Ordering::Relaxed;
-    if shared.late_told.load(Relaxed) || !level.calls.takes_late_landings(level.witness) {
+    let Some(witness) = shared.witness() else {
+        return;
+    };
+    if shared.late_told.load(Relaxed) || !calls.takes_late_landings(witness) {
         return;
     }
     if txid >= shared.last_asked.load(Relaxed) {
         shared.late_told.store(true, Relaxed);
     }
-    tell_landed(level, actor, generation, txid);
+    tell_landed(calls, witness, actor, generation, txid);
 }
 
 /// Tells the witness, in the background, that the bucket holds the tenure
 /// up to `txid`. Best effort: a witness that misses it keeps the bytes
 /// until the next one, the end of the hold, or a takeover that seals them.
-fn tell_landed(level: &PeerLevel, actor: &str, generation: u64, txid: u64) {
-    let told = level.calls.landed(
-        level.witness,
+fn tell_landed(
+    calls: &Arc<dyn WitnessCalls>,
+    witness: Witness,
+    actor: &str,
+    generation: u64,
+    txid: u64,
+) {
+    let told = calls.landed(
+        witness,
         actor.to_owned(),
         generation,
         wire::Position { generation, txid },
@@ -347,33 +632,63 @@ fn wire_position(id: SegmentId) -> wire::Position {
 }
 
 impl Peer {
-    fn start(level: PeerLevel, actor: String, target: UploadTarget, generation: u64) -> Self {
+    /// The backlog of a tenure that acknowledges on `witness`, or, with
+    /// none, of a strict tenure this node tends: its level is off until
+    /// its record names a witness.
+    fn start(
+        calls: Arc<dyn WitnessCalls>,
+        witness: Option<Witness>,
+        actor: String,
+        target: UploadTarget,
+        generation: u64,
+        address: &ActorAddress,
+    ) -> Self {
         let (changed, _) = watch::channel(0);
+        let mut queue = Queue::new();
+        if witness.is_none() {
+            queue.end_level();
+        }
+        let tail = target.lease.peers().is_some_and(|p| p.tail.is_some());
         let shared = Arc::new(Shared {
-            queue: SyncMutex::new(Queue::new()),
+            queue: SyncMutex::new(queue),
             changed,
             base: tokio::time::Instant::now(),
             asked: std::sync::atomic::AtomicBool::new(false),
             last_asked: std::sync::atomic::AtomicU64::new(0),
             late_told: std::sync::atomic::AtomicBool::new(false),
+            witness: SyncMutex::new(witness),
+            spent: std::sync::atomic::AtomicBool::new(false),
+            tail: std::sync::atomic::AtomicBool::new(tail),
+            ended: tokio::sync::Notify::new(),
         });
         BACKLOGS
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push(Arc::downgrade(&shared));
+        let tender = calls.tends().then(|| {
+            tokio::spawn(tend(Tended {
+                shared: Arc::clone(&shared),
+                calls: Arc::clone(&calls),
+                lease: target.lease.clone(),
+                address: address.clone(),
+                actor: actor.clone(),
+                generation,
+            }))
+        });
         let uploader = tokio::spawn(upload(
             Arc::clone(&shared),
             target,
-            level.clone(),
+            Arc::clone(&calls),
             actor.clone(),
             generation,
         ));
         Self {
-            level,
+            calls,
             actor,
             generation,
             shared,
             uploader,
+            tender,
         }
     }
 
@@ -418,7 +733,7 @@ impl Peer {
         // A segment the witness could never hold within the level is not
         // sent: it waits for the bucket, as after "no room".
         let fits = bytes.len() <= wire::ACTOR_BYTES;
-        let (ended, owed, late) = {
+        let (ended, owed, late, naming, witness) = {
             let mut queue = self.shared.queue();
             if let Some(reason) = queue.stopped() {
                 return Err(ReplicaError::Bucket(reason.to_owned()));
@@ -436,25 +751,33 @@ impl Peer {
                     _permit: permit,
                 },
             );
-            let ended = queue.level_ended();
+            // The store the level is on, and the number it was asked
+            // under, read with the level: an answer that comes back after
+            // the level ended and came back is not one of the new level.
+            let witness = self.shared.witness();
+            let ended = queue.level_ended() || witness.is_none();
             let owed = if ended || !fits {
                 None
             } else {
                 queue.take_owed()
             };
-            (ended, owed, queue.take_owed_after_end())
+            (
+                ended,
+                owed,
+                queue.take_owed_after_end(),
+                queue.naming(),
+                witness,
+            )
         };
         self.shared.bump();
         // Owed when the level ended (the answer that ended it came after
         // that landing): no append will carry it.
         if let Some(at) = late {
-            tell_late(&self.shared, &self.level, &self.actor, self.generation, at);
+            tell_late(&self.shared, &self.calls, &self.actor, self.generation, at);
         }
         let (reply, elapsed) = if ended {
             (WitnessReply::Pending, Duration::ZERO)
-        } else if !fits {
-            (WitnessReply::NoRoom, Duration::ZERO)
-        } else {
+        } else if let (false, Some(witness)) = (!fits, witness) {
             self.shared
                 .asked
                 .store(true, std::sync::atomic::Ordering::Relaxed);
@@ -466,10 +789,9 @@ impl Peer {
                 // A segment that reached the bucket without the witness
                 // first: its head must be this append's parent.
                 if let Some(at) = owed {
-                    self.level
-                        .calls
+                    self.calls
                         .landed(
-                            self.level.witness,
+                            witness,
                             self.actor.clone(),
                             segment.id.generation,
                             wire::Position {
@@ -480,33 +802,38 @@ impl Peer {
                         .await
                         .map_err(|e| format!("telling it a segment landed: {e}"))?;
                 }
-                self.level.calls.append(self.level.witness, append).await
+                self.calls.append(witness, append).await
             })
             .await;
             let reply = match answer {
                 Ok(Ok(Answer::Held)) => WitnessReply::Held,
                 Ok(Ok(Answer::NoRoom)) => WitnessReply::NoRoom,
                 Ok(Err(e)) => {
-                    tracing::warn!(actor = %crate::logging::text(&self.actor), witness = %self.level.witness.node.as_str(), error = %crate::logging::text(&e), "the witness answered with an error; writes wait for the bucket for the rest of this tenure");
+                    tracing::warn!(actor = %crate::logging::text(&self.actor), witness = %witness.node.as_str(), error = %crate::logging::text(&e), "the witness answered with an error; writes wait for the bucket until the level comes back");
                     WitnessReply::Failed
                 }
                 Err(_) => {
-                    tracing::warn!(actor = %crate::logging::text(&self.actor), witness = %self.level.witness.node.as_str(), "the witness did not answer within a second; writes wait for the bucket for the rest of this tenure");
+                    tracing::warn!(actor = %crate::logging::text(&self.actor), witness = %witness.node.as_str(), "the witness did not answer within a second; writes wait for the bucket until the level comes back");
                     WitnessReply::Pending
                 }
             };
             (reply, asked.elapsed())
+        } else {
+            (WitnessReply::NoRoom, Duration::ZERO)
         };
         let (mut decision, late) = {
             let mut queue = self.shared.queue();
             let now = self.shared.now_ms();
-            let decision = lease.answered(&mut queue, txid, reply, elapsed, now);
+            let decision = lease.answered_under(&mut queue, naming, txid, reply, elapsed, now);
+            if !ended && queue.level_ended() {
+                self.shared.ended.notify_one();
+            }
             (decision, queue.take_owed_after_end())
         };
         // This answer ended the level after its segment landed (or with an
         // earlier landing owed): told now, since no append will carry it.
         if let Some(at) = late {
-            tell_late(&self.shared, &self.level, &self.actor, self.generation, at);
+            tell_late(&self.shared, &self.calls, &self.actor, self.generation, at);
         }
         // Held by the witness, yet past the backlog's bounds: it waits for
         // the bucket (the amendment's counted wait).
@@ -569,7 +896,7 @@ impl Peer {
 async fn upload(
     shared: Arc<Shared>,
     target: UploadTarget,
-    level: PeerLevel,
+    calls: Arc<dyn WitnessCalls>,
     actor: String,
     generation: u64,
 ) {
@@ -619,12 +946,373 @@ async fn upload(
             }
         };
         shared.bump();
-        match tell {
-            (true, _) => tell_landed(&level, &actor, generation, txid),
-            (false, Some(at)) => tell_late(&shared, &level, &actor, generation, at),
-            (false, None) => {}
+        match (tell, shared.witness()) {
+            ((true, _), Some(witness)) => tell_landed(&calls, witness, &actor, generation, txid),
+            ((false, Some(at)), _) => tell_late(&shared, &calls, &actor, generation, at),
+            _ => {}
         }
     }
+}
+
+/// What the task that tends a tenure works on.
+struct Tended {
+    shared: Arc<Shared>,
+    calls: Arc<dyn WitnessCalls>,
+    lease: LeaseView,
+    address: ActorAddress,
+    actor: String,
+    generation: u64,
+}
+
+impl Tended {
+    /// The hold's record names a store the level is not on (a rewrite
+    /// that landed), or names none: the level follows the record. On a
+    /// store the record names, the level starts only with every segment
+    /// queued in the bucket; the store it leaves is told the tenure's
+    /// last landing once more.
+    async fn follow(&self, named: Option<Witness>) -> bool {
+        use wasmkeep_cluster::backlog::NotNow;
+        let on = self.shared.witness();
+        if on == named {
+            return true;
+        }
+        let asked = self.shared.asked.load(std::sync::atomic::Ordering::Relaxed);
+        let followed = self
+            .shared
+            .when(TEND_EVERY, |queue| {
+                let last = queue.bucket_head();
+                match named {
+                    Some(_) => match self.lease.renamed(queue) {
+                        Ok(_) => {}
+                        Err(NotNow::Backlog) => return None,
+                        Err(_) => return Some(None),
+                    },
+                    None => queue.end_level(),
+                }
+                self.shared.set_witness(named);
+                Some(Some(last))
+            })
+            .await
+            .flatten();
+        let Some(last) = followed else {
+            return false;
+        };
+        if let (Some(old), Some(txid)) = (on, last)
+            && asked
+            && self.calls.takes_late_landings(old)
+        {
+            tell_landed(&self.calls, old, &self.actor, self.generation, txid);
+        }
+        self.shared.bump();
+        if let Some(witness) = named {
+            tracing::info!(actor = %crate::logging::text(&self.actor), witness = %witness.node.as_str(), generation = self.generation, "the actor's record names another witness: writes are acknowledged on it from now");
+        }
+        true
+    }
+
+    /// Where the bucket is, for an open: the tenure's last landing, or
+    /// the head the hold was restored at.
+    fn bucket_head(&self, told: Option<u64>) -> Option<wire::Position> {
+        use wasmkeep_cluster::recorded_head::Position as Head;
+        let at = match told {
+            Some(txid) => wire::Position {
+                generation: self.generation,
+                txid,
+            },
+            None => match self.lease.acknowledged_head()? {
+                Head::Known {
+                    generation, txid, ..
+                } => wire::Position { generation, txid },
+                _ => wire::Position::default(),
+            },
+        };
+        Some(at)
+    }
+
+    /// One try at bringing the level back on `witness`, which the record
+    /// names: the store is told where the bucket is, and if nothing moved
+    /// meanwhile the level is on again. `Err` says how the store failed.
+    async fn resume(&self, witness: Witness) -> Result<bool, Unopened> {
+        use wasmkeep_cluster::backlog::NotNow;
+        let mut resumed = false;
+        // A write that lands between the store being told and the level
+        // coming back moves the bucket's head: the store is told again.
+        for _ in 0..4 {
+            let Some(told) = self
+                .shared
+                .when(TEND_EVERY, |queue| {
+                    queue.settled().then(|| queue.bucket_head())
+                })
+                .await
+            else {
+                return Ok(false);
+            };
+            let Some(at) = self.bucket_head(told) else {
+                return Ok(false);
+            };
+            // A tenure that has landed nothing of its own generation yet
+            // asks only a store that answers such a position: one of
+            // 0.13.0 would refuse it, and be taken for silent. Not asked,
+            // nothing counted: it stays strict until a write of its own
+            // generation lands, or the store's node announces the word.
+            if !wasmkeep_cluster::takeover::opens(
+                self.generation,
+                at,
+                self.calls.opens_earlier(witness),
+            ) {
+                return Ok(false);
+            }
+            let opened = self
+                .calls
+                .open(witness, self.actor.clone(), self.generation, at);
+            match tokio::time::timeout(ANSWER_WAIT, opened).await {
+                Ok(Ok(())) => {}
+                Ok(Err(why)) => return Err(why),
+                Err(_) => return Err(Unopened::Silent),
+            }
+            let back = {
+                let mut queue = self.shared.queue();
+                let back = self.lease.resume(&mut queue, told);
+                if back.is_ok() {
+                    self.shared.set_witness(Some(witness));
+                }
+                back
+            };
+            match back {
+                Ok(_) => {
+                    resumed = true;
+                    break;
+                }
+                Err(NotNow::Moved | NotNow::Backlog) => {}
+                Err(_) => return Ok(false),
+            }
+        }
+        if resumed {
+            self.shared.bump();
+            crate::metrics::inc(&crate::metrics::METRICS.witness_resumes);
+            tracing::info!(actor = %crate::logging::text(&self.actor), witness = %witness.node.as_str(), generation = self.generation, "the witness answers again: writes are acknowledged on it again, with no release");
+        }
+        Ok(resumed)
+    }
+
+    fn request(&self, why: Why) -> Rewrite {
+        let shared = Arc::clone(&self.shared);
+        Rewrite {
+            address: self.address.clone(),
+            lease: self.lease.clone(),
+            why,
+            settled: Arc::new(move |first| {
+                use wasmkeep_cluster::backlog::NotNow;
+                let shared = Arc::clone(&shared);
+                Box::pin(async move {
+                    shared
+                        .when(2 * TEND_EVERY, |queue| match queue.rewritable() {
+                            Ok(()) => Some(first()),
+                            Err(NotNow::Backlog) => None,
+                            Err(_) => Some(Err(NoRewrite::Backlog)),
+                        })
+                        .await
+                        .unwrap_or(Err(NoRewrite::Backlog))
+                })
+            }),
+        }
+    }
+}
+
+/// Tends one tenure for as long as its hold lives (see the module
+/// documentation): the level follows the record, a level that ended comes
+/// back on the store the record names, and the record is written again
+/// when that store is gone, leaving or silent for too long, or names none
+/// that it could.
+async fn tend(t: Tended) {
+    use tokio::time::Instant;
+    let started = Instant::now();
+    // The pace of rewrites, and of resumes.
+    let mut rewrite_after = started + REWRITE_FIRST;
+    let mut resend_wait = TEND_EVERY;
+    let mut resend_at = started;
+    let mut ended_at: Option<Instant> = None;
+    let mut tries = 0u32;
+    let mut flap = TEND_EVERY;
+    let mut resumed_at: Option<Instant> = None;
+    let mut settled = true;
+    let mut silent_since: Option<Instant> = None;
+    let mut why_sent = Why::Leaving;
+    let mut level_on = false;
+    loop {
+        if level_on {
+            // Nothing to do until an answer ends the level, or its
+            // witness's standing changes.
+            tokio::select! {
+                () = t.shared.ended.notified() => {}
+                () = tokio::time::sleep(LEVEL_ON_EVERY) => {}
+            }
+        } else {
+            tokio::time::sleep(TEND_EVERY).await;
+        }
+        level_on = false;
+        let Some(peers) = t.lease.peers() else {
+            return;
+        };
+        if t.shared.queue().stopped().is_some() {
+            return;
+        }
+        t.shared
+            .tail
+            .store(peers.tail.is_some(), std::sync::atomic::Ordering::Relaxed);
+        let now = Instant::now();
+        // A rewrite without an answer: the same write again, until it is
+        // known to have landed or the record is another holder's. Nothing
+        // else meanwhile.
+        if peers.rewrite.is_some() {
+            if now < resend_at {
+                continue;
+            }
+            match t.calls.rewrite(t.request(why_sent)).await {
+                Outcome::Superseded => return superseded(&t),
+                Outcome::Written => resend_wait = TEND_EVERY,
+                _ => {
+                    resend_wait = (resend_wait * 2).min(RESUME_PACE);
+                    resend_at = now + resend_wait;
+                }
+            }
+            continue;
+        }
+        if !t.follow(peers.witness).await {
+            continue;
+        }
+        let level_off = t.shared.queue().level_ended();
+        let mut trigger = None;
+        match peers.witness {
+            Some(witness) if !level_off => {
+                ended_at = None;
+                tries = 0;
+                silent_since = None;
+                if resumed_at.is_some_and(|at| now - at >= LEVEL_SETTLED) && !settled {
+                    settled = true;
+                    flap = TEND_EVERY;
+                }
+                // A witness that is leaving, or whose node answers as
+                // another store: no more is asked of it. One whose node is
+                // only away fails an append by itself.
+                match t.calls.standing(witness) {
+                    Standing::Leaving | Standing::OtherStore => {
+                        t.shared.queue().end_level();
+                        t.shared.bump();
+                    }
+                    Standing::Here | Standing::Away => level_on = true,
+                }
+            }
+            Some(witness) => {
+                let since = *ended_at.get_or_insert_with(|| {
+                    // Ended soon after it came back: a witness that flaps
+                    // is asked less often.
+                    if resumed_at.is_some_and(|at| now - at < LEVEL_SETTLED) {
+                        flap = (flap * 2).min(REWRITE_EVERY);
+                    }
+                    now
+                });
+                match t.calls.standing(witness) {
+                    Standing::OtherStore => trigger = Some(Why::Gone),
+                    Standing::Leaving => trigger = Some(Why::Leaving),
+                    // Not in the view: a node that restarts is back within
+                    // seconds, and the level resumes on it. Only one that
+                    // stays away is left for another.
+                    Standing::Away => {
+                        let away = *silent_since.get_or_insert(since);
+                        if now - away >= SILENT_FOR {
+                            trigger = Some(Why::Leaving);
+                        }
+                    }
+                    Standing::Here => {
+                        let wait = if tries < 5 {
+                            Duration::from_secs(1 << tries)
+                        } else {
+                            RESUME_PACE
+                        }
+                        .max(flap);
+                        let due = since + wait;
+                        if now >= due && t.calls.may_resume().await {
+                            match t.resume(witness).await {
+                                Ok(true) => {
+                                    resumed_at = Some(Instant::now());
+                                    settled = false;
+                                    continue;
+                                }
+                                // Not asked, or something moved: at the next
+                                // look.
+                                Ok(false) => {}
+                                Err(Unopened::OtherStore) => trigger = Some(Why::Gone),
+                                Err(Unopened::Silent) => {
+                                    tries += 1;
+                                    ended_at = Some(Instant::now());
+                                    let silent = *silent_since.get_or_insert(since);
+                                    if now - silent >= SILENT_FOR {
+                                        trigger = Some(Why::Silent);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            None if peers.tail.is_some() => {
+                if peers.tail_resolved {
+                    trigger = Some(Why::Tail);
+                }
+            }
+            None => trigger = Some(Why::Unnamed),
+        }
+        let Some(why) = trigger else {
+            continue;
+        };
+        if now < rewrite_after {
+            continue;
+        }
+        why_sent = why;
+        match t.calls.rewrite(t.request(why)).await {
+            Outcome::Written => {
+                rewrite_after = Instant::now() + REWRITE_EVERY;
+                ended_at = None;
+                tries = 0;
+                silent_since = None;
+                t.shared
+                    .spent
+                    .store(false, std::sync::atomic::Ordering::Relaxed);
+            }
+            Outcome::Unresolved => {
+                rewrite_after = Instant::now() + REWRITE_EVERY;
+                resend_wait = TEND_EVERY;
+                resend_at = Instant::now() + resend_wait;
+            }
+            Outcome::Superseded => return superseded(&t),
+            // Counted as spent, and asked again at the pace of rewrites:
+            // a node that joins later is a store it has not named.
+            Outcome::Spent => {
+                rewrite_after = Instant::now() + REWRITE_EVERY;
+                if !t
+                    .shared
+                    .spent
+                    .swap(true, std::sync::atomic::Ordering::Relaxed)
+                {
+                    tracing::info!(actor = %crate::logging::text(&t.actor), generation = t.generation, "this tenure has no value left to write in its ownership record (each store is named once, and \"no witness\" once): it stays as it is, and resumes if the store it names answers again");
+                }
+            }
+            // Not now (the gate, no store to name, one that did not
+            // answer, a backlog): asked again, not at every look.
+            Outcome::Not => rewrite_after = Instant::now() + REWRITE_FIRST,
+        }
+    }
+}
+
+/// The record is another holder's: nothing more is uploaded for this
+/// tenure, and its actor is given up at its next boundary.
+fn superseded(t: &Tended) {
+    tracing::warn!(actor = %crate::logging::text(&t.actor), generation = t.generation, "the actor's ownership record names another holder: this hold is over");
+    t.shared
+        .queue()
+        .stop("the ownership record names another holder");
+    t.shared.bump();
 }
 
 impl Replica {
@@ -645,10 +1333,43 @@ impl Replica {
         let Some(actor) = crate::cluster::witness_actor(&self.address) else {
             return false;
         };
-        let peer = Peer::start(level, actor, self.target(), self.generation);
+        let peer = Peer::start(
+            level.calls,
+            Some(level.witness),
+            actor,
+            self.target(),
+            self.generation,
+            &self.address,
+        );
         // Nothing queued yet: a release now names no witness.
         peer.drained_if_empty(&self.lease);
         self.peer = Some(peer);
+        true
+    }
+
+    /// Starts the backlog of a tenure whose record names no witness, on a
+    /// node that tends its tenures (ADR 0046, the holder's second write):
+    /// its writes wait for the bucket, as a strict tenure's, until its
+    /// record is written again naming a witness, and the level starts
+    /// then. Refused (and the tenure is strict for good, as before) below
+    /// the floor that allows it, for a hold that names a witness, or if
+    /// a backlog was started already.
+    pub(crate) fn start_tended(&mut self, calls: Arc<dyn WitnessCalls>) -> bool {
+        let unnamed = self.lease.peers().is_some_and(|p| p.witness.is_none());
+        if !unnamed || self.peer.is_some() || self.in_flight.is_some() || !calls.tends() {
+            return false;
+        }
+        let Some(actor) = crate::cluster::witness_actor(&self.address) else {
+            return false;
+        };
+        self.peer = Some(Peer::start(
+            calls,
+            None,
+            actor,
+            self.target(),
+            self.generation,
+            &self.address,
+        ));
         true
     }
 

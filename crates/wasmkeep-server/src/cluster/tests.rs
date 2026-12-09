@@ -109,6 +109,7 @@ fn only_nodes_of_the_version_before_are_refused() {
         can_genfloor: false,
         can_witness: false,
         can_witness_landings: false,
+        can_witness_open: false,
         can_connect: false,
         witness_store: None,
         can_trace: false,
@@ -853,6 +854,7 @@ async fn only_serving_peers_of_the_same_app_that_are_not_draining_are_chosen() {
         version: String::new(),
         can_witness: false,
         can_witness_landings: false,
+        can_witness_open: false,
         witness_store: None,
         serving_since: None,
     };
@@ -906,6 +908,211 @@ async fn only_serving_peers_of_the_same_app_that_are_not_draining_are_chosen() {
     assert!(me.draining());
 }
 
+/// A second write of a record (ADR 0046) skips a store that would refuse
+/// the open it asks first: a node that does not announce `witness-open`
+/// (0.13.0), while the tenure's head is of an earlier generation. With a
+/// head of its own generation that store is a candidate again, and an
+/// acquisition, which tells a store nothing, chooses from every one.
+#[tokio::test]
+async fn a_rewrite_skips_a_store_without_witness_open_for_an_earlier_head() {
+    use wasmkeep_cluster::witness::{Position as At, StoreId};
+    let me = node("me"); // serves `t/default`
+    // Reachable from this plain node, and with a cluster address (a
+    // witness is called on the cluster port).
+    let peer = |store: u8, open: bool| Peer {
+        plain: Some("http://x".into()),
+        tls: Some("https://x:7443".into()),
+        app: "t/default".into(),
+        drain: Some(DrainState::Serving),
+        can_take: false,
+        can_handoff: false,
+        can_end: false,
+        can_blobs: false,
+        instance: None,
+        can_place: false,
+        traces: false,
+        seen: None,
+        version: "0.13.0".into(),
+        can_witness: true,
+        can_witness_landings: true,
+        can_witness_open: open,
+        witness_store: Some(StoreId([store; 16])),
+        serving_since: None,
+    };
+    *me.peers.write().unwrap() = HashMap::from([
+        ("old".to_owned(), peer(1, false)),
+        ("new".to_owned(), peer(2, true)),
+    ]);
+    let nodes = |c: Vec<(String, StoreId)>| {
+        let mut n: Vec<String> = c.into_iter().map(|(n, _)| n).collect();
+        n.sort();
+        n
+    };
+    let earlier = At {
+        generation: 4,
+        txid: 9,
+    };
+    let own = At {
+        generation: 5,
+        txid: 1,
+    };
+    assert_eq!(nodes(me.rewrite_candidates(5, earlier)), ["new"]);
+    assert_eq!(nodes(me.rewrite_candidates(5, At::default())), ["new"]);
+    assert_eq!(nodes(me.rewrite_candidates(5, own)), ["new", "old"]);
+    assert_eq!(nodes(me.witness_candidates()), ["new", "old"]);
+    assert!(me.opens_earlier("new") && !me.opens_earlier("old"));
+    // Read from the view at each call: once the node announces the word,
+    // its store is a candidate; once it no longer does (a rollback), not.
+    me.peers
+        .write()
+        .unwrap()
+        .get_mut("old")
+        .unwrap()
+        .can_witness_open = true;
+    assert_eq!(nodes(me.rewrite_candidates(5, earlier)), ["new", "old"]);
+    me.peers
+        .write()
+        .unwrap()
+        .get_mut("old")
+        .unwrap()
+        .can_witness_open = false;
+    assert_eq!(nodes(me.rewrite_candidates(5, earlier)), ["new"]);
+    // The choice itself: of the old store alone, at an earlier head, none.
+    me.peers.write().unwrap().remove("new");
+    let named = wasmkeep_cluster::hold_cell::Named::default();
+    let choose = |at| {
+        let c = me.rewrite_candidates(5, at);
+        wasmkeep_cluster::takeover::choose_witness_again(
+            "t/room/a",
+            "me",
+            c.iter().map(|(n, s)| (n.as_str(), *s)),
+            &named,
+            None,
+        )
+    };
+    assert_eq!(choose(earlier), None);
+    assert_eq!(
+        choose(own).map(|w| w.node.as_str().to_owned()).as_deref(),
+        Some("old")
+    );
+}
+
+/// The rewrite path itself (`rewrite_hold`), its outgoing witness calls
+/// observed: a tenure that has landed nothing of its own generation asks a
+/// store announcing `witness-open` to open at its restored head (of an
+/// earlier generation). When that node stops announcing the word while
+/// the rewrite waits for the backlog (it went back to 0.13.0), the
+/// position it would send is not sent: no call reaches that store, the
+/// attempt is forgotten, and nothing is named. A store whose node does not
+/// announce the word is not chosen: with another that does, the rewrite
+/// asks that one, even where an acquisition would choose the first.
+#[tokio::test]
+async fn a_rewrite_sends_no_earlier_position_to_a_store_without_witness_open() {
+    use crate::replica::{Outcome, Rewrite, Why};
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    use wasmkeep_cluster::witness::{StoreId, codec::Message};
+    let peer = |store: u8, open: bool| Peer {
+        plain: Some("http://x".into()),
+        tls: Some("https://x:7443".into()),
+        app: "t/default".into(),
+        drain: Some(DrainState::Serving),
+        can_take: false,
+        can_handoff: false,
+        can_end: false,
+        can_blobs: false,
+        instance: None,
+        can_place: false,
+        traces: false,
+        seen: None,
+        version: "0.13.0".into(),
+        can_witness: true,
+        can_witness_landings: true,
+        can_witness_open: open,
+        witness_store: Some(StoreId([store; 16])),
+        serving_since: None,
+    };
+    let address = ActorAddress::new("t", "room", "a").unwrap();
+    // The calls sent to each node at a position of an earlier generation.
+    let earlier = |sent: &[(String, Message)], to: &str| {
+        sent.iter()
+            .filter(|(node, m)| {
+                node == to
+                    && matches!(m, Message::Landed { generation, head, .. } if head.generation != *generation)
+            })
+            .count()
+    };
+    // `withdraw`: the node whose word goes while the rewrite waits for the
+    // backlog. The peers here do not answer, so nothing is ever named.
+    let run = async |peers: Vec<(&str, Peer)>, withdraw: Option<&'static str>| {
+        let me = node("me");
+        me.membership.set_witness_enabled(true);
+        me.owners
+            .set_floor(Some(wasmkeep_cluster::takeover::REWRITE_SINCE));
+        me.owners.set_witness_format(true);
+        me.owners.set_recorded_head(true);
+        *me.witness_gate.lock().unwrap() = Some((tokio::time::Instant::now(), true));
+        *me.peers.write().unwrap() = peers
+            .into_iter()
+            .map(|(n, p)| (n.to_owned(), p))
+            .collect::<HashMap<_, _>>();
+        let acquisition = me
+            .choose_witness(&address)
+            .map(|w| w.node.as_str().to_owned());
+        // Restored at the empty history: its head is of generation 0.
+        let lease = LeaseView::always_valid(5);
+        lease.set_recorded();
+        let waits = Arc::clone(&me);
+        let withdrawn = Arc::new(AtomicBool::new(false));
+        let seen = Arc::clone(&withdrawn);
+        let request = Rewrite {
+            address: address.clone(),
+            lease: lease.clone(),
+            why: Why::Unnamed,
+            settled: Arc::new(move |first| {
+                if let Some(node) = withdraw {
+                    waits
+                        .peers
+                        .write()
+                        .unwrap()
+                        .get_mut(node)
+                        .unwrap()
+                        .can_witness_open = false;
+                    seen.store(true, SeqCst);
+                }
+                Box::pin(async move { first() })
+            }),
+        };
+        let outcome = me.rewrite_hold(request).await;
+        let sent = me.witness_sent.lock().unwrap().clone();
+        assert_eq!(lease.peers().and_then(|p| p.rewrite), None, "forgotten");
+        assert_eq!(outcome, Outcome::Not);
+        (sent, withdrawn.load(SeqCst), acquisition)
+    };
+    // Announced throughout: asked.
+    let (sent, _, _) = run(vec![("w", peer(3, true))], None).await;
+    assert_eq!((earlier(&sent, "w"), sent.len()), (1, 1), "{sent:?}");
+    // Withdrawn during the wait: chosen, then not asked.
+    let (sent, withdrawn, _) = run(vec![("w", peer(3, true))], Some("w")).await;
+    assert!(withdrawn);
+    assert!(sent.is_empty(), "{sent:?}");
+    // Never announced: not chosen, nothing asked.
+    let (sent, _, _) = run(vec![("w", peer(3, false))], None).await;
+    assert!(sent.is_empty(), "{sent:?}");
+    // Two stores, the one an acquisition would choose without the word:
+    // the rewrite asks the other.
+    // (Node `new` is the one this key's rendezvous prefers; here it runs
+    // 0.13.0.)
+    let (old, new) = (("old", peer(1, true)), ("new", peer(2, false)));
+    let (sent, _, acquisition) = run(vec![old, new], None).await;
+    assert_eq!(
+        acquisition.as_deref(),
+        Some("new"),
+        "this key's rendezvous prefers the store without the word"
+    );
+    assert_eq!(earlier(&sent, "new"), 0, "{sent:?}");
+    assert_eq!(earlier(&sent, "old"), 1, "{sent:?}");
+}
+
 #[tokio::test]
 async fn only_nodes_that_deliver_this_apps_alarms_share_the_sweep() {
     let me = node("me"); // serves `t/`
@@ -925,6 +1132,7 @@ async fn only_nodes_that_deliver_this_apps_alarms_share_the_sweep() {
         version: String::new(),
         can_witness: false,
         can_witness_landings: false,
+        can_witness_open: false,
         witness_store: None,
         serving_since: None,
     };
@@ -987,6 +1195,7 @@ async fn live_nodes_split_the_alarm_sweep_between_them() {
             version: String::new(),
             can_witness: false,
             can_witness_landings: false,
+            can_witness_open: false,
             witness_store: None,
             serving_since: None,
         };
@@ -1067,6 +1276,7 @@ async fn a_tls_node_publishes_its_pin_and_is_ready_a_period_later() {
                     version: String::new(),
                     can_witness: false,
                     can_witness_landings: false,
+                    can_witness_open: false,
                     witness_store: None,
                     serving_since: None,
                 },
@@ -1089,6 +1299,7 @@ async fn a_tls_node_publishes_its_pin_and_is_ready_a_period_later() {
                     version: String::new(),
                     can_witness: false,
                     can_witness_landings: false,
+                    can_witness_open: false,
                     witness_store: None,
                     serving_since: None,
                 },
@@ -1111,6 +1322,7 @@ async fn a_tls_node_publishes_its_pin_and_is_ready_a_period_later() {
                     version: String::new(),
                     can_witness: false,
                     can_witness_landings: false,
+                    can_witness_open: false,
                     witness_store: None,
                     serving_since: None,
                 },
@@ -1217,6 +1429,7 @@ async fn refuse_mode_never_reaches_a_peer_in_plaintext() {
                 version: String::new(),
                 can_witness: false,
                 can_witness_landings: false,
+                can_witness_open: false,
                 witness_store: None,
                 serving_since: None,
             },
@@ -1239,6 +1452,7 @@ async fn refuse_mode_never_reaches_a_peer_in_plaintext() {
                 version: String::new(),
                 can_witness: false,
                 can_witness_landings: false,
+                can_witness_open: false,
                 witness_store: None,
                 serving_since: None,
             },
@@ -3898,6 +4112,7 @@ async fn a_node_lease_dated_ahead_is_logged() {
         can_genfloor: false,
         can_witness: false,
         can_witness_landings: false,
+        can_witness_open: false,
         can_connect: false,
         witness_store: None,
         can_trace: false,
@@ -4076,6 +4291,7 @@ fn listed(id: &str, state: wasmkeep_cluster::node_lease::NodeState, age: Duratio
         can_genfloor: false,
         can_witness: false,
         can_witness_landings: false,
+        can_witness_open: false,
         can_connect: false,
         witness_store: None,
         can_trace: false,
@@ -6235,6 +6451,7 @@ fn node_info(id: &str) -> NodeInfo {
         can_genfloor: false,
         can_witness: false,
         can_witness_landings: false,
+        can_witness_open: false,
         can_connect: false,
         witness_store: None,
         can_trace: false,

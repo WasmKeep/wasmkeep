@@ -32,6 +32,9 @@ use super::*;
 use object_store::path::Path as StorePath;
 use wasmkeep_cluster::node_lease::OwnerRecord;
 
+#[path = "witness_rewrite.rs"]
+mod rewrite;
+
 const PATH: &str = "/actor/t/x/durable";
 
 struct Trio {

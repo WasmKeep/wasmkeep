@@ -7,6 +7,38 @@ command line; its notes say what changed and how to move.
 The text under a version's heading is its GitHub release text
 (`.github/workflows/release.yml` copies it).
 
+## 0.13.1 (unreleased)
+
+### Changed
+
+- **A tenure gets its level back without a release**
+  (`writes = "peer-held"`). In 0.12 and 0.13.0 a tenure whose witness
+  stopped answering, one that took an actor over after an unclean stop,
+  and one acquired while no witness could be named acknowledged at the
+  bucket until the actor was next released. In an app whose upgrade to
+  0.13 is finalized, on nodes of 0.13.1, the level comes back on the same witness when it answers
+  again, with nothing written to the bucket, and an owner whose witness
+  is gone, draining or away for 2 minutes, or that had none, writes its
+  ownership record again at the same generation to name a store that is
+  there. A record whose owner is running then stops naming a node whose
+  data directory was replaced, so the wait after two failures (a
+  witness's store lost, then its owner) is narrower, not gone: it is
+  left for an owner lost before that write, for an actor that hibernated
+  with sockets open, and for a tenure with nothing left to name. When an
+  owner may write, and what keeps it from it, is in
+  [cluster operations](docs/cluster-operations.md#a-tenure-that-gets-its-level-back).
+  New: `wasmkeep_witness_rewrites_total{why,to,outcome}`,
+  `wasmkeep_witness_resumes_total`, and the reason `spent` of
+  `wasmkeep_witness_tenures`. No new format; before the finalize a node
+  holds its tenures as 0.12 does. A node of 0.13.1 that announces
+  `witness` (a cluster listener, and not `--no-witness`) also announces a
+  new capability word, `witness-open`: its witness store answers a holder
+  that has landed nothing of its own generation yet, where the store of
+  0.13.0 refuses it. Such a holder resumes on a store, or names it in a
+  second write of its record, only while that store's node announces the
+  word, so 0.13.0 and 0.13.1 nodes can run side by side in either
+  direction; it gates no format.
+
 ## 0.13.0 (2026-12-08)
 
 **A PostgreSQL connector: an app declares a database in `[connections]`,

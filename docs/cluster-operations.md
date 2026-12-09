@@ -703,6 +703,91 @@ bucket not answering, say) still shows every change already made; run
 the command again for the rest. The actor's next event serves what the
 bucket holds. It cannot be undone.
 
+### A tenure that gets its level back
+
+From 0.13.1, once the upgrade to 0.13 is finalized (`wasmkeep cluster
+upgrade finalize`), a tenure of a `peer-held` class that lost its level gets it
+back without its actor being released. Before the finalize nothing below
+happens: a node holds its tenures as 0.12 and 0.13.0 do. A node of
+0.13.0 never does it, and may run beside nodes of 0.13.1 above that
+floor, in either direction.
+
+**Beside nodes of 0.13.0.** A tenure that has landed nothing of its own
+yet (it just took the actor over, or acquired, and its level ended before
+its first write reached the bucket) tells a store where the bucket is
+with a position of the tenure before it. The store of 0.13.0 refuses
+that. A node of 0.13.1 that announces `witness` also announces
+`witness-open` on its heartbeat, and
+such a tenure asks only a store whose node announces it now: it does not
+resume on a node of 0.13.0 (it stays strict, and is not counted as
+silent, until its first write lands or that node is upgraded), and a
+rewrite does not name one. Once a write of the tenure has landed, a node
+of 0.13.0 is asked like any other. In the moment after a node goes back
+to 0.13.0 a holder may still see the word, and one such try fails as it
+did in 0.13.0.
+
+- **Its witness answers again** under the same store id (a restart, an
+  upgrade, a network cut): the owner tells it where the bucket is and
+  acknowledges on it again. Nothing is written to the ownership record.
+  It asks again after waits of 1, 2, 4, 8 and 16 s, then 30 s each, and
+  less often after a witness that keeps failing; it needs a moment with
+  every earlier write in the bucket, so a slow bucket delays it.
+  `wasmkeep_witness_resumes_total` counts these. After a rolling restart
+  the share of strict tenures
+  (`wasmkeep_witness_tenures{level="strict"}`) should fall back towards
+  zero once the last node serves; a tenure that stays strict says why in
+  its `reason`.
+- **Its witness is gone, or it has none**: the owner writes its own
+  ownership record again, at the same generation, to name another node's
+  store, or none. `wasmkeep_witness_rewrites_total{why,to,outcome}`
+  counts these by `why`:
+  - `tail`: it took the actor over after an unclean stop, uploaded what
+    the earlier witness held, and now names a witness of its own;
+  - `unnamed`: it acquired while no witness could be named, and one can
+    be now;
+  - `gone`: its witness's node answers as another store (an empty or
+    replaced data directory);
+  - `leaving`: its witness's node drains, withholds `witness`, or has
+    been out of the cluster's view for 2 minutes;
+  - `silent`: its witness has not answered for 2 minutes and another
+    node can be named.
+
+  `to` is `witness` or `none`, and `outcome` is `written`, `conflict`
+  (another node had taken the actor: this hold is over) or `unresolved`
+  (no answer: the same write is sent again, and the actor's writes wait
+  for the bucket until it is known). A tenure writes its record again no
+  sooner than 10 s after it started and at most once in 5 minutes: these
+  say when it may try, not by when it is done. It tries only with every
+  earlier write in the bucket and the bucket answering.
+
+Three kinds of tenure keep the record they have: one whose actor
+hibernated with sockets open (a parked record: nothing runs to write it,
+until the actor wakes), one whose record names a witness its level never
+started on (`reason="refused"`), and one that is `spent` (below).
+
+A draining node's count of the records that name it (below) therefore
+falls as their owners name another witness, without waiting for each
+actor to be released.
+
+**`reason="spent"`.** A tenure names each store at most once, and "no
+witness" at most once: a late copy of one of its own writes must never
+find the record it was meant for a second time. A tenure that has
+nothing left to write is counted in
+`wasmkeep_witness_tenures{level="strict",reason="spent"}` while its
+level is off. It keeps the record it has, still resumes if the store it
+names answers again, and its actor's next tenure starts fresh. It takes
+two witnesses lost under one tenure in a three-node cluster; if it
+shows, moving the actor (`wasmkeep actor move`) or letting it hibernate
+ends that tenure.
+
+**What is left of the wait after two failures.** A witness whose data
+directory is lost stays in the record until its owner has written the
+record again, which the pace above allows but does not promise by a
+given time, and which the three kinds of tenure above do not do. An
+owner lost before then leaves a takeover that waits for that store, as
+in 0.12 and 0.13.0, and `wasmkeep actor accept-loss` ends it. So does an owner lost
+together with its witness.
+
 **The `witness` word.** Every node of 0.12 or later with a cluster
 listener announces `witness`, opens its witness store under
 `<data_dir>/witness/` and answers the witness calls on its cluster port.

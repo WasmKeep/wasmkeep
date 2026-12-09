@@ -53,6 +53,61 @@ pub fn choose_witness<'a>(
     })
 }
 
+/// [`choose_witness`] for a tenure that writes its record again (ADR
+/// 0046, the holder's second write): over the candidates this tenure has
+/// not named (`named`), `leaving` (the store its record names now, if it
+/// is to be left) left out too. A tenure names each store at most once.
+pub fn choose_witness_again<'a>(
+    key: &str,
+    owner: &str,
+    candidates: impl IntoIterator<Item = (&'a str, StoreId)>,
+    named: &crate::hold_cell::Named,
+    leaving: Option<RecordStore>,
+) -> Option<Witness> {
+    choose_witness(
+        key,
+        owner,
+        candidates.into_iter().filter(|(_, store)| {
+            let store = RecordStore(store.0);
+            !named.store(store) && leaving != Some(store)
+        }),
+    )
+}
+
+/// The first release in which a holder writes its own record a second
+/// time, or takes its level back on the store its record names.
+pub const REWRITE_SINCE: crate::app_format::floor::Minor = crate::app_format::floor::Minor {
+    major: 0,
+    minor: 13,
+};
+
+/// Whether a hold may write its record again, or resume its level, in an
+/// app whose upgrade floor is `floor` (`None`: no floor recorded) and
+/// whose gate of `wasmkeep-owner 3` reads `owner_3_gate` (ADR 0046): only
+/// with that gate open and the floor at [`REWRITE_SINCE`] or above. Below
+/// that floor a node of the release before may be live, and a holder
+/// behaves as that release does: it never writes its record twice. There
+/// is no format of its own: a rewritten record is a `wasmkeep-owner 3`
+/// record, or a version 2 one. The floor does not tell 0.13.0 from 0.13.1,
+/// which may run side by side above it: what a store of 0.13.0 refuses is
+/// asked of it only where [`opens`] says so.
+pub fn may_rewrite(floor: Option<crate::app_format::floor::Minor>, owner_3_gate: bool) -> bool {
+    owner_3_gate && crate::app_format::floor::in_force(floor) >= REWRITE_SINCE
+}
+
+/// Whether a hold may tell a store where the bucket is at `at`, for its
+/// tenure `generation`, before its level comes back there or a second
+/// write of its record names it: `at` is of the tenure's own generation,
+/// or the store's node announces `witness-open` now (`announces_open`,
+/// read from the live view at each action, never kept). A store of 0.13.0
+/// refuses a position of an earlier generation, which a hold that has
+/// landed nothing of its own generation yet would send (generation 0, an
+/// empty history, is earlier too); the floor does not fence such a store,
+/// since 0.13.0 and 0.13.1 share it and a node may roll back.
+pub fn opens(generation: u64, at: Position, announces_open: bool) -> bool {
+    at.generation == generation || announces_open
+}
+
 /// The store id of a record's pointer, as the witness's calls name it.
 pub fn store_of(tail: &Tail) -> StoreId {
     StoreId(tail.store.0)

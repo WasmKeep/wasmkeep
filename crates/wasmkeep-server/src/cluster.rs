@@ -458,6 +458,9 @@ pub(crate) struct Cluster {
     witness_gate: Mutex<Option<(tokio::time::Instant, bool)>>,
     /// This node's own witness store, once open.
     local_witness: std::sync::OnceLock<std::sync::Weak<witness::Witness>>,
+    /// Every witness call this node sent, with its node (unit tests).
+    #[cfg(test)]
+    pub(crate) witness_sent: Mutex<Vec<(String, wasmkeep_cluster::witness::codec::Message)>>,
     /// Pending releases, unresolved acquires, live holds, locks per actor.
     pub(crate) pending: Pending,
     /// Ownership records a sweep judgement released with their idle origin
@@ -751,6 +754,9 @@ pub(crate) struct Peer {
     /// Its witness store takes landings told outside the level (heartbeat
     /// line 11, `witness-landings`).
     pub(crate) can_witness_landings: bool,
+    /// Its witness store answers `landed` at a position of an earlier
+    /// generation than the tenure's (heartbeat line 11, `witness-open`).
+    pub(crate) can_witness_open: bool,
     /// Its witness store's id, from its heartbeat (ADR 0046).
     pub(crate) witness_store: Option<wasmkeep_cluster::witness::StoreId>,
     /// Since when this node has seen it `serving` on line 9 without a
@@ -837,6 +843,7 @@ impl Peer {
             version: node.version.clone(),
             can_witness: node.can_witness,
             can_witness_landings: node.can_witness_landings,
+            can_witness_open: node.can_witness_open,
             witness_store: node.witness_store,
             serving_since: (node.drain == Some(DrainState::Serving))
                 .then(tokio::time::Instant::now),
@@ -1022,6 +1029,8 @@ impl Cluster {
             .with_reads(Arc::clone(&transport.lease_reads)),
             witness_gate: Mutex::new(None),
             local_witness: std::sync::OnceLock::new(),
+            #[cfg(test)]
+            witness_sent: Mutex::default(),
             pending: Pending::default(),
             judged: std::sync::Mutex::default(),
             membership,

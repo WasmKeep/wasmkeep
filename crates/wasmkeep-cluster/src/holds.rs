@@ -74,6 +74,9 @@ impl Validity {
 }
 
 /// A release or an acquire whose outcome is not known yet.
+// A hold carries what its tenure named and the record it is writing
+// (ADR 0046), inline: entries are few, and moved, not copied in bulk.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PendingEntry {
     /// A release to send again, `If-Match` on the hold's own version only.
