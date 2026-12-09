@@ -337,13 +337,16 @@ impl ActorState {
                     // `Ready` means the local flight settled, not that the
                     // bucket is quiet: an upload whose one attempt
                     // (`put_once`) timed out ended as `Failed`, but its
-                    // request may still land later. That is harmless for an
-                    // idle snapshot: it is compaction only, a copy at the
-                    // head of segments already acknowledged, so a restore
-                    // finds the same database with or without it; and
-                    // collection follows only an upload that ended
-                    // `Created` or `Existed`, never one that failed, so
-                    // nothing is erased on its account.
+                    // request may still land later. For a restore that is
+                    // harmless: it is a copy at the head of segments
+                    // already acknowledged, so a restore finds the same
+                    // database with or without it, and collection follows
+                    // only an upload that ended `Created` or `Existed`. It
+                    // is not harmless after a delete: landing after the
+                    // erase, it would put the erased database back in the
+                    // bucket. A delete therefore owes a second erase,
+                    // queued by its release for once such a request can no
+                    // longer land (`ClusterConfig::late_landing`).
                     return StepOutcome::Ready;
                 }
                 if let Some(finish) = self.idle_snapshot(false).await {
@@ -1513,6 +1516,7 @@ impl ActorState {
                         {
                             Ok(true) => {
                                 let head = replica.head();
+                                self.owe_second_erase(head);
                                 let request = CollectRequest {
                                     collector: replica.collector(),
                                     snapshot: head,
@@ -1576,6 +1580,21 @@ impl ActorState {
         result
     }
 
+    /// After the snapshot at a delete's reset at `head`, before its erase:
+    /// an upload given up on (an idle or periodic snapshot's one attempt,
+    /// on this node or an earlier holder's) may land after the erase lists
+    /// the history, and put the erased database back. A second erase is
+    /// owed to the idle pass the delete's own release queues, due once
+    /// such a request can no longer land (`ClusterConfig::late_landing`),
+    /// whether the first one finishes or not (#472).
+    fn owe_second_erase(&self, head: wasmkeep_cluster::replication::SegmentId) {
+        if let Some(cluster) = &self.cluster {
+            cluster
+                .idle_passes
+                .owe_erase(&cluster.owner_key(&self.address), head);
+        }
+    }
+
     /// After a `delete-self-durable` whose reset is in the bucket (ADR
     /// 0028): the snapshot of the empty database at it, then the erase,
     /// at once and bounded (the actor is given up right after).
@@ -1590,6 +1609,7 @@ impl ActorState {
         {
             Ok(true) => {
                 let head = replica.head();
+                self.owe_second_erase(head);
                 let request = CollectRequest {
                     collector: replica.collector(),
                     snapshot: head,

@@ -126,7 +126,10 @@ pub(crate) struct Pending {
     format: Mutex<Option<(u64, AppFormat)>>,
     /// Per actor key, successive visibility refusals and until when the
     /// next cycle waits (ADR 0035, section 3). Kept until a verified
-    /// activation or shutdown.
+    /// activation on this node or shutdown, with no cap and no age limit:
+    /// an actor refused here and never activated here again keeps its
+    /// entry for the life of the process, and `was_refused` stays true
+    /// for it (issue #484, item 4).
     cooldowns: Mutex<HashMap<String, (u32, tokio::time::Instant, Cooldown)>>,
 }
 
@@ -1672,6 +1675,7 @@ impl Cluster {
     /// for its idle pass (ADR 0042, section 3).
     fn release_landed(&self, hold: &Hold, written: Option<wasmkeep_cluster::lease::Version>) {
         self.pending.release_landed(hold);
+        self.expired_deleted.released(hold, written.as_ref());
         self.note_idle_release(hold, written);
     }
 

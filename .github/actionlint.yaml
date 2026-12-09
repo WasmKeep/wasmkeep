@@ -1,0 +1,7 @@
+# actionlint configuration (scripts/check.sh runs actionlint).
+paths:
+  .github/workflows/cla.yml:
+    ignore:
+      # `queue: max` in a concurrency group is valid workflow syntax that
+      # actionlint 1.7.12 does not know yet.
+      - 'unexpected key "queue" for "concurrency" section'

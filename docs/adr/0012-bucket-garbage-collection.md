@@ -7,6 +7,9 @@
   leases, ownership records and the `leases/` markers are lease state,
   never collected (see "Not collected here").
 - Amended by [ADR 0022](0022-app-owned-state-and-the-one-time-migration.md) (planned, 0.4.0): history collection walks the app's root, `state/<tenant>/<app>/`.
+- Amended by [ADR 0042](0042-compacting-an-idle-actors-history.md)
+  (2026-11-24, shipped in 0.8.0): an idle actor's history is compacted
+  one retention window after it hibernates (decision 3, amended below).
 - Date: 2026-11-05
 - Milestone: [M3](../../ROADMAP.md#m3-first-public-release)
 
@@ -184,6 +187,41 @@ marker is what keeps a binary from before ADR 0020 from taking the actor.
 `wasmkeep cluster forget` removes only a retired node's heartbeat in the
 format from before node leases.
 
+Amended (2026-12-09): "bounded by the number of nodes and actors" is
+not true of three kinds of object, which nothing collects today. They
+are accepted for now and listed here so an operator can size them;
+the operator's view is in
+[cluster operations](../cluster-operations.md#what-the-bucket-keeps-for-good).
+
+- **Ended and deleted actors.** A delete (`delete-self`, `actor delete`,
+  idle expiry; ADR 0028) erases the history before its reset but keeps
+  the reset segment, its snapshot and the ownership record, for good:
+  the record's generation must never go down, and the reset is what a
+  later restore finds. That is three objects per address that ever
+  ended, so they grow with the number of distinct addresses ever used,
+  not with the live actors: an app that ends 10,000 short-lived actors
+  a day adds about 30,000 objects a day. Every ownership record is also
+  read by the scans that list `owners/` (the removal of released node
+  leases, idle expiry, and the sweep that recovers idle passes, ADR
+  0042). Only `app delete` removes them. A possible later rule: after
+  an age, keep the record alone, carrying the generation.
+- **Deploy versions outside the lineage.** Version collection (step 4)
+  follows only the current version's `previous` chain. A version a
+  rollback stepped back from (`rollback` points `current` at the
+  previous version again), a directory a failed deploy left, and every
+  ancestor behind a manifest that is present but unreadable stay, with
+  their Wasm components and assets, until `app delete`. A possible later
+  rule: collect version directories that are neither in the lineage nor
+  younger than the retention window.
+- **Fenced and stale node leases.** The live nodes remove only released
+  node leases (ADR 0020, amendment of 2026-11-27); a lease left by a
+  node that crashed, and one fenced by `cluster fence`, `cluster upgrade
+  finalize`, stays at `nodes/<id>`, and `cluster forget`
+  refuses it too. One object per node id that ever stopped uncleanly:
+  a cluster whose node ids are reused keeps a handful, one that picks a
+  new id at each start adds one per crash, and every reader of `nodes/`
+  (heartbeats, the removal rounds) lists them all.
+
 ## Plan
 
 One PR each, with tests that fail before it:
@@ -260,6 +298,18 @@ One PR each, with tests that fail before it:
    actor that stops writing keeps its last interval of history (fewer than
    64 segments) plus whatever was younger than the window at its last
    pass, until it writes again.
+
+   Amended (2026-12-09), by [ADR 0042](0042-compacting-an-idle-actors-history.md),
+   shipped in 0.8.0: this is no longer true by default. A node compacts
+   an idle actor's history one retention window (plus the clock-skew
+   bound) after the actor's hold was released: an idle snapshot at the
+   head, then a pass that leaves that snapshot and the segment at the
+   head, two objects. After that, `actor restore` and `--at` reads to an
+   earlier position of that actor are refused, as for any position older
+   than the window; keeping a position longer takes a longer
+   `--history-retention-secs` or a backup with `--history all`
+   (ADR 0033). `--no-idle-compaction` on `serve` turns this off, and then
+   the sentence above holds again.
 
 ## What can still go wrong
 

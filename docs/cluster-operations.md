@@ -395,6 +395,21 @@ stopped nodes stay, and `wasmkeep_node_lease_removals_total{outcome="blocked"}`
 rises on the node that would remove them. `cluster forget` is still the
 way for an app with no live node, or with `--no-lease-removal`.
 
+**What the removal costs.** Before it removes a lease, the removing node
+reads every ownership record of every app under the prefix, as `cluster
+forget` does: one listing of `owners/` per app (1,000 keys a page) and
+one read per record, one at a time, in a single round. That is about
+1,000 listings and 1,000,000 reads for an app with a million actors (at
+10 ms a read, close to three hours), and the cost grows with the actors
+ever created in every app sharing the prefix, not with the leases due.
+A lease that some record still names is checked again ten minutes after
+the scan ends, in full, for as long as that record stays; a scan that
+fails starts again from the beginning in the next round. In a bucket
+with that many actors, removals effectively stop and the reads become a
+steady load: turn the removal off on every node of the app
+(`--no-lease-removal`) and run `wasmkeep cluster forget <node>` at a
+quiet time instead (issue #478).
+
 ## After an upgrade
 
 When every node runs the new version, check these, in this order. The
@@ -915,10 +930,34 @@ runs a version from before (its heartbeat lacks the word `ends`).
   listed, restores it, checks its database for an alarm, then deletes it
   as `delete-self` does (the database and its history in the bucket, an
   empty database recorded at the head).
+- **An actor already deleted** (by an earlier expiry, `delete-self` or
+  `actor delete`) keeps its ownership record, which names nobody and so
+  looks idle again one limit later. The job finds the delete's own empty
+  database at the head and, if the actor's history in the bucket is down
+  to the reset and the snapshot at it, deletes nothing and counts
+  `wasmkeep_expiry_kept_total{reason="deleted"}`; the collecting node
+  then skips that record while it is unchanged. With anything else left
+  in the history (an erase that failed), it deletes the actor again,
+  which erases it. It remembers deleted records in memory only: after a
+  restart, or when another node takes over the collection, each costs
+  one more acquisition and restore.
 - **An event arriving meanwhile** either wakes the actor before the
   expiry acquires it (the record changes, nothing is deleted) or is
   forwarded to the expiring node and queued after it, and finds a new,
   empty actor, as any event after the expiry would.
+- **Ceilings.** Each pass lists the whole alarm index and the whole of
+  `owners/<class>/` for every class with a limit, on one node, into
+  memory, and ends at most 100 actors, oldest first: about 14,400 a day.
+  An app whose classes with a limit create more than about 10 actors a
+  minute that go idle for good falls behind, and the backlog only grows;
+  a million records is about 1,000 listing pages per pass, six passes an
+  hour, whatever the number due. `wasmkeep_expiry_candidates_total`
+  counts the actors a pass chose (at most 100), not those past their
+  limit, so a steady 100 per pass is the sign of a backlog. The idle
+  sweep has the same shape (one listing of all of `owners/` every
+  30 minutes, at most 500 queued per round,
+  [cost](cluster.md#history-in-the-bucket)). Issue #479 tracks listing with a
+  resume point instead.
 - **One node, no cluster**: nothing expires (there are no ownership
   records to list). A name longer than about 200 bytes once encoded (its
   record key holds a hash) is never expired.
@@ -975,3 +1014,38 @@ nothing removed; run it again (it goes on where it stopped). `--force`
 removes the data anyway: only after `wasmkeep cluster fence` of each node
 still listed. A delete cannot be undone, except from a bucket that keeps
 old versions ([backup and restore](deploy/backup-and-restore.md)).
+
+## What the bucket keeps for good
+
+History collection, version collection and the removal of released node
+leases keep most of the bucket bounded by the live actors, the recent
+versions and the live nodes ([ADR 0012](adr/0012-bucket-garbage-collection.md)).
+Three kinds of object are not collected by anything yet. They are small
+each, but they grow with use, not with what is live, so size them:
+
+- **Three objects per actor that ever ended.** A delete (`delete-self`,
+  `wasmkeep actor delete`, idle expiry) erases the actor's history but
+  keeps its reset segment, the snapshot under it and its ownership
+  record, so that a later actor at the same address starts at a higher
+  generation. An app that ends 10,000 short-lived actors a day adds about
+  30,000 objects a day, and every scan of the app's ownership records
+  (idle expiry, the removal of released node leases) reads all of them.
+  Prefer reusing addresses (one actor per user, not per session) where
+  the design allows it.
+- **Versions a deploy left outside the chain of rollbacks.** Old versions
+  are deleted only along the current version's chain of previous
+  versions. A version you rolled back from, the directory of a deploy
+  that failed, and every version behind a manifest that cannot be read
+  stay, with their Wasm components.
+- **The leases of nodes that did not stop cleanly.** The live nodes
+  remove a node lease a day after a clean stop (once the app's upgrade
+  to 0.9 is finalized); a lease left by a crash
+  and fenced (by `wasmkeep cluster fence` or `cluster upgrade finalize`)
+  stays, and `wasmkeep cluster forget` refuses it. Reuse node ids across
+  restarts (the same id for the same machine or volume) so that a crash
+  adds no new object; a node that picks a new id at each start leaves one
+  per crash, and every node lists them all.
+
+All three go with the app (`wasmkeep app delete`). Rules to collect the
+first two may come later; until then the provider's own listing or
+inventory of the bucket shows how many there are.

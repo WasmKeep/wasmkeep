@@ -42,11 +42,12 @@
 //!
 //! Nothing is restored, activated or uploaded.
 //!
-//! **An erase owed by a delete.** A delete's erase that did not finish
-//! ([`Queue::owe_erase`]) makes the delete's own release queue its pass
-//! due at once (past the clock skew bound) and at a zero window
-//! ([`Entry::erase`]), only while that release's head is still the
-//! snapshot at the reset ([ADR 0028](../../../../docs/adr/0028-actors-that-end.md),
+//! **An erase owed by a delete.** Every delete, its erase finished or not
+//! ([`Queue::owe_erase`]), makes the delete's own release queue its pass
+//! due once an upload given up on before it can no longer land
+//! (`late_landing`, past the clock skew bound) and at a zero window
+//! ([`Entry::erase`]), also for a class with an idle limit, only while
+//! that release's head is still the snapshot at the reset ([ADR 0028](../../../../docs/adr/0028-actors-that-end.md),
 //! section 3, step 6). The stub the delete left resident does not make
 //! that pass skip (the job checks it), and an actor in use puts it back as
 //! a passing obstacle does.
@@ -175,9 +176,9 @@ pub(crate) struct Entry {
     /// Passes of this chain in a row, before this one, that stopped at
     /// the deadline having deleted nothing.
     pub(crate) fruitless: u32,
-    /// The release of a delete whose erase did not finish (ADR 0028,
-    /// section 3, step 6): the pass is due at once and deletes at a zero
-    /// window, as the erase would have ([`Queue::owe_erase`]).
+    /// The release of a delete (ADR 0028, section 3, step 6): the pass is
+    /// due `late_landing` after it and deletes at a zero window, as the
+    /// erase did, once more, or finishes it ([`Queue::owe_erase`]).
     pub(crate) erase: bool,
 }
 
@@ -257,7 +258,7 @@ pub(crate) struct Queue {
     /// Tests: a pass's deletes in batches of `.0`, and its deadline after
     /// `.1` batches.
     limit: std::sync::Mutex<Option<(usize, usize)>>,
-    /// Erases after a delete that did not finish, by record key: the
+    /// Erases owed by deletes (every delete owes one), by record key: the
     /// position of the snapshot at the reset ([`Self::owe_erase`]).
     owed: std::sync::Mutex<HashMap<String, SegmentId>>,
 }
@@ -300,12 +301,15 @@ impl Queue {
         true
     }
 
-    /// The erase after a delete of `key` did not finish (its attempts ran
-    /// out, or it was cut at its budget): the release of the hold that
-    /// deleted, if it lands with its acknowledged head still at `snapshot`
-    /// (the snapshot at the reset: nothing written since), queues the
-    /// actor's pass due at once (past the clock skew bound) and at a zero
-    /// window ([`Entry::erase`]), instead of one a retention window later.
+    /// A delete of `key` erased its history (or tried to: its attempts ran
+    /// out, or it was cut at its budget). Owed by every delete, since an
+    /// upload given up on before it may land after its erase: the release
+    /// of the hold that deleted, if it lands with its acknowledged head
+    /// still at `snapshot` (the snapshot at the reset: nothing written
+    /// since), queues the actor's pass at a zero window
+    /// ([`Entry::erase`]), due once such an upload can no longer land
+    /// (`late_landing`, past the clock skew bound), instead of one a
+    /// retention window later. Also for a class with an idle limit.
     /// Bounded as the queue is; forgotten by any acquisition here. The
     /// newest reset owed wins: an older delete's erase that gives up later
     /// never replaces it.
@@ -681,10 +685,11 @@ impl Cluster {
             return;
         }
         let now = now_ms();
-        // A delete's erase that did not finish: due once the bucket's clock
-        // is surely past every object it would have deleted.
+        // A delete's erase, owed by every delete: due once the bucket's
+        // clock is surely past every object it would have deleted, and
+        // once an upload given up on before the delete can no longer land.
         let window = if erase {
-            0
+            u64::try_from(self.late_landing.as_millis()).unwrap_or(u64::MAX)
         } else {
             u64::try_from(self.history_retention.as_millis()).unwrap_or(u64::MAX)
         };
@@ -1337,12 +1342,14 @@ async fn pass_one(
     // record carries no idle origin; a version 2 one does, but the node
     // that collects reads it only for actors it refused or judged itself.
     // Either way the pass would restart the actor's idle clock: a class
-    // with an idle limit is never compacted.
-    if inner
-        .expiry
-        .read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .contains_key(address.class())
+    // with an idle limit is never compacted. A delete's erase is the
+    // exception: its actor is empty, and nothing is left to expire.
+    if !entry.erase
+        && inner
+            .expiry
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(address.class())
     {
         return Compacted::Refused("the class has an idle limit".into());
     }

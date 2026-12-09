@@ -19,8 +19,15 @@
   restores refused once superseded by a later delete; the alarm index
   rebuilt from the committed alarm; a restore of a whole app fenced
   from node starts)
-- Amended by [ADR 0034](0034-batched-plain-writes.md) (proposed 2026-11-15; if accepted): in a batched class a position is a segment of several events, stamped with its capture time; `--at` and `--txid` choose between segments.
+- Amended by [ADR 0034](0034-batched-plain-writes.md) (proposed 2026-11-15, accepted and shipped in 0.5.0): in a batched class a position is a segment of several events, stamped with its capture time; `--at` and `--txid` choose between segments.
 - Amended by [ADR 0030](0030-files-and-static-assets.md) (2026-11-17, proposed; with its slices B5 and B6): a backup copies an app's files as listed and the assets of the versions it keeps, and `backup restore` brings them back; `actor restore` rewinds the database only and its replacement keeps the actor's current `blob_incarnation`. See that record's section 5.
+- Amended by [ADR 0039](0039-the-change-feed.md) (2026-11-17, built):
+  the change feed's first targets, Parquet and later PostgreSQL, and its
+  open points (section 7); this section's text is left as written.
+- Amended by [ADR 0042](0042-compacting-an-idle-actors-history.md)
+  (2026-11-24, shipped in 0.8.0): an idle actor's history is compacted
+  one retention window after it hibernates (section 1, amended in place
+  2026-12-09).
 - Date: 2026-11-14
 - Milestone: [Now](../../ROADMAP.md#now), `0.5.0`: actor export,
   read-only SQL, verified online backup and single-actor point-in-time
@@ -227,9 +234,13 @@ chain and every segment from it to `X`. After collection that is:
 - further back, as far as snapshots and segments are still younger than
   the window: about `W` of history, less up to one snapshot interval,
   because a position whose base snapshot is older than `W` has lost it;
-- more for an actor that stopped writing: collection follows writes
-  (ADR 0012, open question 3), so an idle actor keeps its last
-  interval and what was younger than the window at its last pass;
+- for an actor that stopped writing, the same window counted from its
+  hibernation: since 0.8.0 (ADR 0042) a node compacts an idle actor's
+  history one retention window after its hold was released, to the
+  snapshot and the segment at the head. Before 0.8.0, or with
+  `--no-idle-compaction`, collection follows writes (ADR 0012, open
+  question 3) and an idle actor keeps its last interval and what was
+  younger than the window at its last pass (amended 2026-12-09);
 - nothing before the newest delete in the chain: a delete erases at
   once (ADR 0012, "Deleted actors"). A restore of section 6 keeps the
   window, and with `W = 0` keeps nothing before it either.
@@ -381,9 +392,14 @@ Read-only SQL on one replayed snapshot, run on the operator's machine:
   since most readers lose its digits), `REAL` a number (infinities as
   `null`), `TEXT` a string, `BLOB` base64 in JSON and `X'..'` hex in
   the others, `NULL` as `null` or an empty field.
-- `--max-rows` (default 10,000 on a terminal, unlimited otherwise) stops
-  and says so. The exit code is non-zero on any SQL error, with SQLite's
-  message.
+- A result is limited to 10,000 rows, whether the output is a terminal
+  or a pipe, and to 16 MiB of retained results; a query over a limit
+  fails with no rows written and says to add `LIMIT`. The exit code is
+  non-zero on any SQL error, with SQLite's message. (Amended
+  2026-12-09: a `--max-rows` flag, "default 10,000 on a terminal,
+  unlimited otherwise", was planned here and not built; the limits are
+  in the [operator guide](../actor-data-access.md). Larger exports are
+  `actor export`'s, or the change feed's.)
 
 Queries across actors are the change feed's (section 7), not this
 command's. A loop over `actor sql` is the stopgap, at the cost of

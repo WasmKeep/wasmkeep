@@ -7,7 +7,7 @@
   record says lease, read the actor's hold (`LeaseView`: the hold exists and
   the node lease is valid).
 - Amended by [ADR 0022](0022-app-owned-state-and-the-one-time-migration.md) (planned, 0.4.0): history keys move under the app's root, `state/<tenant>/<app>/`.
-- Amended by [ADR 0034](0034-batched-plain-writes.md) (proposed 2026-11-15; if accepted): in a class with batched writes a segment carries the commits of several events, one segment is in flight per actor, and snapshots and resets are taken only at the acknowledged head with nothing in flight. The checkpoint sentence under Capture is corrected in place (2026-11-15), whatever becomes of that record.
+- Amended by [ADR 0034](0034-batched-plain-writes.md) (proposed 2026-11-15, accepted and shipped in 0.5.0): in a class with batched writes a segment carries the commits of several events, one segment is in flight per actor, and snapshots and resets are taken only at the acknowledged head with nothing in flight. The checkpoint sentence under Capture is corrected in place (2026-11-15).
 - Date: 2026-11-02
 - Milestone: [M2](../../ROADMAP.md#m2-cluster-and-durability)
 - Amended by [ADR 0035](0035-a-recorded-head-on-hand-over.md) (2026-11-17, per app once enabled): a release records the acknowledged head in the ownership record, and a restore must prove it (the exact position on the selected chain, a later generation on it, or a listed floor the snapshot base links back to) before activation; a miss is listed again within a bound, then refused with 503. Strongly consistent listing remains the contract for crash recovery.
@@ -178,7 +178,17 @@ node that keeps working and acknowledges after releasing.
 
 ### Snapshots and GC
 
-Every 64 segments or 64 MB, the owner uploads a snapshot of its head.
+Every 64 segments, the owner uploads a snapshot of its head. (Amended
+2026-12-09: "or 64 MB" was never built for a strict class, which
+counts segments only (`SNAPSHOT_EVERY` in `replica/snapshots.rs`). A batched class
+(ADR 0034, section 7) also takes one after 64 MiB of acknowledged
+segment bytes. So a strict actor's restore replays fewer than 64
+segments whatever their size: an actor that commits large events
+restores up to 63 of them, about 63 times its event size, after the
+snapshot. The restore's time allowance grows with the bytes it reads,
+about one second per MiB (`restore_time` in `replica/restore.rs`), so
+such a restore is slower, not refused. A byte trigger for strict
+classes is a possible later change.)
 Snapshots off the current chain are never used. GC deletes segments and
 snapshots that are not needed to restore the current head, after a retention
 window, never on the write path.

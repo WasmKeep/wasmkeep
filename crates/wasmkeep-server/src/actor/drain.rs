@@ -144,6 +144,10 @@ impl ActorState {
         // instance and the database before giving the lease up.
         self.live = None;
         self.db = None;
+        // A strict hold whose snapshot is still uploading past the
+        // deadline is handed over anyway: that upload sends no request it
+        // has not started (#472).
+        self.cancel_periodic_upload();
         let Some(hold) = self.held.take() else {
             return HandOver::NotHeld;
         };

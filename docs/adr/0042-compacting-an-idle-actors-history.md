@@ -6,8 +6,9 @@
   pass, "As built: the idle pass") are in 0.8.0, with
   `--no-idle-compaction` to turn both off. From slice 6, the
   documentation in `docs/cluster.md` and `docs/actor-data-access.md` is
-  in; the amended sentences of ADR 0012 and ADR 0033 and the change
-  feed measured again after bursts are not, and follow. The pass has
+  in, and the amended sentences of ADR 0012 (decision 3) and ADR 0033
+  (section 1) since 2026-12-09; the change feed measured again after
+  bursts is not, and follows. The pass has
   been tested, and not yet watched on a cluster left running longer than
   its retention window. In 0.8.1: `backup create --history all` no
   longer fails a run that races a pass, and the backup and
@@ -20,7 +21,7 @@
   a release retried in the background").
 - Milestone: `0.8.0` (see [Built](../../ROADMAP.md#built) in ROADMAP.md)
 - Follows: ADR 0007 (chained segments), ADR 0012 (collection), ADR 0020 (holds and generations), ADR 0028 (idle expiry's acquisition), ADR 0033 (offline readers, the retention window), ADR 0034 (barriers, snapshots only at the acknowledged head), ADR 0035 (recorded head), ADR 0039 (the change feed)
-- Amends: ADR 0012, decision 3 on idle actors ("acceptable for now"); its sentence is still to be updated
+- Amends: ADR 0012, decision 3 on idle actors ("acceptable for now"), and ADR 0033, section 1 (which past positions remain); both carry a dated amendment (2026-12-09)
 
 ## Context
 
@@ -767,3 +768,48 @@ it neither held nor running. Everything else (the version check, the
 incarnation, the deadline, continuations) is unchanged. See
 [ADR 0028](0028-actors-that-end.md), section 3, step 6, for the cases
 the pass cannot cover.
+
+## Amendment: a second erase after every delete (2026-12-09)
+
+A snapshot's upload with one attempt (`put_once`: a hibernation's idle
+snapshot, a batched hold's periodic one) is given up at its bound, and
+the flight counts as settled, but the request may already be with the
+bucket. A delete that comes right after waits for that settled flight,
+erases its history, and the request can then land: the erased database
+is back in the bucket, under a key no restore reads, until the address
+is collected again. Section 2's rule that no upload outlives its hold
+unwaited holds for the local flight, not for the bucket.
+
+So every delete now owes its actor the pass of the previous amendment,
+whether its erase finished or not: the snapshot at the reset is owed
+before the erase starts, and the delete's own release queues the pass if
+its acknowledged head is still that snapshot. The pass is due
+`ClusterConfig::late_landing` after the release (30 s, the `object_store`
+client's request timeout, plus the clock skew bound), when a request sent
+before the delete can no longer land, and deletes at a zero window as
+before. It runs for a class with an idle limit too: the actor is empty,
+so restarting its idle clock costs nothing, and an idle expiry is the
+delete such a class has. A strict hold handed over or moved while its
+snapshot is still uploading now cancels that upload first, so a request
+not yet sent is never sent.
+
+The cost is one pass per delete: a record read, an acquisition, a
+listing and a release, and the deletes of whatever landed. What the pass
+does not cover: idle compaction off (the switch still stops every pass),
+a full queue, a restart before the pass, a release whose answer is lost,
+and an actor acquired again first (a wake within the delay drops the
+pass; what landed then stays until a later snapshot of the actor
+collects it).
+
+For a class with an idle limit, which the idle sweep leaves out, the
+retry is idle expiry (#471). An expiry job that restores a delete's own
+empty database at the head keeps the actor as deleted only if the
+actor's history is down to the reset and the snapshot at it; with
+anything else left (an erase that failed or was lost, a late landing
+after the second erase, a snapshot after the delete that failed) it
+deletes the actor again, which erases at a zero window, one limit after
+the record was last written. Only a visit that found the history compact
+is remembered, so later passes skip the record. For a class without a
+limit, what the pass misses stays until a later snapshot of the actor
+collects it, as before. No format changes: the pass, its entry and the
+record are those of the previous amendment.

@@ -92,6 +92,10 @@ pub(crate) const SERVED_BY: &str = "x-wasmkeep-node";
 pub(crate) const INTERNAL: &str = "x-wasmkeep-internal";
 /// How far a signature's timestamp may be from this node's clock.
 const SIGNATURE_WINDOW_MS: u64 = 60_000;
+
+/// [`ClusterConfig::late_landing`] by default: the `object_store` client's
+/// default request timeout, the longest a request it sent may stay open.
+pub(crate) const LATE_LANDING: Duration = Duration::from_secs(30);
 /// On a request to the front: the host saw a WebSocket upgrade (ADR
 /// 0027). On a signed upgrade relayed to the actor's owner: the front
 /// handed it over; signed, so no call can be replayed as one.
@@ -181,6 +185,13 @@ pub struct ClusterConfig {
     /// hibernation's snapshot at the head (section 2); the pass that
     /// deletes comes later.
     pub idle_compaction: bool,
+    /// How long after a delete's release an upload given up on may still
+    /// land in the bucket: a request the bucket accepted before its client
+    /// stopped waiting (ADR 0028, section 3, step 6). The delete's own
+    /// release queues a second erase this long (plus the clock skew bound)
+    /// after it. 30 s by default, the bucket client's request timeout;
+    /// shorter in tests.
+    pub late_landing: Duration,
     /// Recover first idle passes from released records (ADR 0042).
     pub idle_sweep: bool,
     /// How old a `released` node lease of this app must be before the live
@@ -317,6 +328,7 @@ impl ClusterConfig {
             migrated: false,
             history_retention: Duration::from_secs(3600),
             idle_compaction: true,
+            late_landing: LATE_LANDING,
             idle_sweep: true,
             lease_removal: Some(Duration::from_millis(
                 wasmkeep_cluster::lease_removal::DEFAULT_AFTER_MS,
@@ -524,6 +536,8 @@ pub(crate) struct Cluster {
     pub(crate) history_retention: Duration,
     /// [`ClusterConfig::idle_compaction`].
     pub(crate) idle_compaction: bool,
+    /// [`ClusterConfig::late_landing`].
+    pub(crate) late_landing: Duration,
     pub(crate) idle_sweep: bool,
     pub(crate) idle_sweeper: tokio::sync::Mutex<crate::actor::idle_sweep::Sweep>,
     /// [`ClusterConfig::lease_removal`].
@@ -539,6 +553,8 @@ pub(crate) struct Cluster {
     /// Idle passes due (ADR 0042, section 3): actors whose hold wrote and
     /// whose release landed, remembered until a retention window later.
     pub(crate) idle_passes: crate::actor::compaction::Queue,
+    /// Records idle expiry deleted or found deleted (#471).
+    pub(crate) expired_deleted: crate::actor::DeletedRecords,
     /// Record keys this node holds for an idle pass now.
     pub(crate) idle_pass_keys: std::sync::Mutex<std::collections::HashSet<String>>,
     /// [`ClusterConfig::snapshot_retry_min`].
@@ -1069,6 +1085,7 @@ impl Cluster {
             socket_sweep: config.socket_sweep,
             history_retention: config.history_retention,
             idle_compaction: config.idle_compaction,
+            late_landing: config.late_landing,
             idle_sweep: config.idle_sweep,
             idle_sweeper: tokio::sync::Mutex::default(),
             lease_removal: config.lease_removal,
@@ -1087,6 +1104,7 @@ impl Cluster {
                 crate::replica::IDLE_SNAPSHOTS_AT_ONCE,
             )),
             idle_passes: crate::actor::compaction::Queue::default(),
+            expired_deleted: crate::actor::DeletedRecords::default(),
             idle_pass_keys: std::sync::Mutex::default(),
             snapshot_retry_min: config.snapshot_retry_min,
             restore_budget: config.restore_budget,

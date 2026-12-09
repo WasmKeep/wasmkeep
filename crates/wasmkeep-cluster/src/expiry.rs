@@ -148,9 +148,52 @@ pub fn etag(raw: &str) -> &str {
     raw.trim().trim_start_matches("W/").trim_matches('"')
 }
 
+/// Whether a restored database is a delete's own empty one, nothing
+/// written since: its `replaced` meta is the delete's label,
+/// `delete <txid> <ms> <generation>` (ADR 0028), and the reset that label
+/// names is the head the database was restored at. An expiry finding one
+/// has nothing left to delete.
+#[must_use]
+pub fn deleted_at_head(replaced: Option<&str>, head: crate::replication::SegmentId) -> bool {
+    let Some(rest) = replaced.and_then(|r| r.strip_prefix("delete ")) else {
+        return false;
+    };
+    let fields: Vec<&str> = rest.split_whitespace().collect();
+    let [txid, ms, generation] = fields.as_slice() else {
+        return false;
+    };
+    ms.parse::<u64>().is_ok()
+        && txid.parse::<u64>().ok() == Some(head.txid)
+        && generation.parse::<u64>().ok() == Some(head.generation)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_delete_at_the_head_is_told_from_anything_written_since() {
+        use crate::replication::SegmentId;
+        let head = SegmentId {
+            generation: 4,
+            txid: 9,
+        };
+        assert!(deleted_at_head(Some("delete 9 1700000000000 4"), head));
+        for other in [
+            None,
+            Some(""),
+            Some("restore 9 1700000000000 4"),
+            // Written since the delete: the head moved on.
+            Some("delete 8 1700000000000 4"),
+            Some("delete 9 1700000000000 3"),
+            // Not the label a delete writes.
+            Some("delete 9 1700000000000"),
+            Some("delete 9 x 4"),
+            Some("delete 9 1700000000000 4 5"),
+        ] {
+            assert!(!deleted_at_head(other, head), "{other:?}");
+        }
+    }
 
     #[test]
     fn limits_parse_with_one_unit_and_a_floor_of_an_hour() {

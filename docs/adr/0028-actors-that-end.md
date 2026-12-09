@@ -15,7 +15,7 @@
   listed with the other intents when `control/changed` changes, or every
   60 s, not every period. See "Note of 2026-11-14: fewer listings" at the
   end.
-- Amended by [ADR 0034](0034-batched-plain-writes.md) (proposed 2026-11-15; if accepted): a reset (every delete) is uploaded only at the acknowledged head with nothing in flight; a batched actor flushes first.
+- Amended by [ADR 0034](0034-batched-plain-writes.md) (proposed 2026-11-15, accepted and shipped in 0.5.0): a reset (every delete) is uploaded only at the acknowledged head with nothing in flight; a batched actor flushes first.
 - Date: 2026-11-14
 - Release: [0.4.2](../../ROADMAP.md#m4-operating-a-cluster)
 - Amends: [ADR 0002](0002-wasmkeep-actor-wit-v0.1.md) (one function added
@@ -263,16 +263,22 @@ instance, no `on-init`):
    erase would have, not one retention window later. It is owed only if
    that release's acknowledged head is still the snapshot at the reset;
    a write since keeps the ordinary window for what it wrote. The same
-   holds after `delete-self` and `delete-self-durable`. The idle pass
-   cannot finish it when idle compaction is off, when the class has an
-   idle limit (so never after an idle expiry), when its queue is full,
+   holds after `delete-self` and `delete-self-durable`. From 0.13.1 every
+   delete owes that pass, its erase finished or not, and it is due
+   `late_landing` (30 s) after the release rather than at once: an upload
+   given up on before the delete (a snapshot's one attempt past its
+   bound) may still land after the erase, and the pass removes it (ADR
+   0042, amendment of 2026-12-09). The idle pass
+   cannot finish it when idle compaction is off, when its queue is full,
    when the node restarts first (the queue is in memory), when the
    release's answer is lost (it never learns the version it wrote), when
    the release landed before the erase gave up (a `delete-self` whose
    files went erases in the background while the actor stays resident),
    or when the actor is acquired again first: the history then stays
-   until the actor writes again and a later snapshot collects it.
-   Outcomes remain readable and expire after the request TTL (one hour).
+   until the actor writes again and a later snapshot collects it. For a
+   class with an idle limit, the next idle expiry visit deletes the actor
+   again while anything is left below the reset (ADR 0042, amendment of
+   2026-12-09). Outcomes remain readable and expire after the request TTL (one hour).
 
 **By the actor's state:**
 
