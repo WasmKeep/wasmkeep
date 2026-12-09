@@ -40,7 +40,8 @@ env:
 
 jobs:
   # A pull request runs the fast jobs only (a minute or two): format, clippy,
-  # MSRV, the simulations, the examples, licences, the docs. The suites that
+  # MSRV, the simulations, the examples, the C SDK's unit tests, licences,
+  # the docs. The suites that
   # take ten minutes (the tests on both Linux platforms and macOS, every
   # language, the S3 suites) run on main after the merge and nightly, and
   # `./scripts/check.sh --full` runs them before a merge, locally. A release
@@ -158,6 +159,26 @@ jobs:
             printf '::error::%s failed\n' "${failed[@]}"
             exit 1
           fi
+
+  c-sdk:
+    # The C SDK's native unit tests (sdks/c/test/run.sh): its kv, queue and
+    # workflow clients over a fake actors.call, with the address and
+    # undefined-behaviour sanitizers. The C examples do not reach the read
+    # cache or the codecs, so the languages job's builds do not cover them.
+    # Seconds, the runner's own compiler, no WASI toolchain: it runs on every
+    # pull request that changes code, not only nightly.
+    name: C SDK unit tests
+    timeout-minutes: 10
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.result != 'skipped' && (needs.changes.result != 'success' || needs.changes.outputs.code != 'false') }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      # A sanitizer the runner's compiler lost would otherwise pass quietly
+      # as a plain build.
+      - run: WASMKEEP_C_SANITIZERS=required sdks/c/test/run.sh
 
   benchmark-publication:
     name: benchmark publication paths
@@ -693,10 +714,10 @@ jobs:
           for ex in examples/moonbit-*/; do "$ex/build.sh"; done
           for ex in examples/csharp-*/; do "$ex/build.sh"; done
       # The C, D and MoonBit request-body readers over fake WASI imports:
-      # a body whose trailers report an error is not a complete one.
+      # a body whose trailers report an error is not a complete one. The C
+      # SDK's other unit tests run in their own job, "C SDK unit tests".
       - name: C, D and MoonBit SDKs (body reader tests)
         run: |
-          sdks/c/test/run.sh
           sdks/c/test/run-http.sh
           sdks/d/test/run.sh
           sdks/moonbit/test/run.sh

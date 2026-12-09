@@ -13,7 +13,7 @@ Applies to: WasmKeep `0.6.0` and later (static assets are new in `0.6.0`;
 `wasmkeep-ts` builds an actor that imports `@wasmkeep/sdk/contracts` from
 `0.6.0` on). Commands assume Linux and one terminal: what you start runs in
 its background, and the variables you set stay set. The finished app is
-[`examples/react-todos`](https://github.com/wasmkeep/wasmkeep/tree/main/examples/react-todos),
+[`examples/react-todos`](../../examples/react-todos),
 and `scripts/tutorials/react.sh` runs this page's commands as written.
 Until `0.9.0` is on npm, install the SDK from a clone in step 2 instead
 (`npm install --save-exact <clone>/sdks/typescript`, after `npm ci` in the
