@@ -392,7 +392,9 @@ async fn a_hibernation_asked_of_a_state_a_panic_dropped_does_not_drop_its_replac
         )
         .await;
     assert!(panicked.is_err());
-    assert!(!is_live(&live, "a"), "the panicked state kept");
+    // The event's reply goes with its unwinding, just before the actor's
+    // task drops the state: wait for that drop.
+    within("the panicked state kept", || !is_live(&live, "a")).await;
     open.send_replace(true);
     // The next event builds a new state.
     m.submit(&addr("a"), touch).await.unwrap();
