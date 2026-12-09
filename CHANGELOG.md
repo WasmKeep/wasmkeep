@@ -60,6 +60,14 @@ The text under a version's heading is its GitHub release text
   budget given back, as at the end of every other event, rather than at
   the actor's next event. This also covers an alarm whose `on-init`
   clears or postpones it, so that `on-alarm` does not run.
+- **SDK HTTP batches start a queued request as soon as a place is
+  free.** `http::fetch_all` (Rust), `http.fetchAll` (TypeScript) and
+  `FetchAll` (Go) keep 16 requests open; past 16, when the open ones that
+  finished left only slow ones, the batch waited for one of those before
+  starting the next queued request. A request that waited for a later
+  one of the same batch then timed out. A freed place is now filled
+  before the batch waits; a request the host refused for having too many
+  open still waits its retry.
 - **D SDK: an unsigned SQL parameter past `long.max` is refused.**
   `exec`, `execDurable` and `query` turned a `ulong` such as `ulong.max`
   into a negative INTEGER (`-1`) and ran the statement. They now return

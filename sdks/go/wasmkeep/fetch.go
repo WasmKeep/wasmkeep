@@ -147,6 +147,20 @@ func FetchAll(requests []FetchRequest) []FetchResult {
 		if !pending {
 			break
 		}
+		// Places freed and a request waiting that may start now: start it
+		// before waiting, or it waits behind the slowest open one. (One the
+		// host just refused waits for its retry instead.)
+		stillOpen, startable := 0, false
+		for _, it := range items {
+			if it.isOpen() {
+				stillOpen++
+			}
+			startable = startable || (it.phase == phaseQueued && it.tries == 0)
+		}
+		if stillOpen < maxOpen && startable {
+			waited = false
+			continue
+		}
 		// Wait for any of them, and for a moment when one is to be retried
 		// (then something is always waited for: polling nothing traps).
 		var pollables []poll.Pollable
