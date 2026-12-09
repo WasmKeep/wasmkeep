@@ -15,6 +15,10 @@
         <new>. Anything else (a dependency that moved, a package added or
         removed, a checksum) fails, naming the line.
 
+    python3 -I scripts/release_bump.py check-assets <SHA256SUMS> <release.json>
+        A draft release's files (the GitHub API's release object) against
+        its SHA256SUMS (check_assets below).
+
 Nothing here builds, runs cargo or touches the network.
 """
 import ast
@@ -279,6 +283,32 @@ def check_lock(before, after, old, new):
     return errors
 
 
+def check_assets(sums_text, assets):
+    """Errors for a release whose files are not what SHA256SUMS says.
+    `assets` maps each attached file's name to its digest ("sha256:...", or
+    empty when GitHub gives none). SHA256SUMS lists every file but itself;
+    each listed file and SHA256SUMS have a `.sigstore.json` bundle; nothing
+    else is attached; each listed file's digest is the one listed."""
+    sums = {}
+    for line in sums_text.splitlines():
+        if not line.strip():
+            continue
+        parts = line.split(maxsplit=1)
+        if len(parts) != 2 or not re.fullmatch(r'[0-9a-f]{64}', parts[0]):
+            return [f'SHA256SUMS: not a checksum line: {line!r}']
+        sums[parts[1].lstrip('*')] = parts[0]
+    if not sums:
+        return ['SHA256SUMS lists no file']
+    signed = set(sums) | {'SHA256SUMS'}
+    expected = signed | {name + '.sigstore.json' for name in signed}
+    errors = [f'missing: {name}' for name in sorted(expected - set(assets))]
+    errors += [f'not in SHA256SUMS: {name}' for name in sorted(set(assets) - expected)]
+    for name, digest in sorted(sums.items()):
+        if name in assets and assets[name] != f'sha256:{digest}':
+            errors.append(f'{name}: digest {assets[name] or "not given"}, SHA256SUMS says sha256:{digest}')
+    return errors
+
+
 def head_text(root, path):
     result = subprocess.run(['git', 'show', f'HEAD:{path}'], cwd=root, capture_output=True)
     if result.returncode != 0:
@@ -307,6 +337,15 @@ def main(argv):
             print('A lockfile changed beyond the WasmKeep versions: a dependency drifted. '
                   'Nothing is committed; fix the lockfile on main first.', file=sys.stderr)
             return 1
+        return 0
+    if len(argv) == 3 and argv[0] == 'check-assets':
+        release = json.loads(pathlib.Path(argv[2]).read_text())
+        assets = {asset['name']: asset.get('digest') or '' for asset in release['assets']}
+        errors = check_assets(pathlib.Path(argv[1]).read_text(), assets)
+        if errors:
+            print('\n'.join(errors), file=sys.stderr)
+            return 1
+        print(f'{len(assets)} files, each as SHA256SUMS says, each with its bundle')
         return 0
     if len(argv) == 2 and argv[0] == 'parse':
         print('.'.join(map(str, parse_version(argv[1]))))

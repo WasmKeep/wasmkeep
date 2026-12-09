@@ -191,6 +191,55 @@ class Files(unittest.TestCase):
         self.assertIn(('sdks/typescript/package.json', 'json', ('version',)), listed)
 
 
+class Assets(unittest.TestCase):
+    A, B = 'a' * 64, 'b' * 64
+    SUMS = f'{A}  wasmkeep-0.13.1-x86_64-unknown-linux-gnu.tar.gz\n{B}  counter.wasm\n'
+
+    def assets(self, **changes):
+        assets = {
+            'wasmkeep-0.13.1-x86_64-unknown-linux-gnu.tar.gz': f'sha256:{self.A}',
+            'wasmkeep-0.13.1-x86_64-unknown-linux-gnu.tar.gz.sigstore.json': 'sha256:' + 'c' * 64,
+            'counter.wasm': f'sha256:{self.B}',
+            'counter.wasm.sigstore.json': 'sha256:' + 'd' * 64,
+            'SHA256SUMS': 'sha256:' + 'e' * 64,
+            'SHA256SUMS.sigstore.json': 'sha256:' + 'f' * 64,
+        }
+        for name, digest in changes.items():
+            name = name.replace('__', '.')
+            if digest is None:
+                assets.pop(name)
+            else:
+                assets[name] = digest
+        return assets
+
+    def test_as_listed(self):
+        self.assertEqual(rb.check_assets(self.SUMS, self.assets()), [])
+        self.assertEqual(rb.check_assets(self.SUMS.replace('  counter', ' *counter'), self.assets()), [])
+
+    def test_a_missing_bundle(self):
+        errors = rb.check_assets(self.SUMS, self.assets(counter__wasm__sigstore__json=None))
+        self.assertEqual(errors, ['missing: counter.wasm.sigstore.json'])
+        self.assertEqual(rb.check_assets(self.SUMS, self.assets(SHA256SUMS__sigstore__json=None)),
+                         ['missing: SHA256SUMS.sigstore.json'])
+
+    def test_a_missing_file(self):
+        self.assertEqual(rb.check_assets(self.SUMS, self.assets(counter__wasm=None)), ['missing: counter.wasm'])
+
+    def test_an_extra_file(self):
+        self.assertEqual(rb.check_assets(self.SUMS, self.assets(extra__txt='sha256:' + '0' * 64)),
+                         ['not in SHA256SUMS: extra.txt'])
+
+    def test_a_wrong_or_unknown_digest(self):
+        errors = rb.check_assets(self.SUMS, self.assets(counter__wasm='sha256:' + '0' * 64))
+        self.assertEqual(len(errors), 1)
+        self.assertIn('counter.wasm: digest sha256:000', errors[0])
+        self.assertIn('not given', rb.check_assets(self.SUMS, self.assets(counter__wasm=''))[0])
+
+    def test_a_bad_sums_file(self):
+        self.assertTrue(rb.check_assets('', self.assets()))
+        self.assertTrue(rb.check_assets('nothex  counter.wasm\n', self.assets()))
+
+
 class Bump(unittest.TestCase):
     """bump() on a small repository with the same layout."""
 

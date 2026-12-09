@@ -146,7 +146,7 @@ prepare() {
         || die "cargo update --workspace failed in $dir"
     done
     python3 -I scripts/release_bump.py check-locks "$old" "$version" "${locks[@]}" \
-      || die "a lockfile changed beyond the WasmKeep versions (above): nothing committed; git switch - and git branch -D $branch to start again"
+      || die "a lockfile changed beyond the WasmKeep versions (above): nothing committed; to start again: git restore . && git switch - && git branch -D $branch"
     python3 -I scripts/check-versions.py || die "scripts/check-versions.py failed after the bump"
     [ -n "$(scripts/release-notes.sh "$version")" ] || die "CHANGELOG.md has no text for $version"
     git add -A
@@ -274,24 +274,8 @@ tag() {
   printf '%s\n' "$release" > "$dir/release.json"
   gh release download "$tag" --repo "$REPO" --pattern SHA256SUMS --dir "$dir" \
     || die "cannot download SHA256SUMS of $tag"
-  python3 -I - "$dir/SHA256SUMS" "$dir/release.json" <<'PY' || die "the release's files do not match SHA256SUMS (above)"
-import json, sys
-release = json.load(open(sys.argv[2]))
-sums = {}
-for line in open(sys.argv[1]):
-    digest, name = line.rstrip('\n').split(maxsplit=1)
-    sums[name.lstrip('*')] = digest
-assets = {a['name']: (a.get('digest') or '') for a in release['assets']}
-signed = set(sums) | {'SHA256SUMS'}
-expected = signed | {name + '.sigstore.json' for name in signed}
-errors = [f'missing: {n}' for n in sorted(expected - set(assets))]
-errors += [f'not in SHA256SUMS: {n}' for n in sorted(set(assets) - expected)]
-for name, digest in sums.items():
-    if name in assets and assets[name] != f'sha256:{digest}':
-        errors.append(f'{name}: digest {assets[name] or "unknown"}, SHA256SUMS says sha256:{digest}')
-print('\n'.join(errors) or f'{len(assets)} files, every one as SHA256SUMS says', file=sys.stderr if errors else sys.stdout)
-sys.exit(1 if errors else 0)
-PY
+  python3 -I scripts/release_bump.py check-assets "$dir/SHA256SUMS" "$dir/release.json" \
+    || die "the files of $tag do not match its SHA256SUMS (above): look at the draft before anything else"
 
   if [ "$(jq -r .draft <<<"$release")" = true ]; then
     gh release edit "$tag" --repo "$REPO" --draft=false --prerelease >/dev/null \
