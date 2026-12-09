@@ -1331,14 +1331,7 @@ impl Upgrade {
     /// Takes the upgrade from `req` if it is a WebSocket upgrade (the test
     /// an `/actor/` upgrade uses), after its `x-wasmkeep-` headers went.
     fn take<B>(req: &mut Request<B>) -> Option<Self> {
-        let header = |name: &str| req.headers().get(name).and_then(|v| v.to_str().ok());
-        let websocket = req.method() == hyper::Method::GET
-            && header("upgrade").is_some_and(|v| v.eq_ignore_ascii_case("websocket"))
-            && header("sec-websocket-version") == Some("13")
-            && header("sec-websocket-key").is_some();
-        if !websocket {
-            return None;
-        }
+        crate::websocket::handshake_key(req.method(), req.version(), req.headers())?;
         let on_upgrade = req.extensions_mut().remove::<hyper::upgrade::OnUpgrade>()?;
         Some(Self {
             headers: req.headers().clone(),

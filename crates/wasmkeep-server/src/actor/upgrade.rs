@@ -275,16 +275,12 @@ impl ActorService {
         {
             return restore_pending_response();
         }
-        let header = |name: &str| {
-            req.headers()
-                .get(name)
-                .and_then(|v| v.to_str().ok())
-                .map(str::to_owned)
-        };
-        let is_upgrade = req.method() == hyper::Method::GET
-            && header("upgrade").is_some_and(|v| v.eq_ignore_ascii_case("websocket"))
-            && header("sec-websocket-version").as_deref() == Some("13");
-        let Some(key) = header("sec-websocket-key").filter(|_| is_upgrade) else {
+        // The whole handshake, before anything routes, acquires or wakes
+        // the actor: its open hook runs before the 101 (#486). After the
+        // gates above, which answer any upgrade alike.
+        let Some(key) = crate::websocket::handshake_key(req.method(), req.version(), req.headers())
+            .map(str::to_owned)
+        else {
             return text_response(StatusCode::BAD_REQUEST, "bad websocket upgrade\n");
         };
         // ADR 0010. A client's socket is outside (actors cannot open one);

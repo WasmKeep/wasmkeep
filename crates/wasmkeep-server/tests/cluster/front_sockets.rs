@@ -167,7 +167,7 @@ async fn upgrade_status(addr: SocketAddr, path: &str, extra: &str) -> (u16, Stri
         "GET",
         path,
         &format!(
-            "Upgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+            "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
              Sec-WebSocket-Version: 13\r\n{extra}"
         ),
     )
@@ -416,7 +416,7 @@ async fn a_hand_off_is_not_relayed_to_a_node_that_does_not_announce_it() {
             "{what}"
         );
     };
-    let upgrade = "Upgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+    let upgrade = "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
                    Sec-WebSocket-Version: 13\r\n";
 
     // The room's owner is a: b's front does not relay to it.
