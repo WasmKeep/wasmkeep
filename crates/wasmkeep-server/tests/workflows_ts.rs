@@ -242,6 +242,21 @@ async fn until(addr: SocketAddr, id: &str, want: &str) -> String {
     }
 }
 
+/// Checks that `status` wakes in the future: past an elapsed sleep, it
+/// reports the time of what it waits for now, not the sleep's.
+fn assert_wakes_later(status: &str) {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis();
+    let at: u128 = status
+        .lines()
+        .find_map(|l| l.strip_prefix("wake_at: "))
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or_else(|| panic!("no wake_at: {status}"));
+    assert!(at > now, "wake_at {at} is past (now {now}): {status}");
+}
+
 fn local() -> EgressPolicy {
     EgressPolicy::allowing(vec!["127.0.0.1".parse().unwrap()])
 }
@@ -268,7 +283,9 @@ async fn scenario(file: &str) {
     );
     let (status, body) = request(addr, "POST", &format!("{APP}/orders/o1"), &input).await;
     assert_eq!(status, 200, "{body}");
-    until(addr, "o1", "waiting_for: approved").await;
+    let waiting = until(addr, "o1", "waiting_for: approved").await;
+    // The approval's deadline, not the cool-off's elapsed wake time.
+    assert_wakes_later(&waiting);
     request(addr, "POST", &format!("{APP}/orders/o1/approve"), "").await;
     let done = until(addr, "o1", "state: completed").await;
     assert!(done.contains("output: shipped book"), "{done}");

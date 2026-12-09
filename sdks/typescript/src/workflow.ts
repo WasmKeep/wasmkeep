@@ -35,21 +35,43 @@
 
 import { getRandomBytes } from "wasi:random/random@0.2.12";
 import { call } from "./call";
-import { type ActorDefinition, type ActorRequest, type ActorResponse, alarms, actors, storage } from "./index";
+import * as wkAlarms from "wasmkeep:actor/alarms@0.2.0";
+// The host's modules themselves, not `./index`: the runner's tests run it
+// under node (test/workflow-runner.test.ts).
+import { actors } from "./actors";
+import type { ActorDefinition, ActorRequest, ActorResponse } from "./index";
+import { storage } from "./storage";
 import { hex, header, toBytes } from "./wire";
 import {
   type Config,
   type Settings,
   type State,
   type Status,
+  INVALID_EVENT_NAME,
   decodeStatus,
   delay,
   encodeStatus,
   isFinished,
   settings,
+  validEventName,
 } from "./workflow-wire";
 
 export type { Config, State, Status } from "./workflow-wire";
+
+/** The actor's alarm, as `alarms` in `./index`. */
+const alarms = {
+  set(at: number): void {
+    wkAlarms.setAlarm(BigInt(Math.floor(at)));
+  },
+  get(): number | undefined {
+    // An unset alarm (WIT `none`) is `undefined` on StarlingMonkey, `null` on QuickJS.
+    const at: bigint | null | undefined = wkAlarms.getAlarm();
+    return at == null ? undefined : Number(at);
+  },
+  clear(): void {
+    wkAlarms.clearAlarm();
+  },
+};
 
 const PREFIX = "/wasmkeep-workflow/v1";
 const encoder = new TextEncoder();
@@ -181,7 +203,9 @@ export class Run {
   /** Waits for an event named `name` (`Client.sendEvent`) and returns its
    * payload, or `undefined` once `timeoutMs` has passed since this
    * position was first reached. Each wait takes the oldest event of that
-   * name no earlier wait took. */
+   * name no earlier wait took and that was received before its deadline,
+   * even if the run comes later; one received after it is left for a
+   * later wait. An empty name, or one with a newline, fails the workflow. */
   waitForEvent(name: string, timeoutMs: number): Uint8Array | undefined {
     return this.halting(() => this.waitInner(name, timeoutMs));
   }
@@ -295,13 +319,19 @@ export class Run {
     let wake: number;
     if (r) {
       wake = r.wakeAt ?? 0;
+      // Elapsed: done, so the status no longer reports it. Its wake time
+      // stays (an older runner replays from it).
+      if (t >= wake && r.state === "pending") {
+        db(() => storage.exec("UPDATE wasmkeep_wf_step SET state = 'done' WHERE pos = ?", pos));
+      }
     } else {
       wake = at(t);
       db(() =>
         storage.execDurable(
-          "INSERT INTO wasmkeep_wf_step (pos, name, kind, state, wake_at) VALUES (?, ?, 'sleep', 'pending', ?)",
+          "INSERT INTO wasmkeep_wf_step (pos, name, kind, state, wake_at) VALUES (?, ?, 'sleep', ?, ?)",
           pos,
           name,
+          t >= wake ? "done" : "pending",
           wake,
         ),
       );
@@ -320,6 +350,7 @@ export class Run {
     // empty one reads back empty; rows of the first runner left NULL for a
     // timeout without the marker.)
     if (r && r.state === "done") return r.error === "timed out" || r.result === null ? undefined : r.result;
+    if (!validEventName(name)) throw fail(`event name ${JSON.stringify(name)}: ${INVALID_EVENT_NAME}`);
     if (r) {
       deadline = r.wakeAt ?? 0;
     } else {
@@ -333,14 +364,7 @@ export class Run {
         ),
       );
     }
-    const found = db(() =>
-      storage.query(
-        "SELECT seq, payload FROM wasmkeep_wf_event WHERE name = ? AND (consumed_at_pos IS NULL OR consumed_at_pos = ?) " +
-          "ORDER BY seq LIMIT 1",
-        name,
-        pos,
-      ),
-    );
+    const found = db(() => storage.query(NEXT_EVENT, name, pos, deadline));
     if (found.length > 0) {
       const payload = asBytes(found[0].payload) ?? new Uint8Array();
       db(() => storage.exec("UPDATE wasmkeep_wf_event SET consumed_at_pos = ? WHERE seq = ?", pos, found[0].seq));
@@ -370,6 +394,16 @@ const TABLES = [
   "CREATE TABLE IF NOT EXISTS wasmkeep_wf_event (seq INTEGER PRIMARY KEY AUTOINCREMENT, " +
     "name TEXT NOT NULL, payload BLOB NOT NULL, received_at INTEGER NOT NULL, consumed_at_pos INTEGER)",
 ];
+
+/** The event a wait at a position takes (name, position, deadline): the
+ * one it took already (a run cut after taking it), else the oldest of that
+ * name no wait took that was received before the wait's deadline. One
+ * received at or after it is late for this wait, however soon the runner
+ * looks, and stays for a later one. */
+const NEXT_EVENT =
+  "SELECT seq, payload FROM wasmkeep_wf_event " +
+  "WHERE name = ?1 AND (consumed_at_pos = ?2 OR (consumed_at_pos IS NULL AND received_at < ?3)) " +
+  "ORDER BY seq LIMIT 1";
 
 interface Instance {
   status: State;
@@ -419,16 +453,7 @@ function recorded(): Map<number, Recorded> {
 
 function statusOf(instance: Instance): Status {
   const steps = recorded();
-  let wakeAt: number | undefined;
-  const waitingFor: string[] = [];
-  if (instance.status === "waiting") {
-    for (const r of steps.values()) {
-      if (r.state !== "pending") continue;
-      const at = r.nextAttemptAt ?? r.wakeAt;
-      if (at !== null) wakeAt = wakeAt === undefined ? at : Math.min(wakeAt, at);
-      if (r.kind === "event") waitingFor.push(r.name);
-    }
-  }
+  const { wakeAt, waitingFor } = instance.status === "waiting" ? waits(steps) : { wakeAt: undefined, waitingFor: [] };
   return {
     state: instance.status,
     wakeAt,
@@ -437,6 +462,24 @@ function statusOf(instance: Instance): Status {
     error: instance.error ?? undefined,
     positions: steps.size,
   };
+}
+
+/** The wake time and the events a waiting instance's status reports, from
+ * its recorded positions: those still pending, except a sleep with a later
+ * position recorded, which has elapsed (runners before 0.13.1 left elapsed
+ * sleeps pending). */
+function waits(steps: Map<number, Recorded>): { wakeAt: number | undefined; waitingFor: string[] } {
+  let last = -1;
+  for (const pos of steps.keys()) last = Math.max(last, pos);
+  let wakeAt: number | undefined;
+  const waitingFor: string[] = [];
+  for (const [pos, r] of steps) {
+    if (r.state !== "pending" || (r.kind === "sleep" && pos !== last)) continue;
+    const at = r.nextAttemptAt ?? r.wakeAt;
+    if (at !== null) wakeAt = wakeAt === undefined ? at : Math.min(wakeAt, at);
+    if (r.kind === "event") waitingFor.push(r.name);
+  }
+  return { wakeAt, waitingFor };
 }
 
 function setStatus(state: State, output: Uint8Array | null, error: string | null): void {
@@ -570,6 +613,7 @@ function serve(config: Settings, req: ActorRequest): ActorResponse {
     const nameHex = new URLSearchParamsLite(rest).get("name");
     const name = nameHex === undefined ? undefined : unhexText(nameHex);
     if (name === undefined) return { status: 400, body: "event name missing\n" };
+    if (!validEventName(name)) return { status: 400, body: `${INVALID_EVENT_NAME}\n` };
     const i = load();
     if (!i) return { status: 404, body: "no such workflow instance\n" };
     if (isFinished(i.status)) return { status: 409, body: "the workflow instance has finished\n" };
@@ -690,7 +734,8 @@ export class Client {
     return this.status_(this.request(id, "GET", `${PREFIX}/status`, new Uint8Array()));
   }
 
-  /** Delivers event `name` with `payload`. */
+  /** Delivers event `name` with `payload`. An empty name, or one with a
+   * newline, is refused (`WorkflowError("refused")`, status 400). */
   sendEvent(id: string, name: string, payload: string | Uint8Array = new Uint8Array()): void {
     this.request(id, "POST", `${PREFIX}/event?name=${hex(encoder.encode(name))}`, toBytes(payload));
   }
