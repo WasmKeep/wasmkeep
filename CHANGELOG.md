@@ -84,7 +84,12 @@ The text under a version's heading is its GitHub release text
   still accepted (#487 stays open for that).
 - **A relayed WebSocket upgrade suspects its peer as a request does**
   (#481): an answer that proves the peer alive (its actor's error, an
-  owner it saw elsewhere) no longer takes it out of choice.
+  owner it saw elsewhere, or a full mailbox) no longer takes it out of
+  choice. A node refusing a relayed upgrade because the actor's mailbox
+  is full still answers `503` with `Retry-After: 1`, now marked
+  `x-wasmkeep-actor-busy` for the relaying node, which drops the mark
+  before the client sees the answer. A node of 0.13.0 does not mark it
+  and is suspected for it as before.
 - An actor's store is built with its class's egress hooks from the
   start, not a throwaway policy with its own node budget replaced
   afterwards (#476).

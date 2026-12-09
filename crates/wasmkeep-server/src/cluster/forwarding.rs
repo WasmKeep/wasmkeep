@@ -80,6 +80,25 @@ pub(crate) fn owner_changing(owner: &str) -> Response<HyperOutgoingBody> {
     r
 }
 
+/// On a host's `503` "actor unavailable" for an upgrade another node
+/// relayed, when the actor's mailbox was full: the node is alive and
+/// serving, one actor of it busy. Its sender does not suspect it, as for
+/// [`OWNER_SEEN`], and drops the header before the client sees the answer
+/// (ADR 0040, amendment of 2026-12-09). A request gets a `429` for the
+/// same refusal, which no sender suspects; an upgrade keeps the `503` with
+/// `Retry-After` of ADR 0027.
+pub(crate) const ACTOR_BUSY: &str = "x-wasmkeep-actor-busy";
+
+/// `503` "actor unavailable" marked [`ACTOR_BUSY`].
+pub(crate) fn actor_busy() -> Response<HyperOutgoingBody> {
+    let mut r = unavailable("actor unavailable\n");
+    r.headers_mut().insert(
+        hyper::header::HeaderName::from_static(ACTOR_BUSY),
+        hyper::header::HeaderValue::from_static("1"),
+    );
+    r
+}
+
 pub(crate) fn unavailable(text: &str) -> Response<HyperOutgoingBody> {
     let mut r = text_response(StatusCode::SERVICE_UNAVAILABLE, text);
     r.headers_mut().insert(

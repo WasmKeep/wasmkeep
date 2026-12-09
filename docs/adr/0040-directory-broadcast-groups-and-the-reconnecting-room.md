@@ -1115,7 +1115,11 @@ refused is not sent straight back to it. So:
   record names another owner, it answers `503` with `x-wasmkeep-owner-seen:
   <owner>`, and the sender does not suspect it: it runs the event by the
   ordinary path, which goes to that owner. A receiver that is draining
-  answers without the mark and is suspected, as before.
+  answers without the mark and is suspected, as before. (2026-12-09: a
+  second "alive, not suspected" mark, `x-wasmkeep-actor-busy`, is on a
+  relayed WebSocket upgrade's `503` when the actor's mailbox is full; the
+  relaying node drops it before the client sees the answer. A node of
+  0.13.0 does not send it, and is suspected for that refusal as before.)
 - **The same choice from every node.** The set does not depend on which
   node wakes the edge (the pusher's, a relay's, the sweep's), so two
   nodes waking one edge agree, and a test can say in advance where each

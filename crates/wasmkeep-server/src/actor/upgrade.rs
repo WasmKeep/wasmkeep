@@ -6,6 +6,13 @@ use super::requests::Held;
 use super::sockets::Refused;
 use super::*;
 
+/// An owner's answer to a relayed upgrade, as the client gets it: without
+/// the node-to-node [`crate::cluster::ACTOR_BUSY`] mark, read already.
+fn relayed(mut response: Response<HyperOutgoingBody>) -> Response<HyperOutgoingBody> {
+    response.headers_mut().remove(crate::cluster::ACTOR_BUSY);
+    response
+}
+
 /// Why a socket was not opened before its 101.
 enum NotOpened {
     /// A cap or restore gate raced the early checks. Nothing registered.
@@ -335,7 +342,7 @@ impl ActorService {
                 if response.status().is_server_error() {
                     self.inner.forget_owner(&address);
                 }
-                return response;
+                return relayed(response);
             }
             if let Some(response) = super::deploys::finish_ingress(&mut req) {
                 return response;
@@ -365,6 +372,12 @@ impl ActorService {
                 }
                 Err(MailboxError::Full(_)) => {
                     crate::metrics::refused(crate::metrics::Refusal::Overloaded);
+                    // Relayed by a node: marked, so it does not take this
+                    // node for a failed one. A client's own upgrade is not
+                    // (the mark never reaches a client).
+                    if crate::cluster::never_forward(&req) {
+                        return crate::cluster::actor_busy();
+                    }
                     return crate::cluster::unavailable("actor unavailable\n");
                 }
                 _ => {
@@ -441,9 +454,11 @@ impl ActorService {
                                 "socket capacity exhausted; retry\n",
                             );
                         };
-                        return cluster
-                            .forward_upgrade(&owner, req, opener, permit, self.inner.close_wait)
-                            .await;
+                        return relayed(
+                            cluster
+                                .forward_upgrade(&owner, req, opener, permit, self.inner.close_wait)
+                                .await,
+                        );
                     }
                     Ok(Err(Some((peer, true)))) => {
                         self.inner.mailboxes.hibernate(&address);
@@ -469,7 +484,7 @@ impl ActorService {
                         if sent && super::routing::peer_failed(&response) {
                             cluster.suspect(&peer);
                         }
-                        return response;
+                        return relayed(response);
                     }
                     _ => {
                         crate::metrics::refused(crate::metrics::Refusal::Unavailable);

@@ -1231,3 +1231,56 @@ async fn socket_caps_release_after_owner_connect_failure() {
     assert_eq!(b.service.socket_sessions(), 0);
     assert_eq!(a.service.socket_sessions(), 0);
 }
+
+/// An upgrade relayed to the actor's node while its mailbox is full is
+/// answered as before, `503` with `Retry-After: 1`, and the node marks it
+/// for the relaying node only (#481, ADR 0040, amendment of 2026-12-09):
+/// the mark that keeps that node from suspecting it never reaches the
+/// client.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_relayed_upgrade_to_a_full_mailbox_is_marked_for_the_relay_only() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let idle = Duration::from_secs(30);
+    let wall = Duration::from_secs(30);
+    let wasm = test_actor_wasm();
+    let a = node_configured("a", da.path(), &store, idle, &["t"], wasm, wall, "", |_| {}).await;
+    let b = node_configured("b", db.path(), &store, idle, &["t"], wasm, wall, "", |c| {
+        c.mailbox.queue_capacity = 1;
+    })
+    .await;
+    settle().await;
+    let r = send(b.addr, "POST", "/actor/t/busy/sleep?ms=1", "").await;
+    assert_eq!(
+        (r.status, r.node.as_deref()),
+        (200, Some("b")),
+        "{}",
+        r.body
+    );
+    // One event holds the actor, one more fills its queue.
+    let held = tokio::spawn(send(b.addr, "POST", "/actor/t/busy/sleep?ms=3000", ""));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let queued = tokio::spawn(send(b.addr, "POST", "/actor/t/busy/sleep?ms=1", ""));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let r = send(
+        a.addr,
+        "GET",
+        "/actor/t/busy/ws",
+        "Upgrade: websocket\r\nConnection: Upgrade\r\n\
+         Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n",
+    )
+    .await;
+    assert_eq!(
+        (r.status, r.body.as_str(), r.retry_after.as_deref()),
+        (503, "actor unavailable\n", Some("1")),
+        "{}",
+        r.head
+    );
+    assert!(
+        r.header("x-wasmkeep-actor-busy").is_none(),
+        "the relay's mark reached the client: {}",
+        r.head
+    );
+    assert_eq!(held.await.unwrap().status, 200);
+    assert_eq!(queued.await.unwrap().status, 200);
+}
