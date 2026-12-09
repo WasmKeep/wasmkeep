@@ -41,6 +41,7 @@ fn fixture(idle_timeout: Duration) -> Fixture {
                 Ok::<_, BoxError>(ActorHost::new(
                     residency.retain(db),
                     Arc::<Sockets>::default(),
+                    crate::egress::EgressHooks::default(),
                 ))
             }
         },
