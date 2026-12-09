@@ -29,7 +29,20 @@ pub struct RuntimeConfig {
     /// Meter Wasmtime fuel (work units, never an execution limit).
     /// Counts depend on the component and Wasmtime version, not CPU speed.
     pub measure_fuel: bool,
+    /// Most bytes the host copies out of a guest for one host call (or one
+    /// export's results), its strings and lists together (default:
+    /// [`DEFAULT_MAX_HOSTCALL_BYTES`]). Wasmtime counts a list as its
+    /// length times the host type's size, plus what each element holds.
+    /// Past it the guest traps before the host allocates anything. The
+    /// host's own limits on what one call may carry must fit under it.
+    /// Must be non-zero.
+    pub max_hostcall_bytes: usize,
 }
+
+/// [`RuntimeConfig::max_hostcall_bytes`] by default: room for the host's
+/// largest calls (a 16 MiB body with its head, or a storage call at its
+/// own 32 MiB bound) and their framing; Wasmtime's own default is 128 MiB.
+pub const DEFAULT_MAX_HOSTCALL_BYTES: usize = 36 << 20;
 
 impl Default for RuntimeConfig {
     fn default() -> Self {
@@ -40,6 +53,7 @@ impl Default for RuntimeConfig {
             cpu_budget: Duration::from_millis(50),
             epoch_tick: Duration::from_millis(1),
             measure_fuel: true,
+            max_hostcall_bytes: DEFAULT_MAX_HOSTCALL_BYTES,
         }
     }
 }

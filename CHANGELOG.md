@@ -48,6 +48,19 @@ The text under a version's heading is its GitHub release text
   `wasi:http` itself and can still be read. Read a response within the
   event that sent its request.
 
+- **One host call is bounded before the host copies it** (#474). Any
+  one call from a guest to the host (and any export's results) now
+  carries at most 36 MiB of strings and lists, where Wasmtime's default
+  was 128 MiB, copied on a node worker before any check ran; past it the
+  call traps and the event fails. One `exec`, `exec-durable` or `query`
+  call carries at most 32 MiB, its SQL, 32 bytes per parameter and its
+  text and blob parameters together; past that it is refused with
+  `quota-exceeded` before it runs (two 15 MiB blobs in one statement fit,
+  three 11 MiB ones do not). Both are new limits a guest can meet:
+  `RuntimeConfig::max_hostcall_bytes` and `StorageConfig::max_call_bytes`
+  for embedders, and a service refuses to start with a host-call limit
+  under its storage call bound plus 4 MiB.
+
 ### Fixed
 
 - **Outbound HTTP: the event right after one that kept requests open is

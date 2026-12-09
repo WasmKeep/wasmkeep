@@ -19,7 +19,7 @@ mod runtime;
 
 pub use address::{ActorAddress, AddressError, MAX_IDENT_LEN, MAX_NAME_LEN, is_identifier};
 pub use cache::ComponentCache;
-pub use config::RuntimeConfig;
+pub use config::{DEFAULT_MAX_HOSTCALL_BYTES, RuntimeConfig};
 pub use cpu::{CpuBudgetExceeded, CpuMeter, cpu_budget_exceeded_total};
 pub use error::Error;
 pub use mailbox::{

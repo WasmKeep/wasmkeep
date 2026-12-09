@@ -18,6 +18,19 @@ impl ActorService {
         config: ActorConfig,
         classes: Vec<(String, Component, Vec<u8>)>,
     ) -> Result<Self, Error> {
+        // A call the host takes must be lifted whole before the host's own
+        // check can answer it: the runtime's host-call limit stays above a
+        // storage call at its bound (with room for the call's framing) and
+        // above an `actors.call` at its body and head limits.
+        let hostcall = runtime.max_hostcall_bytes();
+        if hostcall < config.storage.max_call_bytes.saturating_add(4 << 20)
+            || hostcall < super::routing::MAX_CALL_BODY + 16 * super::routing::MAX_CALL_HEAD_BYTES
+        {
+            return Err(Error::Runtime(wasmkeep_runtime::Error::InvalidConfig(
+                "max_hostcall_bytes must exceed the storage call bound by 4 MiB \
+                 and cover an actors.call body and head",
+            )));
+        }
         let linker = actor_linker(&runtime)?;
 
         let mut map = HashMap::new();

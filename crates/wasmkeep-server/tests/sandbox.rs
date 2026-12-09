@@ -233,3 +233,60 @@ async fn a_full_resource_table_is_logged_apart_from_other_traps() {
     );
     assert!(line.contains("actor="), "{line}");
 }
+
+/// One host call is bounded before the host copies it (#474): a storage
+/// call past its bound answers `quota-exceeded` and the actor goes on, a
+/// call past the host-call limit traps its event, and the host's largest
+/// ordinary calls still fit.
+#[tokio::test(flavor = "multi_thread")]
+async fn one_host_call_is_bounded_before_it_is_copied() {
+    let dir = tempfile::tempdir().unwrap();
+    let addr = start(dir.path()).await;
+    assert_eq!(
+        sql(addr, "big", "", "CREATE TABLE b (x BLOB)").await,
+        "ok:0"
+    );
+    // Two 15 MiB values in one statement (a row each: one row is held to
+    // the 16 MiB value cap): under the 32 MiB bound.
+    assert_eq!(
+        sql(
+            addr,
+            "big",
+            "?blob=15728640&blobs=2&exec",
+            "INSERT INTO b (x) VALUES (?1), (?2)"
+        )
+        .await,
+        "ok:2"
+    );
+    // Three 11 MiB values (33 MiB): refused cleanly, no trap, and the
+    // next statement runs.
+    assert_eq!(
+        sql(
+            addr,
+            "big",
+            "?blob=11534336&blobs=3&exec",
+            "INSERT INTO b (x) VALUES (?1), (?2), (?3)"
+        )
+        .await,
+        "err:SqlErrorKind::QuotaExceeded"
+    );
+    assert_eq!(
+        sql(addr, "big", "", "SELECT length(x) FROM b").await,
+        "ok:2"
+    );
+    // `env.get` with a 40 MiB name: past the 36 MiB host-call limit, the
+    // event traps (500) and the next one runs on a fresh instance.
+    let (status, raw) = post(addr, "env", "/env-long?mb=40").await;
+    assert_eq!(status, 500, "{raw}");
+    let (status, raw) = post(addr, "env", "/memory").await;
+    assert_eq!(status, 200, "{raw}");
+    // An `actors.call` with a 16 MiB body still goes through.
+    let (status, raw) = post(
+        addr,
+        "caller",
+        &format!("/call?to=t/callee&path=%2Fbody-len&body={}", 16 << 20),
+    )
+    .await;
+    assert_eq!(status, 200, "{raw}");
+    assert!(raw.contains(&format!("200:{}", 16 << 20)), "{raw}");
+}
