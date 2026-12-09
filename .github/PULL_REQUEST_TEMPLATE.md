@@ -13,4 +13,4 @@
 - [ ] Docs (`docs/` pages and the README) updated if behaviour changed
 - [ ] Changes to leases, replication or deploys: a case in `sim/` or `tests/cluster/`
 - [ ] New dependency: one line on why, and its license (`scripts/licenses.sh` passes)
-- [ ] I have signed the CLA (see CLA.md)
+- [ ] Every commit author has signed the CLA (see CLA.md): post the comment `I have read the CLA Document and I hereby sign the CLA` once
