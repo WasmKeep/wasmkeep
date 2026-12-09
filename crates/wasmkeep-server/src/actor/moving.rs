@@ -289,12 +289,8 @@ impl ActorState {
         {
             Some(Barrier::Flushed) if self.batched_replica().is_none() => {}
             // A tenure with a witness past the deadline still has a backlog
-            // (ADR 0046): busy, as a batched hold is. A strict hold whose
-            // snapshot is still uploading is moved anyway: that upload
-            // sends no request it has not started.
-            None if self.batched_replica().is_none() && !self.peer_held() => {
-                self.cancel_periodic_upload();
-            }
+            // (ADR 0046): busy, as a batched hold is.
+            None if self.batched_replica().is_none() && !self.peer_held() => {}
             Some(Barrier::Flushed) => self.end_capture_at_barrier().await,
             Some(Barrier::GaveUp(reason)) => {
                 self.drop_hold(reason);
@@ -315,6 +311,10 @@ impl ActorState {
             .insert(self.address.clone(), drain::Move { target, until_ms });
         self.live = None;
         self.db = None;
+        // A strict hold whose snapshot is still uploading past the
+        // deadline is moved anyway: that upload sends no request it has
+        // not started (#472).
+        self.cancel_periodic_upload();
         let Some(hold) = self.held.take() else {
             self.end_move();
             return MoveOut::NotHeld;

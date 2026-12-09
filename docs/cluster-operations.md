@@ -953,7 +953,7 @@ runs a version from before (its heartbeat lacks the word `ends`).
   limit, so a steady 100 per pass is the sign of a backlog. The idle
   sweep has the same shape (one listing of all of `owners/` every
   30 minutes, at most 500 queued per round,
-  [cost](cluster.md#how-it-works)). Issue #479 tracks listing with a
+  [cost](cluster.md#history-in-the-bucket)). Issue #479 tracks listing with a
   resume point instead.
 - **One node, no cluster**: nothing expires (there are no ownership
   records to list). A name longer than about 200 bytes once encoded (its

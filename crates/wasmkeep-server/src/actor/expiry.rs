@@ -104,20 +104,24 @@ impl DeletedRecords {
             return;
         };
         let wrote = super::compaction::wrote(hold);
-        let still = match mark {
-            Mark::Expect { generation, head } => {
-                *generation == hold.generation
-                    && match head {
-                        None => !wrote,
-                        Some(head) => matches!(
-                            hold.head.acknowledged,
-                            Some(Position::Known { generation, txid, .. })
-                                if generation == head.generation && txid == head.txid
-                        ),
-                    }
-            }
-            Mark::Released(_) => !wrote,
-        };
+        // A release that keeps a tail (ADR 0046) points at acknowledged
+        // writes the bucket may lack: the actor may have state again.
+        let tail = !matches!(hold.head.peers.released_tail(hold.generation), Ok(None));
+        let still = !tail
+            && match mark {
+                Mark::Expect { generation, head } => {
+                    *generation == hold.generation
+                        && match head {
+                            None => !wrote,
+                            Some(head) => matches!(
+                                hold.head.acknowledged,
+                                Some(Position::Known { generation, txid, .. })
+                                    if generation == head.generation && txid == head.txid
+                            ),
+                        }
+                }
+                Mark::Released(_) => !wrote,
+            };
         match written {
             Some(version) if still => {
                 marks.insert(hold.key.clone(), Mark::Released(version.0.clone()));
