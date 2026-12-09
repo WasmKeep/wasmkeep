@@ -12,14 +12,17 @@ name: CLA
 #   from the base branch, never from the pull request, and on a `recheck`
 #   comment, from the default branch. It never checks out or runs the pull
 #   request's code: it reads the pull request and its commits through the
-#   API. Every commit author (paginated, deduplicated by account id) and the
-#   opener must be exempt or have signed; a commit whose author maps to no
-#   GitHub account fails, with what to do in the run summary.
+#   API. Every commit author and co-author (paginated, deduplicated by
+#   account id) and the opener must be exempt or have signed, across every
+#   open pull request that shares the head commit; a commit author or a
+#   co-author trailer that maps to no GitHub account fails, with what to
+#   do in the run summary. A read that fails publishes `error`, never
+#   `success`.
 # - `sign` runs on a comment with the sign phrase, from the default branch.
 #   It records the commenter's signature, with the CLA revision (CLA.md's
 #   sha-256) and the comment URL, then evaluates again, directly, every open
-#   pull request the signer opened or authored a commit in. No pull request
-#   workflow is re-run.
+#   pull request the signer opened, authored or co-authored a commit in. No
+#   pull request workflow is re-run.
 #
 # Comments from bots and on closed pull requests start nothing. Both jobs
 # run .github/cla/cla.sh as fetched through the API at the commit this run

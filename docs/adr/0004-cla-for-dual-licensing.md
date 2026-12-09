@@ -48,12 +48,31 @@ licenses, so it asks for a CLA.
   the workflow. A commit whose author email maps to no GitHub account
   fails, and the run summary tells its author to link the email or amend
   the commit.
+- **Co-authors.** Each `Co-authored-by:` trailer of a commit is a
+  contributor too. A trailer maps to an account only through a GitHub
+  no-reply address that carries the account id
+  (`ID+login@users.noreply.github.com`), since other addresses cannot be
+  mapped reliably; that account must be exempt or have signed. Any other
+  trailer fails the check: the co-author signs by comment and the
+  trailer is rewritten with their no-reply address, or the trailer is
+  removed.
+- **A shared head.** The status is stored on a commit, not on a pull
+  request, so before publishing on a commit the check takes the union of
+  the contributors of every open pull request whose head is that commit
+  (each one's opener and the commits of its own range), and passes only
+  if all of them do.
+- **Fail closed.** Every read is checked: a listing whose length differs
+  from the pull request's commit count, or a head that moved before the
+  status is published, publishes nothing from that snapshot and the
+  check starts again. A read that fails, a store that cannot be read, or
+  a state that keeps changing publishes `error`, never `success`, and a
+  maintainer comments `recheck`.
 - **Where it runs.** Only from trusted code: a `pull_request_target` job
   that never checks out or runs the pull request's code, and a comment
   job, both from the base branch, with the script fetched through the API
   at the commit the workflow runs from. The result is the commit status
   `cla/verified` on the head commit, `error` when the signature store
-  cannot be read or has the wrong shape. `.github/CODEOWNERS` covers the
+  cannot be read, has the wrong shape, or a read was incomplete. `.github/CODEOWNERS` covers the
   workflows, the script, `CLA.md` and itself.
 - **Signing.** A comment with the exact phrase on an open pull request,
   from a person (comments from bots and on closed pull requests start
@@ -66,7 +85,8 @@ licenses, so it asks for a CLA.
   lost a race (the file changed since it was read) is retried; any other
   failure is reported with its HTTP status.
 - **After a signature**, the signing job evaluates again, directly, every
-  open pull request the signer opened or authored a commit in; no pull
+  open pull request the signer opened, authored or co-authored a commit
+  in; no pull
   request workflow is re-run. An evaluation that saw the store change
   while it ran evaluates again, so a check that read the store just
   before a signature does not leave a stale failure. `recheck` evaluates
@@ -77,7 +97,8 @@ licenses, so it asks for a CLA.
   this order): an Actions policy that allows `pull_request_target` (until
   then the check's runs end in a startup failure, while signing and
   `recheck`, which run on comments, work), `cla/verified` as a required
-  status on `main`, code-owner review on `main`, and protection of the
+  status on `main`, with GitHub Actions as its expected source,
+  code-owner review on `main`, and protection of the
   `cla-signatures` branch.
 
 ## Consequences
