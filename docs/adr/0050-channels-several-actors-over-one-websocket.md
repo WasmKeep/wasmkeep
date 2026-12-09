@@ -182,7 +182,18 @@ said otherwise:
   an object with a nested value (every value is a string or an integer),
   a repeated key, more than 8 keys, or no `t`. An unknown `t` or an
   unknown key is ignored, so version 1 can gain frames, and still counts
-  against the control budget ([section 4](#4-independent-backpressure));
+  against the control budget ([section 4](#4-independent-backpressure)).
+  Amended (2026-12-09): that growth is narrower than it reads. A frame
+  is judged by its shape before its `t`, so a new frame or key is
+  ignored by an older reader (the node's parser and the TypeScript
+  client's) only while it keeps this shape: one flat object of at most
+  8 keys, every value a string or an integer. A boolean, a `null`, an
+  array, a nested object or a ninth key closes the socket on every
+  older reader, and `hello` already uses six of the eight keys. So any
+  frame or key outside that shape is `wasmkeep.channels.v2`, a second
+  token as the negotiation above says, never a change to v1. `hello`'s
+  `v` is written as 1 and not compared by the client today;
+  a v2 node is chosen by the token, not by `v`.
 - a number that is not a JSON integer without fraction or exponent, or
   out of range: `c` from 1 to 4,294,967,295; `n` and `w` from 1 to
   4,194,304; `m` from 1 to 256; `code` 1000 or 3000 to 4999; a `p` that

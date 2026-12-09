@@ -2,7 +2,9 @@
 
 - Status: accepted, as built (2026-11-17), slices F1 to F5 and F7:
   `wasmkeep feed` and `wasmkeep feed compact`
-  ([the change feed](../change-feed.md)). Slice F6, the listing measured
+  ([the change feed](../change-feed.md)), with two departures recorded
+  in "Amendment: no `--every`, and a PostgreSQL target (2026-12-09)":
+  `--every` is not built, and a PostgreSQL target was added. Slice F6, the listing measured
   at 100,000 actors, ran on 2026-11-18: 51.4 s a poll at rest with 2
   history objects per actor
   ([benchmarks](../benchmarks.md#the-change-feed-at-100000-actors)); a
@@ -77,7 +79,8 @@ written, 2 when some were left for the next poll), which suits a timer.
 With `--every` it polls again that long after the previous poll
 *ended*. `--to parquet` is the only target of this record; `duckdb` and
 `postgres` of ADR 0033 stay later targets with the same unit and
-guarantees.
+guarantees. (Amended 2026-12-09: `--every` is not built, and
+`--to postgres` is; see the amendment at the end.)
 
 ### 1. What the feed never does
 
@@ -820,3 +823,25 @@ Each slice is one change; each says what it proves.
   removal. Sequence numbers are never reused. Empty historical table schemas
   survive without data rows, so the latest views remain queryable; their
   `_wk_seq` changes to the compacted batch, and `_history` loses old states.
+
+## Amendment: no `--every`, and a PostgreSQL target (2026-12-09)
+
+What was built differs from the Decision in two ways.
+
+- **No `--every`.** `wasmkeep feed` runs one poll and exits, with the
+  exit codes above; continuous polling is left to a timer (cron, a
+  systemd timer, a scheduled job). `--every` stays a possible later
+  flag with the meaning given above; nothing in the state depends on
+  it.
+- **A PostgreSQL target** (`--to postgres --dsn-env VAR`, 0.11.0). It
+  keeps this record's unit and guarantees: the bucket is only read, no
+  node is called, a poll exports whole actor states, and an
+  interrupted poll resumes without duplicate rows. What differs from
+  Parquet: progress lives in the target schema (`_wk_feed`, `_wk_heads`,
+  `_wk_tables`), not in a `--state` directory; each batch replaces the
+  affected actors' rows and saves their heads in one transaction; a
+  session advisory lock excludes overlapping polls of one schema; the
+  history listing is sequential (`--list-concurrency` applies to
+  Parquet only); and the connection has no built-in TLS. The operator
+  guide is [the change feed](../change-feed.md#postgresql-target).
+  DuckDB stays a later target.

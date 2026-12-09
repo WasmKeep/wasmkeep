@@ -283,7 +283,7 @@ format it really writes behind the gate, or the gate ships untested
 | Drain and control intents | Empty bodies; key shape | **Key shape: skipped silently**, never expired | **Frozen** |
 | Backup run | JSON, `"format":1`, or `2` for a run that carries an app's floor | CLI only: `verify` and `restore` refuse; unknown fields ignored | Not a cluster format. A newer CLI reads older runs; an older CLI refuses newer ones. What an older CLI must not drop in silence gets a new number, written only for a run that has it (section 3, "A restore") |
 | Change feed state | Local files and a binding string | CLI only: a different binding refuses the poll | Not a cluster format |
-| Node call | `wasmkeep-call v4` and seven signed headers | A changed signed set does not verify: the call is refused | **Frozen for `0.9`** (section 7) |
+| Node call | `wasmkeep-call v4` and seven signed headers | A changed signed set does not verify: on the cluster port the call is refused; on any other port (nodes calling each other there under `--cluster-plaintext accept`) it is treated as a client's request, its hop markers stripped (amended 2026-12-09) | **Frozen for `0.9`** (section 7) |
 | Sender of a hop | `wasmkeep-sender v1`, bound to the hop's MAC | Does not verify: refused where the sender is checked | **Frozen for `0.9`** |
 | Bodies of a take call and of an alarm hand-off | `wasmkeep-take 1`, `wasmkeep-alarm 1`, every line known | Any other body is refused | **Frozen for `0.9`** |
 | Per-actor lease from before node leases | `wasmkeep-lease 1` | Read once to seed an actor's first record; never written | Read only (section 6) |

@@ -85,6 +85,15 @@ Relative paths are read from the file's directory.
 | `idle-compaction` | `false` turns idle compaction off for every app of the process, as `--no-idle-compaction` ([ADR 0042](../adr/0042-compacting-an-idle-actors-history.md)): no snapshot at the head when an actor hibernates, and no idle pass a retention window later. Default `true`. App-wide: set this switch on every node serving the app, or on none; peers still defer to a disabled elected sweeper. |
 | `idle-sweep` | `false` disables recovery of lost first idle passes from ownership records, as `--no-idle-sweep`. Default `true`; also disabled by `idle-compaction = false`. New in 0.11: remove this key before going back to an older server. App-wide: set this switch on every node serving the app, or on none; peers still defer to a disabled elected sweeper. |
 | `lease-removal` | `false` keeps released node leases for every app of the process, as `--no-lease-removal` ([ADR 0020](../adr/0020-one-lease-per-node.md#amendment-of-2026-11-27-released-leases-removed-by-the-live-nodes)): by default the lowest-id live node of an app removes them a day after their release. Default `true`. New in 0.10.0: a 0.9 `serve` refuses the key, so remove it before going back. |
+| `otlp-endpoint` | The OTLP/HTTP collector base URL traces are exported to, as `--otlp-endpoint` ([traces](../monitoring.md#traces), [ADR 0044](../adr/0044-traces.md)). Not set by default: no traces. New in 0.10.0. |
+| `trace-sample` | The fraction (0 to 1) of what starts a trace on a node that is traced, as `--trace-sample`. Default `0.01`. New in 0.10.0. |
+| `trace-trust-incoming` | `true` honours both values of an incoming `traceparent`'s sampled flag, as `--trace-trust-incoming`. Default `false`. New in 0.10.0. |
+
+`serve` accepts the three trace flags beside `--node-file`. When the
+flag and the file both give one, **the file's value wins**, with no
+warning: `--trace-trust-incoming` with
+`trace-trust-incoming = false` in the file runs with it off. A flag
+takes effect only when the file does not name its key.
 
 `[listen]`: `public`, `public-advertise`, `cluster`, `cluster-advertise`,
 `metrics` and `metrics-hosts`, as `--listen`, `--advertise`,

@@ -1371,8 +1371,12 @@ impl ActorService {
         self.inner
             .shutting_down
             .store(true, std::sync::atomic::Ordering::Release);
-        // Requests kept for a takeover are answered now: a stopping node
-        // takes no actor.
+        // Requests kept for a takeover are answered now. This does not
+        // close every way in: the gates that refuse a peer's take, a
+        // placed wake-up and a hand-over read `Cluster::draining()`, not
+        // this flag, and the heartbeat announces no drain for a stop, so
+        // until the listener closes a stopping node can still be handed
+        // an actor that it then releases at its stop (issue #484, item 1).
         if let Some(cluster) = &self.inner.cluster {
             cluster.failover.close();
         }

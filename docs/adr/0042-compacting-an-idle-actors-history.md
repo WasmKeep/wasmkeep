@@ -6,8 +6,9 @@
   pass, "As built: the idle pass") are in 0.8.0, with
   `--no-idle-compaction` to turn both off. From slice 6, the
   documentation in `docs/cluster.md` and `docs/actor-data-access.md` is
-  in; the amended sentences of ADR 0012 and ADR 0033 and the change
-  feed measured again after bursts are not, and follow. The pass has
+  in, and the amended sentences of ADR 0012 (decision 3) and ADR 0033
+  (section 1) since 2026-12-09; the change feed measured again after
+  bursts is not, and follows. The pass has
   been tested, and not yet watched on a cluster left running longer than
   its retention window. In 0.8.1: `backup create --history all` no
   longer fails a run that races a pass, and the backup and
@@ -20,7 +21,7 @@
   a release retried in the background").
 - Milestone: `0.8.0` (see [Built](../../ROADMAP.md#built) in ROADMAP.md)
 - Follows: ADR 0007 (chained segments), ADR 0012 (collection), ADR 0020 (holds and generations), ADR 0028 (idle expiry's acquisition), ADR 0033 (offline readers, the retention window), ADR 0034 (barriers, snapshots only at the acknowledged head), ADR 0035 (recorded head), ADR 0039 (the change feed)
-- Amends: ADR 0012, decision 3 on idle actors ("acceptable for now"); its sentence is still to be updated
+- Amends: ADR 0012, decision 3 on idle actors ("acceptable for now"), and ADR 0033, section 1 (which past positions remain); both carry a dated amendment (2026-12-09)
 
 ## Context
 
