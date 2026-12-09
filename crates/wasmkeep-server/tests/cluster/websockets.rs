@@ -1284,3 +1284,96 @@ async fn a_relayed_upgrade_to_a_full_mailbox_is_marked_for_the_relay_only() {
     assert_eq!(held.await.unwrap().status, 200);
     assert_eq!(queued.await.unwrap().status, 200);
 }
+
+/// A draining node relays an upgrade to the peer it chooses, whose
+/// mailbox for that actor is full (#481): the client gets `503` with
+/// `Retry-After: 1` and no mark, and the draining node does not suspect
+/// the peer, so the next actor it sends on still goes there. b's queue is
+/// filled while the actor's record is still free: its first request holds
+/// in the ownership read, a second waits behind it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_full_mailbox_behind_a_relayed_upgrade_never_suspects_the_peer() {
+    let shared: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let seen_by_b = Arc::new(Flaky::new(
+        Arc::clone(&shared),
+        Arc::new(AtomicBool::new(false)),
+    ));
+    let b_store: Arc<dyn ObjectStore> = seen_by_b.clone();
+    let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let idle = Duration::from_secs(30);
+    let wall = Duration::from_secs(30);
+    let wasm = test_actor_wasm();
+    let a = node_configured(
+        "a",
+        da.path(),
+        &shared,
+        idle,
+        &["t"],
+        wasm,
+        wall,
+        "",
+        |_| {},
+    )
+    .await;
+    let b = node_configured(
+        "b",
+        db.path(),
+        &b_store,
+        idle,
+        &["t"],
+        wasm,
+        wall,
+        "",
+        |c| {
+            c.mailbox.queue_capacity = 1;
+        },
+    )
+    .await;
+    settle().await;
+    // The hint's read first, then the mailbox's ownership read: held.
+    let (release, released) = oneshot::channel();
+    *seen_by_b.lease_get_release.lock().unwrap() = Some(released);
+    let reads = seen_by_b.lease_gets.load(Ordering::SeqCst);
+    seen_by_b
+        .hold_lease_get_at
+        .store(reads + 2, Ordering::SeqCst);
+    let held = tokio::spawn(send(b.addr, "POST", "/actor/t/x/sleep?ms=1", ""));
+    eventually("b holds the ownership read", async || {
+        seen_by_b.lease_held.load(Ordering::SeqCst)
+    })
+    .await;
+    let queued = tokio::spawn(send(b.addr, "POST", "/actor/t/x/sleep?ms=1", ""));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    drain(&shared, "a").await;
+    let r = send(
+        a.addr,
+        "GET",
+        "/actor/t/x/ws",
+        "Upgrade: websocket\r\nConnection: Upgrade\r\n\
+         Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n",
+    )
+    .await;
+    assert_eq!(
+        (r.status, r.body.as_str(), r.retry_after.as_deref()),
+        (503, "actor unavailable\n", Some("1")),
+        "{}",
+        r.head
+    );
+    assert!(
+        r.header("x-wasmkeep-actor-busy").is_none(),
+        "the relay's mark reached the client: {}",
+        r.head
+    );
+    release.send(()).unwrap();
+    assert_eq!(held.await.unwrap().status, 200);
+    assert_eq!(queued.await.unwrap().status, 200);
+    // Not suspected: b is still a's choice. A suspected peer would leave
+    // a no eligible one, and a would wake the actor itself.
+    let r = send(a.addr, "POST", "/actor/t/fresh/sleep?ms=1", "").await;
+    assert_eq!(
+        (r.status, r.node.as_deref()),
+        (200, Some("b")),
+        "{}",
+        r.body
+    );
+}

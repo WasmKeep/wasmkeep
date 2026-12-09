@@ -56,7 +56,7 @@ The text under a version's heading is its GitHub release text
   call carries at most 32 MiB, its SQL, 32 bytes per parameter and its
   text and blob parameters together; past that it is refused with
   `quota-exceeded` before it runs (two 15 MiB blobs in one statement fit,
-  three 11 MiB ones do not). Both are new limits a guest can meet:
+  three 11 MiB ones do not, nor do two values at the full 16 MiB cap). Both are new limits a guest can meet:
   `RuntimeConfig::max_hostcall_bytes` and `StorageConfig::max_call_bytes`
   for embedders, and a service refuses to start with a host-call limit
   under its storage call bound plus 4 MiB.
@@ -102,7 +102,8 @@ The text under a version's heading is its GitHub release text
   is full still answers `503` with `Retry-After: 1`, now marked
   `x-wasmkeep-actor-busy` for the relaying node, which drops the mark
   before the client sees the answer. A node of 0.13.0 does not mark it
-  and is suspected for it as before.
+  and is suspected for it as before; a relaying node of 0.13.0 does not
+  drop the mark, so a client relayed through one may see the header.
 - An actor's store is built with its class's egress hooks from the
   start, not a throwaway policy with its own node budget replaced
   afterwards (#476).

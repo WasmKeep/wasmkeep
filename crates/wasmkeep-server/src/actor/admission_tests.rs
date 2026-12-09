@@ -1137,3 +1137,28 @@ async fn timing_host_work_fetch_sums_to_job() {
         "guest={guest} host={host} job={elapsed}"
     );
 }
+
+/// A host-call limit that would trap calls the host takes is refused at
+/// start (#474): under the storage call bound plus 4 MiB, or under an
+/// `actors.call` body and head.
+#[tokio::test]
+async fn a_host_call_limit_under_the_hosts_own_limits_is_refused() {
+    let data = tempfile::tempdir().unwrap();
+    let runtime = |bytes: usize| {
+        wasmkeep_runtime::Runtime::new(&wasmkeep_runtime::RuntimeConfig {
+            max_instances: 2,
+            max_hostcall_bytes: bytes,
+            ..wasmkeep_runtime::RuntimeConfig::default()
+        })
+        .unwrap()
+    };
+    let config = || ActorConfig::new(data.path());
+    assert!(ActorService::new(runtime(36 << 20), config(), vec![]).is_ok());
+    assert!(ActorService::new(runtime((36 << 20) - 1), config(), vec![]).is_err());
+    let mut small = config();
+    small.storage.max_call_bytes = 8 << 20;
+    assert!(ActorService::new(runtime(20 << 20), small, vec![]).is_ok());
+    let mut small = config();
+    small.storage.max_call_bytes = 8 << 20;
+    assert!(ActorService::new(runtime(16 << 20), small, vec![]).is_err());
+}

@@ -289,7 +289,8 @@ Each actor owns one SQLite database. Nothing else can read or write it.
 - One `exec`, `exec-durable` or `query` call carries at most 32 MiB: its
   SQL, 32 bytes per parameter, and each text or blob parameter's bytes.
   Past that it is refused with `quota-exceeded` before it runs (two
-  15 MiB blobs fit in one statement, three 11 MiB ones do not).
+  15 MiB blobs fit in one statement, three 11 MiB ones do not, nor do two
+  values at the full 16 MiB cap).
 - Any one call from a guest to the host carries at most 36 MiB of strings
   and lists (`env.get`'s name, an `actors.call` request, a statement and
   its parameters...), counted as Wasmtime copies them. Past that the call
