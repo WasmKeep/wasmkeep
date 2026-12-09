@@ -208,9 +208,12 @@ impl AppRef {
                 let hash = crate::assets::digest(&bundle.index.bytes());
                 // An unchanged index can repair itself even when its stored copy
                 // is lost. Compare immutable names when the old index survives.
+                // The old index is read even when the new one declares no
+                // prefix: browsers hold the preceding version's immutable
+                // files for a year, so a name it declared immutable keeps its
+                // bytes whether or not the new version still declares it.
                 if let Some(old_hash) = base.as_ref().and_then(|(_, m, _)| m.assets.as_ref())
                     && old_hash != &hash
-                    && !bundle.index.immutable.is_empty()
                 {
                     let old = self.read_assets_index_if_present(old_hash).await?;
                     if old.is_none() {
@@ -218,8 +221,12 @@ impl AppRef {
                             "warning: old assets index {old_hash} is missing; immutable names cannot be compared; deploying supplied --assets"
                         );
                     }
+                    let old_immutable = old.as_ref().map(|old| &old.immutable);
                     for (name, file) in &bundle.index.files {
-                        if bundle.index.immutable.iter().any(|p| name.starts_with(p))
+                        let immutable = bundle.index.immutable.iter().any(|p| name.starts_with(p))
+                            || old_immutable
+                                .is_some_and(|set| set.iter().any(|p| name.starts_with(p)));
+                        if immutable
                             && old
                                 .as_ref()
                                 .and_then(|old| old.files.get(name))

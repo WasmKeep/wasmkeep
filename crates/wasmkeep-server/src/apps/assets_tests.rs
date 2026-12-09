@@ -293,6 +293,45 @@ async fn assets_immutable_refusal_no_assets_and_plan_cancel() {
     );
 }
 
+/// Names the preceding version declared immutable keep their bytes even
+/// when the new version drops or narrows the prefix: browsers still hold
+/// the old bytes for a year.
+#[tokio::test]
+async fn removing_or_narrowing_an_immutable_prefix_keeps_its_names() {
+    let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let app = AppRef::new(store.clone(), "", "default", "shop");
+    let runtime = runtime();
+    let at = |name: &str, body: &[u8], immutable: &[&str]| {
+        let mut b = bundle(body);
+        let file = b.index.files.remove("a.bin").unwrap();
+        b.index.files.insert(name.into(), file);
+        b.index.immutable = immutable.iter().map(|p| (*p).to_owned()).collect();
+        Changes {
+            assets: Change::Set(b),
+            ..Changes::default()
+        }
+    };
+    app.deploy_changes(&runtime, at("static/js/a.bin", b"abc", &["static/"]))
+        .await
+        .unwrap();
+    let before = keys(&store).await;
+    for prefixes in [&[][..], &["static/css/"][..]] {
+        let error = app
+            .deploy_changes(&runtime, at("static/js/a.bin", b"def", prefixes))
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("immutable"),
+            "{prefixes:?}: {error}"
+        );
+        assert_eq!(before, keys(&store).await, "{prefixes:?}");
+    }
+    // A new name for the new bytes is the way through.
+    app.deploy_changes(&runtime, at("static/js/b.bin", b"def", &[]))
+        .await
+        .unwrap();
+}
+
 #[tokio::test]
 async fn assets_node_loads_format_seven_and_rejects_missing_index() {
     let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
