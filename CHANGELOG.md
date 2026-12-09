@@ -7,7 +7,20 @@ command line; its notes say what changed and how to move.
 The text under a version's heading is its GitHub release text
 (`.github/workflows/release.yml` copies it).
 
-## 0.13.0 (unreleased)
+## 0.13.0 (2026-12-08)
+
+**A PostgreSQL connector: an app declares a database in `[connections]`,
+and its actors and front query it through a pool the node keeps, the URL
+never in the guest, with SDK functions in Rust and TypeScript that say
+whether a failed call is safe to retry.** Also: a witness store that
+cleans up after itself, a node that 0.12.0 left unable to open its
+witness store starts again, outbound HTTP bounded per event and per app,
+the queued bytes of one client address as a setting for nodes behind a
+load balancer, and the fixes of a review of the whole project. The fifth
+rolling upgrade, from 0.12.x: run `wasmkeep cluster upgrade finalize`
+while every node still runs 0.12.x, then move one node at a time. The
+steps are in [upgrading to 0.13.0](docs/deploy/upgrading-to-0.13.md).
+Still a **pre-alpha pre-release**.
 
 ### Added
 
@@ -408,6 +421,11 @@ The text under a version's heading is its GitHub release text
   neither, not pause, and move an actor to its home over the other nodes
   (ADR 0040, section 14: nothing moves while a stopped node may come
   back). Both lists are now published and read together.
+- **The PostgreSQL examples' `/setup` survives two actors creating the
+  tables at once.** `examples/pg` and `examples/ts-pg` ignored a lost
+  `CREATE TABLE IF NOT EXISTS` race when PostgreSQL reported the table
+  (42P07) or its catalog row (23505), but failed when it reported the
+  table's row type (42710). All three are now taken as "already there".
 - **Tests and simulations.**
   - The simulations read their seed count through one parser
     (`wasmkeep_sim::seeds`): `WASMKEEP_SIM_SEEDS=0` ran no seed and passed,
@@ -451,6 +469,35 @@ The text under a version's heading is its GitHub release text
   - The read-ahead test proves that a restore's reads overlap (the first
     four segment reads each wait until all four are in flight) instead of
     judging a seven-second wall time that also counted the takeover.
+
+### Security
+
+- serde_json 1.0.156 for
+  [RUSTSEC-2026-0659](https://rustsec.org/advisories/RUSTSEC-2026-0659.html)
+  (serde_json before 1.0.156), in the workspace and every lockfile.
+
+### Known issues
+
+These are fixed in 0.13.1 unless a line says otherwise.
+
+- **A class whose writes are strict pays one bucket write per event,
+  and an object store has a write ceiling**, as in 0.12.0: for actors
+  that write on every message, deploy the class `batched`. Fixed in a
+  later release by fewer bucket writes per event.
+- **`peer-held` classes: a tenure that lost its witness stays strict
+  until its actor is released.** A witness that restarted, a takeover
+  after an unclean stop, or an acquisition made while no witness could
+  be named leaves the tenure acknowledging at the bucket (its latency,
+  no error) until the actor next hibernates or moves. 0.13.1 gives the
+  tenure its level back without a release.
+- **Outbound HTTP: an event that starts right after one that kept
+  requests open can be refused `connection limit reached`** while the
+  previous event's request slots are still being released. Retry the
+  request.
+- **A successful `on-init` keeps its blob streams until the actor's next
+  event**: an upload it left open stays staged, charged to the app's
+  and node's budgets, until then. Nothing is published or lost: the next
+  event abandons it first.
 
 ## 0.12.0 (2026-12-07)
 
@@ -681,7 +728,7 @@ Still a **pre-alpha pre-release**.
 
 ### Known issues
 
-These are fixed in 0.12.1 unless a line says otherwise.
+These are fixed in 0.13.0 unless a line says otherwise.
 
 - **A class whose writes are strict pays one bucket write per event,
   and an object store has a write ceiling.** Each event's write is
@@ -698,17 +745,17 @@ These are fixed in 0.12.1 unless a line says otherwise.
   balancer every socket has the balancer's address, so all clients share
   that eighth: sends are refused with `backpressure`
   (`wasmkeep_socket_queue_refused_total{scope="client"}`) at 128 MiB
-  queued at the defaults. Nothing is lost. Until 0.12.1 makes the share a
+  queued at the defaults. Nothing is lost. Until 0.13.0 makes the share a
   setting, raise `--max-queued-bytes-per-node` eightfold
   ([queued bytes](docs/reference/socket-limits.md#queued-bytes)).
 - **`delete-self-durable` called from `on-alarm` on a single node (no
   bucket) brings the actor back.** The alarm's retry stays registered:
   the actor is created again, empty, about a second later, and `on-init`
-  runs. Until 0.12.1, call `delete-self` from `on-alarm` on a single
+  runs. Until 0.13.0, call `delete-self` from `on-alarm` on a single
   node. Clusters are not affected. Present since 0.4.
 - **`peer-held` classes: a witness can store a landing that its store
   then refuses to open.** In a rare ordering around a takeover, the node
-  then does not start ("cannot open witness store"). 0.12.1 prevents it
+  then does not start ("cannot open witness store"). 0.13.0 prevents it
   and opens a store already in that state: upgrade that node. Until then
   leave it stopped and keep its data directory. Do not start it with
   `--no-witness`: while a node without `witness` is live, no node of the
@@ -721,13 +768,13 @@ These are fixed in 0.12.1 unless a line says otherwise.
   then acknowledge at the bucket, with no error. A node that was drained
   may still be named as witness by tenures acquired before the drain:
   keep its data directory until those actors have hibernated once.
-  Fixed in a later 0.12.x
+  Fixed in 0.13.0
   ([writes held by a peer](docs/what-saved-means.md#opt-in-to-writes-held-by-a-peer)).
 - **TypeScript channels client: subscriptions beyond `pending` wait.**
   When more channels are subscribed at once than the socket's `pending`
   (4 by default), those beyond it are sent only when another channel is
   subscribed, refused or closed. A channel cancelled before it opened
-  also keeps its pending slot. Until 0.12.1, subscribe at most four
+  also keeps its pending slot. Until 0.13.0, subscribe at most four
   channels at a time and the next ones from `onOpen`.
 - **Sharding (preview): a shard can refuse later splits and merges as
   busy.** If a target shard's node is lost just after a split or merge

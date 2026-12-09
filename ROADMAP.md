@@ -6,83 +6,54 @@ For what each release contained, see the [changelog](CHANGELOG.md); for
 the numbers behind every claim here, [benchmarks](docs/benchmarks.md).
 
 WasmKeep is **pre-alpha**. Its releases so far, `0.1.0`, `0.2.0`,
-`0.3.0`, `0.4.0`, `0.4.1`, `0.4.2`, `0.5.0`, `0.5.1`, `0.6.0`, `0.7.0`, `0.8.0`, `0.8.1`, `0.9.0`, `0.9.2`, `0.10.0`, `0.10.1`, `0.11.0` and `0.12.0`, are pre-releases for trying it,
+`0.3.0`, `0.4.0`, `0.4.1`, `0.4.2`, `0.5.0`, `0.5.1`, `0.6.0`, `0.7.0`, `0.8.0`, `0.8.1`, `0.9.0`, `0.9.2`, `0.10.0`, `0.10.1`, `0.11.0`, `0.12.0` and `0.13.0`, are pre-releases for trying it,
 side projects and staging.
 
 ## Now
 
-`0.12.0`: **a write held by a second node, sharding, and channels.**
-What it brings is under [Built](#built) and in the
-[changelog](CHANGELOG.md), with the issues known at release; how to move
-to it is on its [upgrading page](docs/deploy/upgrading-to-0.12.md). Run
-`wasmkeep cluster upgrade finalize` after the upgrade: a `peer-held`
-class can be deployed only then.
+`0.13.0`: **the PostgreSQL connector.** What it brings is under
+[Built](#built) and in the [changelog](CHANGELOG.md), with the issues
+known at release; how to move to it is on its
+[upgrading page](docs/deploy/upgrading-to-0.13.md). Run `wasmkeep
+cluster upgrade finalize` after the upgrade: a `[connections]` deploy is
+accepted only then.
 
-1. **A write acknowledged once another node holds it** (done): an app
-   opts in per class (`writes = "peer-held"` in the project file), and
-   `exec-durable` returns once a second node, the actor's witness, has
-   the write on disk; `storage.flush` still means "in the bucket"
-   ([ADR 0046](docs/adr/0046-a-write-acknowledged-once-another-node-holds-it.md)).
-2. **Sharding with controlled resharding** (done, preview): a sharded
-   key-value store on the shared directory, in Rust and TypeScript, as an
-   SDK module with no change to the host; an operator or the app starts
-   each split or merge, and nothing reshards by itself. Restoring an app
-   with a sharded store is not supported yet
-   ([ADR 0049](docs/adr/0049-sharding-on-the-directory.md)).
-3. **One socket for several actors** (done), with independent
-   backpressure and reconnect behavior for each channel, and a bound on
-   the bytes a node's sockets hold queued
-   ([ADR 0050](docs/adr/0050-channels-several-actors-over-one-websocket.md)).
-4. **A few old paths removed** (done): the heartbeat formats from before
-   node leases, and whole-app restore's per-actor marker writer, with
-   `0.11.x` as the last version that carries them. `wasmkeep cluster
-   markers clean` stays.
-5. **The fourth rolling upgrade** (done): `0.11` to `0.12` one node at a
-   time under load.
-6. **WASI 0.3** (not in this release): the readiness check of
-   [ADR 0048](docs/adr/0048-wasi-0-3-beside-0-2.md) did not pass
-   (Wasmtime's 0.3 support is still marked experimental). The 0.3 world
-   is planned for `0.13.0` as experimental, opted into per node
-   ([amendment of 2026-12-05](docs/adr/0048-wasi-0-3-beside-0-2.md#amendment-of-2026-12-05-an-experimental-world-before-wasmtime-calls-it-ready)); the check, repeated when each
-   release starts, decides when it stops being experimental.
+1. **A PostgreSQL connector** (done): queries and batches through
+   `wasmkeep:connect` over a pool the node keeps, the URL never in the
+   guest, with SDK functions in Rust and TypeScript and a guide to its
+   failure model
+   ([ADR 0032](docs/adr/0032-external-databases-and-brokers.md),
+   [guide](docs/connect-postgres.md)).
+2. **A witness store that cleans up after itself** (done), and a node
+   that 0.12.0 left unable to open its store starts again.
+3. **The fixes of a review of the whole project** (done): outbound HTTP
+   bounded per event and per app, alarms, restores, deletes, the KV read
+   cache and the SDKs ([changelog](CHANGELOG.md)).
+4. **The fifth rolling upgrade** (done): `0.12` to `0.13` one node at a
+   time.
 
 ## Next
 
-After `0.12.0`, in this order. Every release is closed by a rolling
-upgrade from the one before it, one node at a time under load, and by a
-measurement of its own. The first is planned in detail. The ones after
-it name a direction: each needs its design record accepted first, and
-they change places if a user's need or a measurement says so.
+After `0.13.0`, in this order. The first is planned in detail. The ones
+after it name a direction: each needs its design record accepted first,
+and they change places if a user's need or a measurement says so.
 
-1. `0.13.0`: **the PostgreSQL connector, more languages, and WASI 0.3
-   as experimental.**
-   - A PostgreSQL connector through `wasmkeep:connect` (L): queries and
-     batches over a pool the node keeps, the credentials never in the
-     guest. Connectors are host interfaces on WASI 0.2, with SDK
-     functions in Rust and TypeScript first; asynchronous variants come
-     later, in a new version of the package
-     ([ADR 0032](docs/adr/0032-external-databases-and-brokers.md),
-     accepted, not built).
+1. `0.13.1`: **fixes.** A tenure of a `peer-held` class gets its level
+   back without a release
+   ([ADR 0046](docs/adr/0046-a-write-acknowledged-once-another-node-holds-it.md)),
+   and the follow-ups of the latest reviews, each a fix with its test.
+2. `0.14.0`: **WASI 0.3 as experimental, Redis and Valkey, and more
+   languages.**
    - Components built for WASI 0.3, as experimental (L): off by default,
-     opted into per node (`serve --experimental-wasi-0-3`, a proposed
-     name), for code the operator trusts. Rust and actor classes first.
-     A node without the opt-in refuses such a component, and a deploy
-     with one is refused while a live node of the app has not opted in.
-     Nothing changes for a component built for 0.2. A patch release
-     turns it off if an advisory on Wasmtime's 0.3 paths has no fix in
-     the pinned line
+     opted into per node, for code the operator trusts; Rust and actor
+     classes first. Nothing changes for a component built for 0.2
      ([ADR 0048, amendment of 2026-12-05](docs/adr/0048-wasi-0-3-beside-0-2.md#amendment-of-2026-12-05-an-experimental-world-before-wasmtime-calls-it-ready)).
+   - A Redis and Valkey connector through `wasmkeep:connect` (M).
    - An SDK for standard Go; outbound HTTP and the key-value, queue and
-     workflow clients for D and MoonBit
-     ([tiers](docs/languages.md)).
+     workflow clients for D and MoonBit ([tiers](docs/languages.md)).
    - Smaller items: a unique id for each actor move
-     ([#342](https://github.com/WasmKeep/wasmkeep/issues/342)), TLS and
-     multi-row inserts for the feed's PostgreSQL target, and a read path
-     in the host for sharded stores if one is needed.
-2. `0.14.0`: **state only its owner can read, and Redis and Valkey.**
-   Actor state encrypted in the bucket, per app and opt-in (L); a Redis
-   and Valkey connector through `wasmkeep:connect` (M); composing
-   components at deploy time (M).
+     ([#342](https://github.com/WasmKeep/wasmkeep/issues/342)), and the
+     design record for actor state encrypted in the bucket.
 3. `0.15.0`: **faster, and compared, on dedicated hardware; MySQL and
    NATS.** Performance targets on dedicated hardware with a stated scale
    envelope; the comparison with celld on a cloud bucket with a node per
@@ -90,8 +61,10 @@ they change places if a user's need or a measurement says so.
    run against AWS S3; and the first slice of the
    [comparison suite](#stretch-goal-the-benchmark-showdown) anyone can
    run. Until then, numbers come from three small nodes and one bucket,
-   and say so. Also MySQL and NATS connectors (M each). A grant of
-   `wasi:sockets` per class waits until the 0.3 world is in use.
+   and say so. Also fewer bucket writes per event, MySQL and NATS
+   connectors (M each), and actor state encrypted in the bucket, per app
+   and opt-in (L). A grant of `wasi:sockets` per class waits until the
+   0.3 world is in use.
 
 Required before a stable `1.0`: within `1.x`, every upgrade is rolling,
 one node at a time. Each release above proves it once more.
@@ -455,6 +428,19 @@ Started alongside M3; what is left of it is under [Now](#now) and
   whole-app restore's per-actor marker writer removed, with `0.11.x` the
   last version that carries them
   ([upgrading](docs/deploy/upgrading-to-0.12.md)).
+- In `0.13.0`, a PostgreSQL connector: an app declares a binding in
+  `[connections]`, and its actors and front call `query`, `exec` and
+  `batch` over a pool the node keeps, the URL never in the guest, with
+  `--allow-connection` for private addresses, in the Rust and TypeScript
+  SDKs with [`examples/pg`](examples/pg) and
+  [`examples/ts-pg`](examples/ts-pg)
+  ([ADR 0032](docs/adr/0032-external-databases-and-brokers.md),
+  [guide](docs/connect-postgres.md),
+  [upgrading](docs/deploy/upgrading-to-0.13.md)).
+- In `0.13.0`, a witness store that removes the tenures it no longer
+  needs, is told the landings it was owed, and tells a draining node
+  whether records still name it
+  ([cluster operations](docs/cluster-operations.md#an-actor-that-waits-for-its-witness)).
 
 ## Stretch goal: the benchmark showdown
 
