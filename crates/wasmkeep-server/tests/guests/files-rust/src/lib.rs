@@ -14,19 +14,54 @@
 //!   `open_write` (with `&leave=1`, returns `left` with the write still
 //!   open); `GET /stream/KEY[?start=S&len=L]` reads through
 //!   `open_read`: `read=N sum=SUM`
+//! - Rust only: `POST /init-open?n=N&then=clear|later&alarm=MS` sets an
+//!   alarm MS from now and arms the next `on-init` (the next version's) to
+//!   write N bytes to `init-open` through `open_write`, leave the write
+//!   open, `put` `init-done`, then clear the alarm (`clear`) or move it an
+//!   hour out; `GET /alarm`: `none` or `set`
 //!
 //! A missing file answers 404 `none`; an error `err:KIND` with 400, 403,
 //! 409, 413 or 503.
 
 use std::io::{Read as _, Write as _};
 
-use wasmkeep_sdk::Actor;
 use wasmkeep_sdk::blobs::{self, BlobError, DownloadOptions, PutOptions};
 use wasmkeep_sdk::http::{self, IncomingRequest, ResponseOutparam};
+use wasmkeep_sdk::{Actor, Value, alarms, now_ms, params, storage};
 
 struct Files;
 
-impl Actor for Files {}
+impl Actor for Files {
+    fn on_init() -> Result<(), String> {
+        storage::exec(
+            "CREATE TABLE IF NOT EXISTS armed (n INTEGER NOT NULL, clear INTEGER NOT NULL)",
+            &[],
+        )
+        .map_err(|e| e.to_string())?;
+        let armed = storage::query("SELECT n, clear FROM armed", &[]).map_err(|e| e.to_string())?;
+        let (Some(n), Some(clear)) = (
+            armed.get(0, "n").and_then(Value::as_i64),
+            armed.get(0, "clear").and_then(Value::as_i64),
+        ) else {
+            return Ok(());
+        };
+        storage::exec("DELETE FROM armed", &[]).map_err(|e| e.to_string())?;
+        // A write left open by init: neither finished nor dropped.
+        let mut w =
+            blobs::open_write("init-open", &PutOptions::new()).map_err(|e| format!("{e:?}"))?;
+        w.write_all(&vec![7u8; usize::try_from(n).unwrap_or(0)])
+            .map_err(|e| e.to_string())?;
+        std::mem::forget(w);
+        // What the test waits for, without an event of its own.
+        blobs::put("init-done", b"done", &PutOptions::new()).map_err(|e| format!("{e:?}"))?;
+        if clear == 1 {
+            alarms::clear_alarm();
+        } else {
+            alarms::set_alarm(now_ms() + 3_600_000);
+        }
+        Ok(())
+    }
+}
 
 fn query(q: &str, key: &str) -> Option<String> {
     q.split('&').find_map(|p| match p.split_once('=') {
@@ -55,6 +90,36 @@ fn route(
     body: &[u8],
 ) -> (u16, Vec<u8>) {
     let (path, q) = full.split_once('?').unwrap_or((full, ""));
+    if path == "/init-open" && method == "POST" {
+        let num = |k: &str| query(q, k).and_then(|v| v.parse::<i64>().ok()).unwrap_or(0);
+        let clear = i64::from(query(q, "then").as_deref() == Some("clear"));
+        let armed = storage::exec(
+            "CREATE TABLE IF NOT EXISTS armed (n INTEGER NOT NULL, clear INTEGER NOT NULL)",
+            &[],
+        )
+        .and_then(|_| {
+            storage::exec(
+                "INSERT INTO armed VALUES (?1, ?2)",
+                &params![num("n"), clear],
+            )
+        });
+        if let Err(e) = armed {
+            return (500, format!("err:sql:{e}").into_bytes());
+        }
+        alarms::set_alarm(now_ms() + u64::try_from(num("alarm")).unwrap_or(0));
+        return (200, b"armed".to_vec());
+    }
+    if path == "/alarm" {
+        let set = alarms::get_alarm().is_some();
+        return (
+            200,
+            if set {
+                b"set".to_vec()
+            } else {
+                b"none".to_vec()
+            },
+        );
+    }
     let text = |r: Result<String, BlobError>| match r {
         Ok(t) => (200, t.into_bytes()),
         Err(e) => {

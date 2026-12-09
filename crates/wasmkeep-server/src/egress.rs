@@ -16,10 +16,11 @@
 //! The sender follows `wasmtime_wasi_http::default_send_request` (Apache-2.0)
 //! for everything after the connection.
 
+use std::collections::HashMap;
 use std::future::{Future, poll_fn};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::{Pin, pin};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
@@ -431,9 +432,10 @@ pub(crate) fn guest_wasi_builder() -> wasmtime_wasi::WasiCtxBuilder {
 /// A request lasts no longer than the event that sent it: at the event's
 /// end ([`EgressHooks::end_event`]) every request it left open is cut,
 /// whether still connecting or with its response or body still held by
-/// the guest, and gives its permits back. A store stays resident between
-/// events, so a response the guest kept in a global would otherwise hold
-/// its budgets for as long as the actor stays resident.
+/// the guest, and gives its permits back, and a body the guest kept reads
+/// nothing more (past a frame its stream had fetched). A store stays resident between events, so a response
+/// the guest kept in a global would otherwise hold its budgets for as
+/// long as the actor stays resident.
 #[derive(Debug, Clone)]
 pub struct EgressHooks {
     pub(crate) replica_stop: Option<tokio::sync::watch::Receiver<Option<crate::replica::Stop>>>,
@@ -443,6 +445,72 @@ pub struct EgressHooks {
     /// Bumped at each event's end; a request ends once it moves past the
     /// value it was sent under.
     events: Arc<tokio::sync::watch::Sender<u64>>,
+    /// The request permits of the requests still open, which the event's
+    /// end takes back itself.
+    open: Arc<Mutex<OpenRequests>>,
+}
+
+/// A request's store, app and node permits.
+type RequestPermits = (
+    tokio::sync::OwnedSemaphorePermit,
+    tokio::sync::OwnedSemaphorePermit,
+    tokio::sync::OwnedSemaphorePermit,
+);
+
+/// The permits of a store's open requests, by request. Ids are never
+/// reused, so a request of an ended event cannot give back a permit of
+/// the next one.
+#[derive(Debug, Default)]
+struct OpenRequests {
+    next: u64,
+    held: HashMap<u64, RequestPermits>,
+}
+
+fn open_requests(open: &Mutex<OpenRequests>) -> MutexGuard<'_, OpenRequests> {
+    open.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// A request's claim on its permits: gives them back when dropped (the
+/// request done or given up), unless its event's end already took them.
+struct OpenRequest {
+    open: Arc<Mutex<OpenRequests>>,
+    id: u64,
+}
+
+impl Drop for OpenRequest {
+    fn drop(&mut self) {
+        let mut open = open_requests(&self.open);
+        let permits = open.held.remove(&self.id);
+        #[cfg(test)]
+        tests::RELEASING.with(|pause| {
+            if let Some(pause) = &*pause.borrow() {
+                pause();
+            }
+        });
+        // Given back before the lock is: `end_event`, which takes it,
+        // must not return while a permit it no longer finds is still held
+        // by a worker finishing on another thread.
+        drop(permits);
+        drop(open);
+    }
+}
+
+/// The event a request was sent in, to tell when it has ended.
+#[derive(Debug)]
+struct SentIn {
+    events: tokio::sync::watch::Receiver<u64>,
+    event: u64,
+}
+
+impl SentIn {
+    fn ended(&self) -> bool {
+        *self.events.borrow() != self.event
+    }
+}
+
+/// What a request or a body of an event that has ended gives.
+fn ended_error() -> Error {
+    Error::InternalError(Some("the event that sent this request ended".into()))
 }
 
 impl Default for EgressHooks {
@@ -460,24 +528,51 @@ impl EgressHooks {
             requests: Arc::new(tokio::sync::Semaphore::new(PER_ACTOR_REQUESTS)),
             lookups: Arc::new(tokio::sync::Semaphore::new(PER_ACTOR_LOOKUPS)),
             events: Arc::new(tokio::sync::watch::channel(0).0),
+            open: Arc::default(),
         }
     }
 
     /// Ends the event: every outbound request it sent and left open is cut:
-    /// its connection closes and gives its permits back. A body the guest
-    /// still holds keeps what had already arrived; reading past it fails
-    /// if the server had not finished sending.
+    /// its permits come back now and its connection closes. A body the
+    /// guest still holds reads nothing more, even what had arrived, past
+    /// the one frame its stream may have fetched in the event.
     pub fn end_event(&self) {
+        // Taken back here rather than when each request's future or
+        // worker is next polled: those run on `wasi:http`'s tasks, and the
+        // next event, queued right behind this one, could otherwise be
+        // refused for permits that only look held. The connections close
+        // as soon as their workers run, woken by the same end, so a
+        // socket can briefly outlive its permit.
+        let held = std::mem::take(&mut open_requests(&self.open).held);
         self.events.send_modify(|n| *n = n.wrapping_add(1));
+        drop(held);
+    }
+
+    /// The event current now.
+    fn sent_in(&self) -> SentIn {
+        let mut events = self.events.subscribe();
+        let event = *events.borrow_and_update();
+        SentIn { events, event }
     }
 
     /// Resolves once the event current now has ended (or the hooks are
     /// gone).
     fn event_end(&self) -> impl Future<Output = ()> + Send + 'static {
-        let mut events = self.events.subscribe();
-        let now = *events.borrow_and_update();
+        let SentIn { mut events, event } = self.sent_in();
         async move {
-            let _ = events.wait_for(|n| *n != now).await;
+            let _ = events.wait_for(|n| *n != event).await;
+        }
+    }
+
+    /// Records `permits` as held by a request open in this event.
+    fn open(&self, permits: RequestPermits) -> OpenRequest {
+        let mut open = open_requests(&self.open);
+        let id = open.next;
+        open.next += 1;
+        open.held.insert(id, permits);
+        OpenRequest {
+            open: Arc::clone(&self.open),
+            id,
         }
     }
 }
@@ -501,9 +596,7 @@ async fn within_event<T>(
 
 /// What a request still waiting for its head gives when its event ends.
 fn event_ended<T>() -> Result<T, Error> {
-    Err(Error::InternalError(Some(
-        "the event that sent this request ended".into(),
-    )))
+    Err(ended_error())
 }
 
 type SendResult = wasmtime_wasi_http::Result<(
@@ -537,34 +630,36 @@ impl WasiHttpHooks for EgressHooks {
         // that order, or the request fails at once; they are held until the
         // connection is done (the response body read or dropped, or the
         // event over), not just until the response head arrives.
-        let permits = Arc::clone(&self.requests)
+        let open = Arc::clone(&self.requests)
             .try_acquire_owned()
             .and_then(|mine| {
                 let app = Arc::clone(&policy.app.requests).try_acquire_owned()?;
                 let node = Arc::clone(&policy.limits.requests).try_acquire_owned()?;
                 Ok((mine, app, node))
-            });
+            })
+            .map(|permits| self.open(permits));
         let lookups = Arc::clone(&self.lookups);
+        let sent_in = self.sent_in();
         // Both the wait for the head and the connection's worker end with
         // the event: the guest may keep the future or the response past it.
         let (sending_ends, io_ends) = (self.event_end(), self.event_end());
         Box::new(within_event(
             async move {
-                let Ok(permits) = permits else {
+                let Ok(open) = open else {
                     tracing::debug!("outbound request refused: too many in flight");
                     return Err(Error::ConnectionLimitReached);
                 };
-                let (response, io) = send(&policy, &lookups, request, options).await?;
+                let (response, io) = send(&policy, &lookups, request, options, sent_in).await?;
                 let io = within_event(
                     async move {
-                        let _permits = permits;
+                        let _open = open;
                         io.await
                     },
                     io_ends,
                     // The connection is dropped either way; `wasi:http`
                     // logs a worker's error as a warning, and a cut is
-                    // expected, not a fault. A kept body that was not
-                    // complete fails when read past what had arrived.
+                    // expected, not a fault. A kept body fails when read
+                    // ([`ResponseBody`]).
                     || Ok(()),
                 );
                 Ok((
@@ -614,6 +709,34 @@ async fn connect(
             .map_err(|_| Error::ConnectionTimeout)?
             .map_err(Error::Connect);
     }
+    let addrs = lookup(policy, store_lookups, deadline, move || {
+        std::net::ToSocketAddrs::to_socket_addrs(&(bare.as_str(), port))
+            .map(Iterator::collect::<Vec<_>>)
+    })
+    .await?;
+    let allowed: Vec<SocketAddr> = addrs
+        .iter()
+        .copied()
+        .filter(|a| policy.permits(a.ip()))
+        .take(MAX_ADDRESSES)
+        .collect();
+    if allowed.is_empty() {
+        // The same error as a name that does not resolve, so a guest
+        // cannot use refusals to map internal names.
+        tracing::debug!(host, addresses = ?addrs, "outbound request refused: no allowed address");
+        return Err(dns_error());
+    }
+    connect_first(&allowed, deadline, TcpStream::connect).await
+}
+
+/// Runs `resolve` on a blocking thread under the store's, the app's and
+/// the node's lookup budgets, waiting for it until `deadline`.
+async fn lookup(
+    policy: &EgressPolicy,
+    store_lookups: &Arc<tokio::sync::Semaphore>,
+    deadline: tokio::time::Instant,
+    resolve: impl FnOnce() -> std::io::Result<Vec<SocketAddr>> + Send + 'static,
+) -> Result<Vec<SocketAddr>, Error> {
     // The lookup holds its permits until its blocking thread finishes, even
     // if this request gives up waiting for it. The store's and the app's
     // are taken before queueing for the node's, so a store or an app with
@@ -630,27 +753,13 @@ async fn connect(
     .map_err(|_| dns_error())?;
     let lookup = tokio::task::spawn_blocking(move || {
         let _permits = permits;
-        std::net::ToSocketAddrs::to_socket_addrs(&(bare.as_str(), port))
-            .map(Iterator::collect::<Vec<_>>)
+        resolve()
     });
-    let addrs: Vec<SocketAddr> = tokio::time::timeout_at(deadline, lookup)
+    tokio::time::timeout_at(deadline, lookup)
         .await
         .map_err(|_| Error::ConnectionTimeout)?
         .map_err(|_| dns_error())?
-        .map_err(|_| dns_error())?;
-    let allowed: Vec<SocketAddr> = addrs
-        .iter()
-        .copied()
-        .filter(|a| policy.permits(a.ip()))
-        .take(MAX_ADDRESSES)
-        .collect();
-    if allowed.is_empty() {
-        // The same error as a name that does not resolve, so a guest
-        // cannot use refusals to map internal names.
-        tracing::debug!(host, addresses = ?addrs, "outbound request refused: no allowed address");
-        return Err(dns_error());
-    }
-    connect_first(&allowed, deadline, TcpStream::connect).await
+        .map_err(|_| dns_error())
 }
 
 /// Connects to the first of `addrs` that answers before `deadline`. Each
@@ -686,6 +795,7 @@ async fn send(
     lookups: &Arc<tokio::sync::Semaphore>,
     mut req: ::http::Request<WasiBody>,
     options: Option<RequestOptions>,
+    sent_in: SentIn,
 ) -> Result<
     (
         ::http::Response<ResponseBody>,
@@ -754,7 +864,11 @@ async fn send(
         crate::front::strip_wasmkeep_headers(res.headers_mut());
         let mut timeout = tokio::time::interval(between_bytes_timeout);
         timeout.reset();
-        Ok::<_, Error>(res.map(|incoming| ResponseBody { incoming, timeout }))
+        Ok::<_, Error>(res.map(|incoming| ResponseBody {
+            incoming,
+            timeout,
+            sent_in,
+        }))
     };
     let mut send = pin!(send);
     let mut conn = Some(conn);
@@ -799,10 +913,12 @@ fn head_error(e: hyper::Error) -> Error {
 }
 
 /// A response body that fails when the server pauses longer than the
-/// between-bytes timeout, its trailers without the host's range.
+/// between-bytes timeout or once the event that sent its request has
+/// ended, its trailers without the host's range.
 struct ResponseBody {
     incoming: hyper::body::Incoming,
     timeout: tokio::time::Interval,
+    sent_in: SentIn,
 }
 
 impl http_body::Body for ResponseBody {
@@ -813,6 +929,15 @@ impl http_body::Body for ResponseBody {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<http_body::Frame<Bytes>, Error>>> {
+        // A body kept past its event reads nothing more, not even what had
+        // arrived and waits in the connection's buffers: the response is
+        // the event's, as its permits are. A frame already fetched in the
+        // event (by a read or by a wait for the stream to be ready) is held
+        // in `wasi:http`'s own input stream, which no hook reaches: the
+        // guest can still read that one frame.
+        if self.sent_in.ended() {
+            return Poll::Ready(Some(Err(ended_error())));
+        }
         match Pin::new(&mut self.incoming).poll_frame(cx) {
             Poll::Ready(None) => Poll::Ready(None),
             Poll::Ready(Some(Err(e))) => Poll::Ready(Some(Err(if e.is_timeout() {
@@ -845,6 +970,13 @@ mod tests {
     #![allow(clippy::unwrap_used)] // test code
 
     use super::*;
+
+    thread_local! {
+        /// Run on this thread by a request giving its permits back, between
+        /// taking them from the open requests and giving them back.
+        pub(super) static RELEASING: std::cell::RefCell<Option<Box<dyn Fn()>>> =
+            const { std::cell::RefCell::new(None) };
+    }
 
     fn ip(s: &str) -> IpAddr {
         s.parse().unwrap()
@@ -1375,6 +1507,332 @@ mod tests {
             next.await,
             Err(Error::ConnectionLimitReached | Error::InternalError(_))
         ));
+    }
+
+    /// A local server for one connection: it reads the request's head
+    /// (then `head` fires), writes `reply` and waits for the client to
+    /// hang up (then `closed` fires).
+    async fn one_connection(
+        reply: &'static [u8],
+    ) -> (
+        u16,
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Receiver<()>,
+    ) {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (head_tx, head) = tokio::sync::oneshot::channel();
+        let (closed_tx, closed) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut seen = Vec::new();
+            let mut buf = [0u8; 1024];
+            while !seen.ends_with(b"\r\n\r\n") {
+                let n = stream.read(&mut buf).await.unwrap();
+                seen.extend_from_slice(&buf[..n]);
+            }
+            let _ = head_tx.send(());
+            stream.write_all(reply).await.unwrap();
+            while stream.read(&mut buf).await.is_ok_and(|n| n > 0) {}
+            let _ = closed_tx.send(());
+        });
+        (port, head, closed)
+    }
+
+    /// The next event, queued right behind the one that left requests open,
+    /// finds their permits back as soon as the event has ended: before the
+    /// connection's worker or the request's future is polled again.
+    #[tokio::test]
+    async fn the_next_event_finds_the_permits_back_at_once() {
+        let (port, _, _closed) =
+            one_connection(b"HTTP/1.1 200 OK\r\ncontent-length: 100\r\n\r\npart").await;
+        let policy = Arc::new(EgressPolicy::allowing(vec!["127.0.0.1".parse().unwrap()]));
+        let mut hooks = EgressHooks::new(Arc::clone(&policy));
+        let url = format!("http://127.0.0.1:{port}/");
+        let (response, worker) =
+            Pin::from(hooks.send_request(request_to(&url), None, Box::new(async { Ok(()) })))
+                .await
+                .unwrap();
+        // On this test's one thread, the worker's task does not run before
+        // the next `.await`, nor do the requests below.
+        let worker = tokio::spawn(Pin::from(worker));
+        let pending: Vec<_> = (1..PER_ACTOR_REQUESTS)
+            .map(|_| {
+                hooks.send_request(
+                    request_to("http://127.0.0.1:2/"),
+                    None,
+                    Box::new(async { Ok(()) }),
+                )
+            })
+            .collect();
+        assert_eq!(hooks.requests.available_permits(), 0);
+        hooks.end_event();
+        // No `.await` since the end: the permits came back with it.
+        assert_eq!(hooks.requests.available_permits(), PER_ACTOR_REQUESTS);
+        assert_eq!(policy.app.requests.available_permits(), PER_NODE_REQUESTS);
+        assert_eq!(
+            policy.limits.requests.available_permits(),
+            PER_NODE_REQUESTS
+        );
+        let next = Pin::from(hooks.send_request(
+            request_to("http://127.0.0.1:2/"),
+            None,
+            Box::new(async { Ok(()) }),
+        ));
+        assert!(!matches!(
+            next.await,
+            Err(Error::ConnectionLimitReached | Error::InternalError(_))
+        ));
+        // What the ended event left gives back nothing twice when it goes.
+        assert!(matches!(worker.await.unwrap(), Ok(())));
+        drop((pending, response));
+        assert_eq!(hooks.requests.available_permits(), PER_ACTOR_REQUESTS);
+        assert_eq!(policy.app.requests.available_permits(), PER_NODE_REQUESTS);
+    }
+
+    /// A body kept past its event reads nothing more, even a response the
+    /// server had sent in full before the event ended.
+    #[tokio::test]
+    async fn a_body_kept_past_its_event_reads_nothing_more() {
+        let (port, _, closed) = one_connection(
+            b"HTTP/1.1 200 OK\r\ncontent-length: 8\r\nconnection: close\r\n\r\nall here",
+        )
+        .await;
+        let policy = Arc::new(EgressPolicy::allowing(vec!["127.0.0.1".parse().unwrap()]));
+        let mut hooks = EgressHooks::new(policy);
+        let url = format!("http://127.0.0.1:{port}/");
+        let (response, worker) =
+            Pin::from(hooks.send_request(request_to(&url), None, Box::new(async { Ok(()) })))
+                .await
+                .unwrap();
+        // The worker reads the whole response into the connection's buffers
+        // and ends: nothing was left to wait for when the event ends.
+        tokio::time::timeout(Duration::from_secs(5), Pin::from(worker))
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), closed)
+            .await
+            .unwrap()
+            .unwrap();
+        hooks.end_event();
+        let read = response.into_body().collect().await;
+        assert!(
+            matches!(read, Err(Error::InternalError(Some(_)))),
+            "{:?}",
+            read.map(|b| b.to_bytes())
+        );
+    }
+
+    /// A request on an established connection, waiting for the response's
+    /// head when its event ends, is cut: it fails at once and its
+    /// connection closes.
+    #[tokio::test]
+    async fn a_request_waiting_for_its_head_is_cut_with_its_event() {
+        let (port, head, closed) = one_connection(b"").await;
+        let policy = Arc::new(EgressPolicy::allowing(vec!["127.0.0.1".parse().unwrap()]));
+        let mut hooks = EgressHooks::new(Arc::clone(&policy));
+        let url = format!("http://127.0.0.1:{port}/");
+        let waiting = tokio::spawn(Pin::from(hooks.send_request(
+            request_to(&url),
+            None,
+            Box::new(async { Ok(()) }),
+        )));
+        // Connected, the request sent: it waits for the head.
+        tokio::time::timeout(Duration::from_secs(5), head)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!waiting.is_finished());
+        hooks.end_event();
+        let cut = tokio::time::timeout(Duration::from_secs(5), waiting)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(cut, Err(Error::InternalError(Some(_)))));
+        tokio::time::timeout(Duration::from_secs(5), closed)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(hooks.requests.available_permits(), PER_ACTOR_REQUESTS);
+        assert_eq!(policy.app.requests.available_permits(), PER_NODE_REQUESTS);
+    }
+
+    /// Through `wasi:http`'s own input stream: a frame the stream fetched in
+    /// the event (here by a wait for readiness) is out of the host's reach
+    /// and can still be read; what had arrived after it cannot, although
+    /// the server had sent the whole response.
+    #[tokio::test]
+    async fn a_kept_body_stream_reads_only_the_frame_it_had_fetched() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use wasmtime_wasi::p2::{InputStream as _, Pollable as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (more_tx, more) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut seen = Vec::new();
+            let mut buf = [0u8; 1024];
+            while !seen.ends_with(b"\r\n\r\n") {
+                let n = stream.read(&mut buf).await.unwrap();
+                seen.extend_from_slice(&buf[..n]);
+            }
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\ncontent-length: 10\r\nconnection: close\r\n\r\nfirst",
+                )
+                .await
+                .unwrap();
+            let _ = more.await;
+            stream.write_all(b"rest!").await.unwrap();
+            while stream.read(&mut buf).await.is_ok_and(|n| n > 0) {}
+        });
+        let mut hooks = EgressHooks::new(Arc::new(EgressPolicy::allowing(vec![
+            "127.0.0.1".parse().unwrap(),
+        ])));
+        let url = format!("http://127.0.0.1:{port}/");
+        let (response, worker) =
+            Pin::from(hooks.send_request(request_to(&url), None, Box::new(async { Ok(()) })))
+                .await
+                .unwrap();
+        let worker = tokio::spawn(Pin::from(worker));
+        let mut body = wasmtime_wasi_http::p2::body::HostIncomingBody::new(response.into_body());
+        let mut stream = body.take_stream().unwrap();
+        // The guest waits for its stream: the first frame is fetched.
+        tokio::time::timeout(Duration::from_secs(5), stream.ready())
+            .await
+            .unwrap();
+        // The rest arrives and the connection is done: all of it is here
+        // when the event ends.
+        more_tx.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), worker)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        hooks.end_event();
+        assert_eq!(&stream.read(64).unwrap()[..], b"first");
+        let rest = stream.read(64);
+        assert!(rest.is_err(), "{rest:?}");
+    }
+
+    /// The end of an event does not return while a request finishing on
+    /// another thread has taken its permits from the open requests but
+    /// not yet given them back: the next event would find them held.
+    #[test]
+    fn the_end_of_an_event_waits_for_a_request_giving_its_permits_back() {
+        use std::sync::mpsc;
+        let policy = Arc::new(EgressPolicy::allowing(Vec::new()));
+        let hooks = EgressHooks::new(Arc::clone(&policy));
+        let open = hooks.open((
+            Arc::clone(&hooks.requests).try_acquire_owned().unwrap(),
+            Arc::clone(&policy.app.requests)
+                .try_acquire_owned()
+                .unwrap(),
+            Arc::clone(&policy.limits.requests)
+                .try_acquire_owned()
+                .unwrap(),
+        ));
+        let (taken_tx, taken) = mpsc::channel();
+        let (go, gate) = mpsc::channel::<()>();
+        // A worker finishing: it stops between taking its permits and
+        // giving them back, until `go`.
+        let worker = std::thread::spawn(move || {
+            RELEASING.with(|pause| {
+                *pause.borrow_mut() = Some(Box::new(move || {
+                    taken_tx.send(()).unwrap();
+                    let _ = gate.recv();
+                }));
+            });
+            drop(open);
+        });
+        taken.recv().unwrap();
+        let (ended_tx, ended) = mpsc::channel();
+        let ending = hooks.clone();
+        let ender = std::thread::spawn(move || {
+            ending.end_event();
+            ended_tx.send(ending.requests.available_permits()).unwrap();
+        });
+        // Returning now, it would see the worker's permit still held.
+        let early = ended.recv_timeout(Duration::from_millis(200));
+        go.send(()).unwrap();
+        let seen = early.unwrap_or_else(|_| ended.recv().unwrap());
+        worker.join().unwrap();
+        ender.join().unwrap();
+        assert_eq!(seen, PER_ACTOR_REQUESTS);
+        assert_eq!(policy.app.requests.available_permits(), PER_NODE_REQUESTS);
+    }
+
+    /// A lookup whose blocking thread is still running keeps its store's,
+    /// its app's and the node's lookup permits after its request gave up
+    /// waiting (a timeout) or was cut (its event ended), and gives each
+    /// back once, when the thread ends.
+    #[tokio::test]
+    async fn a_running_lookup_keeps_its_permits_until_its_thread_ends() {
+        let limits = NodeLimits::shared_by(1);
+        let policy = Arc::new(EgressPolicy::allowing(Vec::new()).sharing(&limits));
+        let hooks = EgressHooks::new(Arc::clone(&policy));
+        let free = || {
+            (
+                hooks.lookups.available_permits(),
+                policy.app.lookups.available_permits(),
+                limits.lookups.available_permits(),
+            )
+        };
+        let all = (PER_ACTOR_LOOKUPS, PER_NODE_LOOKUPS, PER_NODE_LOOKUPS);
+        assert_eq!(free(), all);
+        // A resolver that answers when released; dropping its sender (as a
+        // failed assertion does) releases it too, so no thread outlives
+        // the test.
+        let gated = || {
+            let (release, gate) = std::sync::mpsc::channel::<()>();
+            let resolve = move || {
+                let _ = gate.recv();
+                Ok(vec![SocketAddr::from(([127, 0, 0, 1], 2))])
+            };
+            (release, resolve)
+        };
+        // Given up at its deadline.
+        let (release_timed_out, resolve) = gated();
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(100);
+        let timed_out = lookup(&policy, &hooks.lookups, deadline, resolve).await;
+        assert!(matches!(timed_out, Err(Error::ConnectionTimeout)));
+        assert_eq!(free(), (all.0 - 1, all.1 - 1, all.2 - 1));
+        // Cut by the end of its event, as `send_request` cuts a request.
+        let (release_cut, resolve) = gated();
+        let (p, l) = (Arc::clone(&policy), Arc::clone(&hooks.lookups));
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        let cut = tokio::spawn(within_event(
+            async move { lookup(&p, &l, deadline, resolve).await },
+            hooks.event_end(),
+            event_ended,
+        ));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while free().0 != all.0 - 2 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        hooks.end_event();
+        assert!(matches!(
+            cut.await.unwrap(),
+            Err(Error::InternalError(Some(_)))
+        ));
+        assert_eq!(free(), (all.0 - 2, all.1 - 2, all.2 - 2));
+        // Each thread, released, gives its permits back: once.
+        release_timed_out.send(()).unwrap();
+        release_cut.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while free() != all {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(free(), all);
     }
 
     #[tokio::test]
