@@ -1,0 +1,7 @@
+# Changes to these paths need the maintainer's review once code-owner
+# review is required on main: the workflows (the CLA check among them), the
+# CLA check's script, this file and the agreement itself (ADR 0004).
+/.github/workflows/ @jturbide
+/.github/cla/ @jturbide
+/.github/CODEOWNERS @jturbide
+/CLA.md @jturbide

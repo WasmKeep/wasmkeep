@@ -1,30 +1,34 @@
 name: CLA
 
 # Asks each contributor to sign CLA.md once, by a comment on a pull request,
-# and records the signature in signatures/cla.json on the cla-signatures
-# branch (the store and record shape CLA Assistant Lite used, so its
-# signatures stay valid; new records add fields, none are removed).
+# records the signature in signatures/cla.json on the cla-signatures branch
+# (the store and record shape CLA Assistant Lite used, so its signatures
+# stay valid; new records add fields, none are removed), and publishes the
+# commit status `cla/verified` on each pull request's head commit.
 #
-# No pull_request_target: GitHub blocks that event on public repositories by
-# default. Two jobs instead, with nothing third-party to pin:
+# The check runs from trusted code only (ADR 0004):
 #
-# - `cla` runs on the pull request with a read-only token. It lists every
-#   commit of the pull request and requires each commit author (and the
-#   pull request's opener) to be on the allowlist or to have signed, matched
-#   by GitHub account id. A commit whose author email is linked to no GitHub
-#   account fails the check. It runs the pull request's own copy of this
-#   file, so a pull request that edits this file can make it pass: review any
-#   change to it, and cla.json stays the record of who signed.
-# - `sign` runs on a comment, always from the default branch. It records the
-#   commenter's signature and re-runs the pull request's `cla` check.
-#   Commenting `recheck` only re-runs the check. Comments from bots and on
-#   closed pull requests start nothing.
+# - `check` runs on `pull_request_target`, so this file and the script come
+#   from the base branch, never from the pull request, and on a `recheck`
+#   comment, from the default branch. It never checks out or runs the pull
+#   request's code: it reads the pull request and its commits through the
+#   API. Every commit author (paginated, deduplicated by account id) and the
+#   opener must be exempt or have signed; a commit whose author maps to no
+#   GitHub account fails, with what to do in the run summary.
+# - `sign` runs on a comment with the sign phrase, from the default branch.
+#   It records the commenter's signature, with the CLA revision (CLA.md's
+#   sha-256) and the comment URL, then evaluates again, directly, every open
+#   pull request the signer opened or authored a commit in. No pull request
+#   workflow is re-run.
 #
-# Neither job checks out or runs code from the pull request, and event fields
-# reach the scripts only through env, never through expressions in `run`.
+# Comments from bots and on closed pull requests start nothing. Both jobs
+# run .github/cla/cla.sh as fetched through the API at the commit this run
+# comes from. Event fields reach the scripts only through env, never
+# through expressions in `run`. .github/CODEOWNERS covers this file, the
+# script and CLA.md.
 
 on:
-  pull_request:
+  pull_request_target:
     types: [opened, reopened, synchronize]
   issue_comment:
     types: [created]
@@ -35,119 +39,73 @@ env:
   SIGNATURES_BRANCH: cla-signatures
   SIGNATURES_PATH: signatures/cla.json
   CLA_PATH: CLA.md
-  # GitHub logins, space-separated. Matched as plain strings in jq, never
-  # expanded by the shell.
-  ALLOWLIST: jturbide dependabot[bot]
+  # Exempt GitHub account ids, space-separated: jturbide (4306188), the
+  # maintainer, and dependabot[bot] (49699333).
+  EXEMPT_IDS: "4306188 49699333"
   PHRASE: I have read the CLA Document and I hereby sign the CLA
 
 jobs:
-  cla:
-    if: github.event_name == 'pull_request'
+  check:
+    if: >-
+      github.event_name == 'pull_request_target' ||
+      (github.event.issue.pull_request &&
+       github.event.issue.state == 'open' &&
+       github.event.comment.user.type != 'Bot' &&
+       github.event.comment.body == 'recheck')
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
+    # One evaluation per pull request at a time; a newer one waiting
+    # replaces an older one waiting, since each reads the latest state.
+    concurrency:
+      group: cla-check-${{ github.event.pull_request.number || github.event.issue.number }}
+      cancel-in-progress: false
     permissions:
       contents: read
       pull-requests: read
+      statuses: write
     steps:
-      - name: Check every commit author has signed
+      - name: Evaluate the pull request
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
-          PR: ${{ github.event.pull_request.number }}
-          COMMIT_COUNT: ${{ github.event.pull_request.commits }}
-          OPENER: ${{ github.event.pull_request.user.login }}
-          OPENER_ID: ${{ github.event.pull_request.user.id }}
-          OPENER_TYPE: ${{ github.event.pull_request.user.type }}
+          SCRIPT_REF: ${{ github.sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          PR: ${{ github.event.pull_request.number || github.event.issue.number }}
         run: |
           set -euo pipefail
-          # The commits endpoint lists at most 250 commits.
-          if [ "$COMMIT_COUNT" -gt 250 ]; then
-            echo "::error title=CLA not checked::This pull request has $COMMIT_COUNT commits; the check can read only 250. Squash or split it."
-            exit 1
-          fi
-          gh api --paginate "repos/$REPO/pulls/$PR/commits" \
-            --jq '.[] | {sha: .sha, id: (.author.id // null), login: (.author.login // null), type: (.author.type // null)}' \
-            > commits.jsonl
-          gh api "repos/$REPO/contents/$SIGNATURES_PATH?ref=$SIGNATURES_BRANCH" --jq '.content' \
-            | base64 -d > cla.json
-          # unlinked: short shas of commits with no GitHub account;
-          # bots: bot accounts not on the allowlist (they cannot sign);
-          # unsigned: people neither on the allowlist nor in cla.json.
-          jq -n --slurpfile commits commits.jsonl --slurpfile cla cla.json \
-            --arg allow "$ALLOWLIST" --arg opener "$OPENER" \
-            --argjson opener_id "$OPENER_ID" --arg opener_type "$OPENER_TYPE" '
-            ($allow | split(" ") | map(select(. != ""))) as $allow
-            | ([$cla[0].signedContributors[]?.id]) as $signed
-            | ([{id: $opener_id, login: $opener, type: $opener_type}]
-               + [$commits[] | select(.id != null) | {id, login, type}]
-               | unique_by(.id)
-               | map(select(.login as $l | $allow | index([$l]) | not))) as $rest
-            | {
-                unlinked: [$commits[] | select(.id == null) | .sha[0:12]] | unique,
-                bots: [$rest[] | select(.type == "Bot") | .login],
-                unsigned: [$rest[] | select(.type != "Bot")
-                           | select(.id as $i | $signed | index([$i]) | not) | .login]
-              }' > result.json
-          if jq -e '.unlinked == [] and .bots == [] and .unsigned == []' result.json > /dev/null; then
-            echo "Every commit author is on the allowlist or has signed the CLA."
-            exit 0
-          fi
-          cla_url="https://github.com/$REPO/blob/main/$CLA_PATH"
-          {
-            echo "## Contributor License Agreement"
-            echo
-            jq -r '.unsigned[] | "- @\(.) has not signed the CLA yet."' result.json
-            jq -r '.bots[] | "- @\(.) is a bot that is not on the allowlist; bots cannot sign, so a maintainer has to allowlist it."' result.json
-            jq -r '.unlinked[] | "- Commit \(.) has an author email linked to no GitHub account, so its author cannot be checked."' result.json
-            echo
-            if jq -e '.unsigned != []' result.json > /dev/null; then
-              echo "To sign, read the [CLA]($cla_url), then post this exact comment on the pull request:"
-              echo
-              echo "    $PHRASE"
-              echo
-            fi
-            if jq -e '.unlinked != []' result.json > /dev/null; then
-              echo "For a commit with no linked account, add its author email to the author's GitHub account (Settings, Emails), or amend the commit with an email that is, and push again."
-              echo
-            fi
-            echo "The check runs again after a signature. To run it again yourself (after signing on another pull request, or linking an email), comment \`recheck\`."
-          } >> "$GITHUB_STEP_SUMMARY"
-          n_unsigned=$(jq '.unsigned | length' result.json)
-          n_bots=$(jq '.bots | length' result.json)
-          n_unlinked=$(jq '.unlinked | length' result.json)
-          echo "::error title=CLA not signed::Unsigned authors: $n_unsigned, bots not allowlisted: $n_bots, commits with no linked account: $n_unlinked. The run summary says what to do; comment recheck to run the check again."
-          exit 1
+          gh api -H 'Accept: application/vnd.github.raw' \
+            "repos/$REPO/contents/.github/cla/cla.sh?ref=$SCRIPT_REF" > "$RUNNER_TEMP/cla.sh"
+          bash "$RUNNER_TEMP/cla.sh" check "$PR"
 
   sign:
-    # Only a comment from a person, on an open pull request, that signs or
-    # asks for a recheck starts a runner.
     if: >-
       github.event_name == 'issue_comment' &&
       github.event.issue.pull_request &&
       github.event.issue.state == 'open' &&
       github.event.comment.user.type != 'Bot' &&
-      (github.event.comment.body == 'recheck' ||
-       github.event.comment.body == 'I have read the CLA Document and I hereby sign the CLA')
+      github.event.comment.body == 'I have read the CLA Document and I hereby sign the CLA'
     runs-on: ubuntu-latest
-    timeout-minutes: 10
-    # No concurrency group: a pending run in a group is replaced by the next
-    # one, which would drop a signature. Writes are serialised by the sha
-    # condition on the update, retried on a conflict.
+    timeout-minutes: 15
+    # Signatures queue, none is cancelled or replaced.
+    concurrency:
+      group: cla-sign
+      cancel-in-progress: false
+      queue: max
     # contents: write to update signatures/cla.json on the cla-signatures
-    # branch; actions: write to re-run the pull request's check;
-    # pull-requests: read to find its head commit.
+    # branch; statuses: write to publish cla/verified; pull-requests: read
+    # to find the signer's open pull requests and their commits.
     permissions:
       contents: write
-      actions: write
       pull-requests: read
+      statuses: write
     steps:
-      - name: Record the signature
-        if: github.event.comment.body != 'recheck'
+      - name: Record the signature and evaluate the signer's pull requests
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           REPO_ID: ${{ github.event.repository.id }}
-          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          SCRIPT_REF: ${{ github.sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           PR: ${{ github.event.issue.number }}
           NAME: ${{ github.event.comment.user.login }}
           USER_ID: ${{ github.event.comment.user.id }}
@@ -156,92 +114,6 @@ jobs:
           CREATED_AT: ${{ github.event.comment.created_at }}
         run: |
           set -euo pipefail
-          # The agreement revision being signed: CLA.md's blob sha on the
-          # default branch, and its "Version x.y." line when it has one.
-          gh api "repos/$REPO/contents/$CLA_PATH?ref=$DEFAULT_BRANCH" > doc.json
-          doc_sha=$(jq -r '.sha' doc.json)
-          doc_version=$(jq -r '.content' doc.json | base64 -d \
-            | sed -n 's/^Version \([0-9][0-9.]*[0-9]\)\.\{0,1\}[[:space:]]*$/\1/p' | head -n 1)
-          for attempt in 1 2 3 4 5 6; do
-            gh api "repos/$REPO/contents/$SIGNATURES_PATH?ref=$SIGNATURES_BRANCH" > file.json
-            sha=$(jq -r '.sha' file.json)
-            jq -r '.content' file.json | base64 -d > cla.json
-            if jq -e --argjson id "$USER_ID" 'any(.signedContributors[]?; .id == $id)' cla.json > /dev/null; then
-              echo "$NAME has already signed."
-              exit 0
-            fi
-            jq --arg name "$NAME" --argjson id "$USER_ID" --argjson comment_id "$COMMENT_ID" \
-               --arg comment_url "$COMMENT_URL" --arg created_at "$CREATED_AT" \
-               --argjson repoId "$REPO_ID" --argjson pr "$PR" \
-               --arg doc_path "$CLA_PATH" --arg doc_sha "$doc_sha" --arg doc_version "$doc_version" \
-               '.signedContributors += [{name: $name, id: $id, comment_id: $comment_id,
-                 created_at: $created_at, repoId: $repoId, pullRequestNo: $pr,
-                 comment_url: $comment_url,
-                 claDocument: ({path: $doc_path, sha: $doc_sha}
-                   + (if $doc_version == "" then {} else {version: $doc_version} end))}]' \
-               cla.json > new.json
-            jq -n --arg message "@$NAME has signed the CLA in #$PR" \
-               --arg content "$(base64 -w0 new.json)" --arg sha "$sha" --arg branch "$SIGNATURES_BRANCH" \
-               '{message: $message, content: $content, sha: $sha, branch: $branch}' > body.json
-            if gh api -X PUT "repos/$REPO/contents/$SIGNATURES_PATH" --input body.json > put.out 2> put.err; then
-              echo "Recorded the signature of $NAME."
-              exit 0
-            fi
-            status=$(grep -o 'HTTP [0-9][0-9][0-9]' put.err | tail -n 1 | cut -d' ' -f2 || true)
-            conflict=false
-            case "$status" in
-              409) conflict=true ;;
-              422) grep -qi 'sha' put.err && conflict=true ;;
-            esac
-            if [ "$conflict" = true ]; then
-              # The file changed since it was read (sha mismatch).
-              echo "The signature file changed since it was read (HTTP $status); trying again."
-              sleep $((attempt * 2 + RANDOM % 3))
-              continue
-            fi
-            case "$status" in
-              403|404)
-                echo "::error::Could not record the signature of $NAME: HTTP $status. The token cannot write $SIGNATURES_PATH on $SIGNATURES_BRANCH (missing permission, branch protection, or no such branch)."
-                cat put.err >&2
-                exit 1
-                ;;
-              *)
-                echo "::error::Could not record the signature of $NAME: the update failed (${status:-no HTTP status})."
-                cat put.err >&2
-                exit 1
-                ;;
-            esac
-          done
-          echo "::error::Could not record the signature of $NAME: the update still conflicted (HTTP $status) after 6 attempts; comment the phrase again."
-          cat put.err >&2
-          exit 1
-
-      - name: Re-run the pull request's check
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-          PR: ${{ github.event.issue.number }}
-        run: |
-          set -euo pipefail
-          head=$(gh api "repos/$REPO/pulls/$PR" --jq '.head.sha')
-          run=$(gh api "repos/$REPO/actions/workflows/cla.yml/runs?event=pull_request&head_sha=$head&per_page=1" \
-            --jq '.workflow_runs[0].id // empty')
-          if [ -z "$run" ]; then
-            echo "No CLA check on $head yet; the next push runs it."
-            exit 0
-          fi
-          # A run still in progress may have read the file before the
-          # signature landed, and only a completed run can be re-run: wait
-          # for it, up to about three minutes.
-          status=$(gh api "repos/$REPO/actions/runs/$run" --jq '.status')
-          for _ in $(seq 18); do
-            [ "$status" = "completed" ] && break
-            sleep 10
-            status=$(gh api "repos/$REPO/actions/runs/$run" --jq '.status')
-          done
-          if [ "$status" != "completed" ]; then
-            echo "::warning::The CLA check on $head is still $status; comment recheck once it finishes."
-            exit 0
-          fi
-          gh api -X POST "repos/$REPO/actions/runs/$run/rerun" > /dev/null
-          echo "Re-ran the CLA check (run $run)."
+          gh api -H 'Accept: application/vnd.github.raw' \
+            "repos/$REPO/contents/.github/cla/cla.sh?ref=$SCRIPT_REF" > "$RUNNER_TEMP/cla.sh"
+          bash "$RUNNER_TEMP/cla.sh" sign
