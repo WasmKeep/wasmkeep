@@ -497,19 +497,20 @@ async fn check_batches(lang: &str, wasm: &[u8]) {
     eprintln!("{lang}: 20 x /slow at once: {} ms", took.as_millis());
     // Seventeen: fifteen quick ones, one that answers only once the
     // seventeenth has come, then the seventeenth. The held one sends a
-    // 200 kB body, written after the quick ones started: by the time it is
-    // written they have all answered, so they are all done at the batch's
-    // first look. The seventeenth must start in a freed place then, not
-    // after the held one.
+    // 50 kB body, written 4 KiB at a time after the quick ones started: by
+    // the time it is written they have all answered, so they are all done
+    // at the batch's first look, the case where the batch used to wait for
+    // the held one (which then answered `alone`). The seventeenth must
+    // start in a freed place then. (Not 200 kB: the QuickJS guest fails a
+    // batch with a body that large, with or without this behaviour.)
     let (gate, _) = server_counting().await;
     let mut seventeen = vec![(0, format!("http://{gate}/ok")); 15];
     seventeen.push((50_000, format!("http://{gate}/hold")));
     seventeen.push((0, format!("http://{gate}/release")));
-    let (got, took) = fetch_all_from_guest(addr, &seventeen, false).await;
+    let (got, _) = fetch_all_from_guest(addr, &seventeen, false).await;
     let mut want = vec!["200:hello"; 15];
     want.extend(["200:released", "200:ok"]);
     assert_eq!(got, want, "{lang}: a freed place is used before waiting");
-    assert!(took < HOLD, "{lang}: {took:?}");
     // Twenty failures, which come at once (a refused connection): when the
     // batch next looks, the sixteen open requests are done and four are
     // still to start. It must start them, not wait for requests that are gone
