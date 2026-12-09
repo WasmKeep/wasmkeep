@@ -1,12 +1,15 @@
 name: CI
 
 on:
+  # A push to main, or to a release branch (release/X.Y, for a patch once
+  # main has moved on), runs the full suite but macOS: the tests on Linux
+  # x86_64 and arm64, sharded, the S3 suites, every language and the
+  # PostgreSQL connector. The job "full suite" says whether a run was
+  # full; release.yml and publish.yml wait for it. The nightly schedule and
+  # a run by hand add macOS. A pull request runs the fast jobs and the
+  # Linux x86_64 tests.
   push:
-    branches: [main]
-  # The full suite (tests on Linux x86_64, arm64 and macOS, the S3 suites,
-  # every language) runs nightly, and by hand on the commit to tag before a
-  # release (release.yml waits for that run). Pushes and pull requests run
-  # the fast jobs only.
+    branches: [main, "release/**"]
   schedule:
     - cron: "17 6 * * *"
   workflow_dispatch:
@@ -27,11 +30,15 @@ defaults:
     shell: bash
 
 # A newer commit on the same branch replaces the run in progress, on a pull
-# request and on main alike: only the latest commit's result matters. The
+# request and on a push alike: only the latest commit's result matters. The
 # group includes the event, so a merge never cancels a full run started by
-# hand or by the nightly schedule.
+# hand or by the nightly schedule. A release commit (its message starts
+# with "release: ", the title of a release pull request) gets a group of
+# its own, keyed by its SHA: the next merge never cancels the run its tag
+# waits for. A pull request, scheduled or dispatched run has no head
+# commit, so its group ends in "latest".
 concurrency:
-  group: ci-${{ github.event_name }}-${{ github.ref }}
+  group: "ci-${{ github.event_name }}-${{ github.ref }}-${{ startsWith(github.event.head_commit.message, 'release: ') && github.sha || 'latest' }}"
   cancel-in-progress: true
 
 env:
@@ -39,14 +46,14 @@ env:
   RUSTFLAGS: -D warnings
 
 jobs:
-  # A pull request runs the fast jobs only (a minute or two): format, clippy,
-  # MSRV, the simulations, the examples, the C SDK's unit tests, licences,
-  # the docs. The suites that
-  # take ten minutes (the tests on both Linux platforms and macOS, every
-  # language, the S3 suites) run on main after the merge and nightly, and
-  # `./scripts/check.sh --full` runs them before a merge, locally. A release
-  # needs a passing run on its commit. Their names stay required checks: a
-  # skipped job reports as passed.
+  # A pull request runs format, clippy, MSRV, the simulations, the
+  # examples, the C SDK's unit tests, licences, the docs, and the Linux
+  # x86_64 tests in six shards.
+  # The arm64 tests, every language, the S3 suites and the PostgreSQL
+  # connector run on a push (main, release/**), nightly and by hand; macOS
+  # only nightly and by hand. Their names stay required checks: a skipped
+  # job reports as passed. A release needs a "full suite" that passed on
+  # its commit.
   #
   # Documentation, benchmark result files, the two release workflows
   # (which run on a tag or a published release) and the CodeQL workflow
@@ -57,10 +64,7 @@ jobs:
   # Every other job needs this one and runs unless it answered the literal
   # "false". `!cancelled()` is what makes them run when this job fails:
   # without a status function they would be skipped, and a skipped job
-  # counts as passed. The test jobs (three platforms), the S3 lease job and
-  # the languages job run only on
-  # the nightly schedule and on a dispatch (`gh workflow run ci.yml`), never
-  # on a pull request or a push: a push to main shows them as skipped.
+  # counts as passed.
   #
   # A run started for a draft runs the job "draft" first and nothing else,
   # unless the pull request is no longer a draft by then: this job, "docs
@@ -113,6 +117,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       code: ${{ steps.classify.outputs.code }}
+      advisories: ${{ steps.classify.outputs.advisories }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -233,17 +238,32 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - run: ./scripts/licenses.sh > THIRD_PARTY_LICENSES.md
 
+  # Bans, licenses and sources always. Advisories on a push, nightly and by
+  # hand, and on a pull request only when it changes a Cargo.lock or
+  # deny.toml (the output "advisories" of scripts/ci-changes.sh, "run" on
+  # any doubt): a new advisory is news about the dependencies, not about the
+  # pull request, and it turns main's run red, which blocks a release.
   deny:
     name: cargo-deny (advisories, licenses, sources)
     timeout-minutes: 15
     needs: changes
     if: ${{ !cancelled() && needs.changes.result != 'skipped' && (needs.changes.result != 'success' || needs.changes.outputs.code != 'false') }}
     runs-on: ubuntu-latest
+    env:
+      ADVISORIES: ${{ needs.changes.outputs.advisories != 'skip' }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2.1.1
+      - name: bans, licenses, sources
+        uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2.1.1
         with:
           command: check
+          command-arguments: bans licenses sources
+      - name: advisories
+        if: ${{ env.ADVISORIES == 'true' }}
+        uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2.1.1
+        with:
+          command: check
+          command-arguments: advisories
       # The examples are workspaces of their own, with lockfiles of their
       # own that the check above does not read: the same policy on each
       # (about ten seconds in all).
@@ -252,10 +272,12 @@ jobs:
           tool: cargo-deny@0.20.2
       - name: cargo-deny on the examples' lockfiles
         run: |
+          checks=(bans licenses sources)
+          if [ "$ADVISORIES" = true ]; then checks+=(advisories); else echo "advisories: not on this pull request"; fi
           for lock in examples/*/Cargo.lock examples/*/*/Cargo.lock; do
             dir=$(dirname "$lock")
             echo "::group::$dir"
-            cargo deny --locked --manifest-path "$dir/Cargo.toml" --config deny.toml check
+            cargo deny --locked --manifest-path "$dir/Cargo.toml" --config deny.toml check "${checks[@]}"
             echo "::endgroup::"
           done
 
@@ -272,18 +294,28 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
-  # Three jobs, not a matrix: a matrix skipped as a whole reports one check
-  # under its unexpanded name, and each of these names is a required check.
-  # 90 minutes: the full suite took 44 of 45 here, then 51 after the
-  # connector suites, and two runs on slow runners were stopped at 60 with
-  # nothing failing. A limit costs the queue nothing until a run hangs;
-  # splitting the TLS copy of the cluster suite into its own job would take
-  # a second runner and a second build.
+  # The workspace tests on Linux, each platform a matrix of shards
+  # (`nextest --partition hash:k/n`, `--no-fail-fast`, so a failure hides
+  # none after it), each shard a build of its own. A matrix skipped as a
+  # whole reports one check under its unexpanded name, so the required
+  # checks `test (ubuntu-latest)` and `test (ubuntu-24.04-arm)` are the
+  # aggregator jobs after each matrix. Unsharded, the suite took 51 to 53
+  # minutes on x86_64 and about as long on arm64.
+  #
+  # x86_64: six shards, on every run (a pull request too). A pull request
+  # uses the nextest `pr` profile (.config/nextest.toml): a test failing
+  # once is run again and reported as FLAKY. A push, nightly or dispatched
+  # run uses the default profile: no retry, and all of the cluster suite's
+  # TLS copy.
   test-linux:
-    name: test (ubuntu-latest)
-    timeout-minutes: 90
+    name: test shard (ubuntu-latest, ${{ matrix.shard }}/6)
+    timeout-minutes: 45
     needs: changes
-    if: ${{ !cancelled() && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && needs.changes.result != 'skipped' && (needs.changes.result != 'success' || needs.changes.outputs.code != 'false') }}
+    if: ${{ !cancelled() && needs.changes.result != 'skipped' && (needs.changes.result != 'success' || needs.changes.outputs.code != 'false') }}
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6]
     runs-on: ubuntu-latest
     services:
       postgres:
@@ -301,9 +333,10 @@ jobs:
       WASMKEEP_TEST_POSTGRES_URL: postgres://postgres:feed-test@localhost:5432/feed_test
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      # The shards build the same thing: one of them saves the cache.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.ref == 'refs/heads/main' && matrix.shard == 1 }}
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 26
@@ -315,26 +348,45 @@ jobs:
       - uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
         with:
           tool: cargo-nextest@0.9.151
-      # Nightly and dispatched runs (the only ones this job has) run all of
-      # the cluster suite's TLS copy; the `pr` profile (.config/nextest.toml)
-      # is for a pull request run by hand.
-      - run: cargo nextest run --workspace --locked --no-tests=pass ${{ github.event_name == 'pull_request' && '--profile pr' || '' }}
+      - run: cargo nextest run --workspace --locked --no-tests=pass --no-fail-fast --partition hash:${{ matrix.shard }}/6 ${{ github.event_name == 'pull_request' && '--profile pr' || '' }}
 
+  # The required check: fails unless every shard passed, or all were
+  # skipped (a draft, or a pull request that changes no code). It runs when
+  # a shard failed (`!cancelled()`): without it this job would be skipped,
+  # and a skipped required check counts as passed.
+  test-linux-result:
+    name: test (ubuntu-latest)
+    needs: [changes, test-linux]
+    if: ${{ !cancelled() && needs.changes.result != 'skipped' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - env:
+          RESULT: ${{ needs.test-linux.result }}
+        run: |
+          echo "shards: $RESULT"
+          case "$RESULT" in
+            success|skipped) ;;
+            *) echo "::error::a test shard on ubuntu-latest did not pass ($RESULT): see the shard jobs"; exit 1 ;;
+          esac
+
+  # arm64: four shards, on a push, nightly and by hand; never on a pull
+  # request (its check reports as passed there, from the aggregator below).
   test-linux-arm:
-    name: test (ubuntu-24.04-arm)
-    # The whole workspace on the arm64 runner took 40 to 45 minutes in the
-    # dispatched and nightly runs of early December, and was cancelled at
-    # 45 with every test so far passing (3,450 of 3,627 in one run). Still
-    # ended if it hangs.
-    timeout-minutes: 60
+    name: test shard (ubuntu-24.04-arm, ${{ matrix.shard }}/4)
+    timeout-minutes: 45
     needs: changes
-    if: ${{ !cancelled() && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && needs.changes.result != 'skipped' && (needs.changes.result != 'success' || needs.changes.outputs.code != 'false') }}
+    if: ${{ !cancelled() && github.event_name != 'pull_request' && needs.changes.result != 'skipped' && (needs.changes.result != 'success' || needs.changes.outputs.code != 'false') }}
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
     runs-on: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.ref == 'refs/heads/main' && matrix.shard == 1 }}
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 26
@@ -346,17 +398,31 @@ jobs:
       - uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
         with:
           tool: cargo-nextest@0.9.151
-      # Nightly and dispatched runs (the only ones this job has) run all of
-      # the cluster suite's TLS copy; the `pr` profile (.config/nextest.toml)
-      # is for a pull request run by hand.
-      - run: cargo nextest run --workspace --locked --no-tests=pass ${{ github.event_name == 'pull_request' && '--profile pr' || '' }}
+      - run: cargo nextest run --workspace --locked --no-tests=pass --no-fail-fast --partition hash:${{ matrix.shard }}/4
 
-  # Not on pull requests or pushes: macOS is no release target and has no
-  # code path of its own, its runners are the scarcest, and this is the
-  # slowest job. It runs nightly and in a run started by hand (the full suite
-  # a release needs), with the `macos` nextest profile: a test that fails
+  test-linux-arm-result:
+    name: test (ubuntu-24.04-arm)
+    needs: [changes, test-linux-arm]
+    if: ${{ !cancelled() && needs.changes.result != 'skipped' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - env:
+          RESULT: ${{ needs.test-linux-arm.result }}
+        run: |
+          echo "shards: $RESULT"
+          case "$RESULT" in
+            success|skipped) ;;
+            *) echo "::error::a test shard on ubuntu-24.04-arm did not pass ($RESULT): see the shard jobs"; exit 1 ;;
+          esac
+
+  # Not on pull requests or pushes, and not part of "full suite": macOS is
+  # no release target and has no code path of its own, its runners are the
+  # scarcest, and this is the slowest job. It runs nightly and in a run
+  # started by hand, with the `macos` nextest profile: a test that fails
   # there is retried up to twice and reported as FLAKY, a test failing every
-  # time still fails the job. On a pull request the check reports as skipped.
+  # time still fails the job. On a pull request or a push the check reports
+  # as skipped, which a required check counts as passed.
   test-macos:
     name: test (macos-latest)
     timeout-minutes: 90
@@ -474,7 +540,7 @@ jobs:
     name: leases on an S3 API (moto)
     timeout-minutes: 45
     needs: changes
-    if: ${{ !cancelled() && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && needs.changes.result != 'skipped' && (needs.changes.result != 'success' || needs.changes.outputs.code != 'false') }}
+    if: ${{ !cancelled() && github.event_name != 'pull_request' && needs.changes.result != 'skipped' && (needs.changes.result != 'success' || needs.changes.outputs.code != 'false') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -505,7 +571,7 @@ jobs:
     name: connect (PostgreSQL)
     timeout-minutes: 45
     needs: changes
-    if: ${{ !cancelled() && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && needs.changes.result != 'skipped' && (needs.changes.result != 'success' || needs.changes.outputs.code != 'false') }}
+    if: ${{ !cancelled() && github.event_name != 'pull_request' && needs.changes.result != 'skipped' && (needs.changes.result != 'success' || needs.changes.outputs.code != 'false') }}
     runs-on: ubuntu-latest
     services:
       postgres:
@@ -521,7 +587,7 @@ jobs:
           --health-interval 5s --health-timeout 5s --health-retries 10
     env:
       WASMKEEP_TEST_POSTGRES_URL: postgres://postgres:feed-test@localhost:5432/feed_test
-      # A dispatched or scheduled run has no pull request base: compare
+      # A push, dispatched or scheduled run has no pull request base: compare
       # with this commit, so check.sh runs its light checks and --connect.
       CHECK_BASE: HEAD
     steps:
@@ -567,7 +633,7 @@ jobs:
     name: every language passes the same tests
     timeout-minutes: 40
     needs: changes
-    if: ${{ !cancelled() && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && needs.changes.result != 'skipped' && (needs.changes.result != 'success' || needs.changes.outputs.code != 'false') }}
+    if: ${{ !cancelled() && github.event_name != 'pull_request' && needs.changes.result != 'skipped' && (needs.changes.result != 'success' || needs.changes.outputs.code != 'false') }}
     runs-on: ubuntu-24.04
     env:
       WASMKEEP_REQUIRE_LANGS: "1"
@@ -808,3 +874,49 @@ jobs:
       # against the unpacked package. Nothing is published.
       - name: the Rust SDK packaged, then examples/counter against the unpacked crate
         run: ./scripts/package-rust-sdk.sh
+
+  # Whether this run was the full suite, judged by what ran rather than by
+  # the event: every job below concluded success (a skipped one fails here).
+  # release.yml and publish.yml build and publish only a commit with a
+  # "full suite" that passed, in a run on main or on the release branch.
+  # It runs on a push, nightly and by hand; skipped on a pull request, and
+  # not a required check. macOS is not in it: it runs nightly and by hand
+  # only. The shard matrices are listed beside their aggregators, which
+  # accept a matrix skipped as a whole.
+  full-suite:
+    name: full suite
+    needs:
+      - changes
+      - fmt
+      - script-tests
+      - benchmark-publication
+      - licenses
+      - deny
+      - clippy
+      - c-sdk
+      - test-linux
+      - test-linux-result
+      - test-linux-arm
+      - test-linux-arm-result
+      - msrv
+      - sim
+      - s3
+      - connect
+      - ltx
+      - languages
+      - docs
+      - examples
+    if: ${{ !cancelled() && github.event_name != 'pull_request' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<<"$NEEDS"
+          failed=$(jq -r '[to_entries[] | select(.value.result != "success") | .key] | join(", ")' <<<"$NEEDS")
+          if [ -n "$failed" ]; then
+            echo "::error::not the full suite: $failed did not succeed"
+            exit 1
+          fi
+          echo "every job of the full suite passed"

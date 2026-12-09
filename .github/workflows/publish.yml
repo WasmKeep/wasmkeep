@@ -123,23 +123,51 @@ jobs:
           [ "$draft" = false ] || { echo "::error::the release $TAG is still a draft"; exit 1; }
           [[ $TAG =~ ^v([0-9]+\.[0-9]+)\.[0-9]+ ]] || { echo "::error::$TAG is not vX.Y.Z"; exit 1; }
           line=${BASH_REMATCH[1]}
-          # The same full-run gate as release.yml, including releases made
-          # by hand. Push runs contain only the fast jobs and do not count.
-          run=$(gh run list --workflow ci.yml --commit "$SHA" --limit 50 \
-            --json event,status,conclusion,headBranch \
-            | jq -r --arg line "$line" '[.[]
-                | select(.event == "workflow_dispatch" or .event == "schedule")
-                | select(.headBranch == "main" or .headBranch == "release/\($line)"
-                         or (.headBranch | startswith("release/\($line).")))][0]
-                | "\(.status) \(.conclusion)"')
-          read -r status conclusion <<<"$run"
-          echo "CI on $SHA: $status $conclusion"
-          case "$status $conclusion" in
-            "completed success") ;;
-            "null null"|" ") echo "::error::no full CI run on main or release/$line for $SHA: is $TAG on a commit of one of them?"; exit 1 ;;
-            completed*) echo "::error::CI concluded $conclusion on $SHA: run CI again on that commit, then this workflow"; exit 1 ;;
-            *) echo "::error::CI is $status on $SHA: wait for it, then run this workflow again"; exit 1 ;;
-          esac
+          # The same rule as release.yml's, for releases made by hand too.
+          # Among the CI runs for this commit on main or on the release
+          # branch of the tag's minor version (release/X.Y or release/X.Y.Z),
+          # of any event (the push, the nightly, a run by hand), the commit
+          # passed if any run's job "full suite" concluded success (its
+          # latest attempt: a re-run replaces it). A run on another branch
+          # does not count. While a run without that success is queued or in
+          # progress, wait for it, within this job's time limit; once none
+          # is, fail. A listing or a job query that fails is tried again.
+          tries=12 pause=60 empty=0
+          for try in $(seq "$tries"); do
+            if ! runs=$(gh run list --workflow ci.yml --commit "$SHA" --limit 100 \
+                --json databaseId,event,status,conclusion,headBranch \
+                | jq -c --arg line "$line" '[.[]
+                    | select(.headBranch == "main" or .headBranch == "release/\($line)"
+                             or (.headBranch | startswith("release/\($line).")))]'); then
+              echo "::warning::could not list the CI runs for $SHA: trying again"
+              sleep "$pause"; continue
+            fi
+            waiting=0
+            while read -r id event status branch; do
+              if full=$(gh api "repos/$GH_REPO/actions/runs/$id/jobs?per_page=100" --paginate \
+                  --jq '.jobs[] | select(.name == "full suite") | .conclusion'); then
+                echo "run $id ($event on $branch): $status, full suite: ${full:-not run}"
+                [ "$full" = success ] && { echo "CI passed on $SHA: full suite in run $id"; exit 0; }
+              else
+                echo "::warning::could not read the jobs of run $id: trying again"
+                waiting=$((waiting + 1))
+              fi
+              [ "$status" = completed ] || waiting=$((waiting + 1))
+            done < <(jq -r '.[] | "\(.databaseId) \(.event) \(.status) \(.headBranch)"' <<<"$runs")
+            if [ "$(jq length <<<"$runs")" -eq 0 ]; then
+              empty=$((empty + 1))
+              if [ "$empty" -ge 3 ]; then
+                echo "::error::no CI run on main or release/$line for $SHA: is $TAG on a commit of one of them?"
+                exit 1
+              fi
+            elif [ "$waiting" -eq 0 ]; then
+              echo "::error::no CI run on main or release/$line for $SHA has a full suite that passed, and none is still running: re-run the failed jobs of its run, then this workflow"
+              exit 1
+            fi
+            [ "$try" -lt "$tries" ] && sleep "$pause"
+          done
+          echo "::error::CI on $SHA is still running after $((tries * pause / 60)) minutes: run this workflow again once its full suite has passed"
+          exit 1
       # An environment that does not exist is created without reviewers by
       # the first job that names it, and one that accepts any ref lets a
       # copy of this file on a branch publish: refuse both.
