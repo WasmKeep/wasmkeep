@@ -87,6 +87,13 @@ The text under a version's heading is its GitHub release text
   released page could point at an example that had changed or moved since.
   The links now name the release's tag, the files the build checked.
 
+### Fixed
+
+- `wasmkeep deploy --rollback --writes CLASS=MODE` is refused before
+  the bucket is read, like `--access`, `--config` and the other flags
+  that say what a version is. It was accepted and ignored: the rollback
+  restored the previous version's write modes without a word.
+
 ## 0.13.0 (2026-12-08)
 
 **A PostgreSQL connector: an app declares a database in `[connections]`,
