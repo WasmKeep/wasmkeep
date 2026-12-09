@@ -77,8 +77,14 @@ function setup(): ActorResponse {
     try {
       withRetry(() => pg.exec(BINDING, sql));
     } catch (e) {
-      // Two actors creating the same table at once: one wins.
-      if (e instanceof pg.PgError && (e.sqlstate === "23505" || e.sqlstate === "42P07")) continue;
+      // Two actors creating the same table at once: one wins. The other can
+      // see the table (42P07), its row type (42710), or the catalog row
+      // (23505) already there.
+      if (
+        e instanceof pg.PgError &&
+        (e.sqlstate === "23505" || e.sqlstate === "42P07" || e.sqlstate === "42710")
+      )
+        continue;
       return failed(e);
     }
   }

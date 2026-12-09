@@ -117,8 +117,10 @@ fn setup() -> Answer {
     for sql in SCHEMA {
         match with_retry(|| pg::exec(BINDING, sql, &[])) {
             Ok(_) => {}
-            // Two actors creating the same table at once: one wins.
-            Err(e) if matches!(e.sqlstate(), Some("23505" | "42P07")) => {}
+            // Two actors creating the same table at once: one wins. The
+            // other can see the table (42P07), its row type (42710), or
+            // the catalog row (23505) already there.
+            Err(e) if matches!(e.sqlstate(), Some("23505" | "42P07" | "42710")) => {}
             Err(e) => return failed(&e),
         }
     }
