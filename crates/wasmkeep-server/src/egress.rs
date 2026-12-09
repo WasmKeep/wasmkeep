@@ -433,7 +433,7 @@ pub(crate) fn guest_wasi_builder() -> wasmtime_wasi::WasiCtxBuilder {
 /// end ([`EgressHooks::end_event`]) every request it left open is cut,
 /// whether still connecting or with its response or body still held by
 /// the guest, and gives its permits back, and a body the guest kept reads
-/// nothing more. A store stays resident between events, so a response
+/// nothing more (past a frame its stream had fetched). A store stays resident between events, so a response
 /// the guest kept in a global would otherwise hold its budgets for as
 /// long as the actor stays resident.
 #[derive(Debug, Clone)]
@@ -479,8 +479,19 @@ struct OpenRequest {
 
 impl Drop for OpenRequest {
     fn drop(&mut self) {
-        let permits = open_requests(&self.open).held.remove(&self.id);
+        let mut open = open_requests(&self.open);
+        let permits = open.held.remove(&self.id);
+        #[cfg(test)]
+        tests::RELEASING.with(|pause| {
+            if let Some(pause) = &*pause.borrow() {
+                pause();
+            }
+        });
+        // Given back before the lock is: `end_event`, which takes it,
+        // must not return while a permit it no longer finds is still held
+        // by a worker finishing on another thread.
         drop(permits);
+        drop(open);
     }
 }
 
@@ -523,7 +534,8 @@ impl EgressHooks {
 
     /// Ends the event: every outbound request it sent and left open is cut:
     /// its permits come back now and its connection closes. A body the
-    /// guest still holds reads nothing more, even what had arrived.
+    /// guest still holds reads nothing more, even what had arrived, past
+    /// the one frame its stream may have fetched in the event.
     pub fn end_event(&self) {
         // Taken back here rather than when each request's future or
         // worker is next polled: those run on `wasi:http`'s tasks, and the
@@ -919,9 +931,10 @@ impl http_body::Body for ResponseBody {
     ) -> Poll<Option<Result<http_body::Frame<Bytes>, Error>>> {
         // A body kept past its event reads nothing more, not even what had
         // arrived and waits in the connection's buffers: the response is
-        // the event's, as its permits are. (The rest of a frame the guest
-        // had started reading in its event is held by `wasi:http`, out of
-        // reach here.)
+        // the event's, as its permits are. A frame already fetched in the
+        // event (by a read or by a wait for the stream to be ready) is held
+        // in `wasi:http`'s own input stream, which no hook reaches: the
+        // guest can still read that one frame.
         if self.sent_in.ended() {
             return Poll::Ready(Some(Err(ended_error())));
         }
@@ -957,6 +970,13 @@ mod tests {
     #![allow(clippy::unwrap_used)] // test code
 
     use super::*;
+
+    thread_local! {
+        /// Run on this thread by a request giving its permits back, between
+        /// taking them from the open requests and giving them back.
+        pub(super) static RELEASING: std::cell::RefCell<Option<Box<dyn Fn()>>> =
+            const { std::cell::RefCell::new(None) };
+    }
 
     fn ip(s: &str) -> IpAddr {
         s.parse().unwrap()
@@ -1636,6 +1656,111 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(hooks.requests.available_permits(), PER_ACTOR_REQUESTS);
+        assert_eq!(policy.app.requests.available_permits(), PER_NODE_REQUESTS);
+    }
+
+    /// Through `wasi:http`'s own input stream: a frame the stream fetched in
+    /// the event (here by a wait for readiness) is out of the host's reach
+    /// and can still be read; what had arrived after it cannot, although
+    /// the server had sent the whole response.
+    #[tokio::test]
+    async fn a_kept_body_stream_reads_only_the_frame_it_had_fetched() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use wasmtime_wasi::p2::{InputStream as _, Pollable as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (more_tx, more) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut seen = Vec::new();
+            let mut buf = [0u8; 1024];
+            while !seen.ends_with(b"\r\n\r\n") {
+                let n = stream.read(&mut buf).await.unwrap();
+                seen.extend_from_slice(&buf[..n]);
+            }
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\ncontent-length: 10\r\nconnection: close\r\n\r\nfirst",
+                )
+                .await
+                .unwrap();
+            let _ = more.await;
+            stream.write_all(b"rest!").await.unwrap();
+            while stream.read(&mut buf).await.is_ok_and(|n| n > 0) {}
+        });
+        let mut hooks = EgressHooks::new(Arc::new(EgressPolicy::allowing(vec![
+            "127.0.0.1".parse().unwrap(),
+        ])));
+        let url = format!("http://127.0.0.1:{port}/");
+        let (response, worker) =
+            Pin::from(hooks.send_request(request_to(&url), None, Box::new(async { Ok(()) })))
+                .await
+                .unwrap();
+        let worker = tokio::spawn(Pin::from(worker));
+        let mut body = wasmtime_wasi_http::p2::body::HostIncomingBody::new(response.into_body());
+        let mut stream = body.take_stream().unwrap();
+        // The guest waits for its stream: the first frame is fetched.
+        tokio::time::timeout(Duration::from_secs(5), stream.ready())
+            .await
+            .unwrap();
+        // The rest arrives and the connection is done: all of it is here
+        // when the event ends.
+        more_tx.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), worker)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        hooks.end_event();
+        assert_eq!(&stream.read(64).unwrap()[..], b"first");
+        let rest = stream.read(64);
+        assert!(rest.is_err(), "{rest:?}");
+    }
+
+    /// The end of an event does not return while a request finishing on
+    /// another thread has taken its permits from the open requests but
+    /// not yet given them back: the next event would find them held.
+    #[test]
+    fn the_end_of_an_event_waits_for_a_request_giving_its_permits_back() {
+        use std::sync::mpsc;
+        let policy = Arc::new(EgressPolicy::allowing(Vec::new()));
+        let hooks = EgressHooks::new(Arc::clone(&policy));
+        let open = hooks.open((
+            Arc::clone(&hooks.requests).try_acquire_owned().unwrap(),
+            Arc::clone(&policy.app.requests)
+                .try_acquire_owned()
+                .unwrap(),
+            Arc::clone(&policy.limits.requests)
+                .try_acquire_owned()
+                .unwrap(),
+        ));
+        let (taken_tx, taken) = mpsc::channel();
+        let (go, gate) = mpsc::channel::<()>();
+        // A worker finishing: it stops between taking its permits and
+        // giving them back, until `go`.
+        let worker = std::thread::spawn(move || {
+            RELEASING.with(|pause| {
+                *pause.borrow_mut() = Some(Box::new(move || {
+                    taken_tx.send(()).unwrap();
+                    let _ = gate.recv();
+                }));
+            });
+            drop(open);
+        });
+        taken.recv().unwrap();
+        let (ended_tx, ended) = mpsc::channel();
+        let ending = hooks.clone();
+        let ender = std::thread::spawn(move || {
+            ending.end_event();
+            ended_tx.send(ending.requests.available_permits()).unwrap();
+        });
+        // Returning now, it would see the worker's permit still held.
+        let early = ended.recv_timeout(Duration::from_millis(200));
+        go.send(()).unwrap();
+        let seen = early.unwrap_or_else(|_| ended.recv().unwrap());
+        worker.join().unwrap();
+        ender.join().unwrap();
+        assert_eq!(seen, PER_ACTOR_REQUESTS);
         assert_eq!(policy.app.requests.available_permits(), PER_NODE_REQUESTS);
     }
 

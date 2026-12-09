@@ -560,9 +560,10 @@ A request lasts no longer than the event that sent it: when the event
 ends, a request still open (a response or body the guest kept in a
 global and did not finish reading) is cut. Its slot comes back at once,
 so the next event can send, and its connection closes. A kept body
-reads nothing more: reading it in a later event fails, even when the
-server had sent it all (only the rest of a chunk the guest had started
-reading in its own event can still come out).
+reads nothing more past one chunk: reading it in a later event fails,
+even when the server had sent it all, once the chunk its stream had
+already fetched in the event (by a read, or by waiting for the stream
+to be ready) is used up. That chunk can still be read.
 
 ## Socket capacity
 

@@ -38,13 +38,15 @@ The text under a version's heading is its GitHub release text
   second write of its record, only while that store's node announces the
   word, so 0.13.0 and 0.13.1 nodes can run side by side in either
   direction; it gates no format.
-- **A body kept past its event reads nothing more.** Outbound HTTP: in
-  0.13.0 a response body an actor kept in a global past its event could
-  still be read in a later event up to what had arrived, and in full if
-  the server had sent it all. Reading it in a later event now fails,
-  like reading past what had arrived did; only the rest of a chunk the
-  guest had started reading in its own event can still come out. Read a
-  response within the event that sent its request.
+- **A body kept past its event reads nothing more past one chunk.**
+  Outbound HTTP: in 0.13.0 a response body an actor kept in a global
+  past its event could still be read in a later event up to what had
+  arrived, and in full if the server had sent it all. Reading it in a
+  later event now fails, like reading past what had arrived did, except
+  for the one chunk its stream had already fetched in the event (by a
+  read, or by waiting for the stream to be ready): that chunk is held by
+  `wasi:http` itself and can still be read. Read a response within the
+  event that sent its request.
 
 ### Fixed
 
