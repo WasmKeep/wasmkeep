@@ -89,9 +89,9 @@ env:
 
 jobs:
   # A release is built only from a commit CI has passed on. For a tag, this
-  # waits for a full CI run on the tagged commit, on main or on the release
+  # waits for a CI run on the tagged commit, on main or on the release
   # branch of the tag's minor version (a patch cut once main has moved on),
-  # and fails unless it succeeded: run CI again, then this workflow again.
+  # whose job "full suite" passed, and fails if none did.
   # Anything else (a dry run, a pull request) passes at once.
   ci:
     name: CI passed on this commit
@@ -156,30 +156,51 @@ jobs:
           [ "$REF_TYPE" = tag ] || { echo "not a tag: nothing to wait for"; exit 0; }
           [[ $TAG =~ ^v([0-9]+\.[0-9]+)\.[0-9]+ ]] || { echo "::error::$TAG is not vX.Y.Z"; exit 1; }
           line=${BASH_REMATCH[1]}
-          for _ in $(seq 160); do
-            # The latest full CI run for this commit on main, or on the
-            # release branch of the tag's minor version (release/X.Y or
-            # release/X.Y.Z, for a patch cut from a tag once main has moved
-            # on): started by hand (workflow_dispatch) before tagging, or
-            # the nightly one. A run on any other branch does not count.
-            # Runs on push are the fast jobs only and do not count. A
-            # re-run replaces its conclusion.
-            read -r status conclusion < <(gh run list --workflow ci.yml --commit "$SHA" \
-              --limit 50 --json event,status,conclusion,headBranch \
-              | jq -r --arg line "$line" '[.[]
-                  | select(.event == "workflow_dispatch" or .event == "schedule")
-                  | select(.headBranch == "main" or .headBranch == "release/\($line)"
-                           or (.headBranch | startswith("release/\($line).")))][0]
-                  | "\(.status) \(.conclusion)"') || true
-            echo "CI on $SHA: $status $conclusion"
-            if [ "$status" = completed ]; then
-              [ "$conclusion" = success ] && exit 0
-              echo "::error::CI did not pass on $SHA ($conclusion): run it again, then this workflow"
+          # The rule, the same in publish.yml. Among the CI runs for this
+          # commit on main or on the release branch of the tag's minor
+          # version (release/X.Y or release/X.Y.Z), of any event (the push,
+          # the nightly, a run by hand), the commit passed if any run's job
+          # "full suite" concluded success (its latest attempt: a re-run
+          # replaces it). A run on another branch does not count. While a
+          # run without that success is queued or in progress, wait for it;
+          # once none is, fail. A listing or a job query that fails is tried
+          # again.
+          tries=75 pause=60 empty=0
+          for try in $(seq "$tries"); do
+            if ! runs=$(gh run list --workflow ci.yml --commit "$SHA" --limit 100 \
+                --json databaseId,event,status,conclusion,headBranch \
+                | jq -c --arg line "$line" '[.[]
+                    | select(.headBranch == "main" or .headBranch == "release/\($line)"
+                             or (.headBranch | startswith("release/\($line).")))]'); then
+              echo "::warning::could not list the CI runs for $SHA: trying again"
+              sleep "$pause"; continue
+            fi
+            waiting=0
+            while read -r id event status branch; do
+              if full=$(gh api "repos/$GH_REPO/actions/runs/$id/jobs?per_page=100" --paginate \
+                  --jq '.jobs[] | select(.name == "full suite") | .conclusion'); then
+                echo "run $id ($event on $branch): $status, full suite: ${full:-not run}"
+                [ "$full" = success ] && { echo "CI passed on $SHA: full suite in run $id"; exit 0; }
+              else
+                echo "::warning::could not read the jobs of run $id: trying again"
+                waiting=$((waiting + 1))
+              fi
+              [ "$status" = completed ] || waiting=$((waiting + 1))
+            done < <(jq -r '.[] | "\(.databaseId) \(.event) \(.status) \(.headBranch)"' <<<"$runs")
+            if [ "$(jq length <<<"$runs")" -eq 0 ]; then
+              # A run is listed a few seconds after its push: three tries.
+              empty=$((empty + 1))
+              if [ "$empty" -ge 3 ]; then
+                echo "::error::no CI run on main or release/$line for $SHA: tag a commit of one of them, after its push run's full suite passed"
+                exit 1
+              fi
+            elif [ "$waiting" -eq 0 ]; then
+              echo "::error::no CI run on main or release/$line for $SHA has a full suite that passed, and none is still running: fix forward and tag a new commit, or re-run the failed jobs of its run, then this workflow"
               exit 1
             fi
-            sleep 30
+            [ "$try" -lt "$tries" ] && sleep "$pause"
           done
-          echo "::error::no finished full CI run on main or release/$line for $SHA: run gh workflow run ci.yml --ref <that branch> on it before tagging"
+          echo "::error::CI on $SHA is still running after $((tries * pause / 60)) minutes: re-run this workflow once its full suite has passed"
           exit 1
 
   # The example components a release carries: the counter of the README's
