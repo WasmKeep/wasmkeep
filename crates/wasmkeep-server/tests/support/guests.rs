@@ -9,6 +9,15 @@ use wasmtime::component::Component;
 /// Builds the guest crate at `dir` (relative to the wasmkeep-server crate)
 /// for wasm32-wasip2 and returns the component bytes.
 pub(crate) fn build_guest(dir: &str, name: &str) -> Vec<u8> {
+    // CI builds the guests before the run (scripts/build-test-guests.sh) and
+    // names the directory of components here: a test then reads its guest
+    // instead of building it cold inside its time limit. A guest missing
+    // there is built as below.
+    if let Some(prebuilt) = std::env::var_os("WASMKEEP_TEST_GUESTS")
+        && let Ok(bytes) = std::fs::read(PathBuf::from(prebuilt).join(format!("{name}.wasm")))
+    {
+        return bytes;
+    }
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(dir);
     // Share one successful build across nextest's per-test processes. A new
     // run always asks Cargo to check freshness, including SDK and WIT changes.

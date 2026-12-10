@@ -348,6 +348,16 @@ jobs:
       - uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
         with:
           tool: cargo-nextest@0.9.151
+      # Every guest the server tests build at run time, built once before
+      # the run, in one target directory, instead of cold inside the tests'
+      # time limits (scripts/build-test-guests.sh says why). The tests read
+      # them from WASMKEEP_TEST_GUESTS.
+      - name: Test guests
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/test-guests-build
+        run: |
+          ./scripts/build-test-guests.sh "$RUNNER_TEMP/test-guests"
+          echo "WASMKEEP_TEST_GUESTS=$RUNNER_TEMP/test-guests" >> "$GITHUB_ENV"
       - run: cargo nextest run --workspace --locked --no-tests=pass --no-fail-fast --partition hash:${{ matrix.shard }}/6 ${{ github.event_name == 'pull_request' && '--profile pr' || '' }}
 
   # The required check: fails unless every shard passed, or all were
@@ -398,6 +408,16 @@ jobs:
       - uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
         with:
           tool: cargo-nextest@0.9.151
+      # Every guest the server tests build at run time, built once before
+      # the run, in one target directory, instead of cold inside the tests'
+      # time limits (scripts/build-test-guests.sh says why). The tests read
+      # them from WASMKEEP_TEST_GUESTS.
+      - name: Test guests
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/test-guests-build
+        run: |
+          ./scripts/build-test-guests.sh "$RUNNER_TEMP/test-guests"
+          echo "WASMKEEP_TEST_GUESTS=$RUNNER_TEMP/test-guests" >> "$GITHUB_ENV"
       - run: cargo nextest run --workspace --locked --no-tests=pass --no-fail-fast --partition hash:${{ matrix.shard }}/4
 
   test-linux-arm-result:
