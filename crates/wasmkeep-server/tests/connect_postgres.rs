@@ -373,18 +373,31 @@ async fn caps_stop_the_answer_while_it_is_read() {
     // alone, never kept in a batch of one (ADR 0032, section 8). Alone, the
     // host stops reading at the cap, closes the connection and sends the
     // cancel while the server may still be sending the row: whether the
-    // implicit transaction commits first depends on that race, so either
-    // count is right, and the statement never runs twice.
+    // implicit transaction commits first depends on that race (the server
+    // logs "connection to client lost" when it loses), so either count is
+    // right, and the statement never runs twice. The count is read once
+    // the statement's backend is gone: before, a commit may still come.
     let t = table("big");
     post(&node, "a", "exec", &format!("CREATE TABLE {t} (v text)")).await;
     let alone = post(
         &node,
         "a",
         "query",
-        &format!("INSERT INTO {t} VALUES (repeat('y', 200000)) RETURNING v"),
+        &format!("INSERT INTO {t} VALUES (repeat('y', 200000)) /* k2alone */ RETURNING v"),
     )
     .await;
     assert!(alone.contains("TooLarge"), "{alone}");
+    eventually("the capped INSERT's backend is gone", async || {
+        post(
+            &node,
+            "q",
+            "query?b=admin",
+            "SELECT count(*) FROM pg_stat_activity WHERE query LIKE '%k2alone%' AND query NOT LIKE '%pg_stat_activity%'",
+        )
+        .await
+            == "Int64(0)"
+    })
+    .await;
     let count = format!("SELECT count(*) FROM {t}");
     let kept = post(&node, "a", "query", &count).await;
     assert!(kept == "Int64(0)" || kept == "Int64(1)", "{kept}");

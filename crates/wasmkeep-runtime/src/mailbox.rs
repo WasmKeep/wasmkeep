@@ -919,6 +919,12 @@ impl<S> Drop for Waiting<S> {
 
 /// An actor of `inner` went idle: its set's waiters may evict it, and so
 /// may those of the other members of its pool, if any wait.
+///
+/// Called after the idle time is stored in `last`. The pool skips the
+/// wake-up when nobody waits, so a waiter arriving meanwhile must not miss
+/// both: it counts itself in the pool, then reads `last` in its eviction
+/// scan; the actor stores `last`, then reads the pool's count. All four
+/// are `SeqCst`, so at least one of them sees the other.
 fn went_idle<S>(inner: &Inner<S>) {
     inner.capacity_changed.notify_waiters();
     if let Some(pool) = inner.pool.get() {
@@ -940,7 +946,7 @@ impl<S: Send + 'static> crate::pool::Member for Inner<S> {
                     .load(std::sync::atomic::Ordering::SeqCst)
                     && !e.activity.pinned()
             })
-            .map(|e| e.activity.last.load(std::sync::atomic::Ordering::Relaxed))
+            .map(|e| e.activity.last.load(std::sync::atomic::Ordering::SeqCst))
             .filter(|last| *last != u64::MAX)
             .min()
     }
@@ -979,12 +985,7 @@ impl<S: Send + 'static> crate::pool::Member for Inner<S> {
 fn evict_one<S>(actors: &Registry<S>) {
     let oldest = actors
         .values()
-        .map(|e| {
-            (
-                e.activity.last.load(std::sync::atomic::Ordering::Relaxed),
-                e,
-            )
-        })
+        .map(|e| (e.activity.last.load(std::sync::atomic::Ordering::SeqCst), e))
         .filter(|(last, e)| {
             *last != u64::MAX
                 && !e
@@ -1162,7 +1163,7 @@ async fn run_actor<S: Send + 'static>(
                             .store(false, std::sync::atomic::Ordering::SeqCst);
                         own.activity
                             .last
-                            .store(clock_ms(), std::sync::atomic::Ordering::Relaxed);
+                            .store(clock_ms(), std::sync::atomic::Ordering::SeqCst);
                         went_idle(inner);
                         continue 'events;
                     }
@@ -1325,7 +1326,7 @@ async fn run_actor<S: Send + 'static>(
         }
         own.activity
             .last
-            .store(clock_ms(), std::sync::atomic::Ordering::Relaxed);
+            .store(clock_ms(), std::sync::atomic::Ordering::SeqCst);
         went_idle(inner);
     }
 }

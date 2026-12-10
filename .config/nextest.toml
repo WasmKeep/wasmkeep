@@ -99,10 +99,9 @@ slow-timeout = { period = "60s", terminate-after = 5 }
 [[profile.default.overrides]]
 # The workflows example tests build its three guests (orders, ledger, app)
 # first, one after another, each a Cargo workspace of its own built cold in
-# release; the orders then run in seconds. In CI, with the rest of the
-# partition building its own guests on four vCPUs, the first two builds
-# took 54 and 35 s, and the test was ended at two minutes with the third
-# still compiling. Every wait on an order has its own 15 s deadline, so a
+# release; the orders then run in seconds. In one CI run the first two
+# builds took 54 and 35 s, and the test was ended at two minutes with the
+# third still compiling. Every wait on an order has its own 15 s deadline, so a
 # stalled run still fails on its own; ended after five minutes if the test
 # hangs anywhere else.
 filter = 'binary(=workflows)'
