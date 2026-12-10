@@ -52,6 +52,21 @@ fn touch(_: &mut Live) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()>
     Box::pin(async {})
 }
 
+/// A job that says it runs, then holds its actor busy until `held`.
+fn hold(
+    running: tokio::sync::oneshot::Sender<()>,
+    held: tokio::sync::oneshot::Receiver<()>,
+) -> impl for<'a> FnOnce(
+    &'a mut Live,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+    move |_| {
+        Box::pin(async move {
+            let _ = running.send(());
+            let _ = held.await;
+        })
+    }
+}
+
 fn is_live(live: &Names, name: &str) -> bool {
     live.lock().unwrap().iter().any(|n| n == name)
 }
@@ -152,6 +167,50 @@ async fn a_pools_waiter_goes_on_to_another_members_actor() {
         started.elapsed()
     );
     assert!(is_live(&a_live, "old"), "the pinned one evicted");
+    assert!(!is_live(&b_live, "new"));
+}
+
+/// The other member's only candidate is busy with an event when the
+/// waiter finds the pool full (`submit` answers before its actor is idle
+/// again, so this is what the test above can meet on a slow runner): the
+/// event's end must wake the waiter, which then evicts that actor, well
+/// before its own limit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pools_waiter_is_woken_when_another_members_actor_goes_idle() {
+    let pool = ResidentPool::new(2);
+    let (a, a_live) = mailboxes(Duration::from_secs(60), 16);
+    let (b, b_live) = mailboxes(Duration::from_secs(60), 16);
+    a.join_pool(&pool, Some(0));
+    b.join_pool(&pool, Some(0));
+    a.submit(&addr("old"), touch).await.unwrap();
+    let _pin = a.pin(&addr("old")).expect("resident");
+    // "new" runs an event until `release` is sent.
+    let (release, held) = tokio::sync::oneshot::channel::<()>();
+    let (running, started) = tokio::sync::oneshot::channel::<()>();
+    let busy = tokio::spawn(b.submit(&addr("new"), hold(running, held)));
+    started.await.unwrap();
+    let tried = a.tries();
+    let waiter = {
+        let a = a.clone();
+        tokio::spawn(async move {
+            a.submit_wait(&addr("x"), Duration::from_secs(10), touch)
+                .await
+                .expect("a slot before the limit");
+            std::time::Instant::now()
+        })
+    };
+    // Parked: it found the pool full and nothing idle to evict.
+    within("the waiter tried", || a.tries() > tried).await;
+    assert!(!waiter.is_finished(), "admitted while the pool is full");
+    let released = std::time::Instant::now();
+    release.send(()).unwrap();
+    busy.await.unwrap().unwrap();
+    let admitted = tokio::time::timeout(Duration::from_secs(5), waiter)
+        .await
+        .expect("woken by the other member's actor going idle")
+        .unwrap();
+    assert!(admitted - released < Duration::from_secs(1));
+    assert!(is_live(&a_live, "old") && is_live(&a_live, "x"));
     assert!(!is_live(&b_live, "new"));
 }
 

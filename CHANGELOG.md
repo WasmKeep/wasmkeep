@@ -78,6 +78,15 @@ The text under a version's heading is its GitHub release text
   budget given back, as at the end of every other event, rather than at
   the actor's next event. This also covers an alarm whose `on-init`
   clears or postpones it, so that `on-alarm` does not run.
+- **A process serving several apps: a new actor no longer waits out its
+  admission limit while another app's actor it could evict is idle**
+  (#525). When the shared resident pool was full and every actor that
+  could be evicted was busy with an event, the caller waited for a slot.
+  An actor going idle woke only the callers of its own app, so a caller
+  of another app went on waiting until some slot came back or its limit
+  passed, and was then refused. An actor going idle now wakes the
+  waiting callers of every app in the pool, which then evict it as
+  usual; with nobody waiting, an event's end costs one more atomic read.
 - **Node links are charged to the app's ingress rules** (#485). A rule
   matching `/_wasmkeep/blobs/` (or a catch-all `/*`) never applied to a
   download or upload link: the reserved path answered before admission,

@@ -5,7 +5,8 @@
 //! without one); when the pool is full, a wake-up evicts the least
 //! recently active idle resident of a member above its floor, whichever
 //! member that is, else one of its own member's idle residents, and waits
-//! only when neither exists.
+//! only when neither exists. An actor of any member going idle wakes the
+//! waiters of every member while any wait: it may be the one to evict.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -34,6 +35,8 @@ type Joined = (Weak<dyn Member>, Option<usize>);
 pub struct ResidentPool {
     limit: usize,
     pub(crate) used: Arc<AtomicUsize>,
+    /// Callers waiting for a slot, in every member.
+    waiting: AtomicUsize,
     members: Mutex<Vec<Joined>>,
 }
 
@@ -52,6 +55,7 @@ impl ResidentPool {
         Arc::new(Self {
             limit,
             used: Arc::new(AtomicUsize::new(0)),
+            waiting: AtomicUsize::new(0),
             members: Mutex::new(Vec::new()),
         })
     }
@@ -135,6 +139,26 @@ impl ResidentPool {
     pub(crate) fn released(&self) {
         for (m, _) in self.members() {
             m.wake();
+        }
+    }
+
+    /// A caller of a member starts waiting for a slot.
+    pub(crate) fn wait_started(&self) {
+        self.waiting.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// A caller of a member stops waiting for a slot.
+    pub(crate) fn wait_ended(&self) {
+        self.waiting.fetch_sub(1, Ordering::SeqCst);
+    }
+
+    /// An actor of a member went idle (its event ended): a waiter of any
+    /// member whose wake-up found every candidate busy may evict it now,
+    /// so all of them try again. Nothing is done while nobody waits, the
+    /// common case after an event: one atomic read.
+    pub(crate) fn went_idle(&self) {
+        if self.waiting.load(Ordering::SeqCst) > 0 {
+            self.released();
         }
     }
 }
