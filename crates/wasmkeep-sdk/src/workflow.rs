@@ -451,13 +451,25 @@ impl Run {
         let pos = self.next(name, "sleep")?;
         let now = now_ms();
         let wake = match self.recorded.get(&pos) {
-            Some(r) => r.wake_at.unwrap_or(0),
+            Some(r) => {
+                let wake = r.wake_at.unwrap_or(0);
+                // Elapsed: done, so the status no longer reports it. Its
+                // wake time stays (an older runner replays from it).
+                if now >= wake && r.state == "pending" {
+                    exec(
+                        "UPDATE wasmkeep_wf_step SET state = 'done' WHERE pos = ?",
+                        params![pos_param(pos)],
+                    )?;
+                }
+                wake
+            }
             None => {
                 let wake = at(now);
+                let state = if now >= wake { "done" } else { "pending" };
                 exec_durable(
                     "INSERT INTO wasmkeep_wf_step (pos, name, kind, state, wake_at) \
-                     VALUES (?, ?, 'sleep', 'pending', ?)",
-                    params![pos_param(pos), name, as_i64(wake)],
+                     VALUES (?, ?, 'sleep', ?, ?)",
+                    params![pos_param(pos), name, state, as_i64(wake)],
                 )?;
                 wake
             }
@@ -472,7 +484,10 @@ impl Run {
     /// Waits for an event named `name` ([`Client::send_event`]) and returns
     /// its payload, or `None` once `timeout_ms` has passed since this
     /// position was first reached. Each wait takes the oldest event of
-    /// that name no earlier wait took.
+    /// that name no earlier wait took and that was received before its
+    /// deadline, even if the run comes later; one received after it is
+    /// left for a later wait. An empty name, or one with a newline, fails
+    /// the workflow.
     pub fn wait_for_event(&mut self, name: &str, timeout_ms: u64) -> Result<Option<Vec<u8>>, Stop> {
         let result = self.wait_inner(name, timeout_ms);
         self.halt(result)
@@ -492,6 +507,11 @@ impl Run {
                     r.result.clone()
                 });
             }
+            _ if !valid_event_name(name) => {
+                return Err(Stop::Failed(format!(
+                    "event name {name:?}: {INVALID_EVENT_NAME}"
+                )));
+            }
             Some(r) => r.wake_at.unwrap_or(0),
             None => {
                 let deadline = now.saturating_add(timeout_ms);
@@ -503,13 +523,8 @@ impl Run {
                 deadline
             }
         };
-        let found = storage::query(
-            "SELECT seq, payload FROM wasmkeep_wf_event \
-             WHERE name = ? AND (consumed_at_pos IS NULL OR consumed_at_pos = ?) \
-             ORDER BY seq LIMIT 1",
-            &params![name, pos_param(pos)],
-        )
-        .map_err(sql_stop)?;
+        let found = storage::query(NEXT_EVENT, &params![name, pos_param(pos), as_i64(deadline)])
+            .map_err(sql_stop)?;
         if let Some(row) = found.values.first() {
             let seq = int(&row[0]);
             let payload = blob(&row[1]);
@@ -570,6 +585,61 @@ impl Run {
         self.stopped = true;
         Stop::Wait
     }
+}
+
+/// The tables of an instance.
+const TABLES: [&str; 3] = [
+    "CREATE TABLE IF NOT EXISTS wasmkeep_wf (id INTEGER PRIMARY KEY CHECK (id = 1), \
+     status TEXT NOT NULL, run_id TEXT NOT NULL, input BLOB NOT NULL, output BLOB, \
+     error TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, \
+     finished_at INTEGER, unfinished_runs INTEGER NOT NULL DEFAULT 0)",
+    "CREATE TABLE IF NOT EXISTS wasmkeep_wf_step (pos INTEGER PRIMARY KEY, \
+     name TEXT NOT NULL, kind TEXT NOT NULL, state TEXT NOT NULL, result BLOB, \
+     error TEXT, attempts INTEGER NOT NULL DEFAULT 0, next_attempt_at INTEGER, \
+     wake_at INTEGER)",
+    "CREATE TABLE IF NOT EXISTS wasmkeep_wf_event (seq INTEGER PRIMARY KEY AUTOINCREMENT, \
+     name TEXT NOT NULL, payload BLOB NOT NULL, received_at INTEGER NOT NULL, \
+     consumed_at_pos INTEGER)",
+];
+
+/// The event a wait at a position takes (name, position, deadline): the one
+/// it took already (a run cut after taking it), else the oldest of that name
+/// no wait took that was received before the wait's deadline. One received
+/// at or after it is late for this wait, however soon the runner looks, and
+/// stays for a later one.
+const NEXT_EVENT: &str = "SELECT seq, payload FROM wasmkeep_wf_event \
+     WHERE name = ?1 AND (consumed_at_pos = ?2 OR (consumed_at_pos IS NULL AND received_at < ?3)) \
+     ORDER BY seq LIMIT 1";
+
+/// Why an event name is refused.
+const INVALID_EVENT_NAME: &str = "an event name must not be empty or contain a newline";
+
+/// Whether `name` can name an event: not empty, and without a newline (the
+/// status lists the names a wait is for one per line).
+fn valid_event_name(name: &str) -> bool {
+    !name.is_empty() && !name.contains('\n')
+}
+
+/// The wake time and the events a waiting instance's status reports, from
+/// its recorded positions: those still pending, except a sleep with a later
+/// position recorded, which has elapsed (runners before 0.13.1 left elapsed
+/// sleeps pending).
+fn waits(steps: &std::collections::BTreeMap<u64, Recorded>) -> (Option<u64>, Vec<String>) {
+    let last = steps.keys().next_back().copied();
+    let mut wake_at: Option<u64> = None;
+    let mut waiting_for = Vec::new();
+    for (pos, r) in steps {
+        if r.state != "pending" || (r.kind == "sleep" && Some(*pos) != last) {
+            continue;
+        }
+        if let Some(at) = r.next_attempt_at.or(r.wake_at) {
+            wake_at = Some(wake_at.map_or(at, |w| w.min(at)));
+        }
+        if r.kind == "event" {
+            waiting_for.push(r.name.clone());
+        }
+    }
+    (wake_at, waiting_for)
 }
 
 fn pos_param(pos: u64) -> i64 {
@@ -805,7 +875,8 @@ impl Client {
 
     /// Delivers event `name` with `payload`: recorded durably, then the
     /// instance runs. [`Error::Unknown`] if it was never started,
-    /// [`Error::Finished`] if it has finished.
+    /// [`Error::Finished`] if it has finished, [`Error::Refused`] (`400`)
+    /// for an empty name or one with a newline.
     pub fn send_event(&self, id: &str, name: &str, payload: impl AsRef<[u8]>) -> Result<(), Error> {
         self.call(
             id,
@@ -830,19 +901,7 @@ pub mod store {
 
     /// Creates the tables. Call it from `on_init`.
     pub fn init() -> Result<(), SqlError> {
-        for sql in [
-            "CREATE TABLE IF NOT EXISTS wasmkeep_wf (id INTEGER PRIMARY KEY CHECK (id = 1), \
-             status TEXT NOT NULL, run_id TEXT NOT NULL, input BLOB NOT NULL, output BLOB, \
-             error TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, \
-             finished_at INTEGER, unfinished_runs INTEGER NOT NULL DEFAULT 0)",
-            "CREATE TABLE IF NOT EXISTS wasmkeep_wf_step (pos INTEGER PRIMARY KEY, \
-             name TEXT NOT NULL, kind TEXT NOT NULL, state TEXT NOT NULL, result BLOB, \
-             error TEXT, attempts INTEGER NOT NULL DEFAULT 0, next_attempt_at INTEGER, \
-             wake_at INTEGER)",
-            "CREATE TABLE IF NOT EXISTS wasmkeep_wf_event (seq INTEGER PRIMARY KEY AUTOINCREMENT, \
-             name TEXT NOT NULL, payload BLOB NOT NULL, received_at INTEGER NOT NULL, \
-             consumed_at_pos INTEGER)",
-        ] {
+        for sql in TABLES {
             storage::exec(sql, &[])?;
         }
         Ok(())
@@ -906,18 +965,11 @@ pub mod store {
     /// Status as reported: waits are derived from the pending positions.
     fn status(instance: &Instance) -> Result<Status, SqlError> {
         let steps = recorded()?;
-        let mut wake_at: Option<u64> = None;
-        let mut waiting_for = Vec::new();
-        if instance.status == State::Waiting {
-            for r in steps.values().filter(|r| r.state == "pending") {
-                if let Some(at) = r.next_attempt_at.or(r.wake_at) {
-                    wake_at = Some(wake_at.map_or(at, |w| w.min(at)));
-                }
-                if r.kind == "event" {
-                    waiting_for.push(r.name.clone());
-                }
-            }
-        }
+        let (wake_at, waiting_for) = if instance.status == State::Waiting {
+            waits(&steps)
+        } else {
+            (None, Vec::new())
+        };
         Ok(Status {
             state: instance.status.clone(),
             wake_at,
@@ -1161,6 +1213,9 @@ pub mod store {
                 else {
                     return Ok((400, b"event name missing\n".to_vec()));
                 };
+                if !valid_event_name(&name) {
+                    return Ok((400, format!("{INVALID_EVENT_NAME}\n").into_bytes()));
+                }
                 let Some(payload) = http::read_body(request, MAX_BODY) else {
                     return Ok((400, b"unreadable payload\n".to_vec()));
                 };
@@ -1248,5 +1303,106 @@ mod tests {
         };
         assert_eq!(decode_status(&encode_status(&done)), Some(done));
         assert_eq!(decode_status(b"junk"), None);
+    }
+
+    /// The tables, and events `(name, received_at, consumed_at_pos)`.
+    fn events(rows: &[(&str, i64, Option<i64>)]) -> rusqlite::Connection {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        for sql in TABLES {
+            db.execute(sql, []).unwrap();
+        }
+        for (name, at, pos) in rows {
+            db.execute(
+                "INSERT INTO wasmkeep_wf_event (name, payload, received_at, consumed_at_pos) \
+                 VALUES (?1, x'', ?2, ?3)",
+                rusqlite::params![name, at, pos],
+            )
+            .unwrap();
+        }
+        db
+    }
+
+    /// The `seq` the wait at `pos` with `deadline` takes.
+    fn next_event(db: &rusqlite::Connection, name: &str, pos: i64, deadline: i64) -> Option<i64> {
+        db.query_row(NEXT_EVENT, rusqlite::params![name, pos, deadline], |r| {
+            r.get(0)
+        })
+        .ok()
+    }
+
+    #[test]
+    fn a_wait_takes_only_events_received_before_its_deadline() {
+        // Received at the deadline and after it: late, even for a runner
+        // that looks later still.
+        let db = events(&[("approved", 1_000, None), ("approved", 1_001, None)]);
+        assert_eq!(next_event(&db, "approved", 3, 1_000), None);
+        // The next wait, with a later deadline, takes the oldest of them.
+        assert_eq!(next_event(&db, "approved", 4, 2_000), Some(1));
+        // One received in time is taken however late the run comes.
+        let db = events(&[("other", 10, None), ("approved", 999, None)]);
+        assert_eq!(next_event(&db, "approved", 3, 1_000), Some(2));
+        // A run cut after taking one takes it again, whenever it came.
+        let db = events(&[("approved", 5, Some(1)), ("approved", 2_000, Some(3))]);
+        assert_eq!(next_event(&db, "approved", 3, 1_000), Some(2));
+    }
+
+    fn step(kind: &str, name: &str, state: &str, wake_at: u64) -> Recorded {
+        Recorded {
+            name: name.into(),
+            kind: kind.into(),
+            state: state.into(),
+            result: None,
+            error: None,
+            attempts: 0,
+            next_attempt_at: None,
+            wake_at: Some(wake_at),
+        }
+    }
+
+    #[test]
+    fn an_elapsed_sleep_is_not_reported() {
+        // A sleep left pending by a runner before 0.13.1, then another:
+        // the wake time is the second's.
+        let steps = [
+            (0, step("sleep", "first", "pending", 1_000)),
+            (1, step("sleep", "second", "pending", 2_000)),
+        ]
+        .into();
+        assert_eq!(waits(&steps), (Some(2_000), vec![]));
+        // An elapsed sleep marked done, then a wait for an event.
+        let steps = [
+            (0, step("sleep", "first", "done", 1_000)),
+            (1, step("event", "approved", "pending", 3_000)),
+        ]
+        .into();
+        assert_eq!(waits(&steps), (Some(3_000), vec!["approved".to_owned()]));
+        let steps = [
+            (0, step("sleep", "first", "pending", 1_000)),
+            (1, step("event", "approved", "pending", 3_000)),
+        ]
+        .into();
+        assert_eq!(waits(&steps), (Some(3_000), vec!["approved".to_owned()]));
+        // The sleep a run stopped at is reported.
+        let steps = [(0, step("sleep", "first", "pending", 1_000))].into();
+        assert_eq!(waits(&steps), (Some(1_000), vec![]));
+    }
+
+    #[test]
+    fn event_names_that_the_status_cannot_list_are_refused() {
+        for name in ["approved", "approval paid", "é", "\r"] {
+            assert!(valid_event_name(name), "{name:?}");
+            let s = Status {
+                state: State::Waiting,
+                wake_at: Some(1),
+                waiting_for: vec![name.to_owned()],
+                output: None,
+                error: None,
+                positions: 1,
+            };
+            assert_eq!(decode_status(&encode_status(&s)), Some(s));
+        }
+        for name in ["", "approval\npaid", "\n"] {
+            assert!(!valid_event_name(name), "{name:?}");
+        }
     }
 }

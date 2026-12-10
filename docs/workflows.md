@@ -40,7 +40,11 @@ fn order(wf: &mut Run, input: &[u8]) -> Result<Vec<u8>, Stop> {
   costs nothing meanwhile: its alarm brings it back.
 - **`wait_for_event(name, timeout_ms)`** waits for an event delivered with
   `Client::send_event`, and returns its payload, or `None` after the
-  timeout. Each wait takes the oldest event of that name not taken yet.
+  timeout. Each wait takes the oldest event of that name not taken yet
+  and received before its deadline, even when the run comes later (a
+  late alarm); one received after the deadline is left for a later wait.
+  An event name must not be empty or contain a newline: a wait for such
+  a name fails the workflow.
 - The function returns the workflow's output, or `Err(Stop::fail(..))` to
   fail it. `?` passes the runner's own `Stop` (waiting) through.
 
@@ -136,7 +140,8 @@ orders.cancel("order-42")?;
   and how many positions are recorded.
 - `send_event` and `cancel` to an id that was never started answer
   `Error::Unknown` and leave nothing behind; an event to a finished
-  instance answers `Error::Finished`.
+  instance answers `Error::Finished`, and an empty event name or one
+  with a newline is refused (`400`) in every SDK.
 - `cancel` stops the instance at once; a step running at that moment
   finishes first.
 - After its retention, a finished instance deletes itself. Its id is then

@@ -60,6 +60,38 @@ The text under a version's heading is its GitHub release text
   budget given back, as at the end of every other event, rather than at
   the actor's next event. This also covers an alarm whose `on-init`
   clears or postpones it, so that `on-alarm` does not run.
+- **SDK HTTP batches start a queued request as soon as a place is
+  free.** `http::fetch_all` (Rust), `http.fetchAll` (TypeScript) and
+  `FetchAll` (Go) keep 16 requests open; past 16, when the open ones that
+  finished left only slow ones, the batch waited for one of those before
+  starting the next queued request. A request that waited for a later
+  one of the same batch then timed out. A freed place is now filled
+  before the batch waits; a request the host refused for having too many
+  open still waits its retry.
+- **Workflows: a wait takes only events received before its deadline.**
+  In the Rust and TypeScript runners, an event that arrived after a
+  `wait_for_event` (`waitForEvent`) had expired, but before a late alarm
+  ran the instance, was taken as if in time. The wait now times out, and
+  the event is left for a later wait; one received in time is still
+  taken however late the run comes.
+- **Workflows: the status reports the wake time of the current wait.**
+  An elapsed sleep stayed pending, so after a second sleep or a wait the
+  status gave the first sleep's wake time, already past. Elapsed sleeps
+  are now marked done, and the status also passes over a sleep a runner
+  of 0.13.0 left pending behind a later position.
+- **Workflows: event names the status cannot list are refused.** The
+  status lists the events a wait is for one per line, so a name with a
+  newline read as two waits and an empty one disappeared. A
+  `send_event` with such a name is now refused with `400` in every SDK's
+  client, and a `wait_for_event` (`waitForEvent`) for one fails the
+  workflow, including one an instance of 0.13.0 is already waiting on
+  (no event could reach it now). A wait that already took its event
+  replays as before.
+- **D SDK: an unsigned SQL parameter past `long.max` is refused.**
+  `exec`, `execDurable` and `query` turned a `ulong` such as `ulong.max`
+  into a negative INTEGER (`-1`) and ran the statement. They now return
+  a `bind` error (`parameter N: out of range for an SQLite integer`)
+  without running it, as the Go SDK does.
 
 ### Fixed
 
