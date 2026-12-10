@@ -348,6 +348,11 @@ jobs:
       - uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
         with:
           tool: cargo-nextest@0.9.151
+      # The guests the slowest tests build at run time, built before the
+      # run instead of inside those tests' time limits
+      # (scripts/build-test-guests.sh says why).
+      - name: Test guests
+        run: ./scripts/build-test-guests.sh
       - run: cargo nextest run --workspace --locked --no-tests=pass --no-fail-fast --partition hash:${{ matrix.shard }}/6 ${{ github.event_name == 'pull_request' && '--profile pr' || '' }}
 
   # The required check: fails unless every shard passed, or all were
@@ -398,6 +403,11 @@ jobs:
       - uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
         with:
           tool: cargo-nextest@0.9.151
+      # The guests the slowest tests build at run time, built before the
+      # run instead of inside those tests' time limits
+      # (scripts/build-test-guests.sh says why).
+      - name: Test guests
+        run: ./scripts/build-test-guests.sh
       - run: cargo nextest run --workspace --locked --no-tests=pass --no-fail-fast --partition hash:${{ matrix.shard }}/4
 
   test-linux-arm-result:
