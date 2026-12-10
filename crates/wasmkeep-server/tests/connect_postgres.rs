@@ -369,8 +369,12 @@ async fn caps_stop_the_answer_while_it_is_read() {
     })
     .await;
 
-    // An INSERT ... RETURNING whose answer is too large: kept alone, not
-    // kept in a batch of one.
+    // An INSERT ... RETURNING whose answer is too large: possibly kept
+    // alone, never kept in a batch of one (ADR 0032, section 8). Alone, the
+    // host stops reading at the cap, closes the connection and sends the
+    // cancel while the server may still be sending the row: whether the
+    // implicit transaction commits first depends on that race, so either
+    // count is right, and the statement never runs twice.
     let t = table("big");
     post(&node, "a", "exec", &format!("CREATE TABLE {t} (v text)")).await;
     let alone = post(
@@ -382,7 +386,8 @@ async fn caps_stop_the_answer_while_it_is_read() {
     .await;
     assert!(alone.contains("TooLarge"), "{alone}");
     let count = format!("SELECT count(*) FROM {t}");
-    assert_eq!(post(&node, "a", "query", &count).await, "Int64(1)");
+    let kept = post(&node, "a", "query", &count).await;
+    assert!(kept == "Int64(0)" || kept == "Int64(1)", "{kept}");
     let batched = post(
         &node,
         "a",
@@ -391,7 +396,11 @@ async fn caps_stop_the_answer_while_it_is_read() {
     )
     .await;
     assert!(batched.contains("TooLarge"), "{batched}");
-    assert_eq!(post(&node, "a", "query", &count).await, "Int64(1)");
+    assert_eq!(
+        post(&node, "a", "query", &count).await,
+        kept,
+        "the batch kept its row"
+    );
     post(&node, "a", "exec", &format!("DROP TABLE {t}")).await;
 }
 

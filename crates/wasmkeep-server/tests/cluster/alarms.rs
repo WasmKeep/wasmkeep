@@ -56,7 +56,11 @@ async fn an_alarm_from_single_node_data_is_indexed_before_its_first_upload() {
     drop(alone);
     tokio::time::sleep(Duration::from_millis(300)).await;
 
-    // a joins with that data; b shares the bucket.
+    // a joins with that data; b shares the bucket. a fires no alarm
+    // itself: on a slow runner its start and the settling can outlast the
+    // alarm's 6 s, and a would then deliver it from its own timer, before
+    // the cut (and still hold the actor's lease when b is asked). Only b's
+    // sweep, through the index, may deliver it.
     let shared: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let flaky = Arc::new(Flaky::new(
         Arc::clone(&shared),
@@ -64,13 +68,16 @@ async fn an_alarm_from_single_node_data_is_indexed_before_its_first_upload() {
     ));
     let seen_by_a: Arc<dyn ObjectStore> = Arc::clone(&flaky) as Arc<dyn ObjectStore>;
     let db = tempfile::tempdir().unwrap();
-    let a = node_with(
+    let a = node_configured(
         "a",
         da.path(),
         &seen_by_a,
         Duration::from_secs(30),
-        "t",
+        &["t"],
         test_actor_wasm(),
+        Duration::from_secs(30),
+        "",
+        |config| config.no_alarms = true,
     )
     .await;
     let b = node_with(
@@ -117,11 +124,18 @@ async fn an_alarm_from_single_node_data_is_indexed_before_its_first_upload() {
         !slow.is_finished(),
         "the first event ended before a was cut off"
     );
+    // What this test is about: the index listed the alarm by the time the
+    // first upload landed.
+    assert!(
+        !index_entries_for(&shared, "joined").await.is_empty(),
+        "the first upload landed with no index entry for its alarm (after {:?})",
+        set.elapsed()
+    );
     let _ = slow.await;
 
     // Due 6 s after it was set, overdue once a's lease ran out: b's sweep
-    // delivers it through the index, the only way b can know of it.
-    tokio::time::sleep(Duration::from_secs(8).saturating_sub(set.elapsed())).await;
+    // delivers it through the index, the only way b can know of it (a
+    // fires none). Its entry goes once it is delivered.
     wait_delivered(&shared, &["joined"]).await;
     let r = send(b.addr, "GET", "/actor/t/joined/fired", "").await;
     assert_eq!(

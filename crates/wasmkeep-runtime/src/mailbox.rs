@@ -889,15 +889,20 @@ impl Default for Activity {
     }
 }
 
-/// One `submit_wait` caller waiting for a slot, for as long as it lives.
-struct Waiting<S>(Arc<Inner<S>>);
+/// One `submit_wait` caller waiting for a slot, for as long as it lives:
+/// counted in its set, and in its pool (the one it counted in, if any).
+struct Waiting<S>(Arc<Inner<S>>, Option<Arc<crate::ResidentPool>>);
 
 impl<S> Waiting<S> {
     fn new(inner: Arc<Inner<S>>) -> Self {
         inner
             .waiting
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        Self(inner)
+        let pool = inner.pool.get().cloned();
+        if let Some(pool) = &pool {
+            pool.wait_started();
+        }
+        Self(inner, pool)
     }
 }
 
@@ -906,6 +911,18 @@ impl<S> Drop for Waiting<S> {
         self.0
             .waiting
             .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        if let Some(pool) = &self.1 {
+            pool.wait_ended();
+        }
+    }
+}
+
+/// An actor of `inner` went idle: its set's waiters may evict it, and so
+/// may those of the other members of its pool, if any wait.
+fn went_idle<S>(inner: &Inner<S>) {
+    inner.capacity_changed.notify_waiters();
+    if let Some(pool) = inner.pool.get() {
+        pool.went_idle();
     }
 }
 
@@ -1146,7 +1163,7 @@ async fn run_actor<S: Send + 'static>(
                         own.activity
                             .last
                             .store(clock_ms(), std::sync::atomic::Ordering::Relaxed);
-                        inner.capacity_changed.notify_waiters();
+                        went_idle(inner);
                         continue 'events;
                     }
                     Stepped::Done(Ok(_)) => {}
@@ -1309,7 +1326,7 @@ async fn run_actor<S: Send + 'static>(
         own.activity
             .last
             .store(clock_ms(), std::sync::atomic::Ordering::Relaxed);
-        inner.capacity_changed.notify_waiters();
+        went_idle(inner);
     }
 }
 
