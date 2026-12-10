@@ -1135,6 +1135,38 @@ async fn the_front_hands_a_websocket_to_an_internal_room() {
     );
 }
 
+/// A handshake the connection cannot complete is never handed to the
+/// actor (#486): its open hook would run before the 101.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_malformed_upgrade_is_never_handed_off() {
+    let node = start(Setup::default()).await;
+    let path = handoff("r", "lobby", "/ws", "");
+    for (what, version, key) in [
+        ("short key", "HTTP/1.1", "x"),
+        ("non-canonical key", "HTTP/1.1", "dGhlIHNhbXBsZSBub25jZR=="),
+        ("HTTP/1.0", "HTTP/1.0", "dGhlIHNhbXBsZSBub25jZQ=="),
+    ] {
+        // `close` beside `upgrade`: a refusal ends the connection, and a
+        // 101 that keeps it open is caught by the timeout.
+        let r = tokio::time::timeout(
+            Duration::from_secs(10),
+            exchange(
+                node.addr,
+                &format!(
+                    "GET {path} {version}\r\nHost: shop.example\r\nUpgrade: websocket\r\n\
+                     Connection: Upgrade, close\r\nSec-WebSocket-Key: {key}\r\n\
+                     Sec-WebSocket-Version: 13\r\n\r\n"
+                ),
+            ),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("{what}: the connection stayed open (upgraded?)"));
+        assert_ne!(r.status, 101, "{what}: {}", r.body);
+    }
+    let r = get(node.addr, &call("r/lobby", "GET", "/opened"), "").await;
+    assert_eq!(r.body, "200:none", "an open hook ran");
+}
+
 /// The room stays internal from outside: `/actor/r/...` is refused, the
 /// hand-off is not.
 #[tokio::test(flavor = "multi_thread")]

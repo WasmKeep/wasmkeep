@@ -140,7 +140,18 @@ async fn call(addr: SocketAddr, method: &str, path: &str, headers: &str, body: &
 }
 
 async fn exchange_bytes(addr: SocketAddr, req: &[u8]) -> Reply {
-    let mut stream = TcpStream::connect(addr).await.unwrap();
+    exchange_on(TcpStream::connect(addr).await.unwrap(), req).await
+}
+
+/// [`exchange_bytes`] from the local address `from` (another loopback
+/// address: another client to an `ip` rate-limit key).
+async fn exchange_from(from: std::net::IpAddr, addr: SocketAddr, req: &[u8]) -> Reply {
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind(SocketAddr::new(from, 0)).unwrap();
+    exchange_on(socket.connect(addr).await.unwrap(), req).await
+}
+
+async fn exchange_on(mut stream: TcpStream, req: &[u8]) -> Reply {
     stream.write_all(req).await.unwrap();
     let mut raw = Vec::new();
     stream.read_to_end(&mut raw).await.unwrap();
@@ -974,6 +985,95 @@ async fn download_links_serve_the_file_with_the_headers_of_section_8() {
     let path = make_link(&a, "/link/pic.png").await;
     call(a.addr, "DELETE", &format!("{A}/b/pic.png"), "", b"").await;
     assert_eq!(call(b.addr, "GET", &path, "", b"").await.status, 404);
+}
+
+/// A node link is held to the app's ingress rules like any client
+/// request (#485): the reserved path answers before the usual admission,
+/// so it is charged on its own, before storage is read, and no node
+/// header a client sends exempts it.
+#[tokio::test(flavor = "multi_thread")]
+async fn node_links_are_charged_to_the_ingress_rules() {
+    let data = tempfile::tempdir().unwrap();
+    let a = class_node_with(None, data.path(), "blob", blob_actor_wasm(), |config| {
+        config.limits = [(
+            "files".to_owned(),
+            wasmkeep_server::apps::limits::Policy::parse(
+                "GET /_wasmkeep/blobs/*",
+                "ip",
+                None,
+                "1/h",
+                1,
+            )
+            .unwrap(),
+        )]
+        .into();
+    })
+    .await;
+    let r = call(
+        a.addr,
+        "PUT",
+        &format!("{A}/b/pic.png?type=image/png"),
+        "",
+        b"PNG",
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let path = make_link(&a, "/link/pic.png").await;
+    let r = call(a.addr, "GET", &path, "", b"").await;
+    assert_eq!((r.status, r.body.as_str()), (200, "PNG"));
+    for forged in [
+        "",
+        "x-wasmkeep-forwarded: 1\r\nx-wasmkeep-app: default/default\r\n",
+        "x-wasmkeep-admitted: 127.0.0.1\r\n",
+    ] {
+        let r = call(a.addr, "GET", &path, forged, b"").await;
+        assert_eq!(r.status, 429, "{forged:?}: {}", r.body);
+        assert!(r.header("retry-after").is_some(), "{forged:?}");
+    }
+}
+
+/// An upload link is charged before it takes the body, and each client
+/// address has its own budget (#485).
+#[tokio::test(flavor = "multi_thread")]
+async fn node_link_uploads_are_charged_per_client_address() {
+    let data = tempfile::tempdir().unwrap();
+    let a = class_node_with(None, data.path(), "blob", blob_actor_wasm(), |config| {
+        config.limits = [(
+            "files".to_owned(),
+            wasmkeep_server::apps::limits::Policy::parse(
+                "/_wasmkeep/blobs/*",
+                "ip",
+                None,
+                "1/h",
+                1,
+            )
+            .unwrap(),
+        )]
+        .into();
+    })
+    .await;
+    let put = |path: &str| {
+        format!(
+            "PUT {path} HTTP/1.1\r\nHost: t\r\nContent-Type: image/png\r\n\
+             Content-Length: 5\r\nConnection: close\r\n\r\nPNGxy"
+        )
+        .into_bytes()
+    };
+    let first = make_link(&a, "/upload-link/up/1?size=5&type=image/png").await;
+    let second = make_link(&a, "/upload-link/up/2?size=5&type=image/png").await;
+    let third = make_link(&a, "/upload-link/up/3?size=5&type=image/png").await;
+    let one: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+    let other: std::net::IpAddr = "127.0.0.2".parse().unwrap();
+    let r = exchange_from(one, a.addr, &put(&first)).await;
+    assert_eq!(r.status, 201, "{}", r.body);
+    // Spent: refused before the upload is taken.
+    let r = exchange_from(one, a.addr, &put(&second)).await;
+    assert_eq!(r.status, 429, "{}", r.body);
+    let r = call(a.addr, "GET", &format!("{A}/head/up/2"), "", b"").await;
+    assert!(!r.body.starts_with("5 image/png "), "{}", r.body);
+    // Another client has its own budget.
+    let r = exchange_from(other, a.addr, &put(&third)).await;
+    assert_eq!(r.status, 201, "{}", r.body);
 }
 
 async fn put_raw(addr: SocketAddr, path: &str, headers: &str, body: &[u8]) -> Reply {

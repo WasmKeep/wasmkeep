@@ -26,7 +26,8 @@
 //! - `POST /call?to=CLASS/NAME&path=P` (P percent-encoded): `actors.call`
 //!   with GET P; answers `STATUS:BODY` or the call error (`&times=N`: the
 //!   same call N times in a row, answers joined by ` | `; `&hn=N&hv=B`:
-//!   with N headers `x-h00`... of B bytes each)
+//!   with N headers `x-h00`... of B bytes each; `&body=N`: with an N-byte
+//!   body)
 //! - `POST /call-many?to=A,B,...&path=P`: one `calls::call_many` with a
 //!   POST P to each address (comma-separated, P percent-encoded); answers
 //!   each entry as `/call` does, joined by ` | `, in input order
@@ -64,7 +65,10 @@
 //! - `POST /memory`: adds 1 to a counter in the instance's memory (not
 //!   the database) and answers it: 1 again means a new instance
 //! - `POST /sql` with SQL as the body (and `?blob=N` to bind an N-byte
-//!   blob as ?1): runs it with `query`, answers `ok:ROWS` or `err:KIND`
+//!   blob as ?1; `&blobs=K` binds K of them as ?1...): runs it with
+//!   `query`, answers `ok:ROWS` or `err:KIND` (`&exec`: with `exec`,
+//!   answers `ok:CHANGED`)
+//! - `POST /env-long?mb=M`: `env.get` of a name of M MiB
 //! - `POST /body-len`: reads the whole body (up to 64 MB) and answers its
 //!   length, or `unreadable`
 //! - `GET /inits`: how many times `on-init` ran (an actor whose name starts
@@ -551,7 +555,7 @@ impl http::Guest for TestActor {
                     method: "POST".into(),
                     path,
                     headers,
-                    body: vec![],
+                    body: vec![0x41; usize::try_from(num("body")).unwrap_or(0)],
                 };
                 let call = || answer(actors::call(&to, &request));
                 (0..num("times").max(1))
@@ -886,12 +890,20 @@ impl http::Guest for TestActor {
                     String::from_utf8(http::read_body(&request, 64 * 1024).unwrap_or_default())
                         .unwrap_or_default();
                 let blob = query_param(&full, "blob").and_then(|n| n.parse::<usize>().ok());
+                let blobs = usize::try_from(num("blobs")).unwrap_or(0).max(1);
                 let params: Vec<Value> = blob
-                    .map(|n| vec![Value::Blob(vec![0x41; n])])
+                    .map(|n| vec![Value::Blob(vec![0x41; n]); blobs])
                     .unwrap_or_default();
-                match storage::query(&sql, &params) {
-                    Ok(rows) => format!("ok:{}", rows.values.len()),
-                    Err(e) => format!("err:{:?}", e.kind),
+                if query_param(&full, "exec").is_some() {
+                    match storage::exec(&sql, &params) {
+                        Ok(changed) => format!("ok:{changed}"),
+                        Err(e) => format!("err:{:?}", e.kind),
+                    }
+                } else {
+                    match storage::query(&sql, &params) {
+                        Ok(rows) => format!("ok:{}", rows.values.len()),
+                        Err(e) => format!("err:{:?}", e.kind),
+                    }
                 }
             }
             (Method::Post, "/body-len") => match http::read_body(&request, 64 << 20) {
@@ -916,6 +928,12 @@ impl http::Guest for TestActor {
                     .ok()
                     .and_then(|r| r.get(0, "path").and_then(|v| v.as_str().map(str::to_owned)))
                     .unwrap_or_else(|| "none".into())
+            }
+            (Method::Post, "/env-long") => {
+                // `env.get` of a name of `mb` MiB: past the host-call
+                // limit, the call traps before the host sees it.
+                let name = "A".repeat(usize::try_from(num("mb")).unwrap_or(0) << 20);
+                format!("{:?}", env::get(&name))
             }
             (Method::Get, "/env") => {
                 // `env.get`, and whether the same name leaked into the WASI

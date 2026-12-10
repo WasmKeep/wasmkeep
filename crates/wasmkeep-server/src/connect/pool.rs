@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use tokio::time::Instant;
-use wasmkeep_wit::wasmkeep::connect::postgres::{Outcome, Rows, Statement};
+use wasmkeep_wit::wasmkeep::connect::postgres::{Outcome, Rows, Statement, Value};
 
 use super::policy::{ConnectFailure, ConnectPolicy};
 use super::wire::{self, Conn, ReadError, Route, Startup};
@@ -37,6 +37,10 @@ pub(super) const IDLE_CLOSE: Duration = Duration::from_secs(60);
 pub(super) const MAX_REQUEST: usize = 4 * 1024 * 1024;
 /// Statements in a `batch`, at most.
 pub(super) const MAX_STATEMENTS: usize = 100;
+/// The most a request may weigh as the host's copy of it ([`lifted_bytes`]):
+/// the storage call bound, so a connector call the host takes is lifted
+/// well under the runtime's host-call limit and never meets its trap.
+pub(crate) const MAX_LIFTED: usize = wasmkeep_storage::DEFAULT_MAX_CALL_BYTES;
 /// The first wait after a failed connect, doubled to [`MAX_BACKOFF`].
 const MIN_BACKOFF: Duration = Duration::from_millis(100);
 const MAX_BACKOFF: Duration = Duration::from_secs(10);
@@ -607,7 +611,7 @@ impl Drop for Recorded<'_> {
 /// Refuses a request before anything is sent: a statement that controls
 /// the transaction or the session, too many statements, too many
 /// parameters, or more than [`MAX_REQUEST`] bytes of SQL and parameters.
-fn check_request(work: &Work) -> Result<(), Failure> {
+pub(super) fn check_request(work: &Work) -> Result<(), Failure> {
     let statements = work.statements();
     if statements.len() > MAX_STATEMENTS {
         return Err(Failure::TooLarge);
@@ -635,7 +639,36 @@ fn check_request(work: &Work) -> Result<(), Failure> {
     if bytes > MAX_REQUEST {
         return Err(Failure::TooLarge);
     }
+    // [`MAX_REQUEST`] charges at least 8 bytes a parameter, so today it
+    // refuses first: a request under it lifts to at most five times its
+    // bytes, about 20 MiB. Checked as well, so a later change to either
+    // cap cannot let a request reach the host-call trap.
+    if lifted_bytes(statements) > MAX_LIFTED {
+        return Err(Failure::TooLarge);
+    }
     Ok(())
+}
+
+/// What the host's copy of `statements` weighs, counted as the runtime's
+/// host-call limit counts a lift: a slot per statement and per parameter
+/// (the lifted types' sizes), plus the bytes of each string and list.
+pub(super) fn lifted_bytes(statements: &[Statement]) -> usize {
+    statements.iter().fold(
+        statements
+            .len()
+            .saturating_mul(std::mem::size_of::<Statement>()),
+        |total, statement| {
+            statement.params.iter().fold(
+                total.saturating_add(statement.sql.len()).saturating_add(
+                    statement
+                        .params
+                        .len()
+                        .saturating_mul(std::mem::size_of::<Value>()),
+                ),
+                |total, p| total.saturating_add(sql::payload_len(p)),
+            )
+        },
+    )
 }
 
 /// A call holding a pool slot. Dropped before it finished (the event was

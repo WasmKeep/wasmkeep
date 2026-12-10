@@ -168,6 +168,14 @@ export function fetchAll(requests: FetchRequest[]): FetchResult[] {
       if (it.phase === "queued" && it.tries > 0) retrying = true;
     }
     if (items.every((it) => it.phase === "done")) break;
+    // Places freed and a request waiting that may start now: start it
+    // before waiting, or it waits behind the slowest open one. (One the
+    // host just refused waits for its retry instead.)
+    const stillOpen = items.filter((it) => it.phase === "head" || it.phase === "body" || it.phase === "trailers").length;
+    if (stillOpen < MAX_OPEN && items.some((it) => it.phase === "queued" && it.tries === 0)) {
+      waited = false;
+      continue;
+    }
     // Wait for any of them, and for a moment when one is to be retried
     // (then something is always waited for: polling nothing traps).
     const pollables: Pollable[] = [];

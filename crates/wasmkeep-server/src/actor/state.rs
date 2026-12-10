@@ -1951,10 +1951,13 @@ impl ActorState {
             // from a value that cannot be read.
             let blobs = self.blobs();
             let incarnation = self.blob_incarnation(&mut db, blobs.as_deref()).await?;
-            let mut host = ActorHost::new(db, Arc::clone(&self.sockets));
+            let mut host = ActorHost::new(
+                db,
+                Arc::clone(&self.sockets),
+                crate::egress::EgressHooks::new(Arc::clone(&self.egress)),
+            );
             host.replica = self.replica().cloned();
             host.deleter = Some((self.storage.clone(), self.address.clone()));
-            host.egress = crate::egress::EgressHooks::new(Arc::clone(&self.egress));
             host.wasi = self.guest_log.wasi(
                 crate::logging::named(&self.app_name).to_string(),
                 crate::logging::actor(&self.address).to_string(),

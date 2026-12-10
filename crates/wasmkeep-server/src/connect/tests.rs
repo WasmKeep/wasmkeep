@@ -1496,3 +1496,49 @@ async fn a_connect_task_that_panics_frees_its_slot_and_its_attempt() {
     // The binding's next connect is not held back by a lost slot.
     assert!(c.call("c", far(), "main", select(), None).await.is_ok());
 }
+
+/// A request the connector takes always lifts under the storage call
+/// bound (#474), so it never meets the runtime's host-call trap: the
+/// request cap charges at least 8 bytes a parameter, the lift at most 40
+/// plus the payload. The worst case, empty text parameters up to the
+/// request cap, is taken; one more is refused cleanly before anything is
+/// sent.
+#[test]
+fn a_request_under_the_caps_lifts_under_the_call_bound() {
+    use super::pool::{MAX_LIFTED, MAX_REQUEST, lifted_bytes};
+    let per_statement = MAX_REQUEST / 8 / 10;
+    let batch = |extra: usize| {
+        Work::Batch(
+            (0..10)
+                .map(|i| Statement {
+                    sql: String::new(),
+                    params: vec![
+                        Value::Text(String::new());
+                        per_statement + usize::from(i == 0) * extra
+                    ],
+                    rows: false,
+                })
+                .collect(),
+        )
+    };
+    let fits = batch(0);
+    let Work::Batch(statements) = &fits else {
+        unreachable!()
+    };
+    let lifted = lifted_bytes(statements);
+    assert!(lifted < MAX_LIFTED, "{lifted}");
+    assert!(super::pool::check_request(&fits).is_ok());
+    let over = batch(9);
+    assert_eq!(super::pool::check_request(&over), Err(Failure::TooLarge));
+    // The lifted count alone: a slot per statement and parameter, and the
+    // payload.
+    let one = [Statement {
+        sql: "SELECT $1, $2".into(),
+        params: vec![Value::Null, Value::Bytea(vec![0; 10])],
+        rows: false,
+    }];
+    assert_eq!(
+        lifted_bytes(&one),
+        std::mem::size_of::<Statement>() + 13 + 2 * std::mem::size_of::<Value>() + 10
+    );
+}

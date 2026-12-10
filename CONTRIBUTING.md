@@ -52,23 +52,27 @@ for changes in those areas. The light documentation check validates relative
 links and Markdown anchors, not remote links.
 
 Merges rely on `./scripts/check.sh --full` run locally. Hosted CI (GitHub
-Actions) is split so that a pull request waits a minute or two, not ten:
+Actions) is split so that a pull request waits about a quarter of an hour:
 
 - **On a pull request**: format, clippy, MSRV, the simulations, the
-  examples, dependency and licence checks, the docs site and the
-  publication backstop described below. A pull request that changes only
-  documentation, benchmark result files, the two release workflows or the
-  CodeQL workflow and its configuration (the list is in
-  `scripts/ci-changes.sh`) runs the docs site and the
-  publication checks alone.
-- **On `main` after the merge**: the same fast jobs. Only the latest
-  commit runs: a newer push to `main` or to a pull request replaces the run
-  in progress.
-- **Nightly, and by hand before a release**: everything, which adds the
-  test suites on Linux x86_64, arm64 and macOS, every language, and the S3
-  suites and the PostgreSQL suites (`gh workflow run ci.yml --ref main`). A failure there is fixed
-  forward. A release needs a passing full run on its tagged commit
-  ([releasing](docs/releasing.md)).
+  examples, dependency and licence checks, the docs site, the
+  publication backstop described below, and the workspace tests on Linux
+  x86_64 in six shards (`test (ubuntu-latest)` passes when every shard
+  did; a test that fails once is run again and reported as flaky). The
+  dependency check reads the security advisories only when the pull
+  request changes a `Cargo.lock` or `deny.toml`. A pull request that
+  changes only documentation, benchmark result files, the two release
+  workflows or the CodeQL workflow and its configuration (the list is in
+  `scripts/ci-changes.sh`) runs the docs site and the publication checks
+  alone.
+- **On a push to `main` or to a `release/**` branch**: the full suite but
+  macOS. That adds the tests on Linux arm64 (four shards, with no retry on
+  either platform), the advisories, every language, the S3 suites and the
+  PostgreSQL suites. The job `full suite` passes when every one of them
+  did; a release needs it on its commit ([releasing](docs/releasing.md)).
+  Only the latest commit runs: a newer push replaces the run in progress,
+  except for a release commit's. A failure there is fixed forward.
+- **Nightly, and by hand**: the same, plus the tests on macOS.
 - **The benchmark comparison** (base against the change) runs on a pull
   request labelled `bench`.
 - **CodeQL**: weekly and by hand, with results in test code dropped

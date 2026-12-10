@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Says whether a CI run must run the code jobs: prints "code=true" or
-# "code=false" (.github/workflows/ci.yml, job "changes").
+# "code=false", then "advisories=run" or "advisories=skip"
+# (.github/workflows/ci.yml, job "changes").
 #
 #   scripts/ci-changes.sh <event> <base branch>      in the checkout CI made
 #
@@ -17,9 +18,16 @@
 #
 # A file read by a test or a build is code even under docs/: add it next to
 # docs/reference/api.md.
+#
+# advisories=skip only for the same kind of pull request (into main, a
+# merge commit, a diff that worked and is not empty) whose changed paths
+# hold no Cargo.lock and no deny.toml, at any depth: the cargo-deny job then
+# leaves out its advisories check, which reads the advisory database and
+# the lockfiles alone. Anything else, a doubt included, answers run.
 set -uo pipefail
 
 code=true
+advisories=run
 classify() {
   [ "${1:-}" = pull_request ] || { echo "event '${1:-}': everything runs" >&2; return; }
   [ "${2:-}" = main ] || { echo "base '${2:-}' is not main: everything runs" >&2; return; }
@@ -34,7 +42,12 @@ classify() {
     || { echo 'git diff failed: everything runs' >&2; return; }
   [ -n "$files" ] || { echo 'no changed path: everything runs' >&2; return; }
   code=false
+  advisories=skip
   while IFS= read -r f; do
+    # Loose on purpose: a quoted path that holds either name runs them too.
+    case "$f" in
+      *Cargo.lock*|*deny.toml*) echo "advisories: $f" >&2; advisories=run ;;
+    esac
     case "$f" in
       docs/reference/api.md) ;;   # compared with the WIT by a Rust test
       README.md|ROADMAP.md|CHANGELOG.md|CONTRIBUTING.md|CLAUDE.md) continue ;;
@@ -55,3 +68,4 @@ classify() {
 }
 classify "$@"
 echo "code=$code"
+echo "advisories=$advisories"

@@ -139,6 +139,82 @@ pub(crate) fn queued_size(msg: &WsMessage) -> usize {
     msg.len()
 }
 
+/// The `Sec-WebSocket-Key` of a complete client handshake (RFC 6455,
+/// section 4.2.1), or `None`: a `GET` over HTTP/1.1, `Connection` naming
+/// `upgrade`, one `Upgrade: websocket`, one `Sec-WebSocket-Version: 13`,
+/// and one key that is the Base64 of 16 bytes. Checked whole before
+/// anything routes, acquires or wakes the actor: an upgrade's open hook
+/// runs before its 101, so a handshake the connection cannot complete
+/// (HTTP/1.0 has no upgrade) would otherwise run guest work for nothing.
+pub(crate) fn handshake_key<'a>(
+    method: &hyper::Method,
+    version: hyper::Version,
+    headers: &'a hyper::HeaderMap,
+) -> Option<&'a str> {
+    let one = |name: hyper::header::HeaderName| {
+        let mut values = headers.get_all(name).iter();
+        match (values.next(), values.next()) {
+            (Some(v), None) => v.to_str().ok(),
+            _ => None,
+        }
+    };
+    // `Connection` and `Upgrade` are lists (RFC 9110, sections 7.6.1 and
+    // 7.8): one field or several, each comma-separated. A client may offer
+    // other protocols beside `websocket`.
+    let has_token = |name: hyper::header::HeaderName, token: &str| {
+        headers
+            .get_all(name)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .flat_map(|v| v.split(','))
+            .any(|t| t.trim().eq_ignore_ascii_case(token))
+    };
+    let complete = method == hyper::Method::GET
+        && version == hyper::Version::HTTP_11
+        && has_token(hyper::header::CONNECTION, "upgrade")
+        && has_token(hyper::header::UPGRADE, "websocket")
+        && one(hyper::header::SEC_WEBSOCKET_VERSION) == Some("13");
+    let key = one(hyper::header::SEC_WEBSOCKET_KEY).filter(|_| complete)?;
+    sixteen_bytes_base64(key).then_some(key)
+}
+
+const BASE64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+/// Whether `key` is the canonical padded Base64 of exactly 16 bytes: it
+/// decodes to 16 bytes, and encoding those gives `key` back, so stray
+/// bits in its last character are refused too.
+fn sixteen_bytes_base64(key: &str) -> bool {
+    let Some(body) = key.strip_suffix("==").filter(|b| b.len() == 22) else {
+        return false;
+    };
+    // 22 characters carry 132 bits: the 128 of the key, then 4 that a
+    // canonical encoding leaves zero.
+    let mut bits: u128 = 0;
+    let mut extra = 0;
+    for (i, c) in body.bytes().enumerate() {
+        let Some(v) = BASE64.iter().position(|&a| a == c) else {
+            return false;
+        };
+        let v = v as u128;
+        if i < 21 {
+            bits = (bits << 6) | v;
+        } else {
+            bits = (bits << 2) | (v >> 4);
+            extra = v & 0xf;
+        }
+    }
+    let decoded = bits.to_be_bytes();
+    // Encoding the 16 bytes again: 21 full characters, then the last two
+    // bits shifted up, and the padding.
+    let mut encoded = Vec::with_capacity(24);
+    for i in 0..21 {
+        encoded.push(BASE64[((bits >> (128 - 6 * (i + 1))) & 0x3f) as usize]);
+    }
+    encoded.push(BASE64[((bits & 0x3) << 4) as usize]);
+    encoded.extend_from_slice(b"==");
+    decoded.len() == 16 && extra == 0 && encoded == key.as_bytes()
+}
+
 /// Who opened a socket (ADR 0027): its events admit as that caller.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Opener {
@@ -1387,5 +1463,99 @@ mod tests {
         ));
         sockets.remove(opened.id);
         assert_eq!(sockets.len(), 0);
+    }
+
+    #[test]
+    fn a_handshake_is_checked_whole() {
+        use hyper::header::{CONNECTION, SEC_WEBSOCKET_KEY, SEC_WEBSOCKET_VERSION, UPGRADE};
+        let good = || {
+            let mut h = hyper::HeaderMap::new();
+            h.insert(CONNECTION, "keep-alive, Upgrade".parse().unwrap());
+            h.insert(UPGRADE, "websocket".parse().unwrap());
+            h.insert(SEC_WEBSOCKET_VERSION, "13".parse().unwrap());
+            h.insert(
+                SEC_WEBSOCKET_KEY,
+                "dGhlIHNhbXBsZSBub25jZQ==".parse().unwrap(),
+            );
+            h
+        };
+        let get = hyper::Method::GET;
+        let v11 = hyper::Version::HTTP_11;
+        assert_eq!(
+            handshake_key(&get, v11, &good()),
+            Some("dGhlIHNhbXBsZSBub25jZQ==")
+        );
+        assert_eq!(handshake_key(&get, hyper::Version::HTTP_10, &good()), None);
+        assert_eq!(handshake_key(&get, hyper::Version::HTTP_2, &good()), None);
+        assert_eq!(handshake_key(&hyper::Method::POST, v11, &good()), None);
+        type Change = fn(&mut hyper::HeaderMap);
+        let broken: [(&str, Change); 8] = [
+            ("no connection upgrade", |h| {
+                h.insert(CONNECTION, "close".parse().unwrap());
+            }),
+            ("no websocket upgrade", |h| {
+                h.insert(UPGRADE, "h2c".parse().unwrap());
+            }),
+            ("two versions", |h| {
+                h.append(SEC_WEBSOCKET_VERSION, "13".parse().unwrap());
+            }),
+            ("two keys", |h| {
+                h.append(
+                    SEC_WEBSOCKET_KEY,
+                    "dGhlIHNhbXBsZSBub25jZQ==".parse().unwrap(),
+                );
+            }),
+            ("short key", |h| {
+                h.insert(SEC_WEBSOCKET_KEY, "x".parse().unwrap());
+            }),
+            ("15 bytes", |h| {
+                h.insert(SEC_WEBSOCKET_KEY, "dGhlIHNhbXBsZSBub25j".parse().unwrap());
+            }),
+            ("not base64", |h| {
+                h.insert(
+                    SEC_WEBSOCKET_KEY,
+                    "dGhlIHNhbXBsZSBub25j*Q==".parse().unwrap(),
+                );
+            }),
+            ("old version", |h| {
+                h.insert(SEC_WEBSOCKET_VERSION, "8".parse().unwrap());
+            }),
+        ];
+        for (what, change) in broken {
+            let mut h = good();
+            change(&mut h);
+            assert_eq!(handshake_key(&get, v11, &h), None, "{what}");
+        }
+        // Upgrade is a list too: a protocol beside websocket, or several
+        // fields, is still a handshake; without the websocket token it is
+        // not.
+        let mut h = good();
+        h.insert(UPGRADE, "h2c, WebSocket".parse().unwrap());
+        assert!(handshake_key(&get, v11, &h).is_some());
+        let mut h = good();
+        h.insert(UPGRADE, "h2c".parse().unwrap());
+        h.append(UPGRADE, "websocket".parse().unwrap());
+        assert!(handshake_key(&get, v11, &h).is_some());
+        let mut h = good();
+        h.insert(UPGRADE, "h2c, websocket2".parse().unwrap());
+        assert_eq!(handshake_key(&get, v11, &h), None);
+        // The key's encoding is canonical: its last character carries two
+        // bits and four zero bits ("Q" here, "R" sets a stray one).
+        for (key, ok) in [
+            ("dGhlIHNhbXBsZSBub25jZQ==", true),
+            ("AAAAAAAAAAAAAAAAAAAAAA==", true),
+            ("/////////////////////w==", true),
+            ("dGhlIHNhbXBsZSBub25jZR==", false),
+            ("/////////////////////x==", false),
+            ("dGhlIHNhbXBsZSBub25jZQ=", false),
+            ("dGhlIHNhbXBsZSBub25jZQ===", false),
+        ] {
+            assert_eq!(sixteen_bytes_base64(key), ok, "{key}");
+        }
+        // Connection tokens may span several header lines.
+        let mut h = good();
+        h.insert(CONNECTION, "keep-alive".parse().unwrap());
+        h.append(CONNECTION, "upgrade".parse().unwrap());
+        assert!(handshake_key(&get, v11, &h).is_some());
     }
 }

@@ -151,6 +151,21 @@ fn whats(entries: &[(String, String, u32)]) -> Vec<&str> {
     entries.iter().map(|(w, _, _)| w.as_str()).collect()
 }
 
+/// Checks that `status` wakes in the future: past an elapsed sleep, it
+/// reports the time of what it waits for now, not the sleep's.
+fn assert_wakes_later(status: &str) {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis();
+    let at: u128 = status
+        .lines()
+        .find_map(|l| l.strip_prefix("wake_at: "))
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or_else(|| panic!("no wake_at: {status}"));
+    assert!(at > now, "wake_at {at} is past (now {now}): {status}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn an_order_runs_to_the_end_with_every_step_once() {
     let data = tempfile::tempdir().unwrap();
@@ -166,6 +181,8 @@ async fn an_order_runs_to_the_end_with_every_step_once() {
     // Reserved, slept (hibernating meanwhile), now waiting for approval.
     let waiting = until(addr, "o1", "waiting_for: approved").await;
     assert!(waiting.contains("state: waiting"), "{waiting}");
+    // The approval's deadline, not the cool-off's elapsed wake time.
+    assert_wakes_later(&waiting);
     assert_eq!(whats(&ledger(addr).await), ["reserve:book"]);
 
     let (status, _) = request(addr, "POST", &format!("{APP}/orders/o1/approve"), "").await;

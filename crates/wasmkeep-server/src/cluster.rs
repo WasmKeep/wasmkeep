@@ -1657,6 +1657,12 @@ impl Cluster {
                     tracing::warn!(owner, error = %e, "forwarding an upgrade failed");
                     return unavailable("the actor's node did not answer; retry\n");
                 }
+                // Retryable, unlike a request's 504 (outcome unknown): the
+                // owner may have read the upgrade and run its open hook,
+                // but without a 101 no socket exists for the client, and
+                // the owner closes the one it opened (its upgrade never
+                // completes: an abnormal close the actor sees). A retry
+                // opens a new socket; nothing of this one can run twice.
                 Err(_) => return unavailable("the actor's node did not answer in time; retry\n"),
             }
         };

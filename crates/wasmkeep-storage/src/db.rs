@@ -38,6 +38,13 @@ pub struct StorageConfig {
     pub max_statement_time: Duration,
     /// Largest text or blob value (SQLite's `SQLITE_LIMIT_LENGTH`).
     pub max_value_bytes: usize,
+    /// Largest one guest statement call may be, its SQL and parameters
+    /// together (default: [`DEFAULT_MAX_CALL_BYTES`]), counted as
+    /// [`call_bytes`] does. A call past it is refused with
+    /// `quota-exceeded` before it is prepared. The runtime's host-call
+    /// limit sits above it, so such a call reaches this check instead of
+    /// trapping.
+    pub max_call_bytes: usize,
     /// Largest result a `query` may return, all rows together (default: 16 MiB).
     /// Counts text/blob payloads, column names once, and conservative overhead
     /// for the result, rows, cells, allocations and vector spare capacity.
@@ -68,6 +75,26 @@ pub struct StorageConfig {
 /// (`temp_store = MEMORY`).
 pub const DEFAULT_SQLITE_HEAP_BYTES: u64 = 4 << 30;
 
+/// [`StorageConfig::max_call_bytes`] by default: two values of the
+/// default 16 MiB cap less a little, so two 15 MiB blobs bind in one
+/// statement.
+pub const DEFAULT_MAX_CALL_BYTES: usize = 32 << 20;
+
+/// What one guest statement call weighs against
+/// [`StorageConfig::max_call_bytes`]: its SQL, a slot per parameter, and
+/// each text or blob parameter's bytes.
+pub fn call_bytes(sql: &str, params: &[SqlValue]) -> usize {
+    params.iter().fold(
+        sql.len()
+            .saturating_add(params.len().saturating_mul(std::mem::size_of::<SqlValue>())),
+        |total, value| match value {
+            SqlValue::Text(t) => total.saturating_add(t.len()),
+            SqlValue::Blob(b) => total.saturating_add(b.len()),
+            SqlValue::Null | SqlValue::Integer(_) | SqlValue::Real(_) => total,
+        },
+    )
+}
+
 /// The lowest [`StorageConfig::sqlite_heap_bytes`]: a few statements on
 /// 16 MiB values.
 pub const MIN_SQLITE_HEAP_BYTES: u64 = 64 << 20;
@@ -80,6 +107,7 @@ impl StorageConfig {
             max_db_bytes: 1024 * 1024 * 1024,
             max_statement_time: Duration::from_secs(30),
             max_value_bytes: 16 * 1024 * 1024,
+            max_call_bytes: DEFAULT_MAX_CALL_BYTES,
             max_result_bytes: 16 * 1024 * 1024,
             max_wal_bytes: 256 * 1024 * 1024,
             max_sql_cpu_per_event: Duration::from_secs(2),
@@ -376,6 +404,7 @@ pub struct ActorDb {
     /// When the running guest statement must stop (`clock_ms`; 0: none).
     deadline: Arc<AtomicU64>,
     max_statement_time: Duration,
+    max_call_bytes: usize,
     max_result_bytes: usize,
     max_wal_bytes: u64,
     /// SQL CPU time this event, and the budget for it.
@@ -771,6 +800,7 @@ impl ActorDb {
             transaction_aborted: false,
             deadline,
             max_statement_time: config.max_statement_time,
+            max_call_bytes: config.max_call_bytes,
             max_result_bytes: config.max_result_bytes,
             max_wal_bytes: config.max_wal_bytes,
             sql_cpu_used: Duration::ZERO,
@@ -1171,6 +1201,7 @@ impl ActorDb {
 
     /// Runs one statement that returns no rows; returns rows changed.
     pub fn exec(&mut self, sql: &str, params: &[SqlValue]) -> Result<u64, SqlError> {
+        self.check_call(sql, params)?;
         // After a transaction an error rolled back, the guest's own
         // `ROLLBACK` (from an error handler, say) is what already happened:
         // a no-op, so the handler keeps the original error to report.
@@ -1188,6 +1219,21 @@ impl ActorDb {
             let changed = stmt.execute(bind(params))?;
             Ok(u64::try_from(changed).unwrap_or(u64::MAX))
         })
+    }
+
+    /// Refuses a guest call past [`StorageConfig::max_call_bytes`], before
+    /// anything is prepared or run.
+    fn check_call(&self, sql: &str, params: &[SqlValue]) -> Result<(), SqlError> {
+        let max = self.max_call_bytes;
+        if call_bytes(sql, params) > max {
+            return Err(SqlError::new(
+                crate::SqlErrorKind::QuotaExceeded,
+                format!(
+                    "statement and parameters larger than {max} bytes; bind fewer or smaller values"
+                ),
+            ));
+        }
+        Ok(())
     }
 
     /// Whether `sql` is a `ROLLBACK` of the whole transaction (prepared,
@@ -1324,6 +1370,7 @@ impl ActorDb {
         params: &[SqlValue],
         sync: bool,
     ) -> Result<u64, SqlError> {
+        self.check_call(sql, params)?;
         if self.in_transaction() {
             return self.commit_durable(sql, params, sync);
         }
@@ -1464,6 +1511,7 @@ impl ActorDb {
 
     /// Runs one statement and returns its rows.
     pub fn query(&mut self, sql: &str, params: &[SqlValue]) -> Result<Rows, SqlError> {
+        self.check_call(sql, params)?;
         let max = self.max_result_bytes;
         let wal = self.wal_limit();
         let why = self.wal_full_why();
