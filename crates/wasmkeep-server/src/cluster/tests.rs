@@ -4892,7 +4892,7 @@ async fn a_real_hold_carries_its_acknowledged_head_into_every_ending() {
     use wasmkeep_cluster::recorded_head::Position;
     use wasmkeep_storage::{Storage, StorageConfig};
     let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
-    let a = fast_node("a", &store);
+    let a = stall_tolerant_node("a", &store);
     a.identity().await.unwrap();
     wait_lease_valid(&a).await;
     let x = ActorAddress::new("t", "c", "x").unwrap();
