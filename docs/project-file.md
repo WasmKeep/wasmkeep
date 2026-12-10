@@ -134,7 +134,9 @@ and duplicate definitions fail with a source position.
 Budgets are **per node**, reset on process restart, and use monotonic
 elapsed time. A 429 response includes an integer `Retry-After` in seconds;
 clients should wait at least that long. Direct `/actor/` requests and
-WebSocket handshakes are covered; frames are not charged. Authenticated actor-to-actor calls are exempt. Forwarded public requests
+WebSocket handshakes are covered; frames are not charged. File links
+(`/_wasmkeep/blobs/`) are covered on the node they reach, before the file
+is read or written. Authenticated actor-to-actor calls are exempt. Forwarded public requests
 are admitted on the owner unless already charged before an ownership race.
 
 IP keys use the TCP peer only, with IPv6 aggregated to 64-bit subnet prefixes and IPv4-mapped

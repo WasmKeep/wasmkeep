@@ -48,6 +48,24 @@ The text under a version's heading is its GitHub release text
   `wasi:http` itself and can still be read. Read a response within the
   event that sent its request.
 
+- **One host call is bounded before the host copies it** (#474). Any
+  one call from a guest to the host (and any export's results) now
+  carries at most 36 MiB of strings and lists, where Wasmtime's default
+  was 128 MiB, copied on a node worker before any check ran; past it the
+  call traps and the event fails. One `exec`, `exec-durable` or `query`
+  call carries at most 32 MiB, its SQL, 32 bytes per parameter and its
+  text and blob parameters together; past that it is refused with
+  `quota-exceeded` before it runs (two 15 MiB blobs in one statement fit,
+  three 11 MiB ones do not, nor do two values at the full 16 MiB cap). Both are new limits a guest can meet:
+  `RuntimeConfig::max_hostcall_bytes` and `StorageConfig::max_call_bytes`
+  for embedders, and a service refuses to start with a host-call limit
+  under its storage call bound plus 4 MiB. A PostgreSQL connector call
+  stays under both while it is under its own 4 MiB request cap (each
+  parameter counts at least 8 bytes there), and is also refused with
+  `too-large` past 32 MiB as copied, before anything is sent; one far
+  past the caps (about 900,000 empty parameters) now traps the event
+  where 0.13.0 answered `too-large`.
+
 ### Fixed
 
 - **Outbound HTTP: the event right after one that kept requests open is
@@ -60,6 +78,40 @@ The text under a version's heading is its GitHub release text
   budget given back, as at the end of every other event, rather than at
   the actor's next event. This also covers an alarm whose `on-init`
   clears or postpones it, so that `on-alarm` does not run.
+- **Node links are charged to the app's ingress rules** (#485). A rule
+  matching `/_wasmkeep/blobs/` (or a catch-all `/*`) never applied to a
+  download or upload link: the reserved path answered before admission,
+  so every request reached storage. A link is now admitted on the port
+  it arrives on before it reads or uploads anything, keyed on its own
+  connection, and no node header a client sends exempts it.
+- **An invalid WebSocket handshake no longer runs the actor's open hook**
+  (#486). The hook runs before the 101, and an HTTP/1.0 upgrade (which
+  cannot be upgraded) or a malformed key ran it before failing. An
+  upgrade at `/actor/`, and one the front hands off, now needs HTTP/1.1,
+  `Connection` naming `upgrade`, an `Upgrade` list holding `websocket`,
+  one `Sec-WebSocket-Version: 13` and one key that is the canonical
+  Base64 of 16 bytes; anything else answers `400 bad websocket upgrade` before the
+  actor is woken. A client that sent an upgrade without
+  `Connection: upgrade` now gets that 400.
+- **A deploy keeps the bytes of every name the preceding version declared
+  immutable** (#487). Removing or narrowing an `immutable` prefix let a
+  changed file through at a name browsers cache for a year; the check
+  now reads the preceding version's prefixes as well as the new ones.
+  The protection reaches back one deploy only: a deploy that drops the
+  prefix and keeps the bytes, followed by one that changes them, is
+  still accepted (#487 stays open for that).
+- **A relayed WebSocket upgrade suspects its peer as a request does**
+  (#481): an answer that proves the peer alive (its actor's error, an
+  owner it saw elsewhere, or a full mailbox) no longer takes it out of
+  choice. A node refusing a relayed upgrade because the actor's mailbox
+  is full still answers `503` with `Retry-After: 1`, now marked
+  `x-wasmkeep-actor-busy` for the relaying node, which drops the mark
+  before the client sees the answer. A node of 0.13.0 does not mark it
+  and is suspected for it as before; a relaying node of 0.13.0 does not
+  drop the mark, so a client relayed through one may see the header.
+- An actor's store is built with its class's egress hooks from the
+  start, not a throwaway policy with its own node budget replaced
+  afterwards (#476).
 - **SDK HTTP batches start a queued request as soon as a place is
   free.** `http::fetch_all` (Rust), `http.fetchAll` (TypeScript) and
   `FetchAll` (Go) keep 16 requests open; past 16, when the open ones that

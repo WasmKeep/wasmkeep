@@ -23,6 +23,7 @@ pub struct Runtime {
     cpu_budget: Duration,
     epoch_tick: Duration,
     measure_fuel: bool,
+    max_hostcall_bytes: usize,
     _ticker: Arc<Ticker>,
 }
 
@@ -45,6 +46,9 @@ impl Runtime {
         }
         if config.max_memory_bytes == 0 {
             return Err(Error::InvalidConfig("max_memory_bytes must be non-zero"));
+        }
+        if config.max_hostcall_bytes == 0 {
+            return Err(Error::InvalidConfig("max_hostcall_bytes must be non-zero"));
         }
         let instances = config.max_instances;
         let core_instances = instances
@@ -84,8 +88,14 @@ impl Runtime {
             cpu_budget: config.cpu_budget,
             epoch_tick: config.epoch_tick,
             measure_fuel: config.measure_fuel,
+            max_hostcall_bytes: config.max_hostcall_bytes,
             _ticker: Arc::new(ticker),
         })
+    }
+
+    /// [`RuntimeConfig::max_hostcall_bytes`].
+    pub fn max_hostcall_bytes(&self) -> usize {
+        self.max_hostcall_bytes
     }
 
     /// The hard cap on concurrently live instances (the pool's size).
@@ -177,6 +187,10 @@ impl Runtime {
         execution: Execution,
     ) -> (Store<T>, CpuMeter) {
         let mut store = Store::new(&self.engine, data);
+        // Wasmtime copies a call's strings and lists out of the guest
+        // before any host check runs: this bounds that copy, for actors and
+        // fronts alike, far under its 128 MiB default.
+        store.set_hostcall_fuel(self.max_hostcall_bytes);
         if self.measure_fuel {
             let _ = store.set_fuel(u64::MAX); // Enabled by this runtime.
         }

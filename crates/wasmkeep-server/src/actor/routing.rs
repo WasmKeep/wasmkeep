@@ -605,12 +605,15 @@ pub(super) fn not_run_by_peer<B>(response: &Response<B>) -> bool {
 /// a `5xx` with `x-wasmkeep-node` the actor's own answer: neither is the
 /// node's. Nor is "ownership is changing" from a peer that read the
 /// actor's record as naming another owner ([`crate::cluster::OWNER_SEEN`]):
-/// the event goes the ordinary path to that owner.
+/// the event goes the ordinary path to that owner. Nor is a relayed
+/// upgrade refused because its actor's mailbox was full
+/// ([`crate::cluster::ACTOR_BUSY`]).
 pub(super) fn peer_failed<B>(response: &Response<B>) -> bool {
     response.status().is_server_error()
         && response.status() != StatusCode::INTERNAL_SERVER_ERROR
         && !response.headers().contains_key(SERVED_BY)
         && !response.headers().contains_key(crate::cluster::OWNER_SEEN)
+        && !response.headers().contains_key(crate::cluster::ACTOR_BUSY)
 }
 
 /// Headers `actors.call` drops from a guest's request.
@@ -914,6 +917,13 @@ mod peer_answer_tests {
             &[("retry-after", "1"), ("x-wasmkeep-owner-seen", "c")],
         );
         assert!(not_run_by_peer(&seen) && !peer_failed(&seen));
+        // An upgrade's actor whose mailbox was full (ADR 0040, amendment
+        // of 2026-12-09): the node is alive.
+        let busy = answer(
+            unavailable,
+            &[("retry-after", "1"), ("x-wasmkeep-actor-busy", "1")],
+        );
+        assert!(!peer_failed(&busy));
         let trap = answer(StatusCode::INTERNAL_SERVER_ERROR, &[]);
         assert!(!not_run_by_peer(&trap) && !peer_failed(&trap));
         let late = answer(

@@ -174,6 +174,40 @@ fn quota_stops_writes_but_not_reads() {
     assert_eq!(rows.values, vec![vec![V::Integer(inserted)]]);
 }
 
+/// One call past `max_call_bytes` (its SQL, a slot per parameter, and
+/// the text and blob bytes) is refused with `quota-exceeded` before it
+/// runs, by `exec`, `exec-durable` and `query` alike (#474); one at the
+/// bound runs.
+#[test]
+fn a_call_past_its_bound_is_refused_before_it_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = rooted(StorageConfig {
+        max_call_bytes: 4096,
+        ..StorageConfig::new(dir.path())
+    });
+    let mut db = s.open("c", "a").unwrap();
+    db.exec("CREATE TABLE t (b)", &[]).unwrap();
+    let sql = "INSERT INTO t VALUES (?1)";
+    let fits = 4096 - sql.len() - std::mem::size_of::<V>();
+    assert_eq!(
+        wasmkeep_storage::call_bytes(sql, &[V::Blob(vec![1; fits])]),
+        4096
+    );
+    db.exec(sql, &[V::Blob(vec![1; fits])]).unwrap();
+    let over = [V::Text("x".repeat(fits + 1))];
+    let refused = [
+        db.exec(sql, &over).unwrap_err(),
+        db.exec_durable(sql, &over).unwrap_err(),
+        db.query("SELECT ?1", &[V::Blob(vec![1; 4096])])
+            .unwrap_err(),
+    ];
+    for err in refused {
+        assert_eq!(err.kind, SqlErrorKind::QuotaExceeded, "{err:?}");
+    }
+    let rows = db.query("SELECT count(*) FROM t", &[]).unwrap();
+    assert_eq!(rows.values, vec![vec![V::Integer(1)]]);
+}
+
 #[test]
 fn an_open_transaction_is_rolled_back_at_the_end_of_the_event() {
     let dir = tempfile::tempdir().unwrap();

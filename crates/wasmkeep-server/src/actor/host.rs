@@ -466,7 +466,14 @@ impl ActorHost {
         self.replica.clone()
     }
 
-    pub(super) fn new(db: ResidentDb, sockets: Arc<Sockets>) -> Self {
+    /// `egress` is the class's hooks, taken here rather than defaulted so a
+    /// store never exists outside the node's real egress budget, even for
+    /// the moment between construction and setup.
+    pub(super) fn new(
+        db: ResidentDb,
+        sockets: Arc<Sockets>,
+        egress: crate::egress::EgressHooks,
+    ) -> Self {
         Self {
             checked_seq: None,
             init_version: None,
@@ -487,7 +494,7 @@ impl ActorHost {
             replica_stop: None,
             alarm_index: None,
             batched: None,
-            egress: crate::egress::EgressHooks::default(),
+            egress,
             env: Arc::default(),
             blob: crate::blobs::host::Caller::new(
                 None,

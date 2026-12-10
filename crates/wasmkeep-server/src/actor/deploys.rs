@@ -428,14 +428,93 @@ impl ActorService {
         }
     }
 
+    /// Admission for a node link on the public port (ADR 0030, section 4):
+    /// the app's ingress rules, as for any client request, before the
+    /// link reads storage or takes an upload. A link is answered where it
+    /// arrives and never forwarded, so it is keyed on its own connection,
+    /// and no node header (a forward's proof, an admission already charged)
+    /// can exempt it.
+    pub(crate) fn admit_link<B>(
+        &self,
+        req: &hyper::Request<B>,
+    ) -> Option<hyper::Response<wasmtime_wasi_http::p2::body::HyperOutgoingBody>> {
+        let _classes = read_lock(&self.inner.classes);
+        let limits = read_lock(&self.inner.limits);
+        let pending = self
+            .inner
+            .rate_limits_pending
+            .load(std::sync::atomic::Ordering::Acquire);
+        if limits.is_empty() && !pending {
+            return None;
+        }
+        // As for any request: rules that may not be this version's are
+        // never skipped.
+        if self
+            .inner
+            .deploy_behind
+            .load(std::sync::atomic::Ordering::Acquire)
+            || self
+                .inner
+                .shutting_down
+                .load(std::sync::atomic::Ordering::Acquire)
+            || *self.inner.app_deleted.borrow()
+        {
+            return Some(crate::cluster::unavailable("app unavailable; retry\n"));
+        }
+        if limits.is_empty() {
+            return None;
+        }
+        let peer = req
+            .extensions()
+            .get::<crate::http::PeerAddress>()
+            .map(|p| p.0.ip());
+        self.rate_limited(&limits, req, peer)
+    }
+
+    /// Charges `req` from `peer` to the rules that match it: `Some` with
+    /// the refusal when one does not allow it.
+    fn rate_limited<B>(
+        &self,
+        limits: &crate::apps::limits::Policies,
+        req: &hyper::Request<B>,
+        peer: Option<std::net::IpAddr>,
+    ) -> Option<hyper::Response<wasmtime_wasi_http::p2::body::HyperOutgoingBody>> {
+        use crate::http::text_response;
+        use hyper::StatusCode;
+        let result = self.inner.rate_limiter.admit(
+            limits,
+            req.method().as_str(),
+            req.uri().path(),
+            req.headers(),
+            peer,
+            std::time::Instant::now(),
+        );
+        crate::metrics::ingress_admission(result.as_ref().err().copied());
+        let rejection = result.err()?;
+        let retry = match rejection {
+            crate::rate_limit::Rejection::InvalidKey => {
+                return Some(text_response(
+                    StatusCode::BAD_REQUEST,
+                    "invalid rate limit key\n",
+                ));
+            }
+            crate::rate_limit::Rejection::Quota(seconds) => seconds,
+            crate::rate_limit::Rejection::Capacity => 1,
+        };
+        let mut response = text_response(StatusCode::TOO_MANY_REQUESTS, "rate limit exceeded\n");
+        response.headers_mut().insert(
+            hyper::header::RETRY_AFTER,
+            hyper::header::HeaderValue::from(retry),
+        );
+        Some(response)
+    }
+
     /// Capture the front and admit under the same publication lock as classes.
     /// No lock is held while guest work or network I/O runs.
     pub(crate) fn admit_ingress<B>(
         &self,
         req: &mut hyper::Request<B>,
     ) -> Option<hyper::Response<wasmtime_wasi_http::p2::body::HyperOutgoingBody>> {
-        use crate::http::text_response;
-        use hyper::StatusCode;
         let _classes = read_lock(&self.inner.classes);
         let limits = read_lock(&self.inner.limits);
         if limits.is_empty()
@@ -509,39 +588,20 @@ impl ActorService {
                 }
             }
         }
-        if !limits.is_empty() && !authenticated && !charged {
-            let result = self.inner.rate_limiter.admit(
+        if !limits.is_empty()
+            && !authenticated
+            && !charged
+            && let Some(refused) = self.rate_limited(
                 &limits,
-                req.method().as_str(),
-                req.uri().path(),
-                req.headers(),
+                req,
                 client_peer.or_else(|| {
                     req.extensions()
                         .get::<crate::http::PeerAddress>()
                         .map(|p| p.0.ip())
                 }),
-                std::time::Instant::now(),
-            );
-            crate::metrics::ingress_admission(result.as_ref().err().copied());
-            if let Err(rejection) = result {
-                let retry = match rejection {
-                    crate::rate_limit::Rejection::InvalidKey => {
-                        return Some(text_response(
-                            StatusCode::BAD_REQUEST,
-                            "invalid rate limit key\n",
-                        ));
-                    }
-                    crate::rate_limit::Rejection::Quota(seconds) => seconds,
-                    crate::rate_limit::Rejection::Capacity => 1,
-                };
-                let mut response =
-                    text_response(StatusCode::TOO_MANY_REQUESTS, "rate limit exceeded\n");
-                response.headers_mut().insert(
-                    hyper::header::RETRY_AFTER,
-                    hyper::header::HeaderValue::from(retry),
-                );
-                return Some(response);
-            }
+            )
+        {
+            return Some(refused);
         }
         if !authenticated
             && (charged

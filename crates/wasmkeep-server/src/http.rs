@@ -101,6 +101,11 @@ impl App {
                     match &self.actors {
                         Some(actors) => {
                             crate::traces::attribute("route", "file_link");
+                            // The app's ingress rules hold here too: this
+                            // branch returns before `prepare_ingress`.
+                            if let Some(refused) = actors.admit_link(&req) {
+                                return refused;
+                            }
                             actors.blob_link(req).await
                         }
                         None => text_response(StatusCode::NOT_FOUND, "not found\n"),

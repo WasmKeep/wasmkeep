@@ -104,6 +104,14 @@ pg.batch("main", [
   a deadline already past answers `timeout` without sending anything (the
   SDKs still count it an unknown outcome: they cannot tell it apart). SQL
   with a NUL byte is refused before anything is sent.
+- The 4 MiB of request counts each parameter as at least 8 bytes (16 for
+  one without text or bytes) plus its text or bytes, so a request under
+  it is also under the host's 32 MiB bound on one call as copied out of
+  the guest; past either, `too-large`, nothing sent. A request so far
+  past them that the copy alone passes the host's 36 MiB limit on any
+  host call (about 900,000 empty parameters) traps the event instead, as
+  any oversized host call does since 0.13.1; 0.13.0 answered it
+  `too-large`.
 
 ## The failure model
 

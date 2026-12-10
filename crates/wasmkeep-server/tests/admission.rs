@@ -212,6 +212,58 @@ async fn zero_resident_capacity_refuses_websocket_upgrade_before_switching_proto
     );
 }
 
+/// A handshake the connection cannot complete is refused before the
+/// actor is touched (#486): its open hook would run before the 101, so an
+/// HTTP/1.0 upgrade (no upgrade there) or a malformed key must not create
+/// or wake the actor.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_invalid_websocket_handshake_never_reaches_the_actor() {
+    let data = tempfile::tempdir().unwrap();
+    let (addr, _stop) = start(data.path(), 2).await;
+    let key = "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n";
+    let cases = [
+        ("http10", "HTTP/1.0", "Connection: Upgrade\r\n", key),
+        (
+            "short-key",
+            "HTTP/1.1",
+            "Connection: Upgrade\r\n",
+            "Sec-WebSocket-Key: x\r\n",
+        ),
+        ("no-connection-upgrade", "HTTP/1.1", "", key),
+    ];
+    for (name, version, connection, key) in cases {
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        let req = format!(
+            "GET /actor/counter/{name} {version}\r\nHost: t\r\nUpgrade: websocket\r\n{connection}Sec-WebSocket-Version: 13\r\n{key}\r\n"
+        );
+        stream.write_all(req.as_bytes()).await.unwrap();
+        let mut raw = Vec::new();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !raw.windows(4).any(|part| part == b"\r\n\r\n") {
+                let mut chunk = [0; 1024];
+                let count = stream.read(&mut chunk).await.unwrap();
+                assert_ne!(count, 0, "{name}: closed before response headers");
+                raw.extend_from_slice(&chunk[..count]);
+            }
+        })
+        .await
+        .expect("WebSocket upgrade timed out");
+        let reply = String::from_utf8(raw).unwrap();
+        assert_eq!(
+            reply.split_whitespace().nth(1),
+            Some("400"),
+            "{name}: {reply}"
+        );
+        assert!(
+            !data
+                .path()
+                .join(format!("state/default/default/actors/counter/{name}.db"))
+                .exists(),
+            "{name}: the actor was opened"
+        );
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_due_alarm_is_delivered_while_new_names_keep_the_node_at_capacity() {
     // Two slots, both kept busy by a steady stream of new names, each of

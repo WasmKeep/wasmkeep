@@ -286,6 +286,16 @@ Each actor owns one SQLite database. Nothing else can read or write it.
   Empty values still cost space. This bounds retained result memory; it
   is not an exact allocator/RSS measurement or a limit on SQLite's working
   memory. Past the budget, `quota-exceeded`. Page through big results.
+- One `exec`, `exec-durable` or `query` call carries at most 32 MiB: its
+  SQL, 32 bytes per parameter, and each text or blob parameter's bytes.
+  Past that it is refused with `quota-exceeded` before it runs (two
+  15 MiB blobs fit in one statement, three 11 MiB ones do not, nor do two
+  values at the full 16 MiB cap).
+- Any one call from a guest to the host carries at most 36 MiB of strings
+  and lists (`env.get`'s name, an `actors.call` request, a statement and
+  its parameters...), counted as Wasmtime copies them. Past that the call
+  traps and the event fails. The host's own limits sit under it: a 16 MiB
+  body, a 32 MiB storage call.
 - A statement runs at most as long as the event may (30 s by default);
   past that it is stopped with `quota-exceeded`.
 - One event may write about 256 MB (counting every rewrite of a page);

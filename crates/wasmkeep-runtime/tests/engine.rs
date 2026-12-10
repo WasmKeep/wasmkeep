@@ -329,6 +329,13 @@ fn invalid_runtime_settings_fail_before_building_a_pool() {
         ),
         (
             RuntimeConfig {
+                max_hostcall_bytes: 0,
+                ..RuntimeConfig::default()
+            },
+            "max_hostcall_bytes must be non-zero",
+        ),
+        (
+            RuntimeConfig {
                 max_instances: u32::MAX,
                 core_instances_per_instance: 2,
                 ..RuntimeConfig::default()

@@ -6,6 +6,13 @@ use super::requests::Held;
 use super::sockets::Refused;
 use super::*;
 
+/// An owner's answer to a relayed upgrade, as the client gets it: without
+/// the node-to-node [`crate::cluster::ACTOR_BUSY`] mark, read already.
+fn relayed(mut response: Response<HyperOutgoingBody>) -> Response<HyperOutgoingBody> {
+    response.headers_mut().remove(crate::cluster::ACTOR_BUSY);
+    response
+}
+
 /// Why a socket was not opened before its 101.
 enum NotOpened {
     /// A cap or restore gate raced the early checks. Nothing registered.
@@ -275,16 +282,12 @@ impl ActorService {
         {
             return restore_pending_response();
         }
-        let header = |name: &str| {
-            req.headers()
-                .get(name)
-                .and_then(|v| v.to_str().ok())
-                .map(str::to_owned)
-        };
-        let is_upgrade = req.method() == hyper::Method::GET
-            && header("upgrade").is_some_and(|v| v.eq_ignore_ascii_case("websocket"))
-            && header("sec-websocket-version").as_deref() == Some("13");
-        let Some(key) = header("sec-websocket-key").filter(|_| is_upgrade) else {
+        // The whole handshake, before anything routes, acquires or wakes
+        // the actor: its open hook runs before the 101 (#486). After the
+        // gates above, which answer any upgrade alike.
+        let Some(key) = crate::websocket::handshake_key(req.method(), req.version(), req.headers())
+            .map(str::to_owned)
+        else {
             return text_response(StatusCode::BAD_REQUEST, "bad websocket upgrade\n");
         };
         // ADR 0010. A client's socket is outside (actors cannot open one);
@@ -339,7 +342,7 @@ impl ActorService {
                 if response.status().is_server_error() {
                     self.inner.forget_owner(&address);
                 }
-                return response;
+                return relayed(response);
             }
             if let Some(response) = super::deploys::finish_ingress(&mut req) {
                 return response;
@@ -369,6 +372,12 @@ impl ActorService {
                 }
                 Err(MailboxError::Full(_)) => {
                     crate::metrics::refused(crate::metrics::Refusal::Overloaded);
+                    // Relayed by a node: marked, so it does not take this
+                    // node for a failed one. A client's own upgrade is not
+                    // (the mark never reaches a client).
+                    if crate::cluster::never_forward(&req) {
+                        return crate::cluster::actor_busy();
+                    }
                     return crate::cluster::unavailable("actor unavailable\n");
                 }
                 _ => {
@@ -445,9 +454,11 @@ impl ActorService {
                                 "socket capacity exhausted; retry\n",
                             );
                         };
-                        return cluster
-                            .forward_upgrade(&owner, req, opener, permit, self.inner.close_wait)
-                            .await;
+                        return relayed(
+                            cluster
+                                .forward_upgrade(&owner, req, opener, permit, self.inner.close_wait)
+                                .await,
+                        );
                     }
                     Ok(Err(Some((peer, true)))) => {
                         self.inner.mailboxes.hibernate(&address);
@@ -467,10 +478,13 @@ impl ActorService {
                         let response = cluster
                             .forward_upgrade(&peer, req, opener, permit, self.inner.close_wait)
                             .await;
-                        if sent && response.status().is_server_error() {
+                        // As a request's: an answer that proves the peer
+                        // alive (its actor's error, an owner it saw
+                        // elsewhere) suspects nobody.
+                        if sent && super::routing::peer_failed(&response) {
                             cluster.suspect(&peer);
                         }
-                        return response;
+                        return relayed(response);
                     }
                     _ => {
                         crate::metrics::refused(crate::metrics::Refusal::Unavailable);
