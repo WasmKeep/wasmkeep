@@ -59,7 +59,12 @@ The text under a version's heading is its GitHub release text
   three 11 MiB ones do not, nor do two values at the full 16 MiB cap). Both are new limits a guest can meet:
   `RuntimeConfig::max_hostcall_bytes` and `StorageConfig::max_call_bytes`
   for embedders, and a service refuses to start with a host-call limit
-  under its storage call bound plus 4 MiB.
+  under its storage call bound plus 4 MiB. A PostgreSQL connector call
+  stays under both while it is under its own 4 MiB request cap (each
+  parameter counts at least 8 bytes there), and is also refused with
+  `too-large` past 32 MiB as copied, before anything is sent; one far
+  past the caps (about 900,000 empty parameters) now traps the event
+  where 0.13.0 answered `too-large`.
 
 ### Fixed
 

@@ -218,6 +218,23 @@ fn float_text(f: f64, shown: String) -> String {
     }
 }
 
+/// The bytes a value holds outside its own slot, as the host's copy of it
+/// counts them ([`super::pool::lifted_bytes`]).
+pub(super) fn payload_len(v: &Value) -> usize {
+    match v {
+        Value::Text(s)
+        | Value::Numeric(s)
+        | Value::Uuid(s)
+        | Value::Json(s)
+        | Value::Date(s)
+        | Value::Time(s)
+        | Value::Timestamp(s)
+        | Value::Other((_, s)) => s.len(),
+        Value::Bytea(b) => b.len(),
+        _ => 0,
+    }
+}
+
 /// The bytes a value takes in a request, for the request cap.
 pub(super) fn param_len(v: &Value) -> usize {
     match v {

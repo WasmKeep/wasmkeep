@@ -24,11 +24,12 @@ impl ActorService {
         // above an `actors.call` at its body and head limits.
         let hostcall = runtime.max_hostcall_bytes();
         if hostcall < config.storage.max_call_bytes.saturating_add(4 << 20)
+            || hostcall < crate::connect::pool::MAX_LIFTED.saturating_add(4 << 20)
             || hostcall < super::routing::MAX_CALL_BODY + 16 * super::routing::MAX_CALL_HEAD_BYTES
         {
             return Err(Error::Runtime(wasmkeep_runtime::Error::InvalidConfig(
-                "max_hostcall_bytes must exceed the storage call bound by 4 MiB \
-                 and cover an actors.call body and head",
+                "max_hostcall_bytes must exceed the storage and connector call bounds \
+                 by 4 MiB and cover an actors.call body and head",
             )));
         }
         let linker = actor_linker(&runtime)?;
