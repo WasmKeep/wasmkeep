@@ -24,7 +24,9 @@ BASE = {
 }
 
 
-class Changes(unittest.TestCase):
+class Fixture(unittest.TestCase):
+    """A disposable repository with BASE committed on main, and the script's answers in it."""
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
@@ -51,18 +53,26 @@ class Changes(unittest.TestCase):
         self.git('add', '-A')
         self.git('commit', '-q', '--allow-empty', '-m', message)
 
-    def answer(self, *args, cwd=None):
+    def answers(self, *args, cwd=None):
+        """Both answers: (code, advisories), as the two lines printed."""
         # A pull request into main, unless the case names another base.
         if args == ('pull_request',):
             args += ('main',)
         result = subprocess.run([str(SCRIPT), *args], cwd=cwd or self.root, env=self.env,
                                 text=True, capture_output=True)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn(result.stdout, ('code=true\n', 'code=false\n'))
-        return result.stdout == 'code=true\n'
+        lines = result.stdout.split('\n')
+        self.assertEqual(len(lines), 3, result.stdout)
+        self.assertEqual(lines[2], '')
+        self.assertIn(lines[0], ('code=true', 'code=false'))
+        self.assertIn(lines[1], ('advisories=run', 'advisories=skip'))
+        return lines[0] == 'code=true', lines[1] == 'advisories=run'
 
-    def code(self, change=None, event='pull_request'):
-        """The answer for a pull request making `change`, checked out as CI
+    def answer(self, *args, cwd=None):
+        return self.answers(*args, cwd=cwd)[0]
+
+    def merged(self, change=None, event='pull_request'):
+        """Both answers for a pull request making `change`, checked out as CI
         checks it out: merged into main, two commits deep."""
         self.git('switch', '-q', '-c', 'change', 'main')
         if change:
@@ -71,11 +81,19 @@ class Changes(unittest.TestCase):
         self.git('switch', '-q', '--detach', 'main')
         self.git('merge', '-q', '--no-ff', '-m', 'merge', 'change')
         self.git('branch', '-q', '-D', 'change')
-        return self.answer(event)
+        return self.answers(event)
+
+    def code(self, change=None, event='pull_request'):
+        return self.merged(change, event)[0]
+
+    def advisories(self, change=None, event='pull_request'):
+        return self.merged(change, event)[1]
 
     def writes(self, *paths):
         return lambda: [self.write(path) for path in paths]
 
+
+class Changes(Fixture):
     def test_docs_only(self):
         self.assertFalse(self.code(self.writes(
             'README.md', 'ROADMAP.md', 'CHANGELOG.md', 'CONTRIBUTING.md', 'CLAUDE.md',
@@ -210,7 +228,57 @@ class Changes(unittest.TestCase):
     def test_outside_a_repository(self):
         with tempfile.TemporaryDirectory() as empty:
             self.env['GIT_CEILING_DIRECTORIES'] = str(Path(empty).parent)
-            self.assertTrue(self.answer('pull_request', cwd=empty))
+            self.assertEqual(self.answers('pull_request', cwd=empty), (True, True))
+
+
+class Advisories(Fixture):
+    """The second answer: whether cargo-deny checks advisories. Skipped only
+    for a pull request into main that changes no Cargo.lock or deny.toml."""
+
+    def test_code_without_a_lockfile_skips_them(self):
+        self.assertFalse(self.advisories(self.writes('crates/wasmkeep-server/src/lib.rs')))
+
+    def test_docs_only_skips_them(self):
+        self.assertFalse(self.advisories(self.writes('docs/overview.md')))
+
+    def test_the_root_lockfile_runs_them(self):
+        self.assertTrue(self.advisories(self.writes('Cargo.lock')))
+
+    def test_any_lockfile_runs_them(self):
+        for path in ('examples/counter/Cargo.lock', 'examples/jobs/app/Cargo.lock',
+                     'crates/wasmkeep-server/tests/guests/test-actor/Cargo.lock'):
+            with self.subTest(path=path):
+                self.assertTrue(self.advisories(self.writes(path, 'docs/overview.md')))
+
+    def test_deny_toml_runs_them(self):
+        self.assertTrue(self.advisories(self.writes('deny.toml')))
+        self.assertTrue(self.advisories(self.writes('examples/counter/deny.toml')))
+
+    def test_a_deleted_or_renamed_lockfile_runs_them(self):
+        self.write('examples/x/Cargo.lock', 'version = 4\n')
+        self.commit('lock')
+        self.assertTrue(self.advisories(lambda: self.git('rm', '-q', 'examples/x/Cargo.lock')))
+        self.git('switch', '-q', 'main')
+        self.write('examples/y/Cargo.lock', 'version = 4\n' * 20)
+        self.commit('lock')
+        self.assertTrue(self.advisories(
+            lambda: self.git('mv', 'examples/y/Cargo.lock', 'examples/y/old.lock')))
+
+    def test_a_quoted_lockfile_path_runs_them(self):
+        self.assertTrue(self.advisories(self.writes('examples/café/Cargo.lock')))
+
+    def test_every_doubt_runs_them(self):
+        self.assertTrue(self.advisories(self.writes('docs/overview.md'), event='push'))
+        self.assertTrue(self.advisories(self.writes('docs/overview.md'), event='schedule'))
+        self.assertTrue(self.advisories(self.writes('docs/overview.md'), event='workflow_dispatch'))
+        self.assertTrue(self.advisories())  # an empty diff
+        self.assertTrue(self.answers()[1])
+        self.assertTrue(self.answers('pull_request', 'release/0.13')[1])
+
+    def test_a_checkout_that_is_not_a_merge_runs_them(self):
+        self.write('crates/wasmkeep-server/src/lib.rs')
+        self.commit('change')
+        self.assertTrue(self.answers('pull_request')[1])
 
 
 if __name__ == '__main__':

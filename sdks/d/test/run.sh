@@ -1,10 +1,13 @@
 #!/usr/bin/env bash
-# The D SDK's request-body reader against a fake host (sdks/test/fake-http.mjs):
-# a test actor (body_test.d) built as a wasm32 core module, as
-# examples/d-counter builds one, and its request handler run under Node with
-# the WASI HTTP imports faked: a body that ends with failed trailers must
-# not read as a complete one. Needs what examples/d-counter needs (LDC,
-# clang, wasi-libc, wit-bindgen) and Node.
+# The D SDK against fake hosts, each test actor built as a wasm32 core module
+# as examples/d-counter builds one and run under Node:
+# - body_test.d, its request handler with the WASI HTTP imports faked
+#   (sdks/test/fake-http.mjs): a body that ends with failed trailers must
+#   not read as a complete one;
+# - params_test.d, its init with storage faked (params.mjs): an unsigned
+#   parameter past long.max is a bind error, never sent wrapped.
+# Needs what examples/d-counter needs (LDC, clang, wasi-libc, wit-bindgen)
+# and Node.
 set -euo pipefail
 cd "$(dirname "$0")"
 WIT=../../../crates/wasmkeep-wit/wit
@@ -16,8 +19,13 @@ fi
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
 wit-bindgen d "$WIT" --world actor --out-dir "$out/gen" >/dev/null
-"$LDC" -mtriple=wasm32-unknown-wasi -betterC -O2 -I"$out/gen" -I.. -od="$out/obj" -oq -c \
-  body_test.d ../wasmkeep.d $(find "$out/gen/wit" -name '*.d')
-"$CC" --target=wasm32-wasi --sysroot="$SYSROOT" -mexec-model=reactor -nostartfiles \
-  -Wl,--no-entry -Wl,--export-dynamic "$out"/obj/*.o -o "$out/core.wasm"
-node ../../test/fake-http.mjs "$out/core.wasm"
+build() {
+  "$LDC" -mtriple=wasm32-unknown-wasi -betterC -O2 -I"$out/gen" -I.. -od="$out/$1" -oq -c \
+    "$1.d" ../wasmkeep.d $(find "$out/gen/wit" -name '*.d')
+  "$CC" --target=wasm32-wasi --sysroot="$SYSROOT" -mexec-model=reactor -nostartfiles \
+    -Wl,--no-entry -Wl,--export-dynamic "$out/$1"/*.o -o "$out/$1.wasm"
+}
+build body_test
+node ../../test/fake-http.mjs "$out/body_test.wasm"
+build params_test
+node params.mjs "$out/params_test.wasm"

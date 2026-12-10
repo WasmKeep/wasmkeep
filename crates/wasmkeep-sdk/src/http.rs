@@ -360,6 +360,14 @@ pub fn fetch_all(
         if states.iter().all(|s| matches!(s, State::Done(_))) {
             break;
         }
+        // Places freed and a request waiting that may start now: start it
+        // before waiting, or it waits behind the slowest open one. (One the
+        // host just refused waits for its retry instead.)
+        let open = states.iter().filter(|s| s.is_open()).count();
+        if open < MAX_OPEN && states.iter().any(|s| matches!(s, State::Queued(0))) {
+            waited = false;
+            continue;
+        }
         // Wait for any of them, and for a moment when one is to be retried
         // (then something is always waited for: polling nothing traps).
         let mut pollables: Vec<Pollable> = states.iter().filter_map(State::pollable).collect();

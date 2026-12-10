@@ -25,7 +25,7 @@ has its own bundle, checked the same way. To check a download with cosign 3
 (the version that signs them), here for `v0.13.0`:
 
 ```bash
-f=wasmkeep-0.12.0-x86_64-unknown-linux-gnu.tar.gz
+f=wasmkeep-0.13.0-x86_64-unknown-linux-gnu.tar.gz
 for file in "$f" "$f.sigstore.json"; do
   curl -fsSLO "https://github.com/WasmKeep/wasmkeep/releases/download/v0.13.0/$file"
 done

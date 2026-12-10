@@ -77,7 +77,7 @@ CI builds with LDC 1.43.0, clang and wasi-libc from Ubuntu 24.04, and
 | --- | --- |
 | Hooks | A struct of static functions, each optional, exported with `mixin Actor!S`: `init()`, `fetch(ref Request) -> Response`, `alarm()`, `open(ulong conn, const(char)[] path) -> bool` (false refuses), `message(ulong conn, const(ubyte)[] data, bool binary)`, `close(ulong conn, ushort code, const(char)[] reason)`. Without `open`, connections are accepted when `message` is defined |
 | `fail(msg)` | Fails the current `init` or `alarm` event (an alarm is retried) |
-| `exec(sql, args...)`, `execDurable(sql, args...)` | Rows changed, or -1 (then `lastError()`, `lastErrorKind()`). Arguments are `null`, `bool`, integers, floats, `const(char)[]` (text), `const(ubyte)[]` (blob) |
+| `exec(sql, args...)`, `execDurable(sql, args...)` | Rows changed, or -1 (then `lastError()`, `lastErrorKind()`). Arguments are `null`, `bool`, integers, floats, `const(char)[]` (text), `const(ubyte)[]` (blob); an unsigned integer above `long.max` is a `bind` error, and the statement does not run |
 | `query(sql, args...)` | `Rows`: `ok`, `count`, `width`, `columnName(c)`, `column(name)`, `getInt`, `getReal`, `getText`, `getBlob`, `isNull` |
 | `queryInt(sql, args...)` | First column of the first row (0 when there is none) |
 | `setAlarm(ms)`, `getAlarm(out ms)`, `clearAlarm()` | The actor's single alarm, ms since the Unix epoch |

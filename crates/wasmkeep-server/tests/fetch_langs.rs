@@ -39,10 +39,15 @@ fn go_guest() -> Option<Vec<u8>> {
 struct InFlight {
     now: AtomicUsize,
     peak: AtomicUsize,
+    /// What `/release` gives `/hold`.
+    release: tokio::sync::Notify,
 }
 
 /// How long `/slow` and `/slow-body` wait.
 const SLOW: Duration = Duration::from_millis(500);
+
+/// How long `/hold` waits for a `/release`: under the guests' 5 s timeout.
+const HOLD: Duration = Duration::from_secs(2);
 
 /// A prebuilt guest in tests/guests (`dir/file`), if built; with
 /// `WASMKEEP_REQUIRE_LANGS` set (CI) a missing build fails instead.
@@ -69,6 +74,9 @@ fn prebuilt(dir: &str, file: &str) -> Option<Vec<u8>> {
 /// - `POST /echo`: `201 got N` (N bytes of body received)
 /// - `GET /big`: 200 with 10,000 bytes of `y`
 /// - `GET /short`: announces 100 bytes, sends 3 and closes
+/// - `GET /hold`: `200 released` once a `/release` came (before or after),
+///   or `200 alone` after [`HOLD`] without one
+/// - `GET /release`: `200 ok`, and lets one `/hold` answer
 async fn server() -> SocketAddr {
     server_counting().await.0
 }
@@ -128,6 +136,23 @@ async fn server_counting() -> (SocketAddr, Arc<InFlight>) {
                     }
                     "/ok" => {
                         b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello"
+                            .to_vec()
+                    }
+                    "/hold" => {
+                        let released = tokio::time::timeout(HOLD, flight.release.notified())
+                            .await
+                            .is_ok();
+                        let body = if released { "released" } else { "alone" };
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                        .into_bytes()
+                    }
+                    "/release" => {
+                        // A permit kept if no `/hold` waits yet.
+                        flight.release.notify_one();
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
                             .to_vec()
                     }
                     "/echo" => {
@@ -470,6 +495,22 @@ async fn check_batches(lang: &str, wasm: &[u8]) {
         "{lang}: the host's limit per actor"
     );
     eprintln!("{lang}: 20 x /slow at once: {} ms", took.as_millis());
+    // Seventeen: fifteen quick ones, one that answers only once the
+    // seventeenth has come, then the seventeenth. The held one sends a
+    // 50 kB body, written 4 KiB at a time after the quick ones started: by
+    // the time it is written they have all answered, so they are all done
+    // at the batch's first look, the case where the batch used to wait for
+    // the held one (which then answered `alone`). The seventeenth must
+    // start in a freed place then. (Not 200 kB: the QuickJS guest fails a
+    // batch with a body that large, with or without this behaviour.)
+    let (gate, _) = server_counting().await;
+    let mut seventeen = vec![(0, format!("http://{gate}/ok")); 15];
+    seventeen.push((50_000, format!("http://{gate}/hold")));
+    seventeen.push((0, format!("http://{gate}/release")));
+    let (got, _) = fetch_all_from_guest(addr, &seventeen, false).await;
+    let mut want = vec!["200:hello"; 15];
+    want.extend(["200:released", "200:ok"]);
+    assert_eq!(got, want, "{lang}: a freed place is used before waiting");
     // Twenty failures, which come at once (a refused connection): when the
     // batch next looks, the sixteen open requests are done and four are
     // still to start. It must start them, not wait for requests that are gone

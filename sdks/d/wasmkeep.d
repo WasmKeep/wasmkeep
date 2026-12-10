@@ -127,7 +127,8 @@ void fail(const(char)[] msg) @trusted {
 // ----------------------------------------------------------------- storage
 
 /// A statement parameter: `null`, integers, `bool`, floats, `const(char)[]`
-/// (text) or `const(ubyte)[]` (blob).
+/// (text) or `const(ubyte)[]` (blob). An unsigned integer above `long.max`
+/// is refused before the statement runs (`outOfRange`), never wrapped.
 private types.Value toValue(T)(T v) @trusted {
     static if (is(T == typeof(null)))
         return types.Value.null_();
@@ -143,6 +144,33 @@ private types.Value toValue(T)(T v) @trusted {
         return types.Value.blob(wb(cast(const(ubyte)[]) v));
     else
         static assert(0, "unsupported parameter type " ~ T.stringof);
+}
+
+/// `n` in decimal, at compile time.
+private template decimal(size_t n) {
+    static if (n < 10) enum decimal = "0123456789"[n .. n + 1];
+    else enum decimal = decimal!(n / 10) ~ "0123456789"[n % 10 .. n % 10 + 1];
+}
+
+/// Whether `v` is an unsigned integer an SQLite INTEGER (signed 64-bit)
+/// cannot hold.
+private bool tooLarge(T)(T v) {
+    static if (__traits(isIntegral, T) && __traits(isUnsigned, T) && T.sizeof >= long.sizeof)
+        return v > cast(T) long.max;
+    else
+        return false;
+}
+
+/// When a parameter is out of range: sets a "bind" error and returns true,
+/// so the statement is not run (as the Go SDK's checked conversion).
+private bool outOfRange(Args...)(Args args) @trusted {
+    static foreach (i, A; Args) {
+        if (tooLarge(args[i])) {
+            setError("bind", "parameter " ~ decimal!(i + 1) ~ ": out of range for an SQLite integer");
+            return true;
+        }
+    }
+    return false;
 }
 
 private auto withParams(alias F, Args...)(const(char)[] sql, Args args) @trusted {
@@ -176,6 +204,7 @@ private long changed(R)(ref R r) @trusted {
 /// Runs one statement that returns no rows: the rows changed, or -1 (then
 /// `lastError`, `lastErrorKind`). Committed to the local database.
 long exec(Args...)(const(char)[] sql, Args args) @trusted {
+    if (outOfRange(args)) return -1;
     auto r = withParams!(storage.exec)(sql, args);
     return changed(r);
 }
@@ -184,6 +213,7 @@ long exec(Args...)(const(char)[] sql, Args args) @trusted {
 /// bucket when the node has one, fsynced locally when it does not. Inside
 /// a transaction it takes only COMMIT (or END).
 long execDurable(Args...)(const(char)[] sql, Args args) @trusted {
+    if (outOfRange(args)) return -1;
     auto r = withParams!(storage.execDurable)(sql, args);
     return changed(r);
 }
@@ -252,8 +282,9 @@ private __gshared types.Rows[] rowsToFree;
 
 /// Runs one statement and returns its rows.
 Rows query(Args...)(const(char)[] sql, Args args) @trusted {
-    auto r = withParams!(storage.query)(sql, args);
     Rows rows;
+    if (outOfRange(args)) return rows;
+    auto r = withParams!(storage.query)(sql, args);
     if (r.isErr) {
         auto e = r.unwrapErr;
         setError(kindName(e.kind), e.message[]);

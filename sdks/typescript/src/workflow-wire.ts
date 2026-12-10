@@ -30,6 +30,15 @@ export interface Status {
   positions: number;
 }
 
+/** Why an event name is refused. */
+export const INVALID_EVENT_NAME = "an event name must not be empty or contain a newline";
+
+/** Whether `name` can name an event: not empty, and without a newline (the
+ * status lists the names a wait is for one per line). */
+export function validEventName(name: string): boolean {
+  return name !== "" && !name.includes("\n");
+}
+
 const encoder = new TextEncoder();
 // Strict, as the other SDKs: malformed UTF-8 makes the status malformed
 // rather than changing an event name, and a leading BOM is kept as text.
