@@ -23,6 +23,8 @@ pub(crate) struct Options {
     pub(crate) egress: wasmkeep_server::EgressPolicy,
     pub(crate) guest_log: wasmkeep_server::GuestLog,
     pub(crate) no_huge_pages: bool,
+    /// Run classes built for WASI 0.3 (`--experimental-wasi-0-3`).
+    pub(crate) experimental_wasi_0_3: bool,
 }
 
 /// The app as compiled from disk: what a reload swaps in.
@@ -238,7 +240,10 @@ pub(crate) fn run(mut project: Project, options: Options) -> anyhow::Result<()> 
     };
     let rt = wasmkeep_cli::serving_runtime()?;
     let _entered = rt.enter();
-    let runtime = Runtime::new(&RuntimeConfig::default())?;
+    let runtime = Runtime::new(&RuntimeConfig {
+        experimental_wasi_0_3: options.experimental_wasi_0_3,
+        ..RuntimeConfig::default()
+    })?;
     let loaded = load(&runtime, &project)?;
     let local = local_values(&project)?;
     let rules = rules(&project)?;

@@ -9,6 +9,14 @@ The text under a version's heading is its GitHub release text
 
 ## Unreleased
 
+### Added
+
+- **`wasmkeep dev --experimental-wasi-0-3`.** `dev` runs actor classes
+  built for the experimental WASI 0.3 world, with crate directories or a
+  project file, as `serve` does with the same flag; without it such a
+  class is refused at start, naming the flag. docs/languages.md lists
+  Rust's 0.3 world, Experimental (#548).
+
 ### Fixed
 
 - **WASI 0.3: asynchronous code is never run as WASI 0.2.** A component
