@@ -17,6 +17,16 @@ The text under a version's heading is its GitHub release text
   class is refused at start, naming the flag. docs/languages.md lists
   Rust's 0.3 world, Experimental (#548).
 
+### Fixed
+
+- **WASI 0.3: asynchronous code is never run as WASI 0.2.** A component
+  whose own imports and exports are all WASI 0.2 but which uses the
+  component model's asynchronous ABI, in itself or in a component it
+  nests, was classed 0.2 on a node started with
+  `--experimental-wasi-0-3`, and ran under rules it does not keep. It is
+  now refused when loaded, and by a deploy, with an error that says to
+  build it for the 0.3 world (#545).
+
 ## 0.14.0 (2026-12-11)
 
 **WASI 0.3, experimental and opt-in: an actor class built for the WASI
