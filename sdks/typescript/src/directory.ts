@@ -5,6 +5,8 @@ import * as storage from "wasmkeep:actor/storage@0.2.0";
 import type { Value } from "wasmkeep:actor/types@0.2.0";
 import type { ActorDefinition, ActorRequest, ActorResponse } from "./index";
 import { Reader, Writer, header } from "./wire";
+import { ensure, fromStorage } from "./schema";
+import { DIRECTORY } from "./forms";
 import { PREFIX, DirectoryError, create, change, lookup, encodeMap, decodeChange, writeEntry, number, text, bytes, end, invalid, type State, type Entry } from "./directory-state";
 export { Client } from "./directory-client";
 export { point, DirectoryError, MAX_ENTRIES, MAX_META, type Map, type Entry, type Change, type Keep } from "./directory-state";
@@ -132,10 +134,12 @@ function serve(caller: string, op: string, body: Uint8Array): Uint8Array {
         default: throw new DirectoryError(404, "not a directory path");
     }
 }
-/** Initializes the directory's tables (no map yet). */
+/** Initializes the directory's tables (no map yet). Throws when they are
+ * in a form this SDK does not read (`wasmkeep_schema`). */
 export function init(): void {
-    storage.exec("CREATE TABLE IF NOT EXISTS wasmkeep_directory_map (id INTEGER PRIMARY KEY CHECK(id=1), owner TEXT NOT NULL, version INTEGER NOT NULL, last_op TEXT, last_result BLOB)", []);
-    storage.exec("CREATE TABLE IF NOT EXISTS wasmkeep_directory_entries (lo BLOB PRIMARY KEY CHECK(length(lo)=8), target TEXT NOT NULL, version INTEGER NOT NULL, meta BLOB NOT NULL)", []);
+    ensure(fromStorage(storage), DIRECTORY);
+    for (const t of DIRECTORY.tables)
+        storage.exec(t.ddl, []);
 }
 /** Trusted inside callers only, including for reads. */
 export function handle(req: ActorRequest): ActorResponse {

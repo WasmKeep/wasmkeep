@@ -7,6 +7,8 @@ import { errorMessage } from './broadcast-core';
 import { Scaling, ScaleWindow, decide, type ScaleState, type Command, type Child } from './room-scale';
 import { asSource, type Round, type RoundResult, type Source } from './broadcast-round';
 import type { Core } from './broadcast-core';
+import { ensure, fromStorage } from './schema';
+import { ROOM_SCALE } from './forms';
 /** Scale windows kept per statement: two parameters each, under SQLite's
  * smallest limit of 999 parameters a statement. */
 const KEPT_PER_WRITE = 256;
@@ -30,11 +32,20 @@ export class ScaleHost {
         this.room = `${a.tenant}/${a.class}/${a.name}`;
         this.scaling = new Scaling(this, `${options.edgeClass}/${a.name}`, options.capacity ?? 500, `${options.relayClass ?? "relay"}/${a.name}`, options.hysteresisMs ?? 60000);
     }
+    private checked = false;
+    /** Creates the tables (but the migration row's, created by `migrate`).
+     * The schema check runs once an instance. Throws when the tables are
+     * in a form this SDK does not read (`wasmkeep_schema`): another SDK's
+     * pusher wrote `data` and `args` as bytes. */
     init() {
-        storage.exec('CREATE TABLE IF NOT EXISTS wasmkeep_room_scale(id INTEGER PRIMARY KEY CHECK(id=1),data TEXT NOT NULL)', []);
-        storage.exec('CREATE TABLE IF NOT EXISTS wasmkeep_room_ops(id TEXT PRIMARY KEY,kind TEXT NOT NULL,step INTEGER NOT NULL,args TEXT NOT NULL)', []);
-        // Since 0.10.0, beside the rows above: an earlier build ignores it.
-        storage.exec('CREATE TABLE IF NOT EXISTS wasmkeep_room_windows(name TEXT PRIMARY KEY,data TEXT NOT NULL)', []);
+        if (!this.checked) {
+            ensure(fromStorage(storage), ROOM_SCALE);
+            this.checked = true;
+        }
+        // `wasmkeep_room_windows` since 0.10.0, beside the rows of the
+        // first two: an earlier build ignores it.
+        for (const t of ROOM_SCALE.tables.slice(0, 3))
+            storage.exec(t.ddl, []);
     }
     /** The scale windows this pusher kept, of `children` only; the rows of
      * other names (children merged away) are deleted. Best effort: a
@@ -242,7 +253,7 @@ export class ScaleHost {
         if (this.migrated)
             return true;
         this.init();
-        storage.exec('CREATE TABLE IF NOT EXISTS wasmkeep_pusher_migration(id INTEGER PRIMARY KEY CHECK(id=1),step INTEGER NOT NULL)', []);
+        storage.exec(ROOM_SCALE.tables[3].ddl, []);
         const row = storage.query('SELECT step FROM wasmkeep_pusher_migration WHERE id=1', []).values[0]?.[0];
         let step = row?.tag === 'integer' ? Number(row.val) : undefined;
         const finish = () => {

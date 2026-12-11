@@ -1049,6 +1049,40 @@ fn get_relays(r: &mut Reader<'_>) -> Result<Vec<Relay>, String> {
     }
     Ok(rs)
 }
+/// A scaled pusher's tables, in the form `wasmkeep_schema` names. The
+/// TypeScript SDK's form declares `data` and `args` TEXT
+/// (`conformance/schema/patterns.json`).
+pub(crate) const PATTERN: crate::schema::Pattern = crate::schema::Pattern {
+    name: "room.scale",
+    version: 1,
+    tables: &[
+        crate::schema::Table {
+            name: "wasmkeep_room_scale",
+            ddl: "CREATE TABLE IF NOT EXISTS wasmkeep_room_scale(id INTEGER PRIMARY KEY CHECK(id=1),data BLOB NOT NULL)",
+            columns: &[("id", "INTEGER"), ("data", "BLOB")],
+        },
+        crate::schema::Table {
+            name: "wasmkeep_room_ops",
+            ddl: "CREATE TABLE IF NOT EXISTS wasmkeep_room_ops(id TEXT PRIMARY KEY,kind TEXT NOT NULL,step INTEGER NOT NULL,args BLOB NOT NULL)",
+            columns: &[
+                ("id", "TEXT"),
+                ("kind", "TEXT"),
+                ("step", "INTEGER"),
+                ("args", "BLOB"),
+            ],
+        },
+        crate::schema::Table {
+            name: "wasmkeep_room_windows",
+            ddl: "CREATE TABLE IF NOT EXISTS wasmkeep_room_windows(name TEXT PRIMARY KEY,data TEXT NOT NULL)",
+            columns: &[("name", "TEXT"), ("data", "TEXT")],
+        },
+        crate::schema::Table {
+            name: "wasmkeep_pusher_migration",
+            ddl: "CREATE TABLE IF NOT EXISTS wasmkeep_pusher_migration(id INTEGER PRIMARY KEY CHECK(id=1),step INTEGER NOT NULL)",
+            columns: &[("id", "INTEGER"), ("step", "INTEGER")],
+        },
+    ],
+};
 impl ScaleHost {
     /// The state and its operation row, durably; with `adopted`, the
     /// migration row of section 13 in the same transaction.
@@ -1085,15 +1119,24 @@ impl ScaleHost {
         }
         result.map_err(|e| e.to_string())
     }
+    /// Creates the tables (but the migration row's, created by `migrate`).
+    /// Runs before each round; the schema check runs once an instance.
+    /// Fails when the tables are in a form this SDK does not read
+    /// (`wasmkeep_schema`): another SDK's pusher wrote `data` and `args` as
+    /// text.
     pub fn init(&self) -> Result<(), String> {
-        storage::exec("CREATE TABLE IF NOT EXISTS wasmkeep_room_scale(id INTEGER PRIMARY KEY CHECK(id=1),data BLOB NOT NULL)",&[]).map_err(|e|e.to_string())?;
-        storage::exec("CREATE TABLE IF NOT EXISTS wasmkeep_room_ops(id TEXT PRIMARY KEY,kind TEXT NOT NULL,step INTEGER NOT NULL,args BLOB NOT NULL)",&[]).map_err(|e|e.to_string())?;
-        // Since 0.10.0, beside the rows above: an earlier build ignores it.
-        storage::exec(
-            "CREATE TABLE IF NOT EXISTS wasmkeep_room_windows(name TEXT PRIMARY KEY,data TEXT NOT NULL)",
-            &[],
-        )
-        .map_err(|e| e.to_string())?;
+        thread_local! {
+            static CHECKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        }
+        if !CHECKED.get() {
+            crate::schema::ensure(&mut crate::schema::Host, &PATTERN)?;
+            CHECKED.set(true);
+        }
+        // `wasmkeep_room_windows` since 0.10.0, beside the rows of the
+        // first two: an earlier build ignores it.
+        for t in &PATTERN.tables[..3] {
+            storage::exec(t.ddl, &[]).map_err(|e| e.to_string())?;
+        }
         Ok(())
     }
     /// The scale windows this pusher kept, of `children` only; the rows of
@@ -1346,10 +1389,7 @@ impl Scaling<ScaleHost> {
     pub fn migrate(&mut self, room: &Pulled, now: u64) -> Result<bool, String> {
         self.io.init()?;
         let sql = |s: &str, p: &[crate::Value]| storage::exec(s, p).map_err(|e| e.to_string());
-        sql(
-            "CREATE TABLE IF NOT EXISTS wasmkeep_pusher_migration(id INTEGER PRIMARY KEY CHECK(id=1),step INTEGER NOT NULL)",
-            &[],
-        )?;
+        sql(PATTERN.tables[3].ddl, &[])?;
         let step = storage::query("SELECT step FROM wasmkeep_pusher_migration WHERE id=1", &[])
             .map_err(|e| e.to_string())?
             .values

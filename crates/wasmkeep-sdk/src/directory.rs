@@ -448,16 +448,42 @@ impl crate::http::Guest for Directory {
 #[cfg(feature = "actor")]
 pub mod handler {
     use super::*;
-    /// Initializes the two tables. There is no map until an inside caller creates it.
+    /// The two tables, in the form `wasmkeep_schema` names.
+    pub(crate) const PATTERN: crate::schema::Pattern = crate::schema::Pattern {
+        name: "directory",
+        version: 1,
+        tables: &[
+            crate::schema::Table {
+                name: "wasmkeep_directory_map",
+                ddl: "CREATE TABLE IF NOT EXISTS wasmkeep_directory_map (id INTEGER PRIMARY KEY CHECK(id=1), owner TEXT NOT NULL, version INTEGER NOT NULL, last_op TEXT, last_result BLOB)",
+                columns: &[
+                    ("id", "INTEGER"),
+                    ("owner", "TEXT"),
+                    ("version", "INTEGER"),
+                    ("last_op", "TEXT"),
+                    ("last_result", "BLOB"),
+                ],
+            },
+            crate::schema::Table {
+                name: "wasmkeep_directory_entries",
+                ddl: "CREATE TABLE IF NOT EXISTS wasmkeep_directory_entries (lo BLOB PRIMARY KEY CHECK(length(lo)=8), target TEXT NOT NULL, version INTEGER NOT NULL, meta BLOB NOT NULL)",
+                columns: &[
+                    ("lo", "BLOB"),
+                    ("target", "TEXT"),
+                    ("version", "INTEGER"),
+                    ("meta", "BLOB"),
+                ],
+            },
+        ],
+    };
+    /// Initializes the two tables. There is no map until an inside caller
+    /// creates it. Fails when they are in a form this SDK does not read
+    /// (`wasmkeep_schema`).
     pub fn init() -> Result<(), Error> {
-        storage::exec(
-            "CREATE TABLE IF NOT EXISTS wasmkeep_directory_map (id INTEGER PRIMARY KEY CHECK(id=1), owner TEXT NOT NULL, version INTEGER NOT NULL, last_op TEXT, last_result BLOB)",
-            &[],
-        )?;
-        storage::exec(
-            "CREATE TABLE IF NOT EXISTS wasmkeep_directory_entries (lo BLOB PRIMARY KEY CHECK(length(lo)=8), target TEXT NOT NULL, version INTEGER NOT NULL, meta BLOB NOT NULL)",
-            &[],
-        )?;
+        crate::schema::ensure(&mut crate::schema::Host, &PATTERN).map_err(Error::Storage)?;
+        for t in PATTERN.tables {
+            storage::exec(t.ddl, &[])?;
+        }
         Ok(())
     }
     fn load() -> Result<State, Error> {

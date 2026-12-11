@@ -587,20 +587,63 @@ impl Run {
     }
 }
 
-/// The tables of an instance.
-const TABLES: [&str; 3] = [
-    "CREATE TABLE IF NOT EXISTS wasmkeep_wf (id INTEGER PRIMARY KEY CHECK (id = 1), \
+/// The tables of an instance, in the form `wasmkeep_schema` names.
+pub(crate) const PATTERN: crate::schema::Pattern = crate::schema::Pattern {
+    name: "workflow",
+    version: 1,
+    tables: &[
+        crate::schema::Table {
+            name: "wasmkeep_wf",
+            ddl: "CREATE TABLE IF NOT EXISTS wasmkeep_wf (id INTEGER PRIMARY KEY CHECK (id = 1), \
      status TEXT NOT NULL, run_id TEXT NOT NULL, input BLOB NOT NULL, output BLOB, \
      error TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, \
      finished_at INTEGER, unfinished_runs INTEGER NOT NULL DEFAULT 0)",
-    "CREATE TABLE IF NOT EXISTS wasmkeep_wf_step (pos INTEGER PRIMARY KEY, \
+            columns: &[
+                ("id", "INTEGER"),
+                ("status", "TEXT"),
+                ("run_id", "TEXT"),
+                ("input", "BLOB"),
+                ("output", "BLOB"),
+                ("error", "TEXT"),
+                ("created_at", "INTEGER"),
+                ("updated_at", "INTEGER"),
+                ("finished_at", "INTEGER"),
+                ("unfinished_runs", "INTEGER"),
+            ],
+        },
+        crate::schema::Table {
+            name: "wasmkeep_wf_step",
+            ddl: "CREATE TABLE IF NOT EXISTS wasmkeep_wf_step (pos INTEGER PRIMARY KEY, \
      name TEXT NOT NULL, kind TEXT NOT NULL, state TEXT NOT NULL, result BLOB, \
      error TEXT, attempts INTEGER NOT NULL DEFAULT 0, next_attempt_at INTEGER, \
      wake_at INTEGER)",
-    "CREATE TABLE IF NOT EXISTS wasmkeep_wf_event (seq INTEGER PRIMARY KEY AUTOINCREMENT, \
+            columns: &[
+                ("pos", "INTEGER"),
+                ("name", "TEXT"),
+                ("kind", "TEXT"),
+                ("state", "TEXT"),
+                ("result", "BLOB"),
+                ("error", "TEXT"),
+                ("attempts", "INTEGER"),
+                ("next_attempt_at", "INTEGER"),
+                ("wake_at", "INTEGER"),
+            ],
+        },
+        crate::schema::Table {
+            name: "wasmkeep_wf_event",
+            ddl: "CREATE TABLE IF NOT EXISTS wasmkeep_wf_event (seq INTEGER PRIMARY KEY AUTOINCREMENT, \
      name TEXT NOT NULL, payload BLOB NOT NULL, received_at INTEGER NOT NULL, \
      consumed_at_pos INTEGER)",
-];
+            columns: &[
+                ("seq", "INTEGER"),
+                ("name", "TEXT"),
+                ("payload", "BLOB"),
+                ("received_at", "INTEGER"),
+                ("consumed_at_pos", "INTEGER"),
+            ],
+        },
+    ],
+};
 
 /// The event a wait at a position takes (name, position, deadline): the one
 /// it took already (a run cut after taking it), else the oldest of that name
@@ -899,10 +942,12 @@ impl Client {
 pub mod store {
     use super::*;
 
-    /// Creates the tables. Call it from `on_init`.
+    /// Creates the tables. Call it from `on_init`. Fails when they are in
+    /// a form this SDK does not read (`wasmkeep_schema`).
     pub fn init() -> Result<(), SqlError> {
-        for sql in TABLES {
-            storage::exec(sql, &[])?;
+        crate::schema::ensure_sql(&PATTERN)?;
+        for t in PATTERN.tables {
+            storage::exec(t.ddl, &[])?;
         }
         Ok(())
     }
@@ -1308,8 +1353,8 @@ mod tests {
     /// The tables, and events `(name, received_at, consumed_at_pos)`.
     fn events(rows: &[(&str, i64, Option<i64>)]) -> rusqlite::Connection {
         let db = rusqlite::Connection::open_in_memory().unwrap();
-        for sql in TABLES {
-            db.execute(sql, []).unwrap();
+        for t in PATTERN.tables {
+            db.execute(t.ddl, []).unwrap();
         }
         for (name, at, pos) in rows {
             db.execute(

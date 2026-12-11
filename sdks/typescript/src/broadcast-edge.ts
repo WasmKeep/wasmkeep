@@ -4,6 +4,8 @@ import { trySend } from "./sockets";
 import { Edge, type Push } from "./room-edge";
 import { decode, fits } from "./room-utf8";
 import type { ActorDefinition } from "./index";
+import { ensure, fromStorage } from "./schema";
+import { ROOM_EDGE } from "./forms";
 interface Config {
     room: string;
     relayPrefix?: string;
@@ -23,7 +25,10 @@ export function defineEdge(): ActorDefinition {
         config = v?.tag === "text" ? JSON.parse(v.val) as Config : undefined;
     };
     return {
-        init() { storage.exec("CREATE TABLE IF NOT EXISTS wasmkeep_edge(id INTEGER PRIMARY KEY CHECK(id=1),config TEXT NOT NULL)", []); },
+        init() {
+            ensure(fromStorage(storage), ROOM_EDGE);
+            storage.exec(ROOM_EDGE.tables[0].ddl, []);
+        },
         fetch(req) {
             const caller = req.headers["x-wasmkeep-caller"];
             if (!caller || caller === "outside" || caller === "front")

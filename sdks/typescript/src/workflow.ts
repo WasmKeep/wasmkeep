@@ -41,6 +41,9 @@ import * as wkAlarms from "wasmkeep:actor/alarms@0.2.0";
 import { actors } from "./actors";
 import type { ActorDefinition, ActorRequest, ActorResponse } from "./index";
 import { storage } from "./storage";
+import * as wkStorage from "wasmkeep:actor/storage@0.2.0";
+import { ensure, fromStorage } from "./schema";
+import { WORKFLOW } from "./forms";
 import { hex, header, toBytes } from "./wire";
 import {
   type Config,
@@ -383,17 +386,6 @@ export class Run {
 
 // ------------------------------------------------------------------ store
 
-const TABLES = [
-  "CREATE TABLE IF NOT EXISTS wasmkeep_wf (id INTEGER PRIMARY KEY CHECK (id = 1), " +
-    "status TEXT NOT NULL, run_id TEXT NOT NULL, input BLOB NOT NULL, output BLOB, " +
-    "error TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, " +
-    "finished_at INTEGER, unfinished_runs INTEGER NOT NULL DEFAULT 0)",
-  "CREATE TABLE IF NOT EXISTS wasmkeep_wf_step (pos INTEGER PRIMARY KEY, " +
-    "name TEXT NOT NULL, kind TEXT NOT NULL, state TEXT NOT NULL, result BLOB, " +
-    "error TEXT, attempts INTEGER NOT NULL DEFAULT 0, next_attempt_at INTEGER, wake_at INTEGER)",
-  "CREATE TABLE IF NOT EXISTS wasmkeep_wf_event (seq INTEGER PRIMARY KEY AUTOINCREMENT, " +
-    "name TEXT NOT NULL, payload BLOB NOT NULL, received_at INTEGER NOT NULL, consumed_at_pos INTEGER)",
-];
 
 /** The event a wait at a position takes (name, position, deadline): the
  * one it took already (a run cut after taking it), else the oldest of that
@@ -664,9 +656,11 @@ export function handle(config: Config, req: ActorRequest): ActorResponse {
   return response;
 }
 
-/** Creates the tables: call it from `init`. */
+/** Creates the tables: call it from `init`. Throws when they are in a
+ * form this SDK does not read (`wasmkeep_schema`). */
 export function init(): void {
-  for (const sql of TABLES) storage.exec(sql);
+  ensure(fromStorage(wkStorage), WORKFLOW);
+  for (const t of WORKFLOW.tables) storage.exec(t.ddl);
 }
 
 /** A workflow class: the whole actor definition, from the workflow

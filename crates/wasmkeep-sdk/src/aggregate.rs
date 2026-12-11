@@ -728,27 +728,55 @@ pub mod node {
     use crate::{Value, alarms, params, storage};
     use std::collections::BTreeMap;
 
+    const SERIES: &[(&str, &str)] = &[("series", "TEXT"), ("count", "INTEGER"), ("sum", "INTEGER")];
+    /// A node's tables, in the form `wasmkeep_schema` names.
+    pub(crate) const PATTERN: crate::schema::Pattern = crate::schema::Pattern {
+        name: "aggregate",
+        version: 1,
+        tables: &[
+            crate::schema::Table {
+                name: "wasmkeep_aggregate_pending",
+                ddl: "CREATE TABLE IF NOT EXISTS wasmkeep_aggregate_pending (series TEXT PRIMARY KEY,count INTEGER NOT NULL,sum INTEGER NOT NULL)",
+                columns: SERIES,
+            },
+            crate::schema::Table {
+                name: "wasmkeep_aggregate_totals",
+                ddl: "CREATE TABLE IF NOT EXISTS wasmkeep_aggregate_totals (series TEXT PRIMARY KEY,count INTEGER NOT NULL,sum INTEGER NOT NULL)",
+                columns: SERIES,
+            },
+            crate::schema::Table {
+                name: "wasmkeep_aggregate_outbox",
+                ddl: "CREATE TABLE IF NOT EXISTS wasmkeep_aggregate_outbox (seq INTEGER PRIMARY KEY,body BLOB NOT NULL)",
+                columns: &[("seq", "INTEGER"), ("body", "BLOB")],
+            },
+            crate::schema::Table {
+                name: "wasmkeep_aggregate_children",
+                ddl: "CREATE TABLE IF NOT EXISTS wasmkeep_aggregate_children (child TEXT PRIMARY KEY,have INTEGER NOT NULL,durable INTEGER NOT NULL)",
+                columns: &[
+                    ("child", "TEXT"),
+                    ("have", "INTEGER"),
+                    ("durable", "INTEGER"),
+                ],
+            },
+            crate::schema::Table {
+                name: "wasmkeep_aggregate_meta",
+                ddl: "CREATE TABLE IF NOT EXISTS wasmkeep_aggregate_meta (id INTEGER PRIMARY KEY CHECK(id=1),next_seq INTEGER NOT NULL,confirm_wait INTEGER NOT NULL,stats BLOB NOT NULL)",
+                columns: &[
+                    ("id", "INTEGER"),
+                    ("next_seq", "INTEGER"),
+                    ("confirm_wait", "INTEGER"),
+                    ("stats", "BLOB"),
+                ],
+            },
+        ],
+    };
+    /// Creates the tables. Fails when they are in a form this SDK does not
+    /// read (`wasmkeep_schema`).
     pub fn init() -> Result<(), Error> {
-        for table in ["pending", "totals"] {
-            storage::exec(
-                &format!(
-                    "CREATE TABLE IF NOT EXISTS wasmkeep_aggregate_{table} (series TEXT PRIMARY KEY,count INTEGER NOT NULL,sum INTEGER NOT NULL)"
-                ),
-                &[],
-            )?;
+        crate::schema::ensure(&mut crate::schema::Host, &PATTERN).map_err(Error::Storage)?;
+        for t in PATTERN.tables {
+            storage::exec(t.ddl, &[])?;
         }
-        storage::exec(
-            "CREATE TABLE IF NOT EXISTS wasmkeep_aggregate_outbox (seq INTEGER PRIMARY KEY,body BLOB NOT NULL)",
-            &[],
-        )?;
-        storage::exec(
-            "CREATE TABLE IF NOT EXISTS wasmkeep_aggregate_children (child TEXT PRIMARY KEY,have INTEGER NOT NULL,durable INTEGER NOT NULL)",
-            &[],
-        )?;
-        storage::exec(
-            "CREATE TABLE IF NOT EXISTS wasmkeep_aggregate_meta (id INTEGER PRIMARY KEY CHECK(id=1),next_seq INTEGER NOT NULL,confirm_wait INTEGER NOT NULL,stats BLOB NOT NULL)",
-            &[],
-        )?;
         Ok(())
     }
     fn corrupt() -> Error {

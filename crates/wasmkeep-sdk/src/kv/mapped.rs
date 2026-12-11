@@ -237,25 +237,52 @@ pub mod mapped {
         Delete { expect: Expect, durable: bool },
     }
 
-    /// Creates the shard module's tables and the store's (idempotent), and
-    /// writes the shard's first state if it has none.
-    pub fn init_with(env: &mut impl Env) -> Result<(), Error> {
-        node::init_with(env).map_err(store_error)?;
-        for stmt in [
-            "CREATE TABLE IF NOT EXISTS wasmkeep_shard_kv (
+    /// The store's tables, in the form `wasmkeep_schema` names.
+    pub(crate) const PATTERN: crate::schema::Pattern = crate::schema::Pattern {
+        name: "shard.kv",
+        version: 1,
+        tables: &[
+            crate::schema::Table {
+                name: "wasmkeep_shard_kv",
+                ddl: "CREATE TABLE IF NOT EXISTS wasmkeep_shard_kv (
                 key BLOB PRIMARY KEY,
                 point BLOB NOT NULL CHECK (length(point) = 8),
                 value BLOB NOT NULL,
                 version INTEGER NOT NULL,
                 expires_at INTEGER
             ) WITHOUT ROWID",
-            "CREATE INDEX IF NOT EXISTS wasmkeep_shard_kv_point ON wasmkeep_shard_kv (point, key)",
-            "CREATE INDEX IF NOT EXISTS wasmkeep_shard_kv_expiry ON wasmkeep_shard_kv (expires_at)
-             WHERE expires_at IS NOT NULL",
-            "CREATE TABLE IF NOT EXISTS wasmkeep_shard_kv_meta (
+                columns: &[
+                    ("key", "BLOB"),
+                    ("point", "BLOB"),
+                    ("value", "BLOB"),
+                    ("version", "INTEGER"),
+                    ("expires_at", "INTEGER"),
+                ],
+            },
+            crate::schema::Table {
+                name: "wasmkeep_shard_kv_meta",
+                ddl: "CREATE TABLE IF NOT EXISTS wasmkeep_shard_kv_meta (
                 id INTEGER PRIMARY KEY CHECK (id = 1),
                 seq INTEGER NOT NULL
             )",
+                columns: &[("id", "INTEGER"), ("seq", "INTEGER")],
+            },
+        ],
+    };
+
+    /// Creates the shard module's tables and the store's (idempotent), and
+    /// writes the shard's first state if it has none. Fails when they are
+    /// in a form this SDK does not read (`wasmkeep_schema`).
+    pub fn init_with(env: &mut impl Env) -> Result<(), Error> {
+        node::init_with(env).map_err(store_error)?;
+        crate::schema::ensure(&mut crate::schema::ShardDb(env), &PATTERN)
+            .map_err(Error::Storage)?;
+        for stmt in [
+            PATTERN.tables[0].ddl,
+            "CREATE INDEX IF NOT EXISTS wasmkeep_shard_kv_point ON wasmkeep_shard_kv (point, key)",
+            "CREATE INDEX IF NOT EXISTS wasmkeep_shard_kv_expiry ON wasmkeep_shard_kv (expires_at)
+             WHERE expires_at IS NOT NULL",
+            PATTERN.tables[1].ddl,
             "INSERT OR IGNORE INTO wasmkeep_shard_kv_meta (id, seq) VALUES (1, 0)",
         ] {
             env.exec(stmt, &[]).map_err(Error::Storage)?;

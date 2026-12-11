@@ -1,0 +1,410 @@
+use super::*;
+use crate::json::{self, Json};
+
+/// Every pattern this SDK keeps tables for.
+fn patterns() -> Vec<&'static Pattern> {
+    vec![
+        &crate::aggregate::node::PATTERN,
+        &crate::db::PATTERN,
+        &crate::directory::handler::PATTERN,
+        &crate::kv::shard::PATTERN,
+        &crate::queue::store::PATTERN,
+        &crate::broadcast::ROOM_PATTERN,
+        &crate::broadcast::EDGE_PATTERN,
+        &crate::broadcast::SCALE_PATTERN,
+        &crate::shard::node::PATTERN,
+        &crate::shard::KEEPER_PATTERN,
+        &crate::kv::MAPPED_PATTERN,
+        &crate::workflow::PATTERN,
+    ]
+}
+
+/// A database on rusqlite, counting its changes.
+struct Db(rusqlite::Connection);
+
+impl Db {
+    fn new() -> Self {
+        Self(rusqlite::Connection::open_in_memory().unwrap())
+    }
+    fn changes(&self) -> u64 {
+        self.0.total_changes()
+    }
+    fn tables(&self) -> Vec<String> {
+        let mut s = self
+            .0
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
+            .unwrap();
+        s.query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    }
+    /// The pattern's tables as the SDK creates them.
+    fn create(&self, p: &Pattern) {
+        for t in p.tables {
+            self.0.execute(t.ddl, []).unwrap();
+        }
+    }
+    fn record(&self, pattern: &str) -> Option<rusqlite::types::Value> {
+        self.0
+            .query_row(
+                "SELECT version FROM wasmkeep_schema WHERE pattern = ?1",
+                [pattern],
+                |r| r.get(0),
+            )
+            .ok()
+    }
+}
+
+fn param(v: &Value) -> rusqlite::types::Value {
+    match v {
+        Value::Integer(n) => (*n).into(),
+        Value::Real(n) => (*n).into(),
+        Value::Text(s) => s.clone().into(),
+        Value::Blob(b) => b.clone().into(),
+        Value::Null => rusqlite::types::Value::Null,
+    }
+}
+
+impl Sql for Db {
+    fn exec(&mut self, sql: &str, params: &[Value]) -> Result<(), String> {
+        self.0
+            .execute(sql, rusqlite::params_from_iter(params.iter().map(param)))
+            .map(drop)
+            .map_err(|e| e.to_string())
+    }
+    fn query(&mut self, sql: &str, params: &[Value]) -> Result<Vec<Vec<Value>>, String> {
+        let mut s = self.0.prepare(sql).map_err(|e| e.to_string())?;
+        let n = s.column_count();
+        let rows = s
+            .query_map(rusqlite::params_from_iter(params.iter().map(param)), |r| {
+                Ok((0..n)
+                    .map(|i| match r.get_ref(i).unwrap() {
+                        rusqlite::types::ValueRef::Integer(v) => Value::Integer(v),
+                        rusqlite::types::ValueRef::Real(v) => Value::Real(v),
+                        rusqlite::types::ValueRef::Text(v) => {
+                            Value::Text(String::from_utf8(v.to_vec()).unwrap())
+                        }
+                        rusqlite::types::ValueRef::Blob(v) => Value::Blob(v.to_vec()),
+                        rusqlite::types::ValueRef::Null => Value::Null,
+                    })
+                    .collect())
+            })
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<_, _>>().map_err(|e| e.to_string())
+    }
+}
+
+fn fixture() -> Json {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../conformance/schema/patterns.json"
+    );
+    json::parse(&std::fs::read_to_string(path).unwrap()).unwrap()
+}
+
+fn columns(j: &Json) -> Vec<(String, String)> {
+    j.as_array()
+        .unwrap()
+        .iter()
+        .map(|c| {
+            let c = c.as_array().unwrap();
+            (
+                c[0].as_str().unwrap().to_owned(),
+                c[1].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect()
+}
+
+type Form = (String, u64, Vec<(String, Vec<(String, String)>)>);
+
+/// The fixture's forms an SDK declares.
+fn listed(f: &Json, sdk: &str) -> Vec<Form> {
+    f.get("patterns")
+        .and_then(Json::as_array)
+        .unwrap()
+        .iter()
+        .filter(|p| {
+            p.get("sdks")
+                .and_then(Json::as_array)
+                .unwrap()
+                .iter()
+                .any(|s| s.as_str() == Some(sdk))
+        })
+        .map(|p| {
+            let tables = p
+                .get("tables")
+                .and_then(Json::as_array)
+                .unwrap()
+                .iter()
+                .map(|t| {
+                    (
+                        t.get("table").and_then(Json::as_str).unwrap().to_owned(),
+                        columns(t.get("columns").unwrap()),
+                    )
+                })
+                .collect();
+            (
+                p.get("pattern").and_then(Json::as_str).unwrap().to_owned(),
+                p.get("version").and_then(Json::as_count).unwrap(),
+                tables,
+            )
+        })
+        .collect()
+}
+
+fn declared(p: &Pattern) -> Form {
+    (
+        p.name.to_owned(),
+        u64::try_from(p.version).unwrap(),
+        p.tables
+            .iter()
+            .map(|t| {
+                (
+                    t.name.to_owned(),
+                    t.columns
+                        .iter()
+                        .map(|(c, ty)| ((*c).to_owned(), (*ty).to_owned()))
+                        .collect(),
+                )
+            })
+            .collect(),
+    )
+}
+
+/// The table `CREATE TABLE` statement for columns, as another SDK's form.
+fn create_as(db: &Db, table: &str, cols: &[(String, String)]) {
+    let cols: Vec<String> = cols.iter().map(|(c, t)| format!("{c} {t}")).collect();
+    db.0.execute(&format!("CREATE TABLE {table} ({})", cols.join(",")), [])
+        .unwrap();
+}
+
+#[test]
+fn the_declared_forms_are_the_shared_fixtures() {
+    let f = fixture();
+    let mut ours: Vec<Form> = patterns().into_iter().map(declared).collect();
+    let mut theirs = listed(&f, "rust");
+    ours.sort();
+    theirs.sort();
+    assert_eq!(ours, theirs);
+    let record = f.get("record").unwrap();
+    let db = Db::new();
+    db.0.execute(RECORD, []).unwrap();
+    assert_eq!(
+        record.get("table").and_then(Json::as_str),
+        Some("wasmkeep_schema")
+    );
+    assert_eq!(
+        table_info(&db, "wasmkeep_schema"),
+        columns(record.get("columns").unwrap())
+    );
+}
+
+fn table_info(db: &Db, table: &str) -> Vec<(String, String)> {
+    let mut s =
+        db.0.prepare("SELECT name, type FROM pragma_table_info(?1) ORDER BY cid")
+            .unwrap();
+    s.query_map([table], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
+#[test]
+fn each_statement_declares_its_listed_columns() {
+    let db = Db::new();
+    for p in patterns() {
+        for t in p.tables {
+            assert!(
+                t.ddl
+                    .starts_with(&format!("CREATE TABLE IF NOT EXISTS {}", t.name)),
+                "{}",
+                t.name
+            );
+            db.0.execute(t.ddl, []).unwrap();
+            let want: Vec<(String, String)> = t
+                .columns
+                .iter()
+                .map(|(c, ty)| ((*c).to_owned(), (*ty).to_owned()))
+                .collect();
+            assert_eq!(table_info(&db, t.name), want, "{}", t.name);
+        }
+    }
+}
+
+#[test]
+fn a_database_of_0_14_0_opens_with_no_write() {
+    // Every pattern's tables, with rows, and no record: what 0.14.0 left.
+    let mut db = Db::new();
+    for p in patterns() {
+        db.create(p);
+    }
+    db.0.execute(
+        "INSERT INTO wasmkeep_kv (key, value, version) VALUES (x'01', x'02', 1)",
+        [],
+    )
+    .unwrap();
+    let before = (db.changes(), db.tables());
+    for p in patterns() {
+        ensure(&mut db, p).unwrap();
+    }
+    assert_eq!((db.changes(), db.tables()), before);
+    assert!(!before.1.iter().any(|t| t == "wasmkeep_schema"));
+}
+
+#[test]
+fn a_new_database_records_each_form_once() {
+    let mut db = Db::new();
+    for p in patterns() {
+        ensure(&mut db, p).unwrap();
+        db.create(p);
+        assert_eq!(
+            db.record(p.name),
+            Some(rusqlite::types::Value::Integer(p.version))
+        );
+    }
+    // The next init reads only.
+    let before = db.changes();
+    for p in patterns() {
+        ensure(&mut db, p).unwrap();
+    }
+    assert_eq!(db.changes(), before);
+}
+
+#[test]
+fn a_record_left_by_another_pattern_does_not_stop_one_with_tables() {
+    // Recorded patterns beside 0.14.0 tables of another: the latter still
+    // has no row, and opens with no write.
+    let mut db = Db::new();
+    ensure(&mut db, &crate::kv::shard::PATTERN).unwrap();
+    db.create(&crate::workflow::PATTERN);
+    let before = db.changes();
+    ensure(&mut db, &crate::workflow::PATTERN).unwrap();
+    assert_eq!(db.changes(), before);
+    assert_eq!(db.record("workflow"), None);
+}
+
+#[test]
+fn a_later_form_is_refused() {
+    for tables in [false, true] {
+        let mut db = Db::new();
+        let p = &crate::workflow::PATTERN;
+        if tables {
+            db.create(p);
+        }
+        db.0.execute(RECORD, []).unwrap();
+        db.0.execute(
+            "INSERT INTO wasmkeep_schema (pattern, version) VALUES ('workflow', 2)",
+            [],
+        )
+        .unwrap();
+        let before = db.changes();
+        let e = ensure(&mut db, p).unwrap_err();
+        assert!(
+            e.contains("workflow") && e.contains("form 2") && e.contains("form 1 at most"),
+            "{e}"
+        );
+        assert_eq!(db.changes(), before);
+        // Another pattern is not concerned.
+        ensure(&mut db, &crate::kv::shard::PATTERN).unwrap();
+    }
+}
+
+#[test]
+fn an_unreadable_form_is_refused() {
+    // ('2' would be stored as the integer 2: the column's affinity.)
+    for v in ["0", "-1", "'one'", "1.5", "x'01'"] {
+        let mut db = Db::new();
+        db.0.execute(RECORD, []).unwrap();
+        db.0.execute(
+            &format!("INSERT INTO wasmkeep_schema (pattern, version) VALUES ('kv', {v})"),
+            [],
+        )
+        .unwrap();
+        let e = ensure(&mut db, &crate::kv::shard::PATTERN).unwrap_err();
+        assert!(e.contains("not one this SDK knows"), "{v}: {e}");
+    }
+}
+
+#[test]
+fn the_typescript_form_of_a_pushers_tables_is_refused() {
+    // A pusher class first deployed with the TypeScript SDK, then with this
+    // one: its state is text, which this SDK would read as no state.
+    let f = fixture();
+    let (_, _, tables) = listed(&f, "typescript")
+        .into_iter()
+        .find(|(p, _, _)| p == "room.scale")
+        .unwrap();
+    for (recorded, written) in [(false, true), (true, true), (false, false)] {
+        let mut db = Db::new();
+        for (t, cols) in &tables {
+            create_as(&db, t, cols);
+        }
+        if written {
+            db.0.execute(
+                "INSERT INTO wasmkeep_room_scale (id, data) VALUES (1, '{}')",
+                [],
+            )
+            .unwrap();
+        }
+        if recorded {
+            db.0.execute(RECORD, []).unwrap();
+            db.0.execute(
+                "INSERT INTO wasmkeep_schema (pattern, version) VALUES ('room.scale', 1)",
+                [],
+            )
+            .unwrap();
+        }
+        let e = ensure(&mut db, &crate::broadcast::SCALE_PATTERN).unwrap_err();
+        assert!(
+            e.contains("written by another SDK")
+                && e.contains("wasmkeep_room_scale.data is declared TEXT"),
+            "{e}"
+        );
+    }
+    // Each form opens in its own SDK: the forms differ only in those two
+    // columns, and every other pattern's are the same in both.
+    let rust = listed(&f, "rust");
+    let ts = listed(&f, "typescript");
+    for (p, _, tables) in &ts {
+        if let Some((_, _, ours)) = rust.iter().find(|(q, _, _)| q == p) {
+            let diff: Vec<_> = tables
+                .iter()
+                .zip(ours)
+                .flat_map(|((t, a), (_, b))| {
+                    a.iter()
+                        .zip(b)
+                        .filter(|(x, y)| x != y)
+                        .map(move |(x, _)| format!("{t}.{}", x.0))
+                })
+                .collect();
+            if p == "room.scale" {
+                assert_eq!(diff, ["wasmkeep_room_scale.data", "wasmkeep_room_ops.args"]);
+            } else {
+                assert!(diff.is_empty(), "{p}: {diff:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_table_of_the_same_form_with_more_columns_opens() {
+    // Only the columns this form declares are compared: a table an older
+    // build created with fewer columns, or one with more, is the
+    // pattern's own concern.
+    let mut db = Db::new();
+    db.0.execute(
+        "CREATE TABLE wasmkeep_kv (key BLOB PRIMARY KEY, value BLOB NOT NULL) WITHOUT ROWID",
+        [],
+    )
+    .unwrap();
+    db.0.execute(
+        "CREATE TABLE wasmkeep_kv_meta (id INTEGER PRIMARY KEY, seq INTEGER NOT NULL, extra TEXT)",
+        [],
+    )
+    .unwrap();
+    let before = db.changes();
+    ensure(&mut db, &crate::kv::shard::PATTERN).unwrap();
+    assert_eq!(db.changes(), before);
+}

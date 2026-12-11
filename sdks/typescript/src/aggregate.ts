@@ -12,6 +12,8 @@ import * as wkActors from "wasmkeep:actor/actors@0.2.0";
 import type { Value } from "wasmkeep:actor/types@0.2.0";
 import type { ActorDefinition, ActorRequest, ActorResponse } from "./index";
 import { call } from "./call";
+import { ensure, fromStorage } from "./schema";
+import { AGGREGATE } from "./forms";
 import * as directory from "./directory-client";
 import { DirectoryError } from "./directory-state";
 import { Reader, Writer, header, toBytes } from "./wire";
@@ -54,14 +56,14 @@ function value<T extends Value["tag"]>(v: Value | undefined, tag: T): Extract<Va
 }
 const u64 = (v: Value | undefined) => BigInt.asUintN(64, value(v, "integer").val);
 
-/** The tables of one node (every role has all of them; a role uses its own). */
+/** The tables of one node (every role has all of them; a role uses its
+ * own). Throws when they are in a form this SDK does not read
+ * (`wasmkeep_schema`). */
 export function init(): void {
     sql(() => {
-        for (const table of ["pending", "totals"])
-            storage.exec(`CREATE TABLE IF NOT EXISTS wasmkeep_aggregate_${table} (series TEXT PRIMARY KEY,count INTEGER NOT NULL,sum INTEGER NOT NULL)`, []);
-        storage.exec("CREATE TABLE IF NOT EXISTS wasmkeep_aggregate_outbox (seq INTEGER PRIMARY KEY,body BLOB NOT NULL)", []);
-        storage.exec("CREATE TABLE IF NOT EXISTS wasmkeep_aggregate_children (child TEXT PRIMARY KEY,have INTEGER NOT NULL,durable INTEGER NOT NULL)", []);
-        storage.exec("CREATE TABLE IF NOT EXISTS wasmkeep_aggregate_meta (id INTEGER PRIMARY KEY CHECK(id=1),next_seq INTEGER NOT NULL,confirm_wait INTEGER NOT NULL,stats BLOB NOT NULL)", []);
+        ensure(fromStorage(storage), AGGREGATE);
+        for (const t of AGGREGATE.tables)
+            storage.exec(t.ddl, []);
     });
 }
 

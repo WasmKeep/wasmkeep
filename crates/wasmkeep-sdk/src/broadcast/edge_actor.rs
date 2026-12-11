@@ -85,9 +85,22 @@ fn load() -> Result<Option<Config>, String> {
         .map(|r| config(r[0].as_str().ok_or("invalid config")?))
         .transpose()
 }
+/// The edge's table, in the form `wasmkeep_schema` names.
+pub(crate) const PATTERN: crate::schema::Pattern = crate::schema::Pattern {
+    name: "room.edge",
+    version: 1,
+    tables: &[crate::schema::Table {
+        name: "wasmkeep_edge",
+        ddl: "CREATE TABLE IF NOT EXISTS wasmkeep_edge(id INTEGER PRIMARY KEY CHECK(id=1),config TEXT NOT NULL)",
+        columns: &[("id", "INTEGER"), ("config", "TEXT")],
+    }],
+};
 impl Actor for EdgeActor {
     fn on_init() -> Result<(), String> {
-        storage::exec("CREATE TABLE IF NOT EXISTS wasmkeep_edge(id INTEGER PRIMARY KEY CHECK(id=1),config TEXT NOT NULL)",&[]).map(|_|()).map_err(|e|e.to_string())
+        crate::schema::ensure(&mut crate::schema::Host, &PATTERN)?;
+        storage::exec(PATTERN.tables[0].ddl, &[])
+            .map(|_| ())
+            .map_err(|e| e.to_string())
     }
     fn on_websocket_open(id: u64, path: String) -> Result<(), String> {
         let Some(config) = load()? else {

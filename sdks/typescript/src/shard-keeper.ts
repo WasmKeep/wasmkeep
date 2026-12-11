@@ -3,13 +3,12 @@ import { Reader, Writer, toBytes } from './wire';
 import { DirectoryError, MAX_ENTRIES, type Change, type Map } from './directory-state';
 import { Names, ShardError, checkShape, corrupt, invalid, decodeAsk, encodeKeeperStatus, end, eq, num, bytes, text, one, u64s, parseRole, type Ask, type Reply, type Granted } from './shard-state';
 import { int, str, blob, transaction, flushed, textReply, errorReply, type Db, type Env, type Dir, type Value } from './shard-node';
+import { ensure, fromPlain } from './schema';
+import { SHARD_KEEPER } from './forms';
 export function initKeeper(db: Db): void {
-    for (const s of [
-        'CREATE TABLE IF NOT EXISTS wasmkeep_shard_keeper (id INTEGER PRIMARY KEY CHECK (id = 1), directory TEXT NOT NULL, next_shard INTEGER NOT NULL, next_op INTEGER NOT NULL, current INTEGER, last_ended INTEGER NOT NULL)',
-        'CREATE TABLE IF NOT EXISTS wasmkeep_shard_grants (seq INTEGER PRIMARY KEY, request INTEGER NOT NULL, caller TEXT NOT NULL, args BLOB NOT NULL, status INTEGER NOT NULL, answer BLOB NOT NULL, op INTEGER, state TEXT NOT NULL, change BLOB, target TEXT, version INTEGER, begun INTEGER NOT NULL, ended INTEGER, UNIQUE (caller, request))',
-        'CREATE TABLE IF NOT EXISTS wasmkeep_shard_callers (caller TEXT PRIMARY KEY, last INTEGER NOT NULL)',
-    ])
-        db.exec(s);
+    ensure(fromPlain(db), SHARD_KEEPER);
+    for (const t of SHARD_KEEPER.tables)
+        db.exec(t.ddl);
 }
 interface Keeper {
     directory: string;

@@ -29,6 +29,39 @@ impl Store for Host {
         storage::flush().map_err(|e| e.to_string())
     }
 }
+/// A [`Store`] as the schema check reads and writes it.
+struct Schema<'a, S>(&'a mut S);
+impl<S: Store> crate::schema::Sql for Schema<'_, S> {
+    fn exec(&mut self, sql: &str, params: &[Value]) -> Result<(), String> {
+        self.0.exec(sql, params, false)
+    }
+    fn query(&mut self, sql: &str, params: &[Value]) -> Result<Vec<Vec<Value>>, String> {
+        self.0.query(sql, params)
+    }
+}
+/// The room's tables, in the form `wasmkeep_schema` names.
+pub(crate) const PATTERN: crate::schema::Pattern = crate::schema::Pattern {
+    name: "room",
+    version: 1,
+    tables: &[
+        crate::schema::Table {
+            name: "wasmkeep_room_history",
+            ddl: "CREATE TABLE IF NOT EXISTS wasmkeep_room_history (n INTEGER PRIMARY KEY,e INTEGER NOT NULL,at INTEGER NOT NULL,id TEXT UNIQUE,body TEXT NOT NULL)",
+            columns: &[
+                ("n", "INTEGER"),
+                ("e", "INTEGER"),
+                ("at", "INTEGER"),
+                ("id", "TEXT"),
+                ("body", "TEXT"),
+            ],
+        },
+        crate::schema::Table {
+            name: "wasmkeep_room_epochs",
+            ddl: "CREATE TABLE IF NOT EXISTS wasmkeep_room_epochs (e INTEGER PRIMARY KEY,base INTEGER NOT NULL)",
+            columns: &[("e", "INTEGER"), ("base", "INTEGER")],
+        },
+    ],
+};
 /// What a pull carries (ADR 0040, section 13): the push header a child at
 /// the pulled position needs, then the messages after it, each with the
 /// base of its own epoch.
@@ -72,9 +105,14 @@ impl<S: Store> Core<S> {
             confirm,
         }
     }
+    /// Creates the tables. Fails when they are in a form this SDK does not
+    /// read (`wasmkeep_schema`).
     pub fn init(&mut self) -> Result<(), String> {
-        self.db.exec("CREATE TABLE IF NOT EXISTS wasmkeep_room_history (n INTEGER PRIMARY KEY,e INTEGER NOT NULL,at INTEGER NOT NULL,id TEXT UNIQUE,body TEXT NOT NULL)", &[], false)?;
-        self.db.exec("CREATE TABLE IF NOT EXISTS wasmkeep_room_epochs (e INTEGER PRIMARY KEY,base INTEGER NOT NULL)", &[], false)
+        crate::schema::ensure(&mut Schema(&mut self.db), &PATTERN)?;
+        for t in PATTERN.tables {
+            self.db.exec(t.ddl, &[], false)?;
+        }
+        Ok(())
     }
     /// The whole window, oldest first: tests only, never a per-event path.
     #[cfg(test)]
