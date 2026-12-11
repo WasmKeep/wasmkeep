@@ -56,6 +56,69 @@ pub fn component_imports(wasm: &[u8]) -> Option<Vec<String>> {
     )
 }
 
+/// What first uses the component model's asynchronous ABI in `wasm`, at
+/// any depth (a nested component's canonical functions included): a
+/// function lifted or lowered with the `async` option, or a built-in only
+/// that ABI has (`task.return`, streams, futures, waitable sets,
+/// subtasks or backpressure). `None` if nothing does,
+/// and for bytes that do not parse (compiling them then reports what is
+/// wrong).
+#[must_use]
+pub fn async_abi(wasm: &[u8]) -> Option<&'static str> {
+    use wasmparser::{CanonicalFunction as F, CanonicalOption, Parser, Payload};
+    let asynchronous = |options: &[CanonicalOption]| {
+        options
+            .iter()
+            .any(|o| matches!(o, CanonicalOption::Async | CanonicalOption::Callback(_)))
+    };
+    for payload in Parser::new(0).parse_all(wasm) {
+        let Payload::ComponentCanonicalSection(reader) = payload.ok()? else {
+            continue;
+        };
+        for function in reader {
+            let what = match function.ok()? {
+                F::Lift { options, .. } if asynchronous(&options[..]) => {
+                    "a function lifted with the `async` option"
+                }
+                F::Lower { options, .. } if asynchronous(&options[..]) => {
+                    "a function lowered with the `async` option"
+                }
+                F::BackpressureInc
+                | F::BackpressureDec
+                | F::TaskReturn { .. }
+                | F::TaskCancel
+                | F::ThreadYield
+                | F::SubtaskDrop
+                | F::SubtaskCancel { .. }
+                | F::StreamNew { .. }
+                | F::StreamRead { .. }
+                | F::StreamWrite { .. }
+                | F::StreamForward { .. }
+                | F::StreamCancelRead { .. }
+                | F::StreamCancelWrite { .. }
+                | F::StreamDropReadable { .. }
+                | F::StreamDropWritable { .. }
+                | F::FutureNew { .. }
+                | F::FutureRead { .. }
+                | F::FutureWrite { .. }
+                | F::FutureForward { .. }
+                | F::FutureCancelRead { .. }
+                | F::FutureCancelWrite { .. }
+                | F::FutureDropReadable { .. }
+                | F::FutureDropWritable { .. }
+                | F::WaitableSetNew
+                | F::WaitableSetWait { .. }
+                | F::WaitableSetPoll { .. }
+                | F::WaitableSetDrop
+                | F::WaitableJoin => "a built-in of the asynchronous ABI",
+                _ => continue,
+            };
+            return Some(what);
+        }
+    }
+    None
+}
+
 /// One name: in full, and the interface it implements, if any.
 type Named = (String, Option<String>);
 
@@ -111,6 +174,68 @@ mod tests {
         assert!(!is_wasi_0_3("wasmkeep:actor/storage@0.3.0"));
         assert!(!is_wasi_0_3("on-init"));
         assert!(!is_wasi_0_3("wasi:io/streams@0.30.0"));
+    }
+
+    /// A component that lifts one function with the `async` option (and
+    /// a callback), nested in an outer one whose own imports are `outer`.
+    fn nesting_an_async_lift(outer: &str) -> Vec<u8> {
+        wat::parse_str(format!(
+            r#"(component
+                {outer}
+                (component $inner
+                    (core module $m
+                        (func (export "f") (result i32) i32.const 0)
+                        (func (export "cb") (param i32 i32 i32) (result i32) i32.const 0))
+                    (core instance $i (instantiate $m))
+                    (type $t (func async))
+                    (func (export "f") (type $t)
+                        (canon lift (core func $i "f") async (callback (core func $i "cb")))))
+                (instance $x (instantiate $inner))
+            )"#
+        ))
+        .unwrap()
+    }
+
+    fn runtime(wasi_0_3: bool) -> crate::Runtime {
+        crate::Runtime::new(&crate::RuntimeConfig {
+            max_instances: 1,
+            experimental_wasi_0_3: wasi_0_3,
+            ..crate::RuntimeConfig::default()
+        })
+        .unwrap()
+    }
+
+    /// #545: a component whose own names are all WASI 0.2 but which uses
+    /// the asynchronous ABI (here, a nested component lifted with `async`)
+    /// would run on the 0.2 path of a node that opted in: it is refused
+    /// when compiled, naming what uses it. With a 0.3 name it is a 0.3
+    /// component, and compiles; without the opt-in, Wasmtime's validator
+    /// refuses the async option itself.
+    #[test]
+    fn the_asynchronous_abi_without_a_0_3_name_is_refused_on_an_opted_in_engine() {
+        let on = runtime(true);
+        let p2 = nesting_an_async_lift(r#"(import "wasi:cli/stdout@0.2.12" (instance))"#);
+        assert_eq!(wasi_0_3_name(&p2), None);
+        for e in [
+            on.compile(&p2).map(|_| ()).unwrap_err(),
+            on.precompile(&p2).map(|_| ()).unwrap_err(),
+        ] {
+            let e = e.to_string();
+            assert!(
+                e.contains("asynchronous ABI")
+                    && e.contains("a function lifted with the `async` option")
+                    && e.contains("WASI 0.2"),
+                "{e}"
+            );
+        }
+        let p3 = nesting_an_async_lift(r#"(import "wasi:cli/stdout@0.3.0" (instance))"#);
+        on.compile(&p3).unwrap();
+        assert!(runtime(false).compile(&p2).is_err());
+        // Nothing asynchronous: compiles as before.
+        on.compile(
+            &wat::parse_str(r#"(component (import "wasi:cli/stdout@0.2.12" (instance)))"#).unwrap(),
+        )
+        .unwrap();
     }
 
     #[test]

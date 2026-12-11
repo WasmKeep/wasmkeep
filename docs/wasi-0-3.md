@@ -57,6 +57,14 @@ not ready on it, and its error names the flag.
 `wasmkeep deploy` reads components of either world whatever the machine
 it runs on: the live nodes decide.
 
+A component is built for 0.3 when its own imports or exports name a
+`wasi:*@0.3.*` interface. One whose names are all 0.2 but which uses the
+component model's asynchronous ABI, in itself or in a component it nests
+(a function lifted or lowered `async`, a stream, a future, `task.return`),
+is refused when it is loaded on a node that opted in, and by a deploy: it
+would otherwise run under the 0.2 rules, which it does not keep. A node
+without the opt-in refuses it too, as Wasmtime does any use of that ABI.
+
 ## Build a Rust actor for it
 
 Rust first: the other languages follow as their tools build a 0.3
