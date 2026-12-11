@@ -120,13 +120,19 @@ impl Runtime {
 
     /// Refuses a WASI 0.3 component on an engine without the opt-in,
     /// naming the import and the flag ([`Error::Wasi03NotEnabled`]),
-    /// before Wasmtime's own validation error would.
+    /// before Wasmtime's own validation error would. On an engine with
+    /// it, refuses a component that would be classed WASI 0.2 (no 0.3 name
+    /// of its own) while it uses the asynchronous ABI, in itself or a
+    /// component it nests ([`Error::AsyncWithoutWasi03`], #545); without
+    /// the opt-in, Wasmtime's validator refuses that ABI itself.
     pub(crate) fn check_world(&self, wasm: &[u8]) -> Result<(), Error> {
-        if self.wasi_0_3 {
-            return Ok(());
-        }
         match crate::p3::wasi_0_3_name(wasm) {
-            Some(name) => Err(Error::Wasi03NotEnabled { name }),
+            Some(name) if !self.wasi_0_3 => Err(Error::Wasi03NotEnabled { name }),
+            Some(_) => Ok(()),
+            None if self.wasi_0_3 => match crate::p3::async_abi(wasm) {
+                Some(what) => Err(Error::AsyncWithoutWasi03 { what }),
+                None => Ok(()),
+            },
             None => Ok(()),
         }
     }
