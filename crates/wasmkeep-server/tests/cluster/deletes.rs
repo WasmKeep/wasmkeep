@@ -431,3 +431,131 @@ async fn pending_delete_replacement(restore: bool) {
         if restore { "2" } else { "1" }
     );
 }
+
+/// A node of class `t` (no idle limit) whose delete's second erase comes
+/// `late` after its release, with a history retention window of
+/// `retention`.
+async fn erasing(
+    id: &str,
+    data: &Path,
+    store: &Arc<dyn ObjectStore>,
+    late: Duration,
+    retention: Duration,
+) -> Node {
+    node_configured(
+        id,
+        data,
+        store,
+        Duration::from_millis(300),
+        &["t"],
+        test_actor_wasm(),
+        Duration::from_secs(30),
+        "",
+        move |config| {
+            let cluster = config.cluster.as_mut().unwrap();
+            cluster.late_landing = late;
+            cluster.history_retention = retention;
+        },
+    )
+    .await
+}
+
+/// The generation in actor `t/<name>`'s ownership record.
+async fn record_generation(store: &Arc<dyn ObjectStore>, name: &str) -> u64 {
+    owner_record(store, name).await.unwrap().1
+}
+
+/// A delete's erase is owed twice (#472, #520): once `late_landing` after
+/// its release, and once more a retention window after it, where the
+/// ordinary idle pass of a class without an idle limit came before the
+/// second erase took its place. An upload of an earlier holder that lands
+/// between the two (a paused process, past the late-write bound) is
+/// erased by the third pass; the reset and the snapshot at it stay, and
+/// the actor restores empty elsewhere.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_upload_landing_after_the_second_erase_is_erased_a_window_later() {
+    use object_store::ObjectStoreExt as _;
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+    let late = Duration::from_secs(1);
+    let retention = Duration::from_secs(5);
+    let a = erasing("a", dirs[0].path(), &store, late, retention).await;
+    settle().await;
+    write(a.addr, "paused", 3).await;
+    let old = actor_keys(&store, "paused").await;
+    let r = send(a.addr, "POST", "/actor/t/paused/delete-durable", "").await;
+    assert_eq!((r.status, r.body.trim()), (200, "deleted"));
+    eventually("erased", async || {
+        actor_keys(&store, "paused").await.len() == 2
+    })
+    .await;
+    let kept = actor_keys(&store, "paused").await;
+    // The second erase ran: its pass acquired the record once.
+    let deleted_at = record_generation(&store, "paused").await;
+    eventually("the second erase ran", async || {
+        record_generation(&store, "paused").await > deleted_at
+    })
+    .await;
+    let landed = std::time::Instant::now();
+    let stale = old.iter().find(|k| !kept.contains(k)).unwrap().clone();
+    store
+        .put(
+            &object_store::path::Path::from(stale.as_str()),
+            vec![0].into(),
+        )
+        .await
+        .unwrap();
+    while actor_keys(&store, "paused").await.contains(&stale) {
+        assert!(
+            landed.elapsed() < retention * 3,
+            "the late upload stayed past the retention window: {:?}",
+            actor_keys(&store, "paused").await
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(
+        actor_keys(&store, "paused").await,
+        kept,
+        "the reset or the snapshot at it went"
+    );
+    drop(a);
+    let b = erasing("b", dirs[1].path(), &store, late, retention).await;
+    assert_eq!(read(b.addr, "paused").await, "0");
+}
+
+/// The erase owed a window after a delete never takes an actor written
+/// again since: the record changed, and the new history stays whole.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_erase_owed_a_window_after_a_delete_leaves_an_actor_written_since() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+    let late = Duration::from_secs(1);
+    let retention = Duration::from_secs(4);
+    let a = erasing("a", dirs[0].path(), &store, late, retention).await;
+    let b = erasing("b", dirs[1].path(), &store, late, retention).await;
+    settle().await;
+    write(a.addr, "again", 3).await;
+    let r = send(a.addr, "POST", "/actor/t/again/delete-durable", "").await;
+    assert_eq!((r.status, r.body.trim()), (200, "deleted"));
+    let deleted_at = record_generation(&store, "again").await;
+    eventually("the second erase ran", async || {
+        record_generation(&store, "again").await > deleted_at
+    })
+    .await;
+    eventually("hibernated on a", async || a.service.resident() == 0).await;
+    // Written again on the other node before the window is up.
+    for n in ["1", "2"] {
+        let r = send(b.addr, "POST", "/actor/t/again/durable", "").await;
+        assert_eq!((r.status, r.body.trim()), (200, n), "{:?}", r.node);
+    }
+    eventually("hibernated on b", async || b.service.resident() == 0).await;
+    // Past the window owed after the delete: the pass on `a` finds the
+    // record changed. (`b`'s own idle pass may compact what it wrote, down
+    // to its snapshot: the data, not the keys, is what must stay.)
+    tokio::time::sleep(retention + Duration::from_secs(2)).await;
+    assert_eq!(read(a.addr, "again").await, "2");
+    drop((a, b));
+    let dc = tempfile::tempdir().unwrap();
+    let c = erasing("c", dc.path(), &store, late, retention).await;
+    assert_eq!(read(c.addr, "again").await, "2", "the live head went");
+}

@@ -189,8 +189,10 @@ pub struct ClusterConfig {
     /// land in the bucket: a request the bucket accepted before its client
     /// stopped waiting (ADR 0028, section 3, step 6). The delete's own
     /// release queues a second erase this long (plus the clock skew bound)
-    /// after it. 30 s by default, the bucket client's request timeout;
-    /// shorter in tests.
+    /// after it. 30 s by default, the bucket client's default request
+    /// timeout; `wasmkeep serve` raises it to the timeout the environment
+    /// gives the client (`AWS_TIMEOUT`), never below 30 s (#522); shorter
+    /// in tests.
     pub late_landing: Duration,
     /// Recover first idle passes from released records (ADR 0042).
     pub idle_sweep: bool,
@@ -237,6 +239,9 @@ pub struct ClusterConfig {
     /// How often the collecting node runs an idle-expiry pass (ADR 0028,
     /// section 4): ten minutes; tests shorten it.
     pub expiry_every: Duration,
+    /// What one idle-expiry pass may start: 100 expiries and 1,000 visits
+    /// to deleted actors (#521); tests lower them.
+    pub expiry_budget: wasmkeep_cluster::expiry::Budget,
     /// How often the sweep node lists `blob-sweeps/` (ADR 0030, section 5),
     /// the ages it acts at, and how often it removes other epochs' files.
     pub blob_sweep_every: Duration,
@@ -342,6 +347,7 @@ impl ClusterConfig {
             failover_wait: None,
             failover_wait_max: crate::http::ServeLimits::default().max_connections / 4,
             expiry_every: Duration::from_millis(wasmkeep_cluster::expiry::PASS_EVERY_MS),
+            expiry_budget: wasmkeep_cluster::expiry::Budget::default(),
             blob_sweep_every: Duration::from_millis(wasmkeep_cluster::blob_sweep::PASS_EVERY_MS),
             blob_sweep_ages: wasmkeep_cluster::blob_sweep::Ages::default(),
             blob_epochs_every: Duration::from_secs(60 * 60),
@@ -644,6 +650,8 @@ pub(crate) struct Cluster {
     pub(crate) failover: FailoverWait,
     /// How often the collecting node runs an idle-expiry pass (ADR 0028).
     pub(crate) expiry_every: Duration,
+    /// What one idle-expiry pass may start (#521).
+    pub(crate) expiry_budget: wasmkeep_cluster::expiry::Budget,
     pub(crate) blob_sweep_every: Duration,
     pub(crate) blob_sweep_ages: wasmkeep_cluster::blob_sweep::Ages,
     pub(crate) blob_epochs_every: Duration,
@@ -1138,6 +1146,7 @@ impl Cluster {
             fences_due,
             failover: FailoverWait::new(config),
             expiry_every: config.expiry_every,
+            expiry_budget: config.expiry_budget,
             blob_sweep_every: config.blob_sweep_every,
             blob_sweep_ages: config.blob_sweep_ages,
             blob_epochs_every: config.blob_epochs_every,

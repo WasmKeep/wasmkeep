@@ -106,8 +106,37 @@ The text under a version's heading is its GitHub release text
   naming it, rather than read as a form this build knows. 0.13 nodes
   ignore the key, so nothing is gated and a rollback reads these
   databases.
+- **Version collection also deletes versions outside the rollback chain**
+  (#483): a version rolled back from long ago, the directory of a deploy
+  that failed, the versions behind one whose manifest is gone. A
+  directory goes once every object in it is older than
+  `--version-retention-secs` (a day at least without a manifest), unless
+  its previous version is the current one (the version just rolled back
+  from, or one a deploy may reuse); nothing outside the chain goes while
+  a manifest in it cannot be read. ADR 0012 and the operations page say
+  what the bucket still keeps.
+- **Idle expiry: visits to actors already deleted have a cap of their
+  own** (#521), 1,000 a pass, and no longer spend the 100 expiries. A
+  collecting node that restarted (its memory of deleted records gone)
+  reaches the live actors behind them in the same pass instead of after
+  weeks of passes. The new gauge `wasmkeep_expiry_due` shows the backlog:
+  the records past their limit the last pass listed (#479).
 
 ### Fixed
+
+- **An upload landing between a delete's second erase and the end of the
+  retention window is erased** (#520). For a class without an idle
+  limit, the second erase took the place of the pass one retention window
+  after the delete; it now arms that pass too, for the same generation,
+  so a late upload of an earlier holder (a paused process) no longer
+  stays for good.
+- **The second erase after a delete waits as long as the bucket client
+  may** (#522): `serve` reads the client's request timeout from the
+  environment (`AWS_TIMEOUT`) and waits that long, never less than 30 s,
+  instead of assuming the default.
+- **A node whose metrics are never scraped no longer keeps an entry per
+  peer-held tenure** (#473): the registry behind the witness backlog
+  gauges is pruned as entries are added, as the tenure registry is.
 
 - **A capture that fails reading the WAL is tried again before
   replication stops.** Twice, within 60 ms, after a durable write, a

@@ -949,7 +949,12 @@ runs a version from before (its heartbeat lacks the word `ends`).
   in the history (an erase that failed), it deletes the actor again,
   which erases it. It remembers deleted records in memory only: after a
   restart, or when another node takes over the collection, each costs
-  one more acquisition and restore.
+  one more acquisition and restore. Those visits have a cap of their own,
+  1,000 a pass, and do not count against the 100 deletes: deleted
+  records keep their old idle origin and come first, and a node that
+  forgot them still reaches the live actors behind them in the same pass.
+  With more deleted records than that, each pass works through 1,000 of
+  them before any live actor behind them.
 - **An event arriving meanwhile** either wakes the actor before the
   expiry acquires it (the record changes, nothing is deleted) or is
   forwarded to the expiring node and queued after it, and finds a new,
@@ -961,8 +966,11 @@ runs a version from before (its heartbeat lacks the word `ends`).
   minute that go idle for good falls behind, and the backlog only grows;
   a million records is about 1,000 listing pages per pass, six passes an
   hour, whatever the number due. `wasmkeep_expiry_candidates_total`
-  counts the actors a pass chose (at most 100), not those past their
-  limit, so a steady 100 per pass is the sign of a backlog. The idle
+  counts the actors a pass chose (at most 100, besides its visits to
+  deleted actors), not those past their limit, so a steady 100 per pass
+  is the sign of a backlog;
+  `wasmkeep_expiry_due` is the backlog itself, the records past their
+  limit the last pass listed. The idle
   sweep has the same shape (one listing of all of `owners/` every
   30 minutes, at most 500 queued per round,
   [cost](cluster.md#history-in-the-bucket)). Issue #479 tracks listing with a
@@ -1029,7 +1037,7 @@ old versions ([backup and restore](deploy/backup-and-restore.md)).
 History collection, version collection and the removal of released node
 leases keep most of the bucket bounded by the live actors, the recent
 versions and the live nodes ([ADR 0012](adr/0012-bucket-garbage-collection.md)).
-Three kinds of object are not collected by anything yet. They are small
+Three kinds of object are not collected, or only in part. They are small
 each, but they grow with use, not with what is live, so size them:
 
 - **Three objects per actor that ever ended.** A delete (`delete-self`,
@@ -1041,11 +1049,17 @@ each, but they grow with use, not with what is live, so size them:
   (idle expiry, the removal of released node leases) reads all of them.
   Prefer reusing addresses (one actor per user, not per session) where
   the design allows it.
-- **Versions a deploy left outside the chain of rollbacks.** Old versions
-  are deleted only along the current version's chain of previous
-  versions. A version you rolled back from, the directory of a deploy
-  that failed, and every version behind a manifest that cannot be read
-  stay, with their Wasm components.
+- **Versions a deploy left outside the chain of rollbacks**, from
+  0.14.0 only while they can still be needed or their chain is not known.
+  Version collection (after each deploy, and `wasmkeep assets collect`)
+  also deletes a version directory outside the current version's chain
+  of previous versions once every object in it is older than
+  `--version-retention-secs` (a day at least for one without a
+  manifest: a deploy still uploading), except a version whose previous
+  version is the current one (the one you just rolled back from, or one
+  a deploy may reuse). It deletes none of them while a manifest in the
+  chain cannot be read: the versions behind such a manifest stay, with
+  their Wasm components.
 - **The leases of nodes that did not stop cleanly.** The live nodes
   remove a node lease a day after a clean stop (once the app's upgrade
   to 0.9 is finalized); a lease left by a crash
@@ -1055,6 +1069,6 @@ each, but they grow with use, not with what is live, so size them:
   adds no new object; a node that picks a new id at each start leaves one
   per crash, and every node lists them all.
 
-All three go with the app (`wasmkeep app delete`). Rules to collect the
-first two may come later; until then the provider's own listing or
+All three go with the app (`wasmkeep app delete`). A rule to collect the
+first may come later; until then the provider's own listing or
 inventory of the bucket shows how many there are.

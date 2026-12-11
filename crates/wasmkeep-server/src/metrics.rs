@@ -712,6 +712,9 @@ pub(crate) struct Metrics {
     pub(crate) expiry_passes: AtomicU64,
     /// Idle actors those passes found (candidates acted on).
     pub(crate) expiry_candidates: AtomicU64,
+    /// Records past their limit the last pass listed (#479), 0 while this
+    /// node does not collect.
+    pub(crate) expiry_due: AtomicU64,
     /// Candidates kept, by `reason` (ADR 0028): the record `changed` since
     /// the listing (a wake), an `alarm` or a `socket`, the actor `active`
     /// here, or the expiry `failed`.

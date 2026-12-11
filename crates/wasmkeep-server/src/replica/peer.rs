@@ -414,6 +414,17 @@ impl Shared {
 /// Every live backlog of this process, for the gauges.
 static BACKLOGS: SyncMutex<Vec<std::sync::Weak<Shared>>> = SyncMutex::new(Vec::new());
 
+/// Pushes `entry`, first pruning the entries whose value is gone when the
+/// vector is full (amortized): a node whose metrics are never scraped
+/// keeps only its live entries and a bounded slack (#473), where only the
+/// gauges' own pass pruned before.
+fn push_pruned<T>(all: &mut Vec<std::sync::Weak<T>>, entry: std::sync::Weak<T>) {
+    if all.len() == all.capacity() {
+        all.retain(|w| w.strong_count() > 0);
+    }
+    all.push(entry);
+}
+
 /// The largest backlog of one actor in bytes, and the oldest segment's age
 /// in ms among them (ADR 0046's amendment: per node, the highest among its
 /// actors).
@@ -661,10 +672,12 @@ impl Peer {
             tail: std::sync::atomic::AtomicBool::new(tail),
             ended: tokio::sync::Notify::new(),
         });
-        BACKLOGS
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(Arc::downgrade(&shared));
+        push_pruned(
+            &mut BACKLOGS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            Arc::downgrade(&shared),
+        );
         let tender = calls.tends().then(|| {
             tokio::spawn(tend(Tended {
                 shared: Arc::clone(&shared),
@@ -1396,10 +1409,7 @@ impl Replica {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         // Pruned here too, amortized, so that a node never scraped keeps
         // only its live tenures and a bounded slack.
-        if all.0.len() == all.0.capacity() {
-            all.0.retain(|w| w.strong_count() > 0);
-        }
-        all.0.push(Arc::downgrade(&mark));
+        push_pruned(&mut all.0, Arc::downgrade(&mark));
         drop(all);
         mark
     }
@@ -1489,5 +1499,31 @@ impl Replica {
             return Err(e);
         }
         self.shipped(segment.id, changes.post_apply).await
+    }
+}
+
+#[cfg(test)]
+mod prune_tests {
+    use std::sync::Arc;
+
+    use super::push_pruned;
+
+    /// #473 (1): every start pushes one entry; with the values gone, the
+    /// registry stays bounded by the live ones and a slack, scraped or
+    /// not.
+    #[test]
+    fn a_registry_never_scraped_stays_bounded() {
+        let mut all = Vec::new();
+        let live: Vec<Arc<u32>> = (0..3).map(Arc::new).collect();
+        for value in &live {
+            push_pruned(&mut all, Arc::downgrade(value));
+        }
+        for n in 0..100_000 {
+            let gone = Arc::new(n);
+            push_pruned(&mut all, Arc::downgrade(&gone));
+        }
+        assert!(all.len() <= 64, "{} entries kept", all.len());
+        assert!(all.capacity() <= 128, "capacity {}", all.capacity());
+        assert_eq!(all.iter().filter(|w| w.strong_count() > 0).count(), 3);
     }
 }
