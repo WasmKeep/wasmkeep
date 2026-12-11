@@ -32,6 +32,11 @@ The text under a version's heading is its GitHub release text
   registered for the app does not announce `wasi3`; the error names the
   nodes and the flag. It used to go through, and the node without the
   opt-in was then not ready on the version (#547).
+- **WASI 0.3: restoring a backup with no file manifest reads 0.3
+  components.** Such a restore compiles the current version's components
+  to find whether they import blobs; a component built for WASI 0.3 failed
+  there with "failed to parse WebAssembly module". It now compiles on an
+  engine that reads either world, as a deploy does (#574).
 
 ## 0.14.0 (2026-12-11)
 

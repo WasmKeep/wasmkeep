@@ -6193,3 +6193,84 @@ async fn a_restore_of_a_0_3_component_needs_wasi3_on_every_registered_node() {
         }
     }
 }
+
+#[path = "../../../wasmkeep-server/tests/support/guests.rs"]
+mod guests;
+
+/// #574: a backup with no file manifest has the restore compile the
+/// current version's components to find whether they import blobs. A
+/// component built for WASI 0.3 (examples/counter-p3) compiles there too,
+/// whatever the machine running the restore opted into: it only reads
+/// imports, as a deploy does.
+#[tokio::test]
+async fn a_restore_without_a_file_manifest_reads_a_0_3_component() {
+    let f = Fixture::new().await;
+    let wasm = guests::build_guest("../../examples/counter-p3", "counter_p3");
+    put(
+        &f.source,
+        "apps/acme/shop/v1/manifest",
+        format!("wasmkeep-manifest 3\nclass counter {}\n", digest(&wasm)).into_bytes(),
+        true,
+    )
+    .await
+    .unwrap();
+    put(&f.source, "apps/acme/shop/v1/counter.wasm", wasm, false)
+        .await
+        .unwrap();
+    let id = f.create().await;
+    let run = load(&f.dest, "", &id).await.unwrap();
+    let mut app = run.apps[0].clone();
+    for field in ["files", "file_count", "blob_epoch"] {
+        app.as_object_mut().unwrap().remove(field);
+    }
+    let mut complete = run.complete.clone();
+    let app_key = complete["apps"][0]["key"].as_str().unwrap().to_owned();
+    complete["apps"][0]["sha256"] = json!(json_put(&f.dest, &app_key, &app, true).await.unwrap());
+    let hash = json_put(&f.dest, &format!("runs/{id}/complete"), &complete, true)
+        .await
+        .unwrap();
+    json_put(
+        &f.dest,
+        &format!("runs/{id}/root"),
+        &json!({"run":id,"sha256":hash}),
+        true,
+    )
+    .await
+    .unwrap();
+    let target: Store = Arc::new(object_store::memory::InMemory::new());
+    let imported = restore::imports_blobs(
+        &f.dest,
+        "",
+        &app,
+        "apps/acme/shop/",
+        &target,
+        "apps/acme/shop",
+        DeployChoice::Backup,
+    )
+    .await
+    .unwrap();
+    assert!(!imported);
+    restore::execute(
+        &restore_args(&id, false),
+        &f.dest,
+        "",
+        &target,
+        "",
+        std::time::Duration::ZERO,
+    )
+    .await
+    .unwrap();
+    assert!(
+        !restore::imports_blobs(
+            &f.dest,
+            "",
+            &app,
+            "apps/acme/shop/",
+            &target,
+            "apps/acme/shop",
+            DeployChoice::Keep
+        )
+        .await
+        .unwrap()
+    );
+}
