@@ -896,14 +896,15 @@ impl ActorState {
         // actor unreachable.
         // An actor kept apart from a companion goes to a peer that does
         // not hold it, if there is one (ADR 0041, amendment of 2026-11-22).
-        let avoid = if cluster.draining() {
-            Self::companion_owner(companion_of(&self.class, &self.address), &cluster).await
-        } else {
+        // A stopping node does the same from its signal on (issue #484):
+        // what it acquired now it would release at its stop.
+        let takes = cluster.takes_actors();
+        let avoid = if takes {
             Vec::new()
+        } else {
+            Self::companion_owner(companion_of(&self.class, &self.address), &cluster).await
         };
-        if cluster.draining()
-            && let Some(peer) = cluster.chosen_peer_apart(&self.address, &avoid)
-        {
+        if !takes && let Some(peer) = cluster.chosen_peer_apart(&self.address, &avoid) {
             // Parked here (ADR 0024): released now, so the peer can take it
             // instead of finding it held by this node until the drain's
             // next pass.

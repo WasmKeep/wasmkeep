@@ -38,7 +38,10 @@ warning: mixed plain and TLS nodes: b still plain while a use the cluster listen
   whether it publishes a TLS pin. **State** is whether it takes actors:
   `serving`, or, while it is drained ([ADR 0014](adr/0014-draining-a-node-and-moving-an-actor.md)),
   `draining`, `drained` (no actors or WebSockets left) or `stuck` (actors
-  or WebSockets left and no node of the same app to hand them to); `-` from a node that
+  or WebSockets left and no node of the same app to hand them to). A node
+  that got its stop signal says `draining` too until it stops: it takes
+  no actor from then on, and hands nothing over (its stop releases what it
+  holds); `-` from a node that
   predates draining, and for a node not live (fenced, released or stale:
   it serves nothing, whatever its last heartbeat said; `state` is `null`
   in `--json`). A node is **live** if its heartbeat was
@@ -434,8 +437,9 @@ release's upgrading page says which apply
 - **Edges.** `cluster status` shows `REBALANCE` as `paused` until the
   last node runs the new version, then `rebalancing`, then `balanced`.
   The first reason that applies is shown: `<id> drains` or `<id> not
-  serving` while a node is drained or starting, `<id> stopped` for ten
-  minutes after a node stopped and is not live again (`cluster forget`
+  serving` while a node is drained or starting, `<id> stopped or
+  silent` for ten minutes after a node stopped (or its heartbeat went
+  stale) and is not live again (`cluster forget`
   ends it for a node gone for good), and `mixed versions` once every
   node serves with two minor versions live.
 - **Idle histories.** An actor released by a node that then restarted
@@ -521,7 +525,7 @@ status` shows the app's `REBALANCE` as `balanced` (during an upgrade
 between minor versions, `paused (mixed versions)`: nothing moves until
 the last node runs the new version), for at most two minutes; then go on
 and note it. Before that, while the node is drained, stopped or
-starting, the word is `paused (<id> drains)`, `paused (<id> stopped)` or
+starting, the word is `paused (<id> drains)`, `paused (<id> stopped or silent)` or
 `paused (<id> not serving)`: wait for the node to serve rather than for
 these to clear. The pacing is per app on each node: two moves in flight and
 500 sockets closed a heartbeat period.
