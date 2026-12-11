@@ -2489,3 +2489,13 @@ fn accept_loss_stops_at_a_failing_output() {
     assert_ne!(read("a"), record, "a's loss was accepted");
     assert_eq!(read("b"), record, "b was not reached");
 }
+
+/// Once the app's floor is at 0.14, a request with an id whose outcome the
+/// nodes decide still exits 3, but the advice says asking again is safe
+/// (ADR 0017, amendment of 2026-12-10); before it, it says to wait.
+#[test]
+fn an_undecided_move_with_an_id_says_asking_again_is_safe() {
+    assert!(super::undecided_advice(true).contains("Asking again is safe"));
+    assert!(super::undecided_advice(false).contains("before asking again"));
+    assert!(!super::undecided_advice(false).contains("safe"));
+}

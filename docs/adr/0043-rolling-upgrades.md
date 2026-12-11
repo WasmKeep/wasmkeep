@@ -281,6 +281,7 @@ format it really writes behind the gate, or the gate ships untested
 | Restore fence, `restored` | Presence; `restored` compared byte for byte | Still a fence | Extend the journal freely; `restored`'s body is frozen |
 | Actor-restore request | `wasmkeep-restore 1`, strict | The node writes a refusal and deletes the request | Gate (`actor-restore` today) |
 | Drain and control intents | Empty bodies; key shape | **Key shape: skipped silently**, never expired | **Frozen** |
+| A move request with an id | n/a (`<target>.<id>` as the key's last segment, from `0.14`, ADR 0017's amendment of 2026-12-10) | Not a node id: skipped silently, never expired | Gate on the floor at `0.14`; no word. Both shapes are read from `0.14` |
 | Backup run | JSON, `"format":1`, or `2` for a run that carries an app's floor | CLI only: `verify` and `restore` refuse; unknown fields ignored | Not a cluster format. A newer CLI reads older runs; an older CLI refuses newer ones. What an older CLI must not drop in silence gets a new number, written only for a run that has it (section 3, "A restore") |
 | Change feed state | Local files and a binding string | CLI only: a different binding refuses the poll | Not a cluster format |
 | Node call | `wasmkeep-call v4` and seven signed headers | A changed signed set does not verify: on the cluster port the call is refused; on any other port (nodes calling each other there under `--cluster-plaintext accept`) it is treated as a client's request, its hop markers stripped (amended 2026-12-09) | **Frozen for `0.9`** (section 7) |

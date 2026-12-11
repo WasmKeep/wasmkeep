@@ -18,6 +18,9 @@
 - Amended 2026-11-28 (0.10.0): `actor move` deletes the actor's requests
   to other targets before writing its own, so the later of two requests
   within one second counts; see "Amendment of 2026-11-28" at the end.
+- Amended 2026-12-10 (0.14.0): a move request carries an id of its own in
+  its key once the app's floor is at 0.14, so asking again after exit
+  code 3 is safe; see "Amendment of 2026-12-10" at the end.
 - Date: 2026-11-05
 - Milestone: [M4](../../ROADMAP.md#m4-operating-a-cluster) (the part [ADR 0014](0014-draining-a-node-and-moving-an-actor.md) left open)
 
@@ -371,3 +374,62 @@ a second, the later could be deleted unread.
     left, the writers' predictions, and no silent drop. It catches the
     writer of 0.9 and a writer that writes its key before deleting the
     others.
+
+## Amendment of 2026-12-10: an id in each move request
+
+The amendment of 2026-11-28 left one hazard: a node deletes the loser of
+a tie by its key, from its own copy of a listing, and a rerun to the
+loser's target written meanwhile has the same key. The rerun is deleted
+after it has itself deleted the winner, and the actor moves to neither.
+That is why `actor move` waited and exited with code 3.
+
+- **The key.** A request gains an id of its own:
+  `state/<tenant>/<app>/moves/<class>/<name hex>/<target>.<id>`, the id
+  16 lowercase hex digits from `control::new_request_id`, as a delete
+  request's. Its body stays empty. Nodes read both shapes; a request is
+  the same request only if its key is the same.
+- **The gate.** `actor move` writes the id only when the app's floor is
+  at 0.14 and no live node of the app is older
+  (`upgrade::MOVE_REQUEST_IDS`, `Rule::Gate` with no word, ADR 0043).
+  A node of 0.13 or before takes the key's last segment for a node id,
+  and a `.` is no node id's character, so it skips the key and never
+  expires it; the floor keeps such a node from running beside the
+  writer. Before the finalize, the CLI writes the key without an id and
+  behaves as the amendment of 2026-11-28 says.
+- **Upgrade and rollback.** A key without an id written before the
+  finalize is read, ordered and deleted beside keys with one until it
+  expires (5 minutes). The floor is not lowered, so no node of 0.13 reads
+  the app again after the finalize; a CLI of 0.13 is refused by the
+  floor before it writes.
+- **The nodes' rule is unchanged** (`control::newest_moves`): the newest
+  by last-modified time, and on a tie the request met first, the key
+  that sorts first, whatever its shape. A node deletes the others by
+  their exact keys. A rerun has a new key, so a delete from an older
+  listing never removes it.
+- **A move under way** is matched by actor and target
+  (`MoveIntent::slot`), not by key: a request asked again to the same
+  target keeps that move wanted, and joins it rather than starting a
+  second one.
+- **What `actor move` says.** The writer still deletes the actor's other
+  requests, writes its own and lists again, and exits with code 3 in the
+  same cases as before: another request listed beside its own, its own
+  no longer listed, or the listing failed. Those stay undecided.
+  Dropping code 3 here was considered, since the second listing looks
+  like the outcome; it is not. With three writers at once and nodes acting on
+  copies of different listings, two nodes can each delete the request
+  the other kept, and none is left, while the second listing named one
+  that counts. What changes is the advice: asking again is safe, since
+  a new request has a key no listing taken before it holds. A command
+  run after another always counts, as `madsim_move_order` checks.
+  Two writers never delete each other's request: neither deletes after
+  its write.
+- **Tests:** `control::tests` (the key reads back, older readers skip it,
+  two writers are reported and both left to the nodes, a rerun survives
+  a node's stale delete with ids and is lost without),
+  `upgrade::tests::move_request_ids_are_gated_on_the_floor_at_0_14`,
+  `cluster::tests::a_node_deletes_only_the_move_request_with_its_id`, a
+  CLI test of the advice, and
+  `sim/tests/madsim_move_order.rs`: a writer asking again at once after
+  a concurrent write is always alone and stands with ids, and is lost on
+  some seed without them. `scripts/mixed-version.sh` checks the key
+  shape on each side of the finalize when the new side is 0.14 or later.

@@ -455,7 +455,9 @@ pub(super) async fn moves_pass(
     // app's moves are listed (under its root, ADR 0022).
     let newest = cluster.prune_moves().await;
     for intent in newest {
-        let key = intent.key();
+        // By actor and target, whatever the request's id: a request
+        // asked again while its move is under way joins that move.
+        let key = intent.slot();
         let token = ATTEMPTS.fetch_add(1, Ordering::Relaxed);
         {
             let mut active = active.lock().unwrap_or_else(|p| p.into_inner());
@@ -558,7 +560,7 @@ async fn move_one(
         cluster,
         active,
         &intent.target,
-        intent.key(),
+        intent.slot(),
         &address,
         token,
     )
@@ -960,7 +962,9 @@ async fn wait_for_closes_through_blinks(
 }
 
 /// The owner's side of a move. Whether the request is finished (done, or
-/// another node won); `false` keeps it for a later pass.
+/// another node won); `false` keeps it for a later pass. `key` is the
+/// operator's request's slot ([`MoveIntent::slot`]: any request to this
+/// target keeps the move wanted), or a `rebalance/` key.
 pub(super) async fn move_resident(
     inner: &Arc<ServiceInner>,
     cluster: &Arc<Cluster>,
@@ -993,7 +997,7 @@ pub(super) async fn move_resident(
     };
     let rebalance = key.starts_with("rebalance/");
     let still_moving =
-        || !cluster.draining() && (rebalance || cluster.moves().iter().any(|m| m.key() == key));
+        || !cluster.draining() && (rebalance || cluster.moves().iter().any(|m| m.slot() == key));
     // While it waits for its target: still wanted, and still possible (the
     // actor held here under a valid node lease, the node not stopping, the
     // app not deleted).
