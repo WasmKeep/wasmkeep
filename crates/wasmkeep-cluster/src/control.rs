@@ -9,6 +9,7 @@
 //! ```text
 //! control/drain/<node-id>
 //! state/<tenant>/<app>/moves/<class>/<name hex>/<target node-id>
+//! state/<tenant>/<app>/moves/<class>/<name hex>/<target node-id>.<request id>
 //! state/<tenant>/<app>/deletes/<class>/<name hex>/<request id>
 //! state/<tenant>/<app>/restores/<class>/<name hex>/<request id>
 //! control/changed
@@ -28,6 +29,12 @@
 //! key and never a later request for the same actor; its last-modified
 //! time orders it among them. Moves written under the layout before
 //! 0.4.0 (`control/move/<tenant>/...`) are not read.
+//!
+//! A move request carries an id of its own too from 0.14
+//! (`<target>.<id>`, ADR 0017, amendment of 2026-12-10), written only
+//! once the app's floor is at 0.14 ([`crate::upgrade::MOVE_REQUEST_IDS`]):
+//! a node of 0.13 or before skips that key, since `.` is no node id's
+//! character. Both shapes are read.
 
 use std::collections::BTreeSet;
 
@@ -90,6 +97,9 @@ pub struct MoveIntent {
     pub name: String,
     /// The node it should move to (a preference, not a pin).
     pub target: String,
+    /// The request's own id ([`new_request_id`]), from 0.14; `None` for a
+    /// key without one.
+    pub id: Option<String>,
     /// When the key was written, by the bucket's clock (ms).
     pub written_at_ms: u64,
 }
@@ -104,6 +114,20 @@ impl MoveIntent {
             &self.class,
             &self.name,
             &self.target,
+            self.id.as_deref(),
+        )
+    }
+
+    /// What it asks, whatever its id: its actor and target, spelled as a
+    /// key without an id. Two requests with the same slot ask the same
+    /// move, so a move under way for one is still wanted by the other.
+    pub fn slot(&self) -> String {
+        move_key(
+            &StateRoot::new("", self.tenant.as_str(), self.app.as_str()),
+            &self.class,
+            &self.name,
+            &self.target,
+            None,
         )
     }
 }
@@ -270,7 +294,29 @@ pub fn checked_move_key(
 ) -> Result<String, InvalidIntent> {
     validate_node_id(target).map_err(|e| InvalidIntent(e.to_string()))?;
     check_actor(root, class, name)?;
-    Ok(move_key(root, class, name, target))
+    Ok(move_key(root, class, name, target, None))
+}
+
+/// The key of move request `id` ([`new_request_id`]) for actor
+/// `class/name` of `root` to `target`, with the same checks as
+/// [`checked_move_key`]: `<target>.<id>` in place of `<target>`. Written
+/// only once [`crate::upgrade::MOVE_REQUEST_IDS`]'s gate is open: nodes
+/// before 0.14 skip it.
+pub fn checked_move_key_with_id(
+    root: &StateRoot,
+    class: &str,
+    name: &str,
+    target: &str,
+    id: &str,
+) -> Result<String, InvalidIntent> {
+    validate_node_id(target).map_err(|e| InvalidIntent(e.to_string()))?;
+    check_actor(root, class, name)?;
+    if !request_id(id) {
+        return Err(InvalidIntent(format!(
+            "invalid request id {id:?}: 1 to 32 lowercase hex digits"
+        )));
+    }
+    Ok(move_key(root, class, name, target, Some(id)))
 }
 
 /// The key of request `id` ([`new_request_id`]) to delete actor
@@ -338,10 +384,14 @@ fn restore_key(root: &StateRoot, class: &str, name: &str, id: &str) -> String {
     )
 }
 
-fn move_key(root: &StateRoot, class: &str, name: &str, target: &str) -> String {
+fn move_key(root: &StateRoot, class: &str, name: &str, target: &str, id: Option<&str>) -> String {
+    let last = match id {
+        Some(id) => format!("{target}.{id}"),
+        None => target.to_owned(),
+    };
     root.key(
         Family::Moves,
-        &format!("{class}/{}/{target}", hex(name.as_bytes())),
+        &format!("{class}/{}/{last}", hex(name.as_bytes())),
     )
 }
 
@@ -668,11 +718,17 @@ pub fn parse(listed: &[(String, u64)], now_ms: u64) -> (Control, Vec<String>) {
     (control, expired)
 }
 
-/// `<tenant>/<app>/moves/<class>/<name hex>/<target>`, after `state/`.
+/// `<tenant>/<app>/moves/<class>/<name hex>/<target>`, or
+/// `.../<target>.<id>` from 0.14, after `state/`.
 fn parse_move(rest: &str, written_at_ms: u64) -> Option<MoveIntent> {
     let parts: Vec<&str> = rest.split('/').collect();
-    let [tenant, app, family, class, name, target] = parts.as_slice() else {
+    let [tenant, app, family, class, name, last] = parts.as_slice() else {
         return None;
+    };
+    let (target, id) = match last.split_once('.') {
+        Some((target, id)) if request_id(id) => (target, Some(id)),
+        Some(_) => return None,
+        None => (*last, None),
     };
     if *family != Family::Moves.folder()
         || !segment(tenant)
@@ -688,7 +744,8 @@ fn parse_move(rest: &str, written_at_ms: u64) -> Option<MoveIntent> {
         app: (*app).to_owned(),
         class: (*class).to_owned(),
         name,
-        target: (*target).to_owned(),
+        target: target.to_owned(),
+        id: id.map(str::to_owned),
         written_at_ms,
     })
 }
@@ -789,6 +846,7 @@ mod tests {
                 class: "room".into(),
                 name: "lobby/1 ünï".into(),
                 target: "node-c".into(),
+                id: None,
                 written_at_ms: 1_000,
             }]
         );
@@ -1044,6 +1102,125 @@ mod tests {
         assert!(keys.contains_key(&key) && !keys.contains_key(&earlier));
     }
 
+    /// A move key with an id reads back, and has the slot of the key
+    /// without one to the same target.
+    #[test]
+    fn a_move_key_with_an_id_reads_back() {
+        let root = StateRoot::new("", "acme", "blog");
+        let mv = checked_move_key_with_id(&root, "room", "lobby/1 ünï", "node-c", "00ab").unwrap();
+        assert!(mv.ends_with("/node-c.00ab"), "{mv}");
+        let (control, expired) = parse(&[(mv.clone(), 1_000)], 2_000);
+        assert!(expired.is_empty());
+        let [intent] = control.moves.as_slice() else {
+            panic!("{control:?}");
+        };
+        assert_eq!(intent.id.as_deref(), Some("00ab"));
+        assert_eq!(intent.target, "node-c");
+        assert_eq!(intent.key(), mv);
+        assert_eq!(
+            intent.slot(),
+            checked_move_key(&root, "room", "lobby/1 ünï", "node-c").unwrap()
+        );
+        // Expired like a key without one.
+        let (_, expired) = parse(&[(mv.clone(), 1_000)], 1_001 + MOVE_TTL_MS);
+        assert_eq!(expired, [mv]);
+        for id in ["", "0A", "x", &"a".repeat(33)] {
+            assert!(checked_move_key_with_id(&root, "room", "x", "node-c", id).is_err());
+        }
+        assert!(checked_move_key_with_id(&root, "room", "x", "Node", "00").is_err());
+    }
+
+    /// ADR 0043's row for move request ids: every reader before 0.14 took
+    /// the key's last segment for a node id (`validate_node_id`), and a
+    /// `.` is no node id's character, so it skips the key; the same
+    /// actor's requests are still listed under one prefix.
+    #[test]
+    fn a_move_key_with_an_id_is_skipped_by_an_older_reader() {
+        let root = StateRoot::new("", "acme", "blog");
+        let legacy = checked_move_key(&root, "room", "x", "node-c").unwrap();
+        let with_id =
+            checked_move_key_with_id(&root, "room", "x", "node-c", &new_request_id()).unwrap();
+        let older = |key: &str| {
+            let parts: Vec<&str> = key.split('/').collect();
+            parts.len() == 7 && validate_node_id(parts[6]).is_ok()
+        };
+        assert!(older(&legacy));
+        assert!(!older(&with_id));
+        assert_eq!(actor_moves_prefix(&legacy), actor_moves_prefix(&with_id));
+    }
+
+    /// Two writers at the same time, each with an id: reported, both left
+    /// for the nodes, which keep one by their rule.
+    #[tokio::test]
+    async fn two_writers_with_ids_are_reported_and_left_to_the_nodes() {
+        let root = StateRoot::new("", "acme", "blog");
+        let mine = checked_move_key_with_id(&root, "room", "x", "node-b", "01").unwrap();
+        let theirs = checked_move_key_with_id(&root, "room", "x", "node-a", "02").unwrap();
+        let bucket = Seconds::default();
+        *bucket.then_put.lock().unwrap() = Some(theirs.clone());
+        let Ok(MoveWrite::Concurrent(listed)) = write_move(&bucket, &mine).await else {
+            panic!("not reported");
+        };
+        // A tie: the key that sorts first, theirs, by the nodes' rule.
+        let (kept, _) = newest_moves(listed);
+        assert_eq!(kept[0].key(), theirs);
+        assert_eq!(bucket.kept(1_000), ["node-a"]);
+        // Neither is deleted by the writer.
+        let keys = bucket.keys.lock().unwrap();
+        assert!(keys.contains_key(&mine) && keys.contains_key(&theirs));
+    }
+
+    /// The hazard ids remove (ADR 0017, amendment of 2026-12-10): a node
+    /// lists two requests of one second, keeps one and deletes the other
+    /// by key; an operator asks again for the deleted one's target before
+    /// that delete lands. Without ids the delete removes the new request
+    /// too, and the actor moves to neither; with ids the new one stands.
+    #[tokio::test]
+    async fn a_request_asked_again_survives_a_nodes_stale_delete_with_ids() {
+        let root = StateRoot::new("", "acme", "blog");
+        for ids in [false, true] {
+            let key = |target: &str, id: &str| {
+                if ids {
+                    checked_move_key_with_id(&root, "room", "x", target, id).unwrap()
+                } else {
+                    checked_move_key(&root, "room", "x", target).unwrap()
+                }
+            };
+            let bucket = Seconds::default();
+            *bucket.now_ms.lock().unwrap() = 10_100;
+            *bucket.then_put.lock().unwrap() = Some(key("node-a", "01"));
+            assert!(matches!(
+                write_move(&bucket, &key("node-b", "02")).await,
+                Ok(MoveWrite::Concurrent(_))
+            ));
+            // A node lists both and decides to delete node-b's request.
+            let listed: Vec<(String, u64)> = bucket
+                .keys
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(k, m)| (k.clone(), *m))
+                .collect();
+            let (control, _) = parse(&listed, 11_000);
+            let (_, stale) = newest_moves(control.moves);
+            assert_eq!(stale.len(), 1);
+            // The operator asks for node-b again, alone.
+            *bucket.now_ms.lock().unwrap() = 10_900;
+            let again = key("node-b", "03");
+            assert_eq!(write_move(&bucket, &again).await, Ok(MoveWrite::Alone));
+            // The node's delete lands.
+            for intent in stale {
+                bucket.delete(&intent.key()).await.unwrap();
+            }
+            let kept = bucket.kept(11_000);
+            if ids {
+                assert_eq!(kept, ["node-b"]);
+            } else {
+                assert!(kept.is_empty(), "the hazard without ids: {kept:?}");
+            }
+        }
+    }
+
     #[test]
     fn junk_keys_are_ignored() {
         let listed = [
@@ -1054,6 +1231,11 @@ mod tests {
             "state/acme/blog/moves/room/787/node-c",
             "state/acme/blog/moves/room//node-c",
             "state/acme/blog/moves/room/78/node-c/extra",
+            "state/acme/blog/moves/room/78/node-c.",
+            "state/acme/blog/moves/room/78/node-c.0A",
+            "state/acme/blog/moves/room/78/node-c.00.01",
+            "state/acme/blog/moves/room/78/.00ab",
+            "state/acme/blog/moves/room/78/Node.00ab",
             "state/../blog/moves/room/78/node-c",
             "state/acme/../moves/room/78/node-c",
             "state/acme/blog/owners/room/78/node-c",

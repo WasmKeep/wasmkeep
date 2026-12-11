@@ -2274,3 +2274,29 @@ fn a_redis_connection_needs_the_floor_and_the_word() {
         .to_string();
     assert!(e.contains("finalize"), "{e}");
 }
+
+/// A move request with an id (ADR 0017, amendment of 2026-12-10) is
+/// written only once the app's floor is at 0.14 and no live node is
+/// older: a node of 0.13 skips its key and never expires it.
+#[test]
+fn move_request_ids_are_gated_on_the_floor_at_0_14() {
+    let row = format("keys: move request ids").unwrap();
+    assert_eq!(*row, MOVE_REQUEST_IDS);
+    let new = node("a", "0.14.0", "live", "take");
+    let old = node("b", "0.13.1", "live", "take");
+    for floor in [Ok(None), Ok(Some(v(0, 13)))] {
+        assert!(matches!(
+            gate(row, floor, [&new]),
+            Err(Blocked::Floor { .. })
+        ));
+    }
+    assert!(matches!(
+        gate(row, Ok(Some(v(0, 14))), [&new, &old]),
+        Err(Blocked::OlderNodes { ref nodes, .. }) if nodes.len() == 1
+    ));
+    assert!(matches!(
+        gate(row, Err(Unknown { len: 3 }), [&new]),
+        Err(Blocked::FloorUnreadable { len: 3 })
+    ));
+    assert_eq!(gate(row, Ok(Some(v(0, 14))), [&new]), Ok(()));
+}

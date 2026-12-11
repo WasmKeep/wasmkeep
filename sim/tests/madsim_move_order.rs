@@ -28,10 +28,14 @@
 //! that writes its key before deleting the others (a node listing in
 //! between keeps the earlier on a tie).
 //!
-//! Not modelled: the move itself (`madsim_drain` does), expiry, a writer
-//! running again after a concurrent write (a node's delete from an older
-//! listing can remove the new request), and the nodes' copy of the
-//! requests between listings.
+//! A writer running again at once after a concurrent write is modelled
+//! for the keys with ids of 0.14 (ADR 0017, amendment of 2026-12-10): the
+//! rerun is always alone and is the request left. Without ids a node's
+//! delete from an older listing removes the rerun on some seed, which is
+//! caught.
+//!
+//! Not modelled: the move itself (`madsim_drain` does), expiry, and the
+//! nodes' copy of the requests between listings.
 //!
 //! `RUSTFLAGS="--cfg madsim" cargo test -p wasmkeep-sim --test madsim_move_order --target-dir target/madsim`
 
@@ -399,4 +403,77 @@ fn a_run_replays_with_the_same_seed() {
         simulate(7, Writer::Production),
         simulate(7, Writer::Production)
     );
+}
+
+/// Two writers at the same time, to node-a and node-b, then node-b's
+/// writer asks again at once (ADR 0017, amendment of 2026-12-10). With
+/// `ids` each request has a key of its own (`<target>.<id>`); without,
+/// the rerun's key is the first one's. What the rerun's `write_move`
+/// answered, its key, and the keys left once the nodes stop.
+fn simulate_rerun(seed: u64, ids: bool) -> (MoveWrite, String, Vec<String>) {
+    let rt = Runtime::with_seed_and_config(seed, madsim::Config::default());
+    rt.block_on(async move {
+        let bucket = Bucket(Arc::new(Mutex::new(World {
+            start: Some(Instant::now()),
+            ..World::default()
+        })));
+        let root = StateRoot::new("", "acme", "shop");
+        let key = |target: &str| {
+            if ids {
+                let id = format!("{:016x}", madsim::rand::random::<u64>());
+                control::checked_move_key_with_id(&root, "room", "x", target, &id).unwrap()
+            } else {
+                control::checked_move_key(&root, "room", "x", target).unwrap()
+            }
+        };
+        let nodes: Vec<_> = (0..NODES)
+            .map(|_| madsim::task::spawn(node(bucket.clone())))
+            .collect();
+        sleep(Duration::from_millis(
+            1_000 + madsim::rand::random::<u64>() % 1_000,
+        ))
+        .await;
+        let (a, b) = (key("node-a"), key("node-b"));
+        let (b0, a0) = (bucket.clone(), a.clone());
+        let first = madsim::task::spawn(async move { control::write_move(&b0, &a0).await });
+        sleep(Duration::from_millis(madsim::rand::random::<u64>() % 150)).await;
+        control::write_move(&bucket, &b).await.unwrap();
+        first.await.unwrap().unwrap();
+        let again = key("node-b");
+        let answer = control::write_move(&bucket, &again).await.unwrap();
+        for n in nodes {
+            n.await.unwrap();
+        }
+        let left = bucket.0.lock().unwrap().keys.keys().cloned().collect();
+        (answer, again, left)
+    })
+}
+
+/// The rerun is not the request left at the end: the actor moves to
+/// neither, or elsewhere. A writer before 0.14 then exits 3 at best.
+fn rerun_broken((answer, again, left): &(MoveWrite, String, Vec<String>)) -> Option<String> {
+    (left != std::slice::from_ref(again))
+        .then(|| format!("the rerun {again} answered {answer:?}, yet {left:?} is left"))
+}
+
+/// With ids, the rerun is always told it stands alone, and stands: a
+/// node's delete from a listing taken before it never removes it. Without
+/// them a node's stale delete removes it on some seed, after the rerun
+/// deleted the other request: the actor moves to neither (the hazard that
+/// made `actor move` exit 3 before 0.14).
+#[test]
+fn a_rerun_stands_with_ids_and_is_lost_without_on_some_seed() {
+    for seed in 0..seeds() {
+        let o = simulate_rerun(seed, true);
+        if let Some(why) = rerun_broken(&o) {
+            panic!("seed {seed}, with ids: {why}");
+        }
+        assert_eq!(o.0, MoveWrite::Alone, "seed {seed}, with ids");
+    }
+    let tries = seeds().max(1_000);
+    let caught =
+        (0..tries).find_map(|seed| rerun_broken(&simulate_rerun(seed, false)).map(|w| (seed, w)));
+    let (seed, why) =
+        caught.unwrap_or_else(|| panic!("no rerun lost without ids in {tries} seeds"));
+    eprintln!("move order: rerun without ids lost at seed {seed}: {why}");
 }

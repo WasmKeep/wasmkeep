@@ -65,6 +65,19 @@ The text under a version's heading is its GitHub release text
 
 ### Changed
 
+- **Asking again after `actor move` exits with code 3 is safe once an
+  app's upgrade to 0.14 is finalized** (#342). Each move request then
+  carries an id of its own in its key (`<target>.<id>`), so a node
+  deletes exactly the request it acted on or set aside, never one asked
+  again meanwhile: a command run one after another always counts, and
+  the wait-and-check advice of 0.10 becomes "check, and ask again if need
+  be". Code 3 stays for commands run at the same time and a failed
+  listing after the write: which request the nodes keep, if any, is
+  still theirs to decide. The key is gated on the floor at 0.14 (a node
+  of 0.13 skips it); before the finalize, requests are those of 0.13.
+  Nodes read both shapes, and a move under way is matched by actor and
+  target, so a request asked again joins it. The five ungated items of
+  #342 shipped in 0.11.0.
 - **`scripts/release.sh tag X.Y.Z --at <sha>`** tags a later commit when a
   fix had to land after the release commit: only one on the base branch
   that descends from it, whose versions still say X.Y.Z, and whose full

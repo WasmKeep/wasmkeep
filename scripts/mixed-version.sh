@@ -47,6 +47,12 @@
 #   swap of its witness). After the finalize, the witness of a fresh
 #   tenure is drained under writes: its holder's counters rise (its record
 #   written again, or its level resumed) and the tenure is the same;
+# - move request ids (ADR 0017, amendment of 2026-12-10, from a new side
+#   of 0.14): with every node new, before the finalize, two `actor move`
+#   of one actor exit 0 and leave the key without an id that the old
+#   release reads; after it they exit 0 and leave one key, the second's,
+#   `<target>.<id>`, which the returning old node never reads (it stops on
+#   the floor);
 # - released node leases removed (ADR 0020, amendment of 2026-11-27,
 #   from a new side of 0.10): beside a node of the old release, the
 #   lowest-id new node removes a lease released two days before, and
@@ -299,6 +305,10 @@ fi
 # A holder's second write of its record (ADR 0046): from a floor of 0.13.
 gate_rewrite=0
 if [ $gated = 1 ] && minor_ge "$new_minor" 0.13 && ! minor_ge "$old_minor" 0.13; then gate_rewrite=1; fi
+# A move request's id in its key (ADR 0017, amendment of 2026-12-10):
+# from a floor of 0.14.
+gate_move_ids=0
+if [ $gated = 1 ] && minor_ge "$new_minor" 0.14 && ! minor_ge "$old_minor" 0.14; then gate_move_ids=1; fi
 # Then the old side is 0.12, which has `peer-held`: the counter's class is
 # deployed so on the old cluster and stays so through the roll. An older
 # old side keeps its path: the class turns `peer-held` after the finalize.
@@ -573,6 +583,24 @@ pin_actor() { # pin_actor NAME ID
   return 1
 }
 pin() { pin_actor "at-$1" "$1"; }
+
+# The last key segment of each move request of test-actor NAME (`t/NAME`),
+# listed from moto: `<target>`, or `<target>.<id>` from the floor at 0.14.
+move_keys() { # move_keys NAME
+  local hex; hex=$(printf %s "$1" | od -An -tx1 | tr -d ' \n')
+  curl -sf "http://127.0.0.1:$moto_port/mixed-version?list-type=2&prefix=state/mv/test/moves/t/$hex/" \
+    | grep -o '<Key>[^<]*</Key>' | sed 's/<\/Key>$//; s/.*\///' | sort | tr '\n' ' '
+}
+# Two `actor move` of test-actor NAME, one after the other, to a node id
+# nobody has (`--force`: no node acts on it; it expires in 5 minutes):
+# their exit statuses in MV1 and MV2, the keys left in MVKEYS.
+move_twice() { # move_twice NAME
+  run_cli "move-$1-1" new actor move --app "$APP" --bucket "$BUCKET" "t/$1" --to mv-nobody --force
+  MV1=$RC
+  run_cli "move-$1-2" new actor move --app "$APP" --bucket "$BUCKET" "t/$1" --to mv-nobody --force
+  MV2=$RC
+  MVKEYS=$(move_keys "$1")
+}
 
 # ---------------------------------------------------------------- checks
 ctr=0             # the shared durable counter's acknowledged value
@@ -2143,6 +2171,12 @@ if [ $gated = 1 ]; then
     else fail "with every node new the redis deploy's refusal does not name the floor $old_minor and finalize: $OUT"; fi
   fi
   if [ $gate_rewrite = 1 ]; then no_second_write "before the finalize"; fi
+  if [ $gate_move_ids = 1 ]; then
+    move_twice ids-before
+    if [ "$MV1|$MV2|$MVKEYS" = "0|0|mv-nobody " ]; then
+      pass "before the finalize, two moves exit 0 and leave the key without an id"
+    else fail "before the finalize, two moves: exit $MV1 and $MV2, keys '$MVKEYS' (want 0, 0, 'mv-nobody ')"; fi
+  fi
   # Without the keys a fan wakes beside its feed: the control of what the
   # keys change.
   beside=""
@@ -2166,6 +2200,12 @@ if [ $gated = 1 ]; then
   up=$(upgrade_state)
   if [[ $up == "one version|$new_minor|"* ]]; then pass "cluster upgrade status: one version, floor $new_minor ($up)"; finalized=1
   else fail "cluster upgrade status after the finalize: '$up' (want one version, floor $new_minor)"; fi
+  if [ $gate_move_ids = 1 ] && [ $finalized = 1 ]; then
+    move_twice ids-after
+    if [ "$MV1|$MV2" = "0|0" ] && [[ $MVKEYS =~ ^mv-nobody\.[0-9a-f]{16}\ $ ]]; then
+      pass "after the finalize, two moves exit 0 and leave one key with an id ($MVKEYS)"
+    else fail "after the finalize, two moves: exit $MV1 and $MV2, keys '$MVKEYS' (want 0, 0, one 'mv-nobody.<id>')"; fi
+  fi
   # The old CLI is judged in its own step from here on.
   status_clis=new
 
