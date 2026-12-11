@@ -54,14 +54,28 @@
 //! before each delete, and the pass stops if it changed.
 //!
 //! That argument covers deploys and rollbacks, the two ways `current`
-//! moves. Two commands replace the app instead: `backup restore
-//! --in-place` and `app delete` followed by a new deploy. Both remove
-//! `current` before they write anything back, so against them the
-//! protection is the read before each delete: the pass stops, and at
-//! most the one delete already sent can land after them, as for the
-//! lineage rule. A command added later that moves `current` any other
-//! way must revisit this rule. A pass cut short after a manifest leaves
-//! a directory without one, which then stays.
+//! moves. Two commands replace the app instead: `backup restore` (which
+//! may write back a version this rule or the lineage rule collects) and
+//! `app delete` followed by `deploy --recreate` (whose first version has
+//! the id of the app's first version, which the lineage rule collects).
+//! Against them (#563), both rules read the app again before each object
+//! they delete, not only `current` ([`Watch`]): a pass sends no delete
+//! once the app has a tombstone or a restore fence, and plans nothing
+//! while it does. `--recreate` waits [`super::LATE_WRITES`] after the
+//! tombstone, and a restore that writes the deploy back as long after its
+//! fence, so a delete sent before either has landed by the time they
+//! write a version. Every writer of `current` (a deploy, a rollback, a
+//! restore) then checks that the objects of the version it names are
+//! there ([`AppRef::missing_objects`]), and writes a missing one again
+//! from its own copy; a rollback, which has none, puts `current` back.
+//! This rests on a bound, as the lineage rule always has: a delete lands
+//! within that wait of the read before it. A pass paused longer between
+//! its read and its delete is not covered, nor six rollbacks in a row
+//! reaching an ancestor while one delete of it is in flight (ADR 0012,
+//! amendment for #563). A command added later that
+//! moves `current` any other way must revisit this rule. A pass cut
+//! short after a manifest leaves a directory without one, which then
+//! stays.
 //!
 //! No node needs such a directory: nodes load only the version `current`
 //! names, and a rollback walks the lineage. A version rolled back from
@@ -95,8 +109,10 @@ impl AppRef {
     /// finished off) and before one whose manifest is there but unreadable
     /// (perhaps from a newer WasmKeep: never deleted). Candidates go oldest
     /// first, so a pass cut short leaves only versions no walk reaches.
-    /// `current` is read again before each version: if it changed (another
-    /// deploy or a rollback), the pass stops.
+    /// `current`, the tombstone, the restore fence and the restore and
+    /// recreate markers are read again before each object deleted: if one
+    /// changed (another deploy, a rollback, a delete or a restore), the
+    /// pass stops (#563).
     pub async fn collect_versions(
         &self,
         keep_previous: usize,
@@ -112,7 +128,8 @@ impl AppRef {
         now_ms: i64,
         start: Option<tokio::time::Instant>,
     ) -> Result<usize, DeployError> {
-        let Some(current) = self.current().await? else {
+        let watch = self.watch().await?;
+        let Some(current) = watch.current.clone().filter(|_| watch.quiet()) else {
             return Ok(0);
         };
         let mut lineage = Vec::new();
@@ -148,10 +165,6 @@ impl AppRef {
                 break;
             }
             let (version, successor) = (&lineage[index], &lineage[index - 1]);
-            match self.current().await? {
-                Some(now) if now.version == current.version && now.seq == current.seq => {}
-                _ => break, // another deploy or a rollback: stop here
-            }
             if !retention.is_zero() {
                 // When this version stopped being current: when its
                 // successor's manifest was written.
@@ -170,7 +183,9 @@ impl AppRef {
                 Err(e) => return Err(bucket(e)),
             };
             // The manifest first: from here on no node loads this version.
-            if start.is_some_and(expired) {
+            // Another deploy, a rollback, a delete or a restore since the
+            // pass began: stop here (#563).
+            if start.is_some_and(expired) || self.watch().await? != watch {
                 break;
             }
             match self.store.delete(&manifest).await {
@@ -187,7 +202,7 @@ impl AppRef {
                 continue; // already gone
             }
             for object in rest {
-                if start.is_some_and(expired) {
+                if start.is_some_and(expired) || self.watch().await? != watch {
                     return Ok(deleted);
                 }
                 match self.store.delete(&object.location).await {
@@ -207,14 +222,16 @@ impl AppRef {
     /// Deletes the version directories that can never be current again
     /// (see the module's "Versions outside the lineage"), once each is
     /// older than `retention`, measured against `now_ms`. Returns how many
-    /// went. Stops at `start`'s deadline, or once `current` changes.
+    /// went. Stops at `start`'s deadline, or once the app's [`Watch`]
+    /// changes.
     async fn collect_orphans_at(
         &self,
         retention: Duration,
         now_ms: i64,
         start: Option<tokio::time::Instant>,
     ) -> Result<usize, DeployError> {
-        let Some(current) = self.current().await? else {
+        let watch = self.watch().await?;
+        let Some(current) = watch.current.clone().filter(|_| watch.quiet()) else {
             return Ok(0);
         };
         let Some(lineage) = self.whole_lineage(&current.version).await? else {
@@ -263,7 +280,7 @@ impl AppRef {
             if newest > cutoff {
                 continue;
             }
-            if start.is_some_and(expired) || !self.still_current(&current).await? {
+            if start.is_some_and(expired) || self.watch().await? != watch {
                 break;
             }
             let manifest = self.manifest_path(&version);
@@ -273,7 +290,7 @@ impl AppRef {
                 Err(e) => return Err(bucket(e)),
             }
             for object in objects.iter().filter(|o| o.location != manifest) {
-                if start.is_some_and(expired) || !self.still_current(&current).await? {
+                if start.is_some_and(expired) || self.watch().await? != watch {
                     return Ok(deleted);
                 }
                 match self.store.delete(&object.location).await {
@@ -317,12 +334,34 @@ impl AppRef {
         }
     }
 
-    /// Whether `current` is still the version and `seq` read as `then`.
-    async fn still_current(&self, then: &super::Current) -> Result<bool, DeployError> {
-        Ok(matches!(
-            self.current().await?,
-            Some(now) if now.version == then.version && now.seq == then.seq
-        ))
+    /// What a pass reads before it plans and again before each delete it
+    /// sends (#563): see [`Watch`].
+    async fn watch(&self) -> Result<Watch, DeployError> {
+        // The tombstone and the fence by their presence only: a restore's
+        // journal, in the fence, can be far larger than a record.
+        let (current, deleted, restoring, restored, recreated) = tokio::try_join!(
+            self.current(),
+            self.exists(super::TOMBSTONE),
+            self.exists("restoring"),
+            self.get("restored"),
+            self.get(super::RECREATED),
+        )?;
+        Ok(Watch {
+            current,
+            deleted,
+            restoring,
+            restored: restored.map(|(body, _)| body),
+            recreated: recreated.map(|(body, _)| body),
+        })
+    }
+
+    /// Whether the app holds `key`.
+    async fn exists(&self, key: &str) -> Result<bool, DeployError> {
+        match self.store.head(&self.path(key)).await {
+            Ok(_) => Ok(true),
+            Err(object_store::Error::NotFound { .. }) => Ok(false),
+            Err(e) => Err(bucket(e)),
+        }
     }
 
     /// Every version of `current`'s lineage, if it is known to its end:
@@ -349,6 +388,33 @@ impl AppRef {
             };
         }
         Ok(Some(lineage))
+    }
+}
+
+/// What a collection pass reads of the app before it plans, and again
+/// before each delete it sends (#563): `current`, the tombstone (`app
+/// delete`), the restore fence (`backup restore`), and the markers a
+/// restore (`restored`) and a recreate (`recreated`) leave. A pass sends a
+/// delete only while all five read as they did when it planned, and plans
+/// nothing while the app has a tombstone or a restore fence. `app delete`
+/// writes its tombstone, and a restore its fence, before either removes or
+/// writes anything of the app, and `--recreate` is refused until
+/// [`super::LATE_WRITES`] after the tombstone, a restore copies no version
+/// until as long after its fence: a delete a pass sent before either has
+/// landed by then, and none is sent after.
+#[derive(Debug, PartialEq, Eq)]
+struct Watch {
+    current: Option<super::Current>,
+    deleted: bool,
+    restoring: bool,
+    restored: Option<Vec<u8>>,
+    recreated: Option<Vec<u8>>,
+}
+
+impl Watch {
+    /// Whether a pass may plan: neither deleted nor being restored.
+    fn quiet(&self) -> bool {
+        !self.deleted && !self.restoring
     }
 }
 
@@ -1014,6 +1080,64 @@ mod tests {
             0
         );
         assert!(present(&versions(&store).await, STRANDED));
+    }
+
+    /// #563: the lineage rule reads the app again before each object it
+    /// deletes, not once per version: a tombstone or a restore fence
+    /// written while it deletes a version's objects stops it at the next
+    /// one, and a pass that finds either plans nothing, orphans included.
+    /// Each larger than a record, as a restore's journal can be: told by
+    /// its presence, never an error.
+    #[tokio::test]
+    async fn a_tombstone_or_a_restore_fence_stops_a_pass_at_its_next_delete() {
+        let body = "x".repeat(200_000);
+        for marker in ["deleted", "restoring"] {
+            let (fixture, _) = lineage(7).await;
+            let paused = PausedDelete::default();
+            paused
+                .armed
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            for key in versions(&fixture).await {
+                let path = object_store::path::Path::from(key);
+                let bytes = fixture.get(&path).await.unwrap().bytes().await.unwrap();
+                paused.inner.put(&path, bytes.into()).await.unwrap();
+            }
+            let store: Arc<dyn ObjectStore> = Arc::new(paused.clone());
+            let collector = tokio::spawn({
+                let app = AppRef::new(Arc::clone(&store), "", "acme", "shop");
+                async move { app.collect_versions(5, Duration::ZERO).await }
+            });
+            tokio::time::timeout(Duration::from_secs(5), paused.reached.notified())
+                .await
+                .expect("the pass deletes v0");
+            put(&store, &format!("apps/acme/shop/{marker}"), &body).await;
+            paused.resume.notify_one();
+            assert_eq!(collector.await.unwrap().unwrap(), 0, "{marker}");
+            assert_eq!(
+                paused.deleted.lock().unwrap().clone(),
+                vec!["apps/acme/shop/v0/manifest".to_owned()],
+                "{marker}"
+            );
+            assert!(
+                versions(&store)
+                    .await
+                    .contains(&"apps/acme/shop/v0/counter.wasm".to_owned())
+            );
+            // A pass that starts with the marker there deletes nothing.
+            let (store, app) = lineage(7).await;
+            version_dir(&store, STRANDED, Some(Some(GONE))).await;
+            put(&store, &format!("apps/acme/shop/{marker}"), &body).await;
+            let before = versions(&store).await;
+            let later = crate::alarm::now_ms_i64() + 2 * 24 * 3_600_000;
+            assert_eq!(app.collect_versions(5, Duration::ZERO).await.unwrap(), 0);
+            assert_eq!(
+                app.collect_orphans_at(Duration::ZERO, later, None)
+                    .await
+                    .unwrap(),
+                0
+            );
+            assert_eq!(versions(&store).await, before, "{marker}");
+        }
     }
 
     #[test]

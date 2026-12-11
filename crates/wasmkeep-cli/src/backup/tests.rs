@@ -6139,6 +6139,133 @@ async fn a_restore_refuses_a_component_importing_what_this_build_does_not_link()
     restore_as(&f, &id, &target, false, None).await.unwrap();
 }
 
+/// #563: a restore that writes the deploy back waits, after its fence,
+/// as long as a collector's delete sent before the fence may take to
+/// land, before it writes any version; and once `current` is written,
+/// writes again any object of the backup a delete took (one landing
+/// right after the write of `current` here).
+#[tokio::test]
+async fn an_in_place_restore_writes_again_what_a_late_delete_took() {
+    let f = Fixture::new().await;
+    let id = f.create().await;
+    let late = std::time::Duration::from_millis(1_500);
+    let store = Arc::new(LateDelete {
+        inner: Arc::clone(&f.source),
+        armed: std::sync::atomic::AtomicBool::new(true),
+        fenced: std::sync::Mutex::new(None),
+        version_written: std::sync::Mutex::new(None),
+    });
+    let target: Store = store.clone();
+    let mut args = restore_args(&id, true);
+    args.deploy = Some(DeployChoice::Backup);
+    restore::execute(&args, &f.dest, "", &target, "", late)
+        .await
+        .unwrap();
+    assert!(
+        !store.armed.load(std::sync::atomic::Ordering::SeqCst),
+        "the delete landed"
+    );
+    assert_eq!(
+        read(&f.source, "apps/acme/shop/v1/manifest", MAX)
+            .await
+            .unwrap(),
+        b"wasmkeep-manifest 1\n"
+    );
+    let fenced = store.fenced.lock().unwrap().unwrap();
+    let written = store.version_written.lock().unwrap().unwrap();
+    assert!(
+        written.duration_since(fenced) >= late,
+        "a version was written {:?} after the fence",
+        written.duration_since(fenced)
+    );
+}
+
+/// The target of [`an_in_place_restore_writes_again_what_a_late_delete_took`]:
+/// records when the restore fence and the first version object are
+/// written, and, once, deletes `v1/manifest` right after a write of
+/// `current`.
+#[derive(Debug)]
+struct LateDelete {
+    inner: Store,
+    armed: std::sync::atomic::AtomicBool,
+    fenced: std::sync::Mutex<Option<tokio::time::Instant>>,
+    version_written: std::sync::Mutex<Option<tokio::time::Instant>>,
+}
+impl std::fmt::Display for LateDelete {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("late delete")
+    }
+}
+#[async_trait::async_trait]
+impl ObjectStore for LateDelete {
+    async fn put_opts(
+        &self,
+        key: &Key,
+        payload: object_store::PutPayload,
+        opts: PutOptions,
+    ) -> object_store::Result<object_store::PutResult> {
+        let now = tokio::time::Instant::now();
+        match key.as_ref() {
+            "apps/acme/shop/restoring" => {
+                self.fenced.lock().unwrap().get_or_insert(now);
+            }
+            k if k.starts_with("apps/acme/shop/v1/") => {
+                self.version_written.lock().unwrap().get_or_insert(now);
+            }
+            _ => {}
+        }
+        let result = self.inner.put_opts(key, payload, opts).await?;
+        if key.as_ref() == "apps/acme/shop/current"
+            && self.armed.swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            self.inner
+                .delete(&Key::from("apps/acme/shop/v1/manifest"))
+                .await?;
+        }
+        Ok(result)
+    }
+    async fn put_multipart_opts(
+        &self,
+        key: &Key,
+        opts: object_store::PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        self.inner.put_multipart_opts(key, opts).await
+    }
+    async fn get_opts(
+        &self,
+        key: &Key,
+        opts: object_store::GetOptions,
+    ) -> object_store::Result<object_store::GetResult> {
+        self.inner.get_opts(key, opts).await
+    }
+    fn list(
+        &self,
+        prefix: Option<&Key>,
+    ) -> futures_util::stream::BoxStream<'static, object_store::Result<ObjectMeta>> {
+        self.inner.list(prefix)
+    }
+    fn delete_stream(
+        &self,
+        keys: futures_util::stream::BoxStream<'static, object_store::Result<Key>>,
+    ) -> futures_util::stream::BoxStream<'static, object_store::Result<Key>> {
+        self.inner.delete_stream(keys)
+    }
+    async fn list_with_delimiter(
+        &self,
+        prefix: Option<&Key>,
+    ) -> object_store::Result<object_store::ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+    async fn copy_opts(
+        &self,
+        from: &Key,
+        to: &Key,
+        opts: object_store::CopyOptions,
+    ) -> object_store::Result<()> {
+        self.inner.copy_opts(from, to, opts).await
+    }
+}
+
 /// #547 (ADR 0048, amendment of 2026-12-05, section 6): a whole-app
 /// restore whose deployed version holds a component built for WASI 0.3 is
 /// refused, before anything is written, while a registered node of the

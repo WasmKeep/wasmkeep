@@ -77,9 +77,14 @@ one whose generation floor does not say `markers none`, cannot start.
 `wasmkeep cluster upgrade status` lists it as `not cleaned` and names
 `wasmkeep cluster markers clean`, which remains in 0.14.
 
-Do not run `backup restore --in-place`, or delete an app and deploy it
-again, beside a deploy or `assets collect` of the same app, during the
-roll or after it (#563 in the [changelog](../../CHANGELOG.md)).
+With a 0.14.0 `wasmkeep` on either side, do not run `backup restore
+--in-place`, or delete an app and deploy it again, beside a deploy or
+`assets collect` of the same app (#563 in the
+[changelog](../../CHANGELOG.md)). From 0.14.1 on, once every
+`wasmkeep` that deploys, collects, restores or recreates the app is
+0.14.1 or later, they may run together for an app without static
+assets; for one with static assets, keep them apart still: the
+collection of assets does not stop for a delete or a restore.
 
 ## One node at a time
 

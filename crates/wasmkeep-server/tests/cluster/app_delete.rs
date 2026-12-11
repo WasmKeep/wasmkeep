@@ -888,3 +888,349 @@ async fn a_tombstone_is_seen_within_a_few_periods_while_deploys_fail() {
     let r = send(a.addr, "GET", "/actor/t/x/durable", "").await;
     assert_eq!(r.status, 503, "{}", r.body);
 }
+
+/// #563: a collection that runs while `app delete` waits for the app's
+/// nodes (the tombstone written, `current` still there) sends no delete
+/// of a version directory. Once the delete is done, `--recreate` and a
+/// first deploy of the same components make the app's first version id
+/// again, and a delete sent after the tombstone could land on it: a
+/// bucket client may still deliver a request until its timeout, and
+/// `--recreate` waits that long only from the tombstone. The bucket holds
+/// the collector's first such delete until the recreated version is
+/// current, then lands it; the version `current` names must be whole.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_collection_beside_a_delete_leaves_the_recreated_version_whole() {
+    use object_store::ObjectStoreExt as _;
+    let gate = Arc::new(Gate::default());
+    let store: Arc<dyn ObjectStore> = Arc::new(HeldVersionDelete {
+        inner: Arc::new(InMemory::new()),
+        gate: Arc::clone(&gate),
+    });
+    let app = app_ref(&store);
+    let rt = deploy_runtime();
+    let code = |i: usize| {
+        if i.is_multiple_of(2) {
+            counter_wasm().to_vec()
+        } else {
+            test_actor_wasm().to_vec()
+        }
+    };
+    // Seven versions in a line: the first, beyond the current one and the
+    // five before it, is the lineage rule's to collect.
+    let first = app.deploy(&rt, vec![("c".into(), code(0))]).await.unwrap();
+    for i in 1..7 {
+        app.deploy(&rt, vec![("c".into(), code(i))]).await.unwrap();
+    }
+    // `app delete` has written its tombstone and waits for the app's nodes
+    // to stop: nothing is removed yet.
+    let tombstone = format!(
+        "wasmkeep-app-deleted 1\nby test\nat {}\nid 0123456789abcdef0123456789abcdef\n",
+        now_ms()
+    );
+    assert!(app.write_tombstone(&tombstone).await.unwrap());
+    gate.armed.store(true, Ordering::SeqCst);
+    let mut collector = tokio::spawn({
+        let app = app_ref(&store);
+        async move {
+            app.collect_versions(wasmkeep_server::apps::KEEP_PREVIOUS, Duration::ZERO)
+                .await
+        }
+    });
+    let sent = tokio::select! {
+        () = gate.reached.notified() => true,
+        done = &mut collector => {
+            done.unwrap().unwrap();
+            // It sent none: `app delete`'s own deletes are not held.
+            gate.armed.store(false, Ordering::SeqCst);
+            false
+        }
+    };
+    // The delete finishes, the name is used again, and the components
+    // deployed first make the first version id again.
+    let done = delete(&store).await.unwrap();
+    assert!(done.starts_with("Deleted default/shop"), "{done}");
+    assert!(app.recreate(Duration::ZERO).await.unwrap());
+    let again = app.deploy(&rt, vec![("c".into(), code(0))]).await.unwrap();
+    assert_eq!(again.version, first.version, "the same id again");
+    // The held delete lands now, and the pass goes on if it does.
+    gate.open.send_replace(true);
+    if sent {
+        let _ = collector.await.unwrap();
+    }
+    let current = app.current().await.unwrap().unwrap();
+    assert_eq!(current.version, first.version);
+    for key in ["manifest", "c.wasm"] {
+        let path = object_store::path::Path::from(format!(
+            "apps/{TENANT}/{APP}/{}/{key}",
+            current.version
+        ));
+        assert!(
+            store.head(&path).await.is_ok(),
+            "{key} of the current version is gone (the collector sent a delete after the \
+             tombstone: {sent})"
+        );
+    }
+}
+
+/// When [`HeldVersionDelete`] holds a delete.
+#[derive(Debug, Default)]
+struct Gate {
+    armed: AtomicBool,
+    reached: tokio::sync::Notify,
+    open: tokio::sync::watch::Sender<bool>,
+}
+
+/// A bucket that, once `armed`, holds the first delete of an object in a
+/// version directory until `open` is set, then lands it: a delete sent
+/// that lands late.
+#[derive(Debug)]
+struct HeldVersionDelete {
+    inner: Arc<dyn ObjectStore>,
+    gate: Arc<Gate>,
+}
+
+impl std::fmt::Display for HeldVersionDelete {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "held-version-delete")
+    }
+}
+
+#[async_trait::async_trait]
+impl ObjectStore for HeldVersionDelete {
+    async fn put_opts(
+        &self,
+        p: &object_store::path::Path,
+        b: object_store::PutPayload,
+        o: object_store::PutOptions,
+    ) -> object_store::Result<object_store::PutResult> {
+        self.inner.put_opts(p, b, o).await
+    }
+    async fn put_multipart_opts(
+        &self,
+        p: &object_store::path::Path,
+        o: object_store::PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        self.inner.put_multipart_opts(p, o).await
+    }
+    async fn get_opts(
+        &self,
+        p: &object_store::path::Path,
+        o: object_store::GetOptions,
+    ) -> object_store::Result<object_store::GetResult> {
+        self.inner.get_opts(p, o).await
+    }
+    fn delete_stream(
+        &self,
+        paths: futures_util::stream::BoxStream<
+            'static,
+            object_store::Result<object_store::path::Path>,
+        >,
+    ) -> futures_util::stream::BoxStream<'static, object_store::Result<object_store::path::Path>>
+    {
+        use futures_util::StreamExt as _;
+        use object_store::ObjectStoreExt as _;
+        let inner = Arc::clone(&self.inner);
+        let gate = Arc::clone(&self.gate);
+        paths
+            .then(move |p| {
+                let (inner, gate) = (Arc::clone(&inner), Arc::clone(&gate));
+                async move {
+                    let p = p?;
+                    let in_version = p
+                        .as_ref()
+                        .strip_prefix(&format!("apps/{TENANT}/{APP}/"))
+                        .and_then(|rest| rest.split_once('/'))
+                        .is_some_and(|(dir, _)| dir.len() == 16);
+                    if in_version && gate.armed.swap(false, Ordering::SeqCst) {
+                        gate.reached.notify_one();
+                        let _ = gate.open.subscribe().wait_for(|o| *o).await;
+                    }
+                    inner.delete(&p).await?;
+                    Ok(p)
+                }
+            })
+            .boxed()
+    }
+    fn list(
+        &self,
+        p: Option<&object_store::path::Path>,
+    ) -> futures_util::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+    {
+        self.inner.list(p)
+    }
+    async fn list_with_delimiter(
+        &self,
+        p: Option<&object_store::path::Path>,
+    ) -> object_store::Result<object_store::ListResult> {
+        self.inner.list_with_delimiter(p).await
+    }
+    async fn copy_opts(
+        &self,
+        a: &object_store::path::Path,
+        b: &object_store::path::Path,
+        o: object_store::CopyOptions,
+    ) -> object_store::Result<()> {
+        self.inner.copy_opts(a, b, o).await
+    }
+}
+
+/// #563, the writer's side: a delete sent before a deploy writes
+/// `current` and landing right after it (the bucket lands it inside the
+/// write of `current`) takes an object of the version just made current.
+/// The deploy finds it gone and writes it again, from what it holds:
+/// the manifest, or a component.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deploy_writes_again_what_a_late_delete_took_from_its_version() {
+    use object_store::ObjectStoreExt as _;
+    for file in ["manifest", "c.wasm"] {
+        let lands = Arc::new(LandsOnCurrent::default());
+        let store: Arc<dyn ObjectStore> = Arc::new(DeleteOnCurrent {
+            inner: Arc::new(InMemory::new()),
+            lands: Arc::clone(&lands),
+        });
+        let app = app_ref(&store);
+        let rt = deploy_runtime();
+        app.deploy(&rt, vec![("c".into(), counter_wasm().to_vec())])
+            .await
+            .unwrap();
+        *lands.file.lock().unwrap() = Some(file.to_owned());
+        let next = app
+            .deploy(&rt, vec![("c".into(), test_actor_wasm().to_vec())])
+            .await
+            .unwrap();
+        assert!(lands.file.lock().unwrap().is_none(), "the delete landed");
+        for key in ["manifest", "c.wasm"] {
+            let path = object_store::path::Path::from(format!(
+                "apps/{TENANT}/{APP}/{}/{key}",
+                next.version
+            ));
+            assert!(store.head(&path).await.is_ok(), "{file}: {key} is gone");
+        }
+        let manifest = app.manifest(&next.version).await.unwrap();
+        assert_eq!(
+            app.missing_objects(&next.version, &manifest).await.unwrap(),
+            Vec::<String>::new()
+        );
+    }
+}
+
+/// #563, for a rollback: it holds no copy of the version it goes back
+/// to, so one whose object a late delete took is not left current:
+/// `current` goes back to the version it named, and the rollback fails.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rollback_to_a_version_a_late_delete_broke_puts_current_back() {
+    let lands = Arc::new(LandsOnCurrent::default());
+    let store: Arc<dyn ObjectStore> = Arc::new(DeleteOnCurrent {
+        inner: Arc::new(InMemory::new()),
+        lands: Arc::clone(&lands),
+    });
+    let app = app_ref(&store);
+    let rt = deploy_runtime();
+    app.deploy(&rt, vec![("c".into(), counter_wasm().to_vec())])
+        .await
+        .unwrap();
+    let second = app
+        .deploy(&rt, vec![("c".into(), test_actor_wasm().to_vec())])
+        .await
+        .unwrap();
+    *lands.file.lock().unwrap() = Some("c.wasm".to_owned());
+    let refused = app.rollback(false).await;
+    assert!(
+        matches!(&refused, Err(DeployError::Bucket(m)) if m.contains("c.wasm")
+            && m.contains(&second.version)),
+        "{refused:?}"
+    );
+    let now = app.current().await.unwrap().unwrap();
+    assert_eq!((now.version, now.seq), (second.version, second.seq + 2));
+}
+
+/// What [`DeleteOnCurrent`] deletes: `file` of the version the next
+/// write of `current` names, once.
+#[derive(Debug, Default)]
+struct LandsOnCurrent {
+    file: std::sync::Mutex<Option<String>>,
+}
+
+/// A bucket that, once told a file, deletes that file of the version a
+/// write of `current` names right after the write: a delete sent before,
+/// landing late.
+#[derive(Debug)]
+struct DeleteOnCurrent {
+    inner: Arc<dyn ObjectStore>,
+    lands: Arc<LandsOnCurrent>,
+}
+
+impl std::fmt::Display for DeleteOnCurrent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "delete-on-current")
+    }
+}
+
+#[async_trait::async_trait]
+impl ObjectStore for DeleteOnCurrent {
+    async fn put_opts(
+        &self,
+        p: &object_store::path::Path,
+        b: object_store::PutPayload,
+        o: object_store::PutOptions,
+    ) -> object_store::Result<object_store::PutResult> {
+        use object_store::ObjectStoreExt as _;
+        let body: Vec<u8> = (&b).into_iter().flat_map(|c| c.to_vec()).collect();
+        let put = self.inner.put_opts(p, b, o).await?;
+        if p.as_ref() == format!("apps/{TENANT}/{APP}/current")
+            && let Some(current) = wasmkeep_server::apps::Current::parse(&body)
+        {
+            let file = self.lands.file.lock().unwrap().take();
+            if let Some(file) = file {
+                let victim = object_store::path::Path::from(format!(
+                    "apps/{TENANT}/{APP}/{}/{file}",
+                    current.version
+                ));
+                self.inner.delete(&victim).await?;
+            }
+        }
+        Ok(put)
+    }
+    async fn put_multipart_opts(
+        &self,
+        p: &object_store::path::Path,
+        o: object_store::PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        self.inner.put_multipart_opts(p, o).await
+    }
+    async fn get_opts(
+        &self,
+        p: &object_store::path::Path,
+        o: object_store::GetOptions,
+    ) -> object_store::Result<object_store::GetResult> {
+        self.inner.get_opts(p, o).await
+    }
+    fn delete_stream(
+        &self,
+        p: futures_util::stream::BoxStream<'static, object_store::Result<object_store::path::Path>>,
+    ) -> futures_util::stream::BoxStream<'static, object_store::Result<object_store::path::Path>>
+    {
+        self.inner.delete_stream(p)
+    }
+    fn list(
+        &self,
+        p: Option<&object_store::path::Path>,
+    ) -> futures_util::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+    {
+        self.inner.list(p)
+    }
+    async fn list_with_delimiter(
+        &self,
+        p: Option<&object_store::path::Path>,
+    ) -> object_store::Result<object_store::ListResult> {
+        self.inner.list_with_delimiter(p).await
+    }
+    async fn copy_opts(
+        &self,
+        a: &object_store::path::Path,
+        b: &object_store::path::Path,
+        o: object_store::CopyOptions,
+    ) -> object_store::Result<()> {
+        self.inner.copy_opts(a, b, o).await
+    }
+}
