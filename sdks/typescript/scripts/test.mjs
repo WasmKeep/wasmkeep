@@ -5,7 +5,8 @@
 // `wasmkeep:actor/calls` by test/calls-stub.ts, over it, and
 // `wasmkeep:actor/env` by test/env-stub.ts, empty, and
 // `wasmkeep:actor/blobs` by test/blobs-stub.ts, files in memory, and
-// `wasmkeep:connect/postgres` by test/pg-stub.ts, answers a test sets), so the
+// `wasmkeep:connect/postgres` by test/pg-stub.ts, answers a test sets, and
+// `wasi:http` and `wasi:io/poll` by test/http-stub.ts, answers at once), so the
 // clients run against fake actors; nothing else from the host is loaded.
 
 import { build } from "esbuild";
@@ -80,6 +81,7 @@ try {
           b.onResolve({ filter: /^wasmkeep:actor\/blobs@/ }, () => ({ path: join(root, "test", "blobs-stub.ts") }));
           b.onResolve({ filter: /^wasmkeep:connect\/postgres@/ }, () => ({ path: join(root, "test", "pg-stub.ts") }));
           b.onResolve({ filter: /^wasi:random\/random@/ }, () => ({ path: join(root, "test", "shard-time-stub.ts") }));
+          b.onResolve({ filter: /^wasi:(http\/(types|outgoing-handler)|io\/poll)@/ }, () => ({ path: join(root, "test", "http-stub.ts") }));
           b.onResolve({ filter: /^wasi:clocks\/monotonic-clock@/ }, () => ({ path: join(root, "test", "shard-time-stub.ts") }));
           b.onResolve({ filter: /^(wasmkeep|wasi):/ }, (a) => ({
             errors: [{ text: `${a.path} is not available under node: test a module that does not import it` }],
