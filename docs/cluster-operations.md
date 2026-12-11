@@ -1062,7 +1062,13 @@ each, but they grow with use, not with what is live, so size them:
   deploy that failed while uploading) is never deleted: a retried deploy
   may reuse it. Nothing outside the chain is deleted while a manifest in
   the chain cannot be read: the versions behind such a manifest stay,
-  with their Wasm components.
+  with their Wasm components. A collection cut short right after a
+  version's manifest leaves that directory without one, and it then
+  stays too.
+  Do not run `wasmkeep backup restore --in-place` or `wasmkeep app
+  delete` and a new deploy of the same app while a deploy or `wasmkeep
+  assets collect` of it is running: version collection stops when it
+  sees `current` change, but one delete it already sent can still land.
 - **The leases of nodes that did not stop cleanly.** The live nodes
   remove a node lease a day after a clean stop (once the app's upgrade
   to 0.9 is finalized); a lease left by a crash
