@@ -499,8 +499,13 @@ async fn typescript_big_room_full_window_at_default_budget() {
 }
 // Failed once in CI on a CPU-budget trap (a slow shared runner's CPU past the
 // real 50 ms budget) and passed on a re-run: kept out of the pull-request jobs.
+// The pusher's alarm, measured as the budget charges it (#357), over ten runs
+// on a desktop (debug test build): a round takes 1.5 ms at the median;
+// the heaviest, the first after the cold restart onto the seeded topology,
+// 19.7 to 22.3 ms, 20.1 ms at the median of the runs. That is 2.5x under the
+// budget here, so a runner about 2.5x slower is what traps it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "speed-sensitive: the StarlingMonkey pusher alarm sits within 2x of the 50 ms CPU budget (#357); scripts/check.sh --full and the scheduled languages job run it"]
+#[ignore = "speed-sensitive: the StarlingMonkey pusher's heaviest alarm takes about 20 ms of the 50 ms CPU budget on a fast machine (#357); scripts/check.sh --full and the scheduled languages job run it"]
 async fn typescript_big_room_full_window_at_default_budget_starlingmonkey() {
     heavy("-starlingmonkey").await;
 }
