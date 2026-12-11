@@ -331,7 +331,15 @@ only after a read of the app that took at most 2 s from its sending
 within 2 s plus a request timeout of the tombstone or the fence, which
 leaves 8 s of the margin of `LATE_WRITES` for the clocks of the
 deleting and the recreating machines (the 10 s stated above becomes
-8 s) and the bucket stamp's resolution.
+8 s) and the bucket stamp's resolution. Those 8 s cover, together, any
+stall of the collecting process between the read and the sending of
+the delete (no request is awaited between them), so "paused longer than
+a request timeout" above reads, for every rule, "stalled for more than
+what those 8 s leave". Still not covered, as before this amendment: a
+delete the bucket client sends again after a 5xx, 429 or 408 answer
+(`object_store`'s default retries, which may resend it minutes later,
+as `LATE_WRITES` already notes for the nodes' writes), and the
+client's credential refresh delaying the first sending of a delete.
 
 ## Plan
 

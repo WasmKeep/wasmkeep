@@ -43,7 +43,9 @@ The text under a version's heading is its GitHub release text
   assets as well. Every collection (versions and assets) now stops
   rather than delete after a read of the app slower than 2 s, so that
   read and delete together stay within the wait of `--recreate` and of
-  a restore.
+  a restore. Not covered, as before: a collecting process stalled
+  between that read and its delete, and a delete the bucket client
+  retries (ADR 0012).
 
 - **WASI 0.3: asynchronous code is never run as WASI 0.2.** A component
   whose own imports and exports are all WASI 0.2 but which uses the

@@ -374,7 +374,16 @@ impl AppRef {
     async fn unchanged(&self, planned: &Watch) -> Result<bool, DeployError> {
         let sent = tokio::time::Instant::now();
         let now = self.watch().await?;
-        Ok(sent.elapsed() <= WATCH_BUDGET && now == *planned)
+        let took = sent.elapsed();
+        if took > WATCH_BUDGET {
+            eprintln!(
+                "collection stopped: a read of the app took {} ms, over {} ms",
+                took.as_millis(),
+                WATCH_BUDGET.as_millis()
+            );
+            return Ok(false);
+        }
+        Ok(now == *planned)
     }
 
     /// Whether the app holds `key`.
@@ -1211,6 +1220,7 @@ impl AppRef {
         // or a restore fence.
         let watch = self.watch().await?;
         if !watch.quiet() {
+            eprintln!("nothing collected: the app is being deleted or restored");
             return Ok((0, 0));
         }
         let current = watch.current.clone();
