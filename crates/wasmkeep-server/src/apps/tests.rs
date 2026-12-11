@@ -446,7 +446,12 @@ fn placement_lines_are_refused_where_they_do_not_belong() {
 
 /// A live heartbeat of a node of `version` serving `default/shop` with
 /// these words.
-async fn heartbeat_of(store: &Arc<dyn ObjectStore>, id: &str, version: &str, words: &str) {
+pub(super) async fn heartbeat_of(
+    store: &Arc<dyn ObjectStore>,
+    id: &str,
+    version: &str,
+    words: &str,
+) {
     let body = format!(
         "wasmkeep-node 3\nlive test\n{}\n{id}\nhttp://10.0.0.9:8080\n{version}\ndefault/shop\n\n\nserving\nsecrets\n{words}\n",
         crate::alarm::now_ms_i64()

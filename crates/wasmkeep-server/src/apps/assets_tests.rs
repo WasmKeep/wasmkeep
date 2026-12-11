@@ -469,8 +469,9 @@ async fn a_removed_immutable_name_keeps_its_bytes_when_added_again() {
 }
 
 /// Once an index carries names, a deploy whose gate is closed (here a
-/// live node of this build's older version beside an app at 0.14) is
-/// refused rather than writing the first form and dropping them.
+/// live node of 0.13 beside an app at 0.14) is refused rather than
+/// writing the first form and dropping them. The node's version is
+/// named, not this build's, so the gate stays closed after the bump.
 #[tokio::test]
 async fn carried_names_are_never_dropped_by_a_closed_gate() {
     let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
@@ -482,7 +483,13 @@ async fn carried_names_are_never_dropped_by_a_closed_gate() {
     app.deploy_changes(&runtime, at_name("other/b.bin", b"xyz", &[]))
         .await
         .unwrap();
-    super::tests::heartbeat(&store, "old", "take front ends flush rate_limits assets").await;
+    super::tests::heartbeat_of(
+        &store,
+        "old",
+        "0.13.1",
+        "take front ends flush rate_limits assets",
+    )
+    .await;
     let before = keys(&store).await;
     let error = app
         .deploy_changes(&runtime, at_name("other/c.bin", b"uvw", &[]))
