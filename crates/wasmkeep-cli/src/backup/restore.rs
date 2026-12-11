@@ -1221,7 +1221,13 @@ pub(super) async fn imports_blobs(
         &get(&format!("{}/manifest", current.version)).await?,
     )?)
     .context("invalid manifest")?;
-    let runtime = wasmkeep_runtime::Runtime::new(&wasmkeep_runtime::RuntimeConfig::default())?;
+    // Reads components of either world, and only compiles to read imports:
+    // one instance slot, as the deploy path's throwaway engine (#574).
+    let runtime = wasmkeep_runtime::Runtime::new(&wasmkeep_runtime::RuntimeConfig {
+        experimental_wasi_0_3: true,
+        max_instances: 1,
+        ..wasmkeep_runtime::RuntimeConfig::default()
+    })?;
     for class in manifest
         .classes
         .keys()
