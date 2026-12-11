@@ -26,6 +26,12 @@ pub enum Error {
     #[error("component for actor class {0:?} is not a wasmkeep actor")]
     NotAnActor(String, #[source] BoxError),
 
+    /// A component built for WASI 0.3 that this node does not link: the
+    /// node did not opt in, or it imports an interface of 0.3 the node
+    /// does not provide (ADR 0048).
+    #[error("actor class {0:?}: {1}")]
+    Wasi03Refused(String, String),
+
     /// Setting up the host linker failed.
     #[error("failed to set up host interfaces")]
     Linker(#[source] BoxError),

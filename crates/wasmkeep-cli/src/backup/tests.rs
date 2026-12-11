@@ -6070,3 +6070,70 @@ async fn a_restore_from_below_0_10_into_a_new_app_creates_its_floor_and_writes_n
         }
     }
 }
+
+/// ADR 0052, section 9: a whole-app restore refuses, before anything is
+/// written, a component of the backup that imports a `wasmkeep:*`
+/// interface this build does not link (one built for a newer `wasmkeep`),
+/// whatever the target's nodes announce; a class or a front alike. A
+/// component that imports only what this build links restores.
+#[tokio::test]
+async fn a_restore_refuses_a_component_importing_what_this_build_does_not_link() {
+    for (class, line) in [("counter", "class counter"), ("_front", "front main")] {
+        let f = Fixture::new().await;
+        let wasm = wat::parse_str(
+            r#"(component
+                (import "wasmkeep:actor/storage@0.2.0" (instance))
+                (import "wasmkeep:actor/storage-async@0.3.0" (instance)))"#,
+        )
+        .unwrap();
+        put(
+            &f.source,
+            "apps/acme/shop/v1/manifest",
+            format!("wasmkeep-manifest 3\n{line} {}\n", digest(&wasm)).into_bytes(),
+            true,
+        )
+        .await
+        .unwrap();
+        put(
+            &f.source,
+            &format!("apps/acme/shop/v1/{class}.wasm"),
+            wasm,
+            false,
+        )
+        .await
+        .unwrap();
+        let id = f.create().await;
+        let target: Store = Arc::new(object_store::memory::InMemory::new());
+        let e = restore_as(&f, &id, &target, false, None).await.unwrap_err();
+        let who = if class == "_front" {
+            "the front".to_owned()
+        } else {
+            format!("class {class}")
+        };
+        assert!(
+            format!("{e:#}").contains(&format!(
+                "{who} imports `wasmkeep:actor/storage-async@0.3.0`, which this wasmkeep"
+            )),
+            "{e:#}"
+        );
+        assert_eq!(keys_of(&target).await, Vec::<String>::new());
+    }
+    // The same app with a component this build links: restored.
+    let f = Fixture::new().await;
+    let wasm = wat::parse_str(r#"(component (import "wasmkeep:actor/storage@0.2.0" (instance)))"#)
+        .unwrap();
+    put(
+        &f.source,
+        "apps/acme/shop/v1/manifest",
+        format!("wasmkeep-manifest 3\nclass counter {}\n", digest(&wasm)).into_bytes(),
+        true,
+    )
+    .await
+    .unwrap();
+    put(&f.source, "apps/acme/shop/v1/counter.wasm", wasm, false)
+        .await
+        .unwrap();
+    let id = f.create().await;
+    let target: Store = Arc::new(object_store::memory::InMemory::new());
+    restore_as(&f, &id, &target, false, None).await.unwrap();
+}

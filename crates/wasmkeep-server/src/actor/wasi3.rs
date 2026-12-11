@@ -227,3 +227,69 @@ impl ActorState {
         self.finish_event(result.is_err()).await;
     }
 }
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    fn runtime() -> Runtime {
+        Runtime::new(&wasmkeep_runtime::RuntimeConfig {
+            max_instances: 4,
+            experimental_wasi_0_3: true,
+            ..wasmkeep_runtime::RuntimeConfig::default()
+        })
+        .unwrap()
+    }
+
+    use super::*;
+
+    /// The front's 0.3 linker is not built (ADR 0048, section 9): a front
+    /// that imports or exports a 0.3 interface is refused by name, even on
+    /// a node that opted in.
+    #[tokio::test]
+    async fn a_front_built_for_wasi_0_3_is_refused() {
+        let runtime = runtime();
+        for wat in [
+            r#"(component (import "wasi:cli/stdout@0.3.0" (instance)))"#,
+            r#"(component (instance $i) (export "wasi:http/handler@0.3.0" (instance $i)))"#,
+        ] {
+            let component = runtime.compile(&wat::parse_str(wat).unwrap()).unwrap();
+            let e = crate::front::validate(&runtime, &component)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains("@0.3.0") && e.contains("WASI 0.3"), "{e}");
+        }
+    }
+
+    /// The allow-list is what the linker provides: each listed interface
+    /// links (an empty instance type is met by any instance of that name).
+    #[test]
+    fn every_provided_interface_links() {
+        let runtime = runtime();
+        let linker = linker(&runtime).unwrap();
+        for name in PROVIDED {
+            let wat = format!(r#"(component (import "{name}@0.3.0" (instance)))"#);
+            let component = runtime.compile(&wat::parse_str(&wat).unwrap()).unwrap();
+            assert!(unprovided(runtime.engine(), &component).is_none(), "{name}");
+            linker.instantiate_pre(&component).unwrap_or_else(|e| {
+                panic!("{name}: {e:#}");
+            });
+        }
+    }
+
+    /// Every `wasmkeep:*` interface a deploy accepts
+    /// ([`wasmkeep_wit::LINKED_INTERFACES`]) is linked for actor classes.
+    #[test]
+    fn every_listed_wasmkeep_interface_links() {
+        let runtime = runtime();
+        let linker = actor_linker(&runtime).unwrap();
+        for name in wasmkeep_wit::LINKED_INTERFACES {
+            let wat = format!(r#"(component (import "{name}" (instance)))"#);
+            let component = runtime.compile(&wat::parse_str(&wat).unwrap()).unwrap();
+            linker.instantiate_pre(&component).unwrap_or_else(|e| {
+                panic!("{name}: {e:#}");
+            });
+        }
+    }
+}

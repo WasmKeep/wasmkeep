@@ -1051,3 +1051,36 @@ fn connection_is_an_app_key_naming_a_file_per_binding() {
         assert!(serve(&["--connection", bad]).is_err(), "{bad}");
     }
 }
+
+/// ADR 0048, amendment of 2026-12-05: `[process] experimental-wasi-0-3 =
+/// true` runs components built for WASI 0.3 for every app of the process,
+/// as `serve --experimental-wasi-0-3` does; off by default, and a value
+/// that is not a boolean is refused.
+#[test]
+fn the_wasi_0_3_opt_in_is_a_process_switch_off_by_default() {
+    let off = parse(&format!("{LISTEN}{}", app("acme/shop", "shop-1", "")), at()).unwrap();
+    assert_eq!(off.process.experimental_wasi_0_3, None);
+    assert!(!through_file(&off).experimental_wasi_0_3);
+    let on = parse(
+        &format!(
+            "[process]\nexperimental-wasi-0-3 = true\n{LISTEN}{}",
+            app("acme/shop", "shop-1", "")
+        ),
+        at(),
+    )
+    .unwrap();
+    assert_eq!(on.process.experimental_wasi_0_3, Some(true));
+    assert!(through_file(&on).experimental_wasi_0_3);
+    let e = err(&format!(
+        "[process]\nexperimental-wasi-0-3 = \"yes\"\n{LISTEN}{}",
+        app("acme/shop", "shop-1", "")
+    ));
+    assert!(e.contains("experimental-wasi-0-3"), "{e}");
+    // The flag.
+    assert!(
+        serve(&["--experimental-wasi-0-3"])
+            .unwrap()
+            .experimental_wasi_0_3
+    );
+    assert!(!serve(&[]).unwrap().experimental_wasi_0_3);
+}

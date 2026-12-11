@@ -151,7 +151,7 @@ pub(super) fn build_class(
     let wasi3_linker;
     let linker = if wasi3 {
         if let Some(why) = super::wasi3::refused(runtime, component) {
-            return Err(Error::NotAnActor(name.to_owned(), why.into()));
+            return Err(Error::Wasi03Refused(name.to_owned(), why));
         }
         wasi3_linker = super::wasi3::linker(runtime)?;
         &wasi3_linker

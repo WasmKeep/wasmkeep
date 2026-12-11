@@ -1054,16 +1054,15 @@ impl StorageImports {
 /// Why `wasm`, the component of `who` (`class <name>` or `the front`) that
 /// a deploy publishes or brings back, may not be written by this build
 /// (ADR 0052, section 9): it imports a `wasmkeep:*` interface, or a version
-/// of one, this build does not link ([`wasmkeep_wit::LINKED_INTERFACES`]),
-/// or it is not a component at all. Checked on every component given,
-/// kept, rolled back to or restored, whatever the live nodes announce: a
-/// newer component's imports are judged only by a `wasmkeep` that knows
-/// them. `None`: it may be written.
+/// of one, this build does not link ([`wasmkeep_wit::LINKED_INTERFACES`]).
+/// Checked on every component given, kept, rolled back to or restored,
+/// whatever the live nodes announce: a newer component's imports are
+/// judged only by a `wasmkeep` that knows them. `None`: it may be written
+/// as far as this check goes; bytes that are not a component are left to
+/// the compile, which refuses them wherever they are loaded.
 #[must_use]
 pub fn unlinked(who: &str, wasm: &[u8]) -> Option<String> {
-    let Some(imports) = wasmkeep_runtime::component_imports(wasm) else {
-        return Some(format!("{who} is not a readable component"));
-    };
+    let imports = wasmkeep_runtime::component_imports(wasm)?;
     let name = wasmkeep_wit::unlinked_import(imports.iter().map(String::as_str))?;
     Some(format!(
         "{who} imports `{name}`, which this wasmkeep ({}) does not link: the component was \
