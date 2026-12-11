@@ -1,0 +1,560 @@
+# 0051. Actor state encrypted in the bucket
+
+- Status: proposed (2026-12-10), not built.
+- Milestone: `0.14.0` for this record; the build comes after `0.15.0`.
+  The [roadmap](../../ROADMAP.md) says which release builds it; this
+  record calls it "the release that builds it".
+- Follows: [ADR 0005](0005-replication-format-ltx-v3.md) (segments are
+  LTX v3), [ADR 0007](0007-replication-protocol.md) (history keys),
+  [ADR 0012](0012-bucket-garbage-collection.md) (collection),
+  [ADR 0016](0016-secrets-in-the-bucket.md) (sealing and the secrets
+  key; "encrypting actor state later can derive its own keys from it"),
+  [ADR 0033](0033-data-access-export-and-online-backup.md) (offline
+  readers, backup and restore),
+  [ADR 0035](0035-a-recorded-head-on-hand-over.md) (a one-way per-app
+  setting), [ADR 0039](0039-the-change-feed.md) (the feed),
+  [ADR 0042](0042-compacting-an-idle-actors-history.md) (the idle
+  snapshot), [ADR 0043](0043-rolling-upgrades.md) (section 2, the gate
+  table) and [ADR 0046](0046-a-write-acknowledged-once-another-node-holds-it.md)
+  (the witness's copy).
+- Amends, when built: ADR 0005 ("operators can inspect the bucket with
+  the `ltx` tool": only an app that is not sealed); ADR 0016 (the secrets
+  key also wraps the app's state keys, and `secrets rotate-key` re-wraps
+  them); ADR 0012 (`state-keys` is refused as a version id, as `secrets`
+  is); ADR 0033 (a backup carries the state keys; a restore into another
+  prefix re-wraps them; the staged object of `actor restore` is sealed);
+  ADR 0039 (the feed needs the key); ADR 0043, section 2 (four rows,
+  [section 9](#9-the-gate-and-mixed-versions)).
+
+## Context
+
+An actor's state reaches the bucket as LTX segments and snapshots under
+`state/<tenant>/<app>/actors/<class>/<name>/` ([ADR 0007](0007-replication-protocol.md)),
+in plain bytes: page images of its SQLite database, LZ4-compressed. Who
+can read the bucket, or a backup of it, reads every actor's data. Secrets
+are already sealed ([ADR 0016](0016-secrets-in-the-bucket.md)); state is
+not. Operators who keep personal or regulated data in actors ask for the
+bucket, its backups and its replicas to hold nothing readable without a
+key the bucket does not hold.
+
+What the code does today, read on `main` at the time of writing:
+
+- Every node-side read of history goes through one GET
+  (`replica/bucket.rs`, shared by `replica/history.rs` and a restore in
+  `replica/restore.rs`), then `ltx::decode` or `RestoreTarget::apply`
+  in `wasmkeep-storage`. The CLI's readers use the same `history::get`.
+- No reader asks the bucket for a byte range of a history object; every
+  reader GETs the whole object.
+- Every history write is a conditional create, and an upload that is
+  retried, or that the witness sends again, must carry the same bytes:
+  "the same bytes under the same key are this upload's" (ADR 0046).
+- A history object's content is gated in the table of ADR 0043:
+  a node of the previous minor version that meets a form it does not
+  read answers 500 for the actor and deletes nothing.
+
+### Every reader of history
+
+From `git grep` on the callers of `ltx::decode`, `Header::decode`,
+`RestoreTarget::apply`, `history::get` and the replica's reader. Each one
+opens a sealed object in the build, or the build is not done:
+
+| Reader | Where | Needs the key |
+|---|---|---|
+| Restore at acquisition, takeover, move | `replica/restore.rs`, `replica/takeover.rs`, `actor/state.rs` | Yes |
+| The idle snapshot and periodic snapshots (read back for checks) | `replica/snapshots.rs`, `actor/compaction.rs` | Yes, when they read content |
+| `actor restore`, the node's side (the staged object, under `restores/`, read by its own GET in `cluster.rs`, not the replica's reader) | `actor/restores.rs`, `cluster.rs` | Yes |
+| `actor read`, `actor export`, `actor sql` | CLI `actor_read.rs` | Yes |
+| `actor restore`, the command (builds and stages the database) | CLI `actor_restore.rs` | Yes, and it seals the staged object |
+| `backup` (manifest of heads), `backup verify`, `backup restore` (step 5 replays every head) | CLI `backup.rs`, `backup/` | `backup` and `backup restore`: yes. `backup verify`: digests without it, content with it |
+| `cluster verify` | CLI `verify.rs`, `verify/` | Yes for content; listing checks without |
+| The change feed | CLI `feed/mod.rs`, `feed/postgres.rs` | Yes |
+| `inspect` | CLI `inspect/` | Yes for content |
+| Collection, compaction's deletes, `actor history` | `replica/collect.rs`, `actor/collection.rs`, CLI | No: keys and listings only |
+| The witness store | cluster `witness.rs`, server `cluster/witness.rs` | No: it holds the bytes it is sent (section 6) |
+
+The build adds a test that fails when a caller of `ltx::decode` or
+`RestoreTarget::apply` outside the opener appears, so a reader added
+later cannot skip the key (as `FORMATS` fails on an unlisted header).
+
+## Decision
+
+### 1. Scope: per app, opt-in, state first
+
+- **Per app**, by an operator command, one way (section 8). An app that
+  does not opt in is unchanged, byte for byte.
+- **Sealed:** every LTX object under the app's `actors/` keys: segments,
+  snapshots, reset segments, the replacement segment of `actor restore`,
+  and the staged object of `actor restore`.
+- **Not sealed in this record:** files (ADR 0030's blobs), static assets,
+  deploy versions and their components, ownership records, the alarm
+  index, the generation floor, control intents, backup run manifests,
+  the feed's local output. Files are the next step and get their own
+  record, because a file can be read by a link (ADR 0030) whose reader
+  holds no key. Assets are public by design.
+- **Not changed:** the node's data directory (section 6).
+
+### 2. Keys: a data key per app, wrapped by the secrets key
+
+Two levels, as an envelope:
+
+- **The secrets key** of ADR 0016 is the key-encrypting key. It is kept
+  as ADR 0016 keeps it (`--secrets-key FILE`, mode 0600, never logged,
+  given twice during a change). No second key file.
+- **A data key per app**: 32 random bytes from `ring::rand::SystemRandom`,
+  drawn by the command that opts the app in or rotates it. It is stored
+  wrapped:
+
+```text
+apps/<tenant>/<app>/state-keys/<n:016x>.<secrets key id>   # wrapped, immutable, conditional create
+apps/<tenant>/<app>/state-keys/current                      # "<n:016x>\n"
+```
+
+  One data key `n` may have one wrapped copy per secrets key, so that
+  rotating the secrets key never renumbers a data key (section 7). A
+  node opens the copy whose suffix names a secrets key it holds.
+
+  Each wrapped object is sealed exactly as ADR 0016 seals a secrets set
+  (ChaCha20-Poly1305 under the app's HKDF-derived key, 96-bit random
+  nonce, the same key id line), with the header `wasmkeep-state-key 1`
+  and associated data: `wasmkeep-state-key 1`, the bucket prefix, tenant,
+  app, `n`, the secrets key id. Its plaintext is the data key and its
+  **data key id**: 16 random bytes, drawn with it. A handful of objects
+  per app: far below the random-nonce bound.
+
+  `current` moves with If-Match, as secrets' `current` does. Nodes read
+  it with the secrets follower (every 3 s) and seal new objects under the
+  key it names; they open an object under whichever data key its header
+  names.
+
+Why wrapped and not derived from the secrets key: rotating the secrets
+key (routine, ADR 0016's four steps) then re-wraps a few small objects
+per app instead of rewriting every actor's history. Rotating the data
+key itself (after a compromise) is the expensive one, and it is
+separate (section 7).
+
+### 3. The sealed object
+
+```text
+offset  size  field
+0       8     magic "WKSEAL\x00\x01"       (never "LTX1")
+8       8     data key number n, big-endian
+16      16    data key id
+32      32    salt, random per sealing
+64      ...   ciphertext of the LTX bytes, then the 16-byte tag
+```
+
+- **AEAD:** ChaCha20-Poly1305 from `ring::aead`, as ADR 0016. No new
+  dependency.
+- **A key per object, so the nonce never repeats.** The object key is
+  HKDF-SHA256 (`ring::hkdf`) of the data key, with the object's 32-byte
+  salt as salt and `"wasmkeep-state object 1"` as info. Each sealing draws
+  a fresh salt, so each sealing has its own key and the nonce is twelve
+  zero bytes. A random 96-bit nonce under one key per app was refused:
+  an app of a million actors with a few thousand objects each over its
+  life reaches the 2^32 bound for random nonces.
+- **When a name is written twice.** History names are written once
+  (conditional creates), but the same name can be sealed twice: a
+  snapshot key names the position's generation, not its uploader, so two
+  holders can race for one snapshot name (ADR 0042, constraint 2), and a
+  failed upload is tried again. Each sealing has its own salt, so two
+  ciphertexts under one name never share a key. One of them lands; the
+  other gets 412.
+- **Seal once per upload, never per attempt.** The uploader seals when
+  the object is built and keeps the sealed bytes for every retry, for
+  the witness, and for the check that "the same bytes under the same key
+  are this upload's" (ADR 0046). Sealing again on a retry would make a
+  landed first attempt look like another writer's object.
+- **Associated data**, each field length-prefixed as 4 big-endian bytes:
+  `wasmkeep-sealed 1`, tenant, app, the object's key relative to the
+  app's state root (`actors/<class>/<name>/wal/...` or `.../snapshot/...`,
+  or the staged object's key), `n`, the data key id. An object opens
+  only at its own name, in its own app, under its own key: a segment
+  copied to another actor, another position or another app fails. The
+  bucket prefix is **not** bound, so that a backup restores into another
+  bucket or prefix without rewriting history (section 7); a copy between
+  prefixes of the same app is opened only by holders of that app's data
+  key, who could read it anyway.
+- **Size:** 80 bytes more than the LTX object. The decoder refuses an
+  object whose length is below the header and tag, or above the reader's
+  existing limit plus 80.
+- **Pinned:** a known object in the sources, and an independent
+  implementation in Python's `cryptography` written from this section,
+  produce the same bytes, as for ADR 0016.
+
+Compression comes before sealing (LZ4 inside the LTX file). The sealed
+size therefore follows the compressed size, which follows the data's
+compressibility; see [section 10](#10-what-stays-visible).
+
+### 4. Reading: by magic, and sealed-only once finished
+
+A reader looks at the first bytes:
+
+- `WKSEAL\x00\x01`: open it under the data key its header names, then
+  decode the LTX bytes as today.
+- `LTX1`: plain. Accepted for an app that is not sealed, and for a
+  sealed app until its conversion is finished (section 8). Refused, as a
+  corrupt object, once the app is **sealed-only**.
+- Anything else: refused as today.
+
+A failure to open (unknown data key number, a tag that does not verify,
+an associated-data mismatch) is a corrupt object. It is handled as an LTX
+checksum mismatch is today: the restore stops, the actor is not
+activated and answers 500 or 503, nothing is deleted, and `cluster
+verify` names the object. It is never read as "no object".
+
+### 5. Writing: every history writer seals
+
+Every writer of an LTX object for a sealed app seals it before it leaves
+the process: the uploader (`replica/upload.rs`, `actor/uploads.rs`), the
+batched uploader (`replica/batched.rs`), snapshots (`replica/snapshots.rs`,
+the idle snapshot), resets and deletes that write a reset segment, the
+replacement segment of `actor restore`, the takeover's upload of what a
+witness held, and the CLI's staged object. The same test as for readers
+fails on a PUT of LTX bytes that has not gone through the sealer.
+
+### 6. The node's disk and the witness
+
+- **The data directory is not sealed.** The actor's SQLite database, its
+  WAL and the sidecar stay plain on the node's disk, where SQLite reads
+  them. Encrypting the disk is the operator's (full-disk encryption);
+  the docs say so beside the setting. Sealing protects the bucket, its
+  replicas and its backups, not a node's disk.
+- **The witness holds sealed bytes.** The owner sends the witness the
+  sealed object it will upload; the witness store keeps them on its disk
+  and the takeover uploads them unchanged under the same name, so the
+  associated data still matches. A witness never needs the key, and a
+  witness's disk holds nothing readable. *(To verify in the build: that
+  the witness store checks no LTX content; if it reads the header, it
+  learns the sealed form.)*
+- **CLI caches** (`actor sql`'s cached database, `actor export`'s output,
+  the feed's local files) are plain: they are outputs, protected like the
+  bucket credentials that produced them, as the feed's docs already say.
+
+### 7. Rotation, a lost key, and other clusters
+
+**Rotating the secrets key** (ADR 0016's four steps). Step 2,
+`secrets rotate-key`, also wraps every data key of the app under the new
+secrets key, as `state-keys/<n:016x>.<new key id>` beside the existing
+copy (section 2): the data key and its number `n` do not change, so no
+history object changes either. Step 4 (`--finish`) deletes the copies
+wrapped under the old secrets key, only once a copy under the new one
+exists for every `n`. Cost: one small PUT per data key per app.
+
+**Rotating the data key** (`wasmkeep state rotate-key --app T/A`), after
+a suspected leak of a data key or of a secrets key that wrapped it:
+
+1. **Reserve the number.** Create `state-keys/<n+1:016x>.id`, holding
+   the new data key id, with If-None-Match. Whoever creates it owns
+   `n+1`; a command that loses the race starts again at the next number.
+   Then wrap the data key under each secrets key the command holds, as
+   `state-keys/<n+1>.<key id>`; every copy of one number carries the same
+   data key and the id the reservation names, and a node refuses a copy
+   whose id differs. Copies for another secrets key are only ever made by
+   opening an existing copy and wrapping its plaintext again (the secrets
+   key rotation above), never by drawing. Then move `state-keys/current`
+   to `n+1` with If-Match. The command refuses unless every live node of
+   the app announces the secrets key id that wraps it (heartbeat,
+   [section 9](#9-the-gate-and-mixed-versions)).
+2. Nodes seal new objects under `n+1` within one follower period. The
+   command waits until every live node reports `n+1` on its heartbeat,
+   then records **T**: that moment plus `LATE_WRITES` (40 s). T only
+   orders the pass; it proves nothing about what is in the bucket, because
+   a witness can hold bytes sealed under `n` for as long as its tenure is
+   unresolved, and a takeover uploads them later, unchanged (ADR 0046).
+3. **Re-sealing.** A pass on the collecting node, bounded per pass as
+   idle expiry is, picks actors by **what their objects need**, not by
+   snapshot age: it lists the actor's prefix and reads the first 32 bytes
+   of each listed object (a ranged GET, a new kind of read for history,
+   added with this build), and picks the actor if any object is plain or
+   sealed under a number below `n+1`. That includes the segment at a
+   snapshot's position, which collection keeps (`collectable` in
+   `replication.rs`) even when the snapshot itself is new. For a picked
+   actor: acquire it (which first resolves any witness tail, uploading
+   what the witness held), write one replacement segment at the head's
+   txid + 1 holding every page (built as `actor restore` builds its
+   replacement, ADR 0033, section 6), snapshot at it, release.
+   Collection removes the older objects one retention window later
+   (ADR 0012). A new snapshot at the existing head was refused: its name
+   exists already, and the segment at that position would stay.
+4. `wasmkeep state rotate-key --finish` repeats the pass's check on every
+   object under the app's `actors/` and `restores/` keys and reports what
+   still needs `n` or older. It **deletes no data key.** Old wrapped data
+   keys stay for good: an attacker who has key `n` gains nothing from its
+   wrapped copy, and deleting it would make a late witness upload, a
+   pending staged restore or an object the check missed unreadable. What
+   a rotation removes is new writes under the leaked key, and, once the
+   check is clean, every history object that needed it.
+
+The pass visits every actor the app has a record for, so its cost
+follows records, which today are never removed (#483); the record on
+keeping ownership records bounds that.
+
+Rotation does not reach copies: a backup taken before step 4 still holds
+objects sealed under `n` and the wrapped `n`. After a compromise, the
+operator deletes those runs or accepts that holders of the old keys read
+them; the docs say so, as ADR 0016 says for secrets.
+
+**Losing the secrets key** loses the app's state. Unlike secrets (ADR
+0016's `reset` writes a set from a file), there is nothing to write state
+back from. `wasmkeep state seal` therefore refuses without
+`--key-is-backed-up`, and prints the secrets key id it wraps under. The
+docs put this first. A lost data key object (deleted from the bucket)
+is the same loss for every object sealed under it; collection and
+`app delete` never remove `state-keys/` (no command deletes a data
+key, above), and a backup copies every wrapped key its run needs.
+
+**A backup** copies sealed objects as bytes (content-addressed, ADR
+0033) and every wrapped data key of the app, with the app's two settings
+as read at the start. A run that carries them is **backup run format
+3**: an older CLI refuses it (ADR 0043, section 2's backup row: what an
+older CLI must not drop in silence gets a new number); a run of an app
+that is not sealed stays format 2 or 1. `backup` itself needs
+the key, because it records each actor's head and checksum by replaying.
+`backup verify` checks digests without the key and content with it.
+
+**Restore into another bucket or prefix, or another cluster.** History
+objects restore as they are: their associated data binds the app and the
+name, not the prefix. The wrapped keys are bound to the prefix (as
+secrets are), so `backup restore` into another prefix asks for the
+source's secrets key and writes the data keys wrapped for the target
+prefix and the target's secrets key (`--from-secrets-key FILE`). A
+restore under another tenant or app name is refused for a sealed app:
+every object's associated data names its app.
+
+**`backup restore` reconciles before it writes anything**, whatever
+`--deploy` says (the in-place default is `--deploy keep`, which skips the
+deploy and secrets step of ADR 0033, section 5; the state keys and
+settings are not part of that step):
+
+- Run sealed, target not sealed (a fresh root, or in place): write the
+  wrapped data keys, then the run's settings, before the first history
+  object, so no node serves sealed history without them.
+- Target sealed-only, run holding plain history (a run older than the
+  conversion): refused, naming the run. The operator restores into a
+  fresh root and converts it there.
+- Target sealed, run plain or partly plain, target not sealed-only:
+  allowed; the re-sealing pass converts it.
+- A target's setting is never lowered by a restore; a run's data keys
+  are added beside the target's, never in place of them (their numbers
+  are reserved as in section 7; a number already reserved with another
+  data key id refuses the restore).
+
+### 8. Opting in, converting, and turning it off
+
+- **`wasmkeep state seal --app T/A --key-is-backed-up`**:
+  1. refuses unless the gate is open (section 9) and every live node of
+     the app announces the secrets key id;
+  2. writes data key 0 and `state-keys/current`;
+  3. creates the one-way setting `formats/<tenant>/<app>/sealed-state`
+     with the exact body `wasmkeep-sealed-state 1\n`, conditionally,
+     as ADR 0035's setting: outside `state/` and `apps/`, never deleted by
+     `app delete`, `--recreate` or a restore. Absent means not sealed;
+     the exact body means sealed; anything else refuses the app.
+- **Nodes** read the setting at start, before each acquisition and with
+  the secrets follower. From then, every object they write for the app is
+  sealed. A node that has not read the setting for 30 s fails closed for
+  the app as ADR 0016's follower does, so a node cannot keep writing
+  plain objects for longer than that.
+- **Converting.** Plain history stays readable. The re-sealing pass of
+  section 7 runs, picking actors with any plain object. `wasmkeep state
+  seal --finish` refuses while:
+  - any object under the app's `actors/` or `restores/` keys is plain,
+    judged by its first bytes (the pass's ranged read), never by its
+    last-modified time;
+  - any ownership record of the app last written before the setting
+    plus 30 s plus `LATE_WRITES` names a witness (record version 3,
+    ADR 0046): that tenure may have plain bytes on a witness that a
+    takeover would upload after the check. The re-sealing pass acquires
+    such actors, which resolves the tail;
+  - any `actor restore` request of the app is pending: its staged object
+    may be plain (written by a CLI of before the build) or still being
+    uploaded.
+
+  Then it writes
+  the second one-way setting `formats/<tenant>/<app>/sealed-only`
+  (`wasmkeep-sealed-only 1\n`), conditionally. From
+  then a plain `LTX1` object in the app is refused (section 4): a bucket
+  writer can no longer slip plain history in.
+- **Turning it off: refused.** No command writes the history back in the
+  clear. An operator who wants plain state exports it (`actor export`)
+  into a new app. A later record may add a decrypting rewrite; nothing
+  here prevents it.
+- **Failing closed.** A node of a sealed app with no secrets key, with
+  `--no-secrets`, or without a key that opens the current data key:
+  refuses the app's events with 503, stops claiming its actors as a
+  draining node does, and reports not ready, naming the key id it lacks.
+  It never writes a plain object for a sealed app.
+
+### 9. The gate and mixed versions
+
+Four rows in the gate table (ADR 0043, section 2):
+
+| Form | Rule |
+|---|---|
+| History content `WKSEAL\x00\x01` | Gate on the floor at the release that builds it and the word `sealed-state`; written only for an app whose setting is present |
+| `formats/<t>/<a>/sealed-state` and `.../sealed-only`, exact bodies | Gate, same floor and word. A new setting is a new key, never a new body |
+| `wasmkeep-state-key 1` and the reservation `state-keys/<n>.id` | Gate, same floor and word |
+| Backup run format 3 (carries state keys and settings) | Not a cluster format (CLI only): a newer CLI reads 1 to 3, an older one refuses 3 |
+
+- **Why a gate.** A node of the previous minor version reading a sealed
+  segment answers 500 for the actor (the gate table's history row). The
+  floor keeps such a node from starting once the app is finalized at the
+  release that builds it; the word covers a node that started while the
+  floor was written, and a node configured without a secrets key, which
+  does not announce `sealed-state`.
+- **The heartbeat** gains appended lines, under the table's "extend"
+  rule (no gate): the secrets key ids this node holds (ids only), and per
+  app the data key number it seals under. ADR 0016 had no such line; the
+  commands of sections 7 and 8 need it to refuse instead of turning a
+  node into a 503.
+- **Before opt-in**, nothing differs: a mixed cluster across the release
+  that builds it writes plain history, and going back is an ordinary
+  rollback.
+- **After opt-in**, going back below the release that builds it is not
+  possible: the floor refuses the older node's start, and the setting is
+  one way. This is the same promise ADR 0035 makes for its setting.
+- **The next minor version** reads `WKSEAL\x00\x01` and both settings for
+  as long as 0.x promises N-1 compatibility; a later sealed form gets a
+  new magic and its own row.
+
+### 10. What stays visible
+
+To a reader of the bucket or a backup without the key:
+
+- **Names:** tenant, app, class and actor names, in keys. An actor named
+  after a user id or an email shows that id. Apps that need it name
+  actors by an opaque id (the docs give the pattern).
+- **Sizes:** each object's size, within 80 bytes of the compressed LTX
+  size, so how much changed per write and how compressible it was. No
+  padding (see [Alternatives](#alternatives)).
+- **Timing and counts:** when each write landed (last-modified), how many
+  transactions an actor ran (txids), its generations, holds and moves.
+- **Records around the state:** ownership records (owner node, head),
+  the alarm index (when each actor's alarm fires), the generation floor,
+  control intents, deploy versions and their components, assets, files,
+  backup run manifests (each head's position and database checksum, so
+  equal states are visible as equal).
+
+The record says this in the operator docs in these words: sealing hides
+what actors store, not that they exist, how much they write or when.
+
+### 11. Failure cases
+
+| Case | What happens |
+|---|---|
+| A node crashes between drawing data key 0 and writing the setting | The app is not sealed; the next `state seal` reuses the wrapped key or writes the next number. No object was sealed |
+| A node has not read the setting yet and writes a plain object | Accepted until `--finish`; the re-sealing pass converts it. After 30 s without the setting the node fails closed |
+| An upload is retried after an ambiguous failure | The same sealed bytes are sent; a landed first attempt is recognized as this upload's. Never sealed again |
+| Two holders race for one snapshot name | Different salts, different ciphertexts; one lands, the other gets 412, as today |
+| A takeover uploads what a witness held | The witness's bytes are the sealed object; same name, same associated data; opens |
+| A segment copied to another actor, position or app; a byte flipped | The tag fails: corrupt object, the restore stops, nothing deleted, `cluster verify` names it |
+| A plain object written into a sealed-only app | Refused as corrupt |
+| A witness holds bytes sealed under an older data key, or plain bytes, and a takeover uploads them late | They open: no data key is ever deleted, and `seal --finish` waited for every witness tenure begun before the setting |
+| A CLI of before the build stages a plain `actor restore` object | Accepted until sealed-only; afterwards the node refuses the request and writes the refusal (ADR 0033's outcome), nothing applied |
+| Two rotations race for one data key number | One creates the reservation; the other starts again at the next number |
+| A restore of an older plain run into a sealed-only app | Refused before anything is written |
+| A node without the secrets key, or with `--no-secrets`, starts for a sealed app | Not ready for that app, 503, claims nothing, names the missing key id |
+| `state-keys/current` names a number whose object is missing | As ADR 0016's missing set: read again, then fail closed after 30 s. Never seal under an older key silently |
+| Data key rotation interrupted at any step | Every key opens (none is deleted); running the command again resumes from the reservation it finds; `--finish` reports what still needs the old key |
+| The secrets key is lost | The sealed state is lost. Documented; `state seal` requires `--key-is-backed-up` |
+| A backup restored into another prefix | History restores unchanged; data keys are re-wrapped with `--from-secrets-key` |
+| A backup restored under another app name | Refused for a sealed app |
+| A node of the previous minor version starts after opt-in | Refused by the floor. If started by force, it answers 500 for sealed actors and deletes nothing (the gate table's row) |
+
+## Consequences
+
+- An app's history in the bucket and in its backups reads as nothing
+  without the secrets key. Integrity becomes cryptographic: a bucket
+  writer cannot forge, move or (after `--finish`) add plain history; it
+  can still delete objects, and still deploy code that reads the state
+  (ADR 0016's "does not protect against bucket writers" stands).
+- Every reader of history needs the key: the CLI's data access, backup,
+  `cluster verify` and the feed take `--secrets-key FILE` for a sealed
+  app, and the machine running them is as sensitive as a node.
+- The `ltx` tool of ADR 0005 reads only unsealed apps.
+- Losing the key loses the state, for good.
+- Cost: one HKDF and one AEAD pass per object written and read. The
+  target, written before the build measures it: at most 10 % more CPU
+  per durable write, and the exit cell's delivery p99 within 5 % (or
+  2 ms) of the same app unsealed.
+
+## Alternatives
+
+- **The bucket's server-side encryption.** Protects the provider's disks,
+  not a reader with the bucket's credentials; customer-managed keys are
+  per provider and not offered by every S3-compatible store WasmKeep
+  supports. Operators may still turn it on underneath; it is not this.
+- **Full-disk encryption on nodes only.** Does not touch the bucket,
+  where the history lives longest.
+- **One key per actor.** Would allow erasing one actor by deleting its
+  key, but doubles the objects per actor, adds a key read to every
+  restore, and multiplies the records this repository already cannot
+  remove (#483). Erasure by key is left for a later record.
+- **A key derived from the secrets key, no wrapping.** Rotating the
+  secrets key would then rewrite every actor's history.
+- **A separate state key file.** A second file to back up and rotate,
+  with the same holders as the secrets key. Refused.
+- **One app key with random nonces.** The 2^32 bound (section 3).
+- **XChaCha20-Poly1305 for 192-bit nonces.** Not in `ring`; a new
+  dependency for what a per-object key gives.
+- **Encrypting key names.** Listing order is transaction order and
+  planning, collection and compaction work from keys (ADR 0007, 0012,
+  0042); hidden names would need an index, a new format for every
+  reader.
+- **Padding objects to size classes.** Hides compressibility and change
+  size at a cost in bytes stored and uploaded on every write. Not now;
+  a later setting can add it under a new magic.
+- **Encryption in the guest SDKs.** Every language again, and the feed,
+  `actor sql` and export would read ciphertext.
+- **Turning sealing off in place.** No demand; section 8 says how to
+  leave.
+
+## Tests and the soak cell
+
+Tests the build must add:
+
+- The known object, and the independent implementation, for the sealed
+  form and for `wasmkeep-state-key 1`.
+- Opening fails for: another actor's name, another position, another
+  app, another data key, a flipped byte, a truncated object, a plain
+  object after `sealed-only`.
+- A retried upload sends the bytes of its first attempt (a fault test on
+  the uploader); a takeover from a witness opens.
+- The reader and writer guard: a call to `ltx::decode`,
+  `RestoreTarget::apply`, or a history PUT outside the opener and sealer
+  fails a test.
+- Every reader of the table above, run on a sealed app: restore,
+  takeover, move, `actor read`, `actor export`, `actor sql`, `actor
+  restore`, `backup`, `backup verify` (with and without the key),
+  `backup restore` (same prefix, another prefix), `cluster verify`, the
+  feed, `inspect`.
+- The gate: `state seal` refused beside a node of the previous minor
+  version, beside a node without the word, and beside a node without the
+  secrets key id; a node without the key fails closed and claims nothing.
+- Data key rotation under writes, interrupted at each step and resumed.
+- A case in `sim/`: an ambiguous upload, a retry, a takeover from the
+  witness, and a late upload under the previous data key before T.
+- The mixed-version script: the pair across the release that builds it,
+  with an app sealed after the finalize and `state seal` refused before.
+
+The soak cell, after the tag of the release that builds it:
+
+- The pair from the previous minor version, the app sealed after the
+  finalize, the conversion finished under load.
+- A kill soak on that app: 20 kills under writes, no acknowledged write
+  lost.
+- The restore, backup, backup-restore and verify drills on it.
+- A secrets key rotation and a data key rotation under load, each to
+  `--finish`.
+- A scan of every object under the app's state root and of a backup run
+  for a known plaintext the app wrote: zero hits.
+- The cost: CPU per durable write and the exit cell's delivery p99,
+  sealed and not, against the targets of [Consequences](#consequences).
+
+## Not decided here
+
+- Files (ADR 0030) and their links; assets stay plain.
+- Erasing one actor by key.
+- A decrypting rewrite that turns sealing off.
+- One secrets key per tenant (ADR 0016 plans it); with it, the data keys
+  of a tenant's apps are wrapped under that tenant's key, unchanged here.
