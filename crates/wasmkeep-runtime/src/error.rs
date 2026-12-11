@@ -33,6 +33,24 @@ pub enum Error {
         name: String,
     },
 
+    /// The component uses the component model's asynchronous ABI (a
+    /// function lifted or lowered with the `async` option, or one of that
+    /// ABI's built-ins), in itself or a component it nests, but imports and
+    /// exports no `wasi:*@0.3.*` interface: on an engine with the opt-in it
+    /// would be run as a WASI 0.2 component, whose rules it does not keep
+    /// (#545).
+    #[error(
+        "the component uses the component model's asynchronous ABI ({what}, in it or in a \
+         component it nests) but imports and exports no `wasi:*@0.3.*` interface: WasmKeep \
+         runs a component as WASI 0.3 only when its own imports or exports name a 0.3 \
+         interface, and does not run asynchronous code as WASI 0.2; build it for the WASI 0.3 \
+         world (docs/wasi-0-3.md)"
+    )]
+    AsyncWithoutWasi03 {
+        /// What uses it first ([`crate::async_abi`]).
+        what: &'static str,
+    },
+
     /// Instantiation failed (missing imports, pool exhausted, start trap).
     #[error("failed to instantiate component")]
     Instantiate(#[source] BoxError),

@@ -30,7 +30,7 @@ pub use mailbox::{
 pub use memory::{
     AllocatorTrim, configure_malloc_arena_max, default_malloc_arena_max, trim_system_allocator,
 };
-pub use p3::{WASI_0_3_FLAG, component_imports, is_wasi_0_3, wasi_0_3_name};
+pub use p3::{WASI_0_3_FLAG, async_abi, component_imports, is_wasi_0_3, wasi_0_3_name};
 pub use pool::ResidentPool;
 pub use residency::{Residency, Retained};
 pub use runtime::Runtime;

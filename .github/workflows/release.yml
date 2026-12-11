@@ -519,8 +519,15 @@ jobs:
       - name: Sign every file (keyless, Sigstore bundle per file)
         working-directory: dist
         run: |
+          # Rekor sometimes refuses an upload with a server error; a later try
+          # usually succeeds. Retry each file with backoff before failing.
           for f in *; do
-            cosign sign-blob --yes --bundle "$f.sigstore.json" "$f"
+            for try in 1 2 3 4 5 6; do
+              if cosign sign-blob --yes --bundle "$f.sigstore.json" "$f"; then break; fi
+              if [ "$try" = 6 ]; then echo "::error::signing $f failed 6 times"; exit 1; fi
+              rm -f "$f.sigstore.json"
+              sleep $((try * 20))
+            done
           done
       - name: Verify every signature as a user would
         working-directory: dist

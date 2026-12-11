@@ -70,7 +70,13 @@ verify() {
 if verify 2>/dev/null; then
   echo "$image@$digest is signed already by $identity"
 else
-  cosign sign --yes "$image@$digest"
+  # Rekor sometimes refuses an upload with a server error; a later try
+  # usually succeeds.
+  for try in 1 2 3 4 5 6; do
+    if cosign sign --yes "$image@$digest"; then break; fi
+    if [ "$try" = 6 ]; then echo "::error::signing $image@$digest failed 6 times"; exit 1; fi
+    sleep $((try * ${SIGN_RETRY_SECONDS:-20}))
+  done
   verify
 fi
 if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
