@@ -10,7 +10,8 @@ same limits. Why, and what a platform primitive would change, is in
 
 The shard and queue classes are written with the Rust SDK. Callers can
 be Rust or any other SDK: the [TypeScript](#typescript),
-[Python](#python), [Go](#go), [C](#c) and [Zig](#zig) SDKs have the same
+[Python](#python), [Go](#go), [C](#c), [Zig](#zig), [D](#d) and
+[MoonBit](#moonbit) SDKs have the same
 clients and talk to the same Rust classes.
 
 Those callers need no Rust toolchain: a release carries the two classes

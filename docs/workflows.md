@@ -5,9 +5,9 @@ reserve stock, wait for approval, charge, notify, retrying each part on
 its own. `wasmkeep_sdk::workflow` runs it on ordinary actors, one actor per
 workflow instance, with no platform feature behind it
 ([ADR 0019](adr/0019-workflows-as-an-sdk-pattern.md)). The Rust and
-TypeScript SDKs have it ([TypeScript](#typescript) below); Go, Python, C
-and Zig have the client side ([Go](#go), [Python](#python), [C](#c),
-[Zig](#zig)).
+TypeScript SDKs have it ([TypeScript](#typescript) below); Go, Python, C,
+Zig, D and MoonBit have the client side ([Go](#go), [Python](#python),
+[C](#c), [Zig](#zig), [D](#d), [MoonBit](#moonbit)).
 
 ## Writing a workflow
 

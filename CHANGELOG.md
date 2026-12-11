@@ -32,11 +32,6 @@ The text under a version's heading is its GitHub release text
   `bench/run.sh` measures them. In D, the clients are in
   `sdks/d/wasmkeep_clients.d` and `wasmkeep_wire.d`: compile `sdks/d/*.d`.
 
-### Fixed
-
-- **D: a hooks struct without `init` builds.** The `Actor` mixin took
-  every struct's `init` property for the hook.
-
 ### Changed
 
 - **`scripts/release.sh tag X.Y.Z --at <sha>`** tags a later commit when a
@@ -49,6 +44,11 @@ The text under a version's heading is its GitHub release text
   package of componentize-go's bindings, whose minimum is Go 1.27.1. An
   app's `go.mod` gets `go 1.27.1` when it updates the module. CI builds
   with TinyGo 0.45 and Go 1.27.4.
+
+### Fixed
+
+- **D: a hooks struct without `init` builds.** The `Actor` mixin took
+  every struct's `init` property for the hook.
 
 ## 0.13.1 (2026-12-10)
 
