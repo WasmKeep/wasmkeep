@@ -272,8 +272,8 @@ async fn csharp() {
     }
 }
 
-/// Standard Go (not TinyGo) through componentize-go, straight on its
-/// bindings.
+/// Standard Go (not TinyGo) through componentize-go: the Go counter's
+/// source, on the Go SDK.
 #[tokio::test(flavor = "multi_thread")]
 async fn go_standard() {
     if let Some(wasm) = prebuilt("go-std", "examples/go-std-counter/counter.wasm") {

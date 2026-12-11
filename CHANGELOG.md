@@ -9,6 +9,18 @@ The text under a version's heading is its GitHub release text
 
 ## 0.14.0 (unreleased)
 
+### Added
+
+- **The Go SDK builds on standard Go** (Experimental), through
+  componentize-go 0.5.4 with Go 1.27: the same app source as on TinyGo,
+  the same API, and the same `kv`, `queue` and `workflow` clients. A
+  build constraint picks the bindings the `wasmkeep` package wraps, and
+  the module's `componentize-go.toml` names the world, so an app builds
+  with `componentize-go build`. The counter, chat room and jobs app pass
+  the shared tests, and `Fetch` and `FetchAll` give the TinyGo answers
+  (`examples/go-std-*`, [standard Go](docs/languages.md#standard-go-through-componentize-go)).
+  It stays Experimental until `bench/run.sh` measures it.
+
 ### Changed
 
 - **`scripts/release.sh tag X.Y.Z --at <sha>`** tags a later commit when a
@@ -16,6 +28,11 @@ The text under a version's heading is its GitHub release text
   that descends from it, whose versions still say X.Y.Z, and whose full
   suite passed. `scripts/mixed-version.sh` now starts from v0.13.1 by
   default.
+- **The Go SDK needs Go 1.27.1 or newer** (TinyGo 0.43 or newer), up from
+  Go 1.24: it now requires `go.bytecodealliance.org/pkg`, the runtime
+  package of componentize-go's bindings, whose minimum is Go 1.27.1. An
+  app's `go.mod` gets `go 1.27.1` when it updates the module. CI builds
+  with TinyGo 0.45 and Go 1.27.4.
 
 ## 0.13.1 (2026-12-10)
 

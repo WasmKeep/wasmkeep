@@ -762,7 +762,7 @@ jobs:
           path: ~/.nuget/packages
           key: nuget-${{ hashFiles('examples/csharp-*/*.csproj', 'examples/csharp-*/nuget.config') }}
       - name: toolchains (standard Go, componentize-go)
-        # For examples/go-std-counter, with the Go TinyGo builds with (on PATH).
+        # For the Go SDK's standard-Go bindings and examples/go-std-*, with the Go TinyGo builds with (on PATH).
         run: GOTOOLCHAIN=local go install github.com/bytecodealliance/componentize-go@v0.5.4
       - name: TypeScript SDK (types and WIT in sync with the host, type-check)
         working-directory: sdks/typescript
@@ -778,11 +778,12 @@ jobs:
         run: |
           sdks/go/scripts/generate.sh
           git add -N sdks/go
-          git diff --exit-code -- sdks/go/internal/gen sdks/go/wit
+          git diff --exit-code -- sdks/go/internal/gen sdks/go/internal/stdgen sdks/go/wit
       - name: Go SDK (vet, unit tests)
         working-directory: sdks/go
         run: |
           go vet ./...
+          GOOS=wasip1 GOARCH=wasm go vet ./wasmkeep   # the standard-Go side
           go test ./...
       - name: build every example
         run: |
@@ -793,6 +794,7 @@ jobs:
           for ex in examples/py-*/; do "$ex/build.sh"; done
           for ex in examples/go-*/; do "$ex/build.sh"; done
           crates/wasmkeep-server/tests/guests/go-fetch/build.sh
+          crates/wasmkeep-server/tests/guests/go-fetch/build-std.sh
           (cd crates/wasmkeep-server/tests/guests/ts-fetch && npm ci && npm run build && npm run build:starlingmonkey)
           # The channels bench app (bench/channels-room): built, not run.
           (cd bench/channels-room && npm ci && npm run build)

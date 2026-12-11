@@ -1,7 +1,9 @@
 # WasmKeep actors in Go
 
 Write [WasmKeep](../../README.md) actors in Go, built with TinyGo's
-`wasip2` target. The `wasmkeep` package wraps the whole host API (storage,
+`wasip2` target or, experimental, with standard Go through componentize-go
+([below](#standard-go)): the same source builds with either. The
+`wasmkeep` package wraps the whole host API (storage,
 alarms, calls between actors, WebSockets, configuration, outbound HTTP);
 the `kv`, `queue` and `workflow` packages are the clients of WasmKeep's
 [key-value and queues](../../docs/kv-and-queues.md#go) and
@@ -50,19 +52,42 @@ TinyGo against the WIT the module ships (`wit/`), and serve it (see also
 ```bash
 go mod init hits
 go get github.com/wasmkeep/wasmkeep/sdks/go@v0.13.1
-go mod tidy   # records the module's one dependency
+go mod tidy   # records the module's dependencies
 SDK=$(go list -m -f '{{.Dir}}' github.com/wasmkeep/wasmkeep/sdks/go)
 tinygo build -target=wasip2 -no-debug -opt=2 \
   --wit-package "$SDK/wit" --wit-world actor-tinygo -o actor.wasm .
 wasmkeep serve --actor hits=actor.wasm
 ```
 
-TinyGo 0.39 (with Go 1.24) is what CI builds with; 0.43 (with Go 1.27) was
-tried by hand: the three examples build with it.
+The module needs Go 1.27.1 or newer: TinyGo 0.45 (with Go 1.27) is what
+CI builds with, and 0.43 builds the examples too.
 Nothing else is needed: the bindings `wit-bindgen-go` generates are
 committed in `internal/gen`. The `actor-tinygo` world is the actor world
 plus the `wasi:filesystem` imports TinyGo's runtime makes whether or not a
 program uses them (the host provides them inert: no directories).
+
+## Standard Go
+
+The same app builds with standard Go (not TinyGo) through
+[componentize-go](https://github.com/bytecodealliance/componentize-go)
+0.5.4, in the app's directory:
+
+```bash
+go install github.com/bytecodealliance/componentize-go@v0.5.4
+componentize-go build -o actor.wasm   # Go 1.27.1 or newer on PATH
+wasmkeep serve --actor hits=actor.wasm
+```
+
+A build constraint (`wasip1 && !tinygo`) makes the `wasmkeep` package
+wrap componentize-go's bindings instead of TinyGo's: the API is the same,
+and so are the `kv`, `queue` and `workflow` clients. The bindings are
+committed in `internal/stdgen`, and the module's `componentize-go.toml`
+names the world and its WIT, so the command needs no other option. In a
+git checkout, add `GOFLAGS=-buildvcs=false`. componentize-go downloads
+its own binary from its GitHub release into the user's cache directory on
+first use. This path is Experimental: the component is about 2.7 MB, most
+of it Go's runtime, and has no numbers from `bench/run.sh` yet
+([standard Go](../../docs/languages.md#standard-go-through-componentize-go)).
 
 ## Install
 
@@ -176,6 +201,10 @@ their tests run on the host against a fake one.
 - [`examples/go-chat-room`](../../examples/go-chat-room): the chat room.
 - [`examples/go-jobs`](../../examples/go-jobs): the jobs app, over the
   key-value, queue and workflow clients.
+- [`examples/go-std-counter`](../../examples/go-std-counter),
+  [`go-std-chat-room`](../../examples/go-std-chat-room) and
+  [`go-std-jobs`](../../examples/go-std-jobs): the same three sources,
+  built with standard Go.
 
 They pass the same black-box tests as the Rust examples
 (`crates/wasmkeep-server/tests/languages.rs`, `chat.rs`, `jobs_langs.rs`,
@@ -185,12 +214,15 @@ They pass the same black-box tests as the Rust examples
 ```bash
 go test ./...   # value conversion, rows, requests, URLs; the clients' golden bytes, shard choices and read cache
 go vet ./...
-./scripts/generate.sh   # regenerate internal/gen and wit after a change to crates/wasmkeep-wit (CI checks they match)
+GOOS=wasip1 GOARCH=wasm go vet ./wasmkeep   # the standard-Go side
+./scripts/generate.sh   # regenerate internal/gen, internal/stdgen and wit after a change to crates/wasmkeep-wit (CI checks they match)
 ```
 
 `scripts/generate.sh` needs `wit-bindgen-go` v0.7.0
-(`go install go.bytecodealliance.org/cmd/wit-bindgen-go@v0.7.0`).
+(`go install go.bytecodealliance.org/cmd/wit-bindgen-go@v0.7.0`) and
+componentize-go v0.5.4.
 
-The module keeps to Go 1.24 and to packages TinyGo handles well (no `fmt`
-or reflection). Its one dependency is `go.bytecodealliance.org/cm`, the
-runtime package of the generated bindings.
+The `wasmkeep` package keeps to packages TinyGo handles well (no `fmt` or
+reflection). The module's two dependencies are the runtime packages of
+the generated bindings: `go.bytecodealliance.org/cm` (TinyGo's) and
+`go.bytecodealliance.org/pkg` (componentize-go's, which needs Go 1.27.1).

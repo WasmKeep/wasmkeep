@@ -1,0 +1,4 @@
+# What `componentize-go build` targets in an app that requires this module:
+# the actor world, from the WIT the module ships. TinyGo does not read it.
+worlds = ["wasmkeep:actor/actor@0.2.0"]
+wit_paths = ["wit"]
