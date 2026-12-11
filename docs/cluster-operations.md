@@ -1076,12 +1076,15 @@ each, but they grow with use, not with what is live, so size them:
   the restore and `deploy --recreate` wait out a delete already sent
   (timed on the bucket's clock, so a machine whose clock runs ahead
   does not cut the wait short), and every command that writes `current` checks the version's objects
-  afterwards ([ADR 0012](adr/0012-bucket-garbage-collection.md),
-  amendments for #563 and #576, which also name what it does not cover: a
-  collecting command stalled for more than a few seconds between that
-  read and its delete, a delete the bucket client retries after a 5xx
-  or a throttling answer, and six rollbacks in a row within the client's
-  timeout). With a 0.14.0
+  afterwards. A collection sends its deletes through a bucket client
+  that never resends one, and gives each up 10 s after the read before
+  it, whatever `AWS_TIMEOUT` says; it sends a failed one again only
+  after reading the app again
+  ([ADR 0012](adr/0012-bucket-garbage-collection.md), amendments for
+  #563, #576 and #577, which also name what it does not cover: a
+  collecting machine frozen or suspended right as it sends a delete, a
+  delete the bucket applies long after the client gave up on it, and
+  six rollbacks in a row while one delete is in flight). With a 0.14.0
   `wasmkeep` on either side, do not: one delete version collection
   already sent can still land.
 - **The leases of nodes that did not stop cleanly.** The live nodes

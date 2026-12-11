@@ -1836,7 +1836,7 @@ fn assets_collect_command() {
         .unwrap();
     let key = Path::from(format!("apps/acme/shop/_assets/content/{}", "a".repeat(64)));
     runtime.block_on(store.put(&key, vec![].into())).unwrap();
-    crate::assets_collect_in(args, store.clone(), "").unwrap();
+    crate::assets_collect_in(args, store.clone(), store.clone(), "").unwrap();
     assert!(runtime.block_on(store.head(&key)).is_err());
 }
 

@@ -68,6 +68,17 @@ The text under a version's heading is its GitHub release text
   now waits until the bucket's stamps of those writes are 41 s old, by
   the stamp of a small probe object it writes outside the app.
 
+- **A collection's deletes are bounded on its own side** (#577). The
+  bucket client of `wasmkeep deploy`'s collection and of `assets
+  collect` resent a delete answered 5xx, 429 or 408 for up to 3 minutes
+  without reading the app again, so a delete could land long after the
+  wait of `--recreate` or a restore. Collections now send deletes
+  through a client with no retries, give each up 10 s after the read
+  of the app before it whatever `AWS_TIMEOUT` says, and send a failed
+  one again only behind a fresh read (three times in all). Those times
+  and the pass's 5-minute limit count by the wall clock as well, since
+  the monotonic clock stops while a machine is suspended.
+
 - **WASI 0.3: asynchronous code is never run as WASI 0.2.** A component
   whose own imports and exports are all WASI 0.2 but which uses the
   component model's asynchronous ABI, in itself or in a component it

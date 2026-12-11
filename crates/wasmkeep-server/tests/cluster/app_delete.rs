@@ -989,6 +989,75 @@ async fn a_collection_beside_a_delete_leaves_the_recreated_version_whole() {
     }
 }
 
+/// #577 (A): a collection's delete answered 503 is sent again only by the
+/// pass, behind a fresh read of the app, never by its bucket client. The
+/// collector's client (`AppRef::with_collector_store`) holds the answer to
+/// its first version delete while `app delete` runs, `--recreate` reuses
+/// the name and the same components make the first version id again,
+/// then answers 503. A client that resent it would delete an object of
+/// the version `current` names; the pass reads the app again, finds it
+/// recreated, and sends nothing more.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_collection_delete_answered_503_is_not_resent_on_the_recreated_app() {
+    use object_store::ObjectStoreExt as _;
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let gate = Arc::new(Gate::default());
+    gate.unavailable.store(true, Ordering::SeqCst);
+    let deletes: Arc<dyn ObjectStore> = Arc::new(HeldVersionDelete {
+        inner: Arc::clone(&store),
+        gate: Arc::clone(&gate),
+    });
+    let app = app_ref(&store);
+    let rt = deploy_runtime();
+    let code = |i: usize| {
+        if i.is_multiple_of(2) {
+            counter_wasm().to_vec()
+        } else {
+            test_actor_wasm().to_vec()
+        }
+    };
+    let first = app.deploy(&rt, vec![("c".into(), code(0))]).await.unwrap();
+    for i in 1..7 {
+        app.deploy(&rt, vec![("c".into(), code(i))]).await.unwrap();
+    }
+    gate.armed.store(true, Ordering::SeqCst);
+    let collector = tokio::spawn({
+        let app = app_ref(&store).with_collector_store(deletes);
+        async move {
+            app.collect_versions(wasmkeep_server::apps::KEEP_PREVIOUS, Duration::ZERO)
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(10), gate.reached.notified())
+        .await
+        .expect("the pass sends its first version delete");
+    let done = delete(&store).await.unwrap();
+    assert!(done.starts_with("Deleted default/shop"), "{done}");
+    assert!(recreate_when_quiet(&app, Duration::ZERO).await);
+    let again = app.deploy(&rt, vec![("c".into(), code(0))]).await.unwrap();
+    assert_eq!(again.version, first.version, "the same id again");
+    // Answered 503 now.
+    gate.open.send_replace(true);
+    assert_eq!(collector.await.unwrap().unwrap(), 0);
+    assert_eq!(
+        gate.sent.load(Ordering::SeqCst),
+        1,
+        "a delete was sent again"
+    );
+    let current = app.current().await.unwrap().unwrap();
+    assert_eq!(current.version, first.version);
+    for key in ["manifest", "c.wasm"] {
+        let path = object_store::path::Path::from(format!(
+            "apps/{TENANT}/{APP}/{}/{key}",
+            current.version
+        ));
+        assert!(
+            store.head(&path).await.is_ok(),
+            "{key} of the current version is gone"
+        );
+    }
+}
+
 /// #577 (B): `--recreate` judges its wait on the bucket's clock, never on
 /// its own machine's. Here the recreating machine's clock is 60 s ahead of
 /// the bucket's (and of the deleting machine's, which wrote the
@@ -1181,6 +1250,10 @@ struct Gate {
     armed: AtomicBool,
     reached: tokio::sync::Notify,
     open: tokio::sync::watch::Sender<bool>,
+    /// The held delete is then answered 503 and not applied.
+    unavailable: AtomicBool,
+    /// Deletes of objects in version directories sent.
+    sent: AtomicUsize,
 }
 
 /// A bucket that, once `armed`, holds the first delete of an object in a
@@ -1244,9 +1317,18 @@ impl ObjectStore for HeldVersionDelete {
                         .strip_prefix(&format!("apps/{TENANT}/{APP}/"))
                         .and_then(|rest| rest.split_once('/'))
                         .is_some_and(|(dir, _)| dir.len() == 16);
+                    if in_version {
+                        gate.sent.fetch_add(1, Ordering::SeqCst);
+                    }
                     if in_version && gate.armed.swap(false, Ordering::SeqCst) {
                         gate.reached.notify_one();
                         let _ = gate.open.subscribe().wait_for(|o| *o).await;
+                        if gate.unavailable.load(Ordering::SeqCst) {
+                            return Err(object_store::Error::Generic {
+                                store: "held-version-delete",
+                                source: "503 Service Unavailable".into(),
+                            });
+                        }
                     }
                     inner.delete(&p).await?;
                     Ok(p)

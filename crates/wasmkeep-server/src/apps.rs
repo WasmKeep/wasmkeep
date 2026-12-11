@@ -332,6 +332,9 @@ pub struct AppRef {
     /// this build's [`wasmkeep_cluster::upgrade::CONNECTIONS_BUILT`], which
     /// only this crate's tests change.
     connections_built: bool,
+    /// What a collection sends its deletes through
+    /// ([`AppRef::with_collector_store`]): `store` unless set.
+    deletes: Arc<dyn ObjectStore>,
 }
 
 /// The app's tombstone, under `apps/<t>/<a>/` (ADR 0028, section 5).
@@ -381,9 +384,11 @@ impl AppRef {
         } else {
             format!("{prefix}/")
         };
+        // Counted for the metrics page while `serve` follows the app.
+        let store = crate::counted_store::counted(store);
         Self {
-            // Counted for the metrics page while `serve` follows the app.
-            store: crate::counted_store::counted(store),
+            deletes: Arc::clone(&store),
+            store,
             base: format!("{prefix}apps/{tenant}/{app}/"),
             prefix,
             tenant: tenant.to_owned(),
@@ -391,6 +396,18 @@ impl AppRef {
             writer: None,
             connections_built: wasmkeep_cluster::upgrade::CONNECTIONS_BUILT,
         }
+    }
+
+    /// The same app, its collections sending their deletes through
+    /// `store`, a client of the same bucket with no retries of its own
+    /// (#577): a delete the client resent after a 5xx, 429, 408 or a
+    /// failure in transit would go out without the read of the app that
+    /// must come right before it (`apps::collect`). Every other request
+    /// keeps the client given to [`Self::new`].
+    #[must_use]
+    pub fn with_collector_store(mut self, store: Arc<dyn ObjectStore>) -> Self {
+        self.deletes = crate::counted_store::counted(store);
+        self
     }
 
     /// The same app, written to by a `wasmkeep` that carries the connector
