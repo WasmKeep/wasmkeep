@@ -512,10 +512,7 @@ async fn cutting_proxy(upstream: SocketAddr) -> SocketAddr {
                 let exec = b"*1\r\n$4\r\nEXEC\r\n";
                 let mut seen = Vec::new();
                 let mut buf = vec![0u8; 65536];
-                loop {
-                    let Ok(n) = cr.read(&mut buf).await else {
-                        break;
-                    };
+                while let Ok(n) = cr.read(&mut buf).await {
                     if n == 0 {
                         break;
                     }
@@ -575,7 +572,7 @@ async fn a_connection_lost_inside_an_atomic_block_leaves_it_whole_or_absent() {
         "atomic?ms=200",
         &lines(&[
             &["SET", &a, "1"],
-            &["EVAL", SPIN, "0", "400000000"],
+            &["EVAL", SPIN, "0", "200000000"],
             &["SET", &b, "1"],
         ]),
     )

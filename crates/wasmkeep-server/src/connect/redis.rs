@@ -692,9 +692,12 @@ mod tests {
         bytes: &[u8],
         budget: (u64, u64),
     ) -> Result<Result<Vec<Node>, String>, ReadError> {
-        let (client, mut server) = tokio::io::duplex(1 << 20);
-        server.write_all(bytes).await.unwrap();
-        drop(server);
+        let (client, mut server) = tokio::io::duplex(64 << 10);
+        let bytes = bytes.to_vec();
+        // Written as it is read: the duplex holds less than the longest.
+        tokio::spawn(async move {
+            let _ = server.write_all(&bytes).await;
+        });
         let mut conn = Conn {
             io: Box::new(client),
             buf: BytesMut::new(),
