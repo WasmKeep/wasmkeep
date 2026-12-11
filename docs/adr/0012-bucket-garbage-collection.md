@@ -264,6 +264,44 @@ command added later that moves `current` any other way must revisit
 this rule. A pass cut short after deleting a manifest leaves a
 directory without one, which then stays.
 
+Amended (2026-12-11, #563): a restore and an app deleted and deployed
+again no longer race a collection of the same app. Both rules of step
+4 now read, before each object they delete (the lineage rule used to
+read `current` once per version), `current`, the app's tombstone, its
+restore fence (`restoring`) and the `restored` and `recreated` markers,
+and stop if any of them changed since the pass planned; a pass plans
+nothing while the app has a tombstone or a restore fence. `app delete`
+writes the tombstone before it removes anything, and `deploy
+--recreate` is refused until `LATE_WRITES` (40 s) after it (after the
+later of the tombstone's `at` and its bucket stamp, so a slow write of
+the tombstone does not shorten the wait; the deleting and the
+recreating machines' clocks are assumed within the 10 s margin of
+`LATE_WRITES` over a request timeout); `backup restore` writes its
+fence before anything else, and, when it writes the deploy back
+(`--deploy backup`) in place or into an app that has a `current`,
+waits as long after the fence's stamp, plus the bucket stamp's
+resolution, before it writes a version. So a delete a pass sent before the tombstone or the fence has landed
+before either command writes a version, and none is sent after. Every
+writer of `current` then checks that each object of the version it
+named is there (the manifest, the components, the `.config` files; the
+static assets keep their own markers, ADR 0030): a deploy writes a
+missing one again from what it uploaded or copied, a restore from the
+backup, and a rollback, which holds no copy, puts `current` back to the
+version it named and fails. What this rests on, as the lineage rule
+always has: a delete lands within that wait of the read that preceded
+it (a bucket client's request timeout, 30 s by default). A pass paused
+longer between its read and its delete is not covered; the check after
+the write narrows that window but cannot close it. Nor is the lineage
+rule's own window, older than this amendment and found in its review:
+while one delete of an ancestor beyond the five kept is in flight, six
+rollbacks in a row can make that ancestor current, and a rollback's
+check finds it whole only if the delete landed first. Rollbacks walk
+one version at a time, so this needs six of them within one request
+timeout. The advice not to run either
+command beside a deploy or `assets collect` of the same app is
+withdrawn for version directories; the static assets' own collection
+(ADR 0030) is outside this amendment and unchanged.
+
 ## Plan
 
 One PR each, with tests that fail before it:

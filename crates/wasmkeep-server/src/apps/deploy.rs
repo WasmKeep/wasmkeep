@@ -49,6 +49,43 @@ impl AppRef {
         }
     }
 
+    /// The objects of the version directory `version` that `manifest` names
+    /// and the bucket does not hold, as keys under the app (`<version>/…`):
+    /// the manifest itself, each class's component, the front's, and each
+    /// `.config`. Not the static assets, which have their own markers (ADR
+    /// 0030).
+    ///
+    /// Every writer of `current` calls it once `current` names `version`
+    /// (#563): a collector's delete sent before can land after the write.
+    ///
+    /// # Errors
+    /// The bucket did not answer the listing.
+    pub async fn missing_objects(
+        &self,
+        version: &str,
+        manifest: &Manifest,
+    ) -> Result<Vec<String>, DeployError> {
+        use futures_util::TryStreamExt as _;
+        let held: std::collections::HashSet<String> = self
+            .store
+            .list(Some(&self.path(version)))
+            .map_ok(|o| o.location.to_string())
+            .try_collect()
+            .await
+            .map_err(bucket)?;
+        let mut named = vec!["manifest".to_owned()];
+        named.extend(manifest.classes.keys().map(|c| format!("{c}.wasm")));
+        if manifest.front.is_some() {
+            named.push(format!("{FRONT}.wasm"));
+        }
+        named.extend(manifest.config.keys().map(|c| format!("{c}.config")));
+        Ok(named
+            .into_iter()
+            .map(|file| format!("{version}/{file}"))
+            .filter(|key| !held.contains(self.path(key).as_ref()))
+            .collect())
+    }
+
     /// Validates the components, uploads them and makes them current, with
     /// no rules or configuration. Deploying what is current changes nothing.
     pub async fn deploy(
@@ -699,13 +736,14 @@ impl AppRef {
             // marks the app (ADR 0013): its nodes take their rules from
             // deploys, and refuse `--access`.
             let marked = true;
-            for (key, bytes) in uploads {
-                self.put_once(&format!("{version}/{key}"), bytes).await?;
+            for (key, bytes) in &uploads {
+                self.put_once(&format!("{version}/{key}"), bytes.clone())
+                    .await?;
             }
             // Server-side copies: unconditional, but the destination key is
             // content-addressed, so an overwrite writes the same bytes. Nodes
             // check every digest when they load the version.
-            for (from, key) in copies {
+            for (from, key) in &copies {
                 self.store
                     .copy(
                         &self.path(&format!("{from}/{key}")),
@@ -748,6 +786,11 @@ impl AppRef {
                     self.name()
                 )));
             }
+            // Then every object `current` now names (#563): one a
+            // collector's delete, sent before, removed since it was written
+            // is written again from what this deploy holds.
+            self.complete_version(&version, &manifest, &text, &uploads, &copies)
+                .await?;
             Ok(Deployed {
                 repaired,
                 current: Current {
@@ -768,6 +811,59 @@ impl AppRef {
         } else {
             publish(None).await
         }
+    }
+
+    /// After a deploy pointed `current` at `version`: writes again each
+    /// object of it that [`Self::missing_objects`] finds gone, from the
+    /// deploy's `uploads` and `copies` (`manifest` written as `text`), then
+    /// checks once more.
+    async fn complete_version(
+        &self,
+        version: &str,
+        manifest: &Manifest,
+        text: &str,
+        uploads: &[(String, Vec<u8>)],
+        copies: &[(String, String)],
+    ) -> Result<(), DeployError> {
+        let missing = self.missing_objects(version, manifest).await?;
+        if missing.is_empty() {
+            return Ok(());
+        }
+        tracing::warn!(
+            app = %self.name(),
+            version,
+            missing = ?missing,
+            "objects of the version just made current are gone; writing them again"
+        );
+        for key in &missing {
+            let file = key
+                .strip_prefix(&format!("{version}/"))
+                .unwrap_or(key.as_str());
+            if file == "manifest" {
+                self.put_once(key, text.as_bytes().to_vec()).await?;
+            } else if let Some((_, bytes)) = uploads.iter().find(|(k, _)| k == file) {
+                self.put_once(key, bytes.clone()).await?;
+            } else if let Some((from, _)) = copies.iter().find(|(_, k)| k == file) {
+                match self
+                    .store
+                    .copy(&self.path(&format!("{from}/{file}")), &self.path(key))
+                    .await
+                {
+                    Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
+                    Err(e) => return Err(bucket(e)),
+                }
+            }
+        }
+        let left = self.missing_objects(version, manifest).await?;
+        if left.is_empty() {
+            return Ok(());
+        }
+        Err(DeployError::Bucket(format!(
+            "{}: `current` names {version}, whose {} are gone and could not be written \
+             again; deploy again",
+            self.name(),
+            left.join(", ")
+        )))
     }
 
     /// Makes the version deployed before the current one current again, with
@@ -842,6 +938,41 @@ impl AppRef {
                     self.name()
                 )));
             }
+        }
+        // Then every object `current` now names (#563). A rollback holds no
+        // copy of them: if one is gone, `current` goes back to the version
+        // it named, while no one else moved it.
+        let missing = self.missing_objects(&previous, &back).await?;
+        if !missing.is_empty() {
+            let outcome = match self.read_current().await {
+                Ok(Some((now, at))) if now.version == previous && now.seq == seq => {
+                    match self.swap_current(Some(at), &current.version, seq + 1).await {
+                        Ok(()) => format!(
+                            "`current` names {} again (seq {})",
+                            current.version,
+                            seq + 1
+                        ),
+                        Err(DeployError::Conflict) => {
+                            "`current` was moved meanwhile and was left as it is".to_owned()
+                        }
+                        Err(e) => format!(
+                            "putting `current` back to {} failed ({e}): it may still name \
+                             {previous} (seq {seq}); check it, then deploy again or roll back",
+                            current.version
+                        ),
+                    }
+                }
+                Ok(_) => "`current` was moved meanwhile and was left as it is".to_owned(),
+                Err(e) => format!(
+                    "reading `current` again failed ({e}): it may still name {previous} (seq \
+                     {seq}); check it, then deploy again or roll back"
+                ),
+            };
+            return Err(DeployError::Bucket(format!(
+                "{}: {previous} lost {} while this rolled back to it; {outcome}",
+                self.name(),
+                missing.join(", "),
+            )));
         }
         Ok(Deployed {
             repaired: 0,

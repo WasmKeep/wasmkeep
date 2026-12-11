@@ -1016,6 +1016,25 @@ pub(super) async fn execute_settled(
         if files > 0 { println!("Restored {files} files of {name}; each written after its actor's row, so a file may be newer than the rows that name it."); }
         nodes(args, target, tp).await?;
         if choice == DeployChoice::Backup {
+            // A collection of the app (`wasmkeep deploy`, `assets collect`)
+            // sends no delete once the fence is there, and one it sent before
+            // lands within `late` (#563): no version is written before then,
+            // so none written here can be removed by it. A collection plans
+            // only while the app has a `current`: into an app root that has
+            // none (a restore into a new name), there is nothing to wait for.
+            // A zero `late` says no request lands late: nothing to wait for.
+            let collectable = late_ms > 0
+                && (args.in_place || journal["undoing"] == true
+                    || optional(target, &key(&base, "current")).await?.is_some());
+            let bucket_now = probe.saturating_add(u64::try_from(probed.elapsed().as_millis())?);
+            let quiet_at = fence_stored
+                .saturating_add(wasmkeep_cluster::restore_fence::STAMP_RESOLUTION_MS)
+                .saturating_add(late_ms);
+            if collectable && quiet_at > bucket_now {
+                println!("Waiting {} s for deletes of a collection of the app that may still land.",
+                    (quiet_at - bucket_now).div_ceil(1000));
+                tokio::time::sleep(Duration::from_millis(quiet_at - bucket_now)).await;
+            }
             let source_app = format!("{}/", key(sp, &format!("apps/{name}")));
             // Versions and sealed payloads before either current pointer.
             let objects = array(app, "objects")?;
@@ -1029,6 +1048,15 @@ pub(super) async fn execute_settled(
                     if current { put(target, &key(&base, tail), bytes, true).await?; }
                     else { same_or_create(target, &key(&base, tail), bytes).await?; }
                 }
+            }
+            // Then every object `current` now names, as every writer of
+            // `current` checks (#563): one gone since is written again.
+            let held = list_bounded(target, &format!("{base}/")).await?;
+            for object in objects {
+                let tail = text(object, "key")?.strip_prefix(&source_app).context("app object outside app")?;
+                if tail == "current" || tail == "secrets/current" || held.contains_key(tail) { continue; }
+                eprintln!("{name}: {tail} was gone after the restore wrote `current`; writing it again");
+                same_or_create(target, &key(&base, tail), blob(archive, ap, object).await?).await?;
             }
             if !objects.iter().any(|object| object["key"] == key(&source_app, "secrets/current")) {
                 let current = key(&base, "secrets/current");

@@ -7,6 +7,25 @@ command line; its notes say what changed and how to move.
 The text under a version's heading is its GitHub release text
 (`.github/workflows/release.yml` copies it).
 
+## Unreleased
+
+### Fixed
+
+- **`backup restore` and an app deleted and deployed again no longer
+  race a collection of the same app** (#563). A collection pass
+  (`wasmkeep deploy`, `assets collect`) now reads the app's `current`,
+  tombstone and restore fence again before each object it deletes, not
+  once per version, and sends no delete once the app is being deleted
+  or restored. `backup restore --deploy backup` waits the bucket
+  client's timeout after its fence before it writes a version, as
+  `deploy --recreate` already waits after the tombstone. And every
+  command that writes `current` (a deploy, a rollback, a restore) then
+  checks that each object of the version it names is there: a deploy
+  or a restore writes a missing one again, and a rollback puts
+  `current` back and fails. Static assets keep their own collection
+  rules. All `wasmkeep` commands that touch the app must be 0.14.1 or
+  later for this to hold.
+
 ## 0.14.0 (2026-12-11)
 
 **WASI 0.3, experimental and opt-in: an actor class built for the WASI

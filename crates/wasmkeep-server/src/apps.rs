@@ -604,10 +604,22 @@ impl AppRef {
         let Some(body) = self.tombstone().await? else {
             return Ok(false);
         };
+        // When the tombstone was written, by the deleting command's clock
+        // (`at`, read before its write) and by the bucket's stamp of the
+        // write, whichever is later: a collection pass sends no delete once
+        // it can read the tombstone (#563), and a delete it sent before
+        // lands within `late`. The stamp is truncated to the second, which
+        // the margin of [`LATE_WRITES`] over a request timeout covers.
+        let stored = match self.store.head(&self.path(TOMBSTONE)).await {
+            Ok(meta) => u64::try_from(meta.last_modified.timestamp_millis()).unwrap_or(0),
+            Err(object_store::Error::NotFound { .. }) => 0,
+            Err(e) => return Err(bucket(e)),
+        };
         let written = body
             .lines()
             .find_map(|l| l.strip_prefix("at ")?.parse::<u64>().ok())
-            .unwrap_or(0);
+            .unwrap_or(0)
+            .max(stored);
         let heartbeats = wasmkeep_cluster::membership::all_heartbeats(
             &wasmkeep_cluster::object_store::ObjectStoreBucket::new(
                 Arc::clone(&self.store),
