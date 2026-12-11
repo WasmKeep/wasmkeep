@@ -665,7 +665,9 @@ impl ActorState {
             // Asked again after the wait for ownership (a takeover's restore
             // can be long): whoever sent it may have gone meanwhile.
             Ok(()) if self.abandoned(&response_tx) => {}
-            Ok(()) => self.request(req, response_tx, chain).await,
+            // Boxed: the engine's asynchronous support (WASI 0.3) makes
+            // the guest call's future larger than clippy's bound.
+            Ok(()) => Box::pin(self.request(req, response_tx, chain)).await,
             Err(OwnershipError::NotOwner { owner, .. }) => {
                 let _ = response_tx.send(Outcome::NotOwner(owner, req));
             }
@@ -1131,7 +1133,10 @@ impl ActorState {
         live.start_event("request");
         let proxy = match &live.proxy {
             super::wasi3::Handler::P2(proxy) => proxy,
-            super::wasi3::Handler::P3(_) => return self.request_wasi3(req, response_tx).await,
+            super::wasi3::Handler::P3(_) => {
+                // Boxed: its future is large and rarely taken.
+                return Box::pin(self.request_wasi3(req, response_tx)).await;
+            }
         };
         #[cfg(feature = "test-hooks")]
         let panic_after_guest = self
