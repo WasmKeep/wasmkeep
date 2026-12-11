@@ -727,6 +727,41 @@ async fn go_batches() {
     }
 }
 
+/// The same Go guest on standard Go (`build-std.sh` in its directory): the
+/// same answers, worded the same, as on TinyGo.
+#[tokio::test(flavor = "multi_thread")]
+async fn go_standard() {
+    if let (Some(std), Some(tinygo)) = (prebuilt("go-fetch", "go_fetch-std.wasm"), go_guest()) {
+        let std = answers(&std).await;
+        check("go-std", &std);
+        // Each run has its own server: its port aside, the words match.
+        let unported = |answers: Vec<String>| -> Vec<String> {
+            answers.iter().map(|a| without_ports(a)).collect()
+        };
+        assert_eq!(unported(std), unported(answers(&tinygo).await));
+    }
+}
+
+/// `text` with the port of every `127.0.0.1:<port>` left out.
+fn without_ports(text: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(at) = rest.find("127.0.0.1:") {
+        let (before, after) = rest.split_at(at + "127.0.0.1:".len());
+        out.push_str(before);
+        rest = after.trim_start_matches(|c: char| c.is_ascii_digit());
+    }
+    out.push_str(rest);
+    out
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn go_standard_batches() {
+    if let Some(wasm) = prebuilt("go-fetch", "go_fetch-std.wasm") {
+        check_batches("go-std", &wasm).await;
+    }
+}
+
 /// The TypeScript SDK's `http.fetch` and `http.fetchAll`, on one engine:
 /// the same answers as Rust's, alone and in a batch.
 async fn typescript(lang: &str, file: &str) {

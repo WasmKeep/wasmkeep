@@ -6,8 +6,10 @@ This module is licensed under the Apache License, Version 2.0 (see LICENSE).
 The WASI interface files in wit/deps/ are Copyright the Contributors to the
 WASI Specification, published by the WebAssembly Community Group under the
 W3C Community Contributor License Agreement. The Go files in
-internal/gen/wasi/ are bindings generated from those files by
-wit-bindgen-go, and carry their documentation comments.
+internal/gen/wasi/ and internal/stdgen/imports/wasi_* are bindings
+generated from those files by wit-bindgen-go and componentize-go, and
+carry their documentation comments.
 
-The module depends on go.bytecodealliance.org/cm, under the Apache License,
-Version 2.0 with LLVM Exceptions.
+The module depends on go.bytecodealliance.org/cm and
+go.bytecodealliance.org/pkg, under the Apache License, Version 2.0 with
+LLVM Exceptions.

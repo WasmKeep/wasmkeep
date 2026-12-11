@@ -412,6 +412,14 @@ async fn go() {
     }
 }
 
+/// The same Go source on standard Go (`./build.sh` in examples/go-std-jobs).
+#[tokio::test(flavor = "multi_thread")]
+async fn go_standard() {
+    if let Some(app) = prebuilt("go-std-jobs", "jobs.wasm") {
+        scenario("componentize-go", &app).await;
+    }
+}
+
 /// C, with the C SDK (`./build.sh` in examples/c-jobs).
 #[tokio::test(flavor = "multi_thread")]
 async fn c() {

@@ -33,7 +33,7 @@ different target, and does not make a language usable here.
 | **TypeScript / JavaScript** | Supported (embedded runtime) | [`@wasmkeep/sdk`](../sdks/typescript): esbuild, then componentize-qjs (QuickJS embedded, pre-initialized); or [ComponentizeJS](https://github.com/bytecodealliance/ComponentizeJS) (StarlingMonkey) with `--engine starlingmonkey` ([below](#typescript-on-quickjs)) | Counter, chat room and [jobs app](../examples/ts-jobs) (KV and queue clients) pass on both engines. QuickJS, the default: 1.7 MB; 230 µs of CPU per request (2.2× Rust) and 741 KB per actor (3×) ([measured](benchmarks.md#the-same-counter-in-every-language)), few Web APIs. StarlingMonkey: Web APIs and 1.5× faster plain JavaScript, for 4.6× the memory per actor ([measured](benchmarks.md#typescript-on-quickjs-against-starlingmonkey)) |
 | **Python** | Supported (embedded runtime) | [Python SDK](../sdks/python), [componentize-py](https://github.com/bytecodealliance/componentize-py) (CPython embedded) | Counter, chat room and [jobs app](../examples/py-jobs) (KV and queue clients) pass. 18.7 MB, the largest; 259 µs of CPU per request (2.5× Rust) and 7.8 MB per actor (31×) ([measured](benchmarks.md#the-same-counter-in-every-language)) |
 | **Go (TinyGo)** | Supported | [Go SDK](../sdks/go); TinyGo (0.45 in CI) `-target=wasip2`, which writes a component directly | Counter, [chat room](../examples/go-chat-room) and [jobs app](../examples/go-jobs) (KV, queue and workflow clients) pass; 162 KB. 248 µs of CPU per request (2.4× Rust) with a p99 up to 40× its median (the garbage collector), 390 KB per actor ([measured](benchmarks.md#the-same-counter-in-every-language), on the counter before the SDK: the same host calls without the wrapper); see [Go](#go) |
-| **Go (standard)** | Experimental | [componentize-go](https://github.com/bytecodealliance/componentize-go) 0.5.4 with Go 1.27, straight on its bindings | The [counter](../examples/go-std-counter) passes; 2.7 MB. No SDK yet (the Go SDK is for TinyGo's bindings), no numbers from `bench/run.sh` (see [standard Go](#standard-go-through-componentize-go)) |
+| **Go (standard)** | Experimental | [Go SDK](../sdks/go#standard-go), the same source as on TinyGo; [componentize-go](https://github.com/bytecodealliance/componentize-go) 0.5.4 with Go 1.27 | Counter, [chat room](../examples/go-std-chat-room) and [jobs app](../examples/go-std-jobs) pass, and outbound HTTP; 2.7 MB. No numbers from `bench/run.sh` yet (see [standard Go](#standard-go-through-componentize-go)) |
 | **D** | Experimental | [D SDK](../sdks/d) over `wit-bindgen d`; LDC (1.43 in CI) with `-betterC`, clang + wasi-libc, the WASI 0.1 adapter | Counter and [chat room](../examples/d-chat-room) pass; 88 KB. No numbers from `bench/run.sh` yet, no outbound HTTP or key-value and queue clients (see [D](#d)) |
 | **MoonBit** | Experimental | [MoonBit SDK](../sdks/moonbit) over `wit-bindgen moonbit`; `moon build --target wasm` (MoonBit 0.10.20 in CI), then `wasm-tools component embed --encoding utf16` and `component new` | Counter and [chat room](../examples/moonbit-chat-room) pass; 49 KB. The language is pre-1.0; no numbers from `bench/run.sh` yet, no outbound HTTP or key-value and queue clients (see [MoonBit](#moonbit)) |
 | **C# / .NET** | Experimental (spike) | [componentize-dotnet](https://github.com/bytecodealliance/componentize-dotnet) 0.8.0-preview with NativeAOT-LLVM, straight on its bindings | The [counter](../examples/csharp-counter) passes; 929 KB stripped. No SDK, chat room or numbers from `bench/run.sh`; every tool is preview (see [C#](#c-spike)) |
@@ -51,7 +51,8 @@ Each SDK has the version of the server it is released with
 | Go (TinyGo) | `go get github.com/wasmkeep/wasmkeep/sdks/go@v0.13.1` (a module of this repository) | `tinygo build -target=wasip2`, with the WIT the module ships ([README](../sdks/go/README.md#install)) |
 | C / C++ | `wasmkeep-c-sdk-0.13.0.tar.gz`, a file of the [release](https://github.com/WasmKeep/wasmkeep/releases) | The build command in the archive's README ([C SDK](../sdks/c/README.md)) |
 | Zig | `wasmkeep-zig-sdk-0.13.0.tar.gz`, a file of the release | The build command in the archive's README ([Zig SDK](../sdks/zig/README.md)) |
-| D, MoonBit, C#, standard Go | The repository's source at the release's tag | Each example's `build.sh` |
+| Go (standard) | The same module as Go (TinyGo) | `componentize-go build` in the app's directory ([README](../sdks/go/README.md#standard-go)) |
+| D, MoonBit, C# | The repository's source at the release's tag | Each example's `build.sh` |
 
 **Fronts** (an app's stateless `wasi:http` component, the
 `wasmkeep:actor/front` world, [ADR 0023](adr/0023-the-front.md)): Rust
@@ -130,8 +131,9 @@ both TypeScript engines. New in `0.4.2`.
 Each is experimental once a counter passes the shared tests; numbers
 from `bench/run.sh` come before it is supported.
 
-1. **An SDK for standard Go**, which now builds actors through
-   componentize-go ([below](#standard-go-through-componentize-go)).
+1. **Numbers for standard Go** from `bench/run.sh`: it has the Go SDK
+   ([below](#standard-go-through-componentize-go)) and passes the shared
+   tests.
 
 **Bring your own** through the C SDK, the way Zig does: Odin and Nim should
 work (C-sized components); Swift and Haskell are possible with more effort
@@ -273,38 +275,36 @@ Trade-offs:
 
 Standard Go (not TinyGo) builds actors through
 [componentize-go](https://github.com/bytecodealliance/componentize-go)
-0.5.4 with Go 1.27: the [counter](../examples/go-std-counter) passes the
-same counter contract as Rust, and CI builds it. What blocked our own
-attempt before (Go's runtime assumes it owns all linear memory past its
-data, while the WASI 0.1 adapter needs memory before Go starts) does not
-show: the component instantiates, survives hibernation and restarts.
+0.5.4 with Go 1.27, on the [Go SDK](../sdks/go/README.md#standard-go):
+the counter, chat room and jobs app of TinyGo, unchanged, pass the same
+tests as on TinyGo ([`go-std-counter`](../examples/go-std-counter),
+[`go-std-chat-room`](../examples/go-std-chat-room),
+[`go-std-jobs`](../examples/go-std-jobs)), and `Fetch` and `FetchAll`
+give the same answers as on TinyGo (`fetch_langs.rs`). Go's runtime
+assumes it owns all linear memory past its data while the WASI 0.1
+adapter needs memory before Go starts, which blocked an earlier attempt;
+with componentize-go it does not show: the component instantiates,
+survives hibernation and restarts.
 
 What works:
 
-- **The whole world.** `componentize-go bindings` generates Go packages
-  for every interface of [`crates/wasmkeep-wit/wit`](../crates/wasmkeep-wit/wit),
-  and the app implements two packages it names: `export_wit_world` (the
-  five hooks, returning `witTypes.Result[witTypes.Unit, string]`) and
-  `export_wasi_http_incoming_handler` (`Handle`). The component imports
-  exactly the world's 0.2.12 interfaces.
+- **The SDK's whole API**, and its `kv`, `queue` and `workflow` clients:
+  a build constraint (`wasip1 && !tinygo`) makes the `wasmkeep` package
+  wrap the bindings componentize-go generates (committed in the module)
+  instead of TinyGo's. The module's `componentize-go.toml` names the
+  world and its WIT, so an app builds with `componentize-go build` alone.
 - **Go's own compiler and runtime**, not TinyGo's subset of them: what
   builds with `go build` for `wasip1` builds here.
 
 What is missing:
 
-- **An SDK.** componentize-go's bindings (`go.bytecodealliance.org/pkg`)
-  are not the `wit-bindgen-go` ones the [Go SDK](../sdks/go) wraps for
-  TinyGo, so the SDK does not build on standard Go yet. Its `kv`,
-  `queue` and `workflow` clients import no bindings and would carry over.
-- **Size.** 2.7 MB, most of it Go's runtime (stripping custom sections
+- **Numbers.** 2.7 MB, most of it Go's runtime (stripping custom sections
   saves under 3%), against 162 KB on TinyGo; no numbers from
-  `bench/run.sh` for CPU or memory per actor yet.
-- **Rough edges.** The module must be named `wit_component` (the
-  bindings import it by that path), `bindings` rewrites `go.mod` from its
-  own template on every run (the example's `build.sh` keeps the committed
-  one), the build needs `-buildvcs=false` inside a git checkout, and the
-  tool downloads its own binary from its GitHub release into the user's
-  cache directory on first use.
+  `bench/run.sh` for CPU or memory per actor yet, so the path stays
+  Experimental.
+- **Rough edges.** The build needs `-buildvcs=false` inside a git
+  checkout, and the tool downloads its own binary from its GitHub release
+  into the user's cache directory on first use.
 
 ## D
 

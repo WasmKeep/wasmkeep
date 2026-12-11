@@ -115,7 +115,7 @@ done
 echo '-- examples/react-todos/'
 (cd examples/react-todos && { [ -d node_modules ] || npm ci --silent; } && npm run --silent build && npm test --silent)
 for ex in examples/c-*/ examples/py-*/ examples/go-*/ examples/d-*/; do
-  [ "$ex" = examples/go-std-counter/ ] && continue
+  case $ex in examples/go-std-*) continue ;; esac
   echo "-- $ex"
   "$ex/build.sh"
 done
@@ -128,8 +128,12 @@ echo '-- bench/channels-room'
 # Standard Go: componentize-go on PATH (it downloads its own binary into
 # the user's cache directory on first use) and Go 1.27.1+ ($GO_STD, or go).
 if command -v "${COMPONENTIZE_GO:-componentize-go}" >/dev/null 2>&1; then
-  echo '-- examples/go-std-counter/'
-  examples/go-std-counter/build.sh
+  for ex in examples/go-std-*/; do
+    echo "-- $ex"
+    "$ex/build.sh"
+  done
+  echo '-- crates/wasmkeep-server/tests/guests/go-fetch (standard Go)'
+  crates/wasmkeep-server/tests/guests/go-fetch/build-std.sh
 else
   skip_lang 'standard Go (componentize-go on PATH, Go 1.27.1+)' 'test(go_standard)'
 fi

@@ -236,6 +236,13 @@ async fn go() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn go_standard() {
+    if let Some(app) = prebuilt("go-std-jobs", "jobs.wasm") {
+        scenario("componentize-go", &app).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn python() {
     if let Some(app) = prebuilt("py-jobs", "jobs.wasm") {
         scenario("python", &app).await;
