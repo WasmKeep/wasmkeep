@@ -1054,12 +1054,12 @@ each, but they grow with use, not with what is live, so size them:
   Version collection (after each deploy, and `wasmkeep assets collect`)
   also deletes a version directory outside the current version's chain
   of previous versions once every object in it is older than
-  `--version-retention-secs` (a day at least for one without a
-  manifest: a deploy still uploading), except a version whose previous
-  version is the current one (the one you just rolled back from, or one
-  a deploy may reuse). It deletes none of them while a manifest in the
-  chain cannot be read: the versions behind such a manifest stay, with
-  their Wasm components.
+  `--version-retention-secs`, except a version whose previous version
+  is the current one (the one you just rolled back from, or one a deploy
+  may reuse). It deletes none of them while a manifest in the chain
+  cannot be read: the versions behind such a manifest stay, with their
+  Wasm components. A directory without a manifest (a deploy that failed
+  while uploading) is never deleted: a retried deploy may reuse it.
 - **The leases of nodes that did not stop cleanly.** The live nodes
   remove a node lease a day after a clean stop (once the app's upgrade
   to 0.9 is finalized); a lease left by a crash

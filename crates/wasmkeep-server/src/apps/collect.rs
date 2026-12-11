@@ -32,15 +32,21 @@
 //!   `previous` is the `current` it read (a version id hashes its
 //!   `previous`), so the directories a deploy may adopt are exactly those
 //!   children. The version just rolled back from is one of them too;
-//! - every object in it is older than the retention window, and older
-//!   than a day for a directory without a manifest (a deploy writes its
-//!   components before its manifest, and the directory of a deploy still
-//!   uploading has none);
+//! - it has a manifest. A directory without one is never collected: its
+//!   `previous` cannot be read, and a deploy retried on the same
+//!   `current` writes the same id, keeps the components already there
+//!   with their old times (`put_once`) and checks only its manifest
+//!   before it switches, so no age makes such a directory safe. A deploy
+//!   that failed before its manifest stays as residue;
+//! - every object in it is older than the retention window;
 //! - `current` is the same version and `seq` as when the pass began,
-//!   read again before each directory.
+//!   read again before the directory and before each of its deletes.
 //!
 //! No node needs such a directory: nodes load only the version `current`
-//! names, and a rollback walks the lineage.
+//! names, and a rollback walks the lineage. What is left is one race, as
+//! for the lineage rule: a rollback that makes the directory's parent
+//! current and a deploy that adopts the directory, both between one read
+//! of `current` and the delete after it.
 
 use std::collections::HashSet;
 use std::time::Duration;
@@ -180,8 +186,8 @@ impl AppRef {
 
     /// Deletes the version directories outside the current version's
     /// lineage that no deploy can still adopt, once each is older than
-    /// `retention` (a day at least without a manifest), measured against
-    /// `now_ms` (see the module's "Versions outside the lineage"). Returns
+    /// `retention`, measured against `now_ms` (see the module's "Versions
+    /// outside the lineage"). Returns
     /// how many went. Stops at `start`'s deadline, or once `current`
     /// changes.
     async fn collect_orphans_at(
@@ -210,15 +216,10 @@ impl AppRef {
         orphans.sort();
         let window = i64::try_from(retention.as_millis()).unwrap_or(i64::MAX);
         let cutoff = now_ms.saturating_sub(window);
-        let bare_cutoff = now_ms.saturating_sub(window.max(WITHOUT_MANIFEST_MS));
         let mut deleted = 0;
         for version in orphans {
-            if start.is_some_and(expired) {
+            if start.is_some_and(expired) || !self.still_current(&current).await? {
                 break;
-            }
-            match self.current().await? {
-                Some(now) if now.version == current.version && now.seq == current.seq => {}
-                _ => break, // another deploy or a rollback: stop here
             }
             let objects: Vec<object_store::ObjectMeta> = self
                 .store
@@ -239,39 +240,36 @@ impl AppRef {
                 continue;
             }
             let manifest = self.manifest_path(&version);
-            let has_manifest = objects.iter().any(|o| o.location == manifest);
+            // Without a manifest: never (a retried deploy may adopt it).
+            if !objects.iter().any(|o| o.location == manifest) {
+                continue;
+            }
+            match self.manifest(&version).await {
+                // A child of `current`: a deploy may adopt it.
+                Ok(m) if m.previous.as_deref() == Some(current.version.as_str()) => continue,
+                Ok(_) => {}
+                // Unreadable (perhaps newer), or gone since the listing.
+                Err(DeployError::Corrupt(_)) => continue,
+                Err(e) => return Err(e),
+            }
             let newest = objects
                 .iter()
                 .map(|o| o.last_modified.timestamp_millis())
                 .max()
                 .unwrap_or(i64::MAX);
-            if has_manifest {
-                match self.manifest(&version).await {
-                    // A child of `current`: a deploy may adopt it.
-                    Ok(m) if m.previous.as_deref() == Some(current.version.as_str()) => continue,
-                    Ok(_) => {}
-                    // Unreadable (perhaps newer), or gone since the listing.
-                    Err(DeployError::Corrupt(_)) => continue,
-                    Err(e) => return Err(e),
-                }
-                if newest > cutoff {
-                    continue;
-                }
-            } else if newest > bare_cutoff {
+            if newest > cutoff {
                 continue;
             }
-            if start.is_some_and(expired) {
+            if start.is_some_and(expired) || !self.still_current(&current).await? {
                 break;
             }
             // The manifest first: from here on no deploy finds it written.
-            if has_manifest {
-                match self.store.delete(&manifest).await {
-                    Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
-                    Err(e) => return Err(bucket(e)),
-                }
+            match self.store.delete(&manifest).await {
+                Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
+                Err(e) => return Err(bucket(e)),
             }
             for object in objects.iter().filter(|o| o.location != manifest) {
-                if start.is_some_and(expired) {
+                if start.is_some_and(expired) || !self.still_current(&current).await? {
                     return Ok(deleted);
                 }
                 match self.store.delete(&object.location).await {
@@ -282,6 +280,14 @@ impl AppRef {
             deleted += 1;
         }
         Ok(deleted)
+    }
+
+    /// Whether `current` is still the version and `seq` read as `then`.
+    async fn still_current(&self, then: &super::Current) -> Result<bool, DeployError> {
+        Ok(matches!(
+            self.current().await?,
+            Some(now) if now.version == then.version && now.seq == then.seq
+        ))
     }
 
     /// Every version of `current`'s lineage, if it is known to its end:
@@ -310,11 +316,6 @@ impl AppRef {
         Ok(Some(lineage))
     }
 }
-
-/// How old every object of a version directory without a manifest must be
-/// before it is collected outside the lineage, whatever the retention
-/// window: a day, far beyond a deploy's uploads.
-const WITHOUT_MANIFEST_MS: i64 = 24 * 60 * 60 * 1000;
 
 /// Whether `id` has the shape of the ids deploys generate
 /// (`Manifest::version_id`: 16 lowercase hex digits): the only directories
@@ -661,8 +662,8 @@ mod tests {
     /// #483: past the window, a version outside the lineage goes whole;
     /// the lineage, `current`, the children of `current` (a deploy may
     /// adopt one: its id hashes its `previous`) and anything not shaped
-    /// like a generated id stay. A directory without a manifest waits a
-    /// day whatever the window.
+    /// like a generated id stay. A directory without a manifest stays at
+    /// any age.
     #[tokio::test]
     async fn versions_outside_the_lineage_go_except_what_a_deploy_may_adopt() {
         let (store, app) = with_orphans().await;
@@ -680,16 +681,18 @@ mod tests {
             keys.contains(&format!("apps/acme/shop/{ROLLED_BACK}/manifest")),
             "{keys:?}"
         );
-        // A day later, the upload that never finished goes too.
-        let later = crate::alarm::now_ms_i64() + WITHOUT_MANIFEST_MS + 60_000;
+        // A directory without a manifest stays at any age: a deploy
+        // retried on the same `current` writes the same id and keeps the
+        // components already there, with their old times.
+        let later = crate::alarm::now_ms_i64() + 30 * 24 * 3_600_000;
         assert_eq!(
             app.collect_orphans_at(Duration::ZERO, later, None)
                 .await
                 .unwrap(),
-            1
+            0
         );
         let keys = versions(&store).await;
-        assert!(!present(&keys, UPLOADING), "{keys:?}");
+        assert!(present(&keys, UPLOADING), "{keys:?}");
         assert!(present(&keys, ROLLED_BACK), "{keys:?}");
         assert!(present(&keys, "v7"), "{keys:?}");
     }
@@ -728,7 +731,7 @@ mod tests {
         )
         .await;
         let before = versions(&store).await;
-        let later = crate::alarm::now_ms_i64() + 2 * WITHOUT_MANIFEST_MS;
+        let later = crate::alarm::now_ms_i64() + 2 * 24 * 3_600_000;
         assert_eq!(
             app.collect_orphans_at(Duration::ZERO, later, None)
                 .await
@@ -769,7 +772,7 @@ mod tests {
         )
         .await;
         let before = versions(&store).await;
-        let later = crate::alarm::now_ms_i64() + 2 * WITHOUT_MANIFEST_MS;
+        let later = crate::alarm::now_ms_i64() + 2 * 24 * 3_600_000;
         assert_eq!(
             app.collect_orphans_at(Duration::ZERO, later, None)
                 .await

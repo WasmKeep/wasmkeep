@@ -107,14 +107,15 @@ The text under a version's heading is its GitHub release text
   ignore the key, so nothing is gated and a rollback reads these
   databases.
 - **Version collection also deletes versions outside the rollback chain**
-  (#483): a version rolled back from long ago, the directory of a deploy
-  that failed, the versions behind one whose manifest is gone. A
-  directory goes once every object in it is older than
-  `--version-retention-secs` (a day at least without a manifest), unless
-  its previous version is the current one (the version just rolled back
-  from, or one a deploy may reuse); nothing outside the chain goes while
-  a manifest in it cannot be read. ADR 0012 and the operations page say
-  what the bucket still keeps.
+  (#483): a version rolled back from long ago, a deploy that failed after
+  its manifest, the versions behind one whose manifest is gone. A
+  directory with a manifest goes once every object in it is older than
+  `--version-retention-secs`, unless its previous version is the current
+  one (the version just rolled back from, or one a deploy may reuse);
+  nothing outside the chain goes while a manifest in it cannot be read,
+  and a directory without a manifest never goes (a retried deploy may
+  reuse it). ADR 0012 and the operations page say what the bucket still
+  keeps.
 - **Idle expiry: visits to actors already deleted have a cap of their
   own** (#521), 1,000 a pass, and no longer spend the 100 expiries. A
   collecting node that restarted (its memory of deleted records gone)

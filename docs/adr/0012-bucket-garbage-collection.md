@@ -228,20 +228,24 @@ goes, manifest first, only when the lineage is known to its end (no
 manifest in it present but unreadable, no `previous` that is not an id,
 no cycle: otherwise nothing outside it is deleted), its name has the
 shape of a generated version id (16 lowercase hex digits) and it holds
-only objects directly under it, it is not a child of the current
-version (a manifest whose `previous` is `current`'s version), every
-object in it is older than the retention window (a day at least for a
-directory without a manifest), and `current` is unchanged since the
-pass began, read again before each directory. The child rule is what
+only objects directly under it, it has a manifest and is not a child of
+the current version (a manifest whose `previous` is `current`'s
+version), every object in it is older than the retention window, and
+`current` is unchanged since the pass began, read again before the
+directory and before each of its deletes. A directory without a
+manifest is never collected: a deploy retried on the same `current`
+writes the same id, keeps the components already there with their old
+times (`put_once`) and checks only its manifest before it switches, so
+no age makes one safe (from the review of this rule). The child rule is what
 keeps a directory a deploy may still point `current` at: a version id
 hashes its `previous`, and a deploy writes, or finds written and adopts,
 only a version whose `previous` is the `current` it read; the version a
 rollback just stepped back from is such a child too, and nodes load only
 what `current` names. What stays: the children of the current version,
-and everything behind an unreadable manifest. The same race as the
-lineage rule remains: a deploy that adopts a directory in the instant
-between the re-read of `current` and its deletes, here only after a
-rollback made that directory's parent current in that instant.
+the directories without a manifest, and everything behind an unreadable
+manifest. One race remains, narrower than the lineage rule's: a rollback
+that makes the directory's parent current and a deploy that adopts the
+directory, both between one read of `current` and the delete after it.
 
 ## Plan
 
