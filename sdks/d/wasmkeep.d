@@ -53,6 +53,7 @@ import envi = wit.wasmkeep.actor.env.imports;
 import http = wit.wasi.http.types.imports;
 import streams = wit.wasi.io.streams.imports;
 import wallclock = wit.wasi.clocks.wall_clock.imports;
+import outgoing = wit.wasi.http.outgoing_handler.imports;
 
 
 // The bindings take mutable lists; the host only reads them.
@@ -105,13 +106,18 @@ private void setError(const(char)[] kind, const(char)[] message) @trusted {
     if (errorLen) memcpy(errorBuf.ptr, message.ptr, errorLen);
 }
 
-/// The message of the last failed statement, call or body read.
+/// (For the client modules.) Sets lastError and lastErrorKind; kind must
+/// outlive the event (a literal).
+void __setError(const(char)[] kind, const(char)[] message) @trusted { setError(kind, message); }
+
+/// The message of the last failed statement, call, body read or fetch.
 const(char)[] lastError() @trusted => errorBuf[0 .. errorLen];
 
 /// Its kind: an sql-error-kind ("syntax", "constraint", "bind",
 /// "multiple-statements", "quota-exceeded", "not-allowed", "internal") or
 /// a call-error case ("invalid-address", "reentrant", "too-large",
-/// "timeout", "failed"), or "body" for request body reads.
+/// "timeout", "failed"), "body" for request body reads, "fetch" for
+/// outbound requests, or a client's kind (see wasmkeep_clients).
 const(char)[] lastErrorKind() @trusted => errorKindName;
 
 private __gshared const(char)[] failure;
@@ -554,6 +560,369 @@ Response withHeader(Response r, const(char)[] name, const(char)[] value) @truste
     return r;
 }
 
+// ----------------------------------------------------------- outbound HTTP
+
+/// What `fetchUrl` sends. Every field is optional.
+struct FetchOptions {
+    /// GET unless given.
+    const(char)[] method;
+    const(Header)[] headers;
+    const(ubyte)[] body;
+    /// Bounds connecting, the first byte of the response and each gap
+    /// between bytes (ms); 10 s unless given.
+    ulong timeoutMs;
+    /// How many bytes of the response body are kept (the rest is dropped
+    /// unread, and the response still succeeds); 16 MiB unless given.
+    size_t limit;
+}
+
+/// A response to `fetchUrl`. `ok` is false when the request failed (then
+/// `lastError()`, kind "fetch").
+struct Fetched {
+    bool ok;
+    ushort status;
+    /// In the order they arrived, names in lower case.
+    const(Header)[] headers;
+    /// The whole body, or its first `limit` bytes.
+    const(ubyte)[] body;
+
+    /// The first value of header name (any case), or null.
+    const(char)[] header(const(char)[] name) const {
+        foreach (h; headers) if (equalFold(h.name, name)) return h.value;
+        return null;
+    }
+}
+
+/// Sends an outbound HTTP request to url (`http://` or `https://`) and
+/// waits for the response, as the Rust SDK's `http::fetch` does. A failure
+/// is described in `lastError()` (refused, timeout, ...), ready to log. A
+/// body that breaks before its end and before the limit (the connection
+/// closes short of its Content-Length or inside a chunk, a reset, a timeout
+/// between bytes) is a failure starting `<url>: incomplete body:`, not the
+/// status with the bytes that came.
+///
+/// The actor's event waits meanwhile (other events to it queue); waiting
+/// does not count against its CPU budget, but does against the event's
+/// wall-clock limit (30 s by default). The host's egress rules apply. The
+/// response lives until the event ends.
+Fetched fetchUrl(const(char)[] url, FetchOptions options = FetchOptions.init) @trusted {
+    Fetched out_;
+    const(char)[] authority, path;
+    bool https;
+    if (!splitUrl(url, https, authority, path)) return out_;
+    const ulong timeout = (options.timeoutMs ? options.timeoutMs : 10_000) * 1_000_000;
+    const size_t limit = options.limit ? options.limit : 16 << 20;
+
+    auto fields = http.Fields.makeNew();
+    bool sized = false;
+    foreach (h; options.headers) {
+        auto added = fields.borrow.append(ws(h.name), wb(cast(const(ubyte)[]) h.value));
+        if (added.isErr) {
+            auto e = added.unwrapErr;
+            e.witFree;
+            fields.witDrop;
+            return fetchFailed("header ", h.name, ": not allowed or invalid");
+        }
+        sized = sized || equalFold(h.name, "content-length");
+    }
+    // A known length rather than a chunked body: some servers refuse
+    // requests without one.
+    if (options.body.length && !sized) {
+        char[20] digits;
+        size_t at = digits.length;
+        size_t n = options.body.length;
+        do {
+            digits[--at] = cast(char)('0' + n % 10);
+            n /= 10;
+        } while (n);
+        appendField(fields, "content-length", digits[at .. $]);
+    }
+    auto request = http.OutgoingRequest.makeNew(fields);
+    const set = request.borrow.setMethod(outgoingMethod(options.method)).isOk
+        && request.borrow.setScheme(Option!(http.Scheme).makeSome(https ? http.Scheme.https() : http.Scheme.http())).isOk
+        && request.borrow.setAuthority(Option!WitString.makeSome(ws(authority))).isOk
+        && request.borrow.setPathWithQuery(Option!WitString.makeSome(ws(path))).isOk;
+    if (!set) {
+        request.witDrop;
+        return fetchFailed(url, ": invalid request");
+    }
+    auto bodyResult = request.borrow.body_();
+    if (bodyResult.isErr) {
+        request.witDrop;
+        return fetchFailed("request body unavailable");
+    }
+    auto outBody = bodyResult.unwrap;
+    auto opts = http.RequestOptions.makeNew();
+    cast(void) opts.borrow.setConnectTimeout(Option!(http.Duration).makeSome(timeout));
+    cast(void) opts.borrow.setFirstByteTimeout(Option!(http.Duration).makeSome(timeout));
+    cast(void) opts.borrow.setBetweenBytesTimeout(Option!(http.Duration).makeSome(timeout));
+    auto handled = outgoing.handle(request, Option!(http.RequestOptions).makeSome(opts));
+    if (handled.isErr) {
+        auto e = handled.unwrapErr;
+        outBody.witDrop;
+        auto r = fetchFailed(errorCodeName(e));
+        e.witFree;
+        return r;
+    }
+    auto future = handled.unwrap;
+
+    // The body, then its end. A body whose stream breaks means the request
+    // ended first: either it failed, and the response says why, or the
+    // server already answered, and that answer is the result.
+    bool written = true;
+    if (options.body.length) {
+        auto opened = outBody.borrow.write();
+        if (opened.isOk) {
+            auto s = opened.unwrap;
+            for (size_t at = 0; at < options.body.length; at += 4096) {
+                auto end = at + 4096 < options.body.length ? at + 4096 : options.body.length;
+                auto w = s.borrow.blockingWriteAndFlush(wb(options.body[at .. end]));
+                if (w.isErr) {
+                    auto e = w.unwrapErr;
+                    e.witDrop;
+                    written = false;
+                    break;
+                }
+            }
+            s.witDrop;
+        } else {
+            written = false;
+        }
+    }
+    if (written) {
+        auto finished = http.OutgoingBody.finish(outBody, Option!(http.Trailers).makeNone());
+        if (finished.isErr) {
+            auto e = finished.unwrapErr;
+            auto r = fetchFailed(errorCodeName(e));
+            e.witFree;
+            future.witDrop;
+            return r;
+        }
+    } else {
+        outBody.witDrop;
+    }
+    const(char)[] sending = written ? "" : "sending the body: ";
+
+    // The response head.
+    auto got = future.borrow.get();
+    if (got.isNone) {
+        auto ready = future.borrow.subscribe();
+        ready.borrow.block();
+        ready.witDrop;
+        got = future.borrow.get();
+    }
+    if (got.isNone || got.unwrap.isErr) {
+        future.witDrop;
+        return fetchFailed(sending, "response already taken");
+    }
+    auto inner = got.unwrap.unwrap;
+    if (inner.isErr) {
+        auto e = inner.unwrapErr;
+        auto r = fetchFailed(sending, errorCodeName(e));
+        e.witFree;
+        future.witDrop;
+        return r;
+    }
+    auto response = inner.unwrap;
+    out_.status = response.borrow.status();
+    auto headers = response.borrow.headers();
+    auto entries = headers.borrow.entries();
+    auto hs = cast(Header*) eventAlloc(entries.length * Header.sizeof);
+    foreach (i, ref e; entries[]) hs[i] = Header(eventCopy(e[0][]), eventCopy(cast(const(char)[]) e[1][]));
+    out_.headers = hs[0 .. entries.length];
+    entries.witFree;
+    headers.witDrop;
+
+    // The body, up to the limit.
+    auto consumed = response.borrow.consume();
+    if (consumed.isErr) {
+        response.witDrop;
+        future.witDrop;
+        return fetchFailed(url, ": response body already taken");
+    }
+    auto incomingBody = consumed.unwrap;
+    auto opened = incomingBody.borrow.stream();
+    if (opened.isErr) {
+        incomingBody.witDrop;
+        response.witDrop;
+        future.witDrop;
+        return fetchFailed(url, ": incomplete body: its stream was already taken");
+    }
+    auto stream = opened.unwrap;
+    ubyte* buf = null;
+    size_t len = 0;
+    bool ended = false;
+    char[160] why;
+    const(char)[] broken = null;
+    while (len < limit) {
+        const want = limit - len < 65536 ? limit - len : 65536;
+        auto chunk = stream.borrow.blockingRead(want);
+        if (chunk.isErr) {
+            auto e = chunk.unwrapErr;
+            if (e.tag == streams.StreamError.Tag.closed) {
+                ended = true;
+            } else {
+                broken = "stream error";
+                auto f = e.getLastOperationFailed;
+                auto code = http.httpErrorCode(f.borrow);
+                if (code.isSome) {
+                    broken = copyInto(why, errorCodeName(code.unwrap));
+                    code.unwrap.witFree;
+                } else {
+                    auto text = f.borrow.toDebugString();
+                    broken = copyInto(why, text[]);
+                    text.witFree;
+                }
+            }
+            e.witDrop;
+            break;
+        }
+        auto bytes = chunk.unwrap;
+        if (bytes.length) {
+            auto grown = cast(ubyte*) realloc(buf, len + bytes.length);
+            if (!grown) assert(0, "out of memory");
+            buf = grown;
+            memcpy(buf + len, bytes.ptr, bytes.length);
+            len += bytes.length;
+        }
+        bytes.witFree;
+    }
+    if (buf) keep(buf);
+    out_.body = buf ? buf[0 .. len] : null;
+    stream.witDrop;
+    if (broken !is null || !ended) {
+        // Broken, or at the limit (the rest is dropped unread).
+        incomingBody.witDrop;
+        response.witDrop;
+        future.witDrop;
+        if (broken !is null) return fetchFailed(url, ": incomplete body: ", broken);
+        out_.ok = true;
+        return out_;
+    }
+    // Closed: the body's own end, unless the trailers say otherwise.
+    auto trailers = http.IncomingBody.finish(incomingBody);
+    auto t = trailers.borrow.get();
+    if (t.isNone) {
+        auto ready = trailers.borrow.subscribe();
+        ready.borrow.block();
+        ready.witDrop;
+        t = trailers.borrow.get();
+    }
+    const(char)[] failure = null;
+    if (t.isNone || t.unwrap.isErr) {
+        failure = "its trailers were already taken";
+    } else if (t.unwrap.unwrap.isErr) {
+        failure = copyInto(why, errorCodeName(t.unwrap.unwrap.unwrapErr));
+    }
+    t.witDrop; // the trailers received: the future's child, dropped first
+    t.witFree;
+    trailers.witDrop;
+    response.witDrop;
+    future.witDrop;
+    if (failure !is null) return fetchFailed(url, ": incomplete body: ", failure);
+    out_.ok = true;
+    return out_;
+}
+
+/// A failed fetch: lastError is the parts joined (cut to its buffer).
+private Fetched fetchFailed(Parts...)(Parts parts) @trusted {
+    char[512] buf;
+    size_t n = 0;
+    foreach (p; parts) {
+        const(char)[] s = p;
+        const take = s.length < buf.length - n ? s.length : buf.length - n;
+        if (take) memcpy(buf.ptr + n, s.ptr, take);
+        n += take;
+    }
+    setError("fetch", buf[0 .. n]);
+    return Fetched.init;
+}
+
+private const(char)[] copyInto(return ref char[160] buf, const(char)[] s) @trusted {
+    const n = s.length < buf.length ? s.length : buf.length;
+    if (n) memcpy(buf.ptr, s.ptr, n);
+    return buf[0 .. n];
+}
+
+/// The error-code case's name in WIT's kebab case (connection-refused),
+/// with its text for an internal error.
+private const(char)[] errorCodeName(ref const http.ErrorCode e) @trusted {
+    __gshared char[160] buf;
+    size_t n = 0;
+    void put(char c) {
+        if (n < buf.length) buf[n++] = c;
+    }
+    sw: switch (e.tag) {
+        static foreach (name; __traits(allMembers, http.ErrorCode.Tag)) {
+            case __traits(getMember, http.ErrorCode.Tag, name):
+                foreach (c; name) {
+                    if (c >= 'A' && c <= 'Z') {
+                        put('-');
+                        put(cast(char)(c + 32));
+                    } else {
+                        put(c);
+                    }
+                }
+                break sw;
+        }
+        default:
+            put('?');
+    }
+    if (e.tag == http.ErrorCode.Tag.internalError && e.getInternalError.isSome) {
+        put(':');
+        put(' ');
+        foreach (c; e.getInternalError.unwrap[]) put(c);
+    }
+    return buf[0 .. n];
+}
+
+private http.Method outgoingMethod(const(char)[] m) @trusted {
+    if (!m.length || equalFold(m, "GET")) return http.Method.get();
+    if (equalFold(m, "HEAD")) return http.Method.head();
+    if (equalFold(m, "POST")) return http.Method.post();
+    if (equalFold(m, "PUT")) return http.Method.put();
+    if (equalFold(m, "DELETE")) return http.Method.delete_();
+    if (equalFold(m, "PATCH")) return http.Method.patch();
+    if (equalFold(m, "OPTIONS")) return http.Method.options();
+    auto upper = cast(char*) eventAlloc(m.length);
+    foreach (i, c; m) upper[i] = c >= 'a' && c <= 'z' ? cast(char)(c - 32) : c;
+    return http.Method.other(WitString(upper[0 .. m.length]));
+}
+
+/// Splits url into its scheme, authority and path with query, as the Rust
+/// SDK does; on failure sets lastError and returns false.
+private bool splitUrl(const(char)[] url, out bool https, out const(char)[] authority,
+        out const(char)[] path) @trusted {
+    size_t sep = 0;
+    while (sep + 3 <= url.length && url[sep .. sep + 3] != "://") sep++;
+    if (sep + 3 > url.length) {
+        fetchFailed(url, ": no scheme");
+        return false;
+    }
+    auto scheme = url[0 .. sep], rest = url[sep + 3 .. $];
+    if (scheme == "https") {
+        https = true;
+    } else if (scheme != "http") {
+        fetchFailed(url, ": unsupported scheme ", scheme);
+        return false;
+    }
+    size_t cut = 0;
+    while (cut < rest.length && rest[cut] != '/' && rest[cut] != '?') cut++;
+    authority = rest[0 .. cut];
+    path = cut < rest.length ? rest[cut .. $] : "/";
+    if (path[0] != '/') {
+        auto p = cast(char*) eventAlloc(path.length + 1);
+        p[0] = '/';
+        memcpy(p + 1, path.ptr, path.length);
+        path = p[0 .. path.length + 1];
+    }
+    if (!authority.length) {
+        fetchFailed(url, ": no host");
+        return false;
+    }
+    return true;
+}
+
 private bool equalFold(const(char)[] a, const(char)[] b) {
     if (a.length != b.length) return false;
     foreach (i; 0 .. a.length) {
@@ -727,7 +1096,9 @@ mixin template Actor(H) {
         @(wit.common.witExport("on-init"))
         @(wit.common.witInterface("$root"))
         wit.common.Result!(void, wit.common.WitString) onInit() {
-            static if (__traits(hasMember, H, "init")) H.init();
+            // Every struct has an `init` property: only a static function
+            // of that name is the hook.
+            static if (__traits(isStaticFunction, __traits(getMember, H, "init"))) H.init();
             return wasmkeep.__finishHook();
         }
 

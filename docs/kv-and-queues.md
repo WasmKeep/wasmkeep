@@ -556,6 +556,64 @@ The differences from Rust are the C ones, in Zig terms:
   an error makes `handleDelivery` return it, so `fetch` answers 500 and the
   queue retries the batch with its backoff.
 
+## D
+
+The D SDK's clients are in
+[`wasmkeep_clients.d`](../sdks/d/wasmkeep_clients.d) (build it and
+`wasmkeep_wire.d` beside `wasmkeep.d`): `kvClient`, `queueClient` and
+`handleDelivery`, in the SDK's `-betterC` style. Its protocol code is its
+own, checked against the same golden bytes as the other SDKs'.
+[`examples/d-jobs`](../examples/d-jobs) is the jobs app in D.
+
+```d
+import wasmkeep;
+import wasmkeep_clients;
+
+__gshared store = kvClient("kv", 8);                 // or .withReadCache(60_000)
+__gshared emails = queueClient("queue/emails");
+
+bool example() {
+    ulong v1;
+    if (!store.put("user:42", "Ada", v1)) return false; // the new version, once durable
+    KvEntry e;
+    if (store.get("user:42", e) == 1) { /* e.value, e.version_, e.expiresAt */ }
+    ulong v2;
+    if (!store.compareAndSet("user:42", Expect.at(v1), "Ada L.", v2)
+            && lastErrorKind == "conflict") { /* it moved */ }
+    PutOptions ttl;
+    ttl.ttlMs = 60_000;
+    store.put("session:9", "...", v2, ttl);
+    const(ubyte)[][] page;
+    store.list("user:", 100, page);
+    ulong id;
+    return emails.send("welcome ada@example.com", id);
+}
+
+Outcome work(const(char)[] queue, ref const QueueMessage m) {
+    return Outcome.ack; // or Outcome.retry, or Outcome.retryAfter(500)
+}
+
+struct App {
+    static Response fetch(ref Request req) {
+        if (isDelivery(req)) return handleDelivery!work(req);
+        return replyText(200, "ok\n");
+    }
+}
+
+mixin Actor!App;
+```
+
+The differences from Rust:
+
+- **Errors**: an operation returns `false` (or -1 where it otherwise
+  answers 1 or 0) and sets `lastError()`, worded as in Rust, and
+  `lastErrorKind()`: `conflict`, `key-too-long`, `call` or `refused`.
+- **Memory**: what the clients return (entries, key pages, leased messages,
+  dead letters) lives until the event ends, like the SDK's other results;
+  nothing is freed by hand. The read cache is the instance's.
+- **Names**: `delete` is a D keyword, so it is `remove` and `removeIf`;
+  `version` is one too, so fields are `version_`.
+
 ## Consistency and failure
 
 - **Per key, strongly consistent.** A shard handles one operation at a

@@ -289,6 +289,28 @@ message and status of the last failure are `wk.workflow.lastError()` and
 ([`examples/zig-jobs`](../examples/zig-jobs)) has the same order
 routes.
 
+### D
+
+The D SDK's `workflowClient`
+([`wasmkeep_clients.d`](../sdks/d/wasmkeep_clients.d)):
+
+```d
+__gshared orders = workflowClient("orders");
+
+bool example() {
+    WorkflowStatus s;
+    if (!orders.start("order-42", "item=book", s)) return false;
+    // stateName(s.state) ("running", "waiting", ...), s.wakeAt (0: none),
+    // s.waitingFor, s.hasOutput and s.output, s.error, s.positions
+    if (!orders.sendEvent("order-42", "approved")) return false;
+    return orders.cancel("order-42", s);
+}
+```
+
+A failure returns `false` with `lastErrorKind()` `unknown`, `finished`,
+`call` or `refused` and `lastError()` worded as in Rust. The jobs app in
+D ([`examples/d-jobs`](../examples/d-jobs)) has the same order routes.
+
 ## What is guaranteed
 
 - Every state reported (started, a step's result, a sleep's wake time, an
