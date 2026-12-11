@@ -173,6 +173,12 @@ pub struct NodeInfo {
     /// every live node of the app announces it
     /// ([`crate::upgrade::CONNECT_REDIS`]).
     pub can_connect_redis: bool,
+    /// It runs components built for WASI 0.3, an experimental world its
+    /// operator opted into (heartbeat line 11, `wasi3`, ADR 0048,
+    /// amendment of 2026-12-05, section 6): a version holding such a
+    /// component is deployed only while every live node of the app
+    /// announces it. Withheld by a node without the opt-in.
+    pub can_wasi3: bool,
     /// Durable store identity, independent of the capability gate.
     pub witness_store: Option<crate::witness::StoreId>,
     /// It has tracing on, so every hop it sends carries a `traceparent` it
@@ -469,6 +475,7 @@ impl NodeInfo {
             can_witness_open: words.can_witness_open,
             can_connect: words.can_connect,
             can_connect_redis: words.can_connect_redis,
+            can_wasi3: words.can_wasi3,
             witness_store: words.witness_store,
             can_trace: words.can_trace,
             process: words.process,
@@ -492,9 +499,8 @@ impl NodeInfo {
     /// (`take`, `front`, `handoff`, `ends`, `flush`, `rate_limits`, `restore`,
     /// `actor-restore`, `recorded-head`, `multi-app`, `assets`, `blobs`,
     /// `place`, `apart`, `genfloor`, `witness`, `witness-landings`,
-    /// `witness-open`, `connect`, `connect-redis`, `traces`). Readers ignore
-    /// words they do
-    /// not know.
+    /// `witness-open`, `connect`, `connect-redis`, `traces`, `wasi3`).
+    /// Readers ignore words they do not know.
     pub fn capabilities(&self) -> impl Iterator<Item = &'static str> {
         [
             (self.can_take, "take"),
@@ -518,6 +524,7 @@ impl NodeInfo {
             (self.can_connect, "connect"),
             (self.can_connect_redis, "connect-redis"),
             (self.can_trace, "traces"),
+            (self.can_wasi3, "wasi3"),
         ]
         .into_iter()
         .filter_map(|(has, word)| has.then_some(word))
@@ -568,6 +575,7 @@ impl NodeInfo {
             can_witness_open: words.contains(&"witness-open"),
             can_connect: words.contains(&"connect"),
             can_connect_redis: words.contains(&"connect-redis"),
+            can_wasi3: words.contains(&"wasi3"),
             witness_store: words.iter().find_map(|w| {
                 let value = w.strip_prefix("witness-store=")?;
                 if value.len() != 32
@@ -686,6 +694,8 @@ pub struct Membership<D, C> {
     load_source: std::sync::OnceLock<LoadFn>,
     /// Published on line 11 as `place` (ADR 0041, section 9).
     place: bool,
+    /// Published on line 11 as `wasi3` (ADR 0048, amendment, section 6).
+    wasi3: bool,
     /// Published on line 11 as `traces` (ADR 0044, section 4).
     traces: bool,
     witness_store: std::sync::OnceLock<crate::witness::StoreId>,
@@ -722,6 +732,7 @@ impl<D: Directory, C: Clock> Membership<D, C> {
             load: std::sync::Mutex::new(None),
             load_source: std::sync::OnceLock::new(),
             place: false,
+            wasi3: false,
             traces: false,
             witness_store: std::sync::OnceLock::new(),
             witness: std::sync::atomic::AtomicBool::new(false),
@@ -775,6 +786,15 @@ impl<D: Directory, C: Clock> Membership<D, C> {
     #[must_use]
     pub fn with_place(mut self, place: bool) -> Self {
         self.place = place;
+        self
+    }
+
+    /// Announces `wasi3` on line 11 (ADR 0048, amendment of 2026-12-05,
+    /// section 6): this process links components built for WASI 0.3, its
+    /// operator having opted in.
+    #[must_use]
+    pub fn with_wasi3(mut self, wasi3: bool) -> Self {
+        self.wasi3 = wasi3;
         self
     }
 
@@ -919,6 +939,7 @@ impl<D: Directory, C: Clock> Membership<D, C> {
             // manifest lines and secrets scope.
             can_connect: crate::upgrade::CONNECTIONS_BUILT,
             can_connect_redis: crate::upgrade::CONNECT_REDIS_BUILT,
+            can_wasi3: self.wasi3,
             witness_store: self.witness_store.get().copied(),
             can_trace: self.traces,
             process: self.process.clone(),
@@ -1282,6 +1303,7 @@ mod tests {
             can_witness_open: false,
             can_connect: false,
             can_connect_redis: false,
+            can_wasi3: false,
             witness_store: None,
             can_trace: false,
             process: None,
@@ -1346,6 +1368,7 @@ mod tests {
             can_witness_open: false,
             can_connect: false,
             can_connect_redis: false,
+            can_wasi3: false,
             witness_store: None,
             can_trace: false,
             process: None,
@@ -1627,6 +1650,7 @@ mod tests {
             can_witness_open: false,
             can_connect: false,
             can_connect_redis: false,
+            can_wasi3: false,
             witness_store: None,
             can_trace: false,
             process: None,
@@ -2192,6 +2216,7 @@ mod tests {
             can_witness_open: false,
             can_connect: false,
             can_connect_redis: false,
+            can_wasi3: false,
             witness_store: None,
             can_trace: false,
             ..loaded_node()
@@ -2230,6 +2255,19 @@ mod tests {
             Load::parse("load actors=1 sockets=2 actor_room=5").map(|l| l.actor_room),
             Some(Some(5))
         );
+        // `wasi3` (ADR 0048): read like the others, announced only by a
+        // node whose operator opted in, and unknown to older readers.
+        assert!(NodeInfo::words(Some("take wasi3")).can_wasi3);
+        assert!(!NodeInfo::words(Some("take traces")).can_wasi3);
+        assert!(!loaded_node().announces("wasi3"));
+        let opted_in = NodeInfo {
+            can_wasi3: true,
+            ..loaded_node()
+        };
+        assert!(opted_in.announces("wasi3"));
+        assert!(
+            NodeInfo::words(Some(&opted_in.capabilities().collect::<Vec<_>>().join(" "))).can_wasi3
+        );
         // `place` is a capability word like the others, off by default.
         assert!(NodeInfo::words(Some("take place")).can_place);
         assert!(!NodeInfo::words(Some("take")).can_place);
@@ -2257,6 +2295,7 @@ mod tests {
         let both = NodeInfo {
             can_connect: true,
             can_connect_redis: true,
+            can_wasi3: false,
             can_trace: true,
             ..loaded_node()
         };

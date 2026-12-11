@@ -704,7 +704,11 @@ impl AppRef {
     /// component and would stay not ready on the version. `given` are the
     /// components a deploy was given, already read; `kept`, `(version,
     /// class)`, those it keeps or a rollback brings back, read from the
-    /// bucket only when a live node lacks a word.
+    /// bucket every time: each is refused if it imports a `wasmkeep:*`
+    /// interface this build does not link ([`super::unlinked`], ADR 0052,
+    /// section 9), and if it targets WASI 0.3 while a live node lacks
+    /// `wasi3` (ADR 0048, amendment, section 6); it is compiled only when a
+    /// live node lacks another word.
     pub(super) async fn check_imports(
         &self,
         runtime: Option<&Runtime>,
@@ -713,11 +717,62 @@ impl AppRef {
     ) -> Result<(), DeployError> {
         let needs_any = given
             .iter()
-            .any(|(_, i)| i.flush || i.delete_self_durable || i.blobs || i.connect);
+            .any(|(_, i)| i.flush || i.delete_self_durable || i.blobs || i.connect || i.wasi3);
         if !needs_any && kept.is_empty() {
             return Ok(());
         }
+        // What the version keeps or brings back, whatever the words: a
+        // component this build cannot judge is refused (ADR 0052, section
+        // 9), and one built for WASI 0.3 needs `wasi3` below.
+        let mut kept_read = Vec::with_capacity(kept.len());
+        for (version, class) in kept {
+            let key = format!("{version}/{class}.wasm");
+            let (bytes, _) = self
+                .get(&key)
+                .await?
+                .ok_or_else(|| DeployError::Corrupt(format!("{key} (missing)")))?;
+            let who = if class == FRONT {
+                "the front".to_owned()
+            } else {
+                format!("class {class}")
+            };
+            if let Some(why) = super::unlinked(&who, &bytes) {
+                return Err(DeployError::Refused(format!("{}: {why}", self.name())));
+            }
+            kept_read.push((class.clone(), bytes));
+        }
         let readers = self.readers().await?;
+        let mut wasi3: Vec<&str> = given
+            .iter()
+            .filter(|(_, i)| i.wasi3)
+            .map(|(c, _)| c.as_str())
+            .collect();
+        wasi3.extend(
+            kept_read
+                .iter()
+                .filter(|(_, bytes)| wasmkeep_runtime::wasi_0_3_name(bytes).is_some())
+                .map(|(c, _)| c.as_str()),
+        );
+        if !wasi3.is_empty() {
+            let without = readers.without(&["wasi3"]).join(", ");
+            if !without.is_empty() {
+                let what = if wasi3 == [FRONT] {
+                    "the front targets".to_owned()
+                } else {
+                    format!(
+                        "class{} {} target{}",
+                        if wasi3.len() == 1 { "" } else { "es" },
+                        wasi3.join(", "),
+                        if wasi3.len() == 1 { "s" } else { "" }
+                    )
+                };
+                return Err(DeployError::NodesWithoutWasi3 {
+                    app: format!("{}/{}", self.tenant, self.app),
+                    nodes: without,
+                    what,
+                });
+            }
+        }
         // An import of `wasmkeep:connect` (ADR 0032, section 15), whether
         // or not the version declares a connection: refused while a live
         // node lacks `connect`, this `wasmkeep` lacks the connector, or the
@@ -729,15 +784,17 @@ impl AppRef {
             return Ok(());
         }
         let mut imports = given.to_vec();
-        if !kept.is_empty() {
+        if !kept_read.is_empty() {
             let own;
             let runtime = match runtime {
                 Some(r) => r,
                 None => {
-                    // Only compiles, to read imports: one instance slot,
-                    // not the default pool's 1,000 (a large virtual
-                    // reservation beside the node's own engine, #374).
+                    // Reads components of either world, and only compiles
+                    // to read imports: one instance slot, not the default
+                    // pool's 1,000 (a large virtual reservation beside the
+                    // node's own engine, #374).
                     own = Runtime::new(&wasmkeep_runtime::RuntimeConfig {
+                        experimental_wasi_0_3: true,
                         max_instances: 1,
                         ..wasmkeep_runtime::RuntimeConfig::default()
                     })
@@ -745,14 +802,9 @@ impl AppRef {
                     &own
                 }
             };
-            for (version, class) in kept {
-                let key = format!("{version}/{class}.wasm");
-                let (bytes, _) = self
-                    .get(&key)
-                    .await?
-                    .ok_or_else(|| DeployError::Corrupt(format!("{key} (missing)")))?;
+            for (class, bytes) in &kept_read {
                 let component = runtime
-                    .compile(&bytes)
+                    .compile(bytes)
                     .map_err(|e| DeployError::Invalid(class.clone(), format!("{e:#}")))?;
                 imports.push((class.clone(), StorageImports::of(runtime, &component)));
             }

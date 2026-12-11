@@ -181,6 +181,23 @@ pub enum DeployError {
         /// Their ids, comma separated.
         nodes: String,
     },
+    /// Live nodes of the app do not announce the capability word `wasi3`
+    /// (ADR 0048, amendment of 2026-12-05, section 6) while a component of
+    /// the version targets WASI 0.3: they run without the experimental
+    /// world, or predate it, and could not link it. There is no `--force`.
+    #[error(
+        "live nodes of {app} do not run WASI 0.3 components ({nodes}), which {what}: start \
+         every node of the app with --experimental-wasi-0-3 (0.14 or later) first, then deploy \
+         (this check has no --force)"
+    )]
+    NodesWithoutWasi3 {
+        /// `tenant/app`.
+        app: String,
+        /// Their ids, comma separated.
+        nodes: String,
+        /// The classes (or `_front`) built for WASI 0.3.
+        what: String,
+    },
     /// Live nodes of the app do not announce the capability word `blobs`
     /// (ADR 0030, section 11) while a class or the front imports
     /// `wasmkeep:actor/blobs`: they cannot link it, nor end an actor's
@@ -990,6 +1007,10 @@ pub struct StorageImports {
     /// `wasmkeep:connect/redis`: a node announcing `connect-redis`, on an
     /// app finalized at 0.14 (ADR 0032, section 4).
     pub connect_redis: bool,
+    /// Any `wasi:*@0.3.*` import or export: a component built for WASI
+    /// 0.3, linked only by a node announcing `wasi3` (ADR 0048, amendment
+    /// of 2026-12-05, section 6).
+    pub wasi3: bool,
 }
 
 impl StorageImports {
@@ -1001,6 +1022,11 @@ impl StorageImports {
         use wasmtime::component::types::ComponentItem;
         let engine = runtime.engine();
         let mut found = Self::default();
+        let ty = component.component_type();
+        found.wasi3 = ty
+            .imports(engine)
+            .chain(ty.exports(engine))
+            .any(|(name, _)| wasmkeep_runtime::is_wasi_0_3(name));
         for (name, item) in component.component_type().imports(engine) {
             let ComponentItem::ComponentInstance(instance) = item.ty else {
                 continue;
@@ -1027,6 +1053,27 @@ impl StorageImports {
         }
         found
     }
+}
+
+/// Why `wasm`, the component of `who` (`class <name>` or `the front`) that
+/// a deploy publishes or brings back, may not be written by this build
+/// (ADR 0052, section 9): it imports a `wasmkeep:*` interface, or a version
+/// of one, this build does not link ([`wasmkeep_wit::LINKED_INTERFACES`]).
+/// Checked on every component given, kept, rolled back to or restored,
+/// whatever the live nodes announce: a newer component's imports are
+/// judged only by a `wasmkeep` that knows them. `None`: it may be written
+/// as far as this check goes; bytes that are not a component are left to
+/// the compile, which refuses them wherever they are loaded.
+#[must_use]
+pub fn unlinked(who: &str, wasm: &[u8]) -> Option<String> {
+    let imports = wasmkeep_runtime::component_imports(wasm)?;
+    let name = wasmkeep_wit::unlinked_import(imports.iter().map(String::as_str))?;
+    Some(format!(
+        "{who} imports `{name}`, which this wasmkeep ({}) does not link: the component was \
+         built for a newer wasmkeep. Deploy, roll back or restore it with a wasmkeep that links \
+         it. Nothing was written",
+        wasmkeep_cluster::VERSION
+    ))
 }
 
 /// An error with its causes, for a message.

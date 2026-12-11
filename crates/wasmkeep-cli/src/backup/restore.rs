@@ -689,6 +689,22 @@ pub(super) async fn execute_settled(
                     apps::Manifest::parse(std::str::from_utf8(&blob(archive, ap, object).await?)?)
                         .with_context(|| format!("invalid manifest {tail} in backup"))?,
                 );
+            } else if let Some((_, file)) = tail.split_once('/')
+                && !file.contains('/')
+                && let Some(class) = file.strip_suffix(".wasm")
+            {
+                // Every component the restore brings back, as a deploy
+                // judges what it keeps (ADR 0052, section 9): one that
+                // imports a `wasmkeep:*` interface this build does not
+                // link is refused before anything is written.
+                let who = if class == "_front" {
+                    "the front".to_owned()
+                } else {
+                    format!("class {class}")
+                };
+                if let Some(why) = apps::unlinked(&who, &blob(archive, ap, object).await?) {
+                    anyhow::bail!("{}/{}: {why} (version {tail})", args.app.0, args.app.1);
+                }
             }
         }
     }

@@ -1,0 +1,33 @@
+// The actor world on WASI 0.3, experimental (docs/adr/0048-wasi-0-3-beside-0-2.md,
+// docs/wasi-0-3.md): WasmKeep's own interfaces, the same `wasmkeep:actor@0.2.0`
+// package as the 0.2 world, with the WASI side on 0.3. A node links it only
+// when its operator opts in (`serve --experimental-wasi-0-3`).
+//
+// It lives beside `../wit`, not in it: the 0.2 package directory is copied
+// into every SDK, and some of their generators cannot read WASI 0.3's WIT.
+// A guest resolves both directories, `../wit` first, as
+// examples/counter-p3 does.
+package wasmkeep:wasi3@0.1.0;
+
+/// An actor whose HTTP handler is `wasi:http/handler@0.3.0`. Its
+/// `wasmkeep:actor` imports are the 0.2 world's, unchanged, and block the
+/// instance while they run (ADR 0048, section 6). The lifecycle exports
+/// (`on-init`, `on-alarm`, the WebSocket hooks) stay synchronous.
+///
+/// Not provided: `wasi:sockets@0.3.0` and `wasi:filesystem@0.3.0`. A
+/// component that imports either is refused when it is loaded.
+world actor {
+    include wasmkeep:actor/actor-core@0.2.0;
+
+    import wasi:http/types@0.3.0;
+    import wasi:http/client@0.3.0;
+    import wasi:clocks/monotonic-clock@0.3.0;
+    import wasi:clocks/system-clock@0.3.0;
+    import wasi:random/random@0.3.0;
+    import wasi:random/insecure@0.3.0;
+    import wasi:random/insecure-seed@0.3.0;
+    import wasi:cli/stdout@0.3.0;
+    import wasi:cli/stderr@0.3.0;
+
+    export wasi:http/handler@0.3.0;
+}

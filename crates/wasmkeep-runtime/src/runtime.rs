@@ -24,6 +24,7 @@ pub struct Runtime {
     epoch_tick: Duration,
     measure_fuel: bool,
     max_hostcall_bytes: usize,
+    wasi_0_3: bool,
     _ticker: Arc<Ticker>,
 }
 
@@ -75,6 +76,13 @@ impl Runtime {
 
         let mut cfg = Config::new();
         cfg.wasm_component_model(true)
+            // The component model's asynchronous support (WASI 0.3, ADR
+            // 0048) is compiled in, and Wasmtime would turn it on by
+            // default: both halves are set from the opt-in, so a node
+            // without it builds the engine it built before the world
+            // existed.
+            .concurrency_support(config.experimental_wasi_0_3)
+            .wasm_component_model_async(config.experimental_wasi_0_3)
             .epoch_interruption(true)
             .consume_fuel(config.measure_fuel)
             .allocation_strategy(InstanceAllocationStrategy::Pooling(pool));
@@ -89,6 +97,7 @@ impl Runtime {
             epoch_tick: config.epoch_tick,
             measure_fuel: config.measure_fuel,
             max_hostcall_bytes: config.max_hostcall_bytes,
+            wasi_0_3: config.experimental_wasi_0_3,
             _ticker: Arc::new(ticker),
         })
     }
@@ -103,6 +112,25 @@ impl Runtime {
         self.max_instances
     }
 
+    /// Whether this engine runs WASI 0.3 components
+    /// ([`RuntimeConfig::experimental_wasi_0_3`]).
+    pub fn wasi_0_3(&self) -> bool {
+        self.wasi_0_3
+    }
+
+    /// Refuses a WASI 0.3 component on an engine without the opt-in,
+    /// naming the import and the flag ([`Error::Wasi03NotEnabled`]),
+    /// before Wasmtime's own validation error would.
+    pub(crate) fn check_world(&self, wasm: &[u8]) -> Result<(), Error> {
+        if self.wasi_0_3 {
+            return Ok(());
+        }
+        match crate::p3::wasi_0_3_name(wasm) {
+            Some(name) => Err(Error::Wasi03NotEnabled { name }),
+            None => Ok(()),
+        }
+    }
+
     /// The underlying engine, for compilation and building linkers.
     /// Use this runtime's store constructors to install CPU accounting and
     /// the effectively unlimited fuel allowance.
@@ -112,11 +140,13 @@ impl Runtime {
 
     /// Compiles a component in memory, without the cache.
     pub fn compile(&self, wasm: &[u8]) -> Result<Component, Error> {
+        self.check_world(wasm)?;
         Component::new(&self.engine, wasm).map_err(Error::compile)
     }
 
     /// Ahead-of-time compiles a component to bytes loadable by this engine.
     pub fn precompile(&self, wasm: &[u8]) -> Result<Vec<u8>, Error> {
+        self.check_world(wasm)?;
         self.engine
             .precompile_component(wasm)
             .map_err(Error::compile)

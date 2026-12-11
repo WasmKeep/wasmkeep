@@ -103,6 +103,8 @@ impl ComponentCache {
     /// without the cache. A failure to store the artifact is logged, and
     /// the component compiled is still returned.
     pub fn get_or_compile(&self, wasm: &[u8]) -> Result<Component, Error> {
+        // Before the cache: an artifact found there skips the compile.
+        self.runtime.check_world(wasm)?;
         let dir = match checked::open_dir(&self.dir) {
             Ok(dir) => dir,
             Err(why) => {

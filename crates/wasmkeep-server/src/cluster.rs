@@ -260,6 +260,10 @@ pub struct ClusterConfig {
     /// --no-placement` and `[process] placement = false` turn it off for
     /// every app of the process.
     pub placement: bool,
+    /// Announces `wasi3` (ADR 0048, amendment of 2026-12-05, section 6):
+    /// the process's runtime links components built for WASI 0.3. Off
+    /// unless `serve --experimental-wasi-0-3`.
+    pub wasi3: bool,
     /// Spread actors return home after a node rejoins (ADR 0040, section
     /// 14): on by default, off with placement, and off alone with `serve
     /// --no-rebalance` or `[process] rebalance = false`.
@@ -354,6 +358,7 @@ impl ClusterConfig {
             follows_app: false,
             process: None,
             placement: true,
+            wasi3: false,
             rebalance: true,
             rebalance_settings: None,
             withhold_witness: false,
@@ -969,6 +974,7 @@ impl Cluster {
         .with_app(serves)
         .with_reads_secrets(config.reads_secrets)
         .with_place(config.placement)
+        .with_wasi3(config.wasi3)
         // Tracing is set for the process before any node of it starts.
         .with_traces(crate::traces::enabled());
         let membership = match &config.version {

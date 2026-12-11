@@ -151,13 +151,30 @@ pub(super) fn build_class(
 ) -> Result<ActorClass, Error> {
     ActorAddress::new(tenant, name, "x")
         .map_err(|e| Error::InvalidClass(name.to_owned(), e.to_string()))?;
+    // The world is chosen from the component alone (ADR 0048, section 1).
+    let wasi3 = super::wasi3::targets(runtime.engine(), component);
+    let wasi3_linker;
+    let linker = if wasi3 {
+        if let Some(why) = super::wasi3::refused(runtime, component) {
+            return Err(Error::Wasi03Refused(name.to_owned(), why));
+        }
+        wasi3_linker = super::wasi3::linker(runtime)?;
+        &wasi3_linker
+    } else {
+        linker
+    };
     let pre = runtime
         .instantiate_pre(linker, component)
         .map_err(|e| Error::NotAnActor(name.to_owned(), Box::new(e)))?;
     ActorCorePre::new(pre.clone())
         .map_err(|e| Error::NotAnActor(name.to_owned(), e.into_boxed_dyn_error()))?;
-    ProxyPre::new(pre.clone())
-        .map_err(|e| Error::NotAnActor(name.to_owned(), e.into_boxed_dyn_error()))?;
+    if wasi3 {
+        super::wasi3::check_exports(&pre)
+            .map_err(|e| Error::NotAnActor(name.to_owned(), e.into_boxed_dyn_error()))?;
+    } else {
+        ProxyPre::new(pre.clone())
+            .map_err(|e| Error::NotAnActor(name.to_owned(), e.into_boxed_dyn_error()))?;
+    }
     Ok(ActorClass {
         pre,
         version: hex(&Sha256::digest(bytes)),

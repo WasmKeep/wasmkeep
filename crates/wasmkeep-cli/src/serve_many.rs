@@ -73,6 +73,9 @@ pub(crate) fn serve_many(file: &NodeFile, base: &ServeArgs) -> anyhow::Result<()
     let runtime = Runtime::new(&RuntimeConfig {
         max_instances: base.max_instances,
         cpu_budget: std::time::Duration::from_millis(base.cpu_budget_ms),
+        // One engine for the process: the opt-in is the process's.
+        experimental_wasi_0_3: base.experimental_wasi_0_3
+            || file.process.experimental_wasi_0_3 == Some(true),
         ..RuntimeConfig::default()
     })?;
     let pool = runtime.max_instances() as usize;
@@ -437,6 +440,7 @@ async fn start_runtime(
     cluster.follows_app = true;
     cluster.reads_secrets = !args.no_secrets;
     cluster.placement = !args.no_placement;
+    cluster.wasi3 = args.experimental_wasi_0_3;
     cluster.rebalance = !args.no_rebalance;
     cluster.withhold_witness = args.no_witness;
     cluster.app = format!("{tenant}/{name}");

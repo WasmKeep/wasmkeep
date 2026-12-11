@@ -1,0 +1,22 @@
+[package]
+name = "wasi3-actor"
+description = "Test-only WASI 0.3 actor: a counter with probes for the CPU budget, the wall, work left behind, outbound HTTP and the body cap."
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+# Built for wasm32-wasip2, so it is its own workspace, outside the host one.
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+wit-bindgen = { version = "=0.63.0", default-features = false, features = ["macros", "realloc", "async", "async-spawn", "std"] }
+
+[profile.release]
+opt-level = "s"
+strip = true
+lto = true
+codegen-units = 1

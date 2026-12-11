@@ -74,8 +74,31 @@ The text under a version's heading is its GitHub release text
   `bench/run.sh` measures them. In D, the clients are in
   `sdks/d/wasmkeep_clients.d` and `wasmkeep_wire.d`: compile `sdks/d/*.d`.
 
+- **WASI 0.3, experimental.** An actor class can be built for WASI 0.3
+  (`wasi:http/handler@0.3.0`, an `async` handler) and runs beside 0.2
+  classes on a node started with `--experimental-wasi-0-3` (or
+  `[process] experimental-wasi-0-3 = true`), for code its operator
+  trusts. Without it nothing changes: the engine is built as before, and
+  a 0.3 component is refused naming the import and the flag. A node that
+  opted in announces `wasi3`; a deploy or rollback holding a 0.3
+  component is refused while a live node of the app does not. One event
+  at a time as before; the instance is discarded after every event, so
+  no task outlives it; outbound HTTP goes through the same egress check;
+  no `wasi:sockets` or `wasi:filesystem` at 0.3; fronts stay on 0.2. Rust
+  first: [`examples/counter-p3`](examples/counter-p3), and
+  [WASI 0.3](docs/wasi-0-3.md) for what it does and does not promise.
+
 ### Changed
 
+- **A deploy refuses a component built for a newer `wasmkeep`.** Every
+  component a deploy, a rollback or a whole-app restore publishes or
+  brings back (given, kept, rolled back to, restored) is refused if it
+  imports a `wasmkeep:*` interface, or a version of one, this `wasmkeep`
+  does not link, whatever the live nodes announce. Before, only the
+  components given were link-checked, so an older `wasmkeep` could bring
+  back a kept or earlier component whose new imports it could not judge.
+  Deploy, roll back and restore with the `wasmkeep` of the nodes'
+  release or a newer one.
 - **Asking again after `actor move` exits with code 3 is safe once an
   app's upgrade to 0.14 is finalized** (#342). Each move request then
   carries an id of its own in its key (`<target>.<id>`), so a node

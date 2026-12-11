@@ -408,7 +408,11 @@ pub(super) fn deploy(args: DeployArgs) -> anyhow::Result<()> {
         rt.block_on(app_ref.rollback(args.allow_reopen))
             .map_err(named)?
     } else if let (Some(changes), Some(p)) = (file_changes, &project) {
-        let runtime = Runtime::new(&RuntimeConfig::default())?;
+        // Reads components of either world: the live nodes decide (`wasi3`).
+        let runtime = Runtime::new(&RuntimeConfig {
+            experimental_wasi_0_3: true,
+            ..RuntimeConfig::default()
+        })?;
         let shown = p.path.display().to_string();
         rt.block_on(app_ref.deploy_changes_with(&runtime, changes, |diff| {
             project::print_plan(&shown, tenant, name, diff);
@@ -434,7 +438,11 @@ pub(super) fn deploy(args: DeployArgs) -> anyhow::Result<()> {
              --expire-after-idle, --writes or a front flag (--front, --no-front, --front-config, \
              --front-requires), or --rollback"
         );
-        let runtime = Runtime::new(&RuntimeConfig::default())?;
+        // Reads components of either world: the live nodes decide (`wasi3`).
+        let runtime = Runtime::new(&RuntimeConfig {
+            experimental_wasi_0_3: true,
+            ..RuntimeConfig::default()
+        })?;
         let mut classes = Vec::new();
         for (class, path) in &args.actors {
             let wasm =
