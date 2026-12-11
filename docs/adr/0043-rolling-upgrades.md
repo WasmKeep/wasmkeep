@@ -275,6 +275,7 @@ format it really writes behind the gate, or the gate ships untested
 | Alarm index | Key shape only (`<class>.t/...` tagged, legacy read) | **Key shape: skipped silently**: no delivery from that node, no protection from idle expiry | **Frozen.** A new form needs a gate and a release in which both are written |
 | Sealed secrets | `wasmkeep-secrets 1`, also in the AEAD's associated data | Refused; node not ready | Gate. The `_front` scope is gated on `front` today |
 | Assets index | `wasmkeep-assets 1`, every line known, re-encoded byte for byte | Refused as an unreadable manifest | Gate (`assets` today; a new line needs a new header and word) |
+| Assets index with protected names | n/a (`wasmkeep-assets 2`, `protected` lines, from `0.14`, ADR 0030's amendment of 2026-12-11) | Refused as an unreadable manifest | Gate on the floor at `0.14` and `assets`; no new word. Written only for an index that carries a name; both headers are read from `0.14` |
 | File sweep record | `wasmkeep-blob-sweep 1` | Skipped on every pass, never aged out, its files never removed | Gate |
 | File count | `wasmkeep-blob-usage 1` | Treated as no count; lines after the fourth ignored | Extend by appended lines. A test |
 | App tombstone | Presence at `apps/<t>/<a>/deleted`; only `at` and `id` lines read | Still a tombstone | Extend by lines. A test |

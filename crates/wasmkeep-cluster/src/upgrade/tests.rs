@@ -2317,3 +2317,30 @@ fn move_request_ids_are_gated_on_the_floor_at_0_14() {
     ));
     assert_eq!(gate(row, Ok(Some(v(0, 14))), [&new]), Ok(()));
 }
+
+/// An assets index with `protected` lines (#487) is written only once the
+/// app's floor is at 0.14 and no live node is older: a node of 0.13
+/// refuses the index, and the version with it.
+#[test]
+fn protected_asset_names_are_gated_on_the_floor_at_0_14() {
+    let row = format("wasmkeep-assets 2").unwrap();
+    assert_eq!(*row, ASSETS_PROTECTED);
+    let new = node("a", "0.14.0", "live", "assets");
+    let old = node("b", "0.13.1", "live", "assets");
+    let wordless = node("c", "0.14.0", "live", "take");
+    for floor in [Ok(None), Ok(Some(v(0, 13)))] {
+        assert!(matches!(
+            gate(row, floor, [&new]),
+            Err(Blocked::Floor { .. })
+        ));
+    }
+    assert!(matches!(
+        gate(row, Ok(Some(v(0, 14))), [&new, &old]),
+        Err(Blocked::OlderNodes { ref nodes, .. }) if nodes.len() == 1
+    ));
+    assert!(matches!(
+        gate(row, Ok(Some(v(0, 14))), [&new, &wordless]),
+        Err(Blocked::Nodes { word: "assets", .. })
+    ));
+    assert_eq!(gate(row, Ok(Some(v(0, 14))), [&new]), Ok(()));
+}

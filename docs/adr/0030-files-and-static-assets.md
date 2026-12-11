@@ -1013,7 +1013,9 @@ with its path relative to `DIR` as its name:
   25 MiB; more than 512 MiB in all; a name over 1,024 bytes; a name under
   an `immutable` prefix that the previous version has with other
   contents (an immutable name must keep its bytes, or browsers keep the
-  old ones for a year). A name that is not in Unicode NFC is warned
+  old ones for a year); from the floor at `0.14`, a name an earlier
+  version served immutable, with other contents (the amendment of
+  2026-12-11 below). A name that is not in Unicode NFC is warned
   about: names match as bytes, and some systems write NFD.
 - **Skipped**, and listed in the plan: names with a segment starting
   with `.`, except under `.well-known/`.
@@ -1068,6 +1070,37 @@ recognise.
   not the manifest's, with a first line or a line it does not know, out
   of order, or over 8 MiB. A later index form takes a new first line and
   a new manifest format.
+
+  **Amendment (2026-12-11, 0.14.0): names protected across deploys.**
+  The second form, `wasmkeep-assets 2`, is the first's with `protected`
+  lines after the `immutable` ones:
+
+  ```
+  protected <seq> <name> <sha256>
+  ```
+
+  one per name, sorted by the name's bytes, the name encoded as in a
+  `file` line. Each is a name an earlier version served under an
+  `immutable` prefix with that identity digest, which the index does not
+  serve so with the same bytes; `<seq>` is the `current` sequence number
+  of the last version that did. The deploy computes the set, never the
+  caller: the replaced index's `protected` lines and the names it served
+  immutable, less those the new index serves under its own prefixes with
+  the same bytes. A deploy that gives one of those names other bytes is
+  refused, whether the name kept its prefix, lost it, or was removed and
+  added again. The second form is written only for an index with at
+  least one such line, so an index without one keeps the first form and
+  its digest; a node reading the second with none refuses it as
+  noncanonical. At most 20,000 lines are kept, and the index stays under
+  8 MiB: past either, the lowest `seq` goes first and the deploy warns.
+  Immutable responses live a year, but a count needs no clock.
+
+  It takes no new manifest format: it is gated on the app's floor at
+  `0.14` (ADR 0043), so no node that would refuse it runs beside it.
+  Before the finalize a deploy writes the first form and checks the
+  version it replaces alone. The set is not carried by a deploy that
+  removes the assets, by one whose replaced index is missing (it warns),
+  or across a rollback: the version rolled back to carries its own set.
 - **A deploy names its index by the index's digest.** **Manifest format
   7**, written only for a version with assets: format 6's lines (ADR
   0036) plus one, `assets <sha256 of the index>`, after the `front`

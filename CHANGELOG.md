@@ -154,6 +154,21 @@ The text under a version's heading is its GitHub release text
   for the clock skew as well** (#348). The away bound is counted from
   when a node first read that lease when its date is later, as the rest
   of the view already judges heartbeats.
+- **An immutable asset name keeps its bytes across later deploys once an
+  app's upgrade to 0.14 is finalized** (#487). 0.13.1 compared a deploy
+  with the version it replaces only, so dropping an `immutable` prefix
+  while keeping the bytes, then changing them, or removing a name and
+  adding it again with other bytes, was accepted while browsers still
+  held the old bytes for a year. The deploy now carries the names earlier
+  versions served immutable, with their digests, in the assets index
+  (`wasmkeep-assets 2`, a `protected` line each; ADR 0030, amendment of
+  2026-12-11) and refuses other bytes at any of them; to change one, give
+  the new bytes a new name. The second form is written only for an index
+  that carries a name, and only once the floor is at 0.14 (a node of
+  0.13 refuses it); before the finalize, 0.13.1's check holds. At most
+  20,000 names are carried, the oldest dropped first with a warning. The
+  set is not carried across `--no-assets`, a missing previous index
+  or a rollback.
 - **A capture that fails reading the WAL is tried again before
   replication stops.** Twice, within 60 ms, after a durable write, a
   flush or an event: a failed capture consumes nothing, so the retry

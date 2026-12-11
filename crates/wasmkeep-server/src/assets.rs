@@ -10,6 +10,14 @@ pub const MAX_INDEX: usize = 8 * 1024 * 1024;
 /// its reader, so a new line needs a new header and its word (ADR 0043,
 /// section 2).
 pub const INDEX_HEADER: &str = "wasmkeep-assets 1";
+/// The first line of an index that carries `protected` lines (#487):
+/// written only for an index that has one, and only once the app's floor
+/// is at 0.14 (`wasmkeep_cluster::upgrade::ASSETS_PROTECTED`). An index
+/// without one keeps [`INDEX_HEADER`] and its bytes.
+pub const INDEX_HEADER_PROTECTED: &str = "wasmkeep-assets 2";
+/// At most this many `protected` lines: the oldest are dropped first
+/// ([`Index::trim_protected`]).
+pub const MAX_PROTECTED: usize = 20_000;
 
 pub fn digest(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
@@ -74,11 +82,26 @@ impl File {
             .chain(self.gzip.iter())
     }
 }
+/// A name an earlier version served under an `immutable` prefix, and
+/// that this index does not serve so with the same bytes (#487): browsers
+/// may hold `digest` for it for a year, so a later deploy must not give
+/// the name other bytes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Protected {
+    /// The `seq` of the last version that served the name immutable:
+    /// the order in which [`Index::trim_protected`] drops entries.
+    pub seq: u64,
+    /// The identity digest it was served with.
+    pub digest: String,
+}
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Index {
     pub not_found: String,
     pub front_first: BTreeSet<String>,
     pub immutable: BTreeSet<String>,
+    /// Never taken from a deploy's caller: the deploy computes it from
+    /// the previous index ([`carry`]).
+    pub protected: BTreeMap<String, Protected>,
     pub files: BTreeMap<String, File>,
 }
 impl Default for Index {
@@ -87,18 +110,34 @@ impl Default for Index {
             not_found: "front".into(),
             front_first: BTreeSet::new(),
             immutable: BTreeSet::new(),
+            protected: BTreeMap::new(),
             files: BTreeMap::new(),
         }
     }
 }
+fn protected_line(name: &str, p: &Protected) -> String {
+    format!("protected {} {} {}\n", p.seq, encode(name), p.digest)
+}
 impl Index {
+    /// Whether `name` is under one of this index's `immutable` prefixes.
+    pub fn is_immutable(&self, name: &str) -> bool {
+        self.immutable.iter().any(|p| name.starts_with(p))
+    }
     pub fn bytes(&self) -> Vec<u8> {
-        let mut out = format!("{INDEX_HEADER}\nnot-found {}\n", self.not_found);
+        let header = if self.protected.is_empty() {
+            INDEX_HEADER
+        } else {
+            INDEX_HEADER_PROTECTED
+        };
+        let mut out = format!("{header}\nnot-found {}\n", self.not_found);
         for p in &self.front_first {
             out.push_str(&format!("front-first {}\n", encode(p)));
         }
         for p in &self.immutable {
             out.push_str(&format!("immutable {}\n", encode(p)));
+        }
+        for (name, p) in &self.protected {
+            out.push_str(&protected_line(name, p));
         }
         for (name, file) in &self.files {
             out.push_str(&format!("file {} {}", encode(name), file.content_type));
@@ -117,14 +156,16 @@ impl Index {
     }
     pub fn parse(bytes: &[u8]) -> Result<Self, String> {
         Self::parse_inner(bytes)
-            .ok_or_else(|| format!("invalid or noncanonical {INDEX_HEADER} index"))
+            .ok_or_else(|| "invalid or noncanonical wasmkeep-assets index".to_owned())
     }
     fn parse_inner(bytes: &[u8]) -> Option<Self> {
         if bytes.len() > MAX_INDEX {
             return None;
         }
         let mut lines = std::str::from_utf8(bytes).ok()?.lines();
-        if lines.next()? != INDEX_HEADER {
+        // Either header: the canonical form below allows `protected`
+        // lines under the second only, and the second only with one.
+        if !matches!(lines.next()?, INDEX_HEADER | INDEX_HEADER_PROTECTED) {
             return None;
         }
         let mut index = Self {
@@ -141,6 +182,15 @@ impl Index {
                 }
                 ["immutable", p] => {
                     if !index.immutable.insert(decode(p)?) {
+                        return None;
+                    }
+                }
+                ["protected", seq, name, digest] => {
+                    let p = Protected {
+                        seq: seq.parse().ok()?,
+                        digest: (*digest).into(),
+                    };
+                    if index.protected.insert(decode(name)?, p).is_some() {
                         return None;
                     }
                 }
@@ -190,6 +240,14 @@ impl Index {
         if self.files.len() > MAX_FILES {
             return Err("more than 20,000 asset files".into());
         }
+        if self.protected.len() > MAX_PROTECTED {
+            return Err(format!("more than {MAX_PROTECTED} protected asset names"));
+        }
+        for (name, p) in &self.protected {
+            if !valid_name(name) || !valid_digest(&p.digest) {
+                return Err(format!("invalid protected asset name {name:?}"));
+            }
+        }
         let mut total = 0_u64;
         let mut sizes = BTreeMap::new();
         for (name, file) in &self.files {
@@ -232,6 +290,80 @@ impl Index {
         }
         Ok(())
     }
+}
+impl Index {
+    /// Drops the oldest `protected` entries (lowest `seq`, then name)
+    /// until at most [`MAX_PROTECTED`] remain and the index fits in
+    /// [`MAX_INDEX`]. Returns how many were dropped and the highest `seq`
+    /// among them, for the deploy's warning.
+    pub fn trim_protected(&mut self) -> Option<(usize, u64)> {
+        let mut size = self.bytes().len();
+        let mut order: Vec<(u64, String)> = self
+            .protected
+            .iter()
+            .map(|(n, p)| (p.seq, n.clone()))
+            .collect();
+        order.sort();
+        let mut dropped = 0;
+        let mut last = 0;
+        for (seq, name) in order {
+            if self.protected.len() <= MAX_PROTECTED && size <= MAX_INDEX {
+                break;
+            }
+            if let Some(p) = self.protected.remove(&name) {
+                size -= protected_line(&name, &p).len();
+                dropped += 1;
+                last = seq;
+            }
+        }
+        (dropped > 0).then_some((dropped, last))
+    }
+}
+
+/// The names `new` must keep the bytes of, given `old`, the index of the
+/// version it replaces, whose `seq` is `seq` (#487): `old`'s own
+/// protected names, and the names `old` served under its `immutable`
+/// prefixes; less those `new` serves under its own prefixes with the
+/// same bytes (they are protected while it is current, and carried from
+/// it by the next deploy). Entries carried from `old.protected` keep
+/// their `seq`.
+///
+/// # Errors
+/// A name `new` serves with other bytes than one of those, or than `old`
+/// had for a name under one of `new`'s prefixes: the refusal.
+pub fn carry(old: &Index, new: &Index, seq: u64) -> Result<BTreeMap<String, Protected>, String> {
+    let mut set = old.protected.clone();
+    for (name, file) in &old.files {
+        if old.is_immutable(name) {
+            set.insert(
+                name.clone(),
+                Protected {
+                    seq,
+                    digest: file.identity.digest.clone(),
+                },
+            );
+        }
+    }
+    for (name, file) in &new.files {
+        let kept = set.get(name).map(|p| &p.digest).or_else(|| {
+            if new.is_immutable(name) {
+                old.files.get(name).map(|f| &f.identity.digest)
+            } else {
+                None
+            }
+        });
+        if kept.is_some_and(|d| d != &file.identity.digest) {
+            return Err(format!("immutable asset {name:?} changed contents"));
+        }
+    }
+    set.retain(|name, p| {
+        !(new.is_immutable(name)
+            && new
+                .files
+                .get(name)
+                .is_some_and(|f| f.identity.digest == p.digest))
+    });
+    Ok(set)
 }
 fn parse_content(s: &str, encoding: &str) -> Option<Content> {
     let (e, rest) = s.split_once(':')?;

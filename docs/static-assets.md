@@ -72,7 +72,13 @@ For a missing file, `not-found` selects:
 Ordinary files use `public, max-age=0, must-revalidate`. Files under
 `immutable` prefixes use `public, max-age=31536000, immutable`: use
 content-hashed filenames there. Deploy refuses changed bytes at a name
-that the preceding version declared immutable. The previously served
+that the preceding version declared immutable. Once the app's upgrade to
+0.14 is finalized, it also refuses them at a name any earlier version
+served immutable, even after a deploy that dropped the prefix or removed
+the name: the deploy carries those names in the assets index (the
+newest 20,000; a deploy that drops older ones says so). Give changed
+bytes a new name. The set is not carried across `--no-assets` or a
+rollback. The previously served
 index can supply missing immutable names after a switch, including after
 restart. Missing immutable names are never cached as successful files.
 
