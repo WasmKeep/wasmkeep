@@ -3,10 +3,6 @@ package wasmkeep
 import (
 	"errors"
 	"strconv"
-
-	"go.bytecodealliance.org/cm"
-
-	httptypes "github.com/wasmkeep/wasmkeep/sdks/go/internal/gen/wasi/http/types"
 )
 
 // Request is an incoming HTTP request, or a call from another actor. Path
@@ -18,8 +14,9 @@ type Request struct {
 	// Headers in the order they arrived, names in lower case.
 	Headers [][2]string
 
-	handle   httptypes.IncomingRequest
-	live     bool
+	// src is a live request's body, read on first use; nil once the
+	// handler returned, and in [NewRequest]'s requests.
+	src      bodySource
 	body     []byte
 	bodyErr  error
 	bodyRead bool
@@ -61,8 +58,8 @@ func (r *Request) Body() []byte {
 func (r *Request) ReadBody() ([]byte, error) {
 	if !r.bodyRead {
 		r.bodyRead = true
-		if r.live && readIncoming != nil {
-			r.body, r.bodyErr = readIncoming(r.handle)
+		if r.src != nil {
+			r.body, r.bodyErr = r.src.read()
 		}
 	}
 	if r.bodyErr != nil {
@@ -110,120 +107,63 @@ func (r Response) WithHeader(name, value string) Response {
 	return r
 }
 
-// readIncoming reads a request's whole body (set when built for Wasm).
-var readIncoming func(httptypes.IncomingRequest) ([]byte, error)
+// bodySource is where a live request's body comes from: the host's
+// incoming request, in the bindings the package is built with.
+type bodySource interface {
+	// read reads the whole body: nil and errIncomplete if it broke off.
+	read() ([]byte, error)
+	// release drops the request.
+	release()
+}
 
 // errIncomplete is a request body that broke off.
 var errIncomplete = errors.New("the request body broke off before its end")
 
-// bodyTrailers is what a request body's `future-trailers` gets.
-type bodyTrailers = cm.Option[cm.Result[cm.Result[httptypes.ErrorCodeShape, cm.Option[httptypes.Trailers], httptypes.ErrorCode], cm.Result[httptypes.ErrorCodeShape, cm.Option[httptypes.Trailers], httptypes.ErrorCode], struct{}]]
-
-// bodyCompletion is whether a request body whose stream ended is complete:
-// nil only if its trailers came with no error. Trailers received are
-// returned, for the caller to release before the future.
-func bodyCompletion(got bodyTrailers) (*httptypes.Trailers, error) {
-	if got.None() {
-		return nil, errIncomplete // never came
-	}
-	outer := got.Value()
-	inner := outer.OK()
-	if inner == nil || inner.Err() != nil {
-		return nil, errIncomplete // already taken, or the body failed
-	}
-	if t := inner.OK(); !t.None() {
-		v := t.Value()
-		return &v, nil
-	}
-	return nil, nil
-}
-
-func incoming(req httptypes.IncomingRequest) *Request {
-	r := &Request{handle: req, live: true, Method: methodName(req.Method()), Path: "/"}
-	if p := req.PathWithQuery(); !p.None() {
-		r.Path = p.Value()
-	}
-	headers := req.Headers()
-	for _, e := range headers.Entries().Slice() {
-		r.Headers = append(r.Headers, [2]string{string(e.F0), string(e.F1.Slice())})
-	}
-	headers.ResourceDrop()
-	return r
-}
-
+// release drops a live request once its handler returned.
 func (r *Request) release() {
-	if r.live {
-		r.live = false
-		r.handle.ResourceDrop()
+	if r.src != nil {
+		r.src.release()
+		r.src = nil
 	}
 }
 
-var methodNames = [...]string{"GET", "HEAD", "POST", "PUT", "DELETE", "CONNECT", "OPTIONS", "TRACE", "PATCH"}
-
-func methodName(m httptypes.Method) string {
-	if o := m.Other(); o != nil {
-		return *o
+// serve runs the actor's Fetch on a live request and releases it: what the
+// host's incoming handler answers.
+func serve(r *Request) Response {
+	var resp Response
+	if current.Fetch == nil {
+		resp = Text(404, "no fetch handler\n")
+	} else {
+		resp = current.Fetch(r)
 	}
-	if int(m.Tag()) < len(methodNames) {
-		return methodNames[m.Tag()]
-	}
-	return "GET"
+	r.release()
+	return resp.withDefaults()
 }
 
-func respond(out httptypes.ResponseOutparam, r Response) {
-	headers := httptypes.NewFields()
+// withDefaults is r as it is sent: status 200 unless given, a text
+// content type and the body's length unless given.
+func (r Response) withDefaults() Response {
 	typed, sized := false, false
 	for _, h := range r.Headers {
 		typed = typed || equalFold(h[0], "content-type")
 		sized = sized || equalFold(h[0], "content-length")
 	}
+	headers := make([][2]string, 0, len(r.Headers)+2)
 	if !typed {
-		appendField(headers, "content-type", "text/plain; charset=utf-8")
+		headers = append(headers, [2]string{"content-type", "text/plain; charset=utf-8"})
 	}
-	for _, h := range r.Headers {
-		appendField(headers, h[0], h[1])
-	}
+	headers = append(headers, r.Headers...)
 	if !sized {
-		appendField(headers, "content-length", strconv.Itoa(len(r.Body)))
+		headers = append(headers, [2]string{"content-length", strconv.Itoa(len(r.Body))})
 	}
-	resp := httptypes.NewOutgoingResponse(headers)
-	status := r.Status
-	if status == 0 {
-		status = 200
+	r.Headers = headers
+	if r.Status == 0 {
+		r.Status = 200
 	}
-	resp.SetStatusCode(httptypes.StatusCode(status))
-	bodyResult := resp.Body()
-	body := bodyResult.OK()
-	httptypes.ResponseOutparamSet(out, cm.OK[cm.Result[httptypes.ErrorCodeShape, httptypes.OutgoingResponse, httptypes.ErrorCode]](resp))
-	if body == nil {
-		return
-	}
-	writeAll(*body, r.Body)
-	httptypes.OutgoingBodyFinish(*body, cm.None[httptypes.Trailers]())
+	return r
 }
 
-// writeAll writes data to the body's stream; false if the stream broke.
-func writeAll(body httptypes.OutgoingBody, data []byte) bool {
-	streamResult := body.Write()
-	stream := streamResult.OK()
-	if stream == nil {
-		return false
-	}
-	defer stream.ResourceDrop()
-	// blocking-write-and-flush takes at most 4096 bytes at a time.
-	for at := 0; at < len(data); at += 4096 {
-		end := min(at+4096, len(data))
-		if r := stream.BlockingWriteAndFlush(cm.ToList(data[at:end])); r.IsErr() {
-			return false
-		}
-	}
-	return true
-}
-
-func appendField(f httptypes.Fields, name, value string) bool {
-	r := f.Append(httptypes.FieldName(name), httptypes.FieldValue(cm.ToList([]byte(value))))
-	return !r.IsErr()
-}
+var methodNames = [...]string{"GET", "HEAD", "POST", "PUT", "DELETE", "CONNECT", "OPTIONS", "TRACE", "PATCH"}
 
 // equalFold compares ASCII header names regardless of case.
 func equalFold(a, b string) bool {

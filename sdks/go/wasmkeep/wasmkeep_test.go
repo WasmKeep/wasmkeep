@@ -1,7 +1,9 @@
+//go:build !wasip1 || tinygo
+
 package wasmkeep
 
 // Host tests of what runs without the host: value conversion, rows,
-// requests, responses and URL splitting. The host calls themselves are
+// requests, responses and URL splitting, with wit-bindgen-go's types. The host calls themselves are
 // covered by the black-box tests in crates/wasmkeep-server/tests
 // (languages, chat, jobs_langs, workflows_langs, fetch_langs).
 
@@ -117,13 +119,14 @@ func TestRequest(t *testing.T) {
 	}
 }
 
+// brokenBody is a request body that broke off after a part of it.
+type brokenBody struct{}
+
+func (brokenBody) read() ([]byte, error) { return []byte("partial"), errIncomplete }
+func (brokenBody) release()              {}
+
 func TestBrokenBodyIsNeverPartial(t *testing.T) {
-	saved := readIncoming
-	defer func() { readIncoming = saved }()
-	readIncoming = func(httptypes.IncomingRequest) ([]byte, error) {
-		return []byte("partial"), errIncomplete
-	}
-	r := &Request{Method: "POST", Path: "/", live: true}
+	r := &Request{Method: "POST", Path: "/", src: brokenBody{}}
 	if b, err := r.ReadBody(); b != nil || !errors.Is(err, errIncomplete) {
 		t.Fatalf("ReadBody = %q, %v; want nil and the error", b, err)
 	}

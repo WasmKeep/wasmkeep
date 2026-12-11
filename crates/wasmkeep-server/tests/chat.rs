@@ -72,6 +72,11 @@ fn go_room() -> Option<Vec<u8>> {
     prebuilt_room("go-chat-room")
 }
 
+/// The Go room's source built with standard Go (componentize-go).
+fn go_standard_room() -> Option<Vec<u8>> {
+    prebuilt_room("go-std-chat-room")
+}
+
 fn d_room() -> Option<Vec<u8>> {
     prebuilt_room("d-chat-room")
 }
@@ -97,6 +102,7 @@ macro_rules! in_every_language {
         in_every_language!(@prebuilt c_room, c_room, $($test),*);
         in_every_language!(@prebuilt zig_room, zig_room, $($test),*);
         in_every_language!(@prebuilt go_room, go_room, $($test),*);
+        in_every_language!(@prebuilt go_standard_room, go_standard_room, $($test),*);
         in_every_language!(@prebuilt d_room, d_room, $($test),*);
         in_every_language!(@prebuilt moonbit_room, moonbit_room, $($test),*);
     };
@@ -144,6 +150,7 @@ mod a_broken_body {
         c_room: super::c_room(),
         zig_room: super::zig_room(),
         go_room: super::go_room(),
+        go_standard_room: super::go_standard_room(),
         d_room: super::d_room(),
         moonbit_room: super::moonbit_room(),
     );
