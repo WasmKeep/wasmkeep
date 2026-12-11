@@ -562,13 +562,13 @@ script: a node can still delete a request it listed beside the other
 one, including a new one to the same target.
 
 Once the app's upgrade to 0.14 is finalized, and no live node of the app
-is older, each request carries an id of its own in its key, and none of
-this waiting applies: `actor move` no longer exits with code 3. A node
-deletes exactly the request it acted on or set aside, never a later one,
-so the listing after the write is the outcome. The command still says,
-as a warning, when another request written at the same time counts over
-its own, when that listing failed, or when its request is already gone
-(carried out, or replaced by a later one). Asking again is safe.
+is older, each request carries an id of its own in its key. A node then
+deletes exactly the request it acted on or set aside, never one written
+after its listing, so asking again is safe: after exit code 3, check
+where the actor is held and ask again if it is not where you want it,
+at once or from a script. Code 3 still means what it says above: with
+two commands at the same time, which request the nodes keep, if any, is
+theirs to decide.
 
 Any other error means the request was not written, although an earlier
 request for the actor may already be removed.

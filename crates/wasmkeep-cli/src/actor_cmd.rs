@@ -145,14 +145,27 @@ pub(super) fn actor_move(args: &MoveArgs) -> anyhow::Result<()> {
 /// `actor move`'s exit code for a request written whose outcome the nodes
 /// decide (ADR 0017, amendment of 2026-11-28): another writer's request
 /// stood beside it, or the listing after the write failed. Not to be
-/// retried blindly. Only for a request without an id, before the app's
-/// floor is at 0.14 (amendment of 2026-12-10: [`standing_note`]).
+/// retried blindly before the app's floor is at 0.14; from it, asking
+/// again is safe (amendment of 2026-12-10: [`undecided_advice`]).
 pub(super) const MOVE_UNDECIDED_EXIT: i32 = 3;
 
 /// What to say after a request whose outcome the nodes decide.
 const WAIT_AND_CHECK: &str = "Wait a few seconds and check where the actor is held before asking \
      again: a node may still delete a request it listed beside another, a new one to the same \
      target included";
+
+/// What to say after a request with an id whose outcome the nodes decide
+/// (ADR 0017, amendment of 2026-12-10).
+const ASK_AGAIN: &str = "Check where the actor is held in a few seconds: the nodes may keep \
+     another writer's request, or, rarely, none. Asking again is safe: each request has a key of \
+     its own, so no node deletes a new one by a listing taken before it";
+
+/// The advice after a request whose outcome the nodes decide: wait and
+/// check, or, for a request with an id (`ids`), check and ask again if
+/// need be.
+pub(super) fn undecided_advice(ids: bool) -> &'static str {
+    if ids { ASK_AGAIN } else { WAIT_AND_CHECK }
+}
 
 /// A move request written, whose outcome the nodes decide
 /// ([`MOVE_UNDECIDED_EXIT`]).
@@ -284,12 +297,7 @@ pub(super) fn actor_move_on(
         }
         announce_intent_async(&keys).await;
         let actor = format!("{tenant}/{class}/{name}");
-        if ids && let Ok(written) = written {
-            if let Some(note) = standing_note(&actor, to, &key, written) {
-                eprintln!("warning: {note}");
-            }
-            return anyhow::Ok(());
-        }
+        let advice = undecided_advice(ids);
         match written {
             Err(e) => Err(anyhow::anyhow!(
                 "the move request was not written: {e}. An earlier request for {actor} to \
@@ -299,7 +307,7 @@ pub(super) fn actor_move_on(
             Ok(control::MoveWrite::Unverified(e)) => Err(MoveUndecided(format!(
                 "the move request for {actor} to {to} was written, but the listing after it \
                  failed ({e}): whether another request stands beside it is not known. \
-                 {WAIT_AND_CHECK}"
+                 {advice}"
             ))
             .into()),
             Ok(control::MoveWrite::Concurrent(listed)) => {
@@ -307,7 +315,7 @@ pub(super) fn actor_move_on(
                     let outcome = settle_move(&keys, &key, to, listed, settle).await;
                     return Err(MoveUndecided(format!(
                         "the move request for {actor} to {to} was written but is no longer listed: \
-                         {outcome}. {WAIT_AND_CHECK}"
+                         {outcome}. {advice}"
                     ))
                     .into());
                 }
@@ -320,7 +328,7 @@ pub(super) fn actor_move_on(
                 let outcome = settle_move(&keys, &key, to, listed, settle).await;
                 Err(MoveUndecided(format!(
                     "another move request for {actor} was written at the same time (to \
-                     {others}), and the nodes decide which counts: {outcome}. {WAIT_AND_CHECK}"
+                     {others}), and the nodes decide which counts: {outcome}. {advice}"
                 ))
                 .into())
             }
@@ -331,42 +339,6 @@ pub(super) fn actor_move_on(
         args.to
     );
     Ok(())
-}
-
-/// What `actor move` says of a request with an id once written (ADR
-/// 0017, amendment of 2026-12-10), `None` when it stands alone. Every
-/// case exits 0: the request is written, nobody deletes it by a stale
-/// listing meant for another, and asking again is safe.
-pub(super) fn standing_note(
-    actor: &str,
-    to: &str,
-    key: &str,
-    written: wasmkeep_cluster::control::MoveWrite,
-) -> Option<String> {
-    use wasmkeep_cluster::control::{MoveWrite, Standing, standing};
-    match written {
-        MoveWrite::Alone => None,
-        MoveWrite::Unverified(e) => Some(format!(
-            "the move request for {actor} to {to} was written, but the listing after it failed \
-             ({e}). If another request was written at the same time, the nodes keep the newer \
-             (on a tie, the one whose key sorts first); asking again is safe"
-        )),
-        MoveWrite::Concurrent(listed) => Some(match standing(key, listed) {
-            Standing::Kept => format!(
-                "another move request for {actor} was written at the same time; the nodes keep \
-                 this one, to {to}"
-            ),
-            Standing::Replaced(kept) => format!(
-                "another move request for {actor} was written at the same time, to {}, and \
-                 counts over this one (the newer, or on a tie the one whose key sorts first)",
-                kept.target
-            ),
-            Standing::Gone => format!(
-                "the move request for {actor} to {to} is no longer listed: carried out already, \
-                 or replaced by a request written after it"
-            ),
-        }),
-    }
 }
 
 /// Writes the actor's delete request (ADR 0028), under its app's root, and

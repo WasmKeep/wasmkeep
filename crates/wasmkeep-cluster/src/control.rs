@@ -473,36 +473,6 @@ pub async fn write_move<K: Keys>(keys: &K, key: &str) -> Result<MoveWrite, Bucke
     Ok(MoveWrite::Concurrent(listed))
 }
 
-/// Where a move request with an id stands, from what [`write_move`]
-/// listed after writing it ([`MoveWrite::Concurrent`]). Nobody deletes it
-/// by a stale copy of a listing meant for another request, since each
-/// request has a key of its own, so the nodes' rule over that listing is
-/// the outcome, not a guess.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Standing {
-    /// The request the nodes keep: the others listed beside it go.
-    Kept,
-    /// Another request listed beside it counts (the one given): the
-    /// newer, or on a tie the one whose key sorts first.
-    Replaced(MoveIntent),
-    /// No longer listed: carried out already, or replaced by a request
-    /// written after it.
-    Gone,
-}
-
-/// Where request `key` stands among `listed`, the actor's requests
-/// listed after it was written: [`newest_moves`]'s rule, the nodes'.
-pub fn standing(key: &str, listed: Vec<MoveIntent>) -> Standing {
-    if !listed.iter().any(|m| m.key() == key) {
-        return Standing::Gone;
-    }
-    let (kept, _) = newest_moves(listed);
-    match kept.into_iter().next() {
-        Some(kept) if kept.key() != key => Standing::Replaced(kept),
-        _ => Standing::Kept,
-    }
-}
-
 /// The move requests listed for the actor of move request `key` (from
 /// [`checked_move_key`]), each with its last-modified time.
 pub async fn actor_moves<K: Keys>(keys: &K, key: &str) -> Result<Vec<MoveIntent>, BucketError> {
@@ -1179,10 +1149,10 @@ mod tests {
         assert_eq!(actor_moves_prefix(&legacy), actor_moves_prefix(&with_id));
     }
 
-    /// Of two writers at the same time, each with an id, each tells where
-    /// its request stands from its own second listing, and both agree.
+    /// Two writers at the same time, each with an id: reported, both left
+    /// for the nodes, which keep one by their rule.
     #[tokio::test]
-    async fn two_writers_with_ids_agree_where_their_requests_stand() {
+    async fn two_writers_with_ids_are_reported_and_left_to_the_nodes() {
         let root = StateRoot::new("", "acme", "blog");
         let mine = checked_move_key_with_id(&root, "room", "x", "node-b", "01").unwrap();
         let theirs = checked_move_key_with_id(&root, "room", "x", "node-a", "02").unwrap();
@@ -1191,16 +1161,13 @@ mod tests {
         let Ok(MoveWrite::Concurrent(listed)) = write_move(&bucket, &mine).await else {
             panic!("not reported");
         };
-        // A tie: the key that sorts first, theirs, counts.
-        let Standing::Replaced(kept) = standing(&mine, listed.clone()) else {
-            panic!("{listed:?}");
-        };
-        assert_eq!(kept.key(), theirs);
-        assert_eq!(standing(&theirs, listed.clone()), Standing::Kept);
+        // A tie: the key that sorts first, theirs, by the nodes' rule.
+        let (kept, _) = newest_moves(listed);
+        assert_eq!(kept[0].key(), theirs);
         assert_eq!(bucket.kept(1_000), ["node-a"]);
-        // Gone once no longer listed.
-        let rest: Vec<_> = listed.into_iter().filter(|m| m.key() != mine).collect();
-        assert_eq!(standing(&mine, rest), Standing::Gone);
+        // Neither is deleted by the writer.
+        let keys = bucket.keys.lock().unwrap();
+        assert!(keys.contains_key(&mine) && keys.contains_key(&theirs));
     }
 
     /// The hazard ids remove (ADR 0017, amendment of 2026-12-10): a node

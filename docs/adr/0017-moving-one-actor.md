@@ -19,8 +19,8 @@
   to other targets before writing its own, so the later of two requests
   within one second counts; see "Amendment of 2026-11-28" at the end.
 - Amended 2026-12-10 (0.14.0): a move request carries an id of its own in
-  its key once the app's floor is at 0.14, and `actor move` no longer
-  exits with code 3; see "Amendment of 2026-12-10" at the end.
+  its key once the app's floor is at 0.14, so asking again after exit
+  code 3 is safe; see "Amendment of 2026-12-10" at the end.
 - Date: 2026-11-05
 - Milestone: [M4](../../ROADMAP.md#m4-operating-a-cluster) (the part [ADR 0014](0014-draining-a-node-and-moving-an-actor.md) left open)
 
@@ -411,20 +411,24 @@ That is why `actor move` waited and exited with code 3.
   target keeps that move wanted, and joins it rather than starting a
   second one.
 - **What `actor move` says.** The writer still deletes the actor's other
-  requests, writes its own and lists again. The second listing is now
-  the outcome, not a guess, and the command exits 0 whatever it shows:
-  its request alone; another one written at the same time that counts
-  over it, or that it counts over (`control::standing`, the nodes'
-  rule); its request no longer listed (carried out, or replaced by a
-  later writer); or the listing failed. Each but the first is a warning.
+  requests, writes its own and lists again, and exits with code 3 in the
+  same cases as before: another request listed beside its own, its own
+  no longer listed, or the listing failed. Those stay undecided.
+  Dropping code 3 here was considered, since the second listing looks
+  like the outcome; it is not. With three writers at once and nodes acting on
+  copies of different listings, two nodes can each delete the request
+  the other kept, and none is left, while the second listing named one
+  that counts. What changes is the advice: asking again is safe, since
+  a new request has a key no listing taken before it holds. A command
+  run after another always counts, as `madsim_move_order` checks.
   Two writers never delete each other's request: neither deletes after
   its write.
 - **Tests:** `control::tests` (the key reads back, older readers skip it,
-  two writers agree where their requests stand, a rerun survives a
-  node's stale delete with ids and is lost without),
+  two writers are reported and both left to the nodes, a rerun survives
+  a node's stale delete with ids and is lost without),
   `upgrade::tests::move_request_ids_are_gated_on_the_floor_at_0_14`,
   `cluster::tests::a_node_deletes_only_the_move_request_with_its_id`, a
-  CLI test of what is said, and
+  CLI test of the advice, and
   `sim/tests/madsim_move_order.rs`: a writer asking again at once after
   a concurrent write is always alone and stands with ids, and is lost on
   some seed without them. `scripts/mixed-version.sh` checks the key
