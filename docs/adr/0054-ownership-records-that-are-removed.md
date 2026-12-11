@@ -1,0 +1,497 @@
+# 0054. Removing the ownership records of ended actors
+
+- Status: proposed (2026-12-10), not built.
+- Milestone: `0.14.0` for this record; the build is `0.15.0`'s first
+  carry-over, gated on the app's upgrade floor at `0.15`
+  ([section 7](#7-the-gate-and-mixed-versions)).
+- Follows: [ADR 0010](0010-who-may-create-an-actor.md) (`existing`),
+  [ADR 0012](0012-bucket-garbage-collection.md) ("Deleted actors"),
+  [ADR 0020](0020-one-lease-per-node.md) (ownership records, the removal
+  of released node leases and its mark),
+  [ADR 0028](0028-actors-that-end.md) (deletes, idle expiry),
+  [ADR 0033](0033-data-access-export-and-online-backup.md) (backup and
+  restore), [ADR 0039](0039-the-change-feed.md) (the feed),
+  [ADR 0042](0042-compacting-an-idle-actors-history.md) (the idle pass
+  and the idle sweep), [ADR 0043](0043-rolling-upgrades.md) (floors,
+  words and the format table),
+  [ADR 0045](0045-the-generation-floor-of-a-restored-app.md) (the app's
+  generation floor) and
+  [ADR 0046](0046-a-write-acknowledged-once-another-node-holds-it.md)
+  (witnesses and tails in a record).
+- Issues: #478, #479 (the paged passes), #473 (item 2), #483 (the
+  ended-actor residue and fenced node leases), #521 (the durable marker).
+- Amends, when built:
+  - ADR 0028, section 1, "What stays": the reset segment, its snapshot
+    and the ownership record stay until the removal of
+    [section 4](#4-the-removal), not for good.
+  - ADR 0012, "Deleted actors": the same two objects go with the record.
+  - ADR 0010, Consequences, "In a cluster, a deleted actor still counts
+    as existing": only until its removal
+    ([section 1](#1-what-an-ended-actors-record-still-does)).
+  - ADR 0045, section 5, "Writers": the removal raises the generation
+    floor too, from a node.
+  - ADR 0039, "An actor missing from a complete listing": expected after
+    a removal; no warning.
+  - ADR 0020, the removal of released node leases: its scan of records
+    ([section 8](#8-the-scan-of-the-lease-remover-and-fenced-leases)).
+
+## Context
+
+An ownership record (`state/<tenant>/<app>/owners/<class>/<name>`, ADR
+0020) is written at an actor's first acquisition and never removed while
+the app lives. A deleted actor keeps it, with its reset segment and the
+snapshot at that reset (ADR 0028, ADR 0012). So does an actor that was
+woken once and never wrote: a request under `open` access to a name
+nobody uses leaves a record and nothing else.
+
+So `owners/` grows with **every actor the app ever had**, and four
+passes walk all of it:
+
+| Pass | Where | What it does per pass | Issue |
+|---|---|---|---|
+| Removal of released node leases | `crates/wasmkeep-cluster/src/lease_removal.rs`, `records_naming` | Lists `owners/` of every app under the prefix, then one GET per record, in sequence, outside the round's budget | #478 |
+| Idle expiry | `crates/wasmkeep-server/src/actor/expiry.rs`, `crates/wasmkeep-cluster/src/expiry.rs` | Lists the whole alarm index and all of `owners/<class>/` per expiring class into memory, every 10 minutes; at most 100 expiries | #479 |
+| Idle sweep | `crates/wasmkeep-server/src/actor/idle_sweep.rs` | Lists all of `owners/` into a `Vec`, sorts it, builds a set of it, every 30 minutes | #473, item 2 |
+| Idle expiry's deleted records | `DeletedRecords` in the server's `expiry.rs` | Remembers, in memory only, the records of actors it found deleted; after a restart or at 100,000 entries each is acquired and restored once more | #521 |
+
+An app that ends 10,000 sessions a day adds 30,000 objects a day for
+ever (#483), and every pass above costs more each day, whatever the
+number of live actors. Each fix in the issues needs either a format or a
+restated safety argument, so they share this one record and are built
+once.
+
+The record of an ended actor is not dead weight today. It does three
+things, and each needs an answer before it can go:
+
+1. **It carries the generation.** An actor's next generation must be
+   above every generation its history ever carried (ADR 0045, Context).
+   The record's generation can be higher than any key in the history:
+   an acquisition that wrote nothing still raised it. Without the record,
+   `seed_generation` (`crates/wasmkeep-server/src/cluster/lease_hold.rs`)
+   seeds from the history keys and the app's generation floor, and could
+   hand out a generation an earlier hold used.
+2. **Its history's last objects stop late uploads** (ADR 0028,
+   Constraints: "The last objects of a history may not go"). Without
+   them, a segment from an earlier holder landing late would become the
+   head of an otherwise empty history.
+3. **The history makes the actor "exist"** for `existing` access in a
+   cluster (`exists_in_bucket`, ADR 0010).
+
+The bucket client has no conditional delete (`object_store` 0.14.2;
+`lease_removal.rs` says so). A record cannot be deleted "only if still
+this version".
+
+## Decision
+
+### 1. What an ended actor's record still does
+
+| Job | Today | After this record |
+|---|---|---|
+| Generation | The record, never lowered | The app's generation floor (ADR 0045), raised to the record's generation **before** anything is removed ([section 4](#4-the-removal), step 3). ADR 0045 already makes every first acquisition read the floor, never cached |
+| Late uploads | The reset segment and its snapshot, kept for good | Time. The removal runs only on a record not written for the **age** *A* ([section 2](#2-when-an-actor-has-ended)), and *A* is far above the bound on a late write (`LATE_WRITES`, 40 s, and the client's retries, up to about 3 minutes, as the comment on `LATE_WRITES` in `crates/wasmkeep-server/src/apps/delete.rs` says) |
+| `existing` | A deleted actor exists in a cluster for good | It exists until its removal, then it is unknown again, as on a single node. A delete becomes a revocation once *A* has passed |
+
+The third line is a change a user can see. ADR 0010 calls the current
+behaviour a gap ("A delete marker would make the two agree"); this
+record closes it in the direction of the single node. An app that relied
+on a deleted name staying reachable under `existing` must use `open` or
+an `existing:NAME` list for it. The upgrading page of `0.15` says so.
+
+### 2. When an actor has ended
+
+An actor has **ended** when all of these hold, checked by a holder after
+its restore ([section 4](#4-the-removal), step 2):
+
+- its database is empty by construction: either the history is empty
+  (the actor never wrote), or the restored database is a delete's own,
+  at the head, nothing written since (`deleted_at_head` in
+  `crates/wasmkeep-cluster/src/expiry.rs`), and the history holds nothing
+  older than the reset and its snapshot (the erase finished);
+- the record it acquired named nobody and carried no witness and no tail
+  (ADR 0046): no acknowledged write lives outside the bucket;
+- the restored database names no alarm (`alarm_indexed` is absent);
+- no operator delete or move request for the actor is pending (the
+  node's last listing of `deletes/` and of the moves shows none);
+- the record was last written more than *A* ago, by the bucket's
+  last-modified time, plus the skew bound.
+
+*A* is a node setting, `ended_record_age`, default **24 hours**, never
+below 2 hours: above an operator delete request's expiry (one hour, ADR
+0028, section 3), so a request left behind cannot meet a removed actor's
+reset with its `operator_delete` meta gone and run again on a new one.
+
+An actor whose guest deleted every row is not ended: its database has
+tables and no delete's label. A compacted idle actor (ADR 0042) has the
+same two objects as a deleted one, so the shape of a listing never
+decides; only the restored database does.
+
+### 3. The ended index: the durable marker
+
+`state/<tenant>/<app>/ended/<class>/<name hex>/<generation, 20 digits>`,
+an empty object. It is a hint: nothing is removed because it exists.
+
+- **Written** by a holder whose release of an ended-shaped actor landed
+  (a delete's own database, or nothing written and nothing restored,
+  with no tail), with the generation of the hold released. After the
+  release, never before: an entry whose release did not land names a
+  generation the record does not, and the removal finds the record
+  changed. One PUT per delete, beside the reset, the snapshot and the
+  release it already costs.
+- **A fresh key per hold** (the generation is in it), as the alarm index
+  does (ADR 0009, rule R1): no write recreates a key a removal may be
+  deleting.
+- **Deleted** by the removal, after the record ([section 4](#4-the-removal),
+  step 7), and by any removal attempt that finds the actor not ended
+  (woken and written since): one DELETE, never conditional, of an exact
+  key.
+- **Lost** (the PUT failed, the node stopped): the actor is not removed
+  until it is found another way ([section 5](#5-who-removes)). Liveness
+  only.
+
+This is #521's durable marker. Idle expiry lists `ended/<class>/` beside
+`owners/<class>/` (its size is the actors ended within *A*, not ever)
+and does not take a record whose actor has an entry: a listing shows no
+record's generation, so any entry counts. An entry left behind by a wake
+that wrote since delays that actor's expiry until the removal pass
+judges it and clears the entry, within *A* and one pass. A
+restart then costs no acquisition per deleted actor: the memory of
+`DeletedRecords` becomes an optimisation, not the only protection.
+
+### 4. The removal
+
+A job in the actor's mailbox, with no guest code, modelled on the expiry
+job (`expire_idle`) and on the removal of released node leases (ADR
+0020, amendment of 2026-11-27):
+
+1. **Acquire** with `Owners::acquire_unchanged`: the record only if it
+   names nobody and is still the version listed or read. Hold at
+   generation *G*. Refused or changed: stop, nothing written.
+2. **Restore and judge** by [section 2](#2-when-an-actor-has-ended).
+   Not ended: delete the actor's `ended/` entries at or below the
+   released generation, release as usual, stop.
+3. **Raise the app's generation floor** to at least *G*, by a
+   conditional write that keeps its `markers` field, only if it is
+   below. The node's lease must be valid and the app's fences checked,
+   as for `seed_generation`. A write that fails on its condition is read
+   and tried again; one that cannot be done stops the job, which
+   releases. From here, a record seeded for this actor is above *G*.
+4. **Write the removal mark** over the record, `If-Match` the version
+   step 1 wrote:
+
+   ```text
+   wasmkeep-owner-removed 1
+   <G>
+   <ms since the epoch, this node's clock>
+   ```
+
+   Exact form, decoded strictly as the record is. The mark ends the
+   hold: no node writes over a mark except to finish it, so it keeps
+   every acquirer off while history goes. A failed condition (the node's
+   lease lapsed and another node took the actor): stop; the floor raised
+   in step 3 is harmless.
+5. **Delete the history**: only the exact keys listed in step 2, each of
+   a generation at or below *G* (a later incarnation's keys are all
+   above the floor, so never among them): every object older than the
+   snapshot first (none, after step 2's check), then the snapshot, then
+   the reset segment. Any prefix of these deletes leaves either an empty
+   database to restore or nothing; nothing is ever left that restores
+   to data in the bucket. The node's own local files of the actor are
+   set aside as after a delete.
+6. **Delete the mark**, unconditional, within
+   `forget_delete_bound_ms`, as `cluster forget` does.
+7. **Delete the `ended/` entries** of the actor at or below *G*.
+
+**Every request of steps 3 to 7 is fenced** as the idle pass's deletes
+are (ADR 0042, section 3, step 5): sent only while this node's lease is
+valid and the app is neither deleted nor restoring, with a deadline
+before the lease's end, checked again before each request. A remover
+paused past its lease sends nothing more. A whole-app restore fences the
+app's nodes and waits `LATE_WRITES` after their leases end, so no
+removal's request lands in the restored state; a restore in place
+collects a mark left in `owners/` with its `<G>`.
+
+**Local files on other nodes.** Today an empty history adopts the local
+database as its first snapshot (`crates/wasmkeep-server/src/replica/restore.rs`,
+"Nothing in the bucket yet"). After a removal the history is empty, and
+a node that held the actor before its delete, and has not restored it
+since, still has the old database: it would publish it again. So, with
+the app's upgrade floor at `0.15`, **an empty history adopts only a
+local database that was never replicated**: one with a sidecar (it
+records the position it was at, `wasmkeep_storage::local_is_at`) is set
+aside as `<name>.db.replaced`. A file with no sidecar is the one case
+today's rule exists for, a database from before the node joined a
+cluster. *(To verify in the build: that every database a cluster node
+replicated has a sidecar. If one can lack it, a node at that floor
+adopts no local file for an empty history at all.)* This is a node-side
+rule, so it is part of the gate of
+[section 7](#7-the-gate-and-mixed-versions): no removal runs until every
+live node is a `0.15` node at the floor, and a `0.14` node cannot start
+after it. ADR 0028's `recreated` marker covers the same hazard for a
+whole app.
+
+**A mark met by others.** An acquisition that reads a mark younger than
+`stale_mark_ms` (`lease_removal.rs`) answers unavailable and is retried,
+as for a held actor: a removal takes a few requests. One older than that
+is **finished** by whoever meets it, the acquirer or the removal pass,
+and only after **claiming** it:
+
+1. read the mark with its version;
+2. claim it: overwrite it `If-Match` that version with the same mark
+   and a new time. Only one claimer succeeds; any other stops. The
+   original remover's own DELETE was bounded by `forget_delete_bound_ms`,
+   which is below `stale_mark_ms`, so it has landed or will never be
+   sent;
+3. raise the floor to the mark's `<G>` if it is below (step 3, in case;
+   by the order above it never is);
+4. list the actor's history and delete only keys of a generation at or
+   below `<G>`, fenced as above;
+5. delete the mark, with a deadline taken before the claim, as
+   `forget_finish_mark` does, and with no retry of a DELETE that got no
+   answer: the next claimer finds the mark again, or finds it absent.
+
+The acquirer then seeds a new record above the floor. Two finishers
+cannot both delete: the second one's claim fails on the version the
+first one wrote. What is left is a single DELETE the network holds past
+its deadline ([Failure cases](#failure-cases)).
+
+**Every reader of `owners/` learns the mark in the same release**: the
+lease remover (a mark names nobody), idle expiry and the idle sweep (not
+a candidate), `backup restore` in place (collects `<G>` as it collects a
+record's generation, `crates/wasmkeep-cli/src/backup/restore.rs`),
+`cluster verify` (counts marks older than `stale_mark_ms` as unfinished
+removals), `wasmkeep status` (not an actor), the takeover and the
+upgrade checks, and the traces' key families.
+
+### 5. Who removes
+
+- **The removal pass**, on the app's collecting node (the lowest-id
+  live node announcing the word of [section 7](#7-the-gate-and-mixed-versions),
+  chosen as idle expiry chooses it): every 10 minutes it lists
+  `ended/` from a cursor kept in memory, at most 10 pages, and starts at
+  most 1,000 removals, 4 at a time, within the pass period. Each entry is
+  a candidate once its record is older than *A*: one HEAD or GET of the
+  record decides, and a record changed since the entry (a later
+  generation) clears the entry instead.
+- **Idle expiry**, inline: when its job finds a deleted actor
+  (`Kept("deleted")`) whose record is older than *A*, it runs steps 3 to
+  7 under the hold it already has, instead of releasing.
+- **The backfill**, once per app, for the records ended before the
+  build, which have no `ended/` entry. `wasmkeep cluster records backfill
+  --bucket <url> --app <tenant>/<app> [--yes]`, with bucket credentials
+  only: it lists `owners/` page by page and, for each record older than
+  *A*, lists the actor's history prefix (one LIST, first page only).
+  An empty prefix, or the two-object shape of a delete or a compaction,
+  gets an `ended/` entry at the record's generation (one GET of the
+  record for it). It never removes anything: the nodes judge each entry
+  under a hold, and a compacted live actor costs one acquisition and one
+  restore, once, then its entry is cleared. It is resumable from the key
+  it prints, idempotent, and refused below the floor of section 7.
+  Without `--yes` it prints counts.
+
+### 6. What each pass costs afterwards
+
+*N* is the records that exist: live actors, plus actors ended within *A*
+and not yet removed. *D* is the actors due (past their limit or due a
+pass). None of the costs below depends on actors ever created.
+
+| Pass | After this record |
+|---|---|
+| Idle expiry (#479) | Lists `owners/<class>/` with a cursor (`list_with_offset`), at most 10 pages a pass, and the alarm index, whose size is the pending alarms. Starts up to 1,000 expiries a pass instead of 100, ending at the pass period. A full cycle of the class takes *N*/10,000 passes; the gauge `0.14` adds shows the backlog |
+| Idle sweep (#473, item 2) | Streams the listing; keeps the oldest `JUDGED_MAX` candidates past its cursor in a bounded heap and the skip set of (key, `ETag`) capped as today. Memory is bounded by the caps, not by *N* |
+| Deleted records (#521) | No acquisition for an actor with an `ended/` entry; at most *A* worth of deleted actors exist at all |
+| Lease removal (#478) | [Section 8](#8-the-scan-of-the-lease-remover-and-fenced-leases) |
+| The removal itself | Per ended actor, once: an acquisition (GET, PUT), a restore of an empty snapshot, the floor (GET, and a PUT only when it rises), the mark (PUT, DELETE), two DELETEs, the entry's DELETE. About 9 requests, against a GET per pass per scan for ever |
+
+### 7. The gate and mixed versions
+
+New in the bucket, so gated by ADR 0043's rule:
+
+- the mark `wasmkeep-owner-removed 1` under `owners/`, which a `0.14`
+  node cannot decode: it would refuse the actor;
+- the `ended/` family under the app's state, which a `0.14` node skips
+  in silence and whose writes it would not make;
+- the generation floor written by a node, not only by the restore and
+  the cleanup.
+
+**Row in `upgrade::FORMATS`:** `wasmkeep-owner-removed 1` and
+`ended/`, since `0.15`, gated on the app's upgrade floor at `0.15` and on
+a capability word, **`records-removed`**, announced by every `0.15`
+node. The removal pass, the inline removal, the `ended/` writes and the
+backfill all check the gate (`apps::Readers::gate`, read once a pass
+for the passes); a node that has not read the floor at `0.15` writes
+none of them.
+
+**Before the finalize a `0.15` node writes exactly what `0.14` does.**
+The paged listings of section 6 and section 8 read differently and
+write nothing new, so they ship ungated. A `0.14` node therefore never
+meets a mark or an `ended/` entry: none is written while it can be live,
+and after the finalize it cannot start.
+
+**What any node does with history and no record.** Every node from
+`0.10` seeds from the history keys and the generation floor. A removed
+actor has neither record nor history, and the floor is above its *G*:
+its next record is above every generation it had. A history left
+without a record (a removal that stopped in step 5, then finished by
+another node) is the same case with keys: still above.
+
+**No downgrade below the floor** (ADR 0043). A backup taken before the
+finalize and restored after it is an ordinary restore: `owners/` is not
+copied (ADR 0033), and the restore writes the floor.
+
+The mixed-version script gets four lines: before the finalize, a `0.15`
+node deletes an actor and writes no `ended/` entry; a `0.14` node then
+takes that actor over; after the finalize, an actor deleted on `0.14` is
+found by the backfill and removed; and an actor removed is created again
+at a generation above the removed one.
+
+### 8. The scan of the lease remover, and fenced leases
+
+**The scan (#478).** The remover keeps the steps of ADR 0020's
+amendment of 2026-11-27 and changes only how it finds the records naming
+a node:
+
+- it still reads the records of every app under the prefix: a node id
+  is a key of the whole prefix and can move between apps
+  (`crates/wasmkeep-cluster/src/upgrade.rs`, `forget_gate`), so a record
+  of another app may name it as holder, witness or tail. Narrowing the
+  scan to one app needs an enforced binding of node ids to apps, which
+  is not decided here;
+- the scan is paged with a cursor that survives rounds, bounded by the
+  round's budget (`may_go_on`), with 8 GETs at a time;
+- a record judged not to name the node keeps that judgment while its
+  listed `ETag` is unchanged;
+- an error ends the round but not the cursor.
+
+With section 4, the records it reads are *N*, not every actor ever
+created. A release that counts its own holds ("no record names me") is
+not built: it cannot cover a crash, and the witness of a record is named
+by another node's write.
+
+**Fenced and stale leases (#483).** A `fenced` lease not written for the
+removal period (24 hours) is removed by the same steps as a `released`
+one, once no record names it. A `live` lease not written for the
+removal period is first fenced by the remover, by the conditional write
+a takeover already makes, and is then a fenced one. A process that was
+paused and comes back finds its conditional heartbeat refused and
+stops, as after any fence.
+
+### 9. What `0.14` ships, not decided here
+
+The `0.14` work on issues #479, #483, #521 and #473 (item 1): the gauge of
+records past their limit seen per pass; idle expiry's own cap of 1,000
+deleted visits a pass, so a restart cannot spend a pass on them; the
+three residues listed in ADR 0012 and the operations page; the collector
+of deploy versions outside the lineage; `BACKLOGS` pruned. This record
+builds on them and changes none of them.
+
+## Consequences
+
+- `owners/` and the four passes cost in proportion to what exists, not
+  to what ever existed. An app that ends sessions all day reaches a
+  steady size about *A* worth of endings above its live actors.
+- A deleted actor's last two objects and its record go, so #483's
+  residue of ended actors is gone; the deploy versions and node leases
+  are covered by `0.14`'s collector and section 8.
+- Under `existing`, a deleted name is unknown again after *A*.
+- New actors start at the app's generation floor, which now rises with
+  every removal. A generation is 64 bits and grows by one per
+  acquisition: no limit in sight.
+- One PUT more per delete (the `ended/` entry) and about nine requests
+  per removal, once.
+- A delete request older than an hour that never ran is gone before *A*,
+  as today.
+
+## Alternatives
+
+- **Keep the record, remove the history** (#483's suggestion: "the
+  record alone carries the generation"). Fixes the object count, not the
+  scans: the scans read `owners/`.
+- **Keep everything, page the scans.** Bounded memory and requests per
+  pass, but a full cycle still grows with actors ever created, and
+  expiry's backlog (#479) with it. Paging is taken as well, not instead.
+- **An `ended` line in the record's body.** Decoding is strict, so it is
+  a fourth record version every reader must learn, and a listing cannot
+  see bodies: every pass would still GET every old record to find the
+  ended ones. The `ended/` entry is listable.
+- **A tombstone per actor instead of the floor.** One object per removed
+  actor for ever is the problem this record removes.
+- **A per-class floor.** The floor is compared only within one actor's
+  history (ADR 0045, section 1), so one per app is enough and already
+  read by every seed.
+- **Deleting the record without a mark.** Without a conditional delete,
+  a wake that writes the record between the remover's read and its
+  delete would lose its record while it holds the actor; the next
+  acquisition would seed a second holder. The mark turns the race into
+  a conditional write, as `cluster forget` does for node leases.
+- **Removing at the delete itself** (no age). Late uploads of an
+  earlier holder are bounded by time only; a few minutes is the bound
+  today and depends on the client's retries (#522). 24 hours is far
+  from it, and a dozen requests later costs nothing.
+- **A release counting what names a node**, for #478: see section 8.
+
+## Failure cases
+
+| Case | What happens |
+|---|---|
+| A wake between the listing and step 1 | `acquire_unchanged` fails; nothing written |
+| A wake between steps 1 and 4 | It is forwarded to the holder and queued after the job; the job's step 4 ends the hold and the queued event acquires a new actor above the floor |
+| The node's lease lapses before step 4 and another node takes the actor | Step 4's condition fails; the floor was raised, which is harmless |
+| The node stops after step 3 | Nothing else changed; a later pass or the expiry finds the actor again |
+| The node stops after step 4 or 5 | The mark stays; after `stale_mark_ms` the pass or an acquirer finishes it |
+| A remover's or a finisher's mark DELETE held by the network past its deadline, landing after the actor was created again | It deletes the new record. The next acquisition seeds above the floor and above the new history's keys, but not above a generation the new incarnation acquired without writing. The same exposure as a node lease's mark (`lease_removal.rs`, last paragraph of its header), bounded by the deadline taken before the DELETE and by sending no DELETE twice; two finishers cannot race since each claims the mark first. It goes when the client gains a conditional delete |
+| A node that held the actor before its delete wakes it after the removal | Its old local database has a sidecar and the history is empty: it is set aside, not adopted ([section 4](#4-the-removal), "Local files on other nodes") |
+| A remover paused between steps | Its lease lapses, and it sends nothing more; a finisher claims the mark after `stale_mark_ms`. Its deletes, if any landed late, name only keys at or below *G* |
+| A late upload of an earlier holder landing after the removal | Impossible under the late-write bound with *A* at 24 hours. If it happened, the seed takes its key's generation into account, and the new actor restores that segment as it would after an erase that ran too early (ADR 0012) |
+| An alarm index entry left behind by the delete | Delivered to a new, empty actor, which runs nothing (`er04`); that wake writes a record again, which is removed *A* later |
+| A backup running during a removal | The history it lists may go during its copy, as with a concurrent erase (ADR 0012) *(to verify in the build: that the backup reports the actor rather than failing the run)* |
+| A whole-app restore during a removal | The restore fences the app's nodes and waits `LATE_WRITES` after their leases end; every request of the removal is sent before its lease's end, so none lands in the restored state. A mark left is collected with `owners/` by the restore in place, which reads its `<G>` |
+| The feed has not polled since the delete | It sees the actor absent and emits `deleted`, reason `absent`, without the warning |
+| The generation floor unreadable | The removal stops at step 3, as every seed would; `cluster verify` names the key |
+
+## Tests
+
+- **Simulation** (`sim/`, the lease and replication suites): a removal
+  racing a wake at each step; a crash after each step, then a finisher;
+  a lease lapse between steps 1 and 4 with a takeover; the removed
+  actor created again and every generation compared with all earlier
+  ones (never reused). Each seen failing with the floor's raise moved
+  after step 4. Two finishers of one stale mark, one of them paused
+  between its read and its claim: one claim wins and the new record
+  stays. A remover paused past its lease after step 4, then resumed
+  after a finisher and a new incarnation's first write: the new history
+  and record are untouched. A node that held the actor before its delete
+  and kept its local file wakes it after the removal: the old data is
+  not served (seen failing with today's empty-history adoption).
+- **Cluster tests** (`crates/wasmkeep-server/tests/cluster/`): delete,
+  wait *A* (shortened by the setting's test-only value), removal, then
+  `owners/`, the history and `ended/` are empty for the actor; under
+  `existing` the name is refused; under `open` a new actor starts at a
+  generation above the removed one. A mark older than `stale_mark_ms`
+  is finished by an acquisition. `backup restore` in place with a mark
+  present.
+- **Expiry and #521**: a collecting node restarted with 10,000 deleted
+  actors acquires none of them on its next pass.
+- **Lease removal and #478**: with 100,000 records, a round's GETs stay
+  within its budget, and a lease named by one record is still removed
+  once that record releases it.
+- **Mixed versions**: the four lines of section 7.
+
+## Soak cell
+
+After the build, on a three-node cluster against a real bucket: an app whose class has `expire = "1h"`
+and *A* at 2 hours creates and ends 20 sessions a second for 24 hours
+under the usual load, with one collecting-node restart every 4 hours.
+It reports: the count of `owners/` and of history objects per hour (flat
+after the first *A*); LIST pages and GETs per expiry, sweep and
+lease-removal pass (flat); acquisitions on the pass after each restart
+(no burst); `cluster verify` clean, with no generation reused and no
+unfinished mark; acknowledged writes lost (0).
+
+## Not decided here
+
+- A conditional delete in the bucket client, which would remove the
+  residual case of the mark's late DELETE.
+- Whether *A* should be per class.
+- The removal of whole deploy versions and stale node ids beyond
+  section 8: `0.14`'s collector and ADR 0020.
+- A negative cache for `existing` misses (ADR 0010): unchanged.
