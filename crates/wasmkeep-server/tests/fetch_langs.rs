@@ -3,8 +3,10 @@
 //! (tests/guests/test-actor), the Go SDK's `Fetch` (tests/guests/go-fetch,
 //! built by its `build.sh`) and the TypeScript SDK's `http.fetch`
 //! (tests/guests/ts-fetch, `npm run build` and `npm run
-//! build:starlingmonkey` there), against a local server, must give the
-//! same answers. Each SDK's batch helper
+//! build:starlingmonkey` there), the D SDK's `fetchUrl` and the MoonBit
+//! SDK's `fetch_url` (tests/guests/d-fetch and moonbit-fetch, each built by
+//! its `build.sh`), against a local server, must give the same answers.
+//! Each SDK's batch helper
 //! (`http::fetch_all`, `FetchAll`, `http.fetchAll` on both engines) gives
 //! those answers too, in order, and keeps its
 //! requests open at once: the server sees them in flight together.
@@ -850,4 +852,28 @@ async fn typescript_starlingmonkey() {
         "ts_fetch-starlingmonkey.wasm",
     )
     .await;
+}
+
+/// The D SDK's `fetchUrl` (tests/guests/d-fetch, built by its `build.sh`):
+/// the same answers as Rust's. It has no batch helper.
+#[tokio::test(flavor = "multi_thread")]
+async fn d() {
+    if let Some(wasm) = prebuilt("d-fetch", "d_fetch.wasm") {
+        let d = answers(&wasm).await;
+        check("d", &d);
+        let rust = answers(&rust_guest()).await;
+        assert_eq!(d[..3], rust[..3]);
+    }
+}
+
+/// The MoonBit SDK's `fetch_url` (tests/guests/moonbit-fetch, built by its
+/// `build.sh`): the same answers as Rust's. It has no batch helper.
+#[tokio::test(flavor = "multi_thread")]
+async fn moonbit() {
+    if let Some(wasm) = prebuilt("moonbit-fetch", "moonbit_fetch.wasm") {
+        let moonbit = answers(&wasm).await;
+        check("moonbit", &moonbit);
+        let rust = answers(&rust_guest()).await;
+        assert_eq!(moonbit[..3], rust[..3]);
+    }
 }

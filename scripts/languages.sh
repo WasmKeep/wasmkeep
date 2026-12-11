@@ -137,6 +137,8 @@ if command -v "${COMPONENTIZE_GO:-componentize-go}" >/dev/null 2>&1; then
 else
   skip_lang 'standard Go (componentize-go on PATH, Go 1.27.1+)' 'test(go_standard)'
 fi
+echo '-- crates/wasmkeep-server/tests/guests/d-fetch'
+crates/wasmkeep-server/tests/guests/d-fetch/build.sh
 # MoonBit: moon, and its core library bundled for wasm (the official
 # installer bundles it; some distribution packages do not).
 if command -v moon >/dev/null 2>&1 && [ -d "${MOON_HOME:-$HOME/.moon}/lib/core/_build/wasm/release/bundle" ]; then
@@ -144,6 +146,8 @@ if command -v moon >/dev/null 2>&1 && [ -d "${MOON_HOME:-$HOME/.moon}/lib/core/_
     echo "-- $ex"
     "$ex/build.sh"
   done
+  echo '-- crates/wasmkeep-server/tests/guests/moonbit-fetch'
+  crates/wasmkeep-server/tests/guests/moonbit-fetch/build.sh
 else
   skip_lang 'MoonBit (moon, with its core bundled: moon bundle --target wasm --release in $MOON_HOME/lib/core)' 'test(moonbit)'
 fi

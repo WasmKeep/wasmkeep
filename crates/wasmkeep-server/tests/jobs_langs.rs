@@ -435,3 +435,20 @@ async fn zig() {
         scenario("zig", &app).await;
     }
 }
+
+/// D, with the D SDK's clients (`./build.sh` in examples/d-jobs).
+#[tokio::test(flavor = "multi_thread")]
+async fn d() {
+    if let Some(app) = prebuilt("d-jobs", "jobs.wasm") {
+        scenario("d", &app).await;
+    }
+}
+
+/// MoonBit, with the MoonBit SDK's clients (`./build.sh` in
+/// examples/moonbit-jobs).
+#[tokio::test(flavor = "multi_thread")]
+async fn moonbit() {
+    if let Some(app) = prebuilt("moonbit-jobs", "jobs.wasm") {
+        scenario("moonbit", &app).await;
+    }
+}
