@@ -19,6 +19,11 @@
         A draft release's files (the GitHub API's release object) against
         its SHA256SUMS (check_assets below).
 
+    python3 -I scripts/release_bump.py check-versions-at <commit> <version>
+        Every copy of the version the bump writes (Cargo.toml, the
+        manifests check-versions.py lists, the Python SDK's __version__),
+        read at <commit> with git show: each must say <version>.
+
 Nothing here builds, runs cargo or touches the network.
 """
 import ast
@@ -78,7 +83,11 @@ def check_order(old, new):
 
 def manifests(root=ROOT):
     """check-versions.py's MANIFESTS, read without running that script."""
-    tree = ast.parse((root / 'scripts/check-versions.py').read_text())
+    return manifests_in((root / 'scripts/check-versions.py').read_text())
+
+
+def manifests_in(text):
+    tree = ast.parse(text)
     for node in tree.body:
         if isinstance(node, ast.Assign) and any(
                 isinstance(target, ast.Name) and target.id == 'MANIFESTS' for target in node.targets):
@@ -309,6 +318,37 @@ def check_assets(sums_text, assets):
     return errors
 
 
+def check_versions(read, version):
+    """The errors, if any, of the files `read(path)` returns against
+    `version`: every copy of the version the bump writes must say it."""
+    parse_version(version)
+    errors = []
+
+    def check(path, change):
+        try:
+            change(read(path))
+        except BumpError as error:
+            errors.append(f'{path}: {error}')
+
+    check('Cargo.toml', lambda t: bump_cargo_toml(t, version, version))
+    try:
+        listed = manifests_in(read('scripts/check-versions.py'))
+    except BumpError as error:
+        return errors + [f'scripts/check-versions.py: {error}']
+    for path, kind, keys in listed:
+        check(path, lambda t, kind=kind, keys=keys: bump_manifest(t, kind, tuple(keys), version, version))
+    path, pattern = PYTHON_VERSION
+    check(path, lambda t: set_line(t, pattern, version, version, '__version__'))
+    return errors
+
+
+def rev_text(root, rev, path):
+    result = subprocess.run(['git', 'show', f'{rev}:{path}'], cwd=root, capture_output=True)
+    if result.returncode != 0:
+        raise BumpError(f'not in {rev}')
+    return result.stdout.decode()
+
+
 def head_text(root, path):
     result = subprocess.run(['git', 'show', f'HEAD:{path}'], cwd=root, capture_output=True)
     if result.returncode != 0:
@@ -346,6 +386,14 @@ def main(argv):
             print('\n'.join(errors), file=sys.stderr)
             return 1
         print(f'{len(assets)} files, each as SHA256SUMS says, each with its bundle')
+        return 0
+    if len(argv) == 3 and argv[0] == 'check-versions-at':
+        rev, version = argv[1:]
+        errors = check_versions(lambda path: rev_text(ROOT, rev, path), version)
+        if errors:
+            print('\n'.join(errors), file=sys.stderr)
+            return 1
+        print(f'every version at {rev} is {version}')
         return 0
     if len(argv) == 2 and argv[0] == 'parse':
         print('.'.join(map(str, parse_version(argv[1]))))

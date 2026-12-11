@@ -287,6 +287,156 @@ class Bump(unittest.TestCase):
         self.assertIn('"0.13.0"', (self.root / 'Cargo.toml').read_text())
 
 
+class VersionsAt(unittest.TestCase):
+    """check_versions: every copy the bump writes, read at one commit."""
+    FILES = {
+        'Cargo.toml': '[workspace.package]\nversion = "0.13.1"\n',
+        'scripts/check-versions.py': "MANIFESTS = [\n    ('sdks/c/wasmkeep.h', 'c', ('WASMKEEP_SDK_VERSION',)),\n]\n",
+        'sdks/c/wasmkeep.h': '#define WASMKEEP_SDK_VERSION "0.13.1"\n',
+        'sdks/python/wasmkeep/__init__.py': '__version__ = "0.13.1"\n',
+    }
+
+    def read(self, files):
+        def read(path):
+            if path not in files:
+                raise rb.BumpError('not in the commit')
+            return files[path]
+        return read
+
+    def test_all_the_same(self):
+        self.assertEqual(rb.check_versions(self.read(self.FILES), '0.13.1'), [])
+
+    def test_one_moved(self):
+        for path, old, new in (('Cargo.toml', '0.13.1', '0.14.0'), ('sdks/c/wasmkeep.h', '0.13.1', '0.14.0'),
+                               ('sdks/python/wasmkeep/__init__.py', '0.13.1', '0.13.2')):
+            with self.subTest(path=path):
+                files = dict(self.FILES, **{path: self.FILES[path].replace(old, new)})
+                errors = rb.check_versions(self.read(files), '0.13.1')
+                self.assertEqual(len(errors), 1, errors)
+                self.assertTrue(errors[0].startswith(path + ':'), errors)
+
+    def test_a_missing_file(self):
+        files = dict(self.FILES)
+        del files['sdks/c/wasmkeep.h']
+        self.assertEqual(rb.check_versions(self.read(files), '0.13.1'), ['sdks/c/wasmkeep.h: not in the commit'])
+
+
+# A stand-in for gh: the merged release pull request, one finished CI run
+# whose job "full suite" concluded $FULL_SUITE. Any other call fails.
+FAKE_GH = r'''#!/usr/bin/env python3
+import json, os, sys
+args = sys.argv[1:]
+with open(os.environ['GH_LOG'], 'a') as log:
+    log.write(' '.join(args) + '\n')
+if args[:2] == ['pr', 'list'] and 'merged' in args:
+    print(json.dumps([{'title': 'release: 0.13.1', 'mergeCommit': {'oid': os.environ['RELEASE_SHA']}}]))
+elif args[:2] == ['run', 'list'] and 'ci.yml' in args:
+    print(json.dumps([{'databaseId': 1, 'event': 'push', 'status': 'completed', 'headBranch': 'main'}]))
+elif args[:1] == ['api'] and args[1].endswith('/actions/runs/1/jobs?per_page=100'):
+    print(os.environ['FULL_SUITE'])
+else:
+    sys.exit('fake gh: unexpected call: ' + ' '.join(args))
+'''
+
+
+class TagAt(unittest.TestCase):
+    """`release.sh tag X.Y.Z --at SHA` on a small repository and its origin,
+    with gh stood in for: each refusal stops before any tag is made."""
+
+    def git(self, *args, cwd=None):
+        return subprocess.run(['git', *args], cwd=cwd or self.work, env=self.env, check=True,
+                              capture_output=True, text=True).stdout.strip()
+
+    def commit(self, message, files):
+        for path, text in files.items():
+            (self.work / path).parent.mkdir(parents=True, exist_ok=True)
+            (self.work / path).write_text(text)
+        self.git('add', '-A')
+        self.git('commit', '-q', '-m', message)
+        return self.git('rev-parse', 'HEAD')
+
+    @staticmethod
+    def versions(version):
+        return {
+            'Cargo.toml': f'[workspace.package]\nversion = "{version}"\n',
+            'sdks/c/wasmkeep.h': f'#define WASMKEEP_SDK_VERSION "{version}"\n',
+            'sdks/python/wasmkeep/__init__.py': f'__version__ = "{version}"\n',
+        }
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        self.work, self.origin, bin_dir = root / 'work', root / 'origin.git', root / 'bin'
+        bin_dir.mkdir()
+        (bin_dir / 'gh').write_text(FAKE_GH)
+        (bin_dir / 'gh').chmod(0o755)
+        self.env = dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM='1',
+                        GIT_AUTHOR_NAME='t', GIT_AUTHOR_EMAIL='t@example.invalid',
+                        GIT_COMMITTER_NAME='t', GIT_COMMITTER_EMAIL='t@example.invalid',
+                        PATH=f'{bin_dir}{os.pathsep}{os.environ["PATH"]}', GH_LOG=str(root / 'gh.log'),
+                        FULL_SUITE='failure')
+        self.git('init', '-q', '--bare', str(self.origin), cwd=root)
+        self.git('init', '-q', '-b', 'main', str(self.work), cwd=root)
+        self.git('remote', 'add', 'origin', str(self.origin))
+        scripts = {f'scripts/{name}': (HERE / name).read_text() for name in ('release.sh', 'release_bump.py')}
+        scripts['scripts/check-versions.py'] = VersionsAt.FILES['scripts/check-versions.py']
+        for path, text in scripts.items():
+            (self.work / path).parent.mkdir(parents=True, exist_ok=True)
+            (self.work / path).write_text(text)
+        (self.work / 'scripts/release.sh').chmod(0o755)
+        self.before = self.commit('before', self.versions('0.13.0'))
+        self.release = self.commit('release: 0.13.1', self.versions('0.13.1'))
+        self.fix = self.commit('a fix after the release commit', {'fix.txt': 'fixed\n'})
+        self.bumped = self.commit('a later bump', {'Cargo.toml': '[workspace.package]\nversion = "0.14.0"\n'})
+        self.git('push', '-q', 'origin', 'main')
+        self.git('switch', '-q', '-c', 'side', self.fix)
+        self.side = self.commit('not on main', {'side.txt': 'side\n'})
+        self.git('push', '-q', 'origin', 'side')
+        self.git('switch', '-q', 'main')
+        self.env['RELEASE_SHA'] = self.release
+
+    def tag_at(self, sha):
+        return subprocess.run([str(self.work / 'scripts/release.sh'), 'tag', '0.13.1', '--at', sha],
+                              cwd=self.work, env=self.env, capture_output=True, text=True, timeout=60)
+
+    def refused(self, sha, message):
+        result = self.tag_at(sha)
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn(message, result.stderr)
+        self.assertNotIn('fake gh: unexpected call', result.stderr)
+        self.assertEqual(self.git('tag', '-l'), '')
+        self.assertEqual(self.git('ls-remote', '--tags', 'origin'), '')
+        return result
+
+    def test_not_a_descendant(self):
+        self.refused(self.before, f'does not descend from the release commit {self.release}')
+        self.refused(self.before[:12], f'does not descend from the release commit {self.release}')
+
+    def test_not_on_the_base_branch(self):
+        self.refused(self.side, f'--at {self.side} is not on origin/main')
+
+    def test_versions_changed(self):
+        result = self.refused(self.bumped, 'its versions are not all 0.13.1')
+        self.assertIn('Cargo.toml: workspace.package.version is 0.14.0, expected 0.13.1', result.stderr)
+
+    def test_full_suite_not_green(self):
+        result = self.refused(self.fix, f'no CI run for {self.fix} has a full suite that passed')
+        self.assertIn(f'tagging {self.fix}', result.stdout)
+        self.assertIn(f'--commit {self.fix}', (Path(self.env['GH_LOG'])).read_text())
+
+    def test_a_tag_already_on_the_release_commit_is_never_moved(self):
+        self.git('tag', '-a', 'v0.13.1', '-m', 'WasmKeep 0.13.1', self.release)
+        self.git('push', '-q', 'origin', 'refs/tags/v0.13.1')
+        result = self.tag_at(self.fix)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(f"origin's v0.13.1 points at {self.release}, not {self.fix}: a tag is never moved", result.stderr)
+        self.assertEqual(self.git('rev-parse', 'v0.13.1^{commit}'), self.release)
+
+    def test_unknown_commit(self):
+        self.refused('0123456789abcdef0123456789abcdef01234567', 'no such commit on origin/main')
+
+
 class Script(unittest.TestCase):
     """What scripts/release.sh must never do, read from its text."""
 
@@ -322,7 +472,9 @@ class Script(unittest.TestCase):
 
     def test_usage_errors(self):
         for args in ([], ['prepare'], ['ship', '0.13.1'], ['tag', '0.13'], ['tag', 'v0.13.1'],
-                     ['tag', '0.13.1', '--base', 'feature'], ['tag', '0.13.1', '--skip-ci']):
+                     ['tag', '0.13.1', '--base', 'feature'], ['tag', '0.13.1', '--skip-ci'],
+                     ['tag', '0.13.1', '--at'], ['tag', '0.13.1', '--at', 'main'], ['tag', '0.13.1', '--at', 'HEAD~1'],
+                     ['prepare', '0.13.1', '--at', 'c8d1b9bb'], ['verify', '0.13.1', '--at', 'c8d1b9bb']):
             with self.subTest(args=args):
                 result = subprocess.run([str(HERE / 'release.sh'), *args], capture_output=True, text=True)
                 self.assertNotEqual(result.returncode, 0)

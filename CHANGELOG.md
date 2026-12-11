@@ -25,6 +25,14 @@ The text under a version's heading is its GitHub release text
   imports exactly what it imported in 0.13. The node links the interface
   with the connector itself, later in this release.
 
+### Changed
+
+- **`scripts/release.sh tag X.Y.Z --at <sha>`** tags a later commit when a
+  fix had to land after the release commit: only one on the base branch
+  that descends from it, whose versions still say X.Y.Z, and whose full
+  suite passed. `scripts/mixed-version.sh` now starts from v0.13.1 by
+  default.
+
 ## 0.13.1 (2026-12-10)
 
 ### Changed

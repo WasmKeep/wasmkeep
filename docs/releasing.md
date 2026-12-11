@@ -92,6 +92,15 @@ and goes on from there.
    what they saw. A tag whose own `release.yml` or `publish.yml` cannot
    pass is left as it is, and the next patch version is released instead
    (0.9.1 was).
+
+   When the release commit's full suite fails and a fix has to land after
+   it, `scripts/release.sh tag X.Y.Z --at <sha>` tags that later commit
+   instead (0.13.1 was tagged so, by hand). It accepts only a commit id
+   on `origin/main` (or the `--base` branch) that descends from the merge
+   commit of `release: X.Y.Z`, whose `Cargo.toml` and every copy of the
+   version the bump writes still say X.Y.Z, and whose `full suite`
+   passed; everything else is as above. It never moves a tag that is
+   already pushed, whichever commit it is on.
 5. **Approve the registries.** `publish.yml` first checks the release (the
    tag is annotated and signed, with a signature GitHub verifies, and is the
    version of every manifest, the CI rule above, the
@@ -154,8 +163,8 @@ never in CI or in `check.sh`. It does not gate the tag; it decides what the
 release's upgrade guide may say (below):
 
 ```bash
-./scripts/mixed-version.sh            # from the previous release, v0.12.0 by default
-./scripts/mixed-version.sh v0.12.0    # or OLD_VERSION=v0.12.0
+./scripts/mixed-version.sh            # from the previous release, v0.13.1 by default
+./scripts/mixed-version.sh v0.13.1    # or OLD_VERSION=v0.13.1
 ```
 
 The old version must be 0.8.1 or later. It runs in one of two modes, by

@@ -115,6 +115,9 @@ const RETRY_WAIT = 1_000_000n; // 1 ms, in nanoseconds
 /** Where one request of a batch is, and the resources it holds. */
 interface Item {
   request: FetchRequest;
+  /** The request body as bytes, encoded once (a string body is UTF-8):
+   * its length, the bytes written, and a retried start all use these. */
+  body?: Uint8Array;
   phase: "queued" | "head" | "body" | "trailers" | "done";
   /** How many times the host refused it for having too many open. */
   tries: number;
@@ -226,7 +229,12 @@ function start(it: Item): boolean {
   try {
     const { scheme, authority, path } = splitUrl(url);
     const encoder = new TextEncoder();
-    const body = typeof options.body === "string" ? encoder.encode(options.body) : options.body;
+    // Encoded once and kept: on QuickJS the encoder is interpreted, and a
+    // large body encoded again costs the event's CPU budget (#530).
+    if (it.body === undefined && options.body !== undefined) {
+      it.body = typeof options.body === "string" ? encoder.encode(options.body) : options.body;
+    }
+    const body = it.body;
     const headers: [string, Uint8Array][] = pairsOf(options.headers).map(([k, v]) => [
       k.toLowerCase(),
       encoder.encode(v),
@@ -277,8 +285,7 @@ function start(it: Item): boolean {
 function sendBody(it: Item): void {
   const outgoing = it.outgoing!;
   it.outgoing = undefined;
-  const raw = it.request.body;
-  const body = typeof raw === "string" ? new TextEncoder().encode(raw) : raw;
+  const body = it.body;
   if (body && body.length > 0) {
     const stream = outgoing.write();
     let failure: unknown;
