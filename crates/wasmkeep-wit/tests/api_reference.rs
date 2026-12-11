@@ -22,7 +22,8 @@ use wit_parser::{
 /// listed here (and implemented in the SDKs). An empty name: that SDK does
 /// not have it yet.
 const SDK_NAMES: &[(&str, [&str; 5])] = &[
-    // Connectors (ADR 0032): Rust and TypeScript first (`@wasmkeep/sdk/pg`).
+    // Connectors (ADR 0032): Rust and TypeScript first (`@wasmkeep/sdk/pg`,
+    // `@wasmkeep/sdk/redis`).
     (
         "connect/postgres.query",
         ["pg::query", "pg.query", "", "", ""],
@@ -32,12 +33,18 @@ const SDK_NAMES: &[(&str, [&str; 5])] = &[
         "connect/postgres.batch",
         ["pg::batch", "pg.batch", "", "", ""],
     ),
-    ("connect/redis.command", ["redis::command", "", "", "", ""]),
+    (
+        "connect/redis.command",
+        ["redis::command", "redis.command", "", "", ""],
+    ),
     (
         "connect/redis.pipeline",
-        ["redis::pipeline", "", "", "", ""],
+        ["redis::pipeline", "redis.pipeline", "", "", ""],
     ),
-    ("connect/redis.atomic", ["redis::atomic", "", "", "", ""]),
+    (
+        "connect/redis.atomic",
+        ["redis::atomic", "redis.atomic", "", "", ""],
+    ),
     // Files (ADR 0030): Rust and TypeScript first, TypeScript without
     // streams; "" is "not yet".
     ("blobs.head", ["blobs::head", "blobs.head", "", "", ""]),

@@ -42,6 +42,17 @@ The text under a version's heading is its GitHub release text
   would refuse the version. `scripts/connect-suites.sh` starts a Valkey
   beside the PostgreSQL, and CI runs the suite against a Valkey service.
 
+- **The TypeScript SDK's Redis functions**: `@wasmkeep/sdk/redis` has
+  `command`, `pipeline` and `atomic`, replies as a tree of `{ tag, val }`
+  values (`asString`, `asBytes`, `asInteger`, `asArray`, `isNil` read
+  them), one `{ ok, value | error }` result per command of a pipeline or
+  a block, and `RedisError` with `safeToRetry` and `unknownOutcome`, as
+  the Rust SDK's `redis` module. A module of its own: an actor that calls
+  Redis alone imports `wasmkeep:connect/redis` and no `postgres`, and one
+  that calls neither connector imports no `wasmkeep:connect`. The example `examples/ts-redis`
+  is `examples/redis` in TypeScript, with the same answers on QuickJS and
+  StarlingMonkey.
+
 - **The Go SDK builds on standard Go** (Experimental), through
   componentize-go 0.5.4 with Go 1.27: the same app source as on TinyGo,
   the same API, and the same `kv`, `queue` and `workflow` clients. A

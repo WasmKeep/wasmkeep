@@ -9,7 +9,9 @@ keeps a pool of connections and checks where they may go. The design is
 [PostgreSQL through a connection](connect-postgres.md) says holds here
 too: this page says what differs.
 
-Example: [`examples/redis`](../examples/redis) (Rust).
+Examples: [`examples/redis`](../examples/redis) (Rust) and
+[`examples/ts-redis`](../examples/ts-redis) (TypeScript), the same app
+with the same answers.
 
 ## Declare the binding, set its URL
 
@@ -50,6 +52,8 @@ not carry and refuse the whole version.
 
 ## Call it
 
+Rust ([`wasmkeep_sdk::redis`](../crates/wasmkeep-sdk/README.md#redis-and-valkey)):
+
 ```rust
 use wasmkeep_sdk::redis;
 
@@ -59,8 +63,20 @@ let replies = redis::pipeline("cache", &[&["INCR", "a"][..], &["GET", "b"]])?;
 let block = redis::atomic("cache", &[&["INCR", "visits"][..], &["EXPIRE", "visits", "60"]])?;
 ```
 
+TypeScript ([`@wasmkeep/sdk/redis`](../sdks/typescript/README.md#redis-and-valkey)):
+
+```ts
+import * as redis from "@wasmkeep/sdk/redis";
+
+const set = redis.command("cache", ["SET", "session:42", "token", "NX", "EX", 3600]);
+const token = redis.asString(redis.command("cache", ["GET", "session:42"]));
+const replies = redis.pipeline("cache", [["INCR", "a"], ["GET", "b"]]);
+const block = redis.atomic("cache", [["INCR", "visits"], ["EXPIRE", "visits", 60]]);
+```
+
 - **`command`**: one command; its reply, or `Error::Server` with the
-  server's error (`WRONGTYPE ...`).
+  server's error (`WRONGTYPE ...`; in TypeScript a `RedisError` of kind
+  `server`).
 - **`pipeline`**: several commands in one round trip, in order, not
   atomic: another client's command can run between two of them. One
   result each, its reply or the server's error.
@@ -73,11 +89,13 @@ let block = redis::atomic("cache", &[&["INCR", "visits"][..], &["EXPIRE", "visit
   for a server loading or busy).
 
 A reply comes back as a tree (`Value`: nil, status, integer, bulk,
-array, and an error inside an array, as a script's table can hold). The
-host sends it as a flat list of nodes (the WIT's `reply`), which the SDK
-rebuilds. The default timeout is 2 s (`command_with` and the others take
-`Options::timeout_ms`), never past the event's deadline. The node speaks
-RESP2.
+array, and an error inside an array, as a script's table can hold; in
+TypeScript `{ tag, val }` objects, and a `pipeline` or `atomic` result is
+`{ ok: true, value }` or `{ ok: false, error }`). The host sends it as a
+flat list of nodes (the WIT's `reply`), which the SDK rebuilds. The
+default timeout is 2 s (`command_with` and the others take
+`Options::timeout_ms`; in TypeScript the last argument, `{ timeoutMs }`),
+never past the event's deadline. The node speaks RESP2.
 
 At most 100 commands in a `pipeline` or an `atomic`, and 4 MiB of
 arguments. An answer is capped by the binding's `max-rows` (counted in
@@ -144,11 +162,11 @@ return tonumber(redis.call('GET', KEYS[2]) or '0')
 ```
 
 A `pipeline` or `atomic` of `SET ... NX` then `INCR` would not do: the
-`INCR` runs whether or not the `SET` did. `examples/redis` keys each
-visit by the client's `Idempotency-Key` this way, retries once inside the
-event after an unknown outcome, and answers a `503` with `Retry-After`
-when the outcome stays unknown. Keep the keys (their `EX`) at least as
-long as a client may resend.
+`INCR` runs whether or not the `SET` did. `examples/redis` (and
+`examples/ts-redis`) keys each visit by the client's `Idempotency-Key`
+this way, retries once inside the event after an unknown outcome, and
+answers a `503` with `Retry-After` when the outcome stays unknown. Keep
+the keys (their `EX`) at least as long as a client may resend.
 
 ### What a kill inside a block leaves
 
