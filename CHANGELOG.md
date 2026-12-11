@@ -44,8 +44,24 @@ The text under a version's heading is its GitHub release text
   package of componentize-go's bindings, whose minimum is Go 1.27.1. An
   app's `go.mod` gets `go 1.27.1` when it updates the module. CI builds
   with TinyGo 0.45 and Go 1.27.4.
+- **An actor database records its format.** A database created by 0.14
+  holds a `format` key in its host metadata (format 1); one created
+  earlier has none and reads as format 1. Opening a database of a later
+  format, or one whose format is not a number, is refused with an error
+  naming it, rather than read as a form this build knows. 0.13 nodes
+  ignore the key, so nothing is gated and a rollback reads these
+  databases.
 
 ### Fixed
+
+- **A capture that fails reading the WAL is tried again before
+  replication stops.** Twice, within 60 ms, after a durable write, a
+  flush or an event: a failed capture consumes nothing, so the retry
+  uploads the same commits. Before, one failed read gave the actor up,
+  and its next event restored it from the bucket without the event's
+  plain writes. A test also shows that one guest statement filling the
+  SQLite heap at its smallest setting is refused alone: the host's
+  statements and captures on other actors go on.
 
 - **D: a hooks struct without `init` builds.** The `Actor` mixin took
   every struct's `init` property for the hook.

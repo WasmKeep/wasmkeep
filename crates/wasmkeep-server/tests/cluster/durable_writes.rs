@@ -483,3 +483,67 @@ async fn a_database_restored_under_the_alarm_scan_keeps_replicating() {
         r.body
     );
 }
+
+/// A capture that fails reading the WAL is tried again in place: the
+/// durable write is acknowledged, reaches the bucket, and the actor is not
+/// given up for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_capture_that_fails_once_is_tried_again_for_a_durable_write() {
+    let p = pair(Duration::from_secs(30), Duration::from_secs(30)).await;
+    let r = send(p.a.addr, "POST", "/actor/t/x/durable", "").await;
+    assert_eq!((r.body.trim(), r.node.as_deref()), ("1", Some("a")));
+    wasmkeep_storage::faults::fail_next("capture");
+    let r = send(p.a.addr, "POST", "/actor/t/x/durable", "").await;
+    assert_eq!(
+        (r.status, r.body.trim(), r.node.as_deref()),
+        (200, "2", Some("a")),
+        "{}",
+        r.body
+    );
+    let r = send(p.a.addr, "POST", "/actor/t/x/durable", "").await;
+    assert_eq!((r.status, r.body.trim()), (200, "3"), "not restored");
+    let r = b_restores(&p).await;
+    assert_eq!((r.status, r.node.as_deref()), (200, Some("b")));
+    assert_eq!(r.body.trim(), "3", "every acknowledged write");
+}
+
+/// The same for an event's plain writes, captured after the event.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_capture_that_fails_once_is_tried_again_after_an_event() {
+    let p = pair(Duration::from_secs(30), Duration::from_secs(30)).await;
+    let r = send(p.a.addr, "POST", "/actor/t/x/durable", "").await;
+    assert_eq!((r.body.trim(), r.node.as_deref()), ("1", Some("a")));
+    wasmkeep_storage::faults::fail_next("capture");
+    let r = send(p.a.addr, "POST", "/actor/t/x/plain", "").await;
+    assert_eq!((r.status, r.body.trim()), (200, "1"), "{}", r.body);
+    let r = send(p.a.addr, "POST", "/actor/t/x/durable", "").await;
+    assert_eq!(
+        (r.status, r.body.trim(), r.node.as_deref()),
+        (200, "2", Some("a")),
+        "the actor carries on, not restored: {}",
+        r.body
+    );
+    let r = b_restores(&p).await;
+    assert_eq!((r.status, r.node.as_deref()), (200, Some("b")));
+    assert_eq!(r.body.trim(), "2");
+    let r = send(p.b.addr, "GET", "/actor/t/x/plain", "").await;
+    assert_eq!((r.status, r.body.trim()), (200, "1"), "the plain write too");
+}
+
+/// A capture that keeps failing stops replication as before: the durable
+/// write is not acknowledged, and the actor restores without it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_capture_that_keeps_failing_stops_replication() {
+    let p = pair(Duration::from_secs(30), Duration::from_secs(30)).await;
+    let r = send(p.a.addr, "POST", "/actor/t/x/durable", "").await;
+    assert_eq!((r.body.trim(), r.node.as_deref()), ("1", Some("a")));
+    for _ in 0..3 {
+        wasmkeep_storage::faults::fail_next("capture");
+    }
+    let r = send(p.a.addr, "POST", "/actor/t/x/durable", "").await;
+    assert_eq!(r.status, 503, "{}", r.body);
+    assert!(r.body.contains("not durable"), "{}", r.body);
+    let r = b_restores(&p).await;
+    assert_eq!((r.status, r.node.as_deref()), (200, Some("b")));
+    assert_eq!(r.body.trim(), "1", "exactly the acknowledged writes");
+}

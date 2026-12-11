@@ -81,6 +81,17 @@ pub enum CaptureError {
     },
 }
 
+impl CaptureError {
+    /// Whether the same call may succeed when made again: reading a file
+    /// failed. A capture consumes nothing before its last read, so a
+    /// failed one leaves its position and checksum as they were, and the
+    /// next call returns the same commits and any made since. Every other
+    /// kind says the WAL or the capture no longer match.
+    pub fn is_transient(&self) -> bool {
+        matches!(self, Self::Io { .. })
+    }
+}
+
 /// The pages committed since the previous capture.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Changes {
@@ -356,6 +367,13 @@ impl WalCapture {
             file.seek(SeekFrom::Start(offset)).map_err(io)?;
             file.read_exact(&mut page).map_err(io)?;
             data.insert(pgno, page.clone());
+        }
+        // Every read is done and nothing is consumed yet: a failure up to
+        // here leaves the capture where it was, and the next call returns
+        // these commits again ([`CaptureError::is_transient`]).
+        #[cfg(feature = "fault-injection")]
+        if crate::faults::take("capture") {
+            return Err(io(std::io::Error::other("injected failure")));
         }
 
         let pre_apply = self.db;

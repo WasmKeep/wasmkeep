@@ -601,6 +601,18 @@ pub const FORMATS: &[Format] = &[
         Rule::Local,
         "a_later_data_directory_marker_refuses_the_start",
     ),
+    // The `format` key of an actor database's host metadata
+    // (`wasmkeep_storage::DB_FORMAT_KEY`): written when a database is
+    // created, absent from older ones, which are format 1. Format 1 changes
+    // nothing a 0.13 node reads, which ignores the key, so it needs no
+    // gate. The database travels in snapshots: a later number needs a gate
+    // before anything writes it, and an open refuses it meanwhile.
+    row(
+        "actor database format 1",
+        m(0, 14),
+        Rule::Extend,
+        "a_later_actor_database_format_refuses_the_open",
+    ),
 ];
 
 /// The row of [`FORMATS`] named `name`.

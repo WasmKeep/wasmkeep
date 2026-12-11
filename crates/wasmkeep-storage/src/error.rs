@@ -98,6 +98,19 @@ pub enum StorageError {
         #[source]
         source: SqlError,
     },
+    /// The database's format is a later one than this build reads, or not
+    /// a number: written by a later release.
+    #[error(
+        "database {path} has format {found:?}, which this build does not read \
+         (it reads format {max} and below): open it with a later release",
+        max = crate::db::DB_FORMAT
+    )]
+    Format {
+        /// The database file.
+        path: PathBuf,
+        /// The format it records.
+        found: String,
+    },
     /// SQLite refused to open or configure the database.
     #[error("cannot open database {path}: {source}{code}", code = extended_code(.source))]
     Open {

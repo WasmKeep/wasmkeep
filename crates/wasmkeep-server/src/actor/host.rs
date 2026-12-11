@@ -267,7 +267,7 @@ impl ActorHost {
                 .map_err(|e| wasmtime::format_err!("alarm index: {e}"))?;
             retired = indexed.map(|p| (cluster, address, p, generation));
         }
-        let captured = self.with_db(|db| db.take_changes()).await?;
+        let captured = self.take_changes_retrying().await?;
         let shipped = match captured {
             Ok(None) => Ok(()),
             Ok(Some(changes)) => replica.ship(&changes).await,
@@ -366,7 +366,7 @@ impl ActorHost {
                 .map_err(|e| wasmtime::format_err!("alarm index: {e}"))?;
             retired = indexed.map(|p| (cluster, address, p, generation));
         }
-        let captured = self.with_db(|db| db.take_changes()).await?;
+        let captured = self.take_changes_retrying().await?;
         let shipped = match captured {
             Ok(None) => Ok(()),
             Ok(Some(changes)) => replica.ship(&changes).await,
@@ -524,6 +524,27 @@ impl ActorHost {
         }));
         self.drain_db().await?;
         Ok(received.await?)
+    }
+
+    /// What was committed since the last capture, a capture that failed
+    /// reading a file tried again first ([`super::state::capture_retry`]).
+    async fn take_changes_retrying(
+        &mut self,
+    ) -> wasmtime::Result<
+        Result<Option<wasmkeep_storage::wal::Changes>, wasmkeep_storage::wal::CaptureError>,
+    > {
+        let mut attempt = 0;
+        loop {
+            let captured = self.with_db(|db| db.take_changes()).await?;
+            if let Err(e) = &captured
+                && let Some(wait) = super::state::capture_retry(attempt, e)
+            {
+                attempt += 1;
+                tokio::time::sleep(wait).await;
+                continue;
+            }
+            return Ok(captured);
+        }
     }
 
     pub(super) async fn drain_db(&mut self) -> wasmtime::Result<()> {
