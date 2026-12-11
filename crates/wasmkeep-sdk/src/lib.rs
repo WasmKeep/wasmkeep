@@ -61,6 +61,7 @@ pub mod bindings {
             "wasmkeep:actor/blobs@0.2.0": crate::front::bindings::wasmkeep::actor::blobs,
             "wasmkeep:connect/types@0.1.0": crate::front::bindings::wasmkeep::connect::types,
             "wasmkeep:connect/postgres@0.1.0": crate::front::bindings::wasmkeep::connect::postgres,
+            "wasmkeep:connect/redis@0.1.0": crate::front::bindings::wasmkeep::connect::redis,
             "wasi:io/error@0.2.12": wasip2::io::error,
             "wasi:io/poll@0.2.12": wasip2::io::poll,
             "wasi:io/streams@0.2.12": wasip2::io::streams,
@@ -86,6 +87,7 @@ pub mod pg;
 pub mod problem;
 #[cfg(feature = "actor")]
 pub mod queue;
+pub mod redis;
 pub mod shard;
 #[cfg(feature = "actor")]
 mod value;

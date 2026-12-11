@@ -312,6 +312,71 @@ pub const CONNECTION_SECRETS: Format = row(
     "a_connection_entry_is_refused_by_a_reader_without_the_scope",
 );
 
+/// The row of the Redis connector (ADR 0032, sections 4 and 15): a
+/// version with a connection of kind `redis` (a manifest 10 line a node of
+/// 0.13 refuses as a kind it does not carry, making the whole manifest
+/// unreadable to it), and a component that imports
+/// `wasmkeep:connect/redis` (which such a node cannot link), are written
+/// only when the app's floor is at 0.14 and every live node of the app
+/// announces `connect-redis`. A `_connection` secret holding a `redis://`
+/// URL is not gated: a node opening the set does not check its URLs, and
+/// one that cannot use a URL fails that connection's calls only.
+pub const CONNECT_REDIS: Format = row(
+    "connection kind redis",
+    CONNECT_REDIS_SINCE,
+    Rule::Gate(&["connect-redis", "connect"]),
+    "a_connection_of_a_kind_the_reader_does_not_carry_is_refused",
+);
+
+/// The version of the Redis connector and of the word `connect-redis`.
+pub const CONNECT_REDIS_SINCE: Minor = m(0, 14);
+
+/// Whether this build carries the Redis connector: announced as
+/// `connect-redis` (ADR 0032, section 4). Set by the change that adds its
+/// host functions.
+pub const CONNECT_REDIS_BUILT: bool = true;
+
+/// Whether a version with a Redis connection, or a component that imports
+/// `wasmkeep:connect/redis`, may be written now ([`CONNECT_REDIS`]): every
+/// live node of the app at 0.14 or later, the floor at 0.14, and every
+/// node announcing `connect-redis` and `connect`. An older live node is
+/// named first, as [`connections`] names one: it is what blocks, and the
+/// finalize would be refused beside it.
+///
+/// # Errors
+/// What blocks, and what to do.
+pub fn connect_redis<'a>(
+    floor: Result<Option<Minor>, floor::Unknown>,
+    live: impl IntoIterator<Item = &'a NodeInfo> + Clone,
+) -> Result<(), Blocked> {
+    let nodes: Vec<String> = live
+        .clone()
+        .into_iter()
+        .filter(|n| Minor::of_node_version(&n.version).is_none_or(|v| v < CONNECT_REDIS_SINCE))
+        .map(|n| format!("{} ({})", n.id, n.version))
+        .collect();
+    if !nodes.is_empty() {
+        return Err(Blocked::OlderNodes {
+            format: CONNECT_REDIS.name,
+            needs: CONNECT_REDIS_SINCE,
+            nodes,
+        });
+    }
+    gate(&CONNECT_REDIS, floor, live)
+}
+
+/// The row of a move request with an id of its own
+/// (`<target>.<id>`, [`crate::control::checked_move_key_with_id`]; ADR
+/// 0017, amendment of 2026-12-10): new in 0.14, behind the floor, with no
+/// word. A node before 0.14 skips the key and never expires it, so it is
+/// written only once no such node may run beside the writer.
+pub const MOVE_REQUEST_IDS: Format = row(
+    "keys: move request ids",
+    m(0, 14),
+    Rule::Gate(&[]),
+    "a_move_key_with_an_id_is_skipped_by_an_older_reader",
+);
+
 /// The gate table (ADR 0043, section 2), as data. A test fails when a
 /// `wasmkeep-<name> <n>` literal exists in the crates without a row here.
 /// `since` is the first release whose tree holds the form.
@@ -490,6 +555,7 @@ pub const FORMATS: &[Format] = &[
         "an_object_under_another_header_is_refused",
     ),
     CONNECTION_SECRETS,
+    CONNECT_REDIS,
     row(
         "wasmkeep-app-deleted 1",
         m(0, 4),
@@ -565,6 +631,7 @@ pub const FORMATS: &[Format] = &[
         Rule::Frozen,
         "junk_keys_are_ignored",
     ),
+    MOVE_REQUEST_IDS,
     // The CLI's own.
     row(
         "backup run format 1",
@@ -600,6 +667,18 @@ pub const FORMATS: &[Format] = &[
         m(0, 12),
         Rule::Local,
         "a_later_data_directory_marker_refuses_the_start",
+    ),
+    // The `format` key of an actor database's host metadata
+    // (`wasmkeep_storage::DB_FORMAT_KEY`): written when a database is
+    // created, absent from older ones, which are format 1. Format 1 changes
+    // nothing a 0.13 node reads, which ignores the key, so it needs no
+    // gate. The database travels in snapshots: a later number needs a gate
+    // before anything writes it, and an open refuses it meanwhile.
+    row(
+        "actor database format 1",
+        m(0, 14),
+        Rule::Extend,
+        "a_later_actor_database_format_refuses_the_open",
     ),
 ];
 

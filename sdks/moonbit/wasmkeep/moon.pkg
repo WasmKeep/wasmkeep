@@ -6,9 +6,11 @@ import {
   "wasmkeep/actor/interface/wasmkeep/actor/websockets" @websockets,
   "wasmkeep/actor/interface/wasmkeep/actor/env" @env,
   "wasmkeep/actor/interface/wasi/http/types" @http,
+  "wasmkeep/actor/interface/wasi/http/outgoing-handler" @outgoing,
   "wasmkeep/actor/interface/wasi/cli/stderr" @stderr,
   "wasmkeep/actor/interface/wasi/clocks/wall-clock" @clock,
   "moonbitlang/core/encoding/utf8" @utf8,
+  "wasmkeep/actor/wire" @wire,
 }
 
 warnings = "-44"

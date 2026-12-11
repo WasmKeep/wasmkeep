@@ -1,8 +1,11 @@
 # WasmKeep actors in D
 
 Write [WasmKeep](https://github.com/WasmKeep/wasmkeep/blob/main/README.md) actors in D with LDC and `-betterC`: no
-garbage collector, no D runtime. The SDK is one module,
-[`wasmkeep.d`](https://github.com/WasmKeep/wasmkeep/blob/main/sdks/d/wasmkeep.d), over the bindings `wit-bindgen d` generates.
+garbage collector, no D runtime. The SDK is a module,
+[`wasmkeep.d`](https://github.com/WasmKeep/wasmkeep/blob/main/sdks/d/wasmkeep.d), over the bindings `wit-bindgen d` generates,
+and the key-value, queue and workflow clients in
+[`wasmkeep_clients.d`](https://github.com/WasmKeep/wasmkeep/blob/main/sdks/d/wasmkeep_clients.d) (over
+[`wasmkeep_wire.d`](https://github.com/WasmKeep/wasmkeep/blob/main/sdks/d/wasmkeep_wire.d), their framing).
 D is **experimental** ([languages](https://github.com/WasmKeep/wasmkeep/blob/main/docs/languages.md#d)),
 and Linux only for now.
 
@@ -58,7 +61,7 @@ From the root of that source tree, with your actor in `app.d`:
 ```bash
 wit-bindgen d crates/wasmkeep-wit/wit --world actor --out-dir gen
 ldc2 -mtriple=wasm32-unknown-wasi -betterC -O2 -release -Igen -Isdks/d -od=gen/obj -oq -c \
-  app.d sdks/d/wasmkeep.d $(find gen/wit -name '*.d')
+  app.d sdks/d/*.d $(find gen/wit -name '*.d')
 # wasi-libc: /usr on Debian, /usr/share/wasi-sysroot on Arch
 clang --target=wasm32-wasi --sysroot=/usr/share/wasi-sysroot -mexec-model=reactor -nostartfiles \
   -Wl,--no-entry -Wl,--export-dynamic -Wl,--strip-debug gen/obj/*.o -o core.wasm
@@ -82,6 +85,8 @@ CI builds with LDC 1.43.0, clang and wasi-libc from Ubuntu 24.04, and
 | `queryInt(sql, args...)` | First column of the first row (0 when there is none) |
 | `setAlarm(ms)`, `getAlarm(out ms)`, `clearAlarm()` | The actor's single alarm, ms since the Unix epoch |
 | `call(address, method, path, body, headers)` | Calls another actor (`class/name`): a `CallResponse` (`ok`, `status`, `body`, `headers`) |
+| `fetchUrl(url, FetchOptions)` | An outbound HTTP request (`http://` or `https://`; options `method`, `headers`, `body`, `timeoutMs` (10 s), `limit` (16 MiB kept)): a `Fetched` (`ok`, `status`, `headers`, `body`, `header(name)`); on failure `lastError()`, kind `fetch`. A body cut short is a failure (`<url>: incomplete body: ...`) |
+| `kvClient(class, shards)`, `queueClient(address)`, `workflowClient(class)` | The [key-value, queue](https://github.com/WasmKeep/wasmkeep/blob/main/docs/kv-and-queues.md#d) and [workflow](https://github.com/WasmKeep/wasmkeep/blob/main/docs/workflows.md#d) clients, in `wasmkeep_clients` |
 | `send`, `sendBinary`, `broadcast(text, except)`, `close`, `connections` | WebSockets |
 | `Request` | `method`, `path` (with the query), `headers`; `header(name)`, `readBody(out bytes)` (false on failure; `lastError()`, kind `body`), `body()`, `text()` |
 | `reply(status, fmt, ...)`, `replyText(status, text, type)`, `withHeader(r, name, value)` | Responses (`Response`: `status`, `contentType`, `body`, `headers`) |
@@ -102,22 +107,26 @@ a failed stream's partial bytes, nor a body whose completion the host
 reported as failed. `body()` and `text()` trap on failure;
 use `readBody(out bytes)` to handle it explicitly.
 
-Not in the D SDK yet: outbound HTTP, one request or
+`fetchUrl` sends one request and waits for it; there is no helper for
 [several at once](https://github.com/WasmKeep/wasmkeep/blob/main/docs/languages.md#several-outbound-requests-at-once)
-(`wasi:http/outgoing-handler`, usable through the generated bindings
-directly), and the key-value, queue and workflow clients.
+yet (`wasi:http/outgoing-handler` is usable through the generated bindings
+directly).
 
 ## Examples
 
 - [`examples/d-counter`](https://github.com/WasmKeep/wasmkeep/tree/main/examples/d-counter): the counter.
 - [`examples/d-chat-room`](https://github.com/WasmKeep/wasmkeep/tree/main/examples/d-chat-room): the chat room.
+- [`examples/d-jobs`](https://github.com/WasmKeep/wasmkeep/tree/main/examples/d-jobs): the jobs app, over the key-value, queue and workflow clients.
 
 They pass the same black-box tests as the Rust examples
-(`crates/wasmkeep-server/tests/languages.rs` and `chat.rs`). `test/run.sh`
+(`crates/wasmkeep-server/tests/languages.rs`, `chat.rs`, `jobs_langs.rs`
+and `workflows_langs.rs`), and a test guest's `fetchUrl` gives the same
+answers as the Rust SDK's `http::fetch` (`fetch_langs.rs`). `test/run.sh`
 builds a test actor and runs its request handler under Node against fake
 WASI HTTP imports (`sdks/test/fake-http.mjs`): body reads that end in
-failed trailers, broken streams and complete bodies. It needs what the
-examples need, and Node.
+failed trailers, broken streams and complete bodies; then the clients'
+framing, codecs, shard hash and read cache natively, with the other SDKs'
+golden bytes. It needs what the examples need, Node and a host linker.
 
 ## License
 

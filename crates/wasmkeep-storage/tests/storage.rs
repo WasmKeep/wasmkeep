@@ -2257,6 +2257,128 @@ fn a_failed_checkpoint_is_counted_and_keeps_the_changes() {
     assert_eq!(db.failed_checkpoints(), 1);
 }
 
+/// A capture that fails reading the WAL consumes nothing: the next call
+/// returns the same commit, on the same checksum, with those made since.
+#[cfg(feature = "fault-injection")]
+#[test]
+fn a_failed_capture_is_returned_again_by_the_next() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = storage(&dir).open("c", "a").unwrap();
+    db.start_capture().unwrap();
+    db.exec("CREATE TABLE t (x)", &[]).unwrap();
+    db.take_changes().unwrap().unwrap();
+    let before = db.captured_checksum().unwrap();
+    db.exec("INSERT INTO t VALUES (1)", &[]).unwrap();
+    wasmkeep_storage::faults::fail_next("capture");
+    let err = db.take_changes().unwrap_err();
+    assert!(err.is_transient(), "{err}");
+    assert_eq!(db.captured_checksum(), Some(before), "nothing consumed");
+    db.exec("INSERT INTO t VALUES (2)", &[]).unwrap();
+    let changes = db.take_changes().unwrap().unwrap();
+    assert_eq!(changes.pre_apply, before);
+    assert_eq!(db.captured_checksum(), Some(changes.post_apply));
+    // What it tracked is the database: a snapshot agrees.
+    let all = db.snapshot().unwrap();
+    assert_eq!(all.post_apply, changes.post_apply);
+}
+
+/// A capture's other errors stay errors that stop replication.
+#[test]
+fn only_a_read_failure_is_a_transient_capture_error() {
+    use wasmkeep_storage::wal::CaptureError;
+    let io = CaptureError::Io {
+        path: "x".into(),
+        source: std::io::Error::other("x"),
+    };
+    assert!(io.is_transient());
+    for permanent in [
+        CaptureError::Lost("x"),
+        CaptureError::WalRestarted {
+            captured_salt: 1,
+            found_salt: 3,
+        },
+        CaptureError::BoundariesPending,
+        CaptureError::Sql("x".into()),
+        CaptureError::Torn {
+            len: 1,
+            page_size: 4096,
+        },
+    ] {
+        assert!(!permanent.is_transient(), "{permanent}");
+    }
+}
+
+/// A database created here records its format; one created before the
+/// key existed has none, opens as format 1, and is not written to.
+#[test]
+fn a_new_database_records_its_format_and_an_old_one_is_format_1() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = storage(&dir);
+    let mut db = storage.open("c", "a").unwrap();
+    assert_eq!(wasmkeep_storage::DB_FORMAT, 1);
+    assert_eq!(
+        db.meta(wasmkeep_storage::DB_FORMAT_KEY).unwrap().as_deref(),
+        Some("1")
+    );
+    drop(db);
+
+    // As 0.13 left a database: the host's tables, its address, no format.
+    let target = storage.open("c", "b").unwrap().path().to_owned();
+    ActorFiles::new(target.clone()).delete(false).unwrap();
+    {
+        let conn = rusqlite::Connection::open(&target).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             CREATE TABLE _wasmkeep_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             CREATE TABLE _wasmkeep_alarm (id INTEGER PRIMARY KEY CHECK (id = 1), at INTEGER NOT NULL);
+             INSERT INTO _wasmkeep_meta VALUES ('address', 't/c/b');
+             CREATE TABLE t (x);
+             INSERT INTO t VALUES (7);
+             PRAGMA wal_checkpoint(TRUNCATE);",
+        )
+        .unwrap();
+    }
+    let bytes = std::fs::read(&target).unwrap();
+    let mut db = storage.open("c", "b").unwrap();
+    assert_eq!(db.meta(wasmkeep_storage::DB_FORMAT_KEY).unwrap(), None);
+    assert_eq!(
+        db.query("SELECT x FROM t", &[]).unwrap().values,
+        vec![vec![V::Integer(7)]]
+    );
+    drop(db);
+    rusqlite::Connection::open(&target)
+        .unwrap()
+        .execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
+        .unwrap();
+    assert_eq!(std::fs::read(&target).unwrap(), bytes, "never written to");
+}
+
+/// A database of a later format, or one whose format is not a number, is
+/// refused at open, naming what it found: never read as format 1.
+#[test]
+fn a_later_actor_database_format_refuses_the_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = storage(&dir);
+    for (name, value) in [("a", "2"), ("b", "x"), ("c", "")] {
+        let mut db = storage.open("c", name).unwrap();
+        db.set_meta(wasmkeep_storage::DB_FORMAT_KEY, value).unwrap();
+        drop(db);
+        let Err(e) = storage.open("c", name) else {
+            panic!("format {value:?} opened");
+        };
+        assert!(
+            matches!(&e, wasmkeep_storage::StorageError::Format { found, .. } if found == value),
+            "{e}"
+        );
+        assert!(e.to_string().contains("later release"), "{e}");
+    }
+    // Its own number opens.
+    let mut db = storage.open("c", "d").unwrap();
+    db.set_meta(wasmkeep_storage::DB_FORMAT_KEY, "1").unwrap();
+    drop(db);
+    storage.open("c", "d").unwrap();
+}
+
 /// A storage of tenant `t`, its databases at `<data_dir>/actors/t/` (where
 /// the server's state root puts them; this crate does not know it).
 fn rooted(config: StorageConfig) -> Storage {

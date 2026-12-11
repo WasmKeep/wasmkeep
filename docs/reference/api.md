@@ -769,7 +769,9 @@ shipped one.
 
 A component that imports nothing from this package links on a node of
 any release; one that imports it is deployed only once every node of the
-app carries connectors (the capability word `connect`).
+app carries connectors (the capability word `connect`), and one that
+imports `redis` only once every node carries that connector too (the
+word `connect-redis`).
 
 ## Interface `connect/types`
 
@@ -903,6 +905,123 @@ between them: all kept, or none. One outcome per statement.
 | Rust | TypeScript | Python | C | Zig |
 | --- | --- | --- | --- | --- |
 | `pg::batch` | `pg.batch` | not yet | not yet | not yet |
+
+## Interface `connect/redis`
+
+Redis and Valkey: one command, several in one round trip, or several
+run together as `MULTI` ... `EXEC`, on a pooled connection.
+
+Refused with `not-allowed` before anything is sent, because they would
+block a pooled connection or change it for the next caller: blocking
+commands (`BLPOP`, `BRPOP`, `BLMOVE`, `BLMPOP`, `BRPOPLPUSH`,
+`BZPOPMIN`, `BZPOPMAX`, `BZMPOP`, `XREAD` and `XREADGROUP` with
+`BLOCK`, `WAIT`, `WAITAOF`), the subscribe family, `MULTI`, `EXEC`,
+`DISCARD`, `WATCH`, `UNWATCH`, `SELECT`, `AUTH`, `HELLO`, `CLIENT`,
+`MONITOR`, `RESET`, `QUIT`, `READONLY`, `READWRITE`, `ASKING`, the
+replication ones (`SYNC`, `PSYNC`, `REPLCONF`), and the administrative
+ones (`CONFIG`, `DEBUG`, `SHUTDOWN`, `REPLICAOF`, `SLAVEOF`,
+`FAILOVER`, `FLUSHALL`, `FLUSHDB`, `SAVE`, `BGSAVE`, `BGREWRITEAOF`,
+`ACL`, `MODULE`, `CLUSTER`, `SCRIPT KILL`, `FUNCTION KILL`),
+`SCRIPT DEBUG` (it turns the connection's next script into a debugging
+session), and an empty command. Scripts (`EVAL`, `FCALL`) are allowed: a script runs to
+its end or to the call's timeout, after which the connection is closed.
+Cluster redirections (`MOVED`, `ASK`) are not followed: they come back
+as server errors.
+
+A reply is read only after the server ran its command, so `too-large`
+(an answer over the binding's caps) means the commands ran, `atomic`
+ones included, and only their replies are lost.
+
+### `node` (variant)
+
+One node of a reply. A reply nests (an `EXEC`'s answer, a stream
+entry, a script's table) and WIT cannot, so a reply is its nodes in
+order: an `array(n)` or `map(n)` is followed by its n children (2n
+for a map, key then value), each of which may itself be an array or
+a map. The SDKs rebuild the tree.
+
+The node speaks RESP2, where a reply is nil, a status, an integer,
+a bulk string, an array or, inside an array, an error. `double`,
+`boolean` and `map` are RESP3's, for a later release; a client
+reads them already.
+
+| Case | |
+| --- | --- |
+| `nil` |  |
+| `status(string)` | A simple string: `OK`, `PONG`, `QUEUED`. |
+| `integer(s64)` |  |
+| `double(f64)` |  |
+| `boolean(bool)` |  |
+| `bulk(list<u8>)` | A bulk string, as the server stored it (not always UTF-8). |
+| `array(u32)` |  |
+| `map(u32)` |  |
+| `error(string)` | An error inside an array, as a script's table can hold. An error as the whole reply is the call's `server` error instead. |
+
+### `reply` (record)
+
+| Field | |
+| --- | --- |
+| `nodes: list<node>` |  |
+
+### `error` (variant)
+
+| Case | |
+| --- | --- |
+| `server(string)` | The server answered an error: `WRONGTYPE ...`. |
+| `connect(connect-error)` |  |
+
+### `options` (record)
+
+| Field | |
+| --- | --- |
+| `timeout-ms: option<u32>` | Milliseconds; default 2,000, never past the event's deadline. |
+
+### `command`
+
+```wit
+command: func(binding: string, args: list<list<u8>>, options: options) -> result<reply, error>;
+```
+
+One command: `["SET", "k", "v", "NX"]`.
+
+| Rust | TypeScript | Python | C | Zig |
+| --- | --- | --- | --- | --- |
+| `redis::command` | not yet | not yet | not yet | not yet |
+
+### `pipeline`
+
+```wit
+pipeline: func(binding: string, commands: list<list<list<u8>>>, options: options) -> result<list<result<reply, string>>, connect-error>;
+```
+
+Several commands in one round trip, in order, not atomic: another
+client's command can run between two of them. One result each: its
+reply, or the server's error. A refused command refuses the whole
+call before anything is sent.
+
+| Rust | TypeScript | Python | C | Zig |
+| --- | --- | --- | --- | --- |
+| `redis::pipeline` | not yet | not yet | not yet | not yet |
+
+### `atomic`
+
+```wit
+atomic: func(binding: string, commands: list<list<list<u8>>>, options: options) -> result<list<result<reply, string>>, connect-error>;
+```
+
+Several commands as `MULTI` ... `EXEC` on one connection: run
+together, with no other client's command between them. One result
+each. As in Redis, a command that fails at run time does not undo
+the others. None runs, and the call returns an error with the
+server's text, when the server refuses `MULTI` (`unavailable` for
+a server loading or busy, else `not-allowed`) or a command while
+queueing (`not-allowed`: a wrong number of arguments, no
+permission, out of memory). `unknown-outcome` and `timeout` mean
+the whole block ran or none of it did, never a part.
+
+| Rust | TypeScript | Python | C | Zig |
+| --- | --- | --- | --- | --- |
+| `redis::atomic` | not yet | not yet | not yet | not yet |
 
 ## Also available
 

@@ -32,6 +32,12 @@ const SDK_NAMES: &[(&str, [&str; 5])] = &[
         "connect/postgres.batch",
         ["pg::batch", "pg.batch", "", "", ""],
     ),
+    ("connect/redis.command", ["redis::command", "", "", "", ""]),
+    (
+        "connect/redis.pipeline",
+        ["redis::pipeline", "", "", "", ""],
+    ),
+    ("connect/redis.atomic", ["redis::atomic", "", "", "", ""]),
     // Files (ADR 0030): Rust and TypeScript first, TypeScript without
     // streams; "" is "not yet".
     ("blobs.head", ["blobs::head", "blobs.head", "", "", ""]),
@@ -662,11 +668,14 @@ fn items(resolve: &Resolve, world: &str) -> (BTreeSet<String>, BTreeSet<String>)
 }
 
 /// The narrow worlds are the full ones less `blobs` (and, in the core
-/// worlds, the `wasi:io` interfaces only `blobs` brings), less
-/// `wasmkeep:connect`, or less both: what TypeScript and Python builds
-/// target unless the code uses files or a connector. An actor that uses
-/// neither imports exactly what it imported before connectors came, so it
-/// still links on a node of an earlier release (ADR 0032, section 4).
+/// worlds, the `wasi:io` interfaces only `blobs` brings), less one
+/// connector or both (`wasmkeep:connect/types` goes with the last), or
+/// less files and connectors: what TypeScript and Python builds target
+/// unless the code uses files or a connector. An actor that uses neither
+/// imports exactly what it imported before connectors came, so it still
+/// links on a node of an earlier release (ADR 0032, section 4); one that
+/// uses PostgreSQL alone imports exactly what it imported before Redis
+/// came.
 #[test]
 fn the_narrow_worlds_lack_only_files_and_connectors() {
     let (resolve, _) = load();
@@ -679,7 +688,10 @@ fn the_narrow_worlds_lack_only_files_and_connectors() {
     let connect = [
         "wasmkeep:connect/types@0.1.0",
         "wasmkeep:connect/postgres@0.1.0",
+        "wasmkeep:connect/redis@0.1.0",
     ];
+    let postgres = ["wasmkeep:connect/postgres@0.1.0"];
+    let redis = ["wasmkeep:connect/redis@0.1.0"];
     let set = |parts: &[&[&str]]| -> BTreeSet<String> {
         parts
             .iter()
@@ -689,10 +701,42 @@ fn the_narrow_worlds_lack_only_files_and_connectors() {
     for (with, without, gone) in [
         ("actor", "actor-without-files", set(&[&blobs, &connect])),
         ("actor", "actor-without-connect", set(&[&connect])),
-        ("actor", "actor-connect-without-files", set(&[&blobs])),
+        (
+            "actor",
+            "actor-connect-without-files",
+            set(&[&blobs, &redis]),
+        ),
+        (
+            "actor",
+            "actor-postgres-redis-without-files",
+            set(&[&blobs]),
+        ),
+        (
+            "actor",
+            "actor-redis-without-files",
+            set(&[&blobs, &postgres]),
+        ),
+        ("actor", "actor-without-redis", set(&[&redis])),
+        ("actor", "actor-without-postgres", set(&[&postgres])),
         ("front", "front-without-files", set(&[&blobs, &connect])),
         ("front", "front-without-connect", set(&[&connect])),
-        ("front", "front-connect-without-files", set(&[&blobs])),
+        (
+            "front",
+            "front-connect-without-files",
+            set(&[&blobs, &redis]),
+        ),
+        (
+            "front",
+            "front-postgres-redis-without-files",
+            set(&[&blobs]),
+        ),
+        (
+            "front",
+            "front-redis-without-files",
+            set(&[&blobs, &postgres]),
+        ),
+        ("front", "front-without-redis", set(&[&redis])),
+        ("front", "front-without-postgres", set(&[&postgres])),
         ("actor-core", "actor-base", set(&[&blobs, &io, &connect])),
         ("front-core", "front-base", set(&[&blobs, &io, &connect])),
     ] {

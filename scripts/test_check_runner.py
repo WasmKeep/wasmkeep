@@ -40,8 +40,8 @@ class Runner(unittest.TestCase):
         self.bin.mkdir()
         stub = '''#!/bin/bash
 name=${0##*/}
-printf '%s %s flags=%s seeds=%s pg=%s\\n' "$name" "$*" "${RUSTFLAGS:-}" "${WASMKEEP_SIM_SEEDS:-}" \
-  "${WASMKEEP_TEST_POSTGRES_URL:-}" >> "$CALLS"
+printf '%s %s flags=%s seeds=%s pg=%s redis=%s\\n' "$name" "$*" "${RUSTFLAGS:-}" "${WASMKEEP_SIM_SEEDS:-}" \
+  "${WASMKEEP_TEST_POSTGRES_URL:-}" "${WASMKEEP_TEST_REDIS_URL:-}" >> "$CALLS"
 if [[ -n "${FAIL_MATCH:-}" && "$name $*" == *"$FAIL_MATCH"* ]]; then exit 9; fi
 case "$name $*" in
   'rustc --print target-libdir --target wasm32-wasip2') echo \"$TARGET_LIBDIR\" ;;
@@ -227,13 +227,28 @@ esac
         self.assertIn('pg=postgres://postgres:connect-test@127.0.0.1:55432/connect_test', calls)
         self.assertNotIn('PostgreSQL suites', result.stdout.split('== not run')[-1])
 
-    def test_connect_uses_the_given_database_without_a_container(self):
+    def test_connect_starts_a_valkey_beside_the_given_database(self):
         self.docker()
         self.write('crates/wasmkeep-server/tests/connect_postgres.rs', '')
         self.env['WASMKEEP_TEST_POSTGRES_URL'] = 'postgres://u:secret@db.invalid/x'
         result, calls = self.run_check('--connect')
         self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('valkey/valkey', calls)
+        self.assertIn('redis=redis://127.0.0.1:55432', calls)
+        self.assertIn('docker rm -f wasmkeep-connect-valkey-', calls)
+        # Under docker the restart test is not run, and says so.
+        self.assertIn('the Redis restart test (docker', result.stdout)
+
+    def test_connect_uses_the_given_database_without_a_container(self):
+        self.docker()
+        self.write('crates/wasmkeep-server/tests/connect_postgres.rs', '')
+        self.env['WASMKEEP_TEST_POSTGRES_URL'] = 'postgres://u:secret@db.invalid/x'
+        self.env['WASMKEEP_TEST_REDIS_URL'] = 'redis://:secret@cache.invalid'
+        result, calls = self.run_check('--connect')
+        self.assertEqual(result.returncode, 0, result.stderr)
         self.assertNotIn('\ndocker ', '\n' + calls)
+        self.assertIn('redis=redis://:secret@cache.invalid', calls)
+        self.assertIn('the Redis restart test', result.stdout)
         self.assertIn('--test connect_postgres -E', calls)
         self.assertIn('pg=postgres://u:secret@db.invalid/x', calls)
         self.assertNotIn('secret', result.stdout + result.stderr)

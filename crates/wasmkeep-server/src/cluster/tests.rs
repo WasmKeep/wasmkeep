@@ -111,6 +111,7 @@ fn only_nodes_of_the_version_before_are_refused() {
         can_witness_landings: false,
         can_witness_open: false,
         can_connect: false,
+        can_connect_redis: false,
         can_wasi3: false,
         witness_store: None,
         can_trace: false,
@@ -4115,6 +4116,7 @@ async fn a_node_lease_dated_ahead_is_logged() {
         can_witness_landings: false,
         can_witness_open: false,
         can_connect: false,
+        can_connect_redis: false,
         can_wasi3: false,
         witness_store: None,
         can_trace: false,
@@ -4295,6 +4297,7 @@ fn listed(id: &str, state: wasmkeep_cluster::node_lease::NodeState, age: Duratio
         can_witness_landings: false,
         can_witness_open: false,
         can_connect: false,
+        can_connect_redis: false,
         can_wasi3: false,
         witness_store: None,
         can_trace: false,
@@ -6456,6 +6459,7 @@ fn node_info(id: &str) -> NodeInfo {
         can_witness_landings: false,
         can_witness_open: false,
         can_connect: false,
+        can_connect_redis: false,
         can_wasi3: false,
         witness_store: None,
         can_trace: false,
@@ -8218,4 +8222,39 @@ async fn a_rebalance_read_never_finds_a_returning_node_in_neither_list() {
     writer.join().unwrap();
     assert_ne!(lists(&read), (false, false), "a in neither list");
     assert_eq!(lists(&b.rebalance_view()), (true, false), "a back");
+}
+
+/// Move requests with ids (ADR 0017, amendment of 2026-12-10): a node
+/// deletes exactly the request it pruned, and a request to the same
+/// target written after that delete is neither deleted nor suppressed.
+#[tokio::test]
+async fn a_node_deletes_only_the_move_request_with_its_id() {
+    use wasmkeep_cluster::control::Keys as _;
+    let store = LaggingList::new();
+    let cluster = fast_node("a", &(store.clone() as Arc<dyn ObjectStore>));
+    let base = "state/t/default/moves/room/78";
+    for last in ["node-b.02", "node-a.01"] {
+        cluster
+            .control_keys
+            .put_empty(&format!("{base}/{last}"))
+            .await
+            .unwrap();
+    }
+    assert!(cluster.refresh_control().await);
+    // The newer, or on a tie the key that sorts first: node-a's.
+    let kept = cluster.prune_moves().await;
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    assert_eq!(kept[0].id.as_deref(), Some("01"));
+    assert_eq!(kept[0].slot(), format!("{base}/node-a"));
+    let gone = format!("{base}/node-b.02");
+    assert_eq!(cluster.control_keys.get_body(&gone).await.unwrap(), None);
+    // Asked again for node-b: a key of its own, listed and not suppressed.
+    let again = format!("{base}/node-b.03");
+    cluster.control_keys.put_empty(&again).await.unwrap();
+    assert!(cluster.refresh_control().await);
+    assert!(
+        cluster.moves().iter().any(|m| m.key() == again),
+        "{:?}",
+        cluster.moves()
+    );
 }

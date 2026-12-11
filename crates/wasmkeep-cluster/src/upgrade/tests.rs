@@ -1849,12 +1849,16 @@ fn every_format_constant_has_a_row_in_the_gate_table() {
         );
         // No format is newer than the next minor version (a format of
         // the next one lands before the release bumps the version, and is
-        // written only by a build that reports it), and its words are
-        // ones a node can announce.
+        // written only by a build that reports it, or needs no gate: the
+        // previous version reads past it), and its words are ones a node
+        // can announce.
         let this = this_minor().unwrap().max(v(0, 9));
         assert!(
-            row.since <= this || (row.since == this.next() && matches!(row.rule, Rule::Gate(_))),
-            "{}: only a gated format of the next minor version may land before the bump",
+            row.since <= this
+                || (row.since == this.next()
+                    && matches!(row.rule, Rule::Gate(_) | Rule::Extend | Rule::Local)),
+            "{}: only a gated, extended or local format of the next minor version may land \
+             before the bump",
             row.name
         );
         if let Rule::Gate(words) = row.rule {
@@ -1871,6 +1875,19 @@ fn every_format_constant_has_a_row_in_the_gate_table() {
     names.sort_unstable();
     names.dedup();
     assert_eq!(names.len(), FORMATS.len(), "one row per format");
+}
+
+/// An actor database's format key is never gated: a 0.13 node reads past
+/// it, and an older floor or node blocks nothing.
+#[test]
+fn the_actor_database_format_is_not_gated() {
+    let row = format("actor database format 1").expect("the key has a row");
+    assert_eq!(row.rule, Rule::Extend);
+    assert_eq!(row.since, v(0, 14));
+    let old = live("a", "0.13.1");
+    for floor in [Ok(None), Ok(Some(v(0, 12))), Err(Unknown { len: 3 })] {
+        assert_eq!(gate(row, floor, [&old]), Ok(()));
+    }
 }
 
 /// The data directory's marker is local: no floor and no word gate it,
@@ -2226,4 +2243,77 @@ fn a_restore_refusal_names_what_its_manifest_carries() {
             "{e}"
         );
     }
+}
+
+/// ADR 0032, section 4: a Redis connection, or a component importing
+/// `wasmkeep:connect/redis`, needs the floor at 0.14 and every live node
+/// at 0.14 announcing `connect-redis`; a node of 0.13 (which refuses the
+/// kind) or one without the word blocks it, as does a floor of 0.13.
+#[test]
+fn a_redis_connection_needs_the_floor_and_the_word() {
+    let full = "take front ends flush rate_limits assets apart connect connect-redis";
+    let new = node("new", "0.14.0", "live", full);
+    let old = node(
+        "old",
+        "0.13.1",
+        "live",
+        "take front ends flush rate_limits assets apart connect",
+    );
+    let quiet = node(
+        "quiet",
+        "0.14.0",
+        "live",
+        "take front ends flush rate_limits assets apart connect",
+    );
+    assert_eq!(connect_redis(Ok(Some(v(0, 14))), [&new]), Ok(()));
+    assert!(matches!(
+        connect_redis(Ok(Some(v(0, 13))), [&new]),
+        Err(Blocked::Floor { .. })
+    ));
+    assert!(matches!(
+        connect_redis(Ok(Some(v(0, 14))), [&new, &old]),
+        Err(Blocked::OlderNodes { .. })
+    ));
+    // Beside an older node, the node is named before the floor.
+    assert!(matches!(
+        connect_redis(Ok(Some(v(0, 13))), [&new, &old]),
+        Err(Blocked::OlderNodes { .. })
+    ));
+    assert!(matches!(
+        connect_redis(Ok(Some(v(0, 14))), [&new, &quiet]),
+        Err(Blocked::Nodes {
+            word: "connect-redis",
+            ..
+        })
+    ));
+    let e = connect_redis(Ok(Some(v(0, 13))), [&new])
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("finalize"), "{e}");
+}
+
+/// A move request with an id (ADR 0017, amendment of 2026-12-10) is
+/// written only once the app's floor is at 0.14 and no live node is
+/// older: a node of 0.13 skips its key and never expires it.
+#[test]
+fn move_request_ids_are_gated_on_the_floor_at_0_14() {
+    let row = format("keys: move request ids").unwrap();
+    assert_eq!(*row, MOVE_REQUEST_IDS);
+    let new = node("a", "0.14.0", "live", "take");
+    let old = node("b", "0.13.1", "live", "take");
+    for floor in [Ok(None), Ok(Some(v(0, 13)))] {
+        assert!(matches!(
+            gate(row, floor, [&new]),
+            Err(Blocked::Floor { .. })
+        ));
+    }
+    assert!(matches!(
+        gate(row, Ok(Some(v(0, 14))), [&new, &old]),
+        Err(Blocked::OlderNodes { ref nodes, .. }) if nodes.len() == 1
+    ));
+    assert!(matches!(
+        gate(row, Err(Unknown { len: 3 }), [&new]),
+        Err(Blocked::FloorUnreadable { len: 3 })
+    ));
+    assert_eq!(gate(row, Ok(Some(v(0, 14))), [&new]), Ok(()));
 }

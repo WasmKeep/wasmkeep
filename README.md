@@ -278,8 +278,8 @@ deploy, and Prometheus and Grafana on the same cluster;
   [sharded KV](examples/sharded-kv) (split and merge ranges under writes),
   [orders in PostgreSQL](examples/pg) (a connection binding, writes keyed to be safe to
   retry; also [in TypeScript](examples/ts-pg)), and
-  the counter, chat room and jobs app in TypeScript, Python, C, Zig and Go, the counter
-  and chat room in D and MoonBit, a counter in C# and in standard Go,
+  the counter, chat room and jobs app in TypeScript, Python, C, Zig and Go (TinyGo and standard Go), the counter
+  and chat room in D and MoonBit, a counter in C#,
   [workflows](examples/workflows) and [Watch](examples/watch), an uptime monitor (`examples/`)
 - [Running a cluster](docs/cluster.md): replication, failover, forwarding, `wasmkeep deploy`
 - [When a node dies, and how it scales](docs/failover-and-scaling.md): what callers get meanwhile, what adding a node does, what does not happen, and when to keep a database

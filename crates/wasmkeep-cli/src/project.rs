@@ -1902,7 +1902,7 @@ env = ".env.dev"
                 "classes is required",
             ),
             (
-                "[connections.main]\nkind = \"redis\"\nclasses = [\"orders\"]\n",
+                "[connections.main]\nkind = \"nats\"\nclasses = [\"orders\"]\n",
                 "not built yet",
             ),
             (

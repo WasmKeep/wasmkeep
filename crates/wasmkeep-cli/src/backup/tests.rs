@@ -2899,6 +2899,7 @@ fn node_lease_of(
         can_witness_landings: false,
         can_witness_open: false,
         can_connect: false,
+        can_connect_redis: false,
         can_wasi3: false,
         witness_store: None,
         can_trace: false,

@@ -118,6 +118,11 @@ pub(super) fn actor_linker(runtime: &Runtime) -> Result<Linker<ActorHost>, Error
             get,
         )
         .map_err(Error::linker)?;
+        wasmkeep_wit::wasmkeep::connect::redis::add_to_linker::<ActorHost, HasSelf<ActorHost>>(
+            &mut linker,
+            get,
+        )
+        .map_err(Error::linker)?;
     }
     Ok(linker)
 }

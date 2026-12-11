@@ -1,19 +1,19 @@
 # Counter, in standard Go
 
-The [Rust counter](../counter) in standard Go (not TinyGo), built with
-[componentize-go](https://github.com/bytecodealliance/componentize-go),
-straight on the bindings it generates from the actor world: the
-[Go SDK](../../sdks/go) is for TinyGo's bindings. It passes the same
-black-box test (`crates/wasmkeep-server/tests/languages.rs`). The
-component is about 2.7 MB, most of it Go's runtime.
+The [Go counter](../go-counter), built with standard Go (not TinyGo)
+through [componentize-go](https://github.com/bytecodealliance/componentize-go):
+the same source, unchanged, on the same [Go SDK](../../sdks/go), which
+picks componentize-go's bindings with a build constraint. It passes the
+same black-box test as the Rust counter
+(`crates/wasmkeep-server/tests/languages.rs`). The component is about
+2.7 MB, most of it Go's runtime.
 
 ```bash
-(cd examples/go-std-counter && ./build.sh)   # writes examples/go-std-counter/counter.wasm (see build.sh for the tools)
+examples/go-std-counter/build.sh   # writes examples/go-std-counter/counter.wasm (see build.sh for the tools)
 cargo run -p wasmkeep-cli -- serve --actor counter=examples/go-std-counter/counter.wasm
 ```
 
-The app is the two packages componentize-go asks for:
-[`export_wit_world`](export_wit_world) (the five hooks) and
-[`export_wasi_http_incoming_handler`](export_wasi_http_incoming_handler)
-(requests); `build.sh` generates the rest. What works and what is
-missing: [standard Go](../../docs/languages.md#standard-go-through-componentize-go).
+`build.sh` runs `componentize-go build` in `examples/go-counter`: the
+SDK's `componentize-go.toml` names the world and its WIT, so the command
+takes no other option. What works and what is missing:
+[standard Go](../../docs/languages.md#standard-go-through-componentize-go).

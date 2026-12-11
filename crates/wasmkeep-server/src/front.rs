@@ -252,6 +252,81 @@ impl FrontHost {
     }
 }
 
+impl FrontHost {
+    /// One Redis call of the front: as [`Self::connect`].
+    async fn connect_redis(
+        &mut self,
+        binding: &str,
+        work: crate::connect::pool::Work,
+        options: &wit_redis::Options,
+    ) -> Result<crate::connect::pool::Answer, crate::connect::Failure> {
+        let now = tokio::time::Instant::now();
+        let deadline = self
+            .deadline
+            .saturating_duration_since(now)
+            .checked_sub(CALL_MARGIN)
+            .map_or(now, |left| now + left);
+        let connectors = self.actors.as_ref().map(ActorService::connectors);
+        crate::connect::call_redis(connectors, FRONT_CLASS, deadline, binding, work, options).await
+    }
+}
+
+use wasmkeep_wit::wasmkeep::connect::redis as wit_redis;
+
+impl wit_redis::Host for FrontHost {
+    async fn command(
+        &mut self,
+        binding: String,
+        args: Vec<Vec<u8>>,
+        options: wit_redis::Options,
+    ) -> wasmtime::Result<Result<wit_redis::Reply, wit_redis::Error>> {
+        let work = crate::connect::pool::Work::Command(args);
+        Ok(self
+            .connect_redis(&binding, work, &options)
+            .await
+            .map(crate::connect::reply)
+            .map_err(crate::connect::Failure::into_redis))
+    }
+
+    async fn pipeline(
+        &mut self,
+        binding: String,
+        commands: Vec<Vec<Vec<u8>>>,
+        options: wit_redis::Options,
+    ) -> wasmtime::Result<
+        Result<
+            Vec<Result<wit_redis::Reply, String>>,
+            wasmkeep_wit::wasmkeep::connect::types::ConnectError,
+        >,
+    > {
+        let work = crate::connect::pool::Work::Pipeline(commands);
+        Ok(self
+            .connect_redis(&binding, work, &options)
+            .await
+            .map(crate::connect::replies)
+            .map_err(crate::connect::Failure::into_connect))
+    }
+
+    async fn atomic(
+        &mut self,
+        binding: String,
+        commands: Vec<Vec<Vec<u8>>>,
+        options: wit_redis::Options,
+    ) -> wasmtime::Result<
+        Result<
+            Vec<Result<wit_redis::Reply, String>>,
+            wasmkeep_wit::wasmkeep::connect::types::ConnectError,
+        >,
+    > {
+        let work = crate::connect::pool::Work::Atomic(commands);
+        Ok(self
+            .connect_redis(&binding, work, &options)
+            .await
+            .map(crate::connect::replies)
+            .map_err(crate::connect::Failure::into_connect))
+    }
+}
+
 impl pg::Host for FrontHost {
     async fn query(
         &mut self,
@@ -482,6 +557,11 @@ impl FrontVersion {
                 FrontHost,
                 HasSelf<FrontHost>,
             >(&mut linker, get)
+            .map_err(Error::linker)?;
+            wasmkeep_wit::wasmkeep::connect::redis::add_to_linker::<FrontHost, HasSelf<FrontHost>>(
+                &mut linker,
+                get,
+            )
             .map_err(Error::linker)?;
         }
         let instance_pre = runtime

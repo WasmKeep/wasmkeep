@@ -5,9 +5,9 @@ reserve stock, wait for approval, charge, notify, retrying each part on
 its own. `wasmkeep_sdk::workflow` runs it on ordinary actors, one actor per
 workflow instance, with no platform feature behind it
 ([ADR 0019](adr/0019-workflows-as-an-sdk-pattern.md)). The Rust and
-TypeScript SDKs have it ([TypeScript](#typescript) below); Go, Python, C
-and Zig have the client side ([Go](#go), [Python](#python), [C](#c),
-[Zig](#zig)).
+TypeScript SDKs have it ([TypeScript](#typescript) below); Go, Python, C,
+Zig, D and MoonBit have the client side ([Go](#go), [Python](#python),
+[C](#c), [Zig](#zig), [D](#d), [MoonBit](#moonbit)).
 
 ## Writing a workflow
 
@@ -287,6 +287,53 @@ fn example() !void {
 message and status of the last failure are `wk.workflow.lastError()` and
 `lastStatus()`. The jobs app in Zig
 ([`examples/zig-jobs`](../examples/zig-jobs)) has the same order
+routes.
+
+### D
+
+The D SDK's `workflowClient`
+([`wasmkeep_clients.d`](../sdks/d/wasmkeep_clients.d)):
+
+```d
+__gshared orders = workflowClient("orders");
+
+bool example() {
+    WorkflowStatus s;
+    if (!orders.start("order-42", "item=book", s)) return false;
+    // stateName(s.state) ("running", "waiting", ...), s.wakeAt (0: none),
+    // s.waitingFor, s.hasOutput and s.output, s.error, s.positions
+    if (!orders.sendEvent("order-42", "approved")) return false;
+    return orders.cancel("order-42", s);
+}
+```
+
+A failure returns `false` with `lastErrorKind()` `unknown`, `finished`,
+`call` or `refused` and `lastError()` worded as in Rust. The jobs app in
+D ([`examples/d-jobs`](../examples/d-jobs)) has the same order routes.
+
+### MoonBit
+
+The MoonBit SDK's `WorkflowClient`
+([`clients.mbt`](../sdks/moonbit/wasmkeep/clients.mbt)):
+
+```moonbit
+///|
+let orders : @wasmkeep.WorkflowClient = @wasmkeep.WorkflowClient::new("orders")
+
+///|
+fn example() -> Unit raise {
+  let s = orders.start("order-42", b"item=book")
+  // s.state (Running, Waiting, ...; s.state.name()), s.wake_at (UInt64?),
+  // s.waiting_for, s.output (Bytes?), s.error (String?), s.positions
+  ignore(s)
+  orders.send_event("order-42", "approved")
+  orders.cancel("order-42") |> ignore
+}
+```
+
+A failure raises `ClientError`: `Unknown`, `Finished`, `CallFailed` or
+`Refused`. The jobs app in MoonBit
+([`examples/moonbit-jobs`](../examples/moonbit-jobs)) has the same order
 routes.
 
 ## What is guaranteed

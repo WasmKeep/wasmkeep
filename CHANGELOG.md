@@ -11,6 +11,58 @@ The text under a version's heading is its GitHub release text
 
 ### Added
 
+- **The `redis` interface of `wasmkeep:connect`**, for Redis and Valkey:
+  `command` (one command), `pipeline` (several in one round trip, not
+  atomic) and `atomic` (several as `MULTI` ... `EXEC`), each on a
+  pooled connection, with replies as a flat list of nodes the SDKs
+  rebuild into a tree. The interface is added to `wasmkeep:connect@0.1.0`
+  and to the `actor`, `actor-core`, `front` and `front-core` worlds; a
+  component that does not call it does not import it. Four narrow worlds
+  per kind (`actor-without-redis`, `actor-without-postgres`,
+  `actor-redis-without-files`, `actor-postgres-redis-without-files`, and
+  the same for `front`) let the TypeScript build import each connector
+  only when the code calls it: an actor that calls PostgreSQL alone
+  imports exactly what it imported in 0.13. The node links the interface
+  with the connector itself, later in this release.
+- **Redis and Valkey through a connection** (`kind = "redis"` in
+  `[connections]`, ADR 0032): actors and the front call `command`,
+  `pipeline` and `atomic` on a binding whose `redis://` or `rediss://`
+  URL is a `_connection` secret, over a pool the node keeps, with the
+  PostgreSQL connector's allowlist (`--allow-connection`), caps, metrics
+  (`kind="redis"`) and failure list. Blocking commands, the subscribe
+  family, `MULTI`, `SELECT`, `CLIENT`, the replication and the
+  administrative commands are refused before anything is sent. `atomic`
+  sends `MULTI` alone, then the block and `EXEC` in one write: a block
+  is run whole or not at all. The Rust SDK has `wasmkeep_sdk::redis`;
+  the guide is [Redis and Valkey through a connection](docs/connect-redis.md)
+  and the example `examples/redis`. A version with a `redis` binding,
+  and a component importing `wasmkeep:connect/redis`, are accepted only
+  once every node of the app announces a new capability word,
+  `connect-redis`, and the app's upgrade floor is at 0.14; a node of 0.13
+  would refuse the version. `scripts/connect-suites.sh` starts a Valkey
+  beside the PostgreSQL, and CI runs the suite against a Valkey service.
+
+- **The Go SDK builds on standard Go** (Experimental), through
+  componentize-go 0.5.4 with Go 1.27: the same app source as on TinyGo,
+  the same API, and the same `kv`, `queue` and `workflow` clients. A
+  build constraint picks the bindings the `wasmkeep` package wraps, and
+  the module's `componentize-go.toml` names the world, so an app builds
+  with `componentize-go build`. The counter, chat room and jobs app pass
+  the shared tests, and `Fetch` and `FetchAll` give the TinyGo answers
+  (`examples/go-std-*`, [standard Go](docs/languages.md#standard-go-through-componentize-go)).
+  It stays Experimental until `bench/run.sh` measures it.
+
+- **D and MoonBit: outbound HTTP and the key-value, queue and workflow
+  clients.** The D SDK's `fetchUrl` and the MoonBit SDK's `fetch_url`
+  send one outbound request with the Rust SDK's rules (a timeout, a limit
+  on the bytes kept, a body cut short is an error); a batch helper is not
+  there yet. Their `kv`, `queue` and `workflow` clients speak the same
+  protocols as the other SDKs, checked against the same golden bytes, and
+  a jobs app in each language (`examples/d-jobs`, `examples/moonbit-jobs`)
+  passes the shared tests. Both languages stay Experimental until
+  `bench/run.sh` measures them. In D, the clients are in
+  `sdks/d/wasmkeep_clients.d` and `wasmkeep_wire.d`: compile `sdks/d/*.d`.
+
 - **WASI 0.3, experimental.** An actor class can be built for WASI 0.3
   (`wasi:http/handler@0.3.0`, an `async` handler) and runs beside 0.2
   classes on a node started with `--experimental-wasi-0-3` (or
@@ -36,12 +88,50 @@ The text under a version's heading is its GitHub release text
   back a kept or earlier component whose new imports it could not judge.
   Deploy, roll back and restore with the `wasmkeep` of the nodes'
   release or a newer one.
-
+- **Asking again after `actor move` exits with code 3 is safe once an
+  app's upgrade to 0.14 is finalized** (#342). Each move request then
+  carries an id of its own in its key (`<target>.<id>`), so a node
+  deletes exactly the request it acted on or set aside, never one asked
+  again meanwhile: a command run one after another always counts, and
+  the wait-and-check advice of 0.10 becomes "check, and ask again if need
+  be". Code 3 stays for commands run at the same time and a failed
+  listing after the write: which request the nodes keep, if any, is
+  still theirs to decide. The key is gated on the floor at 0.14 (a node
+  of 0.13 skips it); before the finalize, requests are those of 0.13.
+  Nodes read both shapes, and a move under way is matched by actor and
+  target, so a request asked again joins it. The five ungated items of
+  #342 shipped in 0.11.0.
 - **`scripts/release.sh tag X.Y.Z --at <sha>`** tags a later commit when a
   fix had to land after the release commit: only one on the base branch
   that descends from it, whose versions still say X.Y.Z, and whose full
   suite passed. `scripts/mixed-version.sh` now starts from v0.13.1 by
   default.
+- **The Go SDK needs Go 1.27.1 or newer** (TinyGo 0.43 or newer), up from
+  Go 1.24: it now requires `go.bytecodealliance.org/pkg`, the runtime
+  package of componentize-go's bindings, whose minimum is Go 1.27.1. An
+  app's `go.mod` gets `go 1.27.1` when it updates the module. CI builds
+  with TinyGo 0.45 and Go 1.27.4.
+- **An actor database records its format.** A database created by 0.14
+  holds a `format` key in its host metadata (format 1); one created
+  earlier has none and reads as format 1. Opening a database of a later
+  format, or one whose format is not a number, is refused with an error
+  naming it, rather than read as a form this build knows. 0.13 nodes
+  ignore the key, so nothing is gated and a rollback reads these
+  databases.
+
+### Fixed
+
+- **A capture that fails reading the WAL is tried again before
+  replication stops.** Twice, within 60 ms, after a durable write, a
+  flush or an event: a failed capture consumes nothing, so the retry
+  uploads the same commits. Before, one failed read gave the actor up,
+  and its next event restored it from the bucket without the event's
+  plain writes. A test also shows that one guest statement filling the
+  SQLite heap at its smallest setting is refused alone: the host's
+  statements and captures on other actors go on.
+
+- **D: a hooks struct without `init` builds.** The `Actor` mixin took
+  every struct's `init` property for the hook.
 
 ## 0.13.1 (2026-12-10)
 

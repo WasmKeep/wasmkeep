@@ -88,6 +88,7 @@ pub const LINKED_INTERFACES: &[&str] = &[
     "wasmkeep:actor/blobs@0.2.0",
     "wasmkeep:connect/types@0.1.0",
     "wasmkeep:connect/postgres@0.1.0",
+    "wasmkeep:connect/redis@0.1.0",
 ];
 
 /// The first import of `imports` (full names) in a `wasmkeep:*` package

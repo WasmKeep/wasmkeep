@@ -7,11 +7,16 @@
 //!
 //! A pool holds at most `pool` connections (idle, in use or closing), the
 //! version's `pool` within the node's per-binding limit. A connection goes
-//! back to the pool only after its call ended with the server ready and
-//! `DISCARD ALL` done; any other end (a timeout, a cap passed, a broken or
-//! cut call) closes it, sends the cancel, and keeps its slot counted as
+//! back to the pool only after its call ended with every answer read (for
+//! PostgreSQL, the server ready and `DISCARD ALL` done); any other end (a
+//! timeout, a cap passed, a broken or cut call) closes it. A PostgreSQL
+//! connection then sends the cancel and keeps its slot counted as
 //! `closing` until the cancel connection was answered or
-//! `statement_timeout` passed.
+//! `statement_timeout` passed. Redis has no cancel: a connection closed
+//! while the server may still be running its command (a timeout, a stopped
+//! event, a pipeline or a block whose answers passed a cap) keeps its slot
+//! `closing` for [`REDIS_CLOSING`]; one the server closed, or whose single
+//! command's answer passed a cap, frees it at once.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -20,15 +25,23 @@ use std::time::Duration;
 
 use tokio::time::Instant;
 use wasmkeep_wit::wasmkeep::connect::postgres::{Outcome, Rows, Statement, Value};
+use wasmkeep_wit::wasmkeep::connect::redis::Reply;
 
 use super::policy::{ConnectFailure, ConnectPolicy};
-use super::wire::{self, Conn, ReadError, Route, Startup};
-use super::{CONNECT_FAILED, Failure, sql};
+use super::wire::{self, ReadError, Route, Startup};
+use super::{CONNECT_FAILED, Failure, redis, sql};
 use crate::apps::Connection;
-use crate::secrets::{ConnectionUrl, parse_connection_url};
+use crate::secrets::{ConnectionKind, ConnectionUrl, parse_connection_url};
 
-/// A call's timeout when it asks for none (ADR 0032, section 8).
+/// A PostgreSQL call's timeout when it asks for none (ADR 0032, section 8).
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
+/// A Redis call's timeout when it asks for none (ADR 0032, section 8).
+const DEFAULT_REDIS_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long a Redis connection closed while its command may still run
+/// keeps its slot `closing`: Redis has no cancel, and runs one command at
+/// a time, so this bounds how fast a node opens connections for commands
+/// it gave up on, not how long the server works (ADR 0032, section 7).
+pub(super) const REDIS_CLOSING: Duration = Duration::from_secs(2);
 /// The longest a call waits for a connection (ADR 0032, section 7).
 const MAX_WAIT: Duration = Duration::from_secs(1);
 /// An idle connection is closed after this long.
@@ -57,6 +70,12 @@ pub(crate) enum Work {
     Exec(Statement),
     /// Several statements in one transaction.
     Batch(Vec<Statement>),
+    /// One Redis command.
+    Command(Vec<Vec<u8>>),
+    /// Redis commands in one round trip.
+    Pipeline(Vec<Vec<Vec<u8>>>),
+    /// Redis commands as `MULTI` ... `EXEC`.
+    Atomic(Vec<Vec<Vec<u8>>>),
 }
 
 impl Work {
@@ -64,6 +83,24 @@ impl Work {
         match self {
             Self::Query(s) | Self::Exec(s) => std::slice::from_ref(s),
             Self::Batch(s) => s,
+            Self::Command(_) | Self::Pipeline(_) | Self::Atomic(_) => &[],
+        }
+    }
+
+    /// The kind of server this call is for.
+    pub(crate) fn kind(&self) -> ConnectionKind {
+        match self {
+            Self::Query(_) | Self::Exec(_) | Self::Batch(_) => ConnectionKind::Postgres,
+            Self::Command(_) | Self::Pipeline(_) | Self::Atomic(_) => ConnectionKind::Redis,
+        }
+    }
+
+    /// Several commands or statements, none given: answered at once.
+    fn is_empty_list(&self) -> bool {
+        match self {
+            Self::Batch(s) => s.is_empty(),
+            Self::Pipeline(c) | Self::Atomic(c) => c.is_empty(),
+            _ => false,
         }
     }
 }
@@ -74,6 +111,39 @@ pub(crate) enum Answer {
     Rows(Rows),
     Changed(u64),
     Batch(Vec<Outcome>),
+    /// A Redis command's reply.
+    Reply(Reply),
+    /// One result per Redis command.
+    Replies(Vec<Result<Reply, String>>),
+}
+
+/// A pooled connection, of either kind.
+pub(super) enum Conn {
+    Pg(wire::Conn),
+    Redis(redis::Conn),
+}
+
+impl Conn {
+    fn idle_since(&self) -> Instant {
+        match self {
+            Self::Pg(c) => c.idle_since,
+            Self::Redis(c) => c.idle_since,
+        }
+    }
+
+    fn set_idle_since(&mut self, at: Instant) {
+        match self {
+            Self::Pg(c) => c.idle_since = at,
+            Self::Redis(c) => c.idle_since = at,
+        }
+    }
+
+    fn is_clean(&mut self) -> bool {
+        match self {
+            Self::Pg(c) => c.is_clean(),
+            Self::Redis(c) => c.is_clean(),
+        }
+    }
 }
 
 /// One app's bindings, URLs and pools.
@@ -187,7 +257,12 @@ impl AppConnectors {
     }
 
     /// The binding's pool and caps for `class`, or why the call is refused.
-    fn pool_for(&self, class: &str, binding: &str) -> Result<(Arc<Pool>, Connection), Failure> {
+    fn pool_for(
+        &self,
+        class: &str,
+        binding: &str,
+        kind: ConnectionKind,
+    ) -> Result<(Arc<Pool>, Connection), Failure> {
         let mut state = lock(&self.state);
         let Some(connection) = state.bindings.get(binding).cloned() else {
             return Err(Failure::NotAllowed(format!(
@@ -197,6 +272,13 @@ impl AppConnectors {
         if !connection.classes.contains(class) {
             return Err(Failure::NotAllowed(format!(
                 "class {class} is not listed for connection {binding}"
+            )));
+        }
+        if connection.kind != kind.name() {
+            return Err(Failure::NotAllowed(format!(
+                "connection {binding} is of kind {}, not {}",
+                connection.kind,
+                kind.name()
             )));
         }
         let Some(url) = self
@@ -218,6 +300,15 @@ impl AppConnectors {
             }
             Failure::NotAllowed(format!("connection {binding}: its URL is refused"))
         })?;
+        if url.kind != kind {
+            if state.warned.insert(binding.to_owned()) {
+                tracing::warn!(app = %self.app, binding, "connection {binding}: its URL is not a {} URL", kind.name());
+            }
+            return Err(Failure::NotAllowed(format!(
+                "connection {binding}: its URL is not a {} URL",
+                kind.name()
+            )));
+        }
         let size = usize::try_from(connection.pool.min(self.policy.max_per_binding))
             .unwrap_or(1)
             .max(1);
@@ -260,15 +351,17 @@ impl AppConnectors {
     ) -> Result<Answer, Failure> {
         let started = std::time::Instant::now();
         let label = self.label(binding);
+        let kind = work.kind().name();
         // A call dropped before it answered (its event was stopped) is
         // still counted: as an unknown outcome, which it is.
         let mut record = Recorded {
             app: &self.app,
             binding: label,
+            kind,
             started,
             outcome: None,
         };
-        let mut span = crate::traces::connect(label, "postgres");
+        let mut span = crate::traces::connect(label, kind);
         let result = span
             .run(self.run(class, deadline, binding, work, timeout_ms, started))
             .await;
@@ -291,18 +384,24 @@ impl AppConnectors {
         timeout_ms: Option<u32>,
         started: std::time::Instant,
     ) -> Result<Answer, Failure> {
-        let (pool, connection) = self.pool_for(class, binding)?;
+        let kind = work.kind();
+        let (pool, connection) = self.pool_for(class, binding, kind)?;
         check_request(&work)?;
-        if let Work::Batch(s) = &work
-            && s.is_empty()
-        {
-            return Ok(Answer::Batch(Vec::new()));
+        if work.is_empty_list() {
+            return Ok(match work {
+                Work::Batch(_) => Answer::Batch(Vec::new()),
+                _ => Answer::Replies(Vec::new()),
+            });
         }
         let now = Instant::now();
         if deadline <= now {
             return Err(Failure::Timeout);
         }
-        let asked = timeout_ms.map_or(DEFAULT_TIMEOUT, |ms| Duration::from_millis(u64::from(ms)));
+        let default = match kind {
+            ConnectionKind::Postgres => DEFAULT_TIMEOUT,
+            ConnectionKind::Redis => DEFAULT_REDIS_TIMEOUT,
+        };
+        let asked = timeout_ms.map_or(default, |ms| Duration::from_millis(u64::from(ms)));
         // No time asked for: nothing is sent.
         if asked.is_zero() {
             return Err(Failure::Timeout);
@@ -328,6 +427,8 @@ impl AppConnectors {
             conn: None,
             sent: false,
             committing: false,
+            phase: redis::Phase::Idle,
+            settled: false,
             finished: false,
         };
         match lease {
@@ -371,6 +472,17 @@ impl AppConnectors {
             Ok(Ok((answer, reusable))) => {
                 call.finish(reusable);
                 answer
+            }
+            Ok(Err(e)) if kind == ConnectionKind::Redis => {
+                let phase = call.phase;
+                // The server closed it, or was sending a single command's
+                // answer when it passed a cap: nothing of this call still
+                // runs there. A pipeline's later commands, or a block whose
+                // `EXEC` was not yet read, may.
+                call.settled = matches!(e, ReadError::Broken)
+                    || (matches!(e, ReadError::TooLarge) && matches!(work, Work::Command(_)));
+                call.abandon();
+                Err(redis_failure(&e, &work, phase))
             }
             Ok(Err(e)) => {
                 let committing = call.committing;
@@ -549,48 +661,60 @@ async fn open(policy: &ConnectPolicy, pool: &Pool) -> Result<Conn, OpenError> {
         .filter(|s| *s > 0)
         .map_or(CONNECT_TIMEOUT, |s| Duration::from_secs(s.min(60)));
     let deadline = Instant::now() + own;
-    {
-        let (tcp, addr) = policy
-            .connect(&url.host, url.port, url.plain, deadline)
-            .await?;
-        let tls = if url.plain {
-            None
-        } else {
-            let config = policy.tls_config().map_err(|_| ConnectFailure::Tls)?;
-            let name = match url.host.parse::<std::net::IpAddr>() {
-                Ok(ip) => rustls::pki_types::ServerName::from(ip),
-                Err(_) => rustls::pki_types::ServerName::try_from(url.host.clone())
-                    .map_err(|_| ConnectFailure::Tls)?,
-            };
-            Some((config, name))
+    let (tcp, addr) = policy
+        .connect(&url.host, url.port, url.plain, deadline)
+        .await?;
+    let tls = if url.plain {
+        None
+    } else {
+        let config = policy.tls_config().map_err(|_| ConnectFailure::Tls)?;
+        let name = match url.host.parse::<std::net::IpAddr>() {
+            Ok(ip) => rustls::pki_types::ServerName::from(ip),
+            Err(_) => rustls::pki_types::ServerName::try_from(url.host.clone())
+                .map_err(|_| ConnectFailure::Tls)?,
         };
-        let route = Route { addr, tls };
-        let startup = Startup {
-            user: &url.user,
-            password: &url.password,
-            database: &url.database,
-            application_name: url.application_name.as_deref(),
-            server_timeout_ms: u64::try_from(
-                (policy.max_call + Duration::from_secs(1)).as_millis(),
-            )
-            .unwrap_or(u64::MAX),
-            plain: url.plain,
-        };
-        let io = tokio::time::timeout_at(deadline, wire::secure(tcp, route.tls.as_ref()))
+        Some((config, name))
+    };
+    if url.kind == ConnectionKind::Redis {
+        let io = tokio::time::timeout_at(deadline, redis::secure(tcp, tls.as_ref()))
             .await
             .map_err(|_| ConnectFailure::Failed)??;
-        let mut conn = tokio::time::timeout_at(deadline, Conn::start(io, route, &startup))
+        let startup = redis::Startup {
+            user: &url.user,
+            password: &url.password,
+            db: &url.database,
+        };
+        let mut conn = tokio::time::timeout_at(deadline, redis::Conn::start(io, &startup))
             .await
             .map_err(|_| ConnectFailure::Failed)??;
         conn.socket = Some(socket);
-        Ok(conn)
+        return Ok(Conn::Redis(conn));
     }
+    let route = Route { addr, tls };
+    let startup = Startup {
+        user: &url.user,
+        password: &url.password,
+        database: &url.database,
+        application_name: url.application_name.as_deref(),
+        server_timeout_ms: u64::try_from((policy.max_call + Duration::from_secs(1)).as_millis())
+            .unwrap_or(u64::MAX),
+        plain: url.plain,
+    };
+    let io = tokio::time::timeout_at(deadline, wire::secure(tcp, route.tls.as_ref()))
+        .await
+        .map_err(|_| ConnectFailure::Failed)??;
+    let mut conn = tokio::time::timeout_at(deadline, wire::Conn::start(io, route, &startup))
+        .await
+        .map_err(|_| ConnectFailure::Failed)??;
+    conn.socket = Some(socket);
+    Ok(Conn::Pg(conn))
 }
 
 /// Counts one call when it ends, answered or dropped.
 struct Recorded<'a> {
     app: &'a str,
     binding: &'a str,
+    kind: &'static str,
     started: std::time::Instant,
     outcome: Option<&'static str>,
 }
@@ -601,7 +725,7 @@ impl Drop for Recorded<'_> {
         crate::metrics::connect_call(
             self.app,
             self.binding,
-            "postgres",
+            self.kind,
             outcome,
             self.started.elapsed(),
         );
@@ -612,6 +736,11 @@ impl Drop for Recorded<'_> {
 /// the transaction or the session, too many statements, too many
 /// parameters, or more than [`MAX_REQUEST`] bytes of SQL and parameters.
 pub(super) fn check_request(work: &Work) -> Result<(), Failure> {
+    match work {
+        Work::Command(args) => return check_redis(std::slice::from_ref(args)),
+        Work::Pipeline(commands) | Work::Atomic(commands) => return check_redis(commands),
+        _ => {}
+    }
     let statements = work.statements();
     if statements.len() > MAX_STATEMENTS {
         return Err(Failure::TooLarge);
@@ -649,6 +778,50 @@ pub(super) fn check_request(work: &Work) -> Result<(), Failure> {
     Ok(())
 }
 
+/// Refuses Redis commands before anything is sent: more than
+/// [`redis::MAX_COMMANDS`], a refused or empty command, or more than
+/// [`MAX_REQUEST`] bytes on the wire.
+fn check_redis(commands: &[Vec<Vec<u8>>]) -> Result<(), Failure> {
+    if commands.len() > redis::MAX_COMMANDS {
+        return Err(Failure::TooLarge);
+    }
+    let mut bytes = 0usize;
+    for args in commands {
+        if let Some(why) = redis::refused(args) {
+            return Err(Failure::NotAllowed(why));
+        }
+        if args.len() > redis::MAX_ARGS {
+            return Err(Failure::TooLarge);
+        }
+        bytes = bytes.saturating_add(redis::wire_len(args));
+    }
+    if bytes > MAX_REQUEST || redis::lifted_len(commands) > MAX_LIFTED {
+        return Err(Failure::TooLarge);
+    }
+    Ok(())
+}
+
+/// What a Redis call that broke answers (ADR 0032, section 10): nothing
+/// sent is `unavailable`; an `atomic` whose block may have left ran whole
+/// or not at all.
+fn redis_failure(e: &ReadError, work: &Work, phase: redis::Phase) -> Failure {
+    match e {
+        ReadError::TooLarge => Failure::TooLarge,
+        ReadError::Protocol => {
+            Failure::Unknown("the server's answer did not follow the protocol".into())
+        }
+        ReadError::Broken => match (work, phase) {
+            (Work::Atomic(_), redis::Phase::Multi) => Failure::Unknown(
+                "the connection broke before the block was sent: none of it ran".into(),
+            ),
+            (Work::Atomic(_), _) => Failure::Unknown(
+                "the connection broke after the block was sent: it ran whole or not at all".into(),
+            ),
+            _ => Failure::Unknown("the connection broke".into()),
+        },
+    }
+}
+
 /// What the host's copy of `statements` weighs, counted as the runtime's
 /// host-call limit counts a lift: a slot per statement and per parameter
 /// (the lifted types' sizes), plus the bytes of each string and list.
@@ -682,6 +855,11 @@ struct InFlight {
     sent: bool,
     /// A batch's `COMMIT` may have left.
     committing: bool,
+    /// How far a Redis `atomic` got.
+    phase: redis::Phase,
+    /// A Redis call that ended with nothing of it left running on the
+    /// server: its slot is freed at once.
+    settled: bool,
     finished: bool,
 }
 
@@ -691,8 +869,38 @@ impl InFlight {
         work: &Work,
         caps: (u64, u64),
     ) -> Result<(Result<Answer, Failure>, bool), ReadError> {
-        let conn = self.conn.as_mut().ok_or(ReadError::Broken)?;
+        let conn = match self.conn.as_mut().ok_or(ReadError::Broken)? {
+            Conn::Redis(conn) => {
+                let mut budget = redis::Budget::new(caps.0, caps.1);
+                return Ok(match work {
+                    Work::Command(args) => {
+                        let answer = conn.command(args, &mut budget, &mut self.sent).await?;
+                        (
+                            answer.map(Answer::Reply).map_err(Failure::Server),
+                            conn.is_clean(),
+                        )
+                    }
+                    Work::Pipeline(commands) => {
+                        let answers = conn.pipeline(commands, &mut budget, &mut self.sent).await?;
+                        (Ok(Answer::Replies(answers)), conn.is_clean())
+                    }
+                    Work::Atomic(commands) => {
+                        self.sent = true;
+                        let answer = conn.atomic(commands, &mut budget, &mut self.phase).await?;
+                        let answer = match answer {
+                            Ok(answers) => Ok(Answer::Replies(answers)),
+                            Err(redis::Refusal::Transient(e)) => Err(Failure::Unavailable(e)),
+                            Err(redis::Refusal::Refused(e)) => Err(Failure::NotAllowed(e)),
+                        };
+                        (answer, conn.is_clean())
+                    }
+                    _ => return Err(ReadError::Protocol),
+                });
+            }
+            Conn::Pg(conn) => conn,
+        };
         match work {
+            Work::Command(_) | Work::Pipeline(_) | Work::Atomic(_) => Err(ReadError::Protocol),
             Work::Query(s) | Work::Exec(s) => {
                 let keep = matches!(work, Work::Query(_));
                 let statement = Statement {
@@ -736,7 +944,10 @@ impl InFlight {
         }
         self.finished = true;
         match self.conn.take() {
-            Some(conn) if self.sent => self.pool.close_cancelling(&self.class, conn),
+            Some(Conn::Pg(conn)) if self.sent => self.pool.close_cancelling(&self.class, conn),
+            Some(Conn::Redis(conn)) if self.sent && !self.settled => {
+                self.pool.close_holding(&self.class, conn, REDIS_CLOSING);
+            }
             _ => self.pool.release(&self.class, None),
         }
     }
@@ -849,14 +1060,14 @@ impl Pool {
                 if held < class_cap {
                     while let Some(mut conn) = state.idle.pop() {
                         self.gauge("idle", -1);
-                        if conn.idle_since.elapsed() < IDLE_CLOSE && conn.is_clean() {
+                        if conn.idle_since().elapsed() < IDLE_CLOSE && conn.is_clean() {
                             state.in_use += 1;
                             *state.by_class.entry(class.to_owned()).or_default() += 1;
                             queue.leave(&mut state);
                             self.gauge("in_use", 1);
                             return Ok(Lease::Idle(conn));
                         }
-                        wire::discard(conn);
+                        drop(conn);
                     }
                     if state.open() < self.size {
                         let now = Instant::now();
@@ -899,7 +1110,7 @@ impl Pool {
         if let Some(mut conn) = conn
             && !self.retired.load(Ordering::SeqCst)
         {
-            conn.idle_since = Instant::now();
+            conn.set_idle_since(Instant::now());
             state.idle.push(conn);
             self.gauge("idle", 1);
         }
@@ -911,7 +1122,7 @@ impl Pool {
     /// reused, the cancel sent for whatever it was running, and its slot
     /// counted `closing` until the cancel connection was answered or
     /// `statement_timeout` passed (ADR 0032, section 7).
-    fn close_cancelling(self: &Arc<Self>, class: &str, conn: Conn) {
+    fn close_cancelling(self: &Arc<Self>, class: &str, conn: wire::Conn) {
         {
             let mut state = lock(&self.state);
             // Still counted against its class while it closes: a class
@@ -958,6 +1169,36 @@ impl Pool {
                 handle.spawn(done);
             }
             // The future is dropped unrun: its guard frees the slot.
+            Err(_) => drop(done),
+        }
+    }
+
+    /// A Redis connection closed while the server may still run its
+    /// command: closed at once, never reused, its slot (and its socket of
+    /// the node's budget) counted `closing` for `hold`.
+    fn close_holding(self: &Arc<Self>, class: &str, mut conn: redis::Conn, hold: Duration) {
+        {
+            let mut state = lock(&self.state);
+            state.in_use -= 1;
+            state.closing += 1;
+        }
+        self.gauge("in_use", -1);
+        self.gauge("closing", 1);
+        let socket = conn.socket.take();
+        drop(conn);
+        let guard = ClosingGuard {
+            pool: Arc::clone(self),
+            class: class.to_owned(),
+        };
+        let done = async move {
+            let _guard = guard;
+            tokio::time::sleep(hold).await;
+            drop(socket);
+        };
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) => {
+                handle.spawn(done);
+            }
             Err(_) => drop(done),
         }
     }
@@ -1044,7 +1285,7 @@ async fn reap(pool: Weak<Pool>) {
             let mut state = lock(&pool.state);
             let (stale, kept): (Vec<Conn>, Vec<Conn>) = std::mem::take(&mut state.idle)
                 .into_iter()
-                .partition(|c| c.idle_since.elapsed() >= IDLE_CLOSE);
+                .partition(|c| c.idle_since().elapsed() >= IDLE_CLOSE);
             state.idle = kept;
             stale
         };
@@ -1092,7 +1333,9 @@ impl AppConnectors {
         failing: bool,
         reached: Option<&(dyn Fn() -> bool + Sync)>,
     ) -> Aborted {
-        let (pool, connection) = self.pool_for(class, binding).unwrap();
+        let (pool, connection) = self
+            .pool_for(class, binding, ConnectionKind::Postgres)
+            .unwrap();
         if failing {
             // A connect failed and its wait has passed: the next takes the
             // binding's one attempt.
@@ -1168,7 +1411,9 @@ impl AppConnectors {
         class: &str,
         binding: &str,
     ) -> (bool, bool, bool, Option<(usize, usize, usize)>) {
-        let (pool, connection) = self.pool_for(class, binding).unwrap();
+        let (pool, connection) = self
+            .pool_for(class, binding, ConnectionKind::Postgres)
+            .unwrap();
         {
             let mut state = lock(&pool.state);
             state.backoff_until = Some(Instant::now());

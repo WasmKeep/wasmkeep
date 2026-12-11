@@ -10,7 +10,8 @@ same limits. Why, and what a platform primitive would change, is in
 
 The shard and queue classes are written with the Rust SDK. Callers can
 be Rust or any other SDK: the [TypeScript](#typescript),
-[Python](#python), [Go](#go), [C](#c) and [Zig](#zig) SDKs have the same
+[Python](#python), [Go](#go), [C](#c), [Zig](#zig), [D](#d) and
+[MoonBit](#moonbit) SDKs have the same
 clients and talk to the same Rust classes.
 
 Those callers need no Rust toolchain: a release carries the two classes
@@ -555,6 +556,114 @@ The differences from Rust are the C ones, in Zig terms:
 - **A delivery handler** returns an `Outcome`, or an error union of one:
   an error makes `handleDelivery` return it, so `fetch` answers 500 and the
   queue retries the batch with its backoff.
+
+## D
+
+The D SDK's clients are in
+[`wasmkeep_clients.d`](../sdks/d/wasmkeep_clients.d) (build it and
+`wasmkeep_wire.d` beside `wasmkeep.d`): `kvClient`, `queueClient` and
+`handleDelivery`, in the SDK's `-betterC` style. Its protocol code is its
+own, checked against the same golden bytes as the other SDKs'.
+[`examples/d-jobs`](../examples/d-jobs) is the jobs app in D.
+
+```d
+import wasmkeep;
+import wasmkeep_clients;
+
+__gshared store = kvClient("kv", 8);                 // or .withReadCache(60_000)
+__gshared emails = queueClient("queue/emails");
+
+bool example() {
+    ulong v1;
+    if (!store.put("user:42", "Ada", v1)) return false; // the new version, once durable
+    KvEntry e;
+    if (store.get("user:42", e) == 1) { /* e.value, e.version_, e.expiresAt */ }
+    ulong v2;
+    if (!store.compareAndSet("user:42", Expect.at(v1), "Ada L.", v2)
+            && lastErrorKind == "conflict") { /* it moved */ }
+    PutOptions ttl;
+    ttl.ttlMs = 60_000;
+    store.put("session:9", "...", v2, ttl);
+    const(ubyte)[][] page;
+    store.list("user:", 100, page);
+    ulong id;
+    return emails.send("welcome ada@example.com", id);
+}
+
+Outcome work(const(char)[] queue, ref const QueueMessage m) {
+    return Outcome.ack; // or Outcome.retry, or Outcome.retryAfter(500)
+}
+
+struct App {
+    static Response fetch(ref Request req) {
+        if (isDelivery(req)) return handleDelivery!work(req);
+        return replyText(200, "ok\n");
+    }
+}
+
+mixin Actor!App;
+```
+
+The differences from Rust:
+
+- **Errors**: an operation returns `false` (or -1 where it otherwise
+  answers 1 or 0) and sets `lastError()`, worded as in Rust, and
+  `lastErrorKind()`: `conflict`, `key-too-long`, `call` or `refused`.
+- **Memory**: what the clients return (entries, key pages, leased messages,
+  dead letters) lives until the event ends, like the SDK's other results;
+  nothing is freed by hand. The read cache is the instance's.
+- **Names**: `delete` is a D keyword, so it is `remove` and `removeIf`;
+  `version` is one too, so fields are `version_`.
+
+## MoonBit
+
+The MoonBit SDK's clients are part of its `wasmkeep` package
+([`clients.mbt`](../sdks/moonbit/wasmkeep/clients.mbt)), over its pure
+`wire` package (checked against the same golden bytes as the other
+SDKs'): `KvClient`, `QueueClient` and `handle_delivery`.
+[`examples/moonbit-jobs`](../examples/moonbit-jobs) is the jobs app in
+MoonBit.
+
+```moonbit
+///|
+let store : @wasmkeep.KvClient = @wasmkeep.KvClient::new("kv", 8) // or .with_read_cache(60000)
+
+///|
+let emails : @wasmkeep.QueueClient = @wasmkeep.QueueClient::new("queue/emails")
+
+///|
+fn example() -> Unit raise {
+  let v1 = store.put("user:42", b"Ada") // the new version, once durable
+  if store.get("user:42") is Some(e) { ignore(e) } // KvEntry: value, version, expires_at
+  let _ = store.compare_and_set("user:42", Version(v1), b"Ada L.") catch {
+    @wasmkeep.ClientError::Conflict => 0 // it moved
+    e => raise e
+  }
+  store.put("session:9", b"...", ttl_ms=60000) |> ignore
+  let page = store.list("user:", limit=100) // Array[String], byte order
+  ignore(page)
+  emails.send(b"welcome ada@example.com") |> ignore
+}
+
+///|
+fn fetch(req : @wasmkeep.Request) -> @wasmkeep.Response raise {
+  if @wasmkeep.is_delivery(req) {
+    return @wasmkeep.handle_delivery(req, fn(_queue, _m) { Ack }) // or Retry, or RetryAfter(500)
+  }
+  @wasmkeep.reply(200, "ok\n")
+}
+```
+
+The differences from Rust:
+
+- **Errors**: the clients raise `ClientError`: `Conflict`, `KeyTooLong`,
+  `CallFailed(message)` or `Refused(status, message)`; `message()` is the
+  Rust SDK's text. A delivery handler that raises fails the event, so the
+  queue retries the batch with its backoff.
+- **Keys** are strings, sent as their UTF-8 bytes (what the shard hash and
+  the byte order of a listing see); values and bodies are `Bytes`.
+- **Options** are labelled arguments: `put(key, value, expect=Absent,
+  ttl_ms=60000, local_ack=true)`, `lease(max=10, visibility_ms=30000)`.
 
 ## Consistency and failure
 

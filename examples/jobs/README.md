@@ -54,10 +54,11 @@ curl -X POST "$A/inbox/ack?id=1&attempt=1"
 The routes are listed at the top of [`app/src/lib.rs`](app/src/lib.rs). The
 tests in `crates/wasmkeep-server/tests/jobs.rs` run every one of them.
 
-The same app in TypeScript, Python, Go, C and Zig, against these `kv` and
-`queue` classes: [`examples/ts-jobs`](../ts-jobs),
+The same app in TypeScript, Python, Go, C, Zig, D and MoonBit, against
+these `kv` and `queue` classes: [`examples/ts-jobs`](../ts-jobs),
 [`examples/py-jobs`](../py-jobs), [`examples/go-jobs`](../go-jobs),
-[`examples/c-jobs`](../c-jobs), [`examples/zig-jobs`](../zig-jobs).
+[`examples/c-jobs`](../c-jobs), [`examples/zig-jobs`](../zig-jobs),
+[`examples/d-jobs`](../d-jobs), [`examples/moonbit-jobs`](../moonbit-jobs).
 
 ## What to notice
 

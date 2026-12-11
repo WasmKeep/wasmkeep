@@ -267,7 +267,7 @@ impl ActorHost {
                 .map_err(|e| wasmtime::format_err!("alarm index: {e}"))?;
             retired = indexed.map(|p| (cluster, address, p, generation));
         }
-        let captured = self.with_db(|db| db.take_changes()).await?;
+        let captured = self.take_changes_retrying().await?;
         let shipped = match captured {
             Ok(None) => Ok(()),
             Ok(Some(changes)) => replica.ship(&changes).await,
@@ -366,7 +366,7 @@ impl ActorHost {
                 .map_err(|e| wasmtime::format_err!("alarm index: {e}"))?;
             retired = indexed.map(|p| (cluster, address, p, generation));
         }
-        let captured = self.with_db(|db| db.take_changes()).await?;
+        let captured = self.take_changes_retrying().await?;
         let shipped = match captured {
             Ok(None) => Ok(()),
             Ok(Some(changes)) => replica.ship(&changes).await,
@@ -524,6 +524,27 @@ impl ActorHost {
         }));
         self.drain_db().await?;
         Ok(received.await?)
+    }
+
+    /// What was committed since the last capture, a capture that failed
+    /// reading a file tried again first ([`super::state::capture_retry`]).
+    async fn take_changes_retrying(
+        &mut self,
+    ) -> wasmtime::Result<
+        Result<Option<wasmkeep_storage::wal::Changes>, wasmkeep_storage::wal::CaptureError>,
+    > {
+        let mut attempt = 0;
+        loop {
+            let captured = self.with_db(|db| db.take_changes()).await?;
+            if let Err(e) = &captured
+                && let Some(wait) = super::state::capture_retry(attempt, e)
+            {
+                attempt += 1;
+                tokio::time::sleep(wait).await;
+                continue;
+            }
+            return Ok(captured);
+        }
     }
 
     pub(super) async fn drain_db(&mut self) -> wasmtime::Result<()> {
@@ -1071,6 +1092,93 @@ impl ActorHost {
             options,
         )
         .await
+    }
+}
+
+impl ActorHost {
+    /// One Redis call of this actor: as [`Self::connect`].
+    async fn connect_redis(
+        &mut self,
+        binding: &str,
+        work: crate::connect::pool::Work,
+        options: &wit_redis::Options,
+    ) -> Result<crate::connect::pool::Answer, crate::connect::Failure> {
+        if self.replication_stopped() {
+            return Err(crate::connect::Failure::Unavailable("not held".into()));
+        }
+        let Some(ctx) = self.call.clone() else {
+            return Err(crate::connect::Failure::Unavailable("not held".into()));
+        };
+        let connectors = ctx
+            .service
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade)
+            .map(|inner| Arc::clone(&inner.connectors));
+        crate::connect::call_redis(
+            connectors,
+            ctx.me.class(),
+            ctx.deadline,
+            binding,
+            work,
+            options,
+        )
+        .await
+    }
+}
+
+use wasmkeep_wit::wasmkeep::connect::redis as wit_redis;
+
+impl wit_redis::Host for ActorHost {
+    async fn command(
+        &mut self,
+        binding: String,
+        args: Vec<Vec<u8>>,
+        options: wit_redis::Options,
+    ) -> wasmtime::Result<Result<wit_redis::Reply, wit_redis::Error>> {
+        let work = crate::connect::pool::Work::Command(args);
+        Ok(self
+            .connect_redis(&binding, work, &options)
+            .await
+            .map(crate::connect::reply)
+            .map_err(crate::connect::Failure::into_redis))
+    }
+
+    async fn pipeline(
+        &mut self,
+        binding: String,
+        commands: Vec<Vec<Vec<u8>>>,
+        options: wit_redis::Options,
+    ) -> wasmtime::Result<
+        Result<
+            Vec<Result<wit_redis::Reply, String>>,
+            wasmkeep_wit::wasmkeep::connect::types::ConnectError,
+        >,
+    > {
+        let work = crate::connect::pool::Work::Pipeline(commands);
+        Ok(self
+            .connect_redis(&binding, work, &options)
+            .await
+            .map(crate::connect::replies)
+            .map_err(crate::connect::Failure::into_connect))
+    }
+
+    async fn atomic(
+        &mut self,
+        binding: String,
+        commands: Vec<Vec<Vec<u8>>>,
+        options: wit_redis::Options,
+    ) -> wasmtime::Result<
+        Result<
+            Vec<Result<wit_redis::Reply, String>>,
+            wasmkeep_wit::wasmkeep::connect::types::ConnectError,
+        >,
+    > {
+        let work = crate::connect::pool::Work::Atomic(commands);
+        Ok(self
+            .connect_redis(&binding, work, &options)
+            .await
+            .map(crate::connect::replies)
+            .map_err(crate::connect::Failure::into_connect))
     }
 }
 

@@ -269,14 +269,21 @@ it.
 
 **What `0.1.0` holds.** `0.1.0` is exactly the interface `types` and the
 interface `postgres` with `value`, `column`, `rows`, `statement`,
-`outcome`, `sql-error`, `error`, `options`, `query`, `exec` and `batch`.
-The `transaction` resource, `begin` and the `redis` interface shown
-below are drafts: they are not in the package until their slice is
+`outcome`, `sql-error`, `error`, `options`, `query`, `exec` and `batch`,
+and, since 0.14.0, the interface `redis` with `node`, `reply`, `error`,
+`options`, `command`, `pipeline` and `atomic`, as
+[`connect.wit`](../../crates/wasmkeep-wit/wit/deps/connect.wit) has it
+(the draft below gained an `error` node; the refused commands gained
+`BRPOPLPUSH`, the replication ones, `READONLY`, `READWRITE`, `ASKING` and
+more administrative ones, `SYNC` and `PSYNC` because they turn the
+connection into a replication stream). The `transaction` resource and `begin`
+shown below are drafts: they are not in the package until their slice is
 built. Each later slice adds an interface, never a function to a shipped
 one, and brings its own capability word (`connect-redis`,
 `connect-pg-tx`, …), gated like `connect` (section 15). The first build
 accepts `kind = "postgres"` only; another kind in the project file is
-refused at deploy with the release that will carry it.
+refused at deploy with the release that will carry it. 0.14.0 adds
+`kind = "redis"`.
 
 #### PostgreSQL
 
@@ -444,7 +451,9 @@ interface redis {
         boolean(bool),
         bulk(list<u8>),
         array(u32),
-        map(u32),
+        %map(u32),
+        /// An error inside an array (a script's table).
+        error(string),
     }
 
     record reply {
@@ -613,7 +622,14 @@ HTTP. A pool of 5 per node could be held by five slow events. So:
   until the cancel connection has been answered or `statement_timeout`
   has passed, whichever is first. It keeps a node from opening a new
   connection for every statement it abandons; it is accounting, not
-  proof that the backend is gone.
+  proof that the backend is gone. Redis has no cancel and no server-side
+  statement timeout: a connection closed while its command may still run
+  (a timeout, a stopped event, a pipeline or a block whose answers passed
+  a cap) keeps its slot `closing` for a fixed 2 s, and one the server
+  closed, or whose single command's answer passed a cap (the server had
+  finished it), frees its slot at once (0.14.0). Holding it for the
+  largest call timeout instead would lock a pool for half a minute after
+  a two-second stall.
 - **No class takes the whole pool.** When a binding lists more than one
   class, each class (the front is one) may hold at most `pool − 1`
   connections at once. A call waits for a connection at most 1 s, or its

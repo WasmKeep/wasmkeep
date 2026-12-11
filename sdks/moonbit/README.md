@@ -7,8 +7,10 @@ package into a component. MoonBit is **experimental**
 ([languages](https://github.com/WasmKeep/wasmkeep/blob/main/docs/languages.md#moonbit)): the language is pre-1.0,
 and its tool versions must be pinned together. Linux only for now.
 
-The SDK is one package with no third-party dependencies (only MoonBit's
-core library and the generated bindings). It is not published on its
+The SDK is a package with no third-party dependencies (only MoonBit's
+core library and the generated bindings), plus
+[`wire`](https://github.com/WasmKeep/wasmkeep/blob/main/sdks/moonbit/wire/wire.mbt), the pure framing and codecs its
+key-value, queue and workflow clients use. It is not published on its
 own: use it from the source of the WasmKeep release your server runs (a
 clone at its tag, or the release's source archive), whose version it
 has. It targets the `wasmkeep:actor@0.2.0` WIT world.
@@ -49,8 +51,8 @@ wasmkeep serve --actor hits=actor.wasm
 ```
 
 `build.sh` generates the bindings into `<app>/gen` (a MoonBit module named
-`wasmkeep/actor`), copies the SDK in as package `wasmkeep` and the app as
-package `app`, adds the glue that exports the app's hooks
+`wasmkeep/actor`), copies the SDK in as packages `wasmkeep` and `wire` and
+the app as package `app`, adds the glue that exports the app's hooks
 ([`glue/`](https://github.com/WasmKeep/wasmkeep/tree/main/sdks/moonbit/glue)), builds the core module with `moon build --target wasm`,
 and makes the component with `wasm-tools component embed --encoding utf16`
 (MoonBit strings are UTF-16) and `component new`. It needs `moon`,
@@ -82,27 +84,33 @@ official installer does this, some distribution packages do not.
 | `reply(status, text)`, `reply_bytes(status, type, bytes)`, `Response::with_header` | Responses |
 | `env(name)` | The class's configuration value or secret, if set |
 | `self_address()` | This actor's `Address` (`tenant`, `class`, `name`) |
+| `fetch_url(url, verb~, headers~, body~, timeout_ms~, limit~)` | An outbound HTTP request (`http://` or `https://`; 10 s timeout and 16 MiB kept unless given): a `Fetched` (`status`, `headers`, `body`, `header(name)`); a failure raises `Failure` with its description. A body cut short is a failure (`<url>: incomplete body: ...`) |
+| `KvClient::new(class, shards)`, `QueueClient::new(address)`, `WorkflowClient::new(class)` | The [key-value, queue](https://github.com/WasmKeep/wasmkeep/blob/main/docs/kv-and-queues.md#moonbit) and [workflow](https://github.com/WasmKeep/wasmkeep/blob/main/docs/workflows.md#moonbit) clients; they raise `ClientError` (`Conflict`, `KeyTooLong`, `Unknown`, `Finished`, `CallFailed`, `Refused`) |
 | `delete_self()`, `now_ms()` | |
 
 Body reads cache either the complete body or a failure; they never return
 a failed stream's partial bytes. An uncaught `fetch` error is logged to
 stderr and returns HTTP 500 with the public body `actor error\n`.
 
-Not in the MoonBit SDK yet: outbound HTTP, one request or
-[several at once](https://github.com/WasmKeep/wasmkeep/blob/main/docs/languages.md#several-outbound-requests-at-once),
-and the key-value, queue and workflow clients.
+`fetch_url` sends one request and waits for it; there is no helper for
+[several at once](https://github.com/WasmKeep/wasmkeep/blob/main/docs/languages.md#several-outbound-requests-at-once)
+yet.
 
 ## Examples
 
 - [`examples/moonbit-counter`](https://github.com/WasmKeep/wasmkeep/tree/main/examples/moonbit-counter): the counter.
 - [`examples/moonbit-chat-room`](https://github.com/WasmKeep/wasmkeep/tree/main/examples/moonbit-chat-room): the chat room.
+- [`examples/moonbit-jobs`](https://github.com/WasmKeep/wasmkeep/tree/main/examples/moonbit-jobs): the jobs app, over the key-value, queue and workflow clients.
 
 They pass the same black-box tests as the Rust examples
-(`crates/wasmkeep-server/tests/languages.rs` and `chat.rs`). `test/run.sh`
+(`crates/wasmkeep-server/tests/languages.rs`, `chat.rs`, `jobs_langs.rs`
+and `workflows_langs.rs`), and a test guest's `fetch_url` gives the same
+answers as the Rust SDK's `http::fetch` (`fetch_langs.rs`). `test/run.sh`
 builds a test actor and runs its request handler under Node against fake
 WASI HTTP imports (`sdks/test/fake-http.mjs`): body reads that end in
-failed trailers, broken streams and complete bodies. It needs what
-`build.sh` needs, and Node.
+failed trailers, broken streams and complete bodies; then `moon test` runs
+the `wire` package's tests, with the other SDKs' golden bytes. It needs
+what `build.sh` needs, and Node.
 
 ## License
 

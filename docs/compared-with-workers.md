@@ -45,7 +45,8 @@ Workers strong is the platform, not the runtime.
   provider's compute, storage, request and network charges
   ([measured bucket requests](benchmarks.md#bucket-requests-at-rest)).
 - **Durable workflows as a library**, on actors and alarms, in Rust and
-  TypeScript with clients in the Go, Python, C and Zig SDKs ([workflows](workflows.md)).
+  TypeScript with clients in the Go, Python, C, Zig, D and MoonBit SDKs
+  ([workflows](workflows.md)).
 
 ## Where Workers is the better choice
 
