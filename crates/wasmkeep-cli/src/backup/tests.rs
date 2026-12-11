@@ -6138,3 +6138,58 @@ async fn a_restore_refuses_a_component_importing_what_this_build_does_not_link()
     let target: Store = Arc::new(object_store::memory::InMemory::new());
     restore_as(&f, &id, &target, false, None).await.unwrap();
 }
+
+/// #547 (ADR 0048, amendment of 2026-12-05, section 6): a whole-app
+/// restore whose deployed version holds a component built for WASI 0.3 is
+/// refused, before anything is written, while a registered node of the
+/// app does not announce `wasi3`, as a deploy is refused on its live
+/// nodes. No node of the app is live during a restore: the node here is
+/// registered and stopped, the one that would start on the version. With
+/// the word, the restore goes through.
+#[tokio::test]
+async fn a_restore_of_a_0_3_component_needs_wasi3_on_every_registered_node() {
+    let f = Fixture::new().await;
+    let wasm =
+        wat::parse_str(r#"(component (import "wasi:cli/stdout@0.3.0" (instance)))"#).unwrap();
+    put(
+        &f.source,
+        "apps/acme/shop/v1/manifest",
+        format!("wasmkeep-manifest 3\nclass counter {}\n", digest(&wasm)).into_bytes(),
+        true,
+    )
+    .await
+    .unwrap();
+    put(&f.source, "apps/acme/shop/v1/counter.wasm", wasm, false)
+        .await
+        .unwrap();
+    let id = f.create().await;
+    for (words, refused) in [("take restore", true), ("take restore wasi3", false)] {
+        let target: Store = Arc::new(object_store::memory::InMemory::new());
+        set_floor(&target, TEN).await;
+        put(
+            &target,
+            "nodes/n9",
+            format!(
+                "wasmkeep-node 3\nreleased beef\n1000\nn9\nhttp://127.0.0.1:9\n0.14.0\nacme/shop\n\n\nserving\n\n{words}\n"
+            )
+            .into_bytes(),
+            true,
+        )
+        .await
+        .unwrap();
+        let before = keys_of(&target).await;
+        let result = restore_as(&f, &id, &target, false, None).await;
+        if refused {
+            let e = format!("{:#}", result.unwrap_err());
+            assert!(
+                e.contains("registered nodes of acme/shop do not run WASI 0.3 components (n9)")
+                    && e.contains("class counter targets")
+                    && e.contains("--experimental-wasi-0-3"),
+                "{e}"
+            );
+            assert_eq!(keys_of(&target).await, before);
+        } else {
+            result.unwrap();
+        }
+    }
+}
