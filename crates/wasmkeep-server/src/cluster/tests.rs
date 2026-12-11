@@ -6244,7 +6244,9 @@ async fn a_missing_link_behind_slow_listings_stays_retryable() {
         )
         .await
         .unwrap();
-    let a = fast_node("a", &store);
+    // The lease is not what this tests: on fast_node's 1 s lease a stall
+    // of a slow runner made the first snapshot Late (as in #534).
+    let a = stall_tolerant_node("a", &store);
     a.identity().await.unwrap();
     wait_lease_valid(&a).await;
     let x = ActorAddress::new("t", "c", "x").unwrap();
