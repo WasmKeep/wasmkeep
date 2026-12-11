@@ -7,6 +7,16 @@ command line; its notes say what changed and how to move.
 The text under a version's heading is its GitHub release text
 (`.github/workflows/release.yml` copies it).
 
+## 0.14.0 (unreleased)
+
+### Changed
+
+- **`scripts/release.sh tag X.Y.Z --at <sha>`** tags a later commit when a
+  fix had to land after the release commit: only one on the base branch
+  that descends from it, whose versions still say X.Y.Z, and whose full
+  suite passed. `scripts/mixed-version.sh` now starts from v0.13.1 by
+  default.
+
 ## 0.13.1 (2026-12-10)
 
 ### Changed
