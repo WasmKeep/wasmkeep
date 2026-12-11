@@ -972,13 +972,30 @@ async fn timing_mailbox_wait_behind_slow_event() {
         })
     });
     within(running).await.unwrap();
+    let tries = service.inner.mailboxes.tries();
     let call = call_from(&service, "default", "callee");
     tokio::pin!(call);
+    // The queue delay counts from the call's enqueue, so the hold is timed
+    // from there: timed from the call's first poll instead, a runner that
+    // stalls the call before its enqueue measured 0.02 s (#554).
+    within(async {
+        while service.inner.mailboxes.tries() == tries {
+            assert!(
+                tokio::time::timeout(Duration::from_millis(5), &mut call)
+                    .await
+                    .is_err(),
+                "answered while its actor was held"
+            );
+        }
+    })
+    .await;
+    let queued = std::time::Instant::now();
     assert!(
         tokio::time::timeout(Duration::from_millis(150), &mut call)
             .await
             .is_err()
     );
+    let held = queued.elapsed();
     release.send(()).unwrap();
     assert_eq!(within(call).await.unwrap().status, 200);
     within(blocker).await.unwrap();
@@ -991,7 +1008,11 @@ async fn timing_mailbox_wait_behind_slow_event() {
         .unwrap_or_else(|| panic!("missing mailbox timing: {page}"))
         .parse()
         .unwrap();
-    assert!(sum >= 0.1, "queue delay: {sum}");
+    // At least the hold, which began after the enqueue (150 ms or more).
+    assert!(
+        sum >= held.as_secs_f64(),
+        "queue delay: {sum}, held {held:?} after the enqueue"
+    );
     assert!(!page.contains("callee"), "actor names must not be labels");
     assert!(
         !page.contains("wasmkeep_event_start_rule_wait_seconds_count{"),

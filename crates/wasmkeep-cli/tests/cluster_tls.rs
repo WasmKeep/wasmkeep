@@ -23,16 +23,6 @@ struct Node {
     log: PathBuf,
 }
 
-impl Node {
-    /// Once this process listens on its address: a picked port another
-    /// test's server could have taken meanwhile fails here, never answers
-    /// for it (support/mod.rs).
-    fn listening(&mut self) {
-        let addr = support::listening_on(&mut self.child, &self.log, Duration::from_secs(90));
-        assert_eq!(addr, self.addr, "listening elsewhere");
-    }
-}
-
 impl Drop for Node {
     fn drop(&mut self) {
         let _ = self.child.kill();
@@ -60,41 +50,72 @@ fn counter_wasm() -> PathBuf {
 
 /// A node with a cluster listener whose published plain address is a port
 /// nobody listens on: anything another node sends it must go over TLS.
-/// `extra` arguments follow.
+/// `extra` arguments follow. Returned once it listens on both ports.
+///
+/// Its public port is bound as port 0 and read from its log (its
+/// `--advertise` is the port nobody listens on). The cluster port must be
+/// named before the node starts (`--cluster-advertise`), so it is a picked
+/// port, and another process can take it before the node binds it (#552):
+/// the node then exits with "Address already in use", and is started again
+/// on other ports.
 fn start(id: &str, dir: &Path, wasm: &Path, bucket: &str, extra: &[&str]) -> Node {
-    let (addr, cluster, nowhere) = (
-        support::picked_port(),
-        support::picked_port(),
-        support::picked_port(),
-    );
-    let path = dir.join(format!("{id}.log"));
-    let log = std::fs::File::create(&path).unwrap();
-    let child = Command::new(env!("CARGO_BIN_EXE_wasmkeep"))
-        .args(["serve", "--actor"])
-        .arg(format!("counter={}", wasm.display()))
-        .arg("--data-dir")
-        .arg(dir.join(id))
-        .args(["--listen", &addr.to_string(), "--node-id", id])
-        .args([
-            "--advertise",
-            &format!("http://{nowhere}"),
-            "--bucket",
-            bucket,
-        ])
-        .args(["--cluster-listen", &cluster.to_string()])
-        .args(["--cluster-advertise", &format!("https://{cluster}")])
-        .args(extra)
-        .env("RUST_LOG", "wasmkeep=info,wasmkeep_server=info")
-        .stdout(log.try_clone().unwrap())
-        .stderr(log)
-        .spawn()
-        .unwrap();
-    Node {
-        child,
-        addr,
-        cluster,
-        log: path,
+    const TRIES: usize = 5;
+    for attempt in 1..=TRIES {
+        let (cluster, nowhere) = (support::picked_port(), support::picked_port());
+        let path = dir.join(format!("{id}.log"));
+        let log = std::fs::File::create(&path).unwrap();
+        let child = Command::new(env!("CARGO_BIN_EXE_wasmkeep"))
+            .args(["serve", "--actor"])
+            .arg(format!("counter={}", wasm.display()))
+            .arg("--data-dir")
+            .arg(dir.join(id))
+            .args(["--listen", "127.0.0.1:0", "--node-id", id])
+            .args([
+                "--advertise",
+                &format!("http://{nowhere}"),
+                "--bucket",
+                bucket,
+            ])
+            .args(["--cluster-listen", &cluster.to_string()])
+            .args(["--cluster-advertise", &format!("https://{cluster}")])
+            .args(extra)
+            .env("RUST_LOG", "wasmkeep=info,wasmkeep_server=info")
+            .stdout(log.try_clone().unwrap())
+            .stderr(log)
+            .spawn()
+            .unwrap();
+        let mut node = Node {
+            child,
+            addr: "127.0.0.1:0".parse().unwrap(),
+            cluster,
+            log: path,
+        };
+        // The public port is listened on, and logged, before the cluster
+        // port: wait for the cluster port's line, or the exit.
+        let started = Instant::now();
+        loop {
+            let text = std::fs::read_to_string(&node.log).unwrap_or_default();
+            if text.contains(&format!("cluster listener on https://{cluster}")) {
+                node.addr =
+                    support::listening_on(&mut node.child, &node.log, Duration::from_secs(1));
+                return node;
+            }
+            if let Some(status) = node.child.try_wait().unwrap() {
+                assert!(
+                    attempt < TRIES && text.contains("Address already in use"),
+                    "{id} exited ({status}) before listening:\n{text}"
+                );
+                eprintln!("{id}: a port was taken before it bound it; again on others");
+                break;
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(90),
+                "{id} did not listen within 90 s:\n{text}"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
+    unreachable!("the last attempt returns or panics")
 }
 
 /// (status, x-wasmkeep-node, body); `None` if no HTTP response comes back.
@@ -170,9 +191,7 @@ fn two_nodes_relay_over_the_cluster_listener() {
     );
     // a still accepts plain HTTP between nodes (moving a cluster to TLS);
     // b refuses it, the default (it reaches a over TLS anyway).
-    let mut b = start("b", dir.path(), &wasm, &url, &[]);
-    a.listening();
-    b.listening();
+    let b = start("b", dir.path(), &wasm, &url, &[]);
     // Ready means each node's identity has been published for a while.
     for (id, n) in [("a", &a), ("b", &b)] {
         wait_until(Duration::from_secs(60), || {

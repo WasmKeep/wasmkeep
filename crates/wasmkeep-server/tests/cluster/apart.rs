@@ -28,16 +28,6 @@ async fn pair_node(
     .await
 }
 
-/// The node `class/name`'s ownership record names, if any.
-async fn holder(store: &Arc<dyn ObjectStore>, class: &str, name: &str) -> Option<String> {
-    use object_store::ObjectStoreExt as _;
-    let key = object_store::path::Path::from(test_key(Family::Owners, &format!("{class}/{name}")));
-    let body = store.get(&key).await.ok()?.bytes().await.ok()?;
-    wasmkeep_cluster::node_lease::OwnerRecord::decode(&body)?
-        .holder
-        .map(|(node, _)| node)
-}
-
 /// Wakes `class/name` with a request to `node`; the node that ran it.
 async fn wake(node: &Node, class: &str, name: &str) -> String {
     let r = send_reachable(
