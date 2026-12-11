@@ -1849,12 +1849,16 @@ fn every_format_constant_has_a_row_in_the_gate_table() {
         );
         // No format is newer than the next minor version (a format of
         // the next one lands before the release bumps the version, and is
-        // written only by a build that reports it), and its words are
-        // ones a node can announce.
+        // written only by a build that reports it, or needs no gate: the
+        // previous version reads past it), and its words are ones a node
+        // can announce.
         let this = this_minor().unwrap().max(v(0, 9));
         assert!(
-            row.since <= this || (row.since == this.next() && matches!(row.rule, Rule::Gate(_))),
-            "{}: only a gated format of the next minor version may land before the bump",
+            row.since <= this
+                || (row.since == this.next()
+                    && matches!(row.rule, Rule::Gate(_) | Rule::Extend | Rule::Local)),
+            "{}: only a gated, extended or local format of the next minor version may land \
+             before the bump",
             row.name
         );
         if let Rule::Gate(words) = row.rule {
@@ -1871,6 +1875,19 @@ fn every_format_constant_has_a_row_in_the_gate_table() {
     names.sort_unstable();
     names.dedup();
     assert_eq!(names.len(), FORMATS.len(), "one row per format");
+}
+
+/// An actor database's format key is never gated: a 0.13 node reads past
+/// it, and an older floor or node blocks nothing.
+#[test]
+fn the_actor_database_format_is_not_gated() {
+    let row = format("actor database format 1").expect("the key has a row");
+    assert_eq!(row.rule, Rule::Extend);
+    assert_eq!(row.since, v(0, 14));
+    let old = live("a", "0.13.1");
+    for floor in [Ok(None), Ok(Some(v(0, 12))), Err(Unknown { len: 3 })] {
+        assert_eq!(gate(row, floor, [&old]), Ok(()));
+    }
 }
 
 /// The data directory's marker is local: no floor and no word gate it,

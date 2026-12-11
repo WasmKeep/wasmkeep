@@ -334,6 +334,16 @@ impl Storage {
 /// Meta key holding `tenant/class/name`.
 const ADDRESS_KEY: &str = "address";
 
+/// Meta key holding the database's format: the forms of the host's tables
+/// and keys in it. Written when the database is created; a database
+/// without it (created before 0.14) is format 1. An open refuses a number
+/// above [`DB_FORMAT`], or a value that is not a number, rather than read
+/// a form it does not know as its own.
+pub const DB_FORMAT_KEY: &str = "format";
+
+/// The database format this build writes and reads.
+pub const DB_FORMAT: u32 = 1;
+
 /// `*.db` files at `<root>/<class>/`.
 fn db_files(root: &Path) -> Result<Vec<PathBuf>, StorageError> {
     let read = |dir: &Path| -> Result<Vec<PathBuf>, StorageError> {
@@ -683,17 +693,52 @@ impl ActorDb {
         conn.pragma_update(None, "max_page_count", max_pages)
             .map_err(open_err)?;
 
+        // The host's tables, in one transaction with the format of a
+        // database created here. An existing database is only read: a
+        // write to a restored file would move it off the bucket's head.
+        let created = !conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE name = '_wasmkeep_meta' COLLATE NOCASE)",
+                [],
+                |r| r.get::<_, bool>(0),
+            )
+            .map_err(open_err)?;
+        if created {
+            conn.execute_batch(&format!(
+                "BEGIN IMMEDIATE;
+                 CREATE TABLE IF NOT EXISTS main._wasmkeep_meta (
+                     key TEXT PRIMARY KEY,
+                     value TEXT NOT NULL
+                 );
+                 INSERT OR IGNORE INTO main._wasmkeep_meta (key, value)
+                     VALUES ('{DB_FORMAT_KEY}', '{DB_FORMAT}');
+                 COMMIT;"
+            ))
+            .map_err(open_err)?;
+        }
         conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS main._wasmkeep_meta (
-                 key TEXT PRIMARY KEY,
-                 value TEXT NOT NULL
-             );
-             CREATE TABLE IF NOT EXISTS main._wasmkeep_alarm (
+            "CREATE TABLE IF NOT EXISTS main._wasmkeep_alarm (
                  id INTEGER PRIMARY KEY CHECK (id = 1),
                  at INTEGER NOT NULL
              );",
         )
         .map_err(open_err)?;
+        let format: Option<String> = conn
+            .query_row(
+                "SELECT value FROM main._wasmkeep_meta WHERE key = ?1",
+                [DB_FORMAT_KEY],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(open_err)?;
+        if let Some(found) = format
+            && found.parse::<u32>().ok().is_none_or(|n| n > DB_FORMAT)
+        {
+            return Err(StorageError::Format {
+                path: path.to_owned(),
+                found,
+            });
+        }
 
         let internal = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&internal);
