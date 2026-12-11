@@ -786,3 +786,69 @@ async fn a_private_address_needs_allow_connection() {
     let e = post(&public, "a", "command", "PING").await;
     assert!(e.contains("Unavailable"), "{e}");
 }
+
+/// `examples/redis`: a visit counted once per key, however often it is
+/// sent.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_example_counts_a_visit_once_per_key() {
+    let addr = server_or_skip!();
+    let dir = tempfile::tempdir().unwrap();
+    let wasm = guests::build_guest("../../examples/redis", "redis");
+    let runtime = Runtime::new(&RuntimeConfig::default()).unwrap();
+    let component = runtime.compile(&wasm).unwrap();
+    let mut config = ActorConfig::new(dir.path());
+    config.app = "visits".to_owned();
+    config.connect = ConnectPolicy::allowing(vec![addr.to_string().parse().unwrap()]);
+    config.connection_urls = BTreeMap::from([("cache".to_owned(), url(addr, 10))]);
+    config.connections = BTreeMap::from([(
+        "cache".to_owned(),
+        Connection {
+            kind: "redis".into(),
+            pool: 2,
+            max_rows: 10_000,
+            max_bytes: 1 << 20,
+            classes: BTreeSet::from(["visits".to_owned()]),
+        },
+    )]);
+    let service =
+        ActorService::new(runtime, config, vec![("visits".into(), component, wasm)]).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let node_addr = listener.local_addr().unwrap();
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    std::mem::forget(stop);
+    tokio::spawn(wasmkeep_server::serve(listener, service, async {
+        let _ = stopped.await;
+    }));
+    let page = key("page").replace(':', "-");
+    let send = |method: &'static str, key: Option<&'static str>| {
+        let page = page.clone();
+        async move {
+            let mut stream = TcpStream::connect(node_addr).await.unwrap();
+            let header = key.map_or(String::new(), |k| format!("Idempotency-Key: {k}\r\n"));
+            let req = format!(
+                "{method} /actor/visits/{page}/visits HTTP/1.1\r\nHost: t\r\n{header}Connection: close\r\nContent-Length: 0\r\n\r\n"
+            );
+            stream.write_all(req.as_bytes()).await.unwrap();
+            let mut raw = Vec::new();
+            stream.read_to_end(&mut raw).await.unwrap();
+            String::from_utf8_lossy(&raw).into_owned()
+        }
+    };
+    let first = send("POST", Some("k1")).await;
+    assert!(
+        first.starts_with("HTTP/1.1 201") && first.contains("counted 1"),
+        "{first}"
+    );
+    let again = send("POST", Some("k1")).await;
+    assert!(
+        again.starts_with("HTTP/1.1 200") && again.contains("already counted 1"),
+        "{again}"
+    );
+    let second = send("POST", Some("k2")).await;
+    assert!(second.contains("counted 2"), "{second}");
+    let shown = send("GET", None).await;
+    assert!(
+        shown.contains("total 2") && shown.contains("k2\nk1"),
+        "{shown}"
+    );
+}

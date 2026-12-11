@@ -701,6 +701,7 @@ jobs:
             examples/db/database
             examples/db/app
             examples/pg
+            examples/redis
             examples/todo-front/todos
             examples/todo-front/front
             crates/wasmkeep-server/tests/guests/test-actor
@@ -900,6 +901,7 @@ jobs:
             examples/db/database
             examples/db/app
             examples/pg
+            examples/redis
             examples/todo-front/todos
             examples/todo-front/front
       - uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3

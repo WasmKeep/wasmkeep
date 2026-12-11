@@ -123,7 +123,10 @@
 #   refused naming the floor (enabled) or the release that carries the
 #   connector (absent); after it the deploy is accepted in manifest format
 #   10 and the returning old node stops on it (enabled), or refused again
-#   naming the release (absent).
+#   naming the release (absent). From 0.14 beside 0.13.x (enabled), a
+#   deploy with a `kind = "redis"` connection is refused beside the old
+#   node, naming it, then before the finalize naming the floor, and
+#   accepted after it.
 #   MIXED_VERSION_PORT_BASE (default 18100): client ports BASE+1..4,
 #   cluster ports BASE+11..14, metrics BASE+21..24 (the fourth: node d,
 #   of the side app), moto BASE+50, BASE+60 for the env file probe and
@@ -277,6 +280,7 @@ fi
 gate_manifest=0
 gate_peer_held=0
 gate_connect=0
+gate_redis=0
 connector=${MIXED_VERSION_CONNECTOR:-enabled}
 case $connector in enabled|absent) ;; *) echo "MIXED_VERSION_CONNECTOR is enabled or absent, not '$connector'" >&2; exit 2 ;; esac
 if [ $gated = 1 ]; then
@@ -286,6 +290,11 @@ if [ $gated = 1 ]; then
   # Connections (ADR 0032, manifest 10 and the `_connection` scope): from
   # 0.13.
   if minor_ge "$new_minor" 0.13 && ! minor_ge "$old_minor" 0.13; then gate_connect=1; fi
+  # The Redis connector (ADR 0032, section 4, the word `connect-redis`):
+  # from 0.14, when the new side carries connectors.
+  if minor_ge "$new_minor" 0.14 && ! minor_ge "$old_minor" 0.14 && [ "$connector" = enabled ]; then
+    gate_redis=1
+  fi
 fi
 # A holder's second write of its record (ADR 0046): from a floor of 0.13.
 gate_rewrite=0
@@ -1258,11 +1267,15 @@ drain_room() { # drain_room ID
 # is removed), without the keys, or with them: `fan` kept apart from
 # `feed`, and `leaf` spread. With the keys the version is manifest format
 # 8, the first format behind the upgrade floor (ADR 0043, section 2).
-project_file() { # project_file DIR KEYS (0 or 1) [HELD (0 or 1)] [CONNECTION (0 or 1)]
+project_file() { # project_file DIR KEYS (0 or 1) [HELD (0 or 1)] [CONNECTION (0, 1 or redis)]
   local apart="" spread="" held="" connection=""
   [ "$2" = 0 ] || { apart='apart-from = "feed"'; spread='spread = true'; }
   [ "${3:-0}" = 0 ] || held='writes = "peer-held"'
-  [ "${4:-0}" = 0 ] || connection=$'[connections.main]\nkind = "postgres"\nclasses = ["t"]'
+  case ${4:-0} in
+    0) ;;
+    redis) connection=$'[connections.cache]\nkind = "redis"\nclasses = ["t"]' ;;
+    *) connection=$'[connections.main]\nkind = "postgres"\nclasses = ["t"]' ;;
+  esac
   ! held_early || held='writes = "peer-held"'
   mkdir -p "$1"
   cat > "$1/wasmkeep.toml" <<EOF
@@ -1351,6 +1364,19 @@ connection_refused() { # connection_refused NAME
     pass "a deploy with [connections] is refused on a cluster of $(versions), nothing deployed: $OUT"
   else
     fail "a deploy with [connections] on a cluster of $(versions): exit $RC, current '$before' -> '$after': $OUT"
+  fi
+}
+# A deploy of the file with a Redis connection (ADR 0032, section 4), which
+# must be refused and change nothing: its message in OUT.
+redis_refused() { # redis_refused NAME
+  local before after
+  before=$(current)
+  run_cli "$1" new deploy --project "$run/project/redis" --bucket "$BUCKET" --yes
+  after=$(current)
+  if [ "$RC" != 0 ] && [ -n "$before" ] && [ "$after" = "$before" ]; then
+    pass "a deploy with a redis connection is refused on a cluster of $(versions), nothing deployed: $OUT"
+  else
+    fail "a deploy with a redis connection on a cluster of $(versions): exit $RC, current '$before' -> '$after': $OUT"
   fi
 }
 # A `secrets set --connection` (the `_connection` scope, ADR 0032), which
@@ -1925,6 +1951,7 @@ if [ $gated = 1 ]; then
   project_file "$run/project/keys" 1
   project_file "$run/project/held" 1 1
   project_file "$run/project/connection" 0 0 1
+  project_file "$run/project/redis" 0 0 redis
   # The file without the keys is the app as it is: accepted beside the old
   # node, in a format it reads.
   run_cli deploy-file-plain new deploy --project "$run/project/plain" --bucket "$BUCKET" --yes
@@ -1964,6 +1991,14 @@ if [ $gated = 1 ]; then
     if [[ $OUT == *"c ($old_label"* ]] && [[ $OUT == *"connect"* ]]; then
       pass "the _connection secret's refusal names node c ($old_label) and the word \`connect\`"
     else fail "the _connection secret's refusal beside c ($old_label) does not name it and \`connect\`: $OUT"; fi
+  fi
+  if [ $gate_redis = 1 ]; then
+    # A Redis connection beside the old node, which reads the kind as one
+    # it does not carry: refused, naming it.
+    redis_refused deploy-redis-mixed
+    if [[ $OUT == *"c ($old_label"* ]] && [[ $OUT == *"connection kind redis"* ]]; then
+      pass "the redis deploy's refusal names node c ($old_label) and the redis connection"
+    else fail "the redis deploy's refusal beside c ($old_label) does not name it: $OUT"; fi
   fi
   # One swap so far with a node of the new release up: its six tenures may
   # all have named the other node. The reading before the finalize, three
@@ -2100,6 +2135,12 @@ if [ $gated = 1 ]; then
     connection_unfinalized_ok "connection deploy's"
     connection_secret_refused secrets-connection-unfinalized
     connection_unfinalized_ok "_connection secret's"
+  fi
+  if [ $gate_redis = 1 ]; then
+    redis_refused deploy-redis-unfinalized
+    if [[ $OUT == *"upgrade floor is $old_minor"* ]] && [[ $OUT == *"cluster upgrade finalize"* ]]; then
+      pass "with every node new the redis deploy's refusal names the floor ($old_minor) and \`cluster upgrade finalize\`"
+    else fail "with every node new the redis deploy's refusal does not name the floor $old_minor and finalize: $OUT"; fi
   fi
   if [ $gate_rewrite = 1 ]; then no_second_write "before the finalize"; fi
   # Without the keys a fan wakes beside its feed: the control of what the
@@ -2289,6 +2330,21 @@ if [ $gated = 1 ]; then
         pass "connector absent: after the finalize the connection deploy is refused, naming the release that carries it"
       else fail "connector absent: after the finalize the connection deploy's refusal does not name the release: $OUT"; fi
     fi
+  fi
+
+  # ADR 0032, section 4: after the finalize at 0.14, a deploy with a Redis
+  # connection is accepted.
+  if [ $gate_redis = 1 ]; then
+    phase=gate
+    begin redis-deploy
+    before=$(current)
+    run_cli deploy-redis new deploy --project "$run/project/redis" --bucket "$BUCKET" --yes
+    after=$(current)
+    if [ $finalized = 1 ] && [ "$RC" = 0 ] && [ "${after#* }" = 10 ] && [ "$after" != "$before" ]; then
+      pass "after the finalize the redis deploy is accepted, in manifest format 10"
+    else fail "the redis deploy after the finalize: exit $RC, current '$before' -> '$after': $OUT"; fi
+    check_all
+    retries
   fi
 
   # ---------------------------------------------------------------- the returning old node, again

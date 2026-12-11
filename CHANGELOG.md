@@ -24,6 +24,23 @@ The text under a version's heading is its GitHub release text
   only when the code calls it: an actor that calls PostgreSQL alone
   imports exactly what it imported in 0.13. The node links the interface
   with the connector itself, later in this release.
+- **Redis and Valkey through a connection** (`kind = "redis"` in
+  `[connections]`, ADR 0032): actors and the front call `command`,
+  `pipeline` and `atomic` on a binding whose `redis://` or `rediss://`
+  URL is a `_connection` secret, over a pool the node keeps, with the
+  PostgreSQL connector's allowlist (`--allow-connection`), caps, metrics
+  (`kind="redis"`) and failure list. Blocking commands, the subscribe
+  family, `MULTI`, `SELECT`, `CLIENT`, the replication and the
+  administrative commands are refused before anything is sent. `atomic`
+  sends `MULTI` alone, then the block and `EXEC` in one write: a block
+  is run whole or not at all. The Rust SDK has `wasmkeep_sdk::redis`;
+  the guide is [Redis and Valkey through a connection](docs/connect-redis.md)
+  and the example `examples/redis`. A version with a `redis` binding,
+  and a component importing `wasmkeep:connect/redis`, are accepted only
+  once every node of the app announces a new capability word,
+  `connect-redis`, and the app's upgrade floor is at 0.14; a node of 0.13
+  would refuse the version. `scripts/connect-suites.sh` starts a Valkey
+  beside the PostgreSQL, and CI runs the suite against a Valkey service.
 
 ### Changed
 
