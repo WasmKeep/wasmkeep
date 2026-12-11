@@ -161,6 +161,8 @@ pub(crate) struct DevOptions {
     pub(crate) no_huge_pages: bool,
     pub(crate) env: Vec<(String, PathBuf)>,
     pub(crate) access: Vec<(String, String)>,
+    /// Run classes built for WASI 0.3 (`--experimental-wasi-0-3`).
+    pub(crate) experimental_wasi_0_3: bool,
 }
 
 pub(crate) fn run(options: DevOptions) -> anyhow::Result<()> {
@@ -179,7 +181,10 @@ pub(crate) fn run(options: DevOptions) -> anyhow::Result<()> {
 
     let rt = wasmkeep_cli::serving_runtime()?;
     let _entered = rt.enter();
-    let runtime = Runtime::new(&RuntimeConfig::default())?;
+    let runtime = Runtime::new(&RuntimeConfig {
+        experimental_wasi_0_3: options.experimental_wasi_0_3,
+        ..RuntimeConfig::default()
+    })?;
 
     let (classes, seen) = first_builds(&projects, |p| {
         tracing::info!(class = %p.class, dir = %p.dir.display(), "building");

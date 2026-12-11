@@ -185,6 +185,60 @@ async fn nodes(args: &Restore, store: &Store, prefix: &str) -> anyhow::Result<()
     Ok(())
 }
 
+/// Refuses a restore whose served version holds a component built for
+/// WASI 0.3 (`wasi3`, its classes, `_front` for the front) while a
+/// registered node of the app, offline ones included, does not announce
+/// `wasi3` (ADR 0048, amendment of 2026-12-05, section 6), as a deploy is
+/// refused while a live node lacks it (#547). No node of the app is live
+/// during a restore ([`nodes`]): those registered are the ones that start
+/// on what it writes, and one without the opt-in could not link the
+/// version. There is no `--force`, as for the deploy.
+async fn wasi3_nodes(
+    args: &Restore,
+    store: &Store,
+    prefix: &str,
+    wasi3: &[String],
+) -> anyhow::Result<()> {
+    if wasi3.is_empty() {
+        return Ok(());
+    }
+    let (tenant, app) = &args.app;
+    let bucket = wasmkeep_cluster::object_store::ObjectStoreBucket::new(
+        Arc::clone(store),
+        if prefix.is_empty() {
+            String::new()
+        } else {
+            format!("{prefix}/")
+        },
+    );
+    let registered = wasmkeep_cluster::membership::all_heartbeats(&bucket).await?;
+    let served = format!("{tenant}/{app}");
+    let lacking = wasmkeep_cluster::upgrade::without(
+        &["wasi3"],
+        registered.iter().filter(|n| n.app == served),
+    );
+    if lacking.is_empty() {
+        return Ok(());
+    }
+    let what = if wasi3 == ["_front"] {
+        "the front targets".to_owned()
+    } else {
+        format!(
+            "class{} {} target{}",
+            if wasi3.len() == 1 { "" } else { "es" },
+            wasi3.join(", "),
+            if wasi3.len() == 1 { "s" } else { "" }
+        )
+    };
+    anyhow::bail!(
+        "registered nodes of {served} do not run WASI 0.3 components ({}), which {what} in \
+         the backup's deployed version: start each of them once with --experimental-wasi-0-3 \
+         (0.14 or later) and stop it again, or forget a node that is gone (`wasmkeep cluster \
+         forget`), then restore (this check has no --force)",
+        lacking.join(", ")
+    )
+}
+
 /// The node lease objects a restore's quiet wait looks at, from one listing
 /// of `nodes/` made after the restore fence landed.
 #[derive(Debug, PartialEq, Eq)]
@@ -679,12 +733,20 @@ pub(super) async fn execute_settled(
     // deploy, before anything is written.
     let archived_floor = archived_floor(app)?;
     let mut manifests = Vec::new();
+    // The backup's components built for WASI 0.3, as (version, class), and
+    // the version its `current` names: what the restored app serves.
+    let mut wasi3 = Vec::new();
+    let mut served_version = None;
     if choice == DeployChoice::Backup {
         for object in array(app, "objects")? {
             let tail = text(object, "key")?
                 .strip_prefix(&source_app)
                 .context("app object outside app")?;
-            if tail.split('/').count() == 2 && tail.ends_with("/manifest") {
+            if tail == "current" {
+                let current = apps::Current::parse(&blob(archive, ap, object).await?)
+                    .context("invalid current in backup")?;
+                served_version = Some(current.version);
+            } else if tail.split('/').count() == 2 && tail.ends_with("/manifest") {
                 manifests.push(
                     apps::Manifest::parse(std::str::from_utf8(&blob(archive, ap, object).await?)?)
                         .with_context(|| format!("invalid manifest {tail} in backup"))?,
@@ -702,12 +764,23 @@ pub(super) async fn execute_settled(
                 } else {
                     format!("class {class}")
                 };
-                if let Some(why) = apps::unlinked(&who, &blob(archive, ap, object).await?) {
+                let bytes = blob(archive, ap, object).await?;
+                if let Some(why) = apps::unlinked(&who, &bytes) {
                     anyhow::bail!("{}/{}: {why} (version {tail})", args.app.0, args.app.1);
+                }
+                if wasmkeep_runtime::wasi_0_3_name(&bytes).is_some()
+                    && let Some((version, _)) = tail.split_once('/')
+                {
+                    wasi3.push((version.to_owned(), class.to_owned()));
                 }
             }
         }
     }
+    let wasi3: Vec<String> = wasi3
+        .into_iter()
+        .filter(|(version, _)| served_version.as_deref() == Some(version.as_str()))
+        .map(|(_, class)| class)
+        .collect();
     let gated = apps::AppRef::new(Arc::clone(target), tp, &args.app.0, &args.app.1);
     let gated = match args.writer {
         Some(minor) => gated.as_version(minor),
@@ -722,6 +795,7 @@ pub(super) async fn execute_settled(
     // then check the app's nodes before the manifest gates.
     require_generation_floor(&gated, target, tp, &name).await?;
     nodes(args, target, tp).await?;
+    wasi3_nodes(args, target, tp, &wasi3).await?;
     let floor_note = |check: &apps::RestoreCheck| -> Option<String> {
         let floor = check.raise?;
         let mut kept_out = check.shut_out.clone();

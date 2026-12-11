@@ -9,6 +9,14 @@ The text under a version's heading is its GitHub release text
 
 ## Unreleased
 
+### Added
+
+- **`wasmkeep dev --experimental-wasi-0-3`.** `dev` runs actor classes
+  built for the experimental WASI 0.3 world, with crate directories or a
+  project file, as `serve` does with the same flag; without it such a
+  class is refused at start, naming the flag. docs/languages.md lists
+  Rust's 0.3 world, Experimental (#548).
+
 ### Fixed
 
 - **`backup restore` and an app deleted and deployed again no longer
@@ -35,6 +43,12 @@ The text under a version's heading is its GitHub release text
   `--experimental-wasi-0-3`, and ran under rules it does not keep. It is
   now refused when loaded, and by a deploy, with an error that says to
   build it for the 0.3 world (#545).
+- **WASI 0.3: a whole-app restore checks the `wasi3` word.** A restore
+  whose deployed version holds a component built for WASI 0.3 is now
+  refused before anything is written, as a deploy is, while a node
+  registered for the app does not announce `wasi3`; the error names the
+  nodes and the flag. It used to go through, and the node without the
+  opt-in was then not ready on the version (#547).
 
 ## 0.14.0 (2026-12-11)
 

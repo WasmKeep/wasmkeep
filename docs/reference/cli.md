@@ -244,6 +244,7 @@ Usage: `wasmkeep dev [OPTIONS] [CRATES]...`
 | `--outbound-ca <FILE>` |  | Also trust this certificate authority (PEM) for actors' outbound HTTPS, besides the public ones: for an internal API behind a private CA. |
 | `--env <CLASS=FILE>` |  | Configuration and secrets for a class, as CLASS=FILE: `NAME=value` lines its actors read with `env.get` (see docs/concepts.md). |
 | `--access <CLASS=MODE>` |  | Who may reach a class from outside, as CLASS=MODE: `open` (the default: any request, and a new name creates the actor), `existing` (only actors that exist; other actors create them with actors.call), `existing:NAME,...` (also lets outside ... |
+| `--experimental-wasi-0-3` |  | Run actor classes built for WASI 0.3, an experimental world, as `serve --experimental-wasi-0-3` does (docs/wasi-0-3.md): for code you trust. |
 
 ### `wasmkeep deploy`
 
