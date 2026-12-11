@@ -1,0 +1,27 @@
+# The project file (docs/project-file.md): `wasmkeep dev` runs this app
+# locally against a Redis or Valkey on this machine, `wasmkeep deploy`
+# deploys it.
+
+[app]
+tenant = "acme"
+name = "visits"
+
+[classes.visits]
+component = "visits.wasm"
+build = "npm run build"
+# Clients call it directly (there is no front): each page is an actor.
+access = "open"
+watch = ["src"]
+
+# The binding the actor names (docs/connect-redis.md). The file holds no
+# host and no password: the URL is a secret (`wasmkeep secrets set
+# --connection cache` in a deploy, the [dev] connections file locally).
+[connections.cache]
+kind = "redis"
+classes = ["visits"]
+pool = 5
+
+[dev]
+port = 8080
+# `cache=redis://...` lines; keep the file out of version control.
+connections = ".connections.local"

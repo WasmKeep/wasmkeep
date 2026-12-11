@@ -13,7 +13,8 @@ client's `Idempotency-Key` header, and a script marks the key and raises
 the count only when the mark is new, in one step on the server. A client
 that resends after a lost answer, an event run again on another node, or
 the actor's own retry after `timeout` or `unknown-outcome` all count the
-visit once.
+visit once. The same app in TypeScript is
+[`examples/ts-redis`](../ts-redis), with the same routes and answers.
 
 ## Run it
 
