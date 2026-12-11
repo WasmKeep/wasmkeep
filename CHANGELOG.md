@@ -99,6 +99,10 @@ The text under a version's heading is its GitHub release text
   package of componentize-go's bindings, whose minimum is Go 1.27.1. An
   app's `go.mod` gets `go 1.27.1` when it updates the module. CI builds
   with TinyGo 0.45 and Go 1.27.4.
+- **`cluster status` says `paused (<id> stopped or silent)`** where it
+  said `paused (<id> stopped)`: a node that crashed or whose heartbeat
+  went stale reads the same as one stopped cleanly (#348). The JSON
+  output's reason string changes with it.
 - **An actor database records its format.** A database created by 0.14
   holds a `format` key in its host metadata (format 1); one created
   earlier has none and reads as format 1. Opening a database of a later
@@ -139,6 +143,17 @@ The text under a version's heading is its GitHub release text
   peer-held tenure** (#473): the registry behind the witness backlog
   gauges is pruned as entries are added, as the tenure registry is.
 
+- **A stopping node takes no actor** (#484, item 1). From its shutdown
+  signal until its listener closes, a node still accepted a peer's take,
+  a placed wake-up and claims of its own (those gates read the drain
+  only), then released what it took at its stop: each such actor paid
+  two restores. One rule, `takes_actors`, now answers for all three
+  (false while draining or stopping), and a stopping node's heartbeats
+  say `draining`, so peers stop choosing it.
+- **A stopped node's lease dated ahead no longer pauses the rebalance
+  for the clock skew as well** (#348). The away bound is counted from
+  when a node first read that lease when its date is later, as the rest
+  of the view already judges heartbeats.
 - **A capture that fails reading the WAL is tried again before
   replication stops.** Twice, within 60 ms, after a durable write, a
   flush or an event: a failed capture consumes nothing, so the retry

@@ -67,6 +67,16 @@
 //! over the timer, and `drained` with alarms still registered, (e)
 //! `drained` with a release still pending.
 //!
+//! A drain beside a stop (issue #484): in its own runs, one peer gets its
+//! stop signal around `d`'s hand-over and stays up (the listener is kept
+//! for the stop's grace), its faults left out so the other peer always
+//! serves. From the signal it takes no actor, as `Cluster::takes_actors`
+//! rules: it answers a hand-off 409, sends an alarm it does not hold to
+//! its chosen peer, sweeps nothing, and peers see it `draining` from their
+//! next listing (heartbeat line 9). Checked as well: it acquires no actor
+//! and accepts no hand-off after its signal. Unsafe (g), the gates before
+//! that rule (they read the drain only), must be caught.
+//!
 //! `RUSTFLAGS="--cfg madsim" cargo test -p wasmkeep-sim --test madsim_drain --target-dir target/madsim`
 
 #![cfg(madsim)]
@@ -170,6 +180,10 @@ enum Rule {
     /// shows that node draining, not after a hand-off of that actor, so it
     /// drops an alarm whose sender's release is still pending.
     ListedDrainingOnly,
+    /// Unsafe (g), the gates before issue #484: a node that got its stop
+    /// signal takes actors as if serving (they read the drain only), and
+    /// its heartbeat does not say so.
+    AcceptWhileStopping,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -210,6 +224,8 @@ struct Schedule {
     dues: BTreeMap<u64, u64>,
     /// (node, from, until): the node's traffic to the bucket is held.
     clogs: Vec<(usize, u64, u64)>,
+    /// (peer, at): the peer's stop signal, in the runs beside a stop.
+    signal: Option<(usize, u64)>,
 }
 
 impl Schedule {
@@ -306,7 +322,22 @@ impl Schedule {
             listing_offset,
             dues,
             clogs,
+            signal: None,
         }
+    }
+
+    /// [`Self::draw`] beside a stop: one peer gets its stop signal around
+    /// `d`'s hand-over, and neither peer has a fault window, so the other
+    /// one serves throughout. Drawn apart, so the plain runs keep their
+    /// schedules.
+    fn draw_stopping(seed: u64) -> Self {
+        let mut schedule = Self::draw(seed);
+        let mut rng = Rng::new(seed ^ 0x5709_0484);
+        schedule.windows = Default::default();
+        let node = 1 + usize::from(rng.chance(50));
+        let at = DRAIN_START_MS.saturating_sub(500) + rng.below(3_000);
+        schedule.signal = Some((node, at));
+        schedule
     }
 
     /// When an alarm due at `due`, delivered by `by`, must be delivered
@@ -413,6 +444,11 @@ struct State {
     setup_late: bool,
     /// A node that lost its lease while running (fenced by a peer).
     fenced_live: Option<usize>,
+    /// What a node took after its stop signal: hand-offs it accepted,
+    /// acquisitions it started.
+    took_while_stopping: Vec<String>,
+    /// Hand-offs a stopping node refused.
+    stopping_refused: u64,
 }
 
 struct World {
@@ -439,8 +475,37 @@ impl World {
         }
     }
 
+    /// Whether `node`'s stop signal has arrived at `t`.
+    fn signalled(&self, node: usize, t: u64) -> bool {
+        self.schedule
+            .signal
+            .is_some_and(|(n, at)| n == node && t >= at)
+    }
+
+    /// Whether `node` acts on its stop signal at `t` (not under (g)).
+    fn stopping(&self, node: usize, t: u64) -> bool {
+        self.rule != Rule::AcceptWhileStopping && self.signalled(node, t)
+    }
+
+    /// `Cluster::takes_actors`: neither draining nor stopping.
+    fn takes_actors(&self, node: usize, t: u64) -> bool {
+        !self.draining(node, t) && !self.stopping(node, t)
+    }
+
+    /// Records that `node` took `what` after its stop signal.
+    fn note_taken(&self, node: usize, what: &str) {
+        let t = self.now();
+        if self.signalled(node, t) {
+            self.st.lock().unwrap().took_while_stopping.push(format!(
+                "{} {what} at {t} ms, after its stop signal",
+                NAMES[node]
+            ));
+        }
+    }
+
     /// Whether `observer`'s last `control/` listing (and heartbeat line 9)
-    /// showed `node` draining at `t`.
+    /// showed `node` draining at `t`. A stopping node's heartbeat says
+    /// `draining` too.
     fn seen_draining(&self, observer: usize, node: usize, t: u64, st: &State) -> bool {
         let off = self.schedule.listing_offset[observer];
         let listed = if t < off {
@@ -448,7 +513,9 @@ impl World {
         } else {
             off + (t - off) / LISTING_MS * LISTING_MS
         };
-        self.draining(node, listed) || st.stopped[node].is_some_and(|s| s <= listed)
+        self.draining(node, listed)
+            || self.stopping(node, listed)
+            || st.stopped[node].is_some_and(|s| s <= listed)
     }
 
     /// The chosen peer of `observer` for `actor` at `t`, if any.
@@ -510,6 +577,11 @@ impl World {
         if draining && self.rule != Rule::AcceptWhileDraining {
             return false; // 409
         }
+        if self.stopping(to, t) {
+            self.st.lock().unwrap().stopping_refused += 1;
+            return false; // 409
+        }
+        self.note_taken(to, &format!("accepted a hand-off of actor {actor}"));
         let prov = if draining {
             Prov::AcceptedDraining
         } else {
@@ -769,6 +841,7 @@ async fn run(world: &World, node: usize, actor: u64) {
 /// Acquires the actor, runs its alarm, and (except on `d`, which keeps it
 /// resident until a drain pass hands it over) releases it.
 async fn claim_and_run(world: &World, node: usize, lease: &Node, actor: u64, retry: Entry) {
+    world.note_taken(node, &format!("acquired actor {actor}"));
     world
         .st
         .lock()
@@ -837,7 +910,7 @@ async fn alarm_event(world: &World, node: usize, lease: &Node, actor: u64, entry
         run(world, node, actor).await;
         return;
     }
-    if world.draining(node, now) {
+    if !world.takes_actors(node, now) {
         if let Some(peer) = world.chosen_peer(node, actor, now) {
             if !hand_off(world, peer, actor, entry.due).await {
                 world.suspect(node, peer);
@@ -1057,7 +1130,7 @@ async fn sweeper(world: Arc<World>, node: usize, lease: Rc<Node>) {
     sleep(Duration::from_millis(random_below(SWEEP_MS))).await;
     loop {
         let now = world.now();
-        if !world.draining(node, now) {
+        if world.takes_actors(node, now) {
             let overdue: Vec<u64> = world
                 .st
                 .lock()
@@ -1071,6 +1144,11 @@ async fn sweeper(world: Arc<World>, node: usize, lease: Rc<Node>) {
                 let (world, lease) = (Arc::clone(&world), Rc::clone(&lease));
                 madsim::task::spawn_local(async move {
                     world.lock(node, actor).await;
+                    // A stop signal while it waited: it sweeps nothing more.
+                    if world.schedule.signal.is_some() && !world.takes_actors(node, world.now()) {
+                        world.unlock(node, actor);
+                        return;
+                    }
                     world.st.lock().unwrap().swept += 1;
                     let entry = Entry {
                         due: now,
@@ -1147,11 +1225,23 @@ struct Outcome {
     /// A record naming a node the operator stopped.
     left: Option<String>,
     handed_rechecks: u64,
+    took_while_stopping: Vec<String>,
+    stopping_refused: u64,
 }
 
 fn simulate(seed: u64, rule: Rule) -> Outcome {
+    simulate_with(seed, rule, false)
+}
+
+/// [`simulate`], beside a peer's stop if `stopping`
+/// ([`Schedule::draw_stopping`]).
+fn simulate_with(seed: u64, rule: Rule, stopping: bool) -> Outcome {
     let runtime = Runtime::with_seed_and_config(seed, madsim::Config::default());
-    let schedule = Schedule::draw(seed);
+    let schedule = if stopping {
+        Schedule::draw_stopping(seed)
+    } else {
+        Schedule::draw(seed)
+    };
     let _ = take_fences();
     HANDED_RECHECKS.with(|c| c.set(0));
     runtime.block_on(async move {
@@ -1277,6 +1367,8 @@ fn simulate(seed: u64, rule: Rule) -> Outcome {
             fenced_live: st.fenced_live,
             left,
             handed_rechecks: HANDED_RECHECKS.with(std::cell::Cell::get),
+            took_while_stopping: st.took_while_stopping.clone(),
+            stopping_refused: st.stopping_refused,
         }
     })
 }
@@ -1291,6 +1383,8 @@ enum Broken {
     Late,
     /// Invariant 4: a stopped node left a record naming it.
     RecordLeft,
+    /// Beside a stop: the node took an actor after its stop signal.
+    TookWhileStopping,
 }
 
 /// Whether invariant 3 applies to an alarm due at `due`, delivered by
@@ -1311,6 +1405,9 @@ fn violation(outcome: &Outcome) -> Option<(Broken, String)> {
     }
     if let Some(left) = &outcome.left {
         return Some((Broken::RecordLeft, left.clone()));
+    }
+    if let Some(took) = outcome.took_while_stopping.first() {
+        return Some((Broken::TookWhileStopping, took.clone()));
     }
     for (&actor, &due) in &outcome.schedule.dues {
         let Some(&(at, node)) = outcome.delivered.get(&actor) else {
@@ -1447,6 +1544,48 @@ fn the_unsafe_drain_rules_are_caught() {
         );
         eprintln!("drain: {rule:?} caught ({breaks:?}) at seed {seed}: {why}");
     }
+}
+
+/// A drain beside a peer's stop (issue #484): every invariant holds, and
+/// the stopping peer takes nothing after its signal while the other peer
+/// serves. Hand-offs reach it before its heartbeat is read, and it
+/// refuses them. The gates before the rule, (g), are caught.
+#[test]
+fn a_peer_stopping_during_a_drain_takes_no_actor() {
+    let seeds = seeds();
+    let (mut refused, mut s_refused) = (0, 0);
+    for seed in 0..seeds {
+        let outcome = simulate_with(seed, Rule::Production, true);
+        if let Some((_, broken)) = violation(&outcome) {
+            panic!("seed {seed}, beside a stop: {broken}");
+        }
+        assert!(!outcome.setup_late, "seed {seed}: d took its actors late");
+        assert_eq!(
+            outcome.fenced_live, None,
+            "seed {seed}: a running node was fenced"
+        );
+        refused += outcome.stopping_refused;
+        s_refused += u64::from(outcome.stopping_refused > 0);
+    }
+    assert!(
+        s_refused > seeds / 10,
+        "few seeds sent a stopping node a hand-off ({s_refused})"
+    );
+    let found = (0..seeds.max(1_000)).find_map(|seed| {
+        violation(&simulate_with(seed, Rule::AcceptWhileStopping, true))
+            .filter(|(b, _)| *b == Broken::TookWhileStopping)
+            .map(|(_, why)| (seed, why))
+    });
+    let (seed, why) = found.expect("AcceptWhileStopping never caught");
+    assert_eq!(
+        violation(&simulate_with(seed, Rule::Production, true)).map(|(_, why)| why),
+        None,
+        "seed {seed} breaks the correct rule too"
+    );
+    eprintln!(
+        "drain beside a stop: {seeds} seeds, {refused} hand-offs refused by a stopping peer \
+         ({s_refused} seeds); AcceptWhileStopping caught at seed {seed}: {why}"
+    );
 }
 
 #[test]

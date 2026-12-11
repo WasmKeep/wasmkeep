@@ -628,7 +628,7 @@ impl Report {
             .iter()
             .find(|n| !n.live && n.info.app == app && n.age_ms < away)
         {
-            return Some(("paused", Some(format!("{} stopped", n.info.id))));
+            return Some(("paused", Some(format!("{} stopped or silent", n.info.id))));
         }
         let minor = |n: &&Node| wasmkeep_cluster::rebalance::minor(&n.info.version);
         if nodes
@@ -1359,7 +1359,10 @@ mod tests {
             (a["rebalance"].clone(), a["rebalance_paused"].clone())
         };
         assert_eq!(app("acme/one"), (json!("balanced"), Value::Null));
-        assert_eq!(app("acme/six"), (json!("paused"), json!("l stopped")));
+        assert_eq!(
+            app("acme/six"),
+            (json!("paused"), json!("l stopped or silent"))
+        );
         assert_eq!(app("acme/two"), (json!("rebalancing"), Value::Null));
         assert_eq!(app("acme/three"), (json!("paused"), json!("f drains")));
         assert_eq!(app("acme/four"), (json!("paused"), json!("mixed versions")));

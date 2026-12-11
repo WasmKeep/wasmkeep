@@ -32,6 +32,10 @@ fn storage(dir: &std::path::Path) -> Storage {
     };
     let config = StorageConfig {
         sqlite_heap_bytes: MIN_SQLITE_HEAP_BYTES,
+        // The memory cap is what these statements must hit. On a slow
+        // runner the per-event SQL CPU budget (2 s by default) ran out
+        // first and the refusal named CPU, not memory.
+        max_sql_cpu_per_event: Duration::from_secs(120),
         ..StorageConfig::new(dir)
     };
     Storage::new(config, state)

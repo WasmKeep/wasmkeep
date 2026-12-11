@@ -614,6 +614,8 @@ pub(crate) struct Cluster {
     no_alarm_peers: Mutex<HashMap<String, (u64, Option<String>)>>,
     /// See [`Cluster::secrets_blocked`].
     secrets_blocked: std::sync::atomic::AtomicBool,
+    /// See [`Cluster::stopping`].
+    stopping: std::sync::atomic::AtomicBool,
     /// Placement at wake-up is on ([`ClusterConfig::placement`]).
     place: bool,
     /// Rebalancing is on ([`ClusterConfig::rebalance`]).
@@ -1131,6 +1133,7 @@ impl Cluster {
             suspects: Mutex::new(HashMap::new()),
             no_alarm_peers: Mutex::new(HashMap::new()),
             secrets_blocked: std::sync::atomic::AtomicBool::new(false),
+            stopping: std::sync::atomic::AtomicBool::new(false),
             lease_config: config.lease,
             lease_every: lease_every(config.heartbeat, &config.lease),
             renewals: renewals(config.heartbeat, &config.lease),
