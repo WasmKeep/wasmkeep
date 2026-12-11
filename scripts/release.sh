@@ -6,12 +6,15 @@
 #       default, release/X.Y for a patch of an older line), checks the
 #       lockfiles changed only in WasmKeep's own versions, commits
 #       "release: X.Y.Z" and opens the pull request of that title.
-#   scripts/release.sh tag X.Y.Z [--base BRANCH]
+#   scripts/release.sh tag X.Y.Z [--base BRANCH] [--at SHA]
 #       Once that pull request is merged: waits for the job "full suite" of
 #       CI to pass on its merge commit, creates and pushes the two signed
 #       tags, waits for release.yml, checks the draft's files against
 #       SHA256SUMS, publishes the draft as a pre-release, and prints the
 #       publish.yml run, whose registries a maintainer approves.
+#       --at SHA tags a later commit of BRANCH instead, when a fix had to
+#       land after the release commit: one that descends from it, whose
+#       versions still say X.Y.Z, and whose full suite passed.
 #   scripts/release.sh verify X.Y.Z
 #       Checks every registry from outside, and the x86_64 tarball.
 #
@@ -34,7 +37,7 @@ die() { printf 'release.sh: %s\n' "$*" >&2; exit 1; }
 say() { printf '==> %s\n' "$*"; }
 
 usage() {
-  sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//' >&2
+  sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//' >&2
   exit 2
 }
 
@@ -42,13 +45,19 @@ usage() {
 step=$1 version=$2
 shift 2
 base=main
+at=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --base) [ $# -ge 2 ] || usage; base=$2; shift 2 ;;
+    --at) [ $# -ge 2 ] || usage; at=$2; shift 2 ;;
     *) usage ;;
   esac
 done
 case "$step" in prepare|tag|verify) ;; *) usage ;; esac
+if [ -n "$at" ]; then
+  [ "$step" = tag ] || usage
+  [[ $at =~ ^[0-9a-f]{7,40}$ ]] || die "--at $at: give the commit's id (hex), not a branch or tag name"
+fi
 python3 -I scripts/release_bump.py parse "$version" >/dev/null || die "'$version' is not a version X.Y.Z"
 line=${version%.*}
 case "$base" in
@@ -200,6 +209,21 @@ tag() {
   [ "$(git show "$sha:Cargo.toml" | sed -n 's/^version = "\(.*\)"/\1/p' | head -1)" = "$version" ] \
     || die "Cargo.toml at $sha is not $version"
   say "the release commit: $sha"
+  if [ -n "$at" ]; then
+    # A later commit instead (a fix landed after the release commit): on
+    # $base, after the release commit, with the same versions. Its full
+    # suite is waited for below, as the release commit's would be.
+    local target
+    git fetch --quiet origin "$at" 2>/dev/null || true
+    target=$(git rev-parse -q --verify "$at^{commit}") || die "--at $at: no such commit on origin/$base"
+    git merge-base --is-ancestor "$target" "origin/$base" || die "--at $target is not on origin/$base"
+    git merge-base --is-ancestor "$sha" "$target" \
+      || die "--at $target does not descend from the release commit $sha of \"$title\""
+    python3 -I scripts/release_bump.py check-versions-at "$target" "$version" >/dev/null \
+      || die "--at $target: its versions are not all $version (above): a commit after the next version bump cannot carry v$version"
+    say "tagging $target, a later commit of $base, instead of the release commit"
+    sha=$target
+  fi
 
   local name local_sha remote_sha missing=()
   for name in "$tag" "$go_tag"; do
