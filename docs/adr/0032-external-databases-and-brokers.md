@@ -273,8 +273,10 @@ interface `postgres` with `value`, `column`, `rows`, `statement`,
 and, since 0.14.0, the interface `redis` with `node`, `reply`, `error`,
 `options`, `command`, `pipeline` and `atomic`, as
 [`connect.wit`](../../crates/wasmkeep-wit/wit/deps/connect.wit) has it
-(the draft below gained an `error` node and `BRPOPLPUSH` and `SLAVEOF`
-among the refused commands). The `transaction` resource and `begin`
+(the draft below gained an `error` node; the refused commands gained
+`BRPOPLPUSH`, the replication ones, `READONLY`, `READWRITE`, `ASKING` and
+more administrative ones, `SYNC` and `PSYNC` because they turn the
+connection into a replication stream). The `transaction` resource and `begin`
 shown below are drafts: they are not in the package until their slice is
 built. Each later slice adds an interface, never a function to a shipped
 one, and brings its own capability word (`connect-redis`,

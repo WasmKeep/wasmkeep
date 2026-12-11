@@ -142,12 +142,19 @@ interface postgres {
 /// `BZPOPMIN`, `BZPOPMAX`, `BZMPOP`, `XREAD` and `XREADGROUP` with
 /// `BLOCK`, `WAIT`, `WAITAOF`), the subscribe family, `MULTI`, `EXEC`,
 /// `DISCARD`, `WATCH`, `UNWATCH`, `SELECT`, `AUTH`, `HELLO`, `CLIENT`,
-/// `MONITOR`, `RESET`, `QUIT`, and the administrative ones (`CONFIG`,
-/// `DEBUG`, `SHUTDOWN`, `REPLICAOF`, `SLAVEOF`, `FLUSHALL`, `FLUSHDB`,
-/// `SCRIPT KILL`, `FUNCTION KILL`). Scripts (`EVAL`, `FCALL`) are allowed:
-/// a script runs to its end or to the call's timeout, after which the
-/// connection is closed. Cluster redirections (`MOVED`, `ASK`) are not
-/// followed: they come back as server errors.
+/// `MONITOR`, `RESET`, `QUIT`, `READONLY`, `READWRITE`, `ASKING`, the
+/// replication ones (`SYNC`, `PSYNC`, `REPLCONF`), and the administrative
+/// ones (`CONFIG`, `DEBUG`, `SHUTDOWN`, `REPLICAOF`, `SLAVEOF`,
+/// `FAILOVER`, `FLUSHALL`, `FLUSHDB`, `SAVE`, `BGSAVE`, `BGREWRITEAOF`,
+/// `ACL`, `MODULE`, `CLUSTER`, `SCRIPT KILL`, `FUNCTION KILL`), and an
+/// empty command. Scripts (`EVAL`, `FCALL`) are allowed: a script runs to
+/// its end or to the call's timeout, after which the connection is closed.
+/// Cluster redirections (`MOVED`, `ASK`) are not followed: they come back
+/// as server errors.
+///
+/// A reply is read only after the server ran its command, so `too-large`
+/// (an answer over the binding's caps) means the commands ran, `atomic`
+/// ones included, and only their replies are lost.
 interface redis {
     use types.{connect-error};
 
@@ -206,10 +213,12 @@ interface redis {
     /// Several commands as `MULTI` ... `EXEC` on one connection: run
     /// together, with no other client's command between them. One result
     /// each. As in Redis, a command that fails at run time does not undo
-    /// the others; one the server refuses while queueing (a wrong number
-    /// of arguments) runs none of them, and the call returns
-    /// `not-allowed` with the server's error. `unknown-outcome` and
-    /// `timeout` mean the whole block ran or none of it did, never a part.
+    /// the others. None runs, and the call returns an error with the
+    /// server's text, when the server refuses `MULTI` (`unavailable` for
+    /// a server loading or busy, else `not-allowed`) or a command while
+    /// queueing (`not-allowed`: a wrong number of arguments, no
+    /// permission, out of memory). `unknown-outcome` and `timeout` mean
+    /// the whole block ran or none of it did, never a part.
     atomic: func(binding: string, commands: list<list<list<u8>>>, options: options)
         -> result<list<result<reply, string>>, connect-error>;
 }

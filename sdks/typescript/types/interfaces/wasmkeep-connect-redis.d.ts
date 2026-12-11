@@ -19,10 +19,12 @@ declare module 'wasmkeep:connect/redis@0.1.0' {
    * Several commands as `MULTI` ... `EXEC` on one connection: run
    * together, with no other client's command between them. One result
    * each. As in Redis, a command that fails at run time does not undo
-   * the others; one the server refuses while queueing (a wrong number
-   * of arguments) runs none of them, and the call returns
-   * `not-allowed` with the server's error. `unknown-outcome` and
-   * `timeout` mean the whole block ran or none of it did, never a part.
+   * the others. None runs, and the call returns an error with the
+   * server's text, when the server refuses `MULTI` (`unavailable` for
+   * a server loading or busy, else `not-allowed`) or a command while
+   * queueing (`not-allowed`: a wrong number of arguments, no
+   * permission, out of memory). `unknown-outcome` and `timeout` mean
+   * the whole block ran or none of it did, never a part.
    *
    * @throws {globalThis.Error & { payload: ConnectError }} The error of the result, as the `payload` of the thrown error.
    */
