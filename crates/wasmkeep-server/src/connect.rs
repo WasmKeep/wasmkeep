@@ -16,14 +16,16 @@
 //!    resolved the name itself ([`policy`]).
 //! 4. runs the statements with the extended protocol ([`wire`]), reading the
 //!    answer under its row and byte caps, and resets the connection with
-//!    `DISCARD ALL` before it goes back to the pool. A connection whose
-//!    state is unknown is closed, never reused.
+//!    `DISCARD ALL` before it goes back to the pool; or the Redis commands
+//!    over RESP2 ([`redis`]), under the same caps (nodes for rows). A
+//!    connection whose state is unknown is closed, never reused.
 //!
 //! No part of a URL is in a log line, a metric, a trace or an error: errors
 //! name the binding and a reason from a fixed list.
 
 pub mod policy;
 pub(crate) mod pool;
+mod redis;
 mod sql;
 mod wire;
 
@@ -34,6 +36,7 @@ pub use policy::{AllowConnection, ConnectPolicy};
 pub(crate) use pool::AppConnectors;
 
 use wasmkeep_wit::wasmkeep::connect::postgres;
+use wasmkeep_wit::wasmkeep::connect::redis as wit_redis;
 use wasmkeep_wit::wasmkeep::connect::types::ConnectError;
 
 /// What a call ended with, before it is mapped to the WIT's error.
@@ -51,6 +54,8 @@ pub(crate) enum Failure {
     TooLarge,
     /// The server answered an error.
     Sql(postgres::SqlError),
+    /// A Redis server answered an error.
+    Server(String),
 }
 
 impl PartialEq for Failure {
@@ -58,7 +63,8 @@ impl PartialEq for Failure {
         match (self, other) {
             (Self::NotAllowed(a), Self::NotAllowed(b))
             | (Self::Unavailable(a), Self::Unavailable(b))
-            | (Self::Unknown(a), Self::Unknown(b)) => a == b,
+            | (Self::Unknown(a), Self::Unknown(b))
+            | (Self::Server(a), Self::Server(b)) => a == b,
             (Self::Timeout, Self::Timeout) | (Self::TooLarge, Self::TooLarge) => true,
             (Self::Sql(a), Self::Sql(b)) => {
                 (&a.sqlstate, &a.message, &a.detail, a.statement)
@@ -78,7 +84,28 @@ impl Failure {
             Self::Timeout => "timeout",
             Self::Unknown(_) => "unknown_outcome",
             Self::TooLarge => "too_large",
-            Self::Sql(_) => "error",
+            Self::Sql(_) | Self::Server(_) => "error",
+        }
+    }
+
+    /// The error every connector shares; a server's error, which only
+    /// `postgres` and `redis` answer through their own case, as
+    /// `not-allowed` with its text.
+    pub(crate) fn into_connect(self) -> ConnectError {
+        match self {
+            Self::NotAllowed(m) | Self::Server(m) => ConnectError::NotAllowed(m),
+            Self::Unavailable(m) => ConnectError::Unavailable(m),
+            Self::Timeout => ConnectError::Timeout,
+            Self::Unknown(m) => ConnectError::UnknownOutcome(m),
+            Self::TooLarge => ConnectError::TooLarge,
+            Self::Sql(e) => ConnectError::NotAllowed(e.message),
+        }
+    }
+
+    pub(crate) fn into_redis(self) -> wit_redis::Error {
+        match self {
+            Self::Server(m) => wit_redis::Error::Server(m),
+            other => wit_redis::Error::Connect(other.into_connect()),
         }
     }
 
@@ -90,6 +117,7 @@ impl Failure {
             Self::Unknown(m) => postgres::Error::Connect(ConnectError::UnknownOutcome(m)),
             Self::TooLarge => postgres::Error::Connect(ConnectError::TooLarge),
             Self::Sql(e) => postgres::Error::Sql(e),
+            other => postgres::Error::Connect(other.into_connect()),
         }
     }
 }
@@ -115,6 +143,43 @@ pub(crate) async fn call(
         .call(class, deadline, binding, work, options.timeout_ms)
         .await
         .map_err(Failure::into_wit)
+}
+
+/// One guest call to a Redis binding, as [`call`]: the failure as it is,
+/// for the caller to map to `command`'s error or `pipeline`'s and
+/// `atomic`'s.
+pub(crate) async fn call_redis(
+    connectors: Option<std::sync::Arc<AppConnectors>>,
+    class: &str,
+    deadline: tokio::time::Instant,
+    binding: &str,
+    work: pool::Work,
+    options: &wit_redis::Options,
+) -> Result<pool::Answer, Failure> {
+    let Some(connectors) = connectors else {
+        return Err(Failure::NotAllowed(format!(
+            "no connection named {binding} in the deployed version"
+        )));
+    };
+    connectors
+        .call(class, deadline, binding, work, options.timeout_ms)
+        .await
+}
+
+/// `command`: its reply.
+pub(crate) fn reply(answer: pool::Answer) -> wit_redis::Reply {
+    match answer {
+        pool::Answer::Reply(reply) => reply,
+        _ => wit_redis::Reply { nodes: Vec::new() },
+    }
+}
+
+/// `pipeline` and `atomic`: one result per command.
+pub(crate) fn replies(answer: pool::Answer) -> Vec<Result<wit_redis::Reply, String>> {
+    match answer {
+        pool::Answer::Replies(r) => r,
+        _ => Vec::new(),
+    }
 }
 
 /// `query`: one statement's rows.

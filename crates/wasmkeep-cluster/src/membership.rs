@@ -166,6 +166,13 @@ pub struct NodeInfo {
     /// every live node of the app announces it. Announced only by a build
     /// that carries the connector ([`crate::upgrade::CONNECTIONS_BUILT`]).
     pub can_connect: bool,
+    /// It carries the Redis connector: it reads a `connection` line of
+    /// kind `redis` and links `wasmkeep:connect/redis` (heartbeat line 11,
+    /// `connect-redis`, ADR 0032, section 4). A version with such a line
+    /// and a component that imports the interface are written only while
+    /// every live node of the app announces it
+    /// ([`crate::upgrade::CONNECT_REDIS`]).
+    pub can_connect_redis: bool,
     /// Durable store identity, independent of the capability gate.
     pub witness_store: Option<crate::witness::StoreId>,
     /// It has tracing on, so every hop it sends carries a `traceparent` it
@@ -461,6 +468,7 @@ impl NodeInfo {
             can_witness_landings: words.can_witness_landings,
             can_witness_open: words.can_witness_open,
             can_connect: words.can_connect,
+            can_connect_redis: words.can_connect_redis,
             witness_store: words.witness_store,
             can_trace: words.can_trace,
             process: words.process,
@@ -484,7 +492,8 @@ impl NodeInfo {
     /// (`take`, `front`, `handoff`, `ends`, `flush`, `rate_limits`, `restore`,
     /// `actor-restore`, `recorded-head`, `multi-app`, `assets`, `blobs`,
     /// `place`, `apart`, `genfloor`, `witness`, `witness-landings`,
-    /// `witness-open`, `connect`, `traces`). Readers ignore words they do
+    /// `witness-open`, `connect`, `connect-redis`, `traces`). Readers ignore
+    /// words they do
     /// not know.
     pub fn capabilities(&self) -> impl Iterator<Item = &'static str> {
         [
@@ -507,6 +516,7 @@ impl NodeInfo {
             (self.can_witness_landings, "witness-landings"),
             (self.can_witness_open, "witness-open"),
             (self.can_connect, "connect"),
+            (self.can_connect_redis, "connect-redis"),
             (self.can_trace, "traces"),
         ]
         .into_iter()
@@ -557,6 +567,7 @@ impl NodeInfo {
             can_witness_landings: words.contains(&"witness-landings"),
             can_witness_open: words.contains(&"witness-open"),
             can_connect: words.contains(&"connect"),
+            can_connect_redis: words.contains(&"connect-redis"),
             witness_store: words.iter().find_map(|w| {
                 let value = w.strip_prefix("witness-store=")?;
                 if value.len() != 32
@@ -907,6 +918,7 @@ impl<D: Directory, C: Clock> Membership<D, C> {
             // the connector itself, never by one that only reads its
             // manifest lines and secrets scope.
             can_connect: crate::upgrade::CONNECTIONS_BUILT,
+            can_connect_redis: crate::upgrade::CONNECT_REDIS_BUILT,
             witness_store: self.witness_store.get().copied(),
             can_trace: self.traces,
             process: self.process.clone(),
@@ -1269,6 +1281,7 @@ mod tests {
             can_witness_landings: false,
             can_witness_open: false,
             can_connect: false,
+            can_connect_redis: false,
             witness_store: None,
             can_trace: false,
             process: None,
@@ -1332,6 +1345,7 @@ mod tests {
             can_witness_landings: false,
             can_witness_open: false,
             can_connect: false,
+            can_connect_redis: false,
             witness_store: None,
             can_trace: false,
             process: None,
@@ -1612,6 +1626,7 @@ mod tests {
             can_witness_landings: false,
             can_witness_open: false,
             can_connect: false,
+            can_connect_redis: false,
             witness_store: None,
             can_trace: false,
             process: None,
@@ -1731,7 +1746,7 @@ mod tests {
         assert_eq!(
             payload.lines().nth(8),
             Some(
-                "take front handoff ends flush rate_limits restore actor-restore recorded-head multi-app assets blobs apart genfloor connect"
+                "take front handoff ends flush rate_limits restore actor-restore recorded-head multi-app assets blobs apart genfloor connect connect-redis"
             ),
             "{payload}"
         );
@@ -2176,6 +2191,7 @@ mod tests {
             can_witness_landings: false,
             can_witness_open: false,
             can_connect: false,
+            can_connect_redis: false,
             witness_store: None,
             can_trace: false,
             ..loaded_node()
@@ -2240,11 +2256,37 @@ mod tests {
         assert!(!NodeInfo::words(Some("take witness")).can_connect);
         let both = NodeInfo {
             can_connect: true,
+            can_connect_redis: true,
             can_trace: true,
             ..loaded_node()
         };
         let words: Vec<&str> = both.capabilities().collect();
-        assert_eq!(&words[words.len() - 2..], ["connect", "traces"]);
+        assert_eq!(
+            &words[words.len() - 3..],
+            ["connect", "connect-redis", "traces"]
+        );
+        // `connect-redis` (ADR 0032, section 4): after `connect`, and
+        // unknown to a heartbeat without it (a node of 0.13).
+        assert!(NodeInfo::words(Some("take connect connect-redis")).can_connect_redis);
+        assert!(!NodeInfo::words(Some("take connect")).can_connect_redis);
+    }
+
+    /// The Redis connector's word is announced by a build that carries it,
+    /// and read back from the heartbeat.
+    #[test]
+    fn connect_redis_is_announced_by_a_build_with_the_redis_connector() {
+        let mem = Mem::default();
+        let t = Cell::new(0);
+        let a = Membership::new(&mem, At(&t), "a", "http://x:1", 3_000, 0).unwrap();
+        assert_eq!(
+            a.info().announces("connect-redis"),
+            crate::upgrade::CONNECT_REDIS_BUILT
+        );
+        let decoded = NodeInfo::decode(&a.info().encode()).unwrap();
+        assert_eq!(
+            decoded.announces("connect-redis"),
+            crate::upgrade::CONNECT_REDIS_BUILT
+        );
     }
 
     /// ADR 0032, section 15: a build without the connector's host

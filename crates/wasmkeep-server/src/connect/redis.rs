@@ -1,0 +1,793 @@
+//! A narrow Redis and Valkey client: RESP2 over a socket the policy
+//! connected, with only what the connector needs (ADR 0032, section 4).
+//!
+//! Written here rather than taken from a driver crate, as the PostgreSQL
+//! client is (`wire.rs`), so that:
+//!
+//! - the caps bound what the node buffers, not only what it hands over: a
+//!   bulk string's length is checked against the bytes left in the
+//!   answer's budget before its body is read, an array's length against
+//!   the nodes left before any child is read, a line is never longer than
+//!   [`MAX_LINE`], and nothing is allocated from a count the server sent;
+//! - a reply is parsed without recursion, its nesting bounded by
+//!   [`MAX_DEPTH`];
+//! - the server's answer to `AUTH` and `SELECT` is never logged or
+//!   returned: something that is not Redis may echo the password back;
+//! - `MULTI` is sent alone and its `+OK` read before the block: a command
+//!   sent after a refused `MULTI` would run outside any transaction.
+//!
+//! Nothing a caller may send changes the session (`SELECT`, `CLIENT`,
+//! `HELLO` and the rest are refused before anything is sent, [`refused`]),
+//! so a connection whose call ended with every reply read goes back to the
+//! pool as it is.
+
+use std::io;
+use std::sync::Arc;
+
+use bytes::{Buf as _, BytesMut};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use wasmkeep_wit::wasmkeep::connect::redis::{Node, Reply};
+
+use super::policy::ConnectFailure;
+use super::wire::{Io, ReadError};
+
+/// The longest line the server may send: a status, an error, a length.
+pub(super) const MAX_LINE: usize = 1 << 20;
+/// The deepest a reply may nest (arrays in arrays).
+pub(super) const MAX_DEPTH: usize = 64;
+/// Commands in a `pipeline` or an `atomic`, at most (ADR 0032, section 8).
+pub(super) const MAX_COMMANDS: usize = 100;
+/// Arguments of one command, at most.
+pub(super) const MAX_ARGS: usize = 1 << 20;
+
+/// Errors a server answers to `MULTI` when it cannot take a block now but
+/// will later: the call is `unavailable`, nothing ran.
+const TRANSIENT: &[&str] = &["LOADING", "BUSY", "MASTERDOWN", "TRYAGAIN", "CLUSTERDOWN"];
+
+/// An answer's budget: nodes and bytes left.
+pub(super) struct Budget {
+    nodes_left: u64,
+    bytes_left: u64,
+}
+
+impl Budget {
+    pub(super) fn new(nodes: u64, bytes: u64) -> Self {
+        Self {
+            nodes_left: nodes,
+            bytes_left: bytes,
+        }
+    }
+
+    fn node(&mut self) -> Result<(), ReadError> {
+        if self.nodes_left == 0 {
+            return Err(ReadError::TooLarge);
+        }
+        self.nodes_left -= 1;
+        Ok(())
+    }
+
+    fn bytes(&mut self, n: usize) -> Result<(), ReadError> {
+        let n = n as u64;
+        if n > self.bytes_left {
+            return Err(ReadError::TooLarge);
+        }
+        self.bytes_left -= n;
+        Ok(())
+    }
+}
+
+/// What one command answered: its reply, or the server's error.
+pub(super) type Answer = Result<Reply, String>;
+
+/// How far an `atomic` got, for what a broken connection means.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Phase {
+    /// Nothing sent.
+    Idle,
+    /// `MULTI` sent, the block not yet: nothing of it can run.
+    Multi,
+    /// The block and `EXEC` may have left: it ran whole or not at all.
+    Exec,
+}
+
+/// What an `atomic` ended with, besides its replies.
+#[derive(Debug, PartialEq)]
+pub(super) enum Refusal {
+    /// `MULTI` refused for now (loading, busy): nothing ran.
+    Transient(String),
+    /// `MULTI` refused, or a command refused while queueing: nothing ran.
+    Refused(String),
+}
+
+/// What startup needs: credentials and the database index.
+pub(super) struct Startup<'a> {
+    pub(super) user: &'a str,
+    pub(super) password: &'a str,
+    pub(super) db: &'a str,
+}
+
+/// One open connection, authenticated, on its database.
+pub(super) struct Conn {
+    io: Box<dyn Io>,
+    buf: BytesMut,
+    /// When it last went back to the pool.
+    pub(super) idle_since: tokio::time::Instant,
+    /// Its place in the node's connector sockets, held for its life.
+    pub(super) socket: Option<tokio::sync::OwnedSemaphorePermit>,
+}
+
+/// Wraps `tcp` in TLS unless the connection is plain (`rediss://`: a
+/// handshake verified against `name`, from the first byte).
+pub(super) async fn secure(
+    tcp: tokio::net::TcpStream,
+    tls: Option<&(
+        Arc<rustls::ClientConfig>,
+        rustls::pki_types::ServerName<'static>,
+    )>,
+) -> Result<Box<dyn Io>, ConnectFailure> {
+    let Some((config, name)) = tls else {
+        return Ok(Box::new(tcp));
+    };
+    let stream = tokio_rustls::TlsConnector::from(Arc::clone(config))
+        .connect(name.clone(), tcp)
+        .await
+        .map_err(|_| ConnectFailure::Tls)?;
+    Ok(Box::new(stream))
+}
+
+/// One command, encoded as RESP: an array of bulk strings.
+pub(super) fn encode(out: &mut Vec<u8>, args: &[Vec<u8>]) {
+    out.extend_from_slice(format!("*{}\r\n", args.len()).as_bytes());
+    for a in args {
+        out.extend_from_slice(format!("${}\r\n", a.len()).as_bytes());
+        out.extend_from_slice(a);
+        out.extend_from_slice(b"\r\n");
+    }
+}
+
+/// What a request weighs on the wire: refused over the request cap.
+pub(super) fn wire_len(args: &[Vec<u8>]) -> usize {
+    // `*n\r\n` and per argument `$len\r\n...\r\n`: at most 24 bytes of
+    // framing each.
+    args.iter()
+        .fold(24usize, |n, a| n.saturating_add(a.len()).saturating_add(24))
+}
+
+/// What the host's copy of a request weighs, counted as the runtime's
+/// host-call limit counts a lift: a slot per command and per argument,
+/// plus each argument's bytes.
+pub(super) fn lifted_len(commands: &[Vec<Vec<u8>>]) -> usize {
+    commands.iter().fold(
+        commands
+            .len()
+            .saturating_mul(std::mem::size_of::<Vec<Vec<u8>>>()),
+        |total, args| {
+            args.iter().fold(
+                total.saturating_add(args.len().saturating_mul(std::mem::size_of::<Vec<u8>>())),
+                |total, a| total.saturating_add(a.len()),
+            )
+        },
+    )
+}
+
+/// Why a command is refused before anything is sent (ADR 0032, section
+/// 4), or `None`: a command that would block a pooled connection, change
+/// it for the next caller, or administer the server.
+pub(super) fn refused(args: &[Vec<u8>]) -> Option<String> {
+    let Some(name) = args.first() else {
+        return Some("an empty command is refused".into());
+    };
+    let upper = |b: &[u8]| b.to_ascii_uppercase();
+    let name = upper(name);
+    let named = String::from_utf8_lossy(&name).into_owned();
+    const ALWAYS: &[&str] = &[
+        // Blocking.
+        "BLPOP",
+        "BRPOP",
+        "BLMOVE",
+        "BLMPOP",
+        "BRPOPLPUSH",
+        "BZPOPMIN",
+        "BZPOPMAX",
+        "BZMPOP",
+        "WAIT",
+        "WAITAOF",
+        // The subscribe family.
+        "SUBSCRIBE",
+        "PSUBSCRIBE",
+        "SSUBSCRIBE",
+        "UNSUBSCRIBE",
+        "PUNSUBSCRIBE",
+        "SUNSUBSCRIBE",
+        // Transactions: `atomic` is how a block is sent.
+        "MULTI",
+        "EXEC",
+        "DISCARD",
+        "WATCH",
+        "UNWATCH",
+        // The connection's own state.
+        "SELECT",
+        "AUTH",
+        "HELLO",
+        "CLIENT",
+        "MONITOR",
+        "RESET",
+        "QUIT",
+        "READONLY",
+        "READWRITE",
+        "ASKING",
+        // Replication: the connection becomes a replication stream.
+        "SYNC",
+        "PSYNC",
+        "REPLCONF",
+        // Administration.
+        "CONFIG",
+        "DEBUG",
+        "SHUTDOWN",
+        "REPLICAOF",
+        "SLAVEOF",
+        "FAILOVER",
+        "FLUSHALL",
+        "FLUSHDB",
+        "SAVE",
+        "BGSAVE",
+        "BGREWRITEAOF",
+        "ACL",
+        "MODULE",
+        "CLUSTER",
+    ];
+    if ALWAYS.iter().any(|c| c.as_bytes() == name.as_slice()) {
+        return Some(format!("{named} is refused on a pooled connection"));
+    }
+    let second = args.get(1).map(|a| upper(a));
+    if matches!(name.as_slice(), b"SCRIPT" | b"FUNCTION")
+        && second.as_deref() == Some(b"KILL".as_slice())
+    {
+        return Some(format!("{named} KILL is refused on a pooled connection"));
+    }
+    // It turns the connection's next script into a debugging session.
+    if name == b"SCRIPT" && second.as_deref() == Some(b"DEBUG".as_slice()) {
+        return Some("SCRIPT DEBUG is refused on a pooled connection".into());
+    }
+    // `XREAD` and `XREADGROUP` block with `BLOCK` among their options,
+    // which come before `STREAMS`; after it, every argument is a key or an
+    // id, and a key may be named `BLOCK`.
+    if matches!(name.as_slice(), b"XREAD" | b"XREADGROUP") {
+        for a in &args[1..] {
+            let a = upper(a);
+            if a == b"STREAMS" {
+                break;
+            }
+            if a == b"BLOCK" {
+                return Some(format!(
+                    "{named} with BLOCK is refused on a pooled connection"
+                ));
+            }
+        }
+    }
+    None
+}
+
+impl Conn {
+    /// Authenticates on `io` (when the URL has a password) and selects
+    /// the database (when it is not 0). The server's answers are never
+    /// kept: a refusal is `auth` or `failed`, nothing more.
+    pub(super) async fn start(io: Box<dyn Io>, s: &Startup<'_>) -> Result<Self, ConnectFailure> {
+        let mut conn = Self {
+            io,
+            buf: BytesMut::with_capacity(8192),
+            idle_since: tokio::time::Instant::now(),
+            socket: None,
+        };
+        // A startup answer is small: anything bigger is not Redis.
+        let budget = || Budget::new(16, 4096);
+        if !s.password.is_empty() {
+            let mut out = Vec::new();
+            let mut args = vec![b"AUTH".to_vec()];
+            if !s.user.is_empty() {
+                args.push(s.user.as_bytes().to_vec());
+            }
+            args.push(s.password.as_bytes().to_vec());
+            encode(&mut out, &args);
+            conn.send(&out).await.map_err(|_| ConnectFailure::Failed)?;
+            match conn.read_reply(&mut budget()).await {
+                Ok(Ok(nodes)) if matches!(nodes.as_slice(), [Node::Status(s)] if s == "OK") => {}
+                Ok(_) => return Err(ConnectFailure::Auth),
+                Err(_) => return Err(ConnectFailure::Failed),
+            }
+        }
+        if s.db != "0" {
+            let mut out = Vec::new();
+            encode(&mut out, &[b"SELECT".to_vec(), s.db.as_bytes().to_vec()]);
+            conn.send(&out).await.map_err(|_| ConnectFailure::Failed)?;
+            match conn.read_reply(&mut budget()).await {
+                Ok(Ok(nodes)) if matches!(nodes.as_slice(), [Node::Status(s)] if s == "OK") => {}
+                // A server that wants a password before anything.
+                Ok(Err(e)) if e.starts_with("NOAUTH") => return Err(ConnectFailure::Auth),
+                _ => return Err(ConnectFailure::Failed),
+            }
+        } else if s.password.is_empty() {
+            // Nothing sent yet: a `PING` says it is Redis, and that it
+            // does not want a password.
+            let mut out = Vec::new();
+            encode(&mut out, &[b"PING".to_vec()]);
+            conn.send(&out).await.map_err(|_| ConnectFailure::Failed)?;
+            match conn.read_reply(&mut budget()).await {
+                Ok(Ok(nodes)) if matches!(nodes.as_slice(), [Node::Status(s)] if s == "PONG") => {}
+                Ok(Err(e)) if e.starts_with("NOAUTH") => return Err(ConnectFailure::Auth),
+                _ => return Err(ConnectFailure::Failed),
+            }
+        }
+        if !conn.buf.is_empty() {
+            return Err(ConnectFailure::Failed);
+        }
+        Ok(conn)
+    }
+
+    async fn send(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.io.write_all(bytes).await?;
+        self.io.flush().await
+    }
+
+    /// Whether the connection can be handed out again: nothing unread is
+    /// waiting and the server has not closed it.
+    pub(super) fn is_clean(&mut self) -> bool {
+        if !self.buf.is_empty() {
+            return false;
+        }
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+        let mut byte = [0u8; 1];
+        let mut read = tokio::io::ReadBuf::new(&mut byte);
+        matches!(
+            std::pin::Pin::new(&mut self.io).poll_read(&mut cx, &mut read),
+            std::task::Poll::Pending
+        )
+    }
+
+    /// Reads from the socket until `want` bytes are buffered.
+    async fn fill(&mut self, want: usize) -> Result<(), ReadError> {
+        while self.buf.len() < want {
+            let missing = want - self.buf.len();
+            self.buf.reserve(missing.min(64 << 10));
+            let read = (&mut self.io)
+                .take(missing as u64)
+                .read_buf(&mut self.buf)
+                .await?;
+            if read == 0 {
+                return Err(ReadError::Broken);
+            }
+        }
+        Ok(())
+    }
+
+    /// One line, without its `\r\n`: at most [`MAX_LINE`] bytes, read a
+    /// few kilobytes at a time, so at most that much past it is buffered
+    /// before its own checks.
+    async fn line(&mut self) -> Result<Vec<u8>, ReadError> {
+        let mut scanned = 0;
+        loop {
+            if let Some(i) = self.buf[scanned..].windows(2).position(|w| w == b"\r\n") {
+                let end = scanned + i;
+                let line = self.buf[..end].to_vec();
+                self.buf.advance(end + 2);
+                return Ok(line);
+            }
+            scanned = self.buf.len().saturating_sub(1);
+            if self.buf.len() > MAX_LINE {
+                return Err(ReadError::TooLarge);
+            }
+            let want = self.buf.len() + 4096;
+            let before = self.buf.len();
+            self.buf.reserve(4096);
+            let read = (&mut self.io)
+                .take((want - before) as u64)
+                .read_buf(&mut self.buf)
+                .await?;
+            if read == 0 {
+                return Err(ReadError::Broken);
+            }
+        }
+    }
+
+    /// Reads one whole reply under `budget`: its nodes, or the server's
+    /// error when the whole reply is one. Iterative: a stack of the
+    /// children each open array still waits for.
+    pub(super) async fn read_reply(
+        &mut self,
+        budget: &mut Budget,
+    ) -> Result<Result<Vec<Node>, String>, ReadError> {
+        let mut nodes = Vec::new();
+        let mut open: Vec<u64> = Vec::new();
+        loop {
+            let line = self.line().await?;
+            let Some((&tag, rest)) = line.split_first() else {
+                return Err(ReadError::Protocol);
+            };
+            // Charged as kept: a byte that is not UTF-8 becomes three.
+            let text = |budget: &mut Budget| -> Result<String, ReadError> {
+                let t = String::from_utf8_lossy(rest).into_owned();
+                budget.bytes(t.len())?;
+                Ok(t)
+            };
+            let number = || -> Result<i64, ReadError> {
+                std::str::from_utf8(rest)
+                    .ok()
+                    .and_then(|s| s.parse::<i64>().ok())
+                    .ok_or(ReadError::Protocol)
+            };
+            let node = match tag {
+                b'+' => Node::Status(text(budget)?),
+                b'-' => {
+                    let e = text(budget)?;
+                    if open.is_empty() {
+                        // A whole reply too: one node of the answer.
+                        budget.node()?;
+                        return Ok(Err(e));
+                    }
+                    Node::Error(e)
+                }
+                b':' => Node::Integer(number()?),
+                b'$' => match number()? {
+                    -1 => Node::Nil,
+                    n if n < 0 => return Err(ReadError::Protocol),
+                    n => {
+                        let len = usize::try_from(n).map_err(|_| ReadError::TooLarge)?;
+                        // Checked before a byte of the body is read.
+                        budget.bytes(len)?;
+                        self.fill(len + 2).await?;
+                        if &self.buf[len..len + 2] != b"\r\n" {
+                            return Err(ReadError::Protocol);
+                        }
+                        let body = self.buf[..len].to_vec();
+                        self.buf.advance(len + 2);
+                        Node::Bulk(body)
+                    }
+                },
+                b'*' => match number()? {
+                    -1 => Node::Nil,
+                    n if n < 0 => return Err(ReadError::Protocol),
+                    n => {
+                        let n = u64::try_from(n).map_err(|_| ReadError::Protocol)?;
+                        // Each child is a node of its own: an array that
+                        // cannot fit is refused before any is read.
+                        if n > budget.nodes_left {
+                            return Err(ReadError::TooLarge);
+                        }
+                        let count = u32::try_from(n).map_err(|_| ReadError::TooLarge)?;
+                        budget.node()?;
+                        nodes.push(Node::Array(count));
+                        if n > 0 {
+                            if open.len() >= MAX_DEPTH {
+                                return Err(ReadError::TooLarge);
+                            }
+                            open.push(n);
+                            continue;
+                        }
+                        // An empty array is a whole node.
+                        if Self::close(&mut open) {
+                            return Ok(Ok(nodes));
+                        }
+                        continue;
+                    }
+                },
+                // RESP3 is never asked for (`HELLO` is refused).
+                _ => return Err(ReadError::Protocol),
+            };
+            budget.node()?;
+            nodes.push(node);
+            if Self::close(&mut open) {
+                return Ok(Ok(nodes));
+            }
+        }
+    }
+
+    /// One node was read: counts it against its array, closing every
+    /// array it completes. Whether the reply is whole.
+    fn close(open: &mut Vec<u64>) -> bool {
+        while let Some(left) = open.last_mut() {
+            *left -= 1;
+            if *left > 0 {
+                return false;
+            }
+            open.pop();
+        }
+        true
+    }
+
+    /// One command; `sent` once a byte may have left.
+    pub(super) async fn command(
+        &mut self,
+        args: &[Vec<u8>],
+        budget: &mut Budget,
+        sent: &mut bool,
+    ) -> Result<Answer, ReadError> {
+        let mut out = Vec::new();
+        encode(&mut out, args);
+        *sent = true;
+        self.send(&out).await?;
+        Ok(self.read_reply(budget).await?.map(|nodes| Reply { nodes }))
+    }
+
+    /// Commands in one write, one reply each, in order.
+    pub(super) async fn pipeline(
+        &mut self,
+        commands: &[Vec<Vec<u8>>],
+        budget: &mut Budget,
+        sent: &mut bool,
+    ) -> Result<Vec<Answer>, ReadError> {
+        let mut out = Vec::new();
+        for args in commands {
+            encode(&mut out, args);
+        }
+        *sent = true;
+        self.send(&out).await?;
+        let mut answers = Vec::with_capacity(commands.len());
+        for _ in commands {
+            answers.push(self.read_reply(budget).await?.map(|nodes| Reply { nodes }));
+        }
+        Ok(answers)
+    }
+
+    /// `MULTI`, read alone; then the commands and `EXEC` in one write; the
+    /// queueing answers; then `EXEC`'s, split into one result per command.
+    /// `phase` says what may have left when a read or a write fails.
+    pub(super) async fn atomic(
+        &mut self,
+        commands: &[Vec<Vec<u8>>],
+        budget: &mut Budget,
+        phase: &mut Phase,
+    ) -> Result<Result<Vec<Answer>, Refusal>, ReadError> {
+        let mut out = Vec::new();
+        encode(&mut out, &[b"MULTI".to_vec()]);
+        *phase = Phase::Multi;
+        self.send(&out).await?;
+        // The answers before `EXEC`'s are the node's, not the guest's:
+        // each a budget of its own, small and fixed.
+        let control = || Budget::new(4, 64 << 10);
+        match self.read_reply(&mut control()).await? {
+            Ok(nodes) if matches!(nodes.as_slice(), [Node::Status(s)] if s == "OK") => {}
+            Ok(_) => return Err(ReadError::Protocol),
+            Err(e) => {
+                let transient = TRANSIENT
+                    .iter()
+                    .any(|t| e.split_whitespace().next() == Some(*t));
+                return Ok(Err(if transient {
+                    Refusal::Transient(e)
+                } else {
+                    Refusal::Refused(e)
+                }));
+            }
+        }
+        let mut out = Vec::new();
+        for args in commands {
+            encode(&mut out, args);
+        }
+        encode(&mut out, &[b"EXEC".to_vec()]);
+        *phase = Phase::Exec;
+        self.send(&out).await?;
+        let mut queued_error = None;
+        for (i, _) in commands.iter().enumerate() {
+            match self.read_reply(&mut control()).await? {
+                Ok(nodes) if matches!(nodes.as_slice(), [Node::Status(s)] if s == "QUEUED") => {}
+                Ok(_) => return Err(ReadError::Protocol),
+                Err(e) => {
+                    queued_error.get_or_insert((i, e));
+                }
+            }
+        }
+        let exec = self.read_reply(budget).await?;
+        let nodes = match exec {
+            Err(e) => {
+                return Ok(Err(Refusal::Refused(match queued_error {
+                    Some((i, q)) => format!("command {i} was refused while queueing: {q}"),
+                    None => e,
+                })));
+            }
+            Ok(nodes) => nodes,
+        };
+        match nodes.first() {
+            Some(Node::Array(n)) if *n as usize == commands.len() => {}
+            Some(Node::Nil) => {
+                return Ok(Err(Refusal::Refused("the block was discarded".into())));
+            }
+            _ => return Err(ReadError::Protocol),
+        }
+        Ok(Ok(split(&nodes[1..])))
+    }
+}
+
+/// The children of an array, already flattened, as one result each: an
+/// error child is that command's error.
+pub(super) fn split(mut nodes: &[Node]) -> Vec<Answer> {
+    let mut out = Vec::new();
+    while !nodes.is_empty() {
+        let len = subtree_len(nodes);
+        let (one, rest) = nodes.split_at(len);
+        out.push(match one {
+            [Node::Error(e)] => Err(e.clone()),
+            _ => Ok(Reply {
+                nodes: one.to_vec(),
+            }),
+        });
+        nodes = rest;
+    }
+    out
+}
+
+/// How many nodes the subtree at the head of `nodes` spans.
+fn subtree_len(nodes: &[Node]) -> usize {
+    let mut i = 0;
+    let mut wanted: u64 = 1;
+    while wanted > 0 && i < nodes.len() {
+        wanted -= 1;
+        match nodes[i] {
+            Node::Array(n) => wanted += u64::from(n),
+            Node::Map(n) => wanted += 2 * u64::from(n),
+            _ => {}
+        }
+        i += 1;
+    }
+    i
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::panic)]
+
+    use super::*;
+
+    fn args(words: &[&str]) -> Vec<Vec<u8>> {
+        words.iter().map(|w| w.as_bytes().to_vec()).collect()
+    }
+
+    #[test]
+    fn the_refused_commands_are_refused_in_any_case() {
+        for refused_one in [
+            &["blpop", "k", "0"][..],
+            &["MULTI"],
+            &["Select", "1"],
+            &["client", "reply", "off"],
+            &["psync", "?", "-1"],
+            &["SYNC"],
+            &["subscribe", "c"],
+            &["script", "kill"],
+            &["FUNCTION", "KILL"],
+            &["script", "debug", "yes"],
+            &["xread", "COUNT", "1", "block", "0", "STREAMS", "s", "$"],
+            &["FLUSHALL"],
+            &["hello", "3"],
+        ] {
+            assert!(refused(&args(refused_one)).is_some(), "{refused_one:?}");
+        }
+        assert!(refused(&[]).is_some());
+        for allowed in [
+            &["SET", "k", "v", "NX"][..],
+            &["EVAL", "return 1", "0"],
+            &["SCRIPT", "LOAD", "return 1"],
+            &["XREAD", "COUNT", "1", "STREAMS", "block", "0"],
+            &["GET", "multi"],
+        ] {
+            assert_eq!(refused(&args(allowed)), None, "{allowed:?}");
+        }
+    }
+
+    fn same<T: std::fmt::Debug, U: std::fmt::Debug>(a: T, b: U) {
+        assert_eq!(format!("{a:?}"), format!("{b:?}"));
+    }
+
+    #[test]
+    fn a_flat_reply_splits_into_one_result_per_command() {
+        let nodes = vec![
+            Node::Status("OK".into()),
+            Node::Array(2),
+            Node::Bulk(b"a".to_vec()),
+            Node::Array(1),
+            Node::Integer(3),
+            Node::Error("WRONGTYPE x".into()),
+            Node::Map(1),
+            Node::Bulk(b"k".to_vec()),
+            Node::Nil,
+        ];
+        let out = split(&nodes);
+        assert_eq!(out.len(), 4);
+        same(&out[0].as_ref().unwrap().nodes, [Node::Status("OK".into())]);
+        assert_eq!(out[1].as_ref().unwrap().nodes.len(), 4);
+        assert_eq!(out[2].as_ref().unwrap_err(), "WRONGTYPE x");
+        assert_eq!(out[3].as_ref().unwrap().nodes.len(), 3);
+    }
+
+    async fn reply_of(
+        bytes: &[u8],
+        budget: (u64, u64),
+    ) -> Result<Result<Vec<Node>, String>, ReadError> {
+        let (client, mut server) = tokio::io::duplex(64 << 10);
+        let bytes = bytes.to_vec();
+        // Written as it is read: the duplex holds less than the longest.
+        tokio::spawn(async move {
+            let _ = server.write_all(&bytes).await;
+        });
+        let mut conn = Conn {
+            io: Box::new(client),
+            buf: BytesMut::new(),
+            idle_since: tokio::time::Instant::now(),
+            socket: None,
+        };
+        conn.read_reply(&mut Budget::new(budget.0, budget.1)).await
+    }
+
+    #[tokio::test]
+    async fn replies_are_read_under_their_caps() {
+        let nested = b"*2\r\n$1\r\na\r\n*2\r\n:1\r\n-ERR inner\r\n";
+        same(
+            reply_of(nested, (10, 100)).await.unwrap().unwrap(),
+            [
+                Node::Array(2),
+                Node::Bulk(b"a".to_vec()),
+                Node::Array(2),
+                Node::Integer(1),
+                Node::Error("ERR inner".into()),
+            ],
+        );
+        assert_eq!(
+            reply_of(b"-WRONGTYPE no\r\n", (10, 100))
+                .await
+                .unwrap()
+                .unwrap_err(),
+            "WRONGTYPE no"
+        );
+        same(
+            reply_of(b"$-1\r\n", (10, 100)).await.unwrap().unwrap(),
+            [Node::Nil],
+        );
+        same(
+            reply_of(b"*0\r\n", (10, 100)).await.unwrap().unwrap(),
+            [Node::Array(0)],
+        );
+        // Over the node cap at the array's header, over the byte cap at
+        // the bulk's.
+        assert!(matches!(
+            reply_of(b"*1000000\r\n", (10, 100)).await,
+            Err(ReadError::TooLarge)
+        ));
+        assert!(matches!(
+            reply_of(b"$1000000\r\n", (10, 100)).await,
+            Err(ReadError::TooLarge)
+        ));
+        // Too deep.
+        let deep = "*1\r\n".repeat(MAX_DEPTH + 1) + ":1\r\n";
+        assert!(matches!(
+            reply_of(deep.as_bytes(), (1000, 100)).await,
+            Err(ReadError::TooLarge)
+        ));
+        // RESP3, a broken bulk, a cut reply.
+        assert!(matches!(
+            reply_of(b"%1\r\n", (10, 100)).await,
+            Err(ReadError::Protocol)
+        ));
+        assert!(matches!(
+            reply_of(b"$1\r\nab\r\n", (10, 100)).await,
+            Err(ReadError::Protocol)
+        ));
+        assert!(matches!(
+            reply_of(b"*2\r\n:1\r\n", (10, 100)).await,
+            Err(ReadError::Broken)
+        ));
+        // A whole reply that is an error is a node of the answer; text
+        // is charged as kept, a byte that is not UTF-8 as three.
+        assert!(matches!(
+            reply_of(b"-ERR x\r\n", (0, 100)).await,
+            Err(ReadError::TooLarge)
+        ));
+        assert!(matches!(
+            reply_of(b"+\xff\xff\r\n", (10, 4)).await,
+            Err(ReadError::TooLarge)
+        ));
+        // A line with no end, longer than any.
+        let long = vec![b'+'; MAX_LINE + 10];
+        assert!(matches!(
+            reply_of(&long, (10, u64::MAX)).await,
+            Err(ReadError::TooLarge)
+        ));
+    }
+}

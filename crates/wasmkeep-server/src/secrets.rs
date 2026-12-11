@@ -590,21 +590,47 @@ pub fn check_connection_url(binding: &str, url: &str) -> Result<(), SecretsError
     parse_connection_url(binding, url).map(|_| ())
 }
 
+/// The kind of server a connection's URL names (its scheme).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnectionKind {
+    /// `postgres://`, `postgresql://`.
+    Postgres,
+    /// `redis://` (plain), `rediss://` (TLS).
+    Redis,
+}
+
+impl ConnectionKind {
+    /// The kind as the project file and the manifest name it.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Postgres => "postgres",
+            Self::Redis => "redis",
+        }
+    }
+}
+
 /// A connection's URL, parsed by [`parse_connection_url`]: what the
 /// connector opens (ADR 0032, section 9). Its `Debug` shows no part of it.
 #[derive(Clone, PartialEq, Eq)]
 pub struct ConnectionUrl {
-    /// The user, percent-decoded.
+    /// The server's kind, from the scheme.
+    pub kind: ConnectionKind,
+    /// The user, percent-decoded. Empty for a Redis URL without one (the
+    /// default user).
     pub user: String,
-    /// The password, percent-decoded.
+    /// The password, percent-decoded. Empty for a Redis URL without one
+    /// (no `AUTH`).
     pub password: String,
     /// The host: a name, or an IP literal without brackets.
     pub host: String,
-    /// The port, 5432 when the URL gives none.
+    /// The port, 5432 (PostgreSQL) or 6379 (Redis) when the URL gives none.
     pub port: u16,
-    /// The database, percent-decoded.
+    /// The database, percent-decoded; for Redis its index, `0` when the
+    /// URL gives none.
     pub database: String,
-    /// `sslmode=disable`: plain TCP. Every other mode is `verify-full`.
+    /// `sslmode=disable`, or `redis://`: plain TCP. Every other PostgreSQL
+    /// mode, and `rediss://`, is TLS verified against the host's name.
     pub plain: bool,
     /// `application_name`, if given.
     pub application_name: Option<String>,
@@ -630,15 +656,18 @@ pub fn parse_connection_url(binding: &str, url: &str) -> Result<ConnectionUrl, S
         .or_else(|| url.strip_prefix("postgresql://"))
     {
         rest
-    } else if ["redis://", "rediss://", "mysql://", "nats://"]
-        .iter()
-        .any(|p| url.starts_with(p))
-    {
+    } else if let Some(rest) = url.strip_prefix("redis://") {
+        return parse_redis_url(binding, rest, true);
+    } else if let Some(rest) = url.strip_prefix("rediss://") {
+        return parse_redis_url(binding, rest, false);
+    } else if ["mysql://", "nats://"].iter().any(|p| url.starts_with(p)) {
         return Err(refuse(
-            "is of a kind this version does not carry yet (it carries postgres)",
+            "is of a kind this version does not carry yet (it carries postgres and redis)",
         ));
     } else {
-        return Err(refuse("is not a postgres:// or postgresql:// URL"));
+        return Err(refuse(
+            "is not a postgres://, postgresql://, redis:// or rediss:// URL",
+        ));
     };
     if rest.contains('#') {
         return Err(refuse("has a fragment"));
@@ -771,6 +800,7 @@ pub fn parse_connection_url(binding: &str, url: &str) -> Result<ConnectionUrl, S
         }
     }
     Ok(ConnectionUrl {
+        kind: ConnectionKind::Postgres,
         user,
         password,
         host: name.to_owned(),
@@ -779,6 +809,127 @@ pub fn parse_connection_url(binding: &str, url: &str) -> Result<ConnectionUrl, S
         plain,
         application_name,
         connect_timeout,
+    })
+}
+
+/// The host and port of a URL's authority (after any `user@`): a name or
+/// an IP literal (IPv6 in brackets), and a port of 1 to 65535 if given.
+fn host_and_port<'a>(
+    host: &'a str,
+    refuse: &dyn Fn(&str) -> SecretsError,
+) -> Result<(&'a str, Option<u16>), SecretsError> {
+    if host.contains(',') {
+        return Err(refuse("names several hosts; give exactly one"));
+    }
+    if host.contains('%') {
+        return Err(refuse(
+            "has a percent-encoded host (a path as host is refused)",
+        ));
+    }
+    let (name, port) = if let Some(v6) = host.strip_prefix('[') {
+        let Some((literal, after)) = v6.split_once(']') else {
+            return Err(refuse("has an IPv6 literal without its closing bracket"));
+        };
+        if literal.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err(refuse("has an IPv6 literal that does not parse"));
+        }
+        let port = match after {
+            "" => None,
+            p => Some(
+                p.strip_prefix(':')
+                    .ok_or_else(|| refuse("has characters after its IPv6 literal"))?,
+            ),
+        };
+        (literal, port)
+    } else {
+        match host.split_once(':') {
+            Some((name, port)) => (name, Some(port)),
+            None => (host, None),
+        }
+    };
+    if name.is_empty() {
+        return Err(refuse("names no host"));
+    }
+    if !host.starts_with('[')
+        && !name
+            .split('.')
+            .all(|l| !l.is_empty() && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+    {
+        return Err(refuse("has a host that is not a name or an IP literal"));
+    }
+    let port = match port {
+        None => None,
+        Some(port) => Some(
+            Some(port)
+                .filter(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+                .and_then(|p| p.parse::<u16>().ok())
+                .filter(|p| *p > 0)
+                .ok_or_else(|| refuse("has a port that is not 1 to 65535"))?,
+        ),
+    };
+    Ok((name, port))
+}
+
+/// A `redis://` (`plain`) or `rediss://` URL after its scheme, by the
+/// closed grammar of ADR 0032, section 9, for Redis: an optional user and
+/// password (`user:password@` or `:password@`; a user needs a password),
+/// exactly one host (a name or an IP literal), an optional port (6379),
+/// and an optional database index (`/0` to `/9999`). Refused: a query
+/// (no parameter is known), a fragment, a path that is not one index,
+/// several hosts, a Unix socket, and a NUL or control character after
+/// percent-decoding.
+fn parse_redis_url(binding: &str, rest: &str, plain: bool) -> Result<ConnectionUrl, SecretsError> {
+    let refuse =
+        |why: &str| SecretsError::BadConnection(format!("connection {binding}: the URL {why}"));
+    if rest.contains('#') {
+        return Err(refuse("has a fragment"));
+    }
+    if rest.contains('?') {
+        return Err(refuse("has a parameter; a redis URL takes none"));
+    }
+    let (authority, database) = match rest.split_once('/') {
+        Some((a, d)) => (a, d),
+        None => (rest, ""),
+    };
+    let database = if database.is_empty() {
+        "0".to_owned()
+    } else if database.len() <= 4
+        && database.bytes().all(|b| b.is_ascii_digit())
+        && (database == "0" || !database.starts_with('0'))
+    {
+        database.to_owned()
+    } else {
+        return Err(refuse("has a database that is not an index from 0 to 9999"));
+    };
+    let (user, password, host) = match authority.rsplit_once('@') {
+        Some((userinfo, host)) => {
+            if userinfo.contains('@') {
+                return Err(refuse("has `@` in its user or password: percent-encode it"));
+            }
+            let Some((user, password)) = userinfo.split_once(':') else {
+                return Err(refuse("names a user without a password"));
+            };
+            let user = decoded(user).ok_or_else(|| refuse("has a user that does not decode"))?;
+            let password =
+                decoded(password).ok_or_else(|| refuse("has a password that does not decode"))?;
+            if password.is_empty() {
+                return Err(refuse("names no password"));
+            }
+            (user, password, host)
+        }
+        None => (String::new(), String::new(), authority),
+    };
+    let (name, port) = host_and_port(host, &refuse)?;
+    Ok(ConnectionUrl {
+        kind: ConnectionKind::Redis,
+        user,
+        password,
+        host: name.to_owned(),
+        port: port.unwrap_or(6379),
+        database,
+        plain,
+        application_name: None,
+        connect_timeout: None,
     })
 }
 
