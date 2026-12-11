@@ -489,7 +489,8 @@ impl Cluster {
                 }
                 // A node that cannot open the secrets drains too (ADR
                 // 0016); `set_secrets_blocked` logs that change.
-                let draining = asked || self.secrets_blocked();
+                // A stopping node keeps saying so too.
+                let draining = asked || self.secrets_blocked() || self.stopping();
                 // Draining, drained and stuck are set by the hand-over;
                 // here only whether the node is asked to drain at all.
                 let state = self.membership.drain_state();
@@ -517,9 +518,9 @@ impl Cluster {
     }
 
     /// What this node's next heartbeats say on line 9 (ADR 0014), if it
-    /// is still asked to drain (an undrain read meanwhile wins).
+    /// still takes no actor (an undrain read meanwhile wins).
     pub(crate) fn set_drain_state(&self, state: DrainState) {
-        if !self.draining() {
+        if self.takes_actors() {
             return;
         }
         if self.membership.drain_state() != state {
@@ -544,6 +545,38 @@ impl Cluster {
                 .unwrap_or_else(|p| p.into_inner())
                 .draining
                 .contains(&self.node_id)
+    }
+
+    /// Whether this node takes actors: false while it drains (asked to,
+    /// or unable to open the app's secrets) and from its stop signal on
+    /// ([`Self::begin_stop`]). What the gates that hand this node an
+    /// actor read: a peer's take, a placed wake-up, and a claim of its
+    /// own (issue #484). Its heartbeats say `draining` while it is false,
+    /// so peers stop choosing it.
+    pub(crate) fn takes_actors(&self) -> bool {
+        !self.draining() && !self.stopping()
+    }
+
+    /// Whether this node's stop signal has arrived ([`Self::begin_stop`]).
+    pub(crate) fn stopping(&self) -> bool {
+        self.stopping.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// The node is stopping (its shutdown signal arrived): it takes no
+    /// actor from now on, and its next heartbeats say `draining` on line 9
+    /// so peers stop choosing it. Not a drain: it hands nothing over (its
+    /// stop releases what it holds), and its drain state is never
+    /// `drained`.
+    pub(crate) fn begin_stop(&self) {
+        self.stopping
+            .store(true, std::sync::atomic::Ordering::Release);
+        if self.membership.drain_state() == DrainState::Serving {
+            tracing::info!(
+                state = DrainState::Draining.as_str(),
+                "drain state (stopping)"
+            );
+            self.membership.set_drain_state(DrainState::Draining);
+        }
     }
 
     /// Whether this draining node has actors left and no node to hand
@@ -1162,7 +1195,10 @@ impl Cluster {
         // removed (`cluster forget`, the removal of released leases) is
         // not listed, so it no longer counts. Published with the peers,
         // below.
-        let away: Vec<(String, u64)> = all
+        // Judged by the first read too: a released or fenced lease dated
+        // ahead (a clock that ran fast) pauses the pass for the away bound
+        // from when this process first read it, not for the skew as well.
+        let away: Vec<(String, u64)> = judged
             .iter()
             .filter(|n| n.id != self.node_id && n.app == self.serves)
             .filter(|n| !nodes.iter().any(|l| l.id == n.id))

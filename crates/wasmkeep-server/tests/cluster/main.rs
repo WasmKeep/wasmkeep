@@ -31,6 +31,16 @@ pub(crate) fn test_key(family: Family, tail: &str) -> String {
     StateRoot::new("", "default", "default").key(family, tail)
 }
 
+/// The node `class/name`'s ownership record names, if any.
+async fn holder(store: &Arc<dyn ObjectStore>, class: &str, name: &str) -> Option<String> {
+    use object_store::ObjectStoreExt as _;
+    let key = object_store::path::Path::from(test_key(Family::Owners, &format!("{class}/{name}")));
+    let body = store.get(&key).await.ok()?.bytes().await.ok()?;
+    wasmkeep_cluster::node_lease::OwnerRecord::decode(&body)?
+        .holder
+        .map(|(node, _)| node)
+}
+
 /// Gives app `tenant/app` the generation floor `markers none` (ADR 0045,
 /// as built in 0.11), as `wasmkeep cluster markers clean` leaves it: for a
 /// test that puts state under an app, or keeps it below the upgrade floor

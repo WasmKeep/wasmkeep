@@ -1525,7 +1525,8 @@ bound:
   the allowed skew), not by when this node saw it stop, so a node that
   restarts meanwhile reaches the same answer.
 
-`cluster status` shows the app `paused (<id> stopped)` meanwhile.
+`cluster status` shows the app `paused (<id> stopped or silent)` meanwhile
+(a crashed node and one whose heartbeat went stale read the same).
 
 **2. Edges raced once the node served.** Two causes, both fixed:
 

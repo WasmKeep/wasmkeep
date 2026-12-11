@@ -50,7 +50,12 @@
 //! that release's head is still the snapshot at the reset ([ADR 0028](../../../../docs/adr/0028-actors-that-end.md),
 //! section 3, step 6). The stub the delete left resident does not make
 //! that pass skip (the job checks it), and an actor in use puts it back as
-//! a passing obstacle does.
+//! a passing obstacle does. For a class without an idle limit, that second
+//! erase, once done, also arms the pass the delete's release would
+//! otherwise have had a retention window after it ([`Entry::again_ms`],
+//! #520): queued by the second erase's own release, as a continuation, for
+//! the same generation and at a zero window, so an upload landing between
+//! the two is erased too.
 //!
 //! **A pass stopped at its deadline continues.** What it did not delete
 //! is queued again ([`CONTINUE_AFTER`] later) as a continuation: the
@@ -180,6 +185,12 @@ pub(crate) struct Entry {
     /// due `late_landing` after it and deletes at a zero window, as the
     /// erase did, once more, or finishes it ([`Queue::owe_erase`]).
     pub(crate) erase: bool,
+    /// For a delete's second erase ([`Self::erase`]) of a class without an
+    /// idle limit: when the ordinary pass of the delete's release would
+    /// have been due (Unix ms), a retention window after it. The second
+    /// erase, once done, arms one more erase then, on its own release's
+    /// record (#520). `None` for any other pass.
+    pub(crate) again_ms: Option<u64>,
 }
 
 impl Entry {
@@ -202,6 +213,7 @@ impl Entry {
             continued: 0,
             fruitless: 0,
             erase: false,
+            again_ms: None,
         };
         assert_eq!(entry.generation, entry.snapshot_generation);
         assert_eq!(entry.continued, 0);
@@ -224,11 +236,14 @@ enum Continuing {
     /// generation and due time filled in when the release lands).
     /// `detached`: the pass's release came back pending and the pass
     /// ended without counting itself; whatever ends this entry (its
-    /// release landing in the background, or its clearing) counts it.
+    /// release landing in the background, or its clearing) counts it,
+    /// unless `counted`: the pass was counted already (a second erase
+    /// that armed the erase owed a window after a delete, #520).
     Armed {
         hold_generation: u64,
         next: Entry,
         detached: bool,
+        counted: bool,
     },
     /// The release landed: whether the queue took the next entry.
     Queued(bool),
@@ -458,6 +473,12 @@ impl Queue {
     /// its deadline: its release, if it lands with its version, queues
     /// `next`.
     pub(crate) fn arm(&self, hold_generation: u64, next: Entry) {
+        self.arm_counted(hold_generation, next, false);
+    }
+
+    /// [`Self::arm`]; `counted`: the pass that arms it is counted already,
+    /// whatever its release does.
+    fn arm_counted(&self, hold_generation: u64, next: Entry, counted: bool) {
         self.continuing
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -467,6 +488,7 @@ impl Queue {
                     hold_generation,
                     next,
                     detached: false,
+                    counted,
                 },
             );
     }
@@ -500,6 +522,7 @@ impl Queue {
             hold_generation,
             next,
             detached,
+            counted,
         }) = continuing.get(key)
         else {
             return None;
@@ -510,16 +533,23 @@ impl Queue {
         if forget {
             self.remove(key);
         }
-        let detached = *detached;
+        let (detached, counted) = (*detached, *counted);
         let mut next = next.clone();
         next.generation = generation;
         next.version = version;
-        next.due_ms = now_ms.saturating_add(u64::try_from(CONTINUE_AFTER.as_millis()).unwrap_or(0));
+        // A continuation is due shortly (its entry's own due time has
+        // passed); the erase owed a window after a delete keeps its later
+        // one.
+        next.due_ms = next
+            .due_ms
+            .max(now_ms.saturating_add(u64::try_from(CONTINUE_AFTER.as_millis()).unwrap_or(0)));
         let queued = self.push(next);
         if detached {
             continuing.remove(key);
             drop(continuing);
-            count_detached(key, queued);
+            if !counted {
+                count_detached(key, queued);
+            }
             return Some(queued);
         }
         continuing.insert(key.to_owned(), Continuing::Queued(queued));
@@ -582,6 +612,7 @@ impl Queue {
         let Some(Continuing::Armed {
             hold_generation,
             detached,
+            counted,
             ..
         }) = continuing.get(key)
         else {
@@ -590,7 +621,7 @@ impl Queue {
         if generation.is_some_and(|g| g != *hold_generation) {
             return false;
         }
-        let detached = *detached;
+        let detached = *detached && !*counted;
         continuing.remove(key);
         drop(continuing);
         if detached {
@@ -605,8 +636,10 @@ impl Queue {
     pub(crate) fn end_all_armed(&self) -> usize {
         let mut ended = Vec::new();
         self.continuing().retain(|key, c| match c {
-            Continuing::Armed { detached, .. } => {
-                if *detached {
+            Continuing::Armed {
+                detached, counted, ..
+            } => {
+                if *detached && !*counted {
                     ended.push(key.clone());
                 }
                 false
@@ -693,7 +726,19 @@ impl Cluster {
         } else {
             u64::try_from(self.history_retention.as_millis()).unwrap_or(u64::MAX)
         };
-        let wait = window.saturating_add(self.lease_config.max_skew_ms());
+        let skew = self.lease_config.max_skew_ms();
+        let wait = window.saturating_add(skew);
+        // The ordinary pass this release would have had, kept beside the
+        // second erase (#520): one more erase a retention window after the
+        // release, armed by the second erase once done. Not needed when
+        // the window is no longer than the second erase's delay.
+        let again_ms = (erase && self.history_retention > self.late_landing).then(|| {
+            now.saturating_add(
+                u64::try_from(self.history_retention.as_millis())
+                    .unwrap_or(u64::MAX)
+                    .saturating_add(skew),
+            )
+        });
         self.idle_passes.push(Entry {
             key: hold.key.clone(),
             generation: hold.generation,
@@ -705,6 +750,7 @@ impl Cluster {
             continued: 0,
             fruitless: 0,
             erase,
+            again_ms,
         });
     }
 
@@ -1021,6 +1067,30 @@ impl ActorState {
                 );
                 armed = Some(generation);
             }
+        }
+        // A delete's second erase, done: the erase owed a window after the
+        // delete (#520), on this hold's release, for the same generation.
+        // This pass is counted `done` now, whatever its release does.
+        if let (Compacted::Done { .. }, Some(due_ms), Some(generation), None) =
+            (&outcome, entry.again_ms, hold.generation(), armed)
+            && entry.erase
+            && hold.view().is_valid()
+            && !cluster.draining()
+            && !waiting()
+        {
+            cluster.idle_passes.arm_counted(
+                generation,
+                Entry {
+                    due_ms,
+                    again_ms: None,
+                    attempts: 0,
+                    continued: 0,
+                    fruitless: 0,
+                    ..entry.clone()
+                },
+                true,
+            );
+            armed = Some(generation);
         }
         // Unverified: it releases with the requirement it inherited, and
         // with the idle origin its acquisition carried.
@@ -1344,14 +1414,19 @@ async fn pass_one(
     // Either way the pass would restart the actor's idle clock: a class
     // with an idle limit is never compacted. A delete's erase is the
     // exception: its actor is empty, and nothing is left to expire.
-    if !entry.erase
-        && inner
-            .expiry
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .contains_key(address.class())
-    {
+    let limited = inner
+        .expiry
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .contains_key(address.class());
+    if !entry.erase && limited {
         return Compacted::Refused("the class has an idle limit".into());
+    }
+    // The erase owed a window after a delete is for a class without an
+    // idle limit: with one, idle expiry's visits are the retry (#520).
+    let mut entry = entry;
+    if limited {
+        entry.again_ms = None;
     }
     if !read(&inner.classes).contains_key(address.class()) {
         return Compacted::Refused("the class is not deployed".into());
@@ -1488,6 +1563,7 @@ mod tests {
             continued: 0,
             fruitless: 0,
             erase: false,
+            again_ms: None,
         }
     }
 
@@ -1673,6 +1749,54 @@ mod tests {
         q.continue_from(&hold("k", 7), Version("v7".into()), 2_000);
         assert_eq!(q.len(), 0);
         assert!(!q.disarm("k"));
+    }
+
+    /// The erase owed a window after a delete (#520), armed by a second
+    /// erase that was counted `done`: queued by that pass's own release
+    /// at its own due time (not `CONTINUE_AFTER` later), never by another
+    /// hold's, and never counted again, whether its release landed in the
+    /// pass, in the background, or not at all.
+    #[test]
+    fn the_erase_owed_a_window_after_a_delete_keeps_its_due_time() {
+        let q = Queue::default();
+        let again = Entry {
+            erase: true,
+            ..entry("k", 50_000)
+        };
+        let counts = continued_stopped();
+        q.arm_counted(7, again.clone(), true);
+        q.continue_from(&hold("k", 8), Version("v8".into()), 1_000);
+        assert_eq!(q.len(), 0, "another hold's release queues nothing");
+        q.continue_from(&hold("k", 7), Version("v7".into()), 1_000);
+        assert!(q.disarm("k"));
+        let queued = q.entries();
+        assert_eq!(
+            (
+                queued[0].generation,
+                queued[0].snapshot_generation,
+                queued[0].version.0.as_str(),
+                queued[0].due_ms,
+                queued[0].erase,
+                queued[0].again_ms,
+            ),
+            (7, 1, "v7", 50_000, true, None)
+        );
+        // Released in the background, landed or cleared: not counted.
+        q.clear();
+        q.arm_counted(7, again.clone(), true);
+        assert_eq!(q.detach("k", 7), None);
+        assert_eq!(
+            q.continue_from(&hold("k", 7), Version("v7".into()), 1_000),
+            Some(true)
+        );
+        q.clear();
+        q.arm_counted(7, again.clone(), true);
+        assert_eq!(q.detach("k", 7), None);
+        assert!(!q.end_armed("k", Some(7)));
+        q.arm_counted(7, again, true);
+        assert_eq!(q.detach("k", 7), None);
+        assert_eq!(q.end_all_armed(), 0);
+        assert_eq!(continued_stopped(), counts);
     }
 
     fn counted(outcome: &str) -> u64 {

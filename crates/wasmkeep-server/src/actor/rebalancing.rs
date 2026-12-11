@@ -115,6 +115,10 @@ pub(super) struct State {
     takes_held: tokio::sync::watch::Sender<bool>,
     #[cfg(feature = "test-hooks")]
     takes_waiting: AtomicU64,
+    /// Take calls received here answered `503`, which their sender sends
+    /// again (test hooks).
+    #[cfg(feature = "test-hooks")]
+    takes_refused: AtomicU64,
     #[cfg(feature = "test-hooks")]
     cold_joins: AtomicU64,
     /// The held spread actors away from their home as of the last pass;
@@ -149,6 +153,8 @@ impl Default for State {
             takes_held: tokio::sync::watch::channel(false).0,
             #[cfg(feature = "test-hooks")]
             takes_waiting: AtomicU64::new(0),
+            #[cfg(feature = "test-hooks")]
+            takes_refused: AtomicU64::new(0),
             #[cfg(feature = "test-hooks")]
             cold_joins: AtomicU64::new(0),
             misplaced: AtomicU64::new(u64::MAX),
@@ -308,6 +314,18 @@ impl State {
     #[cfg(feature = "test-hooks")]
     pub(super) fn hold_takes(&self, held: bool) {
         self.takes_held.send_replace(held);
+    }
+
+    /// A take call received here answered `503`.
+    #[cfg(feature = "test-hooks")]
+    pub(super) fn note_take_refused(&self) {
+        self.takes_refused.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Take calls received here answered `503`.
+    #[cfg(feature = "test-hooks")]
+    pub(super) fn takes_refused(&self) -> u64 {
+        self.takes_refused.load(Ordering::Relaxed)
     }
 
     /// A take call received here: counted if takes are held.

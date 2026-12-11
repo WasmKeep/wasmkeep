@@ -222,6 +222,48 @@ the operator's view is in
   new id at each start adds one per crash, and every reader of `nodes/`
   (heartbeats, the removal rounds) lists them all.
 
+Amended (2026-12-11, #483): deploy versions outside the lineage are now
+collected by a second rule of step 4, in the same pass. It deletes only
+a directory that can never be current again, so it does not rest on
+timing. A version id hashes its manifest with its `previous`, and a
+deploy writes, or finds written (`put_once`) and adopts, only the
+version whose `previous` is the `current` it read; `current` moves only
+to a child of `current` (a deploy) or to the `previous` of `current`
+whose manifest reads (a rollback). So a directory can become current
+again only if its `previous` can. The pass takes the closure over what
+the bucket holds: every version of the lineage may be current again;
+so may every directory whose `previous` cannot be told (no manifest, as
+a deploy still uploading or one that failed before its manifest, one
+that cannot be read, no `previous`, anything but objects directly under
+it), and every directory whose `previous` may be, until nothing
+changes. Every other directory named like a generated version id (16
+lowercase hex digits) goes, manifest first, once every object in it is
+older than the retention window. Its `previous` is neither in the
+lineage nor such a directory: gone (removed by the lineage rule, oldest
+first, so behind a link `current` can never cross back over, or by
+this rule) or itself collected; by induction down that chain it cannot
+become current, so no deploy can produce the collected id while the
+pass deletes it, nor after. Nothing outside the lineage goes while the
+lineage is not known to its end (a manifest in it present but
+unreadable, a `previous` that is not an id, a cycle), and `current` is
+read again before each delete. An earlier form of this rule (collect
+what is not a child of `current`) left a window, a rollback and an
+adopting deploy between a read of `current` and a delete; this one has
+none (from the review of this rule). What stays: the lineage, a version
+rolled back from until the lineage rule has removed its `previous`,
+the directories without a manifest and their descendants, and
+everything behind an unreadable manifest. The lineage rule itself is
+unchanged: it still rests on the retention window, as before. The
+argument covers deploys and rollbacks. `backup restore --in-place` and
+`app delete` followed by a new deploy replace the app instead; both
+remove `current` before writing anything back, so against them the
+protection is the read of `current` before each delete, and at most the
+one delete already sent can land after them, as for the lineage rule: do
+not run either beside a deploy or `assets collect` of the same app. A
+command added later that moves `current` any other way must revisit
+this rule. A pass cut short after deleting a manifest leaves a
+directory without one, which then stays.
+
 ## Plan
 
 One PR each, with tests that fail before it:

@@ -813,3 +813,40 @@ is remembered, so later passes skip the record. For a class without a
 limit, what the pass misses stays until a later snapshot of the actor
 collects it, as before. No format changes: the pass, its entry and the
 record are those of the previous amendment.
+
+## Amendment: the window pass after a delete is kept (2026-12-11)
+
+The second erase took the place of the ordinary pass of a delete's
+release: the release queues one entry per actor, and the second erase's
+own hold raises the record's generation, so the idle sweep then judges
+the record compact (the record's generation has no snapshot in the
+listing). For a class without an idle limit, an upload of an earlier
+holder that lands after `late_landing` and the skew bound but inside the
+retention window (a process paused past the late-write bound) then
+stayed for good, where the ordinary pass, one retention window after
+the release, would have deleted it (#520).
+
+So the second erase, when it finishes (`done`), arms one more pass for
+its own release, as a pass stopped at its deadline arms its
+continuation: due one retention window and the skew bound after the
+delete's release, on the version the second erase's release writes, for
+the same released generation `g`, deleting at a zero window as the
+second erase did. Its safety argument is the continuation's: it acquires
+the record unchanged, so every hold since `g` was one of this node's
+passes, which upload nothing, and the snapshot of `g` at the reset still
+has no other uploader. A wake, a move or an expiry since changed the
+record, and the pass is dropped (`changed`) without deleting anything.
+The window is zero, not the retention window, because the uploads it is
+for landed after the release: a window measured on their last-modified
+time would keep exactly them. The actor is the delete's empty one; what
+it keeps (the reset and the snapshot at it) is never among the keys
+`idle_collectable` gives.
+
+It is armed only for a class without an idle limit (for a class with
+one, idle expiry's visits are the retry, amendment of 2026-12-09), and
+only when the retention window is longer than `late_landing`. It counts
+as a pass of `wasmkeep_idle_compactions_total` like any other; the pass
+that armed it is counted `done` once, whatever its release does. What it
+does not cover is the previous amendment's list (idle compaction off, a
+full queue, a restart, a release whose answer is lost, a wake first) and
+an upload that lands after it. No format changes.

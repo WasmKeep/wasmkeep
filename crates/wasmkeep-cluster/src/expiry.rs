@@ -32,6 +32,52 @@ pub const MAX_PER_PASS: usize = 100;
 /// Expiries running at once on the collecting node.
 pub const PARALLEL: usize = 4;
 
+/// Visits per pass that found an actor already deleted, at most (#521):
+/// they have a cap of their own and do not consume [`MAX_PER_PASS`].
+pub const MAX_DELETED_PER_PASS: usize = 1_000;
+
+/// What one pass may still start (#521). A visit that found the actor
+/// already deleted (the expiry's `Kept("deleted")`) spends `deleted`; any
+/// other visit, an expiry or a record kept for another reason, spends
+/// `expiries`. Deleted records keep their old idle origin and sort first,
+/// so without a cap of their own a collector that restarted (its memory of
+/// deleted records gone) would spend pass after pass on them before
+/// reaching a live actor. Which kind a candidate is shows only once it is
+/// visited, so a pass takes its candidates in rounds of [`Self::round`],
+/// as many as both caps still allow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Budget {
+    /// Expiries and other visits left.
+    pub expiries: usize,
+    /// Visits to deleted actors left.
+    pub deleted: usize,
+}
+
+impl Default for Budget {
+    fn default() -> Self {
+        Self {
+            expiries: MAX_PER_PASS,
+            deleted: MAX_DELETED_PER_PASS,
+        }
+    }
+}
+
+impl Budget {
+    /// Candidates the next round may take: each may turn out either kind,
+    /// so no more than either cap still allows. 0: the pass is done.
+    #[must_use]
+    pub fn round(&self) -> usize {
+        self.expiries.min(self.deleted)
+    }
+
+    /// A round's visits: `deleted` found the actor already deleted,
+    /// `other` anything else.
+    pub fn spend(&mut self, deleted: usize, other: usize) {
+        self.deleted = self.deleted.saturating_sub(deleted);
+        self.expiries = self.expiries.saturating_sub(other);
+    }
+}
+
 /// Parses a limit: a whole number and a unit, `s`, `m`, `h` or `d`
 /// (`"7d"`, `"36h"`, `"90m"`, `"3600s"`), at least [`MIN_IDLE_SECS`] and
 /// at most [`MAX_IDLE_SECS`]. In seconds.
@@ -278,6 +324,67 @@ mod tests {
             10,
         );
         assert_eq!(got.len(), 1);
+    }
+
+    /// #521: a restarted collector meets 999 deleted records ahead of a
+    /// live actor. Rounds of the budget reach the live actor in the same
+    /// pass, and neither cap is ever exceeded.
+    #[test]
+    fn visits_to_deleted_actors_do_not_spend_the_expiry_budget() {
+        let deleted: BTreeSet<String> = (1..MAX_DELETED_PER_PASS)
+            .map(|i| format!("gone{i:04}"))
+            .collect();
+        let mut all: Vec<Listed> = deleted
+            .iter()
+            .enumerate()
+            .map(|(i, n)| listed(n, 1_000 + i as u64, "v"))
+            .collect();
+        all.push(listed("live", 5_000, "v"));
+        let mut budget = Budget::default();
+        let mut visited: BTreeSet<String> = BTreeSet::new();
+        let (mut expired, mut visits_deleted) = (Vec::new(), 0);
+        loop {
+            let round = budget.round();
+            if round == 0 {
+                break;
+            }
+            let chosen = candidates(
+                all.clone(),
+                &BTreeSet::new(),
+                |l| visited.contains(&l.name),
+                10_000,
+                1_000,
+                round,
+            );
+            if chosen.is_empty() {
+                break;
+            }
+            let found = chosen.iter().filter(|l| deleted.contains(&l.name)).count();
+            visits_deleted += found;
+            for l in &chosen {
+                if !deleted.contains(&l.name) {
+                    expired.push(l.name.clone());
+                }
+                visited.insert(l.name.clone());
+            }
+            budget.spend(found, chosen.len() - found);
+        }
+        assert_eq!(expired, ["live"]);
+        assert_eq!(visits_deleted, MAX_DELETED_PER_PASS - 1);
+        // One more deleted record than the cap: the live actor waits for
+        // the next pass, and the cap holds.
+        let mut budget = Budget {
+            expiries: MAX_PER_PASS,
+            deleted: 3,
+        };
+        assert_eq!(budget.round(), 3);
+        budget.spend(3, 0);
+        assert_eq!(budget.round(), 0);
+        // Other visits spend only the expiries.
+        let mut budget = Budget::default();
+        budget.spend(0, MAX_PER_PASS - 1);
+        assert_eq!(budget.round(), 1);
+        assert_eq!(budget.deleted, MAX_DELETED_PER_PASS);
     }
 
     #[test]

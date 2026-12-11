@@ -156,10 +156,17 @@ impl std::io::Write for LogWriter {
     }
 }
 
+/// Every level of WasmKeep's own crates, which hold the URL, and warnings
+/// and up of the rest. Not TRACE everywhere: Cranelift and Wasmtime trace
+/// every function they compile, which made each test's guest compile take
+/// seconds here and past nextest's two minutes on a CI runner.
 fn capture_logs() {
     let _ = tracing_subscriber::fmt()
         .with_writer(|| LogWriter)
-        .with_max_level(tracing_subscriber::filter::LevelFilter::TRACE)
+        .with_env_filter(tracing_subscriber::EnvFilter::new(
+            "warn,wasmkeep_server=trace,wasmkeep_runtime=trace,wasmkeep_storage=trace,\
+             wasmkeep_cluster=trace,wasmkeep_wit=trace",
+        ))
         .with_ansi(false)
         .try_init();
 }
@@ -717,6 +724,11 @@ async fn no_url_or_credential_reaches_an_answer_a_metric_or_a_log() {
     let metrics = wasmkeep_server::metrics::render(wasmkeep_server::metrics::Gauges::default());
     assert!(metrics.contains("outcome=\"auth\""), "the cause is counted");
     let logs = String::from_utf8_lossy(&logs().lock().unwrap()).into_owned();
+    // The scan reads what the node logged: the failed connects among it.
+    assert!(
+        logs.contains("connection cache could not be opened (auth)"),
+        "{logs}"
+    );
     for secret in [
         "k2user",
         "k2secretpass",

@@ -43,6 +43,8 @@ tempfile.workspace = true
 chrono = { version = "=0.4.45", default-features = false, features = ["std"] }
 # Lossless BLOB output in JSON; already locked through object_store.
 base64 = "=0.23.1"
+# Reads the bucket client's timeout as object_store parses it; already locked through object_store.
+humantime = "=2.4.0"
 wasmkeep-runtime.workspace = true
 wasmkeep-server.workspace = true
 wasmkeep-cluster.workspace = true

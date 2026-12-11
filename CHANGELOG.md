@@ -99,6 +99,10 @@ The text under a version's heading is its GitHub release text
   package of componentize-go's bindings, whose minimum is Go 1.27.1. An
   app's `go.mod` gets `go 1.27.1` when it updates the module. CI builds
   with TinyGo 0.45 and Go 1.27.4.
+- **`cluster status` says `paused (<id> stopped or silent)`** where it
+  said `paused (<id> stopped)`: a node that crashed or whose heartbeat
+  went stale reads the same as one stopped cleanly (#348). The JSON
+  output's reason string changes with it.
 - **An actor database records its format.** A database created by 0.14
   holds a `format` key in its host metadata (format 1); one created
   earlier has none and reads as format 1. Opening a database of a later
@@ -106,9 +110,50 @@ The text under a version's heading is its GitHub release text
   naming it, rather than read as a form this build knows. 0.13 nodes
   ignore the key, so nothing is gated and a rollback reads these
   databases.
+- **Version collection also deletes versions outside the rollback chain**
+  (#483): a version rolled back from, or a deploy that failed after its
+  manifest, once the version before it has left the chain, and what
+  hangs from such versions. A directory goes only when no rollback and no
+  deploy can ever make it current again (version ids hash their previous
+  version), and once every object in it is older than
+  `--version-retention-secs`. A directory without a manifest never goes
+  (a retried deploy may reuse it), and nothing outside the chain goes
+  while a manifest in it cannot be read. ADR 0012 and the operations
+  page say what the bucket still keeps.
+- **Idle expiry: visits to actors already deleted have a cap of their
+  own** (#521), 1,000 a pass, and no longer spend the 100 expiries. A
+  collecting node that restarted (its memory of deleted records gone)
+  reaches the live actors behind them in the same pass instead of after
+  weeks of passes. The new gauge `wasmkeep_expiry_due` shows the backlog:
+  the records past their limit the last pass listed (#479).
 
 ### Fixed
 
+- **An upload landing between a delete's second erase and the end of the
+  retention window is erased** (#520). For a class without an idle
+  limit, the second erase took the place of the pass one retention window
+  after the delete; it now arms that pass too, for the same generation,
+  so a late upload of an earlier holder (a paused process) no longer
+  stays for good.
+- **The second erase after a delete waits as long as the bucket client
+  may** (#522): `serve` reads the client's request timeout from the
+  environment (`AWS_TIMEOUT`) and waits that long, never less than 30 s,
+  instead of assuming the default.
+- **A node whose metrics are never scraped no longer keeps an entry per
+  peer-held tenure** (#473): the registry behind the witness backlog
+  gauges is pruned as entries are added, as the tenure registry is.
+
+- **A stopping node takes no actor** (#484, item 1). From its shutdown
+  signal until its listener closes, a node still accepted a peer's take,
+  a placed wake-up and claims of its own (those gates read the drain
+  only), then released what it took at its stop: each such actor paid
+  two restores. One rule, `takes_actors`, now answers for all three
+  (false while draining or stopping), and a stopping node's heartbeats
+  say `draining`, so peers stop choosing it.
+- **A stopped node's lease dated ahead no longer pauses the rebalance
+  for the clock skew as well** (#348). The away bound is counted from
+  when a node first read that lease when its date is later, as the rest
+  of the view already judges heartbeats.
 - **An immutable asset name keeps its bytes across later deploys once an
   app's upgrade to 0.14 is finalized** (#487). 0.13.1 compared a deploy
   with the version it replaces only, so dropping an `immutable` prefix
@@ -135,6 +180,10 @@ The text under a version's heading is its GitHub release text
 
 - **D: a hooks struct without `init` builds.** The `Actor` mixin took
   every struct's `init` property for the hook.
+- **A rollback's import check builds a one-slot engine.** It compiled the
+  kept components in an engine with the default 1,000-instance pool, a
+  large virtual reservation beside the node's own, only to read their
+  imports (#374).
 
 ## 0.13.1 (2026-12-10)
 
