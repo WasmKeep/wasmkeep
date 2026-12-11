@@ -82,9 +82,9 @@ With a 0.14.0 `wasmkeep` on either side, do not run `backup restore
 `assets collect` of the same app (#563 in the
 [changelog](../../CHANGELOG.md)). From 0.14.1 on, once every
 `wasmkeep` that deploys, collects, restores or recreates the app is
-0.14.1 or later, they may run together for an app without static
-assets; for one with static assets, keep them apart still: the
-collection of assets does not stop for a delete or a restore.
+0.14.1 or later, they may run together, for an app with static assets
+too (#576), within the limits ADR 0012 states (a stalled collecting
+process, a delete the bucket client retries).
 
 ## One node at a time
 

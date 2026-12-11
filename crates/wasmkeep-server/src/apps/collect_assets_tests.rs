@@ -21,6 +21,13 @@ struct Bucket {
     fail_marker_delete: Arc<AtomicBool>,
     listed: Arc<tokio::sync::Notify>,
     resume: Arc<tokio::sync::Notify>,
+    // Holds the pass after its first `_assets/content` delete has landed.
+    pause_delete: Arc<AtomicBool>,
+    deleted: Arc<Mutex<Vec<Path>>>,
+    delete_landed: Arc<tokio::sync::Notify>,
+    delete_resume: Arc<tokio::sync::Notify>,
+    // Each read of the restore fence takes 3 s.
+    slow_fence_read: Arc<AtomicBool>,
 }
 impl std::fmt::Display for Bucket {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -67,6 +74,9 @@ impl ObjectStore for Bucket {
     }
     async fn get_opts(&self, p: &Path, o: GetOptions) -> Result<GetResult> {
         let head = o.head;
+        if self.slow_fence_read.load(Ordering::SeqCst) && p.as_ref().ends_with("/restoring") {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+        }
         let mut r = self.inner.get_opts(p, o).await?;
         r.meta = self.meta(r.meta);
         if head && self.s3_metadata.load(Ordering::SeqCst) {
@@ -94,6 +104,13 @@ impl ObjectStore for Bucket {
                     });
                 }
                 this.inner.delete(&p).await?;
+                if p.as_ref().contains("_assets/content/") {
+                    this.deleted.lock().unwrap().push(p.clone());
+                    if this.pause_delete.swap(false, Ordering::SeqCst) {
+                        this.delete_landed.notify_one();
+                        this.delete_resume.notified().await;
+                    }
+                }
                 Ok(p)
             }
         })
@@ -564,11 +581,84 @@ async fn review_recheck_keeps_changed_etag_or_size() {
         } else {
             candidate.e_tag = Some("old-etag".into());
         }
-        assert!(
-            !a.delete_candidate(&candidate, tokio::time::Instant::now())
+        assert_eq!(
+            a.delete_candidate(&candidate, tokio::time::Instant::now(), None)
                 .await
-                .unwrap()
+                .unwrap(),
+            Outcome::Kept
         );
         assert!(s.head(&key).await.is_ok());
     }
+}
+
+/// #576: like the version rules since #563, the asset pass reads the app
+/// (`current`, the tombstone, the restore fence, the restore and recreate
+/// markers) right before each delete: a tombstone or a fence written while
+/// it deletes stops it at its next delete, and a pass that starts with
+/// either plans nothing. Each marker larger than a record, as a restore's
+/// journal can be: told by its presence, never an error.
+#[tokio::test]
+async fn a_tombstone_or_a_restore_fence_stops_an_asset_pass_at_its_next_delete() {
+    let body = "x".repeat(200_000);
+    for marker in [crate::apps::TOMBSTONE, "restoring"] {
+        let (s, a) = setup();
+        let mut keys = Vec::new();
+        for bytes in [&b"one"[..], b"two", b"three"] {
+            let key = a.path(&format!("_assets/content/{}", digest(bytes)));
+            s.put(&key, bytes.to_vec().into()).await.unwrap();
+            s.age(key.clone(), 7200);
+            keys.push(key);
+        }
+        s.pause_delete.store(true, Ordering::SeqCst);
+        let collector = tokio::spawn({
+            let a = a.clone();
+            async move { a.collect_assets(Duration::from_secs(3600)).await }
+        });
+        tokio::time::timeout(Duration::from_secs(5), s.delete_landed.notified())
+            .await
+            .expect("the pass deletes one unused object");
+        s.put(&a.path(marker), body.clone().into()).await.unwrap();
+        s.delete_resume.notify_one();
+        collector.await.unwrap().unwrap();
+        assert_eq!(s.deleted.lock().unwrap().len(), 1, "{marker}");
+        let mut left = 0;
+        for key in &keys {
+            left += usize::from(s.head(key).await.is_ok());
+        }
+        assert_eq!(left, 2, "{marker}");
+        // A pass that starts with the marker there deletes nothing and
+        // leaves no collecting marker behind.
+        assert_eq!(a.collect_assets(Duration::ZERO).await.unwrap(), 0);
+        assert_eq!(s.deleted.lock().unwrap().len(), 1, "{marker}");
+        let collecting: Vec<_> = s
+            .list(Some(&a.path("_assets/collecting")))
+            .try_collect()
+            .await
+            .unwrap();
+        assert!(collecting.is_empty(), "{marker}");
+    }
+}
+
+/// #576 review: a read of the app may have observed it before a tombstone
+/// or a fence and still return up to a request timeout later, and the
+/// delete after it may land as late again. A read slower than
+/// `WATCH_BUDGET` is not followed by a delete: the pass stops.
+#[tokio::test(start_paused = true)]
+async fn a_slow_read_of_the_app_stops_an_asset_pass_before_its_next_delete() {
+    let (s, a) = setup();
+    for bytes in [&b"one"[..], b"two", b"three"] {
+        let key = a.path(&format!("_assets/content/{}", digest(bytes)));
+        s.put(&key, bytes.to_vec().into()).await.unwrap();
+        s.age(key, 7200);
+    }
+    s.pause_delete.store(true, Ordering::SeqCst);
+    let collector = tokio::spawn({
+        let a = a.clone();
+        async move { a.collect_assets(Duration::from_secs(3600)).await }
+    });
+    s.delete_landed.notified().await;
+    s.slow_fence_read.store(true, Ordering::SeqCst);
+    s.delete_resume.notify_one();
+    collector.await.unwrap().unwrap();
+    assert_eq!(s.deleted.lock().unwrap().len(), 1);
 }
