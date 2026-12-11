@@ -280,6 +280,14 @@ struct DevArgs {
     /// and alarms only). Repeatable.
     #[arg(long = "access", value_name = "CLASS=MODE", value_parser = parse_access)]
     access: Vec<(String, String)>,
+
+    /// Run actor classes built for WASI 0.3, an experimental world, as
+    /// `serve --experimental-wasi-0-3` does (docs/wasi-0-3.md): for code
+    /// you trust. Without it a component that imports or exports any
+    /// `wasi:*@0.3.*` interface is refused, naming the import and this
+    /// flag. With a project file too.
+    #[arg(long)]
+    experimental_wasi_0_3: bool,
 }
 
 /// `--transparent-huge-pages`.
@@ -862,6 +870,7 @@ fn dev(args: DevArgs) -> anyhow::Result<()> {
                 egress,
                 guest_log: wasmkeep_server::GuestLog::new(args.guest_log_rate),
                 no_huge_pages: args.transparent_huge_pages == HugePages::Off,
+                experimental_wasi_0_3: args.experimental_wasi_0_3,
             },
         );
     }
@@ -885,6 +894,7 @@ fn dev(args: DevArgs) -> anyhow::Result<()> {
             no_huge_pages: args.transparent_huge_pages == HugePages::Off,
             env: args.env,
             access: args.access,
+            experimental_wasi_0_3: args.experimental_wasi_0_3,
         })
     }
 }
