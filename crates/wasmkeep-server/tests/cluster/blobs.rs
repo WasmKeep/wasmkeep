@@ -1071,7 +1071,12 @@ async fn node_link_uploads_are_charged_per_client_address() {
     assert_eq!(r.status, 429, "{}", r.body);
     let r = call(a.addr, "GET", &format!("{A}/head/up/2"), "", b"").await;
     assert!(!r.body.starts_with("5 image/png "), "{}", r.body);
-    // Another client has its own budget.
+    // Another client has its own budget. macOS configures no loopback
+    // address but 127.0.0.1, so binding 127.0.0.2 fails there (#531): that
+    // half runs on Linux only.
+    if cfg!(target_os = "macos") {
+        return;
+    }
     let r = exchange_from(other, a.addr, &put(&third)).await;
     assert_eq!(r.status, 201, "{}", r.body);
 }

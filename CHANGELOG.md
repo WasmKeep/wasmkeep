@@ -109,6 +109,10 @@ The text under a version's heading is its GitHub release text
 
 - **D: a hooks struct without `init` builds.** The `Actor` mixin took
   every struct's `init` property for the hook.
+- **A rollback's import check builds a one-slot engine.** It compiled the
+  kept components in an engine with the default 1,000-instance pool, a
+  large virtual reservation beside the node's own, only to read their
+  imports (#374).
 
 ## 0.13.1 (2026-12-10)
 
