@@ -34,8 +34,8 @@ different target, and does not make a language usable here.
 | **Python** | Supported (embedded runtime) | [Python SDK](../sdks/python), [componentize-py](https://github.com/bytecodealliance/componentize-py) (CPython embedded) | Counter, chat room and [jobs app](../examples/py-jobs) (KV and queue clients) pass. 18.7 MB, the largest; 259 µs of CPU per request (2.5× Rust) and 7.8 MB per actor (31×) ([measured](benchmarks.md#the-same-counter-in-every-language)) |
 | **Go (TinyGo)** | Supported | [Go SDK](../sdks/go); TinyGo (0.45 in CI) `-target=wasip2`, which writes a component directly | Counter, [chat room](../examples/go-chat-room) and [jobs app](../examples/go-jobs) (KV, queue and workflow clients) pass; 162 KB. 248 µs of CPU per request (2.4× Rust) with a p99 up to 40× its median (the garbage collector), 390 KB per actor ([measured](benchmarks.md#the-same-counter-in-every-language), on the counter before the SDK: the same host calls without the wrapper); see [Go](#go) |
 | **Go (standard)** | Experimental | [Go SDK](../sdks/go#standard-go), the same source as on TinyGo; [componentize-go](https://github.com/bytecodealliance/componentize-go) 0.5.4 with Go 1.27 | Counter, [chat room](../examples/go-std-chat-room) and [jobs app](../examples/go-std-jobs) pass, and outbound HTTP; 2.7 MB. No numbers from `bench/run.sh` yet (see [standard Go](#standard-go-through-componentize-go)) |
-| **D** | Experimental | [D SDK](../sdks/d) over `wit-bindgen d`; LDC (1.43 in CI) with `-betterC`, clang + wasi-libc, the WASI 0.1 adapter | Counter and [chat room](../examples/d-chat-room) pass; 88 KB. No numbers from `bench/run.sh` yet, no outbound HTTP or key-value and queue clients (see [D](#d)) |
-| **MoonBit** | Experimental | [MoonBit SDK](../sdks/moonbit) over `wit-bindgen moonbit`; `moon build --target wasm` (MoonBit 0.10.20 in CI), then `wasm-tools component embed --encoding utf16` and `component new` | Counter and [chat room](../examples/moonbit-chat-room) pass; 49 KB. The language is pre-1.0; no numbers from `bench/run.sh` yet, no outbound HTTP or key-value and queue clients (see [MoonBit](#moonbit)) |
+| **D** | Experimental | [D SDK](../sdks/d) over `wit-bindgen d`; LDC (1.43 in CI) with `-betterC`, clang + wasi-libc, the WASI 0.1 adapter | Counter, [chat room](../examples/d-chat-room) and [jobs app](../examples/d-jobs) (KV, queue and workflow clients) pass, and so does its outbound HTTP; 88 KB. No numbers from `bench/run.sh` yet (see [D](#d)) |
+| **MoonBit** | Experimental | [MoonBit SDK](../sdks/moonbit) over `wit-bindgen moonbit`; `moon build --target wasm` (MoonBit 0.10.20 in CI), then `wasm-tools component embed --encoding utf16` and `component new` | Counter, [chat room](../examples/moonbit-chat-room) and [jobs app](../examples/moonbit-jobs) (KV, queue and workflow clients) pass, and so does its outbound HTTP; 49 KB. The language is pre-1.0; no numbers from `bench/run.sh` yet (see [MoonBit](#moonbit)) |
 | **C# / .NET** | Experimental (spike) | [componentize-dotnet](https://github.com/bytecodealliance/componentize-dotnet) 0.8.0-preview with NativeAOT-LLVM, straight on its bindings | The [counter](../examples/csharp-counter) passes; 929 KB stripped. No SDK, chat room or numbers from `bench/run.sh`; every tool is preview (see [C#](#c-spike)) |
 
 ### Getting an SDK
@@ -109,7 +109,8 @@ open together. The helpers are new in `0.4.1`.
 | TypeScript (both engines) | `http.fetchAll` |
 | Go (TinyGo) | `FetchAll` |
 | Python | No outbound HTTP in the SDK yet; on componentize-py's own bindings, start each request with `outgoing_handler.handle` and wait on their futures together with `poll.poll` (tried by hand; not part of the shared tests) |
-| C, Zig, D, MoonBit | No outbound HTTP in the SDK yet |
+| D, MoonBit | One request at a time (`fetchUrl`, `fetch_url`); no batch helper yet |
+| C, Zig | No outbound HTTP in the SDK yet |
 
 ### A database kept by one actor
 
@@ -314,14 +315,16 @@ against wasi-libc as a reactor, and the WASI 0.1 adapter makes the
 component, as for C. `wit-bindgen d` generates the bindings, and the
 [D SDK](../sdks/d) wraps them: a struct of static hooks exported with
 `mixin Actor!S`, `exec`, `query` and `Rows` with parameters as plain D
-arguments, alarms, `call`, WebSockets, `env` and `self`. Without a
+arguments, alarms, `call`, WebSockets, `env`, `self` and outbound HTTP
+(`fetchUrl`), with the [key-value, queue](kv-and-queues.md#d) and
+[workflow](workflows.md#d) clients beside it. Without a
 garbage collector, everything the SDK returns lives until the event ends
 and is freed then.
 
-The [counter](../examples/d-counter) and [chat room](../examples/d-chat-room)
-pass the shared tests. D stays experimental until `bench/run.sh` measures
-it; the SDK has no outbound HTTP, key-value, queue or workflow clients
-yet. `-betterC` also means no D standard library parts that need the
+The [counter](../examples/d-counter), [chat room](../examples/d-chat-room)
+and [jobs app](../examples/d-jobs) pass the shared tests, and `fetchUrl`
+gives the Rust SDK's answers. D stays experimental until `bench/run.sh`
+measures it. `-betterC` also means no D standard library parts that need the
 runtime (most of Phobos): text is built with `reply`'s printf formats or
 arena memory.
 
@@ -335,15 +338,18 @@ calling the app's `actor` (an `@wasmkeep.Actor` of optional hooks). `moon
 build --target wasm` makes a core module with no WASI imports of its own,
 and `wasm-tools` makes the component, with UTF-16 strings (MoonBit's).
 The SDK wraps storage (`exec`, `query`, `Rows`), alarms, `call`,
-WebSockets, `env` and `self_address`; failures are MoonBit errors
+WebSockets, `env`, `self_address` and outbound HTTP (`fetch_url`), and has
+the [key-value, queue](kv-and-queues.md#moonbit) and
+[workflow](workflows.md#moonbit) clients; failures are MoonBit errors
 (`Failure`), raised from the SDK and caught at the hooks.
 
-The [counter](../examples/moonbit-counter) and
-[chat room](../examples/moonbit-chat-room) pass the shared tests.
-MoonBit stays experimental: the language is pre-1.0 (its string layout
-changed in 2026, so the compiler, core library and `wit-bindgen` are
-pinned together), `bench/run.sh` does not measure it yet, and the SDK has
-no outbound HTTP, key-value, queue or workflow clients. MoonBit's servers
+The [counter](../examples/moonbit-counter),
+[chat room](../examples/moonbit-chat-room) and
+[jobs app](../examples/moonbit-jobs) pass the shared tests, and
+`fetch_url` gives the Rust SDK's answers. MoonBit stays experimental: the
+language is pre-1.0 (its string layout changed in 2026, so the compiler,
+core library and `wit-bindgen` are pinned together), and `bench/run.sh`
+does not measure it yet. MoonBit's servers
 publish versions by their compiler version (`0.10.20+65efd5b93`, as
 `moon version --all` prints it), not by `moon`'s dated version; CI pins
 that one, checked by SHA-256.

@@ -6,8 +6,10 @@
 #   not read as a complete one;
 # - params_test.d, its init with storage faked (params.mjs): an unsigned
 #   parameter past long.max is a bind error, never sent wrapped.
-# Needs what examples/d-counter needs (LDC, clang, wasi-libc, wit-bindgen)
-# and Node.
+# Then wire_test.d, compiled for the host: the kv, queue and workflow
+# clients' framing, codecs, shard hash and read cache (wasmkeep_wire.d).
+# Needs what examples/d-counter needs (LDC, clang, wasi-libc, wit-bindgen),
+# Node, and a C linker for the host.
 set -euo pipefail
 cd "$(dirname "$0")"
 WIT=../../../crates/wasmkeep-wit/wit
@@ -29,3 +31,5 @@ build body_test
 node ../../test/fake-http.mjs "$out/body_test.wasm"
 build params_test
 node params.mjs "$out/params_test.wasm"
+"$LDC" -betterC -O -I.. -od="$out/wire" -of="$out/wire_test" wire_test.d ../wasmkeep_wire.d
+"$out/wire_test"

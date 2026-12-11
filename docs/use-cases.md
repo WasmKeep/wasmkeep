@@ -73,7 +73,7 @@ leans on. Where the repository has a working example, it is linked.
   handler fails, fired by another node if its owner dies), outbound HTTP,
   `exec-durable` for steps that must not be lost; for multi-step work, the
   durable [workflows](workflows.md) library (Rust and TypeScript, with
-  clients in Go, Python, C and Zig), which runs each workflow on an
+  clients in Go, Python, C, Zig, D and MoonBit), which runs each workflow on an
   ordinary actor.
 - **Why actors**: the schedule lives with the state it acts on; there is
   no cron, job table or lock to keep consistent.

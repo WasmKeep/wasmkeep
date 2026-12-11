@@ -248,3 +248,20 @@ async fn python() {
         scenario("python", &app).await;
     }
 }
+
+/// D, with the D SDK's workflow client (`./build.sh` in examples/d-jobs).
+#[tokio::test(flavor = "multi_thread")]
+async fn d() {
+    if let Some(app) = prebuilt("d-jobs", "jobs.wasm") {
+        scenario("d", &app).await;
+    }
+}
+
+/// MoonBit, with the MoonBit SDK's workflow client (`./build.sh` in
+/// examples/moonbit-jobs).
+#[tokio::test(flavor = "multi_thread")]
+async fn moonbit() {
+    if let Some(app) = prebuilt("moonbit-jobs", "jobs.wasm") {
+        scenario("moonbit", &app).await;
+    }
+}
