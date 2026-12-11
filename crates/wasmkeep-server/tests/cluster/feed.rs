@@ -996,7 +996,7 @@ async fn feed_f4_whole_app_restore_and_recreate() {
     .unwrap();
     assert_eq!(poll(&args, &reader, "").await.unwrap(), 2);
     let app = AppRef::new(store.clone(), "", "default", "shop");
-    assert!(app.recreate(Duration::from_millis(500)).await.unwrap());
+    assert!(super::app_delete::recreate_when_quiet(&app, Duration::from_millis(500)).await);
     deploy(&store).await.unwrap();
     let fresh = tempfile::tempdir().unwrap();
     let (node, follows) = app_node_following("feed-new", fresh.path(), &store)

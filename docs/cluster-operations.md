@@ -1075,7 +1075,8 @@ each, but they grow with use, not with what is live, so size them:
   the collection of assets does not stop for either): version
   collection sends no delete once the app has a tombstone or a restore
   fence, the restore and `deploy --recreate` wait out a delete already
-  sent, and every command that writes `current` checks the version's
+  sent (timed on the bucket's clock, so a machine whose clock runs ahead
+  does not cut the wait short), and every command that writes `current` checks the version's
   objects afterwards ([ADR 0012](adr/0012-bucket-garbage-collection.md),
   amendment for #563, which also names what it does not cover: a
   collecting command paused for longer than the bucket client's timeout,

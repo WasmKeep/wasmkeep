@@ -149,6 +149,23 @@ async fn delete(store: &Arc<dyn ObjectStore>) -> Result<String, DeployError> {
     .await
 }
 
+/// `app.recreate(late)`, again every 100 ms while it is refused as too
+/// soon (its wait counts the bucket stamps' resolution too), for at most
+/// 10 s.
+pub(super) async fn recreate_when_quiet(app: &AppRef, late: Duration) -> bool {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        match app.recreate(late).await {
+            Err(DeployError::Refused(m))
+                if m.contains("may still land") && tokio::time::Instant::now() < deadline =>
+            {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            other => return other.unwrap(),
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn deleting_an_app_stops_its_nodes_removes_its_data_and_refuses_it() {
     use object_store::ObjectStoreExt as _;
@@ -236,7 +253,7 @@ async fn deleting_an_app_stops_its_nodes_removes_its_data_and_refuses_it() {
         "{too_soon:?}"
     );
     let late = Duration::from_millis(500);
-    assert!(app.recreate(late).await.unwrap());
+    assert!(recreate_when_quiet(&app, late).await);
     assert!(app.tombstone().await.unwrap().is_none());
     assert!(
         !app.recreate(late).await.unwrap(),
@@ -390,7 +407,7 @@ async fn delete_and_recreate_keep_the_app_format_setting() {
         "not one of the app's keys"
     );
     delete(&store).await.unwrap();
-    assert!(app.recreate(Duration::from_millis(500)).await.unwrap());
+    assert!(recreate_when_quiet(&app, Duration::from_millis(500)).await);
     let body = store.get(&setting).await.unwrap().bytes().await.unwrap();
     assert_eq!(&body[..], app_format::ENABLED_BODY);
 }
@@ -969,6 +986,192 @@ async fn a_collection_beside_a_delete_leaves_the_recreated_version_whole() {
             "{key} of the current version is gone (the collector sent a delete after the \
              tombstone: {sent})"
         );
+    }
+}
+
+/// #577 (B): `--recreate` judges its wait on the bucket's clock, never on
+/// its own machine's. Here the recreating machine's clock is 60 s ahead of
+/// the bucket's (and of the deleting machine's, which wrote the
+/// tombstone's `at`): the bucket's stamps are 60 s behind this process's
+/// clock. A collection sent its first version delete before the tombstone
+/// was written, and the bucket holds it for 1 s, well within `late`.
+/// Judged on the local clock, the tombstone looks a minute old, the
+/// recreate goes ahead at once, the same components make the first
+/// version id again, and the held delete lands on it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_recreate_on_a_clock_ahead_waits_for_a_delete_sent_before_the_tombstone() {
+    use object_store::ObjectStoreExt as _;
+    const AHEAD: Duration = Duration::from_secs(60);
+    let gate = Arc::new(Gate::default());
+    let store: Arc<dyn ObjectStore> = Arc::new(StampsBehind {
+        inner: Arc::new(HeldVersionDelete {
+            inner: Arc::new(InMemory::new()),
+            gate: Arc::clone(&gate),
+        }),
+        behind: AHEAD,
+    });
+    let app = app_ref(&store);
+    let rt = deploy_runtime();
+    let code = |i: usize| {
+        if i.is_multiple_of(2) {
+            counter_wasm().to_vec()
+        } else {
+            test_actor_wasm().to_vec()
+        }
+    };
+    let first = app.deploy(&rt, vec![("c".into(), code(0))]).await.unwrap();
+    for i in 1..7 {
+        app.deploy(&rt, vec![("c".into(), code(i))]).await.unwrap();
+    }
+    // The collection sends its first delete of the first version before
+    // any tombstone: the bucket holds it.
+    gate.armed.store(true, Ordering::SeqCst);
+    let collector = tokio::spawn({
+        let app = app_ref(&store);
+        async move {
+            app.collect_versions(wasmkeep_server::apps::KEEP_PREVIOUS, Duration::ZERO)
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(10), gate.reached.notified())
+        .await
+        .expect("the collection sends a delete of the first version");
+    // `app delete`, by a machine whose clock agrees with the bucket's.
+    let behind = u64::try_from(AHEAD.as_millis()).unwrap();
+    let tombstone = format!(
+        "wasmkeep-app-deleted 1\nby test\nat {}\nid 0123456789abcdef0123456789abcdef\n",
+        now_ms() - behind
+    );
+    assert!(app.write_tombstone(&tombstone).await.unwrap());
+    let done = delete(&store).await.unwrap();
+    assert!(done.starts_with("Deleted default/shop"), "{done}");
+    // The held delete lands 1 s from now.
+    let opener = tokio::spawn({
+        let gate = Arc::clone(&gate);
+        async move {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            gate.open.send_replace(true);
+        }
+    });
+    let late = Duration::from_secs(5);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    let mut refused = 0;
+    loop {
+        match app.recreate(late).await {
+            Ok(true) => break,
+            Err(DeployError::Refused(m))
+                if m.contains("may still land") && tokio::time::Instant::now() < deadline =>
+            {
+                refused += 1;
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    // Refused first: the tombstone is seconds old on the bucket's clock.
+    assert!(refused > 0, "--recreate went ahead at once");
+    let again = app.deploy(&rt, vec![("c".into(), code(0))]).await.unwrap();
+    assert_eq!(again.version, first.version, "the same id again");
+    opener.await.unwrap();
+    let _ = collector.await.unwrap();
+    let current = app.current().await.unwrap().unwrap();
+    assert_eq!(current.version, first.version);
+    for key in ["manifest", "c.wasm"] {
+        let path = object_store::path::Path::from(format!(
+            "apps/{TENANT}/{APP}/{}/{key}",
+            current.version
+        ));
+        assert!(
+            store.head(&path).await.is_ok(),
+            "{key} of the current version is gone (the recreate was refused {refused} times)"
+        );
+    }
+}
+
+/// A bucket whose clock is `behind` this process's: every `Last-Modified`
+/// it reports is that much earlier than the local time of the write.
+#[derive(Debug)]
+struct StampsBehind {
+    inner: Arc<dyn ObjectStore>,
+    behind: Duration,
+}
+
+impl std::fmt::Display for StampsBehind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "stamps-behind")
+    }
+}
+
+#[async_trait::async_trait]
+impl ObjectStore for StampsBehind {
+    async fn put_opts(
+        &self,
+        p: &object_store::path::Path,
+        b: object_store::PutPayload,
+        o: object_store::PutOptions,
+    ) -> object_store::Result<object_store::PutResult> {
+        self.inner.put_opts(p, b, o).await
+    }
+    async fn put_multipart_opts(
+        &self,
+        p: &object_store::path::Path,
+        o: object_store::PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        self.inner.put_multipart_opts(p, o).await
+    }
+    async fn get_opts(
+        &self,
+        p: &object_store::path::Path,
+        o: object_store::GetOptions,
+    ) -> object_store::Result<object_store::GetResult> {
+        let mut got = self.inner.get_opts(p, o).await?;
+        got.meta.last_modified -= self.behind;
+        Ok(got)
+    }
+    fn delete_stream(
+        &self,
+        paths: futures_util::stream::BoxStream<
+            'static,
+            object_store::Result<object_store::path::Path>,
+        >,
+    ) -> futures_util::stream::BoxStream<'static, object_store::Result<object_store::path::Path>>
+    {
+        self.inner.delete_stream(paths)
+    }
+    fn list(
+        &self,
+        p: Option<&object_store::path::Path>,
+    ) -> futures_util::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+    {
+        use futures_util::StreamExt as _;
+        let behind = self.behind;
+        self.inner
+            .list(p)
+            .map(move |m| {
+                m.map(|mut m| {
+                    m.last_modified -= behind;
+                    m
+                })
+            })
+            .boxed()
+    }
+    async fn list_with_delimiter(
+        &self,
+        p: Option<&object_store::path::Path>,
+    ) -> object_store::Result<object_store::ListResult> {
+        let mut listed = self.inner.list_with_delimiter(p).await?;
+        for m in &mut listed.objects {
+            m.last_modified -= self.behind;
+        }
+        Ok(listed)
+    }
+    async fn copy_opts(
+        &self,
+        a: &object_store::path::Path,
+        b: &object_store::path::Path,
+        o: object_store::CopyOptions,
+    ) -> object_store::Result<()> {
+        self.inner.copy_opts(a, b, o).await
     }
 }
 

@@ -310,6 +310,11 @@ fn bucket(e: impl std::fmt::Display) -> DeployError {
     DeployError::Bucket(e.to_string())
 }
 
+/// An object's `Last-Modified`, the bucket's clock, in ms since the epoch.
+fn stamp_ms(meta: &object_store::ObjectMeta) -> u64 {
+    u64::try_from(meta.last_modified.timestamp_millis()).unwrap_or(0)
+}
+
 /// Where an app lives in the bucket.
 #[derive(Debug, Clone)]
 pub struct AppRef {
@@ -595,7 +600,10 @@ impl AppRef {
     /// app has no tombstone (nothing to do). Refused until `late` has
     /// passed since the tombstone and since any of the app's nodes last
     /// wrote its heartbeat ([`LATE_WRITES`]): a write sent before then may
-    /// still land.
+    /// still land. Every time is the bucket's (#577): the stamps of those
+    /// writes, against the stamp of a probe this writes plus the time
+    /// elapsed since it was read; no machine's clock is compared with
+    /// another's.
     ///
     /// # Errors
     /// Something is left (run `app delete` again), too soon, or the bucket.
@@ -604,44 +612,38 @@ impl AppRef {
         let Some(body) = self.tombstone().await? else {
             return Ok(false);
         };
-        // When the tombstone was written, by the deleting command's clock
-        // (`at`, read before its write) and by the bucket's stamp of the
-        // write, whichever is later: a collection pass sends no delete once
-        // it can read the tombstone (#563), and a delete it sent before
-        // lands within `late`. The stamp is truncated to the second, which
-        // the margin of [`LATE_WRITES`] over a request timeout covers.
-        let stored = match self.store.head(&self.path(TOMBSTONE)).await {
-            Ok(meta) => u64::try_from(meta.last_modified.timestamp_millis()).unwrap_or(0),
-            Err(object_store::Error::NotFound { .. }) => 0,
+        // A collection pass sends no delete once it can read the tombstone
+        // (#563), and a delete it sent before lands within `late` of it.
+        // When the tombstone's write landed, on the bucket's clock: its
+        // stamp. Its `at` (the deleting machine's clock) is not used.
+        let seen = match self.store.head(&self.path(TOMBSTONE)).await {
+            Ok(meta) => meta,
+            // Removed since it was read: another --recreate finished.
+            Err(object_store::Error::NotFound { .. }) => return Ok(false),
             Err(e) => return Err(bucket(e)),
         };
-        let written = body
-            .lines()
-            .find_map(|l| l.strip_prefix("at ")?.parse::<u64>().ok())
-            .unwrap_or(0)
-            .max(stored);
-        let heartbeats = wasmkeep_cluster::membership::all_heartbeats(
-            &wasmkeep_cluster::object_store::ObjectStoreBucket::new(
-                Arc::clone(&self.store),
-                self.prefix.clone(),
-            ),
-        )
-        .await
-        .map_err(bucket)?;
+        let written = stamp_ms(&seen);
         let served = self.name();
-        let last = heartbeats
-            .iter()
-            .filter(|n| n.app == served)
-            .map(|n| n.written_at_ms)
+        let last = self
+            .heartbeats_stored(&served)
+            .await?
+            .into_iter()
             .fold(written, u64::max);
-        let now = u64::try_from(crate::alarm::now_ms_i64()).unwrap_or(0);
-        let ready = last.saturating_add(u64::try_from(late.as_millis()).unwrap_or(u64::MAX));
-        if now < ready {
-            return Err(DeployError::Refused(format!(
-                "{served} was deleted moments ago: a write its nodes sent may still land; \
-                 --recreate in {}s",
-                (ready - now).div_ceil(1000)
-            )));
+        // A zero `late` says no request lands late: nothing to wait for.
+        if !late.is_zero() {
+            // The stamps are truncated to the second: one may be up to
+            // that much earlier than the write it dates.
+            let ready = last
+                .saturating_add(wasmkeep_cluster::restore_fence::STAMP_RESOLUTION_MS)
+                .saturating_add(u64::try_from(late.as_millis()).unwrap_or(u64::MAX));
+            let now = self.bucket_now().await?;
+            if now < ready {
+                return Err(DeployError::Refused(format!(
+                    "{served} was deleted moments ago: a write its nodes sent may still land; \
+                     --recreate in {}s",
+                    (ready - now).div_ceil(1000)
+                )));
+            }
         }
         let left = self.app_keys().await?;
         if !left.is_empty() {
@@ -649,6 +651,18 @@ impl AppRef {
                 "the deleted app still has data in the bucket: run `wasmkeep app delete` again to \
                  finish removing it, then --recreate",
             ));
+        }
+        // The tombstone the wait was timed from is still the one there:
+        // another `app delete` since would have to be waited out anew.
+        match self.store.head(&self.path(TOMBSTONE)).await {
+            Ok(meta) if meta.e_tag == seen.e_tag && meta.last_modified == seen.last_modified => {}
+            Ok(_) => {
+                return Err(DeployError::Refused(format!(
+                    "{served}'s tombstone changed while --recreate checked it; run it again"
+                )));
+            }
+            Err(object_store::Error::NotFound { .. }) => return Ok(false),
+            Err(e) => return Err(bucket(e)),
         }
         self.store
             .put(&self.path(RECREATED), PutPayload::from(body.into_bytes()))
@@ -658,6 +672,71 @@ impl AppRef {
             Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(true),
             Err(e) => Err(bucket(e)),
         }
+    }
+
+    /// The bucket stamps (`Last-Modified`) of the heartbeats of the nodes
+    /// that serve `served`, never the times the nodes wrote in them by
+    /// their own clocks.
+    async fn heartbeats_stored(&self, served: &str) -> Result<Vec<u64>, DeployError> {
+        use futures_util::TryStreamExt as _;
+        use wasmkeep_cluster::membership::NODES_PREFIX;
+        // The bodies first, then the stamps: a heartbeat written between
+        // the two reads is dated by its later write.
+        let heartbeats = wasmkeep_cluster::membership::all_heartbeats(
+            &wasmkeep_cluster::object_store::ObjectStoreBucket::new(
+                Arc::clone(&self.store),
+                self.prefix.clone(),
+            ),
+        )
+        .await
+        .map_err(bucket)?;
+        let ours: Vec<StorePath> = heartbeats
+            .into_iter()
+            .filter(|n| n.app == served)
+            .map(|n| StorePath::from(format!("{}{NODES_PREFIX}{}", self.prefix, n.id)))
+            .collect();
+        if ours.is_empty() {
+            return Ok(Vec::new());
+        }
+        let folder = format!("{}{NODES_PREFIX}", self.prefix);
+        let stamps: BTreeMap<StorePath, u64> = self
+            .store
+            .list(Some(&StorePath::from(folder.trim_end_matches('/'))))
+            .map_ok(|m| (m.location.clone(), stamp_ms(&m)))
+            .try_collect()
+            .await
+            .map_err(bucket)?;
+        let mut out = Vec::with_capacity(ours.len());
+        for key in &ours {
+            match stamps.get(key) {
+                Some(stamp) => out.push(*stamp),
+                // Removed between the two reads: counted as written now.
+                None => out.push(self.bucket_now().await?),
+            }
+        }
+        Ok(out)
+    }
+
+    /// A lower bound of the bucket's clock now, in ms: the stamp of a
+    /// probe object this writes (outside every app, removed after), plus
+    /// the time elapsed since the stamp was read. The write landed before
+    /// the read returned, and a stamp is never later than its write.
+    async fn bucket_now(&self) -> Result<u64, DeployError> {
+        let probe = StorePath::from(format!(
+            "{}probe/clock/{}",
+            self.prefix,
+            wasmkeep_cluster::control::new_request_id()
+        ));
+        self.store
+            .put(&probe, PutPayload::from_static(b"wasmkeep clock probe\n"))
+            .await
+            .map_err(bucket)?;
+        let read = self.store.head(&probe).await;
+        let since = std::time::Instant::now();
+        // Best effort: a probe left behind is outside every app.
+        let _ = self.store.delete(&probe).await;
+        let stamp = stamp_ms(&read.map_err(bucket)?);
+        Ok(stamp.saturating_add(u64::try_from(since.elapsed().as_millis()).unwrap_or(u64::MAX)))
     }
 
     /// Before a node serves the app (ADR 0028): refuses an app with a
