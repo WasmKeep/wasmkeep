@@ -70,7 +70,15 @@ first, and they change places if a user's need or a measurement says so.
      proposed).
    - Wasmtime 51, measured against 0.14, and a few old paths removed
      (`cluster markers clean` among them).
-3. `0.16.0`: **faster, and compared, on dedicated hardware.**
+3. `0.16.0`: **the scaling patterns out of preview.** Aggregation
+   trees ([ADR 0047](docs/adr/0047-aggregation-trees-on-the-directory.md))
+   and sharding with controlled resharding
+   ([ADR 0049](docs/adr/0049-sharding-on-the-directory.md)) with settled
+   interfaces, in more SDKs than Rust and TypeScript, each shown under
+   node kills: a large room, a sharded store split and merged while it
+   serves, aggregation under churn. Their scale on three small nodes is
+   measured and stated. Also connection pool limits for a whole cluster.
+4. `0.17.0`: **faster, and compared, on dedicated hardware.**
    Performance targets on dedicated hardware with a stated scale
    envelope; the comparison with celld on a cloud bucket with a node per
    machine ([one machine is measured](docs/compared-with-celld.md)); a
@@ -78,8 +86,8 @@ first, and they change places if a user's need or a measurement says so.
    [comparison suite](#stretch-goal-the-benchmark-showdown) anyone can
    run; and the speed fixes those numbers call for, fewer bucket writes
    per event among them. Until then, numbers come from three small
-   nodes and one bucket, and say so. Also connection pool limits for a
-   whole cluster, and the design record of what `1.0` promises.
+   nodes and one bucket, and say so. Also the design record of what
+   `1.0` promises.
 
 Required before a stable `1.0`: within `1.x`, every upgrade is rolling,
 one node at a time. Each release above proves it once more.
