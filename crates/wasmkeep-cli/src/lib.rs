@@ -32,6 +32,36 @@ pub fn open_bucket_unchecked(
     Ok((store, prefix.to_owned()))
 }
 
+/// How long after a delete's release an upload given up on may still land
+/// (`ClusterConfig::late_landing`): the request timeout of the bucket
+/// client [`open_bucket_unchecked`] builds, as the environment sets it
+/// (`AWS_TIMEOUT`), and never less than `default` (#522). A timeout that
+/// is disabled or cannot be read keeps `default`, with a warning.
+pub fn late_landing(default: std::time::Duration) -> std::time::Duration {
+    late_landing_of(&object_store::aws::AmazonS3Builder::from_env(), default)
+}
+
+fn late_landing_of(
+    builder: &object_store::aws::AmazonS3Builder,
+    default: std::time::Duration,
+) -> std::time::Duration {
+    use object_store::ClientConfigKey;
+    use object_store::aws::AmazonS3ConfigKey;
+    let configured = builder.get_config_value(&AmazonS3ConfigKey::Client(ClientConfigKey::Timeout));
+    match configured.as_deref().map(humantime::parse_duration) {
+        Some(Ok(timeout)) => timeout.max(default),
+        Some(Err(_)) | None => {
+            tracing::warn!(
+                timeout = configured.as_deref().unwrap_or("none"),
+                default_secs = default.as_secs(),
+                "the bucket client's request timeout is disabled or unreadable: a delete's \
+                 second erase keeps its default delay, which assumes a 30 s timeout"
+            );
+            default
+        }
+    }
+}
+
 /// Splits an S3 URL into bucket and prefix.
 pub fn parse_bucket(url: &str) -> anyhow::Result<(&str, &str)> {
     let rest = url
@@ -124,6 +154,49 @@ fn private_builder() -> tempfile::Builder<'static, 'static> {
         builder.permissions(std::fs::Permissions::from_mode(0o700));
     }
     builder
+}
+
+#[cfg(test)]
+mod late_landing_tests {
+    use std::time::Duration;
+
+    use object_store::ClientConfigKey;
+    use object_store::aws::{AmazonS3Builder, AmazonS3ConfigKey};
+
+    use super::late_landing_of;
+
+    const DEFAULT: Duration = Duration::from_secs(30);
+
+    fn with_timeout(value: &str) -> AmazonS3Builder {
+        AmazonS3Builder::new()
+            .with_config(AmazonS3ConfigKey::Client(ClientConfigKey::Timeout), value)
+    }
+
+    #[test]
+    fn the_clients_default_timeout_gives_the_default() {
+        assert_eq!(late_landing_of(&AmazonS3Builder::new(), DEFAULT), DEFAULT);
+    }
+
+    #[test]
+    fn a_longer_timeout_from_the_environment_lengthens_it() {
+        assert_eq!(
+            late_landing_of(&with_timeout("2m"), DEFAULT),
+            Duration::from_secs(120)
+        );
+        assert_eq!(
+            late_landing_of(&with_timeout("90 seconds"), DEFAULT),
+            Duration::from_secs(90)
+        );
+    }
+
+    #[test]
+    fn a_shorter_or_unreadable_timeout_keeps_the_default() {
+        assert_eq!(late_landing_of(&with_timeout("5s"), DEFAULT), DEFAULT);
+        assert_eq!(late_landing_of(&with_timeout("soon"), DEFAULT), DEFAULT);
+        let disabled = AmazonS3Builder::new()
+            .with_client_options(object_store::ClientOptions::new().with_timeout_disabled());
+        assert_eq!(late_landing_of(&disabled, DEFAULT), DEFAULT);
+    }
 }
 
 #[cfg(all(test, unix))]

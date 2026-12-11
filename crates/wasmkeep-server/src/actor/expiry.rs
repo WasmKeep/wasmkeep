@@ -28,12 +28,21 @@
 //! was lost, an upload that landed after it) is deleted again: for a class
 //! with an idle limit, which the idle sweep leaves out, that visit is the
 //! retry.
+//!
+//! The memory is lost with a restart or a change of collecting node, and
+//! deleted records keep their old idle origin, so they sort first. Visits
+//! that find an actor deleted therefore have a cap of their own
+//! ([`Budget`], 1,000 a pass) and do not consume the 100 expiries (#521):
+//! the pass takes its candidates in rounds, as many as both caps still
+//! allow, until a cap is spent or no candidate is left. Each pass also
+//! sets the gauge `wasmkeep_expiry_due`, the records past their limit it
+//! listed (#479).
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use super::*;
 use crate::cluster::RECORD_CHANGED;
-use wasmkeep_cluster::expiry::{Listed, MAX_PER_PASS, PARALLEL, candidates, deleted_at_head};
+use wasmkeep_cluster::expiry::{Budget, Listed, PARALLEL, candidates, deleted_at_head};
 use wasmkeep_cluster::node_lease::Hold;
 use wasmkeep_cluster::replication::{Listing, SegmentId};
 use wasmkeep_cluster::state_root::Family;
@@ -296,6 +305,10 @@ pub(super) async fn expiry_loop(service: std::sync::Weak<ServiceInner>, cluster:
                 .load(std::sync::atomic::Ordering::Acquire)
             || !cluster.collects_expiry()
         {
+            // No pass here: no backlog of this node's to show.
+            crate::metrics::METRICS
+                .expiry_due
+                .store(0, std::sync::atomic::Ordering::Relaxed);
             continue;
         }
         if skipped.len() > SKIPPED_MAX {
@@ -320,9 +333,12 @@ async fn pass(
             return;
         }
     };
-    let mut budget = MAX_PER_PASS;
+    let mut budget: Budget = cluster.expiry_budget;
+    // Records past their limit this pass listed (#479); a class not
+    // reached (the budget spent first) is not listed, so not counted.
+    let mut due_seen = 0_u64;
     for (class, idle) in limits {
-        if budget == 0 {
+        if budget.round() == 0 {
             break;
         }
         if !read(&inner.classes).contains_key(class) {
@@ -358,7 +374,9 @@ async fn pass(
             .map(|(_, n)| n.clone())
             .collect();
         let folder = cluster.state_root().key(Family::Owners, class);
-        let chosen = candidates(
+        // Every record due, oldest first: the gauge's count, then taken in
+        // rounds while the budget lasts.
+        let due = candidates(
             listed,
             &with_alarm,
             |l| {
@@ -369,41 +387,71 @@ async fn pass(
             },
             now,
             idle_ms,
-            budget,
+            usize::MAX,
         );
-        budget -= chosen.len();
-        crate::metrics::METRICS
-            .expiry_candidates
-            .fetch_add(chosen.len() as u64, std::sync::atomic::Ordering::Relaxed);
-        let outcomes: Vec<(Listed, Expired)> =
-            futures_util::StreamExt::collect(futures_util::StreamExt::buffer_unordered(
-                futures_util::stream::iter(chosen.into_iter().map(|l| {
-                    let (inner, cluster, class) =
-                        (Arc::clone(inner), Arc::clone(cluster), class.clone());
-                    async move {
-                        let outcome = expire_one(&inner, &cluster, &class, &l).await;
-                        (l, outcome)
-                    }
-                })),
-                PARALLEL,
-            ))
-            .await;
-        for (l, outcome) in outcomes {
-            let reason = match &outcome {
-                Expired::Done => continue,
-                Expired::Changed => "changed",
-                Expired::Kept(reason) => reason,
-                Expired::Refused(_) => "failed",
-            };
-            crate::metrics::expiry_kept(reason);
-            if matches!(
-                outcome,
-                Expired::Changed | Expired::Kept("active" | "socket")
-            ) {
-                skipped.insert((class.clone(), l.name, l.version));
+        due_seen = due_seen.saturating_add(due.len() as u64);
+        let mut due = due.into_iter();
+        loop {
+            let chosen: Vec<Listed> = due.by_ref().take(budget.round()).collect();
+            if chosen.is_empty() {
+                break;
             }
+            crate::metrics::METRICS
+                .expiry_candidates
+                .fetch_add(chosen.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            let visits = chosen.len();
+            let found_deleted = visit(inner, cluster, class, chosen, skipped).await;
+            budget.spend(found_deleted, visits - found_deleted);
         }
     }
+    crate::metrics::METRICS
+        .expiry_due
+        .store(due_seen, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// One round of a pass: `chosen`'s expiries, [`PARALLEL`] at a time, each
+/// outcome counted. How many found the actor already deleted
+/// (`Kept("deleted")`), which spend their own cap (#521).
+async fn visit(
+    inner: &Arc<ServiceInner>,
+    cluster: &Arc<Cluster>,
+    class: &str,
+    chosen: Vec<Listed>,
+    skipped: &mut HashSet<(String, String, String)>,
+) -> usize {
+    let outcomes: Vec<(Listed, Expired)> =
+        futures_util::StreamExt::collect(futures_util::StreamExt::buffer_unordered(
+            futures_util::stream::iter(chosen.into_iter().map(|l| {
+                let (inner, cluster, class) =
+                    (Arc::clone(inner), Arc::clone(cluster), class.to_owned());
+                async move {
+                    let outcome = expire_one(&inner, &cluster, &class, &l).await;
+                    (l, outcome)
+                }
+            })),
+            PARALLEL,
+        ))
+        .await;
+    let mut found_deleted = 0;
+    for (l, outcome) in outcomes {
+        let reason = match &outcome {
+            Expired::Done => continue,
+            Expired::Changed => "changed",
+            Expired::Kept(reason) => reason,
+            Expired::Refused(_) => "failed",
+        };
+        crate::metrics::expiry_kept(reason);
+        if matches!(outcome, Expired::Kept("deleted")) {
+            found_deleted += 1;
+        }
+        if matches!(
+            outcome,
+            Expired::Changed | Expired::Kept("active" | "socket")
+        ) {
+            skipped.insert((class.to_owned(), l.name, l.version));
+        }
+    }
+    found_deleted
 }
 
 /// One candidate: its job in the actor's mailbox, unless the actor is in

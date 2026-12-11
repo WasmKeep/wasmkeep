@@ -5,13 +5,68 @@
 //! retention, and reads every remaining version's manifest and index before
 //! deleting an unused object. Unknown or unreadable references stop the pass.
 //!
-//! Only versions in the current version's lineage (its `previous` chain)
-//! are candidates, never a directory outside it: one a concurrent deploy
-//! is still writing, or one a deploy left behind when it failed, is not
-//! touched. The current version and the [`KEEP_PREVIOUS`] before it are
+//! The first rule takes only versions in the current version's lineage
+//! (its `previous` chain), never a directory outside it: one a concurrent
+//! deploy is still writing, or one a deploy left behind when it failed, is
+//! left to the second rule below. The current version and the [`KEEP_PREVIOUS`] before it are
 //! kept, since rollback walks that chain; older ancestors go once their
 //! manifest is older than the retention window. Each is deleted manifest
 //! first, so a half-deleted version has no manifest and no node loads it.
+//!
+//! **Versions outside the lineage** (#483): a version a rollback stepped
+//! back from, a directory a failed deploy left, the versions behind one
+//! whose manifest is gone. A second rule ([`AppRef::collect_orphans_at`])
+//! deletes only a directory that no deploy can ever point `current` at
+//! again, whatever happens while the pass runs: the rule does not rest on
+//! timing.
+//!
+//! Why such directories exist and how they are told: a version id hashes
+//! the manifest with its `previous` (`Manifest::version_id`), and a deploy
+//! writes, or finds already written (`put_once`) and adopts, only the
+//! version whose `previous` is the `current` it read. So a directory can
+//! become current again only if its `previous` can. `current` itself
+//! moves only to a child of `current` (a deploy) or to the `previous` of
+//! `current` whose manifest reads (a rollback): what can be current, now
+//! or later, is the lineage (every version the walk from `current`
+//! reaches), and, by the first rule, any directory whose `previous` can.
+//! A pass takes that closure over what the bucket holds:
+//!
+//! - **can be current again** ("adoptable"): every version of the
+//!   lineage; every directory whose `previous` cannot be told (no
+//!   manifest, as a deploy still uploading or one that failed before its
+//!   manifest, one that cannot be read, a `previous` of none, anything
+//!   but objects directly under it); and every directory whose
+//!   `previous` is adoptable, again and again until nothing changes;
+//! - **collected**: every other directory named like a generated id (16
+//!   lowercase hex digits; nothing else beside the versions, such as
+//!   `current`, `secrets`, `_assets` or the app's markers, is ever a
+//!   candidate), once every object in it is older than the retention
+//!   window, manifest first.
+//!
+//! A collected directory's `previous` is a version that is neither in
+//! the lineage nor adoptable: gone (the lineage rule or this one removed
+//! it, oldest first, and nothing behind it in the chain can be current),
+//! or itself collected. It cannot become current, by the same argument,
+//! so no deploy can produce the collected id while the pass deletes it,
+//! nor after. Nothing is collected while the lineage is not known to its
+//! end (a manifest present but unreadable, perhaps from a newer WasmKeep,
+//! an id that is not one, or a cycle). `current` is also read again
+//! before each delete, and the pass stops if it changed.
+//!
+//! That argument covers deploys and rollbacks, the two ways `current`
+//! moves. Two commands replace the app instead: `backup restore
+//! --in-place` and `app delete` followed by a new deploy. Both remove
+//! `current` before they write anything back, so against them the
+//! protection is the read before each delete: the pass stops, and at
+//! most the one delete already sent can land after them, as for the
+//! lineage rule. A command added later that moves `current` any other
+//! way must revisit this rule. A pass cut short after a manifest leaves
+//! a directory without one, which then stays.
+//!
+//! No node needs such a directory: nodes load only the version `current`
+//! names, and a rollback walks the lineage. A version rolled back from
+//! stays while its `previous` is in the lineage, so until the lineage
+//! rule has removed that version.
 
 use std::collections::HashSet;
 use std::time::Duration;
@@ -28,7 +83,9 @@ impl AppRef {
     /// Deletes the versions in the current version's lineage beyond the
     /// current one and the `keep_previous` before it, once each stopped
     /// being current more than `retention` ago (when the version after it
-    /// was written), then collects unused assets. Returns the version count;
+    /// was written), and the directories outside the lineage that no deploy
+    /// can adopt any more (the module's "Versions outside the lineage"),
+    /// then collects unused assets. Returns the version count;
     /// [`Self::collect`] also returns the asset count.
     ///
     /// Run by `wasmkeep deploy` after every deploy and rollback, never by
@@ -146,6 +203,183 @@ impl AppRef {
     fn manifest_path(&self, version: &str) -> object_store::path::Path {
         self.path(&format!("{version}/manifest"))
     }
+
+    /// Deletes the version directories that can never be current again
+    /// (see the module's "Versions outside the lineage"), once each is
+    /// older than `retention`, measured against `now_ms`. Returns how many
+    /// went. Stops at `start`'s deadline, or once `current` changes.
+    async fn collect_orphans_at(
+        &self,
+        retention: Duration,
+        now_ms: i64,
+        start: Option<tokio::time::Instant>,
+    ) -> Result<usize, DeployError> {
+        let Some(current) = self.current().await? else {
+            return Ok(0);
+        };
+        let Some(lineage) = self.whole_lineage(&current.version).await? else {
+            return Ok(0);
+        };
+        let listed = self
+            .store
+            .list_with_delimiter(Some(&self.path("")))
+            .await
+            .map_err(bucket)?;
+        let mut orphans: Vec<String> = listed
+            .common_prefixes
+            .iter()
+            .filter_map(|p| p.filename().map(str::to_owned))
+            .filter(|id| is_generated_id(id) && !lineage.contains(id))
+            .collect();
+        orphans.sort();
+        // Each directory's objects and its `previous`, if it can be told.
+        let mut dirs: Vec<(String, Vec<object_store::ObjectMeta>, Option<String>)> = Vec::new();
+        for version in orphans {
+            if start.is_some_and(expired) {
+                return Ok(0);
+            }
+            let objects: Vec<object_store::ObjectMeta> = self
+                .store
+                .list(Some(&self.path(&version)))
+                .try_collect()
+                .await
+                .map_err(bucket)?;
+            let parent = self.parent_of(&version, &objects).await?;
+            dirs.push((version, objects, parent));
+        }
+        let adoptable = adoptable(&lineage, &dirs);
+        let window = i64::try_from(retention.as_millis()).unwrap_or(i64::MAX);
+        let cutoff = now_ms.saturating_sub(window);
+        let mut deleted = 0;
+        for (version, objects, _) in dirs {
+            if adoptable.contains(&version) {
+                continue;
+            }
+            let newest = objects
+                .iter()
+                .map(|o| o.last_modified.timestamp_millis())
+                .max()
+                .unwrap_or(i64::MAX);
+            if newest > cutoff {
+                continue;
+            }
+            if start.is_some_and(expired) || !self.still_current(&current).await? {
+                break;
+            }
+            let manifest = self.manifest_path(&version);
+            // The manifest first: from here on no deploy finds it written.
+            match self.store.delete(&manifest).await {
+                Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
+                Err(e) => return Err(bucket(e)),
+            }
+            for object in objects.iter().filter(|o| o.location != manifest) {
+                if start.is_some_and(expired) || !self.still_current(&current).await? {
+                    return Ok(deleted);
+                }
+                match self.store.delete(&object.location).await {
+                    Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
+                    Err(e) => return Err(bucket(e)),
+                }
+            }
+            deleted += 1;
+        }
+        Ok(deleted)
+    }
+
+    /// The `previous` of the version directory `version` holding
+    /// `objects`, if it can be told: `None` for a directory with anything
+    /// but objects directly under it, without a manifest, with one that
+    /// cannot be read, or naming no previous version (any of which a
+    /// deploy may still adopt, see the module's "Versions outside the
+    /// lineage").
+    async fn parent_of(
+        &self,
+        version: &str,
+        objects: &[object_store::ObjectMeta],
+    ) -> Result<Option<String>, DeployError> {
+        let inside = format!("{}/", self.path(version));
+        let flat = !objects.is_empty()
+            && objects.iter().all(|o| {
+                o.location
+                    .as_ref()
+                    .strip_prefix(&inside)
+                    .is_some_and(|rest| !rest.is_empty() && !rest.contains('/'))
+            });
+        let manifest = self.manifest_path(version);
+        if !flat || !objects.iter().any(|o| o.location == manifest) {
+            return Ok(None);
+        }
+        match self.manifest(version).await {
+            Ok(m) => Ok(m.previous.filter(|p| is_version_id(p))),
+            // Unreadable (perhaps newer), or gone since the listing.
+            Err(DeployError::Corrupt(_)) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Whether `current` is still the version and `seq` read as `then`.
+    async fn still_current(&self, then: &super::Current) -> Result<bool, DeployError> {
+        Ok(matches!(
+            self.current().await?,
+            Some(now) if now.version == then.version && now.seq == then.seq
+        ))
+    }
+
+    /// Every version of `current`'s lineage, if it is known to its end:
+    /// `None` if the walk meets a manifest present but unreadable, an id
+    /// that is not one, or a cycle. A missing manifest ends it (a version
+    /// half deleted: nothing behind it is reachable).
+    async fn whole_lineage(&self, current: &str) -> Result<Option<HashSet<String>>, DeployError> {
+        let mut lineage = HashSet::new();
+        let mut at = Some(current.to_owned());
+        while let Some(version) = at {
+            if !is_version_id(&version) || !lineage.insert(version.clone()) {
+                return Ok(None);
+            }
+            at = match self.manifest(&version).await {
+                Ok(manifest) => manifest.previous,
+                Err(DeployError::Corrupt(_)) => {
+                    match self.store.head(&self.manifest_path(&version)).await {
+                        Ok(_) => return Ok(None),
+                        Err(object_store::Error::NotFound { .. }) => None,
+                        Err(e) => return Err(bucket(e)),
+                    }
+                }
+                Err(e) => return Err(e),
+            };
+        }
+        Ok(Some(lineage))
+    }
+}
+
+/// The directories of `dirs` (id, objects, `previous` if it can be told)
+/// that may be current again: those whose `previous` cannot be told, and,
+/// until nothing changes, those whose `previous` is in `lineage` or
+/// already among them. With the lineage itself.
+fn adoptable(
+    lineage: &HashSet<String>,
+    dirs: &[(String, Vec<object_store::ObjectMeta>, Option<String>)],
+) -> HashSet<String> {
+    let mut adoptable = lineage.clone();
+    loop {
+        let mut grew = false;
+        for (id, _, parent) in dirs {
+            if !adoptable.contains(id) && parent.as_ref().is_none_or(|p| adoptable.contains(p)) {
+                adoptable.insert(id.clone());
+                grew = true;
+            }
+        }
+        if !grew {
+            return adoptable;
+        }
+    }
+}
+
+/// Whether `id` has the shape of the ids deploys generate
+/// (`Manifest::version_id`: 16 lowercase hex digits): the only directories
+/// collected outside the lineage.
+fn is_generated_id(id: &str) -> bool {
+    id.len() == 16 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 /// Whether `id` is a key deploys write: one non-empty segment of
@@ -429,6 +663,376 @@ mod tests {
             assert!(!is_version_id(bad), "{bad:?}");
         }
     }
+
+    /// A version directory as a deploy writes it: a component, then a
+    /// manifest naming `previous` (none: the directory of a deploy still
+    /// uploading, or one that failed before its manifest).
+    async fn version_dir(store: &Arc<dyn ObjectStore>, id: &str, previous: Option<Option<&str>>) {
+        put(store, &format!("apps/acme/shop/{id}/counter.wasm"), "wasm").await;
+        if let Some(previous) = previous {
+            let manifest = Manifest {
+                assets: None,
+                previous: previous.map(str::to_owned),
+                classes: BTreeMap::from([("counter".into(), "ff".into())]),
+                front: None,
+                access: BTreeMap::new(),
+                config: BTreeMap::new(),
+                requires: BTreeMap::new(),
+                expire: BTreeMap::new(),
+                batched: std::collections::BTreeSet::new(),
+                peer_held: std::collections::BTreeSet::new(),
+                placing: Default::default(),
+                limits: Default::default(),
+                connections: BTreeMap::new(),
+            };
+            put(
+                store,
+                &format!("apps/acme/shop/{id}/manifest"),
+                &manifest.format(),
+            )
+            .await;
+        }
+    }
+
+    fn present(keys: &[String], id: &str) -> bool {
+        keys.iter().any(|k| k.contains(&format!("/{id}/")))
+    }
+
+    const ROLLED_BACK: &str = "00000000000000a1";
+    const OLD_BRANCH: &str = "00000000000000a2";
+    const UPLOADING: &str = "00000000000000a3";
+    const FIRST: &str = "00000000000000a4";
+    const ON_UPLOADING: &str = "00000000000000a5";
+    const STRANDED: &str = "00000000000000b1";
+    const ON_STRANDED: &str = "00000000000000b2";
+    const ON_V0: &str = "00000000000000c1";
+    /// A version id nothing in the bucket holds any more.
+    const GONE: &str = "00000000000000ff";
+
+    /// The lineage `v0` to `v7` (current), and beside it:
+    /// - may be current again: the version just rolled back from (a child
+    ///   of `current`), one a rollback stepped back from long ago (a child
+    ///   of `v5`), a deploy still uploading (no manifest), a first deploy
+    ///   that failed (no `previous`), and a child of that upload;
+    /// - can never be: a child of a version long gone and its own child,
+    ///   and a child of `v0` once the lineage rule has removed `v0`.
+    async fn with_orphans() -> (Arc<dyn ObjectStore>, AppRef) {
+        let (store, app) = lineage(8).await;
+        version_dir(&store, ROLLED_BACK, Some(Some("v7"))).await;
+        version_dir(&store, OLD_BRANCH, Some(Some("v5"))).await;
+        version_dir(&store, UPLOADING, None).await;
+        version_dir(&store, FIRST, Some(None)).await;
+        version_dir(&store, ON_UPLOADING, Some(Some(UPLOADING))).await;
+        version_dir(&store, STRANDED, Some(Some(GONE))).await;
+        version_dir(&store, ON_STRANDED, Some(Some(STRANDED))).await;
+        version_dir(&store, ON_V0, Some(Some("v0"))).await;
+        (store, app)
+    }
+
+    const MAY_BE_CURRENT: [&str; 5] = [ROLLED_BACK, OLD_BRANCH, UPLOADING, FIRST, ON_UPLOADING];
+
+    /// #483: a directory goes only if it can never be current again: its
+    /// `previous` is neither in the lineage nor a directory that may be
+    /// current again. The lineage, `current`, every such directory and
+    /// anything not shaped like a generated id stay, at any age.
+    #[tokio::test]
+    async fn only_versions_that_can_never_be_current_again_go() {
+        let (store, app) = with_orphans().await;
+        // v0 and v1 by the lineage rule; then ON_V0 (its parent gone with
+        // them), STRANDED and ON_STRANDED.
+        assert_eq!(app.collect_versions(5, Duration::ZERO).await.unwrap(), 5);
+        let keys = versions(&store).await;
+        for gone in ["v0", "v1", ON_V0, STRANDED, ON_STRANDED] {
+            assert!(!present(&keys, gone), "{gone}: {keys:?}");
+        }
+        for kept in ["v2", "v5", "v7", "orphan"]
+            .into_iter()
+            .chain(MAY_BE_CURRENT)
+        {
+            assert!(present(&keys, kept), "{kept}: {keys:?}");
+        }
+        assert!(keys.contains(&"apps/acme/shop/current".to_owned()));
+        // At any age, nothing more.
+        let later = crate::alarm::now_ms_i64() + 30 * 24 * 3_600_000;
+        assert_eq!(
+            app.collect_orphans_at(Duration::ZERO, later, None)
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(versions(&store).await, keys);
+    }
+
+    #[tokio::test]
+    async fn versions_outside_the_lineage_younger_than_the_window_stay() {
+        let (store, app) = with_orphans().await;
+        let before = versions(&store).await;
+        let now = crate::alarm::now_ms_i64();
+        assert_eq!(
+            app.collect_orphans_at(Duration::from_secs(3600), now, None)
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(versions(&store).await, before);
+        // Just past it: the two stranded ones (`v0` is still there).
+        assert_eq!(
+            app.collect_orphans_at(Duration::from_secs(3600), now + 3_600_000 + 60_000, None)
+                .await
+                .unwrap(),
+            2
+        );
+    }
+
+    /// A manifest present but unreadable in the lineage (perhaps from a
+    /// newer WasmKeep): what lies behind it may be a rollback target, so
+    /// nothing outside the walk is deleted.
+    #[tokio::test]
+    async fn nothing_outside_the_lineage_goes_while_the_lineage_is_unknown() {
+        let (store, app) = with_orphans().await;
+        put(
+            &store,
+            "apps/acme/shop/v6/manifest",
+            "wasmkeep-manifest 9\n",
+        )
+        .await;
+        let before = versions(&store).await;
+        let later = crate::alarm::now_ms_i64() + 2 * 24 * 3_600_000;
+        assert_eq!(
+            app.collect_orphans_at(Duration::ZERO, later, None)
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(versions(&store).await, before);
+        // The same for a `previous` that is not an id.
+        let (store, app) = with_orphans().await;
+        let manifest = Manifest {
+            previous: Some("/".into()),
+            ..app.manifest("v5").await.unwrap()
+        };
+        put(&store, "apps/acme/shop/v6/manifest", &manifest.format()).await;
+        let before = versions(&store).await;
+        assert_eq!(
+            app.collect_orphans_at(Duration::ZERO, later, None)
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(versions(&store).await, before);
+    }
+
+    /// A bucket whose first delete under the app waits until the test
+    /// lets it go: the collector paused after its last read of `current`
+    /// and before a delete. Every delete is recorded.
+    #[derive(Debug, Default, Clone)]
+    struct PausedDelete {
+        inner: Arc<InMemory>,
+        armed: Arc<std::sync::atomic::AtomicBool>,
+        reached: Arc<tokio::sync::Notify>,
+        resume: Arc<tokio::sync::Notify>,
+        deleted: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    impl std::fmt::Display for PausedDelete {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "paused-delete bucket")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for PausedDelete {
+        async fn put_opts(
+            &self,
+            p: &object_store::path::Path,
+            b: PutPayload,
+            o: object_store::PutOptions,
+        ) -> object_store::Result<object_store::PutResult> {
+            self.inner.put_opts(p, b, o).await
+        }
+        async fn put_multipart_opts(
+            &self,
+            p: &object_store::path::Path,
+            o: object_store::PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+            self.inner.put_multipart_opts(p, o).await
+        }
+        async fn get_opts(
+            &self,
+            p: &object_store::path::Path,
+            o: object_store::GetOptions,
+        ) -> object_store::Result<object_store::GetResult> {
+            self.inner.get_opts(p, o).await
+        }
+        fn delete_stream(
+            &self,
+            paths: futures_util::stream::BoxStream<
+                'static,
+                object_store::Result<object_store::path::Path>,
+            >,
+        ) -> futures_util::stream::BoxStream<'static, object_store::Result<object_store::path::Path>>
+        {
+            // Applied one by one, after the pause if armed.
+            let this = self.clone();
+            futures_util::StreamExt::boxed(futures_util::StreamExt::then(paths, move |p| {
+                let this = this.clone();
+                async move {
+                    let p = p?;
+                    if this.armed.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                        this.reached.notify_one();
+                        this.resume.notified().await;
+                    }
+                    this.deleted.lock().unwrap().push(p.to_string());
+                    this.inner.delete(&p).await?;
+                    Ok(p)
+                }
+            }))
+        }
+        fn list(
+            &self,
+            p: Option<&object_store::path::Path>,
+        ) -> futures_util::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+        {
+            self.inner.list(p)
+        }
+        async fn list_with_delimiter(
+            &self,
+            p: Option<&object_store::path::Path>,
+        ) -> object_store::Result<object_store::ListResult> {
+            self.inner.list_with_delimiter(p).await
+        }
+        async fn copy_opts(
+            &self,
+            a: &object_store::path::Path,
+            b: &object_store::path::Path,
+            o: object_store::CopyOptions,
+        ) -> object_store::Result<()> {
+            self.inner.copy_opts(a, b, o).await
+        }
+    }
+
+    /// The interleaving the collector must survive: it reads `current`,
+    /// and before its delete, a rollback makes `v5` current and a deploy
+    /// adopts `v5`'s old child (same content, same `previous`, so the same
+    /// id: `put_once` finds every object there, the manifest reads back
+    /// equal) and points `current` at it. The version `current` names is
+    /// whole afterwards, and the collector never deleted anything of it.
+    #[tokio::test]
+    async fn a_rollback_and_an_adopting_deploy_during_the_pass_leave_current_whole() {
+        let (fixture, _) = with_orphans().await;
+        let paused = PausedDelete::default();
+        paused
+            .armed
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        for key in versions(&fixture).await {
+            let path = object_store::path::Path::from(key);
+            let bytes = fixture.get(&path).await.unwrap().bytes().await.unwrap();
+            paused.inner.put(&path, bytes.into()).await.unwrap();
+        }
+        let store: Arc<dyn ObjectStore> = Arc::new(paused.clone());
+        let app = AppRef::new(Arc::clone(&store), "", "acme", "shop");
+        let later = crate::alarm::now_ms_i64() + 2 * 24 * 3_600_000;
+        let collector = tokio::spawn({
+            let app = AppRef::new(Arc::clone(&store), "", "acme", "shop");
+            async move { app.collect_orphans_at(Duration::ZERO, later, None).await }
+        });
+        // Paused at its first delete, past its last read of `current`
+        // (if it deletes nothing, the interleaving runs after it).
+        let reached = tokio::time::timeout(Duration::from_secs(5), paused.reached.notified())
+            .await
+            .is_ok();
+        // The rollback to `v5`, then the deploy that adopts OLD_BRANCH.
+        let (read, at) = app.read_current().await.unwrap().unwrap();
+        app.swap_current(Some(at), "v5", read.seq + 1)
+            .await
+            .unwrap();
+        for key in ["counter.wasm", "manifest"] {
+            let path = format!("{OLD_BRANCH}/{key}");
+            let (bytes, _) = app.get(&path).await.unwrap().expect("adopted object");
+            app.put_once(&path, bytes.to_vec()).await.unwrap();
+        }
+        let (read, at) = app.read_current().await.unwrap().unwrap();
+        app.swap_current(Some(at), OLD_BRANCH, read.seq + 1)
+            .await
+            .unwrap();
+        paused.resume.notify_one();
+        collector.await.unwrap().unwrap();
+        // `current` names OLD_BRANCH, and all of it is there.
+        let now = app.current().await.unwrap().unwrap();
+        assert_eq!(now.version, OLD_BRANCH);
+        let manifest = app.manifest(OLD_BRANCH).await.unwrap();
+        assert_eq!(manifest.previous.as_deref(), Some("v5"));
+        for class in manifest.classes.keys() {
+            assert!(
+                app.get(&format!("{OLD_BRANCH}/{class}.wasm"))
+                    .await
+                    .unwrap()
+                    .is_some(),
+                "{class}.wasm of the current version is gone"
+            );
+        }
+        let deleted = paused.deleted.lock().unwrap().clone();
+        assert!(reached, "the pass deleted nothing: {deleted:?}");
+        assert!(
+            deleted.iter().all(|k| !k.contains(OLD_BRANCH)),
+            "{deleted:?}"
+        );
+    }
+
+    /// A directory holding anything a deploy does not write directly
+    /// under it, an orphan whose manifest cannot be read, and an app with
+    /// nothing deployed: never deleted.
+    #[tokio::test]
+    async fn unfamiliar_directories_are_kept() {
+        let (store, app) = lineage(3).await;
+        version_dir(&store, STRANDED, Some(Some(GONE))).await;
+        put(&store, &format!("apps/acme/shop/{STRANDED}/deeper/x"), "x").await;
+        version_dir(&store, FIRST, None).await;
+        put(
+            &store,
+            &format!("apps/acme/shop/{FIRST}/manifest"),
+            "wasmkeep-manifest 9\n",
+        )
+        .await;
+        let before = versions(&store).await;
+        let later = crate::alarm::now_ms_i64() + 2 * 24 * 3_600_000;
+        assert_eq!(
+            app.collect_orphans_at(Duration::ZERO, later, None)
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(versions(&store).await, before);
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        version_dir(&store, STRANDED, Some(Some(GONE))).await;
+        let empty = AppRef::new(Arc::clone(&store), "", "acme", "shop");
+        assert_eq!(
+            empty
+                .collect_orphans_at(Duration::ZERO, later, None)
+                .await
+                .unwrap(),
+            0
+        );
+        assert!(present(&versions(&store).await, STRANDED));
+    }
+
+    #[test]
+    fn only_generated_ids_are_collected_outside_the_lineage() {
+        assert!(is_generated_id("a6d0b3dd3883b630"));
+        for bad in [
+            "v7",
+            "current",
+            "secrets",
+            "_assets",
+            "deleted",
+            "A6D0B3DD3883B630",
+            "a6d0b3dd3883b63",
+            "a6d0b3dd3883b6300",
+            "g6d0b3dd3883b630",
+        ] {
+            assert!(!is_generated_id(bad), "{bad:?}");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -474,8 +1078,9 @@ impl AppRef {
         {
             let versions = match keep {
                 Some(n) => {
-                    self.collect_versions_at(n, retention, crate::alarm::now_ms_i64(), None)
-                        .await?
+                    let now = crate::alarm::now_ms_i64();
+                    self.collect_versions_at(n, retention, now, None).await?
+                        + self.collect_orphans_at(retention, now, None).await?
                 }
                 None => 0,
             };
@@ -568,6 +1173,7 @@ impl AppRef {
                 Some(n) => {
                     self.collect_versions_at(n, retention, tc, Some(start))
                         .await?
+                        + self.collect_orphans_at(retention, tc, Some(start)).await?
                 }
                 None => 0,
             };

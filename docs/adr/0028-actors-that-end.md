@@ -268,7 +268,10 @@ instance, no `on-init`):
    `late_landing` (30 s) after the release rather than at once: an upload
    given up on before the delete (a snapshot's one attempt past its
    bound) may still land after the erase, and the pass removes it (ADR
-   0042, amendment of 2026-12-09). The idle pass
+   0042, amendment of 2026-12-09). From 0.14.0, for a class without an
+   idle limit, that pass, once done, also queues the erase once more a
+   retention window after the release, the pass the release would
+   otherwise have had (ADR 0042, amendment of 2026-12-11). The idle pass
    cannot finish it when idle compaction is off, when its queue is full,
    when the node restarts first (the queue is in memory), when the
    release's answer is lost (it never learns the version it wrote), when

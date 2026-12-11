@@ -740,6 +740,12 @@ pub(super) fn render_with(m: &Metrics, gauges: Gauges, identities: &[Identity]) 
         "Idle actors the expiry passes found and acted on.",
         m.expiry_candidates.load(Ordering::Relaxed),
     );
+    gauge(
+        &mut out,
+        "wasmkeep_expiry_due",
+        "Ownership records past their class's idle limit, with no alarm, that the last idle-expiry pass of this node listed (0 while it does not collect).",
+        usize::try_from(m.expiry_due.load(Ordering::Relaxed)).unwrap_or(usize::MAX),
+    );
     family(
         &mut out,
         "wasmkeep_expiry_kept_total",

@@ -25,6 +25,35 @@ async fn expiring(
     expiring_with(id, data, store, idle, limit, LATE_LANDING).await
 }
 
+/// [`expiring`], with `adjust` applied to its configuration last.
+async fn expiring_adjusted(
+    id: &str,
+    data: &Path,
+    store: &Arc<dyn ObjectStore>,
+    idle: Duration,
+    limit: Duration,
+    adjust: impl FnOnce(&mut ActorConfig),
+) -> Node {
+    node_configured(
+        id,
+        data,
+        store,
+        idle,
+        &["t"],
+        test_actor_wasm(),
+        Duration::from_secs(30),
+        "",
+        move |config| {
+            config.expire_after_idle.insert("t".into(), limit);
+            let cluster = config.cluster.as_mut().unwrap();
+            cluster.expiry_every = PASS;
+            cluster.late_landing = LATE_LANDING;
+            adjust(config);
+        },
+    )
+    .await
+}
+
 /// [`expiring`], a delete's second erase `late` after its release.
 async fn expiring_with(
     id: &str,
@@ -420,4 +449,70 @@ async fn history_left_under_a_deleted_head_is_erased_by_the_next_expiry() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     eventually("deleted", async || deleted(&store, "left").await).await;
+}
+
+/// The count of one series of this process's metrics page (0 if absent).
+fn metric(series: &str) -> u64 {
+    let page = wasmkeep_server::metrics::render(wasmkeep_server::metrics::Gauges::default());
+    page.lines()
+        .find_map(|l| l.strip_prefix(series)?.trim().parse().ok())
+        .unwrap_or(0)
+}
+
+/// #521: a collecting node that does not remember the actors it found
+/// deleted (it restarted, or another node collected before it) meets
+/// their records first, oldest first. Its visits to them have a cap of
+/// their own: one pass both visits them and expires the live actor
+/// behind them, where a budget they consumed would take a pass each.
+/// The deleted actors stay deleted, with their reset and snapshot.
+#[tokio::test(flavor = "multi_thread")]
+async fn visits_to_deleted_actors_do_not_spend_the_expiry_budget() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+    let idle = Duration::from_millis(200);
+    let limit = Duration::from_secs(1);
+    // One expiry a pass, and room for every deleted actor.
+    let budget = |config: &mut ActorConfig| {
+        config.cluster.as_mut().unwrap().expiry_budget = wasmkeep_cluster::expiry::Budget {
+            expiries: 1,
+            deleted: 50,
+        };
+    };
+    let a = expiring_adjusted("a", dirs[0].path(), &store, idle, limit, budget).await;
+    let b = expiring_adjusted("b", dirs[1].path(), &store, idle, limit, budget).await;
+    settle().await;
+    let gone: Vec<String> = (0..6).map(|i| format!("gone{i}")).collect();
+    for name in &gone {
+        write(b.addr, name, 1).await;
+        let r = send(b.addr, "POST", &format!("/actor/t/{name}/delete"), "").await;
+        assert_eq!(r.status, 200, "{}", r.body);
+    }
+    for name in &gone {
+        eventually("deleted", async || deleted(&store, name).await).await;
+    }
+    // Their second erases, and `a`'s visits finding them deleted.
+    tokio::time::sleep(limit * 4).await;
+    write(b.addr, "live", 1).await;
+    eventually("hibernated on b", async || b.service.resident() == 0).await;
+    // `b` collects from here on, and remembers none of them.
+    stop_listening(a).await;
+    tokio::time::sleep(PASS * 2).await;
+    let passes = metric("wasmkeep_expiry_passes_total");
+    let started = std::time::Instant::now();
+    while !deleted(&store, "live").await {
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "the live actor never expired"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let ran = metric("wasmkeep_expiry_passes_total") - passes;
+    assert!(
+        ran <= 3,
+        "{ran} passes to reach the live actor behind 6 deleted ones"
+    );
+    for name in &gone {
+        assert!(deleted(&store, name).await, "{name}");
+        assert_eq!(read(b.addr, name).await, "0");
+    }
 }
