@@ -2114,6 +2114,15 @@ impl ActorState {
             .map_err(|e| format!("{e:#}"))?
             .map_err(|e| e.to_string())?;
             live.store.data_mut().init_version = Some(version);
+            // A WASI 0.3 instance never outlives an event, `on-init`'s
+            // included (ADR 0048, section 4): the event that follows runs
+            // on a fresh instance, which finds `on-init` done.
+            if live.proxy.wasi3() {
+                if let Some(mut live) = self.live.take() {
+                    self.db = live.store.data_mut().db.take();
+                }
+                return Box::pin(self.prepare()).await;
+            }
         } else {
             self.finish_event(trapped).await;
         }

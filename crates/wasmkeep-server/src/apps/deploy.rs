@@ -131,8 +131,8 @@ impl AppRef {
         // What the components given import of `storage` beyond 0.4.1's
         // (ADR 0034, section 15): checked against the live nodes below.
         let mut imports = Vec::new();
-        // The classes kept from the current version: read only if a live
-        // node lacks a word.
+        // The classes kept from the current version: each read by the
+        // import check (ADR 0052, section 9), whatever the words.
         let mut kept = Vec::new();
         if let Some(classes) = &changes.classes {
             let mut compiled = Vec::new();
