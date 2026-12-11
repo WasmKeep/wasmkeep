@@ -79,6 +79,15 @@ The text under a version's heading is its GitHub release text
   and the pass's 5-minute limit count by the wall clock as well, since
   the monotonic clock stops while a machine is suspended.
 
+- **A deploy of what is already current checks and repairs it** (#577).
+  It used to return "unchanged" before the check every other deploy
+  makes, so a component a late delete took from the current version
+  stayed missing. It now writes again a missing component or front it
+  was given, and fails, naming it, for one it was not given (kept from
+  the current version): deploy again giving every component. A deploy
+  that gives one class twice is now refused: its manifest named the
+  last bytes while the bucket kept the first.
+
 - **WASI 0.3: asynchronous code is never run as WASI 0.2.** A component
   whose own imports and exports are all WASI 0.2 but which uses the
   component model's asynchronous ABI, in itself or in a component it

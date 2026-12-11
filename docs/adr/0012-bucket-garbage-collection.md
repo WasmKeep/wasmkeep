@@ -290,8 +290,14 @@ named is there (the manifest, the components, the `.config` files; the
 static assets keep their own markers, ADR 0030): a deploy writes a
 missing one again from what it uploaded or copied, a restore from the
 backup, and a rollback, which holds no copy, puts `current` back to the
-version it named and fails. What this rests on, as the lineage rule
-always has: a delete lands within that wait of the read that preceded
+version it named and fails. A deploy of what is already current, which
+writes no `current`, checks that version too (#577) and writes again a
+missing component or front it was given, once its digest is the one the
+manifest names; one it was not given (kept from the current version)
+fails the deploy, naming it. So deploying the same components again
+repairs the current version. A missing manifest or `.config` still
+fails the deploy when it reads the current version, before this check.
+What this rests on, as the lineage rule always has: a delete lands within that wait of the read that preceded
 it (a bucket client's request timeout, 30 s by default). A pass paused
 longer between its read and its delete is not covered; the check after
 the write narrows that window but cannot close it. Nor is the lineage

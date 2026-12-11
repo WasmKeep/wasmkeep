@@ -1075,11 +1075,13 @@ each, but they grow with use, not with what is live, so size them:
   that found no tombstone and no restore fence and took at most 2 s,
   the restore and `deploy --recreate` wait out a delete already sent
   (timed on the bucket's clock, so a machine whose clock runs ahead
-  does not cut the wait short), and every command that writes `current` checks the version's objects
-  afterwards. A collection sends its deletes through a bucket client
-  that never resends one, and gives each up 10 s after the read before
-  it, whatever `AWS_TIMEOUT` says; it sends a failed one again only
-  after reading the app again
+  does not cut the wait short), and every command that writes `current`
+  checks the version's objects afterwards (a deploy of what is already
+  current checks it too, and writes again a missing component it was
+  given: deploying the same components again repairs it). A collection
+  sends its deletes through a bucket client that never resends one, and
+  gives each up 10 s after the read before it, whatever `AWS_TIMEOUT`
+  says; it sends a failed one again only after reading the app again
   ([ADR 0012](adr/0012-bucket-garbage-collection.md), amendments for
   #563, #576 and #577, which also name what it does not cover: a
   collecting machine frozen or suspended right as it sends a delete, a

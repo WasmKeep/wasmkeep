@@ -1429,6 +1429,89 @@ async fn a_rollback_to_a_version_a_late_delete_broke_puts_current_back() {
     assert_eq!((now.version, now.seq), (second.version, second.seq + 2));
 }
 
+/// #577 (C): a deploy of what is already current checks that version's
+/// objects too, as a deploy that writes `current` does: a component a
+/// late delete took from the current version is written again from the
+/// bytes the deploy was given.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deploy_of_the_current_version_writes_again_what_a_late_delete_took() {
+    use object_store::ObjectStoreExt as _;
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let app = app_ref(&store);
+    let rt = deploy_runtime();
+    let classes = || {
+        vec![
+            ("c".to_owned(), counter_wasm().to_vec()),
+            ("d".to_owned(), test_actor_wasm().to_vec()),
+        ]
+    };
+    let first = app.deploy(&rt, classes()).await.unwrap();
+    let component =
+        object_store::path::Path::from(format!("apps/{TENANT}/{APP}/{}/c.wasm", first.version));
+    store.delete(&component).await.unwrap();
+    let again = app.deploy(&rt, classes()).await.unwrap();
+    assert_eq!(
+        (&again.version, again.seq),
+        (&first.version, first.seq),
+        "nothing new deployed"
+    );
+    assert!(store.head(&component).await.is_ok(), "c.wasm is gone");
+    let manifest = app.manifest(&first.version).await.unwrap();
+    assert_eq!(
+        app.missing_objects(&first.version, &manifest)
+            .await
+            .unwrap(),
+        Vec::<String>::new()
+    );
+}
+
+/// #577 (C), a component the deploy was not given: kept from the
+/// current version, it has no copy of it, so it fails and names it,
+/// never reports the version as deployed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deploy_of_the_current_version_names_a_missing_component_it_was_not_given() {
+    use object_store::ObjectStoreExt as _;
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let app = app_ref(&store);
+    let rt = deploy_runtime();
+    let first = app
+        .deploy(&rt, vec![("c".to_owned(), counter_wasm().to_vec())])
+        .await
+        .unwrap();
+    let component =
+        object_store::path::Path::from(format!("apps/{TENANT}/{APP}/{}/c.wasm", first.version));
+    store.delete(&component).await.unwrap();
+    // No classes given: the current ones are kept.
+    let kept = app
+        .deploy_changes(&rt, wasmkeep_server::apps::Changes::default())
+        .await;
+    assert!(
+        matches!(&kept, Err(DeployError::Bucket(m)) if m.contains("c.wasm")
+            && m.contains(&first.version)),
+        "{:?}",
+        kept.map(|d| d.unchanged)
+    );
+}
+
+/// #577 (C), from its review: a class given twice is refused. The
+/// manifest would name the last bytes and the bucket keep the first
+/// (each upload is create-only), and a repair would not know which.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_class_given_twice_is_refused() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let app = app_ref(&store);
+    let rt = deploy_runtime();
+    let twice = vec![
+        ("c".to_owned(), counter_wasm().to_vec()),
+        ("c".to_owned(), test_actor_wasm().to_vec()),
+    ];
+    let refused = app.deploy(&rt, twice).await;
+    assert!(
+        matches!(&refused, Err(DeployError::Invalid(c, why)) if c == "c" && why.contains("twice")),
+        "{refused:?}"
+    );
+    assert!(app.current().await.unwrap().is_none(), "nothing deployed");
+}
 /// What [`DeleteOnCurrent`] deletes: `file` of the version the next
 /// write of `current` names, once.
 #[derive(Debug, Default)]
