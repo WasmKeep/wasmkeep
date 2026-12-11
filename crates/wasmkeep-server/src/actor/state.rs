@@ -159,7 +159,8 @@ pub(super) struct Live {
     pub(super) store: Store<ActorHost>,
     pub(super) meter: CpuMeter,
     pub(super) core: ActorCore,
-    pub(super) proxy: Proxy,
+    /// Its HTTP export, of WASI 0.2 or 0.3 (ADR 0048).
+    pub(super) proxy: super::wasi3::Handler,
     /// The running event: when it started and its kind, for metrics.
     pub(super) event: Option<(std::time::Instant, &'static str)>,
 }
@@ -1128,6 +1129,10 @@ impl ActorState {
             return;
         };
         live.start_event("request");
+        let proxy = match &live.proxy {
+            super::wasi3::Handler::P2(proxy) => proxy,
+            super::wasi3::Handler::P3(_) => return self.request_wasi3(req, response_tx).await,
+        };
         #[cfg(feature = "test-hooks")]
         let panic_after_guest = self
             .service
@@ -1157,10 +1162,9 @@ impl ActorState {
                 };
                 let _ = response_tx.send(result);
             };
-            let handle =
-                live.proxy
-                    .wasi_http_incoming_handler()
-                    .call_handle(&mut live.store, req, out);
+            let handle = proxy
+                .wasi_http_incoming_handler()
+                .call_handle(&mut live.store, req, out);
             let mut handle = std::pin::pin!(handle);
             let mut forward = std::pin::pin!(forward);
             tokio::select! {
@@ -2023,7 +2027,9 @@ impl ActorState {
                 }
             };
             let core = ActorCore::new(&mut store, &instance).map_err(|e| format!("{e:#}"))?;
-            let proxy = Proxy::new(&mut store, &instance).map_err(|e| format!("{e:#}"))?;
+            let wasi3 = super::wasi3::targets(self.runtime.engine(), self.class.pre.component());
+            let proxy = super::wasi3::Handler::new(&mut store, &instance, wasi3)
+                .map_err(|e| format!("{e:#}"))?;
             self.live = Some(Live {
                 timing: Arc::clone(&self.timing),
                 store,
@@ -2128,6 +2134,8 @@ impl ActorState {
         self.event_hold = self.hold_generation().or(self.event_hold);
         let live = self.live.as_mut()?;
         live.record_event(&self.app_labels, self.address.class(), trapped);
+        // A WASI 0.3 instance never outlives its event (ADR 0048, section 4).
+        let fresh_each_event = live.proxy.wasi3();
         // A wall-clock cut cancels the guest future, not spawn_blocking.
         // Recover its connection before rollback, replication, deletion or
         // another event can open this database again.
@@ -2216,7 +2224,7 @@ impl ActorState {
         if !delete {
             self.retire_alarm_entry(stale.take()).await;
         }
-        if (trapped || delete)
+        if (trapped || delete || fresh_each_event)
             && let Some(mut live) = self.live.take()
         {
             self.db = live.store.data_mut().db.take();

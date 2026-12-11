@@ -441,6 +441,17 @@ impl FrontVersion {
                 "it exports {name}, an actor's function: give actors with --actor CLASS=PATH"
             )));
         }
+        // The front's WASI 0.3 linker is not built (ADR 0048, section 9).
+        if let Some((name, _)) = ty
+            .imports(runtime.engine())
+            .chain(ty.exports(runtime.engine()))
+            .find(|(name, _)| wasmkeep_runtime::is_wasi_0_3(name))
+        {
+            return Err(Error::NotAFront(format!(
+                "it imports or exports {name}: a front built for WASI 0.3 is not supported yet \
+                 (only actor classes, docs/wasi-0-3.md); build the front for WASI 0.2"
+            )));
+        }
         let mut linker = Linker::<FrontHost>::new(runtime.engine());
         wasmtime_wasi::p2::add_to_linker_async(&mut linker).map_err(Error::linker)?;
         wasmtime_wasi_http::p2::add_only_http_to_linker_async(&mut linker)

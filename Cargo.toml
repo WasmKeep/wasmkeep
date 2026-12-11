@@ -30,9 +30,15 @@ wasmtime = { version = "=50.0.4", default-features = false, features = [
   "async",
   "backtrace",
   "call-hook",
+  # The WASI 0.3 world (ADR 0048), experimental: compiled in, and turned on
+  # in the engine only on a node that opts in (`--experimental-wasi-0-3`).
+  "component-model-async",
 ] }
-wasmtime-wasi = { version = "=50.0.4", default-features = false, features = ["p2"] }
-wasmtime-wasi-http = { version = "=50.0.4", default-features = false, features = ["p2", "default-send-request"] }
+# Reads a component's own import and export names before it is compiled
+# (crates/wasmkeep-runtime/src/p3.rs): the version Wasmtime 50.0.4 uses.
+wasmparser = { version = "=0.261.0", default-features = false, features = ["std", "component-model"] }
+wasmtime-wasi = { version = "=50.0.4", default-features = false, features = ["p2", "p3"] }
+wasmtime-wasi-http = { version = "=50.0.4", default-features = false, features = ["p2", "p3", "default-send-request"] }
 hyper = { version = "=1.12.0", features = ["server", "client", "http1"] }
 hyper-util = { version = "=0.1.21", features = ["tokio", "http1", "client-legacy"] }
 tower-service = "=0.3.3"

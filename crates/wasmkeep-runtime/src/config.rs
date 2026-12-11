@@ -37,6 +37,13 @@ pub struct RuntimeConfig {
     /// host's own limits on what one call may carry must fit under it.
     /// Must be non-zero.
     pub max_hostcall_bytes: usize,
+    /// Runs components built for WASI 0.3, an experimental world (ADR
+    /// 0048, amendment of 2026-12-05; `serve --experimental-wasi-0-3`).
+    /// Off by default: the engine is then built without the component
+    /// model's asynchronous support, as before the world existed, and a
+    /// component that imports or exports any `wasi:*@0.3.*` interface is
+    /// refused when compiled ([`Error::Wasi03NotEnabled`](crate::Error::Wasi03NotEnabled)).
+    pub experimental_wasi_0_3: bool,
 }
 
 /// [`RuntimeConfig::max_hostcall_bytes`] by default: room for the host's
@@ -54,6 +61,7 @@ impl Default for RuntimeConfig {
             epoch_tick: Duration::from_millis(1),
             measure_fuel: true,
             max_hostcall_bytes: DEFAULT_MAX_HOSTCALL_BYTES,
+            experimental_wasi_0_3: false,
         }
     }
 }

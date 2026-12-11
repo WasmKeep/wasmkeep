@@ -72,6 +72,7 @@ mod state;
 mod timing;
 mod upgrade;
 mod uploads;
+mod wasi3;
 
 #[allow(
     clippy::wildcard_imports,

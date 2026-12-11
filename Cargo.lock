@@ -4013,6 +4013,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "tracing",
+ "wasmparser 0.261.0",
  "wasmtime",
  "wat",
 ]
@@ -4178,6 +4179,7 @@ dependencies = [
  "async-trait",
  "bitflags",
  "bumpalo",
+ "bytes",
  "cc",
  "encoding_rs",
  "futures",
@@ -4411,6 +4413,7 @@ dependencies = [
  "rustls",
  "tokio",
  "tokio-rustls",
+ "tokio-util",
  "tracing",
  "wasmtime",
  "wasmtime-wasi",

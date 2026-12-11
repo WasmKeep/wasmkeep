@@ -379,6 +379,17 @@ pub(super) struct ServeArgs {
     #[arg(long)]
     pub(super) no_witness: bool,
 
+    /// Run actor classes built for WASI 0.3, an experimental world
+    /// (docs/wasi-0-3.md): for code you trust. Wasmtime calls its WASI 0.3
+    /// support experimental, unstable and incomplete, and its fixes may
+    /// come only in a new Wasmtime major release. Without it a component
+    /// that imports or exports any `wasi:*@0.3.*` interface is refused,
+    /// naming the import and this flag, and the node does not announce
+    /// `wasi3`. Applies to every app of the process; `[process]
+    /// experimental-wasi-0-3 = true` in a node file says the same.
+    #[arg(long)]
+    pub(super) experimental_wasi_0_3: bool,
+
     /// How a class given with --actor writes, as CLASS=MODE: `strict` (the
     /// default), `batched` (ADR 0034: plain writes are uploaded behind the
     /// events) or `peer-held` (ADR 0046: a write is acknowledged once
@@ -568,6 +579,7 @@ pub(super) fn serve(mut args: ServeArgs) -> anyhow::Result<()> {
     let runtime = Runtime::new(&RuntimeConfig {
         max_instances: args.max_instances,
         cpu_budget: std::time::Duration::from_millis(args.cpu_budget_ms),
+        experimental_wasi_0_3: args.experimental_wasi_0_3,
         ..RuntimeConfig::default()
     })?;
     let pool = runtime.max_instances() as usize;
@@ -951,6 +963,7 @@ pub(super) fn serve(mut args: ServeArgs) -> anyhow::Result<()> {
             cluster.follows_app = args.app.is_some();
             cluster.reads_secrets = !args.no_secrets;
             cluster.placement = !args.no_placement;
+            cluster.wasi3 = args.experimental_wasi_0_3;
             cluster.rebalance = !args.no_rebalance;
             cluster.withhold_witness = args.no_witness;
             if let Some((tenant, name)) = &args.app {

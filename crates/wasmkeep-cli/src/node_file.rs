@@ -30,6 +30,10 @@ pub(crate) struct Process {
     /// `placement` (ADR 0041, section 9): `Some(false)` turns placement at
     /// wake-up off for every app of the process; `None`: on.
     pub(crate) placement: Option<bool>,
+    /// `experimental-wasi-0-3` (ADR 0048, amendment of 2026-12-05):
+    /// `Some(true)` runs components built for WASI 0.3 for every app of the
+    /// process, as `serve --experimental-wasi-0-3` does; `None`: off.
+    pub(crate) experimental_wasi_0_3: Option<bool>,
     /// `rebalance` (ADR 0040, section 14): `Some(false)` stops spread
     /// actors being moved home for every app of the process, as `serve
     /// --no-rebalance` does; `None`: on (off anyway with placement).
@@ -141,6 +145,7 @@ const PROCESS: &[&str] = &[
     "id",
     "data-dir",
     "placement",
+    "experimental-wasi-0-3",
     "rebalance",
     "witness",
     "idle-compaction",
@@ -249,6 +254,10 @@ pub(crate) fn parse_any(text: &str, path: &Path) -> Result<NodeFile, String> {
             string_at(&src, t, "data-dir", "[process]")?.map(|(p, _)| dir.join(p));
         if crate::project::get(t, "placement").is_some() {
             file.process.placement = Some(boolean(&src, t, "placement", "[process]")?);
+        }
+        if crate::project::get(t, "experimental-wasi-0-3").is_some() {
+            file.process.experimental_wasi_0_3 =
+                Some(boolean(&src, t, "experimental-wasi-0-3", "[process]")?);
         }
         if crate::project::get(t, "rebalance").is_some() {
             file.process.rebalance = Some(boolean(&src, t, "rebalance", "[process]")?);
@@ -884,6 +893,7 @@ impl NodeFile {
                 id: None,
                 data_dir: Some(args.data_dir.clone()),
                 placement: args.no_placement.then_some(false),
+                experimental_wasi_0_3: args.experimental_wasi_0_3.then_some(true),
                 rebalance: args.no_rebalance.then_some(false),
                 witness: args.no_witness.then_some(false),
                 idle_compaction: args.no_idle_compaction.then_some(false),
@@ -995,6 +1005,10 @@ impl NodeFile {
         // The process's switch, for each of its apps (ADR 0041).
         if self.process.placement == Some(false) {
             args.no_placement = true;
+        }
+        // The experimental WASI 0.3 world's opt-in (ADR 0048), the same way.
+        if self.process.experimental_wasi_0_3 == Some(true) {
+            args.experimental_wasi_0_3 = true;
         }
         // Rebalancing's switch (ADR 0040, section 14), the same way.
         if self.process.rebalance == Some(false) {

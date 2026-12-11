@@ -137,6 +137,11 @@ impl AppRef {
         if let Some(classes) = &changes.classes {
             let mut compiled = Vec::new();
             for (name, bytes) in classes {
+                // An import this build does not link, named before the
+                // link check's own error (ADR 0052, section 9).
+                if let Some(why) = super::unlinked(&format!("class {name}"), bytes) {
+                    return Err(DeployError::Refused(format!("{}: {why}", self.name())));
+                }
                 let component = runtime
                     .compile(bytes)
                     .map_err(|e| DeployError::Invalid(name.clone(), format!("{e:#}")))?;
@@ -154,6 +159,9 @@ impl AppRef {
         }
         // The front is checked before anything is written too (ADR 0023).
         if let FrontChange::Set(bytes) = &changes.front {
+            if let Some(why) = super::unlinked("the front", bytes) {
+                return Err(DeployError::Refused(format!("{}: {why}", self.name())));
+            }
             let component = runtime
                 .compile(bytes)
                 .map_err(|e| DeployError::Front(format!("{e:#}")))?;

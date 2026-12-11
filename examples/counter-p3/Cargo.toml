@@ -1,0 +1,22 @@
+[package]
+name = "counter-p3"
+description = "The counter actor built for WASI 0.3 (experimental): wasi:http@0.3.0's handler."
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+# Built for wasm32-wasip2, so it is its own workspace, outside the host one.
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+wit-bindgen = { version = "=0.63.0", default-features = false, features = ["macros", "realloc", "async", "async-spawn", "std"] }
+
+[profile.release]
+opt-level = "s"
+strip = true
+lto = true
+codegen-units = 1

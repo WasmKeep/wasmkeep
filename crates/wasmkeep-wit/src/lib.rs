@@ -66,3 +66,36 @@ mod front_generated {
 /// for linking a front. Its interfaces are those of [`ActorCore`]: one
 /// `Host` impl of each serves both.
 pub use front_generated::FrontCore;
+
+/// Every `wasmkeep:*` interface this build links, by full name: each
+/// interface of the `wasmkeep:actor` and `wasmkeep:connect` packages in
+/// `wit/` (a test holds the list to the files). A node links all of them
+/// for an actor class, and a front the ones `front-core` imports.
+///
+/// A deploy, a rollback and a whole-app restore refuse a component that
+/// imports a `wasmkeep:*` interface not listed here, whatever the live
+/// nodes announce: it was built for a newer `wasmkeep`, and only a
+/// deployer that knows its imports can judge whether the nodes link them
+/// (docs/adr/0052-asynchronous-variants-of-wasmkeep-actor.md, section 9).
+pub const LINKED_INTERFACES: &[&str] = &[
+    "wasmkeep:actor/types@0.2.0",
+    "wasmkeep:actor/storage@0.2.0",
+    "wasmkeep:actor/alarms@0.2.0",
+    "wasmkeep:actor/actors@0.2.0",
+    "wasmkeep:actor/calls@0.2.0",
+    "wasmkeep:actor/websockets@0.2.0",
+    "wasmkeep:actor/env@0.2.0",
+    "wasmkeep:actor/blobs@0.2.0",
+    "wasmkeep:connect/types@0.1.0",
+    "wasmkeep:connect/postgres@0.1.0",
+];
+
+/// The first import of `imports` (full names) in a `wasmkeep:*` package
+/// that is not in [`LINKED_INTERFACES`]: an interface, or a version of
+/// one, this build does not link.
+#[must_use]
+pub fn unlinked_import<'a>(imports: impl IntoIterator<Item = &'a str>) -> Option<&'a str> {
+    imports
+        .into_iter()
+        .find(|name| name.starts_with("wasmkeep:") && !LINKED_INTERFACES.contains(name))
+}
