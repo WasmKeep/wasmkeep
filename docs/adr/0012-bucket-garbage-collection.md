@@ -253,7 +253,16 @@ none (from the review of this rule). What stays: the lineage, a version
 rolled back from until the lineage rule has removed its `previous`,
 the directories without a manifest and their descendants, and
 everything behind an unreadable manifest. The lineage rule itself is
-unchanged: it still rests on the retention window, as before.
+unchanged: it still rests on the retention window, as before. The
+argument covers deploys and rollbacks. `backup restore --in-place` and
+`app delete` followed by a new deploy replace the app instead; both
+remove `current` before writing anything back, so against them the
+protection is the read of `current` before each delete, and at most the
+one delete already sent can land after them, as for the lineage rule: do
+not run either beside a deploy or `assets collect` of the same app. A
+command added later that moves `current` any other way must revisit
+this rule. A pass cut short after deleting a manifest leaves a
+directory without one, which then stays.
 
 ## Plan
 

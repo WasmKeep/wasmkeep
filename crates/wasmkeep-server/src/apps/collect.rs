@@ -53,6 +53,16 @@
 //! an id that is not one, or a cycle). `current` is also read again
 //! before each delete, and the pass stops if it changed.
 //!
+//! That argument covers deploys and rollbacks, the two ways `current`
+//! moves. Two commands replace the app instead: `backup restore
+//! --in-place` and `app delete` followed by a new deploy. Both remove
+//! `current` before they write anything back, so against them the
+//! protection is the read before each delete: the pass stops, and at
+//! most the one delete already sent can land after them, as for the
+//! lineage rule. A command added later that moves `current` any other
+//! way must revisit this rule. A pass cut short after a manifest leaves
+//! a directory without one, which then stays.
+//!
 //! No node needs such a directory: nodes load only the version `current`
 //! names, and a rollback walks the lineage. A version rolled back from
 //! stays while its `previous` is in the lineage, so until the lineage
