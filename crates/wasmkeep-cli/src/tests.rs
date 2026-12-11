@@ -675,6 +675,7 @@ fn a_move_target_that_cannot_take_it_gets_a_warning() {
         can_witness_landings: false,
         can_witness_open: false,
         can_connect: false,
+        can_connect_redis: false,
         witness_store: None,
         can_trace: false,
         process: None,

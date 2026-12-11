@@ -32,9 +32,12 @@ const SDK_NAMES: &[(&str, [&str; 5])] = &[
         "connect/postgres.batch",
         ["pg::batch", "pg.batch", "", "", ""],
     ),
-    ("connect/redis.command", ["", "", "", "", ""]),
-    ("connect/redis.pipeline", ["", "", "", "", ""]),
-    ("connect/redis.atomic", ["", "", "", "", ""]),
+    ("connect/redis.command", ["redis::command", "", "", "", ""]),
+    (
+        "connect/redis.pipeline",
+        ["redis::pipeline", "", "", "", ""],
+    ),
+    ("connect/redis.atomic", ["redis::atomic", "", "", "", ""]),
     // Files (ADR 0030): Rust and TypeScript first, TypeScript without
     // streams; "" is "not yet".
     ("blobs.head", ["blobs::head", "blobs.head", "", "", ""]),

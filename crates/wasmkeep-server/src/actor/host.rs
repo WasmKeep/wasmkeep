@@ -1074,6 +1074,93 @@ impl ActorHost {
     }
 }
 
+impl ActorHost {
+    /// One Redis call of this actor: as [`Self::connect`].
+    async fn connect_redis(
+        &mut self,
+        binding: &str,
+        work: crate::connect::pool::Work,
+        options: &wit_redis::Options,
+    ) -> Result<crate::connect::pool::Answer, crate::connect::Failure> {
+        if self.replication_stopped() {
+            return Err(crate::connect::Failure::Unavailable("not held".into()));
+        }
+        let Some(ctx) = self.call.clone() else {
+            return Err(crate::connect::Failure::Unavailable("not held".into()));
+        };
+        let connectors = ctx
+            .service
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade)
+            .map(|inner| Arc::clone(&inner.connectors));
+        crate::connect::call_redis(
+            connectors,
+            ctx.me.class(),
+            ctx.deadline,
+            binding,
+            work,
+            options,
+        )
+        .await
+    }
+}
+
+use wasmkeep_wit::wasmkeep::connect::redis as wit_redis;
+
+impl wit_redis::Host for ActorHost {
+    async fn command(
+        &mut self,
+        binding: String,
+        args: Vec<Vec<u8>>,
+        options: wit_redis::Options,
+    ) -> wasmtime::Result<Result<wit_redis::Reply, wit_redis::Error>> {
+        let work = crate::connect::pool::Work::Command(args);
+        Ok(self
+            .connect_redis(&binding, work, &options)
+            .await
+            .map(crate::connect::reply)
+            .map_err(crate::connect::Failure::into_redis))
+    }
+
+    async fn pipeline(
+        &mut self,
+        binding: String,
+        commands: Vec<Vec<Vec<u8>>>,
+        options: wit_redis::Options,
+    ) -> wasmtime::Result<
+        Result<
+            Vec<Result<wit_redis::Reply, String>>,
+            wasmkeep_wit::wasmkeep::connect::types::ConnectError,
+        >,
+    > {
+        let work = crate::connect::pool::Work::Pipeline(commands);
+        Ok(self
+            .connect_redis(&binding, work, &options)
+            .await
+            .map(crate::connect::replies)
+            .map_err(crate::connect::Failure::into_connect))
+    }
+
+    async fn atomic(
+        &mut self,
+        binding: String,
+        commands: Vec<Vec<Vec<u8>>>,
+        options: wit_redis::Options,
+    ) -> wasmtime::Result<
+        Result<
+            Vec<Result<wit_redis::Reply, String>>,
+            wasmkeep_wit::wasmkeep::connect::types::ConnectError,
+        >,
+    > {
+        let work = crate::connect::pool::Work::Atomic(commands);
+        Ok(self
+            .connect_redis(&binding, work, &options)
+            .await
+            .map(crate::connect::replies)
+            .map_err(crate::connect::Failure::into_connect))
+    }
+}
+
 use wasmkeep_wit::wasmkeep::connect::postgres as pg;
 
 impl pg::Host for ActorHost {

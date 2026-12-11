@@ -2227,3 +2227,45 @@ fn a_restore_refusal_names_what_its_manifest_carries() {
         );
     }
 }
+
+/// ADR 0032, section 4: a Redis connection, or a component importing
+/// `wasmkeep:connect/redis`, needs the floor at 0.14 and every live node
+/// at 0.14 announcing `connect-redis`; a node of 0.13 (which refuses the
+/// kind) or one without the word blocks it, as does a floor of 0.13.
+#[test]
+fn a_redis_connection_needs_the_floor_and_the_word() {
+    let full = "take front ends flush rate_limits assets apart connect connect-redis";
+    let new = node("new", "0.14.0", "live", full);
+    let old = node(
+        "old",
+        "0.13.1",
+        "live",
+        "take front ends flush rate_limits assets apart connect",
+    );
+    let quiet = node(
+        "quiet",
+        "0.14.0",
+        "live",
+        "take front ends flush rate_limits assets apart connect",
+    );
+    assert_eq!(connect_redis(Ok(Some(v(0, 14))), [&new]), Ok(()));
+    assert!(matches!(
+        connect_redis(Ok(Some(v(0, 13))), [&new]),
+        Err(Blocked::Floor { .. })
+    ));
+    assert!(matches!(
+        connect_redis(Ok(Some(v(0, 14))), [&new, &old]),
+        Err(Blocked::OlderNodes { .. })
+    ));
+    assert!(matches!(
+        connect_redis(Ok(Some(v(0, 14))), [&new, &quiet]),
+        Err(Blocked::Nodes {
+            word: "connect-redis",
+            ..
+        })
+    ));
+    let e = connect_redis(Ok(Some(v(0, 13))), [&new])
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("finalize"), "{e}");
+}

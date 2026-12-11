@@ -415,6 +415,15 @@ impl AppRef {
                 readers.live(),
             )
             .map_err(|e| DeployError::Refused(format!("{app}: {e}")))?;
+            // A Redis connection (ADR 0032, section 4): a node of 0.13
+            // reads the kind as one it does not carry and could not read
+            // the manifest at all.
+            if let Some((binding, _)) = manifest.connections.iter().find(|(_, c)| c.kind == "redis")
+            {
+                upgrade::connect_redis(readers.floor().clone(), readers.live()).map_err(|e| {
+                    DeployError::Refused(format!("{app}: connection {binding} (redis): {e}"))
+                })?;
+            }
         }
         // A `peer-held` class (manifest format 9, ADR 0046): the live
         // nodes without `witness` named first (beside a node of the
@@ -816,13 +825,15 @@ impl AppRef {
     }
 
     /// Refuses `imports` when one of them imports `wasmkeep:connect` and
-    /// [`upgrade::connections`] says no (ADR 0032, section 15).
+    /// [`upgrade::connections`] says no (ADR 0032, section 15), or
+    /// `wasmkeep:connect/redis` and [`upgrade::connect_redis`] says no.
     fn check_connect_imports<'a>(
         &self,
         readers: &Readers,
-        mut imports: impl Iterator<Item = &'a (String, StorageImports)>,
+        imports: impl Iterator<Item = &'a (String, StorageImports)>,
     ) -> Result<(), DeployError> {
-        let Some((class, _)) = imports.find(|(_, i)| i.connect) else {
+        let imports: Vec<&(String, StorageImports)> = imports.collect();
+        let Some((class, _)) = imports.iter().find(|(_, i)| i.connect) else {
             return Ok(());
         };
         let who = if class == FRONT {
@@ -837,7 +848,23 @@ impl AppRef {
             readers.floor().clone(),
             readers.live(),
         )
-        .map_err(|e| DeployError::Refused(format!("{}: {who}: {e}", self.name())))
+        .map_err(|e| DeployError::Refused(format!("{}: {who}: {e}", self.name())))?;
+        // `wasmkeep:connect/redis` (ADR 0032, section 4): a node of 0.13
+        // cannot link it.
+        let Some((class, _)) = imports.iter().find(|(_, i)| i.connect_redis) else {
+            return Ok(());
+        };
+        let who = if class == FRONT {
+            "the front".to_owned()
+        } else {
+            format!("class {class}")
+        };
+        upgrade::connect_redis(readers.floor().clone(), readers.live()).map_err(|e| {
+            DeployError::Refused(format!(
+                "{}: {who} imports `wasmkeep:connect/redis`: {e}",
+                self.name()
+            ))
+        })
     }
 }
 

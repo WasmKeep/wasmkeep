@@ -987,6 +987,9 @@ pub struct StorageImports {
     /// Any interface of `wasmkeep:connect`: a node announcing `connect`,
     /// on an app finalized at its version (ADR 0032, section 15).
     pub connect: bool,
+    /// `wasmkeep:connect/redis`: a node announcing `connect-redis`, on an
+    /// app finalized at 0.14 (ADR 0032, section 4).
+    pub connect_redis: bool,
 }
 
 impl StorageImports {
@@ -1008,6 +1011,7 @@ impl StorageImports {
             }
             if name.starts_with("wasmkeep:connect/") {
                 found.connect = true;
+                found.connect_redis |= name.starts_with("wasmkeep:connect/redis@");
                 continue;
             }
             if !name.starts_with("wasmkeep:actor/storage@") {

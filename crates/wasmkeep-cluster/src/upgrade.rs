@@ -312,6 +312,44 @@ pub const CONNECTION_SECRETS: Format = row(
     "a_connection_entry_is_refused_by_a_reader_without_the_scope",
 );
 
+/// The row of the Redis connector (ADR 0032, sections 4 and 15): a
+/// version with a connection of kind `redis` (a manifest 10 line a node of
+/// 0.13 refuses as a kind it does not carry, making the whole manifest
+/// unreadable to it), and a component that imports
+/// `wasmkeep:connect/redis` (which such a node cannot link), are written
+/// only when the app's floor is at 0.14 and every live node of the app
+/// announces `connect-redis`. A `_connection` secret holding a `redis://`
+/// URL is not gated: a node opening the set does not check its URLs, and
+/// one that cannot use a URL fails that connection's calls only.
+pub const CONNECT_REDIS: Format = row(
+    "connection kind redis",
+    CONNECT_REDIS_SINCE,
+    Rule::Gate(&["connect-redis", "connect"]),
+    "a_connection_of_a_kind_the_reader_does_not_carry_is_refused",
+);
+
+/// The version of the Redis connector and of the word `connect-redis`.
+pub const CONNECT_REDIS_SINCE: Minor = m(0, 14);
+
+/// Whether this build carries the Redis connector: announced as
+/// `connect-redis` (ADR 0032, section 4). Set by the change that adds its
+/// host functions.
+pub const CONNECT_REDIS_BUILT: bool = true;
+
+/// Whether a version with a Redis connection, or a component that imports
+/// `wasmkeep:connect/redis`, may be written now ([`CONNECT_REDIS`]): the
+/// floor at 0.14, every live node of the app at 0.14 or later, and every
+/// one announcing `connect-redis` and `connect`.
+///
+/// # Errors
+/// What blocks, and what to do.
+pub fn connect_redis<'a>(
+    floor: Result<Option<Minor>, floor::Unknown>,
+    live: impl IntoIterator<Item = &'a NodeInfo> + Clone,
+) -> Result<(), Blocked> {
+    gate(&CONNECT_REDIS, floor, live)
+}
+
 /// The gate table (ADR 0043, section 2), as data. A test fails when a
 /// `wasmkeep-<name> <n>` literal exists in the crates without a row here.
 /// `since` is the first release whose tree holds the form.
@@ -490,6 +528,7 @@ pub const FORMATS: &[Format] = &[
         "an_object_under_another_header_is_refused",
     ),
     CONNECTION_SECRETS,
+    CONNECT_REDIS,
     row(
         "wasmkeep-app-deleted 1",
         m(0, 4),

@@ -489,6 +489,7 @@ async fn a_live_node_without_multi_app_makes_several_apps_not_ready() {
         can_witness_landings: false,
         can_witness_open: false,
         can_connect: false,
+        can_connect_redis: false,
         witness_store: None,
         can_trace: false,
         process: None,
