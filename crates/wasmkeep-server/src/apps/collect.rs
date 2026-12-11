@@ -4,6 +4,8 @@
 //! Asset collection marks before listing deploys, uses bucket time for
 //! retention, and reads every remaining version's manifest and index before
 //! deleting an unused object. Unknown or unreadable references stop the pass.
+//! Like the version rules below, it reads the app's [`Watch`] when it plans
+//! and again right before each object it deletes (#576).
 //!
 //! The first rule takes only versions in the current version's lineage
 //! (its `previous` chain), never a directory outside it: one a concurrent
@@ -69,7 +71,9 @@
 //! there ([`AppRef::missing_objects`]), and writes a missing one again
 //! from its own copy; a rollback, which has none, puts `current` back.
 //! This rests on a bound, as the lineage rule always has: a delete lands
-//! within that wait of the read before it. A pass paused longer between
+//! within that wait of the sending of the read before it, which is why a
+//! read slower than [`WATCH_BUDGET`] stops the pass ([`AppRef::unchanged`],
+//! #576). A pass paused longer between
 //! its read and its delete is not covered, nor six rollbacks in a row
 //! reaching an ancestor while one delete of it is in flight (ADR 0012,
 //! amendment for #563). A command added later that
@@ -92,6 +96,11 @@ use super::{AppRef, DeployError, bucket};
 
 /// Versions kept before the current one, for rollbacks.
 pub const KEEP_PREVIOUS: usize = 5;
+
+/// Longest a read of the app's [`Watch`] may take for a delete to follow
+/// it ([`AppRef::unchanged`]): well inside the margin of
+/// [`super::LATE_WRITES`] over a request timeout.
+const WATCH_BUDGET: Duration = Duration::from_secs(2);
 
 impl AppRef {
     /// Deletes the versions in the current version's lineage beyond the
@@ -185,7 +194,7 @@ impl AppRef {
             // The manifest first: from here on no node loads this version.
             // Another deploy, a rollback, a delete or a restore since the
             // pass began: stop here (#563).
-            if start.is_some_and(expired) || self.watch().await? != watch {
+            if start.is_some_and(expired) || !self.unchanged(&watch).await? {
                 break;
             }
             match self.store.delete(&manifest).await {
@@ -202,7 +211,7 @@ impl AppRef {
                 continue; // already gone
             }
             for object in rest {
-                if start.is_some_and(expired) || self.watch().await? != watch {
+                if start.is_some_and(expired) || !self.unchanged(&watch).await? {
                     return Ok(deleted);
                 }
                 match self.store.delete(&object.location).await {
@@ -280,7 +289,7 @@ impl AppRef {
             if newest > cutoff {
                 continue;
             }
-            if start.is_some_and(expired) || self.watch().await? != watch {
+            if start.is_some_and(expired) || !self.unchanged(&watch).await? {
                 break;
             }
             let manifest = self.manifest_path(&version);
@@ -290,7 +299,7 @@ impl AppRef {
                 Err(e) => return Err(bucket(e)),
             }
             for object in objects.iter().filter(|o| o.location != manifest) {
-                if start.is_some_and(expired) || self.watch().await? != watch {
+                if start.is_some_and(expired) || !self.unchanged(&watch).await? {
                     return Ok(deleted);
                 }
                 match self.store.delete(&object.location).await {
@@ -353,6 +362,28 @@ impl AppRef {
             restored: restored.map(|(body, _)| body),
             recreated: recreated.map(|(body, _)| body),
         })
+    }
+
+    /// Whether a delete may follow: the app reads as `planned`, and the
+    /// read took at most [`WATCH_BUDGET`] from sending it. A read that
+    /// observed the app before a tombstone or a fence may return as late as
+    /// a request timeout after it; the delete that follows may land as late
+    /// again. The budget keeps read and delete together within
+    /// [`super::LATE_WRITES`] of the tombstone or fence; a slower read stops
+    /// the pass (#576).
+    async fn unchanged(&self, planned: &Watch) -> Result<bool, DeployError> {
+        let sent = tokio::time::Instant::now();
+        let now = self.watch().await?;
+        let took = sent.elapsed();
+        if took > WATCH_BUDGET {
+            eprintln!(
+                "collection stopped: a read of the app took {} ms, over {} ms",
+                took.as_millis(),
+                WATCH_BUDGET.as_millis()
+            );
+            return Ok(false);
+        }
+        Ok(now == *planned)
     }
 
     /// Whether the app holds `key`.
@@ -1184,7 +1215,15 @@ impl AppRef {
         keep: Option<usize>,
         retention: Duration,
     ) -> Result<(usize, usize), DeployError> {
-        let current = self.current().await?;
+        // Read again right before each asset delete (#576), as the version
+        // rules do (#563): nothing is planned while the app has a tombstone
+        // or a restore fence.
+        let watch = self.watch().await?;
+        if !watch.quiet() {
+            eprintln!("nothing collected: the app is being deleted or restored");
+            return Ok((0, 0));
+        }
+        let current = watch.current.clone();
         let has_assets = if let Some(c) = &current {
             self.manifest(&c.version).await?.assets.is_some()
         } else {
@@ -1249,7 +1288,8 @@ impl AppRef {
                     if !expired(start) {
                         // A concurrent renewal is a reason to stop, not evidence
                         // that the old listing still describes a dead deploy.
-                        active |= !self.delete_candidate(&marker, start).await?;
+                        active |=
+                            self.delete_candidate(&marker, start, None).await? != Outcome::Deleted;
                     }
                 } else {
                     active = true;
@@ -1287,7 +1327,7 @@ impl AppRef {
                     && marker.last_modified.timestamp_millis() <= tc.saturating_sub(900_000)
                     && !expired(start)
                 {
-                    self.delete_candidate(&marker, start).await?;
+                    self.delete_candidate(&marker, start, None).await?;
                 }
             }
             if expired(start) {
@@ -1314,12 +1354,15 @@ impl AppRef {
                 {
                     continue;
                 }
-                if deleted % 100 == 0 && self.current().await? != current {
-                    break;
-                }
-                // Check again after reads: a slow HEAD must not extend the deadline.
-                if self.delete_candidate(&candidate, start).await? {
-                    deleted += 1;
+                // The app is read again after the HEAD, right before the
+                // delete; a slow HEAD must not extend the deadline either.
+                match self
+                    .delete_candidate(&candidate, start, Some(&watch))
+                    .await?
+                {
+                    Outcome::Deleted => deleted += 1,
+                    Outcome::Kept => {}
+                    Outcome::Changed => break,
                 }
             }
             Ok((versions, deleted))
@@ -1401,17 +1444,29 @@ impl AppRef {
         Ok(used)
     }
 
+    /// Deletes `candidate` if it is still as listed and `start`'s deadline
+    /// has not passed. With `watch`, the app is read last, right before the
+    /// delete is sent, and nothing is deleted if it changed (#576).
     async fn delete_candidate(
         &self,
         candidate: &object_store::ObjectMeta,
         start: tokio::time::Instant,
-    ) -> Result<bool, DeployError> {
+        watch: Option<&Watch>,
+    ) -> Result<Outcome, DeployError> {
         match self.store.head(&candidate.location).await {
             Ok(now)
                 if now.e_tag == candidate.e_tag
                     && now.size == candidate.size
                     && !expired(start) =>
             {
+                if let Some(watch) = watch
+                    && !self.unchanged(watch).await?
+                {
+                    return Ok(Outcome::Changed);
+                }
+                if expired(start) {
+                    return Ok(Outcome::Kept);
+                }
                 // object_store 0.14.2 exposes no conditional delete. The marker
                 // protocol is the safety boundary; this HEAD additionally keeps
                 // replacements observed since listing. It is not an atomic CAS.
@@ -1419,12 +1474,22 @@ impl AppRef {
                     .delete(&candidate.location)
                     .await
                     .map_err(bucket)?;
-                Ok(true)
+                Ok(Outcome::Deleted)
             }
-            Ok(_) | Err(object_store::Error::NotFound { .. }) => Ok(false),
+            Ok(_) | Err(object_store::Error::NotFound { .. }) => Ok(Outcome::Kept),
             Err(e) => Err(bucket(e)),
         }
     }
+}
+
+/// What [`AppRef::delete_candidate`] did.
+#[derive(Debug, PartialEq, Eq)]
+enum Outcome {
+    Deleted,
+    /// Changed or gone since listed, or past the deadline.
+    Kept,
+    /// The app's [`Watch`] changed: the pass stops.
+    Changed,
 }
 fn expired(start: tokio::time::Instant) -> bool {
     start.elapsed() >= Duration::from_secs(300)

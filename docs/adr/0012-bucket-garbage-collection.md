@@ -305,7 +305,43 @@ command beside a deploy or `assets collect` of the same app is
 withdrawn for version directories; the static assets' own collection
 (ADR 0030) is outside this amendment and unchanged (it reads `current`
 again only every 100 deletes, and neither the tombstone nor the fence),
-so for an app with static assets the advice stands.
+so for an app with static assets the advice stood, until the next
+amendment.
+
+Amended (2026-12-11, #576): the static assets' collection (ADR 0030)
+reads the same five things of the app (`current`, the tombstone, the
+restore fence, the `restored` and `recreated` markers) when it plans,
+and again before each asset object it deletes, after the read that
+checks the object is still as listed, so that the read of the app is
+the last request before the delete; it stops if any of them changed,
+and plans nothing (and writes no collecting marker) while the app has
+a tombstone or a restore fence. A restore that writes the deploy back
+also waits after its fence when the app root holds anything under
+`_assets/`, since the asset pass, unlike the version rules, runs
+without a `current`. The advice not to run a restore or a delete and
+recreate beside a deploy or `assets collect` of the same app is
+withdrawn for apps with static assets too, on the same bound and with
+the same exceptions as above: a collecting process paused longer than
+a request timeout between its read and its delete is not covered.
+
+Found in this amendment's review, for every rule: a read of the app
+can observe it before the tombstone or the fence and still return a
+request timeout later, and the delete after it can land a request
+timeout later again, past `LATE_WRITES`. Every rule (the lineage rule,
+the rule outside the lineage and the asset pass) now sends a delete
+only after a read of the app that took at most 2 s from its sending
+(`WATCH_BUDGET`); a slower read stops the pass. A delete then lands
+within 2 s plus a request timeout of the tombstone or the fence, which
+leaves 8 s of the margin of `LATE_WRITES` (both waits are timed on the
+bucket's clock and add the stamp's resolution, #577). Those 8 s cover
+any stall of the collecting process between the read and the sending
+of the delete (no request is awaited between them), so "paused longer than
+a request timeout" above reads, for every rule, "stalled for more than
+what those 8 s leave". Still not covered, as before this amendment: a
+delete the bucket client sends again after a 5xx, 429 or 408 answer
+(`object_store`'s default retries, which may resend it minutes later,
+as `LATE_WRITES` already notes for the nodes' writes), and the
+client's credential refresh delaying the first sending of a delete.
 
 ## Plan
 

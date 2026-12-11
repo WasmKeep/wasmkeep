@@ -44,10 +44,21 @@ The text under a version's heading is its GitHub release text
   checks that each object of the version it names is there: a deploy
   or a restore writes a missing one again, and a rollback puts
   `current` back and fails. All `wasmkeep` commands that touch the app
-  must be 0.14.1 or later for this to hold. The collection of static
-  assets does not stop for a delete or a restore: for an app with
-  static assets, still do not run either beside a deploy or `assets
-  collect` of it.
+  must be 0.14.1 or later for this to hold.
+
+- **The collection of static assets stops for an app's delete or
+  restore too** (#576). `assets collect`, and the asset pass of
+  `wasmkeep deploy`, read the app's `current`, tombstone and restore
+  fence right before each asset object they delete, and plan nothing
+  while the app is being deleted or restored; a restore waits after its
+  fence when the app holds static assets. A restore or an app deleted
+  and deployed again may now run beside either for an app with static
+  assets as well. Every collection (versions and assets) now stops
+  rather than delete after a read of the app slower than 2 s, so that
+  read and delete together stay within the wait of `--recreate` and of
+  a restore. Not covered, as before: a collecting process stalled
+  between that read and its delete, and a delete the bucket client
+  retries (ADR 0012).
 
 - **`deploy --recreate` times its wait on the bucket's clock** (#577).
   It used to compare its own machine's clock with the tombstone's time
