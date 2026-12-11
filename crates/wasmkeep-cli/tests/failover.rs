@@ -18,17 +18,6 @@ use std::time::{Duration, Instant};
 struct Node {
     child: Child,
     addr: SocketAddr,
-    log: PathBuf,
-}
-
-impl Node {
-    /// Once this process listens on its address: a picked port another
-    /// test's server could have taken meanwhile fails here, never answers
-    /// for it (support/mod.rs).
-    fn listening(&mut self) {
-        let addr = support::listening_on(&mut self.child, &self.log, Duration::from_secs(90));
-        assert_eq!(addr, self.addr, "listening elsewhere");
-    }
 }
 
 impl Drop for Node {
@@ -56,26 +45,56 @@ fn counter_wasm() -> PathBuf {
     root.join("target/wasm32-wasip2/release/counter.wasm")
 }
 
+/// A node, returned once it listens on its address.
+///
+/// Its address must be named before it starts (`--advertise`), so it is a
+/// picked port, and another process can take it before the node binds it
+/// (#558): the node then exits with "Address already in use", and is
+/// started again on another port. A node that did bind it logs that
+/// address, never another process's.
 fn start(id: &str, dir: &Path, wasm: &Path, bucket: &str) -> Node {
-    let addr = support::picked_port();
-    let log = dir.join(format!("{id}.log"));
-    let child = Command::new(env!("CARGO_BIN_EXE_wasmkeep"))
-        .args(["serve", "--actor"])
-        .arg(format!("counter={}", wasm.display()))
-        .arg("--data-dir")
-        .arg(dir.join(id))
-        .args(["--listen", &addr.to_string(), "--node-id", id])
-        .args(["--advertise", &format!("http://{addr}"), "--bucket", bucket])
-        // Plain HTTP between nodes, on loopback (the TLS cluster is
-        // tests/cluster_tls.rs).
-        .args(["--cluster-plaintext", "accept"])
-        .env("RUST_LOG", "wasmkeep_server=info,wasmkeep=info")
-        // The log goes to stderr.
-        .stderr(std::fs::File::create(&log).unwrap())
-        .stdout(Stdio::null())
-        .spawn()
-        .unwrap();
-    Node { child, addr, log }
+    const TRIES: usize = 5;
+    for attempt in 1..=TRIES {
+        let addr = support::picked_port();
+        let log = dir.join(format!("{id}.log"));
+        let mut child = Command::new(env!("CARGO_BIN_EXE_wasmkeep"))
+            .args(["serve", "--actor"])
+            .arg(format!("counter={}", wasm.display()))
+            .arg("--data-dir")
+            .arg(dir.join(id))
+            .args(["--listen", &addr.to_string(), "--node-id", id])
+            .args(["--advertise", &format!("http://{addr}"), "--bucket", bucket])
+            // Plain HTTP between nodes, on loopback (the TLS cluster is
+            // tests/cluster_tls.rs).
+            .args(["--cluster-plaintext", "accept"])
+            .env("RUST_LOG", "wasmkeep_server=info,wasmkeep=info")
+            // The log goes to stderr.
+            .stderr(std::fs::File::create(&log).unwrap())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let started = Instant::now();
+        loop {
+            let text = std::fs::read_to_string(&log).unwrap_or_default();
+            if text.contains(&format!("listening on http://{addr}")) {
+                return Node { child, addr };
+            }
+            if let Some(status) = child.try_wait().unwrap() {
+                assert!(
+                    attempt < TRIES && text.contains("Address already in use"),
+                    "{id} exited ({status}) before listening:\n{text}"
+                );
+                eprintln!("{id}: its port was taken before it bound it; again on another");
+                break;
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(90),
+                "{id} did not listen within 90 s:\n{text}"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+    unreachable!("the last attempt returns or panics")
 }
 
 /// (status, x-wasmkeep-node, body); `None` if the node does not answer.
@@ -133,10 +152,8 @@ fn killing_the_owner_loses_no_committed_write() {
             .as_millis()
     );
     let url = format!("s3://{bucket}/{prefix}");
-    let mut a = start("a", dir.path(), &wasm, &url);
-    let mut b = start("b", dir.path(), &wasm, &url);
-    a.listening();
-    b.listening();
+    let a = start("a", dir.path(), &wasm, &url);
+    let b = start("b", dir.path(), &wasm, &url);
     let up = |n: &Node| wait_until(Duration::from_secs(30), || send(n.addr, "GET", "/healthz"));
     up(&a).expect("a did not start");
     up(&b).expect("b did not start");
