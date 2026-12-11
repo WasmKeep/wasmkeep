@@ -14,8 +14,9 @@
 //! `closing` until the cancel connection was answered or
 //! `statement_timeout` passed. Redis has no cancel: a connection closed
 //! while the server may still be running its command (a timeout, a stopped
-//! event) keeps its slot `closing` for [`REDIS_CLOSING`]; one the server
-//! closed, or whose answer passed a cap, frees it at once.
+//! event, a pipeline or a block whose answers passed a cap) keeps its slot
+//! `closing` for [`REDIS_CLOSING`]; one the server closed, or whose single
+//! command's answer passed a cap, frees it at once.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -474,9 +475,12 @@ impl AppConnectors {
             }
             Ok(Err(e)) if kind == ConnectionKind::Redis => {
                 let phase = call.phase;
-                // The server closed it, or finished its answer past a cap:
-                // nothing of this call still runs there.
-                call.settled = matches!(e, ReadError::Broken | ReadError::TooLarge);
+                // The server closed it, or was sending a single command's
+                // answer when it passed a cap: nothing of this call still
+                // runs there. A pipeline's later commands, or a block whose
+                // `EXEC` was not yet read, may.
+                call.settled = matches!(e, ReadError::Broken)
+                    || (matches!(e, ReadError::TooLarge) && matches!(work, Work::Command(_)));
                 call.abandon();
                 Err(redis_failure(&e, &work, phase))
             }

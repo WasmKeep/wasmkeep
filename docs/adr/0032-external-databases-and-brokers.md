@@ -623,8 +623,9 @@ HTTP. A pool of 5 per node could be held by five slow events. So:
   connection for every statement it abandons; it is accounting, not
   proof that the backend is gone. Redis has no cancel and no server-side
   statement timeout: a connection closed while its command may still run
-  (a timeout, a stopped event) keeps its slot `closing` for a fixed 2 s,
-  and one the server closed, or whose answer passed a cap (the server had
+  (a timeout, a stopped event, a pipeline or a block whose answers passed
+  a cap) keeps its slot `closing` for a fixed 2 s, and one the server
+  closed, or whose single command's answer passed a cap (the server had
   finished it), frees its slot at once (0.14.0). Holding it for the
   largest call timeout instead would lock a pool for half a minute after
   a two-second stall.

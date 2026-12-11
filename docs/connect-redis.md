@@ -185,10 +185,11 @@ never logged by the node.
 As for PostgreSQL ([pool sizing](connect-postgres.md#pool-sizing)): one
 pool per node, app and binding, at most `pool` connections, closed after
 60 s idle; a call waits at most 1 s for a connection. Redis has no
-cancel: a connection the node closes while its command may still run (a
-timeout, a stopped event) keeps its slot `closing` for 2 s, so a node
-does not open a connection for every command it gives up on. One the
-server closed, or whose answer passed a cap, frees its slot at once. The
+cancel: a connection the node closes while its commands may still run (a
+timeout, a stopped event, a pipeline or a block whose answers passed a
+cap) keeps its slot `closing` for 2 s, so a node does not open a
+connection for every command it gives up on. One the server closed, or
+whose single command's answer passed a cap, frees its slot at once. The
 server's own `maxclients` is the hard ceiling; size it above 2 × nodes ×
 `pool` per binding.
 

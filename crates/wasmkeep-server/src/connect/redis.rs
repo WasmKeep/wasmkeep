@@ -400,7 +400,12 @@ impl Conn {
             let Some((&tag, rest)) = line.split_first() else {
                 return Err(ReadError::Protocol);
             };
-            let text = || String::from_utf8_lossy(rest).into_owned();
+            // Charged as kept: a byte that is not UTF-8 becomes three.
+            let text = |budget: &mut Budget| -> Result<String, ReadError> {
+                let t = String::from_utf8_lossy(rest).into_owned();
+                budget.bytes(t.len())?;
+                Ok(t)
+            };
             let number = || -> Result<i64, ReadError> {
                 std::str::from_utf8(rest)
                     .ok()
@@ -408,16 +413,15 @@ impl Conn {
                     .ok_or(ReadError::Protocol)
             };
             let node = match tag {
-                b'+' => {
-                    budget.bytes(rest.len())?;
-                    Node::Status(text())
-                }
+                b'+' => Node::Status(text(budget)?),
                 b'-' => {
-                    budget.bytes(rest.len())?;
+                    let e = text(budget)?;
                     if open.is_empty() {
-                        return Ok(Err(text()));
+                        // A whole reply too: one node of the answer.
+                        budget.node()?;
+                        return Ok(Err(e));
                     }
-                    Node::Error(text())
+                    Node::Error(e)
                 }
                 b':' => Node::Integer(number()?),
                 b'$' => match number()? {
@@ -535,9 +539,9 @@ impl Conn {
         *phase = Phase::Multi;
         self.send(&out).await?;
         // The answers before `EXEC`'s are the node's, not the guest's:
-        // a budget of their own, small and fixed.
-        let mut control = Budget::new(u64::MAX, 1 << 20);
-        match self.read_reply(&mut control).await? {
+        // each a budget of its own, small and fixed.
+        let control = || Budget::new(4, 64 << 10);
+        match self.read_reply(&mut control()).await? {
             Ok(nodes) if matches!(nodes.as_slice(), [Node::Status(s)] if s == "OK") => {}
             Ok(_) => return Err(ReadError::Protocol),
             Err(e) => {
@@ -560,7 +564,7 @@ impl Conn {
         self.send(&out).await?;
         let mut queued_error = None;
         for (i, _) in commands.iter().enumerate() {
-            match self.read_reply(&mut control).await? {
+            match self.read_reply(&mut control()).await? {
                 Ok(nodes) if matches!(nodes.as_slice(), [Node::Status(s)] if s == "QUEUED") => {}
                 Ok(_) => return Err(ReadError::Protocol),
                 Err(e) => {
@@ -763,6 +767,16 @@ mod tests {
         assert!(matches!(
             reply_of(b"*2\r\n:1\r\n", (10, 100)).await,
             Err(ReadError::Broken)
+        ));
+        // A whole reply that is an error is a node of the answer; text
+        // is charged as kept, a byte that is not UTF-8 as three.
+        assert!(matches!(
+            reply_of(b"-ERR x\r\n", (0, 100)).await,
+            Err(ReadError::TooLarge)
+        ));
+        assert!(matches!(
+            reply_of(b"+\xff\xff\r\n", (10, 4)).await,
+            Err(ReadError::TooLarge)
         ));
         // A line with no end, longer than any.
         let long = vec![b'+'; MAX_LINE + 10];
