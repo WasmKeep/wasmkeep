@@ -86,6 +86,14 @@ async fn process_inner(
     wait: bool,
     hold: Option<tokio::sync::watch::Receiver<bool>>,
 ) -> Proc {
+    // The guests the apps' starts compile, built here, before any wait: a
+    // guest not built yet in this run is built by cargo (cold, release with
+    // LTO), which on a loaded machine outlasted the 10 s wait for every app
+    // to start below.
+    counter_wasm();
+    if defs.iter().any(|d| d.blob) {
+        super::blobs::blob_actor();
+    }
     let pool = pool.map(wasmkeep_runtime::ResidentPool::new);
     let public = wasmkeep_server::bind_port(([127, 0, 0, 1], 0).into()).unwrap();
     let cluster = wasmkeep_server::bind_port(([127, 0, 0, 1], 0).into()).unwrap();
