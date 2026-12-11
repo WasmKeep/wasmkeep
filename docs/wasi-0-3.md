@@ -55,7 +55,11 @@ a rollback, of a version that holds a 0.3 component is refused while a
 live node of the app does not announce it, naming the nodes. So in a
 cluster, every node of the app opts in, or no 0.3 component is deployed.
 A node started later without the opt-in cannot run that version: it is
-not ready on it, and its error names the flag.
+not ready on it, and its error names the flag. A whole-app restore
+(`wasmkeep backup restore`) whose deployed version holds a 0.3 component
+is refused the same way, before anything is written, while a node
+registered for the app, stopped or not, does not announce it: those are
+the nodes that will start on what it restores.
 
 `wasmkeep deploy` reads components of either world whatever the machine
 it runs on: the live nodes decide.
