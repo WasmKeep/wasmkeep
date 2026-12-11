@@ -145,7 +145,7 @@ On Linux, x86_64 or aarch64 (glibc 2.28 or newer), download a release. Name
 the version: releases are pre-releases for now, so there is no `latest`.
 
 ```bash
-v=0.13.0
+v=0.14.0
 f=wasmkeep-$v-$(uname -m)-unknown-linux-gnu.tar.gz
 curl -fsSLO "https://github.com/WasmKeep/wasmkeep/releases/download/v$v/$f"
 tar xzf "$f" && sudo install -m 755 "${f%.tar.gz}/wasmkeep" /usr/local/bin/wasmkeep
@@ -154,7 +154,7 @@ wasmkeep --version
 
 Every file of a release is signed:
 [check a download](docs/deploy/single-node.md#1-install-the-binary) before
-you trust it. Or use the container image, `ghcr.io/wasmkeep/wasmkeep:0.13.1`,
+you trust it. Or use the container image, `ghcr.io/wasmkeep/wasmkeep:0.14.0`,
 for linux/amd64 and linux/arm64
 ([running it](deploy/compose/README.md#the-image-on-its-own)). On macOS and Windows,
 use the image or build from source (below).
@@ -230,8 +230,8 @@ of your server:
 | Rust | `cargo add wasmkeep-sdk` | [Your first actor in 10 minutes](docs/tutorials/first-actor.md) |
 | TypeScript | `npm install @wasmkeep/sdk` | [its README](sdks/typescript/README.md) |
 | Python | `pip install wasmkeep` | [its README](sdks/python/README.md) |
-| Go (TinyGo) | `go get github.com/wasmkeep/wasmkeep/sdks/go@v0.13.1` | [its README](sdks/go/README.md) |
-| C, Zig | `wasmkeep-c-sdk-0.13.0.tar.gz`, `wasmkeep-zig-sdk-0.13.0.tar.gz` from the release | the README in each archive |
+| Go (TinyGo) | `go get github.com/wasmkeep/wasmkeep/sdks/go@v0.14.0` | [its README](sdks/go/README.md) |
+| C, Zig | `wasmkeep-c-sdk-0.14.0.tar.gz`, `wasmkeep-zig-sdk-0.14.0.tar.gz` from the release | the README in each archive |
 
 [Languages](docs/languages.md) has the trade-offs of each, with numbers.
 
@@ -277,9 +277,12 @@ deploy, and Prometheus and Grafana on the same cluster;
   [key-value and queue](docs/kv-and-queues.md) patterns, with its clients in every SDK),
   [sharded KV](examples/sharded-kv) (split and merge ranges under writes),
   [orders in PostgreSQL](examples/pg) (a connection binding, writes keyed to be safe to
-  retry; also [in TypeScript](examples/ts-pg)), and
-  the counter, chat room and jobs app in TypeScript, Python, C, Zig and Go (TinyGo and standard Go), the counter
-  and chat room in D and MoonBit, a counter in C#,
+  retry; also [in TypeScript](examples/ts-pg)),
+  [Redis and Valkey](examples/redis) (a connection binding, commands, pipelines and atomic
+  blocks; also [in TypeScript](examples/ts-redis)), a
+  [counter built for WASI 0.3](examples/counter-p3) (experimental, opt-in per node), and
+  the counter, chat room and jobs app in TypeScript, Python, C, Zig and Go (TinyGo and standard Go), the counter,
+  chat room and jobs app in D and MoonBit, a counter in C#,
   [workflows](examples/workflows) and [Watch](examples/watch), an uptime monitor (`examples/`)
 - [Running a cluster](docs/cluster.md): replication, failover, forwarding, `wasmkeep deploy`
 - [When a node dies, and how it scales](docs/failover-and-scaling.md): what callers get meanwhile, what adding a node does, what does not happen, and when to keep a database
@@ -293,7 +296,7 @@ All of it also builds as a site: `./scripts/docs-site.sh` (needs
 ## Status
 
 WasmKeep is young and **pre-alpha**: its releases so far, `0.1.0`,
-`0.2.0`, `0.3.0`, `0.4.0`, `0.4.1`, `0.4.2`, `0.5.0`, `0.5.1`, `0.6.0`, `0.7.0`, `0.8.0`, `0.8.1`, `0.9.0`, `0.9.2`, `0.10.0`, `0.10.1`, `0.11.0`, `0.12.0` and `0.13.0`, are pre-releases ([changelog](CHANGELOG.md)).
+`0.2.0`, `0.3.0`, `0.4.0`, `0.4.1`, `0.4.2`, `0.5.0`, `0.5.1`, `0.6.0`, `0.7.0`, `0.8.0`, `0.8.1`, `0.9.0`, `0.9.2`, `0.10.0`, `0.10.1`, `0.11.0`, `0.12.0`, `0.13.0`, `0.13.1` and `0.14.0`, are pre-releases ([changelog](CHANGELOG.md)).
 
 - **Works, and is tested**: everything in the status note at the top,
   each feature with tests that run before every merge, the node lease,

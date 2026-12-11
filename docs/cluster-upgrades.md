@@ -8,9 +8,18 @@ upgrading page of the release you move to says
 [0.6.0](deploy/upgrading-to-0.6.md), [0.7.0](deploy/upgrading-to-0.7.md),
 [0.8.0](deploy/upgrading-to-0.8.md), [0.9.0](deploy/upgrading-to-0.9.md),
 [0.10.0](deploy/upgrading-to-0.10.md), [0.11.0](deploy/upgrading-to-0.11.md),
-[0.12.0](deploy/upgrading-to-0.12.md), [0.13.0](deploy/upgrading-to-0.13.md)):
+[0.12.0](deploy/upgrading-to-0.12.md), [0.13.0](deploy/upgrading-to-0.13.md),
+[0.14.0](deploy/upgrading-to-0.14.md)):
 it is the rule for that release, and this page does not override it.
 
+- **From 0.13.x to 0.14.0: one node at a time, or stop every node**,
+  after `wasmkeep cluster upgrade finalize` with the 0.13 CLI, then
+  finalize again once every node runs 0.14. A connection of `kind =
+  "redis"` and a component importing `wasmkeep:connect/redis` are
+  accepted only after that second finalize, which also turns on move
+  request ids and protected asset names. WASI 0.3 is each node's
+  opt-in, not the finalize's. The steps and the way back are in
+  [upgrading to 0.14.0](deploy/upgrading-to-0.14.md).
 - **From 0.12.x to 0.13.0: one node at a time, or stop every node**,
   after `wasmkeep cluster upgrade finalize` with the 0.12 CLI, then
   finalize again once every node runs 0.13. A `[connections]` deploy,
