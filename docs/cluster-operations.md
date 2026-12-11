@@ -561,6 +561,15 @@ before asking again. Do not rerun at once and do not retry it in a
 script: a node can still delete a request it listed beside the other
 one, including a new one to the same target.
 
+Once the app's upgrade to 0.14 is finalized, and no live node of the app
+is older, each request carries an id of its own in its key, and none of
+this waiting applies: `actor move` no longer exits with code 3. A node
+deletes exactly the request it acted on or set aside, never a later one,
+so the listing after the write is the outcome. The command still says,
+as a warning, when another request written at the same time counts over
+its own, when that listing failed, or when its request is already gone
+(carried out, or replaced by a later one). Asking again is safe.
+
 Any other error means the request was not written, although an earlier
 request for the actor may already be removed.
 

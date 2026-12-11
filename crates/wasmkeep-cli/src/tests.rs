@@ -2489,3 +2489,44 @@ fn accept_loss_stops_at_a_failing_output() {
     assert_ne!(read("a"), record, "a's loss was accepted");
     assert_eq!(read("b"), record, "b was not reached");
 }
+
+/// Once the app's floor is at 0.14, `actor move` writes a request with an
+/// id and never exits 3 (ADR 0017, amendment of 2026-12-10): what its
+/// second listing shows is the outcome, said as a warning.
+#[test]
+fn a_move_with_an_id_says_where_it_stands_without_exiting_3() {
+    use wasmkeep_cluster::control::{self, MoveWrite};
+    let root = wasmkeep_cluster::state_root::StateRoot::new("", "acme", "shop");
+    let mine = control::checked_move_key_with_id(&root, "room", "x", "node-b", "02").unwrap();
+    let theirs = control::checked_move_key_with_id(&root, "room", "x", "node-a", "01").unwrap();
+    let parsed = |key: &str, at: u64| {
+        let (read, _) = control::parse(&[(key.to_owned(), at)], at);
+        read.moves.into_iter().next().unwrap()
+    };
+    let note = |written| super::standing_note("acme/room/x", "node-b", &mine, written);
+    assert_eq!(note(MoveWrite::Alone), None);
+    let said = note(MoveWrite::Unverified(
+        wasmkeep_cluster::lease::BucketError::Unavailable("down".into()),
+    ))
+    .unwrap();
+    assert!(said.contains("asking again is safe"), "{said}");
+    // Mine is newer: kept.
+    let said = note(MoveWrite::Concurrent(vec![
+        parsed(&theirs, 1_000),
+        parsed(&mine, 2_000),
+    ]))
+    .unwrap();
+    assert!(said.contains("keep this one, to node-b"), "{said}");
+    // A tie: theirs sorts first and counts.
+    let said = note(MoveWrite::Concurrent(vec![
+        parsed(&theirs, 2_000),
+        parsed(&mine, 2_000),
+    ]))
+    .unwrap();
+    assert!(
+        said.contains("to node-a, and counts over this one"),
+        "{said}"
+    );
+    let said = note(MoveWrite::Concurrent(vec![parsed(&theirs, 2_000)])).unwrap();
+    assert!(said.contains("no longer listed"), "{said}");
+}

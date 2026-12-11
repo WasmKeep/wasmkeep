@@ -312,6 +312,18 @@ pub const CONNECTION_SECRETS: Format = row(
     "a_connection_entry_is_refused_by_a_reader_without_the_scope",
 );
 
+/// The row of a move request with an id of its own
+/// (`<target>.<id>`, [`crate::control::checked_move_key_with_id`]; ADR
+/// 0017, amendment of 2026-12-10): new in 0.14, behind the floor, with no
+/// word. A node before 0.14 skips the key and never expires it, so it is
+/// written only once no such node may run beside the writer.
+pub const MOVE_REQUEST_IDS: Format = row(
+    "keys: move request ids",
+    m(0, 14),
+    Rule::Gate(&[]),
+    "a_move_key_with_an_id_is_skipped_by_an_older_reader",
+);
+
 /// The gate table (ADR 0043, section 2), as data. A test fails when a
 /// `wasmkeep-<name> <n>` literal exists in the crates without a row here.
 /// `since` is the first release whose tree holds the form.
@@ -565,6 +577,7 @@ pub const FORMATS: &[Format] = &[
         Rule::Frozen,
         "junk_keys_are_ignored",
     ),
+    MOVE_REQUEST_IDS,
     // The CLI's own.
     row(
         "backup run format 1",
