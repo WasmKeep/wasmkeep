@@ -370,6 +370,13 @@ settings are not part of that step):
     may be plain (written by a CLI of before the build) or still being
     uploaded.
 
+  An actor whose objects
+  [ADR 0054](0054-ownership-records-that-are-removed.md) removes is not
+  in the way: its removal and the re-sealing pass each run under a hold
+  of the actor, so they never overlap, and an object that is gone is
+  neither plain nor sealed. The removal never reads the history it
+  deletes, so it needs no key.
+
   Then it writes
   the second one-way setting `formats/<tenant>/<app>/sealed-only`
   (`wasmkeep-sealed-only 1\n`), conditionally. From
@@ -433,7 +440,10 @@ To a reader of the bucket or a backup without the key:
   the alarm index (when each actor's alarm fires), the generation floor,
   control intents, deploy versions and their components, assets, files,
   backup run manifests (each head's position and database checksum, so
-  equal states are visible as equal).
+  equal states are visible as equal), and, once
+  [ADR 0054](0054-ownership-records-that-are-removed.md) is built, its
+  index of ended actors and its removal marks (which actors ended, and
+  when).
 
 The record says this in the operator docs in these words: sealing hides
 what actors store, not that they exist, how much they write or when.

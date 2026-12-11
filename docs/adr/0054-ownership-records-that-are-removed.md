@@ -296,7 +296,7 @@ pass). None of the costs below depends on actors ever created.
 
 | Pass | After this record |
 |---|---|
-| Idle expiry (#479) | Lists `owners/<class>/` with a cursor (`list_with_offset`), at most 10 pages a pass, and the alarm index, whose size is the pending alarms. Starts up to 1,000 expiries a pass instead of 100, ending at the pass period. A full cycle of the class takes *N*/10,000 passes; the gauge `0.14` adds shows the backlog |
+| Idle expiry (#479) | Lists `owners/<class>/` with a cursor (`list_with_offset`), at most 10 pages a pass, and the alarm index, whose size is the pending alarms. Starts up to 1,000 expiries a pass instead of 100, ending at the pass period. A full cycle of the class takes *N*/10,000 passes; the gauge planned for `0.14` (section 9) shows the backlog |
 | Idle sweep (#473, item 2) | Streams the listing; keeps the oldest `JUDGED_MAX` candidates past its cursor in a bounded heap and the skip set of (key, `ETag`) capped as today. Memory is bounded by the caps, not by *N* |
 | Deleted records (#521) | No acquisition for an actor with an `ended/` entry; at most *A* worth of deleted actors exist at all |
 | Lease removal (#478) | [Section 8](#8-the-scan-of-the-lease-remover-and-fenced-leases) |
@@ -375,14 +375,16 @@ a takeover already makes, and is then a fenced one. A process that was
 paused and comes back finds its conditional heartbeat refused and
 stops, as after any fence.
 
-### 9. What `0.14` ships, not decided here
+### 9. What `0.14` plans, not decided here
 
-The `0.14` work on issues #479, #483, #521 and #473 (item 1): the gauge of
-records past their limit seen per pass; idle expiry's own cap of 1,000
-deleted visits a pass, so a restart cannot spend a pass on them; the
-three residues listed in ADR 0012 and the operations page; the collector
-of deploy versions outside the lineage; `BACKLOGS` pruned. This record
-builds on them and changes none of them.
+Planned for `0.14`, on issues #479, #483, #521 and #473 (item 1), and
+not decided by this record: a gauge of the records past their limit that
+a pass sees; a cap of their own on visits to deleted records, so a
+restart cannot spend idle expiry's pass on them; the three residues
+listed in ADR 0012 and the operations page; a collector of deploy
+versions outside the lineage; `BACKLOGS` pruned. This record builds on
+whichever of them has shipped and changes none of them; one that has not
+shipped by the build stays on its issue.
 
 ## Consequences
 
@@ -393,6 +395,14 @@ builds on them and changes none of them.
   residue of ended actors is gone; the deploy versions and node leases
   are covered by `0.14`'s collector and section 8.
 - Under `existing`, a deleted name is unknown again after *A*.
+- In an app whose history is sealed
+  ([ADR 0051](0051-actor-state-encrypted-in-the-bucket.md)) nothing
+  changes: the removal lists and deletes keys and never reads the
+  history, so it needs no key, and it runs under a hold of the actor, as
+  that record's re-sealing pass does, so the two never overlap. A local
+  database adopted over an empty history (section 4, "Local files on
+  other nodes") is sealed
+  when it is uploaded, as any upload of that app is.
 - New actors start at the app's generation floor, which now rises with
   every removal. A generation is 64 bits and grows by one per
   acquisition: no limit in sight.

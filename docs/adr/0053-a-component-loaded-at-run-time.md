@@ -140,7 +140,7 @@ may do at that moment.
 | `wasi:cli` stdout and stderr | Always | Written to the caller's guest log, tagged with the digest's first 12 hex digits, under the caller's log rate | Same |
 | `wasi:cli` environment, `wasi:filesystem`, `wasi:sockets` (0.2) | Inert, as for an actor (toolchains import them unused) | Empty, or refused at each call | No grant exists |
 | `wasi:http` outgoing | Always | Every request refused (`HTTP-request-denied`) | Only to the granted origins (scheme, host, port), **and** through the caller's own egress hooks: the same policy check (ADR 0048, section 7: one check), the same per-actor request and lookup allowances (`EgressHooks`, shared, not copied), the same refusal once the caller's replication stopped, and the same cut of open requests at the event's end. A granted origin the egress policy refuses stays refused, and a plugin's requests are counted against the caller's, never beside them |
-| `wasmkeep:actor/env@0.2.0` | Always | `get` returns none for every name | `get` answers for the granted names only, with the value the caller's class would read in the same event |
+| `wasmkeep:actor/env@0.2.0` (and the same `env` of `0.3.0`, [ADR 0052](0052-asynchronous-variants-of-wasmkeep-actor.md), once built) | Always | `get` returns none for every name | `get` answers for the granted names only, with the value the caller's class would read in the same event |
 | Anything else (`storage`, `alarms`, `actors`, `calls`, `websockets`, `blobs`, `wasmkeep:connect`, `wasmkeep:load`, `wasi:sockets@0.3`) | Never | Refused at load: `not-granted(<import>)` | No grant exists in the first build |
 
 - **Imports are checked at load, grants at each call.** A component that
@@ -437,7 +437,14 @@ and the caller always keeps enough to answer.
   floor is below the building release or a live node of the app does not
   announce `load`. `check_imports` learns the package, for the
   components given and for those a deploy keeps or a rollback brings
-  back. The error names the nodes and the flag.
+  back. The error names the nodes and the flag. A deployer of a release
+  without the package does not know it; the rule
+  [ADR 0052](0052-asynchronous-variants-of-wasmkeep-actor.md) sets for
+  the release that ships the experimental 0.3 world (refuse an import of
+  a `wasmkeep:*` package version the deployer does not link, in every
+  component a deploy publishes or reactivates) refuses it there, and
+  once the app is finalized at the building release no older deployer
+  writes to it (ADR 0043, section 3).
 - **A node that starts without the opt-in** while the deployed version
   holds such a component cannot link it: it is not ready on the version,
   or `serve` exits at start, with an error naming the flag, as ADR
