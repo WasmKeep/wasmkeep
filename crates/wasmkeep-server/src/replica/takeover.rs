@@ -92,7 +92,7 @@ impl TailCalls for Calls<'_> {
 
 /// The store id as logs print it.
 fn store_hex(tail: &Tail) -> String {
-    tail.store.0.iter().map(|b| format!("{b:02x}")).collect()
+    super::restore::store_hex(&tail.store)
 }
 
 impl Replica {

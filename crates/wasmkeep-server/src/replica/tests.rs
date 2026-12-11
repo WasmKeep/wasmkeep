@@ -2114,3 +2114,170 @@ async fn a_cancelled_idle_step_leaves_a_flight_a_following_reset_waits_for() {
         "the hung snapshot never landed: {keys:?}"
     );
 }
+
+/// Every log line written while a guard of [`capture_logs`] is held, as
+/// plain text.
+#[derive(Clone, Default)]
+struct Logs(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Logs {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Logs {
+    /// The lines that contain `message`.
+    fn lines(&self, message: &str) -> Vec<String> {
+        String::from_utf8_lossy(&self.0.lock().unwrap())
+            .lines()
+            .filter(|l| l.contains(message))
+            .map(str::to_owned)
+            .collect()
+    }
+}
+
+/// Captures this thread's log lines (a current-thread runtime's tasks
+/// included) until the guard drops.
+fn capture_logs() -> (Logs, tracing::subscriber::DefaultGuard) {
+    let logs = Logs::default();
+    let writer = logs.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::INFO)
+        .with_writer(move || writer.clone())
+        .finish();
+    (logs, tracing::subscriber::set_default(subscriber))
+}
+
+/// Issue #579: an acquired actor's restore logs one INFO line when it
+/// starts (the actor, the generation, its source and the witness its
+/// record names) and one when it ends (duration, head and segments), and
+/// nothing per segment: an activation is never silent at INFO.
+#[tokio::test]
+async fn an_acquired_restore_logs_one_line_at_its_start_and_one_at_its_end() {
+    use crate::cluster::LeaseHold;
+    use wasmkeep_cluster::lease::LeaseConfig;
+    use wasmkeep_storage::{Storage, StorageConfig};
+    const START: &str = "restoring the acquired actor before it serves";
+    const END: &str = "restored the acquired actor";
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let mut config = crate::cluster::ClusterConfig::new("a", "http://a-logs", Arc::clone(&store));
+    config.heartbeat = std::time::Duration::from_millis(100);
+    config.lease = LeaseConfig::new(1_000, 200, 200, 100).unwrap();
+    let root = wasmkeep_cluster::state_root::StateRoot::new("", "t", "default");
+    let node = crate::cluster::Cluster::new(&config, &root).unwrap();
+    node.identity().await.unwrap();
+    let started = std::time::Instant::now();
+    while !node.node_lease_valid() {
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(3),
+            "never valid"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let x = ActorAddress::new("t", "c", "x").unwrap();
+    let storage_in = |dir: &Path| Storage::new(StorageConfig::new(dir), crate::state_dir(&root));
+    let first = tempfile::tempdir().unwrap();
+    let storage = storage_in(first.path());
+    let hold = LeaseHold::acquire(&node, &x).await.unwrap();
+    let generation = hold.generation().unwrap();
+
+    // A first activation: nothing in the bucket yet.
+    let (logs, guard) = capture_logs();
+    let mut replica = Replica::restore(
+        &node,
+        &x,
+        hold.view(),
+        generation,
+        storage.db_path("c", "x"),
+        1 << 30,
+    )
+    .await
+    .unwrap();
+    drop(guard);
+    let start = logs.lines(START);
+    assert_eq!(start.len(), 1, "{start:?}");
+    assert!(start[0].contains(" INFO "), "{start:?}");
+    assert!(start[0].contains("actor=c/x"), "{start:?}");
+    assert!(
+        start[0].contains(&format!("generation={generation}")),
+        "{start:?}"
+    );
+    assert!(start[0].contains("source=\"bucket\""), "{start:?}");
+    assert!(start[0].contains("witness=none"), "{start:?}");
+    let end = logs.lines(END);
+    assert_eq!(end.len(), 1, "{end:?}");
+    assert!(end[0].contains(" INFO "), "{end:?}");
+    assert!(end[0].contains("segments=0"), "{end:?}");
+    assert!(end[0].contains("elapsed="), "{end:?}");
+
+    // A snapshot and three segments, then a restore into an empty
+    // directory: still one line at each end, the segments counted.
+    let mut db = storage.open("c", "x").unwrap();
+    db.exec("CREATE TABLE t(v)", &[]).unwrap();
+    db.start_capture().unwrap();
+    let all = db.snapshot().unwrap();
+    assert!(
+        replica
+            .ship_snapshot(&all, SnapshotKind::First)
+            .await
+            .unwrap()
+    );
+    for v in 0..3 {
+        db.exec(&format!("INSERT INTO t VALUES ({v})"), &[])
+            .unwrap();
+        replica
+            .ship(&db.take_changes().unwrap().unwrap())
+            .await
+            .unwrap();
+    }
+    drop((db, replica));
+    let second = tempfile::tempdir().unwrap();
+    let (logs, guard) = capture_logs();
+    Replica::restore(
+        &node,
+        &x,
+        hold.view(),
+        generation,
+        storage_in(second.path()).db_path("c", "x"),
+        1 << 30,
+    )
+    .await
+    .unwrap();
+    drop(guard);
+    assert_eq!(logs.lines(START).len(), 1);
+    let end = logs.lines(END);
+    assert_eq!(end.len(), 1, "{end:?}");
+    assert!(end[0].contains("segments=3"), "{end:?}");
+}
+
+/// Issue #579: a restore that ends past [`SLOW_RESTORE`] ends with one
+/// WARN instead of the INFO line, whether it activated the actor or not.
+#[tokio::test]
+async fn a_slow_restore_ends_with_a_warning() {
+    let x = ActorAddress::new("t", "c", "x").unwrap();
+    let slow = SLOW_RESTORE + std::time::Duration::from_millis(1);
+    let fast = std::time::Duration::from_millis(10);
+    let (logs, guard) = capture_logs();
+    restore::log_restore_end("t/default", &x, 3, &Err(ReplicaError::Late), slow);
+    restore::log_restore_end("t/default", &x, 3, &Err(ReplicaError::Late), fast);
+    drop(guard);
+    let ended = logs.lines("the acquired actor's restore ended without activating it");
+    assert_eq!(ended.len(), 2, "{ended:?}");
+    assert!(ended[0].contains(" WARN "), "{ended:?}");
+    assert!(ended[0].contains("threshold=5s"), "{ended:?}");
+    assert!(ended[1].contains(" INFO "), "{ended:?}");
+    let dir = tempfile::tempdir().unwrap();
+    let restored = replica(dir.path()).await;
+    let (logs, guard) = capture_logs();
+    restore::log_restore_end("t/default", &x, 3, &Ok(restored), slow);
+    drop(guard);
+    let slowly = logs.lines("restored the acquired actor slowly");
+    assert_eq!(slowly.len(), 1, "{slowly:?}");
+    assert!(slowly[0].contains(" WARN "), "{slowly:?}");
+}

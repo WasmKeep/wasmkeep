@@ -447,6 +447,76 @@ pub(super) fn restore_time(
 /// back-offs included (ADR 0035, section 3).
 const DISCOVERY: std::time::Duration = std::time::Duration::from_secs(15);
 
+/// A restore of an acquired actor ([`Replica::restore`]) that takes longer
+/// than this ends with a WARN instead of an INFO line (issue #579). It is
+/// one [`READ_IDLE`]: a small actor restores from a healthy bucket well
+/// under a second, and an activation this long has spent a third of the
+/// discovery deadline ([`DISCOVERY`]) and of a lease's ttl plus grace (15 s
+/// at the defaults) acknowledging nothing. Judged when the restore ends:
+/// nothing waits on it.
+pub(crate) const SLOW_RESTORE: std::time::Duration = READ_IDLE;
+
+/// A store id as logs print it.
+pub(super) fn store_hex(store: &wasmkeep_cluster::recorded_head::StoreId) -> String {
+    store.0.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The line [`Replica::restore`] starts with: the actor, the hold's
+/// generation, where it restores from (the bucket, after the witness store
+/// of a tail its record carries, if any) and the witness the record names
+/// for this tenure.
+fn log_restore_start(app: &str, address: &ActorAddress, generation: u64, lease: &LeaseView) {
+    let peers = lease.peers();
+    let witness = peers.as_ref().and_then(|p| p.witness.as_ref()).map_or_else(
+        || "none".to_owned(),
+        |w| format!("{}/{}", w.node.as_str(), store_hex(&w.store)),
+    );
+    let tail = peers
+        .as_ref()
+        .and_then(|p| p.tail.as_ref().filter(|_| !p.tail_resolved));
+    let (app, actor) = (crate::logging::named(app), crate::logging::actor(address));
+    let witness = crate::logging::text(witness);
+    match tail {
+        Some(tail) => {
+            tracing::info!(app = %app, actor = %actor, generation, source = "witness store, then bucket", tail_witness = %crate::logging::text(tail.node.as_str()), tail_store = %store_hex(&tail.store), tail_generation = tail.generation, witness = %witness, "restoring the acquired actor before it serves")
+        }
+        None => {
+            tracing::info!(app = %app, actor = %actor, generation, source = "bucket", witness = %witness, "restoring the acquired actor before it serves")
+        }
+    }
+}
+
+/// The line [`Replica::restore`] ends with, however it ends: its duration
+/// and, restored, the head and the segments after its snapshot. A WARN
+/// from [`SLOW_RESTORE`] on.
+pub(super) fn log_restore_end(
+    app: &str,
+    address: &ActorAddress,
+    generation: u64,
+    restored: &Result<Replica, ReplicaError>,
+    elapsed: std::time::Duration,
+) {
+    let (app, actor) = (crate::logging::named(app), crate::logging::actor(address));
+    let slow = elapsed >= SLOW_RESTORE;
+    match restored {
+        Ok(replica) => {
+            let (head, segments) = (replica.head, replica.since_snapshot);
+            if slow {
+                crate::traces::warn!(app = %app, actor = %actor, generation, head = ?head, segments, elapsed = ?elapsed, threshold = ?SLOW_RESTORE, "restored the acquired actor slowly: it acknowledged nothing meanwhile");
+            } else {
+                tracing::info!(app = %app, actor = %actor, generation, head = ?head, segments, elapsed = ?elapsed, "restored the acquired actor");
+            }
+        }
+        Err(e) => {
+            if slow {
+                crate::traces::warn!(app = %app, actor = %actor, generation, error = %e, elapsed = ?elapsed, threshold = ?SLOW_RESTORE, "the acquired actor's restore ended without activating it, slowly");
+            } else {
+                tracing::info!(app = %app, actor = %actor, generation, error = %e, elapsed = ?elapsed, "the acquired actor's restore ended without activating it");
+            }
+        }
+    }
+}
+
 /// The pauses between the at most ten listings of that discovery (ms).
 const RELIST_MS: [u64; 9] = [100, 200, 400, 800, 1_600, 1_600, 1_600, 1_600, 1_600];
 
@@ -799,7 +869,37 @@ impl Replica {
     /// file in place, the copy set aside before stays. A failed restore is
     /// counted in
     /// `wasmkeep_restore_failures_total`.
+    ///
+    /// Logged at INFO once when it starts (the actor, the hold's
+    /// generation, where it restores from and the witness its record
+    /// names) and once when it ends, however it ends, with its duration;
+    /// the end is a WARN past [`SLOW_RESTORE`] (issue #579). Nothing is
+    /// logged per object, and nothing changes what it reads or when.
     pub(crate) async fn restore(
+        cluster: &Cluster,
+        address: &ActorAddress,
+        lease: LeaseView,
+        generation: u64,
+        db_path: PathBuf,
+        max_db_bytes: u64,
+    ) -> Result<Self, ReplicaError> {
+        let started = std::time::Instant::now();
+        log_restore_start(cluster.serves(), address, generation, &lease);
+        let restored =
+            Self::restore_activation(cluster, address, lease, generation, db_path, max_db_bytes)
+                .await;
+        log_restore_end(
+            cluster.serves(),
+            address,
+            generation,
+            &restored,
+            started.elapsed(),
+        );
+        restored
+    }
+
+    /// [`Self::restore`], unlogged.
+    async fn restore_activation(
         cluster: &Cluster,
         address: &ActorAddress,
         lease: LeaseView,
