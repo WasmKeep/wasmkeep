@@ -47,6 +47,14 @@ The text under a version's heading is its GitHub release text
   between that read and its delete, and a delete the bucket client
   retries (ADR 0012).
 
+- **`deploy --recreate` times its wait on the bucket's clock** (#577).
+  It used to compare its own machine's clock with the tombstone's time
+  and the app's last heartbeats: run from a machine whose clock was
+  ahead, it went ahead at once, and a delete a collection sent before the
+  tombstone could still land on the recreated app's first version. It
+  now waits until the bucket's stamps of those writes are 41 s old, by
+  the stamp of a small probe object it writes outside the app.
+
 - **WASI 0.3: asynchronous code is never run as WASI 0.2.** A component
   whose own imports and exports are all WASI 0.2 but which uses the
   component model's asynchronous ABI, in itself or in a component it

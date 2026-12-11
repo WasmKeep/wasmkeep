@@ -272,11 +272,14 @@ restore fence (`restoring`) and the `restored` and `recreated` markers,
 and stop if any of them changed since the pass planned; a pass plans
 nothing while the app has a tombstone or a restore fence. `app delete`
 writes the tombstone before it removes anything, and `deploy
---recreate` is refused until `LATE_WRITES` (40 s) after it (after the
-later of the tombstone's `at` and its bucket stamp, so a slow write of
-the tombstone does not shorten the wait; the deleting and the
-recreating machines' clocks are assumed within the 10 s margin of
-`LATE_WRITES` over a request timeout); `backup restore` writes its
+--recreate` is refused until `LATE_WRITES` (40 s), plus the bucket
+stamp's resolution, after the tombstone's bucket stamp and the stamps
+of the app's nodes' last heartbeats, judged on the bucket's clock: the
+stamp of a probe object it writes, plus the time elapsed since (#577:
+it used to compare its own clock with the tombstone's `at` and the
+heartbeats' times, so a recreating machine whose clock ran ahead did
+not wait; no machine's clock is compared with another's now); `backup
+restore` writes its
 fence before anything else, and, when it writes the deploy back
 (`--deploy backup`) in place or into an app that has a `current`,
 waits as long after the fence's stamp, plus the bucket stamp's
@@ -329,11 +332,10 @@ the rule outside the lineage and the asset pass) now sends a delete
 only after a read of the app that took at most 2 s from its sending
 (`WATCH_BUDGET`); a slower read stops the pass. A delete then lands
 within 2 s plus a request timeout of the tombstone or the fence, which
-leaves 8 s of the margin of `LATE_WRITES` for the clocks of the
-deleting and the recreating machines (the 10 s stated above becomes
-8 s) and the bucket stamp's resolution. Those 8 s cover, together, any
-stall of the collecting process between the read and the sending of
-the delete (no request is awaited between them), so "paused longer than
+leaves 8 s of the margin of `LATE_WRITES` (both waits are timed on the
+bucket's clock and add the stamp's resolution, #577). Those 8 s cover
+any stall of the collecting process between the read and the sending
+of the delete (no request is awaited between them), so "paused longer than
 a request timeout" above reads, for every rule, "stalled for more than
 what those 8 s leave". Still not covered, as before this amendment: a
 delete the bucket client sends again after a 5xx, 429 or 408 answer

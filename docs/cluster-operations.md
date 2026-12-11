@@ -1073,8 +1073,9 @@ each, but they grow with use, not with what is live, so size them:
   beside a deploy or `wasmkeep assets collect` of the same app: version
   and asset collection send a delete only right after a read of the app
   that found no tombstone and no restore fence and took at most 2 s,
-  the restore and `deploy --recreate` wait out a delete already sent,
-  and every command that writes `current` checks the version's objects
+  the restore and `deploy --recreate` wait out a delete already sent
+  (timed on the bucket's clock, so a machine whose clock runs ahead
+  does not cut the wait short), and every command that writes `current` checks the version's objects
   afterwards ([ADR 0012](adr/0012-bucket-garbage-collection.md),
   amendments for #563 and #576, which also name what it does not cover: a
   collecting command stalled for more than a few seconds between that
