@@ -272,11 +272,14 @@ restore fence (`restoring`) and the `restored` and `recreated` markers,
 and stop if any of them changed since the pass planned; a pass plans
 nothing while the app has a tombstone or a restore fence. `app delete`
 writes the tombstone before it removes anything, and `deploy
---recreate` is refused until `LATE_WRITES` (40 s) after it (after the
-later of the tombstone's `at` and its bucket stamp, so a slow write of
-the tombstone does not shorten the wait; the deleting and the
-recreating machines' clocks are assumed within the 10 s margin of
-`LATE_WRITES` over a request timeout); `backup restore` writes its
+--recreate` is refused until `LATE_WRITES` (40 s), plus the bucket
+stamp's resolution, after the tombstone's bucket stamp and the stamps
+of the app's nodes' last heartbeats, judged on the bucket's clock: the
+stamp of a probe object it writes, plus the time elapsed since (#577:
+it used to compare its own clock with the tombstone's `at` and the
+heartbeats' times, so a recreating machine whose clock ran ahead did
+not wait; no machine's clock is compared with another's now); `backup
+restore` writes its
 fence before anything else, and, when it writes the deploy back
 (`--deploy backup`) in place or into an app that has a `current`,
 waits as long after the fence's stamp, plus the bucket stamp's
