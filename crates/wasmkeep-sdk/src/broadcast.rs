@@ -72,6 +72,13 @@ pub use scaling::{
     scale_decision,
 };
 
+/// The forms of the room's tables, for the schema module's tests.
+#[cfg(all(test, feature = "actor"))]
+pub(crate) use self::{
+    core::PATTERN as ROOM_PATTERN, edge_actor::PATTERN as EDGE_PATTERN,
+    scaling::PATTERN as SCALE_PATTERN,
+};
+
 #[cfg(feature = "actor")]
 mod relay;
 #[cfg(feature = "actor")]

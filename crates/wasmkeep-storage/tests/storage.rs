@@ -151,6 +151,57 @@ fn sandbox_blocks_attach_pragmas_and_file_escapes() {
     );
 }
 
+/// The statements the SDKs' schema check (`wasmkeep_schema`, #480) runs
+/// in a pattern's `init`: the sandbox must allow them.
+#[test]
+fn the_sdk_schema_check_is_allowed() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = storage(&dir).open("c", "a").unwrap();
+    db.exec(
+        "CREATE TABLE wasmkeep_kv (key BLOB PRIMARY KEY, value BLOB NOT NULL) WITHOUT ROWID",
+        &[],
+    )
+    .unwrap();
+    db.exec(
+        "CREATE TABLE IF NOT EXISTS wasmkeep_schema (pattern TEXT PRIMARY KEY, version INTEGER NOT NULL)",
+        &[],
+    )
+    .unwrap();
+    db.exec(
+        "INSERT OR IGNORE INTO wasmkeep_schema (pattern, version) VALUES (?1, ?2)",
+        &[V::Text("kv".into()), V::Integer(1)],
+    )
+    .unwrap();
+    let rows = db
+        .query(
+            "SELECT m.name AS tbl, c.name AS col, c.type AS type FROM sqlite_master AS m, pragma_table_info(m.name) AS c \
+             WHERE m.type = 'table' AND m.name IN (?1,?2,?3) ORDER BY m.name, c.cid",
+            &[
+                V::Text("wasmkeep_schema".into()),
+                V::Text("wasmkeep_kv".into()),
+                V::Text("wasmkeep_kv_meta".into()),
+            ],
+        )
+        .unwrap();
+    let t = |s: &str| V::Text(s.into());
+    assert_eq!(
+        rows.values,
+        vec![
+            vec![t("wasmkeep_kv"), t("key"), t("BLOB")],
+            vec![t("wasmkeep_kv"), t("value"), t("BLOB")],
+            vec![t("wasmkeep_schema"), t("pattern"), t("TEXT")],
+            vec![t("wasmkeep_schema"), t("version"), t("INTEGER")],
+        ]
+    );
+    let v = db
+        .query(
+            "SELECT version FROM wasmkeep_schema WHERE pattern = ?1",
+            &[V::Text("kv".into())],
+        )
+        .unwrap();
+    assert_eq!(v.values, vec![vec![V::Integer(1)]]);
+}
+
 #[test]
 fn quota_stops_writes_but_not_reads() {
     let dir = tempfile::tempdir().unwrap();

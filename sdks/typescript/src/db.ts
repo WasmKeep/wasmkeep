@@ -34,6 +34,7 @@
 import * as wkStorage from "wasmkeep:actor/storage@0.2.0";
 import type { Rows as WitRows, Value } from "wasmkeep:actor/types@0.2.0";
 import type { ActorDefinition, ActorRequest, ActorResponse } from "./index";
+import { ensure, fromStorage, type Pattern } from "./schema";
 import {
   DEFAULT_LIMITS,
   type Decoded,
@@ -200,12 +201,34 @@ export class MigrationError extends Error {
   }
 }
 
+/** The migrations' table, in the form `wasmkeep_schema` names. */
+export const PATTERN: Pattern = {
+  name: "db",
+  version: 1,
+  tables: [
+    {
+      name: "wasmkeep_db_migrations",
+      ddl: `CREATE TABLE IF NOT EXISTS wasmkeep_db_migrations (
+            version INTEGER PRIMARY KEY,
+            sql TEXT NOT NULL,
+            applied_at INTEGER NOT NULL
+        )`,
+      columns: [
+        ["version", "INTEGER"],
+        ["sql", "TEXT"],
+        ["applied_at", "INTEGER"],
+      ],
+    },
+  ],
+};
+
 /** Applies the schema: `migrations` are statements, in order, each applied
  * once (in its own durable transaction) and recorded in the table
  * `wasmkeep_db_migrations`. Call it from `init`; returns how many it
  * applied. Only ever append to the list: a recorded migration whose text
  * changed, or more recorded migrations than listed, throws, and nothing is
- * applied. */
+ * applied. So does a migrations table in a form this SDK does not read
+ * (`wasmkeep_schema`). */
 export function migrate(migrations: readonly string[]): number {
   const sql = (f: () => unknown, what: string) => {
     try {
@@ -214,18 +237,8 @@ export function migrate(migrations: readonly string[]): number {
       throw new MigrationError(`${what}: ${failure(e).message}`);
     }
   };
-  sql(
-    () =>
-      wkStorage.exec(
-        `CREATE TABLE IF NOT EXISTS wasmkeep_db_migrations (
-            version INTEGER PRIMARY KEY,
-            sql TEXT NOT NULL,
-            applied_at INTEGER NOT NULL
-        )`,
-        [],
-      ),
-    "migrations table",
-  );
+  sql(() => ensure(fromStorage(wkStorage), PATTERN), "migrations table");
+  sql(() => wkStorage.exec(PATTERN.tables[0].ddl, []), "migrations table");
   const applied = sql(
     () => wkStorage.query("SELECT sql FROM wasmkeep_db_migrations ORDER BY version", []),
     "migrations table",

@@ -719,6 +719,9 @@ pub use change::{
     Action, Ask, CLEAN_ROWS, ChangeRow, ChangeStatus, Kind, PAGE_BYTES, PAGE_ROWS, Page,
     PageDecision, Progress, ShardStatus, Side, Step, WALKED, next_action, page_decision, retry,
 };
+/// The keeper's tables' form, for the schema module's tests.
+#[cfg(all(test, feature = "actor"))]
+pub(crate) use keeper::PATTERN as KEEPER_PATTERN;
 #[cfg(feature = "actor")]
 pub use keeper::{Granted, KeeperStatus};
 

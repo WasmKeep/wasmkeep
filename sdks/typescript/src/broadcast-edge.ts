@@ -4,6 +4,17 @@ import { trySend } from "./sockets";
 import { Edge, type Push } from "./room-edge";
 import { decode, fits } from "./room-utf8";
 import type { ActorDefinition } from "./index";
+import { ensure, fromStorage, type Pattern } from "./schema";
+/** The edge's table, in the form `wasmkeep_schema` names. */
+export const PATTERN: Pattern = {
+    name: "room.edge",
+    version: 1,
+    tables: [{
+            name: "wasmkeep_edge",
+            ddl: "CREATE TABLE IF NOT EXISTS wasmkeep_edge(id INTEGER PRIMARY KEY CHECK(id=1),config TEXT NOT NULL)",
+            columns: [["id", "INTEGER"], ["config", "TEXT"]],
+        }],
+};
 interface Config {
     room: string;
     relayPrefix?: string;
@@ -23,7 +34,10 @@ export function defineEdge(): ActorDefinition {
         config = v?.tag === "text" ? JSON.parse(v.val) as Config : undefined;
     };
     return {
-        init() { storage.exec("CREATE TABLE IF NOT EXISTS wasmkeep_edge(id INTEGER PRIMARY KEY CHECK(id=1),config TEXT NOT NULL)", []); },
+        init() {
+            ensure(fromStorage(storage), PATTERN);
+            storage.exec(PATTERN.tables[0].ddl, []);
+        },
         fetch(req) {
             const caller = req.headers["x-wasmkeep-caller"];
             if (!caller || caller === "outside" || caller === "front")

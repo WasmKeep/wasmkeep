@@ -13,13 +13,54 @@ const KEPT: u64 = 256;
 /// Changes `status` lists.
 const LISTED: u64 = 64;
 
+/// The keeper's tables, in the form `wasmkeep_schema` names.
+pub(crate) const PATTERN: crate::schema::Pattern = crate::schema::Pattern {
+    name: "shard.keeper",
+    version: 1,
+    tables: &[
+        crate::schema::Table {
+            name: "wasmkeep_shard_keeper",
+            ddl: "CREATE TABLE IF NOT EXISTS wasmkeep_shard_keeper (id INTEGER PRIMARY KEY CHECK (id = 1), directory TEXT NOT NULL, next_shard INTEGER NOT NULL, next_op INTEGER NOT NULL, current INTEGER, last_ended INTEGER NOT NULL)",
+            columns: &[
+                ("id", "INTEGER"),
+                ("directory", "TEXT"),
+                ("next_shard", "INTEGER"),
+                ("next_op", "INTEGER"),
+                ("current", "INTEGER"),
+                ("last_ended", "INTEGER"),
+            ],
+        },
+        crate::schema::Table {
+            name: "wasmkeep_shard_grants",
+            ddl: "CREATE TABLE IF NOT EXISTS wasmkeep_shard_grants (seq INTEGER PRIMARY KEY, request INTEGER NOT NULL, caller TEXT NOT NULL, args BLOB NOT NULL, status INTEGER NOT NULL, answer BLOB NOT NULL, op INTEGER, state TEXT NOT NULL, change BLOB, target TEXT, version INTEGER, begun INTEGER NOT NULL, ended INTEGER, UNIQUE (caller, request))",
+            columns: &[
+                ("seq", "INTEGER"),
+                ("request", "INTEGER"),
+                ("caller", "TEXT"),
+                ("args", "BLOB"),
+                ("status", "INTEGER"),
+                ("answer", "BLOB"),
+                ("op", "INTEGER"),
+                ("state", "TEXT"),
+                ("change", "BLOB"),
+                ("target", "TEXT"),
+                ("version", "INTEGER"),
+                ("begun", "INTEGER"),
+                ("ended", "INTEGER"),
+            ],
+        },
+        crate::schema::Table {
+            name: "wasmkeep_shard_callers",
+            ddl: "CREATE TABLE IF NOT EXISTS wasmkeep_shard_callers (caller TEXT PRIMARY KEY, last INTEGER NOT NULL)",
+            columns: &[("caller", "TEXT"), ("last", "INTEGER")],
+        },
+    ],
+};
+
 pub(crate) fn init(db: &mut dyn Db) -> Result<(), Error> {
-    for stmt in [
-        "CREATE TABLE IF NOT EXISTS wasmkeep_shard_keeper (id INTEGER PRIMARY KEY CHECK (id = 1), directory TEXT NOT NULL, next_shard INTEGER NOT NULL, next_op INTEGER NOT NULL, current INTEGER, last_ended INTEGER NOT NULL)",
-        "CREATE TABLE IF NOT EXISTS wasmkeep_shard_grants (seq INTEGER PRIMARY KEY, request INTEGER NOT NULL, caller TEXT NOT NULL, args BLOB NOT NULL, status INTEGER NOT NULL, answer BLOB NOT NULL, op INTEGER, state TEXT NOT NULL, change BLOB, target TEXT, version INTEGER, begun INTEGER NOT NULL, ended INTEGER, UNIQUE (caller, request))",
-        "CREATE TABLE IF NOT EXISTS wasmkeep_shard_callers (caller TEXT PRIMARY KEY, last INTEGER NOT NULL)",
-    ] {
-        db.exec(stmt, &[]).map_err(sql)?;
+    crate::schema::ensure(&mut crate::schema::ShardDb(db), &PATTERN).map_err(sql)?;
+    for t in PATTERN.tables {
+        db.exec(t.ddl, &[]).map_err(sql)?;
     }
     Ok(())
 }

@@ -3,13 +3,36 @@ import { Reader, Writer, toBytes } from './wire';
 import { DirectoryError, MAX_ENTRIES, type Change, type Map } from './directory-state';
 import { Names, ShardError, checkShape, corrupt, invalid, decodeAsk, encodeKeeperStatus, end, eq, num, bytes, text, one, u64s, parseRole, type Ask, type Reply, type Granted } from './shard-state';
 import { int, str, blob, transaction, flushed, textReply, errorReply, type Db, type Env, type Dir, type Value } from './shard-node';
+import { ensure, fromPlain, type Pattern } from './schema';
+/** The keeper's tables, in the form `wasmkeep_schema` names. */
+export const KEEPER_PATTERN: Pattern = {
+    name: 'shard.keeper',
+    version: 1,
+    tables: [
+        {
+            name: 'wasmkeep_shard_keeper',
+            ddl: 'CREATE TABLE IF NOT EXISTS wasmkeep_shard_keeper (id INTEGER PRIMARY KEY CHECK (id = 1), directory TEXT NOT NULL, next_shard INTEGER NOT NULL, next_op INTEGER NOT NULL, current INTEGER, last_ended INTEGER NOT NULL)',
+            columns: [['id', 'INTEGER'], ['directory', 'TEXT'], ['next_shard', 'INTEGER'], ['next_op', 'INTEGER'], ['current', 'INTEGER'], ['last_ended', 'INTEGER']],
+        },
+        {
+            name: 'wasmkeep_shard_grants',
+            ddl: 'CREATE TABLE IF NOT EXISTS wasmkeep_shard_grants (seq INTEGER PRIMARY KEY, request INTEGER NOT NULL, caller TEXT NOT NULL, args BLOB NOT NULL, status INTEGER NOT NULL, answer BLOB NOT NULL, op INTEGER, state TEXT NOT NULL, change BLOB, target TEXT, version INTEGER, begun INTEGER NOT NULL, ended INTEGER, UNIQUE (caller, request))',
+            columns: [
+                ['seq', 'INTEGER'], ['request', 'INTEGER'], ['caller', 'TEXT'], ['args', 'BLOB'], ['status', 'INTEGER'], ['answer', 'BLOB'], ['op', 'INTEGER'],
+                ['state', 'TEXT'], ['change', 'BLOB'], ['target', 'TEXT'], ['version', 'INTEGER'], ['begun', 'INTEGER'], ['ended', 'INTEGER'],
+            ],
+        },
+        {
+            name: 'wasmkeep_shard_callers',
+            ddl: 'CREATE TABLE IF NOT EXISTS wasmkeep_shard_callers (caller TEXT PRIMARY KEY, last INTEGER NOT NULL)',
+            columns: [['caller', 'TEXT'], ['last', 'INTEGER']],
+        },
+    ],
+};
 export function initKeeper(db: Db): void {
-    for (const s of [
-        'CREATE TABLE IF NOT EXISTS wasmkeep_shard_keeper (id INTEGER PRIMARY KEY CHECK (id = 1), directory TEXT NOT NULL, next_shard INTEGER NOT NULL, next_op INTEGER NOT NULL, current INTEGER, last_ended INTEGER NOT NULL)',
-        'CREATE TABLE IF NOT EXISTS wasmkeep_shard_grants (seq INTEGER PRIMARY KEY, request INTEGER NOT NULL, caller TEXT NOT NULL, args BLOB NOT NULL, status INTEGER NOT NULL, answer BLOB NOT NULL, op INTEGER, state TEXT NOT NULL, change BLOB, target TEXT, version INTEGER, begun INTEGER NOT NULL, ended INTEGER, UNIQUE (caller, request))',
-        'CREATE TABLE IF NOT EXISTS wasmkeep_shard_callers (caller TEXT PRIMARY KEY, last INTEGER NOT NULL)',
-    ])
-        db.exec(s);
+    ensure(fromPlain(db), KEEPER_PATTERN);
+    for (const t of KEEPER_PATTERN.tables)
+        db.exec(t.ddl);
 }
 interface Keeper {
     directory: string;

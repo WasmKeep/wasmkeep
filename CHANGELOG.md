@@ -16,6 +16,20 @@ The text under a version's heading is its GitHub release text
   project file, as `serve` does with the same flag; without it such a
   class is refused at start, naming the flag. docs/languages.md lists
   Rust's 0.3 world, Experimental (#548).
+- **The Rust and TypeScript SDKs record the form of their own tables**
+  (#480, the SDK side). Each pattern (key-value store, queue, workflow,
+  room, directory, shard, aggregation, `db` migrations) has a row in the
+  table `wasmkeep_schema` (`pattern`, `version`), written when it creates
+  its tables, and its init refuses a later version, naming it, rather
+  than misread tables a later SDK release changed. No row is the form
+  the 0.14.0 SDKs wrote (version 1): an existing database opens
+  unchanged, with no write. The init also refuses tables another SDK
+  wrote with other column types: a scaled pusher's state, bytes in Rust
+  and text in TypeScript, is no longer loaded as nothing and overwritten
+  when a class changes language. The forms are listed in
+  `conformance/schema/patterns.json`, checked by both SDKs' tests;
+  docs/languages.md says what moves between SDK languages (no pattern
+  data). No change to the bucket, the WIT world or the capability words.
 
 ### Changed
 

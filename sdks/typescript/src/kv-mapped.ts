@@ -7,6 +7,7 @@ import { host, hostDir } from './shard';
 import { initWith as shardInit, admitIn, servingIn, deltaNeeded, recordDelta, wakeIfLost, transaction, int, blob, pointOf, pt, optPt, textReply, errorReply, type Db, type Env, type Store, type Dir, type Value } from './shard-node';
 import { drive, serveWith } from './shard-change';
 import { serveKeeperWith } from './shard-keeper';
+import { ensure, fromPlain, type Pattern } from './schema';
 import { EXPECT, TTL, DURABLE, encodeMapEntry, decodeMapEntry, encodeListing, type MapEntry, type MapExpect, type MapPutOptions } from './kv-map-client';
 const KV = 'wasmkeep_shard_kv';
 export const MAX_MAPPED_VALUE = 16 * 1024 * 1024 - 64 * 1024;
@@ -43,13 +44,34 @@ export const KvStore: Store = {
     sealData(db) { return new Writer().u64(seq(db)).finish(); },
     applySeal(db, data) { const theirs = num(new Reader(data)); db.exec('UPDATE wasmkeep_shard_kv_meta SET seq = max(seq, ?1) WHERE id = 1', [theirs]); },
 };
+/** The store's tables, in the form `wasmkeep_schema` names. */
+export const PATTERN: Pattern = {
+    name: 'shard.kv',
+    version: 1,
+    tables: [
+        {
+            name: KV,
+            ddl: `CREATE TABLE IF NOT EXISTS ${KV} (key BLOB PRIMARY KEY, point BLOB NOT NULL CHECK (length(point) = 8), value BLOB NOT NULL, version INTEGER NOT NULL, expires_at INTEGER) WITHOUT ROWID`,
+            columns: [['key', 'BLOB'], ['point', 'BLOB'], ['value', 'BLOB'], ['version', 'INTEGER'], ['expires_at', 'INTEGER']],
+        },
+        {
+            name: 'wasmkeep_shard_kv_meta',
+            ddl: 'CREATE TABLE IF NOT EXISTS wasmkeep_shard_kv_meta (id INTEGER PRIMARY KEY CHECK (id = 1), seq INTEGER NOT NULL)',
+            columns: [['id', 'INTEGER'], ['seq', 'INTEGER']],
+        },
+    ],
+};
+/** Creates the shard module's tables and the store's, and writes the
+ * shard's first state if it has none. Throws when they are in a form this
+ * SDK does not read (`wasmkeep_schema`). */
 export function initWith(env: Env): void {
     shardInit(env);
+    ensure(fromPlain(env), PATTERN);
     for (const s of [
-        `CREATE TABLE IF NOT EXISTS ${KV} (key BLOB PRIMARY KEY, point BLOB NOT NULL CHECK (length(point) = 8), value BLOB NOT NULL, version INTEGER NOT NULL, expires_at INTEGER) WITHOUT ROWID`,
+        PATTERN.tables[0].ddl,
         `CREATE INDEX IF NOT EXISTS wasmkeep_shard_kv_point ON ${KV} (point, key)`,
         `CREATE INDEX IF NOT EXISTS wasmkeep_shard_kv_expiry ON ${KV} (expires_at) WHERE expires_at IS NOT NULL`,
-        'CREATE TABLE IF NOT EXISTS wasmkeep_shard_kv_meta (id INTEGER PRIMARY KEY CHECK (id = 1), seq INTEGER NOT NULL)',
+        PATTERN.tables[1].ddl,
         'INSERT OR IGNORE INTO wasmkeep_shard_kv_meta (id, seq) VALUES (1, 0)',
     ])
         env.exec(s);

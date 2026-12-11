@@ -464,6 +464,33 @@ SDK's is `WASMKEEP_SDK_VERSION` in `wasmkeep.h`, the Zig SDK's `version` in
 `wasmkeep.zig`; a release carries both SDKs as archives of that version
 (`wasmkeep-c-sdk-<version>.tar.gz`, `wasmkeep-zig-sdk-<version>.tar.gz`).
 
+### The SDKs' own tables
+
+The patterns (the key-value store, the queue, workflows, rooms, the
+directory, shards, aggregation, the `db` migrations) keep their rows in
+tables of their own, named `wasmkeep_*`, in the actor's database. From
+`0.14.1` the Rust and TypeScript SDKs keep one row per pattern in the
+table `wasmkeep_schema` (`pattern`, `version`): the version of the form
+its tables are in, written when the pattern creates them. A pattern's
+init reads it first, and fails, naming the pattern and both versions,
+when it names a version later than the SDK reads: a later SDK release
+wrote those tables, and this one would misread them. Deploy that release,
+or a later one. No row is version 1, the form the `0.14.0` SDKs wrote: a
+database written before `0.14.1` opens unchanged, and the init writes
+nothing to it. Every form is version 1 so far. The forms each SDK writes
+are listed in
+[`conformance/schema/patterns.json`](../conformance/schema/patterns.json),
+which both SDKs' tests check.
+
+**A class's pattern data does not move between SDK languages.** A
+scaled pusher's state is bytes in the Rust SDK and text in the
+TypeScript SDK. From `0.14.1` the init of either refuses the other's
+tables (it names the column and both types) instead of loading no state
+and overwriting it at the next save. A workflow's step results are
+stored as the code encodes them (a `Stored` value in Rust, JSON in
+TypeScript), which no column type tells apart: keep a workflow class in
+one language. The other SDKs keep no pattern tables of their own.
+
 ## What the tiers require
 
 - **Experimental:** a counter passes the **same black-box test** as the Rust

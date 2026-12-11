@@ -111,7 +111,24 @@ export class World {
             throw new Kill(name);
         }
     }
-    restart(name: string): void { const a = this.actors.get(name)!; a.db.close(); a.db = restore(a.bucket); a.dead = false; a.transaction = false; }
+    /** A killed actor comes back from its bucket (a takeover) and runs its
+     * init, without faults, as the Rust model's does: one killed in its
+     * first init has no tables in its bucket yet. */
+    restart(name: string): void {
+        const a = this.actors.get(name)!;
+        a.db.close();
+        a.db = restore(a.bucket);
+        a.dead = false;
+        a.transaction = false;
+        const faults = this.faults;
+        this.faults = false;
+        try {
+            initWith(this.env(name));
+        }
+        finally {
+            this.faults = faults;
+        }
+    }
     env(name: string): Env {
         const w = this, a = this.actors.get(name)!;
         const exec = (sql: string, params: Value[] = []): bigint => {

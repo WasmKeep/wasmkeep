@@ -7,11 +7,41 @@ import { errorMessage } from './broadcast-core';
 import { Scaling, ScaleWindow, decide, type ScaleState, type Command, type Child } from './room-scale';
 import { asSource, type Round, type RoundResult, type Source } from './broadcast-round';
 import type { Core } from './broadcast-core';
+import { ensure, fromStorage, type Pattern } from './schema';
 /** Scale windows kept per statement: two parameters each, under SQLite's
  * smallest limit of 999 parameters a statement. */
 const KEPT_PER_WRITE = 256;
 const encode = (s: unknown) => JSON.stringify(s, (_k, v) => typeof v === 'bigint' ? { $u64: v.toString() } : v);
 const decode = (s: string) => JSON.parse(s, (_k, v) => v && typeof v === 'object' && '$u64' in v ? BigInt(v.$u64) : v);
+/** A scaled pusher's tables, in the form `wasmkeep_schema` names. The Rust
+ * SDK's form declares `data` and `args` BLOB
+ * (`conformance/schema/patterns.json`). */
+export const PATTERN: Pattern = {
+    name: 'room.scale',
+    version: 1,
+    tables: [
+        {
+            name: 'wasmkeep_room_scale',
+            ddl: 'CREATE TABLE IF NOT EXISTS wasmkeep_room_scale(id INTEGER PRIMARY KEY CHECK(id=1),data TEXT NOT NULL)',
+            columns: [['id', 'INTEGER'], ['data', 'TEXT']],
+        },
+        {
+            name: 'wasmkeep_room_ops',
+            ddl: 'CREATE TABLE IF NOT EXISTS wasmkeep_room_ops(id TEXT PRIMARY KEY,kind TEXT NOT NULL,step INTEGER NOT NULL,args TEXT NOT NULL)',
+            columns: [['id', 'TEXT'], ['kind', 'TEXT'], ['step', 'INTEGER'], ['args', 'TEXT']],
+        },
+        {
+            name: 'wasmkeep_room_windows',
+            ddl: 'CREATE TABLE IF NOT EXISTS wasmkeep_room_windows(name TEXT PRIMARY KEY,data TEXT NOT NULL)',
+            columns: [['name', 'TEXT'], ['data', 'TEXT']],
+        },
+        {
+            name: 'wasmkeep_pusher_migration',
+            ddl: 'CREATE TABLE IF NOT EXISTS wasmkeep_pusher_migration(id INTEGER PRIMARY KEY CHECK(id=1),step INTEGER NOT NULL)',
+            columns: [['id', 'INTEGER'], ['step', 'INTEGER']],
+        },
+    ],
+};
 export interface ScaleOptions {
     directory: string;
     edgeClass: string;
@@ -30,11 +60,20 @@ export class ScaleHost {
         this.room = `${a.tenant}/${a.class}/${a.name}`;
         this.scaling = new Scaling(this, `${options.edgeClass}/${a.name}`, options.capacity ?? 500, `${options.relayClass ?? "relay"}/${a.name}`, options.hysteresisMs ?? 60000);
     }
+    private checked = false;
+    /** Creates the tables (but the migration row's, created by `migrate`).
+     * The schema check runs once an instance. Throws when the tables are
+     * in a form this SDK does not read (`wasmkeep_schema`): another SDK's
+     * pusher wrote `data` and `args` as bytes. */
     init() {
-        storage.exec('CREATE TABLE IF NOT EXISTS wasmkeep_room_scale(id INTEGER PRIMARY KEY CHECK(id=1),data TEXT NOT NULL)', []);
-        storage.exec('CREATE TABLE IF NOT EXISTS wasmkeep_room_ops(id TEXT PRIMARY KEY,kind TEXT NOT NULL,step INTEGER NOT NULL,args TEXT NOT NULL)', []);
-        // Since 0.10.0, beside the rows above: an earlier build ignores it.
-        storage.exec('CREATE TABLE IF NOT EXISTS wasmkeep_room_windows(name TEXT PRIMARY KEY,data TEXT NOT NULL)', []);
+        if (!this.checked) {
+            ensure(fromStorage(storage), PATTERN);
+            this.checked = true;
+        }
+        // `wasmkeep_room_windows` since 0.10.0, beside the rows of the
+        // first two: an earlier build ignores it.
+        for (const t of PATTERN.tables.slice(0, 3))
+            storage.exec(t.ddl, []);
     }
     /** The scale windows this pusher kept, of `children` only; the rows of
      * other names (children merged away) are deleted. Best effort: a
@@ -242,7 +281,7 @@ export class ScaleHost {
         if (this.migrated)
             return true;
         this.init();
-        storage.exec('CREATE TABLE IF NOT EXISTS wasmkeep_pusher_migration(id INTEGER PRIMARY KEY CHECK(id=1),step INTEGER NOT NULL)', []);
+        storage.exec(PATTERN.tables[3].ddl, []);
         const row = storage.query('SELECT step FROM wasmkeep_pusher_migration WHERE id=1', []).values[0]?.[0];
         let step = row?.tag === 'integer' ? Number(row.val) : undefined;
         const finish = () => {

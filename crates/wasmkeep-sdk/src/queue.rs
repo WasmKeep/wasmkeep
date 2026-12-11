@@ -549,12 +549,16 @@ pub mod store {
             .unwrap_or(0)
     }
 
-    /// Creates the tables (idempotent). Call from `on_init`.
-    pub fn init() -> Result<(), SqlError> {
-        // AUTOINCREMENT: ids are never reused, so a late ack cannot settle a
-        // newer message that took a deleted one's id.
-        storage::exec(
-            "CREATE TABLE IF NOT EXISTS wasmkeep_queue (
+    /// The queue's tables, in the form `wasmkeep_schema` names.
+    // AUTOINCREMENT: ids are never reused, so a late ack cannot settle a
+    // newer message that took a deleted one's id.
+    pub(crate) const PATTERN: crate::schema::Pattern = crate::schema::Pattern {
+        name: "queue",
+        version: 1,
+        tables: &[
+            crate::schema::Table {
+                name: "wasmkeep_queue",
+                ddl: "CREATE TABLE IF NOT EXISTS wasmkeep_queue (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 body BLOB NOT NULL,
                 enqueued_at INTEGER NOT NULL,
@@ -562,14 +566,18 @@ pub mod store {
                 attempts INTEGER NOT NULL DEFAULT 0,
                 last_error TEXT
             )",
-            &[],
-        )?;
-        storage::exec(
-            "CREATE INDEX IF NOT EXISTS wasmkeep_queue_visible ON wasmkeep_queue (visible_at, id)",
-            &[],
-        )?;
-        storage::exec(
-            "CREATE TABLE IF NOT EXISTS wasmkeep_queue_dead (
+                columns: &[
+                    ("id", "INTEGER"),
+                    ("body", "BLOB"),
+                    ("enqueued_at", "INTEGER"),
+                    ("visible_at", "INTEGER"),
+                    ("attempts", "INTEGER"),
+                    ("last_error", "TEXT"),
+                ],
+            },
+            crate::schema::Table {
+                name: "wasmkeep_queue_dead",
+                ddl: "CREATE TABLE IF NOT EXISTS wasmkeep_queue_dead (
                 id INTEGER PRIMARY KEY,
                 body BLOB NOT NULL,
                 enqueued_at INTEGER NOT NULL,
@@ -577,8 +585,28 @@ pub mod store {
                 failed_at INTEGER NOT NULL,
                 reason TEXT NOT NULL
             )",
+                columns: &[
+                    ("id", "INTEGER"),
+                    ("body", "BLOB"),
+                    ("enqueued_at", "INTEGER"),
+                    ("attempts", "INTEGER"),
+                    ("failed_at", "INTEGER"),
+                    ("reason", "TEXT"),
+                ],
+            },
+        ],
+    };
+
+    /// Creates the tables (idempotent). Call from `on_init`. Fails when
+    /// they are in a form this SDK does not read (`wasmkeep_schema`).
+    pub fn init() -> Result<(), SqlError> {
+        crate::schema::ensure_sql(&PATTERN)?;
+        storage::exec(PATTERN.tables[0].ddl, &[])?;
+        storage::exec(
+            "CREATE INDEX IF NOT EXISTS wasmkeep_queue_visible ON wasmkeep_queue (visible_at, id)",
             &[],
         )?;
+        storage::exec(PATTERN.tables[1].ddl, &[])?;
         Ok(())
     }
 

@@ -967,29 +967,48 @@ pub mod shard {
     /// How many expired keys one alarm deletes; more are left to the next.
     const PURGE_BATCH: u32 = 500;
 
-    /// Creates the tables (idempotent). Call from `on_init`.
-    pub fn init() -> Result<(), SqlError> {
-        storage::exec(
-            "CREATE TABLE IF NOT EXISTS wasmkeep_kv (
+    /// The store's tables, in the form `wasmkeep_schema` names.
+    pub(crate) const PATTERN: crate::schema::Pattern = crate::schema::Pattern {
+        name: "kv",
+        version: 1,
+        tables: &[
+            crate::schema::Table {
+                name: "wasmkeep_kv",
+                ddl: "CREATE TABLE IF NOT EXISTS wasmkeep_kv (
                 key BLOB PRIMARY KEY,
                 value BLOB NOT NULL,
                 version INTEGER NOT NULL,
                 expires_at INTEGER
             ) WITHOUT ROWID",
-            &[],
-        )?;
+                columns: &[
+                    ("key", "BLOB"),
+                    ("value", "BLOB"),
+                    ("version", "INTEGER"),
+                    ("expires_at", "INTEGER"),
+                ],
+            },
+            crate::schema::Table {
+                name: "wasmkeep_kv_meta",
+                ddl: "CREATE TABLE IF NOT EXISTS wasmkeep_kv_meta (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                seq INTEGER NOT NULL
+            )",
+                columns: &[("id", "INTEGER"), ("seq", "INTEGER")],
+            },
+        ],
+    };
+
+    /// Creates the tables (idempotent). Call from `on_init`. Fails when
+    /// they are in a form this SDK does not read (`wasmkeep_schema`).
+    pub fn init() -> Result<(), SqlError> {
+        crate::schema::ensure_sql(&PATTERN)?;
+        storage::exec(PATTERN.tables[0].ddl, &[])?;
         storage::exec(
             "CREATE INDEX IF NOT EXISTS wasmkeep_kv_expiry ON wasmkeep_kv (expires_at)
              WHERE expires_at IS NOT NULL",
             &[],
         )?;
-        storage::exec(
-            "CREATE TABLE IF NOT EXISTS wasmkeep_kv_meta (
-                id INTEGER PRIMARY KEY CHECK (id = 1),
-                seq INTEGER NOT NULL
-            )",
-            &[],
-        )?;
+        storage::exec(PATTERN.tables[1].ddl, &[])?;
         storage::exec(
             "INSERT OR IGNORE INTO wasmkeep_kv_meta (id, seq) VALUES (1, 0)",
             &[],
@@ -1377,6 +1396,9 @@ pub mod shard {
 
 #[path = "kv/mapped.rs"]
 mod on_map;
+/// The mapped store's tables' form, for the schema module's tests.
+#[cfg(test)]
+pub(crate) use on_map::mapped::PATTERN as MAPPED_PATTERN;
 pub use on_map::{KvStore, MAX_MAPPED_VALUE, MappedShard, mapped};
 
 #[cfg(test)]

@@ -1,6 +1,7 @@
 /** ADR 0040 R2. One Core per component instance, never per request. */
 import type { Value, Rows } from "wasmkeep:actor/types@0.2.0";
 import { byteLength, fits } from "./room-utf8";
+import { ensure, fromStorage, type Pattern } from "./schema";
 export interface Position {
     e: bigint;
     n: bigint;
@@ -50,6 +51,23 @@ const str = (v: Value) => {
     return v.val;
 };
 const H = "wasmkeep_room_history";
+/** The room's tables, in the form `wasmkeep_schema` names. */
+export const PATTERN: Pattern = {
+    name: "room",
+    version: 1,
+    tables: [
+        {
+            name: H,
+            ddl: `CREATE TABLE IF NOT EXISTS ${H} (n INTEGER PRIMARY KEY,e INTEGER NOT NULL,at INTEGER NOT NULL,id TEXT UNIQUE,body TEXT NOT NULL)`,
+            columns: [["n", "INTEGER"], ["e", "INTEGER"], ["at", "INTEGER"], ["id", "TEXT"], ["body", "TEXT"]],
+        },
+        {
+            name: "wasmkeep_room_epochs",
+            ddl: "CREATE TABLE IF NOT EXISTS wasmkeep_room_epochs (e INTEGER PRIMARY KEY,base INTEGER NOT NULL)",
+            columns: [["e", "INTEGER"], ["base", "INTEGER"]],
+        },
+    ],
+};
 /** Rows a bounded read takes at a time. */
 const PAGE = 32;
 /** A browser history page (`history-json`): at most this many rows and
@@ -123,9 +141,12 @@ export class Core {
     private pulled?: number;
     constructor(private db: Store, private confirm = false) {
     }
+    /** Creates the tables. Throws when they are in a form this SDK does
+     * not read (`wasmkeep_schema`). */
     init() {
-        this.db.exec(`CREATE TABLE IF NOT EXISTS ${H} (n INTEGER PRIMARY KEY,e INTEGER NOT NULL,at INTEGER NOT NULL,id TEXT UNIQUE,body TEXT NOT NULL)`, []);
-        this.db.exec("CREATE TABLE IF NOT EXISTS wasmkeep_room_epochs (e INTEGER PRIMARY KEY,base INTEGER NOT NULL)", []);
+        ensure(fromStorage(this.db), PATTERN);
+        for (const t of PATTERN.tables)
+            this.db.exec(t.ddl, []);
     }
     /** The whole window, oldest first. Not used on any per-event path. */
     messages(): Message[] {

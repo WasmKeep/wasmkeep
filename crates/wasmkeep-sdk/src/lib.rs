@@ -88,6 +88,8 @@ pub mod problem;
 #[cfg(feature = "actor")]
 pub mod queue;
 pub mod redis;
+#[cfg(feature = "actor")]
+mod schema;
 pub mod shard;
 #[cfg(feature = "actor")]
 mod value;

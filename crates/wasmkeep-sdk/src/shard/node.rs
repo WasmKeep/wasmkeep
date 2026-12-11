@@ -254,20 +254,97 @@ pub(crate) fn opt_point_of(v: Option<&Value>) -> Result<Option<u64>, Error> {
     }
 }
 
+/// A shard's tables, in the form `wasmkeep_schema` names.
+pub(crate) const PATTERN: crate::schema::Pattern = crate::schema::Pattern {
+    name: "shard",
+    version: 1,
+    tables: &[
+        crate::schema::Table {
+            name: "wasmkeep_shard_ranges",
+            ddl: "CREATE TABLE IF NOT EXISTS wasmkeep_shard_ranges (lo BLOB PRIMARY KEY CHECK (length(lo) = 8), hi BLOB CHECK (hi IS NULL OR length(hi) = 8), state TEXT NOT NULL, version INTEGER NOT NULL, held INTEGER NOT NULL DEFAULT 0)",
+            columns: &[
+                ("lo", "BLOB"),
+                ("hi", "BLOB"),
+                ("state", "TEXT"),
+                ("version", "INTEGER"),
+                ("held", "INTEGER"),
+            ],
+        },
+        crate::schema::Table {
+            name: "wasmkeep_shard_change",
+            ddl: change::CHANGE_TABLE,
+            columns: &[
+                ("id", "INTEGER"),
+                ("role", "TEXT"),
+                ("op", "INTEGER"),
+                ("request", "BLOB"),
+                ("kind", "TEXT"),
+                ("entry", "BLOB"),
+                ("at", "BLOB"),
+                ("keep", "TEXT"),
+                ("lo", "BLOB"),
+                ("hi", "BLOB"),
+                ("peer", "TEXT"),
+                ("step", "TEXT"),
+                ("round", "INTEGER"),
+                ("have", "INTEGER"),
+                ("cursor", "BLOB"),
+                ("last_id", "BLOB"),
+                ("sealed", "INTEGER"),
+                ("walked", "INTEGER"),
+                ("closed_at", "INTEGER"),
+                ("fence_after", "INTEGER"),
+                ("fence_wait", "INTEGER"),
+                ("retry_at", "INTEGER"),
+                ("backoff", "INTEGER"),
+                ("version", "INTEGER"),
+                ("cancel", "INTEGER"),
+                ("reopenings", "INTEGER"),
+                ("pages", "INTEGER"),
+                ("started", "INTEGER"),
+                ("closed_ms", "INTEGER"),
+            ],
+        },
+        crate::schema::Table {
+            name: "wasmkeep_shard_delta",
+            ddl: "CREATE TABLE IF NOT EXISTS wasmkeep_shard_delta (key BLOB PRIMARY KEY)",
+            columns: &[("key", "BLOB")],
+        },
+        crate::schema::Table {
+            name: "wasmkeep_shard_meta",
+            ddl: "CREATE TABLE IF NOT EXISTS wasmkeep_shard_meta (id INTEGER PRIMARY KEY CHECK (id = 1), born INTEGER NOT NULL, version INTEGER NOT NULL, seen INTEGER NOT NULL DEFAULT 0, ended INTEGER NOT NULL DEFAULT 0, asks INTEGER NOT NULL DEFAULT 0)",
+            columns: &[
+                ("id", "INTEGER"),
+                ("born", "INTEGER"),
+                ("version", "INTEGER"),
+                ("seen", "INTEGER"),
+                ("ended", "INTEGER"),
+                ("asks", "INTEGER"),
+            ],
+        },
+        crate::schema::Table {
+            name: "wasmkeep_shard_outcome",
+            ddl: "CREATE TABLE IF NOT EXISTS wasmkeep_shard_outcome (request BLOB PRIMARY KEY, op INTEGER, result TEXT NOT NULL, at INTEGER NOT NULL)",
+            columns: &[
+                ("request", "BLOB"),
+                ("op", "INTEGER"),
+                ("result", "TEXT"),
+                ("at", "INTEGER"),
+            ],
+        },
+    ],
+};
+
 /// Creates the tables, then writes the shard's first state if it has none:
 /// shard `0` owns `[0, 2^64)`, serving, at map version 1; any other shard
 /// owns nothing. The `born` row is written in the same transaction, so a
 /// later run (a new component version) never writes it again. Call from
-/// `on_init`.
+/// `on_init`. Fails when the tables are in a form this SDK does not read
+/// (`wasmkeep_schema`).
 pub fn init_with(env: &mut impl Env) -> Result<(), Error> {
-    for stmt in [
-        "CREATE TABLE IF NOT EXISTS wasmkeep_shard_ranges (lo BLOB PRIMARY KEY CHECK (length(lo) = 8), hi BLOB CHECK (hi IS NULL OR length(hi) = 8), state TEXT NOT NULL, version INTEGER NOT NULL, held INTEGER NOT NULL DEFAULT 0)",
-        change::CHANGE_TABLE,
-        "CREATE TABLE IF NOT EXISTS wasmkeep_shard_delta (key BLOB PRIMARY KEY)",
-        "CREATE TABLE IF NOT EXISTS wasmkeep_shard_meta (id INTEGER PRIMARY KEY CHECK (id = 1), born INTEGER NOT NULL, version INTEGER NOT NULL, seen INTEGER NOT NULL DEFAULT 0, ended INTEGER NOT NULL DEFAULT 0, asks INTEGER NOT NULL DEFAULT 0)",
-        "CREATE TABLE IF NOT EXISTS wasmkeep_shard_outcome (request BLOB PRIMARY KEY, op INTEGER, result TEXT NOT NULL, at INTEGER NOT NULL)",
-    ] {
-        env.exec(stmt, &[]).map_err(sql)?;
+    crate::schema::ensure(&mut crate::schema::ShardDb(env), &PATTERN).map_err(sql)?;
+    for t in PATTERN.tables {
+        env.exec(t.ddl, &[]).map_err(sql)?;
     }
     let me = env.me();
     let number = match Role::parse(&me.name)? {

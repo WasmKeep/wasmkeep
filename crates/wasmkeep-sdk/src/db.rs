@@ -779,12 +779,32 @@ fn write_rows(out: &mut String, rows: &Rows, max: usize) -> bool {
 
 // --------------------------------------------------------------- migrations
 
+/// The migrations' table, in the form `wasmkeep_schema` names.
+pub(crate) const PATTERN: crate::schema::Pattern = crate::schema::Pattern {
+    name: "db",
+    version: 1,
+    tables: &[crate::schema::Table {
+        name: "wasmkeep_db_migrations",
+        ddl: "CREATE TABLE IF NOT EXISTS wasmkeep_db_migrations (
+            version INTEGER PRIMARY KEY,
+            sql TEXT NOT NULL,
+            applied_at INTEGER NOT NULL
+        )",
+        columns: &[
+            ("version", "INTEGER"),
+            ("sql", "TEXT"),
+            ("applied_at", "INTEGER"),
+        ],
+    }],
+};
+
 /// Applies the schema: `migrations` are statements, in order, each applied
 /// once (in its own durable transaction) and recorded in the table
 /// `wasmkeep_db_migrations`. Call it from `on_init`; returns how many it
 /// applied. Only ever append to the list: a recorded migration whose text
 /// changed, or more recorded migrations than listed (an older component),
-/// is an error, and nothing is applied.
+/// is an error, and nothing is applied. So is a migrations table in a form
+/// this SDK does not read (`wasmkeep_schema`).
 pub fn migrate(migrations: &[&str]) -> Result<usize, Error> {
     let fail = |statement: Option<usize>| {
         move |e: SqlError| Error::Sql {
@@ -793,15 +813,8 @@ pub fn migrate(migrations: &[&str]) -> Result<usize, Error> {
             message: e.message,
         }
     };
-    storage::exec(
-        "CREATE TABLE IF NOT EXISTS wasmkeep_db_migrations (
-            version INTEGER PRIMARY KEY,
-            sql TEXT NOT NULL,
-            applied_at INTEGER NOT NULL
-        )",
-        &[],
-    )
-    .map_err(fail(None))?;
+    crate::schema::ensure_sql(&PATTERN).map_err(fail(None))?;
+    storage::exec(PATTERN.tables[0].ddl, &[]).map_err(fail(None))?;
     let applied = storage::query(
         "SELECT sql FROM wasmkeep_db_migrations ORDER BY version",
         &[],

@@ -1,0 +1,107 @@
+{
+  "about": "The forms of the SDKs' own tables in an actor's database (issue 480). The record table holds one row per pattern naming the version of the form its tables are in; no row is version 1, the form the 0.14.0 SDKs wrote. An SDK refuses a pattern whose row names a version it does not know (later than its own, below 1, or not an integer), or whose existing tables declare a column of its form with another type, and writes the row only when it creates the pattern's tables. Two forms with the same pattern and version and different sdks are the same tables as each SDK writes them: their column types differ, so neither reads the other's. Each SDK's tests check that the forms it declares are the ones listed here for it, and that its CREATE TABLE statements give these columns.",
+  "record":{ "table": "wasmkeep_schema", "columns": [["pattern", "TEXT"], ["version", "INTEGER"]] },
+  "patterns": [
+    {
+      "pattern": "aggregate", "version": 1, "sdks": ["rust", "typescript"],
+      "tables": [
+        { "table": "wasmkeep_aggregate_pending", "columns": [["series", "TEXT"], ["count", "INTEGER"], ["sum", "INTEGER"]] },
+        { "table": "wasmkeep_aggregate_totals", "columns": [["series", "TEXT"], ["count", "INTEGER"], ["sum", "INTEGER"]] },
+        { "table": "wasmkeep_aggregate_outbox", "columns": [["seq", "INTEGER"], ["body", "BLOB"]] },
+        { "table": "wasmkeep_aggregate_children", "columns": [["child", "TEXT"], ["have", "INTEGER"], ["durable", "INTEGER"]] },
+        { "table": "wasmkeep_aggregate_meta", "columns": [["id", "INTEGER"], ["next_seq", "INTEGER"], ["confirm_wait", "INTEGER"], ["stats", "BLOB"]] }
+      ]
+    },
+    {
+      "pattern": "db", "version": 1, "sdks": ["rust", "typescript"],
+      "tables": [
+        { "table": "wasmkeep_db_migrations", "columns": [["version", "INTEGER"], ["sql", "TEXT"], ["applied_at", "INTEGER"]] }
+      ]
+    },
+    {
+      "pattern": "directory", "version": 1, "sdks": ["rust", "typescript"],
+      "tables": [
+        { "table": "wasmkeep_directory_map", "columns": [["id", "INTEGER"], ["owner", "TEXT"], ["version", "INTEGER"], ["last_op", "TEXT"], ["last_result", "BLOB"]] },
+        { "table": "wasmkeep_directory_entries", "columns": [["lo", "BLOB"], ["target", "TEXT"], ["version", "INTEGER"], ["meta", "BLOB"]] }
+      ]
+    },
+    {
+      "pattern": "kv", "version": 1, "sdks": ["rust"],
+      "tables": [
+        { "table": "wasmkeep_kv", "columns": [["key", "BLOB"], ["value", "BLOB"], ["version", "INTEGER"], ["expires_at", "INTEGER"]] },
+        { "table": "wasmkeep_kv_meta", "columns": [["id", "INTEGER"], ["seq", "INTEGER"]] }
+      ]
+    },
+    {
+      "pattern": "queue", "version": 1, "sdks": ["rust"],
+      "tables": [
+        { "table": "wasmkeep_queue", "columns": [["id", "INTEGER"], ["body", "BLOB"], ["enqueued_at", "INTEGER"], ["visible_at", "INTEGER"], ["attempts", "INTEGER"], ["last_error", "TEXT"]] },
+        { "table": "wasmkeep_queue_dead", "columns": [["id", "INTEGER"], ["body", "BLOB"], ["enqueued_at", "INTEGER"], ["attempts", "INTEGER"], ["failed_at", "INTEGER"], ["reason", "TEXT"]] }
+      ]
+    },
+    {
+      "pattern": "room", "version": 1, "sdks": ["rust", "typescript"],
+      "tables": [
+        { "table": "wasmkeep_room_history", "columns": [["n", "INTEGER"], ["e", "INTEGER"], ["at", "INTEGER"], ["id", "TEXT"], ["body", "TEXT"]] },
+        { "table": "wasmkeep_room_epochs", "columns": [["e", "INTEGER"], ["base", "INTEGER"]] }
+      ]
+    },
+    {
+      "pattern": "room.edge", "version": 1, "sdks": ["rust", "typescript"],
+      "tables": [
+        { "table": "wasmkeep_edge", "columns": [["id", "INTEGER"], ["config", "TEXT"]] }
+      ]
+    },
+    {
+      "pattern": "room.scale", "version": 1, "sdks": ["rust"],
+      "tables": [
+        { "table": "wasmkeep_room_scale", "columns": [["id", "INTEGER"], ["data", "BLOB"]] },
+        { "table": "wasmkeep_room_ops", "columns": [["id", "TEXT"], ["kind", "TEXT"], ["step", "INTEGER"], ["args", "BLOB"]] },
+        { "table": "wasmkeep_room_windows", "columns": [["name", "TEXT"], ["data", "TEXT"]] },
+        { "table": "wasmkeep_pusher_migration", "columns": [["id", "INTEGER"], ["step", "INTEGER"]] }
+      ]
+    },
+    {
+      "pattern": "room.scale", "version": 1, "sdks": ["typescript"],
+      "tables": [
+        { "table": "wasmkeep_room_scale", "columns": [["id", "INTEGER"], ["data", "TEXT"]] },
+        { "table": "wasmkeep_room_ops", "columns": [["id", "TEXT"], ["kind", "TEXT"], ["step", "INTEGER"], ["args", "TEXT"]] },
+        { "table": "wasmkeep_room_windows", "columns": [["name", "TEXT"], ["data", "TEXT"]] },
+        { "table": "wasmkeep_pusher_migration", "columns": [["id", "INTEGER"], ["step", "INTEGER"]] }
+      ]
+    },
+    {
+      "pattern": "shard", "version": 1, "sdks": ["rust", "typescript"],
+      "tables": [
+        { "table": "wasmkeep_shard_ranges", "columns": [["lo", "BLOB"], ["hi", "BLOB"], ["state", "TEXT"], ["version", "INTEGER"], ["held", "INTEGER"]] },
+        { "table": "wasmkeep_shard_change", "columns": [["id", "INTEGER"], ["role", "TEXT"], ["op", "INTEGER"], ["request", "BLOB"], ["kind", "TEXT"], ["entry", "BLOB"], ["at", "BLOB"], ["keep", "TEXT"], ["lo", "BLOB"], ["hi", "BLOB"], ["peer", "TEXT"], ["step", "TEXT"], ["round", "INTEGER"], ["have", "INTEGER"], ["cursor", "BLOB"], ["last_id", "BLOB"], ["sealed", "INTEGER"], ["walked", "INTEGER"], ["closed_at", "INTEGER"], ["fence_after", "INTEGER"], ["fence_wait", "INTEGER"], ["retry_at", "INTEGER"], ["backoff", "INTEGER"], ["version", "INTEGER"], ["cancel", "INTEGER"], ["reopenings", "INTEGER"], ["pages", "INTEGER"], ["started", "INTEGER"], ["closed_ms", "INTEGER"]] },
+        { "table": "wasmkeep_shard_delta", "columns": [["key", "BLOB"]] },
+        { "table": "wasmkeep_shard_meta", "columns": [["id", "INTEGER"], ["born", "INTEGER"], ["version", "INTEGER"], ["seen", "INTEGER"], ["ended", "INTEGER"], ["asks", "INTEGER"]] },
+        { "table": "wasmkeep_shard_outcome", "columns": [["request", "BLOB"], ["op", "INTEGER"], ["result", "TEXT"], ["at", "INTEGER"]] }
+      ]
+    },
+    {
+      "pattern": "shard.keeper", "version": 1, "sdks": ["rust", "typescript"],
+      "tables": [
+        { "table": "wasmkeep_shard_keeper", "columns": [["id", "INTEGER"], ["directory", "TEXT"], ["next_shard", "INTEGER"], ["next_op", "INTEGER"], ["current", "INTEGER"], ["last_ended", "INTEGER"]] },
+        { "table": "wasmkeep_shard_grants", "columns": [["seq", "INTEGER"], ["request", "INTEGER"], ["caller", "TEXT"], ["args", "BLOB"], ["status", "INTEGER"], ["answer", "BLOB"], ["op", "INTEGER"], ["state", "TEXT"], ["change", "BLOB"], ["target", "TEXT"], ["version", "INTEGER"], ["begun", "INTEGER"], ["ended", "INTEGER"]] },
+        { "table": "wasmkeep_shard_callers", "columns": [["caller", "TEXT"], ["last", "INTEGER"]] }
+      ]
+    },
+    {
+      "pattern": "shard.kv", "version": 1, "sdks": ["rust", "typescript"],
+      "tables": [
+        { "table": "wasmkeep_shard_kv", "columns": [["key", "BLOB"], ["point", "BLOB"], ["value", "BLOB"], ["version", "INTEGER"], ["expires_at", "INTEGER"]] },
+        { "table": "wasmkeep_shard_kv_meta", "columns": [["id", "INTEGER"], ["seq", "INTEGER"]] }
+      ]
+    },
+    {
+      "pattern": "workflow", "version": 1, "sdks": ["rust", "typescript"],
+      "tables": [
+        { "table": "wasmkeep_wf", "columns": [["id", "INTEGER"], ["status", "TEXT"], ["run_id", "TEXT"], ["input", "BLOB"], ["output", "BLOB"], ["error", "TEXT"], ["created_at", "INTEGER"], ["updated_at", "INTEGER"], ["finished_at", "INTEGER"], ["unfinished_runs", "INTEGER"]] },
+        { "table": "wasmkeep_wf_step", "columns": [["pos", "INTEGER"], ["name", "TEXT"], ["kind", "TEXT"], ["state", "TEXT"], ["result", "BLOB"], ["error", "TEXT"], ["attempts", "INTEGER"], ["next_attempt_at", "INTEGER"], ["wake_at", "INTEGER"]] },
+        { "table": "wasmkeep_wf_event", "columns": [["seq", "INTEGER"], ["name", "TEXT"], ["payload", "BLOB"], ["received_at", "INTEGER"], ["consumed_at_pos", "INTEGER"]] }
+      ]
+    }
+  ]
+}

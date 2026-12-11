@@ -3,6 +3,7 @@ import type { Change, Map } from './directory-state';
 import { check, contains, corrupt, invalid, Names, parseRole, ShardError, u64s, num, type Bounds, type Config, type Range, type Row, type Reply, type ChangeRow } from './shard-state';
 import { Reader } from './wire';
 import { initKeeper } from './shard-keeper';
+import { ensure, fromPlain, type Pattern } from './schema';
 export type Value = null | bigint | string | Uint8Array;
 export interface Db {
     exec(sql: string, params?: Value[]): bigint;
@@ -195,14 +196,51 @@ export function setRange(db: Db, lo: bigint, state: Range['state'], held: boolea
     if (db.exec('UPDATE wasmkeep_shard_ranges SET state = ?1, held = ?2 WHERE lo = ?3', [state, held ? 1n : 0n, pt(lo)]) !== 1n)
         corrupt();
 }
+/** A shard's tables, in the form `wasmkeep_schema` names. */
+export const PATTERN: Pattern = {
+    name: 'shard',
+    version: 1,
+    tables: [
+        {
+            name: 'wasmkeep_shard_ranges',
+            ddl: 'CREATE TABLE IF NOT EXISTS wasmkeep_shard_ranges (lo BLOB PRIMARY KEY CHECK (length(lo) = 8), hi BLOB CHECK (hi IS NULL OR length(hi) = 8), state TEXT NOT NULL, version INTEGER NOT NULL, held INTEGER NOT NULL DEFAULT 0)',
+            columns: [['lo', 'BLOB'], ['hi', 'BLOB'], ['state', 'TEXT'], ['version', 'INTEGER'], ['held', 'INTEGER']],
+        },
+        {
+            name: 'wasmkeep_shard_change',
+            ddl: CHANGE_TABLE,
+            columns: [
+                ['id', 'INTEGER'], ['role', 'TEXT'], ['op', 'INTEGER'], ['request', 'BLOB'], ['kind', 'TEXT'], ['entry', 'BLOB'], ['at', 'BLOB'], ['keep', 'TEXT'],
+                ['lo', 'BLOB'], ['hi', 'BLOB'], ['peer', 'TEXT'], ['step', 'TEXT'], ['round', 'INTEGER'], ['have', 'INTEGER'], ['cursor', 'BLOB'], ['last_id', 'BLOB'],
+                ['sealed', 'INTEGER'], ['walked', 'INTEGER'], ['closed_at', 'INTEGER'], ['fence_after', 'INTEGER'], ['fence_wait', 'INTEGER'],
+                ['retry_at', 'INTEGER'], ['backoff', 'INTEGER'], ['version', 'INTEGER'], ['cancel', 'INTEGER'], ['reopenings', 'INTEGER'], ['pages', 'INTEGER'],
+                ['started', 'INTEGER'], ['closed_ms', 'INTEGER'],
+            ],
+        },
+        {
+            name: 'wasmkeep_shard_delta',
+            ddl: 'CREATE TABLE IF NOT EXISTS wasmkeep_shard_delta (key BLOB PRIMARY KEY)',
+            columns: [['key', 'BLOB']],
+        },
+        {
+            name: 'wasmkeep_shard_meta',
+            ddl: 'CREATE TABLE IF NOT EXISTS wasmkeep_shard_meta (id INTEGER PRIMARY KEY CHECK (id = 1), born INTEGER NOT NULL, version INTEGER NOT NULL, seen INTEGER NOT NULL DEFAULT 0, ended INTEGER NOT NULL DEFAULT 0, asks INTEGER NOT NULL DEFAULT 0)',
+            columns: [['id', 'INTEGER'], ['born', 'INTEGER'], ['version', 'INTEGER'], ['seen', 'INTEGER'], ['ended', 'INTEGER'], ['asks', 'INTEGER']],
+        },
+        {
+            name: 'wasmkeep_shard_outcome',
+            ddl: 'CREATE TABLE IF NOT EXISTS wasmkeep_shard_outcome (request BLOB PRIMARY KEY, op INTEGER, result TEXT NOT NULL, at INTEGER NOT NULL)',
+            columns: [['request', 'BLOB'], ['op', 'INTEGER'], ['result', 'TEXT'], ['at', 'INTEGER']],
+        },
+    ],
+};
+/** Creates the tables, then writes the shard's first state if it has
+ * none. Throws when the tables are in a form this SDK does not read
+ * (`wasmkeep_schema`). */
 export function initWith(env: Env): void {
-    for (const s of [
-        'CREATE TABLE IF NOT EXISTS wasmkeep_shard_ranges (lo BLOB PRIMARY KEY CHECK (length(lo) = 8), hi BLOB CHECK (hi IS NULL OR length(hi) = 8), state TEXT NOT NULL, version INTEGER NOT NULL, held INTEGER NOT NULL DEFAULT 0)',
-        CHANGE_TABLE, 'CREATE TABLE IF NOT EXISTS wasmkeep_shard_delta (key BLOB PRIMARY KEY)',
-        'CREATE TABLE IF NOT EXISTS wasmkeep_shard_meta (id INTEGER PRIMARY KEY CHECK (id = 1), born INTEGER NOT NULL, version INTEGER NOT NULL, seen INTEGER NOT NULL DEFAULT 0, ended INTEGER NOT NULL DEFAULT 0, asks INTEGER NOT NULL DEFAULT 0)',
-        'CREATE TABLE IF NOT EXISTS wasmkeep_shard_outcome (request BLOB PRIMARY KEY, op INTEGER, result TEXT NOT NULL, at INTEGER NOT NULL)',
-    ])
-        env.exec(s);
+    ensure(fromPlain(env), PATTERN);
+    for (const t of PATTERN.tables)
+        env.exec(t.ddl);
     const role = parseRole(env.me().name);
     if (role.kind === 'keeper')
         initKeeper(env);
