@@ -259,7 +259,7 @@ if $full || $sdk_ts || $sdk_py || $sdk_go || $sdk_c || $sdk_zig || $sdk_d || $sd
     else skip 'the MoonBit SDK body tests (moon with its core bundled for wasm, wit-bindgen, wasm-tools and node)'; fi
   fi
   if $full || $sdk_go; then
-    if command -v go >/dev/null 2>&1; then (cd sdks/go && go vet ./... && go test ./...)
+    if command -v go >/dev/null 2>&1; then (cd sdks/go && go vet ./... && GOOS=wasip1 GOARCH=wasm go vet ./wasmkeep && go test ./...)
     else skip 'Go (go not installed)'; fi
   fi
 fi

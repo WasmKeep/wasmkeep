@@ -1,4 +1,4 @@
-//go:build tinygo.wasm || wasm
+//go:build tinygo.wasm || (wasm && !wasip1)
 
 package wasmkeep
 
@@ -16,73 +16,30 @@ import (
 
 type hookResult = cm.Result[string, struct{}, string]
 
-func hookOK() hookResult { return cm.OK[hookResult](struct{}{}) }
-
-func hookErr(err error) hookResult {
-	msg := err.Error()
-	if msg == "" {
-		msg = "failed"
+func hook(err error) hookResult {
+	if err != nil {
+		return cm.Err[hookResult](hookMessage(err))
 	}
-	return cm.Err[hookResult](msg)
+	return cm.OK[hookResult](struct{}{})
 }
 
 func init() {
 	readIncoming = readBody
-	actor.Exports.OnInit = func() hookResult {
-		if current.Init == nil {
-			return hookOK()
-		}
-		if err := current.Init(); err != nil {
-			return hookErr(err)
-		}
-		return hookOK()
-	}
-	actor.Exports.OnAlarm = func() hookResult {
-		if current.Alarm == nil {
-			return hookOK()
-		}
-		if err := current.Alarm(); err != nil {
-			return hookErr(err)
-		}
-		return hookOK()
-	}
+	actor.Exports.OnInit = func() hookResult { return hook(onInit()) }
+	actor.Exports.OnAlarm = func() hookResult { return hook(onAlarm()) }
 	actor.Exports.OnWebsocketOpen = func(conn uint64, path string) hookResult {
-		if current.Open == nil {
-			if current.Message == nil {
-				return cm.Err[hookResult]("this actor takes no WebSockets")
-			}
-			return hookOK()
-		}
-		if err := current.Open(conn, path); err != nil {
-			return hookErr(err)
-		}
-		return hookOK()
+		return hook(onOpen(conn, path))
 	}
 	actor.Exports.OnWebsocketMessage = func(conn uint64, msg actorbase.Message) {
-		if current.Message == nil {
-			return
-		}
 		if t := msg.Text(); t != nil {
-			current.Message(conn, []byte(*t), false)
+			onMessage(conn, []byte(*t), false)
 		} else if b := msg.Binary(); b != nil {
-			current.Message(conn, b.Slice(), true)
+			onMessage(conn, b.Slice(), true)
 		}
 	}
-	actor.Exports.OnWebsocketClose = func(conn uint64, code uint16, reason string) {
-		if current.Close != nil {
-			current.Close(conn, code, reason)
-		}
-	}
+	actor.Exports.OnWebsocketClose = onClose
 	incominghandler.Exports.Handle = func(req httptypes.IncomingRequest, out httptypes.ResponseOutparam) {
-		r := incoming(req)
-		var resp Response
-		if current.Fetch == nil {
-			resp = Text(404, "no fetch handler\n")
-		} else {
-			resp = current.Fetch(r)
-		}
-		r.release()
-		respond(out, resp)
+		respond(out, serve(incoming(req)))
 	}
 }
 

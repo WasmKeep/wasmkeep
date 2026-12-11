@@ -15,8 +15,10 @@
 // replication ones (`SYNC`, `PSYNC`, `REPLCONF`), and the administrative
 // ones (`CONFIG`, `DEBUG`, `SHUTDOWN`, `REPLICAOF`, `SLAVEOF`,
 // `FAILOVER`, `FLUSHALL`, `FLUSHDB`, `SAVE`, `BGSAVE`, `BGREWRITEAOF`,
-// `ACL`, `MODULE`, `CLUSTER`, `SCRIPT KILL`, `FUNCTION KILL`), and an
-// empty command. Scripts (`EVAL`, `FCALL`) are allowed: a script runs to
+// `ACL`, `MODULE`, `CLUSTER`, `SCRIPT KILL`, `FUNCTION KILL`),
+// `SCRIPT DEBUG` (it turns the connection's next script into a debugging
+// session), and an empty command. Scripts (`EVAL`, `FCALL`) are allowed: a script
+// runs to
 // its end or to the call's timeout, after which the connection is closed.
 // Cluster redirections (`MOVED`, `ASK`) are not followed: they come back
 // as server errors.

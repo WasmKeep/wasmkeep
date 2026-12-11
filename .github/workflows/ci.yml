@@ -780,7 +780,7 @@ jobs:
           path: ~/.nuget/packages
           key: nuget-${{ hashFiles('examples/csharp-*/*.csproj', 'examples/csharp-*/nuget.config') }}
       - name: toolchains (standard Go, componentize-go)
-        # For examples/go-std-counter, with the Go TinyGo builds with (on PATH).
+        # For the Go SDK's standard-Go bindings and examples/go-std-*, with the Go TinyGo builds with (on PATH).
         run: GOTOOLCHAIN=local go install github.com/bytecodealliance/componentize-go@v0.5.4
       - name: TypeScript SDK (types and WIT in sync with the host, type-check)
         working-directory: sdks/typescript
@@ -796,11 +796,12 @@ jobs:
         run: |
           sdks/go/scripts/generate.sh
           git add -N sdks/go
-          git diff --exit-code -- sdks/go/internal/gen sdks/go/wit
+          git diff --exit-code -- sdks/go/internal/gen sdks/go/internal/stdgen sdks/go/wit
       - name: Go SDK (vet, unit tests)
         working-directory: sdks/go
         run: |
           go vet ./...
+          GOOS=wasip1 GOARCH=wasm go vet ./wasmkeep   # the standard-Go side
           go test ./...
       - name: build every example
         run: |
@@ -811,6 +812,7 @@ jobs:
           for ex in examples/py-*/; do "$ex/build.sh"; done
           for ex in examples/go-*/; do "$ex/build.sh"; done
           crates/wasmkeep-server/tests/guests/go-fetch/build.sh
+          crates/wasmkeep-server/tests/guests/go-fetch/build-std.sh
           (cd crates/wasmkeep-server/tests/guests/ts-fetch && npm ci && npm run build && npm run build:starlingmonkey)
           # The channels bench app (bench/channels-room): built, not run.
           (cd bench/channels-room && npm ci && npm run build)
@@ -818,13 +820,18 @@ jobs:
           for ex in examples/moonbit-*/; do "$ex/build.sh"; done
           for ex in examples/csharp-*/; do "$ex/build.sh"; done
       # The C, D and MoonBit request-body readers over fake WASI imports:
-      # a body whose trailers report an error is not a complete one. The C
-      # SDK's other unit tests run in their own job, "C SDK unit tests".
+      # a body whose trailers report an error is not a complete one; then
+      # the D and MoonBit clients' codec tests. The C SDK's other unit tests
+      # run in their own job, "C SDK unit tests".
       - name: C, D and MoonBit SDKs (body reader tests)
         run: |
           sdks/c/test/run-http.sh
           sdks/d/test/run.sh
           sdks/moonbit/test/run.sh
+      - name: D and MoonBit fetch guests
+        run: |
+          crates/wasmkeep-server/tests/guests/d-fetch/build.sh
+          crates/wasmkeep-server/tests/guests/moonbit-fetch/build.sh
       # The Python SDK as a package: its unit tests, its WIT copy against the
       # host's, then the wheel built, checked and installed alone in a fresh
       # environment. The counter built from that installed wheel replaces the

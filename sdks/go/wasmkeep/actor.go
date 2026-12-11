@@ -19,10 +19,17 @@
 //	func main() {}
 //
 // The host delivers one event at a time to an actor, in arrival order, so
-// handlers need no locks. The package wraps the bindings wit-bindgen-go
-// generates from the actor world (committed in internal/gen); the
-// component is encoded against the WIT in this module's wit directory.
+// handlers need no locks.
+//
+// The same source builds with TinyGo (`tinygo build -target=wasip2`) and
+// with standard Go through componentize-go (`componentize-go build`): a
+// build constraint picks the bindings the package wraps, wit-bindgen-go's
+// for TinyGo (committed in internal/gen) or componentize-go's for
+// standard Go (internal/stdgen). Both are generated from the actor world
+// in this module's wit directory.
 package wasmkeep
+
+import "errors"
 
 // Actor is an actor's hooks. Every one is optional.
 type Actor struct {
@@ -59,4 +66,53 @@ var current Actor
 // main is not called), once.
 func Serve(a Actor) {
 	current = a
+}
+
+// The hooks as the host calls them, whatever the bindings: an error is the
+// hook's failure.
+
+func onInit() error {
+	if current.Init == nil {
+		return nil
+	}
+	return current.Init()
+}
+
+func onAlarm() error {
+	if current.Alarm == nil {
+		return nil
+	}
+	return current.Alarm()
+}
+
+var errNoWebSockets = errors.New("this actor takes no WebSockets")
+
+func onOpen(conn uint64, path string) error {
+	if current.Open == nil {
+		if current.Message == nil {
+			return errNoWebSockets
+		}
+		return nil
+	}
+	return current.Open(conn, path)
+}
+
+func onMessage(conn uint64, data []byte, binary bool) {
+	if current.Message != nil {
+		current.Message(conn, data, binary)
+	}
+}
+
+func onClose(conn uint64, code uint16, reason string) {
+	if current.Close != nil {
+		current.Close(conn, code, reason)
+	}
+}
+
+// hookMessage is a failed hook's message for the host: never empty.
+func hookMessage(err error) string {
+	if msg := err.Error(); msg != "" {
+		return msg
+	}
+	return "failed"
 }
