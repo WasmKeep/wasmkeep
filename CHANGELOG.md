@@ -17,6 +17,19 @@ The text under a version's heading is its GitHub release text
   class is refused at start, naming the flag. docs/languages.md lists
   Rust's 0.3 world, Experimental (#548).
 
+### Changed
+
+- **An actor's activation is logged at INFO** (#579). When a node
+  acquires an actor and restores it before it serves, it logs one line
+  as the restore starts (`restoring the acquired actor before it
+  serves`: the actor, the generation, whether it restores from the
+  bucket alone or first from a witness store holding a tail, and the
+  witness the record names) and one as it ends, with its duration, head
+  and segments after the snapshot, or the reason it did not activate.
+  An end past 5 seconds is a WARN. A long activation, during which the
+  actor acknowledges nothing, used to be silent at INFO; a start line
+  without an end line now shows one that never finished.
+
 ### Fixed
 
 - **`backup restore` and an app deleted and deployed again no longer
