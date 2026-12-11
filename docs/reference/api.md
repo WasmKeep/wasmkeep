@@ -986,7 +986,7 @@ One command: `["SET", "k", "v", "NX"]`.
 
 | Rust | TypeScript | Python | C | Zig |
 | --- | --- | --- | --- | --- |
-| not yet | not yet | not yet | not yet | not yet |
+| `redis::command` | `redis.command` | not yet | not yet | not yet |
 
 ### `pipeline`
 
@@ -1001,7 +1001,7 @@ call before anything is sent.
 
 | Rust | TypeScript | Python | C | Zig |
 | --- | --- | --- | --- | --- |
-| not yet | not yet | not yet | not yet | not yet |
+| `redis::pipeline` | `redis.pipeline` | not yet | not yet | not yet |
 
 ### `atomic`
 
@@ -1021,7 +1021,7 @@ the whole block ran or none of it did, never a part.
 
 | Rust | TypeScript | Python | C | Zig |
 | --- | --- | --- | --- | --- |
-| not yet | not yet | not yet | not yet | not yet |
+| `redis::atomic` | `redis.atomic` | not yet | not yet | not yet |
 
 ## Also available
 

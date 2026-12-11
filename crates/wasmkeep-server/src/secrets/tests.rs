@@ -476,7 +476,7 @@ fn a_connection_url_follows_the_closed_grammar_and_is_never_quoted() {
     }
     for (bad, why) in [
         ("mysql://zq7user:Zq7Secret@zq7host/zq7db", "kind"),
-        ("redis://zq7host:6379", "kind"),
+        ("nats://zq7host:4222", "kind"),
         ("http://zq7user:Zq7Secret@zq7host/zq7db", "postgres://"),
         ("zq7host", "postgres://"),
         ("postgres://zq7user:Zq7Secret@zq7host", "no database"),
@@ -574,6 +574,8 @@ fn a_connection_url_follows_the_closed_grammar_and_is_never_quoted() {
     }
     // What a write runs on what it was given: every `_connection` entry.
     let mut s = set();
+    s.set(CONNECTION_SCOPE, "cache", "rediss://:p@cache/1")
+        .unwrap();
     s.set(CONNECTION_SCOPE, "main", SENTINEL).unwrap();
     s.check_connections().unwrap();
     s.set(
@@ -591,5 +593,71 @@ fn a_connection_url_follows_the_closed_grammar_and_is_never_quoted() {
             .to_string();
     for part in SENTINEL_PARTS {
         assert!(!e.contains(part), "{e}");
+    }
+}
+
+/// ADR 0032, sections 4 and 9: the closed grammar of a Redis URL, the
+/// parts the connector opens, and refusals that never quote the URL.
+#[test]
+fn a_redis_url_follows_its_closed_grammar_and_is_never_quoted() {
+    use crate::secrets::{ConnectionKind, parse_connection_url};
+    let url =
+        parse_connection_url("cache", "rediss://zq7user:Zq7%40Secret@zq7host:6380/3").unwrap();
+    assert_eq!(url.kind, ConnectionKind::Redis);
+    assert_eq!(
+        (
+            url.user.as_str(),
+            url.password.as_str(),
+            url.host.as_str(),
+            url.port,
+            url.database.as_str(),
+            url.plain
+        ),
+        ("zq7user", "Zq7@Secret", "zq7host", 6380, "3", false)
+    );
+    let url = parse_connection_url("cache", "redis://10.0.0.5").unwrap();
+    assert_eq!(
+        (
+            url.user.as_str(),
+            url.password.as_str(),
+            url.port,
+            url.database.as_str(),
+            url.plain
+        ),
+        ("", "", 6379, "0", true)
+    );
+    for ok in [
+        "redis://:p@cache",
+        "redis://cache/0",
+        "redis://cache:6379/15",
+        "rediss://u:p@[2001:db8::1]:6380/9999",
+        "redis://[::1]",
+    ] {
+        check_connection_url("cache", ok).unwrap_or_else(|e| panic!("{ok}: {e}"));
+    }
+    for (bad, why) in [
+        ("redis://zq7user@zq7host", "without a password"),
+        ("redis://zq7user:@zq7host", "no password"),
+        ("redis://:Zq7Secret@zq7host/zq7db", "index"),
+        ("redis://:Zq7Secret@zq7host/10000", "index"),
+        ("redis://:Zq7Secret@zq7host/01", "index"),
+        ("redis://:Zq7Secret@zq7host/1/2", "index"),
+        ("redis://:Zq7Secret@zq7host?db=1", "parameter"),
+        ("redis://:Zq7Secret@zq7host#zq7frag", "fragment"),
+        ("redis://:Zq7Secret@zq7host,zq7alt", "several hosts"),
+        ("redis://:Zq7Secret@%2Ftmp%2Fzq7.sock", "path as host"),
+        ("redis://:Zq7Secret@", "no host"),
+        ("redis://:Zq7Secret@zq7_host", "not a name"),
+        ("redis://:Zq7Secret@zq7host:0", "port"),
+        ("redis://:Zq7Secret@zq7host:99999", "port"),
+        ("redis://:Zq7%00Secret@zq7host", "does not decode"),
+        ("redis://zq7user:Zq7@Secret@zq7host", "percent-encode"),
+    ] {
+        let e = check_connection_url("cache", bad).unwrap_err().to_string();
+        assert!(e.starts_with("connection cache: the URL "), "{bad}: {e}");
+        assert!(e.contains(why), "{bad}: {e}");
+        for part in ["Zq7", "zq7"] {
+            assert!(!e.contains(part), "{bad}: {e}");
+        }
     }
 }

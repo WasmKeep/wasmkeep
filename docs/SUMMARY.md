@@ -34,6 +34,7 @@
 - [Workflows](workflows.md)
 - [A database kept by one actor](database.md)
 - [PostgreSQL through a connection](connect-postgres.md)
+- [Redis and Valkey through a connection](connect-redis.md)
 - [Typed actor clients and structured errors](typed-clients.md)
 
 # Deploying

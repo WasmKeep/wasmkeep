@@ -1,8 +1,9 @@
 // What `wasmkeep-ts build` imports (ADR 0030, decision 9; ADR 0032): a component
 // that uses no files imports no `wasmkeep:actor/blobs`, so it links on a
 // node of any release; one that imports `@wasmkeep/sdk/blobs` does, and the
-// same for a connector (`@wasmkeep/sdk/pg`, `wasmkeep:connect`). Builds
-// real components with both engines (a few seconds each).
+// same for a connector (`@wasmkeep/sdk/pg` and `@wasmkeep/sdk/redis`,
+// `wasmkeep:connect`). Builds real components with both engines (a few
+// seconds each).
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -76,7 +77,7 @@ for (const [fixture, world, files, postgres, redis, engines] of [
   ["connect-front.js", "front", false, true, false, ["quickjs", "starlingmonkey"]],
   ["connect-files-actor.js", "actor", true, true, false, ["quickjs"]],
   ["connect-files-front.js", "front", true, true, false, ["quickjs"]],
-  ["redis-actor.js", "actor", false, false, true, ["quickjs"]],
+  ["redis-actor.js", "actor", false, false, true, ["quickjs", "starlingmonkey"]],
   ["redis-files-front.js", "front", true, false, true, ["quickjs"]],
   ["redis-postgres-actor.js", "actor", false, true, true, ["quickjs"]],
   ["redis-postgres-files-actor.js", "actor", true, true, true, ["quickjs"]],

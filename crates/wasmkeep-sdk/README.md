@@ -264,6 +264,34 @@ TypeScript SDK has the same functions in `@wasmkeep/sdk/pg`, and both pass
 the same vectors (`src/pg/*-vectors.txt`). A component imports
 `wasmkeep:connect` only if it calls these functions.
 
+## Redis and Valkey
+
+`redis` reaches an external Redis or Valkey through a binding of
+`kind = "redis"` (the guide is `docs/connect-redis.md` in the repository;
+new in `0.14.0`). Actors and fronts alike:
+
+```rust
+use wasmkeep_sdk::redis;
+
+let set = redis::command("cache", &["SET", "session:42", "token", "NX", "EX", "3600"])?;
+let token = redis::command("cache", &["GET", "session:42"])?.as_str().map(str::to_owned);
+let replies = redis::pipeline("cache", &[&["INCR", "a"][..], &["GET", "b"]])?;  // one round trip
+let block = redis::atomic("cache", &[&["INCR", "n"][..], &["EXPIRE", "n", "60"]])?; // MULTI ... EXEC
+```
+
+A reply is a `redis::Value` tree (`Nil`, `Status`, `Integer`, `Bulk`,
+`Array`, an `Error` inside an array; `as_str`, `as_i64`, `as_array`).
+`pipeline` and `atomic` answer one `Result` per command. Blocking
+commands, the subscribe family, `SELECT`, `MULTI` and the others that
+would change a pooled connection are refused before anything is sent
+(`Error::NotAllowed`). Errors say what may have happened as `pg`'s do
+(`is_safe_to_retry()`, `is_unknown_outcome()`); `Error::Server` is the
+server's answer to a `command`, and `TooLarge` means the commands ran
+and only their replies are lost. Key every write (`SET ... NX`, or a
+script that checks and writes in one step; `examples/redis` shows one).
+A component imports `wasmkeep:connect/redis` only if it calls these
+functions, and is deployed only once every node carries it (0.14).
+
 ## Writing a front
 
 A front is an app's stateless `wasi:http` component

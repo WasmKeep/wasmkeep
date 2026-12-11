@@ -24,6 +24,34 @@ The text under a version's heading is its GitHub release text
   only when the code calls it: an actor that calls PostgreSQL alone
   imports exactly what it imported in 0.13. The node links the interface
   with the connector itself, later in this release.
+- **Redis and Valkey through a connection** (`kind = "redis"` in
+  `[connections]`, ADR 0032): actors and the front call `command`,
+  `pipeline` and `atomic` on a binding whose `redis://` or `rediss://`
+  URL is a `_connection` secret, over a pool the node keeps, with the
+  PostgreSQL connector's allowlist (`--allow-connection`), caps, metrics
+  (`kind="redis"`) and failure list. Blocking commands, the subscribe
+  family, `MULTI`, `SELECT`, `CLIENT`, the replication and the
+  administrative commands are refused before anything is sent. `atomic`
+  sends `MULTI` alone, then the block and `EXEC` in one write: a block
+  is run whole or not at all. The Rust SDK has `wasmkeep_sdk::redis`;
+  the guide is [Redis and Valkey through a connection](docs/connect-redis.md)
+  and the example `examples/redis`. A version with a `redis` binding,
+  and a component importing `wasmkeep:connect/redis`, are accepted only
+  once every node of the app announces a new capability word,
+  `connect-redis`, and the app's upgrade floor is at 0.14; a node of 0.13
+  would refuse the version. `scripts/connect-suites.sh` starts a Valkey
+  beside the PostgreSQL, and CI runs the suite against a Valkey service.
+
+- **The TypeScript SDK's Redis functions**: `@wasmkeep/sdk/redis` has
+  `command`, `pipeline` and `atomic`, replies as a tree of `{ tag, val }`
+  values (`asString`, `asBytes`, `asInteger`, `asArray`, `isNil` read
+  them), one `{ ok, value | error }` result per command of a pipeline or
+  a block, and `RedisError` with `safeToRetry` and `unknownOutcome`, as
+  the Rust SDK's `redis` module. A module of its own: an actor that calls
+  Redis alone imports `wasmkeep:connect/redis` and no `postgres`, and one
+  that calls neither connector imports no `wasmkeep:connect`. The example `examples/ts-redis`
+  is `examples/redis` in TypeScript, with the same answers on QuickJS and
+  StarlingMonkey.
 
 - **The Go SDK builds on standard Go** (Experimental), through
   componentize-go 0.5.4 with Go 1.27: the same app source as on TinyGo,
@@ -75,6 +103,13 @@ The text under a version's heading is its GitHub release text
   said `paused (<id> stopped)`: a node that crashed or whose heartbeat
   went stale reads the same as one stopped cleanly (#348). The JSON
   output's reason string changes with it.
+- **An actor database records its format.** A database created by 0.14
+  holds a `format` key in its host metadata (format 1); one created
+  earlier has none and reads as format 1. Opening a database of a later
+  format, or one whose format is not a number, is refused with an error
+  naming it, rather than read as a form this build knows. 0.13 nodes
+  ignore the key, so nothing is gated and a rollback reads these
+  databases.
 
 ### Fixed
 
@@ -89,6 +124,14 @@ The text under a version's heading is its GitHub release text
   for the clock skew as well** (#348). The away bound is counted from
   when a node first read that lease when its date is later, as the rest
   of the view already judges heartbeats.
+- **A capture that fails reading the WAL is tried again before
+  replication stops.** Twice, within 60 ms, after a durable write, a
+  flush or an event: a failed capture consumes nothing, so the retry
+  uploads the same commits. Before, one failed read gave the actor up,
+  and its next event restored it from the bucket without the event's
+  plain writes. A test also shows that one guest statement filling the
+  SQLite heap at its smallest setting is refused alone: the host's
+  statements and captures on other actors go on.
 
 - **D: a hooks struct without `init` builds.** The `Actor` mixin took
   every struct's `init` property for the hook.

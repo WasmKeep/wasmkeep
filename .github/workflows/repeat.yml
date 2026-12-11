@@ -68,8 +68,17 @@ jobs:
         options: >-
           --health-cmd "pg_isready -U postgres -d feed_test"
           --health-interval 5s --health-timeout 5s --health-retries 10
+      # The Redis connector's suite (ADR 0032, section 4).
+      valkey:
+        image: valkey/valkey:8.1.13
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "valkey-cli ping"
+          --health-interval 5s --health-timeout 5s --health-retries 10
     env:
       WASMKEEP_TEST_POSTGRES_URL: postgres://postgres:feed-test@localhost:5432/feed_test
+      WASMKEEP_TEST_REDIS_URL: redis://localhost:6379
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3

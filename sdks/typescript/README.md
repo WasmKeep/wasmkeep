@@ -425,6 +425,52 @@ and make every statement of a batch keyed. `examples/ts-pg` shows one. The
 Rust SDK's `pg` module has the same functions, and both pass the same
 vectors (`crates/wasmkeep-sdk/src/pg/*-vectors.txt`).
 
+## Redis and Valkey
+
+`@wasmkeep/sdk/redis` reaches an external Redis or Valkey through a
+binding of `kind = "redis"` in `[connections]` (the guide is
+`docs/connect-redis.md` in the repository; new in `0.14.0`). Actors and
+fronts alike:
+
+```ts
+import * as redis from "@wasmkeep/sdk/redis";
+
+redis.command("cache", ["SET", `session:${id}`, token, "NX", "EX", 3600]);  // { tag: "status", val: "OK" }, or nil
+redis.asString(redis.command("cache", ["GET", `session:${id}`]));         // the text, or undefined
+const [a, b] = redis.pipeline("cache", [["INCR", "a"], ["GET", "b"]]);       // one round trip, not atomic
+redis.atomic("cache", [["INCR", "visits"], ["EXPIRE", "visits", 60]], { timeoutMs: 500 }); // MULTI ... EXEC
+```
+
+- **Its own module**, never re-exported by `@wasmkeep/sdk` or
+  `@wasmkeep/sdk/front`: a component that does not import it imports no
+  `wasmkeep:connect/redis`, and one that calls Redis without PostgreSQL
+  imports no `postgres`.
+- **Arguments**: strings (sent as UTF-8), bytes, and numbers or `bigint`s
+  (sent as their decimal text).
+- **Replies**: a tree of `{ tag, val }` values: `nil`, `status` (text),
+  `integer` (`bigint`), `bulk` (a `Uint8Array`, as the server stored it),
+  `array`, `map` (pairs), and `error` (inside an array, as a script's
+  table can hold); `double` and `boolean` are RESP3's. `redis.asString`,
+  `asBytes`, `asInteger`, `asArray` and `isNil` read one kind each.
+- **`pipeline` and `atomic`** answer one result per command, `{ ok: true,
+  value }` or `{ ok: false, error }` with the server's error: that
+  command's alone, the others ran. As in Redis, a command of an `atomic`
+  that fails at run time does not undo the others.
+- **Errors** throw `redis.RedisError`, with `kind` (`server`, for
+  `command`, when the server answered an error; `not-allowed`,
+  `unavailable`, `timeout`, `unknown-outcome`, `too-large`) and two
+  answers: `safeToRetry` (nothing of the call reached the server:
+  `unavailable`) and `unknownOutcome` (what it changes may have happened:
+  `timeout`, `unknown-outcome`, and `too-large`, since a reply is read
+  after its command ran).
+
+Blocking commands, the subscribe family, `MULTI`, `SELECT`, `CLIENT` and
+the administrative commands are refused before anything is sent. **The
+host never sends a command twice**: key a write that may be retried
+(`SET key value NX`, or a script that checks and writes in one step).
+`examples/ts-redis` shows one. The Rust SDK's `redis` module has the same
+functions.
+
 ## How it works
 
 `wasmkeep-ts build` bundles your code with esbuild and turns it into a

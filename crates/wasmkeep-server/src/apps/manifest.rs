@@ -413,9 +413,9 @@ pub struct Manifest {
 
 /// The connection kinds this version carries (ADR 0032, section 2); the
 /// others are refused by name until their own change brings them.
-pub const CONNECTION_KINDS: &[&str] = &["postgres"];
+pub const CONNECTION_KINDS: &[&str] = &["postgres", "redis"];
 /// The kinds the record plans, refused with a sentence of their own.
-pub(super) const PLANNED_KINDS: &[&str] = &["redis", "mysql", "nats"];
+pub(super) const PLANNED_KINDS: &[&str] = &["mysql", "nats"];
 /// At most this many connections in a version (ADR 0032, section 3).
 pub const MAX_CONNECTIONS: usize = 8;
 /// A binding's pool when the file says nothing (ADR 0032, section 7).

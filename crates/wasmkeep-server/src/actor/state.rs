@@ -3,6 +3,29 @@
 
 use super::*;
 
+/// The waits before each new try of a capture that failed reading a file
+/// ([`wasmkeep_storage::wal::CaptureError::is_transient`]). A failed
+/// capture consumes nothing, so a later try returns the same commits; after
+/// the last one, replication stops as for any other capture error. Tried
+/// again in place, never left for a later event: a strict class uploads an
+/// event's writes before the next event starts, and an actor given up or
+/// left idle must not hold commits that were never captured.
+const CAPTURE_RETRIES: [Duration; 2] = [Duration::from_millis(10), Duration::from_millis(50)];
+
+/// Whether a capture that failed with `e` on try `attempt` (from 0) is
+/// tried again, after the wait returned.
+pub(super) fn capture_retry(
+    attempt: usize,
+    e: &wasmkeep_storage::wal::CaptureError,
+) -> Option<Duration> {
+    let wait = CAPTURE_RETRIES.get(attempt).copied();
+    if e.is_transient() && wait.is_some() {
+        crate::traces::warn!(error = %e, attempt = attempt + 1, "a capture failed reading the WAL; trying again");
+        return wait;
+    }
+    None
+}
+
 /// A line of its own when a guest trapped on its resource table's cap, so
 /// an operator tells it apart from a bug in the guest (the front logs the
 /// same). `event` names what trapped.
@@ -1347,7 +1370,19 @@ impl ActorState {
         // actor up here, as a failed inline upload does.
         replica.settle_peer();
         if replica.failed().is_none() {
-            match with_db(&mut live.store, |db| db.take_changes()).await {
+            let mut attempt = 0;
+            let captured = loop {
+                let captured = with_db(&mut live.store, |db| db.take_changes()).await;
+                if let Ok(Err(e)) = &captured
+                    && let Some(wait) = capture_retry(attempt, e)
+                {
+                    attempt += 1;
+                    tokio::time::sleep(wait).await;
+                    continue;
+                }
+                break captured;
+            };
+            match captured {
                 Ok(Ok(Some(changes))) => {
                     // On failure `ship` records why; handled below.
                     let _ = replica.ship(&changes).await;

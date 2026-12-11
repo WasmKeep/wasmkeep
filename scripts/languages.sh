@@ -63,6 +63,7 @@ rust_examples=(
   'db/database|db_database|actor'
   'db/app|db_app|actor'
   'pg||actor'
+  'redis||actor'
   'todo-front/todos|todo_todos|actor'
   'todo-front/front|todo_front|front'
 )

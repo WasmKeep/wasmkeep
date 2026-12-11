@@ -1,0 +1,12 @@
+{
+  "name": "wasmkeep-example-ts-redis",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "wasmkeep-ts build src/index.ts -o visits.wasm",
+    "build:starlingmonkey": "wasmkeep-ts build src/index.ts -o visits-starlingmonkey.wasm --engine starlingmonkey"
+  },
+  "dependencies": {
+    "@wasmkeep/sdk": "file:../../sdks/typescript"
+  }
+}

@@ -102,6 +102,7 @@ const bundle = await build({
     "@wasmkeep/sdk/room-client": join(sdkRoot, "src", "room-client.ts"),
     "@wasmkeep/sdk/blobs": join(sdkRoot, "src", "blobs.ts"),
     "@wasmkeep/sdk/pg": join(sdkRoot, "src", "pg.ts"),
+    "@wasmkeep/sdk/redis": join(sdkRoot, "src", "redis.ts"),
     "@wasmkeep/sdk":join(sdkRoot, "src", "index.ts"),
   },
   logLevel: "warning",

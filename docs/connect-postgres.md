@@ -10,7 +10,7 @@ to use it, and what it does and does not promise.
 
 Examples: [`examples/pg`](../examples/pg) (Rust) and
 [`examples/ts-pg`](../examples/ts-pg) (TypeScript), the same app with the
-same answers.
+same answers. Redis and Valkey have [a page of their own](connect-redis.md).
 
 ## Declare the binding, set its URL
 
