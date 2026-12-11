@@ -269,9 +269,13 @@ it.
 
 **What `0.1.0` holds.** `0.1.0` is exactly the interface `types` and the
 interface `postgres` with `value`, `column`, `rows`, `statement`,
-`outcome`, `sql-error`, `error`, `options`, `query`, `exec` and `batch`.
-The `transaction` resource, `begin` and the `redis` interface shown
-below are drafts: they are not in the package until their slice is
+`outcome`, `sql-error`, `error`, `options`, `query`, `exec` and `batch`,
+and, since 0.14.0, the interface `redis` with `node`, `reply`, `error`,
+`options`, `command`, `pipeline` and `atomic`, as
+[`connect.wit`](../../crates/wasmkeep-wit/wit/deps/connect.wit) has it
+(the draft below gained an `error` node and `BRPOPLPUSH` and `SLAVEOF`
+among the refused commands). The `transaction` resource and `begin`
+shown below are drafts: they are not in the package until their slice is
 built. Each later slice adds an interface, never a function to a shipped
 one, and brings its own capability word (`connect-redis`,
 `connect-pg-tx`, …), gated like `connect` (section 15). The first build
@@ -444,7 +448,9 @@ interface redis {
         boolean(bool),
         bulk(list<u8>),
         array(u32),
-        map(u32),
+        %map(u32),
+        /// An error inside an array (a script's table).
+        error(string),
     }
 
     record reply {

@@ -11,7 +11,9 @@
 ///
 /// A component that imports nothing from this package links on a node of
 /// any release; one that imports it is deployed only once every node of the
-/// app carries connectors (the capability word `connect`).
+/// app carries connectors (the capability word `connect`), and one that
+/// imports `redis` only once every node carries that connector too (the
+/// word `connect-redis`).
 package wasmkeep:connect@0.1.0;
 
 /// Errors every connector returns.
@@ -129,4 +131,85 @@ interface postgres {
     /// between them: all kept, or none. One outcome per statement.
     batch: func(binding: string, statements: list<statement>, options: options)
         -> result<list<outcome>, error>;
+}
+
+/// Redis and Valkey: one command, several in one round trip, or several
+/// run together as `MULTI` ... `EXEC`, on a pooled connection.
+///
+/// Refused with `not-allowed` before anything is sent, because they would
+/// block a pooled connection or change it for the next caller: blocking
+/// commands (`BLPOP`, `BRPOP`, `BLMOVE`, `BLMPOP`, `BRPOPLPUSH`,
+/// `BZPOPMIN`, `BZPOPMAX`, `BZMPOP`, `XREAD` and `XREADGROUP` with
+/// `BLOCK`, `WAIT`, `WAITAOF`), the subscribe family, `MULTI`, `EXEC`,
+/// `DISCARD`, `WATCH`, `UNWATCH`, `SELECT`, `AUTH`, `HELLO`, `CLIENT`,
+/// `MONITOR`, `RESET`, `QUIT`, and the administrative ones (`CONFIG`,
+/// `DEBUG`, `SHUTDOWN`, `REPLICAOF`, `SLAVEOF`, `FLUSHALL`, `FLUSHDB`,
+/// `SCRIPT KILL`, `FUNCTION KILL`). Scripts (`EVAL`, `FCALL`) are allowed:
+/// a script runs to its end or to the call's timeout, after which the
+/// connection is closed. Cluster redirections (`MOVED`, `ASK`) are not
+/// followed: they come back as server errors.
+interface redis {
+    use types.{connect-error};
+
+    /// One node of a reply. A reply nests (an `EXEC`'s answer, a stream
+    /// entry, a script's table) and WIT cannot, so a reply is its nodes in
+    /// order: an `array(n)` or `map(n)` is followed by its n children (2n
+    /// for a map, key then value), each of which may itself be an array or
+    /// a map. The SDKs rebuild the tree.
+    ///
+    /// The node speaks RESP2, where a reply is nil, a status, an integer,
+    /// a bulk string, an array or, inside an array, an error. `double`,
+    /// `boolean` and `map` are RESP3's, for a later release; a client
+    /// reads them already.
+    variant node {
+        nil,
+        /// A simple string: `OK`, `PONG`, `QUEUED`.
+        status(string),
+        integer(s64),
+        double(f64),
+        boolean(bool),
+        /// A bulk string, as the server stored it (not always UTF-8).
+        bulk(list<u8>),
+        array(u32),
+        %map(u32),
+        /// An error inside an array, as a script's table can hold. An
+        /// error as the whole reply is the call's `server` error instead.
+        error(string),
+    }
+
+    record reply {
+        nodes: list<node>,
+    }
+
+    variant error {
+        /// The server answered an error: `WRONGTYPE ...`.
+        server(string),
+        connect(connect-error),
+    }
+
+    record options {
+        /// Milliseconds; default 2,000, never past the event's deadline.
+        timeout-ms: option<u32>,
+    }
+
+    /// One command: `["SET", "k", "v", "NX"]`.
+    command: func(binding: string, args: list<list<u8>>, options: options)
+        -> result<reply, error>;
+
+    /// Several commands in one round trip, in order, not atomic: another
+    /// client's command can run between two of them. One result each: its
+    /// reply, or the server's error. A refused command refuses the whole
+    /// call before anything is sent.
+    pipeline: func(binding: string, commands: list<list<list<u8>>>, options: options)
+        -> result<list<result<reply, string>>, connect-error>;
+
+    /// Several commands as `MULTI` ... `EXEC` on one connection: run
+    /// together, with no other client's command between them. One result
+    /// each. As in Redis, a command that fails at run time does not undo
+    /// the others; one the server refuses while queueing (a wrong number
+    /// of arguments) runs none of them, and the call returns
+    /// `not-allowed` with the server's error. `unknown-outcome` and
+    /// `timeout` mean the whole block ran or none of it did, never a part.
+    atomic: func(binding: string, commands: list<list<list<u8>>>, options: options)
+        -> result<list<result<reply, string>>, connect-error>;
 }

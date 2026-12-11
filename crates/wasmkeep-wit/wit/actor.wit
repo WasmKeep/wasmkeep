@@ -477,6 +477,7 @@ world actor-core {
     include actor-base;
     import blobs;
     import wasmkeep:connect/postgres@0.1.0;
+    import wasmkeep:connect/redis@0.1.0;
 }
 
 /// What actor and front components import beside WasmKeep's interfaces:
@@ -518,7 +519,8 @@ world actor {
 /// World `actor` without files or connectors (`actor-base` instead of
 /// `actor-core`). The engines of the TypeScript and Python builds import
 /// every interface of the world they build for, called or not, so they
-/// pick the narrowest of these four worlds that has what the code uses.
+/// pick the narrowest of these eight worlds that has what the code uses:
+/// files or not, and each connector or not.
 world actor-without-files {
     include actor-base;
     include guest-wasi;
@@ -531,10 +533,42 @@ world actor-without-connect {
     include guest-wasi;
 }
 
-/// World `actor` without files: connectors, and no `blobs`.
+/// World `actor` without files or Redis: PostgreSQL, and no `blobs`. (The
+/// name is older than the second connector.)
 world actor-connect-without-files {
     include actor-base;
     import wasmkeep:connect/postgres@0.1.0;
+    include guest-wasi;
+}
+
+/// World `actor` without files: both connectors, and no `blobs`.
+world actor-postgres-redis-without-files {
+    include actor-base;
+    import wasmkeep:connect/postgres@0.1.0;
+    import wasmkeep:connect/redis@0.1.0;
+    include guest-wasi;
+}
+
+/// World `actor` without files or PostgreSQL: Redis, and no `blobs`.
+world actor-redis-without-files {
+    include actor-base;
+    import wasmkeep:connect/redis@0.1.0;
+    include guest-wasi;
+}
+
+/// World `actor` without Redis: files and PostgreSQL.
+world actor-without-redis {
+    include actor-base;
+    import blobs;
+    import wasmkeep:connect/postgres@0.1.0;
+    include guest-wasi;
+}
+
+/// World `actor` without PostgreSQL: files and Redis.
+world actor-without-postgres {
+    include actor-base;
+    import blobs;
+    import wasmkeep:connect/redis@0.1.0;
     include guest-wasi;
 }
 
@@ -559,6 +593,7 @@ world front-core {
     include front-base;
     import blobs;
     import wasmkeep:connect/postgres@0.1.0;
+    import wasmkeep:connect/redis@0.1.0;
 }
 
 /// The world front components target: `front-core` plus `guest-wasi`. A
@@ -584,9 +619,41 @@ world front-without-connect {
     include guest-wasi;
 }
 
-/// World `front` without files: connectors, and no `blobs`.
+/// World `front` without files or Redis: PostgreSQL, and no `blobs`. (The
+/// name is older than the second connector.)
 world front-connect-without-files {
     include front-base;
     import wasmkeep:connect/postgres@0.1.0;
+    include guest-wasi;
+}
+
+/// World `front` without files: both connectors, and no `blobs`.
+world front-postgres-redis-without-files {
+    include front-base;
+    import wasmkeep:connect/postgres@0.1.0;
+    import wasmkeep:connect/redis@0.1.0;
+    include guest-wasi;
+}
+
+/// World `front` without files or PostgreSQL: Redis, and no `blobs`.
+world front-redis-without-files {
+    include front-base;
+    import wasmkeep:connect/redis@0.1.0;
+    include guest-wasi;
+}
+
+/// World `front` without Redis: files and PostgreSQL.
+world front-without-redis {
+    include front-base;
+    import blobs;
+    import wasmkeep:connect/postgres@0.1.0;
+    include guest-wasi;
+}
+
+/// World `front` without PostgreSQL: files and Redis.
+world front-without-postgres {
+    include front-base;
+    import blobs;
+    import wasmkeep:connect/redis@0.1.0;
     include guest-wasi;
 }
