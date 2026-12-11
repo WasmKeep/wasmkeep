@@ -1093,13 +1093,16 @@ pub(super) async fn execute_settled(
             // A collection of the app (`wasmkeep deploy`, `assets collect`)
             // sends no delete once the fence is there, and one it sent before
             // lands within `late` (#563): no version is written before then,
-            // so none written here can be removed by it. A collection plans
-            // only while the app has a `current`: into an app root that has
-            // none (a restore into a new name), there is nothing to wait for.
-            // A zero `late` says no request lands late: nothing to wait for.
+            // so none written here can be removed by it. The version rules
+            // plan only while the app has a `current`, the asset pass (#576)
+            // while it has anything under `_assets/`: into an app root with
+            // neither (a restore into a new name), there is nothing to wait
+            // for. A zero `late` says no request lands late: nothing to wait for.
             let collectable = late_ms > 0
                 && (args.in_place || journal["undoing"] == true
-                    || optional(target, &key(&base, "current")).await?.is_some());
+                    || optional(target, &key(&base, "current")).await?.is_some()
+                    || target.list(Some(&Key::parse(key(&base, "_assets"))?))
+                        .try_next().await?.is_some());
             let bucket_now = probe.saturating_add(u64::try_from(probed.elapsed().as_millis())?);
             let quiet_at = fence_stored
                 .saturating_add(wasmkeep_cluster::restore_fence::STAMP_RESOLUTION_MS)

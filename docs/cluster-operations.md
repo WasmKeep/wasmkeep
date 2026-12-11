@@ -1069,15 +1069,13 @@ each, but they grow with use, not with what is live, so size them:
   with their Wasm components. A collection cut short right after a
   version's manifest leaves that directory without one, and it then
   stays too.
-  From 0.14.1, for an app without static assets, a restore and an app
-  deleted and deployed again may run beside a deploy or `wasmkeep
-  assets collect` of the same app (with static assets, keep them apart:
-  the collection of assets does not stop for either): version
-  collection sends no delete once the app has a tombstone or a restore
-  fence, the restore and `deploy --recreate` wait out a delete already
+  From 0.14.1, a restore and an app deleted and deployed again may run
+  beside a deploy or `wasmkeep assets collect` of the same app: version
+  and asset collection send no delete once the app has a tombstone or
+  a restore fence, the restore and `deploy --recreate` wait out a delete already
   sent, and every command that writes `current` checks the version's
   objects afterwards ([ADR 0012](adr/0012-bucket-garbage-collection.md),
-  amendment for #563, which also names what it does not cover: a
+  amendments for #563 and #576, which also name what it does not cover: a
   collecting command paused for longer than the bucket client's timeout,
   and six rollbacks in a row within that timeout). With a 0.14.0
   `wasmkeep` on either side, do not: one delete version collection
