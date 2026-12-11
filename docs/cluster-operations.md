@@ -1075,8 +1075,11 @@ each, but they grow with use, not with what is live, so size them:
   that found no tombstone and no restore fence and took at most 2 s,
   the restore and `deploy --recreate` wait out a delete already sent
   (timed on the bucket's clock, so a machine whose clock runs ahead
-  does not cut the wait short), and every command that writes `current` checks the version's objects
-  afterwards ([ADR 0012](adr/0012-bucket-garbage-collection.md),
+  does not cut the wait short), and every command that writes `current`
+  checks the version's objects afterwards (a deploy of what is already
+  current checks it too, and writes again a missing component it was
+  given: deploying the same components again repairs it)
+  ([ADR 0012](adr/0012-bucket-garbage-collection.md),
   amendments for #563 and #576, which also name what it does not cover: a
   collecting command stalled for more than a few seconds between that
   read and its delete, a delete the bucket client retries after a 5xx
