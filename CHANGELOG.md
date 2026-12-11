@@ -71,8 +71,24 @@ The text under a version's heading is its GitHub release text
   package of componentize-go's bindings, whose minimum is Go 1.27.1. An
   app's `go.mod` gets `go 1.27.1` when it updates the module. CI builds
   with TinyGo 0.45 and Go 1.27.4.
+- **`cluster status` says `paused (<id> stopped or silent)`** where it
+  said `paused (<id> stopped)`: a node that crashed or whose heartbeat
+  went stale reads the same as one stopped cleanly (#348). The JSON
+  output's reason string changes with it.
 
 ### Fixed
+
+- **A stopping node takes no actor** (#484, item 1). From its shutdown
+  signal until its listener closes, a node still accepted a peer's take,
+  a placed wake-up and claims of its own (those gates read the drain
+  only), then released what it took at its stop: each such actor paid
+  two restores. One rule, `takes_actors`, now answers for all three
+  (false while draining or stopping), and a stopping node's heartbeats
+  say `draining`, so peers stop choosing it.
+- **A stopped node's lease dated ahead no longer pauses the rebalance
+  for the clock skew as well** (#348). The away bound is counted from
+  when a node first read that lease when its date is later, as the rest
+  of the view already judges heartbeats.
 
 - **D: a hooks struct without `init` builds.** The `Actor` mixin took
   every struct's `init` property for the hook.

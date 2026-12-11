@@ -598,7 +598,7 @@ impl ActorService {
             crate::metrics::placement_received(app, outcome);
             crate::cluster::placed_refusal(text)
         };
-        if cluster.draining() || cluster.secrets_blocked() || cluster.move_names(&address) {
+        if !cluster.takes_actors() || cluster.move_names(&address) {
             return refuse("refused", "this node does not take this actor now; retry\n");
         }
         // Kept apart from a companion this node holds (ADR 0041, amendment
