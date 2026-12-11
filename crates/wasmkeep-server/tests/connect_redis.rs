@@ -408,6 +408,7 @@ async fn every_refused_command_is_refused_before_anything_is_sent() {
         "CLUSTER\nINFO",
         "SCRIPT\nKILL",
         "FUNCTION\nKILL",
+        "SCRIPT\nDEBUG\nYES",
     ] {
         let e = post(&node, "a", "command", cmd).await;
         assert!(e.contains("NotAllowed"), "{cmd}: {e}");

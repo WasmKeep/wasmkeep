@@ -2257,6 +2257,11 @@ fn a_redis_connection_needs_the_floor_and_the_word() {
         connect_redis(Ok(Some(v(0, 14))), [&new, &old]),
         Err(Blocked::OlderNodes { .. })
     ));
+    // Beside an older node, the node is named before the floor.
+    assert!(matches!(
+        connect_redis(Ok(Some(v(0, 13))), [&new, &old]),
+        Err(Blocked::OlderNodes { .. })
+    ));
     assert!(matches!(
         connect_redis(Ok(Some(v(0, 14))), [&new, &quiet]),
         Err(Blocked::Nodes {

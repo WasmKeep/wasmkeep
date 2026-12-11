@@ -99,7 +99,9 @@ case, alone or in a pipeline or a block (which then sends nothing):
   `HELLO`, `CLIENT`, `RESET`, `QUIT`, `READONLY`, `READWRITE`, `ASKING`;
 - administration: `CONFIG`, `DEBUG`, `SHUTDOWN`, `REPLICAOF`, `SLAVEOF`,
   `FAILOVER`, `FLUSHALL`, `FLUSHDB`, `SAVE`, `BGSAVE`, `BGREWRITEAOF`,
-  `ACL`, `MODULE`, `CLUSTER`, `SCRIPT KILL`, `FUNCTION KILL`;
+  `ACL`, `MODULE`, `CLUSTER`, `SCRIPT KILL`, `FUNCTION KILL`, and
+  `SCRIPT DEBUG`, which turns the connection's next script into a
+  debugging session;
 - an empty command.
 
 Scripts (`EVAL`, `EVALSHA`, `FCALL`) are allowed: they are how Redis does

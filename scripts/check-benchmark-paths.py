@@ -134,6 +134,8 @@ if os.path.exists(_LOCAL):
 # This shell expression is a documented backup destination, not a workstation
 # path. Mask only this exact expression; other paths on the line remain checked.
 REVIEWED_LITERALS = {
+    # A Redis URL's database index, not a filename.
+    "docs/connect-redis.md": ("`/0` to `/9999`",),
     "docs/deploy/single-node.md": (
         '/backup/$(dirname "$db")', "/var/lib/wasmkeep/{classes,data,cache}",
     ),

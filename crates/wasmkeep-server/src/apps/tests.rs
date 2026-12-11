@@ -1501,7 +1501,7 @@ async fn a_redis_connection_and_its_import_are_gated() {
         .insert("cache".into(), connection("redis", &["counter"]));
     let e = app.check_readers(&redis).await.unwrap_err().to_string();
     assert!(
-        e.contains("connection cache (redis)") && e.contains("finalize"),
+        e.contains("connection cache (redis)") && e.contains("old (0.13.1)"),
         "{e}"
     );
     let importing = StorageImports {
@@ -1519,10 +1519,12 @@ async fn a_redis_connection_and_its_import_are_gated() {
         e.contains("class counter imports `wasmkeep:connect/redis`"),
         "{e}"
     );
-    // Finalized at 0.14, the node of 0.13 is still live: named.
-    floor_at(fourteen).await;
+    // Every node at 0.14, the floor still at 0.13: the floor, and the
+    // finalize.
+    heartbeat_of(&store, "old", "0.14.0", &format!("{every} connect-redis")).await;
     let e = app.check_readers(&redis).await.unwrap_err().to_string();
-    assert!(e.contains("old (0.13.1)"), "{e}");
+    assert!(e.contains("floor") && e.contains("finalize"), "{e}");
+    floor_at(fourteen).await;
     // A node of 0.14 without the word: named with it.
     heartbeat_of(&store, "old", "0.14.0", every).await;
     let e = app.check_readers(&redis).await.unwrap_err().to_string();

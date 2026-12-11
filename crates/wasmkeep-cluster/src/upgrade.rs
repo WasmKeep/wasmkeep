@@ -337,9 +337,11 @@ pub const CONNECT_REDIS_SINCE: Minor = m(0, 14);
 pub const CONNECT_REDIS_BUILT: bool = true;
 
 /// Whether a version with a Redis connection, or a component that imports
-/// `wasmkeep:connect/redis`, may be written now ([`CONNECT_REDIS`]): the
-/// floor at 0.14, every live node of the app at 0.14 or later, and every
-/// one announcing `connect-redis` and `connect`.
+/// `wasmkeep:connect/redis`, may be written now ([`CONNECT_REDIS`]): every
+/// live node of the app at 0.14 or later, the floor at 0.14, and every
+/// node announcing `connect-redis` and `connect`. An older live node is
+/// named first, as [`connections`] names one: it is what blocks, and the
+/// finalize would be refused beside it.
 ///
 /// # Errors
 /// What blocks, and what to do.
@@ -347,6 +349,19 @@ pub fn connect_redis<'a>(
     floor: Result<Option<Minor>, floor::Unknown>,
     live: impl IntoIterator<Item = &'a NodeInfo> + Clone,
 ) -> Result<(), Blocked> {
+    let nodes: Vec<String> = live
+        .clone()
+        .into_iter()
+        .filter(|n| Minor::of_node_version(&n.version).is_none_or(|v| v < CONNECT_REDIS_SINCE))
+        .map(|n| format!("{} ({})", n.id, n.version))
+        .collect();
+    if !nodes.is_empty() {
+        return Err(Blocked::OlderNodes {
+            format: CONNECT_REDIS.name,
+            needs: CONNECT_REDIS_SINCE,
+            nodes,
+        });
+    }
     gate(&CONNECT_REDIS, floor, live)
 }
 

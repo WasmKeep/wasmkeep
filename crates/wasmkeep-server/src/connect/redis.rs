@@ -245,6 +245,10 @@ pub(super) fn refused(args: &[Vec<u8>]) -> Option<String> {
     {
         return Some(format!("{named} KILL is refused on a pooled connection"));
     }
+    // It turns the connection's next script into a debugging session.
+    if name == b"SCRIPT" && second.as_deref() == Some(b"DEBUG".as_slice()) {
+        return Some("SCRIPT DEBUG is refused on a pooled connection".into());
+    }
     // `XREAD` and `XREADGROUP` block with `BLOCK` among their options,
     // which come before `STREAMS`; after it, every argument is a key or an
     // id, and a key may be named `BLOCK`.
@@ -649,6 +653,7 @@ mod tests {
             &["subscribe", "c"],
             &["script", "kill"],
             &["FUNCTION", "KILL"],
+            &["script", "debug", "yes"],
             &["xread", "COUNT", "1", "block", "0", "STREAMS", "s", "$"],
             &["FLUSHALL"],
             &["hello", "3"],
