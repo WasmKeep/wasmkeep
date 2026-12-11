@@ -282,7 +282,8 @@ built. Each later slice adds an interface, never a function to a shipped
 one, and brings its own capability word (`connect-redis`,
 `connect-pg-tx`, …), gated like `connect` (section 15). The first build
 accepts `kind = "postgres"` only; another kind in the project file is
-refused at deploy with the release that will carry it.
+refused at deploy with the release that will carry it. 0.14.0 adds
+`kind = "redis"`.
 
 #### PostgreSQL
 

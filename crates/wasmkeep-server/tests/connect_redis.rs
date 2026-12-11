@@ -853,3 +853,97 @@ async fn the_example_counts_a_visit_once_per_key() {
         "{shown}"
     );
 }
+
+/// A TCP proxy to `upstream` that forwards both ways, but on a connection
+/// whose client has sent `EXEC`, forwards no more of the server's answers:
+/// the block reaches the server and runs, and the node waits for answers
+/// that never come.
+async fn withholding_proxy(upstream: SocketAddr) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((client, _)) = listener.accept().await else {
+                return;
+            };
+            tokio::spawn(async move {
+                let server = TcpStream::connect(upstream).await.unwrap();
+                let (mut cr, mut cw) = client.into_split();
+                let (mut sr, mut sw) = server.into_split();
+                let held = Arc::new(AtomicBool::new(false));
+                let down = {
+                    let held = held.clone();
+                    tokio::spawn(async move {
+                        let mut buf = vec![0u8; 65536];
+                        while let Ok(n) = sr.read(&mut buf).await {
+                            if n == 0 {
+                                break;
+                            }
+                            if !held.load(Ordering::SeqCst)
+                                && cw.write_all(&buf[..n]).await.is_err()
+                            {
+                                break;
+                            }
+                        }
+                    })
+                };
+                let exec = b"*1\r\n$4\r\nEXEC\r\n";
+                let mut seen = Vec::new();
+                let mut buf = vec![0u8; 65536];
+                while let Ok(n) = cr.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    seen.extend_from_slice(&buf[..n]);
+                    if seen.windows(exec.len()).any(|w| w == exec) {
+                        held.store(true, Ordering::SeqCst);
+                    }
+                    if sw.write_all(&buf[..n]).await.is_err() {
+                        break;
+                    }
+                }
+                drop(sw);
+                down.abort();
+            });
+        }
+    });
+    addr
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_event_stopped_inside_an_atomic_block_leaves_it_whole_and_frees_its_slot() {
+    let addr = server_or_skip!();
+    let dir = tempfile::tempdir().unwrap();
+    let proxy = withholding_proxy(addr).await;
+    // One connection, and an event wall shorter than the call's timeout:
+    // the event is stopped while the node waits for `EXEC`'s answer.
+    let mut setup = Setup::new(&url(proxy, 11), proxy).pool(1);
+    setup.wall = Duration::from_secs(1);
+    let node = setup.start(dir.path()).await;
+    let (a, b) = (key("stopped-a"), key("stopped-b"));
+    let stopped = post(
+        &node,
+        "x",
+        "atomic?ms=5000",
+        &lines(&[&["SET", &a, "1"], &["SET", &b, "1"]]),
+    )
+    .await;
+    assert!(!stopped.contains("Status"), "{stopped}");
+    // The block reached the server whole: it ran whole.
+    eventually("the block ran whole", async || {
+        raw(addr, 11, &["EXISTS", &a, &b]).await == ":2"
+    })
+    .await;
+    // The stopped call's connection was closed, never reused, and its slot
+    // comes back: the pool's one connection serves the next call (through
+    // a new connection, whose answers the proxy forwards).
+    let mut next = String::new();
+    for _ in 0..50 {
+        next = post(&node, "y", "command", "PING").await;
+        if next == "Status(\"PONG\")" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert_eq!(next, "Status(\"PONG\")");
+}
