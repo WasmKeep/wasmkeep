@@ -2530,6 +2530,11 @@ async fn a_stopping_node_takes_no_actor_and_says_so() {
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    // b listed `control/` since (the move request announced a change): its
+    // heartbeat still says `draining`, not `serving` as when the listing
+    // reset the state of a node not asked to drain.
+    let line = body_of(&store, "nodes/b").await.unwrap();
+    assert!(line.lines().any(|l| l == "draining"), "{line}");
     drop(nodes);
 }
 
