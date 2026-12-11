@@ -9,7 +9,10 @@
 //! server do not meet and the server's client list can be read per test.
 //! `WASMKEEP_TEST_REDIS_RESTART`, a shell command that restarts the server
 //! on the same address, enables the restart test; without it that test is
-//! skipped with a note.
+//! skipped with a note. The examples' test runs Rust `examples/redis`,
+//! built here, and TypeScript `examples/ts-redis`, prebuilt (see its
+//! README): a missing TypeScript build is skipped, or fails with
+//! `WASMKEEP_REQUIRE_LANGS=1`.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test code
 
@@ -153,10 +156,17 @@ impl std::io::Write for LogWriter {
     }
 }
 
+/// Every level of WasmKeep's own crates, which hold the URL, and warnings
+/// and up of the rest. Not TRACE everywhere: Cranelift and Wasmtime trace
+/// every function they compile, which made each test's guest compile take
+/// seconds here and past nextest's two minutes on a CI runner.
 fn capture_logs() {
     let _ = tracing_subscriber::fmt()
         .with_writer(|| LogWriter)
-        .with_max_level(tracing_subscriber::filter::LevelFilter::TRACE)
+        .with_env_filter(tracing_subscriber::EnvFilter::new(
+            "warn,wasmkeep_server=trace,wasmkeep_runtime=trace,wasmkeep_storage=trace,\
+             wasmkeep_cluster=trace,wasmkeep_wit=trace",
+        ))
         .with_ansi(false)
         .try_init();
 }
@@ -714,6 +724,11 @@ async fn no_url_or_credential_reaches_an_answer_a_metric_or_a_log() {
     let metrics = wasmkeep_server::metrics::render(wasmkeep_server::metrics::Gauges::default());
     assert!(metrics.contains("outcome=\"auth\""), "the cause is counted");
     let logs = String::from_utf8_lossy(&logs().lock().unwrap()).into_owned();
+    // The scan reads what the node logged: the failed connects among it.
+    assert!(
+        logs.contains("connection cache could not be opened (auth)"),
+        "{logs}"
+    );
     for secret in [
         "k2user",
         "k2secretpass",
@@ -788,13 +803,60 @@ async fn a_private_address_needs_allow_connection() {
     assert!(e.contains("Unavailable"), "{e}");
 }
 
-/// `examples/redis`: a visit counted once per key, however often it is
-/// sent.
+/// The example's component in `lang`: Rust `examples/redis` (built here),
+/// or TypeScript `examples/ts-redis` prebuilt on one engine (`npm run
+/// build` and `npm run build:starlingmonkey` there): a missing one is
+/// skipped, or fails with `WASMKEEP_REQUIRE_LANGS=1`.
+fn example(lang: &str) -> Option<Vec<u8>> {
+    if lang == "rust" {
+        return Some(guests::build_guest("../../examples/redis", "redis"));
+    }
+    let file = match lang {
+        "quickjs" => "visits.wasm",
+        _ => "visits-starlingmonkey.wasm",
+    };
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../examples/ts-redis")
+        .join(file);
+    match std::fs::read(&path) {
+        Ok(bytes) => Some(bytes),
+        Err(_) if std::env::var_os("WASMKEEP_REQUIRE_LANGS").is_none() => {
+            eprintln!(
+                "ts-redis: {} not built; skipping (see its README)",
+                path.display()
+            );
+            None
+        }
+        Err(e) => panic!("ts-redis: {}: {e}", path.display()),
+    }
+}
+
+/// `examples/redis`, and `examples/ts-redis` on QuickJS and StarlingMonkey:
+/// a visit counted once per key, however often it is sent, with the same
+/// answers in every language.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_example_counts_a_visit_once_per_key() {
     let addr = server_or_skip!();
+    let mut answers: Vec<(&str, String)> = Vec::new();
+    for lang in ["rust", "quickjs", "starlingmonkey"] {
+        let Some(wasm) = example(lang) else {
+            continue;
+        };
+        answers.push((lang, example_scenario(addr, wasm).await));
+    }
+    for (lang, log) in &answers[1..] {
+        assert_eq!(
+            log, &answers[0].1,
+            "{lang} answers differ from {}",
+            answers[0].0
+        );
+    }
+}
+
+/// The example's requests on a node of its own, against a page of its own:
+/// the status lines and bodies, joined, for comparing languages.
+async fn example_scenario(addr: SocketAddr, wasm: Vec<u8>) -> String {
     let dir = tempfile::tempdir().unwrap();
-    let wasm = guests::build_guest("../../examples/redis", "redis");
     let runtime = Runtime::new(&RuntimeConfig::default()).unwrap();
     let component = runtime.compile(&wasm).unwrap();
     let mut config = ActorConfig::new(dir.path());
@@ -832,26 +894,65 @@ async fn the_example_counts_a_visit_once_per_key() {
             stream.write_all(req.as_bytes()).await.unwrap();
             let mut raw = Vec::new();
             stream.read_to_end(&mut raw).await.unwrap();
-            String::from_utf8_lossy(&raw).into_owned()
+            let raw = String::from_utf8_lossy(&raw).into_owned();
+            // The status line and the body: the headers differ by language
+            // (a length, or chunks).
+            let status = raw.lines().next().unwrap_or("").to_owned();
+            let body = raw.split_once("\r\n\r\n").map_or("", |(_, b)| b);
+            let body = if raw
+                .to_ascii_lowercase()
+                .contains("transfer-encoding: chunked")
+            {
+                dechunk(body)
+            } else {
+                body.to_owned()
+            };
+            format!("{status}\n{body}")
         }
     };
+    let mut log = String::new();
     let first = send("POST", Some("k1")).await;
     assert!(
         first.starts_with("HTTP/1.1 201") && first.contains("counted 1"),
         "{first}"
     );
+    log.push_str(&first);
     let again = send("POST", Some("k1")).await;
     assert!(
         again.starts_with("HTTP/1.1 200") && again.contains("already counted 1"),
         "{again}"
     );
+    log.push_str(&again);
     let second = send("POST", Some("k2")).await;
     assert!(second.contains("counted 2"), "{second}");
+    log.push_str(&second);
     let shown = send("GET", None).await;
     assert!(
         shown.contains("total 2") && shown.contains("k2\nk1"),
         "{shown}"
     );
+    log.push_str(&shown);
+    let bad = send("POST", Some("not/valid")).await;
+    assert!(bad.starts_with("HTTP/1.1 400"), "{bad}");
+    log.push_str(&bad);
+    let missing = send("POST", None).await;
+    assert!(missing.starts_with("HTTP/1.1 400"), "{missing}");
+    log.push_str(&missing);
+    log
+}
+
+/// A chunked body's bytes, as text.
+fn dechunk(mut rest: &str) -> String {
+    let mut out = String::new();
+    while let Some((size, after)) = rest.split_once("\r\n") {
+        let n = usize::from_str_radix(size.trim(), 16).unwrap_or(0);
+        if n == 0 {
+            break;
+        }
+        out.push_str(&after[..n.min(after.len())]);
+        rest = after.get(n + 2..).unwrap_or("");
+    }
+    out
 }
 
 /// A TCP proxy to `upstream` that forwards both ways, but on a connection

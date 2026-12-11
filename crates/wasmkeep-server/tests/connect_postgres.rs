@@ -425,6 +425,12 @@ async fn a_timeout_cancels_the_statement_and_the_slot_closes_after_it() {
         .binding("admin", named(&url, "k2admin"), connection(1, 100, 65_536))
         .start(dir.path())
         .await;
+    // The 300 ms the statement is given also covers getting a connection,
+    // and the pool opens its first one on demand: on a loaded runner that
+    // connect alone can outlast them ("no connection in time", #529). One
+    // statement first leaves a connection idle, so the timed one is sent
+    // at once and it is the statement that times out.
+    assert_eq!(post(&node, "a", "query", "SELECT 1").await, "Int32(1)");
     let e = post(
         &node,
         "a",

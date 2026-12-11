@@ -1428,7 +1428,7 @@ async fn an_import_of_the_connect_package_is_gated() {
 async fn a_deploy_of_a_component_importing_connect_names_the_gate() {
     let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
     let app = AppRef::new(Arc::clone(&store), "", "default", "shop");
-    let runtime = Runtime::new(&wasmkeep_runtime::RuntimeConfig::default()).unwrap();
+    let runtime = crate::test_runtime();
     let wasm =
         wat::parse_str(r#"(component (import "wasmkeep:connect/postgres@0.1.0" (instance)))"#)
             .unwrap();

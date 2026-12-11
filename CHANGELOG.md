@@ -42,6 +42,17 @@ The text under a version's heading is its GitHub release text
   would refuse the version. `scripts/connect-suites.sh` starts a Valkey
   beside the PostgreSQL, and CI runs the suite against a Valkey service.
 
+- **The TypeScript SDK's Redis functions**: `@wasmkeep/sdk/redis` has
+  `command`, `pipeline` and `atomic`, replies as a tree of `{ tag, val }`
+  values (`asString`, `asBytes`, `asInteger`, `asArray`, `isNil` read
+  them), one `{ ok, value | error }` result per command of a pipeline or
+  a block, and `RedisError` with `safeToRetry` and `unknownOutcome`, as
+  the Rust SDK's `redis` module. A module of its own: an actor that calls
+  Redis alone imports `wasmkeep:connect/redis` and no `postgres`, and one
+  that calls neither connector imports no `wasmkeep:connect`. The example `examples/ts-redis`
+  is `examples/redis` in TypeScript, with the same answers on QuickJS and
+  StarlingMonkey.
+
 - **The Go SDK builds on standard Go** (Experimental), through
   componentize-go 0.5.4 with Go 1.27: the same app source as on TinyGo,
   the same API, and the same `kv`, `queue` and `workflow` clients. A
@@ -111,6 +122,10 @@ The text under a version's heading is its GitHub release text
   package of componentize-go's bindings, whose minimum is Go 1.27.1. An
   app's `go.mod` gets `go 1.27.1` when it updates the module. CI builds
   with TinyGo 0.45 and Go 1.27.4.
+- **`cluster status` says `paused (<id> stopped or silent)`** where it
+  said `paused (<id> stopped)`: a node that crashed or whose heartbeat
+  went stale reads the same as one stopped cleanly (#348). The JSON
+  output's reason string changes with it.
 - **An actor database records its format.** A database created by 0.14
   holds a `format` key in its host metadata (format 1); one created
   earlier has none and reads as format 1. Opening a database of a later
@@ -121,6 +136,17 @@ The text under a version's heading is its GitHub release text
 
 ### Fixed
 
+- **A stopping node takes no actor** (#484, item 1). From its shutdown
+  signal until its listener closes, a node still accepted a peer's take,
+  a placed wake-up and claims of its own (those gates read the drain
+  only), then released what it took at its stop: each such actor paid
+  two restores. One rule, `takes_actors`, now answers for all three
+  (false while draining or stopping), and a stopping node's heartbeats
+  say `draining`, so peers stop choosing it.
+- **A stopped node's lease dated ahead no longer pauses the rebalance
+  for the clock skew as well** (#348). The away bound is counted from
+  when a node first read that lease when its date is later, as the rest
+  of the view already judges heartbeats.
 - **A capture that fails reading the WAL is tried again before
   replication stops.** Twice, within 60 ms, after a durable write, a
   flush or an event: a failed capture consumes nothing, so the retry
@@ -132,6 +158,10 @@ The text under a version's heading is its GitHub release text
 
 - **D: a hooks struct without `init` builds.** The `Actor` mixin took
   every struct's `init` property for the hook.
+- **A rollback's import check builds a one-slot engine.** It compiled the
+  kept components in an engine with the default 1,000-instance pool, a
+  large virtual reservation beside the node's own, only to read their
+  imports (#374).
 
 ## 0.13.1 (2026-12-10)
 

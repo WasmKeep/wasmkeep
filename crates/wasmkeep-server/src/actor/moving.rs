@@ -352,8 +352,19 @@ impl ActorService {
         if tenant != address.tenant() {
             return text_response(StatusCode::FORBIDDEN, "not this node's tenant\n");
         }
-        if self.inner.cluster.as_ref().is_some_and(|c| c.draining()) {
-            return crate::cluster::unavailable("this node is draining; it takes no actor\n");
+        // Draining or stopping (issue #484): a node that will hand the
+        // actor over or release it at its stop does not take it first.
+        if self
+            .inner
+            .cluster
+            .as_ref()
+            .is_some_and(|c| !c.takes_actors())
+        {
+            #[cfg(feature = "test-hooks")]
+            self.inner.rebalance.note_take_refused();
+            return crate::cluster::unavailable(
+                "this node is draining or stopping; it takes no actor\n",
+            );
         }
         #[cfg(feature = "test-hooks")]
         self.inner.rebalance.note_take_call();
@@ -368,6 +379,8 @@ impl ActorService {
             }
             Taken::NoSuchActor => text_response(StatusCode::NOT_FOUND, "no such actor\n"),
             Taken::Refused(why) => {
+                #[cfg(feature = "test-hooks")]
+                self.inner.rebalance.note_take_refused();
                 // At info: the sender retries a `503` for the take's time,
                 // and why this node could not take is what an operator
                 // reading a slow move needs.

@@ -2272,7 +2272,8 @@ const CROWDED_DRAIN_WRITES: usize = 300;
 /// stopped, its drain withdrawn while it is down, and it starts again.
 /// Once a serves, its edges go home with no take refused or failed (no
 /// target backed off or suspected), none woken on a third node in a
-/// move's gap (no move ends `taken_elsewhere`), every client connected
+/// move's gap (no move ends `taken_elsewhere`), no move ended `busy` and
+/// no take answered `503` (so none sent again), every client connected
 /// again and closed with 1012 at most twice (the drain, the move home).
 #[tokio::test(flavor = "multi_thread")]
 async fn a_rejoined_home_takes_its_crowded_edges_at_the_first_try() {
@@ -2317,8 +2318,12 @@ async fn a_rejoined_home_takes_its_crowded_edges_at_the_first_try() {
     stop_listening(nodes.remove(0)).await;
     undrain(&store, "a").await;
     tokio::time::sleep(Duration::from_secs(1)).await;
-    let (failed, elsewhere, home_failed) =
-        (metric(MOVE_FAILED), metric(ELSEWHERE), metric(HOME_FAILED));
+    let (failed, elsewhere, home_failed, busy) = (
+        metric(MOVE_FAILED),
+        metric(ELSEWHERE),
+        metric(HOME_FAILED),
+        metric(BUSY),
+    );
     // Back on a bucket whose history reads are slow, as a real one is: a
     // restore takes a while, and the takes and relayed sockets that reach
     // a at once queue behind it.
@@ -2340,6 +2345,14 @@ async fn a_rejoined_home_takes_its_crowded_edges_at_the_first_try() {
         ),
         (0, 0, 0),
         "moves failed, moves taken elsewhere, cold takes failed"
+    );
+    // At the first try: no move ended busy (an actor busy on its node, or
+    // a target that asked for a retry for the take's whole time), and a
+    // answered no take `503`, which its sender would have sent again.
+    assert_eq!(
+        (metric(BUSY) - busy, back.service.takes_refused_for_tests()),
+        (0, 0),
+        "moves ended busy, takes a answered 503"
     );
     stop_tx.send(true).unwrap();
     for client in clients {
@@ -2402,6 +2415,126 @@ async fn an_operators_move_off_home_is_not_raced_by_sockets_on_its_node() {
     for client in clients {
         client.await.unwrap();
     }
+    drop(nodes);
+}
+
+/// A node's lease dated ahead (its clock ran fast) and released pauses
+/// the rebalance only for the away bound from when the nodes first read
+/// it, not for the skew as well (issue #348): an edge away from its home
+/// moves there within the bound and some slack, where a lease an hour
+/// ahead held it for that hour. The lease is that of a node `z` the nodes
+/// never saw live, written straight as released: a released lease is not
+/// read again by key, so its first body is the one they judge.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stopped_nodes_lease_dated_ahead_pauses_the_rebalance_only_for_the_away_bound() {
+    use object_store::ObjectStoreExt as _;
+    const AWAY: Duration = Duration::from_secs(3);
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let nodes = three_with(
+        &store,
+        &dirs,
+        Some(|period| wasmkeep_cluster::rebalance::Settings {
+            away: AWAY,
+            ..wasmkeep_cluster::rebalance::Settings::for_period(period)
+        }),
+    )
+    .await;
+    // z: c's heartbeat, released under another instance, an hour ahead.
+    let body = body_of(&store, "nodes/c").await.unwrap();
+    let mut lines: Vec<String> = body.lines().map(str::to_owned).collect();
+    lines[1] = "released 00000000000000ff".to_owned();
+    lines[2] = (now_ms() + 3_600_000).to_string();
+    assert_eq!(lines[3], "c", "{body}");
+    lines[3] = "z".to_owned();
+    store
+        .put(
+            &object_store::path::Path::from("nodes/z"),
+            format!("{}\n", lines.join("\n")).into(),
+        )
+        .await
+        .unwrap();
+    // Once both a and b list it (a listing, not a read by key, finds it).
+    let listed = std::time::Instant::now() + Duration::from_secs(30);
+    while !nodes[..2]
+        .iter()
+        .all(|n| n.service.away_nodes_for_tests().contains(&"z".to_owned()))
+    {
+        assert!(std::time::Instant::now() < listed, "z never listed");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let ahead = std::time::Instant::now();
+    // An edge whose home is a, woken on b.
+    let edge = edge_on("a", &[]);
+    let path = format!("/actor/edge/{edge}/durable");
+    let r = send_reachable(nodes[1].addr, "POST", &path, "").await;
+    assert_eq!(
+        (r.status, r.node.as_deref()),
+        (200, Some("b")),
+        "{}",
+        r.body
+    );
+    // The bound from the first read of z's lease, a settle delay, and
+    // slack for a loaded runner: far short of the hour.
+    let deadline = ahead + AWAY + Duration::from_secs(20);
+    while holder(&store, "edge", &edge).await.as_deref() != Some("a") {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "never moved home in {:?}: paused by a lease dated ahead",
+            ahead.elapsed()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    drop(nodes);
+}
+
+/// A stopping node takes no actor (issue #484): from its stop signal on
+/// its heartbeats say `draining` and it answers a peer's take `503`, so
+/// neither a take sent to it nor an operator's move to it hands it an
+/// actor it would release at its stop. The edge never lands on it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stopping_node_takes_no_actor_and_says_so() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let nodes = three_with(&store, &dirs, Some(nothing_moves)).await;
+    let edge = edge_on("a", &[]);
+    let path = format!("/actor/edge/{edge}/durable");
+    let r = send_reachable(nodes[2].addr, "POST", &path, "").await;
+    assert_eq!(
+        (r.status, r.node.as_deref()),
+        (200, Some("c")),
+        "{}",
+        r.body
+    );
+    // b's stop signal: its listener stays up, as during the stop's grace.
+    nodes[1].service.begin_shutdown();
+    wait_drain_line(&store, "b", "draining").await;
+    // A take call that reaches b anyway (sent before its heartbeat was
+    // read) is answered 503 to the end: `Unavailable`, not a take of an
+    // edge c holds (`HeldBy("c")`) as before.
+    let answer = nodes[2]
+        .service
+        .send_take_for_tests("b", "edge", &edge, Duration::from_millis(600))
+        .await;
+    assert!(answer.starts_with("Unavailable"), "{answer}");
+    assert!(nodes[1].service.takes_refused_for_tests() > 0);
+    // An operator's move to it: c does not hand the edge to a node whose
+    // heartbeat says draining, and b would refuse it.
+    request_move_of(&store, "edge", &edge, "b").await;
+    let until = std::time::Instant::now() + Duration::from_secs(4);
+    while std::time::Instant::now() < until {
+        assert_ne!(
+            holder(&store, "edge", &edge).await.as_deref(),
+            Some("b"),
+            "taken by a stopping node"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    // b listed `control/` since (the move request announced a change): its
+    // heartbeat still says `draining`, not `serving` as when the listing
+    // reset the state of a node not asked to drain.
+    let line = body_of(&store, "nodes/b").await.unwrap();
+    assert!(line.lines().any(|l| l == "draining"), "{line}");
     drop(nodes);
 }
 

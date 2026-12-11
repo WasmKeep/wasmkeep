@@ -789,9 +789,13 @@ impl AppRef {
             let runtime = match runtime {
                 Some(r) => r,
                 None => {
-                    // Reads components of either world.
+                    // Reads components of either world, and only compiles
+                    // to read imports: one instance slot, not the default
+                    // pool's 1,000 (a large virtual reservation beside the
+                    // node's own engine, #374).
                     own = Runtime::new(&wasmkeep_runtime::RuntimeConfig {
                         experimental_wasi_0_3: true,
+                        max_instances: 1,
                         ..wasmkeep_runtime::RuntimeConfig::default()
                     })
                     .map_err(|e| DeployError::Bucket(format!("checking imports: {e:#}")))?;

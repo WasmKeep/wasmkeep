@@ -930,6 +930,35 @@ impl ActorService {
         matches!(self.take_here(&address).await, moving::Taken::Held)
     }
 
+    /// Tests: the nodes of this app the rebalance pass reads as away
+    /// (listed, not live), as its next pass would.
+    #[cfg(feature = "test-hooks")]
+    pub fn away_nodes_for_tests(&self) -> Vec<String> {
+        self.inner.cluster.as_ref().map_or_else(Vec::new, |c| {
+            c.rebalance_view().1.into_iter().map(|a| a.node).collect()
+        })
+    }
+
+    /// Tests: sends `peer` a take call for actor `class/name` of the
+    /// default tenant, as a move does (retried for `retry_for` while
+    /// answered `503`): its answer, as `Debug` prints it.
+    #[cfg(feature = "test-hooks")]
+    pub async fn send_take_for_tests(
+        &self,
+        peer: &str,
+        class: &str,
+        name: &str,
+        retry_for: Duration,
+    ) -> String {
+        let (Some(cluster), Ok(address)) = (
+            self.inner.cluster.as_ref(),
+            ActorAddress::new("default", class, name),
+        ) else {
+            return "no cluster".to_owned();
+        };
+        format!("{:?}", cluster.take_within(peer, &address, retry_for).await)
+    }
+
     /// Tests: the next request event this node runs panics after its
     /// guest set a response (any durable write in it landed), before the
     /// response is handed back: a host bug part way through an event.
@@ -977,6 +1006,14 @@ impl ActorService {
     #[cfg(feature = "test-hooks")]
     pub fn takes_held_for_tests(&self) -> u64 {
         self.inner.rebalance.takes_waiting()
+    }
+
+    /// Tests: how many take calls this node answered `503` (draining,
+    /// stopping, or unable to take the actor then), each of which its
+    /// sender sends again.
+    #[cfg(feature = "test-hooks")]
+    pub fn takes_refused_for_tests(&self) -> u64 {
+        self.inner.rebalance.takes_refused()
     }
 
     /// Tests: how many WebSocket upgrades here awaited the answer of a cold
@@ -1373,13 +1410,14 @@ impl ActorService {
         self.inner
             .shutting_down
             .store(true, std::sync::atomic::Ordering::Release);
-        // Requests kept for a takeover are answered now. This does not
-        // close every way in: the gates that refuse a peer's take, a
-        // placed wake-up and a hand-over read `Cluster::draining()`, not
-        // this flag, and the heartbeat announces no drain for a stop, so
-        // until the listener closes a stopping node can still be handed
-        // an actor that it then releases at its stop (issue #484, item 1).
+        // Requests kept for a takeover are answered now. From here the
+        // node takes no actor: the gates that refuse a peer's take, a
+        // placed wake-up and a claim of its own read
+        // `Cluster::takes_actors()`, and its heartbeats say `draining`, so
+        // an actor is not handed to it only to be released at its stop
+        // (issue #484).
         if let Some(cluster) = &self.inner.cluster {
+            cluster.begin_stop();
             cluster.failover.close();
         }
     }

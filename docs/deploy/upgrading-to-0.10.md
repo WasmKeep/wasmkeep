@@ -119,7 +119,7 @@ steps:
 |---|---|---|
 | `paused (<id> drains)` | A live node is draining, drained or stuck in its drain (steps 1 and 2) | Go on with the node's steps |
 | `paused (<id> not serving)` | A live node whose heartbeat says no serving state yet, such as one just started | Wait for it to serve |
-| `paused (<id> stopped)` | A node of the app stopped or went quiet less than ten minutes ago and is not live again (steps 2 to 5) | Start it again under the same id; if it is gone for good, `wasmkeep cluster forget <id>` ends the wait at once |
+| `paused (<id> stopped or silent)` | A node of the app stopped or went quiet less than ten minutes ago and is not live again (steps 2 to 5) | Start it again under the same id; if it is gone for good, `wasmkeep cluster forget <id>` ends the wait at once |
 | `paused (mixed versions)` | Every node serves, but 0.9 and 0.10 are both live | Upgrade the next node |
 | `rebalancing`, then `balanced` | Every live node runs 0.10 and serves | Nothing: edges go home, two at a time from each node |
 
