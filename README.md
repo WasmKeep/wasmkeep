@@ -277,9 +277,12 @@ deploy, and Prometheus and Grafana on the same cluster;
   [key-value and queue](docs/kv-and-queues.md) patterns, with its clients in every SDK),
   [sharded KV](examples/sharded-kv) (split and merge ranges under writes),
   [orders in PostgreSQL](examples/pg) (a connection binding, writes keyed to be safe to
-  retry; also [in TypeScript](examples/ts-pg)), and
-  the counter, chat room and jobs app in TypeScript, Python, C, Zig and Go (TinyGo and standard Go), the counter
-  and chat room in D and MoonBit, a counter in C#,
+  retry; also [in TypeScript](examples/ts-pg)),
+  [Redis and Valkey](examples/redis) (a connection binding, commands, pipelines and atomic
+  blocks; also [in TypeScript](examples/ts-redis)), a
+  [counter built for WASI 0.3](examples/counter-p3) (experimental, opt-in per node), and
+  the counter, chat room and jobs app in TypeScript, Python, C, Zig and Go (TinyGo and standard Go), the counter,
+  chat room and jobs app in D and MoonBit, a counter in C#,
   [workflows](examples/workflows) and [Watch](examples/watch), an uptime monitor (`examples/`)
 - [Running a cluster](docs/cluster.md): replication, failover, forwarding, `wasmkeep deploy`
 - [When a node dies, and how it scales](docs/failover-and-scaling.md): what callers get meanwhile, what adding a node does, what does not happen, and when to keep a database
@@ -293,7 +296,7 @@ All of it also builds as a site: `./scripts/docs-site.sh` (needs
 ## Status
 
 WasmKeep is young and **pre-alpha**: its releases so far, `0.1.0`,
-`0.2.0`, `0.3.0`, `0.4.0`, `0.4.1`, `0.4.2`, `0.5.0`, `0.5.1`, `0.6.0`, `0.7.0`, `0.8.0`, `0.8.1`, `0.9.0`, `0.9.2`, `0.10.0`, `0.10.1`, `0.11.0`, `0.12.0` and `0.13.0`, are pre-releases ([changelog](CHANGELOG.md)).
+`0.2.0`, `0.3.0`, `0.4.0`, `0.4.1`, `0.4.2`, `0.5.0`, `0.5.1`, `0.6.0`, `0.7.0`, `0.8.0`, `0.8.1`, `0.9.0`, `0.9.2`, `0.10.0`, `0.10.1`, `0.11.0`, `0.12.0`, `0.13.0`, `0.13.1` and `0.14.0`, are pre-releases ([changelog](CHANGELOG.md)).
 
 - **Works, and is tested**: everything in the status note at the top,
   each feature with tests that run before every merge, the node lease,

@@ -9,6 +9,25 @@ The text under a version's heading is its GitHub release text
 
 ## 0.14.0 (unreleased)
 
+**WASI 0.3, experimental and opt-in: an actor class built for the WASI
+0.3 world runs beside 0.2 classes on a node started with
+`--experimental-wasi-0-3`, for code its operator trusts; without the
+flag nothing changes. And Redis and Valkey through a connection: an app
+declares a `kind = "redis"` binding, and its actors and front send
+commands, pipelines and atomic blocks over a pool the node keeps, the
+URL never in the guest, with SDK functions in Rust and TypeScript.**
+Also: the Go SDK builds on standard Go as well as TinyGo; D and MoonBit
+get outbound HTTP and the key-value, queue and workflow clients (all
+three Experimental); `actor move` can be asked again safely; an
+immutable asset name keeps its bytes across later deploys; and fixes to
+storage (a failed WAL read is retried, the actor database records its
+format), deletion (erases and collectors that finish what they owe),
+and placement (a stopping node takes no actor). The sixth rolling
+upgrade, from 0.13.x: run `wasmkeep cluster upgrade finalize` while
+every node still runs 0.13.x, then move one node at a time. The steps
+are in [upgrading to 0.14.0](docs/deploy/upgrading-to-0.14.md). Still a
+**pre-alpha pre-release**.
+
 ### Added
 
 - **The `redis` interface of `wasmkeep:connect`**, for Redis and Valkey:
@@ -207,6 +226,50 @@ The text under a version's heading is its GitHub release text
   kept components in an engine with the default 1,000-instance pool, a
   large virtual reservation beside the node's own, only to read their
   imports (#374).
+
+### Security
+
+- No advisory is fixed by this release. The two Wasmtime advisories on
+  WASI 0.3 paths listed in Wasmtime 51's notes are already fixed in the
+  pinned 50.0.4 ([WASI 0.3](docs/wasi-0-3.md#known-wasmtime-advisories-on-these-paths)).
+  The tar advisories in the TypeScript SDK's build tools, described
+  under 0.12.0, stay open: tar does not run during an SDK build.
+
+### Known issues
+
+- **Host calls are about 4% slower on a node that has not opted in to
+  WASI 0.3** (#566), since the engine is built with the 0.3 world's
+  support: pure guest compute is unchanged, and the HTTP, instantiation
+  and actor benchmarks stayed within 5%. To be found and removed in a
+  later release.
+- **`backup restore --in-place` and an app deleted and deployed again
+  can race a collection of the same app** (#563). A version-directory
+  delete a collector sent while `current` was gone can land after it is
+  written back, leaving `current` naming a version with one object
+  missing when the restored or recreated app reuses the same version
+  id. Do not run either beside a deploy or `assets collect` of the same
+  app.
+- **WASI 0.3 follow-ups**, all on nodes that opted in:
+  - a component whose own imports and exports are all 0.2 but which
+    nests a component lifted with async options is classed as 0.2, and
+    runs on the 0.2 path (#545);
+  - the instance pool's fiber stacks are sized for 0.2 actors, not
+    measured for the concurrent tasks of a 0.3 actor (#546);
+  - a whole-app restore does not check that every live node announces
+    `wasi3`: it fails closed (a node without the opt-in is not ready
+    and names the flag) but is not refused up front as a deploy is
+    (#547);
+  - `wasmkeep dev` cannot turn the 0.3 world on, and the languages page
+    has no 0.3 row yet (#548).
+- **`peer-held` classes: a witness store can keep a superseded
+  tenure's bytes** when that tenure's landing notice was lost, for
+  example during a rolling upgrade from 0.12 (#550). No write is at
+  risk (the bucket holds them); the bytes count against the store's and
+  the app's shares until the app is deleted or the data directory is
+  replaced.
+- **A class whose writes are strict pays one bucket write per event,
+  and an object store has a write ceiling**, as in 0.13: for actors
+  that write on every message, deploy the class `batched`.
 
 ## 0.13.1 (2026-12-10)
 

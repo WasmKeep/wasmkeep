@@ -6,65 +6,80 @@ For what each release contained, see the [changelog](CHANGELOG.md); for
 the numbers behind every claim here, [benchmarks](docs/benchmarks.md).
 
 WasmKeep is **pre-alpha**. Its releases so far, `0.1.0`, `0.2.0`,
-`0.3.0`, `0.4.0`, `0.4.1`, `0.4.2`, `0.5.0`, `0.5.1`, `0.6.0`, `0.7.0`, `0.8.0`, `0.8.1`, `0.9.0`, `0.9.2`, `0.10.0`, `0.10.1`, `0.11.0`, `0.12.0` and `0.13.0`, are pre-releases for trying it,
+`0.3.0`, `0.4.0`, `0.4.1`, `0.4.2`, `0.5.0`, `0.5.1`, `0.6.0`, `0.7.0`, `0.8.0`, `0.8.1`, `0.9.0`, `0.9.2`, `0.10.0`, `0.10.1`, `0.11.0`, `0.12.0`, `0.13.0`, `0.13.1` and `0.14.0`, are pre-releases for trying it,
 side projects and staging.
 
 ## Now
 
-`0.13.0`: **the PostgreSQL connector.** What it brings is under
-[Built](#built) and in the [changelog](CHANGELOG.md), with the issues
-known at release; how to move to it is on its
-[upgrading page](docs/deploy/upgrading-to-0.13.md). Run `wasmkeep
-cluster upgrade finalize` after the upgrade: a `[connections]` deploy is
-accepted only then.
+`0.14.0`: **WASI 0.3 as experimental, Redis and Valkey, and more
+languages.** What it brings is under [Built](#built) and in the
+[changelog](CHANGELOG.md), with the issues known at release; how to move
+to it is on its [upgrading page](docs/deploy/upgrading-to-0.14.md). Run
+`wasmkeep cluster upgrade finalize` after the upgrade: a `redis`
+connection is accepted only then.
 
-1. **A PostgreSQL connector** (done): queries and batches through
-   `wasmkeep:connect` over a pool the node keeps, the URL never in the
-   guest, with SDK functions in Rust and TypeScript and a guide to its
-   failure model
-   ([ADR 0032](docs/adr/0032-external-databases-and-brokers.md),
-   [guide](docs/connect-postgres.md)).
-2. **A witness store that cleans up after itself** (done), and a node
-   that 0.12.0 left unable to open its store starts again.
-3. **The fixes of a review of the whole project** (done): outbound HTTP
-   bounded per event and per app, alarms, restores, deletes, the KV read
-   cache and the SDKs ([changelog](CHANGELOG.md)).
-4. **The fifth rolling upgrade** (done): `0.12` to `0.13` one node at a
+1. **Components built for WASI 0.3, as experimental** (done): off by
+   default, opted into per node with `--experimental-wasi-0-3`, for code
+   the operator trusts; Rust and actor classes first. Nothing changes for
+   a component built for 0.2
+   ([ADR 0048, amendment of 2026-12-05](docs/adr/0048-wasi-0-3-beside-0-2.md#amendment-of-2026-12-05-an-experimental-world-before-wasmtime-calls-it-ready),
+   [WASI 0.3](docs/wasi-0-3.md)).
+2. **A Redis and Valkey connector** (done): commands, pipelines and
+   atomic blocks through `wasmkeep:connect` over a pool the node keeps,
+   with SDK functions in Rust and TypeScript
+   ([guide](docs/connect-redis.md)).
+3. **More languages** (done, Experimental): the Go SDK on standard Go,
+   and outbound HTTP and the key-value, queue and workflow clients for D
+   and MoonBit ([tiers](docs/languages.md)).
+4. **Smaller items** (done): asking `actor move` again is safe
+   ([#342](https://github.com/WasmKeep/wasmkeep/issues/342)), an
+   immutable asset name keeps its bytes across deploys, and fixes to
+   storage, deletes, collectors and placement; the design records for
+   actor state encrypted in the bucket, asynchronous variants of
+   `wasmkeep:actor`, a component loaded at run time and ownership records
+   that are removed (ADRs 0051 to 0054, proposed).
+5. **The sixth rolling upgrade** (done): `0.13` to `0.14` one node at a
    time.
 
 ## Next
 
-After `0.13.0`, in this order. The first is planned in detail. The ones
-after it name a direction: each needs its design record accepted first,
-and they change places if a user's need or a measurement says so.
+After `0.14.0`, in this order. The first two are planned in detail. The
+ones after them name a direction: each needs its design record accepted
+first, and they change places if a user's need or a measurement says so.
 
-1. `0.13.1`: **fixes.** A tenure of a `peer-held` class gets its level
-   back without a release
-   ([ADR 0046](docs/adr/0046-a-write-acknowledged-once-another-node-holds-it.md)),
-   and the follow-ups of the latest reviews, each a fix with its test.
-2. `0.14.0`: **WASI 0.3 as experimental, Redis and Valkey, and more
-   languages.**
-   - Components built for WASI 0.3, as experimental (L): off by default,
-     opted into per node, for code the operator trusts; Rust and actor
-     classes first. Nothing changes for a component built for 0.2
-     ([ADR 0048, amendment of 2026-12-05](docs/adr/0048-wasi-0-3-beside-0-2.md#amendment-of-2026-12-05-an-experimental-world-before-wasmtime-calls-it-ready)).
-   - A Redis and Valkey connector through `wasmkeep:connect` (M).
-   - An SDK for standard Go; outbound HTTP and the key-value, queue and
-     workflow clients for D and MoonBit ([tiers](docs/languages.md)).
-   - Smaller items: a unique id for each actor move
-     ([#342](https://github.com/WasmKeep/wasmkeep/issues/342)), and the
-     design record for actor state encrypted in the bucket.
-3. `0.15.0`: **faster, and compared, on dedicated hardware; MySQL and
-   NATS.** Performance targets on dedicated hardware with a stated scale
+1. `0.14.1`: **fixes.** A restore in place and an app's recreate check
+   the version's objects after writing `current`
+   ([#563](https://github.com/WasmKeep/wasmkeep/issues/563)), the WASI
+   0.3 follow-ups (a nested async component, a whole-app restore's check
+   of `wasi3`, the opt-in for `wasmkeep dev`), and the SDK side of the
+   column types an actor's database records
+   ([#480](https://github.com/WasmKeep/wasmkeep/issues/480)).
+2. `0.15.0`: **the connectors completed, and ownership records that
+   go.**
+   - Connections fit for managed databases: several hosts per binding, a
+     circuit breaker per binding, PostgreSQL failover to the writable
+     host, read-only bindings for replicas and PgBouncer's transaction
+     mode; Redis and Valkey in cluster mode, then Sentinel.
+   - MySQL (L) and NATS publish and request/reply (M) through
+     `wasmkeep:connect`, with Rust and TypeScript functions, and
+     PostgreSQL transactions across calls within one event
+     ([ADR 0032](docs/adr/0032-external-databases-and-brokers.md)).
+   - The ownership records of ended actors removed, so that the passes
+     over them stop growing with every actor ever created
+     ([ADR 0054](docs/adr/0054-ownership-records-that-are-removed.md),
+     proposed).
+   - Wasmtime 51, measured against 0.14, and a few old paths removed
+     (`cluster markers clean` among them).
+3. `0.16.0`: **faster, and compared, on dedicated hardware.**
+   Performance targets on dedicated hardware with a stated scale
    envelope; the comparison with celld on a cloud bucket with a node per
    machine ([one machine is measured](docs/compared-with-celld.md)); a
-   run against AWS S3; and the first slice of the
+   run against AWS S3; the first slice of the
    [comparison suite](#stretch-goal-the-benchmark-showdown) anyone can
-   run. Until then, numbers come from three small nodes and one bucket,
-   and say so. Also fewer bucket writes per event, MySQL and NATS
-   connectors (M each), and actor state encrypted in the bucket, per app
-   and opt-in (L). A grant of `wasi:sockets` per class waits until the
-   0.3 world is in use.
+   run; and the speed fixes those numbers call for, fewer bucket writes
+   per event among them. Until then, numbers come from three small
+   nodes and one bucket, and say so. Also connection pool limits for a
+   whole cluster, and the design record of what `1.0` promises.
 
 Required before a stable `1.0`: within `1.x`, every upgrade is rolling,
 one node at a time. Each release above proves it once more.
@@ -73,15 +88,26 @@ one node at a time. Each release above proves it once more.
 
 Not before the releases above.
 
-- **Languages, continued**: Java, Kotlin and PHP cannot produce an actor
-  yet, and languages that need Wasm garbage collection wait on a
-  decision of their own ([tiers](docs/languages.md)).
-- Ideas, each needing a design first: loading a component at run time
-  (a user's plugin, a tenant's script, generated code) with only the
-  capabilities its caller grants, designed once for both WASI worlds;
-  asynchronous variants of the calls between actors; a bucket per app,
-  so that an app's data can stay in its owner's account or a chosen
-  country (the cluster itself keeps one bucket).
+- **Actor state encrypted in the bucket**, per app and opt-in (L)
+  ([ADR 0051](docs/adr/0051-actor-state-encrypted-in-the-bucket.md),
+  proposed).
+- **Asynchronous variants of `wasmkeep:actor`** for components built
+  for WASI 0.3 (L)
+  ([ADR 0052](docs/adr/0052-asynchronous-variants-of-wasmkeep-actor.md),
+  proposed).
+- **A component loaded at run time** (a user's plugin, a tenant's
+  script, generated code) with only the capabilities its caller grants,
+  designed once for both WASI worlds
+  ([ADR 0053](docs/adr/0053-a-component-loaded-at-run-time.md),
+  proposed).
+- **Languages, continued**: TypeScript, Python and TinyGo on the 0.3
+  world as their tools build such components; Java, Kotlin and PHP
+  cannot produce an actor yet, and languages that need Wasm garbage
+  collection wait on a decision of their own
+  ([tiers](docs/languages.md)).
+- An idea needing a design first: a bucket per app, so that an app's
+  data can stay in its owner's account or a chosen country (the cluster
+  itself keeps one bucket).
 
 ## Later, on demand
 
@@ -441,6 +467,29 @@ Started alongside M3; what is left of it is under [Now](#now) and
   needs, is told the landings it was owed, and tells a draining node
   whether records still name it
   ([cluster operations](docs/cluster-operations.md#an-actor-that-waits-for-its-witness)).
+- In `0.13.1`, a tenure of a `peer-held` class that gets its level back
+  without a release
+  ([cluster operations](docs/cluster-operations.md#a-tenure-that-gets-its-level-back)).
+- In `0.14.0`, components built for WASI 0.3, as experimental: an actor
+  class built for the 0.3 world runs beside 0.2 classes on a node
+  started with `--experimental-wasi-0-3`, Rust first, with
+  [`examples/counter-p3`](examples/counter-p3)
+  ([ADR 0048](docs/adr/0048-wasi-0-3-beside-0-2.md),
+  [WASI 0.3](docs/wasi-0-3.md)).
+- In `0.14.0`, a Redis and Valkey connector: a `kind = "redis"` binding
+  in `[connections]`, and `command`, `pipeline` and `atomic` over a pool
+  the node keeps, in the Rust and TypeScript SDKs with
+  [`examples/redis`](examples/redis) and
+  [`examples/ts-redis`](examples/ts-redis)
+  ([guide](docs/connect-redis.md),
+  [upgrading](docs/deploy/upgrading-to-0.14.md)).
+- In `0.14.0`, the Go SDK on standard Go, and outbound HTTP and the
+  key-value, queue and workflow clients for D and MoonBit, all
+  Experimental ([languages](docs/languages.md)).
+- In `0.14.0`, a move request with an id of its own, so that asking
+  `actor move` again is safe, and immutable asset names that keep their
+  bytes across deploys, both from the finalize at 0.14
+  ([upgrading](docs/deploy/upgrading-to-0.14.md)).
 
 ## Stretch goal: the benchmark showdown
 
