@@ -38,6 +38,8 @@ function imports(fixture: string, world: string, engine: string): string[] {
 }
 
 const BLOBS = "wasmkeep:actor/blobs@0.2.0";
+const POSTGRES = "wasmkeep:connect/postgres@0.1.0";
+const REDIS = "wasmkeep:connect/redis@0.1.0";
 const CONNECT = "wasmkeep:connect/";
 const connects = (got: string[]) => got.some((i) => i.startsWith(CONNECT));
 
@@ -65,20 +67,28 @@ for (const engine of ["quickjs", "starlingmonkey"]) {
 // component that calls one, so the rest still link on a node of any
 // release). The connector fixtures run on both engines: `wasmkeep-ts`
 // picks the world by reading the bundle, and these builds check its pick.
-for (const [fixture, world, files, connect, engines] of [
-  ["files-actor.js", "actor", true, false, ["quickjs"]],
-  ["files-front.js", "front", true, false, ["quickjs"]],
-  ["connect-actor.js", "actor", false, true, ["quickjs", "starlingmonkey"]],
-  ["connect-front.js", "front", false, true, ["quickjs", "starlingmonkey"]],
-  ["connect-files-actor.js", "actor", true, true, ["quickjs"]],
-  ["connect-files-front.js", "front", true, true, ["quickjs"]],
+// Each connector on its own: one that calls PostgreSQL alone imports no
+// `redis`, so it is not held back until every node carries that connector.
+for (const [fixture, world, files, postgres, redis, engines] of [
+  ["files-actor.js", "actor", true, false, false, ["quickjs"]],
+  ["files-front.js", "front", true, false, false, ["quickjs"]],
+  ["connect-actor.js", "actor", false, true, false, ["quickjs", "starlingmonkey"]],
+  ["connect-front.js", "front", false, true, false, ["quickjs", "starlingmonkey"]],
+  ["connect-files-actor.js", "actor", true, true, false, ["quickjs"]],
+  ["connect-files-front.js", "front", true, true, false, ["quickjs"]],
+  ["redis-actor.js", "actor", false, false, true, ["quickjs"]],
+  ["redis-files-front.js", "front", true, false, true, ["quickjs"]],
+  ["redis-postgres-actor.js", "actor", false, true, true, ["quickjs"]],
+  ["redis-postgres-files-actor.js", "actor", true, true, true, ["quickjs"]],
 ] as const) {
   for (const engine of engines) {
-    test(`${fixture} on ${engine} imports ${[files && "blobs", connect && "the connector"].filter(Boolean).join(" and ")}`, () => {
+    const what = [files && "blobs", postgres && "postgres", redis && "redis"].filter(Boolean).join(" and ");
+    test(`${fixture} on ${engine} imports ${what}`, () => {
       const got = imports(fixture, world, engine);
       assert.equal(got.includes(BLOBS), files, got.join(", "));
-      assert.equal(got.includes("wasmkeep:connect/postgres@0.1.0"), connect, got.join(", "));
-      assert.equal(connects(got), connect, got.join(", "));
+      assert.equal(got.includes(POSTGRES), postgres, got.join(", "));
+      assert.equal(got.includes(REDIS), redis, got.join(", "));
+      assert.equal(connects(got), postgres || redis, got.join(", "));
     });
   }
 }

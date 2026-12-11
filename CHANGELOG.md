@@ -11,6 +11,20 @@ The text under a version's heading is its GitHub release text
 
 ### Added
 
+- **The `redis` interface of `wasmkeep:connect`**, for Redis and Valkey:
+  `command` (one command), `pipeline` (several in one round trip, not
+  atomic) and `atomic` (several as `MULTI` ... `EXEC`), each on a
+  pooled connection, with replies as a flat list of nodes the SDKs
+  rebuild into a tree. The interface is added to `wasmkeep:connect@0.1.0`
+  and to the `actor`, `actor-core`, `front` and `front-core` worlds; a
+  component that does not call it does not import it. Four narrow worlds
+  per kind (`actor-without-redis`, `actor-without-postgres`,
+  `actor-redis-without-files`, `actor-postgres-redis-without-files`, and
+  the same for `front`) let the TypeScript build import each connector
+  only when the code calls it: an actor that calls PostgreSQL alone
+  imports exactly what it imported in 0.13. The node links the interface
+  with the connector itself, later in this release.
+
 - **The Go SDK builds on standard Go** (Experimental), through
   componentize-go 0.5.4 with Go 1.27: the same app source as on TinyGo,
   the same API, and the same `kv`, `queue` and `workflow` clients. A
