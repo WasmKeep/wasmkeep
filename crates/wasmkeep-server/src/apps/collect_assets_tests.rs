@@ -582,7 +582,7 @@ async fn review_recheck_keeps_changed_etag_or_size() {
             candidate.e_tag = Some("old-etag".into());
         }
         assert_eq!(
-            a.delete_candidate(&candidate, tokio::time::Instant::now(), None)
+            a.delete_candidate(&candidate, super::Stamp::now(), None)
                 .await
                 .unwrap(),
             Outcome::Kept

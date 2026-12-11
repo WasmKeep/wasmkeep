@@ -349,6 +349,52 @@ delete the bucket client sends again after a 5xx, 429 or 408 answer
 as `LATE_WRITES` already notes for the nodes' writes), and the
 client's credential refresh delaying the first sending of a delete.
 
+Amended (2026-12-11, #577): the bound the amendments above rest on is
+now enforced on the collector's side, whatever `AWS_TIMEOUT` says.
+Every delete a collection sends (the lineage rule, the rule outside
+the lineage, the asset pass and its markers) goes through a client of
+the bucket with no retries (`max_retries` 0), so the client never
+resends one after a 5xx, 429 or 408 answer or a failure in transit;
+the pass sends it again itself, behind a fresh read (of the app; for
+the asset pass's `deploying` and `collecting` markers, of the marker),
+at most three times in all, and stops if that read finds the app
+changed. Each delete is started at most 3 s after the sending of the
+read before it, or the app is read again first, and is given up 10 s
+after that sending (`DELETE_BUDGET`), whatever `AWS_TIMEOUT` says;
+what the client awaits before the request leaves (a credential
+refresh, a connection) counts against those 10 s. Time is measured by
+the monotonic clock and by the wall clock, and the longer one counts
+(the monotonic clock stops while the machine is suspended; a wall
+clock that went back counts as the budget spent): before the delete
+starts, and before every poll of it while it is pending (at least
+every 100 ms); the pass's 5-minute
+deadline uses the same rule. So the read (at most 2 s) and the delete
+together end, on the collector's side, within 10 s of the read's
+sending (plus at most one 100 ms check and the scheduling delay of
+the collecting process), against the 40 s of `LATE_WRITES`: the
+nearly 30 s left cover a delete the client gave up on while the
+bucket was applying it, more than the 10 s margin over a request
+timeout the wait always had. This assumes the wall clock is not
+stepped back, during a delete, by as much as a suspend lasted: the
+two clocks together then see the suspend (a suspend-aware clock is
+not portable). The
+HTTP layers below the client may still send a request again within
+those 10 s where the bucket did not process it (a pooled connection
+found closed before the request was written, an HTTP/2 stream the
+server refused) or on a redirect; such a send stays inside the budget,
+so the bound holds, and it holds for any client given to the
+collector, since the budget, not the absence of retries, bounds it:
+without retries, the read before each resend sees a tombstone or a
+fence written meanwhile. Not covered: a delete the bucket applies more
+than 30 s after the client gave up on it, a collecting machine
+suspended or frozen after it handed a delete to its HTTP connection
+and before the request was written (it is written on resume; the next
+check gives up waiting for it, but cannot recall it), and six rollbacks in a row
+while one delete of an ancestor is in flight (from #563). The pass's
+own `_assets/collecting` marker is still removed through the usual
+client: no other writer uses its key, so a resent delete of it removes
+nothing else.
+
 ## Plan
 
 One PR each, with tests that fail before it:

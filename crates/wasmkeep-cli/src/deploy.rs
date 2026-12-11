@@ -572,7 +572,17 @@ pub(super) fn deploy(args: DeployArgs) -> anyhow::Result<()> {
     // Old versions beyond what rollbacks need (ADR 0012). The deploy is
     // done either way: a failure here only leaves them for next time.
     let retention = std::time::Duration::from_secs(args.version_retention_secs);
-    match rt.block_on(app_ref.collect(wasmkeep_server::apps::KEEP_PREVIOUS, retention)) {
+    // Its deletes through a client that never resends one (#577).
+    let collected = match wasmkeep_cli::open_collector_store(&args.bucket) {
+        Ok(deletes) => rt.block_on(
+            app_ref
+                .clone()
+                .with_collector_store(deletes)
+                .collect(wasmkeep_server::apps::KEEP_PREVIOUS, retention),
+        ),
+        Err(e) => Err(wasmkeep_server::apps::DeployError::Bucket(format!("{e:#}"))),
+    };
+    match collected {
         Ok((0, 0)) => {}
         Ok((versions, assets)) => println!(
             "removed {versions} old version(s) and {assets} asset object(s) from the bucket"

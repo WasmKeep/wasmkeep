@@ -83,8 +83,8 @@ With a 0.14.0 `wasmkeep` on either side, do not run `backup restore
 [changelog](../../CHANGELOG.md)). From 0.14.1 on, once every
 `wasmkeep` that deploys, collects, restores or recreates the app is
 0.14.1 or later, they may run together, for an app with static assets
-too (#576), within the limits ADR 0012 states (a stalled collecting
-process, a delete the bucket client retries).
+too (#576), within the limits ADR 0012 states (a collecting process
+frozen or suspended right as it sends a delete).
 
 ## One node at a time
 

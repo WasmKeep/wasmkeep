@@ -73,10 +73,14 @@
 //! This rests on a bound, as the lineage rule always has: a delete lands
 //! within that wait of the sending of the read before it, which is why a
 //! read slower than [`WATCH_BUDGET`] stops the pass ([`AppRef::unchanged`],
-//! #576). A pass paused longer between
-//! its read and its delete is not covered, nor six rollbacks in a row
-//! reaching an ancestor while one delete of it is in flight (ADR 0012,
-//! amendment for #563). A command added later that
+//! #576), and why every delete goes through a client with no retries,
+//! is started within [`SEND_BY`] of that read's sending and given up
+//! [`DELETE_BUDGET`] after it, by both clocks, and is sent again only
+//! behind a fresh read ([`AppRef::guarded_delete`], #577). A process
+//! frozen after its last clock check and before its delete leaves is not
+//! covered, nor six rollbacks in a row reaching an ancestor while one
+//! delete of it is in flight (ADR 0012, amendments for #563 and #577).
+//! A command added later that
 //! moves `current` any other way must revisit this rule. A pass cut
 //! short after a manifest leaves a directory without one, which then
 //! stays.
@@ -98,9 +102,82 @@ use super::{AppRef, DeployError, bucket};
 pub const KEEP_PREVIOUS: usize = 5;
 
 /// Longest a read of the app's [`Watch`] may take for a delete to follow
-/// it ([`AppRef::unchanged`]): well inside the margin of
-/// [`super::LATE_WRITES`] over a request timeout.
+/// it ([`AppRef::unchanged`]), from its sending.
 const WATCH_BUDGET: Duration = Duration::from_secs(2);
+
+/// Latest a delete may be started after the sending of the read before
+/// it, by either clock ([`Stamp`]): past it (a stall, a suspend), the app
+/// is read again first.
+const SEND_BY: Duration = Duration::from_secs(3);
+
+/// When a delete is given up, counted from the sending of the read
+/// before it, whatever the client's own timeout (`AWS_TIMEOUT`) says
+/// (#577). With the read's [`WATCH_BUDGET`] inside it, read and delete
+/// together take at most 10 s (and up to one [`BUDGET_CHECK`] more):
+/// [`super::LATE_WRITES`] (40 s) leaves
+/// 30 s for a request given up while the bucket applies it, more than
+/// the 10 s margin over a request timeout the wait always had.
+const DELETE_BUDGET: Duration = Duration::from_secs(10);
+
+/// How often a pending delete checks [`DELETE_BUDGET`] by both clocks.
+const BUDGET_CHECK: Duration = Duration::from_millis(100);
+
+/// How many times a pass sends one delete, each behind its own read: the
+/// client it uses retries nothing ([`AppRef::with_collector_store`]).
+const DELETE_ATTEMPTS: u32 = 3;
+
+/// How long a pass that wrote an `_assets/collecting` marker may run,
+/// by either clock ([`Stamp`]).
+const PASS_BUDGET: Duration = Duration::from_secs(300);
+
+/// When something was done, by the monotonic clock and by the wall clock:
+/// the monotonic clock stops while the machine is suspended, the wall
+/// clock does not. Time since is the longer of the two ([`by_both`]).
+#[derive(Debug, Clone, Copy)]
+struct Stamp {
+    mono: tokio::time::Instant,
+    wall: std::time::SystemTime,
+}
+
+impl Stamp {
+    fn now() -> Self {
+        Self {
+            mono: tokio::time::Instant::now(),
+            wall: wall_now(),
+        }
+    }
+
+    fn elapsed(&self) -> Duration {
+        by_both(
+            self.mono.elapsed(),
+            wall_now().duration_since(self.wall).ok(),
+        )
+    }
+}
+
+/// Time elapsed by both clocks: the longer of the two. A wall clock that
+/// went back (`None`) reads as all of it spent, so a budget counted by it
+/// is over and the app is read again.
+fn by_both(mono: Duration, wall: Option<Duration>) -> Duration {
+    wall.map_or(Duration::MAX, |wall| wall.max(mono))
+}
+
+fn wall_now() -> std::time::SystemTime {
+    let now = std::time::SystemTime::now();
+    #[cfg(test)]
+    let now = now + tests::WALL_AHEAD.with(std::cell::Cell::get);
+    now
+}
+
+/// What the read before a delete checks ([`AppRef::guarded_delete`]).
+#[derive(Debug, Clone, Copy)]
+enum Guard<'a> {
+    /// The app reads as planned ([`AppRef::unchanged`]).
+    App(&'a Watch),
+    /// The object is still as listed, and with a [`Watch`], the app reads
+    /// as planned too, read last.
+    Listed(&'a object_store::ObjectMeta, Option<&'a Watch>),
+}
 
 impl AppRef {
     /// Deletes the versions in the current version's lineage beyond the
@@ -135,7 +212,7 @@ impl AppRef {
         keep_previous: usize,
         retention: Duration,
         now_ms: i64,
-        start: Option<tokio::time::Instant>,
+        start: Option<Stamp>,
     ) -> Result<usize, DeployError> {
         let watch = self.watch().await?;
         let Some(current) = watch.current.clone().filter(|_| watch.quiet()) else {
@@ -194,12 +271,12 @@ impl AppRef {
             // The manifest first: from here on no node loads this version.
             // Another deploy, a rollback, a delete or a restore since the
             // pass began: stop here (#563).
-            if start.is_some_and(expired) || !self.unchanged(&watch).await? {
+            if self
+                .guarded_delete(&manifest, Guard::App(&watch), start)
+                .await?
+                != Outcome::Deleted
+            {
                 break;
-            }
-            match self.store.delete(&manifest).await {
-                Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
-                Err(e) => return Err(bucket(e)),
             }
             let rest: Vec<_> = self
                 .store
@@ -211,12 +288,12 @@ impl AppRef {
                 continue; // already gone
             }
             for object in rest {
-                if start.is_some_and(expired) || !self.unchanged(&watch).await? {
+                if self
+                    .guarded_delete(&object.location, Guard::App(&watch), start)
+                    .await?
+                    != Outcome::Deleted
+                {
                     return Ok(deleted);
-                }
-                match self.store.delete(&object.location).await {
-                    Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
-                    Err(e) => return Err(bucket(e)),
                 }
             }
             deleted += 1;
@@ -237,7 +314,7 @@ impl AppRef {
         &self,
         retention: Duration,
         now_ms: i64,
-        start: Option<tokio::time::Instant>,
+        start: Option<Stamp>,
     ) -> Result<usize, DeployError> {
         let watch = self.watch().await?;
         let Some(current) = watch.current.clone().filter(|_| watch.quiet()) else {
@@ -289,22 +366,22 @@ impl AppRef {
             if newest > cutoff {
                 continue;
             }
-            if start.is_some_and(expired) || !self.unchanged(&watch).await? {
-                break;
-            }
             let manifest = self.manifest_path(&version);
             // The manifest first: from here on no deploy finds it written.
-            match self.store.delete(&manifest).await {
-                Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
-                Err(e) => return Err(bucket(e)),
+            if self
+                .guarded_delete(&manifest, Guard::App(&watch), start)
+                .await?
+                != Outcome::Deleted
+            {
+                break;
             }
             for object in objects.iter().filter(|o| o.location != manifest) {
-                if start.is_some_and(expired) || !self.unchanged(&watch).await? {
+                if self
+                    .guarded_delete(&object.location, Guard::App(&watch), start)
+                    .await?
+                    != Outcome::Deleted
+                {
                     return Ok(deleted);
-                }
-                match self.store.delete(&object.location).await {
-                    Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
-                    Err(e) => return Err(bucket(e)),
                 }
             }
             deleted += 1;
@@ -364,15 +441,17 @@ impl AppRef {
         })
     }
 
-    /// Whether a delete may follow: the app reads as `planned`, and the
-    /// read took at most [`WATCH_BUDGET`] from sending it. A read that
-    /// observed the app before a tombstone or a fence may return as late as
-    /// a request timeout after it; the delete that follows may land as late
-    /// again. The budget keeps read and delete together within
-    /// [`super::LATE_WRITES`] of the tombstone or fence; a slower read stops
-    /// the pass (#576).
-    async fn unchanged(&self, planned: &Watch) -> Result<bool, DeployError> {
-        let sent = tokio::time::Instant::now();
+    /// Whether a delete may follow, and when the read that says so was
+    /// sent: the app reads as `planned`, and the read took at most
+    /// [`WATCH_BUDGET`] from sending it, by both clocks ([`Stamp`]). A read
+    /// that observed the app before a tombstone or a fence may return as
+    /// late as a request timeout after it, and a delete after it land as
+    /// late again: the budget, and [`DELETE_BUDGET`] counted from the same
+    /// sending, keep read and delete together within
+    /// [`super::LATE_WRITES`] of the tombstone or fence. A slower read
+    /// stops the pass (#576).
+    async fn unchanged(&self, planned: &Watch) -> Result<Option<Stamp>, DeployError> {
+        let sent = Stamp::now();
         let now = self.watch().await?;
         let took = sent.elapsed();
         if took > WATCH_BUDGET {
@@ -381,9 +460,132 @@ impl AppRef {
                 took.as_millis(),
                 WATCH_BUDGET.as_millis()
             );
-            return Ok(false);
+            return Ok(None);
         }
-        Ok(now == *planned)
+        Ok((now == *planned).then_some(sent))
+    }
+
+    /// Reads what `guard` names, then deletes `path` through the
+    /// collector's client ([`Self::with_collector_store`], no retries of
+    /// its own), and only while that read holds (#577):
+    ///
+    /// - the delete is started at most [`SEND_BY`] after the read was
+    ///   sent, or the app is read again first (what the client awaits
+    ///   before the request leaves may take longer, within the budget);
+    /// - it is given up [`DELETE_BUDGET`] after the read was sent
+    ///   ([`Self::bounded_delete`]);
+    /// - one that failed or was given up is sent again only from here,
+    ///   behind a fresh read, [`DELETE_ATTEMPTS`] times in all.
+    ///
+    /// Every time is measured by both clocks ([`Stamp`]), as is `start`'s
+    /// deadline ([`PASS_BUDGET`]). [`Outcome::Kept`] once that deadline
+    /// has passed or a listed object changed; [`Outcome::Changed`] once
+    /// the app changed, a read of it was slower than [`WATCH_BUDGET`], or
+    /// no read could be followed by its delete in time. A delete still
+    /// failing after the last attempt is the pass's error.
+    async fn guarded_delete(
+        &self,
+        path: &object_store::path::Path,
+        guard: Guard<'_>,
+        start: Option<Stamp>,
+    ) -> Result<Outcome, DeployError> {
+        let mut failure = None;
+        for attempt in 0..DELETE_ATTEMPTS {
+            if attempt > 0 {
+                tokio::time::sleep(Duration::from_millis(500) * attempt).await;
+            }
+            if start.is_some_and(expired) {
+                return Ok(Outcome::Kept);
+            }
+            let read = match guard {
+                Guard::App(watch) => match self.unchanged(watch).await? {
+                    Some(read) => read,
+                    None => return Ok(Outcome::Changed),
+                },
+                Guard::Listed(listed, watch) => {
+                    let sent = Stamp::now();
+                    match self.store.head(&listed.location).await {
+                        Ok(now) if now.e_tag == listed.e_tag && now.size == listed.size => {}
+                        Ok(_) | Err(object_store::Error::NotFound { .. }) => {
+                            return Ok(Outcome::Kept);
+                        }
+                        Err(e) => return Err(bucket(e)),
+                    }
+                    match watch {
+                        // The app is read last, right before the delete.
+                        Some(watch) => match self.unchanged(watch).await? {
+                            Some(read) => read,
+                            None => return Ok(Outcome::Changed),
+                        },
+                        None => sent,
+                    }
+                }
+            };
+            if start.is_some_and(expired) {
+                return Ok(Outcome::Kept);
+            }
+            let since = read.elapsed();
+            if since > SEND_BY {
+                eprintln!(
+                    "{path}: {} ms since the read before its delete, over {} ms: read again",
+                    since.as_millis(),
+                    SEND_BY.as_millis()
+                );
+                continue;
+            }
+            // object_store 0.14.2 has no conditional delete: the read above
+            // and the budget are the guard, not a precondition.
+            match self.bounded_delete(path, read).await {
+                Some(Ok(()) | Err(object_store::Error::NotFound { .. })) => {
+                    return Ok(Outcome::Deleted);
+                }
+                Some(Err(e)) => {
+                    eprintln!("{path}: delete failed, read again before another: {e}");
+                    failure = Some(bucket(e));
+                }
+                None => {
+                    let e = format!(
+                        "{path}: delete given up {} ms after the read before it",
+                        DELETE_BUDGET.as_millis()
+                    );
+                    eprintln!("{e}, read again before another");
+                    failure = Some(DeployError::Bucket(e));
+                }
+            }
+        }
+        match failure {
+            Some(e) => Err(e),
+            // No read could be followed by its delete in time.
+            None => Ok(Outcome::Changed),
+        }
+    }
+
+    /// Deletes `path` through the collector's client, given up (`None`)
+    /// once [`DELETE_BUDGET`] has passed since `read` by either clock:
+    /// checked before every poll of the request, which a timer wakes at
+    /// least every [`BUDGET_CHECK`], not by a monotonic timer alone, which
+    /// a suspend stops. Whatever the client awaits before the request
+    /// leaves (credentials, a connection) counts against the budget too.
+    async fn bounded_delete(
+        &self,
+        path: &object_store::path::Path,
+        read: Stamp,
+    ) -> Option<object_store::Result<()>> {
+        use std::future::Future as _;
+        let mut delete = std::pin::pin!(self.deletes.delete(path));
+        let mut check = tokio::time::interval(BUDGET_CHECK);
+        std::future::poll_fn(|cx| {
+            if read.elapsed() >= DELETE_BUDGET {
+                return std::task::Poll::Ready(None);
+            }
+            if let std::task::Poll::Ready(result) = delete.as_mut().poll(cx) {
+                return std::task::Poll::Ready(Some(result));
+            }
+            // Wakes this again within `BUDGET_CHECK`.
+            while check.poll_tick(cx).is_ready() {}
+            std::task::Poll::Pending
+        })
+        .await
     }
 
     /// Whether the app holds `key`.
@@ -506,6 +708,13 @@ mod tests {
 
     use super::super::{Current, Manifest};
     use super::*;
+
+    thread_local! {
+        /// How far this thread's wall clock is set ahead ([`wall_now`]): a
+        /// suspend, which the monotonic clock does not count.
+        pub(super) static WALL_AHEAD: std::cell::Cell<Duration> =
+            const { std::cell::Cell::new(Duration::ZERO) };
+    }
 
     /// A bucket with versions `v0` (oldest) to `v{n-1}` (current), each a
     /// manifest naming the one before and a component; plus `orphan`, a
@@ -1171,6 +1380,368 @@ mod tests {
         }
     }
 
+    /// What [`Faulty`] does to the first delete it is sent.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Fault {
+        /// Answered 503 Service Unavailable.
+        Unavailable,
+        /// Never answered.
+        Hangs,
+        /// Never answered, and the machine is suspended for a minute
+        /// while it is pending: the wall clock moves, the monotonic one
+        /// does not.
+        HangsAcrossSuspend,
+    }
+
+    /// How long each read of the restore fence takes through [`Faulty`]
+    /// (paused clock): within [`WATCH_BUDGET`], so that a budget counted
+    /// from the delete rather than from the read's sending shows.
+    const READ_TAKES: Duration = Duration::from_millis(1500);
+
+    /// The collector's client of a bucket (no retries, as
+    /// [`AppRef::with_collector_store`] is given): its first delete
+    /// meets `fault`, after `app delete` has written the app's tombstone
+    /// if `tombstone`. Every delete sent is recorded, with when it was
+    /// sent and, if it was given up, when.
+    #[derive(Debug, Clone)]
+    struct Faulty {
+        inner: Arc<dyn ObjectStore>,
+        fault: Arc<std::sync::Mutex<Option<Fault>>>,
+        tombstone: bool,
+        sent: Arc<std::sync::Mutex<Vec<(String, tokio::time::Instant)>>>,
+        given_up: Arc<std::sync::Mutex<Option<tokio::time::Instant>>>,
+    }
+
+    impl Faulty {
+        fn new(inner: &Arc<dyn ObjectStore>, fault: Fault, tombstone: bool) -> Self {
+            Self {
+                inner: Arc::clone(inner),
+                fault: Arc::new(std::sync::Mutex::new(Some(fault))),
+                tombstone,
+                sent: Arc::default(),
+                given_up: Arc::default(),
+            }
+        }
+
+        fn sent(&self) -> Vec<String> {
+            self.sent
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(k, _)| k.clone())
+                .collect()
+        }
+    }
+
+    impl std::fmt::Display for Faulty {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "faulty bucket")
+        }
+    }
+
+    /// Records when the delete it is dropped with was given up.
+    struct OnDrop(Option<Arc<std::sync::Mutex<Option<tokio::time::Instant>>>>);
+
+    impl Drop for OnDrop {
+        fn drop(&mut self) {
+            if let Some(at) = self.0.take() {
+                *at.lock().unwrap() = Some(tokio::time::Instant::now());
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for Faulty {
+        async fn put_opts(
+            &self,
+            p: &object_store::path::Path,
+            b: PutPayload,
+            o: object_store::PutOptions,
+        ) -> object_store::Result<object_store::PutResult> {
+            self.inner.put_opts(p, b, o).await
+        }
+        async fn put_multipart_opts(
+            &self,
+            p: &object_store::path::Path,
+            o: object_store::PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+            self.inner.put_multipart_opts(p, o).await
+        }
+        async fn get_opts(
+            &self,
+            p: &object_store::path::Path,
+            o: object_store::GetOptions,
+        ) -> object_store::Result<object_store::GetResult> {
+            if p.as_ref().ends_with("/restoring") {
+                tokio::time::sleep(READ_TAKES).await;
+            }
+            self.inner.get_opts(p, o).await
+        }
+        fn delete_stream(
+            &self,
+            paths: futures_util::stream::BoxStream<
+                'static,
+                object_store::Result<object_store::path::Path>,
+            >,
+        ) -> futures_util::stream::BoxStream<'static, object_store::Result<object_store::path::Path>>
+        {
+            let this = self.clone();
+            futures_util::StreamExt::boxed(futures_util::StreamExt::then(paths, move |p| {
+                let this = this.clone();
+                async move {
+                    let p = p?;
+                    this.sent
+                        .lock()
+                        .unwrap()
+                        .push((p.to_string(), tokio::time::Instant::now()));
+                    let fault = this.fault.lock().unwrap().take();
+                    if fault.is_some() && this.tombstone {
+                        put(&this.inner, "apps/acme/shop/deleted", "{}").await;
+                    }
+                    match fault {
+                        Some(Fault::Unavailable) => Err(object_store::Error::Generic {
+                            store: "faulty",
+                            source: "503 Service Unavailable".into(),
+                        }),
+                        Some(fault @ (Fault::Hangs | Fault::HangsAcrossSuspend)) => {
+                            let _given_up = OnDrop(Some(Arc::clone(&this.given_up)));
+                            if fault == Fault::HangsAcrossSuspend {
+                                WALL_AHEAD.with(|a| a.set(a.get() + Duration::from_secs(60)));
+                            }
+                            std::future::pending().await
+                        }
+                        None => {
+                            this.inner.delete(&p).await?;
+                            Ok(p)
+                        }
+                    }
+                }
+            }))
+        }
+        fn list(
+            &self,
+            p: Option<&object_store::path::Path>,
+        ) -> futures_util::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+        {
+            self.inner.list(p)
+        }
+        async fn list_with_delimiter(
+            &self,
+            p: Option<&object_store::path::Path>,
+        ) -> object_store::Result<object_store::ListResult> {
+            self.inner.list_with_delimiter(p).await
+        }
+        async fn copy_opts(
+            &self,
+            a: &object_store::path::Path,
+            b: &object_store::path::Path,
+            o: object_store::CopyOptions,
+        ) -> object_store::Result<()> {
+            self.inner.copy_opts(a, b, o).await
+        }
+    }
+
+    /// The lineage `v0` to `v6`, `v0` beyond the five kept: collected
+    /// through [`Faulty`], the collector's client, whose first delete
+    /// meets `fault`.
+    async fn collect_with(
+        fault: Fault,
+        tombstone: bool,
+    ) -> (Arc<dyn ObjectStore>, Faulty, Result<usize, DeployError>) {
+        let (store, _) = lineage(7).await;
+        let faulty = Faulty::new(&store, fault, tombstone);
+        let app = AppRef::new(Arc::new(faulty.clone()), "", "acme", "shop")
+            .with_collector_store(Arc::new(faulty.clone()));
+        let deletes = faulty;
+        let result = tokio::time::timeout(
+            Duration::from_secs(600),
+            app.collect_versions(5, Duration::ZERO),
+        )
+        .await
+        .expect("the pass ends");
+        (store, deletes, result)
+    }
+
+    /// #577: a delete answered 503 is not resent by the client (it has no
+    /// retries) but by the pass, behind a fresh read of the app: a
+    /// tombstone written before that read stops it, and no second delete
+    /// is sent. Without the tombstone, the pass sends it again and goes on.
+    #[tokio::test(start_paused = true)]
+    async fn a_delete_answered_503_is_sent_again_only_behind_a_fresh_read() {
+        let (store, deletes, result) = collect_with(Fault::Unavailable, true).await;
+        assert_eq!(result.unwrap(), 0);
+        assert_eq!(
+            deletes.sent(),
+            vec!["apps/acme/shop/v0/manifest".to_owned()]
+        );
+        assert!(
+            versions(&store)
+                .await
+                .contains(&"apps/acme/shop/v0/manifest".to_owned())
+        );
+
+        let (store, deletes, result) = collect_with(Fault::Unavailable, false).await;
+        assert_eq!(result.unwrap(), 1);
+        assert_eq!(
+            deletes.sent(),
+            vec![
+                "apps/acme/shop/v0/manifest".to_owned(),
+                "apps/acme/shop/v0/manifest".to_owned(),
+                "apps/acme/shop/v0/counter.wasm".to_owned(),
+            ]
+        );
+        assert!(!present(&versions(&store).await, "v0"));
+    }
+
+    /// #577: a delete with no answer is given up [`DELETE_BUDGET`] after
+    /// the sending of the read before it, whatever the client's own
+    /// timeout; like a failed one, it is sent again only behind a fresh
+    /// read, which a tombstone written meanwhile stops.
+    #[tokio::test(start_paused = true)]
+    async fn a_delete_over_its_budget_is_given_up_and_sent_again_only_behind_a_fresh_read() {
+        let (store, deletes, result) = collect_with(Fault::Hangs, true).await;
+        assert_eq!(result.unwrap(), 0);
+        assert_eq!(
+            deletes.sent(),
+            vec!["apps/acme/shop/v0/manifest".to_owned()]
+        );
+        let sent = deletes.sent.lock().unwrap()[0].1;
+        let given_up = deletes.given_up.lock().unwrap().expect("given up");
+        // The read before it was sent `READ_TAKES` before the delete.
+        let taken = given_up - sent;
+        assert!(
+            taken + READ_TAKES <= DELETE_BUDGET + BUDGET_CHECK,
+            "{taken:?}"
+        );
+        assert!(taken + READ_TAKES >= DELETE_BUDGET, "{taken:?}");
+        assert!(
+            versions(&store)
+                .await
+                .contains(&"apps/acme/shop/v0/manifest".to_owned())
+        );
+
+        let (store, deletes, result) = collect_with(Fault::Hangs, false).await;
+        assert_eq!(result.unwrap(), 1);
+        assert_eq!(deletes.sent().len(), 3, "{:?}", deletes.sent());
+        assert!(!present(&versions(&store).await, "v0"));
+    }
+
+    /// #577: a pending delete is given up by the wall clock too: a suspend
+    /// while it is pending, which the monotonic clock does not count,
+    /// spends its budget, and the next check gives it up.
+    #[tokio::test(start_paused = true)]
+    async fn a_suspend_while_a_delete_is_pending_gives_it_up() {
+        let (_, deletes, result) = collect_with(Fault::HangsAcrossSuspend, true).await;
+        assert_eq!(result.unwrap(), 0);
+        assert_eq!(
+            deletes.sent(),
+            vec!["apps/acme/shop/v0/manifest".to_owned()]
+        );
+        let sent = deletes.sent.lock().unwrap()[0].1;
+        let given_up = deletes.given_up.lock().unwrap().expect("given up");
+        assert!(given_up - sent <= BUDGET_CHECK, "{:?}", given_up - sent);
+    }
+
+    /// A bucket whose reads of the restore fence set this thread's wall
+    /// clock a minute ahead, as a suspend of the machine during the read
+    /// would: the monotonic clock does not see it.
+    #[derive(Debug, Clone)]
+    struct Suspends(Arc<dyn ObjectStore>);
+
+    impl std::fmt::Display for Suspends {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "suspending bucket")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for Suspends {
+        async fn put_opts(
+            &self,
+            p: &object_store::path::Path,
+            b: PutPayload,
+            o: object_store::PutOptions,
+        ) -> object_store::Result<object_store::PutResult> {
+            self.0.put_opts(p, b, o).await
+        }
+        async fn put_multipart_opts(
+            &self,
+            p: &object_store::path::Path,
+            o: object_store::PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+            self.0.put_multipart_opts(p, o).await
+        }
+        async fn get_opts(
+            &self,
+            p: &object_store::path::Path,
+            o: object_store::GetOptions,
+        ) -> object_store::Result<object_store::GetResult> {
+            if p.as_ref().ends_with("/restoring") {
+                WALL_AHEAD.with(|a| a.set(a.get() + Duration::from_secs(60)));
+            }
+            self.0.get_opts(p, o).await
+        }
+        fn delete_stream(
+            &self,
+            paths: futures_util::stream::BoxStream<
+                'static,
+                object_store::Result<object_store::path::Path>,
+            >,
+        ) -> futures_util::stream::BoxStream<'static, object_store::Result<object_store::path::Path>>
+        {
+            self.0.delete_stream(paths)
+        }
+        fn list(
+            &self,
+            p: Option<&object_store::path::Path>,
+        ) -> futures_util::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+        {
+            self.0.list(p)
+        }
+        async fn list_with_delimiter(
+            &self,
+            p: Option<&object_store::path::Path>,
+        ) -> object_store::Result<object_store::ListResult> {
+            self.0.list_with_delimiter(p).await
+        }
+        async fn copy_opts(
+            &self,
+            a: &object_store::path::Path,
+            b: &object_store::path::Path,
+            o: object_store::CopyOptions,
+        ) -> object_store::Result<()> {
+            self.0.copy_opts(a, b, o).await
+        }
+    }
+
+    /// #577: a read of the app counts as slow by the wall clock too (the
+    /// monotonic clock stops across a suspend): no delete follows it.
+    #[tokio::test]
+    async fn a_read_slow_by_the_wall_clock_alone_stops_the_pass() {
+        let (store, _) = lineage(7).await;
+        let before = versions(&store).await;
+        let app = AppRef::new(Arc::new(Suspends(Arc::clone(&store))), "", "acme", "shop");
+        assert_eq!(app.collect_versions(5, Duration::ZERO).await.unwrap(), 0);
+        assert_eq!(versions(&store).await, before);
+    }
+
+    /// Time since a [`Stamp`] is the longer of the two clocks; a wall
+    /// clock that went back spends it all. The pass's deadline uses the
+    /// same rule.
+    #[test]
+    fn time_since_counts_the_longer_clock() {
+        let (s, m) = (Duration::from_secs(1), Duration::from_millis(1));
+        assert_eq!(by_both(s, Some(m)), s);
+        assert_eq!(by_both(m, Some(s)), s);
+        assert_eq!(by_both(m, None), Duration::MAX);
+        let start = Stamp::now();
+        assert!(!expired(start));
+        WALL_AHEAD.with(|a| a.set(PASS_BUDGET));
+        assert!(expired(start));
+        assert!(start.elapsed() > SEND_BY);
+        WALL_AHEAD.with(|a| a.set(Duration::ZERO));
+    }
+
     #[test]
     fn only_generated_ids_are_collected_outside_the_lineage() {
         assert!(is_generated_id("a6d0b3dd3883b630"));
@@ -1196,7 +1767,10 @@ mod asset_tests;
 
 impl AppRef {
     /// Collect old versions, then assets, under one bucket-clock marker.
-    /// Returns (versions removed, asset objects removed).
+    /// Returns (versions removed, asset objects removed). Commands give
+    /// the app a client without retries for the deletes first
+    /// ([`AppRef::with_collector_store`]); with any client, each delete
+    /// is given up [`DELETE_BUDGET`] after the read before it.
     pub async fn collect(
         &self,
         keep_previous: usize,
@@ -1253,7 +1827,7 @@ impl AppRef {
             "_assets/collecting/{}",
             wasmkeep_cluster::control::new_request_id()
         ));
-        let start = tokio::time::Instant::now();
+        let start = Stamp::now();
         self.store
             .put_opts(
                 &key,
@@ -1445,54 +2019,39 @@ impl AppRef {
     }
 
     /// Deletes `candidate` if it is still as listed and `start`'s deadline
-    /// has not passed. With `watch`, the app is read last, right before the
-    /// delete is sent, and nothing is deleted if it changed (#576).
+    /// has not passed ([`Self::guarded_delete`]). With `watch`, the app is
+    /// read last, right before the delete is sent, and nothing is deleted
+    /// if it changed (#576). The HEAD is not an atomic compare-and-delete:
+    /// the marker protocol is the safety boundary; the HEAD keeps
+    /// replacements observed since listing.
     async fn delete_candidate(
         &self,
         candidate: &object_store::ObjectMeta,
-        start: tokio::time::Instant,
+        start: Stamp,
         watch: Option<&Watch>,
     ) -> Result<Outcome, DeployError> {
-        match self.store.head(&candidate.location).await {
-            Ok(now)
-                if now.e_tag == candidate.e_tag
-                    && now.size == candidate.size
-                    && !expired(start) =>
-            {
-                if let Some(watch) = watch
-                    && !self.unchanged(watch).await?
-                {
-                    return Ok(Outcome::Changed);
-                }
-                if expired(start) {
-                    return Ok(Outcome::Kept);
-                }
-                // object_store 0.14.2 exposes no conditional delete. The marker
-                // protocol is the safety boundary; this HEAD additionally keeps
-                // replacements observed since listing. It is not an atomic CAS.
-                self.store
-                    .delete(&candidate.location)
-                    .await
-                    .map_err(bucket)?;
-                Ok(Outcome::Deleted)
-            }
-            Ok(_) | Err(object_store::Error::NotFound { .. }) => Ok(Outcome::Kept),
-            Err(e) => Err(bucket(e)),
-        }
+        self.guarded_delete(
+            &candidate.location,
+            Guard::Listed(candidate, watch),
+            Some(start),
+        )
+        .await
     }
 }
 
-/// What [`AppRef::delete_candidate`] did.
+/// What [`AppRef::guarded_delete`] did.
 #[derive(Debug, PartialEq, Eq)]
 enum Outcome {
     Deleted,
-    /// Changed or gone since listed, or past the deadline.
+    /// Changed or gone since listed, or past the pass's deadline.
     Kept,
     /// The app's [`Watch`] changed: the pass stops.
     Changed,
 }
-fn expired(start: tokio::time::Instant) -> bool {
-    start.elapsed() >= Duration::from_secs(300)
+/// Whether the pass begun at `start` is past [`PASS_BUDGET`], by either
+/// clock.
+fn expired(start: Stamp) -> bool {
+    start.elapsed() >= PASS_BUDGET
 }
 fn direct_hex(
     key: &object_store::path::Path,

@@ -32,6 +32,30 @@ pub fn open_bucket_unchecked(
     Ok((store, prefix.to_owned()))
 }
 
+/// The bucket client a collection sends its deletes with (`wasmkeep
+/// deploy`'s pass and `assets collect`, `AppRef::with_collector_store`):
+/// configured from the AWS_* environment as [`open_bucket_unchecked`]'s,
+/// but with no client retries. A delete answered 5xx, 429 or 408, or that
+/// failed in transit, is never resent by the client: only the collector's
+/// loop sends it again, behind a fresh read of the app's state (#577).
+pub fn open_collector_store(
+    url: &str,
+) -> anyhow::Result<std::sync::Arc<dyn object_store::ObjectStore>> {
+    let (bucket, _) = parse_bucket(url)?;
+    collector_store_of(object_store::aws::AmazonS3Builder::from_env().with_bucket_name(bucket))
+        .with_context(|| format!("opening bucket {url}"))
+}
+
+fn collector_store_of(
+    builder: object_store::aws::AmazonS3Builder,
+) -> object_store::Result<std::sync::Arc<dyn object_store::ObjectStore>> {
+    let retry = object_store::RetryConfig {
+        max_retries: 0,
+        ..Default::default()
+    };
+    Ok(std::sync::Arc::new(builder.with_retry(retry).build()?))
+}
+
 /// How long after a delete's release an upload given up on may still land
 /// (`ClusterConfig::late_landing`): the request timeout of the bucket
 /// client [`open_bucket_unchecked`] builds, as the environment sets it
@@ -196,6 +220,119 @@ mod late_landing_tests {
         let disabled = AmazonS3Builder::new()
             .with_client_options(object_store::ClientOptions::new().with_timeout_disabled());
         assert_eq!(late_landing_of(&disabled, DEFAULT), DEFAULT);
+    }
+}
+
+#[cfg(test)]
+mod collector_store_tests {
+    #![allow(clippy::unwrap_used)] // test code
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use object_store::ObjectStoreExt;
+    use object_store::aws::{AmazonS3Builder, AmazonS3ConfigKey};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    use super::collector_store_of;
+
+    const UNAVAILABLE: &[u8] =
+        b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    const DELETED: &str = "<DeleteResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">\
+                           <Deleted><Key>k</Key></Deleted></DeleteResult>";
+
+    /// A bucket endpoint that answers the first delete request (the bulk
+    /// `POST ?delete`, or a plain `DELETE`) with 503 and every later one
+    /// as done, and counts them.
+    async fn first_delete_unavailable() -> (std::net::SocketAddr, Arc<AtomicUsize>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let deletes = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&deletes);
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let counted = Arc::clone(&counted);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 8192];
+                    let head_end = loop {
+                        let n = sock.read(&mut chunk).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                        if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break i + 4;
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&buf[..head_end]).to_ascii_lowercase();
+                    let length: usize = head
+                        .lines()
+                        .find_map(|l| l.strip_prefix("content-length:"))
+                        .and_then(|v| v.trim().parse().ok())
+                        .unwrap_or(0);
+                    while buf.len() < head_end + length {
+                        let n = sock.read(&mut chunk).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                    }
+                    let post = head.starts_with("post ");
+                    let out = if !post && !head.starts_with("delete ") {
+                        b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_vec()
+                    } else if counted.fetch_add(1, Ordering::SeqCst) == 0 {
+                        UNAVAILABLE.to_vec()
+                    } else if post {
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{DELETED}",
+                            DELETED.len()
+                        )
+                        .into_bytes()
+                    } else {
+                        b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n".to_vec()
+                    };
+                    let _ = sock.write_all(&out).await;
+                });
+            }
+        });
+        (addr, deletes)
+    }
+
+    fn builder(addr: std::net::SocketAddr) -> AmazonS3Builder {
+        AmazonS3Builder::new()
+            .with_bucket_name("b")
+            .with_region("us-east-1")
+            .with_access_key_id("id")
+            .with_secret_access_key("secret")
+            .with_endpoint(format!("http://{addr}"))
+            .with_allow_http(true)
+    }
+
+    /// #577: object_store's default client resends a delete answered 503,
+    /// without the collector reading the app's state again; the
+    /// collector's client sends it once and reports the failure, whether
+    /// it deletes in bulk (`POST ?delete`, the default) or one by one.
+    #[tokio::test]
+    async fn the_collectors_client_never_resends_a_delete() {
+        let path = object_store::path::Path::from("k");
+        // The default client: resent, the failure never seen.
+        let (addr, deletes) = first_delete_unavailable().await;
+        builder(addr).build().unwrap().delete(&path).await.unwrap();
+        assert_eq!(deletes.load(Ordering::SeqCst), 2);
+        for bulk in [true, false] {
+            let (addr, deletes) = first_delete_unavailable().await;
+            let store = collector_store_of(
+                builder(addr)
+                    .with_config(AmazonS3ConfigKey::DisableBulkDelete, (!bulk).to_string()),
+            )
+            .unwrap();
+            let error = store.delete(&path).await.unwrap_err();
+            assert!(error.to_string().contains("503"), "{error}");
+            // Past the client's first backoff: nothing more is sent.
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            assert_eq!(deletes.load(Ordering::SeqCst), 1, "bulk: {bulk}");
+        }
     }
 }
 

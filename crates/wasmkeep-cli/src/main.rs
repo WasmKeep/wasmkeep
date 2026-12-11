@@ -122,15 +122,17 @@ struct AssetsCollectArgs {
 
 fn assets_collect(args: AssetsCollectArgs) -> anyhow::Result<()> {
     let (store, prefix) = open_bucket(&args.bucket)?;
-    assets_collect_in(args, store, &prefix)
+    let deletes = wasmkeep_cli::open_collector_store(&args.bucket)?;
+    assets_collect_in(args, store, deletes, &prefix)
 }
 
 fn assets_collect_in(
     args: AssetsCollectArgs,
     store: std::sync::Arc<dyn object_store::ObjectStore>,
+    deletes: std::sync::Arc<dyn object_store::ObjectStore>,
     prefix: &str,
 ) -> anyhow::Result<()> {
-    let app = AppRef::new(store, prefix, &args.app.0, &args.app.1);
+    let app = AppRef::new(store, prefix, &args.app.0, &args.app.1).with_collector_store(deletes);
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
