@@ -132,4 +132,8 @@ are designs, not available capabilities. -->
 - [0048 WASI 0.3 beside 0.2 (proposed, not built: experimental opt-in planned for 0.13)](adr/0048-wasi-0-3-beside-0-2.md)
 - [0049 Sharding with controlled resharding on the shared directory (accepted, preview in 0.12)](adr/0049-sharding-on-the-directory.md)
 - [0050 Channels: several actors over one WebSocket (accepted, built)](adr/0050-channels-several-actors-over-one-websocket.md)
+- [0051 Actor state encrypted in the bucket (proposed, not built)](adr/0051-actor-state-encrypted-in-the-bucket.md)
+- [0052 Asynchronous variants of `wasmkeep:actor` (proposed, not built)](adr/0052-asynchronous-variants-of-wasmkeep-actor.md)
+- [0053 A component loaded at run time (proposed, not built)](adr/0053-a-component-loaded-at-run-time.md)
+- [0054 Removing the ownership records of ended actors (proposed, not built)](adr/0054-ownership-records-that-are-removed.md)
 
