@@ -7,6 +7,16 @@ command line; its notes say what changed and how to move.
 The text under a version's heading is its GitHub release text
 (`.github/workflows/release.yml` copies it).
 
+## Unreleased
+
+### Added
+
+- **`wasmkeep dev --experimental-wasi-0-3`.** `dev` runs actor classes
+  built for the experimental WASI 0.3 world, with crate directories or a
+  project file, as `serve` does with the same flag; without it such a
+  class is refused at start, naming the flag. docs/languages.md lists
+  Rust's 0.3 world, Experimental (#548).
+
 ## 0.14.0 (2026-12-11)
 
 **WASI 0.3, experimental and opt-in: an actor class built for the WASI

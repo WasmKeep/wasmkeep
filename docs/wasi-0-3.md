@@ -35,6 +35,9 @@ or, in a [node file](reference/node-file.md):
 experimental-wasi-0-3 = true
 ```
 
+While developing, `wasmkeep dev --experimental-wasi-0-3` runs such a
+class the same way, with crate directories or a project file.
+
 Like `placement`, it applies to every app of the process. Without it:
 
 - the engine is built as before the world existed, without the component
