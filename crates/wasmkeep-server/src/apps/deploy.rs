@@ -172,6 +172,17 @@ impl AppRef {
         // import check (ADR 0052, section 9), whatever the words.
         let mut kept = Vec::new();
         if let Some(classes) = &changes.classes {
+            // A class given twice: the manifest would name the last bytes
+            // and the bucket keep the first (each upload is create-only).
+            let mut seen = std::collections::BTreeSet::new();
+            for (name, _) in classes {
+                if !seen.insert(name.as_str()) {
+                    return Err(DeployError::Invalid(
+                        name.clone(),
+                        "class given twice".into(),
+                    ));
+                }
+            }
             let mut compiled = Vec::new();
             for (name, bytes) in classes {
                 // An import this build does not link, named before the
@@ -714,10 +725,14 @@ impl AppRef {
                 0
             };
             if unchanged {
-                let current = base
+                let (current, held, _) = base
                     .as_ref()
-                    .map(|(c, _, _)| c.clone())
                     .ok_or(DeployError::Nothing("no current version"))?;
+                let current = current.clone();
+                // What is current is checked as a deploy that writes it is
+                // (#577): an object a late delete took is written again
+                // from what this deploy was given.
+                self.repair_current(&current, held, &uploads).await?;
                 return Ok(Deployed {
                     previous: Some(current.version.clone()),
                     current,
@@ -789,7 +804,7 @@ impl AppRef {
             // Then every object `current` now names (#563): one a
             // collector's delete, sent before, removed since it was written
             // is written again from what this deploy holds.
-            self.complete_version(&version, &manifest, &text, &uploads, &copies)
+            self.complete_version(&version, &manifest, Some(&text), &uploads, &copies)
                 .await?;
             Ok(Deployed {
                 repaired,
@@ -813,15 +828,67 @@ impl AppRef {
         }
     }
 
+    /// A deploy of what is already current (#577): checks the version
+    /// `current` names as [`Self::complete_version`] does, and writes again
+    /// a missing object it was given (a component, the front, a `.config`)
+    /// whose digest is the one the manifest names. One it was not given (a
+    /// component kept from the current version) it cannot write: refused,
+    /// naming it. A manifest or `.config` gone is found before this, when
+    /// the deploy reads the current version.
+    async fn repair_current(
+        &self,
+        current: &Current,
+        manifest: &Manifest,
+        uploads: &[(String, Vec<u8>)],
+    ) -> Result<(), DeployError> {
+        let version = &current.version;
+        if self.missing_objects(version, manifest).await?.is_empty() {
+            return Ok(());
+        }
+        // Write into the version only while it is still current and the
+        // app neither deleted nor restoring: no other writer is then
+        // replacing it, and no collection deletes from it.
+        self.check_not_deleted().await?;
+        match self.current().await? {
+            Some(now) if now.version == *version && now.seq == current.seq => {}
+            _ => return Err(DeployError::Conflict),
+        }
+        // Only bytes whose digest is the one the held manifest names: an
+        // object written again is the object that went.
+        let named = |file: &str| -> Option<&String> {
+            let (name, kind) = file.rsplit_once('.')?;
+            match kind {
+                "wasm" if name == FRONT => manifest.front.as_ref(),
+                "wasm" => manifest.classes.get(name),
+                "config" => manifest.config.get(name),
+                _ => None,
+            }
+        };
+        let verified: Vec<(String, Vec<u8>)> = uploads
+            .iter()
+            .filter(|(file, bytes)| named(file) == Some(&hex(&Sha256::digest(bytes))))
+            .cloned()
+            .collect();
+        let done = self
+            .complete_version(version, manifest, None, &verified, &[])
+            .await;
+        // Deleted or moved while this wrote: say so, as a deploy does. What
+        // it wrote is the version's own bytes; `app delete` run again
+        // removes them, and a version no longer current is the
+        // collector's, as any.
+        self.check_not_deleted().await?;
+        done
+    }
+
     /// After a deploy pointed `current` at `version`: writes again each
     /// object of it that [`Self::missing_objects`] finds gone, from the
-    /// deploy's `uploads` and `copies` (`manifest` written as `text`), then
-    /// checks once more.
+    /// deploy's `uploads` and `copies` (`manifest` written as `text`, when
+    /// given), then checks once more.
     async fn complete_version(
         &self,
         version: &str,
         manifest: &Manifest,
-        text: &str,
+        text: Option<&str>,
         uploads: &[(String, Vec<u8>)],
         copies: &[(String, String)],
     ) -> Result<(), DeployError> {
@@ -840,7 +907,9 @@ impl AppRef {
                 .strip_prefix(&format!("{version}/"))
                 .unwrap_or(key.as_str());
             if file == "manifest" {
-                self.put_once(key, text.as_bytes().to_vec()).await?;
+                if let Some(text) = text {
+                    self.put_once(key, text.as_bytes().to_vec()).await?;
+                }
             } else if let Some((_, bytes)) = uploads.iter().find(|(k, _)| k == file) {
                 self.put_once(key, bytes.clone()).await?;
             } else if let Some((from, _)) = copies.iter().find(|(_, k)| k == file) {
@@ -860,7 +929,7 @@ impl AppRef {
         }
         Err(DeployError::Bucket(format!(
             "{}: `current` names {version}, whose {} are gone and could not be written \
-             again; deploy again",
+             again; deploy again, giving every component",
             self.name(),
             left.join(", ")
         )))
