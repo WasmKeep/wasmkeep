@@ -1069,8 +1069,10 @@ each, but they grow with use, not with what is live, so size them:
   with their Wasm components. A collection cut short right after a
   version's manifest leaves that directory without one, and it then
   stays too.
-  From 0.14.1, a restore and an app deleted and deployed again may run
-  beside a deploy or `wasmkeep assets collect` of the same app: version
+  From 0.14.1, for an app without static assets, a restore and an app
+  deleted and deployed again may run beside a deploy or `wasmkeep
+  assets collect` of the same app (with static assets, keep them apart:
+  the collection of assets does not stop for either): version
   collection sends no delete once the app has a tombstone or a restore
   fence, the restore and `deploy --recreate` wait out a delete already
   sent, and every command that writes `current` checks the version's

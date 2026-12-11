@@ -300,7 +300,9 @@ one version at a time, so this needs six of them within one request
 timeout. The advice not to run either
 command beside a deploy or `assets collect` of the same app is
 withdrawn for version directories; the static assets' own collection
-(ADR 0030) is outside this amendment and unchanged.
+(ADR 0030) is outside this amendment and unchanged (it reads `current`
+again only every 100 deletes, and neither the tombstone nor the fence),
+so for an app with static assets the advice stands.
 
 ## Plan
 

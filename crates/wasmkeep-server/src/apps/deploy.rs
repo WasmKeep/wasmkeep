@@ -942,7 +942,24 @@ impl AppRef {
         // Then every object `current` now names (#563). A rollback holds no
         // copy of them: if one is gone, `current` goes back to the version
         // it named, while no one else moved it.
-        let missing = self.missing_objects(&previous, &back).await?;
+        // Retried, and a failure says the switch happened, as for the
+        // tombstone above.
+        let mut listed = self.missing_objects(&previous, &back).await;
+        for wait in [250, 500] {
+            if listed.is_ok() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(wait)).await;
+            listed = self.missing_objects(&previous, &back).await;
+        }
+        let missing = listed.map_err(|e| {
+            DeployError::Bucket(format!(
+                "{}: `current` was switched to {previous} (seq {seq}); only the check of its \
+                 objects failed ({e}): do not run the rollback again (it would go one more \
+                 version back): check that {previous}'s objects are there",
+                self.name()
+            ))
+        })?;
         if !missing.is_empty() {
             let outcome = match self.read_current().await {
                 Ok(Some((now, at))) if now.version == previous && now.seq == seq => {

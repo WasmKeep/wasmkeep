@@ -22,9 +22,11 @@ The text under a version's heading is its GitHub release text
   command that writes `current` (a deploy, a rollback, a restore) then
   checks that each object of the version it names is there: a deploy
   or a restore writes a missing one again, and a rollback puts
-  `current` back and fails. Static assets keep their own collection
-  rules. All `wasmkeep` commands that touch the app must be 0.14.1 or
-  later for this to hold.
+  `current` back and fails. All `wasmkeep` commands that touch the app
+  must be 0.14.1 or later for this to hold. The collection of static
+  assets does not stop for a delete or a restore: for an app with
+  static assets, still do not run either beside a deploy or `assets
+  collect` of it.
 
 ## 0.14.0 (2026-12-11)
 
