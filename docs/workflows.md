@@ -311,6 +311,31 @@ A failure returns `false` with `lastErrorKind()` `unknown`, `finished`,
 `call` or `refused` and `lastError()` worded as in Rust. The jobs app in
 D ([`examples/d-jobs`](../examples/d-jobs)) has the same order routes.
 
+### MoonBit
+
+The MoonBit SDK's `WorkflowClient`
+([`clients.mbt`](../sdks/moonbit/wasmkeep/clients.mbt)):
+
+```moonbit
+///|
+let orders : @wasmkeep.WorkflowClient = @wasmkeep.WorkflowClient::new("orders")
+
+///|
+fn example() -> Unit raise {
+  let s = orders.start("order-42", b"item=book")
+  // s.state (Running, Waiting, ...; s.state.name()), s.wake_at (UInt64?),
+  // s.waiting_for, s.output (Bytes?), s.error (String?), s.positions
+  ignore(s)
+  orders.send_event("order-42", "approved")
+  orders.cancel("order-42") |> ignore
+}
+```
+
+A failure raises `ClientError`: `Unknown`, `Finished`, `CallFailed` or
+`Refused`. The jobs app in MoonBit
+([`examples/moonbit-jobs`](../examples/moonbit-jobs)) has the same order
+routes.
+
 ## What is guaranteed
 
 - Every state reported (started, a step's result, a sleep's wake time, an

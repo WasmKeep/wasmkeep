@@ -6,7 +6,8 @@
 #   sdks/moonbit/build.sh APP_DIR OUT.wasm
 #
 # It generates the bindings with wit-bindgen moonbit into APP_DIR/gen (a
-# MoonBit module), adds the SDK (package wasmkeep), the app (package app)
+# MoonBit module), adds the SDK (packages wasmkeep and wire, the clients'
+# framing), the app (package app)
 # and the glue that exports the app's hooks, builds the core module with
 # `moon build --target wasm`, and makes the component with wasm-tools
 # (MoonBit strings are UTF-16). APP_DIR/gen is replaced on every build; a
@@ -41,6 +42,8 @@ mkdir -p "$gen"
 touch "$gen/.wasmkeep-build"
 wit-bindgen moonbit "$WIT" --world actor --out-dir "$gen" >/dev/null
 cp -r "$sdk/wasmkeep" "$gen/wasmkeep"
+cp -r "$sdk/wire" "$gen/wire"
+rm -f "$gen/wire"/*_test.mbt
 mkdir -p "$gen/app"
 cp "$app"/*.mbt "$app/moon.pkg" "$gen/app/"
 world="$gen/gen/world/actor"

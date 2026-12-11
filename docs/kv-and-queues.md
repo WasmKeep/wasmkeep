@@ -614,6 +614,56 @@ The differences from Rust:
 - **Names**: `delete` is a D keyword, so it is `remove` and `removeIf`;
   `version` is one too, so fields are `version_`.
 
+## MoonBit
+
+The MoonBit SDK's clients are part of its `wasmkeep` package
+([`clients.mbt`](../sdks/moonbit/wasmkeep/clients.mbt)), over its pure
+`wire` package (checked against the same golden bytes as the other
+SDKs'): `KvClient`, `QueueClient` and `handle_delivery`.
+[`examples/moonbit-jobs`](../examples/moonbit-jobs) is the jobs app in
+MoonBit.
+
+```moonbit
+///|
+let store : @wasmkeep.KvClient = @wasmkeep.KvClient::new("kv", 8) // or .with_read_cache(60000)
+
+///|
+let emails : @wasmkeep.QueueClient = @wasmkeep.QueueClient::new("queue/emails")
+
+///|
+fn example() -> Unit raise {
+  let v1 = store.put("user:42", b"Ada") // the new version, once durable
+  if store.get("user:42") is Some(e) { ignore(e) } // KvEntry: value, version, expires_at
+  let _ = store.compare_and_set("user:42", Version(v1), b"Ada L.") catch {
+    @wasmkeep.ClientError::Conflict => 0 // it moved
+    e => raise e
+  }
+  store.put("session:9", b"...", ttl_ms=60000) |> ignore
+  let page = store.list("user:", limit=100) // Array[String], byte order
+  ignore(page)
+  emails.send(b"welcome ada@example.com") |> ignore
+}
+
+///|
+fn fetch(req : @wasmkeep.Request) -> @wasmkeep.Response raise {
+  if @wasmkeep.is_delivery(req) {
+    return @wasmkeep.handle_delivery(req, fn(_queue, _m) { Ack }) // or Retry, or RetryAfter(500)
+  }
+  @wasmkeep.reply(200, "ok\n")
+}
+```
+
+The differences from Rust:
+
+- **Errors**: the clients raise `ClientError`: `Conflict`, `KeyTooLong`,
+  `CallFailed(message)` or `Refused(status, message)`; `message()` is the
+  Rust SDK's text. A delivery handler that raises fails the event, so the
+  queue retries the batch with its backoff.
+- **Keys** are strings, sent as their UTF-8 bytes (what the shard hash and
+  the byte order of a listing see); values and bodies are `Bytes`.
+- **Options** are labelled arguments: `put(key, value, expect=Absent,
+  ttl_ms=60000, local_ack=true)`, `lease(max=10, visibility_ms=30000)`.
+
 ## Consistency and failure
 
 - **Per key, strongly consistent.** A shard handles one operation at a
