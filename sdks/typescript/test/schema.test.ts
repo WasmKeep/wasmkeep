@@ -9,16 +9,18 @@ import { readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import type { Value } from "wasmkeep:actor/types@0.2.0";
 import { ensure, RECORD, SchemaError, type Pattern, type Sql } from "../src/schema";
-import { PATTERN as AGGREGATE } from "../src/aggregate";
-import { PATTERN as DB } from "../src/db";
-import { PATTERN as DIRECTORY } from "../src/directory";
-import { PATTERN as ROOM } from "../src/broadcast-core";
-import { PATTERN as EDGE } from "../src/broadcast-edge";
-import { PATTERN as SCALE } from "../src/broadcast-scaling";
-import { PATTERN as SHARD } from "../src/shard-node";
-import { KEEPER_PATTERN as KEEPER } from "../src/shard-keeper";
-import { PATTERN as SHARD_KV } from "../src/kv-mapped";
-import { PATTERN as WORKFLOW, init as workflowInit } from "../src/workflow";
+import * as forms from "../src/forms";
+import { AGGREGATE, DB, DIRECTORY, ROOM, ROOM_EDGE as EDGE, ROOM_SCALE as SCALE, SHARD, SHARD_KEEPER as KEEPER, SHARD_KV, WORKFLOW } from "../src/forms";
+import { init as workflowInit } from "../src/workflow";
+// The modules the package exports as namespaces (src/index.ts), except
+// `http` and `queue`, which import no form.
+import * as dbNs from "../src/db";
+import * as shardNs from "../src/shard";
+import * as directoryNs from "../src/directory";
+import * as aggregateNs from "../src/aggregate";
+import * as broadcastNs from "../src/broadcast";
+import * as kvNs from "../src/kv";
+import * as workflowNs from "../src/workflow";
 import * as stub from "./directory-storage-stub";
 
 const PATTERNS: Pattern[] = [AGGREGATE, DB, DIRECTORY, ROOM, EDGE, SCALE, SHARD, KEEPER, SHARD_KV, WORKFLOW];
@@ -52,6 +54,21 @@ test("the declared forms are the shared fixture's", () => {
     db.db.exec(RECORD);
     assert.equal(fixture.record.table, "wasmkeep_schema");
     assert.deepEqual(db.info("wasmkeep_schema"), fixture.record.columns);
+});
+
+test("every form is checked here, and none is in the package's exports", () => {
+    const all = Object.values(forms).filter((v): v is Pattern => typeof v === "object" && v !== null && "tables" in v);
+    assert.deepEqual(new Set(all), new Set(PATTERNS));
+    const seen = new Set<unknown>();
+    const walk = (v: unknown, depth: number) => {
+        if (depth > 3 || v === null || typeof v !== "object" || seen.has(v))
+            return;
+        seen.add(v);
+        assert(!all.includes(v as Pattern), "a form is exported");
+        for (const k of Object.keys(v))
+            walk((v as Record<string, unknown>)[k], depth + 1);
+    };
+    walk({ dbNs, shardNs, directoryNs, aggregateNs, broadcastNs, kvNs, workflowNs }, 0);
 });
 
 test("each statement declares its listed columns", () => {

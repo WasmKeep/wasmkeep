@@ -7,41 +7,13 @@ import { errorMessage } from './broadcast-core';
 import { Scaling, ScaleWindow, decide, type ScaleState, type Command, type Child } from './room-scale';
 import { asSource, type Round, type RoundResult, type Source } from './broadcast-round';
 import type { Core } from './broadcast-core';
-import { ensure, fromStorage, type Pattern } from './schema';
+import { ensure, fromStorage } from './schema';
+import { ROOM_SCALE } from './forms';
 /** Scale windows kept per statement: two parameters each, under SQLite's
  * smallest limit of 999 parameters a statement. */
 const KEPT_PER_WRITE = 256;
 const encode = (s: unknown) => JSON.stringify(s, (_k, v) => typeof v === 'bigint' ? { $u64: v.toString() } : v);
 const decode = (s: string) => JSON.parse(s, (_k, v) => v && typeof v === 'object' && '$u64' in v ? BigInt(v.$u64) : v);
-/** A scaled pusher's tables, in the form `wasmkeep_schema` names. The Rust
- * SDK's form declares `data` and `args` BLOB
- * (`conformance/schema/patterns.json`). */
-export const PATTERN: Pattern = {
-    name: 'room.scale',
-    version: 1,
-    tables: [
-        {
-            name: 'wasmkeep_room_scale',
-            ddl: 'CREATE TABLE IF NOT EXISTS wasmkeep_room_scale(id INTEGER PRIMARY KEY CHECK(id=1),data TEXT NOT NULL)',
-            columns: [['id', 'INTEGER'], ['data', 'TEXT']],
-        },
-        {
-            name: 'wasmkeep_room_ops',
-            ddl: 'CREATE TABLE IF NOT EXISTS wasmkeep_room_ops(id TEXT PRIMARY KEY,kind TEXT NOT NULL,step INTEGER NOT NULL,args TEXT NOT NULL)',
-            columns: [['id', 'TEXT'], ['kind', 'TEXT'], ['step', 'INTEGER'], ['args', 'TEXT']],
-        },
-        {
-            name: 'wasmkeep_room_windows',
-            ddl: 'CREATE TABLE IF NOT EXISTS wasmkeep_room_windows(name TEXT PRIMARY KEY,data TEXT NOT NULL)',
-            columns: [['name', 'TEXT'], ['data', 'TEXT']],
-        },
-        {
-            name: 'wasmkeep_pusher_migration',
-            ddl: 'CREATE TABLE IF NOT EXISTS wasmkeep_pusher_migration(id INTEGER PRIMARY KEY CHECK(id=1),step INTEGER NOT NULL)',
-            columns: [['id', 'INTEGER'], ['step', 'INTEGER']],
-        },
-    ],
-};
 export interface ScaleOptions {
     directory: string;
     edgeClass: string;
@@ -67,12 +39,12 @@ export class ScaleHost {
      * pusher wrote `data` and `args` as bytes. */
     init() {
         if (!this.checked) {
-            ensure(fromStorage(storage), PATTERN);
+            ensure(fromStorage(storage), ROOM_SCALE);
             this.checked = true;
         }
         // `wasmkeep_room_windows` since 0.10.0, beside the rows of the
         // first two: an earlier build ignores it.
-        for (const t of PATTERN.tables.slice(0, 3))
+        for (const t of ROOM_SCALE.tables.slice(0, 3))
             storage.exec(t.ddl, []);
     }
     /** The scale windows this pusher kept, of `children` only; the rows of
@@ -281,7 +253,7 @@ export class ScaleHost {
         if (this.migrated)
             return true;
         this.init();
-        storage.exec(PATTERN.tables[3].ddl, []);
+        storage.exec(ROOM_SCALE.tables[3].ddl, []);
         const row = storage.query('SELECT step FROM wasmkeep_pusher_migration WHERE id=1', []).values[0]?.[0];
         let step = row?.tag === 'integer' ? Number(row.val) : undefined;
         const finish = () => {

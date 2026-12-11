@@ -34,7 +34,8 @@
 import * as wkStorage from "wasmkeep:actor/storage@0.2.0";
 import type { Rows as WitRows, Value } from "wasmkeep:actor/types@0.2.0";
 import type { ActorDefinition, ActorRequest, ActorResponse } from "./index";
-import { ensure, fromStorage, type Pattern } from "./schema";
+import { ensure, fromStorage } from "./schema";
+import { DB } from "./forms";
 import {
   DEFAULT_LIMITS,
   type Decoded,
@@ -201,26 +202,6 @@ export class MigrationError extends Error {
   }
 }
 
-/** The migrations' table, in the form `wasmkeep_schema` names. */
-export const PATTERN: Pattern = {
-  name: "db",
-  version: 1,
-  tables: [
-    {
-      name: "wasmkeep_db_migrations",
-      ddl: `CREATE TABLE IF NOT EXISTS wasmkeep_db_migrations (
-            version INTEGER PRIMARY KEY,
-            sql TEXT NOT NULL,
-            applied_at INTEGER NOT NULL
-        )`,
-      columns: [
-        ["version", "INTEGER"],
-        ["sql", "TEXT"],
-        ["applied_at", "INTEGER"],
-      ],
-    },
-  ],
-};
 
 /** Applies the schema: `migrations` are statements, in order, each applied
  * once (in its own durable transaction) and recorded in the table
@@ -237,8 +218,8 @@ export function migrate(migrations: readonly string[]): number {
       throw new MigrationError(`${what}: ${failure(e).message}`);
     }
   };
-  sql(() => ensure(fromStorage(wkStorage), PATTERN), "migrations table");
-  sql(() => wkStorage.exec(PATTERN.tables[0].ddl, []), "migrations table");
+  sql(() => ensure(fromStorage(wkStorage), DB), "migrations table");
+  sql(() => wkStorage.exec(DB.tables[0].ddl, []), "migrations table");
   const applied = sql(
     () => wkStorage.query("SELECT sql FROM wasmkeep_db_migrations ORDER BY version", []),
     "migrations table",
