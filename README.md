@@ -154,7 +154,7 @@ wasmkeep --version
 
 Every file of a release is signed:
 [check a download](docs/deploy/single-node.md#1-install-the-binary) before
-you trust it. Or use the container image, `ghcr.io/wasmkeep/wasmkeep:0.13.1`,
+you trust it. Or use the container image, `ghcr.io/wasmkeep/wasmkeep:0.14.0`,
 for linux/amd64 and linux/arm64
 ([running it](deploy/compose/README.md#the-image-on-its-own)). On macOS and Windows,
 use the image or build from source (below).
@@ -230,7 +230,7 @@ of your server:
 | Rust | `cargo add wasmkeep-sdk` | [Your first actor in 10 minutes](docs/tutorials/first-actor.md) |
 | TypeScript | `npm install @wasmkeep/sdk` | [its README](sdks/typescript/README.md) |
 | Python | `pip install wasmkeep` | [its README](sdks/python/README.md) |
-| Go (TinyGo) | `go get github.com/wasmkeep/wasmkeep/sdks/go@v0.13.1` | [its README](sdks/go/README.md) |
+| Go (TinyGo) | `go get github.com/wasmkeep/wasmkeep/sdks/go@v0.14.0` | [its README](sdks/go/README.md) |
 | C, Zig | `wasmkeep-c-sdk-0.14.0.tar.gz`, `wasmkeep-zig-sdk-0.14.0.tar.gz` from the release | the README in each archive |
 
 [Languages](docs/languages.md) has the trade-offs of each, with numbers.

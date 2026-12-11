@@ -7,7 +7,7 @@ command line; its notes say what changed and how to move.
 The text under a version's heading is its GitHub release text
 (`.github/workflows/release.yml` copies it).
 
-## 0.14.0 (unreleased)
+## 0.14.0 (2026-12-11)
 
 **WASI 0.3, experimental and opt-in: an actor class built for the WASI
 0.3 world runs beside 0.2 classes on a node started with
