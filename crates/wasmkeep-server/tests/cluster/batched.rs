@@ -1000,6 +1000,23 @@ async fn a_busy_batched_actor_takes_periodic_snapshots() {
     );
 }
 
+/// This process's periodic snapshot copies so far: how many, and their
+/// time in seconds (`wasmkeep_mailbox_host_work_seconds`, work
+/// `snapshot_copy`, every series summed).
+fn snapshot_copies() -> (u64, f64) {
+    let page = wasmkeep_server::metrics::render(wasmkeep_server::metrics::Gauges::default());
+    let value = |suffix: &str| -> f64 {
+        let series = format!("wasmkeep_mailbox_host_work_seconds_{suffix}{{");
+        page.lines()
+            .filter(|l| l.starts_with(&series) && l.contains("work=\"snapshot_copy\""))
+            .filter_map(|l| l.rsplit(' ').next()?.parse::<f64>().ok())
+            .sum()
+    };
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // a count
+    let count = value("count") as u64;
+    (count, value("sum"))
+}
+
 /// The actor's snapshot keys in the bucket now.
 async fn snapshot_keys(p: &Pair) -> Vec<String> {
     let store: Arc<dyn ObjectStore> = p.flaky.clone();
@@ -1038,27 +1055,54 @@ async fn events_are_answered_while_a_periodic_snapshot_uploads() {
             .expect("answered within 15 s");
         (r, started.elapsed())
     };
+    // The snapshot copying during one write, for the failure messages.
+    let copied = |before: (u64, f64)| {
+        let after = snapshot_copies();
+        format!(
+            "{} snapshot copies during it, {:.3} s copying",
+            after.0 - before.0,
+            after.1 - before.1
+        )
+    };
+    // Until the upload is seen held, a write can be the event queued
+    // behind the snapshot's copy, which runs in the mailbox: that one
+    // waits for the copy, within the snapshot's own bound (#536: 2.3 s on
+    // an arm runner). The claim, that events are not held by the upload,
+    // is checked once it is held, below.
+    let before_hold = Duration::from_secs(6);
     while held.load(Ordering::SeqCst) == 0 {
         assert!(n < 100, "no periodic snapshot after {n} writes");
         n += 1;
+        let copies = snapshot_copies();
         let (r, took) = timed("/actor/t/x/plain").await;
         assert_eq!((r.status, r.body.trim()), (200, n.to_string().as_str()));
-        assert!(took < bound, "write {n} took {took:?}");
+        assert!(
+            took < before_hold,
+            "write {n} took {took:?}; {}",
+            copied(copies)
+        );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     let before = snapshot_keys(&p).await;
     // The snapshot's upload is held: the next events are not.
     for _ in 0..3 {
         n += 1;
+        let copies = snapshot_copies();
         let (r, took) = timed("/actor/t/x/plain").await;
         assert_eq!((r.status, r.body.trim()), (200, n.to_string().as_str()));
-        assert!(took < bound, "write {n} behind the snapshot took {took:?}");
+        assert!(
+            took < bound,
+            "write {n} behind the snapshot took {took:?}; {}",
+            copied(copies)
+        );
     }
+    let copies = snapshot_copies();
     let (r, took) = timed("/actor/t/x/durable").await;
     assert_eq!((r.status, r.body.trim()), (200, "1"), "{}", r.body);
     assert!(
         took < bound,
-        "a durable write behind the snapshot took {took:?}"
+        "a durable write behind the snapshot took {took:?}; {}",
+        copied(copies)
     );
     let (_, segments) = history(&p).await;
     assert_eq!(snapshot_keys(&p).await, before, "nothing landed while held");
@@ -1072,11 +1116,13 @@ async fn events_are_answered_while_a_periodic_snapshot_uploads() {
     let started = std::time::Instant::now();
     loop {
         n += 1;
+        let copies = snapshot_copies();
         let (r, took) = timed("/actor/t/x/plain").await;
         assert_eq!((r.status, r.body.trim()), (200, n.to_string().as_str()));
         assert!(
             took < bound,
-            "write {n} as the snapshot lands took {took:?}"
+            "write {n} as the snapshot lands took {took:?}; {}",
+            copied(copies)
         );
         let (snapshots, segments) = (snapshot_keys(&p).await, history(&p).await.1);
         if snapshots.iter().any(|k| !before.contains(k)) && segments < 64 {

@@ -17,8 +17,13 @@ async fn a_hibernated_actor_can_move_to_another_node() {
     }
 
     // a hibernates alice and releases the lease; b takes it at once and
-    // restores its database from the bucket.
-    tokio::time::sleep(Duration::from_millis(600)).await;
+    // restores its database from the bucket. Waited for in the bucket, not
+    // timed: a request sent before the release lands is relayed to a,
+    // which wakes alice again (#553).
+    eventually("a released alice", async || {
+        holder(&store, "counter", "alice").await.is_none()
+    })
+    .await;
     let r = send(b.addr, "POST", "/actor/counter/alice", "").await;
     assert_eq!(r.node.as_deref(), Some("b"), "the released actor moved");
     assert_eq!(
@@ -27,8 +32,12 @@ async fn a_hibernated_actor_can_move_to_another_node() {
         "and its data with it"
     );
 
-    // And back again: a's local copy is stale now, so a restores too.
-    tokio::time::sleep(Duration::from_millis(600)).await;
+    // And back again, once b released it: a's local copy is stale now, so
+    // a restores too.
+    eventually("b released alice", async || {
+        holder(&store, "counter", "alice").await.is_none()
+    })
+    .await;
     let r = send(a.addr, "POST", "/actor/counter/alice", "").await;
     assert_eq!((r.body.trim(), r.node.as_deref()), ("4", Some("a")));
 

@@ -134,13 +134,23 @@ async fn node_opts(
             )
             .unwrap();
             service.node_id_checked().await.unwrap();
-            tokio::spawn(wasmkeep_server::serve(
+            // The slow client stops reading when it joins and reads again
+            // after the last round: its socket's writes take no byte for
+            // that long. With the default 60 s write-idle limit the node
+            // drops the socket first on a slow runner (the rounds take
+            // longer than 60 s), with no close frame (#532). This test is
+            // about the 4802 slow close, not the stalled-write one.
+            tokio::spawn(wasmkeep_server::serve_with(
                 listener,
                 App {
                     front: Some(front),
                     actors: Some(service.clone()),
                 },
                 std::future::pending(),
+                wasmkeep_server::ServeLimits {
+                    write_idle_timeout: Duration::from_secs(600),
+                    ..wasmkeep_server::ServeLimits::default()
+                },
             ));
             started.send((addr, service)).ok().unwrap();
             let _ = killed.await;
