@@ -332,37 +332,194 @@ async fn removing_or_narrowing_an_immutable_prefix_keeps_its_names() {
         .unwrap();
 }
 
-/// The protection must outlast the deploy after it: a deploy that drops
-/// the prefix and keeps the bytes, then one that changes them, is still
-/// accepted. Carrying the protected names forward needs a format decision
-/// (#487): a new index line would make 0.13.0 nodes refuse the index.
+/// A deploy of the assets file `static/a.bin` (or `name`) holding `body`,
+/// with these immutable prefixes.
+fn at_name(name: &str, body: &[u8], immutable: &[&str]) -> Changes {
+    let mut b = bundle(body);
+    let file = b.index.files.remove("a.bin").unwrap();
+    b.index.files.insert(name.into(), file);
+    b.index.immutable = immutable.iter().map(|p| (*p).to_owned()).collect();
+    Changes {
+        assets: Change::Set(b),
+        ..Changes::default()
+    }
+}
+fn at(body: &[u8], immutable: &[&str]) -> Changes {
+    at_name("static/a.bin", body, immutable)
+}
+/// An app born on a `wasmkeep` of 0.14: its floor is at 0.14, so its
+/// deploys carry the protected names (`wasmkeep-assets 2`).
+fn fourteen(store: &Arc<dyn ObjectStore>) -> AppRef {
+    AppRef::new(store.clone(), "", "default", "shop").as_version(
+        wasmkeep_cluster::app_format::floor::Minor {
+            major: 0,
+            minor: 14,
+        },
+    )
+}
+async fn index_of(app: &AppRef, version: &str) -> Index {
+    let hash = app.manifest(version).await.unwrap().assets.unwrap();
+    app.read_assets_index(&hash).await.unwrap()
+}
+
+/// The protection outlasts the deploy after it (#487): a deploy that
+/// drops the prefix and keeps the bytes, then one that changes them, is
+/// refused once the floor is at 0.14.
 #[tokio::test]
-#[ignore = "needs the format decision: #487"]
 async fn an_immutable_name_keeps_its_bytes_across_later_deploys() {
     let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
-    let app = AppRef::new(store.clone(), "", "default", "shop");
+    let app = fourteen(&store);
     let runtime = runtime();
-    let at = |body: &[u8], immutable: &[&str]| {
-        let mut b = bundle(body);
-        let file = b.index.files.remove("a.bin").unwrap();
-        b.index.files.insert("static/a.bin".into(), file);
-        b.index.immutable = immutable.iter().map(|p| (*p).to_owned()).collect();
-        Changes {
-            assets: Change::Set(b),
-            ..Changes::default()
-        }
-    };
     app.deploy_changes(&runtime, at(b"abc", &["static/"]))
         .await
         .unwrap();
     // The prefix goes, the bytes stay: accepted.
     app.deploy_changes(&runtime, at(b"abc", &[])).await.unwrap();
     // Browsers still hold the first version's bytes for a year.
+    let before = keys(&store).await;
     let error = app
         .deploy_changes(&runtime, at(b"def", &[]))
         .await
         .unwrap_err();
     assert!(error.to_string().contains("immutable"), "{error}");
+    assert_eq!(before, keys(&store).await);
+}
+
+/// A name removed, then added again with other bytes, is refused (#487);
+/// with its old bytes it is accepted. The set is carried in a
+/// `wasmkeep-assets 2` index, and a deploy of the same files and rules
+/// again changes nothing.
+#[tokio::test]
+async fn a_removed_immutable_name_keeps_its_bytes_when_added_again() {
+    let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let app = fourteen(&store);
+    let runtime = runtime();
+    let first = app
+        .deploy_changes(&runtime, at(b"abc", &["static/"]))
+        .await
+        .unwrap();
+    assert!(
+        index_of(&app, &first.current.version)
+            .await
+            .protected
+            .is_empty(),
+        "a first deploy carries nothing"
+    );
+    // The name goes.
+    let gone = app
+        .deploy_changes(&runtime, at_name("other/b.bin", b"xyz", &[]))
+        .await
+        .unwrap();
+    let index = index_of(&app, &gone.current.version).await;
+    assert_eq!(
+        index.protected.get("static/a.bin"),
+        Some(&crate::assets::Protected {
+            seq: first.current.seq,
+            digest: digest(b"abc"),
+        })
+    );
+    assert!(index.bytes().starts_with(b"wasmkeep-assets 2\n"));
+    // The same deploy again: unchanged, no object written.
+    let before = keys(&store).await;
+    let again = app
+        .deploy_changes(&runtime, at_name("other/b.bin", b"xyz", &[]))
+        .await
+        .unwrap();
+    assert!(again.unchanged);
+    assert_eq!(again.current, gone.current);
+    assert_eq!(before, keys(&store).await);
+    // Another deploy that keeps the name away: still carried, with its seq.
+    let later = app
+        .deploy_changes(&runtime, at_name("other/c.bin", b"uvw", &[]))
+        .await
+        .unwrap();
+    assert_eq!(
+        index_of(&app, &later.current.version)
+            .await
+            .protected
+            .get("static/a.bin")
+            .map(|p| p.seq),
+        Some(first.current.seq)
+    );
+    // Back with other bytes: refused, nothing written.
+    let before = keys(&store).await;
+    let error = app
+        .deploy_changes(&runtime, at(b"def", &[]))
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("immutable"), "{error}");
+    assert_eq!(before, keys(&store).await);
+    // Back with its old bytes, under the prefix again: accepted, and no
+    // longer carried (the index serves it immutable itself).
+    let back = app
+        .deploy_changes(&runtime, at(b"abc", &["static/"]))
+        .await
+        .unwrap();
+    assert!(
+        !index_of(&app, &back.current.version)
+            .await
+            .protected
+            .contains_key("static/a.bin")
+    );
+    let error = app
+        .deploy_changes(&runtime, at(b"def", &[]))
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("immutable"), "{error}");
+}
+
+/// Once an index carries names, a deploy whose gate is closed (here a
+/// live node of this build's older version beside an app at 0.14) is
+/// refused rather than writing the first form and dropping them.
+#[tokio::test]
+async fn carried_names_are_never_dropped_by_a_closed_gate() {
+    let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let app = fourteen(&store);
+    let runtime = runtime();
+    app.deploy_changes(&runtime, at(b"abc", &["static/"]))
+        .await
+        .unwrap();
+    app.deploy_changes(&runtime, at_name("other/b.bin", b"xyz", &[]))
+        .await
+        .unwrap();
+    super::tests::heartbeat(&store, "old", "take front ends flush rate_limits assets").await;
+    let before = keys(&store).await;
+    let error = app
+        .deploy_changes(&runtime, at_name("other/c.bin", b"uvw", &[]))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("wasmkeep-assets 2"), "{error}");
+    assert_eq!(before, keys(&store).await);
+}
+
+/// Below the floor at 0.14 (an app whose nodes may still be of 0.13,
+/// which refuse a `wasmkeep-assets 2` index), the index stays
+/// `wasmkeep-assets 1` and only the version replaced is checked:
+/// 0.13.1's protection.
+#[tokio::test]
+async fn below_the_floor_at_0_14_only_the_previous_version_is_checked() {
+    let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let app = AppRef::new(store.clone(), "", "default", "shop").as_version(
+        wasmkeep_cluster::app_format::floor::Minor {
+            major: 0,
+            minor: 13,
+        },
+    );
+    let runtime = runtime();
+    app.deploy_changes(&runtime, at(b"abc", &["static/"]))
+        .await
+        .unwrap();
+    let error = app
+        .deploy_changes(&runtime, at(b"def", &[]))
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("immutable"), "{error}");
+    let kept = app.deploy_changes(&runtime, at(b"abc", &[])).await.unwrap();
+    let index = index_of(&app, &kept.current.version).await;
+    assert!(index.protected.is_empty());
+    assert!(index.bytes().starts_with(b"wasmkeep-assets 1\n"));
+    app.deploy_changes(&runtime, at(b"def", &[])).await.unwrap();
 }
 
 #[tokio::test]

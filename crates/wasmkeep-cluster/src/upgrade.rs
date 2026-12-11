@@ -377,6 +377,20 @@ pub const MOVE_REQUEST_IDS: Format = row(
     "a_move_key_with_an_id_is_skipped_by_an_older_reader",
 );
 
+/// The row of an assets index that carries the names earlier versions
+/// served immutable (`wasmkeep-assets 2`, its `protected` lines; ADR
+/// 0030, amendment of 2026-12-11; #487): new in 0.14, behind the floor,
+/// with the word of the first index and no new one. A node before 0.14
+/// refuses the index, and with it the version, so it is written only once
+/// no such node may run beside the writer. Before that a deploy writes
+/// `wasmkeep-assets 1` and checks the version it replaces alone.
+pub const ASSETS_PROTECTED: Format = row(
+    "wasmkeep-assets 2",
+    m(0, 14),
+    Rule::Gate(&["assets"]),
+    "an_index_of_a_later_form_is_refused",
+);
+
 /// The gate table (ADR 0043, section 2), as data. A test fails when a
 /// `wasmkeep-<name> <n>` literal exists in the crates without a row here.
 /// `since` is the first release whose tree holds the form.
@@ -548,6 +562,7 @@ pub const FORMATS: &[Format] = &[
         Rule::Gate(&["assets"]),
         "index_parser_requires_canonical_bytes",
     ),
+    ASSETS_PROTECTED,
     row(
         "wasmkeep-secrets 1",
         m(0, 1),

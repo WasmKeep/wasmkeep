@@ -186,10 +186,13 @@ impl AppRef {
             None => None,
         };
 
-        let assets = match &changes.assets {
+        let assets = match &mut changes.assets {
             crate::assets::Change::Keep => base.as_ref().and_then(|(_, m, _)| m.assets.clone()),
             crate::assets::Change::Remove => None,
             crate::assets::Change::Set(bundle) => {
+                // The protected names are the deploy's to compute, from the
+                // index it replaces; never the caller's.
+                bundle.index.protected.clear();
                 bundle.index.validate().map_err(DeployError::Refused)?;
                 for file in bundle.index.files.values() {
                     for c in file.contents() {
@@ -205,36 +208,72 @@ impl AppRef {
                         }
                     }
                 }
-                let hash = crate::assets::digest(&bundle.index.bytes());
+                let mut hash = crate::assets::digest(&bundle.index.bytes());
                 // An unchanged index can repair itself even when its stored copy
                 // is lost. Compare immutable names when the old index survives.
                 // The old index is read even when the new one declares no
                 // prefix: browsers hold the preceding version's immutable
                 // files for a year, so a name it declared immutable keeps its
                 // bytes whether or not the new version still declares it.
-                if let Some(old_hash) = base.as_ref().and_then(|(_, m, _)| m.assets.as_ref())
+                if let Some((current, manifest, _)) = &base
+                    && let Some(old_hash) = &manifest.assets
                     && old_hash != &hash
                 {
                     let old = self.read_assets_index_if_present(old_hash).await?;
-                    if old.is_none() {
-                        eprintln!(
+                    match old {
+                        None => eprintln!(
                             "warning: old assets index {old_hash} is missing; immutable names cannot be compared; deploying supplied --assets"
-                        );
-                    }
-                    let old_immutable = old.as_ref().map(|old| &old.immutable);
-                    for (name, file) in &bundle.index.files {
-                        let immutable = bundle.index.immutable.iter().any(|p| name.starts_with(p))
-                            || old_immutable
-                                .is_some_and(|set| set.iter().any(|p| name.starts_with(p)));
-                        if immutable
-                            && old
-                                .as_ref()
-                                .and_then(|old| old.files.get(name))
-                                .is_some_and(|f| f.identity.digest != file.identity.digest)
+                        ),
+                        // The same files and rules: the same index, its
+                        // protected names kept, and nothing new to write.
+                        Some(old)
+                            if crate::assets::Index {
+                                protected: BTreeMap::new(),
+                                ..old.clone()
+                            } == bundle.index =>
                         {
-                            return Err(DeployError::Refused(format!(
-                                "immutable asset {name:?} changed contents"
-                            )));
+                            bundle.index.protected = old.protected;
+                            hash = old_hash.clone();
+                        }
+                        Some(old) => {
+                            // The names the old index served immutable, and
+                            // those it carried (#487); refused if one changes.
+                            let carried = crate::assets::carry(&old, &bundle.index, current.seq)
+                                .map_err(DeployError::Refused)?;
+                            // Carried in a `wasmkeep-assets 2` index only once
+                            // no node that would refuse it may run beside this
+                            // deploy; until then the check above is the old
+                            // version's alone (0.13.1's).
+                            // Once an index carries names, a closed gate (a
+                            // live node below 0.14 after the finalize, an
+                            // unreadable floor) refuses: falling back to the
+                            // first form would drop them unseen.
+                            let carry = !carried.is_empty()
+                                && match self
+                                    .readers()
+                                    .await?
+                                    .gate(&wasmkeep_cluster::upgrade::ASSETS_PROTECTED)
+                                {
+                                    Ok(()) => true,
+                                    Err(blocked) if !old.protected.is_empty() => {
+                                        return Err(DeployError::Refused(format!(
+                                            "{}: the current assets index carries {} names earlier versions served immutable, which only a wasmkeep-assets 2 index keeps: {blocked}",
+                                            self.name(),
+                                            old.protected.len()
+                                        )));
+                                    }
+                                    Err(_) => false,
+                                };
+                            if carry {
+                                bundle.index.protected = carried;
+                                if let Some((dropped, seq)) = bundle.index.trim_protected() {
+                                    eprintln!(
+                                        "warning: {dropped} protected asset names dropped, the oldest first (up to the version of deploy {seq}): an index keeps at most {} of them",
+                                        crate::assets::MAX_PROTECTED
+                                    );
+                                }
+                                hash = crate::assets::digest(&bundle.index.bytes());
+                            }
                         }
                     }
                 }

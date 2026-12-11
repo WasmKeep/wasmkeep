@@ -53,6 +53,13 @@
 #   release reads; after it they exit 0 and leave one key, the second's,
 #   `<target>.<id>`, which the returning old node never reads (it stops on
 #   the floor);
+# - asset names protected across deploys (ADR 0030, amendment of
+#   2026-12-11, from a new side of 0.14): with every node new, before the
+#   finalize, an immutable name whose prefix is dropped can then change
+#   its bytes (0.13.1's check, one version back) and every index stays
+#   `wasmkeep-assets 1`, which the old release reads; after it the change
+#   is refused and the name is carried in a `wasmkeep-assets 2` index,
+#   which the returning old node never reads (it stops on the floor);
 # - released node leases removed (ADR 0020, amendment of 2026-11-27,
 #   from a new side of 0.10): beside a node of the old release, the
 #   lowest-id new node removes a lease released two days before, and
@@ -309,6 +316,10 @@ if [ $gated = 1 ] && minor_ge "$new_minor" 0.13 && ! minor_ge "$old_minor" 0.13;
 # from a floor of 0.14.
 gate_move_ids=0
 if [ $gated = 1 ] && minor_ge "$new_minor" 0.14 && ! minor_ge "$old_minor" 0.14; then gate_move_ids=1; fi
+# Asset names protected across deploys, `wasmkeep-assets 2` (ADR 0030,
+# amendment of 2026-12-11): from a floor of 0.14.
+gate_protected=0
+if [ $gated = 1 ] && minor_ge "$new_minor" 0.14 && ! minor_ge "$old_minor" 0.14; then gate_protected=1; fi
 # Then the old side is 0.12, which has `peer-held`: the counter's class is
 # deployed so on the old cluster and stays so through the roll. An older
 # old side keeps its path: the class turns `peer-held` after the finalize.
@@ -600,6 +611,40 @@ move_twice() { # move_twice NAME
   run_cli "move-$1-2" new actor move --app "$APP" --bucket "$BUCKET" "t/$1" --to mv-nobody --force
   MV2=$RC
   MVKEYS=$(move_keys "$1")
+}
+
+# An assets-only deploy by the new CLI of one file, `static/NAME.js`
+# holding BODY, under the immutable prefix `static/` or not.
+assets_deploy() { # assets_deploy STEP NAME BODY IMMUTABLE (0 or 1)
+  local dir="$run/assets/$1" imm=()
+  mkdir -p "$dir/static"
+  printf '%s\n' "$3" > "$dir/static/$2.js"
+  [ "$4" = 0 ] || imm=(--assets-immutable static/)
+  run_cli "$1" new deploy --no-project --app "$APP" --bucket "$BUCKET" --assets "$dir" "${imm[@]}" --yes
+}
+# How many of the app's assets indexes are of the first form and of the
+# second (`wasmkeep-assets 1`, `2`), listed and read from moto: "N1 N2".
+index_forms() {
+  local key one=0 two=0
+  for key in $(curl -sf "http://127.0.0.1:$moto_port/mixed-version?list-type=2&prefix=apps/mv/test/_assets/index/" \
+      | grep -o '<Key>[^<]*</Key>' | sed 's/^<Key>//; s/<\/Key>$//'); do
+    case $(curl -sf "http://127.0.0.1:$moto_port/mixed-version/$key" | head -n 1) in
+      "wasmkeep-assets 1") one=$((one + 1)) ;;
+      "wasmkeep-assets 2") two=$((two + 1)) ;;
+    esac
+  done
+  echo "$one $two"
+}
+# Three assets deploys of `static/NAME.js` (#487): immutable with `one`,
+# then without the prefix and the same bytes, then other bytes: their
+# exit statuses in PN, the third's message in OUT, and the indexes of
+# each form after them in PN1 and PN2.
+protected_name() { # protected_name STEP NAME
+  local forms
+  assets_deploy "$1-1" "$2" one 1; PN=$RC
+  assets_deploy "$1-2" "$2" one 0; PN="$PN|$RC"
+  assets_deploy "$1-3" "$2" two 0; PN="$PN|$RC"
+  forms=$(index_forms); PN1=${forms% *}; PN2=${forms#* }
 }
 
 # ---------------------------------------------------------------- checks
@@ -2177,6 +2222,12 @@ if [ $gated = 1 ]; then
       pass "before the finalize, two moves exit 0 and leave the key without an id"
     else fail "before the finalize, two moves: exit $MV1 and $MV2, keys '$MVKEYS' (want 0, 0, 'mv-nobody ')"; fi
   fi
+  if [ $gate_protected = 1 ]; then
+    protected_name protected-before before
+    if [ "$PN|$PN2" = "0|0|0|0" ] && [ "$PN1" -ge 3 ]; then
+      pass "before the finalize, an immutable name's prefix dropped then its bytes changed is accepted (0.13.1's check), and all $PN1 indexes are of the first form"
+    else fail "before the finalize, the three assets deploys: exits '$PN', indexes of the first form $PN1, of the second $PN2 (want 0|0|0, at least 3, 0): $OUT"; fi
+  fi
   # Without the keys a fan wakes beside its feed: the control of what the
   # keys change.
   beside=""
@@ -2205,6 +2256,12 @@ if [ $gated = 1 ]; then
     if [ "$MV1|$MV2" = "0|0" ] && [[ $MVKEYS =~ ^mv-nobody\.[0-9a-f]{16}\ $ ]]; then
       pass "after the finalize, two moves exit 0 and leave one key with an id ($MVKEYS)"
     else fail "after the finalize, two moves: exit $MV1 and $MV2, keys '$MVKEYS' (want 0, 0, one 'mv-nobody.<id>')"; fi
+  fi
+  if [ $gate_protected = 1 ] && [ $finalized = 1 ]; then
+    protected_name protected-after after
+    if [[ $PN == "0|0|"[1-9]* ]] && [[ $OUT == *'immutable asset "static/after.js" changed contents'* ]] && [ "$PN2" -ge 1 ]; then
+      pass "after the finalize, the name keeps its bytes across the deploy that dropped its prefix: refused ($OUT), carried in $PN2 second-form index(es)"
+    else fail "after the finalize, the three assets deploys: exits '$PN', $PN2 second-form indexes (want 0|0|non-zero, at least 1): $OUT"; fi
   fi
   # The old CLI is judged in its own step from here on.
   status_clis=new
