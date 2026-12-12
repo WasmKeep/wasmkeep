@@ -88,6 +88,7 @@ fn connection(pool: u32, max_rows: u64, max_bytes: u64) -> Connection {
         max_rows,
         read_only: false,
         pooler: pooler().then_some(wasmkeep_server::apps::Pooler::Transaction),
+        mode: None,
         max_bytes,
         classes: BTreeSet::from(["pg".to_owned()]),
     }

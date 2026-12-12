@@ -598,8 +598,9 @@ jobs:
     # `scripts/check.sh --connect`); with the runner's docker it also
     # starts the failover test's primary and standby, and a PgBouncer in
     # transaction mode in front of the postgres service, through which it
-    # runs the PostgreSQL suite again. Not a required check; its name
-    # stays.
+    # runs the PostgreSQL suite again, and a Valkey cluster of three
+    # primaries on the host's network for the Redis cluster suite. Not a
+    # required check; its name stays.
     name: connect (PostgreSQL)
     timeout-minutes: 45
     needs: changes

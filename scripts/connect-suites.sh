@@ -19,6 +19,12 @@
 # transaction mode (WASMKEEP_TEST_PGBOUNCER_URL, a PgBouncer in front of the
 # database WASMKEEP_TEST_POSTGRES_URL names; without it, this starts one on
 # the host's network, in front of that database).
+# The Redis cluster suite needs a cluster of three primaries
+# (WASMKEEP_TEST_REDIS_CLUSTER, its nodes as `host:port,host:port,...`; with
+# WASMKEEP_TEST_REDIS_CLUSTER_KILL and _START, commands that stop a node at
+# once and start it again, `{port}` standing for its port, for the failure
+# test): without it, this starts three Valkey nodes on the host's network,
+# each announcing 127.0.0.1 and its own port, and makes them a cluster.
 # With neither a URL nor a runtime, it runs nothing and says so: the line
 # goes to $CONNECT_SKIPPED, which check.sh lists as not run. It installs
 # nothing.
@@ -60,8 +66,10 @@ pair_primary=
 pair_standby=
 pair_net=
 pgbouncer=
+vcluster=
 cleanup() {
-  for c in "$container" "$valkey" "$pair_primary" "$pair_standby" "$pgbouncer"; do
+  # shellcheck disable=SC2086 # the cluster's containers, a list
+  for c in "$container" "$valkey" "$pair_primary" "$pair_standby" "$pgbouncer" $vcluster; do
     if [ -n "$c" ]; then "$runtime" rm -f "$c" >/dev/null 2>&1 || true; fi
   done
   if [ -n "$pair_net" ]; then "$runtime" network rm "$pair_net" >/dev/null 2>&1 || true; fi
@@ -90,7 +98,8 @@ wait_postgres() {
 }
 
 if [ -z "${WASMKEEP_TEST_POSTGRES_URL:-}" ] || [ -z "${WASMKEEP_TEST_REDIS_URL:-}" ] \
-  || [ -z "${WASMKEEP_TEST_POSTGRES_STANDBY_URL:-}" ] || [ -z "${WASMKEEP_TEST_PGBOUNCER_URL:-}" ]; then
+  || [ -z "${WASMKEEP_TEST_POSTGRES_STANDBY_URL:-}" ] || [ -z "${WASMKEEP_TEST_PGBOUNCER_URL:-}" ] \
+  || [ -z "${WASMKEEP_TEST_REDIS_CLUSTER:-}" ]; then
   # A runtime whose daemon does not answer counts as none.
   for candidate in docker podman; do
     if command -v "$candidate" >/dev/null 2>&1 && "$candidate" info >/dev/null 2>&1; then
@@ -225,6 +234,70 @@ else
     not_run 'the Redis restart test (docker may publish another port after a restart; set WASMKEEP_TEST_REDIS_RESTART)'
   fi
   echo "Redis suites against $VALKEY_IMAGE ($runtime, 127.0.0.1:$vport)"
+fi
+
+# A free port of 127.0.0.1 whose cluster bus port (10,000 above) is free too.
+free_cluster_port() {
+  local p
+  for p in $(shuf -i 20000-50000 -n 50); do
+    if ! (exec 3<>"/dev/tcp/127.0.0.1/$p") 2>/dev/null \
+      && ! (exec 3<>"/dev/tcp/127.0.0.1/$((p + 10000))") 2>/dev/null; then
+      echo "$p"; return 0
+    fi
+  done
+  return 1
+}
+
+if [ -n "${WASMKEEP_TEST_REDIS_CLUSTER:-}" ]; then
+  echo 'The Redis cluster suite against the nodes WASMKEEP_TEST_REDIS_CLUSTER names'
+  if [ -z "${WASMKEEP_TEST_REDIS_CLUSTER_KILL:-}" ] || [ -z "${WASMKEEP_TEST_REDIS_CLUSTER_START:-}" ]; then
+    not_run 'the Redis cluster failure test (set WASMKEEP_TEST_REDIS_CLUSTER_KILL and WASMKEEP_TEST_REDIS_CLUSTER_START)'
+  fi
+elif [ -z "$runtime" ]; then
+  not_run 'the Redis cluster suite (no docker or podman answering; or set WASMKEEP_TEST_REDIS_CLUSTER)'
+else
+  # Three primaries, no replica: a node stopped takes its slots down with
+  # it (the others go on serving theirs), and comes back with them from
+  # its own files (`appendfsync always`: an acknowledged write survives).
+  nodes=
+  ports=
+  for _ in 1 2 3; do
+    p=$(free_cluster_port) || { echo 'no free port for a cluster node' >&2; exit 1; }
+    name=wasmkeep-connect-vcluster-$$-$p
+    "$runtime" run -d --name "$name" --network host "$VALKEY_IMAGE" valkey-server \
+      --port "$p" --bind 127.0.0.1 --cluster-enabled yes --cluster-config-file nodes.conf \
+      --cluster-node-timeout 2000 --cluster-require-full-coverage no \
+      --cluster-announce-ip 127.0.0.1 --appendonly yes --appendfsync always --save '' >/dev/null
+    vcluster="$vcluster $name"
+    nodes="${nodes:+$nodes,}127.0.0.1:$p"
+    ports="$ports $p"
+  done
+  first=${vcluster# }; first=${first%% *}
+  for p in $ports; do
+    ready=false
+    for _ in $(seq 1 60); do
+      if "$runtime" exec "$first" valkey-cli -p "$p" ping >/dev/null 2>&1; then ready=true; break; fi
+      sleep 1
+    done
+    if ! $ready; then echo "a Valkey cluster node did not answer within 60 s" >&2; exit 1; fi
+  done
+  # shellcheck disable=SC2046 # one argument per node
+  "$runtime" exec "$first" valkey-cli --cluster create $(echo "$nodes" | tr ',' ' ') \
+    --cluster-replicas 0 --cluster-yes >/dev/null
+  for p in $ports; do
+    ready=false
+    for _ in $(seq 1 60); do
+      if "$runtime" exec "$first" sh -c "valkey-cli -p $p cluster info | grep -q cluster_state:ok"; then
+        ready=true; break
+      fi
+      sleep 1
+    done
+    if ! $ready; then echo "the Valkey cluster was not ready within 60 s" >&2; exit 1; fi
+  done
+  export WASMKEEP_TEST_REDIS_CLUSTER=$nodes
+  export WASMKEEP_TEST_REDIS_CLUSTER_KILL="$runtime kill -s KILL wasmkeep-connect-vcluster-$$-{port} >/dev/null"
+  export WASMKEEP_TEST_REDIS_CLUSTER_START="$runtime start wasmkeep-connect-vcluster-$$-{port} >/dev/null"
+  echo "The Redis cluster suite against three $VALKEY_IMAGE primaries ($runtime, $nodes)"
 fi
 
 cargo nextest run --build-jobs 4 --test-threads "$threads" -p wasmkeep-server --locked "${tests[@]}" \

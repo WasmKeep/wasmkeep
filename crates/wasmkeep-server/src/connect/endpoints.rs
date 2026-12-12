@@ -22,16 +22,20 @@
 //!
 //! Redis keeps its single-host behaviour through it: the URL's hosts in
 //! order, the first that opens, and any idle connection for any call
-//! ([`FirstThatConnects`]). PostgreSQL connects to the host that takes
+//! ([`FirstThatConnects`]); in cluster mode each call goes to its slot's
+//! primary ([`super::redis::cluster`]). PostgreSQL connects to the host that takes
 //! writes, or prefers a standby for a `read-only` binding
 //! ([`super::pg_hosts`]).
 
+use std::sync::Arc;
+
 use super::pool::{Conn, Work};
-use crate::apps::{Connection, Pooler};
+use super::redis::cluster::{Cluster, Topology};
+use crate::apps::{Connection, Pooler, RedisMode};
 use crate::secrets::{ConnectionKind, ConnectionUrl, Endpoint};
 
 /// What a binding's manifest line says of its sessions, beyond its caps
-/// (`read-only`, `pooler`): handed to its kind, and part of its pool's
+/// (`read-only`, `pooler`, `mode`): handed to its kind, and part of its pool's
 /// identity, so a deploy that changes one builds a new pool.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Keys {
@@ -40,6 +44,8 @@ pub(super) struct Keys {
     pub(super) read_only: bool,
     /// `pooler = "transaction"`.
     pub(super) pooler: bool,
+    /// `mode = "cluster"` (Redis): routed by slot, redirects followed.
+    pub(super) cluster: bool,
 }
 
 impl Keys {
@@ -47,6 +53,7 @@ impl Keys {
         Self {
             read_only: connection.read_only,
             pooler: connection.pooler == Some(Pooler::Transaction),
+            cluster: connection.mode == Some(RedisMode::Cluster),
         }
     }
 }
@@ -60,13 +67,6 @@ pub(super) enum Fit {
     /// is full the oldest such connection is closed to make room, so a
     /// call to one endpoint is never starved by idle connections to
     /// another.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "no kind routes by endpoint yet; a cluster mode will"
-        )
-    )]
     Skip,
     /// It is no longer on the right endpoint (a failover, a moved shard):
     /// closed, never reused.
@@ -98,6 +98,13 @@ pub(super) trait Endpoints: Send + Sync {
     /// `work`. Runs under the pool's lock: no I/O, only what the
     /// connection and the kind already know.
     fn fit(&self, conn: &Conn, work: &Work) -> Fit;
+
+    /// A Redis cluster binding's map (`mode = "cluster"`): its calls are
+    /// routed by slot and follow redirects ([`super::redis::cluster`]),
+    /// and its connections' handshakes keep the map up to date.
+    fn cluster(&self) -> Option<&Arc<Topology>> {
+        None
+    }
 }
 
 /// The hosts of the URL in order, the first that opens; any idle
@@ -119,6 +126,7 @@ impl Endpoints for FirstThatConnects {
 pub(super) fn for_url(url: &ConnectionUrl, keys: Keys) -> Box<dyn Endpoints> {
     match url.kind {
         ConnectionKind::Postgres => Box::new(super::pg_hosts::PgHosts::new(url, keys)),
+        ConnectionKind::Redis if keys.cluster => Box::new(Cluster::new(url)),
         ConnectionKind::Redis => Box::new(FirstThatConnects),
     }
 }

@@ -134,6 +134,7 @@ const CONNECTION: &[&str] = &[
     "max-bytes",
     "read-only",
     "pooler",
+    "mode",
 ];
 
 /// A position in the file, for errors: `path:line:column`.
@@ -804,7 +805,8 @@ fn parse_inner(text: &str, path: &Path, app_only: bool) -> Result<Project, Strin
 
 /// `[connections.<binding>]` (ADR 0032, section 3): `kind` and `classes`
 /// required, `pool`, `max-rows`, `max-bytes`, and for a `postgres` binding
-/// `read-only` (a boolean) and `pooler` (`"transaction"`) optional, any
+/// `read-only` (a boolean) and `pooler` (`"transaction"`), for a `redis`
+/// binding `mode` (`"cluster"`), optional, any
 /// other key refused. A class listed must be one of the file's, or `_front` beside a
 /// `[front]`; at most eight bindings.
 fn connections(
@@ -911,6 +913,23 @@ fn connections(
                 }
             },
         };
+        let mode = match string(src, ct, "mode", &what)? {
+            None => None,
+            Some(mode) => match wasmkeep_server::apps::RedisMode::named(&mode) {
+                Some(m) => Some(m),
+                None => {
+                    let span = get(ct, "mode").map_or(value.span(), |(_, v)| v.span());
+                    return src.err(
+                        span,
+                        if mode == "sentinel" {
+                            format!("{what} mode: \"sentinel\" is not built yet; this version carries \"cluster\"")
+                        } else {
+                            format!("{what} mode: expected \"cluster\", got {mode:?}")
+                        },
+                    );
+                }
+            },
+        };
         let connection = Connection {
             kind,
             pool: u32::try_from(pool).unwrap_or(DEFAULT_POOL),
@@ -919,6 +938,7 @@ fn connections(
             classes: set,
             read_only,
             pooler,
+            mode,
         };
         if let Err(why) = connection.check(binding) {
             let span = get(ct, "kind").map_or(value.span(), |(_, v)| v.span());
@@ -1930,6 +1950,15 @@ env = ".env.dev"
             main.pooler,
             Some(wasmkeep_server::apps::Pooler::Transaction)
         );
+        // `mode` (0.15), a redis binding's.
+        let p = parse_ok(&format!(
+            "{base}[connections.cache]\nkind = \"redis\"\nclasses = [\"orders\"]\n\
+             mode = \"cluster\"\n"
+        ));
+        assert_eq!(
+            p.connections["cache"].mode,
+            Some(wasmkeep_server::apps::RedisMode::Cluster)
+        );
         let parts = Parts {
             front: Some(Vec::new()),
             classes: vec![("orders".into(), Vec::new())],
@@ -1995,6 +2024,18 @@ env = ".env.dev"
             (
                 "[connections.main]\nkind = \"redis\"\nclasses = [\"orders\"]\nread-only = true\n",
                 "postgres connection only",
+            ),
+            (
+                "[connections.main]\nkind = \"redis\"\nclasses = [\"orders\"]\nmode = \"sentinel\"\n",
+                "not built yet",
+            ),
+            (
+                "[connections.main]\nkind = \"redis\"\nclasses = [\"orders\"]\nmode = \"ring\"\n",
+                "mode: expected \"cluster\"",
+            ),
+            (
+                "[connections.main]\nkind = \"postgres\"\nclasses = [\"orders\"]\nmode = \"cluster\"\n",
+                "redis connection only",
             ),
             (
                 "[connections.ma-in]\nkind = \"postgres\"\nclasses = [\"orders\"]\n",

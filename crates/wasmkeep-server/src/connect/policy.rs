@@ -330,36 +330,7 @@ impl ConnectPolicy {
         plain: bool,
         deadline: tokio::time::Instant,
     ) -> Result<(TcpStream, SocketAddr), ConnectFailure> {
-        let addrs: Vec<SocketAddr> = if let Ok(ip) = host.parse::<IpAddr>() {
-            vec![SocketAddr::new(ip, port)]
-        } else {
-            let permit =
-                tokio::time::timeout_at(deadline, Arc::clone(&self.lookups).acquire_owned())
-                    .await
-                    .map_err(|_| ConnectFailure::Failed)?
-                    .map_err(|_| ConnectFailure::Failed)?;
-            let name = host.to_owned();
-            let resolver = self.resolver.clone();
-            let lookup = tokio::task::spawn_blocking(move || {
-                let _permit = permit;
-                match resolver {
-                    Some(r) => r(&name, port),
-                    None => std::net::ToSocketAddrs::to_socket_addrs(&(name.as_str(), port))
-                        .map(Iterator::collect),
-                }
-            });
-            tokio::time::timeout_at(deadline, lookup)
-                .await
-                .map_err(|_| ConnectFailure::Failed)?
-                .map_err(|_| ConnectFailure::Failed)?
-                .map_err(|_| ConnectFailure::Failed)?
-        };
-        let allowed: Vec<SocketAddr> = addrs
-            .iter()
-            .copied()
-            .filter(|a| self.permits(*a, plain))
-            .take(MAX_ADDRESSES)
-            .collect();
+        let allowed = self.allowed_addresses(host, port, plain, deadline).await?;
         if allowed.is_empty() {
             return Err(ConnectFailure::Refused);
         }
@@ -385,5 +356,63 @@ impl ConnectPolicy {
             }
         }
         Err(last)
+    }
+
+    /// Whether `host` has an address this policy allows, resolved as
+    /// [`Self::connect`] resolves it: the check before a node a server
+    /// named (a cluster's redirect) is dialled, so that it answers
+    /// `not-allowed`. The connect checks the address it dials again.
+    pub(crate) async fn admits(
+        &self,
+        host: &str,
+        port: u16,
+        plain: bool,
+        deadline: tokio::time::Instant,
+    ) -> bool {
+        self.allowed_addresses(host, port, plain, deadline)
+            .await
+            .is_ok_and(|a| !a.is_empty())
+    }
+
+    /// `host`'s addresses (an IP literal as it is; a name resolved,
+    /// bounded by the node's lookup budget) that this policy allows, at
+    /// most [`MAX_ADDRESSES`].
+    async fn allowed_addresses(
+        &self,
+        host: &str,
+        port: u16,
+        plain: bool,
+        deadline: tokio::time::Instant,
+    ) -> Result<Vec<SocketAddr>, ConnectFailure> {
+        let addrs: Vec<SocketAddr> = if let Ok(ip) = host.parse::<IpAddr>() {
+            vec![SocketAddr::new(ip, port)]
+        } else {
+            let permit =
+                tokio::time::timeout_at(deadline, Arc::clone(&self.lookups).acquire_owned())
+                    .await
+                    .map_err(|_| ConnectFailure::Failed)?
+                    .map_err(|_| ConnectFailure::Failed)?;
+            let name = host.to_owned();
+            let resolver = self.resolver.clone();
+            let lookup = tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                match resolver {
+                    Some(r) => r(&name, port),
+                    None => std::net::ToSocketAddrs::to_socket_addrs(&(name.as_str(), port))
+                        .map(Iterator::collect),
+                }
+            });
+            tokio::time::timeout_at(deadline, lookup)
+                .await
+                .map_err(|_| ConnectFailure::Failed)?
+                .map_err(|_| ConnectFailure::Failed)?
+                .map_err(|_| ConnectFailure::Failed)?
+        };
+        Ok(addrs
+            .iter()
+            .copied()
+            .filter(|a| self.permits(*a, plain))
+            .take(MAX_ADDRESSES)
+            .collect())
     }
 }

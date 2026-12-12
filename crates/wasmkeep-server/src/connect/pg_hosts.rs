@@ -286,6 +286,7 @@ mod tests {
         let keys = Keys {
             read_only: true,
             pooler: false,
+            cluster: false,
         };
         let hosts = PgHosts::new(&u, keys);
         // Two rounds: a standby first, a primary on the second.
@@ -325,6 +326,7 @@ mod tests {
                 Keys {
                     read_only,
                     pooler: false,
+                    cluster: false,
                 },
             );
             assert_eq!(names(&hosts.to_try(&u, &query())), ["a"]);

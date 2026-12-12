@@ -1084,6 +1084,7 @@ fn connection(kind: &str, classes: &[&str]) -> Connection {
         max_rows: MAX_ROWS,
         read_only: false,
         pooler: None,
+        mode: None,
         max_bytes: MAX_BYTES,
         classes: classes.iter().map(|c| (*c).to_owned()).collect(),
     }
@@ -1208,6 +1209,21 @@ fn a_connection_line_with_keys_an_older_reader_does_not_know_is_refused() {
     }
     let redis = format!("{head}connection main redis 5 10000 8388608 chat read-only\n");
     assert_eq!(Manifest::parse(&redis), None);
+    // `mode=cluster`: a redis line's, last.
+    let cluster = format!("{head}connection main redis 5 10000 8388608 chat mode=cluster\n");
+    let parsed = Manifest::parse(&cluster).unwrap();
+    assert_eq!(parsed.connections["main"].mode, Some(RedisMode::Cluster));
+    assert!(parsed.connections["main"].has_keys());
+    assert_eq!(parsed.format(), cluster);
+    for line in [
+        "connection main postgres 5 10000 8388608 chat mode=cluster",
+        "connection main redis 5 10000 8388608 chat mode=sentinel",
+        "connection main redis 5 10000 8388608 chat mode=",
+        "connection main redis 5 10000 8388608 chat mode=cluster mode=cluster",
+        "connection main postgres 5 10000 8388608 chat mode=cluster read-only",
+    ] {
+        assert_eq!(Manifest::parse(&format!("{head}{line}\n")), None, "{line}");
+    }
 }
 
 /// ADR 0032, section 3: a line the reader cannot parse, a binding named
@@ -1646,6 +1662,10 @@ async fn connection_keys_are_gated_on_the_floor_at_0_15() {
         Connection {
             pooler: Some(Pooler::Transaction),
             ..connection("postgres", &["counter"])
+        },
+        Connection {
+            mode: Some(RedisMode::Cluster),
+            ..connection("redis", &["counter"])
         },
     ] {
         let mut m = two_classes();

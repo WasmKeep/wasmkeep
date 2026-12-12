@@ -35,7 +35,9 @@ file). Its grammar is closed:
 - one host, a name or an IP literal (IPv6 in brackets), and an optional
   port (6379); from 0.15, up to eight hosts separated by commas, each
   with its own port (`:pw@r1,r2:6380` before the index), accepted under the same
-  floor as for [PostgreSQL](connect-postgres.md#declare-the-binding-set-its-url);
+  floor as for [PostgreSQL](connect-postgres.md#declare-the-binding-set-its-url)
+  (in [cluster mode](#a-redis-or-valkey-cluster) the hosts are seeds;
+  otherwise a connection goes to the first that opens);
 - an optional database index, `/0` to `/9999` (0 when absent).
 
 Anything else (a query such as `?db=1`, a fragment, an empty or repeated
@@ -127,10 +129,86 @@ case, alone or in a pipeline or a block (which then sends nothing):
 Scripts (`EVAL`, `EVALSHA`, `FCALL`) are allowed: they are how Redis does
 a conditional write in one step. A script runs to its end or to the
 call's timeout, after which the node closes the connection; Redis keeps
-running the script anyway, and other clients wait for it. Cluster
-redirections (`MOVED`, `ASK`) are not followed: they come back as server
-errors. Since nothing a caller may send changes the session, a
-connection goes back to the pool as it is once every reply was read.
+running the script anyway, and other clients wait for it. Since nothing
+a caller may send changes the session, a connection goes back to the
+pool as it is once every reply was read.
+
+A binding without `mode = "cluster"` does not follow a cluster's
+redirections: a `MOVED` or `ASK` answer comes back as a server error with
+a fixed text that says to set the mode, never the address it named.
+
+## A Redis or Valkey cluster
+
+From 0.15, `mode = "cluster"` on the binding reaches a Redis Cluster or a
+Valkey cluster:
+
+```toml
+[connections.cache]
+kind = "redis"
+classes = ["sessions"]
+mode = "cluster"
+```
+
+A version with `mode` is deployed only once every node of the app runs
+0.15 and the app's upgrade floor is at 0.15, as for PostgreSQL's
+`read-only` and `pooler` (a node of 0.14 cannot read it). The URL's hosts
+are seeds: the node asks the first that answers for the
+cluster's shards (`CLUSTER SHARDS`, or `CLUSTER SLOTS` before Redis 7)
+and keeps the map of its 16,384 slots, asked again by each new
+connection. The database is 0 (a cluster has no other); a URL naming
+another is refused at the call. Then:
+
+- **Each command goes to the primary of its key's slot.** The node knows
+  where each command it routes holds its keys (the data commands of
+  strings, keys, hashes, lists, sets, sorted sets, streams, bitmaps,
+  HyperLogLog and geo, and `EVAL`, `EVALSHA`, `FCALL` by their declared
+  keys); any other command is refused with `not-allowed` before anything
+  is sent, never guessed. `PING`, `ECHO`, `TIME` and `PUBLISH` go to any
+  primary. `KEYS`, `SCAN`, `DBSIZE`, `RANDOMKEY`, `SCRIPT LOAD` and
+  `FUNCTION` are refused: on a cluster they see or change one node only.
+  A script cached by `EVALSHA` is cached per node; send `EVAL`.
+- **Redirects are followed.** `MOVED` (the slot has a new owner) moves the
+  slot in the map and the command is sent there; `ASK` (the slot is
+  migrating) sends it once to the node it names, after `ASKING`. A
+  redirect means the command did not run, so this never runs one twice.
+  A call follows at most five rounds of redirects, then answers
+  `unavailable` (nothing ran).
+- **A pipeline is split by node,** each part sent in order, one part
+  after another, and the replies come back in the order of the commands.
+  Commands on one key keep their order; commands on different slots have
+  none between them, as on any cluster. A command whose slot kept moving
+  answers its own `TRYAGAIN` error, having not run. Once any part ran, a
+  part that cannot be sent makes the call `unknown-outcome`, never
+  `unavailable`. The answer's caps hold for the whole pipeline.
+- **An atomic block runs on one node,** so all its keys must hash to one
+  slot: give them a hash tag (`{user42}:visits`, `{user42}:seen`; only
+  the part in braces is hashed). A block whose keys hash to several slots
+  is refused with `not-allowed` before anything is sent. A block
+  redirected while queueing ran nowhere (`EXEC` aborts it) and is sent
+  whole to the slot's new node. A primary lost inside a block answers
+  `unavailable` (before it was sent), `unknown-outcome` or the block's
+  result, never a part
+  ([what a kill inside a block leaves](#what-a-kill-inside-a-block-leaves)).
+- **The pool** is one per binding, as for one server: its `pool` bound
+  counts the connections to every primary together. An idle connection
+  to a node that is no longer a primary of the map is closed.
+
+Every node the cluster names (in its shards' answer or in a redirect) is
+checked against the [connection policy](#where-a-connection-may-go)
+before the node sends it anything: its name resolved, and at least one of
+its addresses inside an `--allow-connection` range (or public, over
+TLS). A node outside it answers `not-allowed` and is never dialled; the
+connect then checks the address it dials again, as for every connection.
+Open the cluster's whole subnet, or each node, with `--allow-connection`.
+A redirect to a node the cluster's own answer did not list is not
+followed. Over `rediss://` the nodes' TLS ports are used and each
+certificate is verified against the name the cluster gives for that
+node: have the nodes announce names their certificates carry
+(`cluster-announce-hostname` and `cluster-preferred-endpoint-type
+hostname`), or IP addresses in their certificates.
+
+No node's address reaches the guest, a log line or a metric. A replica is
+never read from: every call goes to a primary.
 
 ## The failure model
 
@@ -142,7 +220,7 @@ holds: **every external write must be safe to run twice.**
 | --- | --- | --- |
 | `server` (`command` only) | The server answered an error; the command did not run | After fixing the cause |
 | `not-allowed` | No such binding, another kind, the class is not listed, no URL, a refused command, or a block the server refused; nothing ran | No |
-| `unavailable` | Nothing of the call ran: `pool busy`, `node busy`, `not held`, the connect failed, or the server refused a block for now (loading, busy) | Yes, it cannot run twice |
+| `unavailable` | Nothing of the call ran: `pool busy`, `node busy`, `not held`, the connect failed, or the server refused a block for now (loading, busy, a cluster's slot migrating or down), or a cluster's slot kept moving | Yes, it cannot run twice |
 | `timeout` | The deadline passed after the call was sent: what it changes may have happened, and may still | Only if keyed |
 | `unknown-outcome` | The connection broke once a byte may have left: what it changes may have happened | Only if keyed |
 | `too-large` | The request or the answer passed a limit. A request over a limit is not sent; an answer is read after its commands ran, so they ran, `atomic` included, and only the replies are lost | Only if keyed |
@@ -200,7 +278,9 @@ TLS, `auth`) goes to the operator's log and to
 `wasmkeep_connect_connects_total`. The server's answer to `AUTH` and
 `SELECT` is never logged or returned. A server error's text goes to the
 guest as the server sent it, since it can quote keys or values, and is
-never logged by the node.
+never logged by the node; a redirect's (`MOVED`, `ASK`) is the one
+exception, since it names another node: the guest gets a fixed text
+instead.
 
 ## Pools
 
