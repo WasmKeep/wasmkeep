@@ -76,7 +76,8 @@ first, and they change places if a user's need or a measurement says so.
    interfaces, in more SDKs than Rust and TypeScript, each shown under
    node kills: a large room, a sharded store split and merged on request while
    it serves, aggregation under churn. Their scale on three small nodes is
-   measured and stated. Also connection pool limits for a whole cluster.
+   measured and stated. Also connection pool limits for a whole cluster
+   ([ADR 0055](docs/adr/0055-pool-limits-for-a-whole-cluster.md), proposed).
 3. `0.17.0`: **faster, and compared, on dedicated hardware.**
    Performance targets on dedicated hardware with a stated scale
    envelope; the comparison with celld on a cloud bucket with a node per
