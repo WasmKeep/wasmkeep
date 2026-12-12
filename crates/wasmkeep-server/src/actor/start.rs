@@ -494,6 +494,14 @@ impl ActorService {
                 Arc::downgrade(&service.inner),
                 Arc::clone(&cluster),
             ));
+            // The sweep of what this node's witness store holds of the app
+            // that no owner lands (ADR 0046, amendment of 2026-12-12).
+            if let Some(witness) = &service.inner.witness {
+                tokio::spawn(crate::cluster::witness::sweep_loop(
+                    Arc::downgrade(witness),
+                    Arc::downgrade(&cluster),
+                ));
+            }
             // Close sockets whose actor this node no longer owns.
             tokio::spawn(socket_owners::close_sockets_at_lapse(
                 Arc::downgrade(&sockets),

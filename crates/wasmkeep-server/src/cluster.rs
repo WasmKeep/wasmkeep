@@ -248,6 +248,13 @@ pub struct ClusterConfig {
     /// its last history. A day by default, never below two hours from
     /// the command line; tests shorten it.
     pub ended_record_age: Duration,
+    /// How long no owner may have called about a tenure held on this
+    /// node's witness store before its sweep asks the bucket whether it
+    /// holds the tenure's last segment (ADR 0046, amendment of
+    /// 2026-12-12): a day. No flag sets it; tests shorten it. The sweep's
+    /// safety does not rest on it (it drops only what the bucket returned):
+    /// it keeps a live owner's bytes off the bucket's path.
+    pub witness_sweep_age: Duration,
     /// Whether the collecting node runs the removal pass over the ended
     /// index (ADR 0054, section 5): always, but in tests of idle expiry's
     /// inline removal.
@@ -363,6 +370,7 @@ impl ClusterConfig {
             expiry_every: Duration::from_millis(wasmkeep_cluster::expiry::PASS_EVERY_MS),
             expiry_budget: wasmkeep_cluster::expiry::Budget::default(),
             ended_record_age: Duration::from_millis(wasmkeep_cluster::removal::DEFAULT_AGE_MS),
+            witness_sweep_age: crate::cluster::witness::SWEEP_AGE,
             removal_pass: true,
             blob_sweep_every: Duration::from_millis(wasmkeep_cluster::blob_sweep::PASS_EVERY_MS),
             blob_sweep_ages: wasmkeep_cluster::blob_sweep::Ages::default(),
@@ -673,6 +681,8 @@ pub(crate) struct Cluster {
     pub(crate) expiry_budget: wasmkeep_cluster::expiry::Budget,
     /// [`ClusterConfig::ended_record_age`].
     ended_record_age: Duration,
+    /// [`ClusterConfig::witness_sweep_age`].
+    pub(crate) witness_sweep_age: Duration,
     /// [`ClusterConfig::removal_pass`].
     pub(crate) removal_pass: bool,
     /// The removal of ended actors' records (ADR 0054).
@@ -1175,6 +1185,7 @@ impl Cluster {
             expiry_every: config.expiry_every,
             expiry_budget: config.expiry_budget,
             ended_record_age: config.ended_record_age,
+            witness_sweep_age: config.witness_sweep_age,
             removal_pass: config.removal_pass,
             removals: removing::Removals::default(),
             blob_sweep_every: config.blob_sweep_every,

@@ -3,7 +3,8 @@
 - Status: accepted (2026-11-30), built in `0.12` (the first build of
   section 3, as the amendments of 2026-12-01 cut it): a class opts in with
   `writes = "peer-held"`; a holder that names a witness again, in `0.13`
-  (amendment of 2026-12-07). **Measured first, designed
+  (amendment of 2026-12-07); a store's sweep of bytes no owner lands, in
+  `0.15` (amendment of 2026-12-12). **Measured first, designed
   second.** Measured on 2026-11-28 (section 2): both conditions are met,
   and the answer is to build in `0.12`. Section 1 was written before the
   run. Statements marked
@@ -624,7 +625,8 @@ Bytes of a tenure whose owner stopped uncleanly stay until a landing is
 told: a takeover tells a store of a landing only after uploading what its
 seal returned (best effort), and does not ask the store at all when a
 later generation covers the tail (rule 6), so such bytes can stay on disk
-until a sweep is built.
+until the store's sweep finds them in the bucket (amendment of
+2026-12-12).
 
 What each end of such a hold does:
 
@@ -955,8 +957,9 @@ note says so.
   argument above says the bucket holds what an earlier tenure
   acknowledged (or that it was given up), so those bytes could go when a
   later tenure passes them; removing bytes on an inference about records
-  the store never read is left out of this change, and is the sweep
-  still to build.
+  the store never read is left out of this change. The sweep of the
+  amendment of 2026-12-12 drops them on what the bucket itself returns,
+  never on that inference.
 
 Retirement runs after the call that made a tenure retirable has its
 answer, off its path, one tenure at a time; a start retires what an
@@ -1327,6 +1330,136 @@ only.
 - **Waiting out a lost answer, then resuming.** It rests the promise on a
   bound on how long a request can stay in flight. Sending the same write
   again does not.
+
+## Amendment (2026-12-12): a sweep of what no owner lands
+
+A store drops a tenure's segments only when it is told they landed. The
+owner tells it in the background, a second's try, and once more when its
+hold ends (amendment of 2026-12-06); a takeover tells it after uploading
+what it sealed. A store down at both of the owner's moments, or of a
+version the owner does not tell again, keeps the bytes for good when the
+actor's next tenures name other stores and no takeover needs them: they
+count against the store's 256 MiB and the app's share, and every drain of
+the node waits its 30 s and warns about them (#550, seen after a rolling
+upgrade). This amendment adds a **sweep** on the store's side. Built in
+`0.15`. The owner's side is unchanged: a lost landing is not retried.
+
+### The rule
+
+A tenure's bytes go when, and only up to where, the bucket shows them:
+
+1. **Quiet for a day.** The node looks only at tenures that hold
+   something and that no call (append, landing or seal, whatever its
+   answer) has been about for 24 hours, on the process's monotonic
+   clock, from the tenure's last call in this process or, for one not
+   called about since, from the store's opening. A node restarted more
+   often than daily sweeps nothing. Nothing is written for this clock: a
+   file under the store would be a format a rollback cannot read.
+2. **Judged on its last segment.** For such a tenure, under the store's
+   lock, the node notes the last segment the tenure holds (its position
+   and its parent's generation, so its key in the bucket) and lets the
+   lock go.
+3. **Read back from the bucket.** It reads that key under the actor's
+   history, one GET, and compares the object's bytes with the segment's.
+   The history key is found from the tenure's name: a name the store
+   holds as its keys encode it (`<class>/<name>`) is the tail of the
+   history key; one held as a digest (`<class>/H…`) names no key, and the
+   tenure is kept.
+4. **Dropped as the lost landing would have.** Under the lock again, and
+   only if no call came about the tenure since step 2, the store checks
+   that it still holds that segment, of the same tenure (not one
+   forgotten and known again since, an app created again), with the
+   bytes the bucket returned. It then drops what the tenure holds at or
+   below that segment, the way a `landed` at its position does: the
+   landing mark first, then the segments. Anything appended after the
+   judgment stays.
+
+What stays as it was: the tenure itself. The actor's newest tenure on
+the store keeps its directory, its base, its seal if sealed and now a
+landing mark at the segment the bucket returned, so a late append of an
+ended owner is still refused and a seal at a head behind it is still
+answered "behind". An earlier tenure that the sweep emptied is retired as
+any emptied tenure is (amendment of 2026-12-06).
+
+A tenure kept for any reason (the segment not returned, other bytes under
+its key, a digest name, a bucket that did not answer, a disk that failed)
+is judged again a day later. The node judges the oldest 16 tenures of
+each app it serves per pass, a pass every ten minutes, so the bucket work
+of a store with many tenures is one GET of at most one append's bytes per
+tenure and day.
+
+### Why each part
+
+- **The bucket, never the age.** The age only keeps the sweep off a live
+  owner's path; it proves nothing. The simulation sweeps with no age at
+  all, between any two steps, and every acknowledged write is still
+  restored.
+- **The last segment, with its bytes.** An owner's uploader and a
+  takeover's uploads land a tenure's segments in order, so a tenure's
+  last segment in the bucket means every earlier one landed, exactly
+  what the owner's own `landed` at that position asserts. The key alone
+  would do while generations are never reused (ADR 0054 raises the
+  floor before it removes); the bytes also cover an app created again
+  whose generations start over, and cost nothing more than the GET.
+- **Only up to the segment judged.** An owner that comes back between
+  the judgment and the drop appends above it, and those segments are not
+  in the bucket yet.
+- **A landing, not a removal.** It reuses the transition the store
+  already makes crash-safe and the simulation already checks, and leaves
+  the tenure's own files where every later call expects them.
+
+### What it deliberately does not do
+
+- **An absent history is not coverage.** An actor whose ownership record
+  and history were removed (ADR 0054) has no key to return, so its
+  tenures' bytes stay. A removal takes only an actor whose record named
+  no witness and no tail, so such bytes are of an earlier tenure whose
+  landing was lost; they stay until the app is deleted or the data
+  directory is replaced. Reading "no history" as "nothing needed" would
+  also drop bytes of an actor whose listing is empty for any other
+  reason, a prefix misread among them.
+- **A later generation is not coverage.** Rule 6 lets a takeover skip a
+  store when the bucket's head is of a later generation, and the store's
+  bytes are then read by nobody. But a later generation also follows an
+  accepted loss, where the bucket does not hold them, and the sweep
+  drops only what the bucket returns. So a tenure whose segments a later
+  generation's compaction collected (one retention window, an hour by
+  default, after a snapshot above them) keeps its bytes. This is the
+  common case for an actor that kept writing after the landing was lost;
+  dropping on rule 6 is left for a later change, with its own review.
+- **Apps the node no longer serves** are not swept: their bytes count in
+  `wasmkeep_witness_orphan_bytes`, as before.
+- **No retry on the owner's side**, and nothing new on the wire.
+
+### As built
+
+- The rule's store side is `wasmkeep_cluster::witness::Store::held` and
+  `Store::sweep`; the clock, the bucket read and the pass are the
+  server's `cluster::witness` (`Witness::sweep_pass`, one task per app's
+  runtime). The age is `ClusterConfig::witness_sweep_age`, a day, with
+  no flag: tests shorten it, and a shorter age cannot drop anything the
+  bucket does not return.
+- Exported: `wasmkeep_witness_sweeps_total{outcome}` (`dropped`,
+  `not_in_bucket`, `unnamed`, `failed`) and
+  `wasmkeep_witness_swept_bytes_total`; the existing
+  `wasmkeep_witness_bytes` falls with a drop. A drop is logged at `info`
+  with the actor and the bytes.
+- **Tested.** The store's unit tests (`crates/wasmkeep-cluster/tests/witness_sweep.rs`):
+  a drop leaves the tenure with its landing mark, an append made after
+  the judgment is kept, a judgment overtaken by a landing or by another
+  tenure of the same name does nothing, a sweep cut at each disk step
+  leaves one chain. The node's (`cluster::witness`): nothing is asked
+  before the age, a call during the read leaves the tenure, a kept tenure
+  is asked again only an age later, a digest name is never asked, a drain
+  reports at once after a drop. `sim/tests/madsim_witness_retire.rs`
+  sweeps between any two steps with the judgment, the read and the drop
+  apart; its mutants of a sweep that does not read the bucket and of one
+  that drops past the segment judged leave a takeover that cannot seal
+  its tail. On three nodes (`tests/cluster/witness_sweep.rs`, over TLS):
+  the issue's sequence (a write held on the witness, the witness stopped
+  before its landing, the owner stopped cleanly, the witness restarted)
+  is swept once the age passes; an owner cut off with writes held only on
+  the witness is judged and kept, and the takeover serves them all.
 
 ## Not settled
 

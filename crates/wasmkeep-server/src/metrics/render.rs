@@ -139,6 +139,25 @@ pub(super) fn render_with(m: &Metrics, gauges: Gauges, identities: &[Identity]) 
         "Segments a takeover uploaded from a witness's store.",
         m.witness_tail_segments.load(Ordering::Relaxed),
     );
+    head(
+        &mut out,
+        "wasmkeep_witness_sweeps_total",
+        "counter",
+        "Tenures no owner called about for a day that the witness store's sweep judged, by outcome (dropped once the bucket returned their last segment; kept otherwise).",
+    );
+    m.witness_sweeps.each(|labels, v| {
+        let _ = writeln!(
+            out,
+            "wasmkeep_witness_sweeps_total{{{labels}}} {}",
+            v.load(Ordering::Relaxed)
+        );
+    });
+    counter(
+        &mut out,
+        "wasmkeep_witness_swept_bytes_total",
+        "Bytes the witness store's sweep dropped, once the bucket returned what they ended with.",
+        m.witness_swept_bytes.load(Ordering::Relaxed),
+    );
     counter(
         &mut out,
         "wasmkeep_witness_tails_started_total",
