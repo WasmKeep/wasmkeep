@@ -934,7 +934,12 @@ pub(super) async fn execute_settled(
                     } else if let Some(actor) = rel.strip_prefix("owners/").or_else(|| rel.strip_prefix("leases/")) {
                         actor_name(actor, "")?;
                         let body = history::get(target, &Key::parse(key(&state, &rel))?, None, META_MAX).await?;
-                        let generation = if rel.starts_with("owners/") {
+                        let generation = if rel.starts_with("owners/") && let Some(mark) = wasmkeep_cluster::removal::Mark::decode(&body) {
+                            // A removal's mark (ADR 0054): its generation
+                            // is collected as a record's is, so no actor of
+                            // the restored app reuses one it had.
+                            Some(mark.generation)
+                        } else if rel.starts_with("owners/") {
                             let record = OwnerRecord::decode(&body);
                             // The restore replaces the app's state, records
                             // included: a witness or a tail (ADR 0046) is

@@ -702,6 +702,9 @@ impl LeaseHold {
         // A record that carries a pointer, refused while the gate looked
         // closed: the gate read again, at most once, and tried again.
         let mut gate_read = false;
+        // A stale removal's mark met (ADR 0054, section 4): finished here,
+        // at most once, then the acquisition tried again.
+        let mut finished = false;
         let acquired = loop {
             // ADR 0035, section 2: after the authoritative read, before the
             // write, this process's local evidence goes into the attempt.
@@ -754,6 +757,16 @@ impl LeaseHold {
             {
                 gate_read = true;
                 if cluster.witness_gate(true).await {
+                    continue;
+                }
+            }
+            if let Err(AcquireError::Removing { mark, version }) = &acquired
+                && !finished
+                && listed.is_none()
+                && mark.stale(now_ms(), &cluster.lease_config)
+            {
+                finished = true;
+                if cluster.finish_removal(address, *mark, version).await {
                     continue;
                 }
             }
@@ -840,6 +853,11 @@ impl LeaseHold {
             ))),
             // Only an expiry's acquisition gives it (ADR 0028).
             Err(AcquireError::Changed) => Err(OwnershipError::Refused(RECORD_CHANGED.into())),
+            // ADR 0054: a removal under way, or one left that this node
+            // could not finish now.
+            Err(AcquireError::Removing { .. }) => Err(OwnershipError::Unavailable(
+                "the actor's ownership record is being removed (an ended actor); retry".into(),
+            )),
         }
     }
 
@@ -945,6 +963,19 @@ impl LeaseHold {
             });
         }
         // Dropped with an empty cell: sends nothing.
+    }
+
+    /// Ends the hold for a removal (ADR 0054, section 4): taken out of its
+    /// cell, so this node stops acting as the actor's owner and no upload
+    /// of it is acknowledged any more, with no release sent. Gives the
+    /// hold and the lease epoch it was acquired in; the removal then
+    /// writes its mark over the hold's version, or hands the hold back
+    /// ([`Cluster::release_taken`]).
+    pub(crate) fn take_for_removal(self) -> Option<(Hold, u64)> {
+        let hold = self.take()?;
+        let epoch = self.epoch;
+        drop(self); // finds no hold: sends nothing
+        Some((hold, epoch))
     }
 
     /// Takes the hold out: this node stops acting as owner before any
@@ -1675,6 +1706,7 @@ impl Cluster {
     /// for its idle pass (ADR 0042, section 3).
     fn release_landed(&self, hold: &Hold, written: Option<wasmkeep_cluster::lease::Version>) {
         self.pending.release_landed(hold);
+        self.ended_after_release(hold);
         self.expired_deleted.released(hold, written.as_ref());
         self.note_idle_release(hold, written);
     }
@@ -1706,6 +1738,25 @@ impl Cluster {
                  its lease is valid again"
             );
         }
+    }
+
+    /// Releases a hold a removal took out and did not end
+    /// ([`LeaseHold::take_for_removal`]), in the background, as dropping
+    /// it would have.
+    pub(crate) fn release_taken(self: &Arc<Self>, hold: Hold) {
+        let cluster = Arc::clone(self);
+        let in_flight = InFlight::start(&cluster.pending.in_flight);
+        tokio::spawn(async move {
+            let _in_flight = in_flight;
+            cluster.release_or_park(hold).await;
+        });
+    }
+
+    /// A hold a removal ended with its mark (ADR 0054, section 4): its
+    /// local evidence ends, as after a release that landed. The record is
+    /// the mark, then absent: nothing is acknowledged for that history.
+    pub(crate) fn removal_ended(&self, hold: &Hold) {
+        self.pending.release_landed(hold);
     }
 
     /// Sends a release once; if it did not land, it waits in the pending

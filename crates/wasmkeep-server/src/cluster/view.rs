@@ -683,6 +683,19 @@ impl Cluster {
         self.collects(|peer| peer.can_blobs)
     }
 
+    /// Whether this node removes the records of its app's ended actors
+    /// (ADR 0054, section 5): the lowest-id live node of the app, as idle
+    /// expiry chooses, among the peers of 0.15 or later (every one of
+    /// them announces `records-removed`). Two nodes that each take
+    /// themselves for it are safe: each removal holds its actor.
+    pub(crate) fn collects_removals(&self) -> bool {
+        use wasmkeep_cluster::app_format::floor::Minor;
+        self.collects(|peer| {
+            Minor::of_node_version(&peer.version)
+                .is_some_and(|v| v >= wasmkeep_cluster::removal::SINCE)
+        })
+    }
+
     /// Whether this node removes its app's released node leases (ADR 0020,
     /// amendment of 2026-11-27): the lowest-id live node of the app, as
     /// idle expiry chooses, among the peers that run the removal (this

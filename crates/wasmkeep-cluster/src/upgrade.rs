@@ -445,9 +445,7 @@ pub fn records_removed<'a>(
     let nodes: Vec<String> = live
         .clone()
         .into_iter()
-        .filter(|n| {
-            Minor::of_node_version(&n.version).is_none_or(|v| v < crate::removal::SINCE)
-        })
+        .filter(|n| Minor::of_node_version(&n.version).is_none_or(|v| v < crate::removal::SINCE))
         .map(|n| format!("{} ({})", n.id, n.version))
         .collect();
     if !nodes.is_empty() {

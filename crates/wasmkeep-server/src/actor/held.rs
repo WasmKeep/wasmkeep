@@ -285,6 +285,25 @@ impl Held {
         }
     }
 
+    /// Ends the hold for a removal (ADR 0054, section 4): the capture and
+    /// the replica dropped, the lease taken out of its cell with no
+    /// release sent ([`LeaseHold::take_for_removal`]). Only for a hold
+    /// whose database is a delete's own or empty: nothing is pending.
+    pub(super) fn take_for_removal(self) -> Option<(wasmkeep_cluster::node_lease::Hold, u64)> {
+        let Self {
+            lease,
+            replica,
+            capture,
+            ..
+        } = self;
+        drop(capture);
+        // Out of its cell first: an upload of the replica's that lands
+        // after this is late, never acknowledged.
+        let taken = lease.take_for_removal();
+        drop(replica);
+        taken
+    }
+
     /// Ends the hold now, without waiting (ADR 0034, section 6): the
     /// lease's cell is emptied first (a later upload finds it gone) and its
     /// release sent in the background, then what the hold had not

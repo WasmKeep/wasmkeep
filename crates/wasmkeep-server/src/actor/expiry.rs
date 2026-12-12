@@ -168,13 +168,22 @@ pub(super) enum Expired {
     Kept(&'static str),
     /// Not deleted: refused or failed (the bucket, the restore).
     Refused(String),
+    /// Found deleted and old enough, and removed inline (ADR 0054,
+    /// section 5): its record, its last history and its entries are gone,
+    /// or its mark is left for a finisher.
+    Removed,
 }
 
 impl ActorState {
     /// The expiry job: acquire the actor only as the listing showed its
     /// record (`listed`, its `ETag`), restore it, and delete it unless its
     /// database holds an alarm or it has a socket. Runs no guest code.
-    pub(super) async fn expire_idle(&mut self, listed: String, idle_origin_ms: u64) -> Expired {
+    pub(super) async fn expire_idle(
+        &mut self,
+        listed: String,
+        idle_origin_ms: u64,
+        modified_ms: u64,
+    ) -> Expired {
         let Some(cluster) = self.cluster.clone() else {
             return Expired::Refused("not in a cluster".into());
         };
@@ -244,6 +253,20 @@ impl ActorState {
         if deleted_at_head(replaced.as_deref(), head) {
             match compact_at(&cluster, &self.address, head).await {
                 Ok(true) => {
+                    // ADR 0054, section 5: a deleted actor whose record
+                    // is older than `ended_record_age` is removed here,
+                    // under this hold, instead of released.
+                    if cluster.records_removed_gate(false).await
+                        && let Ok(Ok(history)) = self.judge_ended(&cluster, modified_ms).await
+                    {
+                        return match self.remove_under_hold(&cluster, history, "expiry").await {
+                            super::removal::Removal::Removed => Expired::Removed,
+                            super::removal::Removal::Changed => Expired::Changed,
+                            super::removal::Removal::Refused(why) => Expired::Refused(why),
+                            super::removal::Removal::Kept(why) => Expired::Kept(why),
+                            super::removal::Removal::NotEnded(_) => Expired::Kept("deleted"),
+                        };
+                    }
                     cluster.expired_deleted.expect(key, generation);
                     return Expired::Kept("deleted");
                 }
@@ -400,6 +423,21 @@ async fn pass(
             .map(|(_, n)| n.clone())
             .collect();
         let folder = cluster.state_root().key(Family::Owners, class);
+        // ADR 0054, section 3: an actor with an entry in the ended index
+        // is not taken (any entry counts: a listing shows no record's
+        // generation); the removal pass judges it. Listed only once the
+        // gate is open: no entry is written before.
+        let ended = if cluster.records_removed_gate(false).await {
+            match cluster.ended_of_class(class).await {
+                Ok(ended) => ended,
+                Err(e) => {
+                    tracing::warn!(%class, error = %e, "idle expiry: listing the ended index failed");
+                    continue;
+                }
+            }
+        } else {
+            HashSet::new()
+        };
         // Every record due in the window, in the listing's order: the
         // gauge's count, then visited in rounds while the budget and the
         // pass period last.
@@ -407,7 +445,8 @@ async fn pass(
             listed,
             &with_alarm,
             |l| {
-                skipped.contains(&(class.clone(), l.name.clone(), l.version.clone()))
+                ended.contains(&l.name)
+                    || skipped.contains(&(class.clone(), l.name.clone(), l.version.clone()))
                     || cluster
                         .expired_deleted
                         .is_deleted(&format!("{folder}/{}", l.name), &l.version)
@@ -470,6 +509,11 @@ async fn visit(
     for (l, outcome) in outcomes {
         let reason = match &outcome {
             Expired::Done => continue,
+            // Spends the cap of visits to deleted actors.
+            Expired::Removed => {
+                found_deleted += 1;
+                continue;
+            }
             Expired::Changed => "changed",
             Expired::Kept(reason) => reason,
             Expired::Refused(_) => "failed",
@@ -512,11 +556,12 @@ async fn expire_one(
     }
     let etag = listed.version.clone();
     let origin = listed.idle_origin_ms();
+    let modified = listed.modified_ms;
     let job =
         inner
             .mailboxes
             .submit_wait(&address, ADMISSION_WAIT, move |state: &mut ActorState| {
-                Box::pin(state.expire_idle(etag, origin))
+                Box::pin(state.expire_idle(etag, origin, modified))
             });
     let outcome = match tokio::time::timeout(EXPIRE_WAIT, job).await {
         Ok(Ok(outcome)) => outcome,
@@ -530,7 +575,7 @@ async fn expire_one(
         Expired::Refused(why) => {
             tracing::debug!(app = %crate::logging::app(&address), actor = %crate::logging::actor(&address), %why, "idle expiry: not deleted");
         }
-        Expired::Changed | Expired::Kept(_) => {}
+        Expired::Changed | Expired::Kept(_) | Expired::Removed => {}
     }
     // Released (or never acquired): the next event, wherever it lands,
     // restores the actor. One found in use is left as it is.

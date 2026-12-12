@@ -165,10 +165,7 @@ pub fn removable(keys: &[String], g: u64) -> (Vec<String>, Vec<String>) {
     // Older objects first (in key order), then the head's snapshot, then
     // the head's segment.
     deletable.sort_by_key(|(id, kind, key)| (Some(*id) == head, *kind, key.clone()));
-    (
-        deletable.into_iter().map(|(_, _, key)| key).collect(),
-        kept,
-    )
+    (deletable.into_iter().map(|(_, _, key)| key).collect(), kept)
 }
 
 /// Why a removal or a finish stopped before its end.
@@ -260,7 +257,9 @@ pub async fn raise_floor<S: Store>(store: &S, key: &str, g: u64) -> Result<(), R
         generation: g,
         markers: found.markers,
     };
-    let raised = generation_floor::raise(store, key, to).await.map_err(floor)?;
+    let raised = generation_floor::raise(store, key, to)
+        .await
+        .map_err(floor)?;
     if raised.generation >= g {
         Ok(())
     } else {
@@ -538,10 +537,7 @@ mod tests {
             assert_eq!(Mark::decode(junk.as_bytes()), None, "{junk:?}");
         }
         // Never a record, nor a record a mark.
-        assert_eq!(
-            crate::node_lease::OwnerRecord::decode(&mark.encode()),
-            None
-        );
+        assert_eq!(crate::node_lease::OwnerRecord::decode(&mark.encode()), None);
     }
 
     #[test]
@@ -568,7 +564,12 @@ mod tests {
         );
         let rest = key.strip_prefix(&ended_class(&root, "chat")).unwrap();
         assert_eq!(parse_entry(rest), Some(("%52oom", 7)));
-        for junk in ["a/7", "a/b/00000000000000000007", "/00000000000000000007", "a"] {
+        for junk in [
+            "a/7",
+            "a/b/00000000000000000007",
+            "/00000000000000000007",
+            "a",
+        ] {
             assert_eq!(parse_entry(junk), None, "{junk:?}");
         }
         assert_eq!(
@@ -628,7 +629,10 @@ mod tests {
                 txid: 8,
             }),
         ];
-        assert_eq!(removable(&reset, 5).0, vec![reset[1].clone(), reset[0].clone()]);
+        assert_eq!(
+            removable(&reset, 5).0,
+            vec![reset[1].clone(), reset[0].clone()]
+        );
         assert_eq!(removable(&reset, 4).0, Vec::<String>::new());
     }
 }

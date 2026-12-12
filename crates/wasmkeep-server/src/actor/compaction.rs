@@ -786,6 +786,15 @@ impl Cluster {
         }
     }
 
+    /// Whether the app is neither deleted nor restoring, from its markers
+    /// read now (`Err`: why not, or no answer).
+    pub(crate) async fn app_markers_open(&self) -> Result<(), String> {
+        match self.fresh_app_epoch().await {
+            Ok(_) => Ok(()),
+            Err(Markers::Gone(why) | Markers::Unread(why)) => Err(why),
+        }
+    }
+
     /// The app's epoch as its markers give it now, read again from the
     /// bucket (ADR 0030, section 2: `recreated` and `restored`), or why the
     /// pass compacts nothing: the app has a tombstone or is restoring, or

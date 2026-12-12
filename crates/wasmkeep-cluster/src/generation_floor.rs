@@ -846,11 +846,15 @@ pub async fn plan_clean<B: crate::store::Store, C: Clock>(
         let owner = format!("{owners}{tail}");
         let record = match bucket.get(&owner).await.map_err(bucket_err)? {
             None => None,
-            Some((body, _)) => Some(
-                crate::node_lease::OwnerRecord::decode(&body)
-                    .ok_or(CleanError::Unknown { key: owner })?
-                    .generation,
-            ),
+            // A removal's mark (ADR 0054) carries the generation it ends.
+            Some((body, _)) => Some(match crate::removal::Mark::decode(&body) {
+                Some(mark) => mark.generation,
+                None => {
+                    crate::node_lease::OwnerRecord::decode(&body)
+                        .ok_or(CleanError::Unknown { key: owner })?
+                        .generation
+                }
+            }),
         };
         leftovers.push(judge(key, read.generation(), record));
     }

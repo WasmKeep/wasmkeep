@@ -129,6 +129,14 @@ pub(super) struct ServeArgs {
     #[arg(long)]
     pub(super) no_lease_removal: bool,
 
+    /// Seconds the ownership record of an ended actor (deleted, or never
+    /// written) stays unwritten before it is removed with its last history
+    /// (ADR 0054): a day by default, two hours at least. Under `existing`
+    /// access a deleted name is unknown again after this. Removals start
+    /// once the app's upgrade to 0.15 is finalized.
+    #[arg(long, value_name = "SECS", default_value_t = 86_400, value_parser = clap::value_parser!(u64).range(7_200..))]
+    pub(super) ended_record_age_secs: u64,
+
     /// Seconds a request for an actor whose node died or is stopping is
     /// kept until another node can take the actor over, instead of a 503
     /// at once: a GET or HEAD without a body, or a WebSocket upgrade,
@@ -956,6 +964,7 @@ pub(super) fn serve(mut args: ServeArgs) -> anyhow::Result<()> {
             if args.no_lease_removal {
                 cluster.lease_removal = None;
             }
+            cluster.ended_record_age = std::time::Duration::from_secs(args.ended_record_age_secs);
             cluster.failover_wait = args.failover_wait_secs.map(std::time::Duration::from_secs);
             // Three quarters of the connections stay for everything else.
             cluster.failover_wait_max = max_connections / 4;

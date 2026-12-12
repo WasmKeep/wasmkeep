@@ -752,6 +752,12 @@ pub(super) fn render_with(m: &Metrics, gauges: Gauges, identities: &[Identity]) 
         "Idle-expiry candidates kept, by reason (the record changed since the listing, an alarm, a socket, active here, or failed).",
         &m.expiry_kept,
     );
+    family(
+        &mut out,
+        "wasmkeep_records_removed_total",
+        "Ownership records of ended actors removed with their last history (ADR 0054), by who removed them: the removal pass, idle expiry, or a finisher of a removal another node left.",
+        &m.records_removed,
+    );
     counter(
         &mut out,
         "wasmkeep_websocket_sweep_reads_total",
