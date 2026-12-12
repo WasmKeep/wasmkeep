@@ -8261,3 +8261,40 @@ async fn a_node_deletes_only_the_move_request_with_its_id() {
         cluster.moves()
     );
 }
+
+/// Idle expiry's window (ADR 0054, section 6; #479): at most
+/// `PAGES_PER_PASS` pages of 1,000 records of a class a pass, its cursor
+/// the last name listed; from there the next window lists the rest and
+/// says the class's end was reached. A pass starts up to 1,000 expiries.
+#[tokio::test]
+async fn an_expiry_window_lists_at_most_its_pages_from_the_cursor() {
+    use wasmkeep_cluster::expiry::{Budget, MAX_PER_PASS, PAGES_PER_PASS};
+    use wasmkeep_cluster::store::{PAGE, Store as _};
+    let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let c = fast_node("a", &store);
+    let folder = c.state_root().key(Family::Owners, "c");
+    let total = PAGES_PER_PASS * PAGE + 500;
+    for i in 0..total {
+        c.control_keys
+            .put(&format!("{folder}/n{i:06}"), vec![0])
+            .await
+            .unwrap();
+    }
+    let (first, to) = c
+        .list_owner_window("c", None, PAGES_PER_PASS)
+        .await
+        .unwrap();
+    assert_eq!(first.len(), PAGES_PER_PASS * PAGE);
+    let last = format!("n{:06}", PAGES_PER_PASS * PAGE - 1);
+    assert_eq!(to.as_deref(), Some(last.as_str()));
+    assert!(first.iter().all(|l| !l.version.is_empty()));
+    let (rest, end) = c
+        .list_owner_window("c", to.as_deref(), PAGES_PER_PASS)
+        .await
+        .unwrap();
+    assert_eq!(rest.len(), 500);
+    assert_eq!(rest[0].name, format!("n{:06}", PAGES_PER_PASS * PAGE));
+    assert_eq!(end, None);
+    assert_eq!(MAX_PER_PASS, 1_000);
+    assert_eq!(Budget::default().expiries, 1_000);
+}

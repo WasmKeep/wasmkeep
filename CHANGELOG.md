@@ -30,6 +30,37 @@ The text under a version's heading is its GitHub release text
 - **`kind = "mysql"` and `kind = "nats"`, and `mysql://` and `nats://`
   URLs, are refused naming the release that adds them** rather than as
   a kind not built yet.
+- **Passes over ownership records cost what they find, not what the app
+  ever created** (ADR 0054, sections 6 and 8; #478, #479, #473, #483).
+  No new object or format in the bucket: a 0.14 node beside a 0.15 one
+  sees no difference.
+  - **Idle expiry** lists a window of `owners/<class>/` per class and
+    pass, at most ten pages of 1,000 records, from a cursor that
+    survives passes and wraps at the class's end, and ends up to 1,000
+    actors a pass (was 100), starting none once the pass period has
+    passed. A pass cut short goes on next time from just after the last
+    actor it visited, and the classes take turns being listed first.
+    `wasmkeep_expiry_due` now counts the records past their limit in the
+    windows a pass listed.
+  - **The idle sweep** streams its listing of `owners/` and keeps only
+    the oldest records it may judge in a bounded heap, and the cached
+    judgments still listed: its memory is bounded by its caps, not by the
+    number of records.
+  - **The removal of node leases** reads the ownership records of every
+    app in pages of 1,000, at most ten pages a round and inside the
+    round's time budget, eight reads at once, with a cursor that survives
+    rounds and failed requests. A sweep answers for the leases due when
+    it began; one due later waits for the next. What a record names is
+    kept by the `ETag` of the body read, so a later sweep reads only the
+    records written since (up to a million kept). With 100,000 records
+    a round stays inside its budget.
+  - **Fenced and stale node leases are removed** (#483). A `fenced`
+    lease older than the removal period (a day by default) is removed by
+    the same steps as a `released` one, once no record names its node. A
+    `live` lease not written for the removal period, by its own date and
+    by the bucket's, is first fenced by the conditional write a takeover
+    makes; a later round removes it. Counted by
+    `wasmkeep_node_lease_removals_total{outcome="fenced"}`.
 
 ## 0.14.1 (2026-12-11)
 

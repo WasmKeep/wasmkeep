@@ -742,23 +742,29 @@ impl Cluster {
         wasmkeep_cluster::expiry::collects(&self.node_id, others.map(|(id, _)| id.as_str()))
     }
 
-    /// The ownership records of class `class` (ADR 0028): one listing of
-    /// `owners/<class>/`, each with its key after that folder, its
-    /// last-modified time and its `ETag`.
-    pub(crate) async fn list_owner_records(
+    /// A window of the ownership records of class `class` (ADR 0028; ADR
+    /// 0054, section 6): at most `pages` pages of `owners/<class>/` from
+    /// just after the record `after` (from the first, `None`), each with
+    /// its key after that folder, its last-modified time and its `ETag`,
+    /// in the store's order. With them, the last name listed if the
+    /// listing stopped before the class's end, `None` if it reached it.
+    pub(crate) async fn list_owner_window(
         &self,
         class: &str,
-    ) -> Result<Vec<wasmkeep_cluster::expiry::Listed>, String> {
+        after: Option<&str>,
+        pages: usize,
+    ) -> Result<(Vec<wasmkeep_cluster::expiry::Listed>, Option<String>), String> {
         use wasmkeep_cluster::store::Store as _;
         let folder = format!("{}/", self.root.key(Family::Owners, class));
-        let listed = self
-            .control_keys
-            .list(&folder)
-            .await
-            .map_err(|e| e.to_string())?;
-        Ok(listed
-            .into_iter()
-            .filter_map(|m| {
+        let mut from = after.map(|name| format!("{folder}{name}"));
+        let mut out = Vec::new();
+        for _ in 0..pages {
+            let page = self
+                .control_keys
+                .list_page(&folder, from.as_deref(), wasmkeep_cluster::store::PAGE)
+                .await
+                .map_err(|e| e.to_string())?;
+            out.extend(page.objects.into_iter().filter_map(|m| {
                 let name = m.key.strip_prefix(&folder)?;
                 (!name.is_empty() && !name.contains('/')).then(|| {
                     wasmkeep_cluster::expiry::Listed {
@@ -768,8 +774,14 @@ impl Cluster {
                         idle_since_ms: None,
                     }
                 })
-            })
-            .collect())
+            }));
+            match page.next {
+                Some(next) => from = Some(next),
+                None => return Ok((out, None)),
+            }
+        }
+        let to = from.and_then(|key| key.strip_prefix(&folder).map(str::to_owned));
+        Ok((out, to))
     }
 
     /// The ownership records of this app that name this node as their

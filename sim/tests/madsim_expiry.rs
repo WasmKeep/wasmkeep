@@ -9,9 +9,11 @@
 //! only while the hold may act), sometimes setting or clearing its alarm
 //! (in the actor's database, then in the alarm index, best effort), then a
 //! release, as a hibernation. Now and then it runs an expiry pass as the
-//! collecting node does: one listing of `owners/` (versions and
-//! last-modified times), one of `alarms/`, the candidates of
-//! `wasmkeep_cluster::expiry::candidates`, and for each, after a pause (the
+//! collecting node does: a window of two records of `owners/` (versions and
+//! last-modified times) from the node's cursor, one listing of `alarms/`,
+//! the due records of the window (`wasmkeep_cluster::expiry::due`), one
+//! visited a pass, in key order, the cursor moved on as the server moves it
+//! (`wasmkeep_cluster::expiry::next_cursor`), and for each, after a pause (the
 //! job waits in the actor's mailbox), the expiry's own acquisition
 //! (`Owners::acquire_unchanged`: released, and the version listed), a
 //! check of the restored database for an alarm, and the delete, recorded
@@ -52,7 +54,7 @@ use std::time::Duration;
 
 use madsim::runtime::Handle;
 use madsim::time::{Instant, sleep};
-use wasmkeep_cluster::expiry::{Listed, candidates};
+use wasmkeep_cluster::expiry::{Listed, candidates, due, next_cursor};
 use wasmkeep_cluster::lease::{Bucket as _, Clock, LeaseConfig};
 use wasmkeep_cluster::node_lease::{AcquireError, OwnerRecord, Owners, Released};
 use wasmkeep_sim::driver::{Env, SkewedClock};
@@ -263,6 +265,7 @@ async fn run_node(
         let client = EpBucket::connect().await;
         // In memory: lost with the process.
         let mut queue: Vec<Due> = Vec::new();
+        let mut cursor: Option<String> = None;
         while !node.lost() {
             match rng.below(100) {
                 0..=39 => {
@@ -276,7 +279,10 @@ async fn run_node(
                         queue.extend(due);
                     }
                 }
-                40..=54 => expiry_pass(&node, &client, clock, env, &mut rng, wrong, &shared).await,
+                40..=54 => {
+                    let pass = Pass { clock, env, wrong };
+                    expiry_pass(&node, &client, pass, &mut cursor, &mut rng, &shared).await;
+                }
                 55..=64 if wrong.idle_passes => {
                     idle_passes(&node, env, &mut rng, wrong, &mut queue, &shared).await;
                 }
@@ -396,16 +402,34 @@ async fn idle_passes(
     }
 }
 
-/// An expiry pass: the listings, the candidates, then each one's expiry.
-async fn expiry_pass(
-    node: &LeaseNode<EpBucket, SkewedClock<impl Fn() -> u64 + Copy>>,
-    client: &EpBucket,
-    clock: SkewedClock<impl Fn() -> u64 + Copy>,
+/// Records an expiry pass lists, from its cursor: a window of two of the
+/// three actors, so passes take the class over cycles (ADR 0054, section
+/// 6).
+const WINDOW: usize = 2;
+
+/// Expiries a pass starts, at most: fewer than a window may hold, so some
+/// passes are cut short and go on from the last actor they visited.
+const PER_PASS: usize = 1;
+
+/// What an expiry pass runs with.
+struct Pass<C> {
+    clock: C,
     env: SimEnv,
-    rng: &mut Rng,
     wrong: Wrong,
+}
+
+/// An expiry pass: the listings, a window of the records from `cursor`,
+/// its due records in key order, then each one's expiry, and the cursor
+/// moved on as the server moves it (`next_cursor`).
+async fn expiry_pass<F: Fn() -> u64 + Copy>(
+    node: &LeaseNode<EpBucket, SkewedClock<F>>,
+    client: &EpBucket,
+    pass: Pass<SkewedClock<F>>,
+    cursor: &mut Option<String>,
+    rng: &mut Rng,
     shared: &Mutex<Shared>,
 ) {
+    let Pass { clock, env, wrong } = pass;
     let Ok(owners) = client.list_versions(OWNERS).await else {
         return;
     };
@@ -420,7 +444,7 @@ async fn expiry_pass(
             .filter_map(|(k, _, _)| k.strip_prefix(ALARMS).map(str::to_owned))
             .collect()
     };
-    let listed = owners
+    let mut listed: Vec<Listed> = owners
         .into_iter()
         .filter_map(|(k, version, modified_ms)| {
             Some(Listed {
@@ -430,11 +454,21 @@ async fn expiry_pass(
                 idle_since_ms: None,
             })
         })
+        .filter(|l| cursor.as_ref().is_none_or(|c| &l.name > c))
         .collect();
+    listed.sort_by(|a, b| a.name.cmp(&b.name));
+    // The window, and where it stopped if not at the class's end.
+    let listed_to = (listed.len() > WINDOW).then(|| listed[WINDOW - 1].name.clone());
+    listed.truncate(WINDOW);
     // The listing's times are the bucket's (since the start); this node's
     // clock is skewed.
     let now = clock.now_ms().saturating_sub(EPOCH_MS);
-    for c in candidates(listed, &alarmed, |_| false, now, IDLE_MS, 100) {
+    let due = due(listed, &alarmed, |_| false, now, IDLE_MS);
+    let cut = due.len() > PER_PASS;
+    let chosen: Vec<Listed> = due.into_iter().take(PER_PASS).collect();
+    let from = cursor.take();
+    *cursor = next_cursor(from, listed_to, chosen.last().map(|l| l.name.clone()), cut);
+    for c in chosen {
         // The job waits in the actor's mailbox a while.
         sleep(Duration::from_millis(rng.below(300))).await;
         let key = format!("{OWNERS}{}", c.name);

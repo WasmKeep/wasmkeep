@@ -19,12 +19,35 @@ pub struct ObjectMeta {
     pub etag: Option<String>,
 }
 
+/// One page of a listing ([`Store::list_page`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Page {
+    /// The objects of the page, in the store's order.
+    pub objects: Vec<ObjectMeta>,
+    /// Where the next page starts (after this key), when the page was
+    /// full; `None`: the listing ended here.
+    pub next: Option<String>,
+}
+
+/// Objects a page holds at most: what one listing request of S3 returns.
+pub const PAGE: usize = 1_000;
+
 /// A bucket that lists, copies, writes and deletes, beyond conditional
 /// writes.
 #[allow(async_fn_in_trait)]
 pub trait Store: Bucket {
     /// Every object under `prefix`, in key order.
     async fn list(&self, prefix: &str) -> Result<Vec<ObjectMeta>, BucketError>;
+    /// At most `max` objects under `prefix` whose keys come after `after`
+    /// in the store's order (all of them from the start, `None`): one
+    /// listing request for `max` up to [`PAGE`]. A caller keeps
+    /// [`Page::next`] to list the next page later, in another pass.
+    async fn list_page(
+        &self,
+        prefix: &str,
+        after: Option<&str>,
+        max: usize,
+    ) -> Result<Page, BucketError>;
     /// The names of the folders directly under `prefix` (which ends in
     /// `/`), as written.
     async fn list_dirs(&self, prefix: &str) -> Result<Vec<String>, BucketError>;
@@ -34,4 +57,24 @@ pub trait Store: Bucket {
     async fn put(&self, key: &str, body: Vec<u8>) -> Result<(), BucketError>;
     /// Deletes `key` (absent is fine).
     async fn delete(&self, key: &str) -> Result<(), BucketError>;
+}
+
+/// A page cut from a whole listing in key order, for a store that lists
+/// only whole prefixes (a test's or a simulation's): the objects after
+/// `after`, at most `max`.
+#[must_use]
+pub fn page_of(mut listed: Vec<ObjectMeta>, after: Option<&str>, max: usize) -> Page {
+    listed.sort();
+    let mut objects: Vec<ObjectMeta> = listed
+        .into_iter()
+        .filter(|m| after.is_none_or(|a| m.key.as_str() > a))
+        .take(max.saturating_add(1))
+        .collect();
+    let next = if objects.len() > max {
+        objects.truncate(max);
+        objects.last().map(|m| m.key.clone())
+    } else {
+        None
+    };
+    Page { objects, next }
 }

@@ -81,21 +81,6 @@ impl Sweep {
             .saturating_add(cluster.lease_config.max_skew_ms());
         let age = window.saturating_add(MARGIN_MS);
         let prefix = cluster.state_root().bucket_key(Family::Owners, "");
-        let listed = list_listed(&cluster.store, &prefix, Some(cluster.lease_attempt)).await;
-        let mut listed = match listed {
-            Ok(listed) => listed.into_iter().map(|(_, meta)| meta).collect::<Vec<_>>(),
-            Err(_) => {
-                count("failed");
-                return;
-            }
-        };
-        listed.sort_by(|a, b| {
-            a.last_modified
-                .cmp(&b.last_modified)
-                .then(a.location.cmp(&b.location))
-        });
-        // Keep cached judgments only while that exact record is listed.
-        // At capacity, keep the cache and rotate through the uncached tail.
         // Object-store paths normalize slashes and encode segments when
         // keys are built; strip the prefix in that same representation.
         let bucket_prefix = Path::from(cluster.state_root().prefix());
@@ -104,49 +89,42 @@ impl Sweep {
         } else {
             format!("{bucket_prefix}/")
         };
-        // Keys are kept as written (each segment unescaped), the form a
-        // release queues its entry under and `address_of` decodes: a
-        // listed location escapes a `%` of an escaped name once more.
-        let present: HashSet<_> = listed
-            .iter()
-            .filter_map(|m| Some((written_key(&bucket_prefix, &m.location)?, m.e_tag.clone()?)))
-            .collect();
-        self.skipped.retain(|entry| present.contains(entry));
-        // Unvisited records come before repeaters (including records without
-        // ETags and passes that never acquired). Wrap only after the tail.
-        if let Some(cursor) = &self.cursor {
-            let split = listed
-                .partition_point(|m| (m.last_modified.into(), m.location.to_string()) <= *cursor);
-            listed.rotate_left(split);
-        }
-        let candidates: Vec<_> = listed
-            .into_iter()
-            .filter_map(|meta| {
-                if modified(&meta).saturating_add(age) >= now {
-                    return None;
-                }
-                let key = written_key(&bucket_prefix, &meta.location)?;
-                let Some(address) = address_of(inner, cluster, &key) else {
-                    count("skipped");
-                    return None;
-                };
-                if !read(&inner.classes).contains_key(address.class())
-                    || inner
-                        .expiry
-                        .read()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .contains_key(address.class())
-                    || meta
-                        .e_tag
-                        .as_ref()
-                        .is_some_and(|tag| self.skipped.contains(&(key.clone(), tag.clone())))
-                {
-                    count("skipped");
-                    return None;
-                }
-                Some((key, address, meta))
+        // The listing is streamed (#473, ADR 0054 section 6): what a round
+        // keeps is bounded by its caps, not by the records listed. A
+        // listing that stalls is taken again from the start, and what the
+        // stalled one gathered is dropped.
+        let mut gathered = None;
+        for _ in 0..LIST_ATTEMPTS {
+            let mut g = Gathered::new(self.judged_max);
+            let listed = stream_listing(cluster, &prefix, |meta| {
+                g.add(self, inner, cluster, &bucket_prefix, meta, now, age);
             })
+            .await;
+            match listed {
+                Ok(()) => {
+                    gathered = Some(g);
+                    break;
+                }
+                Err(Stopped::Stalled) => {}
+                Err(Stopped::Failed) => break,
+            }
+        }
+        let Some(gathered) = gathered else {
+            count("failed");
+            return;
+        };
+        // Keep cached judgments only while that exact record is listed.
+        self.skipped = gathered.still;
+        // Unvisited records come before repeaters (including records
+        // without ETags and passes that never acquired). Wrap only after
+        // the tail.
+        let candidates: Vec<_> = gathered
+            .past
+            .into_sorted()
+            .into_iter()
+            .chain(gathered.wrapped.into_sorted())
             .take(self.judged_max)
+            .map(|c| (c.key, c.address, c.meta))
             .collect();
         // Preserve circular oldest-first order even with concurrent reads.
         let mut judging = futures_util::stream::iter(candidates)
@@ -184,6 +162,181 @@ impl Sweep {
             if queued >= QUEUED_MAX {
                 break;
             }
+        }
+    }
+}
+
+/// Listings of `owners/` a round makes before it gives up on one that
+/// stalls.
+const LIST_ATTEMPTS: u32 = 3;
+
+/// A record a round may judge, in the order the round judges them: oldest
+/// first, by last-modified time and then location.
+struct Candidate {
+    order: (std::time::SystemTime, String),
+    key: String,
+    address: ActorAddress,
+    meta: ObjectMeta,
+}
+
+impl PartialEq for Candidate {
+    fn eq(&self, other: &Self) -> bool {
+        self.order == other.order
+    }
+}
+
+impl Eq for Candidate {}
+
+impl PartialOrd for Candidate {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Candidate {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.order.cmp(&other.order)
+    }
+}
+
+/// The oldest `cap` candidates pushed, at most `cap` held at any time.
+struct Oldest {
+    cap: usize,
+    heap: std::collections::BinaryHeap<Candidate>,
+}
+
+impl Oldest {
+    fn new(cap: usize) -> Self {
+        Self {
+            cap,
+            heap: std::collections::BinaryHeap::new(),
+        }
+    }
+
+    fn push(&mut self, candidate: Candidate) {
+        if self.heap.len() < self.cap {
+            self.heap.push(candidate);
+        } else if let Some(mut newest) = self.heap.peek_mut()
+            && candidate < *newest
+        {
+            *newest = candidate;
+        }
+    }
+
+    /// Oldest first.
+    fn into_sorted(self) -> Vec<Candidate> {
+        self.heap.into_sorted_vec()
+    }
+}
+
+/// What a round keeps of its listing: the oldest candidates past the
+/// cursor and up to it, and the cached judgments still listed as that
+/// exact record (at most the cache: it keeps its capacity and rotates
+/// through the uncached tail).
+struct Gathered {
+    past: Oldest,
+    wrapped: Oldest,
+    still: HashSet<(String, String)>,
+}
+
+impl Gathered {
+    fn new(judged_max: usize) -> Self {
+        Self {
+            past: Oldest::new(judged_max),
+            wrapped: Oldest::new(judged_max),
+            still: HashSet::new(),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn add(
+        &mut self,
+        sweep: &Sweep,
+        inner: &ServiceInner,
+        cluster: &Cluster,
+        bucket_prefix: &str,
+        meta: ObjectMeta,
+        now: u64,
+        age: u64,
+    ) {
+        // Keys are kept as written (each segment unescaped), the form a
+        // release queues its entry under and `address_of` decodes: a
+        // listed location escapes a `%` of an escaped name once more.
+        let Some(key) = written_key(bucket_prefix, &meta.location) else {
+            return;
+        };
+        let cached = match &meta.e_tag {
+            Some(tag) => {
+                let entry = (key.clone(), tag.clone());
+                let cached = sweep.skipped.contains(&entry);
+                if cached {
+                    self.still.insert(entry);
+                }
+                cached
+            }
+            None => false,
+        };
+        if modified(&meta).saturating_add(age) >= now {
+            return;
+        }
+        let Some(address) = address_of(inner, cluster, &key) else {
+            count("skipped");
+            return;
+        };
+        if !read(&inner.classes).contains_key(address.class())
+            || inner
+                .expiry
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .contains_key(address.class())
+            || cached
+        {
+            count("skipped");
+            return;
+        }
+        let candidate = Candidate {
+            order: (meta.last_modified.into(), meta.location.to_string()),
+            key,
+            address,
+            meta,
+        };
+        if sweep.cursor.as_ref().is_some_and(|c| candidate.order <= *c) {
+            self.wrapped.push(candidate);
+        } else {
+            self.past.push(candidate);
+        }
+    }
+}
+
+/// Why a listing ended early.
+enum Stopped {
+    /// No key came for a request's limit: listed again.
+    Stalled,
+    /// The bucket refused it.
+    Failed,
+}
+
+/// Each object under `prefix`, given to `each` as the listing streams
+/// it, none kept here. Given up when no key comes for a request's limit
+/// (a page of up to 1,000 keys is one request): a long listing is never
+/// cut while keys keep coming. An empty prefix names no actor and lists
+/// nothing.
+async fn stream_listing(
+    cluster: &Cluster,
+    prefix: &str,
+    mut each: impl FnMut(ObjectMeta),
+) -> Result<(), Stopped> {
+    let base = prefix.trim_end_matches('/');
+    if base.is_empty() {
+        return Ok(());
+    }
+    let mut listing = cluster.store.list(Some(&Path::from(base)));
+    loop {
+        match tokio::time::timeout(cluster.lease_attempt, listing.next()).await {
+            Err(_) => return Err(Stopped::Stalled),
+            Ok(None) => return Ok(()),
+            Ok(Some(Err(_))) => return Err(Stopped::Failed),
+            Ok(Some(Ok(meta))) => each(meta),
         }
     }
 }
@@ -414,6 +567,76 @@ pub(crate) mod tests {
             .round(&service.inner, &cluster, now_ms() + 3_600_000)
             .await;
         assert_eq!(cluster.idle_passes.len(), 505);
+    }
+
+    /// #473: the two bounded heaps pick what sorting and rotating the
+    /// whole listing picked (the oldest past the cursor, then the oldest up
+    /// to it, `cap` in all), and never hold more than `cap` each, whatever
+    /// the order the listing streams in.
+    #[test]
+    fn bounded_heaps_pick_what_the_whole_sorted_listing_picked() {
+        let candidate = |at: u64, name: &str| {
+            let meta = ObjectMeta {
+                location: Path::from(format!("owners/t/{name}")),
+                last_modified: (std::time::UNIX_EPOCH + Duration::from_millis(at)).into(),
+                size: 0,
+                e_tag: None,
+                version: None,
+            };
+            Candidate {
+                order: (meta.last_modified.into(), meta.location.to_string()),
+                key: name.to_owned(),
+                address: ActorAddress::new("t", "c", name).unwrap(),
+                meta,
+            }
+        };
+        let mut seed = 7_u64;
+        let mut next = move |below: u64| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            (seed >> 33) % below
+        };
+        for _ in 0..200 {
+            let n = usize::try_from(next(60)).unwrap();
+            let cap = usize::try_from(next(12)).unwrap();
+            let listed: Vec<(u64, String)> =
+                (0..n).map(|i| (next(20), format!("n{i:02}"))).collect();
+            let cursor = if n > 0 && next(2) == 0 {
+                let (at, name) = &listed[usize::try_from(next(n as u64)).unwrap()];
+                Some(candidate(*at, name).order)
+            } else {
+                None
+            };
+            // As the round did before: sort, rotate past the cursor, take.
+            let mut all: Vec<Candidate> = listed
+                .iter()
+                .map(|(at, name)| candidate(*at, name))
+                .collect();
+            all.sort();
+            if let Some(c) = &cursor {
+                let split = all.partition_point(|x| x.order <= *c);
+                all.rotate_left(split);
+            }
+            let want: Vec<String> = all.into_iter().take(cap).map(|c| c.key).collect();
+            // Streamed into the heaps.
+            let (mut past, mut wrapped) = (Oldest::new(cap), Oldest::new(cap));
+            for (at, name) in &listed {
+                let c = candidate(*at, name);
+                if cursor.as_ref().is_some_and(|cur| c.order <= *cur) {
+                    wrapped.push(c);
+                } else {
+                    past.push(c);
+                }
+                assert!(past.heap.len() <= cap && wrapped.heap.len() <= cap);
+            }
+            let got: Vec<String> = past
+                .into_sorted()
+                .into_iter()
+                .chain(wrapped.into_sorted())
+                .take(cap)
+                .map(|c| c.key)
+                .collect();
+            assert_eq!(got, want, "{n} listed, cap {cap}");
+        }
     }
 
     #[tokio::test]

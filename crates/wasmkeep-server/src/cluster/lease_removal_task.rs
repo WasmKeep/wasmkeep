@@ -25,6 +25,7 @@ pub(super) async fn lease_removal_loop(cluster: std::sync::Weak<Cluster>) {
         horizon_ms: c.heartbeat_horizon_ms,
         config: c.lease_config,
         hold_back_ms: wasmkeep_cluster::lease_removal::HOLD_BACK_MS,
+        scan: wasmkeep_cluster::lease_removal::Scan::default(),
     };
     let bound = Duration::from_millis(wasmkeep_cluster::node_lease::forget_delete_bound_ms(
         &c.lease_config,
@@ -62,7 +63,10 @@ pub(super) async fn lease_removal_loop(cluster: std::sync::Weak<Cluster>) {
             }
             Ok(round) => {
                 for node in &round.removed {
-                    tracing::info!(%node, "removed a released node lease older than the removal period");
+                    tracing::info!(%node, "removed a released or fenced node lease older than the removal period");
+                }
+                for node in &round.fenced {
+                    tracing::info!(%node, "fenced a live node lease not written for the removal period");
                 }
                 for node in &round.ended {
                     tracing::info!(%node, "deleted the mark of a removal that did not finish");

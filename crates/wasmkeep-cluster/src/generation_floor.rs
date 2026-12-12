@@ -1266,6 +1266,14 @@ mod tests {
             ) -> Result<Vec<crate::store::ObjectMeta>, BucketError> {
                 crate::store::Store::list(&self.0, prefix).await
             }
+            async fn list_page(
+                &self,
+                prefix: &str,
+                after: Option<&str>,
+                max: usize,
+            ) -> Result<crate::store::Page, BucketError> {
+                crate::store::Store::list_page(&self.0, prefix, after, max).await
+            }
             async fn list_dirs(&self, prefix: &str) -> Result<Vec<String>, BucketError> {
                 self.0.list_dirs(prefix).await
             }

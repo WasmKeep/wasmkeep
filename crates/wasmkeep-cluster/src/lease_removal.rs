@@ -17,33 +17,56 @@
 //!   before that read ([`crate::node_lease::forget_finish_mark`]). That age
 //!   is longer than any remover sends its own delete for
 //!   ([`forget_delete_bound_ms`](crate::node_lease::forget_delete_bound_ms)).
-//! - A **released** lease of its app whose `written_at` is older than the
-//!   removal period (24 h by default, never less than the window `cluster
-//!   forget` itself waits) is removed with the command's steps after the
-//!   finalize: the lease read with its version; the gate of the mark
-//!   ([`crate::upgrade::forget_gate`]: the app's floor at `0.9` or later,
-//!   no live older node), once a round; no ownership record of any app
-//!   under the prefix naming the node (as its holder, or as its witness
-//!   or tail, ADR 0046), one scan for every due lease not
-//!   already cleared at its version; then the mark written `If-Match` on
-//!   that version and deleted ([`crate::node_lease::forget_released`]).
-//!   Two differences from the command: the gate is read before the
-//!   records (the command reads the records first), and a migration
-//!   tombstone under `owners/` names nobody (the command counts any object
-//!   it cannot read as a record as naming the node). When the gate blocks
-//!   nothing is written: never the delete without a condition that the
-//!   command falls back to.
+//! - A **released** or **fenced** lease of its app whose `written_at` is
+//!   older than the removal period (24 h by default, never less than the
+//!   window `cluster forget` itself waits) is removed with the command's
+//!   steps after the finalize: the lease read with its version; the gate
+//!   of the mark ([`crate::upgrade::forget_gate`]: the app's floor at
+//!   `0.9` or later, no live older node), once a round; no ownership
+//!   record of any app under the prefix naming the node (as its holder, or
+//!   as its witness or tail, ADR 0046), found by a sweep of the records
+//!   (below); then the mark written `If-Match` on that version and deleted
+//!   ([`crate::node_lease::forget_released`]). Two differences from the
+//!   command: the gate is read before the records (the command reads the
+//!   records first), and a migration tombstone under `owners/` names
+//!   nobody (the command counts any object it cannot read as a record as
+//!   naming the node). When the gate blocks nothing is written: never the
+//!   delete without a condition that the command falls back to.
+//! - A **live** lease of its app not written for the removal period, by
+//!   its own `written_at` and by the bucket's last-modified time both, is
+//!   fenced ([`crate::node_lease::fence`], the conditional write a
+//!   takeover makes, which keeps `written_at`): a process paused that long
+//!   finds its next conditional write refused and stops. Read again once
+//!   the fence is old enough to be read, it is a fenced lease (ADR 0054,
+//!   section 8; #483).
 //!
-//! Bounds: [`MAX_PER_ROUND`] removals and ends of marks together, oldest
-//! first, within one round period of time, and only while `go_on` says
+//! **The sweep of the records** (ADR 0054, section 8; #478). It reads the
+//! records of every app under the prefix (`state/<tenant>/<app>/owners/`,
+//! a node id can move between apps) in key order, one page of
+//! [`SCAN_PAGE`] keys at a time, at most [`SCAN_PAGES`] pages a round,
+//! within the round's time budget, reading [`SCAN_PARALLEL`] records at
+//! a time. Its cursor (the app and the last key judged) survives rounds,
+//! and a failed request ends the round but not the sweep. A sweep answers
+//! for the leases due when it began, at the versions read before its
+//! first page: one that becomes due while it runs waits for the next
+//! sweep, which starts from the first app again. What a record names (its
+//! holder, its witness or tail) is kept by the `ETag` of the body read,
+//! and a later sweep that lists the record with that `ETag` does not read
+//! it again ([`JUDGED_MAX`] records at most). A record that cannot be read
+//! as one may name any node and is never kept.
+//!
+//! Bounds: [`MAX_PER_ROUND`] removals, fences and ends of marks together,
+//! oldest first, within one round period of time, and only while `go_on` says
 //! this node is still the remover. A lease a record names, and every
 //! lease of a round the gate blocked, is held back for [`HOLD_BACK_MS`]
 //! from the end of that read; a failed request stops the round and holds
 //! the due leases of the next ones back (a round, then two, then four at
 //! most), while the listing and the end of marks go on every round. A
-//! lease the scan cleared keeps that until its version changes: a record
-//! written since names a process that rewrote the lease first, which the
-//! conditional removal then refuses.
+//! lease a sweep cleared keeps that until its version changes: a record
+//! written since its read names a process that rewrote the lease first,
+//! which the conditional removal then refuses. That is also why a sweep
+//! answers only for leases read before its first page: a record it passed
+//! may have been written before a later lease's read.
 //!
 //! Two removers at once (two nodes that each take themselves for the
 //! lowest, for a heartbeat period) are safe through the conditional write
@@ -58,22 +81,24 @@
 //!
 //! [ADR 0020]: ../../../docs/adr/0020-one-lease-per-node.md
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 
 use crate::control::Keys;
 use crate::lease::{Bucket, BucketError, Clock, LeaseConfig, Version};
 use crate::membership::{Directory, NODES_PREFIX, NodeInfo};
 use crate::node_lease::{
-    Forgot, NodeState, OwnerObject, forget_finish_mark, forget_released, forgotten,
+    Fence, Forgot, NodeLeaseObject, NodeState, OwnerObject, fence, forget_finish_mark,
+    forget_released, forgotten,
 };
-use crate::store::Store;
+use crate::store::{ObjectMeta, Store};
 
-/// The removal period by default: a released lease is removed once it is
-/// a day old.
+/// The removal period by default: a released or fenced lease is removed
+/// once it is a day old.
 pub const DEFAULT_AFTER_MS: u64 = 24 * 60 * 60 * 1000;
 
-/// Leases removed and marks ended per round, at most, together: the rest
-/// wait for the next round.
+/// Leases removed, leases fenced and marks ended per round, at most,
+/// together: the rest wait for the next round.
 pub const MAX_PER_ROUND: usize = 16;
 
 /// Keys of `nodes/` read per round, at most: a first round over many
@@ -85,6 +110,22 @@ pub const READS_PER_ROUND: usize = 64;
 /// again (ms): ten minutes. Until then it takes no place in a round and
 /// costs no read of the records or of the gate.
 pub const HOLD_BACK_MS: u64 = 10 * 60 * 1000;
+
+/// Keys of `owners/` a page of the sweep lists: one listing request.
+pub const SCAN_PAGE: usize = crate::store::PAGE;
+
+/// Pages of `owners/` the sweep lists per round, at most (and never past
+/// the round's time budget).
+pub const SCAN_PAGES: usize = 10;
+
+/// Records the sweep reads at once.
+pub const SCAN_PARALLEL: usize = 8;
+
+/// Records whose judgment (the nodes they name, by `ETag`) is kept, at
+/// most; past it, the records without one are read again at each sweep.
+/// Each costs its key, two hashes and the names (most records name
+/// nobody once released).
+pub const JUDGED_MAX: usize = 1_000_000;
 
 /// How often the remover runs a round: a lease's ttl plus grace (15 s at
 /// the defaults). A round with nothing to do is one listing of `nodes/`,
@@ -105,9 +146,9 @@ pub fn stale_mark_ms(config: &LeaseConfig) -> u64 {
         .saturating_add(config.max_skew_ms())
 }
 
-/// The youngest a released lease is removed at, whatever the period: the
-/// window of `cluster forget`, the heartbeat horizon plus a lease's ttl
-/// and grace (25 s at the defaults).
+/// The youngest a released or fenced lease is removed at, and a live one
+/// fenced at, whatever the period: the window of `cluster forget`, the
+/// heartbeat horizon plus a lease's ttl and grace (25 s at the defaults).
 pub fn least_age_ms(config: &LeaseConfig, horizon_ms: u64) -> u64 {
     horizon_ms
         .saturating_add(config.ttl_ms())
@@ -117,8 +158,8 @@ pub fn least_age_ms(config: &LeaseConfig, horizon_ms: u64) -> u64 {
 /// What a remover is given.
 #[derive(Debug, Clone, Copy)]
 pub struct Settings {
-    /// The removal period (ms): a released lease older than this is
-    /// removed.
+    /// The removal period (ms): a released or fenced lease older than this
+    /// is removed, and a live one not written for this long is fenced.
     pub after_ms: u64,
     /// The heartbeat horizon (ms), as the nodes count a heartbeat live.
     pub horizon_ms: u64,
@@ -127,6 +168,47 @@ pub struct Settings {
     /// How long a lease a record names, and the leases of a blocked round,
     /// wait (ms): [`HOLD_BACK_MS`].
     pub hold_back_ms: u64,
+    /// The bounds of the sweep of the records.
+    pub scan: Scan,
+}
+
+impl Settings {
+    /// `after_ms`, `horizon_ms` and `config` as given, the rest the
+    /// defaults: [`HOLD_BACK_MS`] and [`Scan::default`].
+    #[must_use]
+    pub fn new(after_ms: u64, horizon_ms: u64, config: LeaseConfig) -> Self {
+        Self {
+            after_ms,
+            horizon_ms,
+            config,
+            hold_back_ms: HOLD_BACK_MS,
+            scan: Scan::default(),
+        }
+    }
+}
+
+/// The bounds of the sweep of the records.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Scan {
+    /// Keys a page lists: [`SCAN_PAGE`].
+    pub page: usize,
+    /// Pages per round, at most: [`SCAN_PAGES`].
+    pub pages: usize,
+    /// Records read at once: [`SCAN_PARALLEL`].
+    pub parallel: usize,
+    /// Judgments kept, at most: [`JUDGED_MAX`].
+    pub judged_max: usize,
+}
+
+impl Default for Scan {
+    fn default() -> Self {
+        Self {
+            page: SCAN_PAGE,
+            pages: SCAN_PAGES,
+            parallel: SCAN_PARALLEL,
+            judged_max: JUDGED_MAX,
+        }
+    }
 }
 
 /// Deliberate faults, for a simulation's broken variants only.
@@ -146,21 +228,32 @@ pub enum Fault {
     /// A mark's delete is sent whenever the remover gets to it, with no
     /// deadline taken before its first request.
     NoDeadline,
+    /// A record's judgment is kept whatever `ETag` it is listed with.
+    JudgmentsKept,
+    /// A lease that became due while a sweep ran is cleared by that sweep.
+    JoinsSweep,
 }
 
 /// What a key held when it was read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Seen {
-    /// A released lease of `app`, with its date and version.
-    Released {
+    /// A released or fenced lease of `app`, with its date and version.
+    Ended {
         app: String,
         written_at_ms: u64,
         version: Version,
     },
+    /// A live lease of `app`, with the process it names and its date.
+    Live {
+        app: String,
+        instance: String,
+        written_at_ms: u64,
+    },
     /// The mark of a removal, with its date and version.
     Mark { at_ms: u64, version: Version },
-    /// Anything else: a live or fenced lease, a heartbeat from before node
-    /// leases, an object no version reads.
+    /// Anything else: a heartbeat from before node leases, a fence an
+    /// operator created over an absent object (it carries no app), an
+    /// object no version reads.
     Other,
 }
 
@@ -168,31 +261,42 @@ fn judge(body: &[u8], version: Version) -> Seen {
     if let Some(at_ms) = forgotten(body) {
         return Seen::Mark { at_ms, version };
     }
-    match NodeInfo::decode(body) {
-        Some(info) if info.lease == Some(NodeState::Released) => Seen::Released {
+    let (Some(lease), Some(info)) = (NodeLeaseObject::decode(body), NodeInfo::decode(body)) else {
+        return Seen::Other;
+    };
+    match (lease.state, lease.instance) {
+        (NodeState::Released | NodeState::Fenced, _) => Seen::Ended {
             app: info.app,
-            written_at_ms: info.written_at_ms,
+            written_at_ms: lease.written_at_ms,
             version,
         },
-        _ => Seen::Other,
+        (NodeState::Live, Some(instance)) => Seen::Live {
+            app: info.app,
+            instance,
+            written_at_ms: lease.written_at_ms,
+        },
+        (NodeState::Live, None) => Seen::Other,
     }
 }
 
 /// What one round did, by node id.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Round {
-    /// Released leases removed.
+    /// Released or fenced leases removed.
     pub removed: Vec<String>,
+    /// Live leases not written for the removal period, fenced: a later
+    /// round removes them.
+    pub fenced: Vec<String>,
     /// Marks that stayed, deleted.
     pub ended: Vec<String>,
-    /// Released leases found written since they were read (a node started
-    /// under that id): left alone.
+    /// Leases found written since they were read (a node started under
+    /// that id): left alone.
     pub changed: Vec<String>,
     /// Marks written whose delete got no answer in time: a later round
     /// ends them.
     pub unfinished: Vec<String>,
-    /// Released leases kept because an ownership record names their node
-    /// (or a record could not be read).
+    /// Leases kept because an ownership record names their node (or a
+    /// record could not be read).
     pub named: Vec<String>,
     /// Cleared for removal but left for a later round ([`MAX_PER_ROUND`],
     /// the round's time budget, or the remover told to stop).
@@ -201,75 +305,113 @@ pub struct Round {
     pub blocked: Option<String>,
     /// The request that failed, when one did: the round stopped there.
     pub failed: Option<String>,
+    /// Ownership records the sweep judged this round.
+    pub scanned: usize,
+    /// Of them, the ones read (the others were judged by their `ETag`).
+    pub record_reads: usize,
+    /// Pages of `owners/` listed this round.
+    pub pages: usize,
+    /// Whether a sweep of the records reached its end this round.
+    pub swept: bool,
 }
 
 impl Round {
     /// Whether it wrote or deleted nothing.
     pub fn is_idle(&self) -> bool {
-        self.removed.is_empty() && self.ended.is_empty() && self.unfinished.is_empty()
+        self.removed.is_empty()
+            && self.fenced.is_empty()
+            && self.ended.is_empty()
+            && self.unfinished.is_empty()
     }
 }
 
-/// Which nodes the ownership records name.
-#[derive(Debug, PartialEq, Eq)]
-enum Named {
-    /// These, among the ones asked about.
-    These(BTreeSet<String>),
-    /// A record could not be read: it may name any.
-    Any,
-}
-
-impl Named {
-    fn names(&self, node: &str) -> bool {
-        match self {
-            Self::These(named) => named.contains(node),
-            Self::Any => true,
+/// The nodes one record names, as holder or as witness or tail (ADR
+/// 0046), as `cluster forget` reads them: a migration tombstone names
+/// nobody; `None`, an object that is not a record, may name any node.
+fn names_of(body: &[u8]) -> Option<Vec<String>> {
+    match OwnerObject::decode(body)? {
+        OwnerObject::Tombstone { .. } => Some(Vec::new()),
+        OwnerObject::Record(record) => {
+            let mut names = Vec::new();
+            // Its witness or tail: actors whose takeover waits for that
+            // node's store keep it.
+            if let Some((node, _, _)) = crate::takeover::pointer(&record) {
+                names.push(node.as_str().to_owned());
+            }
+            if let Some((node, _)) = record.holder {
+                names.push(node);
+            }
+            Some(names)
         }
     }
 }
 
-/// Which of `nodes` the ownership records of every app under the prefix
-/// name (`state/<tenant>/<app>/owners/...`), any instance, as holder or as
-/// witness or tail (ADR 0046): one listing per
-/// tenant and per app, one read per record, as `cluster forget` reads
-/// them. A migration tombstone names nobody; a record that cannot be read
-/// may name any node.
-async fn records_naming<B: Store>(
-    bucket: &B,
-    nodes: &BTreeSet<String>,
-) -> Result<Named, BucketError> {
-    let mut named = BTreeSet::new();
+/// The part of an `ETag` to compare, the same in a listing and in a read's
+/// version (which carries the store's version id after a newline).
+fn tag(raw: &str) -> &str {
+    crate::expiry::etag(raw.split('\n').next().unwrap_or_default())
+}
+
+fn hashed(text: &str) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut h);
+    h.finish()
+}
+
+/// What the sweeps keep of a record they read: the `ETag` of the body
+/// read (hashed), the nodes that body names, and the last sweep that met
+/// it. Keyed by the record's key, hashed: a wrong judgment needs two
+/// keys and two `ETag`s whose hashes both agree.
+#[derive(Debug, Clone)]
+struct Judged {
+    tag: u64,
+    names: Box<[String]>,
+    sweep: u64,
+}
+
+/// A sweep of the records under way.
+#[derive(Debug, Clone)]
+struct Sweep {
+    /// Its number, given to the judgments it meets.
+    number: u64,
+    /// The leases it answers for, at the versions read before its first
+    /// page, by key.
+    targets: BTreeMap<String, Version>,
+    /// Their node ids.
+    nodes: BTreeSet<String>,
+    /// The ones a record named so far.
+    named: BTreeSet<String>,
+    /// A record could not be read as one: it may name any node.
+    any: bool,
+    /// Where it stands: the app (`tenant`, `app`) it lists and the last key
+    /// judged there; `None` before its first page.
+    at: Option<(String, String, Option<String>)>,
+}
+
+/// How far a round took the sweep.
+enum Swept {
+    /// To its end: every app listed and judged.
+    Done,
+    /// Stopped by its bounds (pages, time, the remover told to stop): the
+    /// next round goes on from the cursor.
+    Paused,
+}
+
+/// The prefix of the records of an app.
+fn owners_of(tenant: &str, app: &str) -> String {
+    format!("state/{tenant}/{app}/owners/")
+}
+
+/// Every app under the prefix, as (tenant, app), in order.
+async fn apps<B: Store>(bucket: &B) -> Result<Vec<(String, String)>, BucketError> {
+    let mut out = Vec::new();
     for tenant in bucket.list_dirs("state/").await? {
         for app in bucket.list_dirs(&format!("state/{tenant}/")).await? {
-            for meta in bucket
-                .list(&format!("state/{tenant}/{app}/owners/"))
-                .await?
-            {
-                let Some((body, _)) = bucket.get(&meta.key).await? else {
-                    continue;
-                };
-                match OwnerObject::decode(&body) {
-                    None => return Ok(Named::Any),
-                    Some(OwnerObject::Tombstone { .. }) => {}
-                    Some(OwnerObject::Record(record)) => {
-                        // Its witness or tail (ADR 0046): actors whose
-                        // takeover waits for that node's store keep it.
-                        if let Some((node, _, _)) = crate::takeover::pointer(&record)
-                            && nodes.contains(node.as_str())
-                        {
-                            named.insert(node.as_str().to_owned());
-                        }
-                        if let Some((node, _)) = record.holder
-                            && nodes.contains(&node)
-                        {
-                            named.insert(node);
-                        }
-                    }
-                }
-            }
+            out.push((tenant.clone(), app));
         }
     }
-    Ok(Named::These(named))
+    out.sort();
+    Ok(out)
 }
 
 /// The removal before the mark ([`Fault::Unmarked`]): read again, and
@@ -281,7 +423,7 @@ async fn delete_unmarked<B: Bucket + Keys>(
 ) -> Result<Forgot, BucketError> {
     match bucket.get(key).await? {
         Some((body, v))
-            if &v == version && matches!(judge(&body, v.clone()), Seen::Released { .. }) =>
+            if &v == version && matches!(judge(&body, v.clone()), Seen::Ended { .. }) =>
         {
             Keys::delete(bucket, key).await.map(|()| Forgot::Removed)
         }
@@ -289,7 +431,167 @@ async fn delete_unmarked<B: Bucket + Keys>(
     }
 }
 
-/// One node's remover: what it read of `nodes/`, between rounds.
+/// The judgment kept for a listed record, if it is listed with the `ETag`
+/// of the body judged.
+fn kept<'a>(
+    judged: &'a HashMap<u64, Judged>,
+    fault: Fault,
+    meta: &ObjectMeta,
+) -> Option<&'a Judged> {
+    let judgment = judged.get(&hashed(&meta.key))?;
+    if fault == Fault::JudgmentsKept {
+        return Some(judgment);
+    }
+    let listed = tag(meta.etag.as_deref()?);
+    (!listed.is_empty() && judgment.tag == hashed(listed)).then_some(judgment)
+}
+
+/// What a batch found of one record: the nodes it names (`None`: not a
+/// record, it may name any), and the version read, if it was read.
+type Found = (ObjectMeta, Option<Box<[String]>>, Option<Version>);
+
+/// Takes `sweep` on from its cursor, one page at a time, until its end or
+/// its bounds: `scan.pages` pages this round, and `in_time` asked before
+/// each page and each batch of reads. The cursor moves past a batch only
+/// once every record of it is judged; a failed request leaves it there.
+async fn sweep_on<B: Store>(
+    bucket: &B,
+    sweep: &mut Sweep,
+    judged: &mut HashMap<u64, Judged>,
+    fault: Fault,
+    scan: &Scan,
+    round: &mut Round,
+    in_time: &impl Fn() -> bool,
+) -> Result<Swept, BucketError> {
+    let apps = apps(bucket).await?;
+    // The first app at or after the cursor's: one gone since is passed
+    // (its records went with it), one created since holds only records
+    // written after the sweep began.
+    let (mut index, mut after) = match &sweep.at {
+        None => (0, None),
+        Some((tenant, app, after)) => {
+            let i = apps.partition_point(|(t, a)| (t, a) < (tenant, app));
+            let same = apps.get(i).is_some_and(|(t, a)| t == tenant && a == app);
+            (i, if same { after.clone() } else { None })
+        }
+    };
+    loop {
+        let Some((tenant, app)) = apps.get(index) else {
+            return Ok(Swept::Done);
+        };
+        if round.pages >= scan.pages || !in_time() {
+            return Ok(Swept::Paused);
+        }
+        let page = bucket
+            .list_page(&owners_of(tenant, app), after.as_deref(), scan.page.max(1))
+            .await?;
+        round.pages += 1;
+        let mut objects = page.objects.into_iter().peekable();
+        while objects.peek().is_some() {
+            if !in_time() {
+                return Ok(Swept::Paused);
+            }
+            // A batch, in key order: the records judged by their `ETag`,
+            // and up to `parallel` to read, read at once.
+            let mut batch: Vec<(ObjectMeta, Option<Box<[String]>>)> = Vec::new();
+            let mut reads = 0;
+            while reads < scan.parallel.max(1) {
+                let Some(meta) = objects.next() else {
+                    break;
+                };
+                let names = kept(judged, fault, &meta).map(|j| j.names.clone());
+                reads += usize::from(names.is_none());
+                batch.push((meta, names));
+            }
+            let mut read = futures_util::future::join_all(
+                batch
+                    .iter()
+                    .filter(|(_, names)| names.is_none())
+                    .map(|(meta, _)| bucket.get(&meta.key)),
+            )
+            .await
+            .into_iter();
+            let mut found: Vec<Found> = Vec::with_capacity(batch.len());
+            for (meta, names) in batch {
+                if names.is_some() {
+                    found.push((meta, names, None));
+                    continue;
+                }
+                round.record_reads += 1;
+                match read.next() {
+                    Some(Ok(Some((body, version)))) => {
+                        let names = names_of(&body).map(Vec::into_boxed_slice);
+                        found.push((meta, names, Some(version)));
+                    }
+                    // Gone since the listing: it names nobody now.
+                    Some(Ok(None)) => {
+                        judged.remove(&hashed(&meta.key));
+                        found.push((meta, Some(Box::default()), None));
+                    }
+                    Some(Err(e)) => return Err(e),
+                    None => return Err(BucketError::Unavailable("a read was lost".into())),
+                }
+            }
+            for (meta, names, version) in found {
+                round.scanned += 1;
+                let key = hashed(&meta.key);
+                let Some(names) = names else {
+                    // Not a record: it may name any node, and is never kept.
+                    sweep.any = true;
+                    judged.remove(&key);
+                    after = Some(meta.key);
+                    continue;
+                };
+                for node in &names {
+                    if sweep.nodes.contains(node) {
+                        sweep.named.insert(node.clone());
+                    }
+                }
+                match version {
+                    // Read now: kept by the `ETag` of the body read.
+                    Some(version) => {
+                        let read_tag = tag(&version.0);
+                        if read_tag.is_empty() {
+                            judged.remove(&key);
+                        } else if judged.len() < scan.judged_max || judged.contains_key(&key) {
+                            let judgment = Judged {
+                                tag: hashed(read_tag),
+                                names,
+                                sweep: sweep.number,
+                            };
+                            judged.insert(key, judgment);
+                        }
+                    }
+                    // Judged by its `ETag` (or gone): met by this sweep.
+                    None => {
+                        if let Some(j) = judged.get_mut(&key) {
+                            j.sweep = sweep.number;
+                        }
+                    }
+                }
+                after = Some(meta.key);
+            }
+            sweep.at = Some((tenant.clone(), app.clone(), after.clone()));
+        }
+        // The page judged in full: the next one starts where the listing
+        // said, past any object it listed that names no key here.
+        if let Some(next) = &page.next {
+            after = Some(next.clone());
+            sweep.at = Some((tenant.clone(), app.clone(), after.clone()));
+        }
+        if page.next.is_none() {
+            // This app is done: the next one, from its first key.
+            index += 1;
+            after = None;
+            if let Some((t, a)) = apps.get(index) {
+                sweep.at = Some((t.clone(), a.clone(), None));
+            }
+        }
+    }
+}
+
+/// One node's remover: what it read of `nodes/` and of the records,
+/// between rounds.
 #[derive(Debug, Default)]
 pub struct Remover {
     /// Each key read, with the last-modified time it was read at.
@@ -297,12 +599,17 @@ pub struct Remover {
     /// Keys held back until then (this node's clock, ms): a record named
     /// their node, or the gate blocked ([`HOLD_BACK_MS`]).
     held: HashMap<String, u64>,
-    /// Released leases the last scan of the records found named by no
-    /// record, at the version read before that scan. A record written
-    /// since would name a process that rewrote the lease first, so the
-    /// conditional removal fails for it: the scan need not be made again
-    /// for that version.
+    /// Leases a sweep of the records found named by no record, at the
+    /// version read before that sweep began. A record written since would
+    /// name a process that rewrote the lease first, so the conditional
+    /// removal fails for it: no sweep is needed again for that version.
     cleared: HashMap<String, Version>,
+    /// The sweep under way, if any.
+    sweep: Option<Sweep>,
+    /// Sweeps begun so far.
+    sweeps: u64,
+    /// What each record read named, by the hash of its key.
+    judged: HashMap<u64, Judged>,
     /// No round before then (this node's clock, ms), after a failed one.
     paused_until: u64,
     /// Rounds in a row that failed, for the pause after the next.
@@ -325,6 +632,17 @@ impl Remover {
         }
     }
 
+    /// Where the sweep under way stands, if one is: the app (`tenant`,
+    /// `app`) and the last key judged there.
+    pub fn sweep_cursor(&self) -> Option<(String, String, Option<String>)> {
+        self.sweep.as_ref().and_then(|s| s.at.clone())
+    }
+
+    /// Records whose judgment is kept.
+    pub fn judgments(&self) -> usize {
+        self.judged.len()
+    }
+
     /// Notes a failed request: the round stops, and the due leases of the
     /// next rounds wait a round, then two, then four. The listing and the
     /// end of marks that stayed go on every round.
@@ -345,8 +663,9 @@ impl Remover {
     /// remover, on this node's `clock`. `give_up` is the timer of a mark's
     /// delete ([`forget_delete_bound_ms`](crate::node_lease::forget_delete_bound_ms)
     /// of `settings`' lease timing), made anew for each removal before its
-    /// first request. `go_on` is asked before each removal or end of a
-    /// mark: `false` (this node no longer the remover, draining, its lease
+    /// first request. `go_on` is asked before each removal, fence or end of
+    /// a mark and before each page and batch of reads of the sweep:
+    /// `false` (this node no longer the remover, draining, its lease
     /// ended) stops the round there, as does its time budget (one round
     /// period).
     ///
@@ -426,9 +745,8 @@ impl Remover {
         let id = |key: &str| key.strip_prefix(NODES_PREFIX).unwrap_or(key).to_owned();
         let budget = round_every_ms(&settings.config);
         let mut work = 0;
-        let may_go_on = |work: usize| {
-            work < MAX_PER_ROUND && clock.now_ms().saturating_sub(started) < budget && go_on()
-        };
+        let in_time = || clock.now_ms().saturating_sub(started) < budget && go_on();
+        let may_go_on = |work: usize| work < MAX_PER_ROUND && in_time();
 
         // Marks that stayed: a removal that did not finish. Each the very
         // mark read, by its version.
@@ -469,16 +787,66 @@ impl Remover {
             }
         }
 
-        // Released leases of this app, old enough, oldest first.
         let least = settings
             .after_ms
             .max(least_age_ms(&settings.config, settings.horizon_ms));
+
+        // Live leases of this app not written for the removal period, by
+        // the node's own date and by the bucket's: fenced, as a takeover
+        // fences, and removed once read again as fenced (#483).
+        let mut stale_live: Vec<(u64, String, String)> = self
+            .seen
+            .iter()
+            .filter_map(|(key, (modified, seen))| match seen {
+                Seen::Live {
+                    app: of,
+                    instance,
+                    written_at_ms,
+                } if of == app
+                    && started.saturating_sub(*written_at_ms) > least
+                    && started.saturating_sub(*modified) > least =>
+                {
+                    Some((*written_at_ms, key.clone(), instance.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+        stale_live.sort();
+        for (written_at_ms, key, instance) in stale_live {
+            if !may_go_on(work) || clock.now_ms() < self.paused_until {
+                break;
+            }
+            work += 1;
+            // Read again at its next listing, whatever happened.
+            self.seen.remove(&key);
+            match fence(
+                bucket,
+                clock,
+                &settings.config,
+                &key,
+                &instance,
+                written_at_ms,
+            )
+            .await
+            {
+                Fence::Fenced => round.fenced.push(id(&key)),
+                Fence::Alive | Fence::NotLive => round.changed.push(id(&key)),
+                Fence::Unavailable => {
+                    let why = format!("fencing {key}: no answer");
+                    self.failed(&mut round, why, clock.now_ms(), settings);
+                    return Ok(round);
+                }
+            }
+        }
+
+        // Released and fenced leases of this app, old enough, oldest
+        // first.
         let mut due: Vec<(u64, String, Version)> = self
             .seen
             .iter()
             .filter(|(key, _)| !self.held.contains_key(key.as_str()))
             .filter_map(|(key, (_, seen))| match seen {
-                Seen::Released {
+                Seen::Ended {
                     app: of,
                     written_at_ms,
                     version,
@@ -520,41 +888,82 @@ impl Remover {
             }
         }
 
-        // The records, after the versions, once for every due lease not
-        // cleared at its version yet: a record written since names a
-        // process that wrote its lease first, which fails the condition.
-        let unscanned: BTreeSet<String> = due
+        // The records, after the versions: a sweep for the due leases not
+        // cleared at their version yet, begun when none is under way. A
+        // record written since names a process that wrote its lease first,
+        // which fails the condition.
+        let unscanned: BTreeMap<String, Version> = due
             .iter()
             .filter(|(_, key, version)| self.cleared.get(key) != Some(version))
-            .map(|(_, key, _)| id(key))
+            .map(|(_, key, version)| (key.clone(), version.clone()))
             .collect();
-        if !unscanned.is_empty() {
-            let named = if self.fault == Fault::RecordsUnchecked {
-                Named::These(BTreeSet::new())
-            } else {
-                match records_naming(bucket, &unscanned).await {
-                    Ok(named) => named,
-                    Err(e) => {
-                        let why = format!("reading the ownership records: {e:?}");
-                        self.failed(&mut round, why, clock.now_ms(), settings);
-                        return Ok(round);
+        if self.fault == Fault::RecordsUnchecked {
+            for (key, version) in unscanned {
+                self.cleared.insert(key, version);
+            }
+        } else if !unscanned.is_empty() || self.sweep.is_some() {
+            let mut sweep = match self.sweep.take() {
+                Some(mut sweep) => {
+                    if self.fault == Fault::JoinsSweep {
+                        for (key, version) in &unscanned {
+                            sweep.nodes.insert(id(key));
+                            sweep.targets.insert(key.clone(), version.clone());
+                        }
+                    }
+                    sweep
+                }
+                None => {
+                    self.sweeps += 1;
+                    Sweep {
+                        number: self.sweeps,
+                        nodes: unscanned.keys().map(|k| id(k)).collect(),
+                        targets: unscanned,
+                        named: BTreeSet::new(),
+                        any: false,
+                        at: None,
                     }
                 }
             };
-            // Held back from the time the scan ended, not from its start.
-            let until = clock.now_ms().saturating_add(settings.hold_back_ms);
-            for (_, key, version) in &due {
-                let node = id(key);
-                if !unscanned.contains(&node) {
-                    continue;
+            let swept = sweep_on(
+                bucket,
+                &mut sweep,
+                &mut self.judged,
+                self.fault,
+                &settings.scan,
+                &mut round,
+                &in_time,
+            )
+            .await;
+            match swept {
+                Ok(Swept::Paused) => {
+                    self.sweep = Some(sweep);
+                    self.failures = 0;
+                    return Ok(round);
                 }
-                if named.names(&node) {
-                    round.named.push(node);
-                    self.held.insert(key.clone(), until);
-                } else {
-                    self.cleared.insert(key.clone(), version.clone());
+                Ok(Swept::Done) => {}
+                Err(e) => {
+                    // The cursor stays: the next round goes on from it.
+                    self.sweep = Some(sweep);
+                    let why = format!("reading the ownership records: {e:?}");
+                    self.failed(&mut round, why, clock.now_ms(), settings);
+                    return Ok(round);
                 }
             }
+            round.swept = true;
+            // Held back from the time the sweep ended, not from its start.
+            let until = clock.now_ms().saturating_add(settings.hold_back_ms);
+            for (key, version) in sweep.targets {
+                let node = id(&key);
+                if sweep.any || sweep.named.contains(&node) {
+                    round.named.push(node);
+                    self.held.insert(key, until);
+                } else {
+                    self.cleared.insert(key, version);
+                }
+            }
+            // A record this sweep did not meet is gone, or was never kept:
+            // forgotten.
+            self.judged.retain(|_, j| j.sweep >= sweep.number);
         }
         self.failures = 0;
 

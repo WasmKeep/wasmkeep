@@ -391,7 +391,9 @@ lease itself, under [How it works](cluster.md#how-it-works):
 
 Released leases no longer pile up: the live nodes remove them a day
 after their release, the way `cluster forget` does, once the app's
-upgrade to 0.9 is finalized
+upgrade to 0.9 is finalized. From 0.15, a `fenced` lease goes the same
+way a day after its node's last write, and a `live` lease not written
+for a day is fenced first, then removed
 ([how it works](cluster.md#how-it-works)). After an upgrade, run
 `wasmkeep cluster upgrade finalize`: until then the leases of the
 stopped nodes stay, and `wasmkeep_node_lease_removals_total{outcome="blocked"}`
@@ -399,19 +401,18 @@ rises on the node that would remove them. `cluster forget` is still the
 way for an app with no live node, or with `--no-lease-removal`.
 
 **What the removal costs.** Before it removes a lease, the removing node
-reads every ownership record of every app under the prefix, as `cluster
-forget` does: one listing of `owners/` per app (1,000 keys a page) and
-one read per record, one at a time, in a single round. That is about
-1,000 listings and 1,000,000 reads for an app with a million actors (at
-10 ms a read, close to three hours), and the cost grows with the actors
-ever created in every app sharing the prefix, not with the leases due.
-A lease that some record still names is checked again ten minutes after
-the scan ends, in full, for as long as that record stays; a scan that
-fails starts again from the beginning in the next round. In a bucket
-with that many actors, removals effectively stop and the reads become a
-steady load: turn the removal off on every node of the app
-(`--no-lease-removal`) and run `wasmkeep cluster forget <node>` at a
-quiet time instead (issue #478).
+reads the ownership records of every app under the prefix, as `cluster
+forget` does, in a sweep spread over rounds: at most ten listing pages
+of 1,000 records a round, eight reads at once, and never past the
+round's 15 s, going on from where the round before stopped (a failed
+request ends the round, not the sweep). A sweep of an app with a
+million actors takes about 100 rounds, 25 minutes. What a record names
+is kept by its `ETag`, so the next sweep reads only the records written
+since: a lease that some record still names, checked again ten minutes
+after the sweep ends, costs the listings and few reads. The node keeps
+those judgments in memory, up to a million records (tens of
+megabytes); past that, the rest are read at each sweep. A lease that
+becomes due while a sweep runs waits for the next one.
 
 ## After an upgrade
 
@@ -933,11 +934,11 @@ runs a version from before (its heartbeat lacks the word `ends`).
   WebSocket** (its node holds it, or keeps its record parked).
 - **Who collects.** One node of the app: the live node with the lowest id
   that serves and announces `ends`, once every 10 minutes. Per class with
-  a limit, it lists `owners/<class>/` once (an actor's ownership record is
-  written when it wakes and when it hibernates, so its last-modified time
-  says how long it has been idle), and the app's alarm index once. A pass
-  deletes at most 100 actors, four at a time, oldest first; another node
-  takes over once that one stops heartbeating.
+  a limit, it lists a window of `owners/<class>/` (an actor's ownership
+  record is written when it wakes and when it hibernates, so its
+  last-modified time says how long it has been idle), and the app's alarm
+  index once. A pass deletes at most 1,000 actors, four at a time;
+  another node takes over once that one stops heartbeating.
 - **The delete** runs none of the actor's code. The node acquires the
   actor only if its record still names nobody and is exactly the version
   listed, restores it, checks its database for an alarm, then deletes it
@@ -954,7 +955,7 @@ runs a version from before (its heartbeat lacks the word `ends`).
   which erases it. It remembers deleted records in memory only: after a
   restart, or when another node takes over the collection, each costs
   one more acquisition and restore. Those visits have a cap of their own,
-  1,000 a pass, and do not count against the 100 deletes: deleted
+  1,000 a pass, and do not count against the 1,000 deletes: deleted
   records keep their old idle origin and come first, and a node that
   forgot them still reaches the live actors behind them in the same pass.
   With more deleted records than that, each pass works through 1,000 of
@@ -963,22 +964,22 @@ runs a version from before (its heartbeat lacks the word `ends`).
   expiry acquires it (the record changes, nothing is deleted) or is
   forwarded to the expiring node and queued after it, and finds a new,
   empty actor, as any event after the expiry would.
-- **Ceilings.** Each pass lists the whole alarm index and the whole of
-  `owners/<class>/` for every class with a limit, on one node, into
-  memory, and ends at most 100 actors, oldest first: about 14,400 a day.
-  An app whose classes with a limit create more than about 10 actors a
-  minute that go idle for good falls behind, and the backlog only grows;
-  a million records is about 1,000 listing pages per pass, six passes an
-  hour, whatever the number due. `wasmkeep_expiry_candidates_total`
-  counts the actors a pass chose (at most 100, besides its visits to
-  deleted actors), not those past their limit, so a steady 100 per pass
-  is the sign of a backlog;
-  `wasmkeep_expiry_due` is the backlog itself, the records past their
-  limit the last pass listed. The idle
-  sweep has the same shape (one listing of all of `owners/` every
-  30 minutes, at most 500 queued per round,
-  [cost](cluster.md#history-in-the-bucket)). Issue #479 tracks listing with a
-  resume point instead.
+- **Ceilings.** Each pass lists the whole alarm index, and for every
+  class with a limit a window of `owners/<class>/`: at most ten pages of
+  1,000 records, from where the class's previous pass stopped, wrapping
+  at the class's end. It ends at most 1,000 actors a pass, in key order
+  within the window, and starts none once the pass period (ten minutes)
+  has passed; a pass stopped by either lists again from just after the
+  last actor it visited. A pass's cost no longer grows with the records a
+  class holds, but a full cycle of a class with a million records takes
+  about 100 passes (17 hours), so an actor may wait that long past its
+  limit. `wasmkeep_expiry_candidates_total` counts the actors a pass
+  chose (at most 1,000, besides its visits to deleted actors);
+  `wasmkeep_expiry_due` is the backlog in view, the records past their
+  limit in the windows the last pass listed. The idle sweep streams its
+  listing of all of `owners/` every 30 minutes and keeps only the oldest
+  1,000 records it may judge, at most 500 queued per round
+  ([cost](cluster.md#history-in-the-bucket)).
 - **One node, no cluster**: nothing expires (there are no ownership
   records to list). A name longer than about 200 bytes once encoded (its
   record key holds a hash) is never expired.
@@ -1089,14 +1090,17 @@ each, but they grow with use, not with what is live, so size them:
   six rollbacks in a row while one delete is in flight). With a 0.14.0
   `wasmkeep` on either side, do not: one delete version collection
   already sent can still land.
-- **The leases of nodes that did not stop cleanly.** The live nodes
-  remove a node lease a day after a clean stop (once the app's upgrade
-  to 0.9 is finalized); a lease left by a crash
-  and fenced (by `wasmkeep cluster fence` or `cluster upgrade finalize`)
-  stays, and `wasmkeep cluster forget` refuses it. Reuse node ids across
-  restarts (the same id for the same machine or volume) so that a crash
-  adds no new object; a node that picks a new id at each start leaves one
-  per crash, and every node lists them all.
+- **The leases of nodes that did not stop cleanly**, before 0.15. The
+  live nodes remove a node lease a day after a clean stop (once the
+  app's upgrade to 0.9 is finalized). Before 0.15, a lease left by a
+  crash and fenced (by a peer, `wasmkeep cluster fence` or `cluster
+  upgrade finalize`) stays, and `wasmkeep cluster forget` refuses it;
+  from 0.15 the live nodes remove it a day after its node's last write,
+  as a released one, and fence and then remove a `live` lease not
+  written for a day. A fence `wasmkeep cluster fence` created over an
+  absent lease names no app and stays. Reusing node ids across restarts
+  (the same id for the same machine or volume) still keeps `nodes/`
+  smallest.
 
 All three go with the app (`wasmkeep app delete`). A rule to collect the
 first may come later; until then the provider's own listing or
