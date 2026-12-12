@@ -411,6 +411,7 @@ fn binding(pool: u32, classes: &[&str]) -> Connection {
         max_rows: 10,
         read_only: false,
         pooler: None,
+        mode: None,
         max_bytes: 4096,
         classes: classes
             .iter()

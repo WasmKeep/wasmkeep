@@ -59,8 +59,29 @@ The text under a version's heading is its GitHub release text
   of the app runs 0.15 and the app's upgrade floor is at 0.15
   (`connection keys`, ADR 0043).
 
+- **Redis and Valkey clusters: `mode = "cluster"` on a Redis binding.**
+  The URL's hosts are seeds; the slot map comes from `CLUSTER SHARDS`
+  (`CLUSTER SLOTS` before Redis 7). Each command goes to the primary of
+  its key's slot (a command whose keys the node does not know where to
+  find, or that reads one node only such as `KEYS` and `SCAN`, is refused
+  with `not-allowed`); `MOVED` is followed and the map updated, `ASK`
+  followed once with `ASKING`; a pipeline is split by node and its
+  replies put back in order; an `atomic` block whose keys hash to several
+  slots is refused before anything is sent. One pool per binding holds
+  the connections to every primary under its `pool` bound. Every node a
+  redirect or the cluster's answer names is checked against
+  `--allow-connection` before it is dialled, and one outside it answers
+  `not-allowed`. Deployed under the same floor as `read-only` and
+  `pooler` ([a Redis or Valkey cluster](docs/connect-redis.md#a-redis-or-valkey-cluster)).
+
 ### Changed
 
+- **A `MOVED` or `ASK` answer no longer reaches the guest with the
+  address it names** (#596). Outside cluster mode it comes back as a
+  server error with a fixed text that says to set `mode = "cluster"`.
+- **A block refused while queueing with `TRYAGAIN` or `CLUSTERDOWN`
+  answers `unavailable`** (nothing ran; try again), no longer
+  `not-allowed`.
 - **`kind = "mysql"` and `kind = "nats"`, and `mysql://` and `nats://`
   URLs, are refused naming the release that adds them** rather than as
   a kind not built yet.

@@ -455,6 +455,39 @@ pub struct Connection {
     /// pooler in this mode. Written as a trailing `pooler=<mode>` token
     /// only when set.
     pub pooler: Option<Pooler>,
+    /// `mode` (Redis only, from 0.15): how the binding reaches its server.
+    /// `None` is one server (or the first of the URL's hosts that opens).
+    /// Written as a trailing `mode=<mode>` token only when set.
+    pub mode: Option<RedisMode>,
+}
+
+/// How a Redis binding reaches its servers (`mode` on a binding; ADR
+/// 0032, section 4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RedisMode {
+    /// A Redis or Valkey cluster: the URL's hosts are seeds, the slot map
+    /// comes from the cluster, each command goes to its key's primary and
+    /// redirects are followed.
+    Cluster,
+}
+
+impl RedisMode {
+    /// Its name in the project file and on the manifest line.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Cluster => "cluster",
+        }
+    }
+
+    /// The mode a name gives, or `None`.
+    #[must_use]
+    pub fn named(name: &str) -> Option<Self> {
+        match name {
+            "cluster" => Some(Self::Cluster),
+            _ => None,
+        }
+    }
 }
 
 /// The mode of a pooler between the node and PostgreSQL (`pooler` on a
@@ -536,9 +569,14 @@ impl Connection {
                 "connection {binding}: classes must name at least one class or `{FRONT}`"
             ));
         }
-        if self.has_keys() && self.kind != "postgres" {
+        if (self.read_only || self.pooler.is_some()) && self.kind != "postgres" {
             return Err(format!(
                 "connection {binding}: read-only and pooler apply to a postgres connection only"
+            ));
+        }
+        if self.mode.is_some() && self.kind != "redis" {
+            return Err(format!(
+                "connection {binding}: mode applies to a redis connection only"
             ));
         }
         // Each class of a shared binding holds at most `pool - 1`
@@ -563,6 +601,10 @@ impl Connection {
             keys.push_str(" pooler=");
             keys.push_str(pooler.name());
         }
+        if let Some(mode) = self.mode {
+            keys.push_str(" mode=");
+            keys.push_str(mode.name());
+        }
         format!(
             "connection {binding} {} {} {} {} {}{keys}\n",
             self.kind,
@@ -573,12 +615,13 @@ impl Connection {
         )
     }
 
-    /// Whether the line carries a key of 0.15 (`read-only`, `pooler`): a
+    /// Whether the line carries a key of 0.15 (`read-only`, `pooler`,
+    /// `mode`): a
     /// node before 0.15 refuses such a line, and with it the whole
     /// manifest (`upgrade::CONNECTION_KEYS`).
     #[must_use]
     pub fn has_keys(&self) -> bool {
-        self.read_only || self.pooler.is_some()
+        self.read_only || self.pooler.is_some() || self.mode.is_some()
     }
 
     /// Reads a `connection` line: `(binding, connection)`, or `None` if it
@@ -607,16 +650,28 @@ impl Connection {
         else {
             return None;
         };
+        // Each key at most once, in the order `line` writes them; an
+        // unknown token refuses the line.
         let mut next = parts.next();
         let read_only = next == Some("read-only");
         if read_only {
             next = parts.next();
         }
-        let pooler = match next {
-            Some(token) => Some(Pooler::named(token.strip_prefix("pooler=")?)?),
+        let pooler = match next.and_then(|t| t.strip_prefix("pooler=")) {
+            Some(mode) => {
+                next = parts.next();
+                Some(Pooler::named(mode)?)
+            }
             None => None,
         };
-        if pooler.is_some() && parts.next().is_some() {
+        let mode = match next.and_then(|t| t.strip_prefix("mode=")) {
+            Some(mode) => {
+                next = parts.next();
+                Some(RedisMode::named(mode)?)
+            }
+            None => None,
+        };
+        if next.is_some() {
             return None;
         }
         let number = |text: &str| -> Option<u64> {
@@ -643,6 +698,7 @@ impl Connection {
             classes: set,
             read_only,
             pooler,
+            mode,
         };
         connection.check(binding).ok()?;
         Some((binding.to_owned(), connection))

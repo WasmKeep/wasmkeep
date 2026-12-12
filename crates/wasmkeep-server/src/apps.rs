@@ -52,7 +52,7 @@ pub use diff::Diff;
 pub use follow::slow_follower_compiles;
 pub use manifest::{
     CONNECTION_KINDS, Changes, Connection, Current, DEFAULT_POOL, FrontChange, MAX_BYTES,
-    MAX_CONNECTIONS, MAX_POOL, MAX_ROWS, Manifest, Part, Pooler, Version, VersionFront,
+    MAX_CONNECTIONS, MAX_POOL, MAX_ROWS, Manifest, Part, Pooler, RedisMode, Version, VersionFront,
     format_config,
 };
 pub use readers::{Readers, RestoreCheck, live_nodes};

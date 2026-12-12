@@ -16,6 +16,12 @@
 //! - `MULTI` is sent alone and its `+OK` read before the block: a command
 //!   sent after a refused `MULTI` would run outside any transaction.
 //!
+//! - a `MOVED` or `ASK` answer names another node of a cluster: its
+//!   address is never kept in a reply's text. In cluster mode
+//!   ([`cluster`]) the map learns it and the text is cut to `MOVED <slot>`
+//!   for the call's router; otherwise, or nested in a reply, the text is
+//!   a fixed one that names nothing.
+//!
 //! Nothing a caller may send changes the session (`SELECT`, `CLIENT`,
 //! `HELLO` and the rest are refused before anything is sent, [`refused`]),
 //! so a connection whose call ended with every reply read goes back to the
@@ -30,6 +36,11 @@ use wasmkeep_wit::wasmkeep::connect::redis::{Node, Reply};
 
 use super::policy::ConnectFailure;
 use super::wire::{Io, ReadError};
+use crate::secrets::Endpoint;
+
+pub(super) mod cluster;
+
+use cluster::{Redirect, Topology};
 
 /// The longest line the server may send: a status, an error, a length.
 pub(super) const MAX_LINE: usize = 1 << 20;
@@ -43,6 +54,16 @@ pub(super) const MAX_ARGS: usize = 1 << 20;
 /// Errors a server answers to `MULTI` when it cannot take a block now but
 /// will later: the call is `unavailable`, nothing ran.
 const TRANSIENT: &[&str] = &["LOADING", "BUSY", "MASTERDOWN", "TRYAGAIN", "CLUSTERDOWN"];
+
+/// Errors a cluster answers to a command it cannot run now but will
+/// later (a slot migrating, the cluster down): queued in a block, the
+/// block is `unavailable`, nothing ran.
+const TRANSIENT_QUEUED: &[&str] = &["TRYAGAIN", "CLUSTERDOWN"];
+
+/// The first word of an error.
+fn code(e: &str) -> Option<&str> {
+    e.split_whitespace().next()
+}
 
 /// An answer's budget: nodes and bytes left.
 pub(super) struct Budget {
@@ -99,11 +120,16 @@ pub(super) enum Refusal {
     Refused(String),
 }
 
-/// What startup needs: credentials and the database index.
+/// What startup needs: credentials and the database index; in cluster
+/// mode the binding's map, which the handshake brings up to date.
 pub(super) struct Startup<'a> {
     pub(super) user: &'a str,
     pub(super) password: &'a str,
     pub(super) db: &'a str,
+    /// The endpoint connected to: a node a server names by an empty host
+    /// is this one.
+    pub(super) at: &'a Endpoint,
+    pub(super) cluster: Option<Arc<Topology>>,
 }
 
 /// One open connection, authenticated, on its database.
@@ -114,6 +140,16 @@ pub(super) struct Conn {
     pub(super) idle_since: tokio::time::Instant,
     /// Its place in the node's connector sockets, held for its life.
     pub(super) socket: Option<tokio::sync::OwnedSemaphorePermit>,
+    /// Where it was opened (for a redirect's empty host).
+    at: Option<Endpoint>,
+    /// The binding's map, in cluster mode.
+    cluster: Option<Arc<Topology>>,
+    /// Redirects of this call naming a node the map does not know yet:
+    /// asked about once the call's answers are read.
+    unknown: Vec<Redirect>,
+    /// A question of the node's own failed after the call's answers were
+    /// read: the connection is not handed out again.
+    spoiled: bool,
 }
 
 /// Wraps `tcp` in TLS unless the connection is plain (`rediss://`: a
@@ -278,6 +314,10 @@ impl Conn {
             buf: BytesMut::with_capacity(8192),
             idle_since: tokio::time::Instant::now(),
             socket: None,
+            at: Some(s.at.clone()),
+            cluster: s.cluster.clone(),
+            unknown: Vec::new(),
+            spoiled: false,
         };
         // A startup answer is small: anything bigger is not Redis.
         let budget = || Budget::new(16, 4096);
@@ -321,7 +361,107 @@ impl Conn {
         if !conn.buf.is_empty() {
             return Err(ConnectFailure::Failed);
         }
+        // Cluster mode: the map from this node's answer, before any call,
+        // at most once a second for the binding once it has one. A server
+        // that is not a cluster node is not this binding's.
+        if conn
+            .cluster
+            .as_ref()
+            .is_some_and(|m| !m.loaded() || m.may_refresh())
+        {
+            match conn.topology().await {
+                Ok(true) => {}
+                _ => return Err(ConnectFailure::Failed),
+            }
+        }
         Ok(conn)
+    }
+
+    /// Asks the node for the cluster's shards (`CLUSTER SHARDS`, else
+    /// `CLUSTER SLOTS` on a server before 7) under a budget of its own,
+    /// and replaces the map with the answer: whether it was one. The
+    /// answer's addresses go to the map only, never to a log or a reply.
+    async fn topology(&mut self) -> Result<bool, ReadError> {
+        let Some(map) = self.cluster.clone() else {
+            return Ok(false);
+        };
+        let Some(here) = self.at.clone() else {
+            return Ok(false);
+        };
+        let budget = || Budget::new(cluster::TOPOLOGY_BUDGET.0, cluster::TOPOLOGY_BUDGET.1);
+        let mut out = Vec::new();
+        encode(&mut out, &[b"CLUSTER".to_vec(), b"SHARDS".to_vec()]);
+        self.send(&out).await?;
+        let shards = match self.read_reply(&mut budget()).await? {
+            Ok(nodes) => cluster::shards(&nodes, map.tls(), &here),
+            Err(e) if e.to_ascii_lowercase().contains("unknown subcommand") => {
+                let mut out = Vec::new();
+                encode(&mut out, &[b"CLUSTER".to_vec(), b"SLOTS".to_vec()]);
+                self.send(&out).await?;
+                match self.read_reply(&mut budget()).await? {
+                    Ok(nodes) => cluster::slots(&nodes, &here),
+                    Err(_) => None,
+                }
+            }
+            Err(_) => None,
+        };
+        match shards {
+            Some(shards) => {
+                map.apply(shards);
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
+    /// A server error as the whole reply: a redirect's address is taken
+    /// out of it (ADR 0032, section 9). In cluster mode the map learns the
+    /// redirect and the text keeps its kind and slot for the router;
+    /// otherwise it is [`cluster::NOT_FOLLOWED`].
+    fn server_error(&mut self, e: String) -> String {
+        let Some(r) = cluster::redirect(&e, self.at.as_ref()) else {
+            // One that does not read as a redirect may still name a node.
+            return if cluster::is_redirect_code(&e) {
+                cluster::NOT_FOLLOWED.into()
+            } else {
+                e
+            };
+        };
+        let Some(map) = &self.cluster else {
+            return cluster::NOT_FOLLOWED.into();
+        };
+        let text = format!("{r:?}");
+        if !map.learn(&r) && r.at.is_some() && self.unknown.len() < MAX_COMMANDS {
+            self.unknown.push(r);
+        }
+        text
+    }
+
+    /// After a call's answers were read: a redirect named a node the map
+    /// does not know, so the map is asked for again (at most once a second
+    /// for the binding), and the redirects that name a node it now knows
+    /// are learned. Bounded by a short wait of its own; a failure leaves
+    /// the answers read and the connection closed after the call.
+    async fn settle(&mut self) {
+        if self.unknown.is_empty() {
+            return;
+        }
+        let unknown = std::mem::take(&mut self.unknown);
+        let Some(map) = self.cluster.clone() else {
+            return;
+        };
+        if !map.may_refresh() {
+            return;
+        }
+        let asked = tokio::time::timeout(std::time::Duration::from_millis(500), self.topology());
+        match asked.await {
+            Ok(Ok(_)) => {
+                for r in &unknown {
+                    map.learn(r);
+                }
+            }
+            _ => self.spoiled = true,
+        }
     }
 
     async fn send(&mut self, bytes: &[u8]) -> io::Result<()> {
@@ -332,7 +472,7 @@ impl Conn {
     /// Whether the connection can be handed out again: nothing unread is
     /// waiting and the server has not closed it.
     pub(super) fn is_clean(&mut self) -> bool {
-        if !self.buf.is_empty() {
+        if !self.buf.is_empty() || self.spoiled {
             return false;
         }
         let waker = std::task::Waker::noop();
@@ -423,9 +563,14 @@ impl Conn {
                     if open.is_empty() {
                         // A whole reply too: one node of the answer.
                         budget.node()?;
-                        return Ok(Err(e));
+                        return Ok(Err(self.server_error(e)));
                     }
-                    Node::Error(e)
+                    // Nested (a script's table): never followed.
+                    if cluster::is_redirect_code(&e) {
+                        Node::Error(cluster::NOT_FOLLOWED.into())
+                    } else {
+                        Node::Error(e)
+                    }
                 }
                 b':' => Node::Integer(number()?),
                 b'$' => match number()? {
@@ -506,7 +651,9 @@ impl Conn {
         encode(&mut out, args);
         *sent = true;
         self.send(&out).await?;
-        Ok(self.read_reply(budget).await?.map(|nodes| Reply { nodes }))
+        let answer = self.read_reply(budget).await?.map(|nodes| Reply { nodes });
+        self.settle().await;
+        Ok(answer)
     }
 
     /// Commands in one write, one reply each, in order.
@@ -526,32 +673,63 @@ impl Conn {
         for _ in commands {
             answers.push(self.read_reply(budget).await?.map(|nodes| Reply { nodes }));
         }
+        self.settle().await;
         Ok(answers)
     }
 
     /// `MULTI`, read alone; then the commands and `EXEC` in one write; the
     /// queueing answers; then `EXEC`'s, split into one result per command.
     /// `phase` says what may have left when a read or a write fails.
+    ///
+    /// A first command `ASKING` (the cluster router's, after an `ASK`; a
+    /// guest's is refused before anything is sent) goes alone before
+    /// `MULTI`, so the block's commands are taken by the node the slot
+    /// moves to.
     pub(super) async fn atomic(
         &mut self,
         commands: &[Vec<Vec<u8>>],
         budget: &mut Budget,
         phase: &mut Phase,
     ) -> Result<Result<Vec<Answer>, Refusal>, ReadError> {
-        let mut out = Vec::new();
-        encode(&mut out, &[b"MULTI".to_vec()]);
-        *phase = Phase::Multi;
-        self.send(&out).await?;
+        let answer = self.atomic_once(commands, budget, phase).await;
+        if answer.is_ok() {
+            self.settle().await;
+        }
+        answer
+    }
+
+    async fn atomic_once(
+        &mut self,
+        commands: &[Vec<Vec<u8>>],
+        budget: &mut Budget,
+        phase: &mut Phase,
+    ) -> Result<Result<Vec<Answer>, Refusal>, ReadError> {
         // The answers before `EXEC`'s are the node's, not the guest's:
         // each a budget of its own, small and fixed.
         let control = || Budget::new(4, 64 << 10);
+        let asking = commands
+            .first()
+            .is_some_and(|c| c.len() == 1 && c[0].eq_ignore_ascii_case(b"ASKING"));
+        let commands = if asking { &commands[1..] } else { commands };
+        *phase = Phase::Multi;
+        if asking {
+            let mut out = Vec::new();
+            encode(&mut out, &[b"ASKING".to_vec()]);
+            self.send(&out).await?;
+            match self.read_reply(&mut control()).await? {
+                Ok(nodes) if matches!(nodes.as_slice(), [Node::Status(s)] if s == "OK") => {}
+                Ok(_) => return Err(ReadError::Protocol),
+                Err(e) => return Ok(Err(Refusal::Refused(e))),
+            }
+        }
+        let mut out = Vec::new();
+        encode(&mut out, &[b"MULTI".to_vec()]);
+        self.send(&out).await?;
         match self.read_reply(&mut control()).await? {
             Ok(nodes) if matches!(nodes.as_slice(), [Node::Status(s)] if s == "OK") => {}
             Ok(_) => return Err(ReadError::Protocol),
             Err(e) => {
-                let transient = TRANSIENT
-                    .iter()
-                    .any(|t| e.split_whitespace().next() == Some(*t));
+                let transient = TRANSIENT.iter().any(|t| code(&e) == Some(*t));
                 return Ok(Err(if transient {
                     Refusal::Transient(e)
                 } else {
@@ -579,10 +757,18 @@ impl Conn {
         let exec = self.read_reply(budget).await?;
         let nodes = match exec {
             Err(e) => {
-                return Ok(Err(Refusal::Refused(match queued_error {
-                    Some((i, q)) => format!("command {i} was refused while queueing: {q}"),
-                    None => e,
-                })));
+                return Ok(Err(match queued_error {
+                    // A redirect while queueing (cluster mode): the block
+                    // ran nowhere; its text alone, for the router.
+                    Some((_, q)) if cluster::is_cut_redirect(&q) => Refusal::Refused(q),
+                    Some((_, q)) if code(&q).is_some_and(|c| TRANSIENT_QUEUED.contains(&c)) => {
+                        Refusal::Transient(q)
+                    }
+                    Some((i, q)) => {
+                        Refusal::Refused(format!("command {i} was refused while queueing: {q}"))
+                    }
+                    None => Refusal::Refused(e),
+                }));
             }
             Ok(nodes) => nodes,
         };
@@ -712,8 +898,81 @@ mod tests {
             buf: BytesMut::new(),
             idle_since: tokio::time::Instant::now(),
             socket: None,
+            at: None,
+            cluster: None,
+            unknown: Vec::new(),
+            spoiled: false,
         };
         conn.read_reply(&mut Budget::new(budget.0, budget.1)).await
+    }
+
+    /// #596: a redirect names another node of a cluster. Outside cluster
+    /// mode it reaches neither the guest nor a `Failure` (whose `Debug`
+    /// may be logged): whole, nested or in a pipeline, its text is a
+    /// fixed one; in cluster mode it is cut to its kind and slot.
+    #[tokio::test]
+    async fn no_address_a_redirect_names_is_kept() {
+        let addr = "10.9.8.7:6390";
+        let whole = format!("-MOVED 3999 {addr}\r\n");
+        let e = reply_of(whole.as_bytes(), (10, 100))
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(e, cluster::NOT_FOLLOWED);
+        let failure = super::super::Failure::Server(e);
+        assert!(!format!("{failure:?}").contains("10.9.8.7"));
+        let nested = format!("*2\r\n:1\r\n-ASK 1 {addr}\r\n");
+        let nodes = reply_of(nested.as_bytes(), (10, 200))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!format!("{nodes:?}").contains("10.9.8.7"), "{nodes:?}");
+        assert!(format!("{nodes:?}").contains("set mode"));
+        // One that does not read as a redirect (a slot out of range) is
+        // never passed on either.
+        let odd = format!("-MOVED 99999 {addr}\r\n");
+        let e = reply_of(odd.as_bytes(), (10, 100))
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(e, cluster::NOT_FOLLOWED);
+
+        // In cluster mode: the map learns a node it knows, the text keeps
+        // the kind and slot only.
+        let (client, mut server) = tokio::io::duplex(64 << 10);
+        tokio::spawn(async move {
+            let _ = server
+                .write_all(format!("-MOVED 3999 {addr}\r\n-ASK 12 {addr}\r\n").as_bytes())
+                .await;
+        });
+        let map = Arc::new(Topology::new(true));
+        let mut conn = Conn {
+            io: Box::new(client),
+            buf: BytesMut::new(),
+            idle_since: tokio::time::Instant::now(),
+            socket: None,
+            at: Some(Endpoint {
+                host: "10.9.8.1".into(),
+                port: 6379,
+            }),
+            cluster: Some(Arc::clone(&map)),
+            unknown: Vec::new(),
+            spoiled: false,
+        };
+        let moved = conn
+            .read_reply(&mut Budget::new(10, 100))
+            .await
+            .unwrap()
+            .unwrap_err();
+        let ask = conn
+            .read_reply(&mut Budget::new(10, 100))
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert_eq!((moved.as_str(), ask.as_str()), ("MOVED 3999", "ASK 12"));
+        // A node the map does not know: kept to ask about, never shown.
+        assert_eq!(conn.unknown.len(), 2);
+        assert!(!format!("{:?}", conn.unknown).contains("10.9.8.7"));
     }
 
     #[tokio::test]

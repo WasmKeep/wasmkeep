@@ -182,6 +182,7 @@ exit 0
         self.env['WASMKEEP_TEST_POSTGRES_PRIMARY_URL'] = 'postgres://u:secret@primary.invalid/x'
         self.env['WASMKEEP_TEST_POSTGRES_STANDBY_URL'] = 'postgres://u:secret@standby.invalid/x'
         self.env['WASMKEEP_TEST_PGBOUNCER_URL'] = 'postgres://u:secret@pgbouncer.invalid/x'
+        self.env['WASMKEEP_TEST_REDIS_CLUSTER'] = 'node1.invalid:7000,node2.invalid:7000'
 
     def test_connect_without_a_runtime_is_listed_as_not_run(self):
         self.write('crates/wasmkeep-server/tests/connect_postgres.rs', '')
@@ -288,6 +289,24 @@ exit 0
             self.assertIn('docker rm -f wasmkeep-connect-' + c + '-', calls)
         self.assertIn('docker network rm wasmkeep-connect-net-', calls)
         self.assertNotIn('secret', result.stdout + result.stderr)
+
+    def test_connect_starts_a_valkey_cluster_of_three_primaries(self):
+        self.docker()
+        self.write('crates/wasmkeep-server/tests/connect_redis_cluster.rs', '')
+        self.given_pair_and_pooler()
+        del self.env['WASMKEEP_TEST_REDIS_CLUSTER']
+        self.env['WASMKEEP_TEST_POSTGRES_URL'] = 'postgres://u:secret@db.invalid/x'
+        self.env['WASMKEEP_TEST_REDIS_URL'] = 'redis://:secret@cache.invalid'
+        result, calls = self.run_check('--connect')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        # Three nodes on the host's network, each announcing 127.0.0.1,
+        # made one cluster; each removed at the end.
+        self.assertEqual(calls.count('--cluster-enabled yes'), 3)
+        self.assertIn('--network host', calls)
+        self.assertIn('--cluster-announce-ip 127.0.0.1', calls)
+        self.assertRegex(calls, r'valkey-cli --cluster create 127\.0\.0\.1:\d+ 127\.0\.0\.1:\d+ 127\.0\.0\.1:\d+')
+        self.assertEqual(calls.count('docker rm -f wasmkeep-connect-vcluster-'), 3)
+        self.assertNotIn('the Redis cluster', result.stdout.split('== not run')[-1])
 
     def test_connect_failure_propagates_and_removes_the_container(self):
         self.docker()

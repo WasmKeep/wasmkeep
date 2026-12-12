@@ -419,11 +419,12 @@ pub fn connection_hosts<'a>(
 }
 
 /// The version from which a connection's manifest line may carry the keys
-/// `read-only` and `pooler`.
+/// `read-only`, `pooler` and `mode`.
 pub const CONNECTION_KEYS_SINCE: Minor = m(0, 15);
 
 /// The row of a connection line with the keys of 0.15 (`read-only`,
-/// `pooler=transaction` after the classes; ADR 0032, section 3): a node
+/// `pooler=transaction` on a postgres line, `mode=cluster` on a redis one,
+/// after the classes; ADR 0032, section 3): a node
 /// before 0.15 reads such a line as not a connection line and refuses the
 /// whole manifest, so a version with one is written only when the app's
 /// floor is at 0.15 and every live node of the app runs 0.15 or later and

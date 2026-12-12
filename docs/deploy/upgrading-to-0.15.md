@@ -33,3 +33,14 @@ What 0.15.0 changes for an operator, in one list:
   `ignore_startup_parameters` keeps working unchanged; say
   `pooler = "transaction"` once finalized to stop the `DISCARD ALL` after
   each call ([through PgBouncer](../connect-postgres.md#through-pgbouncer)).
+- **A Redis binding reaches a cluster with `mode = "cluster"`**
+  ([a Redis or Valkey cluster](../connect-redis.md#a-redis-or-valkey-cluster)):
+  commands go to their key's primary, redirects are followed, and an
+  atomic block must keep its keys in one slot. The key is written into
+  the version's manifest like `read-only` and `pooler`: during the roll a
+  deploy with it is refused, naming the node of 0.14 that blocks, and
+  before the finalize naming the floor. Every node the cluster names
+  must be inside `--allow-connection` (open the cluster's subnet), or the
+  calls routed to it answer `not-allowed`. A binding without the mode
+  pointed at a cluster node, which in 0.14 handed the guest the `MOVED`
+  or `ASK` text naming another node, now gets a fixed text instead.

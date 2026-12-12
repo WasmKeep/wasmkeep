@@ -469,6 +469,66 @@ impl AppConnectors {
         let Ok(_app) = Arc::clone(&self.policy.app_calls).try_acquire_owned() else {
             return Err(Failure::Unavailable("node busy".into()));
         };
+        // A Redis cluster binding: the call is routed by slot and sent a
+        // piece at a time, each piece through `piece` below, all under the
+        // call's one deadline, its one place in the node's budget, and the
+        // one count and span of `call`.
+        if let Some(topology) = pool.endpoints.cluster() {
+            let call = redis::cluster::Call {
+                topology,
+                policy: &self.policy,
+                url: &pool.url,
+                caps: (connection.max_rows, connection.max_bytes),
+                end,
+            };
+            return redis::cluster::run(call, work, |w, caps| {
+                self.piece(
+                    &pool,
+                    &connection,
+                    class,
+                    binding,
+                    (end, caps),
+                    std::time::Instant::now(),
+                    w,
+                )
+            })
+            .await;
+        }
+        let caps = (connection.max_rows, connection.max_bytes);
+        self.piece(
+            &pool,
+            &connection,
+            class,
+            binding,
+            (end, caps),
+            started,
+            work,
+        )
+        .await
+    }
+
+    /// A call, or one piece of a cluster call: a connection of `pool`
+    /// that serves `work` (idle, or opened), `work` run on it before
+    /// `end` under the answer's `caps` (rows or nodes, bytes; a cluster
+    /// pipeline's part gets what its earlier parts left), and the
+    /// connection back to the pool or closed.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the call's own state, passed down"
+    )]
+    async fn piece(
+        &self,
+        pool: &Arc<Pool>,
+        connection: &Connection,
+        class: &str,
+        binding: &str,
+        (end, caps): (Instant, (u64, u64)),
+        started: std::time::Instant,
+        work: Work,
+    ) -> Result<Answer, Failure> {
+        let pool = Arc::clone(pool);
+        let kind = work.kind();
+        let now = Instant::now();
         let multi = connection.classes.len() > 1;
         // Where a new connection would go, asked once per call: with
         // nowhere, the call takes an idle connection or nothing, and never
@@ -521,7 +581,6 @@ impl AppConnectors {
                 }
             }
         }
-        let caps = (connection.max_rows, connection.max_bytes);
         let ran = tokio::time::timeout_at(end, call.run(&work, caps)).await;
         match ran {
             Err(_) => {
@@ -740,7 +799,8 @@ async fn open(policy: &ConnectPolicy, pool: &Pool, to_try: &[Endpoint]) -> Resul
         // One endpoint that never answers cannot spend the whole connect.
         let left = u32::try_from(to_try.len() - i).unwrap_or(u32::MAX);
         let until = now + (deadline - now) / left;
-        let why = match open_one(policy, &pool.url, pool.keys, at, until).await {
+        let cluster = pool.endpoints.cluster().cloned();
+        let why = match open_one(policy, &pool.url, pool.keys, cluster, at, until).await {
             Ok(mut conn) if pool.endpoints.accept(&conn, i) => {
                 conn.hold(socket);
                 return Ok(conn);
@@ -763,6 +823,7 @@ async fn open_one(
     policy: &ConnectPolicy,
     url: &ConnectionUrl,
     keys: Keys,
+    cluster: Option<Arc<redis::cluster::Topology>>,
     at: &Endpoint,
     deadline: Instant,
 ) -> Result<Conn, ConnectFailure> {
@@ -788,6 +849,8 @@ async fn open_one(
             user: &url.user,
             password: &url.password,
             db: &url.database,
+            at,
+            cluster,
         };
         let conn = tokio::time::timeout_at(deadline, redis::Conn::start(io, &startup))
             .await
