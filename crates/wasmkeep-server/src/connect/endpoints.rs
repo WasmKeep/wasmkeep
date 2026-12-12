@@ -1,0 +1,97 @@
+//! Where a binding's connections go: the one choice a kind makes about
+//! hosts, asked by the pool ([`super::pool`]).
+//!
+//! A binding's URL may list several hosts (`host1:5432,host2:5432`), and a
+//! kind may learn others from its server (a cluster's shard primaries).
+//! The pool keeps every connection of a binding, to whichever endpoint,
+//! under the binding's one `pool` bound, and asks the binding's
+//! [`Endpoints`]:
+//!
+//! - [`Endpoints::to_try`]: where a new connection for a call may go, in
+//!   the order the connect tries them;
+//! - [`Endpoints::accept`]: whether a connection just opened is on the
+//!   right endpoint (a writable server, say), else the next is tried;
+//! - [`Endpoints::fit`]: whether an idle connection serves a call, should
+//!   stay idle for another, or is no longer on the right endpoint and is
+//!   closed.
+//!
+//! A kind names endpoints and never opens a socket: every connection is
+//! opened by the pool through [`super::ConnectPolicy::connect`], which
+//! resolves the endpoint's name itself and checks every address it
+//! connects to, whichever list or answer the endpoint came from.
+//!
+//! The kinds carried today keep their single-host behaviour through it:
+//! the URL's hosts in order, the first that opens, and any idle connection
+//! for any call ([`FirstThatConnects`]).
+
+use super::pool::{Conn, Work};
+use crate::secrets::{ConnectionKind, ConnectionUrl, Endpoint};
+
+/// What an idle connection is to one call ([`Endpoints::fit`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Fit {
+    /// It serves the call.
+    Use,
+    /// It serves other calls, not this one: it stays idle. When the pool
+    /// is full the oldest such connection is closed to make room, so a
+    /// call to one endpoint is never starved by idle connections to
+    /// another.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "no kind routes by endpoint yet; a cluster mode will"
+        )
+    )]
+    Skip,
+    /// It is no longer on the right endpoint (a failover, a moved shard):
+    /// closed, never reused.
+    Close,
+}
+
+/// A binding's choice of endpoints, one per pool (a pool is one binding
+/// and one URL), so a kind may keep what it learned (a topology, the last
+/// writable host) for the pool's life.
+pub(super) trait Endpoints: Send + Sync {
+    /// Where a new connection for `work` may go, in the order to try them:
+    /// the first that opens and that [`Self::accept`] takes is kept. The
+    /// connect's timeout is shared between them. Empty: the call answers
+    /// `unavailable` and nothing is opened.
+    fn to_try(&self, url: &ConnectionUrl, work: &Work) -> Vec<Endpoint>;
+
+    /// Whether `conn`, just opened and through its handshake, is on the
+    /// right endpoint. Refused, it is closed and the next endpoint is
+    /// tried. What it is judged by (a startup parameter, a role) is read
+    /// in the kind's handshake: this runs no I/O.
+    fn accept(&self, conn: &Conn) -> bool {
+        let _ = conn;
+        true
+    }
+
+    /// Whether the idle `conn` (its endpoint is [`Conn::at`]) serves
+    /// `work`. Runs under the pool's lock: no I/O, only what the
+    /// connection and the kind already know.
+    fn fit(&self, conn: &Conn, work: &Work) -> Fit;
+}
+
+/// The hosts of the URL in order, the first that opens; any idle
+/// connection serves any call. A URL of one host is today's connector.
+pub(super) struct FirstThatConnects;
+
+impl Endpoints for FirstThatConnects {
+    fn to_try(&self, url: &ConnectionUrl, _: &Work) -> Vec<Endpoint> {
+        url.hosts.clone()
+    }
+
+    fn fit(&self, _: &Conn, _: &Work) -> Fit {
+        Fit::Use
+    }
+}
+
+/// A binding's [`Endpoints`], by its URL's kind: what a kind's own change
+/// replaces.
+pub(super) fn for_url(url: &ConnectionUrl) -> Box<dyn Endpoints> {
+    match url.kind {
+        ConnectionKind::Postgres | ConnectionKind::Redis => Box::new(FirstThatConnects),
+    }
+}

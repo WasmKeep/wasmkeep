@@ -432,6 +432,20 @@ impl SecretSet {
         Ok(())
     }
 
+    /// Whether a `_connection` entry's URL lists several hosts, which a
+    /// node before 0.15 refuses (its binding's calls fail there): written
+    /// only behind the app's floor at 0.15. A URL that does not parse
+    /// counts as none; [`Self::check_connections`] refuses it.
+    pub fn has_several_hosts(&self) -> bool {
+        self.classes
+            .get(CONNECTION_SCOPE)
+            .into_iter()
+            .flatten()
+            .any(|(binding, url)| {
+                parse_connection_url(binding, url).is_ok_and(|u| u.has_several_hosts())
+            })
+    }
+
     /// Whether the set has an entry for the front (scope `_front`, ADR
     /// 0023), which nodes from before it cannot read: such a node fails to
     /// open the whole set.
@@ -573,10 +587,11 @@ pub fn valid_binding(name: &str) -> bool {
 
 /// Checks a connection's URL against the closed grammar of ADR 0032,
 /// section 9: `postgres://` or `postgresql://`, one user and one password,
-/// exactly one host (a name or an IP literal), an optional port, one
+/// one to eight hosts separated by commas (`host1:5432,host2`; a name or an
+/// IP literal, each with an optional port, none twice), one
 /// database, and only the parameters `sslmode` (`disable`, `require`,
 /// `verify-ca`, `verify-full`), `application_name` and `connect_timeout`,
-/// each once. Refused: several hosts, a host given as a parameter, a path
+/// each once. Refused: an empty or repeated host, a host given as a parameter, a path
 /// as host (a Unix socket), any other parameter, a fragment, and a NUL or
 /// control character in any part after percent-decoding.
 ///
@@ -622,10 +637,11 @@ pub struct ConnectionUrl {
     /// The password, percent-decoded. Empty for a Redis URL without one
     /// (no `AUTH`).
     pub password: String,
-    /// The host: a name, or an IP literal without brackets.
-    pub host: String,
-    /// The port, 5432 (PostgreSQL) or 6379 (Redis) when the URL gives none.
-    pub port: u16,
+    /// The hosts, in the URL's order: one to [`MAX_HOSTS`], no two the
+    /// same. Which one a connection goes to is the connector's choice
+    /// (`connect::endpoints`), and every address it connects to is checked
+    /// against the node's connection policy.
+    pub hosts: Vec<Endpoint>,
     /// The database, percent-decoded; for Redis its index, `0` when the
     /// URL gives none.
     pub database: String,
@@ -644,6 +660,52 @@ impl std::fmt::Debug for ConnectionUrl {
     }
 }
 
+impl ConnectionUrl {
+    /// Whether the URL lists more than one host: a form only nodes of 0.15
+    /// or later read (an older one refuses the URL, and with it the
+    /// binding's calls), written behind the app's floor.
+    #[must_use]
+    pub fn has_several_hosts(&self) -> bool {
+        self.hosts.len() > 1
+    }
+}
+
+/// Hosts in one URL, at most (`host1:5432,host2:5432`).
+pub const MAX_HOSTS: usize = 8;
+
+/// One place a connection may go: a host of a URL's list, or one a
+/// connector learned from its server (a cluster's shard, a redirect). A
+/// name or an IP literal without brackets, and a port. Its `Debug` shows
+/// no part of it, as [`ConnectionUrl`]'s.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct Endpoint {
+    /// A name, or an IP literal without brackets.
+    pub host: String,
+    /// The port: the kind's default when the URL gives none.
+    pub port: u16,
+}
+
+impl std::fmt::Debug for Endpoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Endpoint(..)")
+    }
+}
+
+/// The kinds ADR 0032 plans that this build does not carry, each with the
+/// release that adds it: the manifest and the URL parser refuse them by
+/// name. A kind's own change removes its row.
+pub const PLANNED_KINDS: &[(&str, &str)] = &[("mysql", "0.15"), ("nats", "0.15")];
+
+/// The release that adds `kind`, if it is a planned kind this build does
+/// not carry.
+#[must_use]
+pub fn planned_kind(kind: &str) -> Option<&'static str> {
+    PLANNED_KINDS
+        .iter()
+        .find(|(k, _)| *k == kind)
+        .map(|(_, release)| *release)
+}
+
 /// [`check_connection_url`], returning the parts the connector opens.
 ///
 /// # Errors
@@ -660,10 +722,14 @@ pub fn parse_connection_url(binding: &str, url: &str) -> Result<ConnectionUrl, S
         return parse_redis_url(binding, rest, true);
     } else if let Some(rest) = url.strip_prefix("rediss://") {
         return parse_redis_url(binding, rest, false);
-    } else if ["mysql://", "nats://"].iter().any(|p| url.starts_with(p)) {
-        return Err(refuse(
-            "is of a kind this version does not carry yet (it carries postgres and redis)",
-        ));
+    } else if let Some((kind, release)) = url
+        .split_once("://")
+        .and_then(|(scheme, _)| planned_kind(scheme).map(|r| (scheme, r)))
+    {
+        return Err(refuse(&format!(
+            "is a {kind} URL, a kind this version does not carry yet: WasmKeep {release} adds \
+             it (this version carries postgres and redis)"
+        )));
     } else {
         return Err(refuse(
             "is not a postgres://, postgresql://, redis:// or rediss:// URL",
@@ -702,52 +768,7 @@ pub fn parse_connection_url(binding: &str, url: &str) -> Result<ConnectionUrl, S
     if password.is_empty() {
         return Err(refuse("names no password"));
     }
-    if host.contains(',') {
-        return Err(refuse("names several hosts; give exactly one"));
-    }
-    if host.contains('%') {
-        return Err(refuse(
-            "has a percent-encoded host (a path as host is refused)",
-        ));
-    }
-    let (name, port) = if let Some(v6) = host.strip_prefix('[') {
-        let Some((literal, after)) = v6.split_once(']') else {
-            return Err(refuse("has an IPv6 literal without its closing bracket"));
-        };
-        if literal.parse::<std::net::Ipv6Addr>().is_err() {
-            return Err(refuse("has an IPv6 literal that does not parse"));
-        }
-        let port = match after {
-            "" => None,
-            p => Some(
-                p.strip_prefix(':')
-                    .ok_or_else(|| refuse("has characters after its IPv6 literal"))?,
-            ),
-        };
-        (literal, port)
-    } else {
-        match host.split_once(':') {
-            Some((name, port)) => (name, Some(port)),
-            None => (host, None),
-        }
-    };
-    if name.is_empty() {
-        return Err(refuse("names no host"));
-    }
-    if !host.starts_with('[')
-        && !name
-            .split('.')
-            .all(|l| !l.is_empty() && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
-    {
-        return Err(refuse("has a host that is not a name or an IP literal"));
-    }
-    if let Some(port) = port
-        && !(!port.is_empty()
-            && port.bytes().all(|b| b.is_ascii_digit())
-            && port.parse::<u16>().is_ok_and(|p| p > 0))
-    {
-        return Err(refuse("has a port that is not 1 to 65535"));
-    }
+    let hosts = host_list(host, 5432, &refuse)?;
     let mut seen: Vec<&str> = Vec::new();
     let (mut plain, mut application_name, mut connect_timeout) = (false, None, None);
     for pair in query.into_iter().flat_map(|q| q.split('&')) {
@@ -803,8 +824,7 @@ pub fn parse_connection_url(binding: &str, url: &str) -> Result<ConnectionUrl, S
         kind: ConnectionKind::Postgres,
         user,
         password,
-        host: name.to_owned(),
-        port: port.map_or(5432, |p| p.parse().unwrap_or(5432)),
+        hosts,
         database,
         plain,
         application_name,
@@ -818,9 +838,6 @@ fn host_and_port<'a>(
     host: &'a str,
     refuse: &dyn Fn(&str) -> SecretsError,
 ) -> Result<(&'a str, Option<u16>), SecretsError> {
-    if host.contains(',') {
-        return Err(refuse("names several hosts; give exactly one"));
-    }
     if host.contains('%') {
         return Err(refuse(
             "has a percent-encoded host (a path as host is refused)",
@@ -870,13 +887,49 @@ fn host_and_port<'a>(
     Ok((name, port))
 }
 
+/// A URL's hosts (`host1:5432,host2:5432`), each by [`host_and_port`],
+/// `default_port` for one that gives none: one to [`MAX_HOSTS`], none
+/// empty, no host and port twice.
+fn host_list(
+    list: &str,
+    default_port: u16,
+    refuse: &dyn Fn(&str) -> SecretsError,
+) -> Result<Vec<Endpoint>, SecretsError> {
+    let mut hosts: Vec<Endpoint> = Vec::new();
+    for one in list.split(',') {
+        if one.is_empty() {
+            return Err(refuse(if list.contains(',') {
+                "has an empty entry in its list of hosts"
+            } else {
+                "names no host"
+            }));
+        }
+        if hosts.len() == MAX_HOSTS {
+            return Err(refuse(&format!("names more than {MAX_HOSTS} hosts")));
+        }
+        let (name, port) = host_and_port(one, refuse)?;
+        let at = Endpoint {
+            host: name.to_owned(),
+            port: port.unwrap_or(default_port),
+        };
+        if hosts
+            .iter()
+            .any(|h| h.port == at.port && h.host.eq_ignore_ascii_case(&at.host))
+        {
+            return Err(refuse("names the same host and port twice"));
+        }
+        hosts.push(at);
+    }
+    Ok(hosts)
+}
+
 /// A `redis://` (`plain`) or `rediss://` URL after its scheme, by the
 /// closed grammar of ADR 0032, section 9, for Redis: an optional user and
 /// password (`user:password@` or `:password@`; a user needs a password),
-/// exactly one host (a name or an IP literal), an optional port (6379),
+/// one to eight hosts as for PostgreSQL, each with an optional port (6379),
 /// and an optional database index (`/0` to `/9999`). Refused: a query
 /// (no parameter is known), a fragment, a path that is not one index,
-/// several hosts, a Unix socket, and a NUL or control character after
+/// an empty or repeated host, a Unix socket, and a NUL or control character after
 /// percent-decoding.
 fn parse_redis_url(binding: &str, rest: &str, plain: bool) -> Result<ConnectionUrl, SecretsError> {
     let refuse =
@@ -919,13 +972,12 @@ fn parse_redis_url(binding: &str, rest: &str, plain: bool) -> Result<ConnectionU
         }
         None => (String::new(), String::new(), authority),
     };
-    let (name, port) = host_and_port(host, &refuse)?;
+    let hosts = host_list(host, 6379, &refuse)?;
     Ok(ConnectionUrl {
         kind: ConnectionKind::Redis,
         user,
         password,
-        host: name.to_owned(),
-        port: port.unwrap_or(6379),
+        hosts,
         database,
         plain,
         application_name: None,

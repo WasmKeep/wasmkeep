@@ -7,6 +7,30 @@ command line; its notes say what changed and how to move.
 The text under a version's heading is its GitHub release text
 (`.github/workflows/release.yml` copies it).
 
+## 0.15.0 (unreleased)
+
+### Added
+
+- **A connection's URL may list several hosts.** `postgres://`,
+  `redis://` and `rediss://` URLs take up to eight hosts separated by
+  commas, each with its own port (`u:p@db1:5432,db2` before the database). A
+  new connection goes to the first host that accepts it; every address of
+  every host is checked against `--allow-connection` before anything
+  connects to it, and TLS is verified against the name of the host
+  connected to. An empty entry or a repeated host is refused. A binding
+  keeps at most its `pool` connections across all its hosts. Such a URL
+  is written by `wasmkeep secrets set` and `reset` only once every node
+  of the app runs 0.15 and the app's upgrade floor is at 0.15: a node of
+  0.14 refuses the URL and would fail that binding's calls
+  ([connections](docs/connect-postgres.md#declare-the-binding-set-its-url),
+  ADR 0032's amendment of 2026-12-12).
+
+### Changed
+
+- **`kind = "mysql"` and `kind = "nats"`, and `mysql://` and `nats://`
+  URLs, are refused naming the release that adds them** rather than as
+  a kind not built yet.
+
 ## 0.14.1 (2026-12-11)
 
 ### Added

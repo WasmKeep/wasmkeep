@@ -330,6 +330,27 @@ fn refuse_connection(
     .map_err(|e| anyhow::anyhow!("{tenant}/{app}: {e} (this check has no --force)"))
 }
 
+/// Refuses a write that gives a connection a URL with several hosts
+/// (`adds`) unless the app's floor is at 0.15 and every live node of the
+/// app runs 0.15 or later and announces `connect`: an older node refuses
+/// such a URL, and would fail that connection's calls while newer nodes
+/// serve them. No `--force`.
+fn refuse_hosts(
+    adds: bool,
+    readers: &wasmkeep_server::apps::Readers,
+    tenant: &str,
+    app: &str,
+) -> anyhow::Result<()> {
+    wasmkeep_cluster::upgrade::connection_hosts(adds, readers.floor().clone(), readers.live())
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "{tenant}/{app}: a connection URL with several hosts: {e}. A node before \
+                 0.15 cannot read such a URL and would fail that connection's calls; nothing \
+                 was written (this check has no --force)"
+            )
+        })
+}
+
 /// Refuses a change while a node of the app would not see it, unless
 /// `--force`.
 fn check_nodes(args: &MutationArgs) -> anyhow::Result<()> {
@@ -508,6 +529,7 @@ pub(crate) fn run(command: SecretsCommand) -> anyhow::Result<()> {
             let (tenant, app) = &args.app.common.app;
             let lacking = nodes_without_front(&args.app.common.bucket, tenant, app)?;
             let readers = readers(&args.app.common.bucket, tenant, app)?;
+            refuse_hosts(changes.has_several_hosts(), &readers, tenant, app)?;
             let store = store_for(&args.app.common.bucket, tenant, app)?;
             let seq = runtime()?.block_on(async {
                 first_key_is_current(&store, &keys, args.app.nodes_have_new_key).await?;
@@ -647,13 +669,9 @@ pub(crate) fn run(command: SecretsCommand) -> anyhow::Result<()> {
                 tenant,
                 app,
             )?;
-            refuse_connection(
-                false,
-                &set,
-                &readers(&args.bucket, tenant, app)?,
-                tenant,
-                app,
-            )?;
+            let readers = readers(&args.bucket, tenant, app)?;
+            refuse_connection(false, &set, &readers, tenant, app)?;
+            refuse_hosts(set.has_several_hosts(), &readers, tenant, app)?;
             let store = store_for(&args.bucket, tenant, app)?;
             let seq = runtime()?.block_on(async {
                 let seq = store.reset(&new, &set).await?;
@@ -911,7 +929,7 @@ mod tests {
 mod connection_tests {
     #![allow(clippy::unwrap_used)] // test code
 
-    use super::refuse_connection;
+    use super::{refuse_connection, refuse_hosts};
     use wasmkeep_server::secrets::{CONNECTION_SCOPE, SecretSet};
 
     const GOOD: &str =
@@ -997,6 +1015,36 @@ mod connection_tests {
             crate::serve::read_connections_file(&urls).unwrap()["main"],
             GOOD
         );
+    }
+
+    /// A URL with several hosts is written only behind the floor at 0.15
+    /// with every live node at 0.15; the refusal names what blocks and no
+    /// part of the URL. A write without one is never asked.
+    #[test]
+    fn a_url_with_several_hosts_is_gated_and_never_quoted() {
+        let several = "postgres://zq7user:Zq7Secret@zq7host.example:5432,zq7host2.example/zq7db";
+        let mut set = SecretSet::default();
+        set.set(CONNECTION_SCOPE, "main", several).unwrap();
+        set.check_connections().unwrap();
+        assert!(set.has_several_hosts());
+        let words = "take front connect";
+        for (readers, says) in [
+            (readers(words, "0.15.0", Some((0, 14))), "finalize"),
+            (readers(words, "0.14.1", Some((0, 14))), "n (0.14.1)"),
+            (readers("take front", "0.15.0", Some((0, 15))), "connect"),
+        ] {
+            let e = refuse_hosts(set.has_several_hosts(), &readers, "acme", "shop").unwrap_err();
+            let e = format!("{e:#} {e:?}");
+            assert!(e.contains(says) && e.contains("no --force"), "{e}");
+            clean(&e);
+        }
+        let open = readers(words, "0.15.0", Some((0, 15)));
+        refuse_hosts(set.has_several_hosts(), &open, "acme", "shop").unwrap();
+        let mut one = SecretSet::default();
+        one.set(CONNECTION_SCOPE, "main", GOOD).unwrap();
+        assert!(!one.has_several_hosts());
+        let old = readers(words, "0.14.1", Some((0, 14)));
+        refuse_hosts(one.has_several_hosts(), &old, "acme", "shop").unwrap();
     }
 
     /// A build without the connector refuses connections on a node and in

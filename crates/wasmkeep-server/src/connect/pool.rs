@@ -17,6 +17,13 @@
 //! event, a pipeline or a block whose answers passed a cap) keeps its slot
 //! `closing` for [`REDIS_CLOSING`]; one the server closed, or whose single
 //! command's answer passed a cap, frees it at once.
+//!
+//! A binding's connections may go to several endpoints (the hosts of its
+//! URL, or ones its kind learned): the bound counts them all together, and
+//! which endpoint a connection goes to, and whether an idle one still
+//! serves a call, is the kind's to say ([`super::endpoints`]). Every
+//! connection, to whichever endpoint, is opened by [`open`] through the
+//! connection policy.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -27,11 +34,12 @@ use tokio::time::Instant;
 use wasmkeep_wit::wasmkeep::connect::postgres::{Outcome, Rows, Statement, Value};
 use wasmkeep_wit::wasmkeep::connect::redis::Reply;
 
+use super::endpoints::{self, Endpoints, Fit};
 use super::policy::{ConnectFailure, ConnectPolicy};
 use super::wire::{self, ReadError, Route, Startup};
 use super::{CONNECT_FAILED, Failure, redis, sql};
 use crate::apps::Connection;
-use crate::secrets::{ConnectionKind, ConnectionUrl, parse_connection_url};
+use crate::secrets::{ConnectionKind, ConnectionUrl, Endpoint, parse_connection_url};
 
 /// A PostgreSQL call's timeout when it asks for none (ADR 0032, section 8).
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -117,31 +125,53 @@ pub(crate) enum Answer {
     Replies(Vec<Result<Reply, String>>),
 }
 
-/// A pooled connection, of either kind.
-pub(super) enum Conn {
+/// A pooled connection: the endpoint it was opened to, and the kind's
+/// own connection.
+pub(super) struct Conn {
+    /// Where it was opened: a host of the URL's list, or one the kind
+    /// named. Never in a log line, a metric or an error.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "read by kinds that route by endpoint, none yet")
+    )]
+    pub(super) at: Endpoint,
+    pub(super) link: Link,
+}
+
+/// A kind's connection.
+pub(super) enum Link {
     Pg(wire::Conn),
     Redis(redis::Conn),
 }
 
 impl Conn {
     fn idle_since(&self) -> Instant {
-        match self {
-            Self::Pg(c) => c.idle_since,
-            Self::Redis(c) => c.idle_since,
+        match &self.link {
+            Link::Pg(c) => c.idle_since,
+            Link::Redis(c) => c.idle_since,
         }
     }
 
     fn set_idle_since(&mut self, at: Instant) {
-        match self {
-            Self::Pg(c) => c.idle_since = at,
-            Self::Redis(c) => c.idle_since = at,
+        match &mut self.link {
+            Link::Pg(c) => c.idle_since = at,
+            Link::Redis(c) => c.idle_since = at,
         }
     }
 
     fn is_clean(&mut self) -> bool {
-        match self {
-            Self::Pg(c) => c.is_clean(),
-            Self::Redis(c) => c.is_clean(),
+        match &mut self.link {
+            Link::Pg(c) => c.is_clean(),
+            Link::Redis(c) => c.is_clean(),
+        }
+    }
+
+    /// Gives the connection its socket of the node's budget, held for its
+    /// life.
+    fn hold(&mut self, socket: tokio::sync::OwnedSemaphorePermit) {
+        match &mut self.link {
+            Link::Pg(c) => c.socket = Some(socket),
+            Link::Redis(c) => c.socket = Some(socket),
         }
     }
 }
@@ -154,6 +184,9 @@ pub(crate) struct AppConnectors {
     /// URLs from this node's files (`--connection`, `[dev] connections`):
     /// they win over the sealed ones by name.
     node_urls: BTreeMap<String, String>,
+    /// Each pool's choice of endpoints, by its URL ([`endpoints::for_url`];
+    /// a test's own).
+    endpoints: fn(&ConnectionUrl) -> Box<dyn Endpoints>,
     state: Mutex<State>,
 }
 
@@ -192,8 +225,17 @@ impl AppConnectors {
             app,
             policy,
             node_urls,
+            endpoints: endpoints::for_url,
             state: Mutex::default(),
         }
+    }
+
+    /// Chooses each pool's endpoints with `endpoints` (tests: a kind that
+    /// sends each call to an endpoint of its own).
+    #[cfg(test)]
+    pub(super) fn steering(mut self, endpoints: fn(&ConnectionUrl) -> Box<dyn Endpoints>) -> Self {
+        self.endpoints = endpoints;
+        self
     }
 
     /// The deployed version's connections, swapped in with it. A pool
@@ -329,6 +371,7 @@ impl AppConnectors {
         let pool = Pool::new(
             Arc::clone(&self.app),
             binding,
+            (self.endpoints)(&url),
             url,
             size,
             self.policy.max_call + Duration::from_secs(1),
@@ -418,7 +461,19 @@ impl AppConnectors {
             return Err(Failure::Unavailable("node busy".into()));
         };
         let multi = connection.classes.len() > 1;
-        let lease = pool.checkout(class, multi, end.min(now + MAX_WAIT)).await;
+        // Where a new connection would go, asked once per call: with
+        // nowhere, the call takes an idle connection or nothing, and never
+        // closes another endpoint's for room.
+        let to_try = pool.endpoints.to_try(&pool.url, &work);
+        let lease = pool
+            .checkout(
+                class,
+                multi,
+                end.min(now + MAX_WAIT),
+                &work,
+                !to_try.is_empty(),
+            )
+            .await;
         crate::metrics::connect_pool_wait(&self.app, binding, started.elapsed());
         let lease = lease?;
         let mut call = InFlight {
@@ -440,7 +495,7 @@ impl AppConnectors {
                 // the connection, once open, goes idle for the next call. A
                 // deadline cut is never counted as a failed connect.
                 call.finished = true;
-                let (_task, mut waiting) = start_opening(&self.policy, &pool, class);
+                let (_task, mut waiting) = start_opening(&self.policy, &pool, class, to_try);
                 let opened = match waiting.rx.as_mut() {
                     Some(rx) => tokio::time::timeout_at(end, rx).await,
                     None => return Err(Failure::Unavailable(CONNECT_FAILED.into())),
@@ -533,11 +588,12 @@ fn start_opening(
     policy: &ConnectPolicy,
     pool: &Arc<Pool>,
     class: &str,
+    to_try: Vec<Endpoint>,
 ) -> (tokio::task::JoinHandle<()>, Opening) {
     let (tx, rx) = tokio::sync::oneshot::channel();
     let (policy, task_pool) = (policy.clone(), Arc::clone(pool));
     let task = spawn_holding_slot(pool, class, move |slot| {
-        opening(policy, task_pool, slot, tx)
+        opening(policy, task_pool, to_try, slot, tx)
     });
     let waiting = Opening {
         rx: Some(rx),
@@ -575,11 +631,12 @@ where
 async fn opening(
     policy: ConnectPolicy,
     pool: Arc<Pool>,
+    to_try: Vec<Endpoint>,
     mut slot: SlotGuard,
     tx: tokio::sync::oneshot::Sender<Result<Conn, Failure>>,
 ) {
     let class = slot.class.clone();
-    match open(&policy, &pool).await {
+    match open(&policy, &pool, &to_try).await {
         Ok(conn) => {
             pool.connected();
             slot.armed = false;
@@ -647,30 +704,68 @@ impl Drop for Opening {
     }
 }
 
-/// Opens one connection for `pool` under its own connect timeout: a socket
-/// of the node's connector budget, the address checked by the policy, TLS
-/// verified unless plain, authentication.
-async fn open(policy: &ConnectPolicy, pool: &Pool) -> Result<Conn, OpenError> {
+/// Opens one connection for `pool` under its own connect timeout, to the
+/// first endpoint of `to_try` that opens and that the pool's kind accepts:
+/// a socket of the node's connector budget, then for each endpoint in turn
+/// an equal share of the time left, its addresses checked by the policy,
+/// TLS verified against its own name unless plain, authentication.
+async fn open(policy: &ConnectPolicy, pool: &Pool, to_try: &[Endpoint]) -> Result<Conn, OpenError> {
     // Held by the connection for its life, through `closing`.
     let Ok(socket) = Arc::clone(&policy.sockets).try_acquire_owned() else {
         return Err(OpenError::Busy);
     };
-    let url = &pool.url;
-    let own = url
+    let own = pool
+        .url
         .connect_timeout
         .filter(|s| *s > 0)
         .map_or(CONNECT_TIMEOUT, |s| Duration::from_secs(s.min(60)));
     let deadline = Instant::now() + own;
+    // The cause logged and counted: the first that says more than
+    // `failed` (a refusal by the policy, TLS, authentication).
+    let mut cause: Option<ConnectFailure> = None;
+    for (i, at) in to_try.iter().enumerate() {
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        // One endpoint that never answers cannot spend the whole connect.
+        let left = u32::try_from(to_try.len() - i).unwrap_or(u32::MAX);
+        let until = now + (deadline - now) / left;
+        let why = match open_one(policy, &pool.url, at, until).await {
+            Ok(mut conn) if pool.endpoints.accept(&conn) => {
+                conn.hold(socket);
+                return Ok(conn);
+            }
+            // Not the right endpoint: closed, and the next is tried.
+            Ok(_) => ConnectFailure::Failed,
+            Err(why) => why,
+        };
+        if cause.is_none_or(|c| c == ConnectFailure::Failed) {
+            cause = Some(why);
+        }
+    }
+    Err(OpenError::Failed(cause.unwrap_or(ConnectFailure::Failed)))
+}
+
+/// Opens one connection to `at` before `deadline`: its addresses resolved
+/// and checked by the policy, TLS verified against its name unless plain,
+/// the kind's handshake.
+async fn open_one(
+    policy: &ConnectPolicy,
+    url: &ConnectionUrl,
+    at: &Endpoint,
+    deadline: Instant,
+) -> Result<Conn, ConnectFailure> {
     let (tcp, addr) = policy
-        .connect(&url.host, url.port, url.plain, deadline)
+        .connect(&at.host, at.port, url.plain, deadline)
         .await?;
     let tls = if url.plain {
         None
     } else {
         let config = policy.tls_config().map_err(|_| ConnectFailure::Tls)?;
-        let name = match url.host.parse::<std::net::IpAddr>() {
+        let name = match at.host.parse::<std::net::IpAddr>() {
             Ok(ip) => rustls::pki_types::ServerName::from(ip),
-            Err(_) => rustls::pki_types::ServerName::try_from(url.host.clone())
+            Err(_) => rustls::pki_types::ServerName::try_from(at.host.clone())
                 .map_err(|_| ConnectFailure::Tls)?,
         };
         Some((config, name))
@@ -684,11 +779,13 @@ async fn open(policy: &ConnectPolicy, pool: &Pool) -> Result<Conn, OpenError> {
             password: &url.password,
             db: &url.database,
         };
-        let mut conn = tokio::time::timeout_at(deadline, redis::Conn::start(io, &startup))
+        let conn = tokio::time::timeout_at(deadline, redis::Conn::start(io, &startup))
             .await
             .map_err(|_| ConnectFailure::Failed)??;
-        conn.socket = Some(socket);
-        return Ok(Conn::Redis(conn));
+        return Ok(Conn {
+            at: at.clone(),
+            link: Link::Redis(conn),
+        });
     }
     let route = Route { addr, tls };
     let startup = Startup {
@@ -703,11 +800,13 @@ async fn open(policy: &ConnectPolicy, pool: &Pool) -> Result<Conn, OpenError> {
     let io = tokio::time::timeout_at(deadline, wire::secure(tcp, route.tls.as_ref()))
         .await
         .map_err(|_| ConnectFailure::Failed)??;
-    let mut conn = tokio::time::timeout_at(deadline, wire::Conn::start(io, route, &startup))
+    let conn = tokio::time::timeout_at(deadline, wire::Conn::start(io, route, &startup))
         .await
         .map_err(|_| ConnectFailure::Failed)??;
-    conn.socket = Some(socket);
-    Ok(Conn::Pg(conn))
+    Ok(Conn {
+        at: at.clone(),
+        link: Link::Pg(conn),
+    })
 }
 
 /// Counts one call when it ends, answered or dropped.
@@ -869,8 +968,8 @@ impl InFlight {
         work: &Work,
         caps: (u64, u64),
     ) -> Result<(Result<Answer, Failure>, bool), ReadError> {
-        let conn = match self.conn.as_mut().ok_or(ReadError::Broken)? {
-            Conn::Redis(conn) => {
+        let conn = match &mut self.conn.as_mut().ok_or(ReadError::Broken)?.link {
+            Link::Redis(conn) => {
                 let mut budget = redis::Budget::new(caps.0, caps.1);
                 return Ok(match work {
                     Work::Command(args) => {
@@ -897,7 +996,7 @@ impl InFlight {
                     _ => return Err(ReadError::Protocol),
                 });
             }
-            Conn::Pg(conn) => conn,
+            Link::Pg(conn) => conn,
         };
         match work {
             Work::Command(_) | Work::Pipeline(_) | Work::Atomic(_) => Err(ReadError::Protocol),
@@ -943,9 +1042,9 @@ impl InFlight {
             return;
         }
         self.finished = true;
-        match self.conn.take() {
-            Some(Conn::Pg(conn)) if self.sent => self.pool.close_cancelling(&self.class, conn),
-            Some(Conn::Redis(conn)) if self.sent && !self.settled => {
+        match self.conn.take().map(|c| c.link) {
+            Some(Link::Pg(conn)) if self.sent => self.pool.close_cancelling(&self.class, conn),
+            Some(Link::Redis(conn)) if self.sent && !self.settled => {
                 self.pool.close_holding(&self.class, conn, REDIS_CLOSING);
             }
             _ => self.pool.release(&self.class, None),
@@ -969,6 +1068,8 @@ enum Lease {
 pub(super) struct Pool {
     app: Arc<str>,
     binding: String,
+    /// The kind's choice of endpoints for this binding and URL.
+    endpoints: Box<dyn Endpoints>,
     pub(super) url: ConnectionUrl,
     pub(super) size: usize,
     /// `statement_timeout`: how long a statement the host gave up on may
@@ -1005,6 +1106,7 @@ impl Pool {
     fn new(
         app: Arc<str>,
         binding: &str,
+        endpoints: Box<dyn Endpoints>,
         url: ConnectionUrl,
         size: usize,
         server_timeout: Duration,
@@ -1012,6 +1114,7 @@ impl Pool {
         let pool = Arc::new(Self {
             app,
             binding: binding.to_owned(),
+            endpoints,
             url,
             size,
             server_timeout,
@@ -1032,8 +1135,17 @@ impl Pool {
         crate::metrics::connect_pool(&self.app, &self.binding, state, delta);
     }
 
-    /// Waits for a slot until `until`.
-    async fn checkout(&self, class: &str, multi: bool, until: Instant) -> Result<Lease, Failure> {
+    /// Waits for a slot for `work` until `until`: an idle connection the
+    /// kind says serves it, or room for a new one when the kind named
+    /// somewhere to open it (`can_open`).
+    async fn checkout(
+        &self,
+        class: &str,
+        multi: bool,
+        until: Instant,
+        work: &Work,
+        can_open: bool,
+    ) -> Result<Lease, Failure> {
         let class_cap = if multi {
             (self.size - 1).max(1)
         } else {
@@ -1058,16 +1170,47 @@ impl Pool {
                 }
                 let held = state.by_class.get(class).copied().unwrap_or(0);
                 if held < class_cap {
-                    while let Some(mut conn) = state.idle.pop() {
-                        self.gauge("idle", -1);
-                        if conn.idle_since().elapsed() < IDLE_CLOSE && conn.is_clean() {
-                            state.in_use += 1;
-                            *state.by_class.entry(class.to_owned()).or_default() += 1;
-                            queue.leave(&mut state);
-                            self.gauge("in_use", 1);
-                            return Ok(Lease::Idle(conn));
+                    // The newest first. A stale, broken or no longer right
+                    // connection is closed; one that serves other calls
+                    // stays.
+                    let mut i = state.idle.len();
+                    while i > 0 {
+                        i -= 1;
+                        let conn = &mut state.idle[i];
+                        let fit = if conn.idle_since().elapsed() < IDLE_CLOSE && conn.is_clean() {
+                            self.endpoints.fit(conn, work)
+                        } else {
+                            Fit::Close
+                        };
+                        match fit {
+                            Fit::Skip => {}
+                            Fit::Close => {
+                                drop(state.idle.remove(i));
+                                self.gauge("idle", -1);
+                            }
+                            Fit::Use => {
+                                let conn = state.idle.remove(i);
+                                self.gauge("idle", -1);
+                                state.in_use += 1;
+                                *state.by_class.entry(class.to_owned()).or_default() += 1;
+                                queue.leave(&mut state);
+                                self.gauge("in_use", 1);
+                                return Ok(Lease::Idle(conn));
+                            }
                         }
-                        drop(conn);
+                    }
+                    // Nowhere to open one: nothing is closed for room, and
+                    // nothing is waited for.
+                    if !can_open {
+                        queue.leave(&mut state);
+                        return Err(Failure::Unavailable(CONNECT_FAILED.into()));
+                    }
+                    // Full, and what is idle serves other calls: the oldest
+                    // goes, so one bound holds every endpoint and none
+                    // starves another.
+                    if state.open() >= self.size && !state.idle.is_empty() {
+                        drop(state.idle.remove(0));
+                        self.gauge("idle", -1);
                     }
                     if state.open() < self.size {
                         let now = Instant::now();
@@ -1297,6 +1440,16 @@ async fn reap(pool: Weak<Pool>) {
     }
 }
 
+/// A call any endpoint serves, for a checkout a test makes by hand.
+#[cfg(test)]
+fn any_query() -> Work {
+    Work::Query(Statement {
+        sql: "SELECT 1".into(),
+        params: Vec::new(),
+        rows: true,
+    })
+}
+
 /// What [`AppConnectors::abort_a_connect`] saw.
 #[cfg(test)]
 #[derive(Debug)]
@@ -1348,12 +1501,14 @@ impl AppConnectors {
                 class,
                 connection.classes.len() > 1,
                 Instant::now() + MAX_WAIT,
+                &any_query(),
+                true,
             )
             .await
             .unwrap();
         assert!(matches!(lease, Lease::New));
         let attempting_before = lock(&pool.state).attempting;
-        let (task, waiting) = start_opening(&self.policy, &pool, class);
+        let (task, waiting) = start_opening(&self.policy, &pool, class, pool.url.hosts.clone());
         if let Some(reached) = reached {
             let until = Instant::now() + Duration::from_secs(10);
             while !reached() {
@@ -1378,6 +1533,8 @@ impl AppConnectors {
                 class,
                 connection.classes.len() > 1,
                 Instant::now() + Duration::from_secs(1),
+                &any_query(),
+                true,
             ),
         )
         .await;
@@ -1424,6 +1581,8 @@ impl AppConnectors {
                 class,
                 connection.classes.len() > 1,
                 Instant::now() + MAX_WAIT,
+                &any_query(),
+                true,
             )
             .await
             .unwrap();

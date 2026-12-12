@@ -13,7 +13,9 @@
 //!    else, never more than `pool` connections open at once.
 //! 3. opens a connection only to an address the [`ConnectPolicy`] allows,
 //!    checked on the address actually connected to, after the host
-//!    resolved the name itself ([`policy`]).
+//!    resolved the name itself ([`policy`]): for every endpoint tried,
+//!    whether a host of the URL's list or one the kind learned
+//!    ([`endpoints`]).
 //! 4. runs the statements with the extended protocol ([`wire`]), reading the
 //!    answer under its row and byte caps, and resets the connection with
 //!    `DISCARD ALL` before it goes back to the pool; or the Redis commands
@@ -23,6 +25,7 @@
 //! No part of a URL is in a log line, a metric, a trace or an error: errors
 //! name the binding and a reason from a fixed list.
 
+mod endpoints;
 pub mod policy;
 pub(crate) mod pool;
 mod redis;

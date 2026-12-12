@@ -296,6 +296,7 @@ gate_manifest=0
 gate_peer_held=0
 gate_connect=0
 gate_redis=0
+gate_hosts=0
 connector=${MIXED_VERSION_CONNECTOR:-enabled}
 case $connector in enabled|absent) ;; *) echo "MIXED_VERSION_CONNECTOR is enabled or absent, not '$connector'" >&2; exit 2 ;; esac
 if [ $gated = 1 ]; then
@@ -309,6 +310,11 @@ if [ $gated = 1 ]; then
   # from 0.14, when the new side carries connectors.
   if minor_ge "$new_minor" 0.14 && ! minor_ge "$old_minor" 0.14 && [ "$connector" = enabled ]; then
     gate_redis=1
+  fi
+  # A connection URL with several hosts (ADR 0032, amendment of
+  # 2026-12-12): from 0.15, when the new side carries connectors.
+  if minor_ge "$new_minor" 0.15 && ! minor_ge "$old_minor" 0.15 && [ "$connector" = enabled ]; then
+    gate_hosts=1
   fi
 fi
 # A holder's second write of its record (ADR 0046): from a floor of 0.13.
@@ -1464,6 +1470,15 @@ connection_secret_refused() { # connection_secret_refused NAME
   else fail "secrets set --connection was accepted on a cluster of $(versions): $OUT"; fi
   case $OUT in *mv-secret*) fail "the refusal of secrets set --connection shows the URL's password" ;; esac
 }
+# A `secrets set --connection` whose URL lists two hosts (ADR 0032,
+# amendment of 2026-12-12): RC and OUT for the caller to judge; the URL's
+# password is never shown.
+hosts_secret_set() { # hosts_secret_set NAME
+  printf 'postgres://mv:mv-secret@127.0.0.1:5432,127.0.0.2:5432/mv?sslmode=disable\n' > "$run/hosts.in"
+  RUN_STDIN="$run/hosts.in" run_cli "$1" new secrets set --app "$APP" --bucket "$BUCKET" \
+    --key "$run/etc/secrets.key" --connection hosts
+  case $OUT in *mv-secret*) fail "secrets set with several hosts shows the URL's password" ;; esac
+}
 # The refusal of a connection before the finalize, with every node new:
 # the floor and `finalize` with the connector, the release that carries it
 # without.
@@ -2075,6 +2090,14 @@ if [ $gated = 1 ]; then
       pass "the redis deploy's refusal names node c ($old_label) and the redis connection"
     else fail "the redis deploy's refusal beside c ($old_label) does not name it: $OUT"; fi
   fi
+  if [ $gate_hosts = 1 ]; then
+    # A URL of several hosts beside the old node, which refuses it: not
+    # sealed, naming the node.
+    hosts_secret_set secrets-hosts-mixed
+    if [ "$RC" != 0 ] && [[ $OUT == *"c ($old_label"* ]] && [[ $OUT == *"connection url hosts"* ]]; then
+      pass "a URL with several hosts is refused beside c ($old_label), naming it"
+    else fail "a URL with several hosts beside c ($old_label): exit $RC: $OUT"; fi
+  fi
   # One swap so far with a node of the new release up: its six tenures may
   # all have named the other node. The reading before the finalize, three
   # swaps later, must have one.
@@ -2216,6 +2239,12 @@ if [ $gated = 1 ]; then
     if [[ $OUT == *"upgrade floor is $old_minor"* ]] && [[ $OUT == *"cluster upgrade finalize"* ]]; then
       pass "with every node new the redis deploy's refusal names the floor ($old_minor) and \`cluster upgrade finalize\`"
     else fail "with every node new the redis deploy's refusal does not name the floor $old_minor and finalize: $OUT"; fi
+  fi
+  if [ $gate_hosts = 1 ]; then
+    hosts_secret_set secrets-hosts-unfinalized
+    if [ "$RC" != 0 ] && [[ $OUT == *"upgrade floor is $old_minor"* ]] && [[ $OUT == *"cluster upgrade finalize"* ]]; then
+      pass "with every node new a URL with several hosts is refused, naming the floor ($old_minor) and \`cluster upgrade finalize\`"
+    else fail "with every node new a URL with several hosts: exit $RC, want the floor $old_minor and finalize: $OUT"; fi
   fi
   if [ $gate_rewrite = 1 ]; then no_second_write "before the finalize"; fi
   if [ $gate_move_ids = 1 ]; then
@@ -2444,6 +2473,15 @@ if [ $gated = 1 ]; then
     else fail "the redis deploy after the finalize: exit $RC, current '$before' -> '$after': $OUT"; fi
     check_all
     retries
+  fi
+  # ADR 0032, amendment of 2026-12-12: after the finalize at 0.15, a URL
+  # with several hosts is sealed.
+  if [ $gate_hosts = 1 ]; then
+    phase=gate
+    begin hosts-secret
+    hosts_secret_set secrets-hosts-finalized
+    if [ $finalized = 1 ] && [ "$RC" = 0 ]; then pass "after the finalize a URL with several hosts is sealed"
+    else fail "a URL with several hosts after the finalize: exit $RC: $OUT"; fi
   fi
 
   # ---------------------------------------------------------------- the returning old node, again

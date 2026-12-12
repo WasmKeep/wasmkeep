@@ -475,8 +475,11 @@ fn a_connection_url_follows_the_closed_grammar_and_is_never_quoted() {
         check_connection_url("main", ok).unwrap_or_else(|e| panic!("{ok}: {e}"));
     }
     for (bad, why) in [
-        ("mysql://zq7user:Zq7Secret@zq7host/zq7db", "kind"),
-        ("nats://zq7host:4222", "kind"),
+        (
+            "mysql://zq7user:Zq7Secret@zq7host/zq7db",
+            "WasmKeep 0.15 adds",
+        ),
+        ("nats://zq7host:4222", "a nats URL"),
         ("http://zq7user:Zq7Secret@zq7host/zq7db", "postgres://"),
         ("zq7host", "postgres://"),
         ("postgres://zq7user:Zq7Secret@zq7host", "no database"),
@@ -493,9 +496,27 @@ fn a_connection_url_follows_the_closed_grammar_and_is_never_quoted() {
             "postgres://zq7user:Zq7@Secret@zq7host/zq7db",
             "percent-encode",
         ),
+        ("postgres://zq7user:Zq7Secret@zq7host,/zq7db", "empty entry"),
+        ("postgres://zq7user:Zq7Secret@,zq7alt/zq7db", "empty entry"),
         (
-            "postgres://zq7user:Zq7Secret@zq7host,zq7alt/zq7db",
-            "several hosts",
+            "postgres://zq7user:Zq7Secret@zq7host,ZQ7HOST:5432/zq7db",
+            "same host and port twice",
+        ),
+        (
+            "postgres://zq7user:Zq7Secret@zq7host,zq7alt:0/zq7db",
+            "port",
+        ),
+        (
+            "postgres://zq7user:Zq7Secret@zq7host,zq7_alt/zq7db",
+            "not a name",
+        ),
+        (
+            "postgres://zq7user:Zq7Secret@zq7host,%2Ftmp/zq7db",
+            "path as host",
+        ),
+        (
+            "postgres://zq7user:Zq7Secret@a,b,c,d,e,f,g,h,zq7alt/zq7db",
+            "more than 8 hosts",
         ),
         ("postgres://zq7user:Zq7Secret@%2Ftmp/zq7db", "path as host"),
         ("postgres://zq7user:Zq7Secret@/zq7db", "no host"),
@@ -596,6 +617,75 @@ fn a_connection_url_follows_the_closed_grammar_and_is_never_quoted() {
     }
 }
 
+/// ADR 0032, section 9 as amended for 0.15: a URL may list up to eight
+/// hosts, each with its own port or the kind's default, in the URL's
+/// order; the list is the same grammar for both kinds, and only a URL of
+/// several hosts says so (what the floor gates).
+#[test]
+fn a_url_may_list_several_hosts_each_with_its_port() {
+    use crate::secrets::{Endpoint, MAX_HOSTS, parse_connection_url};
+    let at = |host: &str, port| Endpoint {
+        host: host.to_owned(),
+        port,
+    };
+    let url = parse_connection_url(
+        "main",
+        "postgres://u:p@db1:6543,db2,[2001:db8::1]:5433,10.0.0.5/app?sslmode=verify-full",
+    )
+    .unwrap();
+    assert_eq!(
+        url.hosts,
+        [
+            at("db1", 6543),
+            at("db2", 5432),
+            at("2001:db8::1", 5433),
+            at("10.0.0.5", 5432)
+        ]
+    );
+    assert!(url.has_several_hosts());
+    let url = parse_connection_url("cache", "rediss://:p@r1,r2:6380,[::1]/2").unwrap();
+    assert_eq!(url.hosts, [at("r1", 6379), at("r2", 6380), at("::1", 6379)]);
+    assert_eq!(url.database, "2");
+    // One host is one endpoint, as before.
+    let one = parse_connection_url("main", SENTINEL).unwrap();
+    assert_eq!(one.hosts.len(), 1);
+    assert!(!one.has_several_hosts());
+    // The same name on two ports is two hosts; eight is the most.
+    let eight: Vec<String> = (1..=MAX_HOSTS).map(|i| format!("db:{i}")).collect();
+    let url =
+        parse_connection_url("main", &format!("postgres://u:p@{}/app", eight.join(","))).unwrap();
+    assert_eq!(url.hosts.len(), MAX_HOSTS);
+    // A set knows whether it holds such a URL, for the gate.
+    let mut s = set();
+    s.set(CONNECTION_SCOPE, "main", SENTINEL).unwrap();
+    assert!(!s.has_several_hosts());
+    s.set(CONNECTION_SCOPE, "cache", "redis://r1,r2").unwrap();
+    assert!(s.has_several_hosts());
+    // Neither type shows a host in its `Debug`.
+    let shown = format!("{url:?} {:?}", url.hosts);
+    assert!(!shown.contains("db"), "{shown}");
+}
+
+/// ADR 0032, section 2: the planned kinds are refused by name, naming the
+/// release that adds them, by the URL parser and by the manifest alike.
+#[test]
+fn a_planned_kind_is_refused_naming_its_release() {
+    use crate::secrets::{PLANNED_KINDS, planned_kind};
+    for (kind, release) in PLANNED_KINDS {
+        assert_eq!(planned_kind(kind), Some(*release));
+        let e = check_connection_url("main", &format!("{kind}://zq7user:Zq7Secret@zq7host/x"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains(&format!("a {kind} URL")) && e.contains(&format!("WasmKeep {release} adds")),
+            "{e}"
+        );
+        assert!(!e.contains("zq7") && !e.contains("Zq7"), "{e}");
+    }
+    assert_eq!(planned_kind("postgres"), None);
+    assert_eq!(planned_kind("oracle"), None);
+}
+
 /// ADR 0032, sections 4 and 9: the closed grammar of a Redis URL, the
 /// parts the connector opens, and refusals that never quote the URL.
 #[test]
@@ -608,19 +698,20 @@ fn a_redis_url_follows_its_closed_grammar_and_is_never_quoted() {
         (
             url.user.as_str(),
             url.password.as_str(),
-            url.host.as_str(),
-            url.port,
+            url.hosts[0].host.as_str(),
+            url.hosts[0].port,
+            url.hosts.len(),
             url.database.as_str(),
             url.plain
         ),
-        ("zq7user", "Zq7@Secret", "zq7host", 6380, "3", false)
+        ("zq7user", "Zq7@Secret", "zq7host", 6380, 1, "3", false)
     );
     let url = parse_connection_url("cache", "redis://10.0.0.5").unwrap();
     assert_eq!(
         (
             url.user.as_str(),
             url.password.as_str(),
-            url.port,
+            url.hosts[0].port,
             url.database.as_str(),
             url.plain
         ),
@@ -644,7 +735,9 @@ fn a_redis_url_follows_its_closed_grammar_and_is_never_quoted() {
         ("redis://:Zq7Secret@zq7host/1/2", "index"),
         ("redis://:Zq7Secret@zq7host?db=1", "parameter"),
         ("redis://:Zq7Secret@zq7host#zq7frag", "fragment"),
-        ("redis://:Zq7Secret@zq7host,zq7alt", "several hosts"),
+        ("redis://:Zq7Secret@zq7host,", "empty entry"),
+        ("redis://:Zq7Secret@zq7host,zq7host:6379", "twice"),
+        ("redis://:Zq7Secret@zq7host,[zq7alt]", "IPv6"),
         ("redis://:Zq7Secret@%2Ftmp%2Fzq7.sock", "path as host"),
         ("redis://:Zq7Secret@", "no host"),
         ("redis://:Zq7Secret@zq7_host", "not a name"),
