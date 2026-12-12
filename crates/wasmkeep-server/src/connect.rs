@@ -26,6 +26,7 @@
 //! name the binding and a reason from a fixed list.
 
 mod endpoints;
+mod pg_hosts;
 pub mod policy;
 pub(crate) mod pool;
 mod redis;

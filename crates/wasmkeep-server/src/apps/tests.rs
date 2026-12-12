@@ -1082,6 +1082,8 @@ fn connection(kind: &str, classes: &[&str]) -> Connection {
         kind: kind.into(),
         pool: DEFAULT_POOL,
         max_rows: MAX_ROWS,
+        read_only: false,
+        pooler: None,
         max_bytes: MAX_BYTES,
         classes: classes.iter().map(|c| (*c).to_owned()).collect(),
     }
@@ -1157,6 +1159,55 @@ fn a_connection_of_a_kind_the_reader_does_not_carry_is_refused() {
         e.contains("not built yet") && e.contains("postgres, redis"),
         "{e}"
     );
+}
+
+/// ADR 0032, section 3, from 0.15: `read-only` and `pooler=transaction`
+/// follow the classes, once each and in that order, on a postgres line
+/// only; a line without them keeps its bytes. A reader that does not know
+/// a trailing token (a node of 0.14 knows none) refuses the manifest
+/// whole, which is why a version with one is gated
+/// (`upgrade::CONNECTION_KEYS`).
+#[test]
+fn a_connection_line_with_keys_an_older_reader_does_not_know_is_refused() {
+    let head = "wasmkeep-manifest 10\nclass chat 11\n";
+    let plain = format!("{head}connection main postgres 5 10000 8388608 chat\n");
+    let parsed = Manifest::parse(&plain).unwrap();
+    assert!(!parsed.connections["main"].has_keys());
+    assert_eq!(parsed.format(), plain);
+    for (keys, read_only, pooler) in [
+        (" read-only", true, None),
+        (" pooler=transaction", false, Some(Pooler::Transaction)),
+        (
+            " read-only pooler=transaction",
+            true,
+            Some(Pooler::Transaction),
+        ),
+    ] {
+        let text = format!("{head}connection main postgres 5 10000 8388608 chat{keys}\n");
+        let parsed = Manifest::parse(&text).unwrap_or_else(|| panic!("{keys}"));
+        let c = &parsed.connections["main"];
+        assert_eq!((c.read_only, c.pooler), (read_only, pooler), "{keys}");
+        assert!(c.has_keys());
+        assert_eq!(parsed.format(), text, "{keys}");
+        assert_ne!(
+            parsed.version_id(),
+            Manifest::parse(&plain).unwrap().version_id()
+        );
+    }
+    for keys in [
+        " pooler=transaction read-only",
+        " read-only read-only",
+        " pooler=session",
+        " pooler=",
+        " readonly",
+        " read-only ",
+        " read-only pooler=transaction x",
+    ] {
+        let text = format!("{head}connection main postgres 5 10000 8388608 chat{keys}\n");
+        assert_eq!(Manifest::parse(&text), None, "{keys:?}");
+    }
+    let redis = format!("{head}connection main redis 5 10000 8388608 chat read-only\n");
+    assert_eq!(Manifest::parse(&redis), None);
 }
 
 /// ADR 0032, section 3: a line the reader cannot parse, a binding named
@@ -1543,6 +1594,81 @@ async fn a_redis_connection_and_its_import_are_gated() {
     heartbeat_of(&store, "old", "0.14.0", &format!("{every} connect-redis")).await;
     app.check_readers(&redis).await.unwrap();
     app.check_imports(None, &given, &[]).await.unwrap();
+}
+
+/// ADR 0032, section 3 (0.15): a version whose postgres connection says
+/// `read-only` or `pooler` is refused beside a node of 0.14 (which refuses
+/// the manifest whole) and before the finalize at 0.15; the same binding
+/// without them is not held back.
+#[tokio::test]
+async fn connection_keys_are_gated_on_the_floor_at_0_15() {
+    use wasmkeep_cluster::app_format::floor::{self, Minor};
+    let (fourteen, fifteen) = (
+        Minor {
+            major: 0,
+            minor: 14,
+        },
+        Minor {
+            major: 0,
+            minor: 15,
+        },
+    );
+    let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let floor_at = |m: Minor| {
+        let store = Arc::clone(&store);
+        async move {
+            store
+                .put(
+                    &"formats/default/shop/floor".into(),
+                    floor::encode(m).into(),
+                )
+                .await
+                .unwrap();
+        }
+    };
+    floor_at(fourteen).await;
+    let every = "take front handoff ends flush rate_limits assets blobs apart recorded-head \
+                 connect connect-redis";
+    heartbeat_of(&store, "old", "0.14.1", every).await;
+    let app = AppRef::new(Arc::clone(&store), "", "default", "shop")
+        .as_version(fifteen)
+        .with_connections_built(true);
+    let mut plain = two_classes();
+    plain
+        .connections
+        .insert("main".into(), connection("postgres", &["counter"]));
+    app.check_readers(&plain).await.unwrap();
+    for keyed in [
+        Connection {
+            read_only: true,
+            ..connection("postgres", &["counter"])
+        },
+        Connection {
+            pooler: Some(Pooler::Transaction),
+            ..connection("postgres", &["counter"])
+        },
+    ] {
+        let mut m = two_classes();
+        m.connections.insert("main".into(), keyed);
+        let e = app.check_readers(&m).await.unwrap_err().to_string();
+        assert!(
+            e.contains("connection main") && e.contains("old (0.14.1)"),
+            "{e}"
+        );
+    }
+    let mut m = two_classes();
+    m.connections.insert(
+        "main".into(),
+        Connection {
+            read_only: true,
+            ..connection("postgres", &["counter"])
+        },
+    );
+    heartbeat_of(&store, "old", "0.15.0", every).await;
+    let e = app.check_readers(&m).await.unwrap_err().to_string();
+    assert!(e.contains("floor") && e.contains("finalize"), "{e}");
+    floor_at(fifteen).await;
+    app.check_readers(&m).await.unwrap();
 }
 
 /// A real component importing `wasmkeep:connect/redis` is read as such.

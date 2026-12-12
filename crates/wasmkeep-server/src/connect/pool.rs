@@ -34,7 +34,7 @@ use tokio::time::Instant;
 use wasmkeep_wit::wasmkeep::connect::postgres::{Outcome, Rows, Statement, Value};
 use wasmkeep_wit::wasmkeep::connect::redis::Reply;
 
-use super::endpoints::{self, Endpoints, Fit};
+use super::endpoints::{self, Endpoints, Fit, Keys};
 use super::policy::{ConnectFailure, ConnectPolicy};
 use super::wire::{self, ReadError, Route, Startup};
 use super::{CONNECT_FAILED, Failure, redis, sql};
@@ -130,10 +130,6 @@ pub(crate) enum Answer {
 pub(super) struct Conn {
     /// Where it was opened: a host of the URL's list, or one the kind
     /// named. Never in a log line, a metric or an error.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "read by kinds that route by endpoint, none yet")
-    )]
     pub(super) at: Endpoint,
     pub(super) link: Link,
 }
@@ -184,9 +180,9 @@ pub(crate) struct AppConnectors {
     /// URLs from this node's files (`--connection`, `[dev] connections`):
     /// they win over the sealed ones by name.
     node_urls: BTreeMap<String, String>,
-    /// Each pool's choice of endpoints, by its URL ([`endpoints::for_url`];
-    /// a test's own).
-    endpoints: fn(&ConnectionUrl) -> Box<dyn Endpoints>,
+    /// Each pool's choice of endpoints, by its URL and the binding's keys
+    /// ([`endpoints::for_url`]; a test's own).
+    endpoints: fn(&ConnectionUrl, Keys) -> Box<dyn Endpoints>,
     state: Mutex<State>,
 }
 
@@ -233,7 +229,10 @@ impl AppConnectors {
     /// Chooses each pool's endpoints with `endpoints` (tests: a kind that
     /// sends each call to an endpoint of its own).
     #[cfg(test)]
-    pub(super) fn steering(mut self, endpoints: fn(&ConnectionUrl) -> Box<dyn Endpoints>) -> Self {
+    pub(super) fn steering(
+        mut self,
+        endpoints: fn(&ConnectionUrl, Keys) -> Box<dyn Endpoints>,
+    ) -> Self {
         self.endpoints = endpoints;
         self
     }
@@ -362,17 +361,19 @@ impl AppConnectors {
                 "connection {binding}: a pool of 1 cannot be shared by several classes"
             )));
         }
+        let keys = Keys::of(&connection);
         if let Some(pool) = state.pools.get(binding)
             && pool.url == url
             && pool.size == size
+            && pool.keys == keys
         {
             return Ok((Arc::clone(pool), connection));
         }
         let pool = Pool::new(
             Arc::clone(&self.app),
             binding,
-            (self.endpoints)(&url),
-            url,
+            (self.endpoints)(&url, keys),
+            (url, keys),
             size,
             self.policy.max_call + Duration::from_secs(1),
         );
@@ -429,6 +430,13 @@ impl AppConnectors {
     ) -> Result<Answer, Failure> {
         let kind = work.kind();
         let (pool, connection) = self.pool_for(class, binding, kind)?;
+        // A `read-only` binding: nothing that writes by its kind is sent,
+        // nor connected for (`query` runs read-only on the server).
+        if connection.read_only && matches!(work, Work::Exec(_) | Work::Batch(_)) {
+            return Err(Failure::NotAllowed(format!(
+                "connection {binding} is read-only: exec and batch are refused"
+            )));
+        }
         check_request(&work)?;
         if work.is_empty_list() {
             return Ok(match work {
@@ -731,7 +739,7 @@ async fn open(policy: &ConnectPolicy, pool: &Pool, to_try: &[Endpoint]) -> Resul
         // One endpoint that never answers cannot spend the whole connect.
         let left = u32::try_from(to_try.len() - i).unwrap_or(u32::MAX);
         let until = now + (deadline - now) / left;
-        let why = match open_one(policy, &pool.url, at, until).await {
+        let why = match open_one(policy, &pool.url, pool.keys, at, until).await {
             Ok(mut conn) if pool.endpoints.accept(&conn) => {
                 conn.hold(socket);
                 return Ok(conn);
@@ -753,6 +761,7 @@ async fn open(policy: &ConnectPolicy, pool: &Pool, to_try: &[Endpoint]) -> Resul
 async fn open_one(
     policy: &ConnectPolicy,
     url: &ConnectionUrl,
+    keys: Keys,
     at: &Endpoint,
     deadline: Instant,
 ) -> Result<Conn, ConnectFailure> {
@@ -796,6 +805,9 @@ async fn open_one(
         server_timeout_ms: u64::try_from((policy.max_call + Duration::from_secs(1)).as_millis())
             .unwrap_or(u64::MAX),
         plain: url.plain,
+        read_only: keys.read_only,
+        pooler: keys.pooler,
+        probe: url.hosts.len() > 1,
     };
     let io = tokio::time::timeout_at(deadline, wire::secure(tcp, route.tls.as_ref()))
         .await
@@ -1071,6 +1083,8 @@ pub(super) struct Pool {
     /// The kind's choice of endpoints for this binding and URL.
     endpoints: Box<dyn Endpoints>,
     pub(super) url: ConnectionUrl,
+    /// The binding's `read-only` and `pooler`, as its sessions open.
+    keys: Keys,
     pub(super) size: usize,
     /// `statement_timeout`: how long a statement the host gave up on may
     /// still run on the server.
@@ -1107,7 +1121,7 @@ impl Pool {
         app: Arc<str>,
         binding: &str,
         endpoints: Box<dyn Endpoints>,
-        url: ConnectionUrl,
+        (url, keys): (ConnectionUrl, Keys),
         size: usize,
         server_timeout: Duration,
     ) -> Arc<Self> {
@@ -1116,6 +1130,7 @@ impl Pool {
             binding: binding.to_owned(),
             endpoints,
             url,
+            keys,
             size,
             server_timeout,
             state: Mutex::default(),
@@ -1282,7 +1297,16 @@ impl Pool {
         // the slot leaves `closing`: the cancel's connection uses it.
         let mut conn = conn;
         let socket = conn.socket.take();
-        wire::discard(conn);
+        // Through a pooler, a cancel reaches the server session only while
+        // the client that sent the statement is still connected to the
+        // pooler: that connection is closed once the cancel was tried,
+        // not before. Directly, it is closed at once.
+        let held = if self.keys.pooler {
+            Some(conn)
+        } else {
+            wire::discard(conn);
+            None
+        };
         let pool = Arc::clone(self);
         let until = self.server_timeout;
         let guard = ClosingGuard {
@@ -1302,6 +1326,9 @@ impl Pool {
                 ),
                 None => false,
             };
+            if let Some(conn) = held {
+                wire::discard(conn);
+            }
             if !answered {
                 tokio::time::sleep_until(started + until).await;
             }

@@ -595,7 +595,11 @@ jobs:
     # The suites gated on a PostgreSQL and a Valkey (ADR 0032's
     # connectors), against the same services as the test job's.
     # scripts/connect-suites.sh is the one list of what runs (the same as
-    # `scripts/check.sh --connect`). Not a required check; its name stays.
+    # `scripts/check.sh --connect`); with the runner's docker it also
+    # starts the failover test's primary and standby, and a PgBouncer in
+    # transaction mode in front of the postgres service, through which it
+    # runs the PostgreSQL suite again. Not a required check; its name
+    # stays.
     name: connect (PostgreSQL)
     timeout-minutes: 45
     needs: changes

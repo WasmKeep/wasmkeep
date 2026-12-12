@@ -14,7 +14,12 @@
 //!   asks for a cleartext or MD5 password gets nothing (build question 5);
 //! - results come back as text (build question 1, see `sql.rs`);
 //! - every call ends with `DISCARD ALL`, pipelined with the call's own
-//!   messages.
+//!   messages, except through a pooler in transaction mode, where the next
+//!   call may not get the same server session anyway;
+//! - the handshake records whether the server takes writes and whether it
+//!   is a standby ([`Role`]), from the startup parameters PostgreSQL 14 and
+//!   later report, else from one query, so the binding's choice of host
+//!   (`pg_hosts.rs`) needs no I/O of its own.
 
 use std::io;
 use std::net::SocketAddr;
@@ -54,12 +59,89 @@ pub(super) struct Route {
     )>,
 }
 
+/// What a session knows of its server's role: what libpq's
+/// `target_session_attrs` judges by. Read at the handshake, and kept up to
+/// date from the parameter statuses the server reports during calls
+/// (PostgreSQL 14 and later report both on a change: a promotion, a
+/// reload).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct Role {
+    /// The server is a standby (`in_hot_standby`, or
+    /// `pg_is_in_recovery()`); `None` when not known.
+    pub(super) standby: Option<bool>,
+    /// New transactions are read-only (`default_transaction_read_only`, or
+    /// `transaction_read_only` at the handshake); `None` when not known.
+    /// Not recorded on a read-only binding, whose sessions set it.
+    pub(super) read_only: Option<bool>,
+}
+
+impl Role {
+    /// Whether the server takes writes: `Some(true)` only when it is known
+    /// to be neither a standby nor read-only.
+    pub(super) fn writable(self) -> Option<bool> {
+        match (self.standby, self.read_only) {
+            (Some(true), _) | (_, Some(true)) => Some(false),
+            (Some(false), Some(false)) => Some(true),
+            _ => None,
+        }
+    }
+}
+
+/// The query that tells a server's role when its startup parameters did
+/// not: libpq's `SHOW transaction_read_only`, with whether it is a standby.
+const ROLE_QUERY: &str = "SELECT pg_catalog.pg_is_in_recovery(), \
+                          pg_catalog.current_setting('transaction_read_only')";
+
+/// The statement a `read-only` binding's call starts with: the implicit
+/// transaction that runs until the call's sync is read-only, whatever the
+/// session's defaults (a pooler in transaction mode passes none).
+const READ_ONLY_CALL: &str = "SELECT pg_catalog.set_config('transaction_read_only', 'on', true)";
+
+/// How a session was opened, in one byte (a pooled connection stays
+/// small): for a `read-only` binding (every call runs read-only), through
+/// a pooler in transaction mode (no `DISCARD ALL`; the parameter statuses
+/// are the pooler's, not one server's), for a binding of several hosts
+/// (whose choice of hosts judges its idle connections by [`Conn::role`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Opened(u8);
+
+impl Opened {
+    const READ_ONLY: u8 = 1;
+    const POOLER: u8 = 2;
+    const SEVERAL: u8 = 4;
+
+    fn of(read_only: bool, pooler: bool, several: bool) -> Self {
+        let bit = |on: bool, bit: u8| if on { bit } else { 0 };
+        Self(
+            bit(read_only, Self::READ_ONLY)
+                | bit(pooler, Self::POOLER)
+                | bit(several, Self::SEVERAL),
+        )
+    }
+
+    fn read_only(self) -> bool {
+        self.0 & Self::READ_ONLY != 0
+    }
+
+    fn pooler(self) -> bool {
+        self.0 & Self::POOLER != 0
+    }
+
+    fn several(self) -> bool {
+        self.0 & Self::SEVERAL != 0
+    }
+}
+
 /// One open connection, authenticated and ready for a query.
 pub(super) struct Conn {
     io: Box<dyn Io>,
     buf: BytesMut,
     key: Option<(i32, i32)>,
     pub(super) route: Route,
+    /// The server's role as last known.
+    pub(super) role: Role,
+    /// How it was opened.
+    opened: Opened,
     /// When it last went back to the pool.
     pub(super) idle_since: tokio::time::Instant,
     /// Its place in the node's connector sockets, held for its life.
@@ -110,6 +192,47 @@ pub(super) struct Startup<'a> {
     pub(super) server_timeout_ms: u64,
     /// No TLS: only SCRAM-SHA-256 is answered.
     pub(super) plain: bool,
+    /// A `read-only` binding: `default_transaction_read_only` at startup
+    /// (unless through a pooler), and each call read-only.
+    pub(super) read_only: bool,
+    /// Through a pooler in transaction mode: only the startup parameters
+    /// such a pooler passes, no `DISCARD ALL`.
+    pub(super) pooler: bool,
+    /// The role must be known once the session is open (the binding
+    /// chooses among several hosts): asked with [`ROLE_QUERY`] when the
+    /// startup parameters did not say it.
+    pub(super) probe: bool,
+}
+
+/// The startup parameters of a session: everything the connector relies on
+/// directly, or, through a pooler in transaction mode, only what PgBouncer
+/// passes without `ignore_startup_parameters` (its tracked parameters of
+/// every version: `IntervalStyle` only from 1.20, `extra_float_digits` and
+/// the timeouts never). The server's own defaults stand for the rest.
+fn startup_params<'a>(s: &Startup<'a>, timeout: &'a str) -> Vec<(&'a str, &'a str)> {
+    let mut params: Vec<(&str, &str)> = vec![
+        ("user", s.user),
+        ("database", s.database),
+        ("client_encoding", "UTF8"),
+        ("DateStyle", "ISO, MDY"),
+        ("TimeZone", "UTC"),
+    ];
+    if !s.pooler {
+        params.extend([
+            ("IntervalStyle", "postgres"),
+            ("extra_float_digits", "3"),
+            ("bytea_output", "hex"),
+            ("statement_timeout", timeout),
+            ("idle_in_transaction_session_timeout", timeout),
+        ]);
+        if s.read_only {
+            params.push(("default_transaction_read_only", "on"));
+        }
+    }
+    if let Some(name) = s.application_name {
+        params.push(("application_name", name));
+    }
+    params
 }
 
 /// Wraps `tcp` in TLS unless the connection is plain: `SSLRequest`, then
@@ -158,25 +281,13 @@ impl Conn {
             buf: BytesMut::with_capacity(8192),
             key: None,
             route,
+            role: Role::default(),
+            opened: Opened::of(s.read_only, s.pooler, s.probe),
             idle_since: tokio::time::Instant::now(),
             socket: None,
         };
         let timeout = s.server_timeout_ms.to_string();
-        let mut params: Vec<(&str, &str)> = vec![
-            ("user", s.user),
-            ("database", s.database),
-            ("client_encoding", "UTF8"),
-            ("DateStyle", "ISO, MDY"),
-            ("TimeZone", "UTC"),
-            ("IntervalStyle", "postgres"),
-            ("extra_float_digits", "3"),
-            ("bytea_output", "hex"),
-            ("statement_timeout", &timeout),
-            ("idle_in_transaction_session_timeout", &timeout),
-        ];
-        if let Some(name) = s.application_name {
-            params.push(("application_name", name));
-        }
+        let params = startup_params(s, &timeout);
         let mut out = BytesMut::new();
         frontend::startup_message(params.iter().copied(), &mut out)
             .map_err(|_| ConnectFailure::Failed)?;
@@ -265,6 +376,9 @@ impl Conn {
                     if scram.is_some() && !scram_proved {
                         return Err(ConnectFailure::Auth);
                     }
+                    if s.probe && conn.role_unknown() {
+                        conn.ask_role().await.map_err(|_| ConnectFailure::Failed)?;
+                    }
                     return Ok(conn);
                 }
                 // Kerberos, GSS, SSPI: not answered.
@@ -273,6 +387,68 @@ impl Conn {
             if !out.is_empty() {
                 conn.send(&out).await.map_err(|_| ConnectFailure::Failed)?;
             }
+        }
+    }
+
+    /// Whether the startup parameters left the role unknown: always
+    /// through a pooler (its statuses are not one server's), else when the
+    /// server did not report what the binding judges by (before 14).
+    fn role_unknown(&self) -> bool {
+        self.opened.pooler()
+            || self.role.standby.is_none()
+            || (!self.opened.read_only() && self.role.read_only.is_none())
+    }
+
+    /// Asks the server its role with [`ROLE_QUERY`]: one round trip, at
+    /// the handshake only.
+    async fn ask_role(&mut self) -> Result<(), ReadError> {
+        let mut out = BytesMut::new();
+        frontend::query(ROLE_QUERY, &mut out).map_err(|_| ReadError::Protocol)?;
+        self.send(&out).await?;
+        let mut answer = None;
+        loop {
+            match self.read_control().await? {
+                Message::DataRow(body) => {
+                    let buffer = body.buffer();
+                    let mut ranges = body.ranges();
+                    let mut field = || -> Result<&[u8], ReadError> {
+                        match ranges.next().map_err(|_| ReadError::Protocol)? {
+                            Some(Some(r)) => Ok(&buffer[r]),
+                            _ => Err(ReadError::Protocol),
+                        }
+                    };
+                    answer = Some((field()? == b"t", field()? == b"on"));
+                }
+                Message::ErrorResponse(_) => return Err(ReadError::Protocol),
+                Message::ReadyForQuery(body) => {
+                    let (standby, read_only) = answer.ok_or(ReadError::Protocol)?;
+                    if body.status() != b'I' {
+                        return Err(ReadError::Protocol);
+                    }
+                    self.role.standby = Some(standby);
+                    if !self.opened.read_only() {
+                        self.role.read_only = Some(read_only);
+                    }
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Keeps [`Self::role`] up to date from a parameter status the server
+    /// reported. Through a pooler the statuses are the pooler's: not read.
+    fn note(&mut self, name: &str, value: &str) {
+        if self.opened.pooler() {
+            return;
+        }
+        let on = value == "on";
+        match name {
+            "in_hot_standby" => self.role.standby = Some(on),
+            "default_transaction_read_only" if !self.opened.read_only() => {
+                self.role.read_only = Some(on);
+            }
+            _ => {}
         }
     }
 
@@ -344,9 +520,15 @@ impl Conn {
             b.bytes_left -= body as u64;
         }
         let mut frame = self.buf.split_to(5 + body);
-        Message::parse(&mut frame)
+        let message = Message::parse(&mut frame)
             .map_err(|_| ReadError::Protocol)?
-            .ok_or(ReadError::Protocol)
+            .ok_or(ReadError::Protocol)?;
+        if let Message::ParameterStatus(status) = &message
+            && let (Ok(name), Ok(value)) = (status.name(), status.value())
+        {
+            self.note(name, value);
+        }
+        Ok(message)
     }
 
     /// Reads from the socket until the buffer holds `want` bytes, never
@@ -529,11 +711,33 @@ impl Conn {
         sent: &mut bool,
     ) -> Result<(Result<Outcome, SqlError>, bool), ReadError> {
         let mut out = BytesMut::new();
+        // A read-only binding's call: its implicit transaction is made
+        // read-only first, in the same round trip.
+        let preamble = Statement {
+            sql: READ_ONLY_CALL.into(),
+            params: Vec::new(),
+            rows: false,
+        };
+        if self.opened.read_only() {
+            encode_statement(&mut out, &preamble)?;
+        }
         encode_statement(&mut out, statement)?;
         frontend::sync(&mut out);
-        frontend::query("DISCARD ALL", &mut out).map_err(|_| ReadError::Protocol)?;
+        if !self.opened.pooler() {
+            frontend::query("DISCARD ALL", &mut out).map_err(|_| ReadError::Protocol)?;
+        }
         *sent = true;
         self.send(&out).await?;
+        if self.opened.read_only() {
+            // Its one row is the host's, not charged to the guest's caps.
+            let mut own = Budget::new(1, 4096);
+            if let Err(e) = self.read_statement(&mut own, false).await? {
+                // Nothing of the guest's statement ran.
+                let (status, _) = self.read_sync(None).await.map_err(|_| ReadError::Broken)?;
+                let reusable = status == b'I' && self.reset_done().await;
+                return Ok((Err(e), reusable));
+            }
+        }
         let mut budget = Budget::new(caps.0, caps.1);
         let answer = self.read_statement(&mut budget, statement.rows).await?;
         // The implicit transaction commits at the sync: its outcome is known
@@ -549,14 +753,36 @@ impl Conn {
             (answer, _) => answer,
         };
         // From here a failure only means the connection is not reused.
-        let reusable = status == b'I' && self.reset_done().await;
+        let reusable = status == b'I' && self.reset_done().await && !self.refused_a_write(&answer);
         Ok((answer, reusable))
     }
 
     /// Reads `DISCARD ALL`'s answer: whether the session is back to its
-    /// startup state and idle.
+    /// startup state and idle. Through a pooler in transaction mode none
+    /// was sent: the session is idle once the call's sync was read.
     async fn reset_done(&mut self) -> bool {
+        if self.opened.pooler() {
+            return true;
+        }
         matches!(self.read_simple(None).await, Ok((Ok(tag), b'I')) if tag == "DISCARD ALL")
+    }
+
+    /// Whether `answer` is a write the server refused as read-only
+    /// (SQLSTATE 25006) on a binding that writes, so that the connection
+    /// must not be reused: the server is no longer the primary (a failover,
+    /// a demotion). The role records it. Over several hosts the connection
+    /// still goes back idle, for the binding's choice of hosts to see it
+    /// at the next checkout: it closes it, and every other idle connection
+    /// to that host, and the next connection goes through the hosts again
+    /// (`pg_hosts.rs`). With one host it is closed here. On a `read-only`
+    /// binding it is the expected answer to a write, and says nothing of
+    /// the server.
+    fn refused_a_write<T>(&mut self, answer: &Result<T, SqlError>) -> bool {
+        let refused = !self.opened.read_only() && matches!(answer, Err(e) if e.sqlstate == "25006");
+        if refused {
+            self.role.read_only = Some(true);
+        }
+        refused && !self.opened.several()
     }
 
     /// Runs several statements in one transaction: `BEGIN`, the statements
@@ -606,7 +832,9 @@ impl Conn {
                     e.statement = u32::try_from(i).ok();
                     // Nothing more is sent: the connection closes and the
                     // server rolls back.
-                    return Ok((Err(e), false));
+                    let e = Err(e);
+                    self.refused_a_write(&e);
+                    return Ok((e, false));
                 }
             }
         }
@@ -615,7 +843,9 @@ impl Conn {
         }
         let mut out = BytesMut::new();
         frontend::query("COMMIT", &mut out).map_err(|_| ReadError::Protocol)?;
-        frontend::query("DISCARD ALL", &mut out).map_err(|_| ReadError::Protocol)?;
+        if !self.opened.pooler() {
+            frontend::query("DISCARD ALL", &mut out).map_err(|_| ReadError::Protocol)?;
+        }
         *committing = true;
         self.send(&out).await?;
         // From here the batch may be kept: a failure to read the answer is
@@ -629,8 +859,9 @@ impl Conn {
         match commit {
             // A deferred constraint fails at the commit: nothing is kept.
             (Err(e), _) => {
-                let reusable = self.reset_done().await;
-                Ok((Err(e), reusable))
+                let e = Err(e);
+                let reusable = self.reset_done().await && !self.refused_a_write(&e);
+                Ok((e, reusable))
             }
             // `ROLLBACK` would be a transaction the server had aborted.
             (Ok(tag), _) if tag != "COMMIT" => Err(ReadError::Broken),
@@ -645,6 +876,26 @@ impl Conn {
     /// The cancel request's key: the backend's process id and secret.
     pub(super) fn cancel_key(&self) -> Option<(i32, i32)> {
         self.key
+    }
+
+    /// A connection to nowhere whose server has `role`, for a test of the
+    /// choice of hosts.
+    #[cfg(test)]
+    pub(super) fn with_role(role: Role) -> Self {
+        let (io, _) = tokio::io::duplex(64);
+        Self {
+            io: Box::new(io),
+            buf: BytesMut::new(),
+            key: None,
+            route: Route {
+                addr: std::net::SocketAddr::from(([127, 0, 0, 1], 1)),
+                tls: None,
+            },
+            role,
+            opened: Opened::of(false, false, true),
+            idle_since: tokio::time::Instant::now(),
+            socket: None,
+        }
     }
 }
 
@@ -793,6 +1044,8 @@ mod tests {
                 addr: "127.0.0.1:1".parse().unwrap(),
                 tls: None,
             },
+            role: Role::default(),
+            opened: Opened::default(),
             idle_since: tokio::time::Instant::now(),
             socket: None,
         }

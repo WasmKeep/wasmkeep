@@ -126,7 +126,15 @@ const CLASS: &[&str] = &[
     "spread",
 ];
 const DEV: &[&str] = &["port", "data-dir", "env", "connections"];
-const CONNECTION: &[&str] = &["kind", "classes", "pool", "max-rows", "max-bytes"];
+const CONNECTION: &[&str] = &[
+    "kind",
+    "classes",
+    "pool",
+    "max-rows",
+    "max-bytes",
+    "read-only",
+    "pooler",
+];
 
 /// A position in the file, for errors: `path:line:column`.
 pub(crate) struct Source<'a> {
@@ -795,8 +803,9 @@ fn parse_inner(text: &str, path: &Path, app_only: bool) -> Result<Project, Strin
 }
 
 /// `[connections.<binding>]` (ADR 0032, section 3): `kind` and `classes`
-/// required, `pool`, `max-rows` and `max-bytes` optional, any other key
-/// refused. A class listed must be one of the file's, or `_front` beside a
+/// required, `pool`, `max-rows`, `max-bytes`, and for a `postgres` binding
+/// `read-only` (a boolean) and `pooler` (`"transaction"`) optional, any
+/// other key refused. A class listed must be one of the file's, or `_front` beside a
 /// `[front]`; at most eight bindings.
 fn connections(
     src: &Source<'_>,
@@ -874,12 +883,42 @@ fn connections(
             u64::from(DEFAULT_POOL),
             u64::from(wasmkeep_server::apps::MAX_POOL),
         )?;
+        let read_only = match get(ct, "read-only") {
+            None => false,
+            Some((_, v)) => match v.get_ref() {
+                DeValue::Boolean(on) => *on,
+                other => {
+                    return src.err(
+                        v.span(),
+                        format!(
+                            "{what} read-only: expected true or false, got {}",
+                            other.type_str()
+                        ),
+                    );
+                }
+            },
+        };
+        let pooler = match string(src, ct, "pooler", &what)? {
+            None => None,
+            Some(mode) => match wasmkeep_server::apps::Pooler::named(&mode) {
+                Some(p) => Some(p),
+                None => {
+                    let span = get(ct, "pooler").map_or(value.span(), |(_, v)| v.span());
+                    return src.err(
+                        span,
+                        format!("{what} pooler: expected \"transaction\", got {mode:?}"),
+                    );
+                }
+            },
+        };
         let connection = Connection {
             kind,
             pool: u32::try_from(pool).unwrap_or(DEFAULT_POOL),
             max_rows: number("max-rows", MAX_ROWS, MAX_ROWS)?,
             max_bytes: number("max-bytes", MAX_BYTES, MAX_BYTES)?,
             classes: set,
+            read_only,
+            pooler,
         };
         if let Err(why) = connection.check(binding) {
             let span = get(ct, "kind").map_or(value.span(), |(_, v)| v.span());
@@ -1879,6 +1918,18 @@ env = ".env.dev"
         );
         let slow = &p.connections["slow"];
         assert_eq!((slow.pool, slow.max_rows, slow.max_bytes), (2, 100, 1024));
+        assert!(!main.read_only && main.pooler.is_none());
+        // `read-only` and `pooler` (0.15), a postgres binding's.
+        let p = parse_ok(&format!(
+            "{base}[connections.main]\nkind = \"postgres\"\nclasses = [\"orders\"]\n\
+             read-only = true\npooler = \"transaction\"\n"
+        ));
+        let main = &p.connections["main"];
+        assert!(main.read_only);
+        assert_eq!(
+            main.pooler,
+            Some(wasmkeep_server::apps::Pooler::Transaction)
+        );
         let parts = Parts {
             front: Some(Vec::new()),
             classes: vec![("orders".into(), Vec::new())],
@@ -1932,6 +1983,18 @@ env = ".env.dev"
             (
                 "[connections.main]\nkind = \"postgres\"\nclasses = [\"orders\"]\ntransaction-timeout-ms = 5\n",
                 "unknown key",
+            ),
+            (
+                "[connections.main]\nkind = \"postgres\"\nclasses = [\"orders\"]\nread-only = \"yes\"\n",
+                "read-only: expected true or false",
+            ),
+            (
+                "[connections.main]\nkind = \"postgres\"\nclasses = [\"orders\"]\npooler = \"session\"\n",
+                "pooler: expected \"transaction\"",
+            ),
+            (
+                "[connections.main]\nkind = \"redis\"\nclasses = [\"orders\"]\nread-only = true\n",
+                "postgres connection only",
             ),
             (
                 "[connections.ma-in]\nkind = \"postgres\"\nclasses = [\"orders\"]\n",

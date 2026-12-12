@@ -446,6 +446,45 @@ pub struct Connection {
     /// The classes that may use it, and `_front` for the front; never
     /// empty.
     pub classes: std::collections::BTreeSet<String>,
+    /// `read-only` (PostgreSQL only, from 0.15): a standby preferred when
+    /// the URL lists one, the session read-only, and `exec` and `batch`
+    /// refused before anything is sent. Written as a trailing `read-only`
+    /// token only when set, so a line without it keeps its bytes.
+    pub read_only: bool,
+    /// `pooler` (PostgreSQL only, from 0.15): the binding's URL reaches a
+    /// pooler in this mode. Written as a trailing `pooler=<mode>` token
+    /// only when set.
+    pub pooler: Option<Pooler>,
+}
+
+/// The mode of a pooler between the node and PostgreSQL (`pooler` on a
+/// binding, ADR 0032, section 7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Pooler {
+    /// PgBouncer's `pool_mode = transaction`, or a pooler that, like it,
+    /// lends a server connection for one transaction at a time: unnamed
+    /// statements only, no `DISCARD ALL` between calls, and only the
+    /// startup parameters such a pooler passes.
+    Transaction,
+}
+
+impl Pooler {
+    /// Its name in the project file and on the manifest line.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Transaction => "transaction",
+        }
+    }
+
+    /// The mode a name gives, or `None`.
+    #[must_use]
+    pub fn named(name: &str) -> Option<Self> {
+        match name {
+            "transaction" => Some(Self::Transaction),
+            _ => None,
+        }
+    }
 }
 
 impl Connection {
@@ -497,6 +536,11 @@ impl Connection {
                 "connection {binding}: classes must name at least one class or `{FRONT}`"
             ));
         }
+        if self.has_keys() && self.kind != "postgres" {
+            return Err(format!(
+                "connection {binding}: read-only and pooler apply to a postgres connection only"
+            ));
+        }
         // Each class of a shared binding holds at most `pool - 1`
         // connections (ADR 0032, section 7): a pool of 1 would leave none.
         if self.pool < 2 && self.classes.len() > 1 {
@@ -511,8 +555,16 @@ impl Connection {
     /// Its manifest line, every field written, classes in name order.
     fn line(&self, binding: &str) -> String {
         let classes: Vec<&str> = self.classes.iter().map(String::as_str).collect();
+        let mut keys = String::new();
+        if self.read_only {
+            keys.push_str(" read-only");
+        }
+        if let Some(pooler) = self.pooler {
+            keys.push_str(" pooler=");
+            keys.push_str(pooler.name());
+        }
         format!(
-            "connection {binding} {} {} {} {} {}\n",
+            "connection {binding} {} {} {} {} {}{keys}\n",
             self.kind,
             self.pool,
             self.max_rows,
@@ -521,8 +573,18 @@ impl Connection {
         )
     }
 
+    /// Whether the line carries a key of 0.15 (`read-only`, `pooler`): a
+    /// node before 0.15 refuses such a line, and with it the whole
+    /// manifest (`upgrade::CONNECTION_KEYS`).
+    #[must_use]
+    pub fn has_keys(&self) -> bool {
+        self.read_only || self.pooler.is_some()
+    }
+
     /// Reads a `connection` line: `(binding, connection)`, or `None` if it
-    /// is not exactly one, every number in its canonical form.
+    /// is not exactly one, every number in its canonical form, and the
+    /// keys of 0.15 after the classes, each at most once, in the order
+    /// [`Self::line`] writes them.
     fn from_line(line: &str) -> Option<(String, Self)> {
         let mut parts = line.split(' ');
         let (
@@ -533,9 +595,7 @@ impl Connection {
             Some(rows),
             Some(bytes),
             Some(classes),
-            None,
         ) = (
-            parts.next(),
             parts.next(),
             parts.next(),
             parts.next(),
@@ -547,6 +607,18 @@ impl Connection {
         else {
             return None;
         };
+        let mut next = parts.next();
+        let read_only = next == Some("read-only");
+        if read_only {
+            next = parts.next();
+        }
+        let pooler = match next {
+            Some(token) => Some(Pooler::named(token.strip_prefix("pooler=")?)?),
+            None => None,
+        };
+        if pooler.is_some() && parts.next().is_some() {
+            return None;
+        }
         let number = |text: &str| -> Option<u64> {
             let canonical = !text.is_empty()
                 && text.bytes().all(|b| b.is_ascii_digit())
@@ -569,6 +641,8 @@ impl Connection {
             max_rows: number(rows)?,
             max_bytes: number(bytes)?,
             classes: set,
+            read_only,
+            pooler,
         };
         connection.check(binding).ok()?;
         Some((binding.to_owned(), connection))

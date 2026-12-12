@@ -1211,3 +1211,15 @@ from its first answer.
   floor is at 0.15 and every live node of the app runs 0.15 and announces
   `connect` (`upgrade::CONNECTION_HOSTS`, ADR 0043). A node's own URL
   file is read by that node alone and is not gated.
+- **PostgreSQL's choice.** With several hosts, a binding keeps a session
+  only on a server that takes writes (libpq's
+  `target_session_attrs=read-write`, judged at the handshake from the
+  startup parameters or one query); an idle session whose server stopped
+  taking writes is closed. Two keys join the connection line, gated as
+  `connection keys` (floor at 0.15): `read-only` (a standby preferred,
+  `exec` and `batch` refused before anything is sent, every `query`
+  read-only on the server) and `pooler=transaction` (no `DISCARD ALL`
+  between calls, so section 7's reset does not hold through it, and only
+  the startup parameters a pooler passes). The failure model of section
+  10 is unchanged: a call cut by a failover is `unknown-outcome` once a
+  byte left, `unavailable` otherwise.
