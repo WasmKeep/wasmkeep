@@ -112,7 +112,7 @@ async fn start(
         .collect();
     config.connections = bindings
         .iter()
-        .map(|(n, _, m)| ((*n).to_owned(), connection(*m)))
+        .map(|(n, _, m)| ((*n).to_owned(), connection(m.clone())))
         .collect();
     let service = ActorService::new(runtime, config, vec![("rd".into(), component, wasm)]).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

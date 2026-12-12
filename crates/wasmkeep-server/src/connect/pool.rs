@@ -419,7 +419,7 @@ impl AppConnectors {
         let pool = Pool::new(
             Arc::clone(&self.app),
             binding,
-            (self.endpoints)(&url, keys),
+            (self.endpoints)(&url, keys.clone()),
             (url, keys),
             size,
             self.policy.max_call + Duration::from_secs(1),
@@ -543,6 +543,28 @@ impl AppConnectors {
             .await;
         }
         let caps = (connection.max_rows, connection.max_bytes);
+        // A Redis Sentinel binding: the primary is asked of the sentinels
+        // (and checked against the policy) before the call, and asked
+        // again after a call that met trouble on it.
+        if let Some(primary) = pool.endpoints.sentinel() {
+            let ask = redis::sentinel::Ask {
+                policy: &self.policy,
+                url: &pool.url,
+                end,
+            };
+            return redis::sentinel::run(primary, ask, || {
+                self.piece(
+                    &pool,
+                    &connection,
+                    class,
+                    binding,
+                    (end, caps),
+                    started,
+                    work,
+                )
+            })
+            .await;
+        }
         self.piece(
             &pool,
             &connection,
@@ -604,7 +626,7 @@ impl AppConnectors {
             finished: false,
         };
         match lease {
-            Lease::Idle(conn) => call.conn = Some(conn),
+            Lease::Idle(conn) => call.conn = Some(*conn),
             Lease::New => {
                 // The connect runs on its own, under its own connect timeout,
                 // and owns the slot until it hands the connection over: a
@@ -643,6 +665,15 @@ impl AppConnectors {
             Ok(Ok((answer, reusable))) => {
                 call.finish(reusable);
                 answer
+            }
+            // A Redis connection that broke before a byte of the call
+            // left (a sentinel binding's check of its server's role):
+            // nothing of it ran.
+            Ok(Err(_)) if kind == ConnectionKind::Redis && !call.sent => {
+                call.abandon();
+                Err(Failure::Unavailable(
+                    "the connection broke before the call was sent".into(),
+                ))
             }
             Ok(Err(e)) if kind == ConnectionKind::Redis => {
                 let phase = call.phase;
@@ -847,8 +878,7 @@ async fn open(policy: &ConnectPolicy, pool: &Pool, to_try: &[Endpoint]) -> Resul
         // One endpoint that never answers cannot spend the whole connect.
         let left = u32::try_from(to_try.len() - i).unwrap_or(u32::MAX);
         let until = now + (deadline - now) / left;
-        let cluster = pool.endpoints.cluster().cloned();
-        let why = match open_one(policy, &pool.url, pool.keys, cluster, at, until).await {
+        let why = match open_one(policy, pool, at, until).await {
             Ok(mut conn) if pool.endpoints.accept(&conn, i) => {
                 conn.hold(socket);
                 return Ok(conn);
@@ -869,12 +899,11 @@ async fn open(policy: &ConnectPolicy, pool: &Pool, to_try: &[Endpoint]) -> Resul
 /// the kind's handshake.
 async fn open_one(
     policy: &ConnectPolicy,
-    url: &ConnectionUrl,
-    keys: Keys,
-    cluster: Option<Arc<redis::cluster::Topology>>,
+    pool: &Pool,
     at: &Endpoint,
     deadline: Instant,
 ) -> Result<Conn, ConnectFailure> {
+    let (url, keys) = (&pool.url, &pool.keys);
     let (tcp, addr) = policy
         .connect(&at.host, at.port, url.plain, deadline)
         .await?;
@@ -944,7 +973,9 @@ async fn open_one(
             password: &url.password,
             db: &url.database,
             at,
-            cluster,
+            cluster: pool.endpoints.cluster().cloned(),
+            sentinel: pool.endpoints.sentinel().cloned(),
+            sentinel_auth: false,
         };
         let conn = tokio::time::timeout_at(deadline, redis::Conn::start(io, &startup))
             .await
@@ -1142,6 +1173,15 @@ impl InFlight {
     ) -> Result<(Result<Answer, Failure>, bool), ReadError> {
         let conn = match &mut self.conn.as_mut().ok_or(ReadError::Broken)?.link {
             Link::Redis(conn) => {
+                // A sentinel binding's connection whose role was not
+                // confirmed for a while: asked again before anything of
+                // the call is sent.
+                if conn.role_due() && !conn.confirm_primary().await? {
+                    return Ok((
+                        Err(Failure::Unavailable(redis::sentinel::NOT_PRIMARY.into())),
+                        false,
+                    ));
+                }
                 let mut budget = redis::Budget::new(caps.0, caps.1);
                 return Ok(match work {
                     Work::Command(args) => {
@@ -1278,7 +1318,7 @@ impl Drop for InFlight {
 
 /// What a checkout hands out: an idle connection, or a slot to open one in.
 enum Lease {
-    Idle(Conn),
+    Idle(Box<Conn>),
     New,
 }
 
@@ -1422,7 +1462,7 @@ impl Pool {
                                 *state.by_class.entry(class.to_owned()).or_default() += 1;
                                 queue.leave(&mut state);
                                 self.gauge("in_use", 1);
-                                return Ok(Lease::Idle(conn));
+                                return Ok(Lease::Idle(Box::new(conn)));
                             }
                         }
                     }

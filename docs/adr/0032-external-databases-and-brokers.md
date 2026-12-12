@@ -1246,3 +1246,22 @@ from its first answer.
   the startup parameters a pooler passes). The failure model of section
   10 is unchanged: a call cut by a failover is `unknown-outcome` once a
   byte left, `unavailable` otherwise.
+- **Redis's choice: one server, a cluster, or Sentinel.** A third key
+  joins a redis line under the same gate: `mode=cluster` (the hosts are
+  seeds, each command goes to its slot's primary), or `mode=sentinel`
+  followed by `master=<name>` (the hosts are sentinels; the name is 1 to
+  64 letters, digits, `.`, `_` or `-`). In sentinel mode the node asks the
+  sentinels in order for the primary's address, with the URL's
+  credentials (a sentinel without a password is asked without one) and
+  TLS, and checks that address against the policy before anything is
+  sent to it: an address outside it is never followed, and a call whose
+  sentinels name only such addresses is `not-allowed`. A connection is
+  kept only on a server that answers `ROLE` as a primary, asked again on
+  reuse after a second; one that meets `READONLY` is closed, never
+  reused, and a command is never sent again because of it (a script's
+  error can read the same after it wrote). The sentinels are asked again
+  after trouble and every two seconds while calls come, so the binding
+  follows a failover without a restart. Sentinel's replication is
+  asynchronous: a write the old primary acknowledged after its replica
+  stopped following it is lost by the server, whatever the client; the
+  node bounds how long it keeps writing to an old primary, nothing more.

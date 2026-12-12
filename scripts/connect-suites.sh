@@ -26,6 +26,12 @@
 # once and start it again, `{port}` standing for its port, for the failure
 # test): without it, this starts three Valkey nodes on the host's network,
 # each announcing 127.0.0.1 and its own port, and makes them a cluster.
+# The Redis Sentinel suite needs a primary, its replica and sentinels
+# watching it (WASMKEEP_TEST_REDIS_SENTINEL, the binding's URL with the
+# sentinels as its hosts, and WASMKEEP_TEST_REDIS_SENTINEL_MASTER, the name
+# they monitor): without them, this starts a Valkey primary, a replica and
+# three sentinels on the host's network, all on 127.0.0.1 with one
+# password; the failover test swaps the primary and the replica.
 # The MySQL suite runs against a MySQL 8.4 (WASMKEEP_TEST_MYSQL_URL) and
 # again against a MariaDB (WASMKEEP_TEST_MARIADB_URL), and its failover
 # test against a MySQL and a MariaDB of its own, which it turns read-only
@@ -85,11 +91,12 @@ pair_standby=
 pair_net=
 pgbouncer=
 vcluster=
+vsentinel=
 mysql_containers=()
 nats_container=
 cleanup() {
   # shellcheck disable=SC2086 # the cluster's containers, a list
-  for c in "$container" "$valkey" "$pair_primary" "$pair_standby" "$pgbouncer" $vcluster \
+  for c in "$container" "$valkey" "$pair_primary" "$pair_standby" "$pgbouncer" $vcluster $vsentinel \
     "${mysql_containers[@]}" "$nats_container"; do
     if [ -n "$c" ]; then "$runtime" rm -f "$c" >/dev/null 2>&1 || true; fi
   done
@@ -152,7 +159,7 @@ start_mysql() {
 
 if [ -z "${WASMKEEP_TEST_POSTGRES_URL:-}" ] || [ -z "${WASMKEEP_TEST_REDIS_URL:-}" ] \
   || [ -z "${WASMKEEP_TEST_POSTGRES_STANDBY_URL:-}" ] || [ -z "${WASMKEEP_TEST_PGBOUNCER_URL:-}" ] \
-  || [ -z "${WASMKEEP_TEST_REDIS_CLUSTER:-}" ] \
+  || [ -z "${WASMKEEP_TEST_REDIS_CLUSTER:-}" ] || [ -z "${WASMKEEP_TEST_REDIS_SENTINEL:-}" ] \
   || [ -z "${WASMKEEP_TEST_MYSQL_URL:-}" ] || [ -z "${WASMKEEP_TEST_MARIADB_URL:-}" ] \
   || [ -z "${WASMKEEP_TEST_MYSQL_FIRST_URL:-}" ] || [ -z "${WASMKEEP_TEST_NATS_URL:-}" ]; then
   # A runtime whose daemon does not answer counts as none.
@@ -353,6 +360,73 @@ else
   export WASMKEEP_TEST_REDIS_CLUSTER_KILL="$runtime kill -s KILL wasmkeep-connect-vcluster-$$-{port} >/dev/null"
   export WASMKEEP_TEST_REDIS_CLUSTER_START="$runtime start wasmkeep-connect-vcluster-$$-{port} >/dev/null"
   echo "The Redis cluster suite against three $VALKEY_IMAGE primaries ($runtime, $nodes)"
+fi
+
+# A Valkey primary, its replica and three sentinels, for the Sentinel
+# suite. The sentinels fail over after a second without an answer, and
+# rewrite their own files (in the container) as roles change.
+if [ -n "${WASMKEEP_TEST_REDIS_SENTINEL:-}" ]; then
+  echo 'The Redis Sentinel suite against the sentinels WASMKEEP_TEST_REDIS_SENTINEL names'
+elif [ -z "$runtime" ]; then
+  not_run 'the Redis Sentinel suite (no docker or podman answering; or set WASMKEEP_TEST_REDIS_SENTINEL and WASMKEEP_TEST_REDIS_SENTINEL_MASTER)'
+else
+  # A password no metric name holds: the suite checks it is in no log.
+  spw=k2sentinelpw
+  sp=$(free_port) || { echo 'no free port for the Sentinel primary' >&2; exit 1; }
+  name=wasmkeep-connect-vsentinel-$$-primary
+  "$runtime" run -d --name "$name" --network host "$VALKEY_IMAGE" valkey-server \
+    --port "$sp" --bind 127.0.0.1 --requirepass "$spw" --masterauth "$spw" --save '' \
+    --repl-diskless-sync-delay 0 >/dev/null
+  vsentinel="$vsentinel $name"
+  rp=$(free_port) || { echo 'no free port for the Sentinel replica' >&2; exit 1; }
+  name=wasmkeep-connect-vsentinel-$$-replica
+  "$runtime" run -d --name "$name" --network host "$VALKEY_IMAGE" valkey-server \
+    --port "$rp" --bind 127.0.0.1 --requirepass "$spw" --masterauth "$spw" --save '' \
+    --repl-diskless-sync-delay 0 \
+    --replicaof 127.0.0.1 "$sp" >/dev/null
+  vsentinel="$vsentinel $name"
+  first=${vsentinel# }; first=${first%% *}
+  ready=false
+  for _ in $(seq 1 60); do
+    if "$runtime" exec "$first" sh -c \
+      "valkey-cli --no-auth-warning -a $spw -p $rp info replication | grep -q master_link_status:up"; then
+      ready=true; break
+    fi
+    sleep 1
+  done
+  if ! $ready; then echo "the Sentinel replica did not follow its primary within 60 s" >&2; exit 1; fi
+  sentinels=
+  for _ in 1 2 3; do
+    p=$(free_port) || { echo 'no free port for a sentinel' >&2; exit 1; }
+    name=wasmkeep-connect-vsentinel-$$-s$p
+    "$runtime" run -d --name "$name" --network host --entrypoint sh "$VALKEY_IMAGE" -c \
+      "printf '%s\n' 'port $p' 'bind 127.0.0.1' 'requirepass $spw' \
+        'sentinel monitor mymaster 127.0.0.1 $sp 2' 'sentinel auth-pass mymaster $spw' \
+        'sentinel down-after-milliseconds mymaster 1000' 'sentinel failover-timeout mymaster 10000' \
+        > /tmp/sentinel.conf && exec valkey-sentinel /tmp/sentinel.conf" >/dev/null
+    vsentinel="$vsentinel $name"
+    sentinels="${sentinels:+$sentinels,}127.0.0.1:$p"
+  done
+  # Ready once each sentinel knows the primary, its replica and the other
+  # two sentinels.
+  for s in $(echo "$sentinels" | tr ',' ' '); do
+    ready=false
+    for _ in $(seq 1 60); do
+      if "$runtime" exec "$first" sh -c \
+        "valkey-cli --no-auth-warning -a $spw -p ${s##*:} sentinel master mymaster | tr '\n' ' ' \
+          | grep -q 'num-slaves 1 .*num-other-sentinels 2 '"; then
+        ready=true; break
+      fi
+      sleep 1
+    done
+    if ! $ready; then
+      echo "a sentinel did not see the primary, its replica and the others within 60 s" >&2
+      exit 1
+    fi
+  done
+  export WASMKEEP_TEST_REDIS_SENTINEL="redis://:$spw@$sentinels"
+  export WASMKEEP_TEST_REDIS_SENTINEL_MASTER=mymaster
+  echo "The Redis Sentinel suite against a $VALKEY_IMAGE primary, its replica and three sentinels ($runtime, $sentinels)"
 fi
 
 # MySQL 8.4 and MariaDB, and the failover test's pair (a MySQL first, a

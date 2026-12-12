@@ -24,6 +24,9 @@ big-room = { max-threads = 1 }
 # The Redis cluster suite shares one cluster, whose slots its tests move and
 # whose nodes they stop: one test at a time.
 redis-cluster = { max-threads = 1 }
+# The Redis Sentinel suite shares one primary, its replica and three
+# sentinels, whose roles a failover swaps: one test at a time.
+redis-sentinel = { max-threads = 1 }
 
 [[profile.default.overrides]]
 filter = 'binary(cluster) | binary(cluster_over_tls) | binary(revocation) | binary(cluster_tls) | binary(failover) | binary(cluster_status)'
@@ -32,6 +35,10 @@ test-group = 'cluster'
 [[profile.default.overrides]]
 filter = 'binary(=connect_redis_cluster)'
 test-group = 'redis-cluster'
+
+[[profile.default.overrides]]
+filter = 'binary(=connect_redis_sentinel)'
+test-group = 'redis-sentinel'
 
 [[profile.default.overrides]]
 filter = '(binary(big_room) | binary(room_edge)) & (test(/default_budget/) | test(/_fuel/))'

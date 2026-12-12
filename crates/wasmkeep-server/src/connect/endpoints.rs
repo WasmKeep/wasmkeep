@@ -23,7 +23,8 @@
 //! Redis and NATS keep the single-host behaviour through it: the URL's hosts in
 //! order, the first that opens, and any idle connection for any call
 //! ([`FirstThatConnects`]); in cluster mode each call goes to its slot's
-//! primary ([`super::redis::cluster`]). PostgreSQL and MySQL connect to the
+//! primary ([`super::redis::cluster`]), in sentinel mode to the primary
+//! the sentinels name ([`super::redis::sentinel`]). PostgreSQL and MySQL connect to the
 //! host that takes writes, or prefer a standby for a `read-only` binding
 //! ([`super::pg_hosts`]).
 
@@ -31,13 +32,14 @@ use std::sync::Arc;
 
 use super::pool::{Conn, Work};
 use super::redis::cluster::{Cluster, Topology};
+use super::redis::sentinel::{Primary, Sentinel};
 use crate::apps::{Connection, Pooler, RedisMode};
 use crate::secrets::{ConnectionKind, ConnectionUrl, Endpoint};
 
 /// What a binding's manifest line says of its sessions, beyond its caps
 /// (`read-only`, `pooler`, `mode`): handed to its kind, and part of its pool's
 /// identity, so a deploy that changes one builds a new pool.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct Keys {
     /// `read-only`: a standby preferred, sessions read-only, `exec` and
     /// `batch` refused before anything is sent.
@@ -46,6 +48,9 @@ pub(super) struct Keys {
     pub(super) pooler: bool,
     /// `mode = "cluster"` (Redis): routed by slot, redirects followed.
     pub(super) cluster: bool,
+    /// `mode = "sentinel"` (Redis): the name of the primary the URL's
+    /// sentinels are asked for.
+    pub(super) master: Option<Arc<str>>,
 }
 
 impl Keys {
@@ -54,6 +59,11 @@ impl Keys {
             read_only: connection.read_only,
             pooler: connection.pooler == Some(Pooler::Transaction),
             cluster: connection.mode == Some(RedisMode::Cluster),
+            master: connection
+                .mode
+                .as_ref()
+                .and_then(RedisMode::master)
+                .map(Arc::from),
         }
     }
 }
@@ -105,6 +115,13 @@ pub(super) trait Endpoints: Send + Sync {
     fn cluster(&self) -> Option<&Arc<Topology>> {
         None
     }
+
+    /// A Redis Sentinel binding's primary (`mode = "sentinel"`): asked of
+    /// the sentinels before a call ([`super::redis::sentinel`]), and told
+    /// by its connections when the server they reach is no longer it.
+    fn sentinel(&self) -> Option<&Arc<Primary>> {
+        None
+    }
 }
 
 /// The hosts of the URL in order, the first that opens; any idle
@@ -124,9 +141,14 @@ impl Endpoints for FirstThatConnects {
 /// A binding's [`Endpoints`], by its URL's kind and its keys: what a
 /// kind's own change replaces.
 pub(super) fn for_url(url: &ConnectionUrl, keys: Keys) -> Box<dyn Endpoints> {
+    if url.kind == ConnectionKind::Redis
+        && let Some(master) = keys.master
+    {
+        return Box::new(Sentinel::new(url, master));
+    }
     match url.kind {
         ConnectionKind::Postgres | ConnectionKind::Mysql => {
-            Box::new(super::pg_hosts::PgHosts::new(url, keys))
+            Box::new(super::pg_hosts::PgHosts::new(url, &keys))
         }
         ConnectionKind::Redis if keys.cluster => Box::new(Cluster::new(url)),
         // A NATS cluster's servers: the URL's in order, the first that

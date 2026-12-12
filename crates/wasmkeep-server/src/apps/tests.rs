@@ -1215,9 +1215,29 @@ fn a_connection_line_with_keys_an_older_reader_does_not_know_is_refused() {
     assert_eq!(parsed.connections["main"].mode, Some(RedisMode::Cluster));
     assert!(parsed.connections["main"].has_keys());
     assert_eq!(parsed.format(), cluster);
+    // `mode=sentinel master=<name>`: the name of the primary the
+    // sentinels are asked for, always with it.
+    let sentinel = format!(
+        "{head}connection main redis 5 10000 8388608 chat mode=sentinel master=my-primary.1\n"
+    );
+    let parsed = Manifest::parse(&sentinel).unwrap();
+    assert_eq!(
+        parsed.connections["main"].mode,
+        Some(RedisMode::Sentinel {
+            master: "my-primary.1".into()
+        })
+    );
+    assert!(parsed.connections["main"].has_keys());
+    assert_eq!(parsed.format(), sentinel);
     for line in [
         "connection main postgres 5 10000 8388608 chat mode=cluster",
         "connection main redis 5 10000 8388608 chat mode=sentinel",
+        "connection main redis 5 10000 8388608 chat mode=sentinel master=",
+        "connection main redis 5 10000 8388608 chat mode=sentinel master=a/b",
+        "connection main redis 5 10000 8388608 chat mode=sentinel master=a master=a",
+        "connection main redis 5 10000 8388608 chat master=a",
+        "connection main redis 5 10000 8388608 chat mode=cluster master=a",
+        "connection main postgres 5 10000 8388608 chat mode=sentinel master=a",
         "connection main redis 5 10000 8388608 chat mode=",
         "connection main redis 5 10000 8388608 chat mode=cluster mode=cluster",
         "connection main postgres 5 10000 8388608 chat mode=cluster read-only",
@@ -1852,6 +1872,12 @@ async fn connection_keys_are_gated_on_the_floor_at_0_15() {
         },
         Connection {
             mode: Some(RedisMode::Cluster),
+            ..connection("redis", &["counter"])
+        },
+        Connection {
+            mode: Some(RedisMode::Sentinel {
+                master: "mymaster".into(),
+            }),
             ..connection("redis", &["counter"])
         },
     ] {
