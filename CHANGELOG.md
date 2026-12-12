@@ -43,7 +43,7 @@ The text under a version's heading is its GitHub release text
     memory (#479, #473). An actor whose entry it did not read is still
     kept by its expiry job's check of its database, which arms the alarm
     on the collecting node; that node's timer then keeps the actor out of
-    later passes.
+    later passes until the alarm is delivered (not with `--no-alarms`).
   - Gated on the app's upgrade floor at 0.15 and the capability word
     `records-removed`: before the finalize a 0.15 node writes exactly what
     0.14 does.

@@ -6,8 +6,9 @@
 //! hibernates (the release). A record that names nobody and was last
 //! modified more than the class's limit ago is an actor idle at least that
 //! long, so a listing of `owners/<class>/` (keys, last-modified times and
-//! versions, no bodies) gives the candidates, and one listing of `alarms/`
-//! the actors with an alarm, which are left alone. A pass lists a window of
+//! versions, no bodies) gives the candidates, and a part of `alarms/`
+//! ([`ALARM_PAGES_PER_PASS`]) actors with an alarm, which are left alone;
+//! the expiry job checks the others' databases. A pass lists a window of
 //! the class from a cursor that survives passes ([`next_cursor`]), so its
 //! cost does not grow with the records the class holds (ADR 0054, section
 //! 6). The listing cannot tell

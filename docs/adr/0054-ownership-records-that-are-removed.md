@@ -644,5 +644,9 @@ What the build found, and what it changed in the record above.
     under a hold that rewrote the record). A job that finds an alarm
     arms it on the collecting node, and a pass leaves out the records
     of actors whose alarm that node's timer holds, so such an actor is
-    restored once per collector, not once per cycle.
+    restored once per collector while the registration lasts, not once
+    per cycle (each cycle on a `--no-alarms` collector, whose timer
+    fires nothing and is not asked). Leaving a record out never expires
+    an actor; a registration for an alarm since cleared on another node
+    defers the actor's expiry until its time.
 

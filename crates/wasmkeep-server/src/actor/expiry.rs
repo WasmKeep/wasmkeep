@@ -389,6 +389,7 @@ async fn pass(
     alarms_from: &mut Option<String>,
     turn: usize,
 ) {
+    let started = tokio::time::Instant::now();
     // Only spares jobs: an actor whose entry is in a part not read this
     // pass is kept by its job, which finds the alarm in its database.
     let alarmed = match cluster
@@ -401,10 +402,12 @@ async fn pass(
         }
         Err(e) => {
             tracing::warn!(error = %e, "idle expiry: listing the alarm index failed; the pass is skipped");
+            // The next pass reads from the start: a part that fails each
+            // time does not stop every pass after it.
+            *alarms_from = None;
             return;
         }
     };
-    let started = tokio::time::Instant::now();
     let mut budget: Budget = cluster.expiry_budget;
     // Records past their limit in the windows this pass listed (#479); a
     // class not reached (the budget spent first) is not listed, so not

@@ -1040,7 +1040,10 @@ runs a version from before (its heartbeat lacks the word `ends`).
   to find its alarm, which is then armed on the collecting node and keeps
   the actor out of later passes until it is delivered. That costs one of
   the pass's 1,000 visits (`wasmkeep_expiry_kept_total{reason="alarm"}`),
-  and again after a restart or a change of collecting node.
+  and again on a new collecting node; on a collecting node started with
+  `--no-alarms` (its timer fires nothing) it costs one each cycle. An
+  alarm the collecting node armed and that was since cleared elsewhere
+  keeps the actor out of its passes until the time it was armed for.
   `wasmkeep_expiry_candidates_total` counts the actors a pass
   chose (at most 1,000, besides its visits to deleted actors);
   `wasmkeep_expiry_due` is the backlog in view, the records past their
