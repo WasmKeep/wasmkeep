@@ -1,0 +1,268 @@
+//! The removal of ended actors' records (ADR 0054): a deleted actor's
+//! record, last history and ended entry go once the record is old enough
+//! (`ended_record_age`, a second here), after which its name is unknown
+//! again under `existing` access and a new actor of that name starts above
+//! every generation the removed one had; a stale mark is finished by the
+//! acquisition that meets it; and a collecting node that starts with many
+//! deleted actors in the ended index takes none of them for idle expiry.
+//! The nodes here report 0.15 on an app born at that floor, so the gate of
+//! `records-removed` is open.
+
+use object_store::ObjectStoreExt as _;
+use wasmkeep_cluster::node_lease::OwnerObject;
+use wasmkeep_cluster::removal::Mark;
+
+use super::*;
+
+/// How often the collecting node runs its passes in these tests.
+const PASS: Duration = Duration::from_millis(300);
+
+/// The version these nodes report: one that writes the removal's formats.
+const VERSION: &str = "0.15.0";
+
+/// A node of 0.15 serving the test actor as classes `t` (`existing`
+/// access) and `v` (`open`), ended records removed a second after their
+/// last write, `adjust` applied last.
+async fn removing(
+    id: &str,
+    data: &Path,
+    store: &Arc<dyn ObjectStore>,
+    adjust: impl FnOnce(&mut ActorConfig),
+) -> Node {
+    node_configured(
+        id,
+        data,
+        store,
+        Duration::from_millis(300),
+        &["t", "v"],
+        test_actor_wasm(),
+        Duration::from_secs(30),
+        "",
+        move |config| {
+            let mut rules = wasmkeep_server::AccessRules::default();
+            rules.set("t", wasmkeep_server::Access::Existing);
+            config.access = rules;
+            let cluster = config.cluster.as_mut().unwrap();
+            cluster.version = Some(VERSION.to_owned());
+            cluster.expiry_every = PASS;
+            cluster.late_landing = Duration::from_secs(1);
+            cluster.ended_record_age = Duration::from_secs(1);
+            adjust(config);
+        },
+    )
+    .await
+}
+
+/// What `class/name`'s ownership key holds, if anything.
+async fn owners_key(store: &Arc<dyn ObjectStore>, class: &str, name: &str) -> Option<OwnerObject> {
+    let key = object_store::path::Path::from(test_key(Family::Owners, &format!("{class}/{name}")));
+    match store.get(&key).await {
+        Ok(r) => Some(OwnerObject::decode(&r.bytes().await.unwrap()).expect("decodes")),
+        Err(object_store::Error::NotFound { .. }) => None,
+        Err(e) => panic!("{e}"),
+    }
+}
+
+/// The keys under `prefix`, relative to the bucket.
+async fn keys_under(store: &Arc<dyn ObjectStore>, prefix: &str) -> Vec<String> {
+    use futures_util::TryStreamExt as _;
+    store
+        .list(Some(&object_store::path::Path::from(prefix)))
+        .map_ok(|m| m.location.to_string())
+        .try_collect()
+        .await
+        .unwrap()
+}
+
+/// The app's generation floor.
+async fn generation_floor(store: &Arc<dyn ObjectStore>) -> u64 {
+    let key = object_store::path::Path::from(wasmkeep_cluster::generation_floor::key(
+        &StateRoot::new("", "default", "default"),
+    ));
+    let body = store.get(&key).await.unwrap().bytes().await.unwrap();
+    wasmkeep_cluster::generation_floor::decode(Some(&body))
+        .unwrap()
+        .generation
+}
+
+/// Waits (`within` at most) until `cond` holds.
+async fn within(what: &str, within: Duration, mut cond: impl AsyncFnMut() -> bool) {
+    let deadline = tokio::time::Instant::now() + within;
+    loop {
+        if cond().await {
+            return;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "never: {what}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deleted_actor_is_removed_then_unknown_then_created_above_it() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let data = tempfile::tempdir().unwrap();
+    let a = removing("a", data.path(), &store, |_| {}).await;
+    settle().await;
+    // `t/x` exists once an actor of `v` created it.
+    let r = send(
+        a.addr,
+        "POST",
+        "/actor/v/maker/call?to=t/x&path=%2Fdurable",
+        "",
+    )
+    .await;
+    assert_eq!((r.status, r.body.trim()), (200, "200:1"), "{}", r.body);
+    let r = send(a.addr, "POST", "/actor/t/x/durable", "").await;
+    assert_eq!((r.status, r.body.trim()), (200, "2"));
+    let before = match owners_key(&store, "t", "x").await {
+        Some(OwnerObject::Record(r)) => r.generation,
+        other => panic!("{other:?}"),
+    };
+    request_delete_of(&store, "t", "x").await;
+    // Its record, its last history and its entry go: removed.
+    let ended = format!("{}/", test_key(Family::Ended, "t/x"));
+    let history = format!("{}/", test_key(Family::History, "t/x"));
+    within("t/x removed", Duration::from_secs(40), async || {
+        owners_key(&store, "t", "x").await.is_none()
+            && keys_under(&store, &history).await.is_empty()
+            && keys_under(&store, &ended).await.is_empty()
+    })
+    .await;
+    let floor = generation_floor(&store).await;
+    assert!(floor > before, "the floor {floor} is not above {before}");
+    // Under `existing`, a deleted name is unknown again.
+    let r = send(a.addr, "GET", "/actor/t/x/durable", "").await;
+    assert_eq!(r.status, 404, "{}", r.body);
+    // Created again: a new actor, above every generation it had.
+    let r = send(
+        a.addr,
+        "POST",
+        "/actor/v/maker/call?to=t/x&path=%2Fdurable",
+        "",
+    )
+    .await;
+    assert_eq!((r.status, r.body.trim()), (200, "200:1"), "{}", r.body);
+    match owners_key(&store, "t", "x").await {
+        Some(OwnerObject::Record(r)) => assert!(
+            r.generation > floor,
+            "generation {} reused below the floor {floor}",
+            r.generation
+        ),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stale_mark_is_finished_by_the_acquisition_that_meets_it() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let data = tempfile::tempdir().unwrap();
+    let a = removing("a", data.path(), &store, |_| {}).await;
+    settle().await;
+    // The app's generation floor is written at its first acquisition.
+    let r = send(a.addr, "POST", "/actor/v/warm/durable", "").await;
+    assert_eq!((r.status, r.body.trim()), (200, "1"));
+    // A removal at generation 7 stopped after its mark, a minute ago, and
+    // left a key of its history at 6.
+    let mark = Mark {
+        generation: 7,
+        at_ms: now_ms() - 60_000,
+    };
+    let owner = object_store::path::Path::from(test_key(Family::Owners, "v/y"));
+    store.put(&owner, mark.encode().into()).await.unwrap();
+    let left =
+        wasmkeep_cluster::replication::snapshot_key(wasmkeep_cluster::replication::SegmentId {
+            generation: 6,
+            txid: 3,
+        });
+    let left =
+        object_store::path::Path::from(format!("{}/{left}", test_key(Family::History, "v/y")));
+    store.put(&left, b"x".to_vec().into()).await.unwrap();
+    let r = send(a.addr, "POST", "/actor/v/y/durable", "").await;
+    assert_eq!((r.status, r.body.trim()), (200, "1"), "{}", r.body);
+    assert!(generation_floor(&store).await >= 7);
+    match owners_key(&store, "v", "y").await {
+        Some(OwnerObject::Record(r)) => assert!(r.generation > 7, "{}", r.generation),
+        other => panic!("{other:?}"),
+    }
+    assert!(
+        store.head(&left).await.is_err(),
+        "the history at or below the mark's generation stayed"
+    );
+}
+
+/// #521: a collecting node that starts (as after a restart: nothing in
+/// memory) beside 10,000 deleted actors, each with an entry in the ended
+/// index, acquires none of them for idle expiry; one deleted actor without
+/// an entry beside them is acquired, so the passes ran.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_collecting_node_started_beside_10000_deleted_actors_acquires_none() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    // The app as a node of 0.15 left it: finalized at 0.15, its generation
+    // floor written.
+    store
+        .put(
+            &object_store::path::Path::from(wasmkeep_cluster::app_format::floor::relative_key(
+                "default", "default",
+            )),
+            wasmkeep_cluster::app_format::floor::encode(wasmkeep_cluster::removal::SINCE).into(),
+        )
+        .await
+        .unwrap();
+    markers_cleaned(&store, "default", "default").await;
+    let released = b"wasmkeep-owner 1\n- -\n4\n".to_vec();
+    let mut puts = Vec::new();
+    for i in 0..10_000 {
+        let name = format!("n{i:05}");
+        let owner = object_store::path::Path::from(test_key(Family::Owners, &format!("t/{name}")));
+        let entry =
+            object_store::path::Path::from(test_key(Family::Ended, &format!("t/{name}/{:020}", 4)));
+        let store = Arc::clone(&store);
+        let released = released.clone();
+        puts.push(async move {
+            store.put(&owner, released.into()).await.unwrap();
+            store.put(&entry, Vec::new().into()).await.unwrap();
+        });
+    }
+    futures_util::future::join_all(puts).await;
+    let control = object_store::path::Path::from(test_key(Family::Owners, "t/control"));
+    store.put(&control, released.clone().into()).await.unwrap();
+    let data = tempfile::tempdir().unwrap();
+    for start in 0..2 {
+        let a = removing("a", data.path(), &store, |config| {
+            config
+                .expire_after_idle
+                .insert("t".into(), Duration::from_millis(500));
+            // The records are young for the removal: only expiry is tried.
+            config.cluster.as_mut().unwrap().ended_record_age = Duration::from_secs(24 * 3600);
+        })
+        .await;
+        settle().await;
+        if start == 0 {
+            within(
+                "the control actor expired",
+                Duration::from_secs(30),
+                async || {
+                    matches!(
+                        owners_key(&store, "t", "control").await,
+                        Some(OwnerObject::Record(r)) if r.generation > 4
+                    )
+                },
+            )
+            .await;
+        }
+        // Several passes past the limit.
+        tokio::time::sleep(PASS * 8).await;
+        for i in 0..10_000 {
+            let name = format!("n{i:05}");
+            match owners_key(&store, "t", &name).await {
+                Some(OwnerObject::Record(r)) => assert_eq!(
+                    (r.holder, r.generation),
+                    (None, 4),
+                    "{name} was acquired (start {start})"
+                ),
+                other => panic!("{name}: {other:?}"),
+            }
+        }
+        drop(a);
+    }
+}

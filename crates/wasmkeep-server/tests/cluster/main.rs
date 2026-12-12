@@ -139,6 +139,8 @@ mod project_file;
 mod readiness;
 #[path = "recorded_head.rs"]
 mod recorded_head;
+#[path = "removal.rs"]
+mod removal;
 mod restore;
 mod room;
 #[path = "routing.rs"]
