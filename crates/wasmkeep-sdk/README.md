@@ -321,6 +321,35 @@ statements MySQL commits on its own (`CREATE`, `ALTER`, `DROP`, ...).
 `wasmkeep:connect/mysql` only if it calls these functions, and is
 deployed only once every node carries it (0.15).
 
+## NATS
+
+`nats` reaches an external NATS server or cluster through a binding of
+`kind = "nats"` (the guide is `docs/connect-nats.md` in the repository;
+new in `0.15.0`): publish, and request with one reply. No subscribe.
+
+```rust
+use wasmkeep_sdk::nats;
+
+nats::publish("events", "orders.created", br#"{"id":42}"#)?; // the server has it
+let ack = nats::publish_to_stream(
+    "events",
+    "orders.created",
+    &[nats::header("Nats-Msg-Id", &key)],
+    br#"{"id":42}"#,
+)?; // ack.stream, ack.sequence, ack.duplicate
+let reply = nats::request("events", "pricing.quote", b"sku-1")?;
+```
+
+`publish` returns once the server has the message (a `PING` answered),
+which says nothing of a JetStream stream; `publish_to_stream` waits for
+the stream's acknowledgement. Errors: `Server` (a permissions refusal),
+`NoResponders` (nobody listens; nothing kept), `Jetstream` (the stream
+refused it, with its codes), and the connector errors `pg`'s have, with
+`is_safe_to_retry` and `is_unknown_outcome`. Key a publish that may be
+retried with a `Nats-Msg-Id` header (`examples/nats` does). A component
+imports `wasmkeep:connect/nats` only if it calls these functions, and is
+deployed only once every node carries it (0.15).
+
 ## Writing a front
 
 A front is an app's stateless `wasi:http` component

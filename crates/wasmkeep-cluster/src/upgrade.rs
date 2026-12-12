@@ -416,6 +416,56 @@ pub fn connect_mysql<'a>(
     gate(&CONNECT_MYSQL, floor, live)
 }
 
+/// The row of the NATS connector (ADR 0032, sections 4 and 15), as the
+/// MySQL one: a version with a connection of kind `nats` (a line a node of
+/// 0.14 refuses as a kind it does not carry, making the whole manifest
+/// unreadable to it), and a component that imports `wasmkeep:connect/nats`
+/// (which such a node cannot link), are written only when the app's floor
+/// is at 0.15 and every live node of the app announces `connect-nats`. A
+/// `_connection` secret holding a `nats://` or `tls://` URL is not gated: a
+/// node that cannot use it fails that connection's calls only.
+pub const CONNECT_NATS: Format = row(
+    "connection kind nats",
+    CONNECT_NATS_SINCE,
+    Rule::Gate(&["connect-nats", "connect"]),
+    "a_connection_of_a_kind_the_reader_does_not_carry_is_refused",
+);
+
+/// The version of the NATS connector and of the word `connect-nats`.
+pub const CONNECT_NATS_SINCE: Minor = m(0, 15);
+
+/// Whether this build carries the NATS connector: announced as
+/// `connect-nats` (ADR 0032, section 4).
+pub const CONNECT_NATS_BUILT: bool = true;
+
+/// Whether a version with a NATS connection, or a component that imports
+/// `wasmkeep:connect/nats`, may be written now ([`CONNECT_NATS`]): every
+/// live node of the app at 0.15 or later, the floor at 0.15, and every
+/// node announcing `connect-nats` and `connect`. An older live node is
+/// named first, as [`connect_mysql`] names one.
+///
+/// # Errors
+/// What blocks, and what to do.
+pub fn connect_nats<'a>(
+    floor: Result<Option<Minor>, floor::Unknown>,
+    live: impl IntoIterator<Item = &'a NodeInfo> + Clone,
+) -> Result<(), Blocked> {
+    let nodes: Vec<String> = live
+        .clone()
+        .into_iter()
+        .filter(|n| Minor::of_node_version(&n.version).is_none_or(|v| v < CONNECT_NATS_SINCE))
+        .map(|n| format!("{} ({})", n.id, n.version))
+        .collect();
+    if !nodes.is_empty() {
+        return Err(Blocked::OlderNodes {
+            format: CONNECT_NATS.name,
+            needs: CONNECT_NATS_SINCE,
+            nodes,
+        });
+    }
+    gate(&CONNECT_NATS, floor, live)
+}
+
 /// The row of the removal of ended actors' records (ADR 0054, section 7):
 /// the mark `wasmkeep-owner-removed 1` under `owners/`, which a node of
 /// 0.14 cannot decode (it would refuse the actor), the ended index
@@ -777,6 +827,7 @@ pub const FORMATS: &[Format] = &[
     CONNECTION_SECRETS,
     CONNECT_REDIS,
     CONNECT_MYSQL,
+    CONNECT_NATS,
     CONNECTION_HOSTS,
     CONNECTION_KEYS,
     row(

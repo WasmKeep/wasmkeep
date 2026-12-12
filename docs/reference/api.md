@@ -1238,7 +1238,7 @@ payload is `too-large`, and not sent.
 
 | Rust | TypeScript | Python | C | Zig |
 | --- | --- | --- | --- | --- |
-| not yet | not yet | not yet | not yet | not yet |
+| `nats::publish` | `nats.publish` | not yet | not yet | not yet |
 
 ### `request`
 
@@ -1251,7 +1251,7 @@ for the first reply under the timeout (`timeout` if none came).
 
 | Rust | TypeScript | Python | C | Zig |
 | --- | --- | --- | --- | --- |
-| not yet | not yet | not yet | not yet | not yet |
+| `nats::request` | `nats.request` | not yet | not yet | not yet |
 
 ## Also available
 

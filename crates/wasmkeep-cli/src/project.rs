@@ -1982,10 +1982,6 @@ env = ".env.dev"
                 "classes is required",
             ),
             (
-                "[connections.main]\nkind = \"nats\"\nclasses = [\"orders\"]\n",
-                "not built yet",
-            ),
-            (
                 "[connections.main]\nkind = \"oracle\"\nclasses = [\"orders\"]\n",
                 "unknown kind",
             ),

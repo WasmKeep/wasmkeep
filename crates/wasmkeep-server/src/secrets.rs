@@ -614,6 +614,8 @@ pub enum ConnectionKind {
     Redis,
     /// `mysql://`: MySQL and MariaDB.
     Mysql,
+    /// `nats://` (plain), `tls://` (TLS).
+    Nats,
 }
 
 impl ConnectionKind {
@@ -624,6 +626,7 @@ impl ConnectionKind {
             Self::Postgres => "postgres",
             Self::Redis => "redis",
             Self::Mysql => "mysql",
+            Self::Nats => "nats",
         }
     }
 }
@@ -634,11 +637,11 @@ impl ConnectionKind {
 pub struct ConnectionUrl {
     /// The server's kind, from the scheme.
     pub kind: ConnectionKind,
-    /// The user, percent-decoded. Empty for a Redis URL without one (the
-    /// default user).
+    /// The user, percent-decoded. Empty for a Redis URL without one
+    /// (the default user), and for a NATS URL without one or with a token.
     pub user: String,
     /// The password, percent-decoded. Empty for a Redis URL without one
-    /// (no `AUTH`).
+    /// (no `AUTH`); a NATS URL's token when it has no user.
     pub password: String,
     /// The hosts, in the URL's order: one to [`MAX_HOSTS`], no two the
     /// same. Which one a connection goes to is the connector's choice
@@ -646,10 +649,11 @@ pub struct ConnectionUrl {
     /// against the node's connection policy.
     pub hosts: Vec<Endpoint>,
     /// The database, percent-decoded; for Redis its index, `0` when the
-    /// URL gives none.
+    /// URL gives none; empty for NATS.
     pub database: String,
-    /// `sslmode=disable`, or `redis://`: plain TCP. Every other PostgreSQL
-    /// mode, and `rediss://`, is TLS verified against the host's name.
+    /// `sslmode=disable`, `redis://` or `nats://`: plain TCP. Every other
+    /// PostgreSQL mode, `rediss://` and `tls://`, is TLS verified against
+    /// the host's name.
     pub plain: bool,
     /// `application_name`, if given.
     pub application_name: Option<String>,
@@ -696,8 +700,9 @@ impl std::fmt::Debug for Endpoint {
 
 /// The kinds ADR 0032 plans that this build does not carry, each with the
 /// release that adds it: the manifest and the URL parser refuse them by
-/// name. A kind's own change removes its row.
-pub const PLANNED_KINDS: &[(&str, &str)] = &[("nats", "0.15")];
+/// name. A kind's own change removes its row: 0.15 carries every kind the
+/// record plans, so none is listed.
+pub const PLANNED_KINDS: &[(&str, &str)] = &[];
 
 /// The release that adds `kind`, if it is a planned kind this build does
 /// not carry.
@@ -727,17 +732,22 @@ pub fn parse_connection_url(binding: &str, url: &str) -> Result<ConnectionUrl, S
         return parse_redis_url(binding, rest, false);
     } else if let Some(rest) = url.strip_prefix("mysql://") {
         return parse_mysql_url(binding, rest);
+    } else if let Some(rest) = url.strip_prefix("nats://") {
+        return parse_nats_url(binding, rest, true);
+    } else if let Some(rest) = url.strip_prefix("tls://") {
+        return parse_nats_url(binding, rest, false);
     } else if let Some((kind, release)) = url
         .split_once("://")
         .and_then(|(scheme, _)| planned_kind(scheme).map(|r| (scheme, r)))
     {
         return Err(refuse(&format!(
             "is a {kind} URL, a kind this version does not carry yet: WasmKeep {release} adds \
-             it (this version carries postgres, redis and mysql)"
+             it (this version carries postgres, redis, mysql and nats)"
         )));
     } else {
         return Err(refuse(
-            "is not a postgres://, postgresql://, redis://, rediss:// or mysql:// URL",
+            "is not a postgres://, postgresql://, redis://, rediss://, mysql://, nats:// or \
+             tls:// URL",
         ));
     };
     if rest.contains('#') {
@@ -1080,6 +1090,72 @@ fn parse_mysql_url(binding: &str, rest: &str) -> Result<ConnectionUrl, SecretsEr
         plain,
         application_name: None,
         connect_timeout,
+    })
+}
+
+/// A `nats://` (`plain`) or `tls://` URL after its scheme, by the closed
+/// grammar of ADR 0032, section 9, for NATS: an optional `user:password@`
+/// (both non-empty) or `token@`, one to eight hosts as for PostgreSQL (a
+/// NATS cluster's servers, port 4222 when one gives none), and nothing
+/// else. Refused: a path, a query (no parameter is known), a fragment, an
+/// empty or repeated host, a Unix socket, and a NUL or control character
+/// after percent-decoding. No NKey or JWT credentials.
+fn parse_nats_url(binding: &str, rest: &str, plain: bool) -> Result<ConnectionUrl, SecretsError> {
+    let refuse =
+        |why: &str| SecretsError::BadConnection(format!("connection {binding}: the URL {why}"));
+    if rest.contains('#') {
+        return Err(refuse("has a fragment"));
+    }
+    if rest.contains('?') {
+        return Err(refuse("has a parameter; a nats URL takes none"));
+    }
+    let authority = match rest.split_once('/') {
+        Some((a, "")) => a,
+        Some(_) => return Err(refuse("has a path; a nats URL takes none")),
+        None => rest,
+    };
+    let (user, password, host) = match authority.rsplit_once('@') {
+        Some((userinfo, host)) => {
+            if userinfo.contains('@') {
+                return Err(refuse("has `@` in its user or password: percent-encode it"));
+            }
+            match userinfo.split_once(':') {
+                Some((user, password)) => {
+                    let user =
+                        decoded(user).ok_or_else(|| refuse("has a user that does not decode"))?;
+                    let password = decoded(password)
+                        .ok_or_else(|| refuse("has a password that does not decode"))?;
+                    if user.is_empty() {
+                        return Err(refuse("names no user"));
+                    }
+                    if password.is_empty() {
+                        return Err(refuse("names no password"));
+                    }
+                    (user, password, host)
+                }
+                // `token@host`: the token alone.
+                None => {
+                    let token = decoded(userinfo)
+                        .ok_or_else(|| refuse("has a token that does not decode"))?;
+                    if token.is_empty() {
+                        return Err(refuse("names an empty token"));
+                    }
+                    (String::new(), token, host)
+                }
+            }
+        }
+        None => (String::new(), String::new(), authority),
+    };
+    let hosts = host_list(host, 4222, &refuse)?;
+    Ok(ConnectionUrl {
+        kind: ConnectionKind::Nats,
+        user,
+        password,
+        hosts,
+        database: String::new(),
+        plain,
+        application_name: None,
+        connect_timeout: None,
     })
 }
 

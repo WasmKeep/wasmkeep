@@ -415,7 +415,7 @@ pub struct Manifest {
 /// others are refused by name until their own change brings them, the
 /// planned ones ([`crate::secrets::PLANNED_KINDS`]) naming the release that
 /// adds them.
-pub const CONNECTION_KINDS: &[&str] = &["postgres", "redis", "mysql"];
+pub const CONNECTION_KINDS: &[&str] = &["postgres", "redis", "mysql", "nats"];
 /// At most this many connections in a version (ADR 0032, section 3).
 pub const MAX_CONNECTIONS: usize = 8;
 /// A binding's pool when the file says nothing (ADR 0032, section 7).

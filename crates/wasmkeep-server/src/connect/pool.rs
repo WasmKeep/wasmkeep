@@ -19,7 +19,9 @@
 //! command's answer passed a cap, frees it at once. A MySQL connection is
 //! closed and its statement ended with `KILL QUERY` on a second
 //! connection, its slot `closing` until the kill was answered or the
-//! server-side timeout passed, as a PostgreSQL cancel.
+//! server-side timeout passed, as a PostgreSQL cancel. A NATS call leaves
+//! nothing running on its server: its connection, closed, frees its slot
+//! at once.
 //!
 //! A binding's connections may go to several endpoints (the hosts of its
 //! URL, or ones its kind learned): the bound counts them all together, and
@@ -40,13 +42,14 @@ use wasmkeep_wit::wasmkeep::connect::redis::Reply;
 use super::endpoints::{self, Endpoints, Fit, Keys};
 use super::policy::{ConnectFailure, ConnectPolicy};
 use super::wire::{self, ReadError, Route, Startup};
-use super::{CONNECT_FAILED, Failure, mysql, redis, sql};
+use super::{CONNECT_FAILED, Failure, mysql, nats, redis, sql};
 use crate::apps::Connection;
 use crate::secrets::{ConnectionKind, ConnectionUrl, Endpoint, parse_connection_url};
 
 /// A PostgreSQL call's timeout when it asks for none (ADR 0032, section 8).
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
-/// A Redis call's timeout when it asks for none (ADR 0032, section 8).
+/// A Redis or NATS call's timeout when it asks for none (ADR 0032,
+/// section 8).
 const DEFAULT_REDIS_TIMEOUT: Duration = Duration::from_secs(2);
 /// How long a Redis connection closed while its command may still run
 /// keeps its slot `closing`: Redis has no cancel, and runs one command at
@@ -89,6 +92,8 @@ pub(crate) enum Work {
     Atomic(Vec<Vec<Vec<u8>>>),
     /// A MySQL statement, or several in one transaction.
     Mysql(mysql::Call),
+    /// A NATS publish or request.
+    Nats(nats::Call),
 }
 
 impl Work {
@@ -96,7 +101,11 @@ impl Work {
         match self {
             Self::Query(s) | Self::Exec(s) => std::slice::from_ref(s),
             Self::Batch(s) => s,
-            Self::Command(_) | Self::Pipeline(_) | Self::Atomic(_) | Self::Mysql(_) => &[],
+            Self::Command(_)
+            | Self::Pipeline(_)
+            | Self::Atomic(_)
+            | Self::Mysql(_)
+            | Self::Nats(_) => &[],
         }
     }
 
@@ -121,6 +130,7 @@ impl Work {
             Self::Query(_) | Self::Exec(_) | Self::Batch(_) => ConnectionKind::Postgres,
             Self::Command(_) | Self::Pipeline(_) | Self::Atomic(_) => ConnectionKind::Redis,
             Self::Mysql(_) => ConnectionKind::Mysql,
+            Self::Nats(_) => ConnectionKind::Nats,
         }
     }
 
@@ -147,6 +157,8 @@ pub(crate) enum Answer {
     Replies(Vec<Result<Reply, String>>),
     /// A MySQL call's answer.
     Mysql(mysql::Answer),
+    /// A NATS call's answer.
+    Nats(nats::Answer),
 }
 
 /// A pooled connection: the endpoint it was opened to, and the kind's
@@ -164,6 +176,7 @@ pub(super) enum Link {
     Redis(redis::Conn),
     /// Boxed: a MySQL session carries its route and login for `KILL QUERY`.
     Mysql(Box<mysql::wire::Conn>),
+    Nats(nats::Conn),
 }
 
 impl Conn {
@@ -172,6 +185,7 @@ impl Conn {
             Link::Pg(c) => c.idle_since,
             Link::Redis(c) => c.idle_since,
             Link::Mysql(c) => c.idle_since,
+            Link::Nats(c) => c.idle_since,
         }
     }
 
@@ -180,6 +194,7 @@ impl Conn {
             Link::Pg(c) => c.idle_since = at,
             Link::Redis(c) => c.idle_since = at,
             Link::Mysql(c) => c.idle_since = at,
+            Link::Nats(c) => c.idle_since = at,
         }
     }
 
@@ -188,6 +203,7 @@ impl Conn {
             Link::Pg(c) => c.is_clean(),
             Link::Redis(c) => c.is_clean(),
             Link::Mysql(c) => c.is_clean(),
+            Link::Nats(c) => c.is_clean(),
         }
     }
 
@@ -198,6 +214,7 @@ impl Conn {
             Link::Pg(c) => c.socket = Some(socket),
             Link::Redis(c) => c.socket = Some(socket),
             Link::Mysql(c) => c.socket = Some(socket),
+            Link::Nats(c) => c.socket = Some(socket),
         }
     }
 }
@@ -482,7 +499,7 @@ impl AppConnectors {
         }
         let default = match kind {
             ConnectionKind::Postgres | ConnectionKind::Mysql => DEFAULT_TIMEOUT,
-            ConnectionKind::Redis => DEFAULT_REDIS_TIMEOUT,
+            ConnectionKind::Redis | ConnectionKind::Nats => DEFAULT_REDIS_TIMEOUT,
         };
         let asked = timeout_ms.map_or(default, |ms| Duration::from_millis(u64::from(ms)));
         // No time asked for: nothing is sent.
@@ -903,6 +920,21 @@ async fn open_one(
             link: Link::Mysql(Box::new(conn)),
         });
     }
+    if url.kind == ConnectionKind::Nats {
+        // TLS starts after the server's `INFO`, which comes in the clear.
+        let startup = nats::Startup {
+            user: &url.user,
+            password: &url.password,
+            tls: tls.as_ref(),
+        };
+        let conn = tokio::time::timeout_at(deadline, nats::Conn::start(tcp, &startup))
+            .await
+            .map_err(|_| ConnectFailure::Failed)??;
+        return Ok(Conn {
+            at: at.clone(),
+            link: Link::Nats(conn),
+        });
+    }
     if url.kind == ConnectionKind::Redis {
         let io = tokio::time::timeout_at(deadline, redis::secure(tcp, tls.as_ref()))
             .await
@@ -977,6 +1009,7 @@ pub(super) fn check_request(work: &Work) -> Result<(), Failure> {
         Work::Command(args) => return check_redis(std::slice::from_ref(args)),
         Work::Pipeline(commands) | Work::Atomic(commands) => return check_redis(commands),
         Work::Mysql(call) => return mysql::check(call),
+        Work::Nats(call) => return nats::check(call),
         _ => {}
     }
     let statements = work.statements();
@@ -1169,12 +1202,21 @@ impl InFlight {
                     }
                 });
             }
+            Link::Nats(conn) => {
+                let Work::Nats(call) = work else {
+                    return Err(ReadError::Protocol);
+                };
+                let (answer, reusable) = conn.run(call, caps, &mut self.sent).await?;
+                return Ok((answer.map(Answer::Nats), reusable));
+            }
             Link::Pg(conn) => conn,
         };
         match work {
-            Work::Command(_) | Work::Pipeline(_) | Work::Atomic(_) | Work::Mysql(_) => {
-                Err(ReadError::Protocol)
-            }
+            Work::Command(_)
+            | Work::Pipeline(_)
+            | Work::Atomic(_)
+            | Work::Mysql(_)
+            | Work::Nats(_) => Err(ReadError::Protocol),
             Work::Query(s) | Work::Exec(s) => {
                 let keep = matches!(work, Work::Query(_));
                 let statement = Statement {

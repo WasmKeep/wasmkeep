@@ -504,6 +504,35 @@ The host never sends a statement twice: key a write that may be retried
 (`INSERT IGNORE` on a unique key from the caller's request). The Rust
 SDK's `mysql` module has the same functions.
 
+## NATS
+
+`@wasmkeep/sdk/nats` reaches an external NATS server or cluster through a
+binding of `kind = "nats"` in `[connections]` (the guide is
+`docs/connect-nats.md` in the repository; new in `0.15.0`): publish, and
+request with one reply. No subscribe.
+
+```ts
+import * as nats from "@wasmkeep/sdk/nats";
+
+nats.publish("events", "orders.created", JSON.stringify({ id: 42 })); // the server has it
+const ack = nats.publishToStream("events", "orders.created", JSON.stringify({ id: 42 }), {
+  headers: { "Nats-Msg-Id": key },
+}); // { stream, sequence (a bigint), duplicate }
+const reply = nats.request("events", "pricing.quote", "sku-1");
+nats.text(reply); // nats.header(reply, "Content-Type")
+```
+
+- **Its own module**, imported only by a component that calls it.
+- **Payloads** are strings (UTF-8) or bytes; headers an object or a list
+  of pairs.
+- **Errors** throw `nats.NatsError`: `server`, `no-responders` (nothing
+  kept), `jetstream` (with `code` and `errCode`), and the connector kinds
+  `pg`'s have, with `safeToRetry` and `unknownOutcome`.
+
+The host never sends a message twice: key a publish into a stream that
+may be retried with a `Nats-Msg-Id` header. The Rust SDK's `nats` module
+has the same functions.
+
 ## How it works
 
 `wasmkeep-ts build` bundles your code with esbuild and turns it into a

@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# The suites gated on a PostgreSQL and a Redis or Valkey: the connectors'
+# The suites gated on a PostgreSQL, a Redis or Valkey, a MySQL and a NATS:
+# the connectors'
 # (ADR 0032), in crates/wasmkeep-server/tests/connect_*.rs and the
 # `connect` module of the cluster suite. `scripts/check.sh --connect` and
 # CI's "connect (PostgreSQL)" job run this file; it is the one list of what
@@ -36,6 +37,9 @@
 # _FIRST_ADMIN, _SECOND_ADMIN: SQL on its standard input), for the tests
 # that do what a guest may not (`KILL`, `SET GLOBAL`); without one they
 # skip themselves.
+# The NATS suite needs a server with JetStream and a user and password
+# (WASMKEEP_TEST_NATS_URL, `nats://user:password@host:port`): without it,
+# this starts a nats-server with `-js` in a container.
 # With neither a URL nor a runtime, it runs nothing and says so: the line
 # goes to $CONNECT_SKIPPED, which check.sh lists as not run. It installs
 # nothing.
@@ -51,6 +55,7 @@ VALKEY_IMAGE=docker.io/valkey/valkey:8.1.13
 PGBOUNCER_IMAGE=docker.io/edoburu/pgbouncer:v1.25.1-p0
 MYSQL_IMAGE=docker.io/library/mysql:8.4.6
 MARIADB_IMAGE=docker.io/library/mariadb:11.8.9
+NATS_IMAGE=docker.io/library/nats:2.12.2
 skipped_list=${CONNECT_SKIPPED:-/dev/null}
 not_run() { echo "not run: $*"; echo "$*" >> "$skipped_list"; }
 
@@ -81,10 +86,11 @@ pair_net=
 pgbouncer=
 vcluster=
 mysql_containers=()
+nats_container=
 cleanup() {
   # shellcheck disable=SC2086 # the cluster's containers, a list
   for c in "$container" "$valkey" "$pair_primary" "$pair_standby" "$pgbouncer" $vcluster \
-    "${mysql_containers[@]}"; do
+    "${mysql_containers[@]}" "$nats_container"; do
     if [ -n "$c" ]; then "$runtime" rm -f "$c" >/dev/null 2>&1 || true; fi
   done
   if [ -n "$pair_net" ]; then "$runtime" network rm "$pair_net" >/dev/null 2>&1 || true; fi
@@ -148,7 +154,7 @@ if [ -z "${WASMKEEP_TEST_POSTGRES_URL:-}" ] || [ -z "${WASMKEEP_TEST_REDIS_URL:-
   || [ -z "${WASMKEEP_TEST_POSTGRES_STANDBY_URL:-}" ] || [ -z "${WASMKEEP_TEST_PGBOUNCER_URL:-}" ] \
   || [ -z "${WASMKEEP_TEST_REDIS_CLUSTER:-}" ] \
   || [ -z "${WASMKEEP_TEST_MYSQL_URL:-}" ] || [ -z "${WASMKEEP_TEST_MARIADB_URL:-}" ] \
-  || [ -z "${WASMKEEP_TEST_MYSQL_FIRST_URL:-}" ]; then
+  || [ -z "${WASMKEEP_TEST_MYSQL_FIRST_URL:-}" ] || [ -z "${WASMKEEP_TEST_NATS_URL:-}" ]; then
   # A runtime whose daemon does not answer counts as none.
   for candidate in docker podman; do
     if command -v "$candidate" >/dev/null 2>&1 && "$candidate" info >/dev/null 2>&1; then
@@ -388,6 +394,32 @@ else
   [ -n "$WASMKEEP_TEST_MYSQL_FIRST_URL" ] && [ -n "$WASMKEEP_TEST_MYSQL_SECOND_URL" ] || exit 1
   export WASMKEEP_TEST_MYSQL_FIRST_URL WASMKEEP_TEST_MYSQL_FIRST_ADMIN WASMKEEP_TEST_MYSQL_SECOND_URL
   echo "The MySQL failover test against a MySQL and a MariaDB of its own ($runtime)"
+fi
+
+# A nats-server with JetStream, a user and a password. The image has no
+# shell: it is ready once its log says so.
+if [ -n "${WASMKEEP_TEST_NATS_URL:-}" ]; then
+  echo 'The NATS suite against the server WASMKEEP_TEST_NATS_URL names'
+elif [ -z "$runtime" ]; then
+  not_run 'the NATS suite (no docker or podman answering; or set WASMKEEP_TEST_NATS_URL)'
+else
+  nats_container=wasmkeep-connect-nats-$$
+  "$runtime" run -d --rm --name "$nats_container" -p 127.0.0.1::4222 "$NATS_IMAGE" \
+    -js --user wasmkeep --pass connect-test >/dev/null
+  nport=$("$runtime" port "$nats_container" 4222/tcp | sed -n 's/.*:\([0-9][0-9]*\)$/\1/p' | head -n 1)
+  if [ -z "$nport" ]; then echo "no host port published for $nats_container" >&2; exit 1; fi
+  ready=false
+  for _ in $(seq 1 60); do
+    if "$runtime" logs "$nats_container" 2>&1 | grep -q 'Server is ready'; then ready=true; break; fi
+    sleep 1
+  done
+  if ! $ready; then
+    echo "nats-server did not start within 60 s" >&2
+    "$runtime" logs "$nats_container" >&2 || true
+    exit 1
+  fi
+  export WASMKEEP_TEST_NATS_URL="nats://wasmkeep:connect-test@127.0.0.1:$nport"
+  echo "The NATS suite against $NATS_IMAGE with JetStream ($runtime, 127.0.0.1:$nport)"
 fi
 
 cargo nextest run --build-jobs 4 --test-threads "$threads" -p wasmkeep-server --locked "${tests[@]}" \

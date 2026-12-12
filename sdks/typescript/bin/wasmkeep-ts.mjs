@@ -100,6 +100,7 @@ const bundle = await build({
     "@wasmkeep/sdk/pg": join(sdkRoot, "src", "pg.ts"),
     "@wasmkeep/sdk/redis": join(sdkRoot, "src", "redis.ts"),
     "@wasmkeep/sdk/mysql": join(sdkRoot, "src", "mysql.ts"),
+    "@wasmkeep/sdk/nats": join(sdkRoot, "src", "nats.ts"),
     "@wasmkeep/sdk":join(sdkRoot, "src", "index.ts"),
   },
   logLevel: "warning",
@@ -113,8 +114,7 @@ const source = bundle.outputFiles[0].text;
 // that calls none imports nothing from the package, and its deploy is not
 // held back until every node carries connectors; one that calls PostgreSQL
 // alone imports no `redis`, and is not held back until every node carries
-// that connector. No build imports `mysql` or `nats` yet: the node does not
-// link them.
+// that connector.
 //
 // One world per combination does not scale with the connectors, so the
 // build writes the world it needs beside a copy of the WIT: the base, then
@@ -122,7 +122,7 @@ const source = bundle.outputFiles[0].text;
 // imports are exactly those of the matching narrow world of the package,
 // where one exists (`actor-without-files`, `actor-without-redis`, ...).
 const usesFiles = /["']wasmkeep:actor\/blobs@/.test(source);
-const connectors = ["postgres", "redis", "mysql"].filter((kind) =>
+const connectors = ["postgres", "redis", "mysql", "nats"].filter((kind) =>
   new RegExp(`["']wasmkeep:connect/${kind}@`).test(source),
 );
 const witWorld = "wasmkeep-build";

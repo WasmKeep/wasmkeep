@@ -475,8 +475,8 @@ fn a_connection_url_follows_the_closed_grammar_and_is_never_quoted() {
         check_connection_url("main", ok).unwrap_or_else(|e| panic!("{ok}: {e}"));
     }
     for (bad, why) in [
-        ("nats://zq7host:4222", "a nats URL"),
         ("http://zq7user:Zq7Secret@zq7host/zq7db", "postgres://"),
+        ("oracle://zq7user:Zq7Secret@zq7host/zq7db", "nats://"),
         ("zq7host", "postgres://"),
         ("postgres://zq7user:Zq7Secret@zq7host", "no database"),
         ("postgres://zq7user:Zq7Secret@zq7host/", "one database"),
@@ -680,6 +680,8 @@ fn a_planned_kind_is_refused_naming_its_release() {
     }
     assert_eq!(planned_kind("postgres"), None);
     assert_eq!(planned_kind("oracle"), None);
+    // 0.15 carries every kind ADR 0032 plans.
+    assert_eq!(planned_kind("nats"), None);
 }
 
 /// ADR 0032, sections 4 and 9: the closed grammar of a MySQL URL, the
@@ -751,6 +753,56 @@ fn a_mysql_url_follows_its_closed_grammar_and_is_never_quoted() {
         ),
         ("mysql://zq7user:Zq7Secret@zq7host,zq7host/zq7db", "twice"),
         ("mysql://zq7user:Zq7Secret@zq7host/zq7db#zq7", "fragment"),
+    ] {
+        let e = check_connection_url("main", bad).unwrap_err().to_string();
+        assert!(e.contains(why), "{bad}: {e}");
+        assert!(!e.contains("zq7") && !e.contains("Zq7"), "{e}");
+    }
+}
+
+/// ADR 0032, sections 4 and 9: the closed grammar of a NATS URL (`nats://`
+/// plain, `tls://` verified), the parts the connector opens, and refusals
+/// that never quote the URL.
+#[test]
+fn a_nats_url_follows_its_closed_grammar_and_is_never_quoted() {
+    use crate::secrets::{ConnectionKind, parse_connection_url};
+    let url =
+        parse_connection_url("main", "nats://zq7user:Zq7%40Secret@zq7host,zq7alt:4333").unwrap();
+    assert_eq!(url.kind, ConnectionKind::Nats);
+    assert_eq!(
+        (
+            url.user.as_str(),
+            url.password.as_str(),
+            url.database.as_str()
+        ),
+        ("zq7user", "Zq7@Secret", "")
+    );
+    assert_eq!(
+        url.hosts
+            .iter()
+            .map(|h| (h.host.as_str(), h.port))
+            .collect::<Vec<_>>(),
+        [("zq7host", 4222), ("zq7alt", 4333)]
+    );
+    assert!(url.plain);
+    // A token: no user, the token as the password.
+    let url = parse_connection_url("main", "tls://Zq7Token@zq7host/").unwrap();
+    assert_eq!((url.user.as_str(), url.password.as_str()), ("", "Zq7Token"));
+    assert!(!url.plain);
+    let url = parse_connection_url("main", "nats://[::1]").unwrap();
+    assert_eq!((url.user.as_str(), url.password.as_str()), ("", ""));
+    for (bad, why) in [
+        ("nats://zq7host/zq7subject", "has a path"),
+        ("nats://zq7host?zq7=1", "takes none"),
+        ("nats://zq7host#zq7", "fragment"),
+        ("nats://:Zq7Secret@zq7host", "no user"),
+        ("nats://zq7user:@zq7host", "no password"),
+        ("nats://@zq7host", "empty token"),
+        ("nats://zq7host,zq7host", "twice"),
+        ("nats://zq7host,", "empty entry"),
+        ("nats://%2Ftmp%2Fzq7.sock", "percent-encoded host"),
+        ("nats://zq7host:0", "1 to 65535"),
+        ("tls://zq7%00token@zq7host", "does not decode"),
     ] {
         let e = check_connection_url("main", bad).unwrap_err().to_string();
         assert!(e.contains(why), "{bad}: {e}");

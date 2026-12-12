@@ -20,7 +20,7 @@
 //! resolves the endpoint's name itself and checks every address it
 //! connects to, whichever list or answer the endpoint came from.
 //!
-//! Redis keeps its single-host behaviour through it: the URL's hosts in
+//! Redis and NATS keep the single-host behaviour through it: the URL's hosts in
 //! order, the first that opens, and any idle connection for any call
 //! ([`FirstThatConnects`]); in cluster mode each call goes to its slot's
 //! primary ([`super::redis::cluster`]). PostgreSQL and MySQL connect to the
@@ -129,6 +129,8 @@ pub(super) fn for_url(url: &ConnectionUrl, keys: Keys) -> Box<dyn Endpoints> {
             Box::new(super::pg_hosts::PgHosts::new(url, keys))
         }
         ConnectionKind::Redis if keys.cluster => Box::new(Cluster::new(url)),
-        ConnectionKind::Redis => Box::new(FirstThatConnects),
+        // A NATS cluster's servers: the URL's in order, the first that
+        // opens; the servers a server names are never followed.
+        ConnectionKind::Redis | ConnectionKind::Nats => Box::new(FirstThatConnects),
     }
 }

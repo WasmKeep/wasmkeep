@@ -90,6 +90,7 @@ pub const LINKED_INTERFACES: &[&str] = &[
     "wasmkeep:connect/postgres@0.1.0",
     "wasmkeep:connect/redis@0.1.0",
     "wasmkeep:connect/mysql@0.1.0",
+    "wasmkeep:connect/nats@0.1.0",
 ];
 
 /// The `wasmkeep:*` interfaces of `wit/` this build declares but does not
@@ -98,7 +99,7 @@ pub const LINKED_INTERFACES: &[&str] = &[
 /// interface it does not know ([`unlinked_import`]). Every interface of
 /// the WIT is in exactly one of this list and [`LINKED_INTERFACES`] (a
 /// test holds it).
-pub const DECLARED_NOT_LINKED: &[&str] = &["wasmkeep:connect/nats@0.1.0"];
+pub const DECLARED_NOT_LINKED: &[&str] = &[];
 
 /// The first import of `imports` (full names) in a `wasmkeep:*` package
 /// that is not in [`LINKED_INTERFACES`]: an interface, or a version of
