@@ -76,6 +76,14 @@ The text under a version's heading is its GitHub release text
 
 ### Changed
 
+- **Wasmtime 51.0.1** (from 50.0.4), the milestone's engine. It fixes no
+  advisory open on 50.0.4: the ones published on 2026-12-04 are fixed in
+  both, and the two that touch only 51.0.0 are fixed in 51.0.1
+  ([WASI 0.3](docs/wasi-0-3.md#known-wasmtime-advisories-on-these-paths)).
+  Each node compiles its components again on its first start of 0.15,
+  since the cache is keyed by the engine. A WASI 0.3 actor holds one fiber
+  stack during its event, as a 0.2 actor does, so the stack pool keeps
+  the instance pool's size on a node that opted in (#546).
 - **A `MOVED` or `ASK` answer no longer reaches the guest with the
   address it names** (#596). Outside cluster mode it comes back as a
   server error with a fixed text that says to set `mode = "cluster"`.

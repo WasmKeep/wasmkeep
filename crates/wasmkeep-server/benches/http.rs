@@ -71,7 +71,11 @@ fn benches(c: &mut Criterion) {
         .enable_all()
         .build()
         .unwrap();
-    let runtime = Runtime::new(&RuntimeConfig::default()).unwrap();
+    let runtime = Runtime::new(&RuntimeConfig {
+        experimental_wasi_0_3: std::env::var_os("WASMKEEP_BENCH_WASI_0_3").is_some(),
+        ..RuntimeConfig::default()
+    })
+    .unwrap();
     let component = hello(&runtime);
 
     let mut group = c.benchmark_group("hello");

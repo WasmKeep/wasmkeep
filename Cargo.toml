@@ -20,7 +20,7 @@ wasmkeep-storage = { path = "crates/wasmkeep-storage" }
 wasmkeep-cluster = { path = "crates/wasmkeep-cluster" }
 # Exact versions are pinned here; wasmtime stays on one version per milestone
 # (see ROADMAP.md) and is never bumped in a feature change.
-wasmtime = { version = "=50.0.4", default-features = false, features = [
+wasmtime = { version = "=51.0.1", default-features = false, features = [
   "std",
   "runtime",
   "cranelift",
@@ -35,10 +35,10 @@ wasmtime = { version = "=50.0.4", default-features = false, features = [
   "component-model-async",
 ] }
 # Reads a component's own import and export names before it is compiled
-# (crates/wasmkeep-runtime/src/p3.rs): the version Wasmtime 50.0.4 uses.
-wasmparser = { version = "=0.261.0", default-features = false, features = ["std", "component-model"] }
-wasmtime-wasi = { version = "=50.0.4", default-features = false, features = ["p2", "p3"] }
-wasmtime-wasi-http = { version = "=50.0.4", default-features = false, features = ["p2", "p3", "default-send-request"] }
+# (crates/wasmkeep-runtime/src/p3.rs): the version Wasmtime 51.0.1 uses.
+wasmparser = { version = "=0.263.0", default-features = false, features = ["std", "component-model"] }
+wasmtime-wasi = { version = "=51.0.1", default-features = false, features = ["p2", "p3"] }
+wasmtime-wasi-http = { version = "=51.0.1", default-features = false, features = ["p2", "p3", "default-send-request"] }
 hyper = { version = "=1.12.0", features = ["server", "client", "http1"] }
 hyper-util = { version = "=0.1.21", features = ["tokio", "http1", "client-legacy"] }
 tower-service = "=0.3.3"
@@ -75,7 +75,7 @@ tokio-tungstenite = { version = "=0.30.0", default-features = false, features = 
 futures-util = { version = "=0.3.34", default-features = false, features = ["sink", "std"] }
 rusqlite = { version = "=0.41.1", features = ["bundled", "functions", "hooks", "limits"] }
 # Parses the WIT package to generate the API reference (tests only); already in the tree via wasmtime.
-wit-parser = { version = "=0.262.0", default-features = false, features = ["std"] }
+wit-parser = { version = "=0.263.0", default-features = false, features = ["std"] }
 sha2 = "=0.10.9"
 # AEAD, HKDF and RNG for secrets sealed in the bucket (ADR 0016); already in the tree via rustls and rcgen.
 ring = "=0.17.14"

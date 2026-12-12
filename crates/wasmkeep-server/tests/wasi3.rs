@@ -387,3 +387,96 @@ async fn a_component_importing_what_this_build_does_not_link_is_refused() {
     let e = app.rollback(false).await.unwrap_err();
     refused(&e, "class c");
 }
+
+/// The engine's live fiber stacks and component instances, as its pooling
+/// allocator counts them.
+fn stacks(engine: &wasmtime::Engine) -> (usize, u64) {
+    let m = engine.pooling_allocator_metrics().unwrap();
+    (m.stacks(), m.component_instances())
+}
+
+/// #546: a 0.3 actor holds one fiber stack during its event, as a 0.2
+/// actor does, so the stack pool sized to the instance pool is enough on
+/// an opted-in node. 100 concurrent requests to one actor never hold more
+/// than one; 24 actors each suspended mid-event (a wait on a 0.3 clock, a
+/// task left behind, an alarm set) hold one each; none is held after the
+/// events, the instances being discarded.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_0_3_actor_holds_one_fiber_stack() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    const ACTORS: u64 = 24;
+    let data = tempfile::tempdir().unwrap();
+    let rt = runtime(true);
+    let engine = rt.engine().clone();
+    let classes = [("p3", counter_p3()), ("t", probe())]
+        .into_iter()
+        .map(|(name, wasm)| (name.to_owned(), rt.compile(wasm).unwrap(), wasm.to_vec()))
+        .collect();
+    let service = ActorService::new(rt, ActorConfig::new(data.path()), classes).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    std::mem::forget(stop); // serve for the rest of the test process
+    tokio::spawn(wasmkeep_server::serve(listener, service, async {
+        let _ = stopped.await;
+    }));
+
+    // One actor, 100 concurrent requests: the sampler may miss a peak,
+    // never invent one.
+    let peak = Arc::new(AtomicUsize::new(0));
+    let done = Arc::new(AtomicBool::new(false));
+    let sampler = {
+        let (peak, done, engine) = (Arc::clone(&peak), Arc::clone(&done), engine.clone());
+        std::thread::spawn(move || {
+            while !done.load(Ordering::Relaxed) {
+                peak.fetch_max(stacks(&engine).0, Ordering::Relaxed);
+                std::thread::sleep(Duration::from_micros(100));
+            }
+        })
+    };
+    let tasks: Vec<_> = (0..100)
+        .map(|_| tokio::spawn(async move { value(addr, "POST", "/actor/p3/hot").await }))
+        .collect();
+    for t in tasks {
+        t.await.unwrap();
+    }
+    done.store(true, Ordering::Relaxed);
+    sampler.join().unwrap();
+    assert!(peak.load(Ordering::Relaxed) <= 1, "{peak:?}");
+
+    // 24 actors suspended mid-event at once, each in one of three ways.
+    let tasks: Vec<_> = (0..ACTORS)
+        .map(|i| {
+            let how = ["sleep=1500", "bg=50&sleep=1500", "alarm&sleep=1500"][(i % 3) as usize];
+            let path = format!("/actor/t/a{i}?{how}");
+            tokio::spawn(async move { request(addr, "POST", &path).await })
+        })
+        .collect();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while stacks(&engine).1 < ACTORS {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{:?}",
+            stacks(&engine)
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let (held, instances) = stacks(&engine);
+    assert_eq!(
+        held as u64, instances,
+        "one stack per suspended 0.3 instance"
+    );
+    for t in tasks {
+        let (status, body) = t.await.unwrap();
+        assert_eq!(status, 200, "{body}");
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while stacks(&engine) != (0, 0) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{:?}",
+            stacks(&engine)
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}

@@ -44,7 +44,11 @@ fn host_calls(c: &mut Criterion) {
         .enable_all()
         .build()
         .unwrap();
-    let runtime = Runtime::new(&RuntimeConfig::default()).unwrap();
+    let runtime = Runtime::new(&RuntimeConfig {
+        experimental_wasi_0_3: std::env::var_os("WASMKEEP_BENCH_WASI_0_3").is_some(),
+        ..RuntimeConfig::default()
+    })
+    .unwrap();
     let component = runtime.compile(&wat::parse_str(GUEST).unwrap()).unwrap();
     let mut linker = Linker::<()>::new(runtime.engine());
     linker

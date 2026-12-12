@@ -44,3 +44,9 @@ What 0.15.0 changes for an operator, in one list:
   calls routed to it answer `not-allowed`. A binding without the mode
   pointed at a cluster node, which in 0.14 handed the guest the `MOVED`
   or `ASK` text naming another node, now gets a fixed text instead.
+- **Wasmtime 51.0.1.** Each node compiles its components again on its
+  first start of 0.15 (the component cache is keyed by the engine), so
+  the first event of each class on that node takes the compile; the old
+  artifacts stay in `--cache-dir` until its usual pruning (oldest first,
+  past 1 GiB or 1,024 entries) removes them. Nothing else changes for an operator, with or without
+  `--experimental-wasi-0-3`.

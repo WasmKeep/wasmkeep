@@ -13,7 +13,11 @@ const ANSWER_WAT: &str = include_str!("../tests/fixtures/answer.wat");
 
 fn instantiate(c: &mut Criterion) {
     let wasm = wat::parse_str(ANSWER_WAT).unwrap();
-    let runtime = Runtime::new(&RuntimeConfig::default()).unwrap();
+    let runtime = Runtime::new(&RuntimeConfig {
+        experimental_wasi_0_3: std::env::var_os("WASMKEEP_BENCH_WASI_0_3").is_some(),
+        ..RuntimeConfig::default()
+    })
+    .unwrap();
     let dir = tempfile::tempdir().unwrap();
     let cache = ComponentCache::new(runtime.clone(), dir.path()).unwrap();
     // Warm the cache, then load from disk as a restarted node would.

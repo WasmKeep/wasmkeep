@@ -62,6 +62,10 @@ impl Runtime {
         // Every resident actor's store keeps an async stack for reuse, so
         // the stack pool is as large as the instance pool (Wasmtime's
         // default of 1000 capped residents at 1000 whatever max_instances).
+        // On an engine with the WASI 0.3 opt-in, an actor's event holds one
+        // stack too, however many tasks it suspends or leaves behind
+        // (measured on Wasmtime 51, #546: the server's
+        // `a_0_3_actor_holds_one_fiber_stack`), so the same size holds.
         pool.total_component_instances(instances)
             .total_stacks(instances)
             .total_core_instances(core_instances)

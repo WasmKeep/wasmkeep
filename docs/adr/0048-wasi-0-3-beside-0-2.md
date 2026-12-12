@@ -301,6 +301,15 @@ the notes of 50.0.3 list neither.
 The engineering half works on the pinned line. Only Wasmtime's own
 statement blocks, and a pin bump to 51.0.0 would not change it.
 
+**Checked again for 0.15.0 (2026-12-12), on Wasmtime 51.0.1, the new
+pin:** condition 1 fails (both `p3` modules still open with
+"experimental, unstable and incomplete" and "not ready for production
+use", as they do in 52.0.0-rc.1); condition 2 passes (the counter test
+answers 1 to 100). The world stays experimental, behind the opt-in. New
+in 51: Wasmtime's stability tiers list `component-model-async` under
+Tier 1, which 50 did not list; the rule reads the `p3` modules, not the
+engine feature, so this does not change the answer.
+
 ## Toolchains
 
 Which toolchains build a 0.3 component today. The probe is a world with
