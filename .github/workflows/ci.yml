@@ -551,13 +551,11 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
           key: madsim
-      # Every simulation but madsim_lease, the retired per-actor lease's:
-      # the server no longer runs that protocol, so only the nightly runs it.
+      # Every simulation.
       - run: |
           gate_sims=()
           for test in sim/tests/madsim_*.rs; do
-            name=$(basename "$test" .rs)
-            [ "$name" = madsim_lease ] || gate_sims+=(--test "$name")
+            gate_sims+=(--test "$(basename "$test" .rs)")
           done
           cargo test -p wasmkeep-sim --locked --target-dir target/madsim --lib "${gate_sims[@]}"
 

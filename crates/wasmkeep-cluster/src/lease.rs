@@ -2,15 +2,17 @@
 //!
 //! Retired in the server by [ADR 0020] (one lease per node,
 //! `crate::node_lease`). This module remains for the shared traits and types
-//! ([`Bucket`], [`Clock`], [`LeaseConfig`], [`Version`]), for decoding the
-//! old format ([`LeaseRecord`], read by `wasmkeep cluster markers clean`
-//! through `crate::generation_floor::plan_clean`), and for tests. The per-actor lease
-//! operations themselves ([`Leases`], hidden) live in `lease/legacy.rs`, for
-//! `madsim_lease`, the simulation of the retired protocol, and their tests.
+//! ([`Bucket`], [`Clock`], [`LeaseConfig`], [`Version`]) and the in-memory
+//! bucket of the tests. The per-actor lease operations, the decoder of
+//! their records (version 1 of the lease) and `madsim_lease`, the simulation
+//! of the retired protocol, were removed in 0.15: no version since 0.11
+//! writes such a record, and `wasmkeep cluster markers clean` of 0.14 is
+//! the last reader that folded one. Its timing ([`LeaseConfig`]) and the
+//! safety argument below are what the node lease still rests on.
 //!
 //! [ADR 0020]: ../../../docs/adr/0020-one-lease-per-node.md
 //!
-//! The lease for an actor is one object, `leases/<tenant>/<class>/<name>`,
+//! The retired lease for an actor was one object, `leases/<tenant>/<class>/<name>`,
 //! holding the owner node, a generation and an expiry (owner's clock, ms).
 //! Every write is conditional: create-if-absent, or replace-if-version (S3
 //! `If-None-Match: *` / `If-Match`). The generation increments on every
@@ -28,8 +30,6 @@
 //! `grace + safety >= 2 * max_skew`; [`LeaseConfig::new`] enforces it.
 //! A write that was delayed and applied late cannot extend anything: its
 //! version check fails if anyone wrote in between.
-
-use std::fmt;
 
 /// Opaque object version (an S3 ETag), only ever passed back to the bucket
 /// in a conditional write. Two tokens for the same object state need not be
@@ -145,56 +145,6 @@ impl LeaseConfig {
     /// How long before its expiry an owner stops acting as one.
     pub fn safety_ms(&self) -> u64 {
         self.safety_ms
-    }
-}
-
-/// The stored lease.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LeaseRecord {
-    /// Node that holds it.
-    pub owner: String,
-    /// Increments on every acquisition.
-    pub generation: u64,
-    /// Expiry on the owner's clock.
-    pub expires_at_ms: u64,
-}
-
-impl LeaseRecord {
-    fn encode(&self) -> Vec<u8> {
-        format!(
-            "wasmkeep-lease 1\n{}\n{}\n{}\n",
-            self.owner, self.generation, self.expires_at_ms
-        )
-        .into_bytes()
-    }
-
-    /// Parses a stored lease (`wasmkeep-lease 1`); `None` for anything else.
-    pub fn decode(body: &[u8]) -> Option<Self> {
-        let text = std::str::from_utf8(body).ok()?;
-        let mut lines = text.lines();
-        if lines.next()? != "wasmkeep-lease 1" {
-            return None;
-        }
-        Some(Self {
-            owner: lines.next()?.to_owned(),
-            generation: lines.next()?.parse().ok()?,
-            expires_at_ms: lines.next()?.parse().ok()?,
-        })
-    }
-}
-
-/// The per-actor lease operations, retired (see [`legacy`]).
-mod legacy;
-#[doc(hidden)]
-pub use legacy::{Grant, LeaseError, Leases, Release};
-
-impl fmt::Display for LeaseRecord {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "{} gen {} until {}",
-            self.owner, self.generation, self.expires_at_ms
-        )
     }
 }
 
@@ -346,79 +296,6 @@ pub(crate) mod tests {
         }
     }
 
-    fn config() -> LeaseConfig {
-        LeaseConfig::new(1_000, 500, 200, 100).unwrap()
-    }
-
-    #[test]
-    fn routing_hints_are_read_only_and_expire_after_grace() {
-        let mem = Mem::default();
-        let t = Cell::new(10_000);
-        let a = Leases::new(&mem, At(&t), "a", config());
-        let b = Leases::new(&mem, At(&t), "b", config());
-        assert_eq!(run(b.other_owner("k")).unwrap(), None);
-        let grant = run(a.acquire("k")).unwrap();
-        let version = mem.next.get();
-        assert_eq!(run(a.other_owner("k")).unwrap(), None);
-        assert_eq!(run(b.other_owner("k")).unwrap().as_deref(), Some("a"));
-        t.set(11_500);
-        assert_eq!(run(b.other_owner("k")).unwrap().as_deref(), Some("a"));
-        t.set(11_501);
-        assert_eq!(run(b.other_owner("k")).unwrap(), None);
-        assert_eq!(mem.next.get(), version, "routing must not change the lease");
-        let next = run(b.acquire("k")).unwrap();
-        assert_eq!(next.generation, grant.generation + 1);
-        assert!(matches!(run(a.renew(&grant)), Err(LeaseError::Lost)));
-    }
-
-    #[test]
-    fn a_renewal_whose_reply_was_lost_does_not_end_ownership() {
-        let mem = Mem::default();
-        let t = Cell::new(10_000);
-        let a = Leases::new(&mem, At(&t), "a", config());
-        let g = run(a.acquire("k")).unwrap();
-        t.set(10_300);
-        mem.lose_next_reply.set(true);
-        // The write landed but we did not hear back: our version is stale.
-        assert!(matches!(run(a.renew(&g)), Err(LeaseError::Unavailable(_))));
-        t.set(10_600);
-        let renewed = run(a.renew(&g)).expect("our own write is not someone else's");
-        assert_eq!(renewed.generation, g.generation);
-        assert_eq!(renewed.valid_until_ms, 10_600 + 1_000 - 200);
-    }
-
-    #[test]
-    fn a_release_after_a_lost_reply_still_releases() {
-        let mem = Mem::default();
-        let t = Cell::new(10_000);
-        let a = Leases::new(&mem, At(&t), "a", config());
-        let b = Leases::new(&mem, At(&t), "b", config());
-        let g = run(a.acquire("k")).unwrap();
-        mem.lose_next_reply.set(true);
-        let _ = run(a.renew(&g));
-        run(a.release(&g)).unwrap();
-        t.set(10_000 + 500 + 1);
-        assert!(
-            run(b.acquire("k")).is_ok(),
-            "b waited for an unreleased lease"
-        );
-    }
-
-    #[test]
-    fn someone_elses_write_is_still_lost() {
-        let mem = Mem::default();
-        let t = Cell::new(10_000);
-        let a = Leases::new(&mem, At(&t), "a", config());
-        let b = Leases::new(&mem, At(&t), "b", config());
-        let ga = run(a.acquire("k")).unwrap();
-        t.set(10_000 + 1_000 + 500 + 1);
-        run(b.acquire("k")).unwrap();
-        assert_eq!(run(a.renew(&ga)), Err(LeaseError::Lost));
-        // a's own earlier generation: also not a renewal.
-        let ga2 = run(a.acquire("k"));
-        assert!(matches!(ga2, Err(LeaseError::HeldBy { .. })));
-    }
-
     #[test]
     fn config_rejects_skew_it_cannot_cover() {
         assert!(LeaseConfig::new(1_000, 500, 200, 350).is_ok());
@@ -429,138 +306,5 @@ pub(crate) mod tests {
             LeaseConfig::new(d.ttl_ms, d.grace_ms, d.safety_ms, d.max_skew_ms),
             Ok(d)
         );
-    }
-
-    #[test]
-    fn acquire_hold_takeover_and_fencing() {
-        let mem = Mem::default();
-        let (ta, tb) = (Cell::new(0), Cell::new(0));
-        let a = Leases::new(&mem, At(&ta), "a", config());
-        let b = Leases::new(&mem, At(&tb), "b", config());
-
-        let ga = run(a.acquire("k")).unwrap();
-        assert_eq!((ga.generation, ga.valid_until_ms), (1, 800));
-        assert!(matches!(
-            run(b.acquire("k")),
-            Err(LeaseError::HeldBy { .. })
-        ));
-
-        // Renewal extends; b still waits for expiry + grace.
-        ta.set(600);
-        let ga = run(a.renew(&ga)).unwrap();
-        tb.set(1_600 + 500);
-        assert!(matches!(
-            run(b.acquire("k")),
-            Err(LeaseError::HeldBy { .. })
-        ));
-        tb.set(1_600 + 501);
-        let gb = run(b.acquire("k")).unwrap();
-        assert_eq!(gb.generation, 2);
-
-        // a's next renewal is refused: it must stop acting as owner.
-        ta.set(1_700);
-        assert_eq!(run(a.renew(&ga)), Err(LeaseError::Lost));
-        assert!(run(b.renew(&gb)).is_ok());
-    }
-
-    #[test]
-    fn reacquiring_your_own_lease_starts_a_new_generation() {
-        let mem = Mem::default();
-        let t = Cell::new(0);
-        let a = Leases::new(&mem, At(&t), "a", config());
-        let g1 = run(a.acquire("k")).unwrap();
-        // A restarted process has no grant: it acquires again.
-        let g2 = run(a.acquire("k")).unwrap();
-        assert_eq!((g1.generation, g2.generation), (1, 2));
-        assert_eq!(
-            run(a.renew(&g1)),
-            Err(LeaseError::Lost),
-            "the old incarnation is fenced"
-        );
-    }
-
-    #[test]
-    fn release_lets_others_in_after_the_grace_period() {
-        let mem = Mem::default();
-        let (ta, tb) = (Cell::new(0), Cell::new(0));
-        let a = Leases::new(&mem, At(&ta), "a", config());
-        let b = Leases::new(&mem, At(&tb), "b", config());
-        let ga = run(a.acquire("k")).unwrap();
-        run(a.release(&ga)).unwrap();
-        tb.set(400);
-        assert!(matches!(
-            run(b.acquire("k")),
-            Err(LeaseError::HeldBy { .. })
-        ));
-        tb.set(501);
-        assert_eq!(run(b.acquire("k")).unwrap().generation, 2);
-    }
-
-    #[test]
-    fn a_release_says_whether_it_gave_the_lease_up() {
-        let mem = Mem::default();
-        let t = Cell::new(0);
-        let a = Leases::new(&mem, At(&t), "a", config());
-        let b = Leases::new(&mem, At(&t), "b", config());
-        let ga = run(a.acquire("k")).unwrap();
-        assert_eq!(run(a.release(&ga)).unwrap(), Release::Released);
-        assert_eq!(
-            run(a.release(&ga)).unwrap(),
-            Release::Superseded,
-            "already released"
-        );
-        // Taken over after a's grant ran out: a's late release changes nothing.
-        let ga = run(a.acquire("k")).unwrap();
-        t.set(10_000);
-        let gb = run(b.acquire("k")).unwrap();
-        assert_eq!(run(a.release(&ga)).unwrap(), Release::Superseded);
-        assert!(run(b.renew(&gb)).is_ok(), "b still holds it");
-    }
-
-    #[test]
-    fn only_a_lease_taken_after_its_owner_stopped_renewing_is_a_takeover() {
-        let mem = Mem::default();
-        let t = Cell::new(0);
-        let a = Leases::new(&mem, At(&t), "a", config());
-        let b = Leases::new(&mem, At(&t), "b", config());
-        // New, and our own again: not a takeover.
-        let ga = run(a.acquire("k")).unwrap();
-        assert_eq!(ga.took_over_from, None);
-        let ga = run(a.acquire("k")).unwrap();
-        assert_eq!(ga.took_over_from, None);
-        // Released, then taken by b: a hand-off.
-        run(a.release(&ga)).unwrap();
-        t.set(501);
-        let gb = run(b.acquire("k")).unwrap();
-        assert_eq!(gb.took_over_from, None);
-        // b stops renewing; a takes it past expiry and grace: a failover.
-        t.set(501 + 1_000 + 501);
-        let ga = run(a.acquire("k")).unwrap();
-        assert_eq!(ga.took_over_from.as_deref(), Some("b"));
-        // Renewals never report one.
-        assert_eq!(run(a.renew(&ga)).unwrap().took_over_from, None);
-    }
-
-    #[test]
-    fn a_corrupt_record_is_reported_not_overwritten() {
-        let mem = Mem::default();
-        let t = Cell::new(0);
-        mem.objects
-            .borrow_mut()
-            .insert("k".into(), (b"garbage".to_vec(), 1));
-        let a = Leases::new(&mem, At(&t), "a", config());
-        assert_eq!(run(a.acquire("k")), Err(LeaseError::Corrupt));
-        assert_eq!(mem.objects.borrow()["k"].0, b"garbage");
-    }
-
-    #[test]
-    fn records_round_trip() {
-        let r = LeaseRecord {
-            owner: "node-a".into(),
-            generation: 9,
-            expires_at_ms: 123,
-        };
-        assert_eq!(LeaseRecord::decode(&r.encode()), Some(r));
-        assert_eq!(LeaseRecord::decode(b"wasmkeep-lease 2\na\n1\n2\n"), None);
     }
 }

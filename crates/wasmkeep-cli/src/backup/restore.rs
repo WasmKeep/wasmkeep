@@ -37,7 +37,7 @@ async fn require_generation_floor(
             .map_err(|why| anyhow::anyhow!("listing registered nodes: {why:?}"))?;
         ensure!(
             !registered.registered(name, ""),
-            "{name}: the target's upgrade floor is below 0.10 and it has registered nodes; finalize at 0.10 or later with `wasmkeep cluster upgrade finalize`, then run `wasmkeep cluster markers clean`, before restoring; nothing was written"
+            "{name}: the target's upgrade floor is below 0.10 and it has registered nodes; finalize at 0.10 or later with `wasmkeep cluster upgrade finalize`, then run `wasmkeep cluster markers clean` with a `wasmkeep` of 0.14 (this version has none: it was removed in 0.15), before restoring; nothing was written"
         );
     }
     Ok(())
@@ -953,8 +953,12 @@ pub(super) async fn execute_settled(
                             }
                             record.map(|r| r.generation)
                         } else {
-                            decode_marker(&body).or_else(|| wasmkeep_cluster::lease::LeaseRecord::decode(&body).map(|r| r.generation))
-                        }.context("invalid ownership/lease record")?;
+                            // A marker only: a per-actor lease from before
+                            // node leases (version 1) is no longer decoded
+                            // (0.15). It is left only in an app whose
+                            // markers were never cleaned.
+                            decode_marker(&body)
+                        }.with_context(|| format!("{}: neither an ownership record nor a per-actor marker this version reads; if it is a per-actor lease from before node leases, run `wasmkeep cluster markers clean` with a `wasmkeep` of 0.14 first", key(&state, &rel)))?;
                         seeds.entry(actor.into()).and_modify(|v| *v = (*v).max(generation)).or_insert(generation);
                     }
                 }
@@ -997,7 +1001,7 @@ pub(super) async fn execute_settled(
         // No per-actor markers are written: every restore uses the app's
         // generation floor, including a resumed restore begun by 0.11.
         gated.readers().await?.gate(&wasmkeep_cluster::upgrade::GENERATION_FLOOR)
-            .map_err(|blocked| anyhow::anyhow!("{name}: {blocked}; run `wasmkeep cluster upgrade finalize`, then `wasmkeep cluster markers clean`; nothing of the app's state was cleared or written"))?;
+            .map_err(|blocked| anyhow::anyhow!("{name}: {blocked}; run `wasmkeep cluster upgrade finalize`, then `wasmkeep cluster markers clean` with a `wasmkeep` of 0.14 (this version has none: it was removed in 0.15); nothing of the app's state was cleared or written"))?;
         if journal["phase"] == "clear" {
             nodes(args, target, tp).await?;
             if journal["undoing"] == true {

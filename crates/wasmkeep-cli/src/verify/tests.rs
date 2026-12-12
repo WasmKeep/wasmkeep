@@ -327,6 +327,14 @@ async fn each_record_that_does_not_read_is_named() {
             .into_bytes(),
             "files",
         ),
+        // A migration tombstone (0.8.x) is no longer decoded (0.15): it
+        // only ever sat at bare keys, so one under the app's root is an
+        // object this version does not know.
+        (
+            root.bucket_key(Family::Owners, "c/moved"),
+            b"wasmkeep-owner moved\nstate/acme/shop/\n".to_vec(),
+            "ownership",
+        ),
         ("p/q/nodes/n2".to_owned(), garbage.clone(), "node"),
         (
             root.bucket_key(Family::Alarms, &alarm_index::key_tail("c", "ghost", &stray)),
@@ -408,17 +416,11 @@ async fn what_lags_or_is_left_alone_is_not_a_problem() {
         Vec::new(),
     )
     .await;
-    put(
-        &store,
-        &root.bucket_key(Family::Owners, "c/moved"),
-        b"wasmkeep-owner moved\nstate/acme/shop/\n".to_vec(),
-    )
-    .await;
     let report = check(&store, true).await;
     assert!(report.whole(), "{}", report.to_text());
     let a = &report.apps[0];
     assert_eq!((a.files, a.files_elsewhere), (1, 2), "{a:?}");
-    assert_eq!((a.alarms, a.alarms_skipped, a.records), (2, 1, 3), "{a:?}");
+    assert_eq!((a.alarms, a.alarms_skipped, a.records), (2, 1, 2), "{a:?}");
     assert_eq!(a.usage.as_ref().map(|u| u.2), Some(40));
     assert_eq!(report.nodes, 1);
 }

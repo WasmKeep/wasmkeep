@@ -1628,7 +1628,7 @@ impl Cluster {
     /// Fails closed, whatever version this node reports: a floor that does
     /// not say `markers none`, or none with state under the app, gives no
     /// seed, since a marker left under the app may carry a generation
-    /// nothing else does, until `wasmkeep cluster markers clean` folds it.
+    /// nothing else does, until `wasmkeep cluster markers clean` (0.14's) folds it.
     async fn seed_generation(&self, address: &ActorAddress) -> Result<u64, AcquireError> {
         use wasmkeep_cluster::generation_floor::{self, SeedError};
         let keys = crate::replica::highest_generation_in_bucket(self, address)

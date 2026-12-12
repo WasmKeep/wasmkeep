@@ -1927,7 +1927,7 @@ impl Cluster {
             Identity::MarkersLeft(_) => {
                 return Some(
                     "the app's generation floor does not say `markers none`: run `wasmkeep \
-                     cluster markers clean`",
+                     cluster markers clean` with a `wasmkeep` of 0.14",
                 );
             }
             Identity::VersionSkew(_) => {

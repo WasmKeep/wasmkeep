@@ -281,6 +281,32 @@ The text under a version's heading is its GitHub release text
   `wasmkeep_witness_sweeps_total{outcome}` and
   `wasmkeep_witness_swept_bytes_total` count it.
 
+### Removed
+
+- **`wasmkeep cluster markers clean`** (ADR 0045; last carried by
+  0.14.x). Nodes have read no per-actor lease marker since 0.11 and
+  refuse an app whose generation floor does not say `markers none`;
+  that refusal stays, and every message that names the cleanup (a
+  node's start, `cluster upgrade status`, `backup restore`, a first
+  acquisition) now says to run it with a `wasmkeep` of 0.14. Clean every
+  app `cluster upgrade status` lists as `not cleaned` with the 0.14 CLI
+  before the first node moves to 0.15
+  ([upgrading to 0.15](docs/deploy/upgrading-to-0.15.md#before-you-start)).
+  `backup restore --in-place` still collects a marker's generation, and
+  `cluster verify` still counts markers.
+- **The per-actor lease of the protocol before node leases** (ADR 0020;
+  last written before 0.11, last read by 0.14's `cluster markers
+  clean`): its operations, its record (`wasmkeep-lease 1`) and
+  `madsim_lease`, the simulation of that retired protocol. A restore in
+  place that meets such a record fails, naming 0.14's cleanup.
+- **The migration tombstones are no longer decoded** (ADR 0022; written
+  by a 0.8.x `cluster migrate`). They sit at the bare keys of the layout
+  before 0.4.0, which no reader lists; one met elsewhere reads as an
+  object this version does not know, never as a record. The start check
+  stays: a tenant left in that layout, or a prefix a 0.8.x migration
+  holds, is refused, and the message now names each release to pass
+  through (0.8.1, then one minor version at a time up to 0.14).
+
 ## 0.14.1 (2026-12-11)
 
 ### Added

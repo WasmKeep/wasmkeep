@@ -75,7 +75,9 @@
 #   node's start, with both versions serving, and forget deleting it by
 #   key; restore below floor 0.10 into a registered app refuses without
 #   writes; a dormant uncleaned app refuses the new node, then serves
-#   after the new CLI's `cluster markers clean`, above the marker's seed;
+#   after `cluster markers clean`, above the marker's seed (from a new
+#   side of 0.15, which has no such command: the refusal names 0.14, the
+#   new CLI has no `cluster markers`, and the old CLI cleans);
 # - CLI skew: the old CLI against the finalized cluster (`deploy`,
 #   `secrets set`, `cluster status`, `cluster drain`, `backup create`):
 #   each works and is read rightly, or is refused and changes nothing;
@@ -2969,8 +2971,19 @@ if [ $markers_required = 1 ]; then
   if [ -n "$(s3obj "state/$SIDE_APP/leases/t/gone")" ]; then pass "nothing was cleaned at start"
   else fail "the marker of t/gone was removed by the refused start"; fi
   if kill -0 "${pid[d]}" 2>/dev/null; then stop_node d; else wait "${pid[d]}" 2>/dev/null; pid[d]=; fi
-  run_cli marks-clean new cluster markers clean --bucket "$BUCKET" --app "$SIDE_APP" --yes
-  [ "$RC" = 0 ] || fail "new CLI cluster markers clean of $SIDE_APP: exit $RC: $OUT"
+  # From a new side of 0.15 the cleanup is the old release's (0.14), the
+  # last that has it: the refusal names it, and the new CLI has none.
+  clean_side=new
+  if minor_ge "$new_minor" 0.15; then
+    clean_side=old
+    if tail -n +"$log_from" "$run/d.log" | grep -F 'wasmkeep cluster markers clean' | grep -qF 'of 0.14'; then pass "node d (new) names the cleanup of 0.14"
+    else fail "node d (new) on the uncleaned $SIDE_APP does not name the cleanup of 0.14: $said"; fi
+    run_cli marks-gone new cluster markers clean --bucket "$BUCKET" --app "$SIDE_APP" --yes
+    if [ "$RC" != 0 ]; then pass "the new CLI has no cluster markers (exit $RC)"
+    else fail "the new CLI ran cluster markers clean: $OUT"; fi
+  fi
+  run_cli marks-clean "$clean_side" cluster markers clean --bucket "$BUCKET" --app "$SIDE_APP" --yes
+  [ "$RC" = 0 ] || fail "$clean_side CLI cluster markers clean of $SIDE_APP: exit $RC: $OUT"
   start_side "$new_bin"
   if wait_ready d 90; then
     req POST d /actor/t/gone/durable

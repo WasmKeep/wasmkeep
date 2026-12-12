@@ -80,10 +80,6 @@ pub(super) enum ClusterCommand {
     /// what blocks a finalize; `finalize` ends the upgrade.
     #[command(subcommand)]
     Upgrade(crate::upgrade_cmd::UpgradeCommand),
-    /// Remove the per-actor lease markers an app still has once its
-    /// upgrade to 0.10 is finalized (ADR 0045): `clean`.
-    #[command(subcommand)]
-    Markers(wasmkeep_cli::markers::MarkersCommand),
     /// The ownership records of ended actors (ADR 0054): `backfill` writes
     /// the ended index for the actors that ended before 0.15, so the nodes
     /// remove their records and last history.

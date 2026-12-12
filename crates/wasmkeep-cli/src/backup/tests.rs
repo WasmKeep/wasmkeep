@@ -2005,6 +2005,47 @@ async fn restore_in_place_keeps_old_only_actor_generation_and_undo() {
     );
 }
 
+/// A per-actor lease from before node leases (version 1) is no longer
+/// decoded (0.15): an in-place restore that meets one under `leases/`
+/// fails before it clears the app's state, naming the cleanup of 0.14,
+/// never taking it for a marker or skipping it.
+#[tokio::test]
+async fn restore_in_place_refuses_an_old_per_actor_lease() {
+    let f = Fixture::new().await;
+    let id = f.create().await;
+    let old = "state/acme/shop/leases/counter/absent";
+    put(
+        &f.source,
+        old,
+        b"wasmkeep-lease 1\na\n42\n0\n".to_vec(),
+        false,
+    )
+    .await
+    .unwrap();
+    let before = keys_of(&f.source).await;
+    let why = restore::execute(
+        &restore_args(&id, true),
+        &f.dest,
+        "",
+        &f.source,
+        "",
+        std::time::Duration::ZERO,
+    )
+    .await
+    .unwrap_err();
+    let why = format!("{why:#}");
+    assert!(
+        why.contains(old)
+            && why.contains("wasmkeep cluster markers clean")
+            && why.contains("of 0.14"),
+        "{why}"
+    );
+    let after = keys_of(&f.source).await;
+    for key in &before {
+        assert!(after.contains(key), "{key} was cleared");
+    }
+}
+
 #[derive(Debug)]
 struct FailMutation {
     inner: Store,
@@ -6012,7 +6053,8 @@ async fn restore_below_0_10_with_registered_nodes_refuses_without_writes() {
             assert!(
                 why.contains("registered nodes")
                     && why.contains("wasmkeep cluster upgrade finalize")
-                    && why.contains("wasmkeep cluster markers clean"),
+                    && why.contains("wasmkeep cluster markers clean")
+                    && why.contains("with a `wasmkeep` of 0.14"),
                 "{why}"
             );
             assert_eq!(keys_of(&target).await, before);

@@ -25,9 +25,10 @@
 //!   beside it.
 //!
 //! The decisions are the crate's own (`wasmkeep_cluster::generation_floor`:
-//! the floor's merge, `markers_cleaned`, `seed_from`, the cleanup's
-//! judgement and its raise); 0.10's seed, which the crate no longer holds,
-//! is written here as 0.10 makes it. The steps between them are the reads
+//! the floor's merge, `markers_cleaned`, `seed_from`); 0.10's seed and
+//! the cleanup's judgement and raise, which the crate no longer holds
+//! (`cluster markers clean` was removed in 0.15; 0.14's is the last), are
+//! written here as those versions make them. The steps between them are the reads
 //! and writes the server and the CLI make, one bucket request each, in
 //! their order.
 //!
@@ -38,9 +39,7 @@
 
 use std::collections::HashSet;
 
-use wasmkeep_cluster::generation_floor::{
-    self as gf, CleanPlan, GenerationFloor, Leftover, Markers,
-};
+use wasmkeep_cluster::generation_floor::{self as gf, GenerationFloor, Markers};
 
 /// A rule broken on purpose; the model must catch each.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -566,20 +565,26 @@ fn node_step(s: &State, i: usize, m: Mutation, r: &mut Reached) -> Result<Option
     }
 }
 
-fn plan(c: &Clean) -> CleanPlan {
-    CleanPlan {
-        floor_key: String::new(),
-        floor: to_floor(c.floor),
-        leftovers: c
-            .judged
-            .iter()
-            .map(|&(x, g, rec)| gf::judge(x.to_string(), g, rec))
-            .collect(),
-    }
+/// The cleanup's rule for one marker, as 0.14 judges it: carried by its
+/// actor's record when the record is at or above its number (deleted),
+/// else folded into the floor first.
+fn folded(&(_, generation, record): &(usize, u64, Option<u64>)) -> bool {
+    record.is_none_or(|r| r < generation)
+}
+
+/// The floor the run raises to before any delete: the highest folded
+/// number, if above the floor it read.
+fn raise_to(c: &Clean) -> Option<u64> {
+    c.judged
+        .iter()
+        .filter(|j| folded(j))
+        .map(|&(_, g, _)| g)
+        .max()
+        .filter(|g| *g > c.floor.0)
 }
 
 fn clean_raise(n: &mut State, c: &Clean) {
-    if let Some(to) = plan(c).raise_to() {
+    if let Some(to) = raise_to(c) {
         raise(
             n,
             GenerationFloor {
@@ -592,11 +597,9 @@ fn clean_raise(n: &mut State, c: &Clean) {
 
 /// The `k`-th delete of the run.
 fn clean_delete(n: &mut State, c: &Clean, k: usize, r: &mut Reached) {
-    let l = &plan(c).leftovers[k];
-    let (Leftover::Carried { key, .. } | Leftover::Folded { key, .. }) = l;
-    let x: usize = key.parse().unwrap();
-    n.actors[x].marker = None;
-    if matches!(l, Leftover::Folded { .. }) {
+    let j = &c.judged[k];
+    n.actors[j.0].marker = None;
+    if folded(j) {
         r.folded += 1;
     }
 }

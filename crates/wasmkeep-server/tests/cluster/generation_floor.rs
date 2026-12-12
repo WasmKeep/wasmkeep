@@ -207,14 +207,6 @@ impl ObjectStore for Counting {
     }
 }
 
-/// The wall clock, for the cleanup's old-lease rule.
-struct Now;
-impl wasmkeep_cluster::lease::Clock for Now {
-    fn now_ms(&self) -> u64 {
-        now_ms()
-    }
-}
-
 const TEN: Minor = Minor {
     major: 0,
     minor: 10,
@@ -393,11 +385,11 @@ async fn a_node_of_0_11_sends_no_request_under_leases() {
 
 /// ADR 0045, section 6, as built: a node of 0.11 refuses at start an app
 /// whose generation floor does not say `markers none` (absent, with state;
-/// or `markers kept`), names `wasmkeep cluster markers clean`, writes no
-/// lease and cleans nothing. Once the cleanup (run with the app's nodes of
-/// 0.10 live, or none) folds the only carrier of a seed and writes `none`,
-/// the node starts, and the actor's first record goes above the removed
-/// marker's number.
+/// or `markers kept`), names `wasmkeep cluster markers clean` and the
+/// release that still has it (0.14; removed in 0.15), writes no lease and
+/// cleans nothing. Once the cleanup (as 0.14 runs it) folds the only
+/// carrier of a seed and writes `none`, the node starts, and the actor's
+/// first record goes above the removed marker's number.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_node_of_0_11_refuses_an_app_whose_markers_are_not_cleaned() {
     let shared: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
@@ -444,6 +436,8 @@ async fn a_node_of_0_11_refuses_an_app_whose_markers_are_not_cleaned() {
             why.contains("does not say `markers none`")
                 && why.contains("wasmkeep cluster markers clean")
                 && why.contains("--app default/default")
+                && why.contains("with a `wasmkeep` of 0.14")
+                && why.contains("removed in 0.15")
                 && why.contains("Nothing was cleaned"),
             "{why}"
         );
@@ -461,20 +455,26 @@ async fn a_node_of_0_11_refuses_an_app_whose_markers_are_not_cleaned() {
         drop(a);
     }
 
-    // The cleanup: the marker is folded into the floor, then deleted.
+    // The cleanup, as a `wasmkeep` of 0.14 runs it (this version has
+    // none): the marker is folded into the floor, deleted, then `none`.
     let bucket = ObjectStoreBucket::new(Arc::clone(&shared), "");
-    let root = StateRoot::new("", "default", "default");
-    let plan = gf::plan_clean(&bucket, &root, &Now, &LeaseConfig::default_safe())
-        .await
-        .unwrap();
-    let done = gf::clean(&bucket, &root, &plan).await.unwrap();
-    assert_eq!(
-        done.floor,
+    gf::raise(
+        &bucket,
+        &generation_floor_key(),
         GenerationFloor {
             generation: 41,
-            markers: Markers::None
-        }
-    );
+            markers: Markers::Kept,
+        },
+    )
+    .await
+    .unwrap();
+    shared
+        .delete(&StorePath::from(marker_key("restored")))
+        .await
+        .unwrap();
+    gf::raise(&bucket, &generation_floor_key(), gf::EMPTY)
+        .await
+        .unwrap();
     let a = node_of("a", dir.path(), &shared, ELEVEN).await;
     a.service.node_id_checked().await.unwrap();
     settle().await;

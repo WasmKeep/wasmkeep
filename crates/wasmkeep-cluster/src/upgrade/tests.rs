@@ -1925,7 +1925,7 @@ fn a_later_header_is_never_read_as_a_known_one() {
         if_head: None,
     };
     type Reads = fn(&[u8]) -> bool;
-    let cases: [(&str, Vec<u8>, Reads); 11] = [
+    let cases: [(&str, Vec<u8>, Reads); 10] = [
         (
             "wasmkeep-node-forgotten 1",
             crate::node_lease::encode_forgotten(42),
@@ -1954,9 +1954,6 @@ fn a_later_header_is_never_read_as_a_known_one() {
         ),
         ("wasmkeep-lease 2", b"wasmkeep-lease 2\n4\n".to_vec(), |b| {
             decode_marker(b).is_some()
-        }),
-        ("wasmkeep-lease 1", b"wasmkeep-lease 1\na\n9\n0\n".to_vec(), |b| {
-            crate::lease::LeaseRecord::decode(b).is_some()
         }),
         (
             "wasmkeep-blob-sweep 1",

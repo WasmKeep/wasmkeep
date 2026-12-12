@@ -13,8 +13,7 @@
 //! segment PUT, acknowledgement and completion in a shared protocol model.
 //! It uses the production restore/GC planners and alarm rules, with abstract
 //! hold validity; its alarm mutations also run in `madsim_alarm_index`.
-//! `madsim_lease` still models the retired per-actor lease itself
-//! ([`driver`]), kept after the server moved to node leases (ADR 0020).
+//! [`driver`] holds what they share of a node's beliefs and clock.
 //!
 //! Simulations run under madsim (ADR 0006) and only build with
 //! `RUSTFLAGS="--cfg madsim"`:

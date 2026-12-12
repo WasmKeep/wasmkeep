@@ -133,3 +133,86 @@ What 0.15.0 changes for an operator, in one list:
   (its drain logged them) go a day after that node restarts on 0.15, if
   the bucket shows them covered; the age counts from the process's
   start, so a node restarted more often than daily sweeps nothing.
+- **`wasmkeep cluster markers clean` is gone** (see
+  [Removed in 0.15](#removed-in-015)). Clean the apps that need it with
+  the 0.14 CLI before the roll ([Before you start](#before-you-start)).
+
+## Before you start
+
+Use the 0.14 CLI while every node still runs 0.14.x:
+
+```bash
+wasmkeep cluster upgrade status --bucket s3://wasmkeep-demo
+wasmkeep cluster upgrade finalize --bucket s3://wasmkeep-demo --yes
+```
+
+Check every app under the bucket prefix, dormant ones included (apps
+with state or a deploy and no registered node). A 0.15 node refuses an
+app with registered nodes whose floor is below 0.14, and names the
+finalize with 0.14: a cluster moves one minor version at a time.
+
+**The cleanup check remains, and its command is 0.14's.** A node of 0.15
+refuses to start on an app with state and no generation floor, or one
+whose generation floor does not say `markers none`, as 0.14 does: per-
+actor markers may be left there, and no node since 0.11 reads them. It
+writes no lease, cleans nothing, and names the command to run with a
+`wasmkeep` of 0.14, since 0.15 has none. `cluster upgrade status` (of
+0.14 or 0.15) lists such an app as `not cleaned` and exits with 1.
+Before the first node moves, run for each one, with the 0.14 CLI:
+
+```bash
+wasmkeep cluster markers clean --bucket s3://wasmkeep-demo --app TENANT/APP --yes
+```
+
+Then `cluster upgrade status` exits with 0 for markers. An app below the
+upgrade floor 0.10 is finalized at 0.10 first, as 0.14's status says.
+Do it before the roll: once the app's upgrade floor is 0.15, a 0.14
+`wasmkeep` is refused as older than the floor, and the app's nodes of
+0.15 cannot start on it. A finalize at 0.15 cannot reach an uncleaned
+app (it needs a node of 0.15 to have served it, and none starts there),
+so the way through is always the cleanup with 0.14 first. Take a backup
+before the roll.
+
+A tenant whose actor state is still in the layout before 0.4.0, or a
+bucket prefix a 0.8.x `cluster migrate` holds, is refused by every node
+and command, as since 0.9.0: the message names 0.8.1 and each minor
+version to pass through, up to 0.14.
+
+## Removed in 0.15
+
+**0.14.x is the last carrier of each path below.** The checks against
+`v0.14.1` follow [ADR 0043, section 6](../adr/0043-rolling-upgrades.md#6-removing-old-paths):
+0.14 writes none of what goes.
+
+- **`wasmkeep cluster markers clean`.** It folded per-actor lease
+  markers into an app's generation floor and wrote `markers none`. No
+  node since 0.11 reads or writes a marker, and no restore since 0.12
+  writes one, so a 0.14 node writes nothing it cleans; what is left is
+  data at rest in apps never cleaned. What made the removal safe: 0.14
+  and 0.15 nodes both refuse such an app at start and seed nothing in it,
+  and 0.14's CLI still cleans it, so in the supported pair the cleanup
+  happens before the first 0.15 node (above). The mixed-version check
+  runs the case: a dormant app with a restore's marker is refused by a
+  node of 0.15, naming 0.14's cleanup, and is served once the 0.14 CLI
+  cleaned it, its actor above the marker's generation; the 0.15 CLI has
+  no `cluster markers`.
+- **The per-actor lease of the protocol before node leases**
+  (`wasmkeep-lease 1`): its operations, its decoder and `madsim_lease`,
+  the simulation of that retired protocol. No version since 0.11 writes
+  one; its last reader was 0.14's cleanup. A `backup restore --in-place`
+  of 0.15 that meets one under `leases/` fails before it clears anything,
+  naming that cleanup. The node lease keeps the timing rule and safety
+  argument that protocol had, checked by its own simulations.
+- **The reader of migration tombstones** (`wasmkeep-owner moved`,
+  written by a 0.8.x `cluster migrate` over the bare ownership records
+  of the layout before 0.4.0). No reader of 0.14 or 0.15 lists those
+  bare keys, so nothing met one; an object of that form is now unknown,
+  never a record. The start check that refuses an unmigrated tenant or a
+  running migration stays (see above), and so does the tenant's commit,
+  which lets a migrated tenant start.
+
+The marker **decoder stays** (`wasmkeep-lease 2`): a restore in place
+still collects a marker's generation before it clears the app's state,
+which in an app never cleaned may be the only carrier of a generation,
+and `cluster verify` still counts markers (under `markers none` it calls
+them redundant: nodes ignore them, and they may be deleted by hand).

@@ -522,3 +522,21 @@ hold, before it writes the mark: by a conditional write that keeps the
 `markers` field, never over an absent or unreadable floor, under its
 valid lease and the app's fences. A finisher of a stale mark raises it to
 the mark's generation as well.
+
+## Amendment of 2026-12-12: the cleanup removed in 0.15
+
+`wasmkeep cluster markers clean` (section 4) is removed in `0.15`, by
+[ADR 0043, section 6](0043-rolling-upgrades.md#6-removing-old-paths):
+no node since `0.11` reads or writes a marker and no restore since
+`0.12` writes one, so `0.14` writes nothing the cleanup folds, and `0.14`
+is the last release that carries it. The refusal at start (as built in
+`0.11`) stays, in `0.15` as in `0.14`; its message, and every other that
+names the cleanup (`cluster upgrade status`, `backup restore`, a first
+acquisition), now says to run it with a `wasmkeep` of `0.14`. An app is
+cleaned before its first node of `0.15`: once its upgrade floor is
+`0.15`, a `0.14` CLI is refused as older than the floor. A finalize at
+`0.15` cannot reach an uncleaned app, since it needs a node of `0.15` to
+have served it. The restore in place keeps reading a marker's number as
+a seed; the per-actor lease from before node leases (`version 1`) is no
+longer decoded, and a restore that meets one fails, naming the cleanup
+of `0.14`.

@@ -3,8 +3,10 @@
 //! one object per app, `state/<tenant>/<app>/generation-floor`, below
 //! which no actor of the app gets a first ownership record. A whole-app
 //! restore writes it once the app's upgrade floor is `0.10`, where it
-//! wrote one per-actor lease marker before; `wasmkeep cluster markers
-//! clean` moves the markers that exist into it and deletes them.
+//! wrote one per-actor lease marker before. The cleanup that moved the
+//! markers left into it, `wasmkeep cluster markers clean`, was removed in
+//! 0.15: an app whose floor does not say `markers none` is cleaned with a
+//! `wasmkeep` of 0.14 ([`CLEANED_BY`], [`clean_with`]).
 //!
 //! - [`GenerationFloor`], [`decode`] and [`raise`]: the object, exact,
 //!   written only upward by conditional writes.
@@ -14,14 +16,11 @@
 //!   marker is read or written by a node any more.
 //! - [`create_if_empty`]: the floor of an app that holds nothing,
 //!   `markers none`, written by a starting node.
-//! - [`plan_clean`] and [`clean`]: the cleanup (section 4), which raises
-//!   the floor before it deletes a marker that is the only carrier of a
-//!   seed.
+//! - [`AppMarkers`]: what `cluster upgrade status` reports of each app.
 
 use crate::app_format::floor::Minor;
-use crate::lease::{Bucket, BucketError, Clock, LeaseConfig, LeaseRecord, Version};
-use crate::node_lease::decode_marker;
-use crate::state_root::{Family, StateRoot};
+use crate::lease::{Bucket, BucketError, Version};
+use crate::state_root::StateRoot;
 
 /// The object's first line.
 pub const HEADER: &str = "wasmkeep-generation-floor 1";
@@ -38,6 +37,25 @@ pub const SINCE: Minor = Minor {
 
 /// The capability word every node that reads the object announces.
 pub const WORD: &str = "genfloor";
+
+/// The last release whose `wasmkeep` has `cluster markers clean` (removed
+/// in 0.15): the release an app whose markers are not cleaned passes
+/// through.
+pub const CLEANED_BY: Minor = Minor {
+    major: 0,
+    minor: 14,
+};
+
+/// The cleanup of `app` (`tenant/app`) under `bucket`, as a refusal names
+/// it: run with a `wasmkeep` of [`CLEANED_BY`], since this version has
+/// none.
+pub fn clean_with(bucket: &str, app: &str) -> String {
+    format!(
+        "`wasmkeep cluster markers clean --bucket {bucket} --app {app} --yes` with a `wasmkeep` \
+         of {CLEANED_BY} (this version has no `cluster markers clean`: it was removed in 0.15, \
+         so an app is cleaned on its way through {CLEANED_BY})"
+    )
+}
 
 /// The object's key under the bucket prefix: `state/<tenant>/<app>/generation-floor`.
 pub fn key(root: &StateRoot) -> String {
@@ -208,44 +226,6 @@ pub async fn raise<B: Bucket>(
     ))
 }
 
-/// What an actor's per-actor lease key holds (ADR 0020, section 6), as
-/// the cleanup reads it. No node reads these keys from 0.11 on.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum MarkerRead {
-    /// Nothing.
-    Absent,
-    /// A marker (`wasmkeep-lease 2`) and the generation it carries.
-    Marker(u64),
-    /// A per-actor lease from before node leases (`wasmkeep-lease 1`),
-    /// and the version read.
-    Old(LeaseRecord, Version),
-}
-
-impl MarkerRead {
-    /// The generation it carries (0 for nothing).
-    pub fn generation(&self) -> u64 {
-        match self {
-            Self::Absent => 0,
-            Self::Marker(n) => *n,
-            Self::Old(old, _) => old.generation,
-        }
-    }
-}
-
-/// Whether a lease from before node leases is live by the old rules at
-/// `now_ms`.
-pub fn old_live(old: &LeaseRecord, now_ms: u64, config: &LeaseConfig) -> bool {
-    old.expires_at_ms != 0 && now_ms <= old.expires_at_ms.saturating_add(config.grace_ms())
-}
-
-/// What `body` at a per-actor lease key is; `None` for neither form.
-pub fn decode_lease_key(body: &[u8], version: Version) -> Option<MarkerRead> {
-    if let Some(n) = decode_marker(body) {
-        return Some(MarkerRead::Marker(n));
-    }
-    LeaseRecord::decode(body).map(|old| MarkerRead::Old(old, version))
-}
-
 /// Whether `floor` lets a node that reads no per-actor marker seed the
 /// app's actors: it says `markers none`. The one rule the node's start
 /// check, its seed and `cluster upgrade status` share. It does not depend
@@ -275,7 +255,8 @@ pub enum SeedError {
     #[error(
         "the app's generation floor `{key}` does not say `markers none`: per-actor markers may \
          be left, and this version does not read them. Run `wasmkeep cluster markers clean` \
-         for the app"
+         for the app with a `wasmkeep` of {CLEANED_BY} (this version has none: it was removed \
+         in 0.15)"
     )]
     MarkersKept {
         /// The key.
@@ -591,10 +572,7 @@ impl AppMarkers {
     /// the operator gave.
     pub fn detail(&self, bucket: &str) -> String {
         let floor = self.upgrade_floor_in_force();
-        let clean = format!(
-            "`wasmkeep cluster markers clean --bucket {bucket} --app {} --yes`",
-            self.app
-        );
+        let clean = clean_with(bucket, &self.app);
         match self.state() {
             "cleaned" => "the generation floor says `markers none`: nodes of this version start".to_owned(),
             "unreadable" => format!(
@@ -702,231 +680,6 @@ pub async fn read_app_markers(
     Ok(out)
 }
 
-/// One key under the app's `leases/` and what the cleanup does with it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Leftover {
-    /// The actor's ownership record is at or above the marker's number:
-    /// the record carries it. Deleted.
-    Carried {
-        /// The key, under the bucket prefix.
-        key: String,
-        /// The marker's number.
-        generation: u64,
-    },
-    /// The marker (or an old lease that is not live) is the only carrier:
-    /// its number is folded into the floor first, then it is deleted.
-    Folded {
-        /// The key, under the bucket prefix.
-        key: String,
-        /// The generation it carries.
-        generation: u64,
-    },
-}
-
-impl Leftover {
-    /// The key.
-    pub fn key(&self) -> &str {
-        match self {
-            Self::Carried { key, .. } | Self::Folded { key, .. } => key,
-        }
-    }
-}
-
-/// The per-marker rule of the cleanup (ADR 0045, section 4): `record`
-/// the actor's ownership record's generation, if it has one.
-pub fn judge(key: String, generation: u64, record: Option<u64>) -> Leftover {
-    if record.is_some_and(|r| r >= generation) {
-        Leftover::Carried { key, generation }
-    } else {
-        Leftover::Folded { key, generation }
-    }
-}
-
-/// What the cleanup found, before it writes anything.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CleanPlan {
-    /// The generation floor's key.
-    pub floor_key: String,
-    /// The generation floor as read.
-    pub floor: GenerationFloor,
-    /// Every key under `leases/`, judged.
-    pub leftovers: Vec<Leftover>,
-}
-
-impl CleanPlan {
-    /// The floor the run raises to before any delete: the highest folded
-    /// generation, or `None` when the floor already covers every one.
-    pub fn raise_to(&self) -> Option<u64> {
-        self.leftovers
-            .iter()
-            .filter_map(|l| match l {
-                Leftover::Folded { generation, .. } => Some(*generation),
-                Leftover::Carried { .. } => None,
-            })
-            .max()
-            .filter(|g| *g > self.floor.generation)
-    }
-
-    /// How many the record carries, and how many are folded.
-    pub fn counts(&self) -> (usize, usize) {
-        let carried = self
-            .leftovers
-            .iter()
-            .filter(|l| matches!(l, Leftover::Carried { .. }))
-            .count();
-        (carried, self.leftovers.len() - carried)
-    }
-}
-
-/// Why the cleanup stopped.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum CleanError {
-    /// A per-actor lease from before node leases is live by the old rules.
-    #[error(
-        "`{key}` is a per-actor lease from before node leases, held by `{node}` and live by \
-         the old rules: a binary older than 0.4 may run against this bucket. Stop it; nothing \
-         was deleted"
-    )]
-    Live {
-        /// The key.
-        key: String,
-        /// The node it names.
-        node: String,
-    },
-    /// A key under `leases/` or an ownership record this version cannot
-    /// read.
-    #[error("`{key}` is not a marker, an old lease or an ownership record this version reads")]
-    Unknown {
-        /// The key.
-        key: String,
-    },
-    /// The generation floor.
-    #[error(transparent)]
-    Floor(#[from] FloorError),
-}
-
-/// Reads what the cleanup of `root`'s app works on (ADR 0045, section 4):
-/// every key under its `leases/`, each with the actor's ownership record.
-/// Writes nothing.
-///
-/// # Errors
-/// A live old lease, a key it cannot read, an unreadable generation floor,
-/// or the bucket did not answer.
-pub async fn plan_clean<B: crate::store::Store, C: Clock>(
-    bucket: &B,
-    root: &StateRoot,
-    clock: &C,
-    config: &LeaseConfig,
-) -> Result<CleanPlan, CleanError> {
-    let bucket_err = |e: BucketError| CleanError::Floor(FloorError::Bucket(e.to_string()));
-    let floor_key = key(root);
-    let (floor, _) = read(bucket, &floor_key).await?;
-    let leases = format!("{}/", root.base(Family::Leases));
-    let owners = format!("{}/", root.base(Family::Owners));
-    let mut leftovers = Vec::new();
-    for meta in bucket.list(&leases).await.map_err(bucket_err)? {
-        let key = meta.key;
-        let Some(tail) = key.strip_prefix(&leases) else {
-            continue;
-        };
-        // Deleted since the listing: nothing to carry.
-        let Some((body, version)) = bucket.get(&key).await.map_err(bucket_err)? else {
-            continue;
-        };
-        let read = decode_lease_key(&body, version)
-            .ok_or_else(|| CleanError::Unknown { key: key.clone() })?;
-        if let MarkerRead::Old(old, _) = &read
-            && old_live(old, clock.now_ms(), config)
-        {
-            return Err(CleanError::Live {
-                key,
-                node: old.owner.clone(),
-            });
-        }
-        let owner = format!("{owners}{tail}");
-        let record = match bucket.get(&owner).await.map_err(bucket_err)? {
-            None => None,
-            // A removal's mark (ADR 0054) carries the generation it ends.
-            Some((body, _)) => Some(match crate::removal::Mark::decode(&body) {
-                Some(mark) => mark.generation,
-                None => {
-                    crate::node_lease::OwnerRecord::decode(&body)
-                        .ok_or(CleanError::Unknown { key: owner })?
-                        .generation
-                }
-            }),
-        };
-        leftovers.push(judge(key, read.generation(), record));
-    }
-    Ok(CleanPlan {
-        floor_key,
-        floor,
-        leftovers,
-    })
-}
-
-/// What [`clean`] did.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Cleaned {
-    /// The keys deleted.
-    pub deleted: usize,
-    /// The generation floor after the run.
-    pub floor: GenerationFloor,
-    /// Keys under `leases/` the listing after the deletes still showed
-    /// (written meanwhile): `markers none` was not written.
-    pub left: usize,
-}
-
-/// Runs `plan` (ADR 0045, section 4): raises the generation floor to the
-/// highest folded number in one conditional write, **then** deletes each
-/// key; when a listing after the deletes shows `leases/` empty, writes
-/// `markers none`. Idempotent; an interrupt at any point leaves every
-/// actor's next generation above what its history carried, since no
-/// marker that is the only carrier is deleted before the floor covers it.
-///
-/// # Errors
-/// An unreadable generation floor, or the bucket did not answer.
-pub async fn clean<B: crate::store::Store>(
-    bucket: &B,
-    root: &StateRoot,
-    plan: &CleanPlan,
-) -> Result<Cleaned, CleanError> {
-    let bucket_err = |e: BucketError| CleanError::Floor(FloorError::Bucket(e.to_string()));
-    let mut floor = plan.floor;
-    if let Some(to) = plan.raise_to() {
-        floor = raise(
-            bucket,
-            &plan.floor_key,
-            GenerationFloor {
-                generation: to,
-                markers: Markers::Kept,
-            },
-        )
-        .await?;
-    }
-    for leftover in &plan.leftovers {
-        bucket.delete(leftover.key()).await.map_err(bucket_err)?;
-    }
-    let leases = format!("{}/", root.base(Family::Leases));
-    let left = bucket.list(&leases).await.map_err(bucket_err)?.len();
-    if left == 0 {
-        floor = raise(
-            bucket,
-            &plan.floor_key,
-            GenerationFloor {
-                generation: 0,
-                markers: Markers::None,
-            },
-        )
-        .await?;
-    }
-    Ok(Cleaned {
-        deleted: plan.leftovers.len(),
-        floor,
-        left,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -977,6 +730,41 @@ mod tests {
         }
     }
 
+    /// From 0.15 no `wasmkeep` but 0.14's cleans markers: every refusal of
+    /// an app whose markers are not cleaned names that cleanup and the
+    /// release to run it with.
+    #[test]
+    fn a_refusal_names_the_cleanup_of_0_14() {
+        let app = |upgrade: Minor| AppMarkers {
+            app: "t/a".into(),
+            upgrade_floor: Ok(Some(upgrade)),
+            floor: Ok(Some(floor(3, Markers::Kept))),
+            has_state: Some(true),
+            deleted: false,
+            registered: false,
+        };
+        let cleaned = app(CLEANED_BY);
+        assert_eq!(cleaned.state(), "not cleaned");
+        let below = app(Minor { major: 0, minor: 9 });
+        for why in [
+            SeedError::MarkersKept { key: "k".into() }.to_string(),
+            cleaned.detail("s3://b"),
+            below.detail("s3://b"),
+        ] {
+            assert!(
+                why.contains("wasmkeep cluster markers clean")
+                    && why.contains("with a `wasmkeep` of 0.14")
+                    && why.contains("removed in 0.15"),
+                "{why}"
+            );
+        }
+        assert!(
+            cleaned
+                .detail("s3://b")
+                .contains("--bucket s3://b --app t/a --yes")
+        );
+    }
+
     #[test]
     fn the_floor_only_goes_up() {
         let a = floor(5, Markers::None);
@@ -984,38 +772,6 @@ mod tests {
         assert_eq!(a.max(b), floor(9, Markers::None));
         assert_eq!(b.max(a), floor(9, Markers::None));
         assert_eq!(GenerationFloor::ABSENT.max(a), a);
-    }
-
-    #[test]
-    fn a_marker_is_deleted_only_when_its_record_carries_it() {
-        assert!(matches!(
-            judge("k".into(), 5, Some(5)),
-            Leftover::Carried { .. }
-        ));
-        assert!(matches!(
-            judge("k".into(), 5, Some(9)),
-            Leftover::Carried { .. }
-        ));
-        assert!(matches!(
-            judge("k".into(), 5, Some(4)),
-            Leftover::Folded { generation: 5, .. }
-        ));
-        assert!(matches!(
-            judge("k".into(), 5, None),
-            Leftover::Folded { .. }
-        ));
-        let plan = CleanPlan {
-            floor_key: String::new(),
-            floor: floor(6, Markers::Kept),
-            leftovers: vec![judge("a".into(), 5, None), judge("b".into(), 9, Some(9))],
-        };
-        assert_eq!(plan.raise_to(), None, "the floor covers 5 already");
-        assert_eq!(plan.counts(), (1, 1));
-        let plan = CleanPlan {
-            leftovers: vec![judge("a".into(), 8, None), judge("c".into(), 7, Some(1))],
-            ..plan
-        };
-        assert_eq!(plan.raise_to(), Some(8));
     }
 
     #[cfg(feature = "object-store")]
@@ -1026,17 +782,6 @@ mod tests {
 
         use super::*;
         use crate::object_store::ObjectStoreBucket;
-
-        struct At(u64);
-        impl Clock for At {
-            fn now_ms(&self) -> u64 {
-                self.0
-            }
-        }
-
-        fn config() -> LeaseConfig {
-            LeaseConfig::new(10_000, 5_000, 2_000, 1_000).unwrap()
-        }
 
         fn bucket() -> ObjectStoreBucket {
             ObjectStoreBucket::new(Arc::new(InMemory::new()), String::new())
@@ -1243,158 +988,6 @@ mod tests {
                 read(&b, &key(&raced)).await.unwrap().0,
                 floor(9, Markers::Kept)
             );
-        }
-
-        /// A bucket whose deletes fail: the cleanup stops after its raise.
-        struct NoDeletes(ObjectStoreBucket);
-        impl Bucket for NoDeletes {
-            async fn get(&self, key: &str) -> Result<Option<(Vec<u8>, Version)>, BucketError> {
-                self.0.get(key).await
-            }
-            async fn create(&self, key: &str, body: Vec<u8>) -> Result<Version, BucketError> {
-                self.0.create(key, body).await
-            }
-            async fn replace(
-                &self,
-                key: &str,
-                body: Vec<u8>,
-                expected: &Version,
-            ) -> Result<Version, BucketError> {
-                self.0.replace(key, body, expected).await
-            }
-        }
-        impl crate::store::Store for NoDeletes {
-            async fn list(
-                &self,
-                prefix: &str,
-            ) -> Result<Vec<crate::store::ObjectMeta>, BucketError> {
-                crate::store::Store::list(&self.0, prefix).await
-            }
-            async fn list_page(
-                &self,
-                prefix: &str,
-                after: Option<&str>,
-                max: usize,
-            ) -> Result<crate::store::Page, BucketError> {
-                crate::store::Store::list_page(&self.0, prefix, after, max).await
-            }
-            async fn list_dirs(&self, prefix: &str) -> Result<Vec<String>, BucketError> {
-                self.0.list_dirs(prefix).await
-            }
-            async fn copy(&self, from: &str, to: &str) -> Result<(), BucketError> {
-                self.0.copy(from, to).await
-            }
-            async fn put(&self, key: &str, body: Vec<u8>) -> Result<(), BucketError> {
-                crate::store::Store::put(&self.0, key, body).await
-            }
-            async fn delete(&self, _key: &str) -> Result<(), BucketError> {
-                Err(BucketError::Unavailable("refused".into()))
-            }
-        }
-
-        /// The cleanup raises before it deletes: interrupted at its first
-        /// delete, the floor already covers the only carrier, and every
-        /// marker is still there.
-        #[tokio::test]
-        async fn the_cleanup_raises_before_its_first_delete() {
-            use crate::store::Store as _;
-            let b = NoDeletes(bucket());
-            let r = root();
-            b.put("state/t/a/leases/c/only", b"wasmkeep-lease 2\n9\n".to_vec())
-                .await
-                .unwrap();
-            let plan = plan_clean(&b, &r, &At(0), &config()).await.unwrap();
-            assert!(clean(&b, &r, &plan).await.is_err());
-            assert_eq!(read(&b, &key(&r)).await.unwrap().0, floor(9, Markers::Kept));
-            assert_eq!(
-                body(&b.0, "state/t/a/leases/c/only").await.unwrap(),
-                b"wasmkeep-lease 2\n9\n".to_vec()
-            );
-        }
-
-        /// The cleanup's three cases, an interrupt after the floor's write
-        /// (a rerun finishes), a live old lease (nothing deleted), and
-        /// `markers none` once `leases/` is empty.
-        #[tokio::test]
-        async fn the_cleanup_raises_then_deletes() {
-            use crate::store::Store as _;
-            let b = bucket();
-            let r = root();
-            let clock = At(100_000);
-            b.put(
-                "state/t/a/leases/c/carried",
-                b"wasmkeep-lease 2\n4\n".to_vec(),
-            )
-            .await
-            .unwrap();
-            b.put(
-                "state/t/a/owners/c/carried",
-                b"wasmkeep-owner 1\n- -\n4\n".to_vec(),
-            )
-            .await
-            .unwrap();
-            b.put("state/t/a/leases/c/only", b"wasmkeep-lease 2\n9\n".to_vec())
-                .await
-                .unwrap();
-            // A name the key escapes (`bg:lobby`), carried by its record.
-            b.put(
-                "state/t/a/leases/c/bg%3Alobby",
-                b"wasmkeep-lease 2\n2\n".to_vec(),
-            )
-            .await
-            .unwrap();
-            b.put(
-                "state/t/a/owners/c/bg%3Alobby",
-                b"wasmkeep-owner 1\n- -\n3\n".to_vec(),
-            )
-            .await
-            .unwrap();
-            b.put(
-                "state/t/a/leases/c/old",
-                b"wasmkeep-lease 1\nn1\n12\n2000\n".to_vec(),
-            )
-            .await
-            .unwrap();
-            let plan = plan_clean(&b, &r, &clock, &config()).await.unwrap();
-            assert_eq!(plan.counts(), (2, 2));
-            assert_eq!(plan.raise_to(), Some(12));
-            // Interrupted after the floor's write: the markers are still
-            // there and the floor covers them.
-            raise(&b, &plan.floor_key, floor(12, Markers::Kept))
-                .await
-                .unwrap();
-            let plan = plan_clean(&b, &r, &clock, &config()).await.unwrap();
-            assert_eq!(plan.raise_to(), None);
-            let done = clean(&b, &r, &plan).await.unwrap();
-            assert_eq!(done.deleted, 4);
-            assert_eq!(done.left, 0);
-            assert_eq!(done.floor, floor(12, Markers::None));
-            assert!(b.list("state/t/a/leases/").await.unwrap().is_empty());
-            // A rerun changes nothing.
-            let plan = plan_clean(&b, &r, &clock, &config()).await.unwrap();
-            assert!(plan.leftovers.is_empty());
-            assert_eq!(clean(&b, &r, &plan).await.unwrap().floor, done.floor);
-            // A live old lease stops it before anything is written.
-            b.put(
-                "state/t/a/leases/c/live",
-                b"wasmkeep-lease 1\nn2\n30\n100000\n".to_vec(),
-            )
-            .await
-            .unwrap();
-            let err = plan_clean(&b, &r, &clock, &config()).await.unwrap_err();
-            assert!(
-                matches!(err, CleanError::Live { ref node, .. } if node == "n2"),
-                "{err}"
-            );
-            // Junk under leases/ stops it too.
-            b.delete("state/t/a/leases/c/live").await.unwrap();
-            b.put("state/t/a/leases/c/junk", b"x".to_vec())
-                .await
-                .unwrap();
-            assert!(matches!(
-                plan_clean(&b, &r, &clock, &config()).await,
-                Err(CleanError::Unknown { .. })
-            ));
         }
     }
 }

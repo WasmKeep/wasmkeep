@@ -29,8 +29,8 @@ pub(crate) enum Identity {
     VersionSkew(String),
     /// The app's generation floor does not say `markers none`, or is
     /// unreadable, and this node reads no per-actor marker; why, naming
-    /// `wasmkeep cluster markers clean` ([`Cluster::check_markers`], ADR
-    /// 0045, as built in 0.11).
+    /// `wasmkeep cluster markers clean` of 0.14 ([`Cluster::check_markers`],
+    /// ADR 0045, as built in 0.11).
     MarkersLeft(String),
 }
 
@@ -362,8 +362,9 @@ impl Cluster {
     /// no per-actor marker, whatever version it reports, so it refuses an
     /// app whose floor does not say `markers none` or is unreadable, and
     /// one with state under it and no floor, naming `wasmkeep cluster
-    /// markers clean` (or, below the upgrade floor 0.10, the finalize
-    /// first). It never cleans and writes nothing here.
+    /// markers clean` with a `wasmkeep` of 0.14, the last that has it (or,
+    /// below the upgrade floor 0.10, the finalize first). It never cleans
+    /// and writes nothing here.
     ///
     /// An app that holds nothing and has no floor starts: its floor is
     /// created at the first acquisition that needs it, once this node's
@@ -416,12 +417,11 @@ impl Cluster {
         }
         let app = format!("{}/{}", self.root.tenant(), self.root.app());
         let floor_text = floor.map_or_else(|| "none".to_owned(), |f| f.to_string());
-        let clean = format!(
-            "`wasmkeep cluster markers clean --bucket <this cluster's bucket> --app {app} --yes`"
-        );
+        let clean = gf::clean_with("<this cluster's bucket>", &app);
         let how = if at_since {
             format!(
-                "run {clean} (with nodes of the previous version live or none), then start this node again"
+                "run {clean} (with nodes of {} live or none), then start this node again",
+                gf::CLEANED_BY
             )
         } else {
             format!(
