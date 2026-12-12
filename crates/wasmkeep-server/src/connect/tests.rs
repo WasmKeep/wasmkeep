@@ -3096,6 +3096,20 @@ async fn silent_timeouts_count_short_ones_and_server_errors_do_not() {
         assert!(matches!(e, Failure::Sql(_)), "{e:?}");
     }
     assert_eq!(c.breaker("main"), Some(Phase::Closed));
+    // Cut by the event's deadline, not their own timeout: closed.
+    let s = server(Mode::Stall).await;
+    let c = sealed_connectors(
+        "breaker-event-end",
+        "postgres",
+        opened(s.addr),
+        &plain_url(s.addr),
+    );
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(1_200);
+    let calls = (0..TRIP_AFTER).map(|_| c.call("c", deadline, "main", select(), None));
+    for e in futures_util::future::join_all(calls).await {
+        assert_eq!(e.unwrap_err(), Failure::Timeout);
+    }
+    assert_eq!(c.breaker("main"), Some(Phase::Closed));
     // Silent for longer than a second, five at once: open.
     let s = server(Mode::Stall).await;
     let c = sealed_connectors(

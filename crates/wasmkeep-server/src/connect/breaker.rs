@@ -7,7 +7,9 @@
 //! What counts as a failure is narrow: a connect that failed (no host
 //! answered, or none in its own connect timeout), a call sent whose
 //! server sent back nothing for at least [`SILENCE`] before the call's
-//! timeout, and a sentinel binding's sentinels naming no primary. A
+//! own timeout ended it (not the event's deadline, nor a transaction's).
+//! A sentinel binding's sentinels naming no primary does not count: that
+//! answer also stands for sentinels the node refused. A
 //! server that answered anything (an error, a refused login, a refused
 //! TLS handshake), a refusal by the node (the connection allowlist, a
 //! statement refused, a cap, the pool or the node busy) and a call cut

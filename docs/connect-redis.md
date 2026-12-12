@@ -395,7 +395,9 @@ failures in a row to reach the server (a failed connect, or a call sent
 that heard nothing back for a second before it timed out) it answers
 `unavailable("pool busy")` at once for 1 s, then lets one call through;
 the pause doubles up to 30 s while that call fails, and any answer closes
-it. A sentinel binding whose sentinels name no primary counts as a failure too; a cluster binding has one breaker for all its shards. Errors the server answers, refusals by the node and
+it. A cluster binding has one breaker for all its shards; a sentinel
+binding counts its primary's connects and calls, not the sentinels'
+answers. Errors the server answers, refusals by the node and
 `unknown-outcome` never count.
 
 ## Watching it

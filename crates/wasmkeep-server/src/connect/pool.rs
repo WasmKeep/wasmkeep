@@ -623,6 +623,7 @@ impl AppConnectors {
             poisoned: false,
             _lendable: lendable,
             probe,
+            own_end: now + asked,
         };
         Ok((lent, connection, budget, end))
     }
@@ -667,6 +668,9 @@ impl AppConnectors {
             return Err(Failure::Timeout);
         }
         let end = deadline.min(now + asked);
+        // The call's own timeout is what ends it, not the event's
+        // deadline: only then is a silent timeout the server's.
+        let own = now + asked <= deadline;
         // The binding's breaker: while it is open the call answers
         // `unavailable` at once, dialling and sending nothing; half-open,
         // this call may be its probe, released however it ends.
@@ -699,7 +703,7 @@ impl AppConnectors {
                     &connection,
                     class,
                     binding,
-                    (end, caps),
+                    (end, own, caps),
                     std::time::Instant::now(),
                     w,
                 )
@@ -724,16 +728,16 @@ impl AppConnectors {
                     &connection,
                     class,
                     binding,
-                    (end, caps),
+                    (end, own, caps),
                     started,
                     work,
                 )
             })
             .await;
-            // No sentinel named a primary: no host answers for the binding.
-            if matches!(&answer, Err(Failure::Unavailable(m)) if m == redis::sentinel::NO_PRIMARY) {
-                pool.unanswered();
-            }
+            // No sentinel named a primary is not counted: that answer also
+            // stands for sentinels refused by the allowlist, TLS or their
+            // login, and is repeated from cache. The primary's own connects
+            // and silent calls are.
             return answer;
         }
         self.piece(
@@ -741,7 +745,7 @@ impl AppConnectors {
             &connection,
             class,
             binding,
-            (end, caps),
+            (end, own, caps),
             started,
             work,
         )
@@ -763,7 +767,7 @@ impl AppConnectors {
         connection: &Connection,
         class: &str,
         binding: &str,
-        (end, caps): (Instant, (u64, u64)),
+        (end, own, caps): (Instant, bool, (u64, u64)),
         started: std::time::Instant,
         work: Work,
     ) -> Result<Answer, Failure> {
@@ -832,7 +836,7 @@ impl AppConnectors {
         let ran = tokio::time::timeout_at(end, call.run(&work, caps)).await;
         match &ran {
             Ok(Ok(_)) => pool.answered(),
-            Err(_) if call.sent && silent(heard.as_ref(), since) => pool.unanswered(),
+            Err(_) if own && call.sent && silent(heard.as_ref(), since) => pool.unanswered(),
             _ => {}
         }
         match ran {
@@ -1396,6 +1400,8 @@ pub(super) struct Lent {
     _lendable: tokio::sync::OwnedSemaphorePermit,
     /// The breaker's probe, when this lend is one: `BEGIN` decides it.
     probe: Option<Probe>,
+    /// When `begin`'s own timeout ends.
+    own_end: Instant,
 }
 
 impl Lent {
@@ -1421,6 +1427,12 @@ impl Lent {
     /// `BEGIN` was answered or not.
     pub(super) fn take_probe(&mut self) -> Option<Probe> {
         self.probe.take()
+    }
+
+    /// When `begin`'s own timeout ends: a cut at an earlier deadline is
+    /// not the server's silence.
+    pub(super) fn own_end(&self) -> Instant {
+        self.own_end
     }
 
     /// Bytes the server sent so far, and the counter.
@@ -2071,9 +2083,13 @@ impl Pool {
 
     /// The cluster map's changes since the last look, counted.
     fn topology_changes(&self, topology: &redis::cluster::Topology) {
-        let now = topology.changes();
-        let seen = std::mem::replace(&mut lock(&self.state).topology_seen, now);
-        let (replaced, moved) = (now.0.saturating_sub(seen.0), now.1.saturating_sub(seen.1));
+        let (replaced, moved) = {
+            let mut state = lock(&self.state);
+            // Read under the lock: two calls never count one change twice.
+            let now = topology.changes();
+            let seen = std::mem::replace(&mut state.topology_seen, now);
+            (now.0.saturating_sub(seen.0), now.1.saturating_sub(seen.1))
+        };
         if replaced > 0 {
             crate::metrics::connect_failover(&self.app, &self.binding, "topology", replaced);
         }

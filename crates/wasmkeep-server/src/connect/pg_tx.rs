@@ -363,6 +363,7 @@ impl TxHandle {
                     Ended::Broken
                 };
                 shared.ended(&mut state, why);
+                shared.count_rollback(why);
                 shared.stop_timer();
                 Err(if sent {
                     Failure::Timeout
@@ -633,7 +634,9 @@ async fn begin_counted(
     drop(budget);
     match &begun {
         Ok(Ok(_)) => lent.answered(),
-        Err(_) if sent => lent.timed_out(heard.as_ref(), since),
+        // Only the call's own timeout says the server is silent: the
+        // event's or the transaction's deadline cut it, not the server.
+        Err(_) if sent && end >= lent.own_end() => lent.timed_out(heard.as_ref(), since),
         _ => {}
     }
     match begun {

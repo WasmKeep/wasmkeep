@@ -623,8 +623,9 @@ a node one connect per pause instead of one per call.
 
 Only these count as failures: a connect that failed (no host answered,
 or none within the connect timeout), and a call sent whose server sent
-nothing back for at least a second before the call's timeout passed. A
-call whose own timeout is shorter than a second never counts, so short
+nothing back for at least a second before the call's own timeout passed
+(a call cut by its event's deadline does not count). A call whose own
+timeout is shorter than a second never counts, so short
 timeouts cannot open the breaker. None of these count: an error the
 server answered (`sql`), a refused login or TLS handshake, a refusal by
 the connection allowlist, a statement refused before sending, a limit

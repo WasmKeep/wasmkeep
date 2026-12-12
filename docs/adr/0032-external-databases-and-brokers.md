@@ -1274,3 +1274,28 @@ from its first answer.
   asynchronous: a write the old primary acknowledged after its replica
   stopped following it is lost by the server, whatever the client; the
   node bounds how long it keeps writing to an old primary, nothing more.
+
+## Amendment of 2026-12-12: a breaker per binding, and more metrics
+
+Section 7's backoff after a failed connect stays. On top of it, from
+0.15, each node keeps a circuit breaker per binding (per pool: a new URL
+or manifest line starts closed). After 5 failures in a row to reach the
+server, the binding answers `unavailable("pool busy")` at once, dialling
+and sending nothing, idle connections included, for 1 s; then one call
+goes through, and the pause doubles up to 30 s while that call fails.
+Any answer from the server closes it. A failure is a connect that failed
+(`failed`, not `refused`, `tls` or `auth`), a call sent whose server sent
+nothing back for at least a second before its own timeout ended it (not
+the event's deadline); nothing else counts, so neither a guest's short
+timeouts, nor its event's end, nor its errors open it. `begin` goes through it
+as a call does. Its answers are the binding's, never the node's: an
+actor's `503` for them carries the actor's own header and no peer is
+suspected. Section 11 gains, per binding and never with a host:
+`wasmkeep_connect_errors_total{binding,kind,error}` (the failure's kind),
+`wasmkeep_connect_failovers_total{binding,change}`,
+`wasmkeep_connect_breaker_state{binding}`,
+`wasmkeep_connect_breaker_trips_total{binding}`, and for section 6
+`wasmkeep_connect_lent_connections{binding}`,
+`wasmkeep_connect_begin_wait_seconds{binding}` and
+`wasmkeep_connect_rollbacks_total{binding,reason}`. Not gated: nothing
+of it is written or read by another node.
