@@ -104,10 +104,13 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# A free TCP port of 127.0.0.1 (nothing answers on it).
+# A free TCP port of 127.0.0.1 (nothing answers on it), below Linux's
+# ephemeral range (32768 and up): there, nothing answering is not enough,
+# since a client's outgoing connection may hold the port and a server
+# binding it fails.
 free_port() {
   local p
-  for p in $(shuf -i 20000-60000 -n 50); do
+  for p in $(shuf -i 20000-32000 -n 50); do
     if ! (exec 3<>"/dev/tcp/127.0.0.1/$p") 2>/dev/null; then echo "$p"; return 0; fi
   done
   return 1
@@ -298,10 +301,11 @@ else
   echo "Redis suites against $VALKEY_IMAGE ($runtime, 127.0.0.1:$vport)"
 fi
 
-# A free port of 127.0.0.1 whose cluster bus port (10,000 above) is free too.
+# A free port of 127.0.0.1 whose cluster bus port (10,000 above) is free
+# too, both below the ephemeral range (see free_port).
 free_cluster_port() {
   local p
-  for p in $(shuf -i 20000-50000 -n 50); do
+  for p in $(shuf -i 20000-22000 -n 50); do
     if ! (exec 3<>"/dev/tcp/127.0.0.1/$p") 2>/dev/null \
       && ! (exec 3<>"/dev/tcp/127.0.0.1/$((p + 10000))") 2>/dev/null; then
       echo "$p"; return 0
@@ -363,7 +367,7 @@ else
 fi
 
 # A Valkey primary, its replica and three sentinels, for the Sentinel
-# suite. The sentinels fail over after a second without an answer, and
+# suite. The sentinels fail over after 3 s without an answer, and
 # rewrite their own files (in the container) as roles change.
 if [ -n "${WASMKEEP_TEST_REDIS_SENTINEL:-}" ]; then
   echo 'The Redis Sentinel suite against the sentinels WASMKEEP_TEST_REDIS_SENTINEL names'
@@ -394,7 +398,12 @@ else
     fi
     sleep 1
   done
-  if ! $ready; then echo "the Sentinel replica did not follow its primary within 60 s" >&2; exit 1; fi
+  if ! $ready; then
+    echo "the Sentinel replica did not follow its primary within 60 s" >&2
+    # shellcheck disable=SC2086 # the containers, a list
+    for c in $vsentinel; do "$runtime" logs "$c" 2>&1 | tail -n 20 >&2 || true; done
+    exit 1
+  fi
   sentinels=
   for _ in 1 2 3; do
     p=$(free_port) || { echo 'no free port for a sentinel' >&2; exit 1; }
@@ -402,7 +411,7 @@ else
     "$runtime" run -d --name "$name" --network host --entrypoint sh "$VALKEY_IMAGE" -c \
       "printf '%s\n' 'port $p' 'bind 127.0.0.1' 'requirepass $spw' \
         'sentinel monitor mymaster 127.0.0.1 $sp 2' 'sentinel auth-pass mymaster $spw' \
-        'sentinel down-after-milliseconds mymaster 1000' 'sentinel failover-timeout mymaster 10000' \
+        'sentinel down-after-milliseconds mymaster 3000' 'sentinel failover-timeout mymaster 10000' \
         > /tmp/sentinel.conf && exec valkey-sentinel /tmp/sentinel.conf" >/dev/null
     vsentinel="$vsentinel $name"
     sentinels="${sentinels:+$sentinels,}127.0.0.1:$p"
@@ -411,7 +420,7 @@ else
   # two sentinels.
   for s in $(echo "$sentinels" | tr ',' ' '); do
     ready=false
-    for _ in $(seq 1 60); do
+    for _ in $(seq 1 120); do
       if "$runtime" exec "$first" sh -c \
         "valkey-cli --no-auth-warning -a $spw -p ${s##*:} sentinel master mymaster | tr '\n' ' ' \
           | grep -q 'num-slaves 1 .*num-other-sentinels 2 '"; then
@@ -420,7 +429,11 @@ else
       sleep 1
     done
     if ! $ready; then
-      echo "a sentinel did not see the primary, its replica and the others within 60 s" >&2
+      echo "a sentinel did not see the primary, its replica and the others within 120 s" >&2
+      "$runtime" exec "$first" valkey-cli --no-auth-warning -a "$spw" -p "${s##*:}" \
+        sentinel master mymaster >&2 || true
+      # shellcheck disable=SC2086 # the containers, a list
+      for c in $vsentinel; do "$runtime" logs "$c" 2>&1 | tail -n 20 >&2 || true; done
       exit 1
     fi
   done
