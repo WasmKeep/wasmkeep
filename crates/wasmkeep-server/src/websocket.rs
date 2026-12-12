@@ -97,10 +97,30 @@ impl OutgoingQueue {
                         return Some(self.closed(code, reason));
                     }
                 }
-                msg = self.data.recv() => return msg,
+                msg = self.data.recv() => return match msg {
+                    Some(msg) => Some(msg),
+                    // The close slot was looked at first, but a close sent
+                    // from another thread between the two looks is there
+                    // now: [`Sockets::close_conn`] publishes it before it
+                    // drops the data sender. Taken for the end of the
+                    // queue, it would close the socket with no code.
+                    None => self.close_after_end(),
+                },
             }
         }
         self.data.recv().await
+    }
+
+    /// The data queue ended: the close published with that end, if any.
+    fn close_after_end(&mut self) -> Option<Outgoing> {
+        if self.close_done {
+            return None;
+        }
+        self.close_done = true;
+        match self.close.try_recv() {
+            Ok((code, reason)) => Some(self.closed(code, reason)),
+            Err(_) => None,
+        }
     }
 
     #[cfg(test)]

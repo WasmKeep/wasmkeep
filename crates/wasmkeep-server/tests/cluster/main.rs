@@ -1152,13 +1152,21 @@ fn all_seen() -> bool {
 /// it only signals the server, which a loaded machine (the full test
 /// suite) can let accept a request or two more. A node started again on
 /// its data directory waits for the server's end ([`after_stopped`]).
+///
+/// A witness keeps both ports bound while the owners it holds bytes for
+/// land them (`drain_witness`): until each such tenure has gone quiet,
+/// 3 s after its owner's last call (a stop took 3.7 s on an idle
+/// machine), and at most the server's 10 s shutdown grace. So the bound
+/// is that grace and 5 s more for a loaded machine.
 async fn stop_listening(node: Node) {
+    /// The server's shutdown grace, which bounds a witness's drain.
+    const WITNESS_DRAIN: Duration = Duration::from_secs(10);
     // Over TLS, peers reach the node on its cluster port, which closes
     // apart from the public one: wait for both, or a peer can still be
     // served by the stopped node once.
     let addrs: Vec<SocketAddr> = std::iter::once(node.addr).chain(node.cluster).collect();
     drop(node);
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + WITNESS_DRAIN + Duration::from_secs(5);
     for addr in addrs {
         while tokio::net::TcpStream::connect(addr).await.is_ok() {
             assert!(
