@@ -453,7 +453,7 @@ async fn a_0_3_actor_holds_one_fiber_stack() {
         })
         .collect();
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while stacks(&engine).1 < ACTORS {
+    while (stacks(&engine).0 as u64) < ACTORS {
         assert!(
             std::time::Instant::now() < deadline,
             "{:?}",
@@ -462,8 +462,11 @@ async fn a_0_3_actor_holds_one_fiber_stack() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     let (held, instances) = stacks(&engine);
+    // An instance exists before its stack is taken, so wait for the
+    // stacks, then check they are exactly one per instance.
     assert_eq!(
-        held as u64, instances,
+        (held as u64, instances),
+        (ACTORS, ACTORS),
         "one stack per suspended 0.3 instance"
     );
     for t in tasks {
