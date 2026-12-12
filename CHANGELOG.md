@@ -58,7 +58,7 @@ The text under a version's heading is its GitHub release text
   `INFO` and before anything else, `CONNECT` written by a JSON encoder,
   a message's announced size checked against the caps before its body is
   read, a reply taken only on the call's own subject. Subjects of the
-  server's own (`$SYS.`, `$JS.API.`, `$JSC.`), `_INBOX.`, wildcards and
+  server's own (`$SYS.`, `$JS.`, `$JSC.`), `_INBOX.`, wildcards and
   headers that could break a line are refused before anything is sent.
   Rust (`wasmkeep_sdk::nats`) and TypeScript (`@wasmkeep/sdk/nats`)
   functions, and `examples/nats`. Gated on the floor at 0.15 and the

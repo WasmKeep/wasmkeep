@@ -212,6 +212,8 @@ fn subjects_and_headers_are_checked_before_anything_is_sent() {
         "a.>",
         "$SYS.REQ.SERVER.PING",
         "$JS.API.STREAM.DELETE.orders",
+        "$JS.hub.API.STREAM.DELETE.orders",
+        "$JS.ACK.orders.c.1.1.1.1.0",
         "$JSC.x",
         "_INBOX.abc",
     ] {
@@ -293,9 +295,10 @@ fn a_stream_answer_is_an_ack_a_refusal_or_an_unknown_outcome() {
         panic!();
     };
     assert!(ack.duplicate);
+    // As nats-server sends it: the stream named, a sequence of 0.
     assert_eq!(
         ack_of(
-            br#"{"error":{"code":400,"err_code":10071,"description":"wrong last sequence: 3"}}"#
+            br#"{"error":{"code":400,"err_code":10071,"description":"wrong last sequence: 3"},"stream":"S","seq":0}"#
         )
         .unwrap_err(),
         Failure::Jetstream(JetstreamError {
@@ -304,7 +307,17 @@ fn a_stream_answer_is_an_ack_a_refusal_or_an_unknown_outcome() {
             description: "wrong last sequence: 3".into(),
         })
     );
-    for garbage in [&b"not json"[..], b"{}", br#"{"stream":"S"}"#, b"[]"] {
+    for garbage in [
+        &b"not json"[..],
+        b"{}",
+        br#"{"stream":"S"}"#,
+        b"[]",
+        br#"{"error":null}"#,
+        br#"{"error":{}}"#,
+        br#"{"error":{"code":400,"description":"x"}}"#,
+        br#"{"error":{"code":200,"err_code":1,"description":"x"}}"#,
+        br#"{"stream":"S","seq":3,"error":{"code":400,"err_code":1,"description":"x"}}"#,
+    ] {
         assert!(
             matches!(ack_of(garbage), Err(Failure::Unknown(_))),
             "{garbage:?}"
@@ -762,6 +775,10 @@ async fn a_reply_on_another_subject_or_over_the_cap_closes_the_connection() {
         run(&c, Call::Request(message("svc"))).await.unwrap_err(),
         Failure::TooLarge
     );
+    // A stream's answer over the caps: the stream may have kept the
+    // message, so never "too large" (which says it was not sent).
+    let e = run(&c, publish("orders", true)).await.unwrap_err();
+    assert!(matches!(e, Failure::Unknown(_)), "{e:?}");
 }
 
 #[tokio::test]

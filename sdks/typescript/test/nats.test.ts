@@ -49,12 +49,12 @@ test("a request returns the reply's headers and body", () => {
 test("errors say whether the message may have gone", () => {
   const thrown = (payload: unknown, call: "publish" | "request" = "publish") =>
     nats.lifted(Object.assign(new Error("host"), { payload }), call) as nats.NatsError;
-  assert.ok(thrown({ tag: "no-responders" }).safeToRetry);
-  assert.ok(thrown({ tag: "connect", val: { tag: "unavailable", val: "pool busy" } }).safeToRetry);
-  assert.ok(thrown({ tag: "connect", val: { tag: "timeout" } }).unknownOutcome);
-  assert.ok(thrown({ tag: "connect", val: { tag: "unknown-outcome", val: "broke" } }).unknownOutcome);
+  assert(thrown({ tag: "no-responders" }).safeToRetry);
+  assert(thrown({ tag: "connect", val: { tag: "unavailable", val: "pool busy" } }).safeToRetry);
+  assert(thrown({ tag: "connect", val: { tag: "timeout" } }).unknownOutcome);
+  assert(thrown({ tag: "connect", val: { tag: "unknown-outcome", val: "broke" } }).unknownOutcome);
   assert.equal(thrown({ tag: "connect", val: { tag: "too-large" } }).unknownOutcome, false);
-  assert.ok(thrown({ tag: "connect", val: { tag: "too-large" } }, "request").unknownOutcome);
+  assert(thrown({ tag: "connect", val: { tag: "too-large" } }, "request").unknownOutcome);
   const js = thrown({ tag: "jetstream", val: { code: 400, errCode: 10071, description: "wrong last sequence: 3" } });
   assert.equal(js.kind, "jetstream");
   assert.equal(js.errCode, 10071);

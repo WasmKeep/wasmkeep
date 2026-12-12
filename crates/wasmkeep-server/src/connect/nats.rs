@@ -27,8 +27,13 @@
 //! does not ask the server whether a subject belongs to a stream. A
 //! `request` does the same and returns the first reply. Every call checks
 //! its subject and headers before anything is sent: no wildcard, no
-//! subject of the server's own (`$SYS.`, the JetStream API, `$JSC.`) and
-//! no `_INBOX.` subject (the node's replies go there).
+//! subject of the server's own (`$SYS.`, `$JS.`, `$JSC.`) and no `_INBOX.`
+//! subject (the node's replies go there).
+//!
+//! Once a message may have left, nothing the server answers makes it
+//! "not sent": a JetStream answer over the caps, unreadable, or with a
+//! status is `unknown-outcome`, and so is a request's reply that carries
+//! a status other than the server's own "no responders".
 
 use std::io;
 use std::sync::Arc;
@@ -55,10 +60,11 @@ const DEFAULT_MAX_PAYLOAD: usize = 1 << 20;
 /// Server `PING`s left unanswered between calls before the connection is
 /// not reused.
 const MAX_OWED_PONGS: usize = 4;
-/// Subjects a guest may not publish to: the system account's, the
-/// JetStream API (a stream is the operator's to create), JetStream's
+/// Subjects a guest may not publish to: the system account's, JetStream's
+/// own (its API, under any domain, `$JS.<domain>.API.`: a stream is the
+/// operator's to create; acknowledgements and flow control), JetStream's
 /// cluster traffic, and the inboxes the node's own replies use.
-const REFUSED_PREFIXES: &[&str] = &["$SYS.", "$JS.API.", "$JSC.", "_INBOX."];
+const REFUSED_PREFIXES: &[&str] = &["$SYS.", "$JS.", "$JSC.", "_INBOX."];
 /// The status a server answers a request with when nobody listens.
 const NO_RESPONDERS: u16 = 503;
 
@@ -704,10 +710,34 @@ impl Conn {
         out.extend_from_slice(b"\r\nPING\r\n");
         *sent = true;
         self.send(&out).await?;
+        match self.answer(sid, reply_to, jetstream, caps).await {
+            // The stream may have kept the message: its answer passing a
+            // cap says nothing of that.
+            Err(ReadError::TooLarge) if jetstream => Ok((
+                Err(Failure::Unknown(
+                    "the stream's answer passed the binding's caps: the message may have been \
+                     kept"
+                        .into(),
+                )),
+                false,
+            )),
+            other => other,
+        }
+    }
 
+    /// Reads what the server answers a call sent with the subscription id
+    /// `sid` and the reply subject `reply_to`.
+    async fn answer(
+        &mut self,
+        sid: u64,
+        reply_to: Option<String>,
+        jetstream: bool,
+        caps: (u64, u64),
+    ) -> Result<(Result<Answer, Failure>, bool), ReadError> {
         // Until the `PONG` (the server has the message) and, for a reply,
-        // the reply, or a refusal.
-        let max_message = if wants_reply { caps.1 } else { 0 };
+        // the reply, or a refusal. A message on no subscription of the
+        // call's is a protocol error whatever its size.
+        let max_message = caps.1;
         let (mut pong, mut refused, mut got) = (false, None::<String>, None);
         while !(pong && (reply_to.is_none() || got.is_some() || refused.is_some())) {
             match self.next(max_message).await? {
@@ -786,9 +816,13 @@ impl Conn {
             }
             return Ok((ack(&payload), reusable));
         }
+        // A status other than the server's "no responders": the request
+        // reached someone, who may have acted on it.
         if let Some(code) = status {
             return Ok((
-                Err(Failure::Server(format!("the reply has status {code}"))),
+                Err(Failure::Unknown(format!(
+                    "the reply carried status {code}: the request may have been acted on"
+                ))),
                 reusable,
             ));
         }
@@ -809,21 +843,30 @@ pub(super) fn ack(payload: &[u8]) -> Result<Answer, Failure> {
     };
     let value: serde_json::Value = serde_json::from_slice(payload).map_err(|_| unknown())?;
     if let Some(error) = value.get("error") {
+        // A refusal only when it reads as one whole, and gives no sequence
+        // (a server sends `"seq":0` beside a refusal): anything less may
+        // hide a message the stream kept.
         let code = |key: &str| {
             error
                 .get(key)
                 .and_then(serde_json::Value::as_u64)
                 .and_then(|c| u16::try_from(c).ok())
-                .unwrap_or(0)
         };
+        let (Some(code), Some(err_code), Some(description)) = (
+            code("code"),
+            code("err_code"),
+            error.get("description").and_then(serde_json::Value::as_str),
+        ) else {
+            return Err(unknown());
+        };
+        let sequence = value.get("seq").map(serde_json::Value::as_u64);
+        if !matches!(sequence, None | Some(Some(0))) || code < 400 {
+            return Err(unknown());
+        }
         return Err(Failure::Jetstream(JetstreamError {
-            code: code("code"),
-            err_code: code("err_code"),
-            description: error
-                .get("description")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or_default()
-                .to_owned(),
+            code,
+            err_code,
+            description: description.to_owned(),
         }));
     }
     let stream = value

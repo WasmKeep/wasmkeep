@@ -119,9 +119,10 @@ With `not-allowed`, before any byte leaves the node:
 - a subject that is empty, longer than 1,024 bytes, holds whitespace or a
   control character, has an empty token (`a..b`), or holds a wildcard
   (`*`, `>`): a message is published to one subject;
-- a subject of the server's own: `$SYS.` (the system account), `$JS.API.`
-  (the JetStream API: a stream, a consumer or a key-value bucket is the
-  operator's to create, with the `nats` tool), `$JSC.`;
+- a subject of the server's own: `$SYS.` (the system account), `$JS.`
+  (JetStream's API under any domain, its acknowledgements and flow
+  control: a stream, a consumer or a key-value bucket is the operator's
+  to create, with the `nats` tool), `$JSC.`;
 - an `_INBOX.` subject: the node's replies come there;
 - a header name that is empty or holds a space, a `:` or a character
   outside printable ASCII, or a value with a line break or a control
@@ -143,12 +144,12 @@ holds: **a message the app must not send twice needs a key.**
 | Error | What it means | Send it again? |
 | --- | --- | --- |
 | `server` | The server refused the message (permissions); nothing was published | After fixing the cause |
-| `no-responders` | Nobody listens: no subscriber for a request, no stream for a publish to a stream; nothing was kept | Yes |
+| `no-responders` | Nobody listens: no subscriber for a request, no stream for a publish to a stream; nothing was kept. Read from the server's `503` status: a responder that answers that status itself is read the same | Yes |
 | `jetstream` | The stream refused the message and did not keep it | After fixing the cause |
 | `not-allowed` | No such binding, another kind, the class is not listed, no URL, or a refused subject or header; nothing sent | No |
 | `unavailable` | Nothing was sent: `pool busy`, `node busy`, `not held`, the connect failed | Yes |
 | `timeout` | The deadline passed after the message was sent: it may have been delivered, or kept by a stream | Only if keyed |
-| `unknown-outcome` | The connection broke once a byte may have left, or a stream's answer could not be read: it may have been delivered or kept | Only if keyed |
+| `unknown-outcome` | The connection broke once a byte may have left; a stream's answer could not be read, carried a status or passed the caps; or a request's reply carried a status: it may have been delivered or kept | Only if keyed |
 | `too-large` | The message passed a limit (not sent), or a request's reply passed the binding's caps (the request went) | A publish: no; a request: only if keyed |
 
 **How to key a message.** For a stream, a `Nats-Msg-Id` header from the
@@ -182,9 +183,12 @@ The URL and the credentials are in no log line, metric, trace or error.
 A connect that fails reaches the guest as `unavailable("the connection
 could not be opened")` whatever the cause; the cause (refused by policy,
 TLS, `auth`) goes to the operator's log and to
-`wasmkeep_connect_connects_total`. A permissions error's text goes to the
-guest as the server sent it (it names the subject) and is never logged
-by the node.
+`wasmkeep_connect_connects_total`. A permissions error's text and a
+stream's refusal go to the guest as the server sent them (they name the
+subject) and are never logged by the node. That text, like a reply, is
+the server's: a server that has the binding's credentials could send
+them back, so a binding's URL is only as secret as its server is
+trusted.
 
 ## Pools
 
