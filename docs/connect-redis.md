@@ -36,8 +36,9 @@ file). Its grammar is closed:
   port (6379); from 0.15, up to eight hosts separated by commas, each
   with its own port (`:pw@r1,r2:6380` before the index), accepted under the same
   floor as for [PostgreSQL](connect-postgres.md#declare-the-binding-set-its-url)
-  (in [cluster mode](#a-redis-or-valkey-cluster) the hosts are seeds;
-  otherwise a connection goes to the first that opens);
+  (in [cluster mode](#a-redis-or-valkey-cluster) the hosts are seeds, in
+  [sentinel mode](#redis-or-valkey-sentinel) the sentinels; otherwise a
+  connection goes to the first that opens);
 - an optional database index, `/0` to `/9999` (0 when absent).
 
 Anything else (a query such as `?db=1`, a fragment, an empty or repeated
@@ -214,6 +215,93 @@ hostname`), or IP addresses in their certificates.
 No node's address reaches the guest, a log line or a metric. A replica is
 never read from: every call goes to a primary.
 
+## Redis or Valkey Sentinel
+
+From 0.15, `mode = "sentinel"` on the binding reaches a primary that
+Redis Sentinel or Valkey Sentinel watches and fails over:
+
+```toml
+[connections.cache]
+kind = "redis"
+classes = ["sessions"]
+mode = "sentinel"
+master = "mymaster"   # the name the sentinels monitor the primary under
+```
+
+`master` is required with this mode and refused without it: 1 to 64
+letters, digits, `.`, `_` or `-`. The two modes exclude each other (one
+`mode` key). A version with them is deployed under the same floor as
+`mode = "cluster"`. The URL's hosts are the sentinels, up to eight, each
+with its port (write it: a host without one is 6379, and sentinels
+usually listen on 26379):
+
+```text
+redis://:password@sentinel-1:26379,sentinel-2:26379,sentinel-3:26379/0
+```
+
+- **The primary is asked of the sentinels.** Before a call, unless the
+  binding already knows its primary, the node asks the sentinels in the
+  URL's order (`SENTINEL get-master-addr-by-name`), over a connection of
+  its own to each, until one names a primary. One call asks at a time;
+  the others wait for its answer. The sentinels get that question and
+  nothing else: no command of a guest goes to them.
+- **Every address a sentinel names is checked** against the
+  [connection policy](#where-a-connection-may-go) before the node sends
+  it anything: its name resolved, and at least one of its addresses
+  inside an `--allow-connection` range (or public, over TLS). An address
+  outside it is never dialled: the next sentinel is asked, and when none
+  named an allowed primary the call answers `not-allowed`. Open the
+  subnet of the primary and its replicas, since a failover moves the
+  primary to a replica's address.
+- **The primary is confirmed.** A new connection asks its server `ROLE`
+  after `AUTH` and `SELECT`, and is kept only on a primary; a pooled
+  connection asks again before a call once its last answer is a second
+  old. A server that is no longer the primary answers the call
+  `unavailable` (nothing was sent), its connection is closed and the
+  sentinels are asked again. The URL's user needs `ROLE` (it is in
+  `@admin`; the default user has it).
+- **After a failover.** A write sent to a server that became a replica
+  answers its `READONLY` error: the command did not run, and it is not
+  sent again (a script's own error can read the same after it wrote).
+  That connection is closed. An `atomic` block queued there answers
+  `unavailable`: none of it ran. The sentinels are asked again after a
+  call that met trouble (a connect that failed, a connection that broke,
+  a timeout) and every two seconds while calls come, in the background,
+  so the binding moves to the new primary without a restart, and every
+  idle connection to the old one is closed. A call cut by the failover
+  after a byte left answers `unknown-outcome`, before that
+  `unavailable`, as for every connection.
+- **Credentials and TLS.** One URL's credentials serve the sentinels and
+  the primary: give the sentinels the same password or ACL user
+  (`requirepass`, or `user` in their configuration). A sentinel with no
+  password at all, which answers `AUTH` that none is configured, is
+  asked without one. Over `rediss://` the sentinels and the primary are
+  reached over TLS; each certificate is verified against the name it is
+  reached by: a sentinel's from the URL, the primary's from the
+  sentinel's answer (an IP address, unless the sentinels announce names:
+  `sentinel announce-hostnames yes` with `resolve-hostnames yes`), so put
+  that name or address in the primary's certificate. A connection to a
+  sentinel takes one of the node's connector sockets while it asks, and
+  is closed after the answer.
+- Commands otherwise behave as without a mode: one server's `command`,
+  `pipeline` and `atomic`, the same refusals, caps and timeouts, the
+  URL's database index.
+
+Sentinel's replication is asynchronous, so a failover can lose writes
+the old primary acknowledged before its replica took them, and writes it
+took after the replica stopped following it, whatever the client does:
+the node bounds how long it goes on writing to the old primary (a
+second or two once the sentinels name the new one), nothing more. Keep
+writes keyed ([the failure model](#the-failure-model)), and set
+`min-replicas-to-write` on the servers if losing them matters.
+
+No address a sentinel names reaches the guest, a log line or a metric,
+and the password is in none of them. The sentinels are trusted to name
+the primary: the node sends the URL's credentials to the server they
+name once the connection policy admits it (and, over TLS, once its
+certificate matches), so keep the sentinels as trusted as the servers,
+and the `--allow-connection` ranges as narrow as the servers' subnet.
+
 ## The failure model
 
 Everything [the PostgreSQL page](connect-postgres.md#the-failure-model)
@@ -223,7 +311,7 @@ holds: **every external write must be safe to run twice.**
 | Error | What it means | Run it again? |
 | --- | --- | --- |
 | `server` (`command` only) | The server answered an error; the command did not run | After fixing the cause |
-| `not-allowed` | No such binding, another kind, the class is not listed, no URL, a refused command, or a block the server refused; nothing ran | No |
+| `not-allowed` | No such binding, another kind, the class is not listed, no URL, a refused command, a block the server refused, or a server outside the policy that a cluster or a sentinel named; nothing ran | No |
 | `unavailable` | Nothing of the call ran: `pool busy`, `node busy`, `not held`, the connect failed, or the server refused a block for now (loading, busy, a cluster's slot migrating or down), or a cluster's slot kept moving | Yes, it cannot run twice |
 | `timeout` | The deadline passed after the call was sent: what it changes may have happened, and may still | Only if keyed |
 | `unknown-outcome` | The connection broke once a byte may have left: what it changes may have happened | Only if keyed |

@@ -457,36 +457,71 @@ pub struct Connection {
     pub pooler: Option<Pooler>,
     /// `mode` (Redis only, from 0.15): how the binding reaches its server.
     /// `None` is one server (or the first of the URL's hosts that opens).
-    /// Written as a trailing `mode=<mode>` token only when set.
+    /// Written as a trailing `mode=<mode>` token only when set, followed
+    /// in sentinel mode by `master=<name>`.
     pub mode: Option<RedisMode>,
 }
 
 /// How a Redis binding reaches its servers (`mode` on a binding; ADR
 /// 0032, section 4).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum RedisMode {
     /// A Redis or Valkey cluster: the URL's hosts are seeds, the slot map
     /// comes from the cluster, each command goes to its key's primary and
     /// redirects are followed.
     Cluster,
+    /// Redis or Valkey Sentinel: the URL's hosts are sentinels, asked in
+    /// order for the address of the primary they know as `master`; every
+    /// call goes to that primary.
+    Sentinel {
+        /// The name the sentinels monitor the primary under (`master` on
+        /// a binding), [`RedisMode::valid_master`].
+        master: String,
+    },
 }
+
+/// The longest name of a primary a binding may ask sentinels for.
+pub const MAX_MASTER_NAME: usize = 64;
 
 impl RedisMode {
     /// Its name in the project file and on the manifest line.
     #[must_use]
-    pub fn name(self) -> &'static str {
+    pub fn name(&self) -> &'static str {
         match self {
             Self::Cluster => "cluster",
+            Self::Sentinel { .. } => "sentinel",
         }
     }
 
-    /// The mode a name gives, or `None`.
+    /// The name of the primary the sentinels are asked for, in sentinel
+    /// mode.
+    #[must_use]
+    pub fn master(&self) -> Option<&str> {
+        match self {
+            Self::Cluster => None,
+            Self::Sentinel { master } => Some(master),
+        }
+    }
+
+    /// The mode a name gives without a primary's name (`cluster`), or
+    /// `None`.
     #[must_use]
     pub fn named(name: &str) -> Option<Self> {
         match name {
             "cluster" => Some(Self::Cluster),
             _ => None,
         }
+    }
+
+    /// Whether `name` may name a primary on a manifest line: 1 to
+    /// [`MAX_MASTER_NAME`] bytes of ASCII letters, digits, `.`, `_` and
+    /// `-`, so that it is one token of the line and never needs quoting.
+    #[must_use]
+    pub fn valid_master(name: &str) -> bool {
+        (1..=MAX_MASTER_NAME).contains(&name.len())
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
     }
 }
 
@@ -584,6 +619,14 @@ impl Connection {
                 "connection {binding}: mode applies to a redis connection only"
             ));
         }
+        if let Some(master) = self.mode.as_ref().and_then(RedisMode::master)
+            && !RedisMode::valid_master(master)
+        {
+            return Err(format!(
+                "connection {binding}: the master name is 1 to {MAX_MASTER_NAME} letters, digits, \
+                 `.`, `_` or `-`"
+            ));
+        }
         // Each class of a shared binding holds at most `pool - 1`
         // connections (ADR 0032, section 7): a pool of 1 would leave none.
         if self.pool < 2 && self.classes.len() > 1 {
@@ -606,9 +649,13 @@ impl Connection {
             keys.push_str(" pooler=");
             keys.push_str(pooler.name());
         }
-        if let Some(mode) = self.mode {
+        if let Some(mode) = &self.mode {
             keys.push_str(" mode=");
             keys.push_str(mode.name());
+            if let Some(master) = mode.master() {
+                keys.push_str(" master=");
+                keys.push_str(master);
+            }
         }
         format!(
             "connection {binding} {} {} {} {} {}{keys}\n",
@@ -670,6 +717,14 @@ impl Connection {
             None => None,
         };
         let mode = match next.and_then(|t| t.strip_prefix("mode=")) {
+            // `mode=sentinel` is always followed by its primary's name.
+            Some("sentinel") => {
+                let master = parts.next()?.strip_prefix("master=")?;
+                next = parts.next();
+                Some(RedisMode::Sentinel {
+                    master: master.to_owned(),
+                })
+            }
             Some(mode) => {
                 next = parts.next();
                 Some(RedisMode::named(mode)?)

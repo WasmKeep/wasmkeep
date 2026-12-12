@@ -63,7 +63,7 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 impl PgHosts {
-    pub(super) fn new(url: &ConnectionUrl, keys: Keys) -> Self {
+    pub(super) fn new(url: &ConnectionUrl, keys: &Keys) -> Self {
         Self {
             read_only: keys.read_only,
             several: url.hosts.len() > 1,
@@ -263,7 +263,7 @@ mod tests {
     #[test]
     fn a_binding_that_writes_keeps_only_a_writable_session() {
         let u = url("a:5432,b:5432,c:5432");
-        let hosts = PgHosts::new(&u, Keys::default());
+        let hosts = PgHosts::new(&u, &Keys::default());
         assert_eq!(names(&hosts.to_try(&u, &query())), ["a", "b", "c"]);
         assert!(!hosts.accept(&conn("a", STANDBY), 0));
         assert!(!hosts.accept(&conn("b", READ_ONLY), 1));
@@ -294,8 +294,9 @@ mod tests {
             read_only: true,
             pooler: false,
             cluster: false,
+            master: None,
         };
-        let hosts = PgHosts::new(&u, keys);
+        let hosts = PgHosts::new(&u, &keys);
         // Two rounds: a standby first, a primary on the second.
         assert_eq!(names(&hosts.to_try(&u, &query())), ["p", "s", "p", "s"]);
         assert!(!hosts.accept(&conn("p", PRIMARY), 0), "passed over");
@@ -312,7 +313,7 @@ mod tests {
         assert_eq!(hosts.fit(&conn("s", STANDBY), &query()), Fit::Use);
         // Every host known to be a primary: no standby to wait for.
         let u = url("p:5432,q:5432");
-        let hosts = PgHosts::new(&u, keys);
+        let hosts = PgHosts::new(&u, &keys);
         assert!(!hosts.accept(&conn("p", PRIMARY), 0), "q may be a standby");
         assert!(
             hosts.accept(&conn("q", PRIMARY), 1),
@@ -330,10 +331,11 @@ mod tests {
             let u = url("a:5432");
             let hosts = PgHosts::new(
                 &u,
-                Keys {
+                &Keys {
                     read_only,
                     pooler: false,
                     cluster: false,
+                    master: None,
                 },
             );
             assert_eq!(names(&hosts.to_try(&u, &query())), ["a"]);

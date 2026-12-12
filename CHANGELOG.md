@@ -148,6 +148,22 @@ The text under a version's heading is its GitHub release text
   `not-allowed`. Deployed under the same floor as `read-only` and
   `pooler` ([a Redis or Valkey cluster](docs/connect-redis.md#a-redis-or-valkey-cluster)).
 
+- **Redis and Valkey through Sentinel: `mode = "sentinel"` and `master`
+  on a Redis binding.** The URL's hosts are sentinels, asked in order for
+  the primary they monitor under `master`
+  (`SENTINEL get-master-addr-by-name`) with the URL's credentials and
+  TLS; the address they give is checked against `--allow-connection`
+  before it is dialled, and a call whose sentinels name only primaries
+  outside it answers `not-allowed`. A new connection is kept only on a
+  server that answers `ROLE` as a primary, and a pooled one asks again
+  before a call once a second has passed; one that meets `READONLY` is
+  closed and the sentinels asked again, as they are after a connect that
+  failed or a call cut short, and every two seconds while calls come.
+  Commands, pipelines and atomic blocks otherwise behave as without a
+  mode; a write cut by a failover answers `unknown-outcome`. Deployed
+  under the same floor as `mode = "cluster"`
+  ([Redis or Valkey Sentinel](docs/connect-redis.md#redis-or-valkey-sentinel)).
+
 ### Changed
 
 - **Under `existing` access, a deleted name is unknown again** once its

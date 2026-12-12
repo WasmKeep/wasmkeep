@@ -186,6 +186,8 @@ exit 0
         self.env['WASMKEEP_TEST_POSTGRES_STANDBY_URL'] = 'postgres://u:secret@standby.invalid/x'
         self.env['WASMKEEP_TEST_PGBOUNCER_URL'] = 'postgres://u:secret@pgbouncer.invalid/x'
         self.env['WASMKEEP_TEST_REDIS_CLUSTER'] = 'node1.invalid:7000,node2.invalid:7000'
+        self.env['WASMKEEP_TEST_REDIS_SENTINEL'] = 'redis://:secret@s1.invalid:26379'
+        self.env['WASMKEEP_TEST_REDIS_SENTINEL_MASTER'] = 'mymaster'
 
     def given_mysql(self):
         """The MySQL, the MariaDB and the MySQL failover pair named, so that none is started."""
@@ -328,6 +330,23 @@ exit 0
         self.assertRegex(calls, r'valkey-cli --cluster create 127\.0\.0\.1:\d+ 127\.0\.0\.1:\d+ 127\.0\.0\.1:\d+')
         self.assertEqual(calls.count('docker rm -f wasmkeep-connect-vcluster-'), 3)
         self.assertNotIn('the Redis cluster', result.stdout.split('== not run')[-1])
+
+    def test_connect_starts_a_valkey_primary_its_replica_and_three_sentinels(self):
+        self.docker()
+        self.write('crates/wasmkeep-server/tests/connect_redis_sentinel.rs', '')
+        self.given_pair_and_pooler()
+        del self.env['WASMKEEP_TEST_REDIS_SENTINEL']
+        self.env['WASMKEEP_TEST_POSTGRES_URL'] = 'postgres://u:secret@db.invalid/x'
+        self.env['WASMKEEP_TEST_REDIS_URL'] = 'redis://:secret@cache.invalid'
+        result, calls = self.run_check('--connect')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        # A primary, a replica of it and three sentinels watching it, on
+        # the host's network; each removed at the end.
+        self.assertRegex(calls, r'--replicaof 127\.0\.0\.1 \d+')
+        self.assertEqual(calls.count('exec valkey-sentinel'), 3)
+        self.assertIn('sentinel monitor mymaster 127.0.0.1', calls)
+        self.assertEqual(calls.count('docker rm -f wasmkeep-connect-vsentinel-'), 5)
+        self.assertNotIn('the Redis Sentinel', result.stdout.split('== not run')[-1])
 
     def test_connect_starts_a_mysql_and_a_mariadb_and_the_mysql_failover_pair(self):
         self.docker()

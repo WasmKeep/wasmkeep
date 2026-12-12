@@ -16,6 +16,10 @@
 //! - `MULTI` is sent alone and its `+OK` read before the block: a command
 //!   sent after a refused `MULTI` would run outside any transaction.
 //!
+//! - in sentinel mode ([`sentinel`]) a server's role is checked at the
+//!   handshake (`ROLE`) and again before a call once it is a second old,
+//!   and a `READONLY` error marks the connection as on a replica: it is
+//!   closed, never reused, and the binding asks its sentinels again;
 //! - a `MOVED` or `ASK` answer names another node of a cluster: its
 //!   address is never kept in a reply's text. In cluster mode
 //!   ([`cluster`]) the map learns it and the text is cut to `MOVED <slot>`
@@ -39,8 +43,10 @@ use super::wire::{Io, ReadError};
 use crate::secrets::Endpoint;
 
 pub(super) mod cluster;
+pub(super) mod sentinel;
 
 use cluster::{Redirect, Topology};
+use sentinel::Primary;
 
 /// The longest line the server may send: a status, an error, a length.
 pub(super) const MAX_LINE: usize = 1 << 20;
@@ -121,7 +127,8 @@ pub(super) enum Refusal {
 }
 
 /// What startup needs: credentials and the database index; in cluster
-/// mode the binding's map, which the handshake brings up to date.
+/// mode the binding's map, which the handshake brings up to date; in
+/// sentinel mode the binding's primary, whose role the handshake checks.
 pub(super) struct Startup<'a> {
     pub(super) user: &'a str,
     pub(super) password: &'a str,
@@ -130,6 +137,13 @@ pub(super) struct Startup<'a> {
     /// is this one.
     pub(super) at: &'a Endpoint,
     pub(super) cluster: Option<Arc<Topology>>,
+    /// Sentinel mode: the server must answer `ROLE` as a primary, and
+    /// tells the binding when it is found to be one no longer.
+    pub(super) sentinel: Option<Arc<Primary>>,
+    /// A connection to a sentinel, to ask it for the primary: a sentinel
+    /// that has no password (it answers `AUTH` that none is configured)
+    /// is asked without one.
+    pub(super) sentinel_auth: bool,
 }
 
 /// One open connection, authenticated, on its database.
@@ -150,6 +164,13 @@ pub(super) struct Conn {
     /// A question of the node's own failed after the call's answers were
     /// read: the connection is not handed out again.
     spoiled: bool,
+    /// Sentinel mode: the binding's primary.
+    sentinel: Option<Arc<Primary>>,
+    /// Sentinel mode: when the server last answered `ROLE` as a primary.
+    role_checked: tokio::time::Instant,
+    /// Sentinel mode: the server was found not to be the primary
+    /// (`READONLY`, or `ROLE`): closed, never reused.
+    on_replica: bool,
 }
 
 /// Wraps `tcp` in TLS unless the connection is plain (`rediss://`: a
@@ -318,6 +339,9 @@ impl Conn {
             cluster: s.cluster.clone(),
             unknown: Vec::new(),
             spoiled: false,
+            sentinel: s.sentinel.clone(),
+            role_checked: tokio::time::Instant::now(),
+            on_replica: false,
         };
         // A startup answer is small: anything bigger is not Redis.
         let budget = || Budget::new(16, 4096);
@@ -332,6 +356,9 @@ impl Conn {
             conn.send(&out).await.map_err(|_| ConnectFailure::Failed)?;
             match conn.read_reply(&mut budget()).await {
                 Ok(Ok(nodes)) if matches!(nodes.as_slice(), [Node::Status(s)] if s == "OK") => {}
+                // A sentinel without a password: asked without one. The
+                // answer itself is never kept.
+                Ok(Err(e)) if s.sentinel_auth && sentinel::no_password(&e) => {}
                 Ok(_) => return Err(ConnectFailure::Auth),
                 Err(_) => return Err(ConnectFailure::Failed),
             }
@@ -360,6 +387,16 @@ impl Conn {
         }
         if !conn.buf.is_empty() {
             return Err(ConnectFailure::Failed);
+        }
+        // Sentinel mode: the server the sentinels named must be the
+        // primary now; a replica (a failover since) is not this binding's,
+        // and the sentinels are asked again.
+        if conn.sentinel.is_some() {
+            match conn.confirm_primary().await {
+                Ok(true) => {}
+                Ok(false) => return Err(ConnectFailure::Failed),
+                Err(_) => return Err(ConnectFailure::Failed),
+            }
         }
         // Cluster mode: the map from this node's answer, before any call,
         // at most once a second for the binding once it has one. A server
@@ -414,11 +451,81 @@ impl Conn {
         }
     }
 
+    /// Sentinel mode: whether the connection's role is to be confirmed
+    /// before its next call (it was last more than
+    /// [`sentinel::ROLE_RECHECK`] ago).
+    pub(super) fn role_due(&self) -> bool {
+        self.sentinel.is_some() && self.role_checked.elapsed() >= sentinel::ROLE_RECHECK
+    }
+
+    /// Sentinel mode: the server was found not to be the primary.
+    pub(super) fn on_replica(&self) -> bool {
+        self.on_replica
+    }
+
+    /// Asks the server its role (`ROLE`) under a small budget of its own:
+    /// whether it is a primary. One that is not is marked so, and the
+    /// binding's primary is asked of the sentinels again. The answer
+    /// (which lists the replicas' addresses) is never kept.
+    pub(super) async fn confirm_primary(&mut self) -> Result<bool, ReadError> {
+        let mut out = Vec::new();
+        encode(&mut out, &[b"ROLE".to_vec()]);
+        self.send(&out).await?;
+        let mut budget = Budget::new(sentinel::ROLE_BUDGET.0, sentinel::ROLE_BUDGET.1);
+        let primary = match self.read_reply(&mut budget).await? {
+            Ok(nodes) => sentinel::is_primary_role(&nodes),
+            Err(_) => false,
+        };
+        if primary {
+            self.role_checked = tokio::time::Instant::now();
+        } else {
+            self.not_primary();
+        }
+        Ok(primary)
+    }
+
+    /// The server is not the binding's primary (any more): this
+    /// connection is not handed out again, and the binding asks the
+    /// sentinels.
+    fn not_primary(&mut self) {
+        self.on_replica = true;
+        self.spoiled = true;
+        if let Some(p) = &self.sentinel {
+            p.suspect();
+        }
+    }
+
+    /// Asks a sentinel for the address of the primary it knows as
+    /// `master`, under a small budget: the reply's nodes, or the
+    /// sentinel's error. Never logged.
+    pub(super) async fn ask_sentinel(
+        &mut self,
+        master: &str,
+    ) -> Result<Result<Vec<Node>, String>, ReadError> {
+        let mut out = Vec::new();
+        encode(
+            &mut out,
+            &[
+                b"SENTINEL".to_vec(),
+                b"get-master-addr-by-name".to_vec(),
+                master.as_bytes().to_vec(),
+            ],
+        );
+        self.send(&out).await?;
+        let mut budget = Budget::new(sentinel::ANSWER_BUDGET.0, sentinel::ANSWER_BUDGET.1);
+        self.read_reply(&mut budget).await
+    }
+
     /// A server error as the whole reply: a redirect's address is taken
     /// out of it (ADR 0032, section 9). In cluster mode the map learns the
     /// redirect and the text keeps its kind and slot for the router;
-    /// otherwise it is [`cluster::NOT_FOLLOWED`].
+    /// otherwise it is [`cluster::NOT_FOLLOWED`]. In sentinel mode a
+    /// `READONLY` error says the server is a replica now: the connection
+    /// is closed after the call and the primary asked for again.
     fn server_error(&mut self, e: String) -> String {
+        if self.sentinel.is_some() && code(&e) == Some("READONLY") {
+            self.not_primary();
+        }
         let Some(r) = cluster::redirect(&e, self.at.as_ref()) else {
             // One that does not read as a redirect may still name a node.
             return if cluster::is_redirect_code(&e) {
@@ -564,6 +671,11 @@ impl Conn {
                         // A whole reply too: one node of the answer.
                         budget.node()?;
                         return Ok(Err(self.server_error(e)));
+                    }
+                    // Sentinel mode: an `EXEC` result's `READONLY` says the
+                    // server is a replica now, as a whole reply's does.
+                    if self.sentinel.is_some() && code(&e) == Some("READONLY") {
+                        self.not_primary();
                     }
                     // Nested (a script's table): never followed.
                     if cluster::is_redirect_code(&e) {
@@ -764,6 +876,12 @@ impl Conn {
                     Some((_, q)) if code(&q).is_some_and(|c| TRANSIENT_QUEUED.contains(&c)) => {
                         Refusal::Transient(q)
                     }
+                    // Sentinel mode: queued on a server that became a
+                    // replica; the block ran nowhere, and the next call
+                    // goes to the primary the sentinels name.
+                    Some((_, q)) if self.sentinel.is_some() && code(&q) == Some("READONLY") => {
+                        Refusal::Transient(q)
+                    }
                     Some((i, q)) => {
                         Refusal::Refused(format!("command {i} was refused while queueing: {q}"))
                     }
@@ -902,6 +1020,9 @@ mod tests {
             cluster: None,
             unknown: Vec::new(),
             spoiled: false,
+            sentinel: None,
+            role_checked: tokio::time::Instant::now(),
+            on_replica: false,
         };
         conn.read_reply(&mut Budget::new(budget.0, budget.1)).await
     }
@@ -958,6 +1079,9 @@ mod tests {
             cluster: Some(Arc::clone(&map)),
             unknown: Vec::new(),
             spoiled: false,
+            sentinel: None,
+            role_checked: tokio::time::Instant::now(),
+            on_replica: false,
         };
         let moved = conn
             .read_reply(&mut Budget::new(10, 100))

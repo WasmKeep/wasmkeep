@@ -135,6 +135,7 @@ const CONNECTION: &[&str] = &[
     "read-only",
     "pooler",
     "mode",
+    "master",
 ];
 
 /// A position in the file, for errors: `path:line:column`.
@@ -806,7 +807,8 @@ fn parse_inner(text: &str, path: &Path, app_only: bool) -> Result<Project, Strin
 /// `[connections.<binding>]` (ADR 0032, section 3): `kind` and `classes`
 /// required, `pool`, `max-rows`, `max-bytes`, and for a `postgres` binding
 /// `read-only` (a boolean) and `pooler` (`"transaction"`), for a `redis`
-/// binding `mode` (`"cluster"`), optional, any
+/// binding `mode` (`"cluster"`, or `"sentinel"` with `master`, the name
+/// the sentinels monitor the primary under), optional, any
 /// other key refused. A class listed must be one of the file's, or `_front` beside a
 /// `[front]`; at most eight bindings.
 fn connections(
@@ -913,19 +915,46 @@ fn connections(
                 }
             },
         };
-        let mode = match string(src, ct, "mode", &what)? {
-            None => None,
-            Some(mode) => match wasmkeep_server::apps::RedisMode::named(&mode) {
-                Some(m) => Some(m),
-                None => {
-                    let span = get(ct, "mode").map_or(value.span(), |(_, v)| v.span());
+        let master = string(src, ct, "master", &what)?;
+        let mode_span = || get(ct, "mode").map_or(value.span(), |(_, v)| v.span());
+        let mode = match (string(src, ct, "mode", &what)?, master) {
+            (None, None) => None,
+            (Some(mode), Some(master)) if mode == "sentinel" => {
+                if !wasmkeep_server::apps::RedisMode::valid_master(&master) {
+                    let span = get(ct, "master").map_or(value.span(), |(_, v)| v.span());
                     return src.err(
                         span,
-                        if mode == "sentinel" {
-                            format!("{what} mode: \"sentinel\" is not built yet; this version carries \"cluster\"")
-                        } else {
-                            format!("{what} mode: expected \"cluster\", got {mode:?}")
-                        },
+                        format!(
+                            "{what} master: a master name is 1 to {} letters, digits, `.`, `_` \
+                             or `-`, got {master:?}",
+                            wasmkeep_server::apps::MAX_MASTER_NAME
+                        ),
+                    );
+                }
+                Some(wasmkeep_server::apps::RedisMode::Sentinel { master })
+            }
+            (Some(mode), None) if mode == "sentinel" => {
+                return src.err(
+                    mode_span(),
+                    format!(
+                        "{what} mode = \"sentinel\" needs master, the name the sentinels \
+                         monitor the primary under"
+                    ),
+                );
+            }
+            (_, Some(_)) => {
+                let span = get(ct, "master").map_or(value.span(), |(_, v)| v.span());
+                return src.err(
+                    span,
+                    format!("{what} master applies to mode = \"sentinel\" only"),
+                );
+            }
+            (Some(mode), None) => match wasmkeep_server::apps::RedisMode::named(&mode) {
+                Some(m) => Some(m),
+                None => {
+                    return src.err(
+                        mode_span(),
+                        format!("{what} mode: expected \"cluster\" or \"sentinel\", got {mode:?}"),
                     );
                 }
             },
@@ -1959,6 +1988,18 @@ env = ".env.dev"
             p.connections["cache"].mode,
             Some(wasmkeep_server::apps::RedisMode::Cluster)
         );
+        // `mode = "sentinel"` with the name the sentinels know the
+        // primary by.
+        let p = parse_ok(&format!(
+            "{base}[connections.cache]\nkind = \"redis\"\nclasses = [\"orders\"]\n\
+             mode = \"sentinel\"\nmaster = \"mymaster\"\n"
+        ));
+        assert_eq!(
+            p.connections["cache"].mode,
+            Some(wasmkeep_server::apps::RedisMode::Sentinel {
+                master: "mymaster".into()
+            })
+        );
         let parts = Parts {
             front: Some(Vec::new()),
             classes: vec![("orders".into(), Vec::new())],
@@ -2023,11 +2064,23 @@ env = ".env.dev"
             ),
             (
                 "[connections.main]\nkind = \"redis\"\nclasses = [\"orders\"]\nmode = \"sentinel\"\n",
-                "not built yet",
+                "mode = \"sentinel\" needs master",
+            ),
+            (
+                "[connections.main]\nkind = \"redis\"\nclasses = [\"orders\"]\nmaster = \"m\"\n",
+                "master applies to mode = \"sentinel\" only",
+            ),
+            (
+                "[connections.main]\nkind = \"redis\"\nclasses = [\"orders\"]\nmode = \"cluster\"\nmaster = \"m\"\n",
+                "master applies to mode = \"sentinel\" only",
+            ),
+            (
+                "[connections.main]\nkind = \"redis\"\nclasses = [\"orders\"]\nmode = \"sentinel\"\nmaster = \"my master\"\n",
+                "master name",
             ),
             (
                 "[connections.main]\nkind = \"redis\"\nclasses = [\"orders\"]\nmode = \"ring\"\n",
-                "mode: expected \"cluster\"",
+                "mode: expected \"cluster\" or \"sentinel\"",
             ),
             (
                 "[connections.main]\nkind = \"postgres\"\nclasses = [\"orders\"]\nmode = \"cluster\"\n",

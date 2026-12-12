@@ -66,6 +66,16 @@ What 0.15.0 changes for an operator, in one list:
   calls routed to it answer `not-allowed`. A binding without the mode
   pointed at a cluster node, which in 0.14 handed the guest the `MOVED`
   or `ASK` text naming another node, now gets a fixed text instead.
+- **A Redis binding reaches a primary through Sentinel with
+  `mode = "sentinel"` and `master = "<name>"`**
+  ([Redis or Valkey Sentinel](../connect-redis.md#redis-or-valkey-sentinel)):
+  the URL lists the sentinels (with their port, 26379 by default on the
+  sentinels' side; a host without a port is 6379), and the primary they
+  name must be inside `--allow-connection` (open the subnet of the
+  primary and its replicas), or the calls answer `not-allowed`. The
+  sentinels take the URL's credentials, or none if they have no password.
+  Gated like `mode = "cluster"`: refused during the roll and before the
+  finalize.
 - **Ended actors' records are removed, and under `existing` access a
   deleted name is unknown again after a day** (ADR 0054). Once the app is
   finalized at 0.15, the collecting node removes the ownership record and
