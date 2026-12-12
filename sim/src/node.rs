@@ -1135,12 +1135,12 @@ async fn start_check<B: Bucket, C: Clock>(
             met_removal = true;
             continue;
         }
-        // The released lease first read, gone: removed.
+        // The released or fenced lease first read, gone: removed.
         if matches!(&second, Ok(None))
             && first
                 .as_ref()
                 .and_then(|(b, _)| NodeLeaseObject::decode(b))
-                .is_some_and(|o| o.state == NodeState::Released)
+                .is_some_and(|o| matches!(o.state, NodeState::Released | NodeState::Fenced))
         {
             met_removal = true;
         }

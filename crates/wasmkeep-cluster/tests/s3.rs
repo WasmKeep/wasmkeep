@@ -559,6 +559,7 @@ async fn released_leases_are_removed_on_s3() {
         horizon_ms: 10_000,
         config: LeaseConfig::default_safe(),
         hold_back_ms: wasmkeep_cluster::lease_removal::HOLD_BACK_MS,
+        scan: wasmkeep_cluster::lease_removal::Scan::default(),
     };
     // Ahead of the wall clock as `now` is.
     struct Ahead;

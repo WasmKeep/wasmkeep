@@ -1967,6 +1967,15 @@ mod tests {
             }
             Ok(listed)
         }
+        async fn list_page(
+            &self,
+            prefix: &str,
+            after: Option<&str>,
+            max: usize,
+        ) -> Result<wasmkeep_cluster::store::Page, BucketError> {
+            let listed = Store::list(self, prefix).await?;
+            Ok(wasmkeep_cluster::store::page_of(listed, after, max))
+        }
         async fn list_dirs(&self, prefix: &str) -> Result<Vec<String>, BucketError> {
             self.inner.list_dirs(prefix).await
         }
@@ -2390,6 +2399,14 @@ mod tests {
         impl Store for Hangs {
             async fn list(&self, prefix: &str) -> Result<Vec<ObjectMeta>, BucketError> {
                 Store::list(&self.0, prefix).await
+            }
+            async fn list_page(
+                &self,
+                prefix: &str,
+                after: Option<&str>,
+                max: usize,
+            ) -> Result<wasmkeep_cluster::store::Page, BucketError> {
+                self.0.list_page(prefix, after, max).await
             }
             async fn list_dirs(&self, prefix: &str) -> Result<Vec<String>, BucketError> {
                 self.0.list_dirs(prefix).await

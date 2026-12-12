@@ -146,7 +146,12 @@ status`, `cluster verify`, draining, moving and deleting) and
   The lowest-id live node of each app removes its app's `released`
   leases a day after their release, the way `cluster forget` does after
   the finalize: the mark, then its delete, and never a lease an
-  ownership record still names. Nothing is removed until the app's
+  ownership record still names. From 0.15 it removes `fenced` leases the
+  same way, a day after their node's last write, and fences a `live`
+  lease not written for a day (by its own date and the bucket's), which
+  a later round then removes; it reads the records in a sweep of at most
+  ten pages a round, its cursor kept between rounds
+  ([ADR 0054](adr/0054-ownership-records-that-are-removed.md#8-the-scan-of-the-lease-remover-and-fenced-leases)). Nothing is removed until the app's
   upgrade to 0.9 is finalized and while a node of the app older than 0.9
   is live. A mark a removal left behind (its node stopped between the
   two steps) is deleted about 16 s after it was written, so a process
@@ -318,7 +323,7 @@ expiry. Startup, retries, changed deploys and lease lapses are excluded.
 | File sweep records (`blob-sweeps/`), on the collecting node only | 1 LIST per minute, even with no records | +0.017 LIST/s on that node |
 | Hourly file epoch cleanup and usage count, on the collecting node only | With no files: 4 GETs (two fresh reads each of `recreated` and `restored`), 2 LISTs and 1 PUT | +0.0011 GET/s, +0.0006 LIST/s, +0.0003 PUT/s on that node; code-derived, outside the short measurement |
 | Readiness and the node file | Readiness uses local state; the node file is read locally at start | 0 bucket GET/s |
-| Idle expiry, on one node, for an app whose classes expire | 2 LISTs (`owners/`, `alarms/`) every 10 minutes | 0.003 LIST/s on that node |
+| Idle expiry, on one node, for an app whose classes expire | 2 LISTs (`owners/<class>/`, `alarms/`) every 10 minutes for a small app; at most 10 pages of `owners/<class>/` per class per pass | 0.003 LIST/s on that node |
 
 **Between hourly passes: 3.350 GET/s, 0.333 PUT/s and 0.117 LIST/s
 per process, plus 0.017 LIST/s on the collecting node.**
@@ -940,7 +945,8 @@ lease; deleted objects are counted by `wasmkeep_history_collected_total`
 A sweep recovers lost **first passes** from ownership records that still
 name nobody at the writer's generation. The lowest-id live node among
 peers at 0.11 or later lists `owners/` every 30 minutes, ±10% jitter,
-first after 30 minutes. It judges at most 1,000 records older than
+first after 30 minutes, streaming the listing: it keeps only the 1,000
+oldest records it may judge, not the listing. It judges at most 1,000 records older than
 retention + skew + 10 minutes, in circular oldest-first order, four at once, and queues at
 most 500. A full queue or a busy pass can be recovered next round.
 A cursor on `(last_modified, key)` wraps so repeaters cannot monopolize

@@ -5,9 +5,12 @@
 //! An actor's ownership record is written when it is acquired and when it
 //! hibernates (the release). A record that names nobody and was last
 //! modified more than the class's limit ago is an actor idle at least that
-//! long, so one listing of `owners/<class>/` (keys, last-modified times and
-//! versions, no bodies) gives every candidate, and one listing of `alarms/`
-//! the actors with an alarm, which are left alone. The listing cannot tell
+//! long, so a listing of `owners/<class>/` (keys, last-modified times and
+//! versions, no bodies) gives the candidates, and one listing of `alarms/`
+//! the actors with an alarm, which are left alone. A pass lists a window of
+//! the class from a cursor that survives passes ([`next_cursor`]), so its
+//! cost does not grow with the records the class holds (ADR 0054, section
+//! 6). The listing cannot tell
 //! a released record from a held one: the expiry's own acquisition
 //! ([`crate::node_lease::Owners::acquire_unchanged`]) reads the record and
 //! takes it only if it names nobody and is still the version listed.
@@ -26,8 +29,18 @@ pub const MAX_IDLE_SECS: u64 = 100 * 365 * 24 * 60 * 60;
 /// How often the collecting node runs a pass (ms).
 pub const PASS_EVERY_MS: u64 = 10 * 60 * 1000;
 
-/// Expiries started per pass, at most.
-pub const MAX_PER_PASS: usize = 100;
+/// Expiries started per pass, at most (ADR 0054, section 6).
+pub const MAX_PER_PASS: usize = 1_000;
+
+/// Pages of `owners/<class>/` a pass lists per class, at most, from the
+/// class's cursor ([`next_cursor`]): ten pages of
+/// [`PAGE`](crate::store::PAGE) keys, so a whole class takes its records
+/// over 10,000 passes (#479).
+pub const PAGES_PER_PASS: usize = 10;
+
+/// Visits a pass starts before it looks at the clock again: it starts no
+/// more once its period has passed.
+pub const VISITS_PER_ROUND: usize = 100;
 
 /// Expiries running at once on the collecting node.
 pub const PARALLEL: usize = 4;
@@ -157,7 +170,26 @@ impl Listed {
 /// than `idle_ms` before `now_ms`, with a version, not among `alarmed`
 /// (names with an entry in the alarm index, encoded as record keys are),
 /// and not `skip`ped (records this node knows to be held, or that an
-/// earlier pass found changed). Oldest first, at most `max`.
+/// earlier pass found changed). In the listing's order.
+pub fn due(
+    listed: Vec<Listed>,
+    alarmed: &BTreeSet<String>,
+    skip: impl Fn(&Listed) -> bool,
+    now_ms: u64,
+    idle_ms: u64,
+) -> Vec<Listed> {
+    listed
+        .into_iter()
+        .filter(|l| {
+            now_ms.saturating_sub(l.idle_origin_ms()) > idle_ms
+                && !l.version.is_empty()
+                && !alarmed.contains(&l.name)
+                && !skip(l)
+        })
+        .collect()
+}
+
+/// [`due`], oldest first, at most `max`.
 pub fn candidates(
     listed: Vec<Listed>,
     alarmed: &BTreeSet<String>,
@@ -166,18 +198,35 @@ pub fn candidates(
     idle_ms: u64,
     max: usize,
 ) -> Vec<Listed> {
-    let mut out: Vec<Listed> = listed
-        .into_iter()
-        .filter(|l| {
-            now_ms.saturating_sub(l.idle_origin_ms()) > idle_ms
-                && !l.version.is_empty()
-                && !alarmed.contains(&l.name)
-                && !skip(l)
-        })
-        .collect();
+    let mut out = due(listed, alarmed, skip, now_ms, idle_ms);
     out.sort_by(|a, b| (a.idle_origin_ms(), &a.name).cmp(&(b.idle_origin_ms(), &b.name)));
     out.truncate(max);
     out
+}
+
+/// Where a class's next pass starts listing, after a pass over a window
+/// of its records (ADR 0054, section 6; #479). The pass lists at most
+/// [`PAGES_PER_PASS`] pages from the class's cursor and visits the due
+/// records of that window in the listing's order. `listed_to`: the last
+/// key the window listed, `None` if the listing reached the class's end.
+/// `visited`: the last record the pass visited. `cut`: the pass stopped
+/// with due records of the window not visited (its budget spent, its
+/// period over).
+///
+/// Cut, the next pass lists again from just after the last record visited
+/// (or from where this one began, if it visited none), so no due record
+/// waits a whole cycle for the budget; otherwise from after the window, or
+/// from the class's first record once the window reached its end. The
+/// cursor only moves forward within a cycle: a pass that visits a record
+/// moves it past that record.
+#[must_use]
+pub fn next_cursor(
+    from: Option<String>,
+    listed_to: Option<String>,
+    visited: Option<String>,
+    cut: bool,
+) -> Option<String> {
+    if cut { visited.or(from) } else { listed_to }
 }
 
 /// Whether node `me` is the one that collects: the lowest id among the
@@ -385,6 +434,65 @@ mod tests {
         budget.spend(0, MAX_PER_PASS - 1);
         assert_eq!(budget.round(), 1);
         assert_eq!(budget.deleted, MAX_DELETED_PER_PASS);
+    }
+
+    /// #479: passes over windows of a class, with a budget smaller than
+    /// what is due, visit every due record once per cycle, in key order,
+    /// the cursor only moving forward; a window not cut moves past
+    /// itself, and the class's end wraps to its start.
+    #[test]
+    fn windows_with_a_cursor_visit_every_due_record() {
+        let names: Vec<String> = (0..25).map(|i| format!("r{i:02}")).collect();
+        let all: Vec<Listed> = names
+            .iter()
+            .map(|n| {
+                // Some records are young.
+                let at = if n.ends_with('1') { 9_500 } else { 1_000 };
+                listed(n, at, "v")
+            })
+            .collect();
+        let want: Vec<String> = due(all.clone(), &BTreeSet::new(), |_| false, 10_000, 1_000)
+            .into_iter()
+            .map(|l| l.name)
+            .collect();
+        assert!(want.len() < all.len());
+        let (window, budget) = (7, 3);
+        let mut cursor: Option<String> = None;
+        let mut visited: Vec<String> = Vec::new();
+        for _ in 0..40 {
+            let from = cursor.clone();
+            let page: Vec<Listed> = all
+                .iter()
+                .filter(|l| from.as_ref().is_none_or(|c| &l.name > c))
+                .take(window + 1)
+                .cloned()
+                .collect();
+            let listed_to = (page.len() > window).then(|| page[window - 1].name.clone());
+            let page: Vec<Listed> = page.into_iter().take(window).collect();
+            let due_here = due(page, &BTreeSet::new(), |_| false, 10_000, 1_000);
+            let chosen: Vec<String> = due_here
+                .iter()
+                .take(budget)
+                .map(|l| l.name.clone())
+                .collect();
+            let cut = due_here.len() > chosen.len();
+            visited.extend(chosen.iter().cloned());
+            cursor = next_cursor(from.clone(), listed_to, chosen.last().cloned(), cut);
+            if let (Some(before), Some(after)) = (&from, &cursor) {
+                assert!(after > before, "the cursor went back: {before} to {after}");
+            }
+            if cursor.is_none() {
+                break;
+            }
+        }
+        assert!(cursor.is_none(), "the cycle never ended");
+        assert_eq!(visited, want, "each due record once, in key order");
+        // Cut with nothing visited: where it began.
+        assert_eq!(
+            next_cursor(Some("a".into()), Some("z".into()), None, true),
+            Some("a".into())
+        );
+        assert_eq!(next_cursor(None, None, None, false), None);
     }
 
     #[test]

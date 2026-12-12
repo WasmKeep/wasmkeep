@@ -2212,9 +2212,10 @@ async fn the_start_check_names_what_changed_the_object() {
 /// whose start check is watching the released lease usually reads it,
 /// then nothing, and never the mark (ADR 0043). A released lease that is
 /// gone is no other writer: the check runs again in full over no object,
-/// and the node creates its lease. Only a released one: a live or fenced
-/// lease, or a heartbeat from before node leases, that goes absent
-/// during the check is still a deletion, and the start stops.
+/// and the node creates its lease. The same for a fenced one, which the
+/// live nodes remove too from 0.15 (ADR 0054, section 8). A live lease,
+/// or a heartbeat from before node leases, that goes absent during the
+/// check is still a deletion, and the start stops.
 #[tokio::test]
 async fn a_forget_that_ends_between_two_reads_of_the_start_check_lets_the_start_go_on() {
     // Its own earlier lease, of this version: an older one is a skipped
@@ -2231,37 +2232,36 @@ async fn a_forget_that_ends_between_two_reads_of_the_start_check_lets_the_start_
         now_ms()
     );
     let key = StorePath::from("nodes/a");
-    // Released: the start goes on.
-    let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
-    store
-        .put(&key, lease("released").into_bytes().into())
-        .await
-        .unwrap();
-    let a = fast_node("a", &store);
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    // The mark was there for less than the time between two reads.
-    store.delete(&key).await.unwrap();
-    let deleted = std::time::Instant::now();
-    a.identity().await.unwrap();
-    // The whole check ran again (ttl plus grace, 1.2 s here).
-    assert!(
-        deleted.elapsed() >= Duration::from_millis(1_100),
-        "started {:?} after the delete",
-        deleted.elapsed()
-    );
-    let body = store.get(&key).await.unwrap().bytes().await.unwrap();
-    let instance = a.membership.instance().unwrap().to_owned();
-    assert!(
-        String::from_utf8_lossy(&body).starts_with(&format!("wasmkeep-node 3\nlive {instance}\n")),
-        "{}",
-        String::from_utf8_lossy(&body)
-    );
+    // Released or fenced: the start goes on.
+    for ended in ["released", "fenced"] {
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        store
+            .put(&key, lease(ended).into_bytes().into())
+            .await
+            .unwrap();
+        let a = fast_node("a", &store);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        // The mark was there for less than the time between two reads.
+        store.delete(&key).await.unwrap();
+        let deleted = std::time::Instant::now();
+        a.identity().await.unwrap();
+        // The whole check ran again (ttl plus grace, 1.2 s here).
+        assert!(
+            deleted.elapsed() >= Duration::from_millis(1_100),
+            "started {:?} after the delete",
+            deleted.elapsed()
+        );
+        let body = store.get(&key).await.unwrap().bytes().await.unwrap();
+        let instance = a.membership.instance().unwrap().to_owned();
+        assert!(
+            String::from_utf8_lossy(&body)
+                .starts_with(&format!("wasmkeep-node 3\nlive {instance}\n")),
+            "{}",
+            String::from_utf8_lossy(&body)
+        );
+    }
     // Anything else that goes absent: deleted, as before.
-    for (what, body) in [
-        ("live", lease("live")),
-        ("fenced", lease("fenced")),
-        ("old format", old),
-    ] {
+    for (what, body) in [("live", lease("live")), ("old format", old)] {
         let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
         if what == "old format" {
             // The unreadable object could belong to this app, so it
@@ -8260,4 +8260,41 @@ async fn a_node_deletes_only_the_move_request_with_its_id() {
         "{:?}",
         cluster.moves()
     );
+}
+
+/// Idle expiry's window (ADR 0054, section 6; #479): at most
+/// `PAGES_PER_PASS` pages of 1,000 records of a class a pass, its cursor
+/// the last name listed; from there the next window lists the rest and
+/// says the class's end was reached. A pass starts up to 1,000 expiries.
+#[tokio::test]
+async fn an_expiry_window_lists_at_most_its_pages_from_the_cursor() {
+    use wasmkeep_cluster::expiry::{Budget, MAX_PER_PASS, PAGES_PER_PASS};
+    use wasmkeep_cluster::store::{PAGE, Store as _};
+    let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let c = fast_node("a", &store);
+    let folder = c.state_root().key(Family::Owners, "c");
+    let total = PAGES_PER_PASS * PAGE + 500;
+    for i in 0..total {
+        c.control_keys
+            .put(&format!("{folder}/n{i:06}"), vec![0])
+            .await
+            .unwrap();
+    }
+    let (first, to) = c
+        .list_owner_window("c", None, PAGES_PER_PASS)
+        .await
+        .unwrap();
+    assert_eq!(first.len(), PAGES_PER_PASS * PAGE);
+    let last = format!("n{:06}", PAGES_PER_PASS * PAGE - 1);
+    assert_eq!(to.as_deref(), Some(last.as_str()));
+    assert!(first.iter().all(|l| !l.version.is_empty()));
+    let (rest, end) = c
+        .list_owner_window("c", to.as_deref(), PAGES_PER_PASS)
+        .await
+        .unwrap();
+    assert_eq!(rest.len(), 500);
+    assert_eq!(rest[0].name, format!("n{:06}", PAGES_PER_PASS * PAGE));
+    assert_eq!(end, None);
+    assert_eq!(MAX_PER_PASS, 1_000);
+    assert_eq!(Budget::default().expiries, 1_000);
 }

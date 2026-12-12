@@ -25,6 +25,14 @@
 //! an object, no read of the ownership records, and marks that stay never
 //! ended.
 //!
+//! A second seeded run pages the sweep of the records (ADR 0054, section
+//! 8): pages of two keys, two a round, over two apps, while `a` holds
+//! records and now and then loses a release's answer
+//! (`paged_sweeps_never_remove_a_lease_a_record_names`). It checks that no
+//! record ever names a node whose lease key is absent, and catches a
+//! judgment kept whatever the record's `ETag` and a lease joined to a
+//! sweep under way.
+//!
 //! Two fixed scenarios beside the seeded runs: a remover held between its
 //! read of a mark and its delete while another ends it and the node starts
 //! again (`a_held_remover_never_deletes_a_lease_a_node_wrote_after_the_mark`,
@@ -51,7 +59,7 @@ use madsim::runtime::Handle;
 use madsim::time::{Instant, sleep};
 use wasmkeep_cluster::app_format::floor::{self, Minor};
 use wasmkeep_cluster::lease::{Bucket, BucketError, LeaseConfig, Version};
-use wasmkeep_cluster::lease_removal::{Fault, Remover, Round, Settings};
+use wasmkeep_cluster::lease_removal::{Fault, Remover, Round, Scan, Settings};
 use wasmkeep_cluster::node_lease::{
     NodeLeaseObject, NodeState, OwnerRecord, Owners, ReadFault, encode_forgotten,
     forget_delete_bound_ms, forgotten,
@@ -87,7 +95,44 @@ fn settings() -> Settings {
         horizon_ms: HORIZON_MS,
         config: config(),
         hold_back_ms: 40_000,
+        scan: Scan::default(),
     }
+}
+
+/// What node `a` does with ownership records, and the sweep's bounds.
+#[derive(Debug, Clone, Copy)]
+struct Workload {
+    /// Records per app (two apps) beside `b`'s: `a` holds them now and
+    /// then while it runs.
+    records: usize,
+    /// The sweep's bounds.
+    scan: Scan,
+}
+
+impl Workload {
+    /// No records of `a`, the sweep's default bounds: one page a sweep.
+    const PLAIN: Self = Self {
+        records: 0,
+        scan: Scan {
+            page: wasmkeep_cluster::lease_removal::SCAN_PAGE,
+            pages: wasmkeep_cluster::lease_removal::SCAN_PAGES,
+            parallel: wasmkeep_cluster::lease_removal::SCAN_PARALLEL,
+            judged_max: wasmkeep_cluster::lease_removal::JUDGED_MAX,
+        },
+    };
+
+    /// Records `a` holds, and pages of two keys, two a round: a sweep
+    /// crosses pages and apps over several rounds while `a` writes the
+    /// records it passed.
+    const PAGED: Self = Self {
+        records: 3,
+        scan: Scan {
+            page: 2,
+            pages: 2,
+            parallel: 3,
+            judged_max: 1_000,
+        },
+    };
 }
 
 /// ttl 3 s, grace 1 s, safety 500 ms, 200 ms of skew: in the ratios of the
@@ -126,6 +171,8 @@ enum Variant {
     StartOverMark,
     RecordsUnchecked,
     MarksKept,
+    JudgmentsKept,
+    JoinsSweep,
 }
 
 impl Variant {
@@ -134,6 +181,8 @@ impl Variant {
             Self::Unmarked => Fault::Unmarked,
             Self::RecordsUnchecked => Fault::RecordsUnchecked,
             Self::MarksKept => Fault::MarksKept,
+            Self::JudgmentsKept => Fault::JudgmentsKept,
+            Self::JoinsSweep => Fault::JoinsSweep,
             Self::Correct | Self::StartOverMark => Fault::None,
         }
     }
@@ -256,6 +305,15 @@ impl wasmkeep_cluster::store::Store for Removal {
             })
             .collect())
     }
+    async fn list_page(
+        &self,
+        prefix: &str,
+        after: Option<&str>,
+        max: usize,
+    ) -> Result<wasmkeep_cluster::store::Page, BucketError> {
+        let listed = wasmkeep_cluster::store::Store::list(self, prefix).await?;
+        Ok(wasmkeep_cluster::store::page_of(listed, after, max))
+    }
     async fn list_dirs(&self, prefix: &str) -> Result<Vec<String>, BucketError> {
         let mut dirs: Vec<String> = self
             .listed(prefix)
@@ -295,10 +353,19 @@ struct Outcome {
     marks_left: u64,
     /// `b`'s lease, whose node a record names, gone.
     named_removed: bool,
+    /// Checks that found a record naming a node whose lease key is absent
+    /// (nothing can free that record), and the first found.
+    orphaned: u64,
+    orphan: Option<String>,
+    /// Holds of `a` whose release did not land before it stopped: records
+    /// still naming `a` once its lease was released.
+    left_held: u64,
+    /// Rounds that listed records and left the sweep for a later round.
+    sweeps_carried: u64,
     marks_stayed: u64,
 }
 
-fn simulate(seed: u64, variant: Variant, duration: Duration) -> Outcome {
+fn simulate(seed: u64, variant: Variant, workload: Workload, duration: Duration) -> Outcome {
     let rt = Runtime::with_seed_and_config(seed, madsim::Config::default());
     let out = Arc::new(Mutex::new(Outcome::default()));
     let shared = Arc::clone(&out);
@@ -335,6 +402,14 @@ fn simulate(seed: u64, variant: Variant, duration: Duration) -> Outcome {
                 "state/acme/shop/owners/c/x".into(),
                 (record.encode(), SEEDED + 2),
             );
+            let free = OwnerRecord {
+                holder: None,
+                generation: 1,
+                recorded: None,
+            };
+            for (i, key) in records(workload.records).into_iter().enumerate() {
+                s.insert(key, (free.encode(), SEEDED + 3 + i as u64));
+            }
         }
         let _bucket = handle
             .create_node()
@@ -416,7 +491,26 @@ fn simulate(seed: u64, variant: Variant, duration: Duration) -> Outcome {
                         out.lock().unwrap().starts += 1;
                         madsim::task::spawn_local(task.run(env));
                         let until = env.now() + 1_000 + rng.below(8_000);
+                        let keys = records(workload.records);
+                        let mut held = None;
                         while env.now() < until && !node.lost() {
+                            match &held {
+                                None if !keys.is_empty() && rng.below(20) == 0 => {
+                                    let key = &keys[rng.below(keys.len() as u64) as usize];
+                                    held = node.acquire(key, 1).await.ok();
+                                }
+                                Some(h) if rng.below(10) == 0 => {
+                                    if rng.below(4) == 0 {
+                                        if !node.release_answer_lost(h).await {
+                                            out.lock().unwrap().left_held += 1;
+                                        }
+                                    } else {
+                                        node.release(h).await;
+                                    }
+                                    held = None;
+                                }
+                                _ => {}
+                            }
                             sleep(Duration::from_millis(50)).await;
                         }
                         if node.lost() {
@@ -435,7 +529,10 @@ fn simulate(seed: u64, variant: Variant, duration: Duration) -> Outcome {
 
         // Removers: one at a time mostly, now and then two; one may die
         // right after its mark landed.
-        let after = settings();
+        let after = Settings {
+            scan: workload.scan,
+            ..settings()
+        };
         let bound = forget_delete_bound_ms(&cfg);
         let fault = variant.fault();
         let start_remover = |n: u64, die_one_in: u64, dies: Arc<AtomicBool>| {
@@ -481,6 +578,7 @@ fn simulate(seed: u64, variant: Variant, duration: Duration) -> Outcome {
                             let mut o = out.lock().unwrap();
                             o.removed += round.removed.len() as u64;
                             o.ended += round.ended.len() as u64;
+                            o.sweeps_carried += u64::from(round.pages > 0 && !round.swept);
                         }
                     }
                 })
@@ -506,6 +604,11 @@ fn simulate(seed: u64, variant: Variant, duration: Duration) -> Outcome {
                 // Another node takes over after a while.
                 sleep(Duration::from_millis(rng.below(3_000))).await;
                 continue;
+            }
+            if let Some(orphan) = orphaned(&store) {
+                let mut o = shared.lock().unwrap();
+                o.orphaned += 1;
+                o.orphan.get_or_insert(orphan);
             }
             if second.is_none() && rng.below(40) == 0 {
                 n += 1;
@@ -543,6 +646,11 @@ fn simulate(seed: u64, variant: Variant, duration: Duration) -> Outcome {
         while marked() && quiet.elapsed() < Duration::from_secs(300) {
             sleep(Duration::from_secs(1)).await;
         }
+        if let Some(orphan) = orphaned(&store) {
+            let mut o = shared.lock().unwrap();
+            o.orphaned += 1;
+            o.orphan.get_or_insert(orphan);
+        }
         let s = store.lock().unwrap();
         let mut o = shared.lock().unwrap();
         o.marks_left = s
@@ -553,6 +661,37 @@ fn simulate(seed: u64, variant: Variant, duration: Duration) -> Outcome {
         o.marks_stayed = take_marks_stayed();
     });
     std::mem::take(&mut *out.lock().unwrap())
+}
+
+/// The records node `a` holds now and then: two apps, so a sweep crosses
+/// pages and apps over several rounds.
+fn records(per_app: usize) -> Vec<String> {
+    let mut keys = Vec::new();
+    for app in ["blog", "shop"] {
+        for i in 0..per_app {
+            keys.push(format!("state/acme/{app}/owners/c/r{i}"));
+        }
+    }
+    keys
+}
+
+/// A record naming a node (holder, witness or tail) whose lease key is
+/// absent, if there is one: nothing frees that record any more.
+fn orphaned(store: &Store) -> Option<String> {
+    let s = store.lock().unwrap();
+    s.iter()
+        .filter(|(key, _)| key.starts_with("state/") && key.contains("/owners/"))
+        .find_map(|(key, (body, _))| {
+            let record = OwnerRecord::decode(body)?;
+            let mut names: Vec<String> = record.holder.iter().map(|(n, _)| n.clone()).collect();
+            if let Some((node, _, _)) = wasmkeep_cluster::takeover::pointer(&record) {
+                names.push(node.as_str().to_owned());
+            }
+            names
+                .into_iter()
+                .find(|n| !s.contains_key(&format!("{NODES}{n}")))
+                .map(|n| format!("{key} names {n}"))
+        })
 }
 
 fn seeds() -> u64 {
@@ -573,6 +712,12 @@ fn broken(o: &Outcome) -> Option<String> {
     if o.named_removed {
         return Some("a lease removed while a record names its node".into());
     }
+    if o.orphaned > 0 {
+        return Some(format!(
+            "{} checks found a record naming a node with no lease: {:?}",
+            o.orphaned, o.orphan
+        ));
+    }
     if o.marks_left > 0 {
         return Some(format!("{} marks left at the end", o.marks_left));
     }
@@ -585,7 +730,12 @@ fn released_leases_are_removed_and_no_lease_a_node_wrote_is_deleted() {
     let (mut removed, mut ended, mut deaths, mut starts, mut stayed) = (0, 0, 0, 0, 0);
     let mut removing = 0; // seeds that removed at least one lease
     for seed in range {
-        let o = simulate(seed, Variant::Correct, Duration::from_secs(120));
+        let o = simulate(
+            seed,
+            Variant::Correct,
+            Workload::PLAIN,
+            Duration::from_secs(120),
+        );
         if let Some(why) = broken(&o) {
             panic!("seed {seed}: {why}: {o:?}");
         }
@@ -633,7 +783,73 @@ fn each_broken_removal_rule_is_caught() {
         // Each run is short: at least 500 seeds, so a rarer race is found
         // at the default seed count too.
         let caught = (0..seeds().max(500)).find_map(|seed| {
-            broken(&simulate(seed, variant, Duration::from_secs(120))).map(|why| (seed, why))
+            broken(&simulate(
+                seed,
+                variant,
+                Workload::PLAIN,
+                Duration::from_secs(120),
+            ))
+            .map(|why| (seed, why))
+        });
+        eprintln!("{variant:?}: caught at {caught:?}");
+        assert!(caught.is_some(), "{variant:?} was never caught");
+    }
+}
+
+/// The sweep of the records paged (ADR 0054, section 8; #478): pages of
+/// two keys, two a round, over two apps, while `a` holds records now and
+/// then, and now and then loses the answer of a release, so a record still
+/// names it once its lease is released. Checked besides the rules above:
+/// no record ever names a node whose lease key is absent (nothing would
+/// free it). Leases must still be removed on some seeds, and sweeps must
+/// span rounds. Broken on purpose, each is caught on some seed: a judgment
+/// kept whatever `ETag` the record is listed with, and a lease that became
+/// due during a sweep cleared by it.
+#[test]
+fn paged_sweeps_never_remove_a_lease_a_record_names() {
+    let range = only_seed().map_or(0..seeds(), |s| s..s + 1);
+    let (mut removing, mut left_held, mut removed, mut carried) = (0, 0, 0, 0);
+    for seed in range {
+        let o = simulate(
+            seed,
+            Variant::Correct,
+            Workload::PAGED,
+            Duration::from_secs(120),
+        );
+        if let Some(why) = broken(&o) {
+            panic!("seed {seed}: {why}: {o:?}");
+        }
+        removing += u64::from(o.removed > 0);
+        removed += o.removed;
+        left_held += o.left_held;
+        carried += o.sweeps_carried;
+    }
+    eprintln!(
+        "{} seeds, paged: {removed} leases removed (in {removing} seeds), \
+         {left_held} releases whose answer was lost, {carried} rounds left a sweep for the next",
+        seeds()
+    );
+    if only_seed().is_none() {
+        // Fewer than in the plain runs: each page and read is one more
+        // request to a bucket that is slow one time in eight, and a
+        // failed request stops the round and pauses the next ones.
+        assert!(
+            removing * 20 >= seeds(),
+            "{removing} of {} seeds removed a lease",
+            seeds()
+        );
+        assert!(left_held > 0, "no release lost its answer");
+        assert!(carried > 0, "no sweep spanned rounds");
+    }
+    for variant in [Variant::JudgmentsKept, Variant::JoinsSweep] {
+        let caught = (0..seeds().max(500)).find_map(|seed| {
+            broken(&simulate(
+                seed,
+                variant,
+                Workload::PAGED,
+                Duration::from_secs(120),
+            ))
+            .map(|why| (seed, why))
         });
         eprintln!("{variant:?}: caught at {caught:?}");
         assert!(caught.is_some(), "{variant:?} was never caught");

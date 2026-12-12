@@ -355,6 +355,60 @@ impl crate::store::Store for ObjectStoreBucket {
         Ok(out)
     }
 
+    async fn list_page(
+        &self,
+        prefix: &str,
+        after: Option<&str>,
+        max: usize,
+    ) -> Result<crate::store::Page, BucketError> {
+        use futures_util::StreamExt as _;
+        let base = self.path(prefix);
+        // The offset is the key as written, escaped again as it was when
+        // written: the very location listed (S3 sends it as StartAfter).
+        let offset = after.map(|after| self.path(after));
+        let mut listing = match &offset {
+            Some(offset) => self.store.list_with_offset(Some(&base), offset),
+            None => self.store.list(Some(&base)),
+        };
+        let mut page = crate::store::Page::default();
+        let mut seen = 0_usize;
+        // A cursor is only as good as the order: a store that lists out
+        // of order, or past its offset, would make a pass skip objects or
+        // list the same ones for ever. Refused rather than trusted.
+        let mut last = offset;
+        while seen < max {
+            let Some(next) = listing.next().await else {
+                page.next = None;
+                return Ok(page);
+            };
+            let meta = next.map_err(|e| BucketError::Unavailable(e.to_string()))?;
+            if last
+                .as_ref()
+                .is_some_and(|l| meta.location.as_ref() <= l.as_ref())
+            {
+                return Err(BucketError::Unavailable(format!(
+                    "the store listed {} out of key order",
+                    meta.location
+                )));
+            }
+            last = Some(meta.location.clone());
+            seen += 1;
+            let Some(key) = self.written_key(&meta.location) else {
+                continue;
+            };
+            page.next = Some(key.clone());
+            page.objects.push(crate::store::ObjectMeta {
+                key,
+                size: meta.size,
+                modified_ms: u64::try_from(meta.last_modified.timestamp_millis()).unwrap_or(0),
+                etag: meta.e_tag,
+            });
+        }
+        // Full: the next page starts after its last key (which may list
+        // nothing more).
+        Ok(page)
+    }
+
     async fn list_dirs(&self, prefix: &str) -> Result<Vec<String>, BucketError> {
         let listed = self
             .store
@@ -493,6 +547,58 @@ mod tests {
             assert_eq!(b.get(&to).await.unwrap().unwrap().0, key.as_bytes());
             crate::store::Store::delete(&b, &to).await.unwrap();
             assert!(b.get(&to).await.unwrap().is_none());
+        }
+    }
+
+    /// Pages of one object each, their cursor an escaped key (`%52oom`
+    /// is listed as `%2552oom`), list every object once and in the
+    /// store's order, the last page saying it is the last.
+    #[tokio::test]
+    async fn pages_resume_after_an_escaped_key() {
+        use crate::store::Store as _;
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let b = ObjectStoreBucket::new(Arc::clone(&store), "p%x/q");
+        let keys = [
+            "owners/c/%52oom",
+            "owners/c/%52oom%201",
+            "owners/c/Room",
+            "owners/c/a",
+            "owners/c/a%2Fb",
+        ];
+        for key in keys {
+            crate::store::Store::put(&b, key, key.as_bytes().to_vec())
+                .await
+                .unwrap();
+        }
+        let whole: Vec<String> = b
+            .list_page("owners/c/", None, 100)
+            .await
+            .unwrap()
+            .objects
+            .into_iter()
+            .map(|m| m.key)
+            .collect();
+        assert_eq!(whole.len(), keys.len());
+        for size in [1, 2, 5] {
+            let (mut paged, mut after, mut pages) = (Vec::new(), None, 0);
+            loop {
+                let page = b
+                    .list_page("owners/c/", after.as_deref(), size)
+                    .await
+                    .unwrap();
+                pages += 1;
+                assert!(page.objects.len() <= size);
+                paged.extend(page.objects.into_iter().map(|m| m.key));
+                match page.next {
+                    Some(next) => after = Some(next),
+                    None => break,
+                }
+                assert!(pages < 20, "pages never ended");
+            }
+            assert_eq!(paged, whole, "pages of {size}");
+            for key in &paged {
+                assert_eq!(b.get(key).await.unwrap().unwrap().0, key.as_bytes());
+            }
         }
     }
 

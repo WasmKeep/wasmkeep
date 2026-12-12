@@ -996,22 +996,23 @@ impl Cluster {
             if let Some(verdict) = own_end(&self.node_id, own, &now) {
                 return (verdict, None, None);
             }
-            // A released node lease that is gone: `cluster forget` removed
-            // it (its mark is there for less than the time between two
-            // reads), or an operator deleted it. Its process stopped
-            // cleanly and nothing writes under this id, so this is no
-            // other writer: the check runs again from its first read,
-            // over no object, with its full wait. Only for a released
-            // lease: a live or fenced one, or a heartbeat from before
+            // A released or fenced node lease that is gone: `cluster
+            // forget` or the live nodes' removal removed it (its mark is
+            // there for less than the time between two reads; the live
+            // nodes remove fenced leases too, from 0.15), or an operator
+            // deleted it. Its process stopped or was fenced, and its
+            // conditional writes are refused, so this is no other writer:
+            // the check runs again from its first read, over no object,
+            // with its full wait. A live lease, or a heartbeat from before
             // node leases, that goes absent keeps the deleted verdict.
             if now.is_none()
                 && last
                     .as_ref()
                     .and_then(|(body, _)| NodeLeaseObject::decode(body))
-                    .is_some_and(|o| o.state == NodeState::Released)
+                    .is_some_and(|o| matches!(o.state, NodeState::Released | NodeState::Fenced))
             {
                 tracing::info!(
-                    "node id {}'s released lease was removed during the start check; checking again",
+                    "node id {}'s ended lease was removed during the start check; checking again",
                     self.node_id
                 );
                 return (Identity::Checking, None, None);

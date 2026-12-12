@@ -3,12 +3,20 @@
 //! they are deleted.
 //!
 //! One node of the app collects: the lowest-id live node that serves and
-//! announces `ends`, once every pass period (ten minutes). Per class with a
-//! limit it lists `owners/<class>/` once (keys, last-modified times and
-//! `ETag`s) and the app's `alarms/` once, and takes as candidates the
-//! records last written more than the limit ago whose actor has no alarm
-//! entry, oldest first, at most [`MAX_PER_PASS`](wasmkeep_cluster::expiry::MAX_PER_PASS)
-//! per pass, [`PARALLEL`](wasmkeep_cluster::expiry::PARALLEL) at a time.
+//! announces `ends`, once every pass period (ten minutes). It lists the
+//! app's `alarms/` once, and per class with a limit a window of
+//! `owners/<class>/` (keys, last-modified times and `ETag`s): at most
+//! [`PAGES_PER_PASS`](wasmkeep_cluster::expiry::PAGES_PER_PASS) pages
+//! from the class's cursor, which survives passes and wraps at the
+//! class's end (ADR 0054, section 6; #479). It takes as candidates the
+//! records of the window last written more than the limit ago whose actor
+//! has no alarm entry, in key order, at most
+//! [`MAX_PER_PASS`](wasmkeep_cluster::expiry::MAX_PER_PASS) per pass,
+//! [`PARALLEL`](wasmkeep_cluster::expiry::PARALLEL) at a time, and starts
+//! none once the pass period has passed. A pass cut short lists again,
+//! next time, from just after the last candidate it visited
+//! ([`next_cursor`](wasmkeep_cluster::expiry::next_cursor)); the classes
+//! take turns being first.
 //! Each candidate's job runs in the actor's mailbox and no guest code: an
 //! acquisition that takes the record only if it names nobody and is still
 //! the version listed (a wake since then rewrote it, so the expiry loses),
@@ -32,17 +40,19 @@
 //! The memory is lost with a restart or a change of collecting node, and
 //! deleted records keep their old idle origin, so they sort first. Visits
 //! that find an actor deleted therefore have a cap of their own
-//! ([`Budget`], 1,000 a pass) and do not consume the 100 expiries (#521):
-//! the pass takes its candidates in rounds, as many as both caps still
-//! allow, until a cap is spent or no candidate is left. Each pass also
-//! sets the gauge `wasmkeep_expiry_due`, the records past their limit it
-//! listed (#479).
+//! ([`Budget`], 1,000 a pass) and do not consume the 1,000 expiries
+//! (#521): the pass takes its candidates in rounds, as many as both caps
+//! still allow, until a cap is spent or no candidate is left. Each pass
+//! also sets the gauge `wasmkeep_expiry_due`, the records past their limit
+//! in the windows it listed (#479).
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use super::*;
 use crate::cluster::RECORD_CHANGED;
-use wasmkeep_cluster::expiry::{Budget, Listed, PARALLEL, candidates, deleted_at_head};
+use wasmkeep_cluster::expiry::{
+    Budget, Listed, PAGES_PER_PASS, PARALLEL, VISITS_PER_ROUND, deleted_at_head, due, next_cursor,
+};
 use wasmkeep_cluster::node_lease::Hold;
 use wasmkeep_cluster::replication::{Listing, SegmentId};
 use wasmkeep_cluster::state_root::Family;
@@ -283,6 +293,9 @@ pub(super) async fn expiry_loop(service: std::sync::Weak<ServiceInner>, cluster:
     // held: the same version is never tried again, so old records of
     // long-resident actors do not take a pass's whole budget.
     let mut skipped: HashSet<(String, String, String)> = HashSet::new();
+    // Each class's cursor: where its next pass lists from (#479).
+    let mut cursors: HashMap<String, Option<String>> = HashMap::new();
+    let mut turn = 0_usize;
     loop {
         tokio::time::sleep(every).await;
         let Some(inner) = service.upgrade() else {
@@ -315,16 +328,22 @@ pub(super) async fn expiry_loop(service: std::sync::Weak<ServiceInner>, cluster:
             skipped.clear();
         }
         crate::metrics::inc(&crate::metrics::METRICS.expiry_passes);
-        pass(&inner, &cluster, &limits, &mut skipped).await;
+        pass(&inner, &cluster, &limits, &mut skipped, &mut cursors, turn).await;
+        turn = turn.wrapping_add(1);
     }
 }
 
-/// One pass: the alarm index once, then each class's records.
+/// One pass: the alarm index once, then a window of each class's records
+/// from that class's cursor (`cursors`, kept between passes), the classes
+/// taken in turn from the `turn`th, so a class listed first does not
+/// spend the budget of the others pass after pass.
 async fn pass(
     inner: &Arc<ServiceInner>,
     cluster: &Arc<Cluster>,
     limits: &[(String, Duration)],
     skipped: &mut HashSet<(String, String, String)>,
+    cursors: &mut HashMap<String, Option<String>>,
+    turn: usize,
 ) {
     let alarmed = match cluster.alarmed_actors().await {
         Ok(a) => a,
@@ -333,22 +352,29 @@ async fn pass(
             return;
         }
     };
+    let started = tokio::time::Instant::now();
     let mut budget: Budget = cluster.expiry_budget;
-    // Records past their limit this pass listed (#479); a class not
-    // reached (the budget spent first) is not listed, so not counted.
+    // Records past their limit in the windows this pass listed (#479); a
+    // class not reached (the budget spent first) is not listed, so not
+    // counted.
     let mut due_seen = 0_u64;
-    for (class, idle) in limits {
-        if budget.round() == 0 {
+    let first = turn % limits.len().max(1);
+    for (class, idle) in limits[first..].iter().chain(&limits[..first]) {
+        if budget.round() == 0 || started.elapsed() >= cluster.expiry_every {
             break;
         }
         if !read(&inner.classes).contains_key(class) {
             continue;
         }
+        let from = cursors.get(class).cloned().flatten();
         // Before the listing: a listing slow to come back never makes a
         // record look idler than it was when it was taken.
         let now = now_ms();
-        let mut listed = match cluster.list_owner_records(class).await {
-            Ok(l) => l,
+        let window = cluster
+            .list_owner_window(class, from.as_deref(), PAGES_PER_PASS)
+            .await;
+        let (mut listed, listed_to) = match window {
+            Ok(w) => w,
             Err(e) => {
                 tracing::warn!(%class, error = %e, "idle expiry: listing the ownership records failed");
                 continue;
@@ -374,9 +400,10 @@ async fn pass(
             .map(|(_, n)| n.clone())
             .collect();
         let folder = cluster.state_root().key(Family::Owners, class);
-        // Every record due, oldest first: the gauge's count, then taken in
-        // rounds while the budget lasts.
-        let due = candidates(
+        // Every record due in the window, in the listing's order: the
+        // gauge's count, then visited in rounds while the budget and the
+        // pass period last.
+        let due = due(
             listed,
             &with_alarm,
             |l| {
@@ -387,15 +414,20 @@ async fn pass(
             },
             now,
             idle_ms,
-            usize::MAX,
         );
         due_seen = due_seen.saturating_add(due.len() as u64);
-        let mut due = due.into_iter();
+        let mut due = due.into_iter().peekable();
+        let mut visited: Option<String> = None;
         loop {
-            let chosen: Vec<Listed> = due.by_ref().take(budget.round()).collect();
-            if chosen.is_empty() {
+            if started.elapsed() >= cluster.expiry_every {
                 break;
             }
+            let take = budget.round().min(VISITS_PER_ROUND);
+            let chosen: Vec<Listed> = due.by_ref().take(take).collect();
+            let Some(last) = chosen.last() else {
+                break;
+            };
+            visited = Some(last.name.clone());
             crate::metrics::METRICS
                 .expiry_candidates
                 .fetch_add(chosen.len() as u64, std::sync::atomic::Ordering::Relaxed);
@@ -403,6 +435,8 @@ async fn pass(
             let found_deleted = visit(inner, cluster, class, chosen, skipped).await;
             budget.spend(found_deleted, visits - found_deleted);
         }
+        let cut = due.peek().is_some();
+        cursors.insert(class.clone(), next_cursor(from, listed_to, visited, cut));
     }
     crate::metrics::METRICS
         .expiry_due

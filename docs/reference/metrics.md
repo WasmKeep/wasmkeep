@@ -88,7 +88,7 @@ or the other way round. It checks names only; types, labels and meanings are kep
 | `wasmkeep_actor_delete_failures_total` | counter | `how` (same values) | Actor deletes that failed to be recorded (the data stays). |
 | `wasmkeep_expiry_passes_total` | counter | none | Idle-expiry passes this node ran as the collecting node. |
 | `wasmkeep_expiry_candidates_total` | counter | none | Idle actors the expiry passes found and acted on. |
-| `wasmkeep_expiry_due` | gauge | none | Ownership records past their class's idle limit, with no alarm, that the last idle-expiry pass of this node listed; 0 while the node does not collect. |
+| `wasmkeep_expiry_due` | gauge | none | Ownership records past their class's idle limit, with no alarm, in the windows the last idle-expiry pass of this node listed (at most ten pages of each class, from where the pass before stopped); 0 while the node does not collect. |
 | `wasmkeep_expiry_kept_total` | counter | `reason` (`changed`, `alarm`, `socket`, `active`, `deleted`, `failed`) | Idle-expiry candidates kept. |
 
 ## Cluster, leases and failover
@@ -101,7 +101,7 @@ or the other way round. It checks names only; types, labels and meanings are kep
 | `wasmkeep_node_lease_writes_total` | counter | none | Node lease (heartbeat) writes that reached the bucket. |
 | `wasmkeep_node_lease_failures_total` | counter | none | Node lease writes that failed or timed out. |
 | `wasmkeep_lease_reads_behind_total` | counter | none | Node lease reads, made to judge an ownership record, older than a body this process read before: read again. |
-| `wasmkeep_node_lease_removals_total` | counter | `outcome` (`removed`, `ended`, `changed`, `unfinished`, `named`, `blocked`, `failed`) | What this node, as its app's remover, did with released node leases and marks a removal left behind, by outcome. |
+| `wasmkeep_node_lease_removals_total` | counter | `outcome` (`removed`, `fenced`, `ended`, `changed`, `unfinished`, `named`, `blocked`, `failed`) | What this node, as its app's remover, did with released, fenced and stale node leases and marks a removal left behind, by outcome. |
 | `wasmkeep_lease_reads_stale_total` | counter | none | Ownership judgements refused because every node lease read was older than a body read before. |
 | `wasmkeep_lease_reads_unpinned_total` | counter | none | Newest node lease bodies replaced by the newest older one read since, after older bodies were read for ttl plus grace with none confirming them. |
 | `wasmkeep_node_lease_write_milliseconds` | histogram | none | One node lease write, from its send to its answer. |
