@@ -172,7 +172,11 @@ another is refused at the call. Then:
   migrating) sends it once to the node it names, after `ASKING`. A
   redirect means the command did not run, so this never runs one twice.
   A call follows at most five rounds of redirects, then answers
-  `unavailable` (nothing ran).
+  `unavailable` (nothing ran). A script or a function (`EVAL`, `EVALSHA`,
+  `FCALL`) is the exception: a script's own error reply can read as a
+  redirect after it wrote, so it is not sent again; it answers a
+  `TRYAGAIN` error saying it may have run, and the next call goes to the
+  slot's new node.
 - **A pipeline is split by node,** each part sent in order, one part
   after another, and the replies come back in the order of the commands.
   Commands on one key keep their order; commands on different slots have

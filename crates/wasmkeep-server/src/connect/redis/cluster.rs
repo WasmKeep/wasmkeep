@@ -73,6 +73,25 @@ const CHECKED_FOR: Duration = Duration::from_secs(30);
 /// cluster mode, or nested in a reply (ADR 0032, section 9; no address).
 pub(crate) const NOT_FOLLOWED: &str = "the server redirected the command to another node of a Redis cluster; \
      set mode = \"cluster\" on the binding to follow it";
+/// What a script answers when its reply read as a redirect: a script's
+/// own error can (`redis.error_reply`), after it wrote, so it is not sent
+/// again, and the guest decides.
+pub(crate) const SCRIPT_REDIRECTED: &str = "TRYAGAIN the cluster redirected a script, or the script answered an error that reads \
+     as one: it may have run; the slot's node is updated, run it again only if that is safe";
+
+/// Whether a command is sent again after a redirect: not a script or a
+/// function, whose own error reply could read as one after it ran.
+fn resendable(args: &[Vec<u8>]) -> bool {
+    let name = args
+        .first()
+        .map(|n| n.to_ascii_uppercase())
+        .unwrap_or_default();
+    !matches!(
+        name.as_slice(),
+        b"EVAL" | b"EVALSHA" | b"EVAL_RO" | b"EVALSHA_RO" | b"FCALL" | b"FCALL_RO"
+    )
+}
+
 /// What a command whose slot kept moving answers in a pipeline: it did
 /// not run.
 pub(crate) const STILL_MOVING: &str =
@@ -540,6 +559,12 @@ pub(crate) fn redirect(text: &str, here: Option<&Endpoint>) -> Option<Redirect> 
     Some(Redirect { ask, slot, at })
 }
 
+/// Whether an error is a redirect by its code (`MOVED`, `ASK`), read or
+/// not: such a text may name a node, so it is never passed on as sent.
+pub(crate) fn is_redirect_code(text: &str) -> bool {
+    matches!(text.split_whitespace().next(), Some("MOVED" | "ASK"))
+}
+
 /// Whether `text` is a redirect cut to its kind and slot (an answer read
 /// in cluster mode).
 pub(crate) fn is_cut_redirect(text: &str) -> bool {
@@ -568,6 +593,28 @@ pub(crate) struct Shards {
     ranges: Vec<(u16, u16, usize)>,
     primaries: Vec<Endpoint>,
     known: Vec<Endpoint>,
+    /// Each slot's primary, built from `ranges` by [`Shards::owned`].
+    owner: Option<Box<[u16]>>,
+}
+
+impl Shards {
+    /// The answer with each slot's primary, or `None` when two ranges
+    /// overlap: built here, before the map's lock, in at most one pass
+    /// over the 16,384 slots whatever the answer's size.
+    fn owned(mut self) -> Option<Self> {
+        let mut owner = vec![NO_OWNER; SLOTS].into_boxed_slice();
+        for (start, end, i) in &self.ranges {
+            let i = u16::try_from(*i).ok().filter(|i| *i != NO_OWNER)?;
+            for s in usize::from(*start)..=usize::from(*end) {
+                if owner[s] != NO_OWNER {
+                    return None;
+                }
+                owner[s] = i;
+            }
+        }
+        self.owner = Some(owner);
+        Some(self)
+    }
 }
 
 /// One binding's map of its cluster, shared by its pool's [`Endpoints`]
@@ -620,14 +667,8 @@ impl Topology {
 
     /// A topology answer replaces the map.
     pub(crate) fn apply(&self, shards: Shards) {
+        let Some(owner) = shards.owner else { return };
         let mut map = lock(&self.map);
-        let mut owner = vec![NO_OWNER; SLOTS].into_boxed_slice();
-        for (start, end, i) in &shards.ranges {
-            let Ok(i) = u16::try_from(*i) else { continue };
-            for s in usize::from(*start)..=usize::from(*end) {
-                owner[s] = i;
-            }
-        }
         map.owner = owner;
         map.primaries = shards.primaries;
         map.known = shards.known.into_iter().collect();
@@ -661,6 +702,11 @@ impl Topology {
             map.asks.remove(&r.slot);
         }
         true
+    }
+
+    /// Whether the map was filled by an answer yet.
+    pub(crate) fn loaded(&self) -> bool {
+        lock(&self.map).loaded
     }
 
     /// Whether a connection may ask for the topology again now: once per
@@ -845,7 +891,7 @@ pub(crate) fn shards(nodes: &[Node], tls: bool, here: &Endpoint) -> Option<Shard
             }
         }
     }
-    Some(out)
+    out.owned()
 }
 
 /// Reads a `CLUSTER SLOTS` answer (Redis before 7): ranges, each with its
@@ -884,7 +930,7 @@ pub(crate) fn slots(nodes: &[Node], here: &Endpoint) -> Option<Shards> {
             }
         }
     }
-    Some(out)
+    out.owned()
 }
 
 // ---------------------------------------------------------------------
@@ -1027,7 +1073,7 @@ impl Call<'_> {
 /// run, under the call's one deadline), following redirects.
 pub(crate) async fn run<F, Fut>(call: Call<'_>, work: Work, mut hop: F) -> Result<Answer, Failure>
 where
-    F: FnMut(Work) -> Fut,
+    F: FnMut(Work, (u64, u64)) -> Fut,
     Fut: Future<Output = Result<Answer, Failure>>,
 {
     if call.url.database != "0" {
@@ -1050,7 +1096,7 @@ where
             let slot = one_slot(&commands).map_err(Failure::NotAllowed)?;
             atomic(&call, slot, commands, &mut hop).await
         }
-        other => hop(other).await,
+        other => hop(other, call.caps).await,
     }
 }
 
@@ -1060,7 +1106,7 @@ async fn command<F, Fut>(
     hop: &mut F,
 ) -> Result<Answer, Failure>
 where
-    F: FnMut(Work) -> Fut,
+    F: FnMut(Work, (u64, u64)) -> Fut,
     Fut: Future<Output = Result<Answer, Failure>>,
 {
     let slot = first_slot(&args);
@@ -1069,7 +1115,12 @@ where
         call.check(call.topology.node(slot, asking).as_ref())
             .await?;
         let answer = if asking {
-            match hop(Work::Pipeline(vec![vec![ASKING.to_vec()], args.clone()])).await? {
+            match hop(
+                Work::Pipeline(vec![vec![ASKING.to_vec()], args.clone()]),
+                call.caps,
+            )
+            .await?
+            {
                 Answer::Replies(mut r) if r.len() == 2 => match r.pop() {
                     Some(Ok(reply)) => Ok(Answer::Reply(reply)),
                     Some(Err(e)) => Err(Failure::Server(e)),
@@ -1078,9 +1129,14 @@ where
                 _ => Err(protocol()),
             }
         } else {
-            hop(Work::Command(args.clone())).await
+            hop(Work::Command(args.clone()), call.caps).await
         };
         match answer {
+            // A script's own error may read as a redirect after it wrote:
+            // never sent again.
+            Err(Failure::Server(e)) if redirected(&e).is_some() && !resendable(&args) => {
+                return Err(Failure::Server(SCRIPT_REDIRECTED.into()));
+            }
             Err(Failure::Server(e)) => match redirected(&e) {
                 Some((false, _)) => asking = false,
                 Some((true, _)) if !asking => asking = true,
@@ -1130,7 +1186,7 @@ async fn pipeline<F, Fut>(
     hop: &mut F,
 ) -> Result<Answer, Failure>
 where
-    F: FnMut(Work) -> Fut,
+    F: FnMut(Work, (u64, u64)) -> Fut,
     Fut: Future<Output = Result<Answer, Failure>>,
 {
     let n = commands.len();
@@ -1141,6 +1197,7 @@ where
     let mut asked = vec![false; n];
     let mut pending: Vec<usize> = (0..n).collect();
     let mut ran = false;
+    let mut used = (0u64, 0u64);
     let cut = |f: Failure, ran: bool| -> Failure {
         if !ran {
             return f;
@@ -1182,7 +1239,16 @@ where
                 }
                 sent.push(commands[i].clone());
             }
-            let replies = match hop(Work::Pipeline(sent)).await {
+            // What is left of the answer's caps: each part is read under
+            // it, so the whole pipeline holds no more than one answer.
+            let left = (
+                call.caps.0 - used.0.min(call.caps.0),
+                call.caps.1 - used.1.min(call.caps.1),
+            );
+            if left.0 == 0 || left.1 == 0 {
+                return Err(Failure::TooLarge);
+            }
+            let replies = match hop(Work::Pipeline(sent), left).await {
                 Ok(Answer::Replies(r)) => r,
                 Ok(_) => return Err(cut(protocol(), true)),
                 Err(f) => return Err(cut(f, ran)),
@@ -1191,9 +1257,21 @@ where
             if replies.len() != list.len() * step {
                 return Err(cut(protocol(), true));
             }
+            for r in &replies {
+                let (nodes, bytes) = weight(r);
+                used = (used.0 + nodes, used.1 + bytes);
+            }
             for (k, &i) in list.iter().enumerate() {
                 let r = &replies[k * step + step - 1];
-                match r.as_ref().err().and_then(|e| redirected(e)) {
+                let redirect = r.as_ref().err().and_then(|e| redirected(e));
+                if redirect.is_some() && !resendable(&commands[i]) {
+                    // A script's own error may read as a redirect after it
+                    // wrote: never sent again, counted as run.
+                    ran = true;
+                    out[i] = Some(Err(SCRIPT_REDIRECTED.into()));
+                    continue;
+                }
+                match redirect {
                     Some((false, _)) => {
                         asking[i] = false;
                         again.push(i);
@@ -1238,7 +1316,7 @@ async fn atomic<F, Fut>(
     hop: &mut F,
 ) -> Result<Answer, Failure>
 where
-    F: FnMut(Work) -> Fut,
+    F: FnMut(Work, (u64, u64)) -> Fut,
     Fut: Future<Output = Result<Answer, Failure>>,
 {
     let mut asking = false;
@@ -1251,7 +1329,7 @@ where
             block.push(vec![ASKING.to_vec()]);
         }
         block.extend(commands.iter().cloned());
-        match hop(Work::Atomic(block)).await {
+        match hop(Work::Atomic(block), call.caps).await {
             Err(Failure::NotAllowed(e)) => match redirected(&e) {
                 Some((false, _)) => asking = false,
                 Some((true, _)) if !asking => asking = true,
@@ -1384,6 +1462,15 @@ mod tests {
         assert_eq!(redirected("MOVED 3999"), Some((false, 3999)));
         assert_eq!(redirected("ASK 7"), Some((true, 7)));
         assert_eq!(redirected("ERR x"), None);
+        // A redirect by its code, readable or not, is never passed on.
+        assert!(is_redirect_code("MOVED 99999 10.0.0.5:6381"));
+        assert!(is_redirect_code("ASK  1  host:1"));
+        assert!(!is_redirect_code("ERR MOVED"));
+        // A script is never sent again after one: its own error may
+        // read as a redirect after it wrote.
+        assert!(!resendable(&args(&["evalsha", "x", "1", "k"])));
+        assert!(!resendable(&args(&["FCALL", "f", "1", "k"])));
+        assert!(resendable(&args(&["INCR", "k"])));
     }
 
     fn bulk(s: &str) -> Node {
@@ -1526,6 +1613,10 @@ mod tests {
         assert_eq!(s.primaries, [at("10.0.0.1", 7000), at("10.0.0.9", 7001)]);
         assert_eq!(s.known.len(), 3);
         assert_eq!(s.ranges, [(0, 100, 0), (101, 16383, 1)]);
+        // Two ranges over one slot: refused whole, the map left as it was.
+        let mut overlapping = nodes.clone();
+        overlapping[13] = Node::Integer(100);
+        assert!(slots(&overlapping, &here).is_none());
         // Not an answer: refused whole.
         assert!(slots(&[Node::Status("OK".into())], &here).is_none());
         assert!(shards(&[Node::Array(1), Node::Integer(1)], false, &here).is_none());

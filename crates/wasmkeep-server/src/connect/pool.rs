@@ -481,26 +481,37 @@ impl AppConnectors {
                 caps: (connection.max_rows, connection.max_bytes),
                 end,
             };
-            return redis::cluster::run(call, work, |w| {
+            return redis::cluster::run(call, work, |w, caps| {
                 self.piece(
                     &pool,
                     &connection,
                     class,
                     binding,
-                    end,
+                    (end, caps),
                     std::time::Instant::now(),
                     w,
                 )
             })
             .await;
         }
-        self.piece(&pool, &connection, class, binding, end, started, work)
-            .await
+        let caps = (connection.max_rows, connection.max_bytes);
+        self.piece(
+            &pool,
+            &connection,
+            class,
+            binding,
+            (end, caps),
+            started,
+            work,
+        )
+        .await
     }
 
     /// A call, or one piece of a cluster call: a connection of `pool`
     /// that serves `work` (idle, or opened), `work` run on it before
-    /// `end`, and the connection back to the pool or closed.
+    /// `end` under the answer's `caps` (rows or nodes, bytes; a cluster
+    /// pipeline's part gets what its earlier parts left), and the
+    /// connection back to the pool or closed.
     #[expect(
         clippy::too_many_arguments,
         reason = "the call's own state, passed down"
@@ -511,7 +522,7 @@ impl AppConnectors {
         connection: &Connection,
         class: &str,
         binding: &str,
-        end: Instant,
+        (end, caps): (Instant, (u64, u64)),
         started: std::time::Instant,
         work: Work,
     ) -> Result<Answer, Failure> {
@@ -570,7 +581,6 @@ impl AppConnectors {
                 }
             }
         }
-        let caps = (connection.max_rows, connection.max_bytes);
         let ran = tokio::time::timeout_at(end, call.run(&work, caps)).await;
         match ran {
             Err(_) => {

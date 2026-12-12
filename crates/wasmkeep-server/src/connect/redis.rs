@@ -361,9 +361,14 @@ impl Conn {
         if !conn.buf.is_empty() {
             return Err(ConnectFailure::Failed);
         }
-        // Cluster mode: the map from this node's answer, before any call.
-        // A server that is not a cluster node is not this binding's.
-        if conn.cluster.is_some() {
+        // Cluster mode: the map from this node's answer, before any call,
+        // at most once a second for the binding once it has one. A server
+        // that is not a cluster node is not this binding's.
+        if conn
+            .cluster
+            .as_ref()
+            .is_some_and(|m| !m.loaded() || m.may_refresh())
+        {
             match conn.topology().await {
                 Ok(true) => {}
                 _ => return Err(ConnectFailure::Failed),
@@ -415,7 +420,12 @@ impl Conn {
     /// otherwise it is [`cluster::NOT_FOLLOWED`].
     fn server_error(&mut self, e: String) -> String {
         let Some(r) = cluster::redirect(&e, self.at.as_ref()) else {
-            return e;
+            // One that does not read as a redirect may still name a node.
+            return if cluster::is_redirect_code(&e) {
+                cluster::NOT_FOLLOWED.into()
+            } else {
+                e
+            };
         };
         let Some(map) = &self.cluster else {
             return cluster::NOT_FOLLOWED.into();
@@ -556,7 +566,7 @@ impl Conn {
                         return Ok(Err(self.server_error(e)));
                     }
                     // Nested (a script's table): never followed.
-                    if cluster::redirect(&e, None).is_some() {
+                    if cluster::is_redirect_code(&e) {
                         Node::Error(cluster::NOT_FOLLOWED.into())
                     } else {
                         Node::Error(e)
@@ -918,6 +928,14 @@ mod tests {
             .unwrap();
         assert!(!format!("{nodes:?}").contains("10.9.8.7"), "{nodes:?}");
         assert!(format!("{nodes:?}").contains("set mode"));
+        // One that does not read as a redirect (a slot out of range) is
+        // never passed on either.
+        let odd = format!("-MOVED 99999 {addr}\r\n");
+        let e = reply_of(odd.as_bytes(), (10, 100))
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(e, cluster::NOT_FOLLOWED);
 
         // In cluster mode: the map learns a node it knows, the text keeps
         // the kind and slot only.
