@@ -73,8 +73,14 @@ What 0.15.0 changes for an operator, in one list:
   (it prints counts; `--yes` writes the entries, resumable with
   `--after`), and the nodes remove them over the next passes.
 - **A local database over an empty history is set aside, not adopted**,
-  once the app is finalized at 0.15 and a removal has raised its
-  generation floor: a node that held an actor before its delete never
-  serves its old file after the actor was removed. To bring a node's
-  databases from before it joined a cluster into a bucket, start it on a
-  bucket no removal ran in (a new app), as before.
+  once the app is finalized at 0.15 and its generation floor is above 0
+  (any removal raises it, and so does a whole-app restore): a node that
+  held an actor before its delete never serves its old file after the
+  actor was removed. The file is kept as `<name>.db.replaced`. **Before
+  the finalize**, if a node holds databases from before the app had a
+  bucket (a single node that was given `--bucket` later) whose actors
+  were never woken since, wake each of them once (any request): its
+  first event uploads the file as the actor's first snapshot. One woken
+  only after the finalize and a first removal starts empty, its file set
+  aside; move that file back by hand with the node stopped
+  ([backup and restore](backup-and-restore.md)), then wake the actor.

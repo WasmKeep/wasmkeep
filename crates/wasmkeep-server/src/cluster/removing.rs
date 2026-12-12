@@ -20,6 +20,10 @@ const GATE_TTL: Duration = Duration::from_secs(60);
 /// hint: its actor is found by the expiry or the backfill instead).
 const ENTRIES_MAX: usize = 100_000;
 
+/// Pages of the ended index idle expiry lists for one window of a class,
+/// at most: a window has at most 10,000 records.
+const ENDED_PAGES: usize = 30;
+
 /// How often the queued entries are written.
 const ENTRIES_EVERY: Duration = Duration::from_secs(1);
 
@@ -278,28 +282,66 @@ impl Cluster {
     }
 
     /// The record segments of `class` with an entry in the ended index
-    /// (ADR 0054, section 3): idle expiry takes none of them. Its size is
-    /// the actors ended within `ended_record_age`.
-    pub(crate) async fn ended_of_class(
+    /// (ADR 0054, section 3) among the records of an expiry's window, the
+    /// records after `from` up to `to` (from the class's start, `None`;
+    /// to its end, `None`): idle expiry takes none of them. Listed in
+    /// pages over the same range of keys (an entry's key is its record's
+    /// segment, then `/` and digits, so every entry of a record in the
+    /// window sorts after `from` and at or before `to/~`), at most
+    /// [`ENDED_PAGES`] pages.
+    pub(crate) async fn ended_in_window(
         &self,
         class: &str,
+        from: Option<&str>,
+        to: Option<&str>,
     ) -> Result<std::collections::HashSet<String>, String> {
         use wasmkeep_cluster::store::Store as _;
         let folder = removal::ended_class(&self.root, class);
-        let listed = tokio::time::timeout(
-            self.lease_attempt.saturating_mul(4),
-            self.control_keys.list(&folder),
-        )
-        .await
-        .map_err(|_| "listing the ended index: no answer".to_owned())?
-        .map_err(|e| e.to_string())?;
-        Ok(listed
-            .into_iter()
-            .filter_map(|m| {
-                let rest = m.key.strip_prefix(&folder)?;
-                removal::parse_entry(rest).map(|(record, _)| record.to_owned())
-            })
-            .collect())
+        let end = to.map(|to| format!("{folder}{to}/~"));
+        let mut after = from.map(|from| format!("{folder}{from}"));
+        let mut found = std::collections::HashSet::new();
+        for _ in 0..ENDED_PAGES {
+            let page = tokio::time::timeout(
+                self.lease_attempt.saturating_mul(2),
+                self.control_keys.list_page(
+                    &folder,
+                    after.as_deref(),
+                    wasmkeep_cluster::store::PAGE,
+                ),
+            )
+            .await
+            .map_err(|_| "listing the ended index: no answer".to_owned())?
+            .map_err(|e| e.to_string())?;
+            for meta in &page.objects {
+                if end
+                    .as_ref()
+                    .is_some_and(|end| meta.key.as_str() > end.as_str())
+                {
+                    return Ok(found);
+                }
+                if let Some((record, _)) = meta
+                    .key
+                    .strip_prefix(&folder)
+                    .and_then(removal::parse_entry)
+                {
+                    found.insert(record.to_owned());
+                }
+            }
+            match page.next {
+                Some(next) => after = Some(next),
+                None => return Ok(found),
+            }
+        }
+        Err(format!(
+            "more than {ENDED_PAGES} pages of the ended index for one window of `{class}`"
+        ))
+    }
+
+    /// The key of the entry of `class`/`record` at `generation`, relative
+    /// to the bucket prefix: where a listing of the index goes on after
+    /// it.
+    pub(crate) fn ended_entry_key(&self, class: &str, record: &str, generation: u64) -> String {
+        removal::ended_key(&self.root, class, record, generation)
     }
 
     /// Deletes `address`'s entries at or below `generation`.

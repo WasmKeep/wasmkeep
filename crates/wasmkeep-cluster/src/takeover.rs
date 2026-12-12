@@ -649,6 +649,10 @@ pub async fn accept_loss<B: Bucket>(
     let Some((body, version)) = bucket.get(key).await? else {
         return Ok(Loss::Absent);
     };
+    // A removal's mark (ADR 0054): an ended actor, with no pointer.
+    if crate::removal::Mark::decode(&body).is_some() {
+        return Ok(Loss::NoPointer);
+    }
     let Some(record) = OwnerRecord::decode(&body) else {
         return Ok(Loss::Corrupt);
     };

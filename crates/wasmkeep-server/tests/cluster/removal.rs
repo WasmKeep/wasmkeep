@@ -29,6 +29,17 @@ async fn removing(
     store: &Arc<dyn ObjectStore>,
     adjust: impl FnOnce(&mut ActorConfig),
 ) -> Node {
+    removing_under(id, data, store, "", adjust).await
+}
+
+/// [`removing`], the cluster under `prefix` in the bucket.
+async fn removing_under(
+    id: &str,
+    data: &Path,
+    store: &Arc<dyn ObjectStore>,
+    prefix: &str,
+    adjust: impl FnOnce(&mut ActorConfig),
+) -> Node {
     node_configured(
         id,
         data,
@@ -37,7 +48,7 @@ async fn removing(
         &["t", "v"],
         test_actor_wasm(),
         Duration::from_secs(30),
-        "",
+        prefix,
         move |config| {
             let mut rules = wasmkeep_server::AccessRules::default();
             rules.set("t", wasmkeep_server::Access::Existing);
@@ -55,7 +66,27 @@ async fn removing(
 
 /// What `class/name`'s ownership key holds, if anything.
 async fn owners_key(store: &Arc<dyn ObjectStore>, class: &str, name: &str) -> Option<OwnerObject> {
-    let key = object_store::path::Path::from(test_key(Family::Owners, &format!("{class}/{name}")));
+    owners_key_under(store, "", class, name).await
+}
+
+/// The key of `family`'s `tail` under bucket prefix `prefix` (`""`: none),
+/// as the store spells it.
+fn under(prefix: &str, family: Family, tail: &str) -> String {
+    StateRoot::new(prefix, "default", "default").bucket_key(family, tail)
+}
+
+/// [`owners_key`] under bucket prefix `prefix`, the name as given.
+async fn owners_key_under(
+    store: &Arc<dyn ObjectStore>,
+    prefix: &str,
+    class: &str,
+    name: &str,
+) -> Option<OwnerObject> {
+    let key = object_store::path::Path::from(under(
+        prefix,
+        Family::Owners,
+        &format!("{class}/{}", wasmkeep_storage::encode_segment(name)),
+    ));
     match store.get(&key).await {
         Ok(r) => Some(OwnerObject::decode(&r.bytes().await.unwrap()).expect("decodes")),
         Err(object_store::Error::NotFound { .. }) => None,
@@ -76,8 +107,16 @@ async fn keys_under(store: &Arc<dyn ObjectStore>, prefix: &str) -> Vec<String> {
 
 /// The app's generation floor.
 async fn generation_floor(store: &Arc<dyn ObjectStore>) -> u64 {
-    let key = object_store::path::Path::from(wasmkeep_cluster::generation_floor::key(
-        &StateRoot::new("", "default", "default"),
+    generation_floor_under(store, "").await
+}
+
+/// [`generation_floor`] under bucket prefix `prefix`.
+async fn generation_floor_under(store: &Arc<dyn ObjectStore>, prefix: &str) -> u64 {
+    let root = StateRoot::new(prefix, "default", "default");
+    let key = object_store::path::Path::from(format!(
+        "{}{}",
+        root.prefix(),
+        wasmkeep_cluster::generation_floor::key(&root)
     ));
     let body = store.get(&key).await.unwrap().bytes().await.unwrap();
     wasmkeep_cluster::generation_floor::decode(Some(&body))
@@ -265,4 +304,110 @@ async fn a_collecting_node_started_beside_10000_deleted_actors_acquires_none() {
         }
         drop(a);
     }
+}
+
+/// The removal's keys built under a bucket prefix and for a name the keys
+/// escape (as `deploys.rs` does for `existing`): the record, every object
+/// of the history and the entry go, the mark too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_removal_under_a_prefix_of_an_escaped_name_leaves_nothing() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let data = tempfile::tempdir().unwrap();
+    let prefix = "team~1/prod";
+    let a = removing_under("a", data.path(), &store, prefix, |_| {}).await;
+    settle().await;
+    let r = send(
+        a.addr,
+        "POST",
+        "/actor/v/maker/call?to=t/Made%20It&path=%2Fdurable",
+        "",
+    )
+    .await;
+    assert_eq!((r.status, r.body.trim()), (200, "200:1"), "{}", r.body);
+    let encoded = wasmkeep_storage::encode_segment("Made It");
+    let key = wasmkeep_cluster::control::checked_delete_key(
+        &StateRoot::new("", "default", "default"),
+        "t",
+        "Made It",
+        &wasmkeep_cluster::control::new_request_id(),
+    )
+    .unwrap();
+    store
+        .put(
+            &object_store::path::Path::from(format!("{prefix}/{key}")),
+            Vec::new().into(),
+        )
+        .await
+        .unwrap();
+    let history = format!(
+        "{}/",
+        under(prefix, Family::History, &format!("t/{encoded}"))
+    );
+    let ended = format!("{}/", under(prefix, Family::Ended, &format!("t/{encoded}")));
+    // The entry is written, then removed with the rest.
+    within(
+        "t/Made It's entry written",
+        Duration::from_secs(20),
+        async || {
+            !keys_under(&store, &ended).await.is_empty()
+                || owners_key_under(&store, prefix, "t", "Made It")
+                    .await
+                    .is_none()
+        },
+    )
+    .await;
+    within("t/Made It removed", Duration::from_secs(40), async || {
+        owners_key_under(&store, prefix, "t", "Made It")
+            .await
+            .is_none()
+            && keys_under(&store, &history).await.is_empty()
+            && keys_under(&store, &ended).await.is_empty()
+    })
+    .await;
+    assert!(generation_floor_under(&store, prefix).await > 0);
+    let r = send(a.addr, "GET", "/actor/t/Made%20It/durable", "").await;
+    assert_eq!(r.status, 404, "{}", r.body);
+    // Nothing of the actor is left anywhere under the prefix.
+    let left: Vec<String> = keys_under(&store, prefix)
+        .await
+        .into_iter()
+        .filter(|k| k.contains(&encoded) && !k.contains("/deletes/"))
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
+}
+
+/// Idle expiry removes a deleted actor it visits once its record is old
+/// enough, under the hold its job has, with no entry to find it by (lost,
+/// or from before 0.15) and no removal pass.
+#[tokio::test(flavor = "multi_thread")]
+async fn idle_expiry_removes_a_deleted_actor_it_visits() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let data = tempfile::tempdir().unwrap();
+    let a = removing("a", data.path(), &store, |config| {
+        config
+            .expire_after_idle
+            .insert("v".into(), Duration::from_secs(1));
+        config.cluster.as_mut().unwrap().removal_pass = false;
+    })
+    .await;
+    settle().await;
+    let r = send(a.addr, "POST", "/actor/v/e/durable", "").await;
+    assert_eq!((r.status, r.body.trim()), (200, "1"));
+    request_delete_of(&store, "v", "e").await;
+    // Its entry lost: deleted as soon as it is written, or never written.
+    let ended = format!("{}/", test_key(Family::Ended, "v/e"));
+    let history = format!("{}/", test_key(Family::History, "v/e"));
+    within(
+        "v/e removed by expiry",
+        Duration::from_secs(40),
+        async || {
+            for key in keys_under(&store, &ended).await {
+                let _ = store.delete(&key.as_str().into()).await;
+            }
+            owners_key(&store, "v", "e").await.is_none()
+                && keys_under(&store, &history).await.is_empty()
+        },
+    )
+    .await;
+    assert!(generation_floor(&store).await > 0);
 }

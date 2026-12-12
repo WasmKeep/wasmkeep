@@ -151,6 +151,10 @@ struct Client {
     dies: Arc<AtomicU64>,
     pause_ms: Arc<AtomicU64>,
     frozen: Arc<AtomicBool>,
+    /// The generation of the removal this client sends for (`u64::MAX`:
+    /// none), and where a delete of a history key above it is told.
+    removing: Arc<AtomicU64>,
+    out: Option<Arc<Mutex<Outcome>>>,
 }
 
 impl Client {
@@ -160,6 +164,8 @@ impl Client {
             dies,
             pause_ms,
             frozen,
+            removing: Arc::new(AtomicU64::new(u64::MAX)),
+            out: None,
         }
     }
 
@@ -260,6 +266,24 @@ impl wasmkeep_cluster::store::Store for Client {
             sleep(Duration::from_millis(pause)).await;
         }
         self.step().await;
+        // No delete of a removal or a finish names a history key above its
+        // generation: the next incarnation's are all above it.
+        let g = self.removing.load(Ordering::SeqCst);
+        if let (Some(rel), Some(out), true) = (key.strip_prefix(HISTORY), &self.out, g != u64::MAX)
+        {
+            let one = Listing::from_keys([rel]);
+            let above = one
+                .segments
+                .iter()
+                .any(|s| s.id.generation > g || s.parent_generation > g)
+                || one.snapshots.iter().any(|s| s.generation > g);
+            if above {
+                out.lock()
+                    .unwrap()
+                    .violations
+                    .push(format!("a removal at {g} deleted {rel}"));
+            }
+        }
         self.ep.delete(key).await
     }
 }
@@ -353,6 +377,7 @@ async fn finish<C: Clock>(
     fault: Fault,
 ) -> Result<Removed, removal::RemovalError> {
     let give_up = sleep(Duration::from_millis(removal::delete_bound_ms(&config())));
+    client.removing.store(mark.generation, Ordering::SeqCst);
     removal::finish(
         client,
         clock,
@@ -580,7 +605,9 @@ async fn remover(seed: u64, skew: i64, env: SimEnv, fault: Fault, out: Arc<Mutex
                     .await;
             });
         }
-        let client = Client::new(Arc::clone(&dies), Arc::clone(&pause), Arc::clone(&frozen)).await;
+        let mut client =
+            Client::new(Arc::clone(&dies), Arc::clone(&pause), Arc::clone(&frozen)).await;
+        client.out = Some(Arc::clone(&out));
         let owners = Owners::new(
             Client::new(Arc::clone(&dies), Arc::default(), Arc::default()).await,
             SkewedClock {
@@ -656,6 +683,7 @@ async fn remover(seed: u64, skew: i64, env: SimEnv, fault: Fault, out: Arc<Mutex
             }
             let may_send = valid.clone();
             let give_up = sleep(Duration::from_millis(removal::delete_bound_ms(&config())));
+            client.removing.store(hold.generation, Ordering::SeqCst);
             let done = removal::remove(
                 &client,
                 &clock,
@@ -713,7 +741,8 @@ async fn acquirer(
         NODES,
         config(),
     );
-    let client = Client::plain().await;
+    let mut client = Client::plain().await;
+    client.out = Some(Arc::clone(&out));
     let mut txid = 1_000u64;
     loop {
         // Busy now and then, quiet for longer than the age now and then.
@@ -775,7 +804,8 @@ async fn finisher(
         global: move || env.now(),
         skew_ms: skew,
     };
-    let client = Client::plain().await;
+    let mut client = Client::plain().await;
+    client.out = Some(Arc::clone(&out));
     loop {
         sleep(Duration::from_millis(200 + rng.below(1_500))).await;
         let Ok(Some((body, version))) = Bucket::get(&client, RECORD).await else {

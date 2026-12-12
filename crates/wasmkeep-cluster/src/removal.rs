@@ -235,9 +235,6 @@ pub enum Fault {
     Unfenced,
     /// A finisher deletes without claiming the mark first.
     Unclaimed,
-    /// The history's deletes take every key listed, whatever its
-    /// generation.
-    AnyGeneration,
 }
 
 /// Where one removal reads and writes, relative to the bucket prefix as
@@ -336,13 +333,9 @@ pub async fn remove<S: Store, C: Clock>(
     #[cfg(madsim)] fault: Fault,
 ) -> Result<Removed, RemovalError> {
     #[cfg(madsim)]
-    let (floor_first, any, fenced) = (
-        fault != Fault::FloorAfterMark,
-        fault == Fault::AnyGeneration,
-        fault != Fault::Unfenced,
-    );
+    let (floor_first, fenced) = (fault != Fault::FloorAfterMark, fault != Fault::Unfenced);
     #[cfg(not(madsim))]
-    let (floor_first, any, fenced) = (true, false, true);
+    let (floor_first, fenced) = (true, true);
     // A broken variant's remover sends whatever its lease or its deadline
     // say.
     let may_send = || !fenced || may_send();
@@ -372,7 +365,7 @@ pub async fn remove<S: Store, C: Clock>(
         Err(BucketError::Conflict) => return Ok(Removed::Changed),
         Err(e) => return Err(e.into()),
     }
-    let done = finish_after_mark(store, keys, g, history, any, &may_send, give_up.as_mut()).await;
+    let done = finish_after_mark(store, keys, g, history, &may_send, give_up.as_mut()).await;
     // A broken variant raises the floor only once its mark is gone.
     if !floor_first && done == Removed::Done {
         let _ = raise_floor(store, &keys.floor, g).await;
@@ -387,16 +380,10 @@ async fn finish_after_mark<S: Store>(
     keys: &Keys,
     g: u64,
     history: &[String],
-    any: bool,
     may_send: &impl Fn() -> bool,
     mut give_up: std::pin::Pin<&mut impl std::future::Future<Output = ()>>,
 ) -> Removed {
-    let deletes = if any {
-        history.to_vec()
-    } else {
-        removable(history, g).0
-    };
-    for key in deletes {
+    for key in removable(history, g).0 {
         if !may_send() {
             return Removed::Unfinished;
         }
@@ -515,11 +502,7 @@ pub async fn finish<S: Store, C: Clock>(
         .into_iter()
         .filter_map(|m| m.key.strip_prefix(&keys.history).map(str::to_owned))
         .collect();
-    #[cfg(madsim)]
-    let any = fault == Fault::AnyGeneration;
-    #[cfg(not(madsim))]
-    let any = false;
-    Ok(finish_after_mark(store, keys, g, &history, any, &may_send, give_up.as_mut()).await)
+    Ok(finish_after_mark(store, keys, g, &history, &may_send, give_up.as_mut()).await)
 }
 
 /// The deadline of a mark's delete (ms from the moment the timer is

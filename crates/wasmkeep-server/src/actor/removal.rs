@@ -31,8 +31,6 @@
 //!
 //! [ADR 0054]: ../../../../docs/adr/0054-ownership-records-that-are-removed.md
 
-use std::collections::BTreeMap;
-
 use object_store::ObjectStoreExt as _;
 
 use super::*;
@@ -115,7 +113,7 @@ impl ActorState {
                 // entries go, the actor is released as usual. One not old
                 // enough yet, with a request pending or an erase owed is
                 // judged again by a later pass.
-                if matches!(why, "written" | "alarm") {
+                if matches!(why, "written" | "alarm" | "local") {
                     let record = wasmkeep_storage::encode_segment(self.address.name());
                     cluster
                         .clear_ended(self.address.class(), &record, generation)
@@ -152,6 +150,29 @@ impl ActorState {
             Some(slot) => slot.lock().await.head(),
             None => return Err("no replication for the actor".into()),
         };
+        if head == EMPTY {
+            // Nothing in the bucket: ended only if nothing is on this
+            // node's disk either. A local database the restore adopted
+            // (one from before the node joined a cluster, or whose first
+            // snapshot never landed) is the actor's data: not ended, and
+            // nothing is opened or created here.
+            let path = self
+                .storage
+                .db_path(self.address.class(), self.address.name());
+            let local = tokio::task::spawn_blocking(move || {
+                let files = wasmkeep_storage::ActorFiles::new(&path);
+                [path.clone(), files.with(wasmkeep_storage::files::WAL)]
+                    .iter()
+                    .any(|p| std::fs::symlink_metadata(p).is_ok())
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+            if local {
+                return Ok(Err("local"));
+            }
+            let history = history_keys(cluster, &self.address).await?;
+            return Ok(ended_shape(head, None, history));
+        }
         let (_, indexed, alarm) = self
             .delete_marks()
             .await
@@ -205,8 +226,15 @@ impl ActorState {
                 cluster.release_taken(hold);
                 Removal::Refused(e.to_string())
             }
-            // The record is not this hold's any more: nothing to release.
-            Ok(Removed::Changed) => Removal::Changed,
+            // The mark's condition failed: another node took the actor,
+            // or the record is not at the version the hold took (a write
+            // of its own that landed unanswered). Released as a dropped
+            // hold would be: superseded in the first case, the record
+            // freed in the second.
+            Ok(Removed::Changed) => {
+                cluster.release_taken(hold);
+                Removal::Changed
+            }
             Ok(outcome @ (Removed::Done | Removed::Unfinished)) => {
                 cluster.removal_ended(&hold);
                 // The node's own files go, as after a delete: an empty
@@ -270,6 +298,9 @@ pub(super) fn ended_shape(
 /// Every pass period, while this node removes for its app: one pass.
 /// Runs until the service is dropped or stops.
 pub(super) async fn removal_loop(service: std::sync::Weak<ServiceInner>, cluster: Arc<Cluster>) {
+    if !cluster.removal_pass {
+        return;
+    }
     // The expiry's period, or the age if shorter (a test's).
     let every = cluster
         .expiry_every
@@ -299,17 +330,19 @@ pub(super) async fn removal_loop(service: std::sync::Weak<ServiceInner>, cluster
     }
 }
 
-/// One pass from `cursor`; where the next one starts.
+/// One pass from `cursor`; where the next one starts. The actors listed
+/// are examined in key order, [`PARALLEL`] at a time, until
+/// [`MAX_PER_PASS`] jobs were started or the pass period passed; the next
+/// pass goes on from the last actor examined, so entries not old enough
+/// yet never hold back the ones after them for long.
 async fn removal_pass(
     inner: &Arc<ServiceInner>,
     cluster: &Arc<Cluster>,
     cursor: Option<String>,
 ) -> Option<String> {
     let started = tokio::time::Instant::now();
-    // (class, record) -> the highest generation listed.
-    let mut actors: BTreeMap<(String, String), u64> = BTreeMap::new();
     let mut from = cursor;
-    let mut next = None;
+    let mut started_jobs = 0;
     for _ in 0..PAGES_PER_PASS {
         let (entries, page_next) = match cluster.list_ended_page(from.as_deref()).await {
             Ok(page) => page,
@@ -318,63 +351,69 @@ async fn removal_pass(
                 return from;
             }
         };
+        // One per actor, at its highest entry, in key order.
+        let mut actors: Vec<(String, String, u64)> = Vec::new();
         for e in entries {
-            let slot = actors.entry((e.class, e.record)).or_insert(0);
-            *slot = (*slot).max(e.generation);
+            match actors.last_mut() {
+                Some(last) if last.0 == e.class && last.1 == e.record => {
+                    last.2 = last.2.max(e.generation);
+                }
+                _ => actors.push((e.class, e.record, e.generation)),
+            }
+        }
+        for batch in actors.chunks(PARALLEL) {
+            if started_jobs >= MAX_PER_PASS || started.elapsed() >= cluster.expiry_every {
+                return from;
+            }
+            let examined =
+                futures_util::future::join_all(batch.iter().map(|(class, record, generation)| {
+                    examine(inner, cluster, class, record, *generation)
+                }))
+                .await;
+            started_jobs += examined.into_iter().filter(|started| *started).count();
+            if let Some((class, record, generation)) = batch.last() {
+                from = Some(cluster.ended_entry_key(class, record, *generation));
+            }
         }
         match page_next {
-            Some(n) => {
-                from = Some(n.clone());
-                next = Some(n);
-            }
-            None => {
-                next = None;
-                break;
-            }
+            Some(next) => from = Some(next),
+            // The end of the index: the next pass starts again.
+            None => return None,
         }
     }
-    let mut jobs = Vec::new();
-    for ((class, record), generation) in actors {
-        if jobs.len() >= MAX_PER_PASS {
-            break;
-        }
-        let Some(name) = wasmkeep_storage::decode_segment(&record) else {
-            continue;
-        };
-        if !read(&inner.classes).contains_key(&class) {
-            continue;
-        }
-        let Ok(address) = ActorAddress::new(&inner.tenant, &class, &name) else {
-            continue;
-        };
-        jobs.push((address, record, generation));
-    }
-    let outcomes: Vec<()> =
-        futures_util::StreamExt::collect(futures_util::StreamExt::buffer_unordered(
-            futures_util::stream::iter(jobs.into_iter().map(|(address, record, generation)| {
-                let (inner, cluster) = (Arc::clone(inner), Arc::clone(cluster));
-                async move {
-                    if started.elapsed() >= cluster.expiry_every {
-                        return;
-                    }
-                    candidate(&inner, &cluster, &address, &record, generation).await;
-                }
-            })),
-            PARALLEL,
-        ))
-        .await;
-    drop(outcomes);
-    next
+    from
 }
 
-/// One actor of the ended index, its highest entry at `generation`.
+/// One actor of the ended index, by its class and record segment: whether
+/// a job was started for it.
+async fn examine(
+    inner: &Arc<ServiceInner>,
+    cluster: &Arc<Cluster>,
+    class: &str,
+    record: &str,
+    generation: u64,
+) -> bool {
+    let Some(name) = wasmkeep_storage::decode_segment(record) else {
+        return false;
+    };
+    if !read(&inner.classes).contains_key(class) {
+        return false;
+    }
+    let Ok(address) = ActorAddress::new(&inner.tenant, class, &name) else {
+        return false;
+    };
+    candidate(inner, cluster, &address, record, generation).await
+}
+
+/// One actor of the ended index, its highest entry at `generation`:
+/// whether a job was started for it.
 async fn candidate(
     inner: &Arc<ServiceInner>,
     cluster: &Arc<Cluster>,
     address: &ActorAddress,
     record: &str,
     generation: u64,
-) {
+) -> bool {
     let path = object_store::path::Path::from(format!(
         "{}{}",
         cluster.state_root().prefix(),
@@ -398,9 +437,9 @@ async fn candidate(
             cluster
                 .clear_ended(address.class(), record, generation)
                 .await;
-            return;
+            return false;
         }
-        _ => return,
+        _ => return false,
     };
     if let Some(mark) = Mark::decode(&body) {
         let version = wasmkeep_cluster::lease::Version(format!(
@@ -411,13 +450,13 @@ async fn candidate(
         if mark.stale(now_ms(), &cluster.lease_config) {
             cluster.finish_removal(address, mark, &version).await;
         }
-        return;
+        return false;
     }
     let Some(owner) = wasmkeep_cluster::node_lease::OwnerRecord::decode(&body) else {
-        return;
+        return false;
     };
     if owner.holder.is_some() || owner.carries() {
-        return;
+        return false;
     }
     let modified_ms = u64::try_from(meta.last_modified.timestamp_millis()).unwrap_or(0);
     let age = u64::try_from(cluster.ended_record_age().as_millis()).unwrap_or(u64::MAX);
@@ -426,17 +465,17 @@ async fn candidate(
             .saturating_add(age)
             .saturating_add(cluster.lease_config.max_skew_ms())
     {
-        return;
+        return false;
     }
     if inner.mailboxes.contains(address)
         || cluster.holds_here(address)
         || cluster.is_parked(address)
         || inner.sockets.has_open(address)
     {
-        return;
+        return false;
     }
     let Some(etag) = meta.e_tag.clone() else {
-        return;
+        return false;
     };
     let job =
         inner
@@ -455,6 +494,7 @@ async fn candidate(
     if !matches!(outcome, Removal::Kept("active")) {
         inner.mailboxes.hibernate(address);
     }
+    true
 }
 
 #[cfg(test)]

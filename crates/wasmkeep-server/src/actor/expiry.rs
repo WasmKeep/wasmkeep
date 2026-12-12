@@ -428,7 +428,10 @@ async fn pass(
         // generation); the removal pass judges it. Listed only once the
         // gate is open: no entry is written before.
         let ended = if cluster.records_removed_gate(false).await {
-            match cluster.ended_of_class(class).await {
+            match cluster
+                .ended_in_window(class, from.as_deref(), listed_to.as_deref())
+                .await
+            {
                 Ok(ended) => ended,
                 Err(e) => {
                     tracing::warn!(%class, error = %e, "idle expiry: listing the ended index failed");
