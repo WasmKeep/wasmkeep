@@ -697,18 +697,18 @@ async fn remover(seed: u64, skew: i64, env: SimEnv, fault: Fault, out: Arc<Mutex
                 fault,
             )
             .await;
-            let mut o = out.lock().unwrap();
-            match done {
-                Ok(Removed::Done) => o.removed += 1,
-                Ok(Removed::Unfinished) => o.unfinished += 1,
-                Ok(Removed::Changed) => o.changed += 1,
-                Err(_) => {
-                    o.fenced += 1;
-                    drop(o);
-                    if valid() {
-                        let _ = owners.release(&hold).await;
-                    }
+            let fenced = {
+                let mut o = out.lock().unwrap();
+                match done {
+                    Ok(Removed::Done) => o.removed += 1,
+                    Ok(Removed::Unfinished) => o.unfinished += 1,
+                    Ok(Removed::Changed) => o.changed += 1,
+                    Err(_) => o.fenced += 1,
                 }
+                done.is_err()
+            };
+            if fenced && valid() {
+                let _ = owners.release(&hold).await;
             }
         }
         // Frozen (a lapse or a pause): a new process, once the old lease
