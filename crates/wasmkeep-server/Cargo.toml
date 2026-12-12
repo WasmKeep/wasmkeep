@@ -16,7 +16,9 @@ test-hooks = []
 
 [dependencies]
 # Pin projection for allocation-free tracing scopes. Already in the graph through Tokio.
-pin-project-lite = "=0.2.17"
+# A caret requirement, not an exact pin: crates.io yanked every release before
+# 0.2.19 (soundness fixes), and an exact pin on a yanked version breaks `cargo update`.
+pin-project-lite = "0.2.19"
 opentelemetry.workspace = true
 opentelemetry_sdk.workspace = true
 opentelemetry-otlp.workspace = true
