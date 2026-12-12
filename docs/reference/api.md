@@ -770,8 +770,9 @@ shipped one.
 A component that imports nothing from this package links on a node of
 any release; one that imports it is deployed only once every node of the
 app carries connectors (the capability word `connect`), and one that
-imports `redis` only once every node carries that connector too (the
-word `connect-redis`).
+imports `redis`, `mysql` or `nats` only once every node carries that
+connector too (the words `connect-redis`, `connect-mysql` and
+`connect-nats`).
 
 ## Interface `connect/types`
 
@@ -1022,6 +1023,235 @@ the whole block ran or none of it did, never a part.
 | Rust | TypeScript | Python | C | Zig |
 | --- | --- | --- | --- | --- |
 | `redis::atomic` | `redis.atomic` | not yet | not yet | not yet |
+
+## Interface `connect/mysql`
+
+MySQL and MariaDB: one statement, or several in one transaction, on a
+pooled connection, as prepared statements over the binary protocol.
+
+Refused with `not-allowed` before anything is sent, because they
+control the transaction, the session the node keeps for the next
+caller, or the server: a statement beginning with `START`, `BEGIN`,
+`COMMIT`, `ROLLBACK`, `SAVEPOINT`, `RELEASE`, `XA`, `SET` (any
+variable, `NAMES` and `TRANSACTION` included), `USE`, `LOCK`, `UNLOCK`,
+`LOAD`, `HANDLER`, `PREPARE`, `EXECUTE`, `DEALLOCATE`, `RESET`,
+`FLUSH`, `KILL`, `SHUTDOWN` or `RESTART`; one with an executable
+comment (`/*!`, `/*M!`) before its first word; an empty statement; and
+several statements in one string. In a `batch`, a statement MySQL
+commits on its own (`CREATE`, `ALTER`, `DROP`, `RENAME`, `TRUNCATE`,
+`GRANT`, `REVOKE`, …) is refused too, since it would end the batch's
+transaction half way.
+
+### `value` (variant)
+
+A value, as a parameter or in a row.
+
+| Case | |
+| --- | --- |
+| `null` |  |
+| `int64(s64)` | `TINYINT` to `BIGINT`. |
+| `uint64(u64)` | The same, `UNSIGNED`, and `YEAR`. |
+| `float32(f32)` |  |
+| `float64(f64)` |  |
+| `decimal(string)` | `DECIMAL`, as exact decimal text: `-12.50`. |
+| `text(string)` | `CHAR`, `VARCHAR`, `TEXT`, `ENUM` and `SET`, in any character set but `binary`. |
+| `bytes(list<u8>)` | `BINARY`, `VARBINARY`, `BLOB`, `BIT`, and the spatial types (as MySQL stores them). |
+| `json(string)` | `JSON`, as text. |
+| `date(string)` | `2026-11-14`. MySQL's zero date is `0000-00-00`. |
+| `time(string)` | `13:05:00.25`. A `TIME` is a duration: it may be negative and pass 24 hours (`-838:59:59`). |
+| `datetime(string)` | `DATETIME` and `TIMESTAMP`, ISO 8601 without a zone, to the microsecond: `2026-11-14T13:05:00.25`. The node sets the session's time zone to UTC, so a `TIMESTAMP` reads in UTC. |
+
+### `column` (record)
+
+| Field | |
+| --- | --- |
+| `name: string` |  |
+| `type-code: u8` | The column type, as MySQL sends it (`3` for `INT`, `253` for `VARCHAR`). |
+| `flags: u16` | The column flags, as MySQL sends them (`32` is `UNSIGNED`). |
+
+### `rows` (record)
+
+| Field | |
+| --- | --- |
+| `columns: list<column>` |  |
+| `values: list<list<value>>` |  |
+
+### `statement` (record)
+
+| Field | |
+| --- | --- |
+| `sql: string` |  |
+| `params: list<value>` |  |
+| `rows: bool` | Answer rows (a `SELECT`), else the count. |
+
+### `changed` (record)
+
+What a statement that returns no rows did.
+
+| Field | |
+| --- | --- |
+| `rows: u64` | The rows the statement matched, as PostgreSQL counts them: an `UPDATE` that sets a row to the value it had counts it. |
+| `last-insert-id: option<u64>` | The `AUTO_INCREMENT` value the statement generated (the first one, for several rows), if it generated one. |
+
+### `outcome` (variant)
+
+| Case | |
+| --- | --- |
+| `rows(rows)` |  |
+| `changed(changed)` |  |
+
+### `sql-error` (record)
+
+| Field | |
+| --- | --- |
+| `code: u16` | The MySQL error number: `1062` for a duplicate key. |
+| `sqlstate: string` | The SQLSTATE: `23000` for a duplicate key. |
+| `message: string` |  |
+| `statement: option<u32>` | The failed statement's index, in a batch. |
+
+### `error` (variant)
+
+| Case | |
+| --- | --- |
+| `sql(sql-error)` |  |
+| `connect(connect-error)` |  |
+
+### `options` (record)
+
+| Field | |
+| --- | --- |
+| `timeout-ms: option<u32>` | Milliseconds; default 5,000, never past the event's deadline. |
+
+### `query`
+
+```wit
+query: func(binding: string, sql: string, params: list<value>, options: options) -> result<rows, error>;
+```
+
+One statement that returns rows, on a pooled connection.
+
+| Rust | TypeScript | Python | C | Zig |
+| --- | --- | --- | --- | --- |
+| not yet | not yet | not yet | not yet | not yet |
+
+### `exec`
+
+```wit
+exec: func(binding: string, sql: string, params: list<value>, options: options) -> result<changed, error>;
+```
+
+One statement that returns no rows.
+
+| Rust | TypeScript | Python | C | Zig |
+| --- | --- | --- | --- | --- |
+| not yet | not yet | not yet | not yet | not yet |
+
+### `batch`
+
+```wit
+batch: func(binding: string, statements: list<statement>, options: options) -> result<list<outcome>, error>;
+```
+
+Several statements in one transaction, in order, with no code
+between them: all kept, or none. One outcome per statement.
+
+| Rust | TypeScript | Python | C | Zig |
+| --- | --- | --- | --- | --- |
+| not yet | not yet | not yet | not yet | not yet |
+
+## Interface `connect/nats`
+
+NATS: publish a message, or send a request and wait for one reply, on a
+pooled connection. No subscription outlives a call.
+
+Refused with `not-allowed` before anything is sent: a subject that is
+empty, has an empty token, a space, a control character or a wildcard
+(`*`, `>`), or begins with `$SYS.` or `_INBOX.` (the node owns the
+reply subjects); a header name that is empty or has a `:`, a space or
+a control character; a header value with a line break.
+
+### `header` (record)
+
+A message header. A name may come more than once.
+
+| Field | |
+| --- | --- |
+| `name: string` |  |
+| `value: string` |  |
+
+### `publish-options` (record)
+
+| Field | |
+| --- | --- |
+| `timeout-ms: option<u32>` | Milliseconds; default 2,000, never past the event's deadline. |
+| `jetstream: bool` | Wait for the acknowledgement of the JetStream stream that holds the subject, and return it. Without it, `publish` returns once the server has the message (it answered a flush), which says nothing of a stream: the node does not ask whether the subject belongs to one. |
+
+### `ack` (record)
+
+A JetStream stream's acknowledgement of a published message.
+
+| Field | |
+| --- | --- |
+| `stream: string` |  |
+| `sequence: u64` |  |
+| `duplicate: bool` | The stream already held a message with this `Nats-Msg-Id` within its duplicate window, and kept the earlier one. |
+
+### `request-options` (record)
+
+| Field | |
+| --- | --- |
+| `timeout-ms: option<u32>` | Milliseconds; default 2,000, never past the event's deadline. |
+
+### `reply` (record)
+
+| Field | |
+| --- | --- |
+| `headers: list<header>` |  |
+| `payload: list<u8>` |  |
+
+### `jetstream-error` (record)
+
+| Field | |
+| --- | --- |
+| `code: u16` | The status code: `503`, `400`. |
+| `err-code: u16` | JetStream's own error code: `10071` for a wrong last sequence. |
+| `description: string` |  |
+
+### `error` (variant)
+
+| Case | |
+| --- | --- |
+| `server(string)` | The server refused the message: `Permissions Violation for Publish to "orders"`. |
+| `no-responders` | Nobody listens: no subscriber for a request, or no stream for a publish that asked for its acknowledgement. Nothing was kept. |
+| `jetstream(jetstream-error)` | The stream refused the message, and did not keep it. |
+| `connect(connect-error)` |  |
+
+### `publish`
+
+```wit
+publish: func(binding: string, subject: string, headers: list<header>, payload: list<u8>, options: publish-options) -> result<option<ack>, error>;
+```
+
+Publishes one message: `none` without `jetstream`, the stream's
+acknowledgement with it. A message over the server's largest
+payload is `too-large`, and not sent.
+
+| Rust | TypeScript | Python | C | Zig |
+| --- | --- | --- | --- | --- |
+| not yet | not yet | not yet | not yet | not yet |
+
+### `request`
+
+```wit
+request: func(binding: string, subject: string, headers: list<header>, payload: list<u8>, options: request-options) -> result<reply, error>;
+```
+
+Publishes one message with a reply subject the node owns, and waits
+for the first reply under the timeout (`timeout` if none came).
+
+| Rust | TypeScript | Python | C | Zig |
+| --- | --- | --- | --- | --- |
+| not yet | not yet | not yet | not yet | not yet |
 
 ## Also available
 

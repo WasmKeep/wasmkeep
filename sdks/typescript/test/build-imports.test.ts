@@ -41,6 +41,8 @@ function imports(fixture: string, world: string, engine: string): string[] {
 const BLOBS = "wasmkeep:actor/blobs@0.2.0";
 const POSTGRES = "wasmkeep:connect/postgres@0.1.0";
 const REDIS = "wasmkeep:connect/redis@0.1.0";
+// Declared, not linked yet: no build imports them.
+const LATER = ["wasmkeep:connect/mysql@0.1.0", "wasmkeep:connect/nats@0.1.0"];
 const CONNECT = "wasmkeep:connect/";
 const connects = (got: string[]) => got.some((i) => i.startsWith(CONNECT));
 
@@ -90,6 +92,7 @@ for (const [fixture, world, files, postgres, redis, engines] of [
       assert.equal(got.includes(POSTGRES), postgres, got.join(", "));
       assert.equal(got.includes(REDIS), redis, got.join(", "));
       assert.equal(connects(got), postgres || redis, got.join(", "));
+      for (const later of LATER) assert.equal(got.includes(later), false, got.join(", "));
     });
   }
 }
