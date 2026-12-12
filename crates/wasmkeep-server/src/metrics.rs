@@ -800,7 +800,51 @@ pub(crate) struct Metrics {
     /// Connects, by binding and outcome (`ok`, `refused`, `tls`, `auth`,
     /// `failed`).
     pub(crate) connect_connects: Family<AtomicU64>,
+    /// Connector calls that failed, by binding, kind and `error`
+    /// ([`CONNECT_ERRORS`]).
+    pub(crate) connect_errors: Family<AtomicU64>,
+    /// Changes of server a binding followed, by binding and `change`
+    /// ([`CONNECT_FAILOVER_CHANGES`]).
+    pub(crate) connect_failovers: Family<AtomicU64>,
+    /// Each binding's breaker: 0 closed, 1 open, 2 half-open.
+    pub(crate) connect_breaker_state: Family<std::sync::atomic::AtomicI64>,
+    /// Times a binding's breaker opened.
+    pub(crate) connect_breaker_trips: Family<AtomicU64>,
+    /// PostgreSQL connections lent to open transactions (a gauge kept by
+    /// deltas).
+    pub(crate) connect_lent_connections: Family<std::sync::atomic::AtomicI64>,
+    /// How long `begin` waited for a connection.
+    pub(crate) connect_begin_wait_seconds: Family<Histogram>,
+    /// Transactions rolled back, by binding and `reason`
+    /// ([`CONNECT_ROLLBACK_REASONS`]).
+    pub(crate) connect_rollbacks: Family<AtomicU64>,
 }
+
+/// The `error` of `wasmkeep_connect_errors_total`: the failure's kind,
+/// never its text.
+pub(crate) const CONNECT_ERRORS: [&str; 9] = [
+    "not_allowed",
+    "unavailable",
+    "timeout",
+    "unknown_outcome",
+    "too_large",
+    "sql",
+    "server",
+    "no_responders",
+    "jetstream",
+];
+
+/// The `change` of `wasmkeep_connect_failovers_total`: `primary` (a new
+/// connection went to another host than the last, as the primary of a
+/// PostgreSQL, MySQL or Redis Sentinel binding), `server` (the same for a
+/// NATS or Redis binding listing several servers), `topology` (a Redis
+/// cluster's map replaced by a different one) and `moved` (a slot moved by
+/// a `MOVED` redirect).
+pub(crate) const CONNECT_FAILOVER_CHANGES: [&str; 4] = ["primary", "server", "topology", "moved"];
+
+/// The `reason` of `wasmkeep_connect_rollbacks_total`.
+pub(crate) const CONNECT_ROLLBACK_REASONS: [&str; 4] =
+    ["rollback", "timeout", "event_end", "dropped"];
 
 /// The `outcome` of `wasmkeep_connect_calls_total` (ADR 0032, section 11).
 pub(crate) const CONNECT_CALL_OUTCOMES: [&str; 7] = [
@@ -850,6 +894,65 @@ pub(crate) fn connect_connect(app: &str, binding: &str, outcome: &str) {
     inc(&METRICS
         .connect_connects
         .get_in(app, &[("binding", binding), ("outcome", outcome)]));
+}
+
+/// One connector call of `binding` that failed with `error`
+/// ([`CONNECT_ERRORS`]).
+pub(crate) fn connect_error(app: &str, binding: &str, kind: &str, error: &str) {
+    debug_assert!(CONNECT_ERRORS.contains(&error), "{error}");
+    inc(&METRICS.connect_errors.get_in(
+        app,
+        &[("binding", binding), ("kind", kind), ("error", error)],
+    ));
+}
+
+/// `n` changes of server of `binding` ([`CONNECT_FAILOVER_CHANGES`]).
+pub(crate) fn connect_failover(app: &str, binding: &str, change: &str, n: u64) {
+    debug_assert!(CONNECT_FAILOVER_CHANGES.contains(&change), "{change}");
+    METRICS
+        .connect_failovers
+        .get_in(app, &[("binding", binding), ("change", change)])
+        .fetch_add(n, Ordering::Relaxed);
+}
+
+/// `binding`'s breaker is now at `value` (0 closed, 1 open, 2 half-open).
+pub(crate) fn connect_breaker(app: &str, binding: &str, value: i64) {
+    METRICS
+        .connect_breaker_state
+        .get_in(app, &[("binding", binding)])
+        .store(value, Ordering::Relaxed);
+}
+
+/// `binding`'s breaker opened.
+pub(crate) fn connect_breaker_trip(app: &str, binding: &str) {
+    inc(&METRICS
+        .connect_breaker_trips
+        .get_in(app, &[("binding", binding)]));
+}
+
+/// `delta` connections of `binding` lent to (or given back by) transactions.
+pub(crate) fn connect_lent(app: &str, binding: &str, delta: i64) {
+    METRICS
+        .connect_lent_connections
+        .get_in(app, &[("binding", binding)])
+        .fetch_add(delta, Ordering::Relaxed);
+}
+
+/// How long a `begin` on `binding` waited for its connection.
+pub(crate) fn connect_begin_wait(app: &str, binding: &str, waited: Duration) {
+    METRICS
+        .connect_begin_wait_seconds
+        .get_in(app, &[("binding", binding)])
+        .observe(waited);
+}
+
+/// A transaction of `binding` rolled back, for `reason`
+/// ([`CONNECT_ROLLBACK_REASONS`]).
+pub(crate) fn connect_rollback(app: &str, binding: &str, reason: &str) {
+    debug_assert!(CONNECT_ROLLBACK_REASONS.contains(&reason), "{reason}");
+    inc(&METRICS
+        .connect_rollbacks
+        .get_in(app, &[("binding", binding), ("reason", reason)]));
 }
 
 /// Why an event was refused before it ran: the fixed `reason` label of

@@ -1172,6 +1172,26 @@ pub(super) fn render_with(m: &Metrics, gauges: Gauges, identities: &[Identity]) 
             "Connections a connector opened or failed to open, by tenant, app, binding and outcome.",
             &m.connect_connects,
         ),
+        (
+            "wasmkeep_connect_errors_total",
+            "Connector calls that failed, by tenant, app, binding, kind and error.",
+            &m.connect_errors,
+        ),
+        (
+            "wasmkeep_connect_failovers_total",
+            "Changes of server a binding followed, by tenant, app, binding and change.",
+            &m.connect_failovers,
+        ),
+        (
+            "wasmkeep_connect_breaker_trips_total",
+            "Times a binding's breaker opened, by tenant, app and binding.",
+            &m.connect_breaker_trips,
+        ),
+        (
+            "wasmkeep_connect_rollbacks_total",
+            "Transactions across calls rolled back, by tenant, app, binding and reason.",
+            &m.connect_rollbacks,
+        ),
     ] {
         head(&mut out, name, "counter", help);
         family.each(|labels, value| {
@@ -1193,6 +1213,27 @@ pub(super) fn render_with(m: &Metrics, gauges: Gauges, identities: &[Identity]) 
     });
     for (name, help, family) in [
         (
+            "wasmkeep_connect_breaker_state",
+            "A binding's breaker on this node (0 closed, 1 open, 2 half-open), by tenant, app and binding.",
+            &m.connect_breaker_state,
+        ),
+        (
+            "wasmkeep_connect_lent_connections",
+            "PostgreSQL connections lent to open transactions, by tenant, app and binding.",
+            &m.connect_lent_connections,
+        ),
+    ] {
+        head(&mut out, name, "gauge", help);
+        family.each(|labels, value| {
+            let _ = writeln!(
+                out,
+                "{name}{{{labels}}} {}",
+                value.load(Ordering::Relaxed).max(0)
+            );
+        });
+    }
+    for (name, help, family) in [
+        (
             "wasmkeep_connect_call_seconds",
             "How long connector calls took, waiting for a connection included, by tenant, app, binding and kind.",
             &m.connect_call_seconds,
@@ -1201,6 +1242,11 @@ pub(super) fn render_with(m: &Metrics, gauges: Gauges, identities: &[Identity]) 
             "wasmkeep_connect_pool_wait_seconds",
             "How long connector calls waited for a connection, by tenant, app and binding.",
             &m.connect_pool_wait_seconds,
+        ),
+        (
+            "wasmkeep_connect_begin_wait_seconds",
+            "How long transactions' begin waited for a connection, by tenant, app and binding.",
+            &m.connect_begin_wait_seconds,
         ),
     ] {
         head(&mut out, name, "histogram", help);

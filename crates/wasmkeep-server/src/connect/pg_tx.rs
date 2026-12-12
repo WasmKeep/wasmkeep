@@ -66,6 +66,18 @@ pub(crate) enum Ended {
 }
 
 impl Ended {
+    /// The `reason` of `wasmkeep_connect_rollbacks_total` for an open
+    /// transaction ended so.
+    fn rollback_reason(self) -> Option<&'static str> {
+        match self {
+            Self::RolledBack => Some("rollback"),
+            Self::TimedOut => Some("timeout"),
+            Self::WithItsEvent => Some("event_end"),
+            Self::Dropped => Some("dropped"),
+            Self::Committed | Self::Broken | Self::Unknown => None,
+        }
+    }
+
     fn failure(self) -> Failure {
         let why = match self {
             Self::TimedOut => return Failure::Timeout,
@@ -119,6 +131,13 @@ fn lock<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 impl Shared {
+    /// An open transaction ended `why`, rolled back: counted once.
+    fn count_rollback(&self, why: Ended) {
+        if let Some(reason) = why.rollback_reason() {
+            self.connectors.rolled_back(&self.binding, reason);
+        }
+    }
+
     fn stop_timer(&self) {
         if let Some(timer) = lock(&self.timer).take() {
             timer.abort();
@@ -134,6 +153,7 @@ impl Shared {
                 return;
             };
             self.open.store(false, Ordering::SeqCst);
+            self.count_rollback(why);
             roll_back(*lent).await;
         }
     }
@@ -152,12 +172,14 @@ impl Shared {
             State::Open(lent) if self.revoked.load(Ordering::SeqCst) => {
                 *state = State::Ended(Ended::WithItsEvent);
                 self.open.store(false, Ordering::SeqCst);
+                self.count_rollback(Ended::WithItsEvent);
                 roll_back(*lent).await;
                 Err(Ended::WithItsEvent.failure())
             }
             State::Open(lent) if Instant::now() >= self.deadline => {
                 *state = State::Ended(Ended::TimedOut);
                 self.open.store(false, Ordering::SeqCst);
+                self.count_rollback(Ended::TimedOut);
                 roll_back(*lent).await;
                 Err(Failure::Timeout)
             }
@@ -192,6 +214,7 @@ impl Shared {
         let Some(lent) = lent else {
             return;
         };
+        self.count_rollback(Ended::WithItsEvent);
         match tokio::runtime::Handle::try_current() {
             Ok(handle) => {
                 handle.spawn(roll_back(*lent));
@@ -253,14 +276,9 @@ impl TxHandle {
         let result = self
             .run_counted(event_deadline, statement, timeout_ms)
             .await;
-        shared.connectors.record(
-            &shared.binding,
-            match &result {
-                Ok(_) => "ok",
-                Err(f) => f.outcome(),
-            },
-            started,
-        );
+        shared
+            .connectors
+            .record(&shared.binding, result.as_ref().map(|_| ()), started);
         result
     }
 
@@ -361,14 +379,9 @@ impl TxHandle {
     pub(crate) async fn commit(&self, event_deadline: Instant) -> Result<(), Failure> {
         let started = std::time::Instant::now();
         let result = self.commit_counted(event_deadline).await;
-        self.shared.connectors.record(
-            &self.shared.binding,
-            match &result {
-                Ok(()) => "ok",
-                Err(f) => f.outcome(),
-            },
-            started,
-        );
+        self.shared
+            .connectors
+            .record(&self.shared.binding, result.as_ref().copied(), started);
         result
     }
 
@@ -468,6 +481,7 @@ impl TxHandle {
         };
         let lent = shared.take(&mut state).await?;
         shared.ended(&mut state, Ended::RolledBack);
+        shared.count_rollback(Ended::RolledBack);
         shared.stop_timer();
         roll_back(lent).await;
         Ok(())
@@ -571,14 +585,7 @@ pub(crate) async fn begin(
     };
     let started = std::time::Instant::now();
     let result = begin_counted(event, &connectors, class, deadline, binding, timeout_ms).await;
-    connectors.record(
-        binding,
-        match &result {
-            Ok(_) => "ok",
-            Err(f) => f.outcome(),
-        },
-        started,
-    );
+    connectors.record(binding, result.as_ref().map(|_| ()), started);
     result
 }
 
@@ -598,9 +605,12 @@ async fn begin_counted(
     }
     // Its life counts from here: the wait for a connection included.
     let started = Instant::now();
-    let (mut lent, connection, budget, end) = connectors
-        .lend(class, deadline, binding, timeout_ms)
-        .await?;
+    let lent = connectors.lend(class, deadline, binding, timeout_ms).await;
+    connectors.begin_waited(binding, started.elapsed());
+    let (mut lent, connection, budget, end) = lent?;
+    // The binding's breaker, if this `begin` is its probe: decided by the
+    // answer to `BEGIN`, released when this ends without one.
+    let _probe = lent.take_probe();
     let tx_deadline = deadline.min(started + connection.transaction_timeout());
     let end = end.min(tx_deadline);
     let millis = |d: Duration| u64::try_from(d.as_millis()).unwrap_or(u64::MAX).max(1);
@@ -612,6 +622,8 @@ async fn begin_counted(
     let idle_ms = millis(left);
     let mut sent = false;
     lent.busy = true;
+    let heard = lent.heard();
+    let since = Instant::now();
     let begun = match lent.wire() {
         Some(conn) => {
             tokio::time::timeout_at(end, conn.begin(statement_ms, idle_ms, &mut sent)).await
@@ -619,6 +631,11 @@ async fn begin_counted(
         None => Ok(Err(ReadError::Protocol)),
     };
     drop(budget);
+    match &begun {
+        Ok(Ok(_)) => lent.answered(),
+        Err(_) if sent => lent.timed_out(heard.as_ref(), since),
+        _ => {}
+    }
     match begun {
         Ok(Ok(Ok(()))) => lent.busy = false,
         Ok(Ok(Err(e))) => {

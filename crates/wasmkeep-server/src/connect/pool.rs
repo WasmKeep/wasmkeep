@@ -38,7 +38,7 @@
 //! connection policy.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
@@ -46,6 +46,7 @@ use tokio::time::Instant;
 use wasmkeep_wit::wasmkeep::connect::postgres::{Outcome, Rows, Statement, Value};
 use wasmkeep_wit::wasmkeep::connect::redis::Reply;
 
+use super::breaker::{Admit, Breaker, Change, Heard, Phase, SILENCE};
 use super::endpoints::{self, Endpoints, Fit, Keys};
 use super::policy::{ConnectFailure, ConnectPolicy};
 use super::wire::{self, ReadError, Route, Startup};
@@ -175,6 +176,8 @@ pub(super) struct Conn {
     /// named. Never in a log line, a metric or an error.
     pub(super) at: Endpoint,
     pub(super) link: Link,
+    /// Bytes its server sent so far ([`Heard`]).
+    pub(super) heard: Arc<AtomicU64>,
 }
 
 /// A kind's connection.
@@ -435,6 +438,8 @@ impl AppConnectors {
         if let Some(old) = state.pools.insert(binding.to_owned(), Arc::clone(&pool)) {
             old.retire();
         }
+        // Its breaker shown closed once its predecessor's is no longer.
+        pool.breaker.show();
         Ok((pool, connection))
     }
 
@@ -471,19 +476,39 @@ impl AppConnectors {
         span.attribute("outcome", outcome);
         record.outcome = Some(outcome);
         drop(record);
+        if let Err(f) = &result {
+            crate::metrics::connect_error(&self.app, label, kind, f.error_kind());
+        }
         result
     }
 
     /// Counts one call of a transaction across calls, as [`Self::call`]
     /// counts its own.
-    pub(super) fn record(&self, binding: &str, outcome: &'static str, started: std::time::Instant) {
-        crate::metrics::connect_call(
-            &self.app,
-            self.label(binding),
-            ConnectionKind::Postgres.name(),
-            outcome,
-            started.elapsed(),
-        );
+    pub(super) fn record(
+        &self,
+        binding: &str,
+        result: Result<(), &Failure>,
+        started: std::time::Instant,
+    ) {
+        let (label, kind) = (self.label(binding), ConnectionKind::Postgres.name());
+        let outcome = match result {
+            Ok(()) => "ok",
+            Err(f) => {
+                crate::metrics::connect_error(&self.app, label, kind, f.error_kind());
+                f.outcome()
+            }
+        };
+        crate::metrics::connect_call(&self.app, label, kind, outcome, started.elapsed());
+    }
+
+    /// How long a `begin` on `binding` waited for its connection.
+    pub(super) fn begin_waited(&self, binding: &str, waited: Duration) {
+        crate::metrics::connect_begin_wait(&self.app, self.label(binding), waited);
+    }
+
+    /// A transaction on `binding` rolled back, for `reason`.
+    pub(super) fn rolled_back(&self, binding: &str, reason: &str) {
+        crate::metrics::connect_rollback(&self.app, self.label(binding), reason);
     }
 
     /// The node's budget of calls in flight, and this app's part of it,
@@ -527,6 +552,9 @@ impl AppConnectors {
             return Err(Failure::Timeout);
         }
         let end = deadline.min(now + asked);
+        // The binding's breaker: refused at once while it is open, as a
+        // call is; its probe goes with the lend, for `BEGIN` to decide.
+        let probe = pool.admit()?;
         let budget = self.budget()?;
         let wait = end.min(now + MAX_WAIT);
         // A connection the binding may lend: the others' transactions
@@ -586,6 +614,7 @@ impl AppConnectors {
                 }
             }
         };
+        crate::metrics::connect_lent(&pool.app, &pool.binding, 1);
         let lent = Lent {
             pool,
             class: class.to_owned(),
@@ -593,6 +622,7 @@ impl AppConnectors {
             busy: false,
             poisoned: false,
             _lendable: lendable,
+            probe,
         };
         Ok((lent, connection, budget, end))
     }
@@ -637,6 +667,10 @@ impl AppConnectors {
             return Err(Failure::Timeout);
         }
         let end = deadline.min(now + asked);
+        // The binding's breaker: while it is open the call answers
+        // `unavailable` at once, dialling and sending nothing; half-open,
+        // this call may be its probe, released however it ends.
+        let _probe = pool.admit()?;
         // The node's budget, from asking for a connection until the answer
         // is read.
         let Ok(_node) = Arc::clone(&self.policy.calls).try_acquire_owned() else {
@@ -659,7 +693,7 @@ impl AppConnectors {
                 caps: (connection.max_rows, connection.max_bytes),
                 end,
             };
-            return redis::cluster::run(call, work, |w, caps| {
+            let answer = redis::cluster::run(call, work, |w, caps| {
                 self.piece(
                     &pool,
                     &connection,
@@ -671,6 +705,8 @@ impl AppConnectors {
                 )
             })
             .await;
+            pool.topology_changes(topology);
+            return answer;
         }
         let caps = (connection.max_rows, connection.max_bytes);
         // A Redis Sentinel binding: the primary is asked of the sentinels
@@ -682,7 +718,7 @@ impl AppConnectors {
                 url: &pool.url,
                 end,
             };
-            return redis::sentinel::run(primary, ask, || {
+            let answer = redis::sentinel::run(primary, ask, || {
                 self.piece(
                     &pool,
                     &connection,
@@ -694,6 +730,11 @@ impl AppConnectors {
                 )
             })
             .await;
+            // No sentinel named a primary: no host answers for the binding.
+            if matches!(&answer, Err(Failure::Unavailable(m)) if m == redis::sentinel::NO_PRIMARY) {
+                pool.unanswered();
+            }
+            return answer;
         }
         self.piece(
             &pool,
@@ -781,7 +822,19 @@ impl AppConnectors {
                 }
             }
         }
+        // What the server sent so far, and since when the call runs: a
+        // timeout with nothing heard back is a failure for the breaker.
+        let heard = call
+            .conn
+            .as_ref()
+            .map(|c| (Arc::clone(&c.heard), c.heard.load(Ordering::Relaxed)));
+        let since = Instant::now();
         let ran = tokio::time::timeout_at(end, call.run(&work, caps)).await;
+        match &ran {
+            Ok(Ok(_)) => pool.answered(),
+            Err(_) if call.sent && silent(heard.as_ref(), since) => pool.unanswered(),
+            _ => {}
+        }
         match ran {
             Err(_) => {
                 let sent = call.sent;
@@ -915,7 +968,7 @@ async fn opening(
     let class = slot.class.clone();
     match open(&policy, &pool, &to_try).await {
         Ok(conn) => {
-            pool.connected();
+            pool.connected(&conn.at);
             slot.armed = false;
             if let Err(Ok(conn)) = tx.send(Ok(conn)) {
                 pool.release(&class, Some(conn));
@@ -931,6 +984,29 @@ async fn opening(
             let _ = tx.send(Err(Failure::Unavailable(CONNECT_FAILED.into())));
         }
     }
+}
+
+/// The half-open breaker's one call through: dropped without a verdict
+/// (refused by the pool, cut by its deadline, its event stopped, a
+/// panic), it lets the next call probe, so a binding never stays refused
+/// for want of an answer.
+pub(super) struct Probe {
+    pool: Arc<Pool>,
+    epoch: u64,
+}
+
+impl Drop for Probe {
+    fn drop(&mut self) {
+        self.pool.breaker.release(self.epoch);
+    }
+}
+
+/// Whether a call sent at `since` with `heard` at `before` timed out
+/// without its server sending anything back, for at least [`SILENCE`]:
+/// a failure for the breaker.
+fn silent(heard: Option<&(Arc<AtomicU64>, u64)>, since: Instant) -> bool {
+    heard.is_some_and(|(h, before)| h.load(Ordering::Relaxed) == *before)
+        && since.elapsed() >= SILENCE
 }
 
 /// A pool slot a task holds: freed when the task ends without handing it on.
@@ -1037,6 +1113,7 @@ async fn open_one(
     let (tcp, addr) = policy
         .connect(&at.host, at.port, url.plain, deadline)
         .await?;
+    let (tcp, heard) = Heard::new(tcp);
     let tls = if url.plain {
         None
     } else {
@@ -1077,6 +1154,7 @@ async fn open_one(
         return Ok(Conn {
             at: at.clone(),
             link: Link::Mysql(Box::new(conn)),
+            heard: Arc::clone(&heard),
         });
     }
     if url.kind == ConnectionKind::Nats {
@@ -1092,6 +1170,7 @@ async fn open_one(
         return Ok(Conn {
             at: at.clone(),
             link: Link::Nats(conn),
+            heard: Arc::clone(&heard),
         });
     }
     if url.kind == ConnectionKind::Redis {
@@ -1113,6 +1192,7 @@ async fn open_one(
         return Ok(Conn {
             at: at.clone(),
             link: Link::Redis(conn),
+            heard: Arc::clone(&heard),
         });
     }
     let route = Route { addr, tls };
@@ -1137,6 +1217,7 @@ async fn open_one(
     Ok(Conn {
         at: at.clone(),
         link: Link::Pg(conn),
+        heard,
     })
 }
 
@@ -1313,6 +1394,8 @@ pub(super) struct Lent {
     pub(super) poisoned: bool,
     /// One of the connections the binding may lend.
     _lendable: tokio::sync::OwnedSemaphorePermit,
+    /// The breaker's probe, when this lend is one: `BEGIN` decides it.
+    probe: Option<Probe>,
 }
 
 impl Lent {
@@ -1334,6 +1417,32 @@ impl Lent {
         self.pool.server_timeout
     }
 
+    /// The breaker's probe, if this lend is one: held by `begin` until
+    /// `BEGIN` was answered or not.
+    pub(super) fn take_probe(&mut self) -> Option<Probe> {
+        self.probe.take()
+    }
+
+    /// Bytes the server sent so far, and the counter.
+    pub(super) fn heard(&self) -> Option<(Arc<AtomicU64>, u64)> {
+        self.conn
+            .as_ref()
+            .map(|c| (Arc::clone(&c.heard), c.heard.load(Ordering::Relaxed)))
+    }
+
+    /// The server answered: the binding's breaker closes.
+    pub(super) fn answered(&self) {
+        self.pool.answered();
+    }
+
+    /// A message sent at `since` timed out with nothing heard since
+    /// `heard`: a failure for the binding's breaker if long enough.
+    pub(super) fn timed_out(&self, heard: Option<&(Arc<AtomicU64>, u64)>, since: Instant) {
+        if silent(heard, since) {
+            self.pool.unanswered();
+        }
+    }
+
     /// The lend ends with the session idle: the connection back to the
     /// pool if `reusable`, else closed.
     pub(super) fn give_back(mut self, reusable: bool) {
@@ -1352,6 +1461,7 @@ impl Lent {
 
 impl Drop for Lent {
     fn drop(&mut self) {
+        crate::metrics::connect_lent(&self.pool.app, &self.pool.binding, -1);
         match self.conn.take().map(|c| c.link) {
             Some(Link::Pg(conn)) if self.busy => self.pool.close_cancelling(&self.class, conn),
             Some(_) => self.pool.release(&self.class, None),
@@ -1561,6 +1671,8 @@ pub(super) struct Pool {
     lendable: Arc<tokio::sync::Semaphore>,
     /// Transactions waiting for one of them.
     lend_waiting: std::sync::atomic::AtomicUsize,
+    /// The binding's breaker ([`super::breaker`]): a new pool, a new one.
+    breaker: Breaker,
 }
 
 #[derive(Default)]
@@ -1577,6 +1689,12 @@ struct PoolState {
     attempting: bool,
     /// The last failure logged, so a failure is logged once per change.
     logged: Option<ConnectFailure>,
+    /// Where the last connection opened went, for a binding with one
+    /// right endpoint at a time: another one is a failover seen.
+    last_at: Option<Endpoint>,
+    /// A cluster binding's map changes counted so far (`topology`,
+    /// `moved`).
+    topology_seen: (u64, u64),
 }
 
 impl PoolState {
@@ -1595,6 +1713,10 @@ impl Pool {
         server_timeout: Duration,
         sockets: Arc<tokio::sync::Semaphore>,
     ) -> Arc<Self> {
+        let (shown_app, shown_binding) = (Arc::clone(&app), binding.to_owned());
+        let breaker = Breaker::new(Box::new(move |phase: Phase| {
+            crate::metrics::connect_breaker(&shown_app, &shown_binding, phase.value());
+        }));
         let pool = Arc::new(Self {
             app,
             binding: binding.to_owned(),
@@ -1609,6 +1731,7 @@ impl Pool {
             retired: AtomicBool::new(false),
             lendable: Arc::new(tokio::sync::Semaphore::new(size.saturating_sub(1).max(1))),
             lend_waiting: std::sync::atomic::AtomicUsize::new(0),
+            breaker,
         });
         // Idle connections close after a minute, so a quiet cluster holds
         // none.
@@ -1911,14 +2034,87 @@ impl Pool {
         self.changed.notify_waiters();
     }
 
-    fn connected(&self) {
+    /// A connection opened to `at`.
+    fn connected(&self, at: &Endpoint) {
         let mut state = lock(&self.state);
         state.backoff_until = None;
         state.backoff = Duration::ZERO;
         state.attempting = false;
         state.logged = None;
+        let change = self.failover_change();
+        let moved = change.is_some() && state.last_at.as_ref().is_some_and(|last| last != at);
+        if change.is_some() {
+            state.last_at = Some(at.clone());
+        }
         drop(state);
         crate::metrics::connect_connect(&self.app, &self.binding, "ok");
+        if let Some(change) = change.filter(|_| moved) {
+            crate::metrics::connect_failover(&self.app, &self.binding, change, 1);
+        }
+        self.answered();
+    }
+
+    /// What a new connection to another endpoint than the last means for
+    /// this binding: `None` for one whose connections spread over several
+    /// endpoints at once (a cluster's shards, a `read-only` binding's
+    /// standbys).
+    fn failover_change(&self) -> Option<&'static str> {
+        if self.keys.read_only || self.endpoints.cluster().is_some() {
+            return None;
+        }
+        match self.url.kind {
+            ConnectionKind::Postgres | ConnectionKind::Mysql => Some("primary"),
+            ConnectionKind::Redis if self.endpoints.sentinel().is_some() => Some("primary"),
+            ConnectionKind::Redis | ConnectionKind::Nats => Some("server"),
+        }
+    }
+
+    /// The cluster map's changes since the last look, counted.
+    fn topology_changes(&self, topology: &redis::cluster::Topology) {
+        let now = topology.changes();
+        let seen = std::mem::replace(&mut lock(&self.state).topology_seen, now);
+        let (replaced, moved) = (now.0.saturating_sub(seen.0), now.1.saturating_sub(seen.1));
+        if replaced > 0 {
+            crate::metrics::connect_failover(&self.app, &self.binding, "topology", replaced);
+        }
+        if moved > 0 {
+            crate::metrics::connect_failover(&self.app, &self.binding, "moved", moved);
+        }
+    }
+
+    /// Whether a call starts, by the binding's breaker: refused while it
+    /// is open as the pool's busy signal; the half-open probe holds its
+    /// [`Probe`] until it ends.
+    fn admit(self: &Arc<Self>) -> Result<Option<Probe>, Failure> {
+        match self.breaker.admit(Instant::now()) {
+            Admit::Call => Ok(None),
+            Admit::Probe(epoch) => Ok(Some(Probe {
+                pool: Arc::clone(self),
+                epoch,
+            })),
+            Admit::Refused => Err(Failure::Unavailable("pool busy".into())),
+        }
+    }
+
+    /// The server did not answer (a connect, or a call sent that heard
+    /// nothing back).
+    fn unanswered(&self) {
+        if let Some(Change::Tripped(pause)) = self.breaker.failure(Instant::now())
+            && !self.retired.load(Ordering::SeqCst)
+        {
+            crate::metrics::connect_breaker_trip(&self.app, &self.binding);
+            // The binding, never a part of the URL.
+            tracing::warn!(app = %self.app, binding = %self.binding, pause_secs = pause.as_secs(), "connection {}: its server did not answer; calls answer unavailable (pool busy) for {} s, then one goes through", self.binding, pause.as_secs());
+        }
+    }
+
+    /// The server answered.
+    fn answered(&self) {
+        if let Some(Change::Closed) = self.breaker.success()
+            && !self.retired.load(Ordering::SeqCst)
+        {
+            tracing::info!(app = %self.app, binding = %self.binding, "connection {}: its server answers again", self.binding);
+        }
     }
 
     fn failed_connect(&self, why: ConnectFailure) {
@@ -1930,6 +2126,11 @@ impl Pool {
         state.logged = Some(why);
         drop(state);
         crate::metrics::connect_connect(&self.app, &self.binding, why.label());
+        // Only a server that did not answer counts for the breaker: one
+        // refused by the allowlist, TLS or the login is not down.
+        if why == ConnectFailure::Failed {
+            self.unanswered();
+        }
         if log {
             // The binding and the cause, never a part of the URL.
             tracing::warn!(app = %self.app, binding = %self.binding, cause = why.label(), "connection {} could not be opened ({}{}); retried with backoff", self.binding, why.label(), why.hint());
@@ -1940,6 +2141,7 @@ impl Pool {
     /// running finish and their connections close.
     fn retire(&self) {
         self.retired.store(true, Ordering::SeqCst);
+        self.breaker.retire();
         let idle = std::mem::take(&mut lock(&self.state).idle);
         self.gauge("idle", -i64::try_from(idle.len()).unwrap_or(0));
         drop(idle);
@@ -2018,6 +2220,14 @@ pub(super) struct Aborted {
 
 #[cfg(test)]
 impl AppConnectors {
+    /// Where the breaker of this app's pool of `binding` stands.
+    pub(super) fn breaker(&self, binding: &str) -> Option<Phase> {
+        lock(&self.state)
+            .pools
+            .get(binding)
+            .map(|p| p.breaker.phase())
+    }
+
     /// Connections this app's pool of `binding` holds: (idle, in use,
     /// closing).
     pub(super) fn counts(&self, binding: &str) -> Option<(usize, usize, usize)> {

@@ -227,6 +227,7 @@ mod tests {
         Conn {
             at: at(host),
             link: Link::Pg(wire::Conn::with_role(role)),
+            heard: std::sync::Arc::default(),
         }
     }
 

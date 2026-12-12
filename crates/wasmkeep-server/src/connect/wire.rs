@@ -238,8 +238,8 @@ fn startup_params<'a>(s: &Startup<'a>, timeout: &'a str) -> Vec<(&'a str, &'a st
 /// Wraps `tcp` in TLS unless the connection is plain: `SSLRequest`, then
 /// a handshake verified against `name` (whatever the URL's `sslmode`, but
 /// `disable`, asked: `verify-full`).
-pub(super) async fn secure(
-    mut tcp: tokio::net::TcpStream,
+pub(super) async fn secure<S: Io + 'static>(
+    mut tcp: S,
     tls: Option<&(
         Arc<rustls::ClientConfig>,
         rustls::pki_types::ServerName<'static>,
