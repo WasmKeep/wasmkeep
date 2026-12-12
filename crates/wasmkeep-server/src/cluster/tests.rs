@@ -2212,9 +2212,10 @@ async fn the_start_check_names_what_changed_the_object() {
 /// whose start check is watching the released lease usually reads it,
 /// then nothing, and never the mark (ADR 0043). A released lease that is
 /// gone is no other writer: the check runs again in full over no object,
-/// and the node creates its lease. Only a released one: a live or fenced
-/// lease, or a heartbeat from before node leases, that goes absent
-/// during the check is still a deletion, and the start stops.
+/// and the node creates its lease. The same for a fenced one, which the
+/// live nodes remove too from 0.15 (ADR 0054, section 8). A live lease,
+/// or a heartbeat from before node leases, that goes absent during the
+/// check is still a deletion, and the start stops.
 #[tokio::test]
 async fn a_forget_that_ends_between_two_reads_of_the_start_check_lets_the_start_go_on() {
     // Its own earlier lease, of this version: an older one is a skipped
@@ -2231,37 +2232,36 @@ async fn a_forget_that_ends_between_two_reads_of_the_start_check_lets_the_start_
         now_ms()
     );
     let key = StorePath::from("nodes/a");
-    // Released: the start goes on.
-    let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
-    store
-        .put(&key, lease("released").into_bytes().into())
-        .await
-        .unwrap();
-    let a = fast_node("a", &store);
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    // The mark was there for less than the time between two reads.
-    store.delete(&key).await.unwrap();
-    let deleted = std::time::Instant::now();
-    a.identity().await.unwrap();
-    // The whole check ran again (ttl plus grace, 1.2 s here).
-    assert!(
-        deleted.elapsed() >= Duration::from_millis(1_100),
-        "started {:?} after the delete",
-        deleted.elapsed()
-    );
-    let body = store.get(&key).await.unwrap().bytes().await.unwrap();
-    let instance = a.membership.instance().unwrap().to_owned();
-    assert!(
-        String::from_utf8_lossy(&body).starts_with(&format!("wasmkeep-node 3\nlive {instance}\n")),
-        "{}",
-        String::from_utf8_lossy(&body)
-    );
+    // Released or fenced: the start goes on.
+    for ended in ["released", "fenced"] {
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        store
+            .put(&key, lease(ended).into_bytes().into())
+            .await
+            .unwrap();
+        let a = fast_node("a", &store);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        // The mark was there for less than the time between two reads.
+        store.delete(&key).await.unwrap();
+        let deleted = std::time::Instant::now();
+        a.identity().await.unwrap();
+        // The whole check ran again (ttl plus grace, 1.2 s here).
+        assert!(
+            deleted.elapsed() >= Duration::from_millis(1_100),
+            "started {:?} after the delete",
+            deleted.elapsed()
+        );
+        let body = store.get(&key).await.unwrap().bytes().await.unwrap();
+        let instance = a.membership.instance().unwrap().to_owned();
+        assert!(
+            String::from_utf8_lossy(&body)
+                .starts_with(&format!("wasmkeep-node 3\nlive {instance}\n")),
+            "{}",
+            String::from_utf8_lossy(&body)
+        );
+    }
     // Anything else that goes absent: deleted, as before.
-    for (what, body) in [
-        ("live", lease("live")),
-        ("fenced", lease("fenced")),
-        ("old format", old),
-    ] {
+    for (what, body) in [("live", lease("live")), ("old format", old)] {
         let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
         if what == "old format" {
             // The unreadable object could belong to this app, so it
