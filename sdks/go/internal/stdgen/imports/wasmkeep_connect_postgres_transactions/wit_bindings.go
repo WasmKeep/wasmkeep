@@ -24,6 +24,7 @@ import (
 	"unsafe"
 )
 
+type ConnectError = wasmkeep_connect_types.ConnectError
 type Value = wasmkeep_connect_postgres.Value
 type Rows = wasmkeep_connect_postgres.Rows
 type Error = wasmkeep_connect_postgres.Error

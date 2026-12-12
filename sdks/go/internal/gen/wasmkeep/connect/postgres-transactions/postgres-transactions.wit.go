@@ -27,8 +27,14 @@ package postgrestransactions
 
 import (
 	"github.com/wasmkeep/wasmkeep/sdks/go/internal/gen/wasmkeep/connect/postgres"
+	"github.com/wasmkeep/wasmkeep/sdks/go/internal/gen/wasmkeep/connect/types"
 	"go.bytecodealliance.org/cm"
 )
+
+// ConnectError represents the type alias "wasmkeep:connect/postgres-transactions@0.1.0#connect-error".
+//
+// See [types.ConnectError] for more information.
+type ConnectError = types.ConnectError
 
 // Value represents the type alias "wasmkeep:connect/postgres-transactions@0.1.0#value".
 //

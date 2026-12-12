@@ -156,6 +156,9 @@ interface postgres {
 /// - One call at a time: a call while another on the same transaction is
 ///   in flight is `not-allowed`.
 interface postgres-transactions {
+    // `connect-error` is reached through `error`; named here too, so that
+    // every bindings generator imports the interface that defines it.
+    use types.{connect-error};
     use postgres.{value, rows, error, options};
 
     /// An open transaction, on a connection lent to this event alone.

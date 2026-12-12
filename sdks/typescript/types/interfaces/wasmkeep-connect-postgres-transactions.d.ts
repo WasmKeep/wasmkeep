@@ -1,4 +1,5 @@
 /// <reference path="./wasmkeep-connect-postgres.d.ts" />
+/// <reference path="./wasmkeep-connect-types.d.ts" />
 declare module 'wasmkeep:connect/postgres-transactions@0.1.0' {
   /**
    * Begins a transaction on a connection of `binding`; `options` bound
@@ -7,6 +8,7 @@ declare module 'wasmkeep:connect/postgres-transactions@0.1.0' {
    * @throws {globalThis.Error & { payload: Error }} The error of the result, as the `payload` of the thrown error.
    */
   export function begin(binding: string, options: Options): Transaction;
+  export type ConnectError = import('wasmkeep:connect/types@0.1.0').ConnectError;
   export type Value = import('wasmkeep:connect/postgres@0.1.0').Value;
   export type Rows = import('wasmkeep:connect/postgres@0.1.0').Rows;
   export type Error = import('wasmkeep:connect/postgres@0.1.0').Error;
