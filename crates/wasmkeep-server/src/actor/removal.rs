@@ -114,6 +114,7 @@ impl ActorState {
                 // enough yet, with a request pending or an erase owed is
                 // judged again by a later pass.
                 if matches!(why, "written" | "alarm" | "local") {
+                    cluster.judged_not_ended(&cluster.owner_key(&self.address), generation);
                     let record = wasmkeep_storage::encode_segment(self.address.name());
                     cluster
                         .clear_ended(self.address.class(), &record, generation)

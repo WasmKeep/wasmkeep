@@ -40,6 +40,9 @@ pub(crate) struct Removals {
     /// actor: by record key, the hold's generation and the position its
     /// delete's reset reached (ADR 0054, section 3).
     shaped: Mutex<HashMap<String, (u64, Position)>>,
+    /// Holds a removal judged not ended (by record key, their generation):
+    /// their release writes no entry, whatever its shape.
+    judged: Mutex<HashMap<String, u64>>,
     /// Entries to write, after their release landed.
     queued: Mutex<Vec<String>>,
 }
@@ -375,6 +378,21 @@ impl Cluster {
         shaped.insert(key.to_owned(), (generation, reset));
     }
 
+    /// A removal's hold of `key` at `generation` judged its actor not
+    /// ended (a local database over an empty history, written since): its
+    /// release writes no entry, or the next pass would judge it again.
+    pub(crate) fn judged_not_ended(&self, key: &str, generation: u64) {
+        let mut judged = self
+            .removals
+            .judged
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if judged.len() >= ENTRIES_MAX && !judged.contains_key(key) {
+            judged.clear();
+        }
+        judged.insert(key.to_owned(), generation);
+    }
+
     /// A release of `hold` landed: if its actor is ended-shaped (a
     /// delete's own database at its head, or an empty history restored
     /// and nothing written, and no tail kept), its entry is queued. Only
@@ -387,7 +405,15 @@ impl Cluster {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .remove(&hold.key);
-        if !matches!(hold.head.peers.released_tail(hold.generation), Ok(None)) {
+        let judged = self
+            .removals
+            .judged
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&hold.key);
+        if judged == Some(hold.generation)
+            || !matches!(hold.head.peers.released_tail(hold.generation), Ok(None))
+        {
             return;
         }
         let shaped = match (noted, hold.head.acknowledged) {
