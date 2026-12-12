@@ -137,6 +137,11 @@ pub(super) struct ServeArgs {
     #[arg(long, value_name = "SECS", default_value_t = 86_400, value_parser = clap::value_parser!(u64).range(7_200..))]
     pub(super) ended_record_age_secs: u64,
 
+    /// Tests only (the mixed-version check): `--ended-record-age-secs` in
+    /// milliseconds, below its two-hour least.
+    #[arg(long, value_name = "MS", hide = true)]
+    pub(super) ended_record_age_ms_for_tests: Option<u64>,
+
     /// Seconds a request for an actor whose node died or is stopping is
     /// kept until another node can take the actor over, instead of a 503
     /// at once: a GET or HEAD without a body, or a WebSocket upgrade,
@@ -964,7 +969,7 @@ pub(super) fn serve(mut args: ServeArgs) -> anyhow::Result<()> {
             if args.no_lease_removal {
                 cluster.lease_removal = None;
             }
-            cluster.ended_record_age = std::time::Duration::from_secs(args.ended_record_age_secs);
+            cluster.ended_record_age = ended_record_age(&args);
             cluster.failover_wait = args.failover_wait_secs.map(std::time::Duration::from_secs);
             // Three quarters of the connections stay for everything else.
             cluster.failover_wait_max = max_connections / 4;
@@ -1441,4 +1446,13 @@ fn parse_channels_per_socket(s: &str) -> Result<usize, String> {
         ));
     }
     Ok(n)
+}
+
+/// The node's `ended_record_age` (ADR 0054): `--ended-record-age-secs`, or
+/// the tests' value below it.
+pub(super) fn ended_record_age(args: &ServeArgs) -> std::time::Duration {
+    args.ended_record_age_ms_for_tests.map_or_else(
+        || std::time::Duration::from_secs(args.ended_record_age_secs),
+        std::time::Duration::from_millis,
+    )
 }

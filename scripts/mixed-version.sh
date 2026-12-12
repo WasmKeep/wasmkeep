@@ -60,6 +60,13 @@
 #   `wasmkeep-assets 1`, which the old release reads; after it the change
 #   is refused and the name is carried in a `wasmkeep-assets 2` index,
 #   which the returning old node never reads (it stops on the floor);
+# - ended actors' records removed (ADR 0054, from a new side of 0.15):
+#   with every node new, before the finalize, an actor deleted through
+#   the new CLI leaves no `ended/` entry and keeps its record, which the
+#   old release reads; after it, `cluster records backfill` finds that
+#   actor, the nodes remove its record and last history, and a request
+#   creates it again above the generation it had (the nodes run with a
+#   test age of 3 s);
 # - released node leases removed (ADR 0020, amendment of 2026-11-27,
 #   from a new side of 0.10): beside a node of the old release, the
 #   lowest-id new node removes a lease released two days before, and
@@ -335,6 +342,9 @@ if [ $gated = 1 ] && minor_ge "$new_minor" 0.14 && ! minor_ge "$old_minor" 0.14;
 # amendment of 2026-12-11): from a floor of 0.14.
 gate_protected=0
 if [ $gated = 1 ] && minor_ge "$new_minor" 0.14 && ! minor_ge "$old_minor" 0.14; then gate_protected=1; fi
+# The removal of ended actors' records (ADR 0054): from a floor of 0.15.
+gate_removed=0
+if [ $gated = 1 ] && minor_ge "$new_minor" 0.15 && ! minor_ge "$old_minor" 0.15; then gate_removed=1; fi
 # Then the old side is 0.12, which has `peer-held`: the counter's class is
 # deployed so on the old cluster and stays so through the roll. An older
 # old side keeps its path: the class turns `peer-held` after the finalize.
@@ -479,6 +489,10 @@ declare -A extra_new=(
   [c]="")
 # Between two patches of one minor version the tracing phase is not run.
 [ $gated = 1 ] || extra_new=([a]="" [b]="" [c]="")
+# Ended records old after 3 s, not a day, so a removal is seen here.
+if [ $gate_removed = 1 ]; then
+  for n in a b c; do extra_new[$n]="${extra_new[$n]} --ended-record-age-ms-for-tests 3000"; done
+fi
 start_node() { # start_node ID BINARY
   local n=$1 b=$2 more=""
   [ "$b" != "$new_bin" ] || more=${extra_new[$n]}
@@ -626,6 +640,17 @@ move_twice() { # move_twice NAME
   run_cli "move-$1-2" new actor move --app "$APP" --bucket "$BUCKET" "t/$1" --to mv-nobody --force
   MV2=$RC
   MVKEYS=$(move_keys "$1")
+}
+
+# The keys under PREFIX (from the bucket's root), listed from moto, on one
+# line.
+bucket_keys() { # bucket_keys PREFIX
+  curl -sf "http://127.0.0.1:$moto_port/mixed-version?list-type=2&prefix=$1" \
+    | grep -o '<Key>[^<]*</Key>' | sed 's/^<Key>//; s/<\/Key>$//' | tr '\n' ' '
+}
+# Line N of the object KEY, read from moto.
+bucket_line() { # bucket_line KEY N
+  curl -sf "http://127.0.0.1:$moto_port/mixed-version/$1" | sed -n "$2p"
 }
 
 # An assets-only deploy by the new CLI of one file, `static/NAME.js`
@@ -2289,6 +2314,16 @@ if [ $gated = 1 ]; then
       pass "before the finalize, two moves exit 0 and leave the key without an id"
     else fail "before the finalize, two moves: exit $MV1 and $MV2, keys '$MVKEYS' (want 0, 0, 'mv-nobody ')"; fi
   fi
+  if [ $gate_removed = 1 ]; then
+    req_retry 30 POST a /actor/t/rm1/durable
+    run_cli removed-delete new actor delete --app "$APP" --bucket "$BUCKET" t/rm1
+    # Released, and an entry would have been written by now.
+    sleep $((idle_secs + 8))
+    if [ "$RC" = 0 ] && [ -z "$(bucket_keys state/mv/test/ended/)" ] \
+        && [ -n "$(bucket_keys state/mv/test/owners/t/rm1)" ]; then
+      pass "before the finalize, a delete writes no ended entry and its record stays"
+    else fail "before the finalize, the delete of t/rm1: exit $RC, ended keys '$(bucket_keys state/mv/test/ended/)' (want none), record '$(bucket_keys state/mv/test/owners/t/rm1)': $OUT"; fi
+  fi
   if [ $gate_protected = 1 ]; then
     protected_name protected-before before
     if [ "$PN|$PN2" = "0|0|0|0" ] && [ "$PN1" -ge 3 ]; then
@@ -2323,6 +2358,21 @@ if [ $gated = 1 ]; then
     if [ "$MV1|$MV2" = "0|0" ] && [[ $MVKEYS =~ ^mv-nobody\.[0-9a-f]{16}\ $ ]]; then
       pass "after the finalize, two moves exit 0 and leave one key with an id ($MVKEYS)"
     else fail "after the finalize, two moves: exit $MV1 and $MV2, keys '$MVKEYS' (want 0, 0, one 'mv-nobody.<id>')"; fi
+  fi
+  if [ $gate_removed = 1 ] && [ $finalized = 1 ]; then
+    run_cli removed-backfill new cluster records backfill --app "$APP" --bucket "$BUCKET" --age-ms-for-tests 1000 --yes
+    removed_by=$((SECONDS + 120))
+    while [ -n "$(bucket_keys state/mv/test/owners/t/rm1)" ] && [ $SECONDS -lt $removed_by ]; do sleep 2; done
+    if [ "$RC" = 0 ] && [ -z "$(bucket_keys state/mv/test/owners/t/rm1)" ] \
+        && [ -z "$(bucket_keys state/mv/test/actors/t/rm1/)" ]; then
+      pass "after the finalize, t/rm1 (deleted before it) is found by the backfill and removed"
+    else fail "after the finalize, t/rm1: backfill exit $RC, record '$(bucket_keys state/mv/test/owners/t/rm1)', history '$(bucket_keys state/mv/test/actors/t/rm1/)' (want none): $OUT"; fi
+    rm_floor=$(bucket_line state/mv/test/generation-floor 2)
+    req_retry 30 POST a /actor/t/rm1/durable
+    rm_gen=$(bucket_line state/mv/test/owners/t/rm1 3)
+    if [ "$RS|$(printf %s "$RB" | tr -d ' \n')" = "200|1" ] && [ "${rm_gen:-0}" -gt "${rm_floor:-0}" ]; then
+      pass "the removed t/rm1 is created again at generation $rm_gen, above the floor $rm_floor"
+    else fail "t/rm1 created again: $RS '$RB', generation '$rm_gen', floor '$rm_floor' (want 200 1, above the floor)"; fi
   fi
   if [ $gate_protected = 1 ] && [ $finalized = 1 ]; then
     protected_name protected-after after

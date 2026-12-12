@@ -67,6 +67,11 @@ pub struct BackfillArgs {
     #[arg(long, value_name = "SECS", default_value_t = 86_400, value_parser = clap::value_parser!(u64).range(7_200..))]
     pub age_secs: u64,
 
+    /// Tests only (the mixed-version check): --age-secs in milliseconds,
+    /// below its two-hour least.
+    #[arg(long, value_name = "MS", hide = true)]
+    pub age_ms_for_tests: Option<u64>,
+
     /// Write the entries; without it, print the counts and exit with 2.
     #[arg(long)]
     pub yes: bool,
@@ -342,7 +347,8 @@ pub fn run(
         &args.app.0,
         &args.app.1,
         args.after.as_deref(),
-        args.age_secs.saturating_mul(1_000),
+        args.age_ms_for_tests
+            .unwrap_or(args.age_secs.saturating_mul(1_000)),
         args.yes,
         None,
     ))?;

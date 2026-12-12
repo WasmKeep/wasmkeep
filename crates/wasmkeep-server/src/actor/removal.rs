@@ -20,7 +20,8 @@
 //! ([`ActorState::remove_under_hold`]).
 //!
 //! **The pass** ([`removal_loop`]), on the app's collecting node (the
-//! lowest-id live node of 0.15 or later), every expiry period, once the
+//! lowest-id live node of 0.15 or later), every expiry period (or
+//! `ended_record_age`, if shorter, as in tests), once the
 //! gate reads open: the ended index listed from a cursor kept in memory,
 //! at most [`PAGES_PER_PASS`] pages, and per actor listed one read of its
 //! record. Absent: its entries go. A stale mark: finished. Held, carrying
@@ -269,7 +270,11 @@ pub(super) fn ended_shape(
 /// Every pass period, while this node removes for its app: one pass.
 /// Runs until the service is dropped or stops.
 pub(super) async fn removal_loop(service: std::sync::Weak<ServiceInner>, cluster: Arc<Cluster>) {
-    let every = cluster.expiry_every;
+    // The expiry's period, or the age if shorter (a test's).
+    let every = cluster
+        .expiry_every
+        .min(cluster.ended_record_age())
+        .max(Duration::from_millis(100));
     // Where the next pass lists the ended index from (a key), or the
     // start.
     let mut cursor: Option<String> = None;
