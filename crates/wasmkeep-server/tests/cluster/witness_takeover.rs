@@ -34,6 +34,8 @@ use wasmkeep_cluster::node_lease::OwnerRecord;
 
 #[path = "witness_rewrite.rs"]
 mod rewrite;
+#[path = "witness_sweep.rs"]
+mod sweep;
 
 const PATH: &str = "/actor/t/x/durable";
 
@@ -136,6 +138,12 @@ fn tenures(page: &str) -> (u64, u64) {
 /// [`trio`], node `withheld` (if any) started with the word `witness`
 /// withheld (`serve --no-witness`).
 async fn trio_withholding(withheld: Option<&str>) -> Trio {
+    trio_configured(withheld, None).await
+}
+
+/// [`trio_withholding`], each node's witness store swept at `sweep_age`
+/// (if given) instead of a day.
+async fn trio_configured(withheld: Option<&str>, sweep_age: Option<Duration>) -> Trio {
     let _ = tracing_subscriber::fmt()
         .with_env_filter("wasmkeep_server=info")
         .with_writer(|| Logs)
@@ -172,7 +180,11 @@ async fn trio_withholding(withheld: Option<&str>) -> Trio {
             |config| {
                 no_placement(config);
                 config.peer_held.insert("t".into());
-                config.cluster.as_mut().unwrap().withhold_witness = withheld == Some(id);
+                let cluster = config.cluster.as_mut().unwrap();
+                cluster.withhold_witness = withheld == Some(id);
+                if let Some(age) = sweep_age {
+                    cluster.witness_sweep_age = age;
+                }
             },
         )
         .await;

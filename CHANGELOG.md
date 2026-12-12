@@ -201,6 +201,26 @@ The text under a version's heading is its GitHub release text
     makes; a later round removes it. Counted by
     `wasmkeep_node_lease_removals_total{outcome="fenced"}`.
 
+### Fixed
+
+- **A witness store no longer keeps for good the bytes of a tenure whose
+  last landing it was never told** (ADR 0046, amendment of 2026-12-12;
+  #550). Such bytes (the owner's one-second notice lost while the
+  witness restarted, or sent to a version that is not told again) stayed
+  until the app was deleted, counted against the store's 256 MiB and the
+  app's share, and made every drain of the node wait 30 s and warn. Each
+  node now sweeps the tenures of the apps it serves: one that holds bytes
+  and that no owner or takeover has called about for a day has its last
+  segment read back from the actor's history in the bucket (one GET), and
+  only once the bucket returns it with the same bytes is what the tenure
+  holds up to there dropped, as the lost landing would have dropped it.
+  A segment the bucket does not return (not there, a history removed with
+  its actor, other bytes), an actor named by a digest, or a bucket that
+  does not answer keeps the bytes, judged again a day later. At most 16
+  tenures every ten minutes. No new format, nothing gated.
+  `wasmkeep_witness_sweeps_total{outcome}` and
+  `wasmkeep_witness_swept_bytes_total` count it.
+
 ## 0.14.1 (2026-12-11)
 
 ### Added

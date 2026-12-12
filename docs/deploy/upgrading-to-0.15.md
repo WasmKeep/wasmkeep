@@ -94,3 +94,12 @@ What 0.15.0 changes for an operator, in one list:
   only after the finalize and a first removal starts empty, its file set
   aside; move that file back by hand with the node stopped
   ([backup and restore](backup-and-restore.md)), then wake the actor.
+- **Witness stores sweep bytes no owner will land** (#550). A node of
+  0.15 drops what its witness store holds of a tenure that no owner has
+  called about for a day, once the bucket returns that tenure's last
+  segment ([operations](../cluster-operations.md)). Nothing is gated:
+  it runs on each node of 0.15 from its start, during the roll too, and
+  reads only the bucket. Bytes a node of 0.14 left after a lost landing
+  (its drain logged them) go a day after that node restarts on 0.15, if
+  the bucket shows them covered; the age counts from the process's
+  start, so a node restarted more often than daily sweeps nothing.

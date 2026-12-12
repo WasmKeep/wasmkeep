@@ -3,6 +3,13 @@
 //! to its signed set. Wire actor names are relative to the signed app
 //! (`witness_client::witness_actor`); the disk prefixes them with that app
 //! to isolate tenants. The sending side is `witness_client`.
+//!
+//! Each app's runtime also sweeps its tenures ([`sweep_loop`]; ADR 0046,
+//! amendment of 2026-12-12): one no owner has called about for
+//! [`SWEEP_AGE`] has its last segment held read back from the actor's
+//! history in the bucket, and once the bucket returns it with the same
+//! bytes, what the tenure holds up to there is dropped, as the landing its
+//! owner owed would have dropped it.
 
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
@@ -15,7 +22,7 @@ use std::time::Duration;
 use http_body_util::BodyExt;
 use hyper::{Request, Response, StatusCode};
 use wasmkeep_cluster::witness::{
-    ANSWER_WAIT, Answer, BACKLOG_AGE, Disk, Error, STORE_BYTES, Store, StoreId,
+    ANSWER_WAIT, Answer, BACKLOG_AGE, Disk, Error, Held, STORE_BYTES, Store, StoreId, Swept,
     codec::{Message, REQUEST_BYTES},
 };
 use wasmtime_wasi_http::p2::body::HyperOutgoingBody;
@@ -46,6 +53,22 @@ const RETIRE_PAUSE: Duration = Duration::from_millis(2);
 /// Where each app's epoch is kept, beside the store (not in it: the store
 /// reads every file under its own directory as a tenure's).
 const EPOCHS: &str = "witness-apps";
+/// How long no owner (and no takeover) may have called about a tenure
+/// that holds bytes before a sweep asks the bucket for its last segment
+/// ([`ClusterConfig::witness_sweep_age`](super::ClusterConfig)): a day.
+/// Counted on this process's monotonic clock from the tenure's last call,
+/// or from the store's opening for a tenure not called about since: a
+/// node restarted more often than this sweeps nothing. The sweep's safety
+/// does not rest on it: it drops only up to a segment the bucket returned,
+/// with its bytes.
+pub(crate) const SWEEP_AGE: Duration = Duration::from_secs(24 * 3600);
+/// The tenures one sweep pass asks the bucket about, at most: one GET of
+/// one segment (at most one append's bytes) each. The oldest first; one
+/// the bucket did not show covered is asked again an age later.
+const SWEEP_TENURES: usize = 16;
+/// How long a sweep waits for the bucket's answer, and again for the
+/// segment's bytes.
+const SWEEP_READ: Duration = Duration::from_secs(30);
 
 type Stores = BTreeMap<PathBuf, Weak<NodeStore>>;
 static STORES: LazyLock<Mutex<Stores>> = LazyLock::new(Mutex::default);
@@ -72,6 +95,9 @@ pub(crate) struct NodeStore {
     /// Whether a process stop said which bytes it did not wait for: each
     /// app's runtime waits on the same store, and one line says it.
     unwaited_told: std::sync::atomic::AtomicBool,
+    /// When this process opened the store: the start of the quiet of a
+    /// tenure not called about since ([`SWEEP_AGE`]).
+    opened: tokio::time::Instant,
 }
 
 #[derive(Debug)]
@@ -81,6 +107,11 @@ struct State {
     /// When each tenure (its prefixed actor and generation) last had a call
     /// in this process, kept for [`QUIET`]: what a waiting drain waits for.
     calls: BTreeMap<(String, u64), tokio::time::Instant>,
+    /// Since when each tenure holding bytes has had no call in this
+    /// process, or since a sweep last judged it: what a sweep reads
+    /// against [`SWEEP_AGE`]. A tenure missing here is quiet since the
+    /// store was opened. Kept only for tenures that hold bytes.
+    quiet: BTreeMap<(String, u64), tokio::time::Instant>,
     /// Nanoseconds the disk spent in fsyncs since it was last read: one
     /// call's, read under this state's lock after it.
     fsync_ns: Arc<AtomicU64>,
@@ -158,7 +189,8 @@ impl NodeStore {
 }
 
 /// An app's membership lasts as long as its runtime. Orphan bytes remain
-/// charged to the node after its last runtime leaves; nothing sweeps them.
+/// charged to the node after its last runtime leaves; the sweep, which
+/// runs in each app's runtime ([`sweep_loop`]), does not reach them.
 #[derive(Debug)]
 pub(crate) struct Witness {
     node: Arc<NodeStore>,
@@ -247,12 +279,14 @@ impl Witness {
                         store,
                         receipts: BTreeMap::new(),
                         calls: BTreeMap::new(),
+                        quiet: BTreeMap::new(),
                         fsync_ns,
                     }),
                     retiring: std::sync::atomic::AtomicBool::new(false),
                     retire_failed: std::sync::atomic::AtomicBool::new(false),
                     changed: tokio::sync::Notify::new(),
                     unwaited_told: std::sync::atomic::AtomicBool::new(false),
+                    opened: tokio::time::Instant::now(),
                 });
                 stores.insert(root, Arc::downgrade(&node));
                 if over > 0 {
@@ -476,8 +510,9 @@ impl Witness {
     /// One pass of a node's drain: whether the store holds nothing more of
     /// this app, without waiting. Bytes can stay behind (a `landed` is
     /// best effort: an owner tells its last one again when its hold ends,
-    /// but an owner that was killed tells nothing, and nothing sweeps a
-    /// tenure the bucket covers), so once the drain has found them for [`DRAIN_WAIT`] it
+    /// but an owner that was killed tells nothing, and the sweep drops a
+    /// tenure the bucket covers only a day after its last call), so once
+    /// the drain has found them for [`DRAIN_WAIT`] it
     /// reports drained all the same, and says once what is left: their
     /// tenures wait for a takeover that seals them, or for the loss to be
     /// accepted, if their node is then removed.
@@ -609,6 +644,7 @@ impl Witness {
         if let Some(tenure) = tenure {
             let now = tokio::time::Instant::now();
             s.calls.retain(|_, at| *at + QUIET > now);
+            s.quiet.insert(tenure.clone(), now);
             s.calls.insert(tenure, now);
         }
         let result = match message {
@@ -664,14 +700,7 @@ impl Witness {
             _ => return Err(StatusCode::BAD_REQUEST),
         };
         let after = s.store.bytes();
-        {
-            let mut shares = self.node.shares();
-            shares.bytes = after;
-            let used = shares.used.entry(self.app.clone()).or_default();
-            *used = used
-                .saturating_add(after.saturating_sub(before))
-                .saturating_sub(before.saturating_sub(after));
-        }
+        self.account(before, after);
         if call.is_some() {
             answered(answer_of(&result));
         }
@@ -709,6 +738,167 @@ impl Witness {
             self.node.retire_soon();
         }
         Ok(reply)
+    }
+}
+
+impl Witness {
+    /// The store's bytes went from `before` to `after` in a call of this
+    /// app's: its share and the store's count follow. Under the state's
+    /// lock, so two calls' changes are counted in their order.
+    fn account(&self, before: usize, after: usize) {
+        let mut shares = self.node.shares();
+        shares.bytes = after;
+        let used = shares.used.entry(self.app.clone()).or_default();
+        *used = used
+            .saturating_add(after.saturating_sub(before))
+            .saturating_sub(before.saturating_sub(after));
+    }
+
+    /// One pass of this app's sweep (ADR 0046, amendment of 2026-12-12):
+    /// of the tenures of this app that hold bytes and have been quiet for
+    /// `age` (no call, and no judgment of a sweep), the oldest
+    /// [`SWEEP_TENURES`]. For each, the bucket is asked for its last
+    /// segment held, under the actor's history key, with the store's lock
+    /// free; then, under it again, and only if no call came about the
+    /// tenure meanwhile, the store drops what the tenure holds up to that
+    /// segment if the bucket returned its very bytes ([`Store::sweep`]).
+    ///
+    /// Kept, and judged again an age later: a segment the bucket does not
+    /// return (not there, its history removed with its actor, or other
+    /// bytes under its key), an actor named by a digest (no history key
+    /// can be read from it), a bucket that does not answer. Neither an
+    /// absent history nor the age is taken as proof of anything.
+    pub(crate) async fn sweep_pass(&self, cluster: &Cluster, age: Duration) -> SweepPass {
+        self.sweep_with(age, |tail, held| async move {
+            cluster.witness_sweep_read(&tail, &held).await
+        })
+        .await
+    }
+
+    /// [`Self::sweep_pass`], the bucket read by `read` (the history key's
+    /// tail and the tenure judged).
+    async fn sweep_with<F, R>(&self, age: Duration, read: F) -> SweepPass
+    where
+        F: Fn(String, Held) -> R,
+        R: std::future::Future<Output = Result<Option<bytes::Bytes>, String>>,
+    {
+        let prefix = format!("{}/", self.app);
+        let opened = self.node.opened;
+        let due: Vec<(Held, tokio::time::Instant)> = {
+            let mut s = self.node.state();
+            let now = tokio::time::Instant::now();
+            let held: Vec<Held> = s.store.held().collect();
+            let holding: std::collections::BTreeSet<(&str, u64)> = held
+                .iter()
+                .map(|h| (h.actor.as_str(), h.generation))
+                .collect();
+            s.quiet
+                .retain(|(actor, generation), _| holding.contains(&(actor.as_str(), *generation)));
+            let mut due: Vec<(Held, tokio::time::Instant)> = held
+                .iter()
+                .filter(|h| h.actor.starts_with(&prefix))
+                .filter_map(|h| {
+                    let since = s
+                        .quiet
+                        .get(&(h.actor.clone(), h.generation))
+                        .copied()
+                        .unwrap_or(opened);
+                    (now.saturating_duration_since(since) >= age).then(|| (h.clone(), since))
+                })
+                .collect();
+            due.sort_by_key(|(_, since)| *since);
+            due.truncate(SWEEP_TENURES);
+            due
+        };
+        let mut pass = SweepPass::default();
+        for (held, since) in due {
+            let actor = &held.actor[prefix.len()..];
+            let read = match super::witness_client::history_tail(actor) {
+                None => Err("unnamed"),
+                Some(tail) => read(tail.to_owned(), held.clone())
+                    .await
+                    .map_err(|why| {
+                        tracing::debug!(app = %crate::logging::named(&self.app), actor = %crate::logging::text(actor), generation = held.generation, error = %why, "the witness store's sweep could not read a tenure's last segment from the bucket: kept");
+                        "failed"
+                    }),
+            };
+            let key = (held.actor.clone(), held.generation);
+            let mut s = self.node.state();
+            // A call came about the tenure since it was judged: an owner
+            // or a takeover is at work on it, and the next pass sees it.
+            if s.quiet.get(&key).copied().unwrap_or(opened) != since {
+                continue;
+            }
+            // Judged: not again before another age, whatever came of it.
+            s.quiet.insert(key, tokio::time::Instant::now());
+            let read = match read {
+                Ok(read) => read,
+                Err(outcome) => {
+                    drop(s);
+                    crate::metrics::witness_swept(outcome, 0);
+                    pass.kept += 1;
+                    continue;
+                }
+            };
+            let before = s.store.bytes();
+            let swept = s.store.sweep(&held, read.as_deref());
+            let after = s.store.bytes();
+            self.account(before, after);
+            let over = s.store.retirable() > 0;
+            drop(s);
+            match swept {
+                Ok(Swept::Dropped(bytes)) => {
+                    self.node.changed.notify_waiters();
+                    if over {
+                        self.node.retire_soon();
+                    }
+                    crate::metrics::witness_swept("dropped", bytes);
+                    pass.dropped += 1;
+                    tracing::info!(app = %crate::logging::named(&self.app), actor = %crate::logging::text(actor), generation = held.generation, bytes, "swept a tenure from this node's witness store: no owner had called about it for {age:?}, and the bucket holds its last segment held");
+                }
+                Ok(Swept::NotCovered) => {
+                    crate::metrics::witness_swept("not_in_bucket", 0);
+                    pass.kept += 1;
+                    tracing::debug!(app = %crate::logging::named(&self.app), actor = %crate::logging::text(actor), generation = held.generation, "the bucket does not hold the last segment a quiet tenure holds on this node's witness store: kept");
+                }
+                // Landed, sealed and told, or forgotten since the
+                // judgment: nothing to do.
+                Ok(Swept::Gone) => {}
+                Err(error) => {
+                    crate::metrics::witness_swept("failed", 0);
+                    pass.kept += 1;
+                    tracing::warn!(
+                        ?error,
+                        "the witness store's sweep failed on its disk: what it holds stays"
+                    );
+                }
+            }
+        }
+        pass
+    }
+}
+
+/// What one pass of a sweep did: the tenures it emptied, and those it
+/// judged and kept.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SweepPass {
+    pub(crate) dropped: usize,
+    pub(crate) kept: usize,
+}
+
+/// The sweep of an app's runtime ([`Witness::sweep_pass`]), every quarter
+/// of the cluster's sweep age (ten minutes at most), while both live.
+pub(crate) async fn sweep_loop(witness: std::sync::Weak<Witness>, cluster: Weak<Cluster>) {
+    let Some(age) = cluster.upgrade().map(|c| c.witness_sweep_age) else {
+        return;
+    };
+    let every = (age / 4).clamp(Duration::from_millis(200), Duration::from_secs(600));
+    loop {
+        tokio::time::sleep(every).await;
+        let (Some(witness), Some(cluster)) = (witness.upgrade(), cluster.upgrade()) else {
+            return;
+        };
+        witness.sweep_pass(&cluster, age).await;
     }
 }
 
@@ -812,6 +1002,42 @@ pub(crate) fn each_share(mut f: impl FnMut(&str, usize, usize)) {
 }
 
 impl Cluster {
+    /// What the bucket holds under the key of `held`'s last segment, in the
+    /// history whose key ends in `tail` ([`super::witness_client::history_tail`]):
+    /// its bytes; `None` for no such object, or one of another length (not
+    /// read). An error for a bucket that refused or did not answer within
+    /// [`SWEEP_READ`].
+    pub(crate) async fn witness_sweep_read(
+        &self,
+        tail: &str,
+        held: &Held,
+    ) -> Result<Option<bytes::Bytes>, String> {
+        let location = super::StorePath::from(format!(
+            "{}/{}",
+            self.root.bucket_key(super::Family::History, tail),
+            held.key()
+        ));
+        let got = match tokio::time::timeout(
+            SWEEP_READ,
+            super::ObjectStoreExt::get(self.store.as_ref(), &location),
+        )
+        .await
+        {
+            Err(_) => return Err("no answer".into()),
+            Ok(Err(object_store::Error::NotFound { .. })) => return Ok(None),
+            Ok(Err(e)) => return Err(e.to_string()),
+            Ok(Ok(got)) => got,
+        };
+        if usize::try_from(got.meta.size).ok() != Some(held.len) {
+            return Ok(None);
+        }
+        match tokio::time::timeout(SWEEP_READ, got.bytes()).await {
+            Err(_) => Err("no answer".into()),
+            Ok(Err(e)) => Err(e.to_string()),
+            Ok(Ok(bytes)) => Ok(Some(bytes)),
+        }
+    }
+
     pub(crate) fn witness_started(&self, witness: &Arc<Witness>) {
         self.membership.set_witness_store(witness.id());
         self.set_local_witness(witness);
@@ -1475,7 +1701,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn drain_is_bounded_and_landed_wakes_it_without_sweeping() {
+    async fn drain_is_bounded_and_landed_wakes_it_without_removing_anything() {
         let dir = tempfile::tempdir().unwrap();
         let w = Arc::new(Witness::open(dir.path(), "t/shop").unwrap());
         let id = w.id();
@@ -2102,5 +2328,193 @@ mod tests {
         let before = disk.directory_syncs;
         assert_eq!(disk.files().unwrap().len(), 20);
         assert_eq!(disk.directory_syncs - before, 7);
+    }
+
+    /// Segment `txid` of `actor`'s tenure 1, its bytes all `byte`.
+    fn held_segment(id: StoreId, actor: &str, txid: u64, byte: u8) -> Message {
+        Message::Append {
+            store: id,
+            append: Append {
+                actor: actor.into(),
+                generation: 1,
+                segment: Position {
+                    generation: 1,
+                    txid,
+                },
+                parent: Position {
+                    generation: u64::from(txid > 1),
+                    txid: txid - 1,
+                },
+                bytes: vec![byte; 32],
+            },
+        }
+    }
+
+    /// What a sweep's bucket read was asked.
+    #[derive(Default)]
+    struct Bucket {
+        asked: Mutex<Vec<(String, String)>>,
+    }
+
+    impl Bucket {
+        fn asked(&self) -> Vec<(String, String)> {
+            self.asked.lock().unwrap().clone()
+        }
+    }
+
+    /// The issue's case: the owner's last landing never came, and nothing
+    /// called about the tenure since. Before the age nothing is asked;
+    /// after it the bucket returns the segment, and the bytes go, so a
+    /// drain no longer waits for them or warns.
+    #[tokio::test(start_paused = true)]
+    async fn a_quiet_tenure_the_bucket_holds_is_swept_and_a_drain_reports_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let w = Witness::open(dir.path(), "t/shop").unwrap();
+        w.apply(held_segment(w.id(), "counter/a", 1, 5), None)
+            .unwrap();
+        w.apply(held_segment(w.id(), "counter/a", 2, 6), None)
+            .unwrap();
+        let age = Duration::from_secs(60);
+        let bucket = Bucket::default();
+        let read = |tail: String, held: Held| {
+            bucket.asked.lock().unwrap().push((tail, held.key()));
+            async { Ok(Some(bytes::Bytes::from(vec![6; 32]))) }
+        };
+        assert_eq!(w.sweep_with(age, read).await, SweepPass::default());
+        assert!(bucket.asked().is_empty(), "nothing is asked before the age");
+        tokio::time::advance(age).await;
+        assert_eq!(
+            w.sweep_with(age, read).await,
+            SweepPass {
+                dropped: 1,
+                kept: 0
+            }
+        );
+        assert_eq!(
+            bucket.asked(),
+            vec![(
+                "counter/a".to_owned(),
+                "wal/0000000000000002-0000000000000001-0000000000000001.ltx".to_owned()
+            )],
+            "the history key's tail and the segment's key in it"
+        );
+        assert!(w.empty());
+        assert_eq!(w.node.state().store.bytes(), 0);
+        let started = tokio::time::Instant::now();
+        assert!(w.drain_pass().await, "nothing left to wait for");
+        assert_eq!(started.elapsed(), Duration::ZERO);
+        // The tenure is the actor's newest: its landing mark stays, and a
+        // takeover with a listing behind it is told so.
+        let behind = w.apply(
+            Message::Seal {
+                store: w.id(),
+                actor: "counter/a".into(),
+                generation: 1,
+                head: Position {
+                    generation: 1,
+                    txid: 1,
+                },
+            },
+            None,
+        );
+        assert_eq!(behind, Ok(Message::Failed { store: w.id() }));
+    }
+
+    /// A segment the bucket does not return (not there, a history removed
+    /// whole, other bytes under its key, a bucket that does not answer) or
+    /// an actor named by a digest: kept, and not asked again before
+    /// another age.
+    #[tokio::test(start_paused = true)]
+    async fn a_tenure_the_bucket_does_not_show_covered_is_kept_and_judged_an_age_later() {
+        let dir = tempfile::tempdir().unwrap();
+        let w = Witness::open(dir.path(), "t/shop").unwrap();
+        for actor in ["counter/a", "counter/b", "counter/c", "counter/H0123"] {
+            w.apply(held_segment(w.id(), actor, 1, 5), None).unwrap();
+        }
+        let age = Duration::from_secs(60);
+        let bucket = Bucket::default();
+        let read = |tail: String, held: Held| {
+            bucket
+                .asked
+                .lock()
+                .unwrap()
+                .push((tail.clone(), held.key()));
+            async move {
+                match tail.as_str() {
+                    "counter/a" => Ok(None),
+                    "counter/b" => Ok(Some(bytes::Bytes::from(vec![9; 32]))),
+                    _ => Err("no answer".to_owned()),
+                }
+            }
+        };
+        tokio::time::advance(age).await;
+        assert_eq!(
+            w.sweep_with(age, read).await,
+            SweepPass {
+                dropped: 0,
+                kept: 4
+            }
+        );
+        let tails: Vec<String> = bucket.asked().into_iter().map(|(t, _)| t).collect();
+        assert_eq!(
+            tails,
+            ["counter/a", "counter/b", "counter/c"],
+            "never the digest"
+        );
+        assert_eq!(w.node.state().store.bytes(), 4 * 32);
+        tokio::time::advance(age / 2).await;
+        assert_eq!(w.sweep_with(age, read).await, SweepPass::default());
+        assert_eq!(bucket.asked().len(), 3, "not asked again before an age");
+        tokio::time::advance(age / 2).await;
+        assert_eq!(w.sweep_with(age, read).await.kept, 4);
+        assert_eq!(bucket.asked().len(), 6);
+        assert_eq!(w.node.state().store.bytes(), 4 * 32);
+    }
+
+    /// An owner that calls while the bucket is read: the judgment is left
+    /// (its stamp moved), and the tenure is quiet again only from that
+    /// call.
+    #[tokio::test(start_paused = true)]
+    async fn a_call_while_the_bucket_is_read_leaves_the_tenure_for_later() {
+        let dir = tempfile::tempdir().unwrap();
+        let w = Arc::new(Witness::open(dir.path(), "t/shop").unwrap());
+        w.apply(held_segment(w.id(), "counter/a", 1, 5), None)
+            .unwrap();
+        let age = Duration::from_secs(60);
+        tokio::time::advance(age).await;
+        let owner = Arc::clone(&w);
+        let read = |_tail: String, _held: Held| {
+            let owner = Arc::clone(&owner);
+            async move {
+                owner
+                    .apply(held_segment(owner.id(), "counter/a", 2, 6), None)
+                    .unwrap();
+                Ok(Some(bytes::Bytes::from(vec![5; 32])))
+            }
+        };
+        assert_eq!(w.sweep_with(age, read).await, SweepPass::default());
+        assert_eq!(w.node.state().store.bytes(), 64);
+        tokio::time::advance(age / 2).await;
+        let none = |_: String, _: Held| async { Ok(None) };
+        assert_eq!(w.sweep_with(age, none).await, SweepPass::default());
+    }
+
+    /// One app's sweep judges its own tenures only, on a store two apps
+    /// share.
+    #[tokio::test(start_paused = true)]
+    async fn an_apps_sweep_judges_only_its_own_tenures() {
+        let dir = tempfile::tempdir().unwrap();
+        let w = Witness::open(dir.path(), "t/shop").unwrap();
+        let other = Witness::open(dir.path(), "t/other").unwrap();
+        other
+            .apply(held_segment(w.id(), "counter/a", 1, 5), None)
+            .unwrap();
+        let age = Duration::from_secs(60);
+        tokio::time::advance(age).await;
+        let all = |_: String, _: Held| async { Ok(Some(bytes::Bytes::from(vec![5; 32]))) };
+        assert_eq!(w.sweep_with(age, all).await, SweepPass::default());
+        assert!(!other.empty());
+        assert_eq!(other.sweep_with(age, all).await.dropped, 1);
+        assert!(other.empty());
     }
 }

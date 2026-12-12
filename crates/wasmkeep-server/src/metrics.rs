@@ -488,6 +488,10 @@ pub(crate) struct Metrics {
     /// Takeovers that sealed a tail's store and start uploading what it
     /// returned (ADR 0046).
     pub(crate) witness_tails_started: AtomicU64,
+    /// Tenures a witness store's sweep judged, by outcome
+    /// ([`WITNESS_SWEEP_OUTCOMES`]), and the bytes it dropped (ADR 0046).
+    pub(crate) witness_sweeps: Family<AtomicU64>,
+    pub(crate) witness_swept_bytes: AtomicU64,
     /// Witness calls this node's store answered, by call and answer kind
     /// ([`WITNESS_CALLS`], [`WITNESS_ANSWERS`]): plain atomics, so the
     /// store's answer takes no lock of the metrics.
@@ -1538,6 +1542,7 @@ impl Metrics {
             }
         }
         one(&m.witness_tails, "outcome", &["covered", "uploaded"]);
+        one(&m.witness_sweeps, "outcome", &WITNESS_SWEEP_OUTCOMES);
         one(&m.forwards, "kind", &FORWARD_KINDS);
         one(&m.signatures_refused_full, "record", &SIGNATURE_RECORDS);
         one(&m.idle_snapshots, "outcome", &IDLE_SNAPSHOT_OUTCOMES);
@@ -1657,6 +1662,25 @@ pub(crate) fn witness_tail(outcome: &str, segments: usize) {
         u64::try_from(segments).unwrap_or(u64::MAX),
         Ordering::Relaxed,
     );
+}
+
+/// What a witness store's sweep found of a tenure no owner called about
+/// for its age (ADR 0046): `dropped` (the bucket returned its last segment
+/// held, with the same bytes: what it held up to there was dropped),
+/// `not_in_bucket` (the bucket did not: kept), `unnamed` (its actor is
+/// named by a digest, which no history key can be read from: kept) and
+/// `failed` (the bucket did not answer: kept, and asked again an age
+/// later).
+pub(crate) const WITNESS_SWEEP_OUTCOMES: [&str; 4] =
+    ["dropped", "not_in_bucket", "unnamed", "failed"];
+
+/// A witness store's sweep judged a tenure: its outcome, and the bytes it
+/// dropped.
+pub(crate) fn witness_swept(outcome: &str, bytes: usize) {
+    let m = &METRICS;
+    inc(&m.witness_sweeps.get(&[("outcome", outcome)]));
+    m.witness_swept_bytes
+        .fetch_add(u64::try_from(bytes).unwrap_or(u64::MAX), Ordering::Relaxed);
 }
 
 /// A holder wrote its ownership record a second time (ADR 0046): `why`,

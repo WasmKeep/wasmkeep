@@ -18,6 +18,12 @@
 //!   it holds nothing [`Store::retire`] removes its files. The newest
 //!   tenure of an actor is kept, sealed or not: it is what refuses a late
 //!   append, and what tells a seal at a head behind its landings so.
+//! - A tenure whose owner's last `landed` never came keeps its bytes until
+//!   a sweep ([`Store::sweep`]) reads its last segment back from the
+//!   actor's history in the bucket, with the same bytes: what it holds up
+//!   to that segment is then dropped as that landing would have dropped it.
+//!   When a sweep runs (a tenure no owner called about for a day) is the
+//!   node's; the store decides only on what the bucket returned.
 //!
 //! A node keeps one store per data directory (`<data_dir>/witness/`) and
 //! answers the calls on its cluster port (the server's `cluster::witness`).
@@ -148,6 +154,11 @@ struct Tenure {
     landed: Position,
     sealed: bool,
     entries: BTreeMap<u64, Append>,
+    /// Which tenure of this name this is, in this process: drawn when the
+    /// store first knows it, never written. A tenure forgotten and known
+    /// again (an app created again, whose generations start over) is
+    /// another one, which a sweep judged on the first never touches.
+    serial: u64,
 }
 
 impl Tenure {
@@ -179,8 +190,52 @@ pub struct Store<D> {
     /// Tenures whose `landed` file was at their base's txid, as a 0.12.0
     /// node could store it (see [`Store::open`]).
     landings_at_base: Vec<(String, u64)>,
+    /// The next [`Tenure::serial`].
+    serials: u64,
     #[cfg(test)]
     mutation: Mutation,
+}
+
+/// A tenure the store holds bytes of, as a sweep judges it: the last
+/// segment it holds, which the sweep reads back from the actor's history
+/// under [`Held::key`], and which tenure of its name it is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Held {
+    pub actor: String,
+    pub generation: u64,
+    /// The last segment held.
+    pub segment: Position,
+    /// Its parent: with the segment, its key in the bucket.
+    pub parent: Position,
+    /// Its length in bytes.
+    pub len: usize,
+    /// What the tenure holds in all, in bytes.
+    pub bytes: usize,
+    serial: u64,
+}
+
+impl Held {
+    /// The segment's key under the actor's history: the key its owner's
+    /// upload, or a takeover's, names it by (`replication::segment_key`).
+    pub fn key(&self) -> String {
+        format!(
+            "wal/{:016x}-{:016x}-{:016x}.ltx",
+            self.segment.txid, self.segment.generation, self.parent.generation
+        )
+    }
+}
+
+/// What [`Store::sweep`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Swept {
+    /// The bucket returned the segment judged, with its bytes: this many
+    /// bytes held up to it were dropped.
+    Dropped(usize),
+    /// The bucket did not return that segment with those bytes: kept.
+    NotCovered,
+    /// The tenure no longer holds that segment (it landed, or the tenure
+    /// was forgotten): nothing to do.
+    Gone,
 }
 
 impl<D: Disk> Store<D> {
@@ -215,6 +270,7 @@ impl<D: Disk> Store<D> {
             capacity,
             poisoned: false,
             landings_at_base: Vec::new(),
+            serials: 0,
             #[cfg(test)]
             mutation: Mutation::None,
         };
@@ -232,11 +288,13 @@ impl<D: Disk> Store<D> {
                 if base.generation > generation {
                     return Err(Error::Corrupt);
                 }
+                store.serials += 1;
                 store.tenures.insert(
                     (actor.into(), generation),
                     Tenure {
                         base,
                         landed: base,
+                        serial: store.serials,
                         ..Tenure::default()
                     },
                 );
@@ -620,11 +678,13 @@ impl<D: Disk> Store<D> {
         let prefix = prefix(&a.actor, a.generation);
         if !self.tenures.contains_key(&key) {
             self.persist(&format!("{prefix}/base"), &encode_position(a.parent))?;
+            self.serials += 1;
             self.tenures.insert(
                 key.clone(),
                 Tenure {
                     base: a.parent,
                     landed: a.parent,
+                    serial: self.serials,
                     ..Tenure::default()
                 },
             );
@@ -661,11 +721,13 @@ impl<D: Disk> Store<D> {
         if self.mutation == Mutation::LandedCreates && !self.tenures.contains_key(&key) {
             let prefix = prefix(actor, generation);
             self.persist(&format!("{prefix}/base"), &encode_position(at))?;
+            self.serials += 1;
             self.tenures.insert(
                 key.clone(),
                 Tenure {
                     base: at,
                     landed: at,
+                    serial: self.serials,
                     ..Tenure::default()
                 },
             );
@@ -732,6 +794,70 @@ impl<D: Disk> Store<D> {
         Ok(())
     }
 
+    /// The tenures that hold something, each with its last segment: what
+    /// a sweep judges.
+    pub fn held(&self) -> impl Iterator<Item = Held> + '_ {
+        self.tenures.iter().filter_map(|((actor, generation), t)| {
+            let (_, last) = t.entries.last_key_value()?;
+            Some(Held {
+                actor: actor.clone(),
+                generation: *generation,
+                segment: last.segment,
+                parent: last.parent,
+                len: last.bytes.len(),
+                bytes: t.entries.values().map(|a| a.bytes.len()).sum(),
+                serial: t.serial,
+            })
+        })
+    }
+
+    /// Drops what the tenure `judged` holds up to the segment it was
+    /// judged on, if `in_bucket` (what the bucket returned under
+    /// [`Held::key`], `None` for nothing or no answer) is that segment's
+    /// very bytes: the landing its owner owed, told by the bucket instead.
+    ///
+    /// Only up to that segment, whatever was appended since the judgment
+    /// (an owner that came back); only while the tenure still holds it,
+    /// and is still the tenure judged ([`Tenure::serial`]). It goes the
+    /// way of [`Store::landed`]: the landing mark first, then the
+    /// segments, so a sweep cut short leaves a tenure the store opens
+    /// with less held, never more. The tenure itself stays: its actor's
+    /// newest is what refuses a late append and answers a seal behind
+    /// its landing mark "behind"; an earlier one, emptied, is retired by
+    /// [`Store::retire`].
+    pub fn sweep(&mut self, judged: &Held, in_bucket: Option<&[u8]>) -> Result<Swept, Error> {
+        if self.poisoned {
+            return Err(Error::Poisoned);
+        }
+        let key = (judged.actor.clone(), judged.generation);
+        let Some(t) = self.tenures.get(&key).filter(|t| t.serial == judged.serial) else {
+            return Ok(Swept::Gone);
+        };
+        let Some(last) = t
+            .entries
+            .get(&judged.segment.txid)
+            .filter(|a| a.segment == judged.segment && a.parent == judged.parent)
+        else {
+            return Ok(Swept::Gone);
+        };
+        let covered = in_bucket == Some(last.bytes.as_slice());
+        #[cfg(test)]
+        let covered = covered || self.mutation == Mutation::SweepWithoutBucket;
+        if !covered {
+            return Ok(Swept::NotCovered);
+        }
+        let at = judged.segment;
+        #[cfg(test)]
+        let at = if self.mutation == Mutation::SweepAll {
+            t.head()
+        } else {
+            at
+        };
+        let before = self.bytes;
+        self.landed(self.id, &judged.actor, judged.generation, at)?;
+        Ok(Swept::Dropped(before - self.bytes))
+    }
+
     /// Seal even an empty tenure: a delayed first append must be fenced too.
     /// `head` must be a verified point on this tenure's chain, not a listing
     /// maximum. The caller uploads the returned tail before restoring.
@@ -770,11 +896,13 @@ impl<D: Disk> Store<D> {
         }
         if !self.tenures.contains_key(&key) {
             self.persist(&format!("{prefix}/base"), &encode_position(head))?;
+            self.serials += 1;
             self.tenures.insert(
                 key.clone(),
                 Tenure {
                     base: head,
                     landed: head,
+                    serial: self.serials,
                     ..Tenure::default()
                 },
             );
@@ -968,4 +1096,10 @@ pub enum Mutation {
     ForgetKeeps,
     /// A landing told for a tenure the store does not know creates it.
     LandedCreates,
+    /// A sweep drops a tenure's bytes without the bucket returning its
+    /// segment (a history not read, or empty, taken as covering it).
+    SweepWithoutBucket,
+    /// A sweep drops everything the tenure holds when it drops, not only
+    /// up to the segment judged: an append that came since goes too.
+    SweepAll,
 }

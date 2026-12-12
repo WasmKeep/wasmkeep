@@ -893,6 +893,23 @@ reports `drained` once the store holds nothing more of the app, or after
 30 s with bytes left (a landing that never reached it, for instance),
 and then logs those bytes and their tenures.
 
+**Bytes whose landing was lost.** An owner tells its witness when what
+it held has landed in the bucket, a second's try, and once more when its
+hold ends. A store that missed both (it was restarting, or ran a version
+that is not told again) keeps the bytes. Since 0.15 each node sweeps
+them: a tenure of an app it serves that holds bytes and that no owner or
+takeover has called about for a day (counted on the node's own clock,
+from its last call or from the process's start) has its last segment
+read back from the actor's history in the bucket, one GET, at most 16
+tenures every ten minutes. Only if the bucket returns that segment with
+the same bytes does the store drop what the tenure holds up to it; a
+segment that is not there (a history removed with its actor, a segment
+a later generation's compaction collected, an owner cut off before its
+upload), an actor the store names by a digest, or a bucket that does not
+answer keeps the bytes, judged again a day later
+(`wasmkeep_witness_sweeps_total`). The drain stops listing a tenure the
+sweep emptied. Bytes of apps the node no longer serves are not swept.
+
 **`drained` does not mean the node can be removed.** A drained node
 holds no actor, but tenures held on other nodes may still name it as
 their witness: a record names its witness for the whole tenure, with or

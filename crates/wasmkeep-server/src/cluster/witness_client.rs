@@ -48,6 +48,16 @@ pub(crate) fn witness_actor(address: &ActorAddress) -> Option<String> {
     wasmkeep_cluster::witness::actor_valid(&hashed).then_some(hashed)
 }
 
+/// The tail of the actor's history key (relative to the app, as
+/// `Cluster::history_key` writes it after the family) for the actor named
+/// `witness` on a store: the same text, for a name [`witness_actor`] kept
+/// as its keys encode it. `None` for one named by a digest: the history
+/// cannot be found from it, and a sweep keeps its bytes.
+pub(crate) fn history_tail(witness: &str) -> Option<&str> {
+    let (_, name) = witness.rsplit_once('/')?;
+    (!name.starts_with('H')).then_some(witness)
+}
+
 impl Cluster {
     /// This node's own witness store, once it is open: a takeover by the
     /// node its record names seals here, without a call.
@@ -427,6 +437,47 @@ mod tests {
             };
             let n = witness_actor(&address).unwrap();
             assert!(wasmkeep_cluster::witness::actor_valid(&n), "{name}: {n}");
+        }
+    }
+
+    /// A sweep reads a tenure's history under the key a plain name maps
+    /// to, which is the history key's own tail; never for a digest.
+    #[test]
+    fn a_plain_witness_name_is_its_history_key_and_a_digest_is_none() {
+        for name in [
+            "alice",
+            "a.b-c_d",
+            "h",
+            "hello",
+            "0",
+            "Alice",
+            "a/b",
+            "é",
+            ".hidden",
+            "a b",
+            "H",
+            "Hx",
+            &"x".repeat(400),
+        ] {
+            let Ok(address) = ActorAddress::new("t", "counter", name) else {
+                continue;
+            };
+            let witness = witness_actor(&address).unwrap();
+            // What `Cluster::history_key` puts after the family.
+            let tail = format!(
+                "{}/{}",
+                address.class(),
+                wasmkeep_storage::encode_segment(address.name())
+            );
+            match history_tail(&witness) {
+                Some(t) => assert_eq!(t, tail, "{name}"),
+                None => assert!(witness.starts_with("counter/H"), "{name}: {witness}"),
+            }
+            assert_eq!(
+                history_tail(&witness).is_some(),
+                witness == tail,
+                "{name}: a plain name is always mapped back"
+            );
         }
     }
 }
