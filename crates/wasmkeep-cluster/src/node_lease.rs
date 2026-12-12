@@ -2345,6 +2345,10 @@ pub enum OwnerObject {
         /// Written where no record existed.
         unowned: bool,
     },
+    /// A removal's mark (ADR 0054, section 4): the actor is being removed,
+    /// and names nobody. Acquired only once it is finished
+    /// ([`crate::removal::finish`]).
+    Removed(crate::removal::Mark),
 }
 
 impl OwnerObject {
@@ -2358,6 +2362,9 @@ impl OwnerObject {
         }
         if body.starts_with(crate::legacy_layout::TOMBSTONE_HEADER.as_bytes()) {
             return None;
+        }
+        if let Some(mark) = crate::removal::Mark::decode(body) {
+            return Some(Self::Removed(mark));
         }
         OwnerRecord::decode(body).map(Self::Record)
     }
@@ -2436,6 +2443,16 @@ pub enum AcquireError {
     /// Refused, nothing written: the record is never rewritten in an
     /// older version that would drop the pointer (rule 7).
     WitnessFormat,
+    /// The key holds a removal's mark (ADR 0054, section 4), read at
+    /// `version`: nothing written. Young, the removal is under way and the
+    /// acquisition is retried; stale, the caller finishes it
+    /// ([`crate::removal::finish`]) and acquires again.
+    Removing {
+        /// The mark read.
+        mark: crate::removal::Mark,
+        /// Its version.
+        version: Version,
+    },
 }
 
 /// What a release or a resolution did.
@@ -3024,6 +3041,9 @@ impl<B: Bucket, C: Clock> Owners<B, C> {
                 (first, None, written)
             }
             Some((body, version)) => {
+                if let Some(mark) = crate::removal::Mark::decode(&body) {
+                    return Err(AcquireError::Removing { mark, version });
+                }
                 let record = OwnerRecord::decode(&body).ok_or(AcquireError::Corrupt)?;
                 self.format_allows(&record)?;
                 if let Some((node, instance)) = &record.holder
@@ -3135,6 +3155,10 @@ impl<B: Bucket, C: Clock> Owners<B, C> {
         else {
             return Err(AcquireError::Changed);
         };
+        // A removal's mark: no expiry's or removal's candidate.
+        if crate::removal::Mark::decode(&body).is_some() {
+            return Err(AcquireError::Changed);
+        }
         let record = OwnerRecord::decode(&body).ok_or(AcquireError::Corrupt)?;
         self.format_allows(&record)?;
         // A witness or a tail points at acknowledged writes the bucket may
@@ -3260,6 +3284,11 @@ impl<B: Bucket, C: Clock> Owners<B, C> {
         else {
             return Ok(Route::Nobody);
         };
+        // A removal under way: tried here, where the acquisition waits for
+        // it or finishes it.
+        if crate::removal::Mark::decode(&body).is_some() {
+            return Ok(Route::Named);
+        }
         let record = OwnerRecord::decode(&body).ok_or(AcquireError::Corrupt)?;
         Ok(match record.holder {
             None => Route::Nobody,
@@ -3512,6 +3541,10 @@ impl<B: Bucket, C: Clock> Owners<B, C> {
         else {
             return Ok(false);
         };
+        // A removal's mark names nobody.
+        if crate::removal::Mark::decode(&body).is_some() {
+            return Ok(false);
+        }
         let r = OwnerRecord::decode(&body).ok_or(AcquireError::Corrupt)?;
         Ok(r.generation == generation
             && r.holder
@@ -3544,6 +3577,9 @@ impl<B: Bucket, C: Clock> Owners<B, C> {
         else {
             return Ok(None);
         };
+        if crate::removal::Mark::decode(&body).is_some() {
+            return Ok(None);
+        }
         let record = OwnerRecord::decode(&body).ok_or(AcquireError::Corrupt)?;
         Ok((record.holder.is_none() && record.generation == generation).then_some(version))
     }
@@ -3562,6 +3598,9 @@ impl<B: Bucket, C: Clock> Owners<B, C> {
         else {
             return Ok(false);
         };
+        if crate::removal::Mark::decode(&body).is_some() {
+            return Ok(false);
+        }
         let record = OwnerRecord::decode(&body).ok_or(AcquireError::Corrupt)?;
         Ok(record
             .holder

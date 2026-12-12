@@ -614,7 +614,10 @@ pub async fn records_naming<B: crate::store::Store>(
         };
         match crate::node_lease::OwnerObject::decode(&body) {
             None => naming.unreadable += 1,
-            Some(crate::node_lease::OwnerObject::Tombstone { .. }) => {}
+            Some(
+                crate::node_lease::OwnerObject::Tombstone { .. }
+                | crate::node_lease::OwnerObject::Removed(_),
+            ) => {}
             Some(crate::node_lease::OwnerObject::Record(record)) => {
                 if pointer(&record).is_some_and(|(named, _, _)| named.as_str() == node) {
                     naming.records += 1;

@@ -2901,6 +2901,7 @@ fn node_lease_of(
         can_connect: false,
         can_connect_redis: false,
         can_connect_mysql: false,
+        can_remove_records: false,
         can_wasi3: false,
         witness_store: None,
         can_trace: false,

@@ -1,0 +1,634 @@
+//! The removal of an ended actor's ownership record and last history
+//! ([ADR 0054], sections 3 to 5 and 7): the protocol, generic over
+//! [`Store`] and [`Clock`] so the simulation in `sim/` drives this code.
+//!
+//! - [`Mark`]: the **removal mark** `wasmkeep-owner-removed 1`, written
+//!   over an ownership record `If-Match` the version the remover's hold
+//!   wrote. It ends the hold: no node writes over a mark except to finish
+//!   it ([`finish`]), so it keeps every acquirer off while history goes.
+//! - The **ended index** (`ended/<class>/<record>/<generation>`, an empty
+//!   object, [`ended_key`]): a hint written after the release of an
+//!   ended-shaped hold landed. Nothing is removed because it exists.
+//! - [`remove`]: steps 3 to 7 of a removal, run by a holder at generation
+//!   *G* that judged the actor ended: the app's generation floor raised to
+//!   *G* ([`raise_floor`]), the mark, the history's deletes (only keys at
+//!   or below *G*, [`removable`]), the mark's delete, the entries.
+//! - [`finish`]: a mark older than [`stale_mark_ms`] finished by whoever
+//!   meets it, after claiming it (a conditional write of the same mark
+//!   with a new time): only one claimer goes on.
+//!
+//! Every request of [`remove`] and [`finish`] is fenced: `may_send` is
+//! asked before each one (the caller's node lease valid, the app neither
+//! deleted nor restoring, before a deadline taken before the lease's end),
+//! and the mark's delete is never sent once `give_up` ended (a timer of
+//! [`forget_delete_bound_ms`] made before the mark's write, or before the
+//! claim). A store's DELETE takes no condition (`object_store` 0.14.2):
+//! what is left is a delete already sent that the network holds past that
+//! deadline (ADR 0054, Failure cases).
+//!
+//! [ADR 0054]: ../../../docs/adr/0054-ownership-records-that-are-removed.md
+
+use crate::app_format::floor::Minor;
+use crate::generation_floor::{self, FloorError, GenerationFloor};
+use crate::lease::{BucketError, Clock, LeaseConfig, Version};
+use crate::node_lease::forget_delete_bound_ms;
+use crate::replication::{Listing, SegmentId};
+use crate::state_root::{Family, StateRoot};
+use crate::store::Store;
+
+/// The mark's first line.
+pub const MARK_HEADER: &str = "wasmkeep-owner-removed 1";
+
+/// The release whose tree writes the mark and the ended index, and the
+/// upgrade floor they need (ADR 0054, section 7).
+pub const SINCE: Minor = Minor {
+    major: 0,
+    minor: 15,
+};
+
+/// The capability word every node that knows the mark and the ended
+/// index announces.
+pub const WORD: &str = "records-removed";
+
+/// `ended_record_age` by default (ms): a record is removed once it was
+/// not written for a day.
+pub const DEFAULT_AGE_MS: u64 = 24 * 60 * 60 * 1000;
+
+/// The least `ended_record_age` (ms), two hours: above an operator delete
+/// request's expiry (one hour, ADR 0028, section 3) and far above the
+/// bound on a late upload.
+pub const MIN_AGE_MS: u64 = 2 * 60 * 60 * 1000;
+
+/// How old a mark must be, by its own date on the reader's clock, before
+/// it is finished by someone else: the same age as a node lease's mark
+/// ([`crate::lease_removal::stale_mark_ms`]), above
+/// [`forget_delete_bound_ms`] plus the skew allowed.
+pub fn stale_mark_ms(config: &LeaseConfig) -> u64 {
+    crate::lease_removal::stale_mark_ms(config)
+}
+
+/// The removal mark (ADR 0054, section 4, step 4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Mark {
+    /// *G*: the generation of the remover's hold, at or below which every
+    /// history key it deletes lies, and to which the app's generation
+    /// floor was raised before the mark was written.
+    pub generation: u64,
+    /// When it was written, or last claimed (the writer's clock, ms since
+    /// the epoch).
+    pub at_ms: u64,
+}
+
+impl Mark {
+    /// The stored form, exactly.
+    pub fn encode(&self) -> Vec<u8> {
+        format!("{MARK_HEADER}\n{}\n{}\n", self.generation, self.at_ms).into_bytes()
+    }
+
+    /// A mark, if `body` is exactly one ([`Self::encode`]'s bytes, no
+    /// more, no less).
+    pub fn decode(body: &[u8]) -> Option<Self> {
+        let rest = std::str::from_utf8(body)
+            .ok()?
+            .strip_prefix(MARK_HEADER)?
+            .strip_prefix('\n')?;
+        let mut lines = rest.split('\n');
+        let generation = crate::recorded_head::number(lines.next()?)?;
+        let at_ms = crate::recorded_head::number(lines.next()?)?;
+        let mark = Self { generation, at_ms };
+        (mark.encode() == body).then_some(mark)
+    }
+
+    /// Whether the mark is older than [`stale_mark_ms`] at `now_ms` (the
+    /// reader's clock).
+    pub fn stale(&self, now_ms: u64, config: &LeaseConfig) -> bool {
+        now_ms.saturating_sub(self.at_ms) > stale_mark_ms(config)
+    }
+}
+
+/// The ended index's folder of `class`, relative to the bucket prefix,
+/// ending in `/`: `state/<t>/<a>/ended/<class>/`.
+pub fn ended_class(root: &StateRoot, class: &str) -> String {
+    format!("{}/", root.key(Family::Ended, class))
+}
+
+/// The ended index's folder of one actor, relative to the bucket prefix,
+/// ending in `/`: `record` is the last segment of its ownership record's
+/// key, as a listing of `owners/<class>/` shows it.
+pub fn ended_actor(root: &StateRoot, class: &str, record: &str) -> String {
+    format!("{}{record}/", ended_class(root, class))
+}
+
+/// The entry of the hold at `generation`: a fresh key per hold, so no
+/// write recreates a key a removal may be deleting (ADR 0054, section 3).
+pub fn ended_key(root: &StateRoot, class: &str, record: &str, generation: u64) -> String {
+    format!("{}{generation:020}", ended_actor(root, class, record))
+}
+
+/// An entry's record segment and generation, from its key relative to
+/// its class folder (`<record>/<generation>`); `None` for anything else.
+pub fn parse_entry(rest: &str) -> Option<(&str, u64)> {
+    let (record, generation) = rest.rsplit_once('/')?;
+    if record.is_empty()
+        || record.contains('/')
+        || generation.len() != 20
+        || !generation.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    Some((record, generation.parse().ok()?))
+}
+
+/// The history keys (relative to the actor's prefix) a removal at `g`
+/// deletes, in their order: every object older than the head first, then
+/// the snapshot at the head, then the segment at the head; any prefix of
+/// these deletes leaves an empty database to restore, or nothing. Only
+/// keys of a segment or a snapshot whose generation, and whose parent's
+/// for a segment, is at or below `g`: anything else (another shape, or a
+/// key above `g`) is left, and given apart.
+pub fn removable(keys: &[String], g: u64) -> (Vec<String>, Vec<String>) {
+    let mut kept = Vec::new();
+    let mut deletable: Vec<(SegmentId, u8, String)> = Vec::new();
+    for key in keys {
+        let one = Listing::from_keys([key.as_str()]);
+        let at = match (one.segments.as_slice(), one.snapshots.as_slice()) {
+            ([s], []) if s.id.generation <= g && s.parent_generation <= g => (s.id, 2),
+            ([], [id]) if id.generation <= g => (*id, 1),
+            _ => {
+                kept.push(key.clone());
+                continue;
+            }
+        };
+        deletable.push((at.0, at.1, key.clone()));
+    }
+    let head = deletable.iter().map(|(id, _, _)| *id).max();
+    // Older objects first (in key order), then the head's snapshot, then
+    // the head's segment.
+    deletable.sort_by_key(|(id, kind, key)| (Some(*id) == head, *kind, key.clone()));
+    (
+        deletable.into_iter().map(|(_, _, key)| key).collect(),
+        kept,
+    )
+}
+
+/// Why a removal or a finish stopped before its end.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum RemovalError {
+    /// `may_send` said no before a request: this node's lease, the app's
+    /// fences, or the deadline. Nothing more was sent.
+    #[error("fenced: no request sent past this node's lease or the app's fences")]
+    Fenced,
+    /// The app's generation floor cannot be raised (unreadable, absent,
+    /// or the bucket did not answer).
+    #[error("raising the generation floor: {0}")]
+    Floor(String),
+    /// The bucket did not answer a request.
+    #[error("the bucket: {0}")]
+    Bucket(String),
+}
+
+impl From<BucketError> for RemovalError {
+    fn from(e: BucketError) -> Self {
+        Self::Bucket(e.to_string())
+    }
+}
+
+/// How a removal or a finish ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Removed {
+    /// The mark, the history and the entries are gone.
+    Done,
+    /// The mark's condition failed: the record is not the hold's (another
+    /// node took the actor), or another finisher claimed the mark first.
+    /// Nothing of the history was deleted.
+    Changed,
+    /// The mark stays (its delete given up, or a request fenced after it
+    /// was written): a finisher ends it once it is stale.
+    Unfinished,
+}
+
+/// Deliberate faults of a removal, for a simulation's broken variants
+/// only (simulation builds).
+#[cfg(madsim)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Fault {
+    /// The real code.
+    #[default]
+    None,
+    /// The floor is raised after the mark, not before it.
+    FloorAfterMark,
+    /// A finisher deletes without claiming the mark first.
+    Unclaimed,
+    /// The history's deletes take every key listed, whatever its
+    /// generation.
+    AnyGeneration,
+}
+
+/// Where one removal reads and writes, relative to the bucket prefix as
+/// the store spells keys.
+#[derive(Debug, Clone)]
+pub struct Keys {
+    /// The ownership record.
+    pub record: String,
+    /// The app's generation floor ([`generation_floor::key`]).
+    pub floor: String,
+    /// The actor's history prefix, ending in `/`.
+    pub history: String,
+    /// The actor's folder of the ended index ([`ended_actor`]).
+    pub ended: String,
+}
+
+/// Raises the app's generation floor to at least `g`, keeping its
+/// `markers` field: conditional writes only, a lost race read again
+/// ([`generation_floor::raise`]). An absent or unreadable floor is never
+/// written: the removal stops there, as every seed would.
+///
+/// # Errors
+/// [`RemovalError::Floor`].
+pub async fn raise_floor<S: Store>(store: &S, key: &str, g: u64) -> Result<(), RemovalError> {
+    let floor = |e: FloorError| RemovalError::Floor(e.to_string());
+    let (found, version) = generation_floor::read(store, key).await.map_err(floor)?;
+    if version.is_none() {
+        return Err(RemovalError::Floor(format!(
+            "the app's generation floor `{key}` is absent"
+        )));
+    }
+    if found.generation >= g {
+        return Ok(());
+    }
+    let to = GenerationFloor {
+        generation: g,
+        markers: found.markers,
+    };
+    let raised = generation_floor::raise(store, key, to).await.map_err(floor)?;
+    if raised.generation >= g {
+        Ok(())
+    } else {
+        Err(RemovalError::Floor("not raised".to_owned()))
+    }
+}
+
+/// `work`'s output, or `None` once `give_up` ended first (polled first,
+/// every time: a deadline already passed sends nothing).
+async fn before<T>(
+    work: impl std::future::Future<Output = T>,
+    give_up: std::pin::Pin<&mut impl std::future::Future<Output = ()>>,
+) -> Option<T> {
+    use std::task::Poll;
+    let mut work = std::pin::pin!(work);
+    let mut give_up = give_up;
+    std::future::poll_fn(|cx| {
+        if give_up.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(None);
+        }
+        work.as_mut().poll(cx).map(Some)
+    })
+    .await
+}
+
+/// One removal, steps 3 to 7 (ADR 0054, section 4), by the holder at
+/// generation `g` of the record at `keys.record`, written at `held`
+/// (the version its acquisition wrote), whose restore judged the actor
+/// ended; `history` is what that judgment listed (keys relative to the
+/// history prefix). `give_up` is a timer of [`forget_delete_bound_ms`]
+/// made before this call.
+///
+/// 3. The generation floor raised to `g`: from here, a record seeded for
+///    the actor is above `g`.
+/// 4. The mark written `If-Match` `held`: a failed condition (the node's
+///    lease lapsed and another took the actor) stops with
+///    [`Removed::Changed`]; the floor raised is harmless.
+/// 5. The history's deletes ([`removable`]: keys at or below `g` only).
+/// 6. The mark's delete, unconditional, before `give_up`.
+/// 7. The actor's ended entries at or below `g`.
+///
+/// # Errors
+/// Fenced before the mark, the floor, or the bucket: nothing of the
+/// history deleted. After the mark, a stop is [`Removed::Unfinished`].
+#[allow(clippy::too_many_arguments)]
+pub async fn remove<S: Store, C: Clock>(
+    store: &S,
+    clock: &C,
+    keys: &Keys,
+    g: u64,
+    held: &Version,
+    history: &[String],
+    may_send: impl Fn() -> bool,
+    give_up: impl std::future::Future<Output = ()>,
+    #[cfg(madsim)] fault: Fault,
+) -> Result<Removed, RemovalError> {
+    let mut give_up = std::pin::pin!(give_up);
+    #[cfg(madsim)]
+    let floor_first = fault != Fault::FloorAfterMark;
+    #[cfg(not(madsim))]
+    let floor_first = true;
+    if floor_first {
+        if !may_send() {
+            return Err(RemovalError::Fenced);
+        }
+        raise_floor(store, &keys.floor, g).await?;
+    }
+    if !may_send() {
+        return Err(RemovalError::Fenced);
+    }
+    let mark = Mark {
+        generation: g,
+        at_ms: clock.now_ms(),
+    };
+    match store.replace(&keys.record, mark.encode(), held).await {
+        Ok(_) => {}
+        Err(BucketError::Conflict) => return Ok(Removed::Changed),
+        Err(e) => return Err(e.into()),
+    }
+    if !floor_first {
+        if !may_send() {
+            return Ok(Removed::Unfinished);
+        }
+        if raise_floor(store, &keys.floor, g).await.is_err() {
+            return Ok(Removed::Unfinished);
+        }
+    }
+    #[cfg(madsim)]
+    let any = fault == Fault::AnyGeneration;
+    #[cfg(not(madsim))]
+    let any = false;
+    Ok(finish_after_mark(store, keys, g, history, any, &may_send, give_up.as_mut()).await)
+}
+
+/// Steps 5 to 7, after the mark (or its claim): the history's deletes,
+/// the mark's delete before `give_up`, the entries.
+async fn finish_after_mark<S: Store>(
+    store: &S,
+    keys: &Keys,
+    g: u64,
+    history: &[String],
+    any: bool,
+    may_send: &impl Fn() -> bool,
+    mut give_up: std::pin::Pin<&mut impl std::future::Future<Output = ()>>,
+) -> Removed {
+    let deletes = if any {
+        history.to_vec()
+    } else {
+        removable(history, g).0
+    };
+    for key in deletes {
+        if !may_send() {
+            return Removed::Unfinished;
+        }
+        let key = format!("{}{key}", keys.history);
+        if !matches!(
+            before(store.delete(&key), give_up.as_mut()).await,
+            Some(Ok(()))
+        ) {
+            return Removed::Unfinished;
+        }
+    }
+    if !may_send() {
+        return Removed::Unfinished;
+    }
+    if !matches!(
+        before(store.delete(&keys.record), give_up.as_mut()).await,
+        Some(Ok(()))
+    ) {
+        return Removed::Unfinished;
+    }
+    // The entries: a hint, past the mark's own life. One left is cleared
+    // by the next pass that finds the record absent or changed.
+    if may_send() {
+        delete_entries(store, &keys.ended, g).await;
+    }
+    Removed::Done
+}
+
+/// Deletes the entries under `folder` (an actor's ended folder) of a
+/// generation at or below `g`; a failure leaves them for the pass.
+pub async fn delete_entries<S: Store>(store: &S, folder: &str, g: u64) {
+    let Ok(listed) = store.list(folder).await else {
+        return;
+    };
+    for meta in listed {
+        let Some(rest) = meta.key.strip_prefix(folder) else {
+            continue;
+        };
+        let Some(generation) = rest
+            .parse::<u64>()
+            .ok()
+            .filter(|_| rest.len() == 20 && rest.bytes().all(|b| b.is_ascii_digit()))
+        else {
+            continue;
+        };
+        if generation <= g && store.delete(&meta.key).await.is_err() {
+            return;
+        }
+    }
+}
+
+/// Finishes the stale mark `read` found at `keys.record` under `version`
+/// (ADR 0054, section 4, "A mark met by others"): claims it (the same
+/// mark, a new time, `If-Match` `version`: only one claimer succeeds),
+/// raises the floor to its *G* in case, lists the actor's history and
+/// deletes only keys at or below *G*, then deletes the mark before
+/// `give_up` (a timer made before this call, so before the claim) and the
+/// entries. A mark not stale yet is left: [`Removed::Unfinished`].
+///
+/// # Errors
+/// Fenced before the claim, or the bucket did not answer the claim.
+#[allow(clippy::too_many_arguments)]
+pub async fn finish<S: Store, C: Clock>(
+    store: &S,
+    clock: &C,
+    config: &LeaseConfig,
+    keys: &Keys,
+    read: Mark,
+    version: &Version,
+    may_send: impl Fn() -> bool,
+    give_up: impl std::future::Future<Output = ()>,
+    #[cfg(madsim)] fault: Fault,
+) -> Result<Removed, RemovalError> {
+    let mut give_up = std::pin::pin!(give_up);
+    if !read.stale(clock.now_ms(), config) {
+        return Ok(Removed::Unfinished);
+    }
+    if !may_send() {
+        return Err(RemovalError::Fenced);
+    }
+    #[cfg(madsim)]
+    let claim = fault != Fault::Unclaimed;
+    #[cfg(not(madsim))]
+    let claim = true;
+    if claim {
+        let claimed = Mark {
+            generation: read.generation,
+            at_ms: clock.now_ms(),
+        };
+        match before(
+            store.replace(&keys.record, claimed.encode(), version),
+            give_up.as_mut(),
+        )
+        .await
+        {
+            Some(Ok(_)) => {}
+            Some(Err(BucketError::Conflict)) => return Ok(Removed::Changed),
+            Some(Err(e)) => return Err(e.into()),
+            None => return Ok(Removed::Unfinished),
+        }
+    }
+    let g = read.generation;
+    if !may_send() {
+        return Ok(Removed::Unfinished);
+    }
+    if raise_floor(store, &keys.floor, g).await.is_err() {
+        return Ok(Removed::Unfinished);
+    }
+    if !may_send() {
+        return Ok(Removed::Unfinished);
+    }
+    let Ok(listed) = store.list(&keys.history).await else {
+        return Ok(Removed::Unfinished);
+    };
+    let history: Vec<String> = listed
+        .into_iter()
+        .filter_map(|m| m.key.strip_prefix(&keys.history).map(str::to_owned))
+        .collect();
+    #[cfg(madsim)]
+    let any = fault == Fault::AnyGeneration;
+    #[cfg(not(madsim))]
+    let any = false;
+    Ok(finish_after_mark(store, keys, g, &history, any, &may_send, give_up.as_mut()).await)
+}
+
+/// The deadline of a mark's delete (ms from the moment the timer is
+/// made): [`forget_delete_bound_ms`].
+pub fn delete_bound_ms(config: &LeaseConfig) -> u64 {
+    forget_delete_bound_ms(config)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::replication::{Segment, segment_key, snapshot_key};
+
+    fn seg(txid: u64, generation: u64, parent: u64) -> String {
+        segment_key(&Segment {
+            id: SegmentId { generation, txid },
+            parent_generation: parent,
+        })
+    }
+
+    #[test]
+    fn a_mark_is_never_read_as_a_record() {
+        let mark = Mark {
+            generation: 42,
+            at_ms: 1_700_000_000_000,
+        };
+        assert_eq!(
+            mark.encode(),
+            b"wasmkeep-owner-removed 1\n42\n1700000000000\n"
+        );
+        assert_eq!(Mark::decode(&mark.encode()), Some(mark));
+        for junk in [
+            "wasmkeep-owner-removed 1\n42\n1700000000000",
+            "wasmkeep-owner-removed 1\n42\n1700000000000\n\n",
+            "wasmkeep-owner-removed 1\n042\n1700000000000\n",
+            "wasmkeep-owner-removed 1\n42\n",
+            "wasmkeep-owner-removed 2\n42\n1\n",
+            "wasmkeep-owner 1\n- -\n42\n",
+            "wasmkeep-owner-removed 1\n-1\n1\n",
+        ] {
+            assert_eq!(Mark::decode(junk.as_bytes()), None, "{junk:?}");
+        }
+        // Never a record, nor a record a mark.
+        assert_eq!(
+            crate::node_lease::OwnerRecord::decode(&mark.encode()),
+            None
+        );
+    }
+
+    #[test]
+    fn a_mark_is_stale_past_the_age_of_a_lease_mark() {
+        let config = LeaseConfig::default_safe();
+        let mark = Mark {
+            generation: 1,
+            at_ms: 1_000,
+        };
+        let age = stale_mark_ms(&config);
+        assert!(age > forget_delete_bound_ms(&config) + config.max_skew_ms());
+        assert!(!mark.stale(1_000 + age, &config));
+        assert!(mark.stale(1_001 + age, &config));
+        assert!(!mark.stale(0, &config));
+    }
+
+    #[test]
+    fn an_ended_entry_is_a_hint_and_junk_is_skipped() {
+        let root = StateRoot::new("p", "acme", "shop");
+        let key = ended_key(&root, "chat", "%52oom", 7);
+        assert_eq!(
+            key,
+            "state/acme/shop/ended/chat/%52oom/00000000000000000007"
+        );
+        let rest = key.strip_prefix(&ended_class(&root, "chat")).unwrap();
+        assert_eq!(parse_entry(rest), Some(("%52oom", 7)));
+        for junk in ["a/7", "a/b/00000000000000000007", "/00000000000000000007", "a"] {
+            assert_eq!(parse_entry(junk), None, "{junk:?}");
+        }
+        assert_eq!(
+            parse_entry(&format!("x/{:020}", u64::MAX)),
+            Some(("x", u64::MAX))
+        );
+    }
+
+    #[test]
+    fn no_delete_names_a_key_above_the_removal() {
+        let keys = vec![
+            seg(1, 2, 0),
+            snapshot_key(SegmentId {
+                generation: 3,
+                txid: 4,
+            }),
+            seg(4, 3, 2),
+            seg(5, 9, 3),
+            snapshot_key(SegmentId {
+                generation: 9,
+                txid: 5,
+            }),
+            seg(6, 3, 9),
+            "wal/junk".to_owned(),
+            "other/thing".to_owned(),
+        ];
+        let (deleted, kept) = removable(&keys, 3);
+        assert_eq!(
+            deleted,
+            vec![
+                seg(1, 2, 0),
+                snapshot_key(SegmentId {
+                    generation: 3,
+                    txid: 4
+                }),
+                seg(4, 3, 2),
+            ]
+        );
+        assert_eq!(
+            kept,
+            vec![
+                seg(5, 9, 3),
+                snapshot_key(SegmentId {
+                    generation: 9,
+                    txid: 5
+                }),
+                seg(6, 3, 9),
+                "wal/junk".to_owned(),
+                "other/thing".to_owned(),
+            ]
+        );
+        // A delete's two objects: the snapshot first, then the reset.
+        let reset = vec![
+            seg(8, 5, 5),
+            snapshot_key(SegmentId {
+                generation: 5,
+                txid: 8,
+            }),
+        ];
+        assert_eq!(removable(&reset, 5).0, vec![reset[1].clone(), reset[0].clone()]);
+        assert_eq!(removable(&reset, 4).0, Vec::<String>::new());
+    }
+}

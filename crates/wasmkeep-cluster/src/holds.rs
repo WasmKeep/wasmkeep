@@ -270,7 +270,8 @@ impl<T> Parked<T> {
                 | AcquireError::FormatMismatch
                 | AcquireError::WitnessFormat
                 | AcquireError::LocalHold
-                | AcquireError::Changed,
+                | AcquireError::Changed
+                | AcquireError::Removing { .. },
             ) => None,
         }
     }

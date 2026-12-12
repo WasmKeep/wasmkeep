@@ -326,11 +326,14 @@ impl Round {
 }
 
 /// The nodes one record names, as holder or as witness or tail (ADR
-/// 0046), as `cluster forget` reads them: a migration tombstone names
-/// nobody; `None`, an object that is not a record, may name any node.
+/// 0046), as `cluster forget` reads them: a migration tombstone and a
+/// removal's mark (ADR 0054, section 4: it replaced a record that named
+/// nobody but its remover, and its remover is the only writer until it is
+/// stale) name nobody; `None`, an object that is not a record, may name
+/// any node.
 fn names_of(body: &[u8]) -> Option<Vec<String>> {
     match OwnerObject::decode(body)? {
-        OwnerObject::Tombstone { .. } => Some(Vec::new()),
+        OwnerObject::Tombstone { .. } | OwnerObject::Removed(_) => Some(Vec::new()),
         OwnerObject::Record(record) => {
             let mut names = Vec::new();
             // Its witness or tail: actors whose takeover waits for that
