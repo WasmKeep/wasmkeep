@@ -128,7 +128,7 @@ impl Cluster {
         .await
         .map_err(|_| "reading the generation floor: no answer".to_owned())?
         .map_err(|e| e.to_string())?;
-        Ok(read.0.generation > 0)
+        Ok(!removal::adopts_local(true, read.0.generation))
     }
 
     /// Where a removal of `address` reads and writes.

@@ -106,6 +106,19 @@ impl Mark {
     }
 }
 
+/// Whether a node adopts a local database of an actor whose history is
+/// empty as its first snapshot (ADR 0054, section 4, "Local files on
+/// other nodes"): only while no removal can have run in the app. A
+/// removal raises the app's generation floor to its generation before
+/// it deletes anything, so an app whose upgrade floor is at 0.15
+/// (`floor_at_since`) and whose generation floor is above 0 may have
+/// removed the actor: its local file is set aside, never adopted. A
+/// replicated database can lack its sidecar (written without an fsync,
+/// and after the upload lands), so no file is told apart by it.
+pub fn adopts_local(floor_at_since: bool, generation_floor: u64) -> bool {
+    !floor_at_since || generation_floor == 0
+}
+
 /// The ended index's folder of `class`, relative to the bucket prefix,
 /// ending in `/`: `state/<t>/<a>/ended/<class>/`.
 pub fn ended_class(root: &StateRoot, class: &str) -> String {
@@ -212,8 +225,14 @@ pub enum Fault {
     /// The real code.
     #[default]
     None,
-    /// The floor is raised after the mark, not before it.
+    /// The remover raises the floor after its mark, once the mark is
+    /// deleted, not before the mark. (Raised between the mark's write and
+    /// its delete, it would still be in time: every acquirer waits for
+    /// the mark, and a finisher raises it too.)
     FloorAfterMark,
+    /// The remover sends past its lease and its deadline: a remover paused
+    /// after its mark that comes back.
+    Unfenced,
     /// A finisher deletes without claiming the mark first.
     Unclaimed,
     /// The history's deletes take every key listed, whatever its
@@ -316,11 +335,25 @@ pub async fn remove<S: Store, C: Clock>(
     give_up: impl std::future::Future<Output = ()>,
     #[cfg(madsim)] fault: Fault,
 ) -> Result<Removed, RemovalError> {
-    let mut give_up = std::pin::pin!(give_up);
     #[cfg(madsim)]
-    let floor_first = fault != Fault::FloorAfterMark;
+    let (floor_first, any, fenced) = (
+        fault != Fault::FloorAfterMark,
+        fault == Fault::AnyGeneration,
+        fault != Fault::Unfenced,
+    );
     #[cfg(not(madsim))]
-    let floor_first = true;
+    let (floor_first, any, fenced) = (true, false, true);
+    // A broken variant's remover sends whatever its lease or its deadline
+    // say.
+    let may_send = || !fenced || may_send();
+    let give_up = async {
+        if fenced {
+            give_up.await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
+    let mut give_up = std::pin::pin!(give_up);
     if floor_first {
         if !may_send() {
             return Err(RemovalError::Fenced);
@@ -339,19 +372,12 @@ pub async fn remove<S: Store, C: Clock>(
         Err(BucketError::Conflict) => return Ok(Removed::Changed),
         Err(e) => return Err(e.into()),
     }
-    if !floor_first {
-        if !may_send() {
-            return Ok(Removed::Unfinished);
-        }
-        if raise_floor(store, &keys.floor, g).await.is_err() {
-            return Ok(Removed::Unfinished);
-        }
+    let done = finish_after_mark(store, keys, g, history, any, &may_send, give_up.as_mut()).await;
+    // A broken variant raises the floor only once its mark is gone.
+    if !floor_first && done == Removed::Done {
+        let _ = raise_floor(store, &keys.floor, g).await;
     }
-    #[cfg(madsim)]
-    let any = fault == Fault::AnyGeneration;
-    #[cfg(not(madsim))]
-    let any = false;
-    Ok(finish_after_mark(store, keys, g, history, any, &may_send, give_up.as_mut()).await)
+    Ok(done)
 }
 
 /// Steps 5 to 7, after the mark (or its claim): the history's deletes,
