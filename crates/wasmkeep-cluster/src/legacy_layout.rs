@@ -4,16 +4,18 @@
 //! `wasmkeep cluster migrate` moved a bucket's actor state from the bare
 //! layout (`<family>/<tenant>/<tail>`, [`Family::bare`]) into each app's
 //! root. It was removed in 0.9.0: a cluster older than 0.4.0 upgrades
-//! through 0.8.x first. This version still reads what a migration left
-//! for good, and refuses what it cannot serve:
+//! through 0.8.x first. What is left is the refusal of what this version
+//! cannot serve, and one token:
 //!
-//! - the tombstones over the bare ownership records of every migrated
-//!   tenant ([`tombstone_target`], read by
-//!   [`OwnerObject::decode`](crate::node_lease::OwnerObject::decode));
 //! - a tenant's commit (`cluster/migrated/<tenant>`) and a 0.8.x run's
 //!   lock (`cluster/migration`), which [`start_check`] reads before any
 //!   node or command of this version writes;
 //! - an app's `current` token `3` ([`ROOTED_TOKEN`]).
+//!
+//! The tombstones a migration left over the bare ownership records of
+//! each migrated tenant (`wasmkeep-owner moved`) are no longer decoded
+//! (0.15): no reader lists the bare keys, and a body of that form reads
+//! as an ownership object this version does not know, never as a record.
 
 use crate::lease::BucketError;
 use crate::state_root::Family;
@@ -27,11 +29,6 @@ pub const LOCK_KEY: &str = "cluster/migration";
 pub const COMMIT_PREFIX: &str = "cluster/migrated/";
 /// The third token of an app's `current` once its state is rooted.
 pub const ROOTED_TOKEN: &str = "3";
-/// The first line of a tombstone over a bare ownership record.
-pub const TOMBSTONE_HEADER: &str = "wasmkeep-owner moved";
-/// The third line of a tombstone written where no ownership record
-/// existed (an actor from before records, ADR 0020 §6).
-const UNOWNED: &str = "none";
 /// The families whose bare keys mean the tenant was not migrated. Moves
 /// are left out: they are transient, and an old `actor move` may still
 /// write one.
@@ -42,34 +39,6 @@ const BARE_FAMILIES: [Family; 4] = [
     Family::Alarms,
 ];
 
-/// The body of a tombstone over a bare record whose actor now lives at
-/// `moved_to`, as a migration wrote it.
-#[cfg(test)]
-pub(crate) fn tombstone(moved_to: &str) -> Vec<u8> {
-    format!("{TOMBSTONE_HEADER}\n{moved_to}\n").into_bytes()
-}
-
-/// The body of a tombstone where no ownership record existed, as a
-/// migration wrote it.
-#[cfg(test)]
-pub(crate) fn tombstone_unowned(moved_to: &str) -> Vec<u8> {
-    format!("{TOMBSTONE_HEADER}\n{moved_to}\n{UNOWNED}\n").into_bytes()
-}
-
-/// Whether `body` is a tombstone written where no record existed.
-pub(crate) fn is_unowned(body: &[u8]) -> bool {
-    tombstone_target(body).is_some()
-        && std::str::from_utf8(body).is_ok_and(|t| t.lines().nth(2) == Some(UNOWNED))
-}
-
-/// Where a tombstone says its actor went; `None` if `body` is not one.
-pub fn tombstone_target(body: &[u8]) -> Option<&str> {
-    let text = std::str::from_utf8(body).ok()?;
-    let mut lines = text.lines();
-    (lines.next()? == TOMBSTONE_HEADER).then_some(())?;
-    lines.next().filter(|t| !t.is_empty())
-}
-
 /// Why a node or command of this version must not start on a bucket.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum StartRefusal {
@@ -78,7 +47,8 @@ pub enum StartRefusal {
         "a migration of this bucket prefix is in progress ({LOCK_KEY} exists): let it finish, \
          or run `wasmkeep cluster migrate --apply` (or `--rollback`) again with the 0.8.x \
          binary that started it (this version has no `cluster migrate`: it was removed in \
-         0.9.0)"
+         0.9.0), then upgrade one minor version at a time, finalizing each, up to 0.14 before \
+         this one"
     )]
     InProgress,
     /// The tenant has actor state in the layout before 0.4.0 and no commit.
@@ -87,7 +57,8 @@ pub enum StartRefusal {
          this bucket prefix was not migrated: this version cannot migrate it (`cluster \
          migrate` was removed in 0.9.0). Stop every node, migrate with the 0.8.1 binary \
          (`wasmkeep cluster migrate --bucket <this bucket>`, a dry run, then `--apply`), bring \
-         the cluster to 0.8.1 as the upgrade pages say, then upgrade to 0.9.0 \
+         the cluster to 0.8.1 as the upgrade pages say, then upgrade one minor version at a \
+         time (0.9.0, 0.10, and so on), finalizing each, up to 0.14 before this one \
          (docs/deploy/upgrading-to-0.4.md)"
     )]
     Unmigrated(String, String),
@@ -135,26 +106,6 @@ pub async fn start_check<S: Store>(store: &S, tenant: &str) -> Result<bool, Star
 mod tests {
     use super::*;
 
-    #[test]
-    fn tombstones_read_back() {
-        let t = tombstone("state/acme/shop/owners/chat/room");
-        assert_eq!(
-            tombstone_target(&t),
-            Some("state/acme/shop/owners/chat/room")
-        );
-        assert_eq!(tombstone_target(b"wasmkeep-owner 1\na i\n3\n"), None);
-        assert_eq!(tombstone_target(b"wasmkeep-owner moved\n\n"), None);
-        let u = tombstone_unowned("state/acme/shop/owners/chat/room");
-        assert_eq!(
-            tombstone_target(&u),
-            Some("state/acme/shop/owners/chat/room")
-        );
-        assert!(is_unowned(&u) && !is_unowned(&t));
-        // Never an ownership record.
-        assert!(crate::node_lease::OwnerRecord::decode(&t).is_none());
-        assert!(crate::node_lease::OwnerRecord::decode(&u).is_none());
-    }
-
     /// The start check: a fresh tenant starts; bare keys without a commit
     /// refuse it, naming 0.8.1; a commit lets it start over its
     /// tombstones; a 0.8.x run's lock refuses every tenant.
@@ -192,13 +143,17 @@ mod tests {
                 StartRefusal::Unmigrated("acme".into(), found.into()),
                 "{key}"
             );
-            assert!(e.to_string().contains("0.8.1"), "{e}");
+            let why = e.to_string();
+            assert!(why.contains("0.8.1") && why.contains("up to 0.14"), "{why}");
             b.delete(key).await.unwrap();
         }
         // Migrated: the commit, a tombstone at the bare ownership key.
-        b.put("owners/acme/c/n", tombstone("state/acme/shop/owners/c/n"))
-            .await
-            .unwrap();
+        b.put(
+            "owners/acme/c/n",
+            b"wasmkeep-owner moved\nstate/acme/shop/owners/c/n\n".to_vec(),
+        )
+        .await
+        .unwrap();
         assert!(start_check(&b, "acme").await.is_err());
         b.put(&format!("{COMMIT_PREFIX}acme"), b"x".to_vec())
             .await

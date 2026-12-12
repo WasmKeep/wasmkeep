@@ -313,7 +313,14 @@ instead, the app's generation floor
 ([ADR 0045](adr/0045-the-generation-floor-of-a-restored-app.md)). The
 markers that exist are still read by nodes of 0.10 when an actor is
 first acquired, until they are removed; nodes of 0.11 read none and need
-them removed ([below](#before-the-upgrade-to-011)):
+them removed ([below](#before-the-upgrade-to-011)).
+
+**The command is 0.14's: `wasmkeep cluster markers clean` was removed in
+0.15.** Nodes of 0.15 refuse an app whose markers are not cleaned, as
+0.11 to 0.14 do, and their message names the command to run with a
+`wasmkeep` of 0.14. Clean such an app with the 0.14 CLI before the
+upgrade to 0.15 ([upgrading to 0.15](deploy/upgrading-to-0.15.md#before-you-start)).
+With a `wasmkeep` of 0.10 to 0.14:
 
 ```bash
 wasmkeep cluster markers clean --bucket s3://my-bucket --app acme/shop       # counts, writes nothing
@@ -430,7 +437,8 @@ release's upgrading page says which apply
   rises. For an app with no live node, or with `--no-lease-removal`, run
   `wasmkeep cluster forget <node>` ([above](#fencing-and-forgetting-a-node)).
 - **Markers.** From 0.10, after the finalize, run `wasmkeep cluster
-  markers clean --app TENANT/APP --yes`, then `wasmkeep cluster verify`:
+  markers clean --app TENANT/APP --yes` (a `wasmkeep` of 0.10 to 0.14:
+  0.15 has no such command), then `wasmkeep cluster verify`:
   `lease markers left: 0`, and the generation floor `markers none`
   ([removing them](#removing-the-per-actor-lease-markers)). It must be
   done before any node moves to 0.11, which refuses an app whose markers

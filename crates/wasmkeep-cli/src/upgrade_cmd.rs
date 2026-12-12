@@ -33,7 +33,7 @@ pub(crate) enum UpgradeCommand {
     /// each app's per-actor markers (ADR 0045), dormant apps included
     /// (every app with state or a deploy under the prefix): whether a node
     /// of this version would start on it, or refuse it until `wasmkeep cluster
-    /// markers clean` runs. Exits with 0 for `one version`, 3 while an
+    /// markers clean` runs (with a `wasmkeep` of 0.14: removed in 0.15). Exits with 0 for `one version`, 3 while an
     /// upgrade is under way (`mixed`, `finalize pending`) or no node is
     /// live, 1 for a state that needs attention or an unreadable floor,
     /// and 1 when an app's markers are not cleaned (whatever version this
@@ -252,9 +252,10 @@ pub(crate) fn markers_text(bucket: &str, markers: &[gf::AppMarkers], this: Minor
     if left > 0 {
         let _ = writeln!(
             out,
-            "{left} of {} apps would be refused by a node of this version: clean them before \
-             upgrading any node",
-            markers.len()
+            "{left} of {} apps would be refused by a node of this version: clean them with a \
+             `wasmkeep` of {} before upgrading any node to 0.15",
+            markers.len(),
+            gf::CLEANED_BY
         );
     }
     out
@@ -994,7 +995,8 @@ mod tests {
         assert!(
             text.contains(
                 "per-actor markers may be left, and nodes of this version refuse the app: run `wasmkeep \
-                 cluster markers clean --bucket s3://b --app acme/shop --yes`"
+                 cluster markers clean --bucket s3://b --app acme/shop --yes` with a `wasmkeep` \
+                 of 0.14"
             ),
             "{text}"
         );
@@ -1003,7 +1005,10 @@ mod tests {
             "{text}"
         );
         assert!(
-            text.contains("2 of 6 apps would be refused by a node of this version: clean them"),
+            text.contains(
+                "2 of 6 apps would be refused by a node of this version: clean them with a \
+                 `wasmkeep` of 0.14"
+            ),
             "{text}"
         );
         let json = markers_json("s3://b", &markers);
@@ -1014,7 +1019,7 @@ mod tests {
         let one = read_markers(&b, Some("acme/blog"), &[]).await.unwrap();
         assert_eq!(one.len(), 1);
         assert_eq!(markers_exit(&one), 0);
-        // Cleaned (as `cluster markers clean` leaves them): exit 0.
+        // Cleaned (as `cluster markers clean` of 0.14 leaves them): exit 0.
         for app in ["shop", "stale"] {
             raw(
                 &format!("state/acme/{app}/generation-floor"),

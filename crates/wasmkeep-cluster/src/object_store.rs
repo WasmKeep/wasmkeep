@@ -497,7 +497,7 @@ mod tests {
     use object_store::memory::InMemory;
 
     use super::*;
-    use crate::lease::{Clock, LeaseConfig, LeaseError, Leases};
+    use crate::lease::Clock;
     use crate::membership::Membership;
 
     struct At(Arc<std::sync::atomic::AtomicU64>);
@@ -719,38 +719,6 @@ mod tests {
             put_error(false, not_found()),
             BucketError::Unavailable(_)
         ));
-    }
-
-    #[tokio::test]
-    async fn leases_work_on_object_store() {
-        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-        let config = LeaseConfig::new(1_000, 500, 200, 100).unwrap();
-        let (ca, ta) = clock(0);
-        let (cb, tb) = clock(0);
-        let a = Leases::new(
-            ObjectStoreBucket::new(Arc::clone(&store), "x"),
-            ca,
-            "a",
-            config,
-        );
-        let b = Leases::new(
-            ObjectStoreBucket::new(Arc::clone(&store), "x"),
-            cb,
-            "b",
-            config,
-        );
-
-        let ga = a.acquire("leases/t/c/n").await.unwrap();
-        assert!(matches!(
-            b.acquire("leases/t/c/n").await,
-            Err(LeaseError::HeldBy { .. })
-        ));
-        tb.store(1_501, std::sync::atomic::Ordering::Relaxed);
-        let gb = b.acquire("leases/t/c/n").await.unwrap();
-        assert_eq!(gb.generation, 2);
-        ta.store(1_600, std::sync::atomic::Ordering::Relaxed);
-        assert_eq!(a.renew(&ga).await, Err(LeaseError::Lost));
-        assert!(b.renew(&gb).await.is_ok());
     }
 
     #[tokio::test]

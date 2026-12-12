@@ -2176,7 +2176,7 @@ impl FenceWatch {
 /// The header of the marker that replaced an actor's per-actor lease
 /// (`leases/<tenant>/<class>/<name>`) at its first acquisition under node
 /// leases (ADR 0020, section 6), until 0.10. No node reads or writes it
-/// from 0.11 on: `wasmkeep cluster markers clean` folds and deletes those
+/// from 0.11 on: `wasmkeep cluster markers clean` (0.14 the last) folds and deletes those
 /// left (ADR 0045). Restore and verify still read its generation.
 pub const MARKER_HEADER: &str = "wasmkeep-lease 2";
 
@@ -2326,10 +2326,10 @@ fn checked(record: &OwnerRecord) -> Result<Vec<u8>, AcquireError> {
     }
 }
 
-/// What an ownership key holds: a record of either version, or the
-/// migration tombstone ([`crate::legacy_layout::TOMBSTONE_HEADER`]), which
-/// is dispatched first and is never an unknown ownership version. Buckets
-/// a 0.8.x `cluster migrate` migrated keep their tombstones for good.
+/// What an ownership key holds: a record of any version, or a removal's
+/// mark. A migration tombstone (`wasmkeep-owner moved`, which a 0.8.x
+/// `cluster migrate` left at bare keys no reader lists) is no longer
+/// decoded (0.15): it reads as `None`, never as a record.
 // A record is decoded once per read and never kept in bulk: its inline
 // node names (version 3) are not worth a box on every reader's match.
 #[allow(clippy::large_enum_variant)]
@@ -2337,14 +2337,6 @@ fn checked(record: &OwnerRecord) -> Result<Vec<u8>, AcquireError> {
 pub enum OwnerObject {
     /// An ownership record.
     Record(OwnerRecord),
-    /// The actor moved to the root `to`; `unowned` when no record existed
-    /// at the source. Never acquirable here.
-    Tombstone {
-        /// Where the actor now lives.
-        to: String,
-        /// Written where no record existed.
-        unowned: bool,
-    },
     /// A removal's mark (ADR 0054, section 4): the actor is being removed,
     /// and names nobody. Acquired only once it is finished
     /// ([`crate::removal::finish`]).
@@ -2354,15 +2346,6 @@ pub enum OwnerObject {
 impl OwnerObject {
     /// Parses what an ownership key holds; `None` if unreadable.
     pub fn decode(body: &[u8]) -> Option<Self> {
-        if let Some(to) = crate::legacy_layout::tombstone_target(body) {
-            return Some(Self::Tombstone {
-                to: to.to_owned(),
-                unowned: crate::legacy_layout::is_unowned(body),
-            });
-        }
-        if body.starts_with(crate::legacy_layout::TOMBSTONE_HEADER.as_bytes()) {
-            return None;
-        }
         if let Some(mark) = crate::removal::Mark::decode(body) {
             return Some(Self::Removed(mark));
         }
@@ -4233,7 +4216,7 @@ mod tests {
         assert_eq!(run(a.released_at(key, 5)), Ok(None), "nobody at 6");
         mem.overwrite(
             key,
-            Some(&crate::legacy_layout::tombstone("state/t/default/owners/x")),
+            Some(b"wasmkeep-owner moved\nstate/t/default/owners/x\n"),
         );
         assert_eq!(run(a.released_at(key, 5)), Err(AcquireError::Corrupt));
         mem.fail_get_after.set(Some(0));
@@ -6613,8 +6596,8 @@ mod tests {
             run(a.acquire("owners/x", || true, async || Ok(1))),
             Err(AcquireError::FormatMismatch)
         );
-        // A tombstone stays unreadable as a record: never acquired.
-        mem.overwrite("owners/x", Some(&crate::legacy_layout::tombstone("p2/")));
+        // A migration tombstone is unreadable: never acquired.
+        mem.overwrite("owners/x", Some(b"wasmkeep-owner moved\np2/\n"));
         assert_eq!(
             run(a.acquire("owners/x", || true, async || Ok(1))),
             Err(AcquireError::Corrupt)

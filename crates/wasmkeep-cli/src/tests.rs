@@ -72,12 +72,30 @@ fn the_layout_check_refuses_an_unmigrated_tenant_and_a_running_migration() {
     let e = check("acme").unwrap_err().to_string();
     assert!(e.contains("cluster migrate --bucket s3://b/wk"), "{e}");
     assert!(e.contains("0.8.1"), "{e}");
+    // The releases to pass through, up to the last before this one.
+    assert!(
+        e.contains("one minor version at a time") && e.contains("0.14"),
+        "{e}"
+    );
     check("other").unwrap();
     put("wk/cluster/migrated/acme");
     check("acme").unwrap();
     put("wk/cluster/migration");
     let e = check("other").unwrap_err().to_string();
     assert!(e.contains("in progress"), "{e}");
+}
+
+/// `cluster markers clean` was removed in 0.15: the command line no
+/// longer has it (an app whose markers are not cleaned is cleaned with a
+/// `wasmkeep` of 0.14, as every refusal says).
+#[test]
+fn cluster_markers_is_gone() {
+    use clap::Parser as _;
+    let e = super::Cli::try_parse_from([
+        "wasmkeep", "cluster", "markers", "clean", "--bucket", "s3://b", "--app", "t/a",
+    ])
+    .expect_err("refused");
+    assert_eq!(e.kind(), clap::error::ErrorKind::InvalidSubcommand, "{e}");
 }
 
 /// `serve --app` before the app's first deploy waits for one, reading

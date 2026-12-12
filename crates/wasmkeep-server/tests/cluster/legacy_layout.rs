@@ -1,15 +1,18 @@
 //! What this version keeps of the layout before 0.4.0 (ADR 0022), against
-//! real nodes. `cluster migrate` was removed in 0.9.0 (a cluster older
-//! than 0.4.0 upgrades through 0.8.x first), so a bucket migrated by 0.8.x
-//! is made here by hand, as that command left it: the state under the
-//! app's root, a tombstone over each bare ownership record, the tenant's
-//! commit. A tenant still in the old layout, or a migration a 0.8.x
-//! binary holds, is refused.
+//! real nodes: the refusal alone. `cluster migrate` was removed in 0.9.0
+//! (a cluster older than 0.4.0 upgrades through 0.8.x first), and from
+//! 0.15 no reader decodes the tombstones it left, so a bucket migrated by
+//! 0.8.x is made here by hand, as that command left it: the state under
+//! the app's root, a tombstone over each bare ownership record, the
+//! tenant's commit. A tenant still in the old layout, or a migration a
+//! 0.8.x binary holds, is refused, naming the releases to pass through.
 
 use super::*;
-use wasmkeep_cluster::legacy_layout::{
-    COMMIT_PREFIX, LOCK_KEY, StartRefusal, TOMBSTONE_HEADER, start_check,
-};
+use wasmkeep_cluster::legacy_layout::{COMMIT_PREFIX, LOCK_KEY, StartRefusal, start_check};
+
+/// The first line of a tombstone a 0.8.x migration wrote over a bare
+/// ownership record. No reader of this version decodes it.
+const TOMBSTONE_HEADER: &str = "wasmkeep-owner moved";
 use wasmkeep_cluster::object_store::ObjectStoreBucket;
 use wasmkeep_cluster::store::Store;
 
@@ -30,12 +33,11 @@ fn local_to_bare(data: &Path) {
 
 /// A bucket a 0.8.x `cluster migrate` committed, before `--remove-old`
 /// (old history and lease markers beside their copies, a tombstone over
-/// each old record, one `unowned`): the tombstones are read as
-/// tombstones, never as records, the commit lets the tenant start over
-/// all of it, and a node of this version serves every actor from its
-/// root (its old local databases go aside).
-/// Bare keys without the commit refuse the tenant, naming 0.8.1, and
-/// refuse a deploy too.
+/// each old record, one `unowned`): a tombstone is never read as a
+/// record, the commit lets the tenant start over all of it, and a node of
+/// this version serves every actor from its root (its old local databases
+/// go aside). Bare keys without the commit refuse the tenant, naming 0.8.1
+/// and each release to pass through up to 0.14, and refuse a deploy too.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_bucket_migrated_by_0_8_is_served_and_an_unmigrated_one_refused() {
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
@@ -83,23 +85,20 @@ async fn a_bucket_migrated_by_0_8_is_served_and_an_unmigrated_one_refused() {
             wasmkeep_cluster::node_lease::OwnerObject::decode(&read),
             Some(wasmkeep_cluster::node_lease::OwnerObject::Record(_))
         ));
-        match wasmkeep_cluster::node_lease::OwnerObject::decode(&body) {
-            Some(wasmkeep_cluster::node_lease::OwnerObject::Tombstone { to, unowned }) => {
-                assert_eq!((to.as_str(), unowned), (meta.key.as_str(), false));
-            }
-            other => panic!("{other:?}"),
-        }
+        // Not a record, nor anything else: no reader lists bare keys.
+        assert_eq!(
+            wasmkeep_cluster::node_lease::OwnerObject::decode(&body),
+            None
+        );
         b.put(&bare, body).await.unwrap();
     }
     // An `unowned` tombstone, where an actor had history and no record.
     let ghost = format!("{rooted}t/ghost");
     let body = format!("{TOMBSTONE_HEADER}\n{ghost}\nnone\n").into_bytes();
-    match wasmkeep_cluster::node_lease::OwnerObject::decode(&body) {
-        Some(wasmkeep_cluster::node_lease::OwnerObject::Tombstone { to, unowned }) => {
-            assert_eq!((to.as_str(), unowned), (ghost.as_str(), true));
-        }
-        other => panic!("{other:?}"),
-    }
+    assert_eq!(
+        wasmkeep_cluster::node_lease::OwnerObject::decode(&body),
+        None
+    );
     b.put("owners/default/t/ghost", body).await.unwrap();
     // A bucket before `--remove-old`: the old history and lease markers
     // are still there, beside their copies under the root. The history is
@@ -127,9 +126,17 @@ async fn a_bucket_migrated_by_0_8_is_served_and_an_unmigrated_one_refused() {
     }
     // Before the commit: refused, naming the version that migrates.
     match start_check(&b, "default").await {
-        Err(StartRefusal::Unmigrated(tenant, found)) => {
+        Err(e @ StartRefusal::Unmigrated(..)) => {
+            let StartRefusal::Unmigrated(tenant, found) = &e else {
+                unreachable!()
+            };
             assert_eq!(tenant, "default");
             assert!(found.starts_with("actors/default/"), "{found}");
+            let why = e.to_string();
+            assert!(
+                why.contains("0.8.1") && why.contains("0.14") && why.contains("one minor"),
+                "{why}"
+            );
         }
         other => panic!("{other:?}"),
     }
@@ -141,7 +148,10 @@ async fn a_bucket_migrated_by_0_8_is_served_and_an_unmigrated_one_refused() {
         .await
         .unwrap_err()
         .to_string();
-    assert!(e.contains("0.8.1") && e.contains("cluster migrate"), "{e}");
+    assert!(
+        e.contains("0.8.1") && e.contains("cluster migrate") && e.contains("0.14"),
+        "{e}"
+    );
 
     b.put(
         &format!("{COMMIT_PREFIX}default"),

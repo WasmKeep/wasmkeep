@@ -176,12 +176,6 @@ async fn a_record_naming_the_node_keeps_its_lease() {
         recorded: None,
     };
     put(&b, "state/acme/blog/owners/c/x", record.encode()).await;
-    put(
-        &b,
-        "state/acme/shop/owners/c/moved",
-        format!("{}\nacme/new\n", crate::legacy_layout::TOMBSTONE_HEADER).into_bytes(),
-    )
-    .await;
     let mut r = Remover::new();
     let done = round(&mut r, &b, now).await;
     assert_eq!(done.removed, ["free"], "{done:?}");

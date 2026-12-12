@@ -130,8 +130,9 @@ pub struct NodeInfo {
     /// nodes that predate it.
     pub can_apart: bool,
     /// It reads an app's generation floor (heartbeat line 11, `genfloor`,
-    /// ADR 0045, section 5): a restore or `cluster markers clean` that
-    /// writes one is refused while a live node of the app lacks it.
+    /// ADR 0045, section 5): a restore or `cluster markers clean` (up to
+    /// 0.14) that writes one is refused while a live node of the app lacks
+    /// it.
     /// `false` from nodes that predate it.
     pub can_genfloor: bool,
     /// It reads ownership records of version 3 and answers the witness

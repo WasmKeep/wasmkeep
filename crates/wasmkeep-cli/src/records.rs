@@ -293,7 +293,7 @@ async fn judge(
             Judged::Entry(removal::ended_key(root, class, record, r.generation))
         }
         Some(OwnerObject::Record(_) | OwnerObject::Removed(_)) => Judged::Held,
-        Some(OwnerObject::Tombstone { .. }) | None => Judged::Other,
+        None => Judged::Other,
     })
 }
 

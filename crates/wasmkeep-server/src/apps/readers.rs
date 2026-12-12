@@ -584,7 +584,7 @@ impl AppRef {
         // this version reads (ADR 0045, as built in 0.11). Without it the
         // app could be started by no node: below 0.10 none gives it a
         // generation floor, `finalize` needs a node, and `markers clean`
-        // needs the floor at 0.10.
+        // (0.14's, the last) needs the floor at 0.10.
         let since = wasmkeep_cluster::generation_floor::SINCE;
         let plan = match (&plan, readers.floor()) {
             (upgrade::RestoreFloor::Keep | upgrade::RestoreFloor::Raise(_), Ok(existing))

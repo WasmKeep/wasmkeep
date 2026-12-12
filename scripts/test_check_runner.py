@@ -438,20 +438,19 @@ exit 0
                       ' -- -D warnings flags=--cfg madsim', calls)
         self.assertNotIn('nextest run', calls)
 
-    def test_full_leaves_the_retired_lease_sim_to_deep(self):
-        self.write('sim/tests/madsim_lease.rs', '')
+    def test_full_runs_every_simulation_at_200_seeds(self):
+        self.write('sim/tests/madsim_drain.rs', '')
         self.write('sim/tests/madsim_node_lease.rs', '')
         self.git('add', '.')
         self.git('-c', 'commit.gpgsign=false', 'commit', '-qm', 'sims')
         self.git('update-ref', 'refs/remotes/origin/main', 'HEAD')
         result, calls = self.run_check('--full')
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn('--lib --test madsim_node_lease flags=--cfg madsim seeds=200', calls)
-        self.assertNotIn('--test madsim_lease ', calls)
-        self.assertIn('madsim_lease (the retired per-actor lease): --deep', result.stdout)
+        self.assertIn('--lib --test madsim_drain --test madsim_node_lease flags=--cfg madsim'
+                      ' seeds=200', calls)
 
     def test_deep_runs_every_simulation_one_at_a_time(self):
-        self.write('sim/tests/madsim_lease.rs', '')
+        self.write('sim/tests/madsim_drain.rs', '')
         self.write('sim/tests/madsim_node_lease.rs', '')
         self.git('add', '.')
         self.git('-c', 'commit.gpgsign=false', 'commit', '-qm', 'sims')
@@ -461,27 +460,27 @@ exit 0
                                 capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
         calls = (self.root / 'calls').read_text()
-        for name in ('madsim_lease', 'madsim_node_lease'):
+        for name in ('madsim_drain', 'madsim_node_lease'):
             self.assertIn('--release --target-dir target/madsim-release --test ' + name
                           + ' -- --nocapture --test-threads 1 flags=--cfg madsim seeds=50', calls)
         self.assertIn('deep: madsim_node_lease 50 seeds in', result.stdout)
         self.assertTrue(list((self.root / 'target' / 'deep').glob('*-50.log')))
 
     def test_deep_fails_when_a_simulation_fails_and_still_runs_the_rest(self):
-        self.write('sim/tests/madsim_lease.rs', '')
+        self.write('sim/tests/madsim_drain.rs', '')
         self.write('sim/tests/madsim_node_lease.rs', '')
         self.git('add', '.')
         self.git('-c', 'commit.gpgsign=false', 'commit', '-qm', 'sims')
         self.git('update-ref', 'refs/remotes/origin/main', 'HEAD')
-        env = dict(self.env, CHECK_DEEP_SEEDS='50', FAIL_MATCH='--test madsim_lease ')
+        env = dict(self.env, CHECK_DEEP_SEEDS='50', FAIL_MATCH='--test madsim_drain ')
         result = subprocess.run(['bash', 'scripts/check.sh', '--deep'], cwd=self.root, env=env,
                                 capture_output=True, text=True)
         self.assertNotEqual(result.returncode, 0, result.stdout)
-        self.assertIn('deep: madsim_lease 50 seeds in', result.stdout)
+        self.assertIn('deep: madsim_drain 50 seeds in', result.stdout)
         self.assertIn('(exit 9)', result.stdout)
         self.assertIn('--test madsim_node_lease -- --nocapture',
                       (self.root / 'calls').read_text())
-        self.assertIn('deep: failed: madsim_lease', result.stderr)
+        self.assertIn('deep: failed: madsim_drain', result.stderr)
 
     def test_script_only_runs_script_tests(self):
         self.write('scripts/change.py', '')

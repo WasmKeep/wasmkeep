@@ -298,15 +298,13 @@ if $full || $rust; then
 elif $preflight; then
   cargo nextest run -p wasmkeep-compare --test preflight --locked "${threads[@]}"
 fi
-# Every simulation but madsim_lease, the retired per-actor lease's: the
-# server no longer runs that protocol, so it runs under --deep only.
-# Includes ADR 0034's split batched model; new madsim_*.rs suites join this
-# 200-seed gate and the deep sweep automatically.
+# Every simulation, ADR 0034's split batched model included; new
+# madsim_*.rs suites join this 200-seed gate and the deep sweep
+# automatically.
 gate_sims=()
 for test in sim/tests/madsim_*.rs; do
   [ -e "$test" ] || continue
-  name=$(basename "$test" .rs)
-  [ "$name" = madsim_lease ] || gate_sims+=(--test "$name")
+  gate_sims+=(--test "$(basename "$test" .rs)")
 done
 if $full || $simulation; then
   # The simulation tests compile only under --cfg madsim: the workspace
@@ -315,7 +313,6 @@ if $full || $simulation; then
   RUSTFLAGS='--cfg madsim' cargo clippy -p wasmkeep-sim --locked --all-targets --target-dir target/madsim -- -D warnings
   step 'simulations (200 seeds)'
   RUSTFLAGS='--cfg madsim' WASMKEEP_SIM_SEEDS=200 cargo test -p wasmkeep-sim --locked --target-dir target/madsim --lib "${gate_sims[@]}"
-  $deep || skip 'madsim_lease (the retired per-actor lease): --deep'
 fi
 if $deep; then
   seeds=${CHECK_DEEP_SEEDS:-20000}

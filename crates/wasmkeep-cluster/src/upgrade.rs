@@ -750,27 +750,25 @@ pub const FORMATS: &[Format] = &[
         "the_floor_is_absent_exact_or_refused",
     ),
     // The per-actor lease marker: no node reads or writes it from 0.11
-    // (ADR 0045, section 6, as built). The CLI still reads it for
-    // `cluster markers clean`, `cluster verify`, and restore seeds.
+    // (ADR 0045, section 6, as built), and its last writer was 0.11 (a
+    // restore below the floor 0.10). Still read by the CLI: a whole-app
+    // restore in place collects its number as a seed, which in an app
+    // whose markers were never cleaned may be the only carrier of a
+    // generation; `cluster verify` counts it.
     row(
         "wasmkeep-lease 2",
         m(0, 1),
         Rule::ReadOnly,
         "a_later_header_is_never_read_as_a_known_one",
     ),
-    // An app's generation floor (ADR 0045): written by a restore and by
-    // `cluster markers clean` once the floor is 0.10, in place of the
-    // markers.
+    // An app's generation floor (ADR 0045): written by a restore once the
+    // floor is 0.10, in place of the markers, by a node (an empty app, a
+    // removal), and by `cluster markers clean` up to 0.14.
     GENERATION_FLOOR,
-    // The per-actor lease from before node leases (ADR 0020, section 6):
-    // never written; read only by the CLI from 0.11 (`cluster markers
-    // clean` folds one that is not live and deletes it).
-    row(
-        "wasmkeep-lease 1",
-        m(0, 1),
-        Rule::ReadOnly,
-        "a_later_header_is_never_read_as_a_known_one",
-    ),
+    // The per-actor lease from before node leases (ADR 0020, section 6)
+    // is no longer decoded (0.15): no node wrote one from 0.11, and its
+    // last reader, `cluster markers clean`, is 0.14's. A restore in place
+    // that meets one fails, naming that cleanup.
     // Deploys.
     row(
         "wasmkeep-manifest 1",

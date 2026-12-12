@@ -793,31 +793,19 @@ mod tests {
         );
     }
 
-    /// The migration tombstone is not an unknown ownership version: it is
-    /// dispatched before version 1 and 2, keeps its target and its
-    /// `unowned` form, and is never a record.
+    /// A migration tombstone (0.8.x, at bare keys no reader lists) is no
+    /// longer decoded (0.15): neither a record nor anything else, so a
+    /// reader that met one would fail closed. Records still decode.
     #[test]
-    fn tombstones_are_dispatched_before_records() {
-        let owned = crate::legacy_layout::tombstone("p2/");
-        let unowned = crate::legacy_layout::tombstone_unowned("p2/");
-        assert_eq!(
-            OwnerObject::decode(&owned),
-            Some(OwnerObject::Tombstone {
-                to: "p2/".into(),
-                unowned: false
-            })
-        );
-        assert_eq!(
-            OwnerObject::decode(&unowned),
-            Some(OwnerObject::Tombstone {
-                to: "p2/".into(),
-                unowned: true
-            })
-        );
-        assert_eq!(OwnerRecord::decode(&owned), None);
-        assert_eq!(OwnerRecord::decode(&unowned), None);
-        // A tombstone without a target is nothing this version reads.
-        assert_eq!(OwnerObject::decode(b"wasmkeep-owner moved\n\n"), None);
+    fn a_migration_tombstone_is_never_a_record() {
+        for body in [
+            &b"wasmkeep-owner moved\np2/\n"[..],
+            b"wasmkeep-owner moved\np2/\nnone\n",
+            b"wasmkeep-owner moved\n\n",
+        ] {
+            assert_eq!(OwnerObject::decode(body), None);
+            assert_eq!(OwnerRecord::decode(body), None);
+        }
         for body in [EXAMPLE.to_vec(), b"wasmkeep-owner 1\n- -\n4\n".to_vec()] {
             assert_eq!(
                 OwnerObject::decode(&body),

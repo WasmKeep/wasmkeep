@@ -197,8 +197,8 @@ pub struct AppReport {
     /// Keys under `alarms/` that are not entries (readers skip them).
     pub alarms_skipped: u64,
     /// Per-actor lease markers left from before node leases (ADR 0020).
-    /// Counted, never read or deleted (`wasmkeep cluster markers clean`
-    /// removes them, ADR 0045).
+    /// Counted, never read or deleted (`wasmkeep cluster markers clean` of
+    /// 0.14 removes them, ADR 0045; removed in 0.15).
     pub lease_markers: u64,
     /// The app's generation floor (ADR 0045), if it has one: its
     /// generation, and whether it says no marker is left.
@@ -475,8 +475,8 @@ impl Report {
                     if none { "none" } else { "kept" },
                     if a.redundant_markers > 0 {
                         format!(
-                            " ({} left are redundant: nodes ignore them; `wasmkeep cluster \
-                             markers clean` removes them)",
+                            " ({} left are redundant: nodes ignore them, and they may be \
+                             left, or deleted by hand)",
                             a.redundant_markers
                         )
                     } else {
@@ -1708,7 +1708,6 @@ impl Run {
                 actor.record_read = true;
                 match OwnerObject::decode(&body) {
                     Some(OwnerObject::Record(record)) => Some(record),
-                    Some(OwnerObject::Tombstone { .. }) => None,
                     // A removal under way (ADR 0054): not a record, and not
                     // a problem. One older than a removal takes did not
                     // finish: a note, as for `cluster forget`'s mark.

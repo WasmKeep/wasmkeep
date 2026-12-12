@@ -1461,6 +1461,24 @@ and one cluster case,
 simulation case: the lease protocol between nodes is unchanged, and the
 node-lease simulation was run again over the changed module.
 
+## Amendment of 2026-12-12: the removals of 0.15
+
+By section 6, against the `v0.14.1` tree (which writes none of them),
+`0.15` drops:
+
+- **The reader of migration tombstones.** Section 6 kept it for `0.9.0`
+  ("a tombstone must still decode as one"). A tombstone sits only at a
+  bare ownership key of the layout before `0.4.0`, which no reader since
+  `0.9.0` lists (only `legacy_layout::start_check` lists bare keys, and
+  it reads a tenant's commit first). From `0.15` such a body decodes as
+  an ownership object this version does not know, never as a record:
+  every reader of `owners/` fails closed on it. The start check itself,
+  the tenant's commit and the lock stay, and its refusal names each
+  release to pass through up to `0.14`.
+- **`wasmkeep cluster markers clean`** and the per-actor lease from
+  before node leases (its operations, the `version 1` record and
+  `madsim_lease`): see [ADR 0045](0045-the-generation-floor-of-a-restored-app.md#amendment-of-2026-12-12-the-cleanup-removed-in-015).
+
 ## Not settled
 
 1. **The window after an upgrade** (Context, 1). Why a room's edges
