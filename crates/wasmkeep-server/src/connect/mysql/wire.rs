@@ -97,6 +97,8 @@ const MAX_CONTROL: usize = 1 << 20;
 /// The most one row may be, whatever the cap: within one call's answer to
 /// an actor. A packet of 16 MiB or more comes split, and is refused.
 const MAX_ROW: usize = (1 << 24) - 1;
+/// The most of a server's error text a guest gets, in bytes.
+const MAX_MESSAGE: usize = 4096;
 /// The most columns a result may have: MySQL's own limit per table.
 pub(in crate::connect) const MAX_COLUMNS: usize = 4096;
 
@@ -405,10 +407,14 @@ fn sql_error(body: &[u8]) -> Result<SqlError, ReadError> {
         r.take(1)?;
         sqlstate = String::from_utf8_lossy(r.take(5)?).into_owned();
     }
+    // A server's text reaches the guest: bounded, whatever the packet
+    // held, and whichever command it answered.
+    let rest = r.rest();
+    let message = String::from_utf8_lossy(&rest[..rest.len().min(MAX_MESSAGE)]).into_owned();
     Ok(SqlError {
         code,
         sqlstate,
-        message: String::from_utf8_lossy(r.rest()).into_owned(),
+        message,
         statement: None,
     })
 }
@@ -449,7 +455,7 @@ fn column(packet: &[u8]) -> Result<(Column, u16), ReadError> {
         // catalog, schema, table, original table
         r.lenenc_bytes()?;
     }
-    let name = String::from_utf8_lossy(r.lenenc_bytes()?).into_owned();
+    let name = utf8(r.lenenc_bytes()?)?;
     r.lenenc_bytes()?; // original name
     if r.lenenc()? < 0x0c {
         return Err(ReadError::Protocol);
@@ -466,6 +472,12 @@ fn column(packet: &[u8]) -> Result<(Column, u16), ReadError> {
         },
         charset,
     ))
+}
+
+/// Text the session sends as UTF-8 (`utf8mb4`): anything else is a
+/// protocol error, never a lossy copy that could grow past its charge.
+fn utf8(b: &[u8]) -> Result<String, ReadError> {
+    String::from_utf8(b.to_vec()).map_err(|_| ReadError::Protocol)
 }
 
 /// A `TIME`'s fraction: `.25`, `.000001`, or nothing.
@@ -554,7 +566,7 @@ fn value(r: &mut Reader<'_>, column: &Column, charset: u16) -> Result<Value, Rea
             Value::Int64(v)
         }
     };
-    let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+    let text = utf8;
     Ok(match column.type_code {
         // TINY
         1 => {
@@ -584,20 +596,20 @@ fn value(r: &mut Reader<'_>, column: &Column, charset: u16) -> Result<Value, Rea
         )),
         6 => Value::Null,
         // DECIMAL, NEWDECIMAL
-        0 | 246 => Value::Decimal(text(r.lenenc_bytes()?)),
+        0 | 246 => Value::Decimal(text(r.lenenc_bytes()?)?),
         // DATE, NEWDATE
         10 | 14 => Value::Date(date_time(r, false)?),
         // TIMESTAMP, DATETIME
         7 | 12 => Value::Datetime(date_time(r, true)?),
         11 => Value::Time(time(r)?),
-        245 => Value::Json(text(r.lenenc_bytes()?)),
+        245 => Value::Json(text(r.lenenc_bytes()?)?),
         // VARCHAR, ENUM, SET, the BLOBs and TEXTs, VAR_STRING, STRING
         15 | 247..=252 | 253 | 254 => {
             let b = r.lenenc_bytes()?;
             if charset == BINARY {
                 Value::Bytes(b.to_vec())
             } else {
-                Value::Text(text(b))
+                Value::Text(text(b)?)
             }
         }
         // BIT, GEOMETRY
@@ -869,7 +881,9 @@ impl Conn {
         password: &str,
     ) -> Result<(), ConnectFailure> {
         let mut switched = false;
-        loop {
+        // A switch, a fast-auth answer, the password: never more answers
+        // than that.
+        for _ in 0..4 {
             let packet = self.read_packet(MAX_CONTROL).await.map_err(failed)?;
             match packet.first() {
                 Some(0x00) => return Ok(()),
@@ -921,6 +935,7 @@ impl Conn {
                 _ => return Err(ConnectFailure::Failed),
             }
         }
+        Err(ConnectFailure::Failed)
     }
 
     /// The session's settings, as statements after a reset: UTF-8, UTC,
@@ -929,10 +944,13 @@ impl Conn {
         let ms = self.startup.server_timeout_ms;
         let set = match self.flavor {
             Flavor::Mysql => {
-                format!("SET NAMES utf8mb4, time_zone = '+00:00', max_execution_time = {ms}")
+                format!(
+                    "SET NAMES utf8mb4, autocommit = 1, time_zone = '+00:00', max_execution_time = {ms}"
+                )
             }
             Flavor::Mariadb => format!(
-                "SET NAMES utf8mb4, time_zone = '+00:00', max_statement_time = {}.{:03}",
+                "SET NAMES utf8mb4, autocommit = 1, time_zone = '+00:00', \
+                 max_statement_time = {}.{:03}",
                 ms / 1000,
                 ms % 1000
             ),
@@ -1046,7 +1064,11 @@ impl Conn {
 
     /// Prepares `sql`: the statement's id and parameter count, or the
     /// server's error. Nothing of the statement runs.
-    async fn prepare(&mut self, sql: &str) -> Result<Result<(u32, usize), SqlError>, ReadError> {
+    async fn prepare(
+        &mut self,
+        sql: &str,
+        budget: &mut Budget,
+    ) -> Result<Result<(u32, usize), SqlError>, ReadError> {
         let mut out = Vec::new();
         command(&mut out, COM_STMT_PREPARE, sql.as_bytes())?;
         self.send(&out).await?;
@@ -1072,7 +1094,9 @@ impl Conn {
                 continue;
             }
             for _ in 0..count {
-                if is_eof(&self.read_packet(MAX_CONTROL).await?) {
+                let packet = self.read_packet(MAX_CONTROL).await?;
+                budget.charge(packet.len())?;
+                if is_eof(&packet) {
                     return Err(ReadError::Protocol);
                 }
             }
@@ -1170,16 +1194,20 @@ impl Conn {
 
     /// Prepares and runs one statement, under `budget`. `then` is sent in
     /// the execution's round trip, after it (the reset, a `COMMIT`); its
-    /// answers are the caller's to read. `sent` is set before the
-    /// execution is written.
+    /// answers are the caller's to read. `sent` is set before the prepare
+    /// is written (a prepare can wait on the server, for a lock: given up
+    /// on, it is ended as an execution is), `executed` once the execution
+    /// and `then` left.
     async fn statement(
         &mut self,
         statement: &Statement,
         budget: &mut Budget,
         then: &[u8],
         sent: &mut bool,
+        executed: &mut bool,
     ) -> Result<Result<Answered, Failure>, ReadError> {
-        let (id, params) = match self.prepare(&statement.sql).await? {
+        *sent = true;
+        let (id, params) = match self.prepare(&statement.sql, budget).await? {
             Ok(prepared) => prepared,
             Err(e) => return Ok(Ok(Err(e))),
         };
@@ -1199,7 +1227,7 @@ impl Conn {
         )?;
         command(&mut out, COM_STMT_CLOSE, &id.to_le_bytes())?;
         out.extend_from_slice(then);
-        *sent = true;
+        *executed = true;
         self.send(&out).await?;
         Ok(Ok(self.read_result(budget, statement.rows).await?))
     }
@@ -1218,18 +1246,39 @@ impl Conn {
         let mut budget = Budget::new(caps.0, caps.1);
         let mut reset = Vec::new();
         self.reset(&mut reset)?;
-        let answer = match self.statement(statement, &mut budget, &reset, sent).await? {
+        let mut executed = false;
+        let answer = match self
+            .statement(statement, &mut budget, &reset, sent, &mut executed)
+            .await?
+        {
             Ok(answer) => answer,
             // Refused after the prepare: nothing ran, and nothing was reset.
             Err(f) => return Ok((Err(f), true)),
         };
-        let answer = match answer {
-            Ok((outcome, _)) => Ok(outcome),
-            Err(e) if !*sent => return Ok((Err(Failure::Mysql(e)), true)),
-            Err(e) => Err(e),
+        // The prepare refused: nothing ran, and no reset was sent.
+        if !executed {
+            return Ok((answer.map(|(o, _)| o).map_err(Failure::Mysql), true));
+        }
+        let answer = answer
+            .map_err(Failure::Mysql)
+            .and_then(|(outcome, status)| {
+                // A transaction left open (a server whose autocommit is off
+                // despite the session's setting, a procedure that opened one):
+                // the reset rolls back what the statement did.
+                if status & IN_TRANS == 0 {
+                    Ok(outcome)
+                } else {
+                    Err(Failure::Unknown(
+                        "the statement left a transaction open, which the reset rolls back".into(),
+                    ))
+                }
+            });
+        let refused = match &answer {
+            Err(Failure::Mysql(e)) => self.refused_a_write(&Err::<(), _>(e.clone())),
+            _ => false,
         };
-        let reusable = self.reset_done().await && !self.refused_a_write(&answer);
-        Ok((answer.map_err(Failure::Mysql), reusable))
+        let reusable = self.reset_done().await && !refused;
+        Ok((answer, reusable))
     }
 
     /// Runs several statements in one transaction, each read under the
@@ -1257,7 +1306,11 @@ impl Conn {
         let mut budget = Budget::new(caps.0, caps.1);
         let mut outcomes = Vec::with_capacity(statements.len());
         for (i, statement) in statements.iter().enumerate() {
-            match self.statement(statement, &mut budget, &[], sent).await? {
+            let mut executed = false;
+            match self
+                .statement(statement, &mut budget, &[], sent, &mut executed)
+                .await?
+            {
                 // The transaction ended under the batch (a procedure that
                 // commits, a statement MySQL commits on its own that the
                 // check let through): what ran before may be kept, and
@@ -1370,7 +1423,11 @@ pub(in crate::connect) async fn kill(route: &Route, thread: u32) -> bool {
     }
     // An error (no such thread: the statement and its session had ended)
     // is an answer too.
-    let answered = conn.read_ok().await.is_ok();
+    let answered = match conn.read_ok().await {
+        Ok(Ok(_)) => true,
+        Ok(Err(e)) => e.code == 1094,
+        Err(_) => false,
+    };
     let mut out = Vec::new();
     if command(&mut out, COM_QUIT, &[]).is_ok() {
         let _ = conn.send(&out).await;

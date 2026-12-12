@@ -149,6 +149,12 @@ const COMMITS: &[&str] = &[
     "INSTALL",
     "UNINSTALL",
     "CACHE",
+    "CHECK",
+    "STOP",
+    "CHANGE",
+    "PURGE",
+    "IMPORT",
+    "CLONE",
 ];
 
 /// Why a statement is refused before anything is sent, or `None`.

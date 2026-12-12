@@ -139,8 +139,14 @@ fn list(customer: &str) -> Answer {
     };
     let mut text = String::new();
     for i in 0..rows.len() {
-        let id = rows.get(i, "id").and_then(mysql::Value::as_u64).unwrap_or(0);
-        let item = rows.get(i, "item").and_then(mysql::Value::as_str).unwrap_or("");
+        let id = rows
+            .get(i, "id")
+            .and_then(mysql::Value::as_u64)
+            .unwrap_or(0);
+        let item = rows
+            .get(i, "item")
+            .and_then(mysql::Value::as_str)
+            .unwrap_or("");
         let placed = rows
             .get(i, "placed")
             .and_then(mysql::Value::as_str)

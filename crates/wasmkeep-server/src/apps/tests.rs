@@ -1151,13 +1151,13 @@ fn a_connection_of_a_kind_the_reader_does_not_carry_is_refused() {
     let parsed = Manifest::parse(&redis).expect("a redis connection is read");
     assert_eq!(parsed.connections["cache"].kind, "redis");
     assert_eq!(parsed.format(), redis);
-    for kind in ["nats", "mysql", "oracle"] {
+    for kind in ["nats", "oracle"] {
         let text = format!("{head}connection cache {kind} 5 10000 8388608 chat\n");
         assert_eq!(Manifest::parse(&text), None, "{kind}");
     }
     let e = connection("nats", &["chat"]).check("cache").unwrap_err();
     assert!(
-        e.contains("not built yet") && e.contains("postgres, redis"),
+        e.contains("not built yet") && e.contains("postgres, redis, mysql"),
         "{e}"
     );
 }

@@ -98,7 +98,8 @@ const { changed, lastInsertId } = mysql.exec("main",
   statements in one string. In a `batch`, also the statements MySQL
   commits on its own (`CREATE`, `ALTER`, `DROP`, `RENAME`, `TRUNCATE`,
   `GRANT`, `REVOKE`, `ANALYZE`, `OPTIMIZE`, `REPAIR`, `INSTALL`,
-  `UNINSTALL`, `CACHE`): run them with `exec`. A stored procedure that
+  `UNINSTALL`, `CACHE`, `CHECK`, `STOP`, `CHANGE`, `PURGE`, `IMPORT`,
+  `CLONE`): run them with `exec`. A stored procedure that
   commits or opens a transaction is not seen by the check: do not `CALL`
   one in a batch. If a statement ends the batch's transaction anyway, the
   node sees it in the server's answer, sends nothing more and answers
@@ -179,8 +180,16 @@ that and reads the order's id by its key when the key was seen before.
 on a second connection to the same checked address, with the same login
 and TLS. That connection counts against the node's sockets, and the slot
 stays `closing` until the kill is answered or the server-side timeout
-(below) has passed. A batch cut before its `COMMIT` is rolled back by the
-server when the session closes.
+(below) has passed. On MySQL that timeout bounds only a `SELECT`, so for a
+write whose kill could not be sent the `closing` window is accounting,
+not a promise that the statement ended. A call given up on while its
+statement was still being prepared (a prepare can wait on a lock) is
+ended the same way, and answers `timeout`. A batch cut before its
+`COMMIT` is rolled back by the server when the session closes. `KILL
+QUERY` names the session by the id its server gave at the handshake:
+behind a proxy that shares one address between several servers it can
+reach another server's session of the same user, so point a binding at a
+server, or at a proxy that keeps a client's id to one server.
 
 ## The session and its reset
 
@@ -211,9 +220,11 @@ does not offer TLS gets no credentials.
 
 **Authentication.** The node answers `caching_sha2_password` (MySQL 8's
 default) and `mysql_native_password` (MariaDB's), and nothing else: a
-server that asks for a cleartext password (`mysql_clear_password`), an old
-password, or another plugin is refused before anything is sent, logged as
-`auth`. `caching_sha2_password`'s full exchange sends the password, so the
+server that switches to a cleartext password (`mysql_clear_password`), an
+old password, or another plugin is refused before anything more is sent,
+logged as `auth` (a server whose greeting names another method first gets
+a `mysql_native_password` answer, which proves the password without
+sending it). `caching_sha2_password`'s full exchange sends the password, so the
 node sends it only over TLS. Over plain TCP a user logs in only when the
 server's cache already holds it (its fast path); the first login after
 the server starts, or after the user's password changed, needs the full
