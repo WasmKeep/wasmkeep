@@ -30,9 +30,24 @@ fn the_list_is_every_wasmkeep_interface_of_the_wit() {
     resolve.push_dir(wasmkeep_wit::WIT_DIR).unwrap();
     let listed: BTreeSet<String> = wasmkeep_wit::LINKED_INTERFACES
         .iter()
+        .chain(wasmkeep_wit::DECLARED_NOT_LINKED)
         .map(|s| (*s).to_owned())
         .collect();
     assert_eq!(wasmkeep_interfaces(&resolve), listed);
+    assert_eq!(
+        listed.len(),
+        wasmkeep_wit::LINKED_INTERFACES.len() + wasmkeep_wit::DECLARED_NOT_LINKED.len(),
+        "an interface is both linked and declared not linked"
+    );
+}
+
+/// An interface declared but not linked yet is refused at deploy, as one
+/// the build does not know.
+#[test]
+fn an_interface_declared_but_not_linked_is_named() {
+    for name in wasmkeep_wit::DECLARED_NOT_LINKED {
+        assert_eq!(wasmkeep_wit::unlinked_import([*name]), Some(*name));
+    }
 }
 
 #[test]

@@ -62,6 +62,8 @@ pub mod bindings {
             "wasmkeep:connect/types@0.1.0": crate::front::bindings::wasmkeep::connect::types,
             "wasmkeep:connect/postgres@0.1.0": crate::front::bindings::wasmkeep::connect::postgres,
             "wasmkeep:connect/redis@0.1.0": crate::front::bindings::wasmkeep::connect::redis,
+            "wasmkeep:connect/mysql@0.1.0": crate::front::bindings::wasmkeep::connect::mysql,
+            "wasmkeep:connect/nats@0.1.0": crate::front::bindings::wasmkeep::connect::nats,
             "wasi:io/error@0.2.12": wasip2::io::error,
             "wasi:io/poll@0.2.12": wasip2::io::poll,
             "wasi:io/streams@0.2.12": wasip2::io::streams,

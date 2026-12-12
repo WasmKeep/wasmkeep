@@ -45,6 +45,12 @@ const SDK_NAMES: &[(&str, [&str; 5])] = &[
         "connect/redis.atomic",
         ["redis::atomic", "redis.atomic", "", "", ""],
     ),
+    // MySQL and NATS: declared, linked and given SDK functions later.
+    ("connect/mysql.query", ["", "", "", "", ""]),
+    ("connect/mysql.exec", ["", "", "", "", ""]),
+    ("connect/mysql.batch", ["", "", "", "", ""]),
+    ("connect/nats.publish", ["", "", "", "", ""]),
+    ("connect/nats.request", ["", "", "", "", ""]),
     // Files (ADR 0030): Rust and TypeScript first, TypeScript without
     // streams; "" is "not yet".
     ("blobs.head", ["blobs::head", "blobs.head", "", "", ""]),
@@ -682,7 +688,8 @@ fn items(resolve: &Resolve, world: &str) -> (BTreeSet<String>, BTreeSet<String>)
 /// imports exactly what it imported before connectors came, so it still
 /// links on a node of an earlier release (ADR 0032, section 4); one that
 /// uses PostgreSQL alone imports exactly what it imported before Redis
-/// came.
+/// came, and one that uses files, PostgreSQL and Redis imports exactly
+/// what it imported before MySQL and NATS came.
 #[test]
 fn the_narrow_worlds_lack_only_files_and_connectors() {
     let (resolve, _) = load();
@@ -696,9 +703,15 @@ fn the_narrow_worlds_lack_only_files_and_connectors() {
         "wasmkeep:connect/types@0.1.0",
         "wasmkeep:connect/postgres@0.1.0",
         "wasmkeep:connect/redis@0.1.0",
+        "wasmkeep:connect/mysql@0.1.0",
+        "wasmkeep:connect/nats@0.1.0",
     ];
     let postgres = ["wasmkeep:connect/postgres@0.1.0"];
     let redis = ["wasmkeep:connect/redis@0.1.0"];
+    let later = [
+        "wasmkeep:connect/mysql@0.1.0",
+        "wasmkeep:connect/nats@0.1.0",
+    ];
     let set = |parts: &[&[&str]]| -> BTreeSet<String> {
         parts
             .iter()
@@ -711,39 +724,41 @@ fn the_narrow_worlds_lack_only_files_and_connectors() {
         (
             "actor",
             "actor-connect-without-files",
-            set(&[&blobs, &redis]),
+            set(&[&blobs, &redis, &later]),
         ),
         (
             "actor",
             "actor-postgres-redis-without-files",
-            set(&[&blobs]),
+            set(&[&blobs, &later]),
         ),
         (
             "actor",
             "actor-redis-without-files",
-            set(&[&blobs, &postgres]),
+            set(&[&blobs, &postgres, &later]),
         ),
-        ("actor", "actor-without-redis", set(&[&redis])),
-        ("actor", "actor-without-postgres", set(&[&postgres])),
+        ("actor", "actor-without-redis", set(&[&redis, &later])),
+        ("actor", "actor-without-postgres", set(&[&postgres, &later])),
+        ("actor", "actor-without-mysql-nats", set(&[&later])),
         ("front", "front-without-files", set(&[&blobs, &connect])),
         ("front", "front-without-connect", set(&[&connect])),
         (
             "front",
             "front-connect-without-files",
-            set(&[&blobs, &redis]),
+            set(&[&blobs, &redis, &later]),
         ),
         (
             "front",
             "front-postgres-redis-without-files",
-            set(&[&blobs]),
+            set(&[&blobs, &later]),
         ),
         (
             "front",
             "front-redis-without-files",
-            set(&[&blobs, &postgres]),
+            set(&[&blobs, &postgres, &later]),
         ),
-        ("front", "front-without-redis", set(&[&redis])),
-        ("front", "front-without-postgres", set(&[&postgres])),
+        ("front", "front-without-redis", set(&[&redis, &later])),
+        ("front", "front-without-postgres", set(&[&postgres, &later])),
+        ("front", "front-without-mysql-nats", set(&[&later])),
         ("actor-core", "actor-base", set(&[&blobs, &io, &connect])),
         ("front-core", "front-base", set(&[&blobs, &io, &connect])),
     ] {

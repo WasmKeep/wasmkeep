@@ -478,6 +478,8 @@ world actor-core {
     import blobs;
     import wasmkeep:connect/postgres@0.1.0;
     import wasmkeep:connect/redis@0.1.0;
+    import wasmkeep:connect/mysql@0.1.0;
+    import wasmkeep:connect/nats@0.1.0;
 }
 
 /// What actor and front components import beside WasmKeep's interfaces:
@@ -519,8 +521,8 @@ world actor {
 /// World `actor` without files or connectors (`actor-base` instead of
 /// `actor-core`). The engines of the TypeScript and Python builds import
 /// every interface of the world they build for, called or not, so they
-/// pick the narrowest of these eight worlds that has what the code uses:
-/// files or not, and each connector or not.
+/// pick the narrowest of these worlds that has what the code uses: files
+/// or not, and each connector or not.
 world actor-without-files {
     include actor-base;
     include guest-wasi;
@@ -572,6 +574,16 @@ world actor-without-postgres {
     include guest-wasi;
 }
 
+/// World `actor` without MySQL or NATS: files, PostgreSQL and Redis, what
+/// `actor` was before those two connectors came.
+world actor-without-mysql-nats {
+    include actor-base;
+    import blobs;
+    import wasmkeep:connect/postgres@0.1.0;
+    import wasmkeep:connect/redis@0.1.0;
+    include guest-wasi;
+}
+
 /// A front's own imports without files or connectors: `front-core` but
 /// `blobs` and `wasmkeep:connect`.
 world front-base {
@@ -594,6 +606,8 @@ world front-core {
     import blobs;
     import wasmkeep:connect/postgres@0.1.0;
     import wasmkeep:connect/redis@0.1.0;
+    import wasmkeep:connect/mysql@0.1.0;
+    import wasmkeep:connect/nats@0.1.0;
 }
 
 /// The world front components target: `front-core` plus `guest-wasi`. A
@@ -654,6 +668,16 @@ world front-without-redis {
 world front-without-postgres {
     include front-base;
     import blobs;
+    import wasmkeep:connect/redis@0.1.0;
+    include guest-wasi;
+}
+
+/// World `front` without MySQL or NATS: files, PostgreSQL and Redis, what
+/// `front` was before those two connectors came.
+world front-without-mysql-nats {
+    include front-base;
+    import blobs;
+    import wasmkeep:connect/postgres@0.1.0;
     import wasmkeep:connect/redis@0.1.0;
     include guest-wasi;
 }

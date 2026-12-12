@@ -11,6 +11,20 @@ The text under a version's heading is its GitHub release text
 
 ### Added
 
+- **The `mysql` and `nats` interfaces of `wasmkeep:connect`.** `mysql`
+  has the shape of `postgres` (`query`, `exec`, `batch`) with its own
+  value type, `exec` answering the rows matched and the `AUTO_INCREMENT`
+  value generated, and errors carrying the MySQL error number and
+  SQLSTATE. `nats` has `publish`, which returns once the server has the
+  message or, when its options ask, once a JetStream stream acknowledged
+  it, and `request`, which waits for one reply. Both are added to the
+  `actor`, `actor-core`, `front` and `front-core` worlds; a component
+  that does not call them does not import them. The narrow worlds
+  `actor-without-mysql-nats` and `front-without-mysql-nats` (files,
+  PostgreSQL and Redis) are what a TypeScript build that uses all three
+  targets, so it imports what it imported in 0.14. The node does not link
+  them yet, and a deploy of a component that imports one is refused.
+
 - **A connection's URL may list several hosts.** `postgres://`,
   `redis://` and `rediss://` URLs take up to eight hosts separated by
   commas, each with its own port (`u:p@db1:5432,db2` before the database). A

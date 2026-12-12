@@ -72,6 +72,8 @@ pub mod bindings {
             "wasmkeep:connect/types@0.1.0": generate,
             "wasmkeep:connect/postgres@0.1.0": generate,
             "wasmkeep:connect/redis@0.1.0": generate,
+            "wasmkeep:connect/mysql@0.1.0": generate,
+            "wasmkeep:connect/nats@0.1.0": generate,
         },
     });
 }

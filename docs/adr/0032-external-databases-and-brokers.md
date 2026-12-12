@@ -279,7 +279,9 @@ and, since 0.14.0, the interface `redis` with `node`, `reply`, `error`,
 (the draft below gained an `error` node; the refused commands gained
 `BRPOPLPUSH`, the replication ones, `READONLY`, `READWRITE`, `ASKING` and
 more administrative ones, `SYNC` and `PSYNC` because they turn the
-connection into a replication stream). The `transaction` resource and `begin`
+connection into a replication stream), and, since 0.15.0, the interfaces
+`mysql` and `nats` as that file has them (see "MySQL and NATS" below for
+how they differ from this section's words). The `transaction` resource and `begin`
 shown below are drafts: they are not in the package until their slice is
 built. Each later slice adds an interface, never a function to a shipped
 one, and brings its own capability word (`connect-redis`,
@@ -513,6 +515,17 @@ the server has the message (after a flush for core NATS, after the
 stream's acknowledgement when the subject belongs to a JetStream stream),
 and `request(binding, subject, headers, payload, options)`, which waits
 for one reply.
+
+As written in 0.15.0: `mysql` has a value type of its own (signed and
+unsigned integers, `decimal`, `text` and `bytes` told apart by the
+column's character set, `datetime` for both `DATETIME` and `TIMESTAMP`),
+and `exec` returns the rows matched with the `AUTO_INCREMENT` value
+generated, since MySQL has no `RETURNING` and the session that could
+answer `LAST_INSERT_ID()` is reset before the next call. `nats`'s
+`publish` takes `options` too, and waits for a stream's acknowledgement
+only when they ask for it (`jetstream`): the node does not ask the server
+whether a subject belongs to a stream. A request nobody answers is
+`no-responders`, and a stream's refusal is `jetstream` with its codes.
 
 ### 5. When a connector can be called
 

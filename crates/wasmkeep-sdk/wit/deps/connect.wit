@@ -12,8 +12,9 @@
 /// A component that imports nothing from this package links on a node of
 /// any release; one that imports it is deployed only once every node of the
 /// app carries connectors (the capability word `connect`), and one that
-/// imports `redis` only once every node carries that connector too (the
-/// word `connect-redis`).
+/// imports `redis`, `mysql` or `nats` only once every node carries that
+/// connector too (the words `connect-redis`, `connect-mysql` and
+/// `connect-nats`).
 package wasmkeep:connect@0.1.0;
 
 /// Errors every connector returns.
@@ -222,4 +223,201 @@ interface redis {
     /// the whole block ran or none of it did, never a part.
     atomic: func(binding: string, commands: list<list<list<u8>>>, options: options)
         -> result<list<result<reply, string>>, connect-error>;
+}
+
+/// MySQL and MariaDB: one statement, or several in one transaction, on a
+/// pooled connection, as prepared statements over the binary protocol.
+///
+/// Refused with `not-allowed` before anything is sent, because they
+/// control the transaction, the session the node keeps for the next
+/// caller, or the server: a statement beginning with `START`, `BEGIN`,
+/// `COMMIT`, `ROLLBACK`, `SAVEPOINT`, `RELEASE`, `XA`, `SET` (any
+/// variable, `NAMES` and `TRANSACTION` included), `USE`, `LOCK`, `UNLOCK`,
+/// `LOAD`, `HANDLER`, `PREPARE`, `EXECUTE`, `DEALLOCATE`, `RESET`,
+/// `FLUSH`, `KILL`, `SHUTDOWN` or `RESTART`; one with an executable
+/// comment (`/*!`, `/*M!`) before its first word; an empty statement; and
+/// several statements in one string. In a `batch`, a statement MySQL
+/// commits on its own (`CREATE`, `ALTER`, `DROP`, `RENAME`, `TRUNCATE`,
+/// `GRANT`, `REVOKE`, …) is refused too, since it would end the batch's
+/// transaction half way.
+interface mysql {
+    use types.{connect-error};
+
+    /// A value, as a parameter or in a row.
+    variant value {
+        null,
+        /// `TINYINT` to `BIGINT`.
+        int64(s64),
+        /// The same, `UNSIGNED`, and `YEAR`.
+        uint64(u64),
+        float32(f32),
+        float64(f64),
+        /// `DECIMAL`, as exact decimal text: `-12.50`.
+        decimal(string),
+        /// `CHAR`, `VARCHAR`, `TEXT`, `ENUM` and `SET`, in any character
+        /// set but `binary`.
+        text(string),
+        /// `BINARY`, `VARBINARY`, `BLOB`, `BIT`, and the spatial types (as
+        /// MySQL stores them).
+        bytes(list<u8>),
+        /// `JSON`, as text.
+        json(string),
+        /// `2026-11-14`. MySQL's zero date is `0000-00-00`.
+        date(string),
+        /// `13:05:00.25`. A `TIME` is a duration: it may be negative and
+        /// pass 24 hours (`-838:59:59`).
+        time(string),
+        /// `DATETIME` and `TIMESTAMP`, ISO 8601 without a zone, to the
+        /// microsecond: `2026-11-14T13:05:00.25`. The node sets the
+        /// session's time zone to UTC, so a `TIMESTAMP` reads in UTC.
+        datetime(string),
+    }
+
+    record column {
+        name: string,
+        /// The column type, as MySQL sends it (`3` for `INT`, `253` for
+        /// `VARCHAR`).
+        type-code: u8,
+        /// The column flags, as MySQL sends them (`32` is `UNSIGNED`).
+        %flags: u16,
+    }
+
+    record rows {
+        columns: list<column>,
+        values: list<list<value>>,
+    }
+
+    record statement {
+        sql: string,
+        params: list<value>,
+        /// Answer rows (a `SELECT`), else the count.
+        rows: bool,
+    }
+
+    /// What a statement that returns no rows did.
+    record changed {
+        /// The rows the statement matched, as PostgreSQL counts them: an
+        /// `UPDATE` that sets a row to the value it had counts it.
+        rows: u64,
+        /// The `AUTO_INCREMENT` value the statement generated (the first
+        /// one, for several rows), if it generated one.
+        last-insert-id: option<u64>,
+    }
+
+    variant outcome {
+        rows(rows),
+        changed(changed),
+    }
+
+    record sql-error {
+        /// The MySQL error number: `1062` for a duplicate key.
+        code: u16,
+        /// The SQLSTATE: `23000` for a duplicate key.
+        sqlstate: string,
+        message: string,
+        /// The failed statement's index, in a batch.
+        statement: option<u32>,
+    }
+
+    variant error {
+        sql(sql-error),
+        connect(connect-error),
+    }
+
+    record options {
+        /// Milliseconds; default 5,000, never past the event's deadline.
+        timeout-ms: option<u32>,
+    }
+
+    /// One statement that returns rows, on a pooled connection.
+    query: func(binding: string, sql: string, params: list<value>, options: options)
+        -> result<rows, error>;
+
+    /// One statement that returns no rows.
+    exec: func(binding: string, sql: string, params: list<value>, options: options)
+        -> result<changed, error>;
+
+    /// Several statements in one transaction, in order, with no code
+    /// between them: all kept, or none. One outcome per statement.
+    batch: func(binding: string, statements: list<statement>, options: options)
+        -> result<list<outcome>, error>;
+}
+
+/// NATS: publish a message, or send a request and wait for one reply, on a
+/// pooled connection. No subscription outlives a call.
+///
+/// Refused with `not-allowed` before anything is sent: a subject that is
+/// empty, has an empty token, a space, a control character or a wildcard
+/// (`*`, `>`), or begins with `$SYS.` or `_INBOX.` (the node owns the
+/// reply subjects); a header name that is empty or has a `:`, a space or
+/// a control character; a header value with a line break.
+interface nats {
+    use types.{connect-error};
+
+    /// A message header. A name may come more than once.
+    record header {
+        name: string,
+        value: string,
+    }
+
+    record publish-options {
+        /// Milliseconds; default 2,000, never past the event's deadline.
+        timeout-ms: option<u32>,
+        /// Wait for the acknowledgement of the JetStream stream that holds
+        /// the subject, and return it. Without it, `publish` returns once
+        /// the server has the message (it answered a flush), which says
+        /// nothing of a stream: the node does not ask whether the subject
+        /// belongs to one.
+        jetstream: bool,
+    }
+
+    /// A JetStream stream's acknowledgement of a published message.
+    record ack {
+        %stream: string,
+        sequence: u64,
+        /// The stream already held a message with this `Nats-Msg-Id`
+        /// within its duplicate window, and kept the earlier one.
+        duplicate: bool,
+    }
+
+    record request-options {
+        /// Milliseconds; default 2,000, never past the event's deadline.
+        timeout-ms: option<u32>,
+    }
+
+    record reply {
+        headers: list<header>,
+        payload: list<u8>,
+    }
+
+    record jetstream-error {
+        /// The status code: `503`, `400`.
+        code: u16,
+        /// JetStream's own error code: `10071` for a wrong last sequence.
+        err-code: u16,
+        description: string,
+    }
+
+    variant error {
+        /// The server refused the message: `Permissions Violation for
+        /// Publish to "orders"`.
+        server(string),
+        /// Nobody listens: no subscriber for a request, or no stream for a
+        /// publish that asked for its acknowledgement. Nothing was kept.
+        no-responders,
+        /// The stream refused the message, and did not keep it.
+        jetstream(jetstream-error),
+        connect(connect-error),
+    }
+
+    /// Publishes one message: `none` without `jetstream`, the stream's
+    /// acknowledgement with it. A message over the server's largest
+    /// payload is `too-large`, and not sent.
+    publish: func(binding: string, subject: string, headers: list<header>, payload: list<u8>, options: publish-options)
+        -> result<option<ack>, error>;
+
+    /// Publishes one message with a reply subject the node owns, and waits
+    /// for the first reply under the timeout (`timeout` if none came).
+    request: func(binding: string, subject: string, headers: list<header>, payload: list<u8>, options: request-options)
+        -> result<reply, error>;
 }

@@ -7,13 +7,13 @@
 // implementing the `wasmkeep:actor/actor` world; with `--world front`, a
 // front whose default export is `defineFront({...})` (from
 // `@wasmkeep/sdk/front`), implementing `wasmkeep:actor/front`. Without
-// `@wasmkeep/sdk/blobs` (files) or both connectors (`wasmkeep:connect`,
-// PostgreSQL and Redis), the narrowest world that has what the code uses
-// instead (`actor-without-files`, `actor-without-connect`,
-// `actor-without-redis`, `actor-without-postgres`,
-// `actor-connect-without-files` for PostgreSQL alone,
-// `actor-redis-without-files`, `actor-postgres-redis-without-files`, and
-// the same for `front`). By default with
+// `@wasmkeep/sdk/blobs` (files) or a connector (`wasmkeep:connect`), the
+// narrowest world that has what the code uses instead
+// (`actor-without-files`, `actor-without-connect`, `actor-without-redis`,
+// `actor-without-postgres`, `actor-connect-without-files` for PostgreSQL
+// alone, `actor-redis-without-files`,
+// `actor-postgres-redis-without-files`, `actor-without-mysql-nats` for
+// files, PostgreSQL and Redis, and the same for `front`). By default with
 // componentize-qjs (the QuickJS engine: small, and light per actor), or
 // with ComponentizeJS (StarlingMonkey, with Web APIs such as fetch, URL
 // and crypto) under `--engine starlingmonkey`. Either way the engine is
@@ -116,13 +116,14 @@ const source = bundle.outputFiles[0].text;
 // that calls none imports nothing from the package, and its deploy is not
 // held back until every node carries connectors; one that calls PostgreSQL
 // alone imports no `redis`, and is not held back until every node carries
-// that connector.
+// that connector. No build imports `mysql` or `nats` yet: the node does not
+// link them.
 const usesFiles = /["']wasmkeep:actor\/blobs@/.test(source);
 const usesPostgres = /["']wasmkeep:connect\/postgres@/.test(source);
 const usesRedis = /["']wasmkeep:connect\/redis@/.test(source);
 const witWorld = usesFiles
   ? usesPostgres
-    ? usesRedis ? world : `${world}-without-redis`
+    ? usesRedis ? `${world}-without-mysql-nats` : `${world}-without-redis`
     : usesRedis ? `${world}-without-postgres` : `${world}-without-connect`
   : usesPostgres
     ? usesRedis ? `${world}-postgres-redis-without-files` : `${world}-connect-without-files`
