@@ -2311,3 +2311,155 @@ async fn through_a_pooler_the_cancel_goes_before_the_close_within_the_socket_bud
     .await;
     eventually("every socket back", || c.sockets_available() == sockets).await;
 }
+
+/// A scripted MySQL server: a native-password login, an OK to every text
+/// query but `KILL QUERY` (answered once `release` is set, and counted),
+/// a prepared statement of one column, and an execution never answered.
+struct MysqlServer {
+    addr: SocketAddr,
+    kills: Arc<AtomicUsize>,
+    release: Arc<AtomicBool>,
+}
+
+async fn my_write(io: &mut TcpStream, seq: u8, payload: &[u8]) -> std::io::Result<()> {
+    let len = u32::try_from(payload.len()).unwrap().to_le_bytes();
+    let mut out = vec![len[0], len[1], len[2], seq];
+    out.extend_from_slice(payload);
+    io.write_all(&out).await
+}
+
+async fn my_read(io: &mut TcpStream) -> std::io::Result<Vec<u8>> {
+    let mut header = [0u8; 4];
+    io.read_exact(&mut header).await?;
+    let len = u32::from_le_bytes([header[0], header[1], header[2], 0]) as usize;
+    let mut body = vec![0u8; len];
+    io.read_exact(&mut body).await?;
+    Ok(body)
+}
+
+async fn mysql_server() -> MysqlServer {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (kills, release) = (
+        Arc::new(AtomicUsize::new(0)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let (k, r) = (Arc::clone(&kills), Arc::clone(&release));
+    tokio::spawn(async move {
+        let mut thread = 0u32;
+        while let Ok((mut io, _)) = listener.accept().await {
+            thread += 1;
+            let (k, r) = (Arc::clone(&k), Arc::clone(&r));
+            tokio::spawn(async move {
+                // The greeting: protocol 10, a version, the thread id, the
+                // nonce, the capabilities (4.1, secure connection, plugin
+                // auth), mysql_native_password.
+                let caps: u32 = 0x200 | 0x8000 | 0x8_0000 | 0x20_0000 | 0x2000 | 0x1;
+                let mut g = vec![10];
+                g.extend_from_slice(b"8.4.6\0");
+                g.extend_from_slice(&thread.to_le_bytes());
+                g.extend_from_slice(b"abcdefgh");
+                g.push(0);
+                g.extend_from_slice(&(caps as u16).to_le_bytes());
+                g.push(45);
+                g.extend_from_slice(&2u16.to_le_bytes());
+                g.extend_from_slice(&((caps >> 16) as u16).to_le_bytes());
+                g.push(21);
+                g.extend_from_slice(&[0u8; 10]);
+                g.extend_from_slice(b"ijklmnopqrst\0");
+                g.extend_from_slice(b"mysql_native_password\0");
+                let ok = [0u8, 0, 0, 2, 0, 0, 0];
+                if my_write(&mut io, 0, &g).await.is_err() || my_read(&mut io).await.is_err() {
+                    return;
+                }
+                if my_write(&mut io, 2, &ok).await.is_err() {
+                    return;
+                }
+                while let Ok(command) = my_read(&mut io).await {
+                    match command.first() {
+                        Some(0x03) if command[1..].starts_with(b"KILL QUERY") => {
+                            while !r.load(Ordering::SeqCst) {
+                                tokio::time::sleep(Duration::from_millis(10)).await;
+                            }
+                            k.fetch_add(1, Ordering::SeqCst);
+                            let _ = my_write(&mut io, 1, &ok).await;
+                        }
+                        Some(0x03) => {
+                            let _ = my_write(&mut io, 1, &ok).await;
+                        }
+                        // A statement of one column and no parameter.
+                        Some(0x16) => {
+                            let mut p = vec![0u8];
+                            p.extend_from_slice(&1u32.to_le_bytes());
+                            p.extend_from_slice(&1u16.to_le_bytes());
+                            p.extend_from_slice(&0u16.to_le_bytes());
+                            p.extend_from_slice(&[0, 0, 0]);
+                            let mut c = Vec::new();
+                            for s in ["def", "", "", "", "n", ""] {
+                                c.push(u8::try_from(s.len()).unwrap());
+                                c.extend_from_slice(s.as_bytes());
+                            }
+                            c.push(0x0c);
+                            c.extend_from_slice(&63u16.to_le_bytes());
+                            c.extend_from_slice(&20u32.to_le_bytes());
+                            c.push(8);
+                            c.extend_from_slice(&[0, 0, 0, 0, 0]);
+                            let _ = my_write(&mut io, 1, &p).await;
+                            let _ = my_write(&mut io, 2, &c).await;
+                            let _ = my_write(&mut io, 3, &[0xfe, 0, 0, 2, 0]).await;
+                        }
+                        // The execution: never answered.
+                        _ => {}
+                    }
+                }
+            });
+        }
+    });
+    MysqlServer {
+        addr,
+        kills,
+        release,
+    }
+}
+
+/// A MySQL statement given up on is ended with `KILL QUERY` on a second
+/// connection, which takes the closed one's socket of the node's budget:
+/// one socket held, and the slot `closing`, until the kill is answered;
+/// then both are given back.
+#[tokio::test]
+async fn a_mysql_timeout_kills_the_query_within_the_socket_budget() {
+    let s = mysql_server().await;
+    let url = format!(
+        "mysql://user:pw@{}:{}/db?ssl-mode=DISABLED",
+        s.addr.ip(),
+        s.addr.port()
+    );
+    let c = connectors_for(opened(s.addr), &url, 2);
+    let mut b = binding(2, &["c"]);
+    b.kind = "mysql".into();
+    c.set_bindings(BTreeMap::from([("main".to_owned(), b)]));
+    let sockets = c.sockets_available();
+    let query = Work::Mysql(super::mysql::Call::Query(
+        wasmkeep_wit::wasmkeep::connect::mysql::Statement {
+            sql: "SELECT SLEEP(10)".into(),
+            params: Vec::new(),
+            rows: true,
+        },
+    ));
+    assert_eq!(
+        c.call("c", far(), "main", query, Some(100))
+            .await
+            .unwrap_err(),
+        Failure::Timeout
+    );
+    // The session is closed; its socket stays taken, by the kill's own
+    // connection, while the slot is `closing`.
+    eventually("closing", || c.counts("main") == Some((0, 0, 1))).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(c.sockets_available(), sockets - 1, "one socket, not two");
+    assert_eq!(s.kills.load(Ordering::SeqCst), 0);
+    s.release.store(true, Ordering::SeqCst);
+    eventually("the kill answered", || s.kills.load(Ordering::SeqCst) == 1).await;
+    eventually("closing ends", || c.counts("main") == Some((0, 0, 0))).await;
+    eventually("every socket back", || c.sockets_available() == sockets).await;
+}

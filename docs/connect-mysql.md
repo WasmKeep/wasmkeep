@@ -1,0 +1,258 @@
+# MySQL and MariaDB through a connection
+
+An app reaches an external MySQL or MariaDB through a **connection**: a
+binding the app declares by name, whose URL (hosts, user, password,
+database) is a secret only the node reads. Actors and the front call
+`query`, `exec` and `batch` on the binding; the node keeps a pool of
+connections, checks where they may go, and resets each one before the
+next caller. The design is
+[ADR 0032](adr/0032-external-databases-and-brokers.md); this page is how
+to use it, and what it does and does not promise. It works as the
+[PostgreSQL connector](connect-postgres.md) does, and says here only where
+MySQL differs.
+
+Example: [`examples/mysql`](../examples/mysql) (Rust). Tested against
+MySQL 8.4 and MariaDB 11.8.
+
+## Declare the binding, set its URL
+
+In the [project file](project-file.md):
+
+```toml
+[connections.main]
+kind = "mysql"                  # 0.15 and later
+classes = ["orders", "_front"]  # who may call it; "_front" is the front
+pool = 5                        # connections per node (default 5)
+max-rows = 10000                # optional, at most the default
+max-bytes = 8388608             # optional, at most the default (8 MiB)
+read-only = false               # optional: see "A read-only binding"
+```
+
+The URL is a secret of the binding's name, set as for PostgreSQL
+(`wasmkeep secrets set --connection main`, `--connection main=FILE` on a
+node, `[dev] connections` locally). It is
+`mysql://` followed by `user:password@host:port/database` (port 3306 when it gives none),
+with only these parameters: `ssl-mode` (`DISABLED`, `REQUIRED`,
+`VERIFY_CA`, `VERIFY_IDENTITY`; any case) and `connect_timeout` (seconds).
+Anything else is refused when the secret is set, naming the binding and
+the reason, never a part of the URL. Up to eight hosts may be listed,
+separated by commas (`user:password@db1:3306,db2/shop`): see
+[Failover](#failover).
+
+`kind = "mysql"`, a `mysql://` URL and a component that calls the
+connector (it imports `wasmkeep:connect/mysql`) are accepted only once
+every node of the app runs 0.15 or later, announces `connect-mysql`, and
+the app's upgrade floor is at 0.15 (`wasmkeep cluster upgrade finalize`):
+a node of 0.14 cannot read such a version at all, nor link such a
+component. Before that the deploy is refused, naming what blocks.
+
+## Call it
+
+Rust ([`wasmkeep_sdk::mysql`](../crates/wasmkeep-sdk/README.md#mysql)):
+
+```rust
+use wasmkeep_sdk::mysql::{self, params};
+
+let rows = mysql::query("main", "SELECT id, total FROM orders WHERE customer = ?", &params![customer])?;
+let placed = mysql::exec(
+    "main",
+    "INSERT IGNORE INTO orders (idempotency_key, customer, item) VALUES (?, ?, ?)",
+    &params![key, customer, item],
+)?;
+// placed.rows: 1 the first time, 0 for a key seen before; placed.last_insert_id: the id
+let outcomes = mysql::batch("main", &[
+    mysql::exec_stmt("UPDATE stock SET n = n - 1 WHERE item = ? AND n > 0", &params![item]),
+    mysql::exec_stmt("INSERT INTO picks (order_id, item) VALUES (?, ?)", &params![id, item]),
+])?;
+```
+
+TypeScript ([`@wasmkeep/sdk/mysql`](../sdks/typescript/README.md#mysql)):
+
+```ts
+import * as mysql from "@wasmkeep/sdk/mysql";
+
+const rows = mysql.query("main", "SELECT id, total FROM orders WHERE customer = ?", [customer]);
+const { changed, lastInsertId } = mysql.exec("main",
+  "INSERT IGNORE INTO orders (idempotency_key, customer, item) VALUES (?, ?, ?)", [key, customer, item]);
+```
+
+- Statements are prepared and run over the binary protocol: every value
+  is a parameter (`?`), and keeps its type both ways. SQL comes from your
+  code, never from a request.
+- `exec` answers the rows the statement **matched** (an `UPDATE` that sets
+  a row to the value it had counts it, as PostgreSQL counts), and the
+  `AUTO_INCREMENT` value it generated, if any: MySQL has no `RETURNING`,
+  and `LAST_INSERT_ID()` in a later call would read another session.
+- `query` and `exec` run one statement with autocommit; `batch` runs up to
+  100 in one transaction (`START TRANSACTION` ... `COMMIT`), in order, with
+  no code between them: all kept, or none, **for tables of a
+  transactional engine** (InnoDB). A write to a MyISAM table in a batch is
+  kept whatever happens to the rest. There are no transactions across
+  calls.
+- Refused with `not-allowed` before anything is sent: a statement that
+  controls the transaction, the session or the server (`START`, `BEGIN`,
+  `COMMIT`, `ROLLBACK`, `SAVEPOINT`, `RELEASE`, `XA`, `SET`, `USE`, `LOCK`,
+  `UNLOCK`, `LOAD`, `HANDLER`, `PREPARE`, `EXECUTE`, `DEALLOCATE`,
+  `RESET`, `FLUSH`, `KILL`, `SHUTDOWN`, `RESTART`), an executable comment
+  (`/*!`, `/*M!`) before the first word, an empty statement, and several
+  statements in one string. In a `batch`, also the statements MySQL
+  commits on its own (`CREATE`, `ALTER`, `DROP`, `RENAME`, `TRUNCATE`,
+  `GRANT`, `REVOKE`, `ANALYZE`, `OPTIMIZE`, `REPAIR`, `INSTALL`,
+  `UNINSTALL`, `CACHE`, `CHECK`, `STOP`, `CHANGE`, `PURGE`, `IMPORT`,
+  `CLONE`): run them with `exec`. A stored procedure that
+  commits or opens a transaction is not seen by the check: do not `CALL`
+  one in a batch. If a statement ends the batch's transaction anyway, the
+  node sees it in the server's answer, sends nothing more and answers
+  `unknown-outcome`: what ran before it may have been kept.
+- `LOAD DATA LOCAL` and several results per statement are never asked
+  for: a procedure that returns rows answers an error.
+- Values:
+
+  | MySQL | WIT case | Rust | TypeScript |
+  | --- | --- | --- | --- |
+  | `TINYINT` ... `BIGINT` | `int64` | `i64` | `bigint` |
+  | the same `UNSIGNED`, `YEAR` | `uint64` | `u64` | `bigint` |
+  | `FLOAT`, `DOUBLE` | `float32`, `float64` | `f32`, `f64` | `number` |
+  | `DECIMAL` | `decimal`, exact text | `String` | `string` |
+  | `CHAR`, `VARCHAR`, `TEXT`, `ENUM`, `SET` | `text` | `String` | `string` |
+  | `BINARY`, `VARBINARY`, `BLOB`, `BIT`, spatial | `bytes` | `Vec<u8>` | `Uint8Array` |
+  | `JSON` (MySQL; MariaDB's is `LONGTEXT`) | `json` | `String` | `string` |
+  | `DATE` | `date`, `2026-11-14` | `String` | `string` |
+  | `TIME` (a duration) | `time`, `-838:59:59` | `String` | `string` |
+  | `DATETIME`, `TIMESTAMP` | `datetime`, `2026-11-14T13:05:00.25` | `String` | `string` |
+
+  Each session's time zone is UTC (`time_zone = '+00:00'`), so a
+  `TIMESTAMP` reads and binds in UTC. A date, time or JSON parameter
+  travels as text and the server converts it to the column's type.
+- Limits per call are PostgreSQL's: 10,000 rows and 8 MiB of answer (or
+  the binding's lower caps), 4 MiB of request, 100 statements in a batch,
+  65,535 parameters per statement, and a timeout of 5 s by default, never
+  past the event's own deadline.
+
+## Failover
+
+With several hosts, a binding connects to one that takes writes: each new
+session is judged at its handshake by `@@global.read_only` and, on MySQL,
+`@@global.super_read_only`. A server with either on (a replica, a demoted
+primary) is closed and the next host tried; the host last seen taking
+writes is tried first. With none taking writes, the call answers
+`unavailable` and nothing of it was sent.
+
+After a failover, without a restart:
+
+- a call in flight on the old primary when it stops answers
+  `unknown-outcome` (a byte had left: it may have run); one that had sent
+  nothing answers `unavailable`;
+- a write the old primary refuses because it turned read-only (error
+  1290, or 1836 on MariaDB) is answered as that error: nothing of it was
+  done. Its session is closed, with every other idle session to that
+  host, and the next connection goes through the hosts again;
+- idle sessions to a server that stopped are closed when next taken.
+
+A binding of one host keeps any server that answers. Only `read_only` and
+`super_read_only` are read: a server a tool moved writes away from
+without setting them is still taken for writes. Set `super_read_only` on
+replicas and on a demoted primary (MySQL's own failover tools do).
+
+### A read-only binding
+
+`read-only = true`:
+
+- `exec` and `batch` are refused with `not-allowed` before anything is
+  sent, and before a connection is opened;
+- every session is `SET SESSION TRANSACTION READ ONLY`, so a write slipped
+  into a `query` is refused by the server (error 1792);
+- with several hosts it prefers a server that takes no writes, and takes
+  one that does only when none answers.
+
+## The failure model
+
+As for [PostgreSQL](connect-postgres.md#the-failure-model): the write is
+outside WasmKeep's durability, an event can run again, and every external
+write must be safe to run twice. The error table is the same, with
+`sql` carrying the MySQL error number (`code`, `1062` for a duplicate
+key) beside the SQLSTATE (`23000`). Key a write with a unique key and
+`INSERT IGNORE` (or `INSERT ... ON DUPLICATE KEY UPDATE`), the key from
+the caller's request; [`examples/mysql`](../examples/mysql) does exactly
+that and reads the order's id by its key when the key was seen before.
+
+**A timeout** closes the session and ends its statement with `KILL QUERY`
+on a second connection to the same checked address, with the same login
+and TLS. That connection counts against the node's sockets, and the slot
+stays `closing` until the kill is answered or the server-side timeout
+(below) has passed. On MySQL that timeout bounds only a `SELECT`, so for a
+write whose kill could not be sent the `closing` window is accounting,
+not a promise that the statement ended. A call given up on while its
+statement was still being prepared (a prepare can wait on a lock) is
+ended the same way, and answers `timeout`. A batch cut before its
+`COMMIT` is rolled back by the server when the session closes. `KILL
+QUERY` names the session by the id its server gave at the handshake:
+behind a proxy that shares one address between several servers it can
+reach another server's session of the same user, so point a binding at a
+server, or at a proxy that keeps a client's id to one server.
+
+## The session and its reset
+
+After every call the node sends `COM_RESET_CONNECTION`, then the session's
+settings again, in the call's last round trip: user variables, named
+locks (`GET_LOCK`), temporary tables, prepared statements and session
+variables a statement changed (`SET` is refused, but a procedure can) never
+pass from one caller to the next, and an open transaction is rolled back.
+What a reset does not undo is the server's: a global variable a
+privileged role changed, a table, a grant.
+
+Each session starts with `SET NAMES utf8mb4`, `time_zone = '+00:00'` and a
+server-side timeout as a safeguard for a node that is killed or frozen:
+`max_execution_time` on MySQL (which bounds only `SELECT`) and
+`max_statement_time` on MariaDB (every statement), both the node's event
+wall time plus a second.
+
+## Where a connection may go
+
+As for PostgreSQL ([Where a connection may go](connect-postgres.md#where-a-connection-may-go)):
+public addresses, and the private ones `--allow-connection` opens; every
+address of every host checked when connected to; TLS verified against the
+host's name, the built-in roots and `--outbound-ca`, `REQUIRED` and
+`VERIFY_CA` treated as `VERIFY_IDENTITY`; plain TCP (`ssl-mode=DISABLED`)
+only to an address inside an `--allow-connection` range. With TLS, nothing
+but the request to start it is sent before the handshake: a server that
+does not offer TLS gets no credentials.
+
+**Authentication.** The node answers `caching_sha2_password` (MySQL 8's
+default) and `mysql_native_password` (MariaDB's), and nothing else: a
+server that switches to a cleartext password (`mysql_clear_password`), an
+old password, or another plugin is refused before anything more is sent,
+logged as `auth` (a server whose greeting names another method first gets
+a `mysql_native_password` answer, which proves the password without
+sending it). `caching_sha2_password`'s full exchange sends the password, so the
+node sends it only over TLS. Over plain TCP a user logs in only when the
+server's cache already holds it (its fast path); the first login after
+the server starts, or after the user's password changed, needs the full
+exchange, and is refused with a log line saying so. No RSA key exchange.
+Either use TLS, or let one login over TLS (the `mysql` client with
+`--ssl-mode=REQUIRED`) fill the cache after each start, or give the
+binding's user `mysql_native_password` where the server allows it.
+
+## The database user
+
+Give each binding a user of its own, with only the rights its classes
+need, and a connection limit from the pool (above 2 x nodes x `pool`):
+
+```sql
+CREATE USER 'shop_orders'@'10.0.%' IDENTIFIED BY '...' WITH MAX_USER_CONNECTIONS 40;
+GRANT SELECT, INSERT, UPDATE ON shop.orders TO 'shop_orders'@'10.0.%';
+```
+
+- **No `CONNECTION_ADMIN`, `SUPER` or `PROCESS`**: a user can end its own
+  other sessions with `KILL`, from a procedure, which turns other calls of
+  the binding into `unknown-outcome`; `CONNECTION_ADMIN` and `SUPER` also
+  write past `read_only`.
+- No `FILE`, and no `CREATE ROUTINE` unless its classes need it.
+
+## Pool sizing, rotating the URL, watching it
+
+As for PostgreSQL: [Pool sizing](connect-postgres.md#pool-sizing),
+[Rotating the URL](connect-postgres.md#rotating-the-url) and
+[Watching it](connect-postgres.md#watching-it), with `kind="mysql"` on the
+call metrics. A `closing` slot waits for its `KILL QUERY` instead of a
+cancel.

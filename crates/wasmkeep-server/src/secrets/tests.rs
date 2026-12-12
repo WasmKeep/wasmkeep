@@ -475,10 +475,6 @@ fn a_connection_url_follows_the_closed_grammar_and_is_never_quoted() {
         check_connection_url("main", ok).unwrap_or_else(|e| panic!("{ok}: {e}"));
     }
     for (bad, why) in [
-        (
-            "mysql://zq7user:Zq7Secret@zq7host/zq7db",
-            "WasmKeep 0.15 adds",
-        ),
         ("nats://zq7host:4222", "a nats URL"),
         ("http://zq7user:Zq7Secret@zq7host/zq7db", "postgres://"),
         ("zq7host", "postgres://"),
@@ -684,6 +680,82 @@ fn a_planned_kind_is_refused_naming_its_release() {
     }
     assert_eq!(planned_kind("postgres"), None);
     assert_eq!(planned_kind("oracle"), None);
+}
+
+/// ADR 0032, sections 4 and 9: the closed grammar of a MySQL URL, the
+/// parts the connector opens, and refusals that never quote the URL.
+#[test]
+fn a_mysql_url_follows_its_closed_grammar_and_is_never_quoted() {
+    use crate::secrets::{ConnectionKind, parse_connection_url};
+    let url = parse_connection_url(
+        "main",
+        "mysql://zq7user:Zq7%40Secret@zq7host,zq7alt:3307/zq7db?ssl-mode=disabled&connect_timeout=4",
+    )
+    .unwrap();
+    assert_eq!(url.kind, ConnectionKind::Mysql);
+    assert_eq!(
+        (
+            url.user.as_str(),
+            url.password.as_str(),
+            url.database.as_str()
+        ),
+        ("zq7user", "Zq7@Secret", "zq7db")
+    );
+    assert_eq!(
+        url.hosts
+            .iter()
+            .map(|h| (h.host.as_str(), h.port))
+            .collect::<Vec<_>>(),
+        [("zq7host", 3306), ("zq7alt", 3307)]
+    );
+    assert!(url.plain);
+    assert_eq!(url.connect_timeout, Some(4));
+    for tls in ["REQUIRED", "verify_ca", "VERIFY_IDENTITY"] {
+        let url =
+            parse_connection_url("main", &format!("mysql://u:p@db/x?ssl-mode={tls}")).unwrap();
+        assert!(!url.plain, "{tls}");
+    }
+    assert!(
+        !parse_connection_url("main", "mysql://u:p@db/x")
+            .unwrap()
+            .plain
+    );
+    for (bad, why) in [
+        ("mysql://zq7user:Zq7Secret@zq7host", "no database"),
+        ("mysql://zq7user:Zq7Secret@zq7host/", "one database"),
+        ("mysql://zq7host/zq7db", "no user"),
+        ("mysql://zq7user@zq7host/zq7db", "no password"),
+        (
+            "mysql://zq7user:Zq7Secret@zq7host/zq7db?ssl-mode=PREFERRED",
+            "ssl-mode",
+        ),
+        (
+            "mysql://zq7user:Zq7Secret@zq7host/zq7db?ssl-mode=DISABLED&ssl-mode=DISABLED",
+            "twice",
+        ),
+        (
+            "mysql://zq7user:Zq7Secret@zq7host/zq7db?socket=/tmp/zq7.sock",
+            "host as a parameter",
+        ),
+        (
+            "mysql://zq7user:Zq7Secret@zq7host/zq7db?allowPublicKeyRetrieval=true",
+            "unknown parameter",
+        ),
+        (
+            "mysql://zq7user:Zq7Secret@zq7host/zq7db?connect_timeout=zq7",
+            "not a number",
+        ),
+        (
+            "mysql://zq7user:Zq7Secret@%2Ftmp%2Fzq7.sock/zq7db",
+            "percent-encoded host",
+        ),
+        ("mysql://zq7user:Zq7Secret@zq7host,zq7host/zq7db", "twice"),
+        ("mysql://zq7user:Zq7Secret@zq7host/zq7db#zq7", "fragment"),
+    ] {
+        let e = check_connection_url("main", bad).unwrap_err().to_string();
+        assert!(e.contains(why), "{bad}: {e}");
+        assert!(!e.contains("zq7") && !e.contains("Zq7"), "{e}");
+    }
 }
 
 /// ADR 0032, sections 4 and 9: the closed grammar of a Redis URL, the

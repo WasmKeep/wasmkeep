@@ -273,6 +273,78 @@ impl FrontHost {
 
 use wasmkeep_wit::wasmkeep::connect::redis as wit_redis;
 
+use wasmkeep_wit::wasmkeep::connect::mysql as wit_mysql;
+
+impl FrontHost {
+    /// One MySQL call of the front: as [`Self::connect`].
+    async fn connect_mysql(
+        &mut self,
+        binding: &str,
+        call: crate::connect::mysql::Call,
+        options: &wit_mysql::Options,
+    ) -> Result<crate::connect::mysql::Answer, wit_mysql::Error> {
+        let now = tokio::time::Instant::now();
+        let deadline = self
+            .deadline
+            .saturating_duration_since(now)
+            .checked_sub(CALL_MARGIN)
+            .map_or(now, |left| now + left);
+        let connectors = self.actors.as_ref().map(ActorService::connectors);
+        crate::connect::call_mysql(connectors, FRONT_CLASS, deadline, binding, call, options).await
+    }
+}
+
+impl wit_mysql::Host for FrontHost {
+    async fn query(
+        &mut self,
+        binding: String,
+        sql: String,
+        params: Vec<wit_mysql::Value>,
+        options: wit_mysql::Options,
+    ) -> wasmtime::Result<Result<wit_mysql::Rows, wit_mysql::Error>> {
+        let call = crate::connect::mysql::Call::Query(wit_mysql::Statement {
+            sql,
+            params,
+            rows: true,
+        });
+        Ok(self
+            .connect_mysql(&binding, call, &options)
+            .await
+            .map(crate::connect::mysql::rows))
+    }
+
+    async fn exec(
+        &mut self,
+        binding: String,
+        sql: String,
+        params: Vec<wit_mysql::Value>,
+        options: wit_mysql::Options,
+    ) -> wasmtime::Result<Result<wit_mysql::Changed, wit_mysql::Error>> {
+        let call = crate::connect::mysql::Call::Exec(wit_mysql::Statement {
+            sql,
+            params,
+            rows: false,
+        });
+        Ok(self
+            .connect_mysql(&binding, call, &options)
+            .await
+            .map(crate::connect::mysql::changed))
+    }
+
+    async fn batch(
+        &mut self,
+        binding: String,
+        statements: Vec<wit_mysql::Statement>,
+        options: wit_mysql::Options,
+    ) -> wasmtime::Result<Result<Vec<wit_mysql::Outcome>, wit_mysql::Error>> {
+        let call = crate::connect::mysql::Call::Batch(statements);
+        Ok(self
+            .connect_mysql(&binding, call, &options)
+            .await
+            .map(crate::connect::mysql::outcomes))
+    }
+}
+
 impl wit_redis::Host for FrontHost {
     async fn command(
         &mut self,
@@ -559,6 +631,11 @@ impl FrontVersion {
             >(&mut linker, get)
             .map_err(Error::linker)?;
             wasmkeep_wit::wasmkeep::connect::redis::add_to_linker::<FrontHost, HasSelf<FrontHost>>(
+                &mut linker,
+                get,
+            )
+            .map_err(Error::linker)?;
+            wasmkeep_wit::wasmkeep::connect::mysql::add_to_linker::<FrontHost, HasSelf<FrontHost>>(
                 &mut linker,
                 get,
             )

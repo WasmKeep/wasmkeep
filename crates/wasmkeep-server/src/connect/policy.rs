@@ -163,16 +163,40 @@ pub(crate) enum ConnectFailure {
     /// The server refused the credentials, or asked for a password in a
     /// way this host does not answer (cleartext or MD5 over plain TCP).
     Auth,
+    /// A MySQL server asked for `caching_sha2_password`'s full exchange,
+    /// which sends the password, over plain TCP: counted as `auth`, and
+    /// logged with what to do.
+    AuthNeedsTls,
+    /// A MySQL server asked for an authentication method this host does
+    /// not answer (a cleartext or old password, a plugin): counted as
+    /// `auth`, and logged so.
+    AuthMethod,
     /// Unreachable, timed out, or a protocol error.
     Failed,
 }
 
 impl ConnectFailure {
+    /// What the operator's log line adds to the label, if anything.
+    pub(crate) fn hint(self) -> &'static str {
+        match self {
+            Self::AuthNeedsTls => {
+                ": the server asked for caching_sha2_password's full exchange, which sends the \
+                 password, and this host sends it only over TLS; use TLS, or let the server's \
+                 cache hold the user (one login over TLS after each start fills it)"
+            }
+            Self::AuthMethod => {
+                ": the server asked for an authentication method this host does not answer \
+                 (only caching_sha2_password and mysql_native_password); nothing was sent"
+            }
+            _ => "",
+        }
+    }
+
     pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Refused => "refused",
             Self::Tls => "tls",
-            Self::Auth => "auth",
+            Self::Auth | Self::AuthNeedsTls | Self::AuthMethod => "auth",
             Self::Failed => "failed",
         }
     }

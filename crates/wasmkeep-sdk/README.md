@@ -292,6 +292,35 @@ script that checks and writes in one step; `examples/redis` shows one).
 A component imports `wasmkeep:connect/redis` only if it calls these
 functions, and is deployed only once every node carries it (0.14).
 
+## MySQL
+
+`mysql` reaches an external MySQL or MariaDB through a binding of
+`kind = "mysql"` (the guide is `docs/connect-mysql.md` in the repository;
+new in `0.15.0`). The shape of `pg`, with `?` parameters:
+
+```rust
+use wasmkeep_sdk::mysql::{self, params};
+
+let rows = mysql::query("main", "SELECT id, total FROM orders WHERE customer = ?", &params![customer])?;
+let placed = mysql::exec(
+    "main",
+    "INSERT IGNORE INTO orders (idempotency_key, customer) VALUES (?, ?)",
+    &params![key, customer],
+)?;
+// placed.rows: rows matched; placed.last_insert_id: the AUTO_INCREMENT value, if one was generated
+```
+
+Values: `Int64` and `Uint64` (every integer, `YEAR` unsigned), `Float32`,
+`Float64`, `Decimal` (exact text), `Text`, `Bytes` (binary strings, `BIT`,
+spatial), `Json`, `Date`, `Time` (a duration), `Datetime` (`DATETIME` and
+`TIMESTAMP`, ISO 8601 in UTC). `Error::Sql` carries the MySQL error
+number (`code()`) and the SQLSTATE; the other errors say what may have
+happened as `pg`'s do. A `batch` is one transaction, and refuses the
+statements MySQL commits on its own (`CREATE`, `ALTER`, `DROP`, ...).
+`examples/mysql` keys its writes with `INSERT IGNORE`. A component imports
+`wasmkeep:connect/mysql` only if it calls these functions, and is
+deployed only once every node carries it (0.15).
+
 ## Writing a front
 
 A front is an app's stateless `wasi:http` component

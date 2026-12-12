@@ -1,5 +1,11 @@
-//! Where a PostgreSQL binding's connections go when its URL lists several
-//! hosts: the [`Endpoints`] of the `postgres` kind.
+//! Where a PostgreSQL or MySQL binding's connections go when its URL lists
+//! several hosts: the [`Endpoints`] of the `postgres` and `mysql` kinds.
+//!
+//! A MySQL session's role is read at its handshake from
+//! `@@global.read_only` and `@@global.super_read_only`: a server with
+//! either on is a standby here (a replica, a demoted primary), and a write
+//! it refuses as read-only (errors 1290 and 1836) records it so, as
+//! SQLSTATE 25006 does for PostgreSQL.
 //!
 //! - A binding that writes (the default) connects to the host that takes
 //!   writes, as libpq's `target_session_attrs=read-write`: a session is
@@ -115,6 +121,7 @@ impl PgHosts {
 fn role(conn: &Conn) -> Option<wire::Role> {
     match &conn.link {
         Link::Pg(c) => Some(c.role),
+        Link::Mysql(c) => Some(c.role),
         Link::Redis(_) => None,
     }
 }

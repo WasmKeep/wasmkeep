@@ -424,6 +424,14 @@ impl AppRef {
                     DeployError::Refused(format!("{app}: connection {binding} (redis): {e}"))
                 })?;
             }
+            // A MySQL connection (0.15): a node of 0.14 reads the kind as
+            // one it does not carry and could not read the manifest at all.
+            if let Some((binding, _)) = manifest.connections.iter().find(|(_, c)| c.kind == "mysql")
+            {
+                upgrade::connect_mysql(readers.floor().clone(), readers.live()).map_err(|e| {
+                    DeployError::Refused(format!("{app}: connection {binding} (mysql): {e}"))
+                })?;
+            }
             // A connection line with `read-only` or `pooler` (0.15): a node
             // of 0.14 reads it as no connection line and refuses the
             // manifest whole.
@@ -892,7 +900,8 @@ impl AppRef {
 
     /// Refuses `imports` when one of them imports `wasmkeep:connect` and
     /// [`upgrade::connections`] says no (ADR 0032, section 15), or
-    /// `wasmkeep:connect/redis` and [`upgrade::connect_redis`] says no.
+    /// `wasmkeep:connect/redis` and [`upgrade::connect_redis`] says no, or
+    /// `wasmkeep:connect/mysql` and [`upgrade::connect_mysql`] says no.
     fn check_connect_imports<'a>(
         &self,
         readers: &Readers,
@@ -917,20 +926,33 @@ impl AppRef {
         .map_err(|e| DeployError::Refused(format!("{}: {who}: {e}", self.name())))?;
         // `wasmkeep:connect/redis` (ADR 0032, section 4): a node of 0.13
         // cannot link it.
-        let Some((class, _)) = imports.iter().find(|(_, i)| i.connect_redis) else {
-            return Ok(());
+        let who = |class: &str| {
+            if class == FRONT {
+                "the front".to_owned()
+            } else {
+                format!("class {class}")
+            }
         };
-        let who = if class == FRONT {
-            "the front".to_owned()
-        } else {
-            format!("class {class}")
-        };
-        upgrade::connect_redis(readers.floor().clone(), readers.live()).map_err(|e| {
-            DeployError::Refused(format!(
-                "{}: {who} imports `wasmkeep:connect/redis`: {e}",
-                self.name()
-            ))
-        })
+        if let Some((class, _)) = imports.iter().find(|(_, i)| i.connect_redis) {
+            upgrade::connect_redis(readers.floor().clone(), readers.live()).map_err(|e| {
+                DeployError::Refused(format!(
+                    "{}: {} imports `wasmkeep:connect/redis`: {e}",
+                    self.name(),
+                    who(class)
+                ))
+            })?;
+        }
+        // `wasmkeep:connect/mysql` (0.15): a node of 0.14 cannot link it.
+        if let Some((class, _)) = imports.iter().find(|(_, i)| i.connect_mysql) {
+            upgrade::connect_mysql(readers.floor().clone(), readers.live()).map_err(|e| {
+                DeployError::Refused(format!(
+                    "{}: {} imports `wasmkeep:connect/mysql`: {e}",
+                    self.name(),
+                    who(class)
+                ))
+            })?;
+        }
+        Ok(())
     }
 }
 

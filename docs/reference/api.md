@@ -1132,7 +1132,7 @@ One statement that returns rows, on a pooled connection.
 
 | Rust | TypeScript | Python | C | Zig |
 | --- | --- | --- | --- | --- |
-| not yet | not yet | not yet | not yet | not yet |
+| `mysql::query` | `mysql.query` | not yet | not yet | not yet |
 
 ### `exec`
 
@@ -1144,7 +1144,7 @@ One statement that returns no rows.
 
 | Rust | TypeScript | Python | C | Zig |
 | --- | --- | --- | --- | --- |
-| not yet | not yet | not yet | not yet | not yet |
+| `mysql::exec` | `mysql.exec` | not yet | not yet | not yet |
 
 ### `batch`
 
@@ -1157,7 +1157,7 @@ between them: all kept, or none. One outcome per statement.
 
 | Rust | TypeScript | Python | C | Zig |
 | --- | --- | --- | --- | --- |
-| not yet | not yet | not yet | not yet | not yet |
+| `mysql::batch` | `mysql.batch` | not yet | not yet | not yet |
 
 ## Interface `connect/nats`
 

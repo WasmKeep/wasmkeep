@@ -6,7 +6,8 @@
 // `wasmkeep:actor/env` by test/env-stub.ts, empty, and
 // `wasmkeep:actor/blobs` by test/blobs-stub.ts, files in memory, and
 // `wasmkeep:connect/postgres` by test/pg-stub.ts and `wasmkeep:connect/redis`
-// by test/redis-stub.ts, answers a test sets, and
+// by test/redis-stub.ts, `wasmkeep:connect/mysql` by test/mysql-stub.ts,
+// answers a test sets, and
 // `wasi:http` and `wasi:io/poll` by test/http-stub.ts, answers at once), so the
 // clients run against fake actors; nothing else from the host is loaded.
 
@@ -82,6 +83,7 @@ try {
           b.onResolve({ filter: /^wasmkeep:actor\/blobs@/ }, () => ({ path: join(root, "test", "blobs-stub.ts") }));
           b.onResolve({ filter: /^wasmkeep:connect\/postgres@/ }, () => ({ path: join(root, "test", "pg-stub.ts") }));
           b.onResolve({ filter: /^wasmkeep:connect\/redis@/ }, () => ({ path: join(root, "test", "redis-stub.ts") }));
+          b.onResolve({ filter: /^wasmkeep:connect\/mysql@/ }, () => ({ path: join(root, "test", "mysql-stub.ts") }));
           b.onResolve({ filter: /^wasi:random\/random@/ }, () => ({ path: join(root, "test", "shard-time-stub.ts") }));
           b.onResolve({ filter: /^wasi:(http\/(types|outgoing-handler)|io\/poll)@/ }, () => ({ path: join(root, "test", "http-stub.ts") }));
           b.onResolve({ filter: /^wasi:clocks\/monotonic-clock@/ }, () => ({ path: join(root, "test", "shard-time-stub.ts") }));

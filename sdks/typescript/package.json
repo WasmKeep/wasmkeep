@@ -10,7 +10,7 @@
   "repository": { "type": "git", "url": "git+https://github.com/WasmKeep/wasmkeep.git", "directory": "sdks/typescript" },
   "engines": { "node": ">=22" },
   "publishConfig": { "access": "public" },
-  "exports": { ".": "./src/index.ts", "./front": "./src/front.ts", "./blobs": "./src/blobs.ts", "./pg": "./src/pg.ts", "./redis": "./src/redis.ts", "./contracts": "./src/pure.ts", "./room-client": "./src/room-client.ts", "./channels-client": "./src/channels-client.ts" },
+  "exports": { ".": "./src/index.ts", "./front": "./src/front.ts", "./blobs": "./src/blobs.ts", "./pg": "./src/pg.ts", "./redis": "./src/redis.ts", "./mysql": "./src/mysql.ts", "./contracts": "./src/pure.ts", "./room-client": "./src/room-client.ts", "./channels-client": "./src/channels-client.ts" },
   "types": "./src/index.ts",
   "bin": { "wasmkeep-ts": "./bin/wasmkeep-ts.mjs" },
   "files": ["src", "bin", "wit", "types", "NOTICE"],

@@ -2023,7 +2023,7 @@ env = ".env.dev"
             ),
             (
                 "[connections.main]\nkind = \"redis\"\nclasses = [\"orders\"]\nread-only = true\n",
-                "postgres connection only",
+                "a postgres or mysql connection only",
             ),
             (
                 "[connections.main]\nkind = \"redis\"\nclasses = [\"orders\"]\nmode = \"sentinel\"\n",

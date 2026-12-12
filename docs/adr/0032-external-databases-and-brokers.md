@@ -285,7 +285,10 @@ how they differ from this section's words). The `transaction` resource and `begi
 shown below are drafts: they are not in the package until their slice is
 built. Each later slice adds an interface, never a function to a shipped
 one, and brings its own capability word (`connect-redis`,
-`connect-pg-tx`, …), gated like `connect` (section 15). The first build
+`connect-pg-tx`, …), gated like `connect` (section 15). 0.15.0 links
+`mysql` (`kind = "mysql"`, word `connect-mysql`; its choice of host reads
+`@@global.read_only` and `super_read_only`, as PostgreSQL's reads
+`transaction_read_only`). The first build
 accepts `kind = "postgres"` only; another kind in the project file is
 refused at deploy with the release that will carry it. 0.14.0 adds
 `kind = "redis"`.

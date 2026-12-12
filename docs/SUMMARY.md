@@ -35,6 +35,7 @@
 - [A database kept by one actor](database.md)
 - [PostgreSQL through a connection](connect-postgres.md)
 - [Redis and Valkey through a connection](connect-redis.md)
+- [MySQL and MariaDB through a connection](connect-mysql.md)
 - [WASI 0.3 (experimental)](wasi-0-3.md)
 - [Typed actor clients and structured errors](typed-clients.md)
 

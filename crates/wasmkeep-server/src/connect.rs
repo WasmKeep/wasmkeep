@@ -19,13 +19,16 @@
 //! 4. runs the statements with the extended protocol ([`wire`]), reading the
 //!    answer under its row and byte caps, and resets the connection with
 //!    `DISCARD ALL` before it goes back to the pool; or the Redis commands
-//!    over RESP2 ([`redis`]), under the same caps (nodes for rows). A
-//!    connection whose state is unknown is closed, never reused.
+//!    over RESP2 ([`redis`]), under the same caps (nodes for rows); or
+//!    MySQL's prepared statements over its binary protocol ([`mysql`]),
+//!    resetting the session with `COM_RESET_CONNECTION`. A connection
+//!    whose state is unknown is closed, never reused.
 //!
 //! No part of a URL is in a log line, a metric, a trace or an error: errors
 //! name the binding and a reason from a fixed list.
 
 mod endpoints;
+pub(crate) mod mysql;
 mod pg_hosts;
 pub mod policy;
 pub(crate) mod pool;
@@ -39,6 +42,7 @@ mod tests;
 pub use policy::{AllowConnection, ConnectPolicy};
 pub(crate) use pool::AppConnectors;
 
+use wasmkeep_wit::wasmkeep::connect::mysql as wit_mysql;
 use wasmkeep_wit::wasmkeep::connect::postgres;
 use wasmkeep_wit::wasmkeep::connect::redis as wit_redis;
 use wasmkeep_wit::wasmkeep::connect::types::ConnectError;
@@ -60,6 +64,8 @@ pub(crate) enum Failure {
     Sql(postgres::SqlError),
     /// A Redis server answered an error.
     Server(String),
+    /// A MySQL server answered an error.
+    Mysql(wit_mysql::SqlError),
 }
 
 impl PartialEq for Failure {
@@ -73,6 +79,10 @@ impl PartialEq for Failure {
             (Self::Sql(a), Self::Sql(b)) => {
                 (&a.sqlstate, &a.message, &a.detail, a.statement)
                     == (&b.sqlstate, &b.message, &b.detail, b.statement)
+            }
+            (Self::Mysql(a), Self::Mysql(b)) => {
+                (a.code, &a.sqlstate, &a.message, a.statement)
+                    == (b.code, &b.sqlstate, &b.message, b.statement)
             }
             _ => false,
         }
@@ -88,7 +98,7 @@ impl Failure {
             Self::Timeout => "timeout",
             Self::Unknown(_) => "unknown_outcome",
             Self::TooLarge => "too_large",
-            Self::Sql(_) | Self::Server(_) => "error",
+            Self::Sql(_) | Self::Server(_) | Self::Mysql(_) => "error",
         }
     }
 
@@ -103,6 +113,14 @@ impl Failure {
             Self::Unknown(m) => ConnectError::UnknownOutcome(m),
             Self::TooLarge => ConnectError::TooLarge,
             Self::Sql(e) => ConnectError::NotAllowed(e.message),
+            Self::Mysql(e) => ConnectError::NotAllowed(e.message),
+        }
+    }
+
+    pub(crate) fn into_mysql(self) -> wit_mysql::Error {
+        match self {
+            Self::Mysql(e) => wit_mysql::Error::Sql(e),
+            other => wit_mysql::Error::Connect(other.into_connect()),
         }
     }
 
@@ -168,6 +186,37 @@ pub(crate) async fn call_redis(
     connectors
         .call(class, deadline, binding, work, options.timeout_ms)
         .await
+}
+
+/// One guest call to a MySQL binding, as [`call_redis`].
+pub(crate) async fn call_mysql(
+    connectors: Option<std::sync::Arc<AppConnectors>>,
+    class: &str,
+    deadline: tokio::time::Instant,
+    binding: &str,
+    call: mysql::Call,
+    options: &wit_mysql::Options,
+) -> Result<mysql::Answer, wit_mysql::Error> {
+    let Some(connectors) = connectors else {
+        return Err(Failure::NotAllowed(format!(
+            "no connection named {binding} in the deployed version"
+        ))
+        .into_mysql());
+    };
+    match connectors
+        .call(
+            class,
+            deadline,
+            binding,
+            pool::Work::Mysql(call),
+            options.timeout_ms,
+        )
+        .await
+    {
+        Ok(pool::Answer::Mysql(answer)) => Ok(answer),
+        Ok(_) => Err(Failure::Unknown("the answer was not a MySQL answer".into()).into_mysql()),
+        Err(f) => Err(f.into_mysql()),
+    }
 }
 
 /// `command`: its reply.

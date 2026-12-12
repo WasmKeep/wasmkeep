@@ -11,6 +11,18 @@ start with every served app finalized at 0.14, and use a 0.14.1 or later
 
 What 0.15.0 changes for an operator, in one list:
 
+- **MySQL and MariaDB connections** (`kind = "mysql"`,
+  [guide](../connect-mysql.md)). A deploy with such a binding, or of a
+  component that calls the connector (it imports
+  `wasmkeep:connect/mysql`), is refused during the roll, naming the node
+  of 0.14 that blocks (a node of 0.14 cannot read the version, nor link
+  the component), and before the finalize naming the floor. Run
+  `wasmkeep cluster upgrade finalize` once every node runs 0.15 and
+  announces `connect-mysql`, then deploy it. Its URL (`mysql://`) can be
+  set before: a node of 0.14 refuses it, and fails that binding's calls
+  only. Over plain TCP a MySQL 8 user (`caching_sha2_password`) logs in
+  only once the server's cache holds it: use TLS, or see the guide.
+
 - **A connection URL may list several hosts** (`db1:5432,db2`, up to
   eight; [PostgreSQL](../connect-postgres.md#declare-the-binding-set-its-url),
   [Redis](../connect-redis.md#declare-the-binding-set-its-url)). During the

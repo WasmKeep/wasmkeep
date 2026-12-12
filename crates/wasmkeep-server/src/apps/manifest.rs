@@ -415,7 +415,7 @@ pub struct Manifest {
 /// others are refused by name until their own change brings them, the
 /// planned ones ([`crate::secrets::PLANNED_KINDS`]) naming the release that
 /// adds them.
-pub const CONNECTION_KINDS: &[&str] = &["postgres", "redis"];
+pub const CONNECTION_KINDS: &[&str] = &["postgres", "redis", "mysql"];
 /// At most this many connections in a version (ADR 0032, section 3).
 pub const MAX_CONNECTIONS: usize = 8;
 /// A binding's pool when the file says nothing (ADR 0032, section 7).
@@ -446,8 +446,8 @@ pub struct Connection {
     /// The classes that may use it, and `_front` for the front; never
     /// empty.
     pub classes: std::collections::BTreeSet<String>,
-    /// `read-only` (PostgreSQL only, from 0.15): a standby preferred when
-    /// the URL lists one, the session read-only, and `exec` and `batch`
+    /// `read-only` (PostgreSQL and MySQL, from 0.15): a standby preferred
+    /// when the URL lists one, the session read-only, and `exec` and `batch`
     /// refused before anything is sent. Written as a trailing `read-only`
     /// token only when set, so a line without it keeps its bytes.
     pub read_only: bool,
@@ -569,9 +569,14 @@ impl Connection {
                 "connection {binding}: classes must name at least one class or `{FRONT}`"
             ));
         }
-        if (self.read_only || self.pooler.is_some()) && self.kind != "postgres" {
+        if self.read_only && !matches!(self.kind.as_str(), "postgres" | "mysql") {
             return Err(format!(
-                "connection {binding}: read-only and pooler apply to a postgres connection only"
+                "connection {binding}: read-only applies to a postgres or mysql connection only"
+            ));
+        }
+        if self.pooler.is_some() && self.kind != "postgres" {
+            return Err(format!(
+                "connection {binding}: pooler applies to a postgres connection only"
             ));
         }
         if self.mode.is_some() && self.kind != "redis" {

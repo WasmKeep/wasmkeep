@@ -365,6 +365,57 @@ pub fn connect_redis<'a>(
     gate(&CONNECT_REDIS, floor, live)
 }
 
+/// The row of the MySQL connector (ADR 0032, sections 4 and 15), as the
+/// Redis one: a version with a connection of kind `mysql` (a line a node
+/// of 0.14 refuses as a kind it does not carry, making the whole manifest
+/// unreadable to it), and a component that imports
+/// `wasmkeep:connect/mysql` (which such a node cannot link), are written
+/// only when the app's floor is at 0.15 and every live node of the app
+/// announces `connect-mysql`. A `_connection` secret holding a `mysql://`
+/// URL is not gated: a node that cannot use it fails that connection's
+/// calls only.
+pub const CONNECT_MYSQL: Format = row(
+    "connection kind mysql",
+    CONNECT_MYSQL_SINCE,
+    Rule::Gate(&["connect-mysql", "connect"]),
+    "a_connection_of_a_kind_the_reader_does_not_carry_is_refused",
+);
+
+/// The version of the MySQL connector and of the word `connect-mysql`.
+pub const CONNECT_MYSQL_SINCE: Minor = m(0, 15);
+
+/// Whether this build carries the MySQL connector: announced as
+/// `connect-mysql` (ADR 0032, section 4).
+pub const CONNECT_MYSQL_BUILT: bool = true;
+
+/// Whether a version with a MySQL connection, or a component that imports
+/// `wasmkeep:connect/mysql`, may be written now ([`CONNECT_MYSQL`]): every
+/// live node of the app at 0.15 or later, the floor at 0.15, and every
+/// node announcing `connect-mysql` and `connect`. An older live node is
+/// named first, as [`connect_redis`] names one.
+///
+/// # Errors
+/// What blocks, and what to do.
+pub fn connect_mysql<'a>(
+    floor: Result<Option<Minor>, floor::Unknown>,
+    live: impl IntoIterator<Item = &'a NodeInfo> + Clone,
+) -> Result<(), Blocked> {
+    let nodes: Vec<String> = live
+        .clone()
+        .into_iter()
+        .filter(|n| Minor::of_node_version(&n.version).is_none_or(|v| v < CONNECT_MYSQL_SINCE))
+        .map(|n| format!("{} ({})", n.id, n.version))
+        .collect();
+    if !nodes.is_empty() {
+        return Err(Blocked::OlderNodes {
+            format: CONNECT_MYSQL.name,
+            needs: CONNECT_MYSQL_SINCE,
+            nodes,
+        });
+    }
+    gate(&CONNECT_MYSQL, floor, live)
+}
+
 /// The version from which a connection's URL may list several hosts.
 pub const CONNECTION_HOSTS_SINCE: Minor = m(0, 15);
 
@@ -675,6 +726,7 @@ pub const FORMATS: &[Format] = &[
     ),
     CONNECTION_SECRETS,
     CONNECT_REDIS,
+    CONNECT_MYSQL,
     CONNECTION_HOSTS,
     CONNECTION_KEYS,
     row(

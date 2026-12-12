@@ -1182,6 +1182,90 @@ impl wit_redis::Host for ActorHost {
     }
 }
 
+use wasmkeep_wit::wasmkeep::connect::mysql as wit_mysql;
+
+impl ActorHost {
+    /// One MySQL call of this actor: as [`Self::connect`].
+    async fn connect_mysql(
+        &mut self,
+        binding: &str,
+        call: crate::connect::mysql::Call,
+        options: &wit_mysql::Options,
+    ) -> Result<crate::connect::mysql::Answer, wit_mysql::Error> {
+        if self.replication_stopped() {
+            return Err(crate::connect::Failure::Unavailable("not held".into()).into_mysql());
+        }
+        let Some(ctx) = self.call.clone() else {
+            return Err(crate::connect::Failure::Unavailable("not held".into()).into_mysql());
+        };
+        let connectors = ctx
+            .service
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade)
+            .map(|inner| Arc::clone(&inner.connectors));
+        crate::connect::call_mysql(
+            connectors,
+            ctx.me.class(),
+            ctx.deadline,
+            binding,
+            call,
+            options,
+        )
+        .await
+    }
+}
+
+impl wit_mysql::Host for ActorHost {
+    async fn query(
+        &mut self,
+        binding: String,
+        sql: String,
+        params: Vec<wit_mysql::Value>,
+        options: wit_mysql::Options,
+    ) -> wasmtime::Result<Result<wit_mysql::Rows, wit_mysql::Error>> {
+        let call = crate::connect::mysql::Call::Query(wit_mysql::Statement {
+            sql,
+            params,
+            rows: true,
+        });
+        Ok(self
+            .connect_mysql(&binding, call, &options)
+            .await
+            .map(crate::connect::mysql::rows))
+    }
+
+    async fn exec(
+        &mut self,
+        binding: String,
+        sql: String,
+        params: Vec<wit_mysql::Value>,
+        options: wit_mysql::Options,
+    ) -> wasmtime::Result<Result<wit_mysql::Changed, wit_mysql::Error>> {
+        let call = crate::connect::mysql::Call::Exec(wit_mysql::Statement {
+            sql,
+            params,
+            rows: false,
+        });
+        Ok(self
+            .connect_mysql(&binding, call, &options)
+            .await
+            .map(crate::connect::mysql::changed))
+    }
+
+    async fn batch(
+        &mut self,
+        binding: String,
+        statements: Vec<wit_mysql::Statement>,
+        options: wit_mysql::Options,
+    ) -> wasmtime::Result<Result<Vec<wit_mysql::Outcome>, wit_mysql::Error>> {
+        let call = crate::connect::mysql::Call::Batch(statements);
+        Ok(self
+            .connect_mysql(&binding, call, &options)
+            .await
+            .map(crate::connect::mysql::outcomes))
+    }
+}
+
 use wasmkeep_wit::wasmkeep::connect::postgres as pg;
 
 impl pg::Host for ActorHost {
