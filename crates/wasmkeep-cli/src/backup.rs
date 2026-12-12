@@ -1254,6 +1254,22 @@ impl Copier<'_> {
         initial: BTreeMap<String, ObjectMeta>,
         previous: Option<&Value>,
     ) -> anyhow::Result<Value> {
+        // ADR 0054: an ended actor's last two objects (a delete's reset and
+        // the snapshot at it), or nothing, may go during the run with its
+        // record. Its history found empty on a later listing is a removal,
+        // not a failure: the actor is left out of the run, as one removed
+        // before its listing would be.
+        let ended_shape = {
+            let listing = Listing::from_keys(initial.keys().map(String::as_str));
+            initial.len() <= 2
+                && initial.len() == listing.segments.len() + listing.snapshots.len()
+                && listing.segments.len() <= 1
+                && listing.snapshots.len() <= 1
+                && listing
+                    .segments
+                    .iter()
+                    .all(|s| listing.snapshots.iter().all(|p| *p == s.id))
+        };
         let mut objects = initial;
         let mut reason = String::new();
         // Every key any attempt listed, with its last-modified time as
@@ -1267,6 +1283,9 @@ impl Copier<'_> {
                     Some(objects) => objects,
                     None => list_bounded(self.source, prefix).await?,
                 };
+                if objects.is_empty() && ended_shape {
+                    return Ok(json!({"prefix": prefix, "removed": true}));
+                }
             }
             validated.retain(|k, entry| objects.get(k).is_none_or(|meta| same(meta, entry)));
             for (name, meta) in &objects {
@@ -1995,6 +2014,13 @@ async fn create_undo(
             .try_buffer_unordered(16);
         while let Some((actor_prefix, result)) = copying.try_next().await? {
             let mut actor = match result {
+                Ok(actor) if actor["removed"] == json!(true) => {
+                    println!(
+                        "{actor_prefix}: its history went during the run (an ended actor removed, \
+                         ADR 0054); not in this backup"
+                    );
+                    continue;
+                }
                 Ok(mut actor) => {
                     actor["status"] = json!("copied");
                     if !array(&actor, "gaps")?.is_empty() {

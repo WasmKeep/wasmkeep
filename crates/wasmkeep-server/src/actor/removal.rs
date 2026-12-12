@@ -110,10 +110,11 @@ impl ActorState {
         match self.judge_ended(&cluster, modified_ms).await {
             Ok(Ok(history)) => self.remove_under_hold(&cluster, history, "pass").await,
             Ok(Err(why)) => {
-                // A hint proved wrong (woken and written since, or not
-                // old enough yet): its entries go, the actor is released
-                // as usual.
-                if why != "young" {
+                // A hint proved wrong (woken and written since): its
+                // entries go, the actor is released as usual. One not old
+                // enough yet, with a request pending or an erase owed is
+                // judged again by a later pass.
+                if matches!(why, "written" | "alarm") {
                     let record = wasmkeep_storage::encode_segment(self.address.name());
                     cluster
                         .clear_ended(self.address.class(), &record, generation)

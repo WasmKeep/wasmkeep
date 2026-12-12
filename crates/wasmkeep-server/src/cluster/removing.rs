@@ -21,7 +21,7 @@ const GATE_TTL: Duration = Duration::from_secs(60);
 const ENTRIES_MAX: usize = 100_000;
 
 /// How often the queued entries are written.
-const ENTRIES_EVERY: Duration = Duration::from_secs(5);
+const ENTRIES_EVERY: Duration = Duration::from_secs(1);
 
 /// What this node keeps for the removal of ended actors' records.
 #[derive(Debug, Default)]
