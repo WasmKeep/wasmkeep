@@ -6,13 +6,13 @@ For what each release contained, see the [changelog](CHANGELOG.md); for
 the numbers behind every claim here, [benchmarks](docs/benchmarks.md).
 
 WasmKeep is **pre-alpha**. Its releases so far, `0.1.0`, `0.2.0`,
-`0.3.0`, `0.4.0`, `0.4.1`, `0.4.2`, `0.5.0`, `0.5.1`, `0.6.0`, `0.7.0`, `0.8.0`, `0.8.1`, `0.9.0`, `0.9.2`, `0.10.0`, `0.10.1`, `0.11.0`, `0.12.0`, `0.13.0`, `0.13.1` and `0.14.0`, are pre-releases for trying it,
+`0.3.0`, `0.4.0`, `0.4.1`, `0.4.2`, `0.5.0`, `0.5.1`, `0.6.0`, `0.7.0`, `0.8.0`, `0.8.1`, `0.9.0`, `0.9.2`, `0.10.0`, `0.10.1`, `0.11.0`, `0.12.0`, `0.13.0`, `0.13.1`, `0.14.0` and `0.14.1`, are pre-releases for trying it,
 side projects and staging.
 
 ## Now
 
-`0.14.0`: **WASI 0.3 as experimental, Redis and Valkey, and more
-languages.** What it brings is under [Built](#built) and in the
+`0.14.0`, with its patch `0.14.1`: **WASI 0.3 as experimental, Redis
+and Valkey, and more languages.** What it brings is under [Built](#built) and in the
 [changelog](CHANGELOG.md), with the issues known at release; how to move
 to it is on its [upgrading page](docs/deploy/upgrading-to-0.14.md). Run
 `wasmkeep cluster upgrade finalize` after the upgrade: a `redis`
@@ -40,21 +40,20 @@ connection is accepted only then.
    that are removed (ADRs 0051 to 0054, proposed).
 5. **The sixth rolling upgrade** (done): `0.13` to `0.14` one node at a
    time.
+6. **`0.14.1`, fixes** (done): collections of versions and assets stop
+   for an app's delete or restore and bound their deletes, `deploy
+   --recreate` waits on the bucket's clock, every command that writes
+   `current` checks the version's objects, the WASI 0.3 follow-ups, and
+   the SDKs record the form of their own tables
+   ([#480](https://github.com/WasmKeep/wasmkeep/issues/480)).
 
 ## Next
 
-After `0.14.0`, in this order. The first two are planned in detail. The
+After `0.14.1`, in this order. The first is planned in detail. The
 ones after them name a direction: each needs its design record accepted
 first, and they change places if a user's need or a measurement says so.
 
-1. `0.14.1`: **fixes.** A restore in place and an app's recreate check
-   the version's objects after writing `current`
-   ([#563](https://github.com/WasmKeep/wasmkeep/issues/563)), the WASI
-   0.3 follow-ups (a nested async component, a whole-app restore's check
-   of `wasi3`, the opt-in for `wasmkeep dev`), and the SDK side of the
-   column types an actor's database records
-   ([#480](https://github.com/WasmKeep/wasmkeep/issues/480)).
-2. `0.15.0`: **the connectors completed, and ownership records that
+1. `0.15.0`: **the connectors completed, and ownership records that
    go.**
    - Connections fit for managed databases: several hosts per binding, a
      circuit breaker per binding, PostgreSQL failover to the writable
@@ -70,15 +69,15 @@ first, and they change places if a user's need or a measurement says so.
      proposed).
    - Wasmtime 51, measured against 0.14, and a few old paths removed
      (`cluster markers clean` among them).
-3. `0.16.0`: **the scaling patterns out of preview.** Aggregation
+2. `0.16.0`: **the scaling patterns out of preview.** Aggregation
    trees ([ADR 0047](docs/adr/0047-aggregation-trees-on-the-directory.md))
    and sharding with controlled resharding
    ([ADR 0049](docs/adr/0049-sharding-on-the-directory.md)) with settled
    interfaces, in more SDKs than Rust and TypeScript, each shown under
-   node kills: a large room, a sharded store split and merged while it
-   serves, aggregation under churn. Their scale on three small nodes is
+   node kills: a large room, a sharded store split and merged on request while
+   it serves, aggregation under churn. Their scale on three small nodes is
    measured and stated. Also connection pool limits for a whole cluster.
-4. `0.17.0`: **faster, and compared, on dedicated hardware.**
+3. `0.17.0`: **faster, and compared, on dedicated hardware.**
    Performance targets on dedicated hardware with a stated scale
    envelope; the comparison with celld on a cloud bucket with a node per
    machine ([one machine is measured](docs/compared-with-celld.md)); a
