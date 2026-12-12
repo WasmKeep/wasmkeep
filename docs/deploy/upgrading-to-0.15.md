@@ -33,6 +33,17 @@ What 0.15.0 changes for an operator, in one list:
   binding's calls only. Streams are created by the operator (`nats
   stream add`): the node refuses the JetStream API to guests.
 
+- **PostgreSQL transactions across calls**
+  ([guide](../connect-postgres.md#transactions-across-calls)), gated as
+  NATS's: a deploy of a component that imports
+  `wasmkeep:connect/postgres-transactions` (one that calls `pg::begin` or
+  `@wasmkeep/sdk/pg-transactions`), or of a postgres binding with
+  `transaction-timeout-ms`, is refused during the roll, naming the node
+  of 0.14 that blocks, and before the finalize naming the floor; deploy
+  it once every node runs 0.15, announces
+  `connect-postgres-transactions`, and `wasmkeep cluster upgrade
+  finalize` ran.
+
 - **A connection URL may list several hosts** (`db1:5432,db2`, up to
   eight; [PostgreSQL](../connect-postgres.md#declare-the-binding-set-its-url),
   [Redis](../connect-redis.md#declare-the-binding-set-its-url)). During the

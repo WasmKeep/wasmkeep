@@ -2472,6 +2472,52 @@ fn a_nats_connection_needs_the_floor_and_the_word() {
     assert!(e.contains("finalize"), "{e}");
 }
 
+/// ADR 0032, section 6: a component importing
+/// `wasmkeep:connect/postgres-transactions` needs the floor at 0.15 and
+/// every live node at 0.15 announcing `connect-postgres-transactions`; a
+/// node of 0.14 (which cannot link it) or one without the word blocks it,
+/// as does a floor of 0.14.
+#[test]
+fn a_postgres_transactions_import_needs_the_floor_and_the_word() {
+    let full = "take front ends flush rate_limits assets apart connect connect-redis connect-mysql connect-nats connect-postgres-transactions";
+    let new = node("new", "0.15.0", "live", full);
+    let old = node(
+        "old",
+        "0.14.1",
+        "live",
+        "take front ends flush rate_limits assets apart connect connect-redis",
+    );
+    let quiet = node(
+        "quiet",
+        "0.15.0",
+        "live",
+        "take front ends flush rate_limits assets apart connect connect-redis connect-mysql connect-nats",
+    );
+    assert_eq!(
+        connect_postgres_transactions(Ok(Some(v(0, 15))), [&new]),
+        Ok(())
+    );
+    assert!(matches!(
+        connect_postgres_transactions(Ok(Some(v(0, 14))), [&new]),
+        Err(Blocked::Floor { .. })
+    ));
+    assert!(matches!(
+        connect_postgres_transactions(Ok(Some(v(0, 15))), [&new, &old]),
+        Err(Blocked::OlderNodes { .. })
+    ));
+    assert!(matches!(
+        connect_postgres_transactions(Ok(Some(v(0, 15))), [&new, &quiet]),
+        Err(Blocked::Nodes {
+            word: "connect-postgres-transactions",
+            ..
+        })
+    ));
+    let e = connect_postgres_transactions(Ok(Some(v(0, 14))), [&new])
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("finalize"), "{e}");
+}
+
 /// A move request with an id (ADR 0017, amendment of 2026-12-10) is
 /// written only once the app's floor is at 0.14 and no live node is
 /// older: a node of 0.13 skips its key and never expires it.

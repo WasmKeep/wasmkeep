@@ -42,6 +42,27 @@ The text under a version's heading is its GitHub release text
     `records-removed`: before the finalize a 0.15 node writes exactly what
     0.14 does.
 
+- **PostgreSQL transactions across calls** (ADR 0032, section 6;
+  [guide](docs/connect-postgres.md#transactions-across-calls)): `begin`
+  lends one pooled connection to the event; `query` and `exec` on the
+  transaction, then `commit` or `rollback`. One open transaction per event
+  (and no plain `query`, `exec` or `batch` on its binding meanwhile); it
+  lives at most `transaction-timeout-ms` from `begin` (a new key of a
+  postgres binding: 5,000 by default, at most 10,000) and never past the
+  event, the node's own timer rolling it back, every later call answering
+  `timeout`; rolled back when dropped, or when its event ends or traps;
+  `commit` is ok only on the server's `COMMIT` tag, and `unknown-outcome`
+  when its answer is lost. Refused on a `read-only` binding before
+  anything is sent. Allowed through PgBouncer in transaction mode
+  (`pooler = "transaction"`), which keeps one server session per
+  transaction; there a rolled-back connection is closed, not reset. A
+  binding lends at most `pool - 1` connections at once (one for a pool of
+  1), so its other calls keep one. The new interface
+  `wasmkeep:connect/postgres-transactions` (a `transaction` resource and
+  `begin`), Rust (`wasmkeep_sdk::pg::begin`) and TypeScript
+  (`@wasmkeep/sdk/pg-transactions`) functions. Gated on the floor at 0.15
+  and the capability word `connect-postgres-transactions`.
+
 - **NATS through a connection** (`kind = "nats"`,
   [guide](docs/connect-nats.md)): `publish`, which returns once the
   server answered a `PING` sent after the message, or with `jetstream`

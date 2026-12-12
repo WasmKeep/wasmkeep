@@ -466,6 +466,60 @@ pub fn connect_nats<'a>(
     gate(&CONNECT_NATS, floor, live)
 }
 
+/// The row of PostgreSQL transactions across calls (ADR 0032, sections 6
+/// and 15): a component that imports
+/// `wasmkeep:connect/postgres-transactions` (which a node without the
+/// interface cannot link) is written only when the app's floor is at 0.15
+/// and every live node of the app announces `connect-postgres-transactions`.
+/// A binding's `transaction-timeout-ms` is a key of 0.15 on its connection
+/// line, gated by [`CONNECTION_KEYS`].
+pub const CONNECT_POSTGRES_TRANSACTIONS: Format = row(
+    "postgres transactions across calls",
+    CONNECT_POSTGRES_TRANSACTIONS_SINCE,
+    Rule::Gate(&["connect-postgres-transactions", "connect"]),
+    "a_postgres_transactions_import_needs_the_floor_and_the_word",
+);
+
+/// The version of transactions across calls and of the word
+/// `connect-postgres-transactions`.
+pub const CONNECT_POSTGRES_TRANSACTIONS_SINCE: Minor = m(0, 15);
+
+/// Whether this build links `wasmkeep:connect/postgres-transactions`:
+/// announced as `connect-postgres-transactions` (ADR 0032, section 6).
+pub const CONNECT_POSTGRES_TRANSACTIONS_BUILT: bool = true;
+
+/// Whether a component that imports
+/// `wasmkeep:connect/postgres-transactions` may be written now
+/// ([`CONNECT_POSTGRES_TRANSACTIONS`]): every live node of the app at 0.15
+/// or later, the floor at 0.15, and every node announcing
+/// `connect-postgres-transactions` and `connect`. An older live node is
+/// named first, as [`connect_nats`] names one.
+///
+/// # Errors
+/// What blocks, and what to do.
+pub fn connect_postgres_transactions<'a>(
+    floor: Result<Option<Minor>, floor::Unknown>,
+    live: impl IntoIterator<Item = &'a NodeInfo> + Clone,
+) -> Result<(), Blocked> {
+    let nodes: Vec<String> = live
+        .clone()
+        .into_iter()
+        .filter(|n| {
+            Minor::of_node_version(&n.version)
+                .is_none_or(|v| v < CONNECT_POSTGRES_TRANSACTIONS_SINCE)
+        })
+        .map(|n| format!("{} ({})", n.id, n.version))
+        .collect();
+    if !nodes.is_empty() {
+        return Err(Blocked::OlderNodes {
+            format: CONNECT_POSTGRES_TRANSACTIONS.name,
+            needs: CONNECT_POSTGRES_TRANSACTIONS_SINCE,
+            nodes,
+        });
+    }
+    gate(&CONNECT_POSTGRES_TRANSACTIONS, floor, live)
+}
+
 /// The row of the removal of ended actors' records (ADR 0054, section 7):
 /// the mark `wasmkeep-owner-removed 1` under `owners/`, which a node of
 /// 0.14 cannot decode (it would refuse the actor), the ended index
@@ -828,6 +882,7 @@ pub const FORMATS: &[Format] = &[
     CONNECT_REDIS,
     CONNECT_MYSQL,
     CONNECT_NATS,
+    CONNECT_POSTGRES_TRANSACTIONS,
     CONNECTION_HOSTS,
     CONNECTION_KEYS,
     row(

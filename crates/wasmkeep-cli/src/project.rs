@@ -134,6 +134,7 @@ const CONNECTION: &[&str] = &[
     "max-bytes",
     "read-only",
     "pooler",
+    "transaction-timeout-ms",
     "mode",
     "master",
 ];
@@ -806,7 +807,8 @@ fn parse_inner(text: &str, path: &Path, app_only: bool) -> Result<Project, Strin
 
 /// `[connections.<binding>]` (ADR 0032, section 3): `kind` and `classes`
 /// required, `pool`, `max-rows`, `max-bytes`, and for a `postgres` binding
-/// `read-only` (a boolean) and `pooler` (`"transaction"`), for a `redis`
+/// `read-only` (a boolean), `pooler` (`"transaction"`) and
+/// `transaction-timeout-ms` (1 to 10,000), for a `redis`
 /// binding `mode` (`"cluster"`, or `"sentinel"` with `master`, the name
 /// the sentinels monitor the primary under), optional, any
 /// other key refused. A class listed must be one of the file's, or `_front` beside a
@@ -959,6 +961,17 @@ fn connections(
                 }
             },
         };
+        let transaction_timeout_ms = match get(ct, "transaction-timeout-ms") {
+            None => None,
+            Some(_) => Some(
+                u32::try_from(number(
+                    "transaction-timeout-ms",
+                    0,
+                    u64::from(wasmkeep_server::apps::MAX_TRANSACTION_TIMEOUT_MS),
+                )?)
+                .unwrap_or(wasmkeep_server::apps::DEFAULT_TRANSACTION_TIMEOUT_MS),
+            ),
+        };
         let connection = Connection {
             kind,
             pool: u32::try_from(pool).unwrap_or(DEFAULT_POOL),
@@ -968,6 +981,7 @@ fn connections(
             read_only,
             pooler,
             mode,
+            transaction_timeout_ms,
         };
         if let Err(why) = connection.check(binding) {
             let span = get(ct, "kind").map_or(value.span(), |(_, v)| v.span());
@@ -1968,6 +1982,13 @@ env = ".env.dev"
         let slow = &p.connections["slow"];
         assert_eq!((slow.pool, slow.max_rows, slow.max_bytes), (2, 100, 1024));
         assert!(!main.read_only && main.pooler.is_none());
+        assert_eq!(main.transaction_timeout_ms, None);
+        // `transaction-timeout-ms` (0.15), a postgres binding's.
+        let p = parse_ok(&format!(
+            "{base}[connections.main]\nkind = \"postgres\"\nclasses = [\"orders\"]\n\
+             transaction-timeout-ms = 2500\n"
+        ));
+        assert_eq!(p.connections["main"].transaction_timeout_ms, Some(2500));
         // `read-only` and `pooler` (0.15), a postgres binding's.
         let p = parse_ok(&format!(
             "{base}[connections.main]\nkind = \"postgres\"\nclasses = [\"orders\"]\n\
@@ -2047,8 +2068,12 @@ env = ".env.dev"
                 "unknown key",
             ),
             (
-                "[connections.main]\nkind = \"postgres\"\nclasses = [\"orders\"]\ntransaction-timeout-ms = 5\n",
-                "unknown key",
+                "[connections.main]\nkind = \"postgres\"\nclasses = [\"orders\"]\ntransaction-timeout-ms = 10001\n",
+                "transaction-timeout-ms: expected a number from 1 to 10000",
+            ),
+            (
+                "[connections.main]\nkind = \"redis\"\nclasses = [\"orders\"]\ntransaction-timeout-ms = 500\n",
+                "transaction-timeout-ms applies to a postgres connection only",
             ),
             (
                 "[connections.main]\nkind = \"postgres\"\nclasses = [\"orders\"]\nread-only = \"yes\"\n",

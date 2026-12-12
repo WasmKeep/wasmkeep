@@ -30,6 +30,31 @@
 //! of a retried [`batch`] must be keyed: an unconditional
 //! `UPDATE ... SET n = n + 1` beside a keyed insert counts twice.
 //!
+//! **Transactions across calls** ([`begin`]): a connection lent to this
+//! event, statements with code between them, then [`Transaction::commit`]:
+//!
+//! ```ignore
+//! let tx = pg::begin("main")?;
+//! let rows = tx.query("SELECT balance FROM accounts WHERE id = $1 FOR UPDATE", &params![id])?;
+//! // ... decide with the actor's own state ...
+//! tx.exec("UPDATE accounts SET balance = balance - $1 WHERE id = $2", &params![amount, id])?;
+//! tx.commit()?; // dropped instead, it rolls back
+//! ```
+//!
+//! One open transaction per event, across bindings, and while it is open
+//! [`query`], [`exec`] and [`batch`] on its binding are refused
+//! (`not-allowed`): run the statement in the transaction. It lives at most
+//! the binding's `transaction-timeout-ms` from `begin` (default 5 s, at most
+//! 10 s) and never past the event: the node then rolls it back, and every
+//! later call on it answers [`Error::Timeout`]. Dropped, or left open when
+//! the event ends or traps, it is rolled back. A [`Transaction::commit`]
+//! whose answer is lost is [`Error::UnknownOutcome`]: the transaction may
+//! have been kept. Refused on a `read-only` binding, before anything is
+//! sent. Keep calls to other actors and outbound HTTP out of a
+//! transaction: its row locks are held meanwhile. A component that calls
+//! [`begin`] imports `wasmkeep:connect/postgres-transactions`, and is
+//! deployed only once every node of the app carries it.
+//!
 //! A component imports `wasmkeep:connect` only if it calls one of these
 //! functions; one that does is deployed only once every node of the app
 //! carries connectors. Fronts have them too (`default-features = false`).
@@ -39,6 +64,7 @@
 use std::fmt;
 
 use crate::front::bindings::wasmkeep::connect::postgres as wit;
+use crate::front::bindings::wasmkeep::connect::postgres_transactions as witx;
 use crate::front::bindings::wasmkeep::connect::types::ConnectError;
 pub use wit::{Column, Options, Outcome, Rows, SqlError, Statement, Value};
 
@@ -103,6 +129,83 @@ pub fn batch_with(
     wit::batch(binding, statements, *options).map_err(|e| Error::lift(e, Call::Batch))
 }
 
+/// Begins a transaction across calls on a connection of `binding`, lent to
+/// this event alone (see the module's documentation), with the default
+/// wait for a connection and the `BEGIN` (5 s, never past the event's
+/// deadline).
+pub fn begin(binding: &str) -> Result<Transaction, Error> {
+    begin_with(binding, &Options::default())
+}
+
+/// [`begin`] with options (a timeout for the wait and the `BEGIN`).
+pub fn begin_with(binding: &str, options: &Options) -> Result<Transaction, Error> {
+    witx::begin(binding, *options)
+        .map(|inner| Transaction { inner })
+        .map_err(|e| Error::lift(e, Call::Transaction))
+}
+
+/// An open transaction across calls ([`begin`]). Dropped without
+/// [`Self::commit`], it is rolled back. After its end (a commit, a
+/// rollback, its timeout, the end of its event) every call on it answers an
+/// error: [`Error::Timeout`] after its timeout, [`Error::NotAllowed`]
+/// otherwise. A [`Error::Sql`] from a statement aborts the transaction on
+/// the server: its later statements are refused there, and a commit keeps
+/// nothing.
+#[derive(Debug)]
+pub struct Transaction {
+    inner: witx::Transaction,
+}
+
+impl Transaction {
+    /// One statement that returns rows, inside the transaction, with the
+    /// default timeout (5 s, never past the transaction's end).
+    pub fn query(&self, sql: &str, params: &[Value]) -> Result<Rows, Error> {
+        self.query_with(sql, params, &Options::default())
+    }
+
+    /// [`Self::query`] with options (a timeout).
+    pub fn query_with(
+        &self,
+        sql: &str,
+        params: &[Value],
+        options: &Options,
+    ) -> Result<Rows, Error> {
+        self.inner
+            .query(sql, params, *options)
+            .map_err(|e| Error::lift(e, Call::Transaction))
+    }
+
+    /// One statement that returns no rows, inside the transaction; returns
+    /// the number of rows it changed.
+    pub fn exec(&self, sql: &str, params: &[Value]) -> Result<u64, Error> {
+        self.exec_with(sql, params, &Options::default())
+    }
+
+    /// [`Self::exec`] with options (a timeout).
+    pub fn exec_with(&self, sql: &str, params: &[Value], options: &Options) -> Result<u64, Error> {
+        self.inner
+            .exec(sql, params, *options)
+            .map_err(|e| Error::lift(e, Call::Transaction))
+    }
+
+    /// Commits, and gives the connection back. [`Error::Sql`] (a deferred
+    /// constraint, or a transaction an earlier error aborted) means nothing
+    /// was kept; [`Error::UnknownOutcome`] that it may have been.
+    pub fn commit(self) -> Result<(), Error> {
+        self.inner
+            .commit()
+            .map_err(|e| Error::lift(e, Call::Transaction))
+    }
+
+    /// Rolls back, and gives the connection back. Dropping the transaction
+    /// does the same, without the answer.
+    pub fn rollback(self) -> Result<(), Error> {
+        self.inner
+            .rollback()
+            .map_err(|e| Error::lift(e, Call::Transaction))
+    }
+}
+
 /// A statement of a [`batch`] answering its rows.
 pub fn query_stmt(sql: &str, params: &[Value]) -> Statement {
     Statement {
@@ -145,6 +248,9 @@ pub(crate) enum Call {
     Query,
     Exec,
     Batch,
+    /// A call of a transaction across calls: an answer over a cap closes
+    /// its connection, so nothing of the transaction is kept.
+    Transaction,
 }
 
 /// Why a call failed (ADR 0032, section 10).
@@ -171,12 +277,14 @@ pub enum Error {
     /// changes may have been kept. An unknown outcome.
     UnknownOutcome(String),
     /// The request or the answer passed a limit (rows, bytes, request
-    /// size, statements). A request over a limit is not sent; in a
-    /// [`batch`], nothing is kept; after a single statement
-    /// (`may_have_been_kept`), the statement ran and what it changed may
-    /// have been kept, only its answer is lost.
+    /// size, statements). A request over a limit is not sent (in a
+    /// [`Transaction`], which stays open); an answer over one: in a
+    /// [`batch`] nothing is kept, in a [`Transaction`] it is rolled back;
+    /// after a single statement (`may_have_been_kept`), the statement ran
+    /// and what it changed may have been kept, only its answer is lost.
     TooLarge {
-        /// `true` after [`query`] or [`exec`], `false` after [`batch`].
+        /// `true` after [`query`] or [`exec`], `false` after [`batch`] and
+        /// in a [`Transaction`].
         may_have_been_kept: bool,
     },
 }
@@ -191,7 +299,7 @@ impl Error {
                 ConnectError::Timeout => Self::Timeout,
                 ConnectError::UnknownOutcome(s) => Self::UnknownOutcome(s),
                 ConnectError::TooLarge => Self::TooLarge {
-                    may_have_been_kept: call != Call::Batch,
+                    may_have_been_kept: matches!(call, Call::Query | Call::Exec),
                 },
             },
         }

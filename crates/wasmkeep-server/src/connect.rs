@@ -33,6 +33,7 @@ mod endpoints;
 pub(crate) mod mysql;
 pub(crate) mod nats;
 mod pg_hosts;
+pub(crate) mod pg_tx;
 pub mod policy;
 pub(crate) mod pool;
 mod redis;

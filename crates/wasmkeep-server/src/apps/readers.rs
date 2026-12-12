@@ -910,7 +910,9 @@ impl AppRef {
     /// [`upgrade::connections`] says no (ADR 0032, section 15), or
     /// `wasmkeep:connect/redis` and [`upgrade::connect_redis`] says no, or
     /// `wasmkeep:connect/mysql` and [`upgrade::connect_mysql`] says no, or
-    /// `wasmkeep:connect/nats` and [`upgrade::connect_nats`] says no.
+    /// `wasmkeep:connect/nats` and [`upgrade::connect_nats`] says no, or
+    /// `wasmkeep:connect/postgres-transactions` and
+    /// [`upgrade::connect_postgres_transactions`] says no.
     fn check_connect_imports<'a>(
         &self,
         readers: &Readers,
@@ -970,6 +972,21 @@ impl AppRef {
                     who(class)
                 ))
             })?;
+        }
+        // `wasmkeep:connect/postgres-transactions` (0.15): a node of 0.14
+        // cannot link it.
+        if let Some((class, _)) = imports
+            .iter()
+            .find(|(_, i)| i.connect_postgres_transactions)
+        {
+            upgrade::connect_postgres_transactions(readers.floor().clone(), readers.live())
+                .map_err(|e| {
+                    DeployError::Refused(format!(
+                        "{}: {} imports `wasmkeep:connect/postgres-transactions`: {e}",
+                        self.name(),
+                        who(class)
+                    ))
+                })?;
         }
         Ok(())
     }

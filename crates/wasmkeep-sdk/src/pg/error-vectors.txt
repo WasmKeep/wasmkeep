@@ -23,3 +23,4 @@ batch|unknown-outcome|connection lost after commit|-|-|-|unknown-outcome|yes|no|
 query|too-large|-|-|-|-|too-large|yes|no|too large: the statement may have run
 exec|too-large|-|-|-|-|too-large|yes|no|too large: the statement may have run
 batch|too-large|-|-|-|-|too-large|no|no|too large: nothing of the batch was kept
+transaction|too-large|-|-|-|-|too-large|no|no|too large: nothing of the batch was kept

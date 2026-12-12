@@ -76,9 +76,45 @@ struct FrontHost {
     bounds: Bounds,
     /// The front's files (ADR 0030): its own namespace, `_front/main`.
     blob: crate::blobs::host::Caller,
+    /// The request's PostgreSQL transaction across calls (ADR 0032,
+    /// section 6), rolled back when the request's store goes.
+    pg_tx: crate::connect::pg_tx::EventTransactions,
 }
 
 crate::blobs::host::impl_blobs_host!(FrontHost);
+crate::connect::pg_tx::impl_pg_transactions_host!(FrontHost);
+
+impl crate::connect::pg_tx::TxHost for FrontHost {
+    fn tx_table(&mut self) -> &mut ResourceTable {
+        &mut self.table
+    }
+
+    fn tx_event(&mut self) -> &mut crate::connect::pg_tx::EventTransactions {
+        &mut self.pg_tx
+    }
+
+    /// As [`Self::connect`]: class `_front`, given up with the request's
+    /// margin left.
+    fn tx_caller(
+        &self,
+    ) -> Result<
+        (
+            Option<Arc<crate::connect::AppConnectors>>,
+            String,
+            tokio::time::Instant,
+        ),
+        crate::connect::Failure,
+    > {
+        let now = tokio::time::Instant::now();
+        let deadline = self
+            .deadline
+            .saturating_duration_since(now)
+            .checked_sub(CALL_MARGIN)
+            .map_or(now, |left| now + left);
+        let connectors = self.actors.as_ref().map(ActorService::connectors);
+        Ok((connectors, FRONT_CLASS.to_owned(), deadline))
+    }
+}
 
 impl WasiView for FrontHost {
     fn ctx(&mut self) -> WasiCtxView<'_> {
@@ -241,6 +277,11 @@ impl FrontHost {
         work: crate::connect::pool::Work,
         options: &pg::Options,
     ) -> Result<crate::connect::pool::Answer, pg::Error> {
+        // Not on a binding whose connection this request holds for a
+        // transaction (ADR 0032, section 6).
+        self.pg_tx
+            .check_plain_call(binding)
+            .map_err(crate::connect::Failure::into_wit)?;
         let now = tokio::time::Instant::now();
         let deadline = self
             .deadline
@@ -710,6 +751,11 @@ impl FrontVersion {
                 get,
             )
             .map_err(Error::linker)?;
+            wasmkeep_wit::wasmkeep::connect::postgres_transactions::add_to_linker::<
+                FrontHost,
+                HasSelf<FrontHost>,
+            >(&mut linker, get)
+            .map_err(Error::linker)?;
         }
         let instance_pre = runtime
             .instantiate_pre(&linker, component)
@@ -1025,6 +1071,7 @@ impl HttpComponent {
                 crate::blobs::Namespace::front(),
                 crate::blobs::host::Gate::Free,
             ),
+            pg_tx: crate::connect::pg_tx::EventTransactions::default(),
         }
     }
 

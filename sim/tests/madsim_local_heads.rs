@@ -889,6 +889,7 @@ async fn format_lifecycle(seed: u64, erase_format: bool, allow_v1: bool) -> bool
         can_connect_redis: false,
         can_connect_mysql: false,
         can_connect_nats: false,
+        can_connect_postgres_transactions: false,
         can_remove_records: false,
         can_wasi3: false,
         witness_store: None,

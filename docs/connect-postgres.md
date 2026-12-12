@@ -3,7 +3,7 @@
 An app reaches an external PostgreSQL through a **connection**: a binding
 the app declares by name, whose URL (host, user, password, database) is a
 secret only the node reads. Actors and the front call `query`, `exec` and
-`batch` on the binding; the node keeps a pool of connections, checks where
+`batch` on the binding, or `begin` a transaction across calls; the node keeps a pool of connections, checks where
 they may go, and resets each one before the next caller. The design is
 [ADR 0032](adr/0032-external-databases-and-brokers.md); this page is how
 to use it, and what it does and does not promise.
@@ -26,6 +26,7 @@ max-rows = 10000                # optional, at most the default
 max-bytes = 8388608             # optional, at most the default (8 MiB)
 read-only = false               # optional (0.15): see "A read-only binding"
 pooler = "transaction"          # optional (0.15): see "Through PgBouncer"
+transaction-timeout-ms = 5000   # optional (0.15): see "Transactions across calls"
 ```
 
 A binding name is `[a-z][a-z0-9_]{0,31}`; an app has at most 8. A class
@@ -151,7 +152,11 @@ client for one transaction at a time:
   (`client_encoding`, `DateStyle`, `TimeZone`, `application_name`); the
   others are left out rather than refused by the pooler;
 - a statement given up on is cancelled through the pooler before the
-  connection to it is closed.
+  connection to it is closed;
+- a [transaction across calls](#transactions-across-calls) keeps one
+  server session from its `BEGIN` to its end, as such a pooler lends one
+  per transaction. A committed one gives its connection back to the pool;
+  a rolled-back one closes it rather than reuse it without a reset.
 
 What is lost, against a direct connection:
 
@@ -205,7 +210,8 @@ pg.batch("main", [
 
 - `query` and `exec` run one statement in its own transaction; `batch`
   runs up to 100 in one transaction, in order, with no code between them:
-  all kept, or none. There are no transactions across calls.
+  all kept, or none. For code between the statements, see
+  [Transactions across calls](#transactions-across-calls).
 - Every value is bound as a parameter (`$1`). SQL comes from your code,
   never from a request.
 - A statement that controls the transaction or the session (`BEGIN`,
@@ -230,6 +236,96 @@ pg.batch("main", [
   host call (about 900,000 empty parameters) traps the event instead, as
   any oversized host call does since 0.13.1; 0.13.0 answered it
   `too-large`.
+
+## Transactions across calls
+
+When the statements of a transaction need code between them (read, decide,
+write), `begin` lends one pooled connection to the event, and the
+transaction's statements run on it until `commit` or `rollback`:
+
+```rust
+use wasmkeep_sdk::pg::{self, params};
+
+let tx = pg::begin("main")?;
+let rows = tx.query("SELECT stock FROM items WHERE id = $1 FOR UPDATE", &params![item])?;
+// ... decide ...
+tx.exec("UPDATE items SET stock = stock - 1 WHERE id = $1", &params![item])?;
+tx.commit()?; // dropped instead, it is rolled back
+```
+
+```ts
+import * as pgTransactions from "@wasmkeep/sdk/pg-transactions";
+
+const tx = pgTransactions.begin("main");
+try {
+  const rows = tx.query("SELECT stock FROM items WHERE id = $1 FOR UPDATE", [item]);
+  // ... decide ...
+  tx.exec("UPDATE items SET stock = stock - 1 WHERE id = $1", [item]);
+  tx.commit();
+} finally {
+  tx.close(); // rolls back if not committed
+}
+```
+
+What the node holds to, whatever the code does:
+
+- **One open transaction per event**, across bindings: a second `begin`
+  is `not-allowed`. While it is open, `query`, `exec` and `batch` on its
+  binding are `not-allowed` too (they would wait for a connection while the
+  event holds one: run the statement in the transaction); on another
+  binding they run.
+- **A time limit**: 5 s from `begin` by default, `transaction-timeout-ms`
+  on the binding (1 to 10,000), and never past the event's deadline. The
+  node's own timer then rolls it back and gives the connection back,
+  whatever the event is doing (waiting on another actor, outbound HTTP, or
+  running code), and every later call on it answers `timeout`. A statement
+  still running then is cancelled; the `ROLLBACK` itself is given a second
+  before the connection is closed instead. Should the node stop, the
+  server bounds each statement and each stretch idle in the transaction to
+  what was left of its life and a second (`statement_timeout` and
+  `idle_in_transaction_session_timeout`, for the transaction alone); its
+  whole life is the node's to bound.
+- **Rolled back** when the handle is dropped, and when the event ends or
+  traps with it open. A handle kept past its event (in a global) answers
+  `not-allowed`: no event ever sees another's transaction, and no other
+  actor or app can reach its connection.
+- **`commit` reports what happened**: ok only on the server's own
+  `COMMIT`; a `sql` error (a deferred constraint, or a transaction a
+  statement's error had aborted: the server rolls those back) means
+  nothing was kept; a `COMMIT` whose answer is lost, or not read in time,
+  is `unknown-outcome`: it may have been kept. As for a single `exec`, a
+  transaction that may be retried after an unknown outcome must be keyed.
+- **A statement that fails** with a `sql` error aborts the transaction on
+  the server: its later statements are refused there, and `commit` keeps
+  nothing. One whose connection breaks, or whose answer passes a cap,
+  closes the connection: the transaction is rolled back, and said so
+  (`unknown-outcome` or `too-large`; nothing was kept).
+- **Refused on a `read-only` binding**, before a connection is opened.
+- **The statements a call refuses are refused here too** (`BEGIN`,
+  `COMMIT`, `SAVEPOINT`, `SET`, ...), but `SET LOCAL`, which ends with the
+  transaction.
+- **One call at a time** on a transaction.
+- **The connection comes back clean**: after `COMMIT` or `ROLLBACK`, the
+  node resets it with `DISCARD ALL` before it serves anyone else; through
+  a pooler in transaction mode a rolled-back one is closed instead.
+
+A transaction holds its connection, and its row locks, for as long as the
+code between its statements takes. Keep calls to other actors and outbound
+HTTP out of it: another actor waiting on one of its locks waits until it
+ends or times out. Use `batch` when the statements need no code between
+them: it holds the connection only for the time the server takes.
+
+Pool: a lent connection counts against the binding's `pool` and its
+class's share like any call's, and a binding lends at most `pool - 1` at
+once (its one connection, for a pool of 1), so with a pool of 2 or more
+calls outside transactions keep one (within their class's share, when
+several classes share the binding). An event that holds a transaction and
+calls another actor that needs the same binding may still make that actor
+wait, at most 1 s, and answer `pool busy`. A `begin` past that waits like a call (at most 1 s) and
+answers `unavailable("pool busy")`. A component that calls `begin` imports
+`wasmkeep:connect/postgres-transactions` and is deployed only once every
+node of the app carries it (the capability `connect-postgres-transactions`,
+0.15).
 
 ## The failure model
 
@@ -459,6 +555,10 @@ GRANT SELECT, INSERT, UPDATE ON orders, customers TO shop_orders;
   class cannot take them all. So a shared binding needs `pool` of 2 or
   more: one with `pool = 1` is refused at deploy, and at the call when the
   node's own limit brings it to 1.
+- **Transactions:** a connection lent to a
+  [transaction across calls](#transactions-across-calls) counts as in use
+  until the transaction ends; a binding lends at most `pool - 1` at once
+  (one, for a pool of 1), so its calls outside transactions keep one.
 - **Waiting:** a call waits for a connection at most 1 s (or its own
   timeout if shorter), and at most `4 x pool` calls wait per binding;
   past either it fails with `unavailable("pool busy")`, which is safe to

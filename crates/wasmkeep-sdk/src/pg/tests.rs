@@ -150,6 +150,7 @@ fn error_vectors() {
             "query" => Call::Query,
             "exec" => Call::Exec,
             "batch" => Call::Batch,
+            "transaction" => Call::Transaction,
             other => panic!("unknown call {other}"),
         };
         let text = p[2].to_owned();

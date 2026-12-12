@@ -501,6 +501,7 @@ impl ActorHost {
                 crate::blobs::Namespace::front(),
                 crate::blobs::host::Gate::Unheld,
             ),
+            pg_tx: crate::connect::pg_tx::EventTransactions::default(),
         }
     }
 
@@ -567,6 +568,9 @@ impl ActorHost {
         // permits: a response kept in a global must not hold the store's,
         // the app's and the node's budgets while the actor stays resident.
         self.egress.end_event();
+        // A PostgreSQL transaction it left open is rolled back and its
+        // connection given back (ADR 0032, section 6).
+        self.pg_tx.end_event();
     }
 }
 
@@ -1062,6 +1066,42 @@ impl env::Host for ActorHost {
 
 impl wasmkeep_wit::wasmkeep::connect::types::Host for ActorHost {}
 
+impl crate::connect::pg_tx::TxHost for ActorHost {
+    fn tx_table(&mut self) -> &mut ResourceTable {
+        &mut self.table
+    }
+
+    fn tx_event(&mut self) -> &mut crate::connect::pg_tx::EventTransactions {
+        &mut self.pg_tx
+    }
+
+    /// As [`Self::connect`]: refused as `unavailable("not held")` once
+    /// this node stopped replicating the actor.
+    fn tx_caller(
+        &self,
+    ) -> Result<
+        (
+            Option<Arc<crate::connect::AppConnectors>>,
+            String,
+            tokio::time::Instant,
+        ),
+        crate::connect::Failure,
+    > {
+        if self.replication_stopped() {
+            return Err(crate::connect::Failure::Unavailable("not held".into()));
+        }
+        let Some(ctx) = self.call.as_ref() else {
+            return Err(crate::connect::Failure::Unavailable("not held".into()));
+        };
+        let connectors = ctx
+            .service
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade)
+            .map(|inner| Arc::clone(&inner.connectors));
+        Ok((connectors, ctx.me.class().to_owned(), ctx.deadline))
+    }
+}
+
 impl ActorHost {
     /// One connector call of this actor (ADR 0032, section 5): refused as
     /// `unavailable("not held")` once this node stopped replicating the
@@ -1075,6 +1115,11 @@ impl ActorHost {
         if self.replication_stopped() {
             return Err(crate::connect::not_held());
         }
+        // Not on a binding whose connection this event holds for a
+        // transaction (ADR 0032, section 6).
+        self.pg_tx
+            .check_plain_call(binding)
+            .map_err(crate::connect::Failure::into_wit)?;
         let Some(ctx) = self.call.clone() else {
             return Err(crate::connect::not_held());
         };

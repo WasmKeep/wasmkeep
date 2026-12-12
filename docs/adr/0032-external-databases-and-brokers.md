@@ -286,10 +286,12 @@ more administrative ones, `SYNC` and `PSYNC` because they turn the
 connection into a replication stream), and, since 0.15.0, the interfaces
 `mysql` and `nats` as that file has them (see "MySQL and NATS" below for
 how they differ from this section's words). The `transaction` resource and `begin`
-shown below are drafts: they are not in the package until their slice is
-built. Each later slice adds an interface, never a function to a shipped
+shown below were drafts: 0.15.0 builds them as an interface of their own,
+`postgres-transactions` (word `connect-postgres-transactions`), with
+`options` on `query` and `exec` and methods `commit` and `rollback`; see
+section 6. Each later slice adds an interface, never a function to a shipped
 one, and brings its own capability word (`connect-redis`,
-`connect-pg-tx`, …), gated like `connect` (section 15). 0.15.0 links
+`connect-postgres-transactions`, …), gated like `connect` (section 15). 0.15.0 links
 `mysql` (`kind = "mysql"`, word `connect-mysql`; its choice of host reads
 `@@global.read_only` and `super_read_only`, as PostgreSQL's reads
 `transaction_read_only`), and `nats` (`kind = "nats"`, word
@@ -590,6 +592,13 @@ be up to 30 s, including time spent waiting on `actors.call` or outbound
 HTTP. A pool of 5 per node could be held by five slow events. So:
 
 - **It comes after `batch`**, in its own slice, if apps show they need it.
+  (Built in 0.15.0 as below, with these additions: while the event holds
+  a transaction its plain `query`, `exec` and `batch` on that binding are
+  `not-allowed`, since they would wait on a connection the event keeps; a
+  binding lends at most `pool - 1` connections at once, one for a pool of
+  1; through a pooler in transaction mode it is allowed, the pooler
+  keeping one server session per transaction, and a rolled-back
+  connection there is closed rather than reused without `DISCARD ALL`.)
 - **One open transaction per event** (across bindings): a second `begin`
   is `not-allowed`, which also rules out an event deadlocking itself on
   two connections of one pool.

@@ -770,9 +770,9 @@ shipped one.
 A component that imports nothing from this package links on a node of
 any release; one that imports it is deployed only once every node of the
 app carries connectors (the capability word `connect`), and one that
-imports `redis`, `mysql` or `nats` only once every node carries that
-connector too (the words `connect-redis`, `connect-mysql` and
-`connect-nats`).
+imports `redis`, `mysql`, `nats` or `postgres-transactions` only once
+every node carries that connector too (the words `connect-redis`,
+`connect-mysql`, `connect-nats` and `connect-postgres-transactions`).
 
 ## Interface `connect/types`
 
@@ -906,6 +906,101 @@ between them: all kept, or none. One outcome per statement.
 | Rust | TypeScript | Python | C | Zig |
 | --- | --- | --- | --- | --- |
 | `pg::batch` | `pg.batch` | not yet | not yet | not yet |
+
+## Interface `connect/postgres-transactions`
+
+PostgreSQL transactions across calls, within one event: `begin` lends
+one pooled connection of a binding to the event, the statements run on
+it with code between them, and `commit` or `rollback` ends it.
+
+- One open transaction per event, across bindings: a second `begin` is
+  `not-allowed`, and so is a `query`, `exec` or `batch` on the binding
+  whose connection the event holds (it would wait on a connection the
+  event itself keeps).
+- It lives at most the binding's `transaction-timeout-ms` from `begin`
+  (default 5,000, at most 10,000), and never past the event's deadline.
+  Past it the node rolls it back and returns the connection, and every
+  later call on it answers `timeout`.
+- Dropped without `commit`, or still open when the event ends or
+  traps, it is rolled back.
+- A `commit` whose answer is lost answers `unknown-outcome`: the
+  transaction may have been kept.
+- Refused on a `read-only` binding, before anything is sent.
+- The statements `postgres` refuses are refused here too, but for
+  `SET LOCAL`, which lasts until the transaction ends.
+- One call at a time: a call while another on the same transaction is
+  in flight is `not-allowed`.
+
+### `transaction` (resource)
+
+An open transaction, on a connection lent to this event alone.
+After `commit`, `rollback`, its timeout or the end of its event,
+every call on it answers an error (`timeout` after its timeout,
+`not-allowed` otherwise).
+
+### `transaction.query`
+
+```wit
+query: func(self: borrow<transaction>, sql: string, params: list<value>, options: options) -> result<rows, error>;
+```
+
+One statement that returns rows, inside the transaction.
+
+| Rust | TypeScript | Python | C | Zig |
+| --- | --- | --- | --- | --- |
+| `pg::Transaction::query` | `Transaction.query` | not yet | not yet | not yet |
+
+### `transaction.exec`
+
+```wit
+exec: func(self: borrow<transaction>, sql: string, params: list<value>, options: options) -> result<u64, error>;
+```
+
+One statement that returns no rows, inside the transaction;
+returns the rows changed.
+
+| Rust | TypeScript | Python | C | Zig |
+| --- | --- | --- | --- | --- |
+| `pg::Transaction::exec` | `Transaction.exec` | not yet | not yet | not yet |
+
+### `transaction.commit`
+
+```wit
+commit: func(self: borrow<transaction>) -> result<_, error>;
+```
+
+Commits, and returns the connection to the pool. A `sql` error
+(a deferred constraint, or a transaction an earlier statement's
+error aborted) means nothing was kept.
+
+| Rust | TypeScript | Python | C | Zig |
+| --- | --- | --- | --- | --- |
+| `pg::Transaction::commit` | `Transaction.commit` | not yet | not yet | not yet |
+
+### `transaction.rollback`
+
+```wit
+rollback: func(self: borrow<transaction>) -> result<_, error>;
+```
+
+Rolls back, and returns the connection to the pool.
+
+| Rust | TypeScript | Python | C | Zig |
+| --- | --- | --- | --- | --- |
+| `pg::Transaction::rollback` | `Transaction.rollback` | not yet | not yet | not yet |
+
+### `begin`
+
+```wit
+begin: func(binding: string, options: options) -> result<transaction, error>;
+```
+
+Begins a transaction on a connection of `binding`; `options` bound
+the wait for a connection and the `BEGIN`.
+
+| Rust | TypeScript | Python | C | Zig |
+| --- | --- | --- | --- | --- |
+| `pg::begin` | `pg.begin` | not yet | not yet | not yet |
 
 ## Interface `connect/redis`
 

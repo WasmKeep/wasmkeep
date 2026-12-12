@@ -29,6 +29,11 @@
  * unconditional `UPDATE ... SET n = n + 1` beside a keyed insert counts
  * twice.
  *
+ * Transactions across calls (`begin`, then statements with code between
+ * them, then `commit`) are `@wasmkeep/sdk/pg-transactions`, a module of
+ * their own so that a component that does not use them does not import
+ * them.
+ *
  * A module of its own, never re-exported by `@wasmkeep/sdk` or
  * `@wasmkeep/sdk/front`: a component that does not import it imports no
  * `wasmkeep:connect`, and links on a node of any release. One that does is
@@ -240,14 +245,16 @@ export function fromValue(v: Value): PgValue {
   }
 }
 
-function rowsOf(r: wk.Rows): Rows {
+/** The host's rows as {@link Rows}. Exported for `@wasmkeep/sdk/pg-transactions`. */
+export function rowsOf(r: wk.Rows): Rows {
   return {
     columns: r.columns.map((c) => ({ name: c.name, typeOid: c.typeOid })),
     rows: r.values.map((row) => row.map(fromValue)),
   };
 }
 
-function wireOptions(o: Options): wk.Options {
+/** Options as the host takes them. Exported for `@wasmkeep/sdk/pg-transactions`. */
+export function wireOptions(o: Options): wk.Options {
   return o.timeoutMs === undefined ? {} : { timeoutMs: o.timeoutMs };
 }
 

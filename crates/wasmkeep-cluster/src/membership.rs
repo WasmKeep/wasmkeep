@@ -185,6 +185,13 @@ pub struct NodeInfo {
     /// that imports the interface are written only while every live node
     /// of the app announces it ([`crate::upgrade::CONNECT_NATS`]).
     pub can_connect_nats: bool,
+    /// It carries PostgreSQL transactions across calls: it links
+    /// `wasmkeep:connect/postgres-transactions`
+    /// (`connect-postgres-transactions`, ADR 0032, section 6). A component
+    /// that imports the interface is written only while every live node of
+    /// the app announces it
+    /// ([`crate::upgrade::CONNECT_POSTGRES_TRANSACTIONS`]).
+    pub can_connect_postgres_transactions: bool,
     /// It knows the removal of ended actors' records (heartbeat line 11,
     /// `records-removed`, ADR 0054, section 7): it reads the mark
     /// `wasmkeep-owner-removed 1` under `owners/` and the ended index. The
@@ -496,6 +503,7 @@ impl NodeInfo {
             can_connect_redis: words.can_connect_redis,
             can_connect_mysql: words.can_connect_mysql,
             can_connect_nats: words.can_connect_nats,
+            can_connect_postgres_transactions: words.can_connect_postgres_transactions,
             can_remove_records: words.can_remove_records,
             can_wasi3: words.can_wasi3,
             witness_store: words.witness_store,
@@ -522,6 +530,7 @@ impl NodeInfo {
     /// `actor-restore`, `recorded-head`, `multi-app`, `assets`, `blobs`,
     /// `place`, `apart`, `genfloor`, `witness`, `witness-landings`,
     /// `witness-open`, `connect`, `connect-redis`, `connect-mysql`, `connect-nats`,
+    /// `connect-postgres-transactions`,
     /// `records-removed`, `traces`, `wasi3`).
     /// Readers ignore words they do not know.
     pub fn capabilities(&self) -> impl Iterator<Item = &'static str> {
@@ -548,6 +557,10 @@ impl NodeInfo {
             (self.can_connect_redis, "connect-redis"),
             (self.can_connect_mysql, "connect-mysql"),
             (self.can_connect_nats, "connect-nats"),
+            (
+                self.can_connect_postgres_transactions,
+                "connect-postgres-transactions",
+            ),
             (self.can_remove_records, crate::removal::WORD),
             (self.can_trace, "traces"),
             (self.can_wasi3, "wasi3"),
@@ -603,6 +616,7 @@ impl NodeInfo {
             can_connect_redis: words.contains(&"connect-redis"),
             can_connect_mysql: words.contains(&"connect-mysql"),
             can_connect_nats: words.contains(&"connect-nats"),
+            can_connect_postgres_transactions: words.contains(&"connect-postgres-transactions"),
             can_remove_records: words.contains(&crate::removal::WORD),
             can_wasi3: words.contains(&"wasi3"),
             witness_store: words.iter().find_map(|w| {
@@ -970,6 +984,7 @@ impl<D: Directory, C: Clock> Membership<D, C> {
             can_connect_redis: crate::upgrade::CONNECT_REDIS_BUILT,
             can_connect_mysql: crate::upgrade::CONNECT_MYSQL_BUILT,
             can_connect_nats: crate::upgrade::CONNECT_NATS_BUILT,
+            can_connect_postgres_transactions: crate::upgrade::CONNECT_POSTGRES_TRANSACTIONS_BUILT,
             // ADR 0054, section 7: every node of this version knows the
             // mark and the ended index.
             can_remove_records: true,
@@ -1339,6 +1354,7 @@ mod tests {
             can_connect_redis: false,
             can_connect_mysql: false,
             can_connect_nats: false,
+            can_connect_postgres_transactions: false,
             can_remove_records: false,
             can_wasi3: false,
             witness_store: None,
@@ -1407,6 +1423,7 @@ mod tests {
             can_connect_redis: false,
             can_connect_mysql: false,
             can_connect_nats: false,
+            can_connect_postgres_transactions: false,
             can_remove_records: false,
             can_wasi3: false,
             witness_store: None,
@@ -1692,6 +1709,7 @@ mod tests {
             can_connect_redis: false,
             can_connect_mysql: false,
             can_connect_nats: false,
+            can_connect_postgres_transactions: false,
             can_remove_records: false,
             can_wasi3: false,
             witness_store: None,
@@ -1813,7 +1831,7 @@ mod tests {
         assert_eq!(
             payload.lines().nth(8),
             Some(
-                "take front handoff ends flush rate_limits restore actor-restore recorded-head multi-app assets blobs apart genfloor connect connect-redis connect-mysql connect-nats records-removed"
+                "take front handoff ends flush rate_limits restore actor-restore recorded-head multi-app assets blobs apart genfloor connect connect-redis connect-mysql connect-nats connect-postgres-transactions records-removed"
             ),
             "{payload}"
         );
@@ -2261,6 +2279,7 @@ mod tests {
             can_connect_redis: false,
             can_connect_mysql: false,
             can_connect_nats: false,
+            can_connect_postgres_transactions: false,
             can_remove_records: false,
             can_wasi3: false,
             witness_store: None,
@@ -2343,6 +2362,7 @@ mod tests {
             can_connect_redis: true,
             can_connect_mysql: true,
             can_connect_nats: true,
+            can_connect_postgres_transactions: true,
             can_remove_records: false,
             can_wasi3: false,
             can_trace: true,
@@ -2350,12 +2370,13 @@ mod tests {
         };
         let words: Vec<&str> = both.capabilities().collect();
         assert_eq!(
-            &words[words.len() - 5..],
+            &words[words.len() - 6..],
             [
                 "connect",
                 "connect-redis",
                 "connect-mysql",
                 "connect-nats",
+                "connect-postgres-transactions",
                 "traces"
             ]
         );
@@ -2369,6 +2390,15 @@ mod tests {
         // `connect-nats` (0.15): unknown to a heartbeat of 0.14.
         assert!(NodeInfo::words(Some("take connect connect-nats")).can_connect_nats);
         assert!(!NodeInfo::words(Some("take connect connect-mysql")).can_connect_nats);
+        // `connect-postgres-transactions` (0.15): unknown to a heartbeat of
+        // 0.14, and not implied by `connect`.
+        assert!(
+            NodeInfo::words(Some("take connect connect-postgres-transactions"))
+                .can_connect_postgres_transactions
+        );
+        assert!(
+            !NodeInfo::words(Some("take connect connect-nats")).can_connect_postgres_transactions
+        );
     }
 
     /// The Redis connector's word is announced by a build that carries it,

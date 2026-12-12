@@ -1085,6 +1085,7 @@ fn connection(kind: &str, classes: &[&str]) -> Connection {
         read_only: false,
         pooler: None,
         mode: None,
+        transaction_timeout_ms: None,
         max_bytes: MAX_BYTES,
         classes: classes.iter().map(|c| (*c).to_owned()).collect(),
     }
@@ -1241,6 +1242,33 @@ fn a_connection_line_with_keys_an_older_reader_does_not_know_is_refused() {
         "connection main redis 5 10000 8388608 chat mode=",
         "connection main redis 5 10000 8388608 chat mode=cluster mode=cluster",
         "connection main postgres 5 10000 8388608 chat mode=cluster read-only",
+    ] {
+        assert_eq!(Manifest::parse(&format!("{head}{line}\n")), None, "{line}");
+    }
+    // `transaction-timeout-ms=<ms>`: a postgres line's, after `pooler`.
+    let timed = format!(
+        "{head}connection main postgres 5 10000 8388608 chat pooler=transaction transaction-timeout-ms=2500\n"
+    );
+    let parsed = Manifest::parse(&timed).unwrap();
+    let c = &parsed.connections["main"];
+    assert_eq!(c.transaction_timeout_ms, Some(2500));
+    assert_eq!(
+        c.transaction_timeout(),
+        std::time::Duration::from_millis(2500)
+    );
+    assert!(c.has_keys());
+    assert_eq!(parsed.format(), timed);
+    assert_eq!(
+        Manifest::parse(&plain).unwrap().connections["main"].transaction_timeout(),
+        std::time::Duration::from_secs(5)
+    );
+    for line in [
+        "connection main postgres 5 10000 8388608 chat transaction-timeout-ms=10001",
+        "connection main postgres 5 10000 8388608 chat transaction-timeout-ms=0",
+        "connection main postgres 5 10000 8388608 chat transaction-timeout-ms=0500",
+        "connection main postgres 5 10000 8388608 chat transaction-timeout-ms=",
+        "connection main postgres 5 10000 8388608 chat transaction-timeout-ms=500 pooler=transaction",
+        "connection main redis 5 10000 8388608 chat transaction-timeout-ms=500",
     ] {
         assert_eq!(Manifest::parse(&format!("{head}{line}\n")), None, "{line}");
     }
