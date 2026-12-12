@@ -99,7 +99,9 @@ fn place(customer: &str, key: &str, item: &str) -> Answer {
     match with_retry(true, || {
         nats::publish_to_stream(BINDING, &subject, &headers, item.as_bytes())
     }) {
-        Ok(ack) if ack.duplicate => answer(200, format!("already published seq {}\n", ack.sequence)),
+        Ok(ack) if ack.duplicate => {
+            answer(200, format!("already published seq {}\n", ack.sequence))
+        }
         Ok(ack) => answer(201, format!("stream {} seq {}\n", ack.stream, ack.sequence)),
         Err(e) => failed(&e),
     }
@@ -107,8 +109,13 @@ fn place(customer: &str, key: &str, item: &str) -> Answer {
 
 fn quote(item: &str) -> Answer {
     // A request changes nothing here: a retry is harmless.
-    match with_retry(false, || nats::request(BINDING, "pricing.quote", item.as_bytes())) {
-        Ok(reply) => answer(200, format!("{}\n", String::from_utf8_lossy(&reply.payload))),
+    match with_retry(false, || {
+        nats::request(BINDING, "pricing.quote", item.as_bytes())
+    }) {
+        Ok(reply) => answer(
+            200,
+            format!("{}\n", String::from_utf8_lossy(&reply.payload)),
+        ),
         Err(e) => failed(&e),
     }
 }
