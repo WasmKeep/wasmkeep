@@ -23,6 +23,8 @@ classes = ["orders", "_front"]  # who may call it; "_front" is the front
 pool = 5                        # connections per node (default 5)
 max-rows = 10000                # optional, at most the default
 max-bytes = 8388608             # optional, at most the default (8 MiB)
+read-only = false               # optional (0.15): see "A read-only binding"
+pooler = "transaction"          # optional (0.15): see "Through PgBouncer"
 ```
 
 A binding name is `[a-z][a-z0-9_]{0,31}`; an app has at most 8. A class
@@ -49,8 +51,9 @@ From 0.15 the URL may list up to eight hosts, separated by commas, each
 with its own port (5432 when it gives none):
 `user:password@db1:5432,db2:6432` in place of `user:password@host:port`. An empty
 entry, or the same host and port twice, is refused. A new connection
-goes to the first host of the list that accepts it; each host's
-addresses are checked against `--allow-connection` before anything
+goes to the host of the list that takes writes (see
+[Failover](#failover)), or to a standby for a `read-only` binding; each
+host's addresses are checked against `--allow-connection` before anything
 connects to them, as for one host, and TLS is verified against the name
 of the host connected to. Such a URL is accepted by `wasmkeep secrets`
 only once every node of the app runs 0.15 or later and the app's upgrade
@@ -71,6 +74,105 @@ A component that calls the connector imports `wasmkeep:connect`. A
 `[connections]` deploy, a `--connection` secret and such a component are
 accepted only once every node of the app runs a release that carries
 connectors (0.13 or later), and refused before, naming the release.
+A binding with `read-only` or `pooler` is deployed only once every node
+of the app runs 0.15 and the app's upgrade floor is at 0.15: a node of
+0.14 cannot read the version at all.
+
+### Failover
+
+With several hosts, a binding connects to the one that takes writes, as
+libpq's `target_session_attrs=read-write`: each new session is judged at
+its handshake, from the `in_hot_standby` and
+`default_transaction_read_only` that PostgreSQL 14 and later report as it
+starts, or else from one query (`pg_is_in_recovery()` and
+`transaction_read_only`). A standby, or a primary with
+`default_transaction_read_only = on`, is closed and the next host tried.
+The host last seen taking writes is tried first. With no host taking
+writes, the call answers `unavailable` and nothing of it was sent; the
+binding then waits before its next attempt as after any failed connect
+(100 ms doubling to 10 s).
+
+After a failover, without a restart:
+
+- a call in flight on the old primary when it stops answers
+  `unknown-outcome` (a byte of it had left: it may have run), and the
+  connection is closed; a call that had sent nothing answers
+  `unavailable`;
+- the idle connections to the stopped server are closed when they are
+  next taken; a new connection goes through the hosts again and reaches
+  the promoted standby once it takes writes;
+- a connection whose server stopped taking writes while it stayed up (a
+  write refused with SQLSTATE 25006, `read only sql transaction`, or the
+  status the server reports after a reload) is closed, with every other
+  idle connection to that host, and the binding's writes go to the host
+  that takes them. The call that met the 25006 gets that error: the
+  server refused the write, so nothing of it was done. Retry it.
+
+A binding of one host keeps any server that answers, as before 0.15
+(point it at a standby for reads if you wish); a connection of it that
+meets a 25006 on a write is closed, so a name that moves to the new
+primary is followed.
+
+The node never sends a statement twice, failover or not. A write the old
+primary acknowledged before it stopped is the database's to keep: with
+asynchronous replication it may be missing from the promoted standby
+(`synchronous_commit` and `synchronous_standby_names` are how PostgreSQL
+promises it is not).
+
+### A read-only binding
+
+`read-only = true` makes a binding for reads:
+
+- `exec` and `batch` on it are refused with `not-allowed` before anything
+  is sent, and before a connection is opened;
+- every `query` runs in a read-only transaction (the session opens with
+  `default_transaction_read_only = on`, and each call's transaction is set
+  read-only in the same round trip), so a write slipped into a `query`
+  (`INSERT ... RETURNING`, a function that writes) is refused by the
+  server with SQLSTATE 25006, on a primary as on a standby;
+- with several hosts it prefers a standby: the hosts are tried for one
+  first, and a primary serves only when no standby answers.
+
+Reads on a standby can be behind the primary: a row just written through
+another binding may not be there yet.
+
+### Through PgBouncer
+
+`pooler = "transaction"` is for a URL that reaches PgBouncer (or a
+pooler like it) in transaction mode, which lends a server session to a
+client for one transaction at a time:
+
+- statements are sent unnamed (the connector never names one, pooler or
+  not);
+- no `DISCARD ALL` after a call: the next call may be on another server
+  session anyway;
+- the session starts with only the parameters PgBouncer passes
+  (`client_encoding`, `DateStyle`, `TimeZone`, `application_name`); the
+  others are left out rather than refused by the pooler;
+- a statement given up on is cancelled through the pooler before the
+  connection to it is closed.
+
+What is lost, against a direct connection:
+
+- **The reset between callers.** What a call leaves in the server session
+  (`set_config(..., false)`, a session advisory lock, a temporary table)
+  can reach the next client of that server session, whichever app or
+  actor it is. Give such a binding a database role that cannot change
+  what matters to others, or reset it yourself inside a `batch`
+  (`SET LOCAL`, `pg_advisory_xact_lock`, which end with the transaction).
+- **The startup settings.** `statement_timeout` and
+  `idle_in_transaction_session_timeout` are not set by the node: set them
+  on the role (below), or per statement with `SET LOCAL` inside a
+  `batch`. `IntervalStyle`, `extra_float_digits` and `bytea_output` are
+  the server's: keep their defaults (`postgres`, 1 and `hex` since
+  PostgreSQL 12) for the values to read as the [value cases](#call-it)
+  say; a text the node cannot read as its case arrives as `other`.
+- **The read-only session.** A `read-only` binding through a pooler sets
+  each call's transaction read-only, not the session.
+- **Failover through the pooler.** With several hosts the role of each
+  is always asked with one query, since the statuses a pooler reports are
+  its own. A pooler in front of several servers is the pooler's to
+  route.
 
 ## Call it
 
@@ -397,9 +499,11 @@ several statements can run longer), and
 transaction, not its whole life; a statement can also change both for the
 rest of its own call with `set_config`. The hard ceiling is the role's
 `CONNECTION LIMIT` above. Through a pooler that refuses startup parameters (PgBouncer, Neon's,
-Supavisor), the connect fails and is logged as `failed`: let the pooler
-ignore those two parameters (PgBouncer's `ignore_startup_parameters`) and
-set them on the role instead:
+Supavisor), the connect fails and is logged as `failed`: say
+`pooler = "transaction"` on the binding (see
+[Through PgBouncer](#through-pgbouncer)), or let the pooler ignore those
+parameters (PgBouncer's `ignore_startup_parameters`), and set the two
+timeouts on the role instead:
 
 ```sql
 ALTER ROLE shop_orders SET statement_timeout = '31s';

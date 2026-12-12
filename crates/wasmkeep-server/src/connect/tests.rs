@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -72,6 +72,39 @@ struct Seen {
     startups: AtomicUsize,
     /// Messages received after the handshake.
     messages: AtomicUsize,
+    /// What a session opened now finds the server to be: [`PRIMARY`],
+    /// [`STANDBY`] or [`READ_ONLY`]. A write (`INSERT`) on a server that
+    /// is not the primary is refused with SQLSTATE 25006.
+    role: AtomicU8,
+    /// The server reports no role at startup, as before PostgreSQL 14:
+    /// only the role query tells it.
+    old: AtomicBool,
+    /// Every startup parameter received, by name.
+    startup: Mutex<Vec<String>>,
+    /// Sessions open when the last cancel request arrived, its own
+    /// included.
+    open_at_cancel: AtomicUsize,
+}
+
+const PRIMARY: u8 = 0;
+const STANDBY: u8 = 1;
+const READ_ONLY: u8 = 2;
+
+fn parameter_status(name: &str, value: &str) -> Vec<u8> {
+    let mut body = cstr(name);
+    body.extend(cstr(value));
+    msg(b'S', &body)
+}
+
+fn sql_error(code: &str) -> Vec<u8> {
+    let mut body = vec![b'S'];
+    body.extend(cstr("ERROR"));
+    body.push(b'C');
+    body.extend(cstr(code));
+    body.push(b'M');
+    body.extend(cstr("refused"));
+    body.push(0);
+    msg(b'E', &body)
 }
 
 struct Server {
@@ -154,8 +187,16 @@ async fn run_session<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     let mut rest = vec![0u8; len - 8];
     socket.read_exact(&mut rest).await?;
     if code == 80_877_102 {
+        seen.open_at_cancel
+            .store(seen.open.load(Ordering::SeqCst), Ordering::SeqCst);
         seen.cancels.fetch_add(1, Ordering::SeqCst);
         return Ok(());
+    }
+    for (i, name) in rest.split(|b| *b == 0).enumerate() {
+        if i % 2 == 0 && !name.is_empty() {
+            let name = String::from_utf8_lossy(name).into_owned();
+            seen.startup.lock().unwrap().push(name);
+        }
     }
     match mode {
         Mode::Cleartext => socket.write_all(&msg(b'R', &3u32.to_be_bytes())).await?,
@@ -205,6 +246,15 @@ async fn run_session<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     if mode != Mode::NoKey {
         hello.extend(msg(b'K', &key));
     }
+    let role = seen.role.load(Ordering::SeqCst);
+    if !seen.old.load(Ordering::SeqCst) {
+        let on = |yes: bool| if yes { "on" } else { "off" };
+        hello.extend(parameter_status("in_hot_standby", on(role == STANDBY)));
+        hello.extend(parameter_status(
+            "default_transaction_read_only",
+            on(role == READ_ONLY),
+        ));
+    }
     hello.extend(ready(b'I'));
     socket.write_all(&hello).await?;
     // Statements parsed since the last sync: (sql, described).
@@ -238,12 +288,23 @@ async fn run_session<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
             }
             b'S' => {
                 let mut out = Vec::new();
+                let mut failed = false;
                 for (sql, described) in pending.drain(..) {
+                    if failed {
+                        continue;
+                    }
                     out.extend(msg(b'1', &[]));
                     out.extend(msg(b'2', &[]));
                     if sql == "BEGIN" {
                         in_tx = true;
                         out.extend(complete("BEGIN"));
+                        continue;
+                    }
+                    // As now, not as at the hello: a reload or a demotion
+                    // reaches the sessions already open.
+                    if sql.starts_with("INSERT") && seen.role.load(Ordering::SeqCst) != PRIMARY {
+                        out.extend(sql_error("25006"));
+                        failed = true;
                         continue;
                     }
                     if described {
@@ -285,7 +346,12 @@ async fn run_session<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
                     body.push(0);
                     out.extend(msg(b'E', &body));
                 }
-                out.extend(ready(if in_tx { b'T' } else { b'I' }));
+                let status = match (in_tx, failed) {
+                    (true, true) => b'E',
+                    (true, false) => b'T',
+                    (false, _) => b'I',
+                };
+                out.extend(ready(status));
                 socket.write_all(&out).await?;
             }
             b'Q' => {
@@ -302,6 +368,32 @@ async fn run_session<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
                         return Ok(());
                     }
                 }
+                if sql.starts_with("SELECT pg_catalog.pg_is_in_recovery()") {
+                    let mut body = 2u16.to_be_bytes().to_vec();
+                    for name in ["pg_is_in_recovery", "current_setting"] {
+                        body.extend(cstr(name));
+                        body.extend(0u32.to_be_bytes());
+                        body.extend(0u16.to_be_bytes());
+                        body.extend(25u32.to_be_bytes());
+                        body.extend((-1i16).to_be_bytes());
+                        body.extend((-1i32).to_be_bytes());
+                        body.extend(0i16.to_be_bytes());
+                    }
+                    let mut out = msg(b'T', &body);
+                    let mut row = 2u16.to_be_bytes().to_vec();
+                    for field in [
+                        if role == STANDBY { "t" } else { "f" },
+                        if role == PRIMARY { "off" } else { "on" },
+                    ] {
+                        row.extend(i32::try_from(field.len()).unwrap().to_be_bytes());
+                        row.extend(field.as_bytes());
+                    }
+                    out.extend(msg(b'D', &row));
+                    out.extend(complete("SELECT 1"));
+                    out.extend(ready(b'I'));
+                    socket.write_all(&out).await?;
+                    continue;
+                }
                 let mut out = complete(&sql);
                 out.extend(ready(b'I'));
                 socket.write_all(&out).await?;
@@ -317,6 +409,8 @@ fn binding(pool: u32, classes: &[&str]) -> Connection {
         kind: "postgres".into(),
         pool,
         max_rows: 10,
+        read_only: false,
+        pooler: None,
         max_bytes: 4096,
         classes: classes
             .iter()
@@ -1663,7 +1757,10 @@ impl super::endpoints::Endpoints for ByPort {
     }
 }
 
-fn by_port(_: &crate::secrets::ConnectionUrl) -> Box<dyn super::endpoints::Endpoints> {
+fn by_port(
+    _: &crate::secrets::ConnectionUrl,
+    _: super::endpoints::Keys,
+) -> Box<dyn super::endpoints::Endpoints> {
     Box::new(ByPort)
 }
 
@@ -1800,4 +1897,416 @@ async fn a_url_the_node_cannot_read_fails_only_its_bindings_calls() {
     );
     assert!(c.call("c", far(), "main", select(), None).await.is_ok());
     assert_eq!(s.seen.accepted.load(Ordering::SeqCst), 1);
+}
+
+// PostgreSQL failover, `read-only` and `pooler` (0.15).
+
+fn url_of(servers: &[SocketAddr]) -> String {
+    let hosts: Vec<String> = servers
+        .iter()
+        .map(|a| format!("{}:{}", a.ip(), a.port()))
+        .collect();
+    format!("postgres://user:pw@{}/db?sslmode=disable", hosts.join(","))
+}
+
+fn opening(addrs: &[SocketAddr]) -> ConnectPolicy {
+    ConnectPolicy::allowing(
+        addrs
+            .iter()
+            .map(|a| a.to_string().parse().unwrap())
+            .collect(),
+    )
+}
+
+fn insert() -> Work {
+    Work::Exec(Statement {
+        sql: "INSERT INTO t VALUES (1)".into(),
+        params: Vec::new(),
+        rows: false,
+    })
+}
+
+fn ran(s: &Server, sql: &str) -> usize {
+    s.seen
+        .sql
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|q| *q == sql)
+        .count()
+}
+
+/// A binding of `keys` on `url`, one class, a pool of 2.
+fn keyed(policy: ConnectPolicy, url: &str, read_only: bool, pooler: bool) -> AppConnectors {
+    let c = AppConnectors::new(
+        crate::metrics::app_labels("t", "a"),
+        policy,
+        BTreeMap::from([("main".to_owned(), url.to_owned())]),
+    );
+    let mut b = binding(2, &["c"]);
+    b.read_only = read_only;
+    b.pooler = pooler.then_some(crate::apps::Pooler::Transaction);
+    c.set_bindings(BTreeMap::from([("main".to_owned(), b)]));
+    c
+}
+
+/// libpq's `target_session_attrs=read-write`, judged at the handshake:
+/// from the startup parameters PostgreSQL 14 reports, else from one role
+/// query. A standby listed first is opened, judged and closed; the call
+/// runs on the primary.
+#[tokio::test]
+async fn a_binding_that_writes_connects_to_the_host_that_takes_writes() {
+    for old in [false, true] {
+        let standby = server(Mode::Answer).await;
+        let primary = server(Mode::Answer).await;
+        standby.seen.role.store(STANDBY, Ordering::SeqCst);
+        for s in [&standby, &primary] {
+            s.seen.old.store(old, Ordering::SeqCst);
+        }
+        let addrs = [standby.addr, primary.addr];
+        let c = connectors_for(opening(&addrs), &url_of(&addrs), 2);
+        assert!(
+            c.call("c", far(), "main", select(), None).await.is_ok(),
+            "{old}"
+        );
+        assert_eq!(ran(&primary, "SELECT 1"), 1, "{old}");
+        assert_eq!(ran(&standby, "SELECT 1"), 0, "{old}");
+        eventually("the standby's session closed", || {
+            standby.seen.closed.load(Ordering::SeqCst) == 1
+        })
+        .await;
+        // The role query only when the startup did not say.
+        let asked = |s: &Server| {
+            s.seen
+                .sql
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|q| q.starts_with("SELECT pg_catalog.pg_is_in_recovery()"))
+                .count()
+        };
+        assert_eq!(asked(&standby) + asked(&primary), if old { 2 } else { 0 });
+        // The next call: the idle session on the primary, no new connect.
+        assert!(c.call("c", far(), "main", select(), None).await.is_ok());
+        assert_eq!(primary.seen.accepted.load(Ordering::SeqCst), 1);
+        assert_eq!(standby.seen.accepted.load(Ordering::SeqCst), 1);
+    }
+    // No host takes writes: `unavailable`, nothing of the call sent.
+    let a = server(Mode::Answer).await;
+    let b = server(Mode::Answer).await;
+    a.seen.role.store(STANDBY, Ordering::SeqCst);
+    b.seen.role.store(READ_ONLY, Ordering::SeqCst);
+    let addrs = [a.addr, b.addr];
+    let c = connectors_for(opening(&addrs), &url_of(&addrs), 2);
+    assert_eq!(
+        c.call("c", far(), "main", insert(), None)
+            .await
+            .unwrap_err(),
+        Failure::Unavailable(CONNECT_FAILED.into())
+    );
+    for s in [&a, &b] {
+        assert_eq!(s.seen.accepted.load(Ordering::SeqCst), 1);
+        assert_eq!(s.seen.messages.load(Ordering::SeqCst), 0);
+    }
+    eventually("the slot freed", || c.counts("main") == Some((0, 0, 0))).await;
+}
+
+/// After a failover the session on the old primary refuses a write
+/// (SQLSTATE 25006): the guest gets that error, nothing was done, and the
+/// connection is closed, not reused; the next call goes through the hosts
+/// again and reaches the new primary, without a restart.
+#[tokio::test]
+async fn a_session_found_read_only_is_closed_and_the_binding_follows_the_primary() {
+    let a = server(Mode::Answer).await;
+    let b = server(Mode::Answer).await;
+    b.seen.role.store(STANDBY, Ordering::SeqCst);
+    let addrs = [a.addr, b.addr];
+    let c = connectors_for(opening(&addrs), &url_of(&addrs), 2);
+    // Two sessions on `a`, idle.
+    let (one, two) = tokio::join!(
+        c.call("c", far(), "main", insert(), None),
+        c.call("c", far(), "main", insert(), None)
+    );
+    assert!(matches!(one, Ok(Answer::Changed(_))) && matches!(two, Ok(Answer::Changed(_))));
+    assert_eq!(c.counts("main"), Some((2, 0, 0)));
+    assert_eq!(a.seen.accepted.load(Ordering::SeqCst), 2);
+    // The failover: `a` demoted, `b` promoted.
+    a.seen.role.store(READ_ONLY, Ordering::SeqCst);
+    b.seen.role.store(PRIMARY, Ordering::SeqCst);
+    // An idle session on `a` (opened as primary) is taken: the write is
+    // refused there, and that is the answer.
+    match c.call("c", far(), "main", insert(), None).await {
+        Err(Failure::Sql(e)) => assert_eq!(e.sqlstate, "25006"),
+        other => panic!("{other:?}"),
+    }
+    // The next: both sessions on `a` are closed at the checkout, `a` is
+    // judged again at a handshake (read-only now) and `b` is taken.
+    assert!(matches!(
+        c.call("c", far(), "main", insert(), None).await,
+        Ok(Answer::Changed(_))
+    ));
+    assert_eq!(c.counts("main"), Some((1, 0, 0)));
+    assert_eq!(ran(&b, "INSERT INTO t VALUES (1)"), 1);
+    assert_eq!(ran(&a, "INSERT INTO t VALUES (1)"), 3);
+    eventually("both sessions on `a` closed", || {
+        a.seen.closed.load(Ordering::SeqCst) == 3
+    })
+    .await;
+    // From then on, `b` first: its idle session serves.
+    assert!(c.call("c", far(), "main", insert(), None).await.is_ok());
+    assert_eq!(ran(&b, "INSERT INTO t VALUES (1)"), 2);
+    assert_eq!(a.seen.accepted.load(Ordering::SeqCst), 3);
+    assert_eq!(b.seen.accepted.load(Ordering::SeqCst), 1);
+}
+
+/// With one host, a session that refused a write as read-only is closed
+/// at once: the next call opens a new one (to a name that may now
+/// resolve to the new primary).
+#[tokio::test]
+async fn one_host_closes_a_session_that_refused_a_write() {
+    let s = server(Mode::Answer).await;
+    let c = connectors_for(opened(s.addr), &plain_url(s.addr), 2);
+    assert!(c.call("c", far(), "main", insert(), None).await.is_ok());
+    s.seen.role.store(READ_ONLY, Ordering::SeqCst);
+    match c.call("c", far(), "main", insert(), None).await {
+        Err(Failure::Sql(e)) => assert_eq!(e.sqlstate, "25006"),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(c.counts("main"), Some((0, 0, 0)));
+    // A query is no write: the single host serves it, read-only or not.
+    assert!(c.call("c", far(), "main", select(), None).await.is_ok());
+    assert_eq!(s.seen.accepted.load(Ordering::SeqCst), 2);
+}
+
+/// A call cut by a failover: `unknown-outcome` once a byte of it left
+/// (the primary closed the session under it), `unavailable` when nothing
+/// was sent (no host took writes yet).
+#[tokio::test]
+async fn a_call_cut_by_a_failover_is_unknown_once_sent_and_unavailable_before() {
+    let dying = server(Mode::Cut).await;
+    let standby = server(Mode::Answer).await;
+    standby.seen.role.store(STANDBY, Ordering::SeqCst);
+    let addrs = [dying.addr, standby.addr];
+    let c = connectors_for(opening(&addrs), &url_of(&addrs), 2);
+    assert_eq!(
+        c.call("c", far(), "main", insert(), None)
+            .await
+            .unwrap_err(),
+        Failure::Unknown("the connection broke".into())
+    );
+    assert_eq!(dying.seen.messages.load(Ordering::SeqCst), 1);
+    // The primary gone for good, the standby not yet promoted.
+    let down = closed_port().await;
+    let gone: SocketAddr = format!("127.0.0.1:{down}").parse().unwrap();
+    let addrs = [gone, standby.addr];
+    let c = connectors_for(opening(&addrs), &url_of(&addrs), 2);
+    assert_eq!(
+        c.call("c", far(), "main", insert(), None)
+            .await
+            .unwrap_err(),
+        Failure::Unavailable(CONNECT_FAILED.into())
+    );
+    assert_eq!(standby.seen.messages.load(Ordering::SeqCst), 0);
+    assert_eq!(ran(&standby, "INSERT INTO t VALUES (1)"), 0);
+}
+
+/// `read-only = true`: `exec` and `batch` are refused before anything is
+/// sent or connected; a `query` runs in a read-only transaction, in the
+/// same round trip, on a session opened read-only; a standby is preferred.
+#[tokio::test]
+async fn a_read_only_binding_refuses_writes_before_connecting_and_reads_read_only() {
+    let s = server(Mode::Answer).await;
+    let c = keyed(opened(s.addr), &plain_url(s.addr), true, false);
+    for work in [
+        insert(),
+        Work::Batch(vec![Statement {
+            sql: "SELECT 1".into(),
+            params: Vec::new(),
+            rows: true,
+        }]),
+        Work::Batch(Vec::new()),
+    ] {
+        match c.call("c", far(), "main", work, None).await {
+            Err(Failure::NotAllowed(why)) => assert!(why.contains("read-only"), "{why}"),
+            other => panic!("{other:?}"),
+        }
+    }
+    assert_eq!(s.seen.accepted.load(Ordering::SeqCst), 0);
+    assert!(c.call("c", far(), "main", select(), None).await.is_ok());
+    assert_eq!(
+        *s.seen.sql.lock().unwrap(),
+        [
+            "SELECT pg_catalog.set_config('transaction_read_only', 'on', true)",
+            "SELECT 1",
+            "DISCARD ALL",
+        ]
+    );
+    assert!(
+        s.seen
+            .startup
+            .lock()
+            .unwrap()
+            .contains(&"default_transaction_read_only".to_owned())
+    );
+    // A write the guest slips into a query, refused by the server as
+    // read-only: the expected answer here, the connection kept.
+    let sneaky = Work::Query(Statement {
+        sql: "INSERT INTO t VALUES (1) RETURNING 1".into(),
+        params: Vec::new(),
+        rows: true,
+    });
+    s.seen.role.store(READ_ONLY, Ordering::SeqCst);
+    match c.call("c", far(), "main", sneaky, None).await {
+        Err(Failure::Sql(e)) => assert_eq!(e.sqlstate, "25006"),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(c.counts("main"), Some((1, 0, 0)));
+    // Several hosts: the standby, listed second, is preferred.
+    let primary = server(Mode::Answer).await;
+    let standby = server(Mode::Answer).await;
+    standby.seen.role.store(STANDBY, Ordering::SeqCst);
+    let addrs = [primary.addr, standby.addr];
+    let c = keyed(opening(&addrs), &url_of(&addrs), true, false);
+    assert!(c.call("c", far(), "main", select(), None).await.is_ok());
+    assert_eq!(ran(&standby, "SELECT 1"), 1);
+    assert_eq!(ran(&primary, "SELECT 1"), 0);
+    // No standby answers: the primary serves, on the second round.
+    let primary = server(Mode::Answer).await;
+    let down = closed_port().await;
+    let gone: SocketAddr = format!("127.0.0.1:{down}").parse().unwrap();
+    let addrs = [primary.addr, gone];
+    let c = keyed(opening(&addrs), &url_of(&addrs), true, false);
+    assert!(c.call("c", far(), "main", select(), None).await.is_ok());
+    assert_eq!(ran(&primary, "SELECT 1"), 1);
+    assert_eq!(primary.seen.accepted.load(Ordering::SeqCst), 2);
+}
+
+/// `pooler = "transaction"`: no `DISCARD ALL` after a call or a batch's
+/// `COMMIT`, only the startup parameters PgBouncer passes, the connection
+/// reused; with several hosts the role is always asked (a pooler's
+/// statuses are not one server's).
+#[tokio::test]
+async fn a_binding_through_a_pooler_sends_no_reset_and_no_session_parameters() {
+    let s = server(Mode::Answer).await;
+    let c = keyed(opened(s.addr), &plain_url(s.addr), false, true);
+    assert!(c.call("c", far(), "main", select(), None).await.is_ok());
+    let batch = Work::Batch(vec![Statement {
+        sql: "SELECT 2".into(),
+        params: Vec::new(),
+        rows: true,
+    }]);
+    assert!(c.call("c", far(), "main", batch, None).await.is_ok());
+    assert!(c.call("c", far(), "main", select(), None).await.is_ok());
+    assert_eq!(s.seen.accepted.load(Ordering::SeqCst), 1, "reused");
+    assert_eq!(
+        *s.seen.sql.lock().unwrap(),
+        ["SELECT 1", "BEGIN", "SELECT 2", "COMMIT", "SELECT 1"]
+    );
+    let startup = s.seen.startup.lock().unwrap().clone();
+    for kept in [
+        "user",
+        "database",
+        "client_encoding",
+        "DateStyle",
+        "TimeZone",
+    ] {
+        assert!(startup.contains(&kept.to_owned()), "{kept}: {startup:?}");
+    }
+    for left in [
+        "statement_timeout",
+        "idle_in_transaction_session_timeout",
+        "bytea_output",
+        "extra_float_digits",
+        "IntervalStyle",
+    ] {
+        assert!(!startup.contains(&left.to_owned()), "{left}: {startup:?}");
+    }
+    // A read-only binding through a pooler: no startup parameter for it,
+    // each call read-only all the same.
+    let s = server(Mode::Answer).await;
+    let c = keyed(opened(s.addr), &plain_url(s.addr), true, true);
+    assert!(c.call("c", far(), "main", select(), None).await.is_ok());
+    assert_eq!(
+        *s.seen.sql.lock().unwrap(),
+        [
+            "SELECT pg_catalog.set_config('transaction_read_only', 'on', true)",
+            "SELECT 1",
+        ]
+    );
+    assert!(
+        !s.seen
+            .startup
+            .lock()
+            .unwrap()
+            .contains(&"default_transaction_read_only".to_owned())
+    );
+    // Several hosts through poolers: the role query, whatever the
+    // statuses say.
+    let a = server(Mode::Answer).await;
+    let b = server(Mode::Answer).await;
+    a.seen.role.store(STANDBY, Ordering::SeqCst);
+    let addrs = [a.addr, b.addr];
+    let c = keyed(opening(&addrs), &url_of(&addrs), false, true);
+    assert!(c.call("c", far(), "main", select(), None).await.is_ok());
+    assert_eq!(ran(&b, "SELECT 1"), 1);
+    for s in [&a, &b] {
+        assert!(
+            s.seen
+                .sql
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|q| q.starts_with("SELECT pg_catalog.pg_is_in_recovery()"))
+        );
+    }
+}
+
+/// A deploy that changes `read-only` or `pooler` builds a new pool: its
+/// sessions open with the new settings.
+#[tokio::test]
+async fn a_change_of_keys_builds_a_new_pool() {
+    let s = server(Mode::Answer).await;
+    let c = keyed(opened(s.addr), &plain_url(s.addr), false, false);
+    assert!(c.call("c", far(), "main", select(), None).await.is_ok());
+    let mut b = binding(2, &["c"]);
+    b.read_only = true;
+    c.set_bindings(BTreeMap::from([("main".to_owned(), b)]));
+    assert!(c.call("c", far(), "main", select(), None).await.is_ok());
+    assert_eq!(s.seen.accepted.load(Ordering::SeqCst), 2);
+    assert!(matches!(
+        c.call("c", far(), "main", insert(), None).await,
+        Err(Failure::NotAllowed(_))
+    ));
+}
+
+/// Through a pooler, a statement given up on is cancelled while the
+/// connection that sent it is still open (a pooler forwards a cancel only
+/// for a client still connected), holding a second socket of the node's
+/// budget meanwhile; both are given back once the cancel was answered.
+#[tokio::test]
+async fn through_a_pooler_the_cancel_goes_before_the_close_within_the_socket_budget() {
+    let s = server(Mode::Stall).await;
+    let c = keyed(opened(s.addr), &plain_url(s.addr), false, true);
+    let sockets = c.sockets_available();
+    assert_eq!(
+        c.call("c", far(), "main", select(), Some(100))
+            .await
+            .unwrap_err(),
+        Failure::Timeout
+    );
+    eventually("the cancel sent", || {
+        s.seen.cancels.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    assert_eq!(
+        s.seen.open_at_cancel.load(Ordering::SeqCst),
+        2,
+        "the stalled session was still open when the cancel came"
+    );
+    eventually("closing ends", || c.counts("main") == Some((0, 0, 0))).await;
+    eventually("the session closed", || {
+        s.seen.closed.load(Ordering::SeqCst) == 2
+    })
+    .await;
+    eventually("every socket back", || c.sockets_available() == sockets).await;
 }

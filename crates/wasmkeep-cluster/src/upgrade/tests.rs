@@ -2343,6 +2343,47 @@ fn a_url_with_several_hosts_needs_the_floor_at_0_15() {
     );
 }
 
+/// ADR 0032, section 3 (0.15): a version whose connection line carries
+/// `read-only` or `pooler` needs the floor at 0.15 and every live node at
+/// 0.15 announcing `connect`; a node of 0.14 (which refuses the manifest
+/// whole) is named before the floor; a version without them is never
+/// asked.
+#[test]
+fn connection_keys_need_the_floor_at_0_15() {
+    let words = "take front ends flush rate_limits assets apart connect connect-redis";
+    let new = node("new", "0.15.0", "live", words);
+    let old = node("old", "0.14.1", "live", words);
+    let quiet = node(
+        "quiet",
+        "0.15.0",
+        "live",
+        "take front ends flush rate_limits assets apart",
+    );
+    assert_eq!(connection_keys(true, Ok(Some(v(0, 15))), [&new]), Ok(()));
+    let e = connection_keys(true, Ok(Some(v(0, 14))), [&new]).unwrap_err();
+    assert!(matches!(e, Blocked::Floor { .. }), "{e}");
+    assert!(e.to_string().contains("connection keys"), "{e}");
+    for floor in [v(0, 14), v(0, 15)] {
+        let e = connection_keys(true, Ok(Some(floor)), [&new, &old]).unwrap_err();
+        assert!(matches!(e, Blocked::OlderNodes { .. }), "{e}");
+        assert!(e.to_string().contains("old (0.14.1)"), "{e}");
+    }
+    assert!(matches!(
+        connection_keys(true, Ok(Some(v(0, 15))), [&new, &quiet]),
+        Err(Blocked::Nodes {
+            word: "connect",
+            ..
+        })
+    ));
+    for floor in [Ok(Some(v(0, 13))), Err(Unknown { len: 3 })] {
+        assert_eq!(connection_keys(false, floor, [&old]), Ok(()));
+    }
+    assert_eq!(
+        format("connection keys").map(|r| r.since),
+        Some(CONNECTION_KEYS_SINCE)
+    );
+}
+
 /// A move request with an id (ADR 0017, amendment of 2026-12-10) is
 /// written only once the app's floor is at 0.14 and no live node is
 /// older: a node of 0.13 skips its key and never expires it.

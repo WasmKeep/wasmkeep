@@ -162,13 +162,26 @@ esac
         self.assertNotIn('the S3 suites', result.stdout)
 
     def docker(self, ready=True):
+        # `logs` answers as a PgBouncer listening on whatever port it was
+        # given (`LISTEN_PORT=N` among the run's arguments, kept in a file).
         self.write('bin/docker', '''#!/bin/sh
 echo "docker $*" >> "$CALLS"
+for a in "$@"; do
+  case "$a" in LISTEN_PORT=*) echo "${a#LISTEN_PORT=}" > "$CALLS.pgbouncer" ;; esac
+done
 case "$1" in
   port) echo 127.0.0.1:55432 ;;
   exec) [ -n "%s" ] || exit 1 ;;
+  logs) [ -f "$CALLS.pgbouncer" ] && echo "LOG listening on 127.0.0.1:$(cat "$CALLS.pgbouncer")" ;;
 esac
+exit 0
 ''' % ('ready' if ready else ''), executable=True)
+
+    def given_pair_and_pooler(self):
+        """The failover pair and the PgBouncer named, so that none is started."""
+        self.env['WASMKEEP_TEST_POSTGRES_PRIMARY_URL'] = 'postgres://u:secret@primary.invalid/x'
+        self.env['WASMKEEP_TEST_POSTGRES_STANDBY_URL'] = 'postgres://u:secret@standby.invalid/x'
+        self.env['WASMKEEP_TEST_PGBOUNCER_URL'] = 'postgres://u:secret@pgbouncer.invalid/x'
 
     def test_connect_without_a_runtime_is_listed_as_not_run(self):
         self.write('crates/wasmkeep-server/tests/connect_postgres.rs', '')
@@ -244,6 +257,7 @@ esac
         self.write('crates/wasmkeep-server/tests/connect_postgres.rs', '')
         self.env['WASMKEEP_TEST_POSTGRES_URL'] = 'postgres://u:secret@db.invalid/x'
         self.env['WASMKEEP_TEST_REDIS_URL'] = 'redis://:secret@cache.invalid'
+        self.given_pair_and_pooler()
         result, calls = self.run_check('--connect')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertNotIn('\ndocker ', '\n' + calls)
@@ -251,6 +265,28 @@ esac
         self.assertIn('the Redis restart test', result.stdout)
         self.assertIn('--test connect_postgres -E', calls)
         self.assertIn('pg=postgres://u:secret@db.invalid/x', calls)
+        self.assertNotIn('secret', result.stdout + result.stderr)
+
+    def test_connect_starts_the_failover_pair_and_a_pgbouncer_beside_the_given_database(self):
+        self.docker()
+        self.write('crates/wasmkeep-server/tests/connect_postgres.rs', '')
+        self.env['WASMKEEP_TEST_POSTGRES_URL'] = 'postgres://u:secret@db.invalid:5432/x'
+        self.env['WASMKEEP_TEST_REDIS_URL'] = 'redis://:secret@cache.invalid'
+        result, calls = self.run_check('--connect')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        # The pair on a network of its own; the standby streams from the
+        # primary.
+        self.assertIn('docker network create wasmkeep-connect-net-', calls)
+        self.assertIn('pg_basebackup -h wasmkeep-connect-primary-', calls)
+        # PgBouncer in transaction mode in front of the given database,
+        # and the PostgreSQL suite run again through it.
+        self.assertIn('POOL_MODE=transaction', calls)
+        self.assertIn('DATABASE_URL=postgres://u:secret@db.invalid:5432/x', calls)
+        self.assertRegex(calls, r'pg=postgres://u:secret@127\.0\.0\.1:\d+/x')
+        self.assertIn('--locked --test connect_postgres flags=', calls)
+        for c in ('primary', 'standby', 'pgbouncer'):
+            self.assertIn('docker rm -f wasmkeep-connect-' + c + '-', calls)
+        self.assertIn('docker network rm wasmkeep-connect-net-', calls)
         self.assertNotIn('secret', result.stdout + result.stderr)
 
     def test_connect_failure_propagates_and_removes_the_container(self):

@@ -20,3 +20,16 @@ What 0.15.0 changes for an operator, in one list:
   `wasmkeep cluster upgrade finalize` once every node runs 0.15, then
   set it. A node's own `--connection` file is not gated; give it such a
   URL only once that node runs 0.15.
+- **A PostgreSQL binding follows a failover, and takes `read-only` and
+  `pooler`.** With several hosts in its URL, a binding connects to the
+  host that takes writes and follows a promoted standby without a
+  restart ([failover](../connect-postgres.md#failover)); a URL of one
+  host behaves as in 0.14. The new keys `read-only = true` and
+  `pooler = "transaction"` on a `[connections.<binding>]` table are
+  written into the version's manifest, which a node of 0.14 cannot read:
+  during the roll a deploy with either is refused, naming the node of
+  0.14 that blocks, and before the finalize naming the floor. Finalize,
+  then deploy them. A binding that reached PgBouncer in 0.14 through
+  `ignore_startup_parameters` keeps working unchanged; say
+  `pooler = "transaction"` once finalized to stop the `DISCARD ALL` after
+  each call ([through PgBouncer](../connect-postgres.md#through-pgbouncer)).

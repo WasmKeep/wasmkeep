@@ -418,6 +418,56 @@ pub fn connection_hosts<'a>(
     gate(&CONNECTION_HOSTS, floor, live)
 }
 
+/// The version from which a connection's manifest line may carry the keys
+/// `read-only` and `pooler`.
+pub const CONNECTION_KEYS_SINCE: Minor = m(0, 15);
+
+/// The row of a connection line with the keys of 0.15 (`read-only`,
+/// `pooler=transaction` after the classes; ADR 0032, section 3): a node
+/// before 0.15 reads such a line as not a connection line and refuses the
+/// whole manifest, so a version with one is written only when the app's
+/// floor is at 0.15 and every live node of the app runs 0.15 or later and
+/// announces `connect`. A line without them keeps its bytes and its
+/// version id.
+pub const CONNECTION_KEYS: Format = row(
+    "connection keys",
+    CONNECTION_KEYS_SINCE,
+    Rule::Gate(&["connect"]),
+    "a_connection_line_with_keys_an_older_reader_does_not_know_is_refused",
+);
+
+/// Whether a version whose connections carry a key of 0.15 (`keys`) may
+/// be written now ([`CONNECTION_KEYS`]): every live node of the app at
+/// 0.15 or later, the floor at 0.15, and every node announcing `connect`.
+/// An older live node is named first: it is what blocks. Nothing is asked
+/// of a version without such a key.
+///
+/// # Errors
+/// What blocks, and what to do.
+pub fn connection_keys<'a>(
+    keys: bool,
+    floor: Result<Option<Minor>, floor::Unknown>,
+    live: impl IntoIterator<Item = &'a NodeInfo> + Clone,
+) -> Result<(), Blocked> {
+    if !keys {
+        return Ok(());
+    }
+    let nodes: Vec<String> = live
+        .clone()
+        .into_iter()
+        .filter(|n| Minor::of_node_version(&n.version).is_none_or(|v| v < CONNECTION_KEYS_SINCE))
+        .map(|n| format!("{} ({})", n.id, n.version))
+        .collect();
+    if !nodes.is_empty() {
+        return Err(Blocked::OlderNodes {
+            format: CONNECTION_KEYS.name,
+            needs: CONNECTION_KEYS_SINCE,
+            nodes,
+        });
+    }
+    gate(&CONNECTION_KEYS, floor, live)
+}
+
 /// The row of a move request with an id of its own
 /// (`<target>.<id>`, [`crate::control::checked_move_key_with_id`]; ADR
 /// 0017, amendment of 2026-12-10): new in 0.14, behind the floor, with no
@@ -625,6 +675,7 @@ pub const FORMATS: &[Format] = &[
     CONNECTION_SECRETS,
     CONNECT_REDIS,
     CONNECTION_HOSTS,
+    CONNECTION_KEYS,
     row(
         "wasmkeep-app-deleted 1",
         m(0, 4),

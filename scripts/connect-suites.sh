@@ -11,6 +11,14 @@
 # The same for WASMKEEP_TEST_REDIS_URL and a Valkey; under podman, which
 # keeps a container's published port across a restart, it also gives the
 # restart test its command (WASMKEEP_TEST_REDIS_RESTART).
+# The failover test needs a primary and its streaming standby of its own
+# (WASMKEEP_TEST_POSTGRES_PRIMARY_URL and WASMKEEP_TEST_POSTGRES_STANDBY_URL;
+# the test promotes the standby, so the pair serves one run): without both,
+# this starts the pair in two containers on a network of their own.
+# The PostgreSQL suite then runs a second time through a PgBouncer in
+# transaction mode (WASMKEEP_TEST_PGBOUNCER_URL, a PgBouncer in front of the
+# database WASMKEEP_TEST_POSTGRES_URL names; without it, this starts one on
+# the host's network, in front of that database).
 # With neither a URL nor a runtime, it runs nothing and says so: the line
 # goes to $CONNECT_SKIPPED, which check.sh lists as not run. It installs
 # nothing.
@@ -23,6 +31,7 @@ cd "$(dirname "$0")/.."
 # qualified, since podman does not always resolve a short name.
 POSTGRES_IMAGE=docker.io/library/postgres:18.4
 VALKEY_IMAGE=docker.io/valkey/valkey:8.1.13
+PGBOUNCER_IMAGE=docker.io/edoburu/pgbouncer:v1.25.1-p0
 skipped_list=${CONNECT_SKIPPED:-/dev/null}
 not_run() { echo "not run: $*"; echo "$*" >> "$skipped_list"; }
 
@@ -47,13 +56,41 @@ fi
 runtime=
 container=
 valkey=
+pair_primary=
+pair_standby=
+pair_net=
+pgbouncer=
 cleanup() {
-  if [ -n "$container" ]; then "$runtime" rm -f "$container" >/dev/null 2>&1 || true; fi
-  if [ -n "$valkey" ]; then "$runtime" rm -f "$valkey" >/dev/null 2>&1 || true; fi
+  for c in "$container" "$valkey" "$pair_primary" "$pair_standby" "$pgbouncer"; do
+    if [ -n "$c" ]; then "$runtime" rm -f "$c" >/dev/null 2>&1 || true; fi
+  done
+  if [ -n "$pair_net" ]; then "$runtime" network rm "$pair_net" >/dev/null 2>&1 || true; fi
 }
 trap cleanup EXIT
 
-if [ -z "${WASMKEEP_TEST_POSTGRES_URL:-}" ] || [ -z "${WASMKEEP_TEST_REDIS_URL:-}" ]; then
+# A free TCP port of 127.0.0.1 (nothing answers on it).
+free_port() {
+  local p
+  for p in $(shuf -i 20000-60000 -n 50); do
+    if ! (exec 3<>"/dev/tcp/127.0.0.1/$p") 2>/dev/null; then echo "$p"; return 0; fi
+  done
+  return 1
+}
+
+# Waits until `pg_isready` in container $1 answers on 127.0.0.1:$2.
+wait_postgres() {
+  local _
+  for _ in $(seq 1 60); do
+    if "$runtime" exec "$1" pg_isready -q -h 127.0.0.1 -p "$2" -U postgres; then return 0; fi
+    sleep 1
+  done
+  echo "PostgreSQL in $1 did not answer within 60 s" >&2
+  "$runtime" logs "$1" >&2 || true
+  return 1
+}
+
+if [ -z "${WASMKEEP_TEST_POSTGRES_URL:-}" ] || [ -z "${WASMKEEP_TEST_REDIS_URL:-}" ] \
+  || [ -z "${WASMKEEP_TEST_POSTGRES_STANDBY_URL:-}" ] || [ -z "${WASMKEEP_TEST_PGBOUNCER_URL:-}" ]; then
   # A runtime whose daemon does not answer counts as none.
   for candidate in docker podman; do
     if command -v "$candidate" >/dev/null 2>&1 && "$candidate" info >/dev/null 2>&1; then
@@ -95,6 +132,68 @@ else
   echo "PostgreSQL suites against $POSTGRES_IMAGE ($runtime, 127.0.0.1:$port)"
 fi
 
+# The failover pair: a primary, and a standby streaming from it, which the
+# failover test promotes.
+if [ -n "${WASMKEEP_TEST_POSTGRES_PRIMARY_URL:-}" ] && [ -n "${WASMKEEP_TEST_POSTGRES_STANDBY_URL:-}" ]; then
+  echo 'The failover test against the pair WASMKEEP_TEST_POSTGRES_PRIMARY_URL and _STANDBY_URL name'
+elif [ -z "$runtime" ]; then
+  not_run 'the PostgreSQL failover test (no docker or podman answering; or set WASMKEEP_TEST_POSTGRES_PRIMARY_URL and WASMKEEP_TEST_POSTGRES_STANDBY_URL)'
+else
+  pair_net=wasmkeep-connect-net-$$
+  "$runtime" network create "$pair_net" >/dev/null
+  pair_primary=wasmkeep-connect-primary-$$
+  "$runtime" run -d --rm --name "$pair_primary" --network "$pair_net" \
+    -e POSTGRES_USER=postgres -e POSTGRES_PASSWORD=connect-test -e POSTGRES_DB=connect_test \
+    -p 127.0.0.1::5432 "$POSTGRES_IMAGE" >/dev/null
+  wait_postgres "$pair_primary" 5432
+  # Replication connections from the network, with the password.
+  "$runtime" exec "$pair_primary" bash -c \
+    'echo "host replication all all scram-sha-256" >> "$PGDATA/pg_hba.conf"'
+  "$runtime" exec "$pair_primary" psql -q -U postgres -d connect_test -c 'SELECT pg_reload_conf()' >/dev/null
+  pair_standby=wasmkeep-connect-standby-$$
+  "$runtime" run -d --rm --name "$pair_standby" --network "$pair_net" --user postgres \
+    -e PGPASSWORD=connect-test -p 127.0.0.1::5432 --entrypoint bash "$POSTGRES_IMAGE" -c \
+    "pg_basebackup -h $pair_primary -U postgres -D /tmp/standby -R -X stream && chmod 700 /tmp/standby && exec postgres -D /tmp/standby" >/dev/null
+  wait_postgres "$pair_standby" 5432
+  pport=$("$runtime" port "$pair_primary" 5432/tcp | sed -n 's/.*:\([0-9][0-9]*\)$/\1/p' | head -n 1)
+  sport=$("$runtime" port "$pair_standby" 5432/tcp | sed -n 's/.*:\([0-9][0-9]*\)$/\1/p' | head -n 1)
+  if [ -z "$pport" ] || [ -z "$sport" ]; then echo "no host port published for the failover pair" >&2; exit 1; fi
+  export WASMKEEP_TEST_POSTGRES_PRIMARY_URL="postgres://postgres:connect-test@127.0.0.1:$pport/connect_test"
+  export WASMKEEP_TEST_POSTGRES_STANDBY_URL="postgres://postgres:connect-test@127.0.0.1:$sport/connect_test"
+  echo "The failover test against a primary and its standby ($runtime, 127.0.0.1:$pport and :$sport)"
+fi
+
+# PgBouncer in transaction mode, in front of the database of the suites.
+if [ -n "${WASMKEEP_TEST_PGBOUNCER_URL:-}" ]; then
+  echo 'The PostgreSQL suite again through the PgBouncer WASMKEEP_TEST_PGBOUNCER_URL names'
+elif [ -z "$runtime" ]; then
+  not_run 'the PostgreSQL suite through PgBouncer (no docker or podman answering; or set WASMKEEP_TEST_PGBOUNCER_URL)'
+else
+  bport=$(free_port)
+  pgbouncer=wasmkeep-connect-pgbouncer-$$
+  # The host's network: the database may be a service of the host's
+  # (CI's) or the container above, published on the loopback.
+  "$runtime" run -d --rm --name "$pgbouncer" --network host \
+    -e DATABASE_URL="$WASMKEEP_TEST_POSTGRES_URL" -e POOL_MODE=transaction \
+    -e AUTH_TYPE=scram-sha-256 -e LISTEN_ADDR=127.0.0.1 -e LISTEN_PORT="$bport" \
+    -e MAX_CLIENT_CONN=200 -e DEFAULT_POOL_SIZE=20 "$PGBOUNCER_IMAGE" >/dev/null
+  ready=false
+  for _ in $(seq 1 30); do
+    if "$runtime" logs "$pgbouncer" 2>&1 | grep -q "listening on 127.0.0.1:$bport"; then
+      ready=true; break
+    fi
+    sleep 1
+  done
+  if ! $ready; then
+    echo "PgBouncer did not listen within 30 s" >&2
+    "$runtime" logs "$pgbouncer" >&2 || true
+    exit 1
+  fi
+  export WASMKEEP_TEST_PGBOUNCER_URL
+  WASMKEEP_TEST_PGBOUNCER_URL=$(printf '%s' "$WASMKEEP_TEST_POSTGRES_URL" | sed -E "s#@[^/]+/#@127.0.0.1:$bport/#")
+  echo "The PostgreSQL suite again through $PGBOUNCER_IMAGE in transaction mode ($runtime, 127.0.0.1:$bport)"
+fi
+
 if [ -n "${WASMKEEP_TEST_REDIS_URL:-}" ]; then
   echo 'Redis suites against the server WASMKEEP_TEST_REDIS_URL names'
   if [ -z "${WASMKEEP_TEST_REDIS_RESTART:-}" ]; then
@@ -130,3 +229,13 @@ fi
 
 cargo nextest run --build-jobs 4 --test-threads "$threads" -p wasmkeep-server --locked "${tests[@]}" \
   -E 'binary(/^connect_/) | (binary(=cluster) & test(/^connect::/))'
+
+# The PostgreSQL suite through the pooler: the binding says
+# `pooler = "transaction"` (WASMKEEP_TEST_POSTGRES_POOLER); the tests a
+# pooler in transaction mode cannot hold skip themselves and say why.
+if [ -n "${WASMKEEP_TEST_PGBOUNCER_URL:-}" ]; then
+  WASMKEEP_TEST_POSTGRES_URL=$WASMKEEP_TEST_PGBOUNCER_URL WASMKEEP_TEST_POSTGRES_POOLER=transaction \
+    WASMKEEP_TEST_POSTGRES_PRIMARY_URL='' WASMKEEP_TEST_POSTGRES_STANDBY_URL='' \
+    cargo nextest run --build-jobs 4 --test-threads "$threads" -p wasmkeep-server --locked \
+    --test connect_postgres
+fi

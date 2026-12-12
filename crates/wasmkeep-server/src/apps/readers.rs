@@ -424,6 +424,14 @@ impl AppRef {
                     DeployError::Refused(format!("{app}: connection {binding} (redis): {e}"))
                 })?;
             }
+            // A connection line with `read-only` or `pooler` (0.15): a node
+            // of 0.14 reads it as no connection line and refuses the
+            // manifest whole.
+            if let Some((binding, _)) = manifest.connections.iter().find(|(_, c)| c.has_keys()) {
+                upgrade::connection_keys(true, readers.floor().clone(), readers.live()).map_err(
+                    |e| DeployError::Refused(format!("{app}: connection {binding}: {e}")),
+                )?;
+            }
         }
         // A `peer-held` class (manifest format 9, ADR 0046): the live
         // nodes without `witness` named first (beside a node of the

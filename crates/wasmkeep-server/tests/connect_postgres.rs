@@ -7,6 +7,16 @@
 //! test passes without doing anything when it is not set. The server is
 //! reached over plain TCP on the loopback, so the URL gets
 //! `sslmode=disable` and the node `--allow-connection` for its address.
+//!
+//! With `WASMKEEP_TEST_POSTGRES_POOLER=transaction` the URL names a
+//! PgBouncer in transaction mode and every binding says
+//! `pooler = "transaction"`: the suite runs through it, and the tests a
+//! pooler in transaction mode cannot hold (session state, one session per
+//! connection) skip themselves, saying why.
+//!
+//! The failover test is gated on `WASMKEEP_TEST_POSTGRES_PRIMARY_URL` and
+//! `WASMKEEP_TEST_POSTGRES_STANDBY_URL`: a primary and its streaming
+//! standby, superuser, which the test promotes (so a pair serves one run).
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test code
 
@@ -28,7 +38,17 @@ mod guests;
 /// The test database's URL with `sslmode=disable`, and its address; `None`
 /// when the suite is not configured.
 fn database() -> Option<(String, SocketAddr)> {
-    let url = std::env::var("WASMKEEP_TEST_POSTGRES_URL").ok()?;
+    database_at("WASMKEEP_TEST_POSTGRES_URL")
+}
+
+/// Whether the suite runs through a pooler in transaction mode.
+fn pooler() -> bool {
+    std::env::var("WASMKEEP_TEST_POSTGRES_POOLER").is_ok_and(|p| p == "transaction")
+}
+
+/// The URL the variable `var` holds, as [`database`] reads it.
+fn database_at(var: &str) -> Option<(String, SocketAddr)> {
+    let url = std::env::var(var).ok().filter(|u| !u.is_empty())?;
     let url = if url.contains("sslmode=") {
         url
     } else if url.contains('?') {
@@ -66,6 +86,8 @@ fn connection(pool: u32, max_rows: u64, max_bytes: u64) -> Connection {
         kind: "postgres".into(),
         pool,
         max_rows,
+        read_only: false,
+        pooler: pooler().then_some(wasmkeep_server::apps::Pooler::Transaction),
         max_bytes,
         classes: BTreeSet::from(["pg".to_owned()]),
     }
@@ -186,6 +208,20 @@ macro_rules! database_or_skip {
     };
 }
 
+/// Skips a test a pooler in transaction mode cannot hold, saying why.
+macro_rules! not_through_a_pooler {
+    ($why:literal) => {
+        if pooler() {
+            eprintln!(concat!(
+                "through a pooler in transaction mode: skipped (",
+                $why,
+                ")"
+            ));
+            return;
+        }
+    };
+}
+
 /// A table name of this test's own, so tests sharing the database do not
 /// meet.
 fn table(prefix: &str) -> String {
@@ -289,6 +325,10 @@ async fn statements_that_control_the_transaction_or_the_session_are_refused() {
 #[tokio::test(flavor = "multi_thread")]
 async fn session_state_never_reaches_the_next_caller() {
     let (url, db) = database_or_skip!();
+    not_through_a_pooler!(
+        "no DISCARD ALL and no startup parameters: what a call leaves in a server session can \
+         reach the next client of that session"
+    );
     let dir = tempfile::tempdir().unwrap();
     // One connection, so the next call is on the same session.
     let mut setup = Setup::new(&url, db);
@@ -524,6 +564,9 @@ async fn connections_never_exceed_the_pool() {
 #[tokio::test(flavor = "multi_thread")]
 async fn two_apps_never_share_a_session() {
     let (url, db) = database_or_skip!();
+    not_through_a_pooler!(
+        "the pooler lends server sessions per transaction: the backend pid is not a connection's"
+    );
     let (a_dir, b_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let mut a = Setup::new(&url, db);
     a.app = "one";
@@ -604,12 +647,19 @@ async fn the_url_is_in_no_answer_or_metric() {
         assert!(!format!("{:?}", node.service).contains(secret));
     }
     assert!(metrics.contains("wasmkeep_connect_connects_total{"));
-    assert!(metrics.contains("outcome=\"auth\""), "the cause is counted");
+    // The cause is counted: through a pooler, under the label of the
+    // error the pooler answers with, which is its own.
+    if !pooler() {
+        assert!(metrics.contains("outcome=\"auth\""), "the cause is counted");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_statement_on_a_connection_the_server_closed_runs_once() {
     let (url, db) = database_or_skip!();
+    not_through_a_pooler!(
+        "an idle client of the pooler holds no server session: there is none of its own to end"
+    );
     let dir = tempfile::tempdir().unwrap();
     let mut setup = Setup::new(&named(&url, "k2closed"), db);
     setup
@@ -677,7 +727,12 @@ async fn an_event_stopped_inside_a_batch_leaves_nothing_of_it() {
             &node,
             "q",
             "query?b=admin",
-            "SELECT count(*) FROM pg_stat_activity WHERE query LIKE '%pg_sleep%' AND query NOT LIKE '%pg_stat_activity%'",
+            &format!(
+                "SELECT count(*) FROM pg_stat_activity WHERE query LIKE '%pg_sleep%' AND query NOT LIKE '%pg_stat_activity%'{}",
+                // Through a pooler the server session may stay, idle in
+                // the pooler's pool, showing its last statement.
+                if pooler() { " AND state <> 'idle'" } else { "" }
+            ),
         )
         .await
             == "Int64(0)"
@@ -708,4 +763,421 @@ async fn an_event_stopped_inside_a_batch_leaves_nothing_of_it() {
         .await,
         "Int64(2)"
     );
+}
+
+/// A row of `t` with `id`: whether the binding `b` sees one.
+async fn has_row(node: &Node, b: &str, t: &str, id: i64) -> bool {
+    let n = post(
+        node,
+        "check",
+        &format!("query?b={b}"),
+        &format!("SELECT count(*) FROM {t} WHERE id = {id}"),
+    )
+    .await;
+    assert!(n.starts_with("Int64("), "{b}: {n}");
+    n == "Int64(1)"
+}
+
+/// `read-only = true`, on the primary itself: `exec` and `batch` are
+/// refused before anything is sent, and a write slipped into a `query`
+/// is refused by the server, the session being read-only. Through a
+/// pooler too (no startup parameter: each call's transaction is made
+/// read-only).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_read_only_binding_never_writes_even_on_a_primary() {
+    let (url, db) = database_or_skip!();
+    let dir = tempfile::tempdir().unwrap();
+    let mut ro = connection(2, 100, 65_536);
+    ro.read_only = true;
+    let node = Setup::new(&url, db)
+        .binding("ro", named(&url, "k2readonly"), ro)
+        .start(dir.path())
+        .await;
+    let t = table("ro");
+    post(
+        &node,
+        "a",
+        "exec",
+        &format!("CREATE TABLE {t} (id bigint PRIMARY KEY)"),
+    )
+    .await;
+    let e = post(
+        &node,
+        "a",
+        "exec?b=ro",
+        &format!("INSERT INTO {t} VALUES (1)"),
+    )
+    .await;
+    assert!(e.contains("NotAllowed") && e.contains("read-only"), "{e}");
+    let e = post(
+        &node,
+        "a",
+        "batch?b=ro",
+        &format!("INSERT INTO {t} VALUES (2)"),
+    )
+    .await;
+    assert!(e.contains("NotAllowed") && e.contains("read-only"), "{e}");
+    // Refused before the connect: the binding opened no session.
+    assert_eq!(
+        post(
+            &node,
+            "a",
+            "query",
+            "SELECT count(*) FROM pg_stat_activity WHERE application_name = 'k2readonly'",
+        )
+        .await,
+        "Int64(0)"
+    );
+    for write in [
+        format!("INSERT INTO {t} VALUES (3) RETURNING id"),
+        format!("WITH w AS (INSERT INTO {t} VALUES (4) RETURNING id) SELECT * FROM w"),
+    ] {
+        let e = post(&node, "a", "query?b=ro", &write).await;
+        assert!(e.contains("sqlstate: \"25006\""), "{write}: {e}");
+    }
+    assert_eq!(
+        post(&node, "a", "query?b=ro", "SHOW transaction_read_only").await,
+        "Text(\"on\")"
+    );
+    // A read works; nothing was written.
+    assert_eq!(
+        post(
+            &node,
+            "a",
+            "query?b=ro",
+            &format!("SELECT count(*) FROM {t}")
+        )
+        .await,
+        "Int64(0)"
+    );
+    // The guest cannot turn it off for its call.
+    let e = post(
+        &node,
+        "a",
+        "query?b=ro",
+        "SELECT set_config('transaction_read_only', 'off', true)",
+    )
+    .await;
+    assert!(e.contains("error"), "{e}");
+    post(&node, "a", "exec", &format!("DROP TABLE {t}")).await;
+}
+
+/// A TCP relay to one server that the test can cut: every connection
+/// through it closed and the port refusing new ones, as a stopped server
+/// looks to a client; and open again, on the same port.
+struct Relay {
+    addr: SocketAddr,
+    to: SocketAddr,
+    stop: Option<tokio::sync::watch::Sender<bool>>,
+}
+
+impl Relay {
+    async fn open(to: SocketAddr, at: Option<SocketAddr>) -> Self {
+        let listener = TcpListener::bind(at.unwrap_or_else(|| "127.0.0.1:0".parse().unwrap()))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (stop, stopped) = tokio::sync::watch::channel(false);
+        tokio::spawn(async move {
+            let mut accept_stop = stopped.clone();
+            loop {
+                tokio::select! {
+                    _ = accept_stop.changed() => return,
+                    accepted = listener.accept() => {
+                        let Ok((mut client, _)) = accepted else { return };
+                        let mut cut = stopped.clone();
+                        tokio::spawn(async move {
+                            let Ok(mut server) = TcpStream::connect(to).await else { return };
+                            tokio::select! {
+                                _ = cut.changed() => {}
+                                _ = tokio::io::copy_bidirectional(&mut client, &mut server) => {}
+                            }
+                        });
+                    }
+                }
+            }
+        });
+        Self {
+            addr,
+            to,
+            stop: Some(stop),
+        }
+    }
+
+    /// Every connection closed, the port refusing.
+    fn cut(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(true);
+        }
+    }
+
+    /// Open again on the same port.
+    async fn reopen(&mut self) {
+        let again = Self::open(self.to, Some(self.addr)).await;
+        self.stop = again.stop;
+    }
+}
+
+/// What a write's answer says was done.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Said {
+    Done,
+    /// Refused, by the node or the server: not done.
+    NotDone,
+    /// `unknown-outcome` or `timeout`: either.
+    Unknown,
+}
+
+fn said(answer: &str) -> Said {
+    if answer == "changed 1" {
+        Said::Done
+    } else if answer.contains("UnknownOutcome") || answer.contains("Timeout") {
+        Said::Unknown
+    } else if answer.contains("Unavailable") || answer.contains("sqlstate") {
+        Said::NotDone
+    } else {
+        panic!("an answer outside the failure list: {answer}")
+    }
+}
+
+/// Writes `t` rows from `first` up through the binding `main`, one at a
+/// time, until `stop`: each id and what its answer said.
+fn writer(
+    node: std::sync::Arc<Node>,
+    t: String,
+    first: i64,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> tokio::task::JoinHandle<Vec<(i64, Said)>> {
+    tokio::spawn(async move {
+        let mut out = Vec::new();
+        let mut id = first;
+        while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+            let answer = post(
+                &node,
+                "w",
+                "exec",
+                &format!("INSERT INTO {t} VALUES ({id})"),
+            )
+            .await;
+            out.push((id, said(&answer)));
+            id += 1;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        out
+    })
+}
+
+/// Waits until `cond` holds, for at most `secs`.
+async fn within(secs: u64, what: &str, mut cond: impl AsyncFnMut() -> bool) {
+    let until = std::time::Instant::now() + Duration::from_secs(secs);
+    while std::time::Instant::now() < until {
+        if cond().await {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    panic!("{what}: not within {secs} s");
+}
+
+/// Every write that said done is on the old primary or the new one; every
+/// one that said not done is on neither.
+async fn no_call_reported_done_that_was_not(node: &Node, t: &str, writes: &[(i64, Said)]) {
+    for (id, said) in writes {
+        let there = has_row(node, "p", t, *id).await || has_row(node, "s", t, *id).await;
+        match said {
+            Said::Done => assert!(there, "{id} was reported done and is on neither server"),
+            Said::NotDone => assert!(!there, "{id} was reported not done and is there"),
+            Said::Unknown => {}
+        }
+    }
+}
+
+/// A primary stopped and its standby promoted under calls (ADR 0032,
+/// amendment of 2026-12-12): a binding listing both reaches the standby
+/// only once it takes writes, answers again without a restart, and no
+/// call is reported done that was not. A call cut by the stop answers
+/// `unknown-outcome`; one with no host to take it, `unavailable`, with
+/// nothing sent. Then the new primary turns read-only
+/// (`default_transaction_read_only` and a reload) and the old one comes
+/// back: the binding's sessions on the first are closed and its writes go
+/// to the second. A `read-only` binding over both prefers the standby.
+///
+/// The primary is "stopped" by cutting a relay in front of it: to the node
+/// it is a stopped server, while the test still reads it to check where
+/// each write landed (the standby replicates asynchronously, so a write
+/// the primary acknowledged may be missing from the promoted standby:
+/// that is the database's to say, not the node's).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failover_under_calls_is_followed_without_a_restart() {
+    let Some((primary_url, primary)) = database_at("WASMKEEP_TEST_POSTGRES_PRIMARY_URL") else {
+        eprintln!("WASMKEEP_TEST_POSTGRES_PRIMARY_URL is not set: skipped");
+        return;
+    };
+    let Some((standby_url, standby)) = database_at("WASMKEEP_TEST_POSTGRES_STANDBY_URL") else {
+        eprintln!("WASMKEEP_TEST_POSTGRES_STANDBY_URL is not set: skipped");
+        return;
+    };
+    let mut relay = Relay::open(primary, None).await;
+    // `main` and `reader` list the relayed primary and the standby, by the
+    // URL's grammar; `p` and `s` reach each server alone.
+    let both = |url: &str, first: SocketAddr| {
+        url.replacen(&format!("@{primary}/"), &format!("@{first},{standby}/"), 1)
+    };
+    let main_url = both(&primary_url, relay.addr);
+    let reader_url = both(&primary_url, primary);
+    assert_ne!(main_url, primary_url);
+    let mut reader = connection(2, 100, 65_536);
+    reader.read_only = true;
+    let dir = tempfile::tempdir().unwrap();
+    let mut setup = Setup::new(&main_url, primary)
+        .binding("reader", reader_url, reader)
+        .binding("p", primary_url.clone(), connection(1, 1000, 65_536))
+        .binding("s", standby_url, connection(1, 1000, 65_536));
+    setup
+        .connections
+        .insert("main".into(), connection(4, 100, 65_536));
+    setup.allow = vec![
+        relay.addr.to_string().parse().unwrap(),
+        primary.to_string().parse().unwrap(),
+        standby.to_string().parse().unwrap(),
+    ];
+    let node = std::sync::Arc::new(setup.start(dir.path()).await);
+    let t = table("failover");
+    assert_eq!(
+        post(
+            &node,
+            "a",
+            "exec?b=p",
+            &format!("CREATE TABLE {t} (id bigint PRIMARY KEY)"),
+        )
+        .await,
+        "changed 0"
+    );
+    within(30, "the table replicated", async || {
+        post(
+            &node,
+            "a",
+            "query?b=s",
+            &format!("SELECT to_regclass('{t}') IS NOT NULL"),
+        )
+        .await
+            == "Boolean(true)"
+    })
+    .await;
+
+    // Before: `main` writes on the primary, `reader` reads on the standby.
+    assert_eq!(
+        post(&node, "a", "query", "SELECT pg_is_in_recovery()").await,
+        "Boolean(false)"
+    );
+    assert_eq!(
+        post(&node, "a", "query?b=reader", "SELECT pg_is_in_recovery()").await,
+        "Boolean(true)"
+    );
+    let e = post(
+        &node,
+        "a",
+        "exec?b=reader",
+        &format!("INSERT INTO {t} VALUES (-1)"),
+    )
+    .await;
+    assert!(e.contains("NotAllowed"), "{e}");
+
+    // Writes under way; a long one in flight when the primary stops.
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let writes = writer(node.clone(), t.clone(), 1, stop.clone());
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let long = {
+        let (node, t) = (node.clone(), t.clone());
+        tokio::spawn(async move {
+            post(
+                &node,
+                "long",
+                "exec?ms=20000",
+                &format!("INSERT INTO {t} SELECT 1000000 FROM pg_sleep(3)"),
+            )
+            .await
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    relay.cut();
+    let cut = long.await.unwrap();
+    assert!(cut.contains("UnknownOutcome"), "a call in flight: {cut}");
+
+    // No host takes writes: `unavailable`, and nothing sent.
+    let none = post(
+        &node,
+        "u",
+        "exec",
+        &format!("INSERT INTO {t} VALUES (2000000)"),
+    )
+    .await;
+    assert!(none.contains("Unavailable"), "no primary: {none}");
+    // A second without a primary, for the writer's calls to meet it too.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+
+    // The standby promoted: the binding answers again, without a restart.
+    assert_eq!(
+        post(&node, "a", "query?b=s", "SELECT pg_promote()").await,
+        "Boolean(true)"
+    );
+    within(40, "a write after the promotion", async || {
+        post(&node, "a", "query", "SELECT pg_is_in_recovery()").await == "Boolean(false)"
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    let first = writes.await.unwrap();
+    let last_done = first
+        .iter()
+        .rev()
+        .find(|(_, s)| *s == Said::Done)
+        .map(|(id, _)| *id)
+        .unwrap();
+    assert!(
+        has_row(&node, "s", &t, last_done).await,
+        "the last write is on the new primary"
+    );
+    assert!(
+        first.iter().any(|(_, s)| *s == Said::NotDone),
+        "some writes found no primary: {first:?}"
+    );
+    assert!(!has_row(&node, "p", &t, 2_000_000).await);
+    assert!(!has_row(&node, "s", &t, 2_000_000).await);
+    no_call_reported_done_that_was_not(&node, &t, &first).await;
+
+    // The new primary turns read-only, the old one is back: the sessions
+    // on the first are closed (a write refused with 25006, or the status
+    // it reports after the reload) and the writes go to the second.
+    post(
+        &node,
+        "a",
+        "exec?b=s",
+        "ALTER SYSTEM SET default_transaction_read_only = on",
+    )
+    .await;
+    assert_eq!(
+        post(&node, "a", "query?b=s", "SELECT pg_reload_conf()").await,
+        "Boolean(true)"
+    );
+    relay.reopen().await;
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let writes = writer(node.clone(), t.clone(), 3_000_000, stop.clone());
+    within(40, "a write on the old primary again", async || {
+        post(
+            &node,
+            "a",
+            "query?b=p",
+            &format!("SELECT count(*) FROM {t} WHERE id >= 3000000"),
+        )
+        .await
+            != "Int64(0)"
+    })
+    .await;
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    let second = writes.await.unwrap();
+    no_call_reported_done_that_was_not(&node, &t, &second).await;
+    let (_, last) = second.last().copied().unwrap();
+    assert_eq!(last, Said::Done, "{second:?}");
+    relay.cut();
 }

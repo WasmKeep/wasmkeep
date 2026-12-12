@@ -20,12 +20,36 @@
 //! resolves the endpoint's name itself and checks every address it
 //! connects to, whichever list or answer the endpoint came from.
 //!
-//! The kinds carried today keep their single-host behaviour through it:
-//! the URL's hosts in order, the first that opens, and any idle connection
-//! for any call ([`FirstThatConnects`]).
+//! Redis keeps its single-host behaviour through it: the URL's hosts in
+//! order, the first that opens, and any idle connection for any call
+//! ([`FirstThatConnects`]). PostgreSQL connects to the host that takes
+//! writes, or prefers a standby for a `read-only` binding
+//! ([`super::pg_hosts`]).
 
 use super::pool::{Conn, Work};
+use crate::apps::{Connection, Pooler};
 use crate::secrets::{ConnectionKind, ConnectionUrl, Endpoint};
+
+/// What a binding's manifest line says of its sessions, beyond its caps
+/// (`read-only`, `pooler`): handed to its kind, and part of its pool's
+/// identity, so a deploy that changes one builds a new pool.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct Keys {
+    /// `read-only`: a standby preferred, sessions read-only, `exec` and
+    /// `batch` refused before anything is sent.
+    pub(super) read_only: bool,
+    /// `pooler = "transaction"`.
+    pub(super) pooler: bool,
+}
+
+impl Keys {
+    pub(super) fn of(connection: &Connection) -> Self {
+        Self {
+            read_only: connection.read_only,
+            pooler: connection.pooler == Some(Pooler::Transaction),
+        }
+    }
+}
 
 /// What an idle connection is to one call ([`Endpoints::fit`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,11 +84,13 @@ pub(super) trait Endpoints: Send + Sync {
     fn to_try(&self, url: &ConnectionUrl, work: &Work) -> Vec<Endpoint>;
 
     /// Whether `conn`, just opened and through its handshake, is on the
-    /// right endpoint. Refused, it is closed and the next endpoint is
-    /// tried. What it is judged by (a startup parameter, a role) is read
-    /// in the kind's handshake: this runs no I/O.
-    fn accept(&self, conn: &Conn) -> bool {
-        let _ = conn;
+    /// right endpoint; `tried` is its endpoint's place in the list
+    /// [`Self::to_try`] gave this connect (a kind that lists a host twice
+    /// tells the rounds apart by it). Refused, it is closed and the next
+    /// endpoint is tried. What it is judged by (a startup parameter, a
+    /// role) is read in the kind's handshake: this runs no I/O.
+    fn accept(&self, conn: &Conn, tried: usize) -> bool {
+        let _ = (conn, tried);
         true
     }
 
@@ -88,10 +114,11 @@ impl Endpoints for FirstThatConnects {
     }
 }
 
-/// A binding's [`Endpoints`], by its URL's kind: what a kind's own change
-/// replaces.
-pub(super) fn for_url(url: &ConnectionUrl) -> Box<dyn Endpoints> {
+/// A binding's [`Endpoints`], by its URL's kind and its keys: what a
+/// kind's own change replaces.
+pub(super) fn for_url(url: &ConnectionUrl, keys: Keys) -> Box<dyn Endpoints> {
     match url.kind {
-        ConnectionKind::Postgres | ConnectionKind::Redis => Box::new(FirstThatConnects),
+        ConnectionKind::Postgres => Box::new(super::pg_hosts::PgHosts::new(url, keys)),
+        ConnectionKind::Redis => Box::new(FirstThatConnects),
     }
 }

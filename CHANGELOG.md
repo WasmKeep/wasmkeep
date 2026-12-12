@@ -24,6 +24,26 @@ The text under a version's heading is its GitHub release text
   0.14 refuses the URL and would fail that binding's calls
   ([connections](docs/connect-postgres.md#declare-the-binding-set-its-url),
   ADR 0032's amendment of 2026-12-12).
+- **PostgreSQL failover.** A `postgres` binding whose URL lists several
+  hosts connects to the one that takes writes (libpq's
+  `target_session_attrs=read-write`: the `in_hot_standby` and
+  `default_transaction_read_only` the server reports, or one query), and
+  follows a promoted standby without a restart. A connection whose server
+  stops taking writes (a write refused with SQLSTATE 25006) is closed with
+  the other idle connections to that host. A call cut by the failover
+  answers `unknown-outcome` once a byte of it left, `unavailable`
+  otherwise ([failover](docs/connect-postgres.md#failover)).
+- **`read-only = true` on a PostgreSQL binding.** `exec` and `batch` are
+  refused before anything is sent; every `query` runs in a read-only
+  transaction; with several hosts a standby is preferred
+  ([a read-only binding](docs/connect-postgres.md#a-read-only-binding)).
+- **`pooler = "transaction"` on a PostgreSQL binding,** for PgBouncer in
+  transaction mode: no `DISCARD ALL` between calls, and only the startup
+  parameters PgBouncer passes. The guide says what is lost
+  ([through PgBouncer](docs/connect-postgres.md#through-pgbouncer)). A
+  version with `read-only` or `pooler` is deployed only once every node
+  of the app runs 0.15 and the app's upgrade floor is at 0.15
+  (`connection keys`, ADR 0043).
 
 ### Changed
 
