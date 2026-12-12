@@ -664,9 +664,9 @@ bucket_keys() { # bucket_keys PREFIX
   curl -sf "http://127.0.0.1:$moto_port/mixed-version?list-type=2&prefix=$1" \
     | grep -o '<Key>[^<]*</Key>' | sed 's/^<Key>//; s/<\/Key>$//' | tr '\n' ' '
 }
-# Line N of the object KEY, read from moto.
+# Line N of the object KEY, read from moto (signed, as `s3` explains).
 bucket_line() { # bucket_line KEY N
-  curl -sf "http://127.0.0.1:$moto_port/mixed-version/$1" | sed -n "$2p"
+  s3obj "$1" | sed -n "$2p"
 }
 
 # An assets-only deploy by the new CLI of one file, `static/NAME.js`
@@ -680,11 +680,13 @@ assets_deploy() { # assets_deploy STEP NAME BODY IMMUTABLE (0 or 1)
 }
 # How many of the app's assets indexes are of the first form and of the
 # second (`wasmkeep-assets 1`, `2`), listed and read from moto: "N1 N2".
+# The listing may be unsigned; each object is read signed (`s3obj`), or
+# moto answers 403 and no index is counted.
 index_forms() {
   local key one=0 two=0
   for key in $(curl -sf "http://127.0.0.1:$moto_port/mixed-version?list-type=2&prefix=apps/mv/test/_assets/index/" \
       | grep -o '<Key>[^<]*</Key>' | sed 's/^<Key>//; s/<\/Key>$//'); do
-    case $(curl -sf "http://127.0.0.1:$moto_port/mixed-version/$key" | head -n 1) in
+    case $(s3obj "$key" | head -n 1) in
       "wasmkeep-assets 1") one=$((one + 1)) ;;
       "wasmkeep-assets 2") two=$((two + 1)) ;;
     esac
@@ -1710,7 +1712,10 @@ old_cli_refused() { # old_cli_refused WHAT PATTERN (after run_cli)
 # writing a lease; the counter goes on through a and b, and c comes back on
 # the new version.
 # - floor: the current manifest is one it reads, so what stops it is the
-#   app's upgrade floor, and its log says so;
+#   app's upgrade floor, and its log says so. Once the protected-name
+#   deploys of #487 wrote an assets index of the second form (an old side
+#   below 0.14), such a node reads that index before the floor and stops
+#   on it as unreadable: that reason stands too;
 # - manifest: the gated format is current. A node of 0.8.1 reads the
 #   current manifest before the floor, and one of 0.8.0 reads no floor:
 #   both stop on a manifest they cannot read.
@@ -1718,7 +1723,8 @@ old_node_returns() { # old_node_returns WHEN REASON (floor or manifest) [BINARY]
   local b=${3:-$old_bin} name its_label want log_from t0 answered="" rc="" secs said path code c_version up
   name=$(label "$b"); its_label=$("$b" --version | cut -d' ' -f2)
   case $2 in
-    floor) want='older than the floor|upgrade was finalized at' ;;
+    floor) want='older than the floor|upgrade was finalized at'
+      if [ "$gate_protected" = 1 ] && [ "${finalized:-0}" = 1 ]; then want="$want|unreadable _assets/index/"; fi ;;
     *) want='unreadable .*manifest' ;;
   esac
   log "---- step $step: node c new -> $name $1, which must not serve"
