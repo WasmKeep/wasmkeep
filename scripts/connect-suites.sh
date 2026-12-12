@@ -396,8 +396,9 @@ else
   echo "The MySQL failover test against a MySQL and a MariaDB of its own ($runtime)"
 fi
 
-# A nats-server with JetStream, a user and a password. The image has no
-# shell: it is ready once its log says so.
+# A nats-server with JetStream, a user and a password. The user is a word
+# no metric name holds: the suite checks the credentials are in none. The
+# image has no shell: it is ready once its log says so.
 if [ -n "${WASMKEEP_TEST_NATS_URL:-}" ]; then
   echo 'The NATS suite against the server WASMKEEP_TEST_NATS_URL names'
 elif [ -z "$runtime" ]; then
@@ -405,7 +406,7 @@ elif [ -z "$runtime" ]; then
 else
   nats_container=wasmkeep-connect-nats-$$
   "$runtime" run -d --rm --name "$nats_container" -p 127.0.0.1::4222 "$NATS_IMAGE" \
-    -js --user wasmkeep --pass connect-test >/dev/null
+    -js --user k2natsuser --pass connect-test >/dev/null
   nport=$("$runtime" port "$nats_container" 4222/tcp | sed -n 's/.*:\([0-9][0-9]*\)$/\1/p' | head -n 1)
   if [ -z "$nport" ]; then echo "no host port published for $nats_container" >&2; exit 1; fi
   ready=false
@@ -418,7 +419,7 @@ else
     "$runtime" logs "$nats_container" >&2 || true
     exit 1
   fi
-  export WASMKEEP_TEST_NATS_URL="nats://wasmkeep:connect-test@127.0.0.1:$nport"
+  export WASMKEEP_TEST_NATS_URL="nats://k2natsuser:connect-test@127.0.0.1:$nport"
   echo "The NATS suite against $NATS_IMAGE with JetStream ($runtime, 127.0.0.1:$nport)"
 fi
 
