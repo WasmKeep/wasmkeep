@@ -824,8 +824,10 @@ impl Witness {
             };
             let key = (held.actor.clone(), held.generation);
             let mut s = self.node.state();
-            // A call came about the tenure since it was judged: an owner
-            // or a takeover is at work on it, and the next pass sees it.
+            // A call came about the tenure since it was judged (an owner
+            // or a takeover at work on it), or its stamp was let go when
+            // it held nothing for a moment: the next pass sees it. Only an
+            // optimisation: `Store::sweep` checks what it drops itself.
             if s.quiet.get(&key).copied().unwrap_or(opened) != since {
                 continue;
             }
