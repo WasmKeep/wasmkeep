@@ -301,6 +301,20 @@ the notes of 50.0.3 list neither.
 The engineering half works on the pinned line. Only Wasmtime's own
 statement blocks, and a pin bump to 51.0.0 would not change it.
 
+**Checked again for 0.15.0 (2026-12-12), against Wasmtime 51.0.1, the
+newest release:** condition 1 still fails (both `p3` modules still say
+"experimental, unstable and incomplete"); condition 2 passes (the counter
+test answers 1 to 100). The world stays experimental, behind the opt-in,
+in 0.15. 0.15 itself stays on Wasmtime 50.0.4; the bump to 51 is planned
+for 0.16 (#614).
+
+#546 is answered: only the callback form of the asynchronous ABI is
+enabled and a stackful lift is refused, so a 0.3 actor holds one fiber
+stack during an event, as a 0.2 actor does, and the stack pool sized to
+the instance pool is enough. The server's `a_0_3_actor_holds_one_fiber_stack`
+and the runtime's `a_stackful_async_lift_is_refused_on_an_opted_in_engine`
+hold it.
+
 ## Toolchains
 
 Which toolchains build a 0.3 component today. The probe is a world with
