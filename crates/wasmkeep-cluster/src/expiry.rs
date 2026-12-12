@@ -38,6 +38,15 @@ pub const MAX_PER_PASS: usize = 1_000;
 /// over 10,000 passes (#479).
 pub const PAGES_PER_PASS: usize = 10;
 
+/// Pages of the alarm index a pass lists, at most, from where the
+/// previous pass stopped, wrapping at the index's end (#479, #473): ten
+/// pages of [`PAGE`](crate::store::PAGE) entries, so a pass's listing and
+/// memory do not grow with the pending alarms. The index is keyed by due
+/// time first, so neither one actor's entry nor one class's can be listed
+/// alone. What a pass reads only spares jobs: an actor whose entry it did
+/// not read is still kept by its job's check of the restored database.
+pub const ALARM_PAGES_PER_PASS: usize = 10;
+
 /// Visits a pass starts before it looks at the clock again: it starts no
 /// more once its period has passed.
 pub const VISITS_PER_ROUND: usize = 100;

@@ -8274,6 +8274,46 @@ async fn a_node_deletes_only_the_move_request_with_its_id() {
     );
 }
 
+/// Idle expiry's read of the alarm index (#479, #473): at most `pages`
+/// pages of 1,000 entries a pass, from where the previous pass stopped,
+/// as `(class, name encoded as record keys are)`; the next read lists the
+/// rest and says the index's end was reached. Keys that are no entry are
+/// skipped.
+#[tokio::test]
+async fn the_alarm_index_is_read_at_most_its_pages_from_the_cursor() {
+    use wasmkeep_cluster::alarm_index::{Entry, key_tail};
+    use wasmkeep_cluster::expiry::ALARM_PAGES_PER_PASS;
+    use wasmkeep_cluster::store::{PAGE, Store as _};
+    let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let c = fast_node("a", &store);
+    let total = 2 * PAGE + 500;
+    for i in 0..total {
+        let tail = key_tail("c", &format!("n{i:06}"), &Entry::legacy(1_000 + i as u64));
+        c.control_keys
+            .put(&c.state_root().key(Family::Alarms, &tail), Vec::new())
+            .await
+            .unwrap();
+    }
+    c.control_keys
+        .put(
+            &c.state_root().key(Family::Alarms, "not-an-entry"),
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+    let (first, to) = c.alarmed_actors(None, 2).await.unwrap();
+    assert_eq!(first.len(), 2 * PAGE);
+    let encoded = |i: usize| wasmkeep_storage::encode_segment(&format!("n{i:06}"));
+    assert!(first.contains(&("c".to_owned(), encoded(0))));
+    assert!(!first.contains(&("c".to_owned(), encoded(2 * PAGE))));
+    assert!(to.is_some());
+    let (rest, end) = c.alarmed_actors(to.as_deref(), 2).await.unwrap();
+    assert_eq!(rest.len(), 500);
+    assert!(rest.contains(&("c".to_owned(), encoded(total - 1))));
+    assert_eq!(end, None, "the index's end was reached");
+    assert_eq!(ALARM_PAGES_PER_PASS, 10);
+}
+
 /// Idle expiry's window (ADR 0054, section 6; #479): at most
 /// `PAGES_PER_PASS` pages of 1,000 records of a class a pass, its cursor
 /// the last name listed; from there the next window lists the rest and

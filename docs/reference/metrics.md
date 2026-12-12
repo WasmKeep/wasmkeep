@@ -88,7 +88,7 @@ or the other way round. It checks names only; types, labels and meanings are kep
 | `wasmkeep_actor_delete_failures_total` | counter | `how` (same values) | Actor deletes that failed to be recorded (the data stays). |
 | `wasmkeep_expiry_passes_total` | counter | none | Idle-expiry passes this node ran as the collecting node. |
 | `wasmkeep_expiry_candidates_total` | counter | none | Idle actors the expiry passes found and acted on. |
-| `wasmkeep_expiry_due` | gauge | none | Ownership records past their class's idle limit, with no alarm, in the windows the last idle-expiry pass of this node listed (at most ten pages of each class, from where the pass before stopped); 0 while the node does not collect. |
+| `wasmkeep_expiry_due` | gauge | none | Ownership records past their class's idle limit, with no alarm entry in the part of the index read and none armed on this node, in the windows the last idle-expiry pass of this node listed (at most ten pages of each class, from where the pass before stopped); 0 while the node does not collect. |
 | `wasmkeep_expiry_kept_total` | counter | `reason` (`changed`, `alarm`, `socket`, `active`, `deleted`, `failed`) | Idle-expiry candidates kept. |
 | `wasmkeep_records_removed_total` | counter | `by` (`pass`, `expiry`, `finisher`) | Ownership records of ended actors removed with their last history (ADR 0054). |
 

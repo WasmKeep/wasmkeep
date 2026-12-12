@@ -835,29 +835,49 @@ impl Cluster {
         }))
     }
 
-    /// The actors with an entry in this root's alarm index (ADR 0028): one
-    /// listing of `alarms/`, as `(class, name encoded as record keys are)`.
+    /// The actors with an entry in at most `pages` pages of this root's
+    /// alarm index (ADR 0028), listed after `after` (a key after the
+    /// index's folder; `None`: from its start), as `(class, name encoded as
+    /// record keys are)`, and the last key listed if the index goes on
+    /// (`None`: its end was reached). Idle expiry reads it a part a pass
+    /// (#479, #473): the index is keyed by due time first, so one actor's
+    /// entry cannot be read alone.
     pub(crate) async fn alarmed_actors(
         &self,
-    ) -> Result<std::collections::BTreeSet<(String, String)>, String> {
+        after: Option<&str>,
+        pages: usize,
+    ) -> Result<(std::collections::BTreeSet<(String, String)>, Option<String>), String> {
         use wasmkeep_cluster::store::Store as _;
         let folder = format!("{}/", self.root.base(Family::Alarms));
-        let listed = self
-            .control_keys
-            .list(&folder)
+        let mut from = after.map(|key| format!("{folder}{key}"));
+        let mut found = std::collections::BTreeSet::new();
+        for _ in 0..pages {
+            let page = tokio::time::timeout(
+                self.lease_attempt.saturating_mul(2),
+                self.control_keys.list_page(
+                    &folder,
+                    from.as_deref(),
+                    wasmkeep_cluster::store::PAGE,
+                ),
+            )
             .await
+            .map_err(|_| "listing the alarm index: no answer".to_owned())?
             .map_err(|e| e.to_string())?;
-        Ok(listed
-            .iter()
-            .filter_map(|m| {
+            found.extend(page.objects.iter().filter_map(|m| {
                 let entry =
                     wasmkeep_cluster::alarm_index::parse_listed(m.key.strip_prefix(&folder)?)?;
                 Some((
                     entry.class.to_owned(),
                     wasmkeep_storage::encode_segment(&entry.name),
                 ))
-            })
-            .collect())
+            }));
+            match page.next {
+                Some(next) => from = Some(next),
+                None => return Ok((found, None)),
+            }
+        }
+        let to = from.and_then(|key| key.strip_prefix(&folder).map(str::to_owned));
+        Ok((found, to))
     }
 
     /// The peers that may receive this node's actors (see `chosen_peer`).

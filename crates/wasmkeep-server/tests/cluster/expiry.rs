@@ -516,3 +516,69 @@ async fn visits_to_deleted_actors_do_not_spend_the_expiry_budget() {
         assert_eq!(read(b.addr, name).await, "0");
     }
 }
+
+/// #479, #473: a pass reads a bounded part of the alarm index (here one
+/// page of 1,000 entries), from where the previous pass stopped. An actor
+/// whose entry is past that part is still kept: its expiry job finds the
+/// alarm in its database and arms it on the collecting node, whose timer
+/// then keeps the actor out of the next passes, so the job is not run
+/// again each pass while the index is read page by page.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_alarm_past_the_pages_a_pass_reads_keeps_the_actor() {
+    use object_store::ObjectStoreExt as _;
+    use wasmkeep_cluster::alarm_index::{Entry, key_tail};
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+    let idle = Duration::from_millis(200);
+    let limit = Duration::from_secs(1);
+    let one_page = |config: &mut ActorConfig| {
+        config.cluster.as_mut().unwrap().expiry_alarm_pages = 1;
+    };
+    let _a = expiring_adjusted("a", dirs[0].path(), &store, idle, limit, one_page).await;
+    let b = expiring_adjusted("b", dirs[1].path(), &store, idle, limit, one_page).await;
+    settle().await;
+    write(b.addr, "alarmed", 2).await;
+    let r = send(b.addr, "POST", "/actor/t/alarmed/alarm?in=864000000", "").await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    write(b.addr, "plain", 1).await;
+    // Entries of actors of another class, due in a day: before the
+    // actor's (due in ten days) in key order, more than three pages.
+    // Written once the app has ownership records: a bucket with state and
+    // no generation floor is an older layout.
+    let day = u64::try_from(
+        (std::time::SystemTime::now() + Duration::from_secs(86_400))
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis(),
+    )
+    .unwrap();
+    for i in 0..3_500_u64 {
+        let tail = key_tail("z", &format!("filler{i:05}"), &Entry::legacy(day + i));
+        store
+            .put(
+                &object_store::path::Path::from(test_key(Family::Alarms, &tail)),
+                Vec::<u8>::new().into(),
+            )
+            .await
+            .unwrap();
+    }
+    eventually("the actor without an alarm expired", async || {
+        deleted(&store, "plain").await
+    })
+    .await;
+    let kept = "wasmkeep_expiry_kept_total{reason=\"alarm\"}";
+    eventually("the expiry found the alarm in the database", async || {
+        metric(kept) >= 1
+    })
+    .await;
+    // Many passes more (300 ms each), the index read page by page.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(
+        !deleted(&store, "alarmed").await,
+        "an actor with an alarm expired"
+    );
+    assert_eq!(metric(kept), 1, "the kept actor's job ran again");
+    let r = send(b.addr, "GET", "/actor/t/alarmed/alarm", "").await;
+    assert_ne!(r.body.trim(), "none", "the alarm was lost");
+    assert_eq!(read(b.addr, "alarmed").await, "2");
+}

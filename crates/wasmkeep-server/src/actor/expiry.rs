@@ -3,14 +3,17 @@
 //! they are deleted.
 //!
 //! One node of the app collects: the lowest-id live node that serves and
-//! announces `ends`, once every pass period (ten minutes). It lists the
-//! app's `alarms/` once, and per class with a limit a window of
-//! `owners/<class>/` (keys, last-modified times and `ETag`s): at most
-//! [`PAGES_PER_PASS`](wasmkeep_cluster::expiry::PAGES_PER_PASS) pages
+//! announces `ends`, once every pass period (ten minutes). It lists a part
+//! of the app's `alarms/`, at most
+//! [`ALARM_PAGES_PER_PASS`](wasmkeep_cluster::expiry::ALARM_PAGES_PER_PASS)
+//! pages from where the previous pass stopped, and per class with a limit a
+//! window of `owners/<class>/` (keys, last-modified times and `ETag`s): at
+//! most [`PAGES_PER_PASS`](wasmkeep_cluster::expiry::PAGES_PER_PASS) pages
 //! from the class's cursor, which survives passes and wraps at the
 //! class's end (ADR 0054, section 6; #479). It takes as candidates the
 //! records of the window last written more than the limit ago whose actor
-//! has no alarm entry, in key order, at most
+//! has no alarm entry in the part read and no alarm registered in this
+//! node's timer, in key order, at most
 //! [`MAX_PER_PASS`](wasmkeep_cluster::expiry::MAX_PER_PASS) per pass,
 //! [`PARALLEL`](wasmkeep_cluster::expiry::PARALLEL) at a time, and starts
 //! none once the pass period has passed. A pass cut short lists again,
@@ -21,7 +24,11 @@
 //! acquisition that takes the record only if it names nobody and is still
 //! the version listed (a wake since then rewrote it, so the expiry loses),
 //! a restore, a check of the restored database for a pending alarm, then
-//! the delete routine of `delete-self`. Once the job holds the actor, an
+//! the delete routine of `delete-self`. That check is what keeps an actor
+//! with an alarm: the index is best effort and read only in part, and an
+//! alarm set since the listing was set by an event under a hold, which
+//! rewrote the record (the acquisition then finds it changed) or still
+//! holds it. Once the job holds the actor, an
 //! event arriving elsewhere is forwarded here and queued after it: it finds
 //! a new, empty actor. An actor resident here, parked here, or with a
 //! socket here is never a candidate's job's victim: those are activity.
@@ -318,6 +325,8 @@ pub(super) async fn expiry_loop(service: std::sync::Weak<ServiceInner>, cluster:
     let mut skipped: HashSet<(String, String, String)> = HashSet::new();
     // Each class's cursor: where its next pass lists from (#479).
     let mut cursors: HashMap<String, Option<String>> = HashMap::new();
+    // Where the next pass reads the alarm index from (#479, #473).
+    let mut alarms_from: Option<String> = None;
     let mut turn = 0_usize;
     loop {
         tokio::time::sleep(every).await;
@@ -351,25 +360,45 @@ pub(super) async fn expiry_loop(service: std::sync::Weak<ServiceInner>, cluster:
             skipped.clear();
         }
         crate::metrics::inc(&crate::metrics::METRICS.expiry_passes);
-        pass(&inner, &cluster, &limits, &mut skipped, &mut cursors, turn).await;
+        let alarms = &mut alarms_from;
+        pass(
+            &inner,
+            &cluster,
+            &limits,
+            &mut skipped,
+            &mut cursors,
+            alarms,
+            turn,
+        )
+        .await;
         turn = turn.wrapping_add(1);
     }
 }
 
-/// One pass: the alarm index once, then a window of each class's records
-/// from that class's cursor (`cursors`, kept between passes), the classes
-/// taken in turn from the `turn`th, so a class listed first does not
-/// spend the budget of the others pass after pass.
+/// One pass: a part of the alarm index from `alarms_from` (at most
+/// `expiry_alarm_pages` pages, #479, #473), then a window of each class's
+/// records from that class's cursor (`cursors`, kept between passes), the
+/// classes taken in turn from the `turn`th, so a class listed first does
+/// not spend the budget of the others pass after pass.
 async fn pass(
     inner: &Arc<ServiceInner>,
     cluster: &Arc<Cluster>,
     limits: &[(String, Duration)],
     skipped: &mut HashSet<(String, String, String)>,
     cursors: &mut HashMap<String, Option<String>>,
+    alarms_from: &mut Option<String>,
     turn: usize,
 ) {
-    let alarmed = match cluster.alarmed_actors().await {
-        Ok(a) => a,
+    // Only spares jobs: an actor whose entry is in a part not read this
+    // pass is kept by its job, which finds the alarm in its database.
+    let alarmed = match cluster
+        .alarmed_actors(alarms_from.as_deref(), cluster.expiry_alarm_pages)
+        .await
+    {
+        Ok((alarmed, to)) => {
+            *alarms_from = to;
+            alarmed
+        }
         Err(e) => {
             tracing::warn!(error = %e, "idle expiry: listing the alarm index failed; the pass is skipped");
             return;
@@ -457,6 +486,7 @@ async fn pass(
             now,
             idle_ms,
         );
+        let due = not_armed_here(inner, class, due).await;
         due_seen = due_seen.saturating_add(due.len() as u64);
         let mut due = due.into_iter().peekable();
         let mut visited: Option<String> = None;
@@ -483,6 +513,47 @@ async fn pass(
     crate::metrics::METRICS
         .expiry_due
         .store(due_seen, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// `due` without the records whose actor has an alarm registered in this
+/// node's timer (#479): a job here found it in the actor's database
+/// (`Kept("alarm")`) and armed it, or this node holds the actor's alarm
+/// otherwise. A pass reads only part of the alarm index, so without this
+/// a kept actor whose entry it did not read would be acquired and restored
+/// again each pass. Leaving a record out never expires an actor; the
+/// registration lasts until the alarm is delivered, after which the actor
+/// is judged again. Not on a node whose timer fires nothing
+/// (`--no-alarms`): its registrations would never end.
+async fn not_armed_here(inner: &ServiceInner, class: &str, due: Vec<Listed>) -> Vec<Listed> {
+    if inner.no_alarms || due.is_empty() {
+        return due;
+    }
+    let asked: Vec<(usize, ActorAddress)> = due
+        .iter()
+        .enumerate()
+        .filter_map(|(i, l)| {
+            let name = wasmkeep_storage::decode_segment(&l.name)?;
+            Some((i, ActorAddress::new(&inner.tenant, class, &name).ok()?))
+        })
+        .collect();
+    // `u64::MAX` and no horizon: any registration counts.
+    let armed = inner
+        .alarms
+        .pending(
+            asked.iter().map(|(_, a)| (a.clone(), u64::MAX)).collect(),
+            Duration::ZERO,
+        )
+        .await;
+    let mut keep = vec![true; due.len()];
+    for ((i, _), armed) in asked.iter().zip(armed) {
+        if armed {
+            keep[*i] = false;
+        }
+    }
+    due.into_iter()
+        .zip(keep)
+        .filter_map(|(l, keep)| keep.then_some(l))
+        .collect()
 }
 
 /// One round of a pass: `chosen`'s expiries, [`PARALLEL`] at a time, each

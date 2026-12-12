@@ -991,8 +991,13 @@ runs a version from before (its heartbeat lacks the word `ends`).
   that serves and announces `ends`, once every 10 minutes. Per class with
   a limit, it lists a window of `owners/<class>/` (an actor's ownership
   record is written when it wakes and when it hibernates, so its
-  last-modified time says how long it has been idle), and the app's alarm
-  index once. A pass deletes at most 1,000 actors, four at a time;
+  last-modified time says how long it has been idle), and a part of the
+  app's alarm index (at most ten pages of 1,000 entries, going on from
+  where the previous pass stopped). An actor with an entry in that part,
+  or whose alarm this node's timer holds, is not a candidate; any other
+  is checked for an alarm in its own database before it is deleted, so
+  an entry the pass did not read never lets an actor with an alarm go.
+  A pass deletes at most 1,000 actors, four at a time;
   another node takes over once that one stops heartbeating.
 - **The delete** runs none of the actor's code. The node acquires the
   actor only if its record still names nobody and is exactly the version
@@ -1019,8 +1024,9 @@ runs a version from before (its heartbeat lacks the word `ends`).
   expiry acquires it (the record changes, nothing is deleted) or is
   forwarded to the expiring node and queued after it, and finds a new,
   empty actor, as any event after the expiry would.
-- **Ceilings.** Each pass lists the whole alarm index, and for every
-  class with a limit a window of `owners/<class>/`: at most ten pages of
+- **Ceilings.** Each pass lists at most ten pages of the alarm index,
+  and for every class with a limit a window of `owners/<class>/`: at
+  most ten pages of
   1,000 records, from where the class's previous pass stopped, wrapping
   at the class's end. It ends at most 1,000 actors a pass, in key order
   within the window, and starts none once the pass period (ten minutes)
@@ -1028,7 +1034,14 @@ runs a version from before (its heartbeat lacks the word `ends`).
   last actor it visited. A pass's cost no longer grows with the records a
   class holds, but a full cycle of a class with a million records takes
   about 100 passes (17 hours), so an actor may wait that long past its
-  limit. `wasmkeep_expiry_candidates_total` counts the actors a pass
+  limit. The alarm index is keyed by due time, so a pass cannot read one
+  actor's entry alone: with more than 10,000 pending alarms, an idle
+  actor whose entry the pass did not read is acquired and restored once
+  to find its alarm, which is then armed on the collecting node and keeps
+  the actor out of later passes until it is delivered. That costs one of
+  the pass's 1,000 visits (`wasmkeep_expiry_kept_total{reason="alarm"}`),
+  and again after a restart or a change of collecting node.
+  `wasmkeep_expiry_candidates_total` counts the actors a pass
   chose (at most 1,000, besides its visits to deleted actors);
   `wasmkeep_expiry_due` is the backlog in view, the records past their
   limit in the windows the last pass listed. The idle sweep streams its
