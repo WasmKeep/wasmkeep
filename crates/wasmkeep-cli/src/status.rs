@@ -134,6 +134,10 @@ pub(crate) async fn records_naming(
                     Err(object_store::Error::NotFound { .. }) => continue,
                     Err(e) => return Err(format!("reading {}: {e}", meta.location)),
                 };
+                // A removal's mark (ADR 0054) names nobody: not an actor.
+                if wasmkeep_cluster::removal::Mark::decode(&body).is_some() {
+                    continue;
+                }
                 // As holder, or as the witness or tail of acknowledged
                 // writes (ADR 0046).
                 let names =

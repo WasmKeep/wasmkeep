@@ -1,6 +1,8 @@
 # 0054. Removing the ownership records of ended actors
 
-- Status: proposed (2026-12-10), not built.
+- Status: accepted (2026-12-12), built in `0.15.0`: sections 6 and 8
+  first (ungated), then sections 2 to 5 and 7, with the amendments of
+  the [build](#amendments-from-the-build-2026-12-12).
 - Milestone: `0.14.0` for this record; the build is `0.15.0`'s first
   carry-over, gated on the app's upgrade floor at `0.15`
   ([section 7](#7-the-gate-and-mixed-versions)).
@@ -460,8 +462,8 @@ shipped by the build stays on its issue.
 | The node's lease lapses before step 4 and another node takes the actor | Step 4's condition fails; the floor was raised, which is harmless |
 | The node stops after step 3 | Nothing else changed; a later pass or the expiry finds the actor again |
 | The node stops after step 4 or 5 | The mark stays; after `stale_mark_ms` the pass or an acquirer finishes it |
-| A remover's or a finisher's mark DELETE held by the network past its deadline, landing after the actor was created again | It deletes the new record. The next acquisition seeds above the floor and above the new history's keys, but not above a generation the new incarnation acquired without writing. The same exposure as a node lease's mark (`lease_removal.rs`, last paragraph of its header), bounded by the deadline taken before the DELETE and by sending no DELETE twice; two finishers cannot race since each claims the mark first. It goes when the client gains a conditional delete |
-| A node that held the actor before its delete wakes it after the removal | Its old local database has a sidecar and the history is empty: it is set aside, not adopted ([section 4](#4-the-removal), "Local files on other nodes") |
+| A remover's or a finisher's mark DELETE sent before its deadline and applied by the bucket more than the late-request bound (40 s) after it was sent, after the actor was created again (as amended: a mark is claimed only once older than the delete's deadline plus that bound plus the skew, so a DELETE applied within the bound never meets a claimed mark nor a new record) | It deletes the new record. That is worse than a node lease's mark: a holder never writes its ownership record again, so the holder of the new record keeps serving and acknowledging without one, and a second node can route to nobody, seed above the first one's keys and serve too, until the first one's next write of its record fails. Acknowledged writes of the first can then be lost. The record takes this outside its assumption, as it takes a late upload past the same bound; it goes when the client gains a conditional delete |
+| A node that held the actor before its delete wakes it after the removal | The history is empty and the generation floor above 0 (raised by the removal before its deletes): its old local database is set aside, not adopted ([amendment 1](#amendments-from-the-build-2026-12-12)) |
 | A remover paused between steps | Its lease lapses, and it sends nothing more; a finisher claims the mark after `stale_mark_ms`. Its deletes, if any landed late, name only keys at or below *G* |
 | A late upload of an earlier holder landing after the removal | Impossible under the late-write bound with *A* at 24 hours. If it happened, the seed takes its key's generation into account, and the new actor restores that segment as it would after an erase that ran too early (ADR 0012) |
 | An alarm index entry left behind by the delete | Delivered to a new, empty actor, which runs nothing (`er04`); that wake writes a record again, which is removed *A* later |
@@ -517,3 +519,119 @@ unfinished mark; acknowledged writes lost (0).
 - The removal of whole deploy versions and stale node ids beyond
   section 8: `0.14`'s collector and ADR 0020.
 - A negative cache for `existing` misses (ADR 0010): unchanged.
+
+## Amendments from the build (2026-12-12)
+
+What the build found, and what it changed in the record above.
+
+1. **Not every replicated database has a sidecar** (section 4, the first
+   *to verify*). The sidecar written after an upload is a hint: written
+   without an fsync (a power loss can lose or empty it), and only after
+   the upload landed (a process stopped between the two leaves a file
+   with history in the bucket and no sidecar). So the record's own
+   fallback applies, narrowed: an empty history adopts no local database
+   once the app's upgrade floor is `0.15` **and its generation floor is
+   above 0** (`removal::adopts_local`). A removal raises the generation
+   floor to its generation (at least 1) before it deletes anything, so a
+   removed actor's empty history is never read beside a floor of 0, and
+   an app whose generation floor is still 0 (a new bucket under an
+   existing node's databases, as `single-node` describes) keeps adopting
+   them. The floor is above 0 not only after a removal: a whole-app
+   restore raises it to the generations it collected, and `cluster
+   markers clean` folds markers into it, so in an app restored or cleaned
+   before, adoption stops at the finalize to 0.15, before any removal.
+   The file is set aside as `<name>.db.replaced`, never deleted. The
+   floor is read only when a local file meets an empty history; no
+   answer, and the restore is retried. No write the cluster acknowledged
+   durably is set aside: such a write is in the bucket, or on a witness
+   whose tail the restore resolves into the bucket first (ADR 0046), and
+   an activation uploads its first snapshot before any event. What can
+   be set aside is a database the bucket never had: a batched class's
+   plain writes, and a database from before the node had a bucket (a
+   single node's own durable writes) whose actor was not woken before
+   the floor rose: the upgrading page says to wake those first.
+2. **A backup failed its run when an actor's history went under it**
+   (the second *to verify*): a relisted empty history met "actor has no
+   retained history", which failed the actor and the run as partial.
+   Fixed: an actor first listed with an ended shape (nothing, or one
+   segment and the snapshot at it) whose relisting is empty is left out
+   of the run, which completes and verifies, as if the removal had run
+   before its listing.
+3. **The entry's key** is `ended/<class>/<record>/<generation, 20
+   digits>`, where `<record>` is the last segment of the actor's
+   ownership record key as `owners/<class>/` lists it (the name escaped
+   as the record's key escapes it), not the name in hex: idle expiry
+   compares the two listings by key, without decoding a name.
+4. **A later generation does not clear an entry.** Every delete is
+   followed by its second erase (ADR 0028, #520), whose hold acquires the
+   record again and releases it one generation up, writing nothing. So
+   the pass does not take "the record's generation is above the entry's"
+   for "written since": it judges every listed actor whose record names
+   nobody, carries no pointer and is older than *A*, under a hold. The
+   entries go when the judgment finds the actor written (or with an
+   alarm); one not old enough, with a request pending, or with its erase
+   not finished, is judged again later. An absent record clears its
+   entries; a mark is finished when stale.
+5. **The age also bounds a late first record.** An acquisition that read
+   the record absent, then the keys and the floor, sends a conditional
+   create; held by the network, it lands later, and if the record was
+   removed meanwhile it would write a generation below the floor. The
+   simulation found this with *A* at zero. With *A* far above any
+   request's life (the late-write bound) no create sent before the
+   removal's own acquisition can still land after it; the simulation
+   runs with an age above its bucket's slowest request.
+6. **The order of the floor and the mark.** The finisher raises the
+   floor "in case", and the mark keeps every acquirer off: so a remover
+   that raised the floor right after its mark, not before it, would still
+   be safe. The order that matters is the floor before the mark's
+   delete. The broken variant every new simulation is seen failing with
+   raises the floor only after the mark's delete.
+7. **Entries are written by a per-node queue**, flushed every second once
+   the gate reads open, after the release's own answer said it landed (a
+   release retried in the background queues it when it lands). Lost
+   entries (a full queue, a stop, a closed gate) cost liveness only: the
+   expiry or the backfill finds the actor.
+8. **Readers of `owners/`, as built.** A mark decodes as
+   `OwnerObject::Removed`, never as a record. Acquisition: young, the
+   actor answers 503 and is retried; stale, finished then acquired
+   again, at most once per request. An expiry's or a removal's
+   acquisition and every check of "does the record still name this hold"
+   take a mark as not theirs. The lease remover and `records_naming`: a
+   mark names nobody. The idle sweep: a mark is counted with the held
+   records. `actor where`: nobody holds it. `wasmkeep status`: not a
+   record naming the node. `backup restore` in place and `cluster markers
+   clean`: its `<G>` is collected as a record's generation. `cluster
+   verify`: a mark older than a removal takes is a note. The traces'
+   key families have `ended`.
+9. **The pass period** is the expiry's (ten minutes), or
+   `ended_record_age` if shorter (a test's: the command line refuses
+   less than two hours; a hidden option for the mixed-version check
+   goes lower).
+10. **The empty-history case is rare**: an activation uploads a first
+    snapshot (of an empty database) before its first event, so an actor
+    woken and never written has a snapshot without a delete's label, and
+    is not ended; only an acquisition that never activated (an expiry's
+    or a removal's own) leaves an empty history.
+11. **A mark is stale later than a node lease's mark** (the review).
+    A remover's DELETE of its mark sent in time and held by the network
+    could land on a mark a finisher had just claimed; an acquisition then
+    creates a new record over the absent key, and the finisher's own
+    DELETE removes it, with no DELETE late past its deadline. So a mark
+    is claimed only once older than `forget_delete_bound_ms` plus the
+    late-request bound (40 s, `LATE_WRITES`) plus the skew: 51 s at the
+    defaults, during which an acquisition that meets the mark answers
+    503. The Failure cases row of a late DELETE is rewritten: the
+    exposure is a DELETE applied past that bound, and it is worse than a
+    node lease's (a holder never writes its record again).
+12. **The floor's raise is fenced and never creates.** It is a
+    conditional replace on the version read, `may_send` asked before each
+    write, never a create over an absent floor (one deleted with its app
+    is not written again).
+13. **Two clocks.** The deadline of a mark's delete is a monotonic
+    timer, the mark's age a wall-clock date: a suspended host stops the
+    timer, and only the fence (the wall clock against the lease's end)
+    then stops its requests. The same as the lease remover's.
+14. **`--ended-record-age-ms-for-tests`** is hidden, for the
+    mixed-version check, and unsafe below the late-request bound
+    (amendment 5); a node given it says nothing of it.
+

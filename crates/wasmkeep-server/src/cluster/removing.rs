@@ -1,0 +1,537 @@
+//! The removal of ended actors' records, the node's side ([ADR 0054],
+//! sections 3 to 5 and 7): the gate, the fence every request of a removal
+//! or a finish is sent under, the finish of a stale mark an acquisition
+//! meets, and the ended index's entries written after a release landed.
+//! The protocol itself is `wasmkeep_cluster::removal`; the removal job and
+//! the pass are the actor's (`actor/removal.rs`).
+//!
+//! [ADR 0054]: ../../../../docs/adr/0054-ownership-records-that-are-removed.md
+
+use wasmkeep_cluster::node_lease::Hold;
+use wasmkeep_cluster::recorded_head::Position;
+use wasmkeep_cluster::removal::{self, Keys, Mark, Removed};
+
+use super::*;
+
+/// How long the gate of `records-removed`, as last read, stands.
+const GATE_TTL: Duration = Duration::from_secs(60);
+
+/// Entries queued for writing at most; past it a new one is dropped (a
+/// hint: its actor is found by the expiry or the backfill instead).
+const ENTRIES_MAX: usize = 100_000;
+
+/// Pages of the ended index idle expiry lists for one window of a class,
+/// at most: a window has at most 10,000 records.
+const ENDED_PAGES: usize = 30;
+
+/// How often the queued entries are written.
+const ENTRIES_EVERY: Duration = Duration::from_secs(1);
+
+/// What this node keeps for the removal of ended actors' records.
+#[derive(Debug, Default)]
+pub(crate) struct Removals {
+    /// The gate as last read: when, and open or not.
+    gate: Mutex<Option<(tokio::time::Instant, bool)>>,
+    /// The app's upgrade floor was read at 0.15 or later: an empty
+    /// history adopts no local database (ADR 0054, section 4). A floor
+    /// never goes down, so once read there it stays.
+    floor_read: std::sync::atomic::AtomicBool,
+    /// Holds whose release, if it lands as it is, leaves an ended-shaped
+    /// actor: by record key, the hold's generation and the position its
+    /// delete's reset reached (ADR 0054, section 3).
+    shaped: Mutex<HashMap<String, (u64, Position)>>,
+    /// Holds a removal judged not ended (by record key, their generation):
+    /// their release writes no entry, whatever its shape.
+    judged: Mutex<HashMap<String, u64>>,
+    /// Entries to write, after their release landed.
+    queued: Mutex<Vec<String>>,
+}
+
+impl Cluster {
+    /// `ended_record_age`: how long a record of an ended actor must stay
+    /// unwritten before it is removed.
+    pub(crate) fn ended_record_age(&self) -> Duration {
+        self.ended_record_age
+    }
+
+    /// Whether the removal may write for this app now (ADR 0054, section
+    /// 7): its upgrade floor at 0.15 and every live node of it at 0.15 or
+    /// later announcing `records-removed`
+    /// ([`wasmkeep_cluster::upgrade::records_removed`]). Read at most every
+    /// [`GATE_TTL`] unless `again`; a read without an answer is closed.
+    pub(crate) async fn records_removed_gate(&self, again: bool) -> bool {
+        let cached = *self.removals.gate.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some((at, open)) = cached
+            && !again
+            && at.elapsed() < GATE_TTL
+        {
+            return open;
+        }
+        // No answer: what was last read stands (closed if never read),
+        // and the next call reads again.
+        let Some(open) = self.read_records_removed_gate().await else {
+            return cached.is_some_and(|(_, open)| open);
+        };
+        *self.removals.gate.lock().unwrap_or_else(|p| p.into_inner()) =
+            Some((tokio::time::Instant::now(), open));
+        open
+    }
+
+    async fn read_records_removed_gate(&self) -> Option<bool> {
+        let floor = match self.read_floor().await {
+            FloorRead::Allowed(floor) => floor,
+            FloorRead::Refused(_) => return Some(false),
+            FloorRead::NoAnswer(_) => return None,
+        };
+        if wasmkeep_cluster::app_format::floor::in_force(floor) >= removal::SINCE {
+            self.removals
+                .floor_read
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        let listed = tokio::time::timeout(
+            self.lease_attempt,
+            wasmkeep_cluster::upgrade::list_nodes(&self.control_keys),
+        )
+        .await
+        .ok()?
+        .ok()?;
+        let now = now_ms();
+        let live = listed.nodes.iter().filter(|n| {
+            wasmkeep_cluster::membership::serves(n, &self.serves)
+                && wasmkeep_cluster::membership::is_live(n, now, self.heartbeat_horizon_ms)
+        });
+        Some(wasmkeep_cluster::upgrade::records_removed(Ok(floor), live).is_ok())
+    }
+
+    /// Whether a removal may have run in this app, so an empty history
+    /// adopts no local database (ADR 0054, section 4, "Local files on
+    /// other nodes"): the app's upgrade floor at 0.15 or later (read from
+    /// the bucket until once found there; it never goes down), and its
+    /// generation floor, read now, above 0. A removal raises the
+    /// generation floor to its generation before it deletes anything, so
+    /// a removed actor's empty history is never seen beside a floor of 0;
+    /// an app no removal ever ran in (a new bucket under an existing
+    /// node's data) keeps adopting its local databases. `Err`: no answer,
+    /// or a floor this node refuses; nothing is adopted or set aside.
+    pub(crate) async fn removals_floor(&self) -> Result<bool, String> {
+        if !self
+            .removals
+            .floor_read
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            match self.read_floor().await {
+                FloorRead::Allowed(floor) => {
+                    if wasmkeep_cluster::app_format::floor::in_force(floor) < removal::SINCE {
+                        return Ok(false);
+                    }
+                    self.removals
+                        .floor_read
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                FloorRead::Refused(why) | FloorRead::NoAnswer(why) => return Err(why),
+            }
+        }
+        let key = wasmkeep_cluster::generation_floor::key(&self.root);
+        let read = tokio::time::timeout(
+            self.lease_attempt,
+            wasmkeep_cluster::generation_floor::read(&self.control_keys, &key),
+        )
+        .await
+        .map_err(|_| "reading the generation floor: no answer".to_owned())?
+        .map_err(|e| e.to_string())?;
+        Ok(!removal::adopts_local(true, read.0.generation))
+    }
+
+    /// Where a removal of `address` reads and writes.
+    pub(crate) fn removal_keys(&self, address: &ActorAddress) -> Keys {
+        let record = wasmkeep_storage::encode_segment(address.name());
+        Keys {
+            record: self.owner_key(address),
+            floor: wasmkeep_cluster::generation_floor::key(&self.root),
+            history: format!(
+                "{}/",
+                self.root
+                    .key(Family::History, &format!("{}/{record}", address.class()))
+            ),
+            ended: removal::ended_actor(&self.root, address.class(), &record),
+        }
+    }
+
+    /// The fence of a removal's requests (ADR 0054, section 4): this
+    /// node's lease valid in `epoch`, with a lease attempt still left
+    /// before its end, and the app not deleted (its tombstone seen).
+    /// Asked before each request.
+    pub(crate) fn removal_may_send(self: &Arc<Self>, epoch: u64) -> impl Fn() -> bool + use<> {
+        let cluster = Arc::clone(self);
+        move || {
+            let margin = u64::try_from(cluster.lease_attempt.as_millis()).unwrap_or(u64::MAX);
+            cluster.validity.valid_in(epoch)
+                && cluster
+                    .validity
+                    .until()
+                    .is_some_and(|until| now_ms().saturating_add(margin) < until)
+                && cluster.app_refusal().is_none()
+        }
+    }
+
+    /// The timer a mark's delete is given up at: made now, before the
+    /// mark's write or its claim.
+    pub(crate) fn removal_give_up(&self) -> tokio::time::Sleep {
+        tokio::time::sleep(Duration::from_millis(removal::delete_bound_ms(
+            &self.lease_config,
+        )))
+    }
+
+    /// Finishes the stale mark an acquisition of `address` met (ADR 0054,
+    /// section 4, "A mark met by others"), under this node's lease in its
+    /// current epoch: `true` if the mark is gone, so the acquisition is
+    /// tried again.
+    pub(crate) async fn finish_removal(
+        self: &Arc<Self>,
+        address: &ActorAddress,
+        mark: Mark,
+        version: &wasmkeep_cluster::lease::Version,
+    ) -> bool {
+        if !self.records_removed_gate(false).await {
+            return false;
+        }
+        // The app deleted or restoring: nothing is finished now.
+        if self.fresh_app_epoch_ok().await.is_err() {
+            return false;
+        }
+        let keys = self.removal_keys(address);
+        let may_send = self.removal_may_send(self.validity.epoch());
+        let give_up = self.removal_give_up();
+        match removal::finish(
+            &self.control_keys,
+            &SystemClock,
+            &self.lease_config,
+            &keys,
+            mark,
+            version,
+            may_send,
+            give_up,
+        )
+        .await
+        {
+            Ok(Removed::Done) => {
+                crate::metrics::record_removed("finisher");
+                tracing::info!(app = %crate::logging::app(address), actor = %crate::logging::actor(address), generation = mark.generation, "finished a removal another node left");
+                true
+            }
+            Ok(Removed::Changed | Removed::Unfinished) => false,
+            Err(e) => {
+                tracing::debug!(app = %crate::logging::app(address), actor = %crate::logging::actor(address), error = %e, "finishing a removal failed");
+                false
+            }
+        }
+    }
+
+    /// Steps 3 to 7 of a removal (ADR 0054, section 4) of `address`, under
+    /// `hold` taken out of its cell in lease `epoch`
+    /// ([`LeaseHold::take_for_removal`]), over `history` as its judgment
+    /// listed it.
+    pub(crate) async fn run_removal(
+        self: &Arc<Self>,
+        address: &ActorAddress,
+        hold: &Hold,
+        epoch: u64,
+        history: &[String],
+    ) -> Result<Removed, removal::RemovalError> {
+        let keys = self.removal_keys(address);
+        let may_send = self.removal_may_send(epoch);
+        let give_up = self.removal_give_up();
+        removal::remove(
+            &self.control_keys,
+            &SystemClock,
+            &keys,
+            hold.generation,
+            &hold.version,
+            history,
+            may_send,
+            give_up,
+        )
+        .await
+    }
+
+    /// Lists a page of the app's ended index after `after` (a key
+    /// relative to the bucket prefix): each entry's class, record segment,
+    /// generation and key, and where the next page starts.
+    pub(crate) async fn list_ended_page(
+        &self,
+        after: Option<&str>,
+    ) -> Result<(Vec<Ended>, Option<String>), String> {
+        use wasmkeep_cluster::store::Store as _;
+        let folder = format!("{}/", self.root.base(Family::Ended));
+        let page = tokio::time::timeout(
+            self.lease_attempt.saturating_mul(2),
+            self.control_keys
+                .list_page(&folder, after, wasmkeep_cluster::store::PAGE),
+        )
+        .await
+        .map_err(|_| "listing the ended index: no answer".to_owned())?
+        .map_err(|e| e.to_string())?;
+        let entries = page
+            .objects
+            .into_iter()
+            .filter_map(|m| {
+                let rest = m.key.strip_prefix(&folder)?;
+                let (class, rest) = rest.split_once('/')?;
+                let (record, generation) = removal::parse_entry(rest)?;
+                Some(Ended {
+                    class: class.to_owned(),
+                    record: record.to_owned(),
+                    generation,
+                })
+            })
+            .collect();
+        Ok((entries, page.next))
+    }
+
+    /// The record segments of `class` with an entry in the ended index
+    /// (ADR 0054, section 3) among the records of an expiry's window, the
+    /// records after `from` up to `to` (from the class's start, `None`;
+    /// to its end, `None`): idle expiry takes none of them. Listed in
+    /// pages over the same range of keys (an entry's key is its record's
+    /// segment, then `/` and digits, so every entry of a record in the
+    /// window sorts after `from` and at or before the bound below), at most
+    /// [`ENDED_PAGES`] pages.
+    pub(crate) async fn ended_in_window(
+        &self,
+        class: &str,
+        from: Option<&str>,
+        to: Option<&str>,
+    ) -> Result<std::collections::HashSet<String>, String> {
+        use wasmkeep_cluster::store::Store as _;
+        let folder = removal::ended_class(&self.root, class);
+        // Every key `r/<digits>` of a record `r` at or before `to` sorts
+        // at or before `T~`, where `T` is `to` cut before its first byte
+        // below `/` (`-`, `.`, `%` sort before it: `a/0…` comes after
+        // `a-b/…`).
+        let end = to.map(|to| {
+            let cut = to.bytes().position(|b| b < b'/').unwrap_or(to.len());
+            format!("{folder}{}~", &to[..cut])
+        });
+        let mut after = from.map(|from| format!("{folder}{from}"));
+        let mut found = std::collections::HashSet::new();
+        for _ in 0..ENDED_PAGES {
+            let page = tokio::time::timeout(
+                self.lease_attempt.saturating_mul(2),
+                self.control_keys.list_page(
+                    &folder,
+                    after.as_deref(),
+                    wasmkeep_cluster::store::PAGE,
+                ),
+            )
+            .await
+            .map_err(|_| "listing the ended index: no answer".to_owned())?
+            .map_err(|e| e.to_string())?;
+            for meta in &page.objects {
+                if end
+                    .as_ref()
+                    .is_some_and(|end| meta.key.as_str() > end.as_str())
+                {
+                    return Ok(found);
+                }
+                if let Some((record, _)) = meta
+                    .key
+                    .strip_prefix(&folder)
+                    .and_then(removal::parse_entry)
+                {
+                    found.insert(record.to_owned());
+                }
+            }
+            match page.next {
+                Some(next) => after = Some(next),
+                None => return Ok(found),
+            }
+        }
+        Err(format!(
+            "more than {ENDED_PAGES} pages of the ended index for one window of `{class}`"
+        ))
+    }
+
+    /// The key of the entry of `class`/`record` at `generation`, relative
+    /// to the bucket prefix: where a listing of the index goes on after
+    /// it.
+    pub(crate) fn ended_entry_key(&self, class: &str, record: &str, generation: u64) -> String {
+        removal::ended_key(&self.root, class, record, generation)
+    }
+
+    /// Deletes `address`'s entries at or below `generation`.
+    pub(crate) async fn clear_ended(&self, class: &str, record: &str, generation: u64) {
+        let folder = removal::ended_actor(&self.root, class, record);
+        let _ = tokio::time::timeout(
+            self.lease_attempt.saturating_mul(4),
+            removal::delete_entries(&self.control_keys, &folder, generation),
+        )
+        .await;
+    }
+
+    /// Whether the app is neither deleted nor restoring, read now from
+    /// its markers.
+    pub(crate) async fn fresh_app_epoch_ok(&self) -> Result<(), String> {
+        self.app_markers_open().await
+    }
+
+    /// A delete held at `generation` reset the actor at `reset`: the
+    /// release of that hold, if nothing was acknowledged since, leaves an
+    /// ended-shaped actor, whose entry it writes (ADR 0054, section 3).
+    pub(crate) fn note_ended_shape(&self, key: &str, generation: u64, reset: Position) {
+        let mut shaped = self
+            .removals
+            .shaped
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if shaped.len() >= ENTRIES_MAX && !shaped.contains_key(key) {
+            shaped.clear();
+        }
+        shaped.insert(key.to_owned(), (generation, reset));
+    }
+
+    /// A removal's hold of `key` at `generation` judged its actor not
+    /// ended (a local database over an empty history, written since): its
+    /// release writes no entry, or the next pass would judge it again.
+    pub(crate) fn judged_not_ended(&self, key: &str, generation: u64) {
+        let mut judged = self
+            .removals
+            .judged
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if judged.len() >= ENTRIES_MAX && !judged.contains_key(key) {
+            judged.clear();
+        }
+        judged.insert(key.to_owned(), generation);
+    }
+
+    /// A release of `hold` landed: if its actor is ended-shaped (a
+    /// delete's own database at its head, or an empty history restored
+    /// and nothing written, and no tail kept), its entry is queued. Only
+    /// after the release, never before: an entry whose release did not
+    /// land would name a generation the record does not.
+    pub(crate) fn ended_after_release(&self, hold: &Hold) {
+        let noted = self
+            .removals
+            .shaped
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&hold.key);
+        let judged = self
+            .removals
+            .judged
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&hold.key);
+        if judged == Some(hold.generation)
+            || !matches!(hold.head.peers.released_tail(hold.generation), Ok(None))
+        {
+            return;
+        }
+        let shaped = match (noted, hold.head.acknowledged) {
+            (Some((generation, reset)), Some(at)) => {
+                generation == hold.generation && same_position(reset, at)
+            }
+            // A verified restore of an empty history, nothing written.
+            (None, Some(Position::Empty)) => true,
+            _ => false,
+        };
+        if !shaped {
+            return;
+        }
+        let Some((class, record)) = self.class_and_record(&hold.key) else {
+            return;
+        };
+        let key = removal::ended_key(&self.root, class, record, hold.generation);
+        let mut queued = self
+            .removals
+            .queued
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if queued.len() < ENTRIES_MAX {
+            queued.push(key);
+        }
+    }
+
+    /// The class and the record segment of an ownership record's key.
+    fn class_and_record<'k>(&self, key: &'k str) -> Option<(&'k str, &'k str)> {
+        let folder = format!("{}/", self.root.base(Family::Owners));
+        let rest = key.strip_prefix(folder.as_str())?;
+        let (class, record) = rest.split_once('/')?;
+        (!class.is_empty() && !record.is_empty() && !record.contains('/'))
+            .then_some((class, record))
+    }
+
+    /// Writes the queued entries, once the gate reads open; a closed gate
+    /// drops them (nothing gated is written before the finalize).
+    async fn write_entries(&self) {
+        use wasmkeep_cluster::control::Keys as _;
+        let queued = std::mem::take(
+            &mut *self
+                .removals
+                .queued
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()),
+        );
+        if queued.is_empty() || !self.records_removed_gate(false).await {
+            return;
+        }
+        for key in queued {
+            let written =
+                tokio::time::timeout(self.lease_attempt, self.control_keys.put_empty(&key)).await;
+            if !matches!(written, Ok(Ok(()))) {
+                tracing::debug!(key = %crate::logging::text(&key), "writing an ended entry failed; the actor is found by its expiry or the backfill");
+            }
+        }
+    }
+}
+
+/// One entry of the ended index, as listed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Ended {
+    /// The actor's class.
+    pub(crate) class: String,
+    /// Its ownership record's key segment (as `owners/<class>/` lists it).
+    pub(crate) record: String,
+    /// The generation of the hold whose release wrote it.
+    pub(crate) generation: u64,
+}
+
+/// Whether two positions are the same place in a history (the checksum
+/// of a known one is not compared: both come from this hold).
+fn same_position(a: Position, b: Position) -> bool {
+    match (a, b) {
+        (
+            Position::Known {
+                generation: g1,
+                txid: t1,
+                ..
+            },
+            Position::Known {
+                generation: g2,
+                txid: t2,
+                ..
+            },
+        ) => (g1, t1) == (g2, t2),
+        (a, b) => a == b,
+    }
+}
+
+/// Writes the entries queued after releases, every [`ENTRIES_EVERY`],
+/// until the cluster is dropped or its node lease task ends.
+pub(super) async fn entries_loop(cluster: std::sync::Weak<Cluster>) {
+    let Some(c) = cluster.upgrade() else {
+        return;
+    };
+    let mut done = c.lease_done.subscribe();
+    drop(c);
+    loop {
+        tokio::select! {
+            () = tokio::time::sleep(ENTRIES_EVERY) => {}
+            _ = done.wait_for(|d| *d) => return,
+        }
+        let Some(c) = cluster.upgrade() else {
+            return;
+        };
+        c.write_entries().await;
+    }
+}

@@ -46,6 +46,10 @@ pub enum Family {
     Deletes,
     /// Single-actor restore requests and staged snapshots (ADR 0033).
     Restores,
+    /// The ended index (ADR 0054, section 3): an empty object per hold of
+    /// an ended actor, a hint for its removal. Not in [`Family::ALL`]: new
+    /// in 0.15, no migration copies it.
+    Ended,
 }
 
 impl Family {
@@ -68,6 +72,7 @@ impl Family {
             Self::Moves => "moves",
             Self::Deletes => "deletes",
             Self::Restores => "restores",
+            Self::Ended => "ended",
         }
     }
 
@@ -83,6 +88,8 @@ impl Family {
             // Never written: nothing before 0.4.0 deleted actors on request.
             Self::Deletes => "control/delete",
             Self::Restores => "control/restore",
+            // Never written: new in 0.15.
+            Self::Ended => "ended",
         }
     }
 }

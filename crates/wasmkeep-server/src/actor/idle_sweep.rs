@@ -374,6 +374,12 @@ async fn judge(
         meta.e_tag.as_deref().unwrap_or_default(),
         meta.version.as_deref().unwrap_or_default()
     ));
+    // A removal's mark (ADR 0054): the actor is going, nothing to
+    // compact; counted with the held records, which a later version of
+    // the key (absent, or a new record) ends.
+    if wasmkeep_cluster::removal::Mark::decode(&body).is_some() {
+        return Ok(Judged::Remember("held", meta.e_tag));
+    }
     let Some(record) = OwnerRecord::decode(&body) else {
         return Ok(Judged::Remember("failed", meta.e_tag));
     };

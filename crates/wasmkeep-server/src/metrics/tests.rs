@@ -564,6 +564,11 @@ fn bounded_families_are_on_the_page_at_zero_from_the_start() {
             &EXPIRY_KEPT_REASONS[..],
         ),
         (
+            "wasmkeep_records_removed_total",
+            "by",
+            &RECORDS_REMOVED_BY[..],
+        ),
+        (
             "wasmkeep_actor_delete_failures_total",
             "how",
             &DELETE_HOWS[..],

@@ -677,6 +677,7 @@ fn a_move_target_that_cannot_take_it_gets_a_warning() {
         can_connect: false,
         can_connect_redis: false,
         can_connect_mysql: false,
+        can_remove_records: false,
         can_wasi3: false,
         witness_store: None,
         can_trace: false,

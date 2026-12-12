@@ -84,6 +84,11 @@ pub(super) enum ClusterCommand {
     /// upgrade to 0.10 is finalized (ADR 0045): `clean`.
     #[command(subcommand)]
     Markers(wasmkeep_cli::markers::MarkersCommand),
+    /// The ownership records of ended actors (ADR 0054): `backfill` writes
+    /// the ended index for the actors that ended before 0.15, so the nodes
+    /// remove their records and last history.
+    #[command(subcommand)]
+    Records(wasmkeep_cli::records::RecordsCommand),
     /// Check that a bucket does what WasmKeep needs from it: conditional
     /// creates and replaces, reads and listings that follow writes and
     /// deletes, large objects, last-modified times and the clock. Runs

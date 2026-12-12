@@ -583,6 +583,7 @@ curl -i -X POST localhost:8082/actor/counter/alice   # 2, forwarded to a
 | `--history-retention-secs` | How long old actor history stays in the bucket before garbage collection may delete it; default 3600, 0 allowed (see "History in the bucket") |
 | `--no-idle-sweep` | Disable the recovery sweep over released ownership records; `[process] idle-sweep = false` says the same. On by default, with one node per app listing every 30 minutes, ±10% jitter. App-wide: set this switch on every node serving the app, or on none; peers still defer to a disabled elected sweeper. |
 | `--no-idle-compaction` | Never take a snapshot at the head when an actor hibernates, nor run the idle pass a retention window later ([ADR 0042](adr/0042-compacting-an-idle-actors-history.md), see "History in the bucket"); on by default; `[process] idle-compaction = false` in a node file says the same App-wide: set this switch on every node serving the app, or on none; peers still defer to a disabled elected sweeper. |
+| `--ended-record-age-secs` | How long the ownership record of an ended actor (deleted, or never written) stays unwritten before it is removed with its last history ([ADR 0054](adr/0054-ownership-records-that-are-removed.md), see "History in the bucket"); default 86400, at least 7200. Under `existing` access a deleted name is unknown again after it |
 | `--no-lease-removal` | Never remove released node leases (see "How it works"); by default the lowest-id live node of the app removes them a day after their release, once the app is finalized at 0.9; `[process] lease-removal = false` in a node file says the same |
 | `--secrets-key FILE` | With `--app`: the key the app's secrets are sealed with (`wasmkeep secrets new-key`); given twice during a key change (see "Secrets in the bucket") |
 | `--no-placement` | Never send a wake-up of an actor nobody holds to a lighter node, nor receive one ([ADR 0041](adr/0041-placement-at-wake-up.md)): the node keeps every actor it wakes and does not announce `place`. Placement is on by default; `[process] placement = false` in a node file says the same |
@@ -902,7 +903,7 @@ can be noticed before history is gone. The window compares the bucket's
 timestamps with the node's clock: a node whose clock runs ahead shortens
 it by that much (safety does not depend on it). Deleting an actor erases
 its history right away, whatever the window: two small objects remain, so
-it is still known to exist. If the bucket refuses, the erasure is retried
+it is still known to exist until its record is removed (below). If the bucket refuses, the erasure is retried
 a few times while the node holds the actor; after that the history stays
 until the actor writes again, counted by
 `wasmkeep_history_collect_failures_total`. Collection runs in the
@@ -974,3 +975,33 @@ Late uploads of
 earlier owners that land after a pass stay until the next pass. Old
 deploy versions are removed by `wasmkeep deploy` (see
 [Deploying](cluster-deploying.md#deploying)).
+
+**Ended actors go** ([ADR 0054](adr/0054-ownership-records-that-are-removed.md),
+once the app is finalized at 0.15). A deleted actor, or one acquired and
+never written, keeps its ownership record and its last two objects only
+until the record has not been written for `--ended-record-age-secs`
+(86400, a day, by default; 7200 at least). The release of a delete's
+hold writes an empty entry under `state/<tenant>/<app>/ended/`; every
+pass period the app's collecting node (the lowest-id live node of 0.15
+or later) lists that index from a cursor (ten pages at most) and starts
+up to 1,000 removals, four at once. A removal takes the record under a
+hold, only as listed and naming nobody, restores the actor and checks
+that its database is a delete's own (or empty) with nothing written
+since, that nothing older than the delete is left, that it has no alarm
+and no delete or move request pending; then it raises the app's
+generation floor to its hold's generation, writes the mark
+`wasmkeep-owner-removed 1` over the record, deletes the history (only
+keys at or below that generation), deletes the mark, then the entry.
+Each request is sent only while the node's lease is valid and the app is
+not deleted. A removal stopped after its mark is finished by the next
+acquisition or pass that meets the mark once it is 51 s old (its
+delete's deadline, plus the 40 s a request may still land after it was
+sent, plus the skew, at the defaults), after claiming it; until then a
+request for the actor answers 503. Idle
+expiry removes a deleted actor it visits the same way, and takes no
+actor that has an entry. Afterwards the name is unknown again under
+`existing` access, and a new actor of that name starts above every
+generation the removed one had. Actors deleted before 0.15 have no entry:
+`wasmkeep cluster records backfill` writes them (see
+[operations](cluster-operations.md)). Counted by
+`wasmkeep_records_removed_total{by}`.

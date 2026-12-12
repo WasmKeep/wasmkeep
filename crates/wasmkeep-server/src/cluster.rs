@@ -40,6 +40,7 @@ mod lease_removal_task;
 mod node_lease_task;
 mod placing;
 mod process;
+pub(crate) mod removing;
 mod signing;
 mod view;
 pub(crate) mod witness;
@@ -242,6 +243,15 @@ pub struct ClusterConfig {
     /// What one idle-expiry pass may start: 100 expiries and 1,000 visits
     /// to deleted actors (#521); tests lower them.
     pub expiry_budget: wasmkeep_cluster::expiry::Budget,
+    /// `ended_record_age` (ADR 0054, section 2): how long the ownership
+    /// record of an ended actor stays unwritten before it is removed with
+    /// its last history. A day by default, never below two hours from
+    /// the command line; tests shorten it.
+    pub ended_record_age: Duration,
+    /// Whether the collecting node runs the removal pass over the ended
+    /// index (ADR 0054, section 5): always, but in tests of idle expiry's
+    /// inline removal.
+    pub removal_pass: bool,
     /// How often the sweep node lists `blob-sweeps/` (ADR 0030, section 5),
     /// the ages it acts at, and how often it removes other epochs' files.
     pub blob_sweep_every: Duration,
@@ -352,6 +362,8 @@ impl ClusterConfig {
             failover_wait_max: crate::http::ServeLimits::default().max_connections / 4,
             expiry_every: Duration::from_millis(wasmkeep_cluster::expiry::PASS_EVERY_MS),
             expiry_budget: wasmkeep_cluster::expiry::Budget::default(),
+            ended_record_age: Duration::from_millis(wasmkeep_cluster::removal::DEFAULT_AGE_MS),
+            removal_pass: true,
             blob_sweep_every: Duration::from_millis(wasmkeep_cluster::blob_sweep::PASS_EVERY_MS),
             blob_sweep_ages: wasmkeep_cluster::blob_sweep::Ages::default(),
             blob_epochs_every: Duration::from_secs(60 * 60),
@@ -659,6 +671,12 @@ pub(crate) struct Cluster {
     pub(crate) expiry_every: Duration,
     /// What one idle-expiry pass may start (#521).
     pub(crate) expiry_budget: wasmkeep_cluster::expiry::Budget,
+    /// [`ClusterConfig::ended_record_age`].
+    ended_record_age: Duration,
+    /// [`ClusterConfig::removal_pass`].
+    pub(crate) removal_pass: bool,
+    /// The removal of ended actors' records (ADR 0054).
+    pub(crate) removals: removing::Removals,
     pub(crate) blob_sweep_every: Duration,
     pub(crate) blob_sweep_ages: wasmkeep_cluster::blob_sweep::Ages,
     pub(crate) blob_epochs_every: Duration,
@@ -1156,6 +1174,9 @@ impl Cluster {
             failover: FailoverWait::new(config),
             expiry_every: config.expiry_every,
             expiry_budget: config.expiry_budget,
+            ended_record_age: config.ended_record_age,
+            removal_pass: config.removal_pass,
+            removals: removing::Removals::default(),
             blob_sweep_every: config.blob_sweep_every,
             blob_sweep_ages: config.blob_sweep_ages,
             blob_epochs_every: config.blob_epochs_every,
@@ -1206,6 +1227,7 @@ impl Cluster {
         tokio::spawn(lease_removal_task::lease_removal_loop(Arc::downgrade(
             &cluster,
         )));
+        tokio::spawn(removing::entries_loop(Arc::downgrade(&cluster)));
         Ok(cluster)
     }
 

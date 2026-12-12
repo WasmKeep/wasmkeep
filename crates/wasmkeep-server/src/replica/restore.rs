@@ -1103,6 +1103,12 @@ impl Replica {
         if plan.head() == EMPTY {
             // Nothing in the bucket yet: the local database (possibly from
             // before the node joined a cluster) becomes the first snapshot.
+            // Once the app's upgrade floor is at 0.15, an empty history may
+            // be a removed actor's (ADR 0054, section 4): a local file is
+            // set aside, never adopted. A replicated database can lack its
+            // sidecar (written without an fsync on every upload, and only
+            // after it lands), so no file is told apart by it.
+            replica.empty_history_set_aside(cluster).await?;
             return Ok(replica);
         }
         if let Some(sum) = replica.local_is_at(&plan).await {
@@ -1133,6 +1139,47 @@ impl Replica {
             .download(&plan, &keys, &sizes, cluster.restore_budget, floor)
             .await?;
         Ok(replica)
+    }
+
+    /// Over an empty history, with the app's upgrade floor at 0.15 or
+    /// later (ADR 0054, section 4): any local database of the actor is set
+    /// aside as a copy (`<name>.db.replaced`), so a node that held the
+    /// actor before its delete never publishes its old file again after
+    /// the record and history were removed. The floor is read only when a
+    /// file is there; without an answer nothing is adopted or moved, and
+    /// the restore is retried.
+    async fn empty_history_set_aside(&self, cluster: &Cluster) -> Result<(), ReplicaError> {
+        let path = self.db_path.clone();
+        let there = {
+            let path = path.clone();
+            tokio::task::spawn_blocking(move || {
+                let files = wasmkeep_storage::ActorFiles::new(&path);
+                [path.clone(), files.with(wasmkeep_storage::files::WAL)]
+                    .iter()
+                    .any(|p| std::fs::symlink_metadata(p).is_ok())
+            })
+            .await
+            .map_err(|e| ReplicaError::Local(e.to_string()))?
+        };
+        if !there {
+            return Ok(());
+        }
+        match cluster.removals_floor().await {
+            Ok(false) => Ok(()),
+            Ok(true) => {
+                tokio::task::spawn_blocking(move || {
+                    wasmkeep_storage::ActorFiles::new(&path).set_aside()
+                })
+                .await
+                .map_err(|e| ReplicaError::Local(e.to_string()))?
+                .map_err(|e| ReplicaError::Local(e.to_string()))?;
+                tracing::info!(prefix = %crate::logging::text(&self.prefix), "set aside a local database over an empty history: the actor may have been removed (ADR 0054)");
+                Ok(())
+            }
+            Err(why) => Err(ReplicaError::Bucket(format!(
+                "reading the app's upgrade floor before using a local database over an empty history: {why}"
+            ))),
+        }
     }
 
     /// Whether the local file is exactly the plan's head: the sidecar names

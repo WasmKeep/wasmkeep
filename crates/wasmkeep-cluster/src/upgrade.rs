@@ -416,6 +416,48 @@ pub fn connect_mysql<'a>(
     gate(&CONNECT_MYSQL, floor, live)
 }
 
+/// The row of the removal of ended actors' records (ADR 0054, section 7):
+/// the mark `wasmkeep-owner-removed 1` under `owners/`, which a node of
+/// 0.14 cannot decode (it would refuse the actor), the ended index
+/// `ended/`, which it skips and would not write, and the generation floor
+/// raised by a node. None of them is written until the app's floor is at
+/// 0.15 and every live node of the app runs 0.15 or later and announces
+/// `records-removed`; a node checks it once a pass
+/// ([`records_removed`]), and `cluster records backfill` before it writes.
+pub const RECORDS_REMOVED: Format = row(
+    crate::removal::MARK_HEADER,
+    crate::removal::SINCE,
+    Rule::Gate(&[crate::removal::WORD]),
+    "a_mark_is_never_read_as_a_record",
+);
+
+/// Whether the removal of ended actors' records may write now
+/// ([`RECORDS_REMOVED`]): every live node of the app at 0.15 or later, the
+/// floor at 0.15, and every node announcing `records-removed`. An older
+/// live node is named first: it is what blocks.
+///
+/// # Errors
+/// What blocks, and what to do.
+pub fn records_removed<'a>(
+    floor: Result<Option<Minor>, floor::Unknown>,
+    live: impl IntoIterator<Item = &'a NodeInfo> + Clone,
+) -> Result<(), Blocked> {
+    let nodes: Vec<String> = live
+        .clone()
+        .into_iter()
+        .filter(|n| Minor::of_node_version(&n.version).is_none_or(|v| v < crate::removal::SINCE))
+        .map(|n| format!("{} ({})", n.id, n.version))
+        .collect();
+    if !nodes.is_empty() {
+        return Err(Blocked::OlderNodes {
+            format: RECORDS_REMOVED.name,
+            needs: crate::removal::SINCE,
+            nodes,
+        });
+    }
+    gate(&RECORDS_REMOVED, floor, live)
+}
+
 /// The version from which a connection's URL may list several hosts.
 pub const CONNECTION_HOSTS_SINCE: Minor = m(0, 15);
 
@@ -582,6 +624,14 @@ pub const FORMATS: &[Format] = &[
         m(0, 12),
         Rule::Gate(&["witness", "recorded-head"]),
         "a_later_header_is_never_read_as_a_known_one",
+    ),
+    // A removal's mark over a record, and the ended index (ADR 0054).
+    RECORDS_REMOVED,
+    row(
+        "keys: ended index",
+        crate::removal::SINCE,
+        Rule::Gate(&[crate::removal::WORD]),
+        "an_ended_entry_is_a_hint_and_junk_is_skipped",
     ),
     row(
         "wasmkeep-recorded-head 1",

@@ -435,6 +435,7 @@ async fn start_runtime(
     if args.no_lease_removal {
         cluster.lease_removal = None;
     }
+    cluster.ended_record_age = crate::serve::ended_record_age(args);
     cluster.failover_wait = args.failover_wait_secs.map(std::time::Duration::from_secs);
     cluster.failover_wait_max = shared.max_connections / 4;
     cluster.follows_app = true;

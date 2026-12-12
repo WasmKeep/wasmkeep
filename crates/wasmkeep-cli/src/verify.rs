@@ -681,6 +681,8 @@ pub async fn verify(store: Store, prefix: &str, options: &Options) -> Report {
     report.problems_total = found.total;
     report.unread = found.unread;
     report.unread_total = found.unread_total;
+    report.notes.extend(found.notes);
+    report.notes.sort();
     report.objects_read = counts.objects();
     report.bytes_read = counts.bytes();
     report.requests = counts.gets() + counts.lists();
@@ -696,6 +698,9 @@ struct Found {
     total: u64,
     unread: Vec<Problem>,
     unread_total: u64,
+    /// Notes found while reading actors: removals that did not finish
+    /// (ADR 0054).
+    notes: Vec<String>,
 }
 
 /// Where the findings stood: [`Run::mark`].
@@ -758,6 +763,25 @@ struct AppView {
     /// The setting, read again, says the app records heads now (`wasmkeep
     /// app format --enable` ran meanwhile).
     enabled_since: std::sync::atomic::AtomicBool,
+}
+
+/// The note of a removal's mark (ADR 0054) older than a removal takes
+/// (`wasmkeep_cluster::removal::stale_mark_ms` at the default lease
+/// timing): the removal did not finish. `None` for a younger one.
+fn unfinished_removal(key: &str, mark: wasmkeep_cluster::removal::Mark) -> Option<String> {
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+    let config = wasmkeep_cluster::lease::LeaseConfig::default_safe();
+    mark.stale(now_ms, &config).then(|| {
+        format!(
+            "{}: an unfinished removal of an ended actor (mark at generation {}, {} s old); \
+             the actor's next request or the removal pass finishes it",
+            spelled(key),
+            mark.generation,
+            now_ms.saturating_sub(mark.at_ms) / 1000
+        )
+    })
 }
 
 fn problem(key: impl Into<String>, check: &'static str, detail: impl Into<String>) -> Problem {
@@ -1685,6 +1709,18 @@ impl Run {
                 match OwnerObject::decode(&body) {
                     Some(OwnerObject::Record(record)) => Some(record),
                     Some(OwnerObject::Tombstone { .. }) => None,
+                    // A removal under way (ADR 0054): not a record, and not
+                    // a problem. One older than a removal takes did not
+                    // finish: a note, as for `cluster forget`'s mark.
+                    Some(OwnerObject::Removed(mark)) => {
+                        if let Some(note) = unfinished_removal(&owner_key, mark) {
+                            let mut found = self.found.lock().unwrap_or_else(|p| p.into_inner());
+                            if found.notes.len() < MAX_PROBLEMS {
+                                found.notes.push(note);
+                            }
+                        }
+                        None
+                    }
                     None => {
                         actor.problems.push(problem(
                             spelled(&owner_key),

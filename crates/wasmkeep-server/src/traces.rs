@@ -686,6 +686,8 @@ fn key_family(key: &str) -> &'static str {
             Some("moves") => "moves",
             Some("deletes") => "deletes",
             Some("restores") => "restores",
+            // The ended index (ADR 0054).
+            Some("ended") => "ended",
             Some("blobs" | "blob-usage") => "blobs",
             _ => "other",
         },
@@ -1314,6 +1316,10 @@ mod tests {
             ("state/acme/shop/actors/cart/42/head", "history"),
             ("state/acme/shop/owners/cart/42", "owners"),
             ("state/acme/shop/alarms/0001", "alarms"),
+            (
+                "state/acme/shop/ended/cart/42/00000000000000000007",
+                "ended",
+            ),
             ("state/acme/shop/blobs/1/abc", "blobs"),
             ("apps/acme/shop/_assets/content/abc", "assets"),
             ("apps/acme/shop/current", "apps"),

@@ -471,6 +471,12 @@ impl ActorService {
                 Arc::downgrade(&service.inner),
                 Arc::clone(&cluster),
             ));
+            // The removal of ended actors' records (ADR 0054), on the
+            // collecting node only, once the gate reads open.
+            tokio::spawn(removal::removal_loop(
+                Arc::downgrade(&service.inner),
+                Arc::clone(&cluster),
+            ));
             // Idle passes (ADR 0042, section 3), on the node that released
             // each actor, while this runtime's epoch is the app's.
             tokio::spawn(compaction::compaction_loop(

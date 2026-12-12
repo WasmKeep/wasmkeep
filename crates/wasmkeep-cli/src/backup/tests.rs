@@ -2901,6 +2901,7 @@ fn node_lease_of(
         can_connect: false,
         can_connect_redis: false,
         can_connect_mysql: false,
+        can_remove_records: false,
         can_wasi3: false,
         witness_store: None,
         can_trace: false,
@@ -6400,5 +6401,169 @@ async fn a_restore_without_a_file_manifest_reads_a_0_3_component() {
         )
         .await
         .unwrap()
+    );
+}
+
+/// A source whose actor `prefix` loses its whole history at the first read
+/// of one of its keys, as the removal of an ended actor deletes it (ADR
+/// 0054), the read answered as missing.
+#[derive(Debug)]
+struct Removing {
+    inner: Store,
+    prefix: String,
+    removed: std::sync::atomic::AtomicBool,
+}
+impl std::fmt::Display for Removing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("source removing an actor")
+    }
+}
+#[async_trait::async_trait]
+impl ObjectStore for Removing {
+    async fn put_opts(
+        &self,
+        _: &Key,
+        _: object_store::PutPayload,
+        _: PutOptions,
+    ) -> object_store::Result<object_store::PutResult> {
+        panic!("source PUT")
+    }
+    async fn put_multipart_opts(
+        &self,
+        _: &Key,
+        _: object_store::PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        panic!("source multipart")
+    }
+    async fn get_opts(
+        &self,
+        path: &Key,
+        opts: object_store::GetOptions,
+    ) -> object_store::Result<object_store::GetResult> {
+        if path.as_ref().starts_with(&self.prefix)
+            && !self.removed.swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            for key in list_bounded(&self.inner, &self.prefix)
+                .await
+                .unwrap()
+                .into_values()
+            {
+                self.inner.delete(&key.location).await.unwrap();
+            }
+        }
+        self.inner.get_opts(path, opts).await
+    }
+    fn list(
+        &self,
+        prefix: Option<&Key>,
+    ) -> futures_util::stream::BoxStream<'static, object_store::Result<ObjectMeta>> {
+        futures_util::stream::unfold(self.inner.list(prefix), |mut stream| async {
+            stream.next().await.map(|meta| (meta, stream))
+        })
+        .boxed()
+    }
+    fn delete_stream(
+        &self,
+        _: futures_util::stream::BoxStream<'static, object_store::Result<Key>>,
+    ) -> futures_util::stream::BoxStream<'static, object_store::Result<Key>> {
+        panic!("source DELETE")
+    }
+    async fn list_with_delimiter(
+        &self,
+        _: Option<&Key>,
+    ) -> object_store::Result<object_store::ListResult> {
+        panic!("unexpected delimiter list")
+    }
+    async fn copy_opts(
+        &self,
+        _: &Key,
+        _: &Key,
+        _: object_store::CopyOptions,
+    ) -> object_store::Result<()> {
+        panic!("source COPY")
+    }
+}
+
+/// ADR 0054, to verify in the build: a backup running while an ended
+/// actor's last two objects go with its record reports the actor as
+/// removed and completes, as if the removal had run before its listing.
+/// The other actor is copied, and the run verifies.
+#[tokio::test]
+async fn a_history_removed_during_a_backup_leaves_the_actor_out() {
+    let f = Fixture::new().await;
+    let prefix = "state/acme/shop/actors/counter/bob/";
+    let reset = SegmentId {
+        generation: 3,
+        txid: 4,
+    };
+    for key in [
+        segment_key(&Segment {
+            id: reset,
+            parent_generation: 2,
+        }),
+        snapshot_key(reset),
+    ] {
+        put(&f.source, &format!("{prefix}{key}"), b"x".to_vec(), false)
+            .await
+            .unwrap();
+    }
+    let source: Store = Arc::new(Removing {
+        inner: f.source.clone(),
+        prefix: prefix.to_owned(),
+        removed: Default::default(),
+    });
+    let run_id = create(&f.args(), &source, "", &f.dest, "")
+        .await
+        .unwrap_or_else(|e| panic!("{e:#}"));
+    verify(&f.dest, "", &run_id, None).await.unwrap();
+    let run = load(&f.dest, "", &run_id).await.unwrap();
+    let actors: Vec<String> = run
+        .actors
+        .iter()
+        .map(|a| {
+            disk_actor(a).unwrap()["prefix"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        })
+        .collect();
+    assert_eq!(actors.len(), 1, "{actors:?}");
+    assert!(actors[0].contains("/alice"), "{actors:?}");
+}
+
+/// ADR 0054: a restore in place collects the generation of a removal's
+/// mark left under `owners/`, as it collects a record's: the app's
+/// generation floor goes above it.
+#[tokio::test]
+async fn a_restore_in_place_collects_a_removal_marks_generation() {
+    let f = Fixture::new().await;
+    let id = f.create().await;
+    let mark = wasmkeep_cluster::removal::Mark {
+        generation: 42,
+        at_ms: 1,
+    };
+    put(
+        &f.source,
+        "state/acme/shop/owners/counter/gone",
+        mark.encode(),
+        false,
+    )
+    .await
+    .unwrap();
+    restore::execute(
+        &restore_args(&id, true),
+        &f.dest,
+        "",
+        &f.source,
+        "",
+        std::time::Duration::ZERO,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        generation_floor_at(&f.source)
+            .await
+            .map(|f| (f.generation, f.markers)),
+        Some((43, wasmkeep_cluster::generation_floor::Markers::None))
     );
 }

@@ -719,6 +719,9 @@ pub(crate) struct Metrics {
     /// the listing (a wake), an `alarm` or a `socket`, the actor `active`
     /// here, or the expiry `failed`.
     pub(crate) expiry_kept: Family<AtomicU64>,
+    /// Records of ended actors removed (ADR 0054), by `by`: the removal
+    /// `pass`, idle `expiry` inline, or a `finisher` of a stale mark.
+    pub(crate) records_removed: Family<AtomicU64>,
     /// Ownership records the WebSocket owner sweep read.
     pub(crate) websocket_sweep_reads: AtomicU64,
     /// Ownership records the WebSocket owner sweep could not decode and
@@ -1015,6 +1018,12 @@ pub(crate) fn deleted(how: &str) {
 /// ([`EXPIRY_KEPT_REASONS`]).
 pub(crate) fn expiry_kept(reason: &str) {
     inc(&METRICS.expiry_kept.get(&[("reason", reason)]));
+}
+
+/// Counts a record of an ended actor removed, by `by`
+/// ([`RECORDS_REMOVED_BY`]).
+pub(crate) fn record_removed(by: &str) {
+    inc(&METRICS.records_removed.get(&[("by", by)]));
 }
 
 /// Counts an actor delete that failed to be recorded, by `how`.
@@ -1429,6 +1438,8 @@ pub(crate) fn blob_links_mode(presigned: bool) {
 /// `reason` of `wasmkeep_expiry_kept_total` (ADR 0028).
 pub(crate) const EXPIRY_KEPT_REASONS: [&str; 6] =
     ["changed", "alarm", "socket", "active", "deleted", "failed"];
+/// `by` of `wasmkeep_records_removed_total` (ADR 0054).
+pub(crate) const RECORDS_REMOVED_BY: [&str; 3] = ["pass", "expiry", "finisher"];
 /// `read` of `wasmkeep_websocket_sweep_unreadable_total`.
 pub(crate) const SWEEP_UNREADABLE_READS: [&str; 2] = ["owner", "parked"];
 /// `reason` of `wasmkeep_parked_releases_total`.
@@ -1561,6 +1572,7 @@ impl Metrics {
         one(&m.actor_deletes, "how", &DELETE_HOWS);
         one(&m.actor_delete_failures, "how", &DELETE_HOWS);
         one(&m.expiry_kept, "reason", &EXPIRY_KEPT_REASONS);
+        one(&m.records_removed, "by", &RECORDS_REMOVED_BY);
         one(
             &m.websocket_sweep_unreadable,
             "read",

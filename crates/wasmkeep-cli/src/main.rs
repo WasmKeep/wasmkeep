@@ -789,6 +789,10 @@ fn main() -> anyhow::Result<()> {
             let (store, prefix) = open_bucket(command.bucket())?;
             wasmkeep_cli::markers::run(command, store, prefix)
         }
+        Command::Cluster(ClusterCommand::Records(command)) => {
+            let (store, prefix) = open_bucket(command.bucket())?;
+            wasmkeep_cli::records::run(command, store, prefix)
+        }
         Command::Cluster(ClusterCommand::Diagnose(args)) => {
             let code = diagnose::command(&args);
             use std::io::Write as _;

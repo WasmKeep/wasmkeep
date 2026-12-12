@@ -175,6 +175,7 @@ Usage: `wasmkeep serve [OPTIONS] [COMPONENT]`
 | `--no-idle-compaction` |  | Never compact an idle actor's history (ADR 0042): no snapshot at the head when an actor hibernates, no idle pass a retention window later, and no recovery sweep. |
 | `--no-idle-sweep` |  | Disable recovery of lost first idle passes from ownership records (ADR 0042). |
 | `--no-lease-removal` |  | Never remove released node leases (ADR 0020, amendment of 2026-11-27). |
+| `--ended-record-age-secs <SECS>` | `86400` | Seconds the ownership record of an ended actor (deleted, or never written) stays unwritten before it is removed with its last history (ADR 0054): a day by default, two hours at least. |
 | `--failover-wait-secs <SECS>` |  | Seconds a request for an actor whose node died or is stopping is kept until another node can take the actor over, instead of a 503 at once: a GET or HEAD without a body, or a WebSocket upgrade, arriving from outside. |
 | `--bucket <BUCKET>` |  | Bucket shared by the cluster: s3://BUCKET[/PREFIX]. Credentials, region and endpoint come from the AWS_* environment variables (AWS_ENDPOINT for MinIO or R2, AWS_ALLOW_HTTP=true for plain http) |
 | `--cache-dir <CACHE_DIR>` | `.wasmkeep/cache` | Directory for pre-compiled components |
@@ -393,6 +394,26 @@ Usage: `wasmkeep cluster markers clean [OPTIONS] --bucket <BUCKET> --app <APP>`
 | `--bucket <BUCKET>` |  | Bucket shared by the cluster: s3://BUCKET[/PREFIX] (credentials from the AWS_* environment variables) |
 | `--app <APP>` |  | The app, TENANT/APP |
 | `--yes` |  | Delete; without it, print the counts and exit with 2 |
+
+#### `wasmkeep cluster records`
+
+The ownership records of ended actors (ADR 0054): `backfill` writes the ended index for the actors that ended before 0.15, so the nodes remove their records and last history
+
+Usage: `wasmkeep cluster records [OPTIONS] <COMMAND>`
+
+#### `wasmkeep cluster records backfill`
+
+Write the ended index (ADR 0054) for the actors of an app that ended before 0.15: deleted, or woken and never written.
+
+Usage: `wasmkeep cluster records backfill [OPTIONS] --bucket <BUCKET> --app <APP>`
+
+| Flag or argument | Default | Meaning |
+|---|---|---|
+| `--bucket <BUCKET>` |  | Bucket shared by the cluster: s3://BUCKET[/PREFIX] (credentials from the AWS_* environment variables) |
+| `--app <APP>` |  | The app, TENANT/APP |
+| `--after <CLASS/NAME>` |  | Start after this record (`CLASS/NAME`, as printed by an earlier run) |
+| `--age-secs <SECS>` | `86400` | How long a record must not have been written: the nodes' `--ended-record-age-secs` (a day by default, two hours at least) |
+| `--yes` |  | Write the entries; without it, print the counts and exit with 2 |
 
 #### `wasmkeep cluster diagnose`
 

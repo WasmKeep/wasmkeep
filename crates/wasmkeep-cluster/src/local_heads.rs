@@ -288,8 +288,9 @@ impl LocalHeads {
     /// strictly higher generation that this process never tried. A record
     /// at the same or a lower generation and (by the caller never calling
     /// this) an unreadable one or a failed read prove nothing. An absent
-    /// record drops the entry: only a delete or a whole-app replacement
-    /// removes a record, and either removes the history it names. A record naming this process at a higher generation is its
+    /// record drops the entry: only a delete, a whole-app replacement
+    /// or a removal (ADR 0054) removes a record, and each removes the
+    /// history it names. A record naming this process at a higher generation is its
     /// own unresolved acquisition: it inherited the entry, and keeps it.
     pub fn prepare(
         &mut self,

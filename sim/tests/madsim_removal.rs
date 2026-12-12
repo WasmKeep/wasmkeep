@@ -1,0 +1,949 @@
+//! The removal of an ended actor's ownership record and last history (ADR
+//! 0054, sections 4 and 5) under madsim: one actor, one bucket that
+//! applies one request in eight up to 2.5 s late and answers one in twenty
+//! only after its client gave up, and processes with skewed clocks.
+//!
+//! - A **remover** (node `r`) takes the released record with
+//!   `Owners::acquire_unchanged`, lists the history, and runs
+//!   `wasmkeep_cluster::removal::remove` (the floor, the mark, the
+//!   history's deletes, the mark's delete, the entries), each request
+//!   fenced by its lease, renewed while the process runs. Now and then its
+//!   lease lapses during a removal and another node takes the actor over;
+//!   now and then it is paused right after its mark, past its lease and
+//!   the mark's age, and comes back; now and then it dies after a few
+//!   requests and starts again as a new process.
+//! - Two **acquirers** (`a`, `b`) wake the actor as an event does
+//!   (`Owners::acquire`, seeding a first record from the history's keys
+//!   and the generation floor as the server does), finish a stale mark
+//!   they meet (`removal::finish`) and try again, write a segment of their
+//!   generation now and then, and release.
+//! - Two **finishers** (`f1`, `f2`) finish a stale mark they find, as the
+//!   removal pass does; `f2` is paused now and then between its read of
+//!   the mark and its claim.
+//! - A node `l` kept the database of the actor from before its delete. It
+//!   wakes the actor once a removal has run: over an empty history it
+//!   adopts its local file only if `removal::adopts_local` says so.
+//!
+//! Checked: every acquisition's generation is above every generation
+//! acquired before it (none reused, ADR 0045); no event's hold is lost
+//! (nobody acquires while one is in its tenure: its record was neither
+//! deleted nor written over); `l` never serves its old file.
+//! The correct run must remove, finish marks, see a removal's mark refused
+//! after a takeover, and leave marks unfinished. Each broken variant must
+//! be caught on some seed: the floor raised after the mark (once it is
+//! deleted), a finisher that deletes without claiming the mark, a remover
+//! that sends past its lease and its deadline, and today's adoption of a
+//! local file over an empty history.
+//!
+//! Timings: ttl 6 s, grace 2 s, safety 1 s, 200 ms of skew. A mark's
+//! delete is given up 5.3 s after the timer made before its write, and a
+//! mark is stale 45.5 s after its date (the late-request bound of 40 s
+//! added): a delete the bucket holds (2.5 s at most here) lands long
+//! before any finisher can claim the mark. A paused remover is held past
+//! that.
+//!
+//! `RUSTFLAGS="--cfg madsim" cargo test -p wasmkeep-sim --test madsim_removal --target-dir target/madsim`
+
+#![cfg(madsim)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test code
+
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use madsim::runtime::Handle;
+use madsim::time::{Instant, sleep};
+use wasmkeep_cluster::generation_floor::{self as gf, GenerationFloor, Markers};
+use wasmkeep_cluster::lease::{Bucket, BucketError, Clock, LeaseConfig, Version};
+use wasmkeep_cluster::node_lease::{
+    AcquireError, Hold, NodeLeaseObject, NodeState, OwnerRecord, Owners, Released,
+};
+use wasmkeep_cluster::removal::{self, Fault, Keys, Mark, Removed};
+use wasmkeep_cluster::replication::{Listing, Segment, SegmentId, segment_key, snapshot_key};
+use wasmkeep_cluster::store::{ObjectMeta, Page};
+use wasmkeep_sim::driver::SkewedClock;
+use wasmkeep_sim::rng::Rng;
+
+#[path = "support/runtime.rs"]
+mod runtime;
+use runtime::Runtime;
+
+#[path = "support/bucket.rs"]
+mod bucket;
+use bucket::{EpBucket, Store, bucket_node_with};
+
+const EPOCH_MS: u64 = 1_000_000;
+const NODES: &str = "nodes/";
+const RECORD: &str = "state/acme/shop/owners/c/x";
+const HISTORY: &str = "state/acme/shop/actors/c/x/";
+const ENDED: &str = "state/acme/shop/ended/c/x/";
+const FLOOR: &str = "state/acme/shop/generation-floor";
+/// One request's limit.
+const ATTEMPT_MS: u64 = 1_500;
+/// How long a lease stays valid after its last renewal: ttl less safety.
+const VALID_MS: u64 = 5_000;
+/// `ended_record_age` here: longer than any request is applied after it
+/// was sent (2.5 s), and the skew. A first record's create, sent on a seed
+/// read before a removal, lands before the removal can take the record
+/// (ADR 0054, section 2: the age bounds late writes, an acquisition's
+/// included).
+const AGE_MS: u64 = 3_000;
+/// Versions of the objects written before the run: far above the bucket's.
+const SEEDED: u64 = 1 << 40;
+
+fn config() -> LeaseConfig {
+    LeaseConfig::new(6_000, 2_000, 1_000, 200).unwrap()
+}
+
+fn keys() -> Keys {
+    Keys {
+        record: RECORD.into(),
+        floor: FLOOR.into(),
+        history: HISTORY.into(),
+        ended: ENDED.into(),
+    }
+}
+
+fn seeds() -> u64 {
+    wasmkeep_sim::seeds_or(200)
+}
+
+fn only_seed() -> Option<u64> {
+    std::env::var("WASMKEEP_SIM_SEED")
+        .ok()
+        .and_then(|s| s.parse().ok())
+}
+
+#[derive(Clone, Copy)]
+struct SimEnv(Instant);
+
+impl SimEnv {
+    fn now(&self) -> u64 {
+        EPOCH_MS + u64::try_from(self.0.elapsed().as_millis()).unwrap()
+    }
+}
+
+/// What the simulation breaks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Variant {
+    Correct,
+    FloorAfterMark,
+    Unclaimed,
+    Unfenced,
+    AdoptsLocal,
+}
+
+impl Variant {
+    fn fault(self) -> Fault {
+        match self {
+            Self::FloorAfterMark => Fault::FloorAfterMark,
+            Self::Unclaimed => Fault::Unclaimed,
+            Self::Unfenced => Fault::Unfenced,
+            Self::Correct | Self::AdoptsLocal => Fault::None,
+        }
+    }
+}
+
+/// A process's client of the bucket: dies (every request hangs) once
+/// `dies` reaches zero, and is paused once before its next delete when
+/// `pause_ms` is set.
+struct Client {
+    ep: EpBucket,
+    dies: Arc<AtomicU64>,
+    pause_ms: Arc<AtomicU64>,
+    frozen: Arc<AtomicBool>,
+    /// The generation of the removal this client sends for (`u64::MAX`:
+    /// none), and where a delete of a history key above it is told.
+    removing: Arc<AtomicU64>,
+    out: Option<Arc<Mutex<Outcome>>>,
+}
+
+impl Client {
+    async fn new(dies: Arc<AtomicU64>, pause_ms: Arc<AtomicU64>, frozen: Arc<AtomicBool>) -> Self {
+        Self {
+            ep: EpBucket::connect_with_timeout(Duration::from_millis(ATTEMPT_MS)).await,
+            dies,
+            pause_ms,
+            frozen,
+            removing: Arc::new(AtomicU64::new(u64::MAX)),
+            out: None,
+        }
+    }
+
+    async fn plain() -> Self {
+        Self::new(
+            Arc::new(AtomicU64::new(u64::MAX)),
+            Arc::default(),
+            Arc::default(),
+        )
+        .await
+    }
+
+    /// Before each request: a death, counted down.
+    async fn step(&self) {
+        let left = self.dies.load(Ordering::SeqCst);
+        if left == 0 {
+            std::future::pending::<()>().await;
+        }
+        if left != u64::MAX {
+            self.dies.store(left - 1, Ordering::SeqCst);
+        }
+    }
+}
+
+impl Bucket for Client {
+    async fn get(&self, key: &str) -> Result<Option<(Vec<u8>, Version)>, BucketError> {
+        self.step().await;
+        self.ep.get(key).await
+    }
+    async fn create(&self, key: &str, body: Vec<u8>) -> Result<Version, BucketError> {
+        self.step().await;
+        self.ep.create(key, body).await
+    }
+    async fn replace(
+        &self,
+        key: &str,
+        body: Vec<u8>,
+        expected: &Version,
+    ) -> Result<Version, BucketError> {
+        let pause = self.pause_ms.load(Ordering::SeqCst);
+        if pause & BEFORE_MARK != 0 && Mark::decode(&body).is_some() {
+            // Held with its mark's write sent (its lease checked before):
+            // its renewals stop, another node takes the actor over.
+            self.pause_ms.store(0, Ordering::SeqCst);
+            self.frozen.store(true, Ordering::SeqCst);
+            sleep(Duration::from_millis(pause & !BEFORE_MARK)).await;
+        }
+        self.step().await;
+        self.ep.replace(key, body, expected).await
+    }
+}
+
+/// A pause before the mark's write, not before the next delete.
+const BEFORE_MARK: u64 = 1 << 63;
+
+impl wasmkeep_cluster::store::Store for Client {
+    async fn list(&self, prefix: &str) -> Result<Vec<ObjectMeta>, BucketError> {
+        self.step().await;
+        Ok(self
+            .ep
+            .list_versions(prefix)
+            .await?
+            .into_iter()
+            .map(|(key, v, m)| ObjectMeta {
+                key,
+                size: 0,
+                modified_ms: m + EPOCH_MS,
+                etag: Some(v),
+            })
+            .collect())
+    }
+    async fn list_page(
+        &self,
+        prefix: &str,
+        after: Option<&str>,
+        max: usize,
+    ) -> Result<Page, BucketError> {
+        let listed = wasmkeep_cluster::store::Store::list(self, prefix).await?;
+        Ok(wasmkeep_cluster::store::page_of(listed, after, max))
+    }
+    async fn list_dirs(&self, _prefix: &str) -> Result<Vec<String>, BucketError> {
+        Err(BucketError::Unavailable("no folders here".into()))
+    }
+    async fn copy(&self, _from: &str, _to: &str) -> Result<(), BucketError> {
+        Err(BucketError::Unavailable("no copy here".into()))
+    }
+    async fn put(&self, key: &str, body: Vec<u8>) -> Result<(), BucketError> {
+        self.step().await;
+        self.ep.put(key, body).await
+    }
+    async fn delete(&self, key: &str) -> Result<(), BucketError> {
+        let pause = self.pause_ms.load(Ordering::SeqCst);
+        if pause > 0 && pause & BEFORE_MARK == 0 {
+            self.pause_ms.store(0, Ordering::SeqCst);
+            // Paused right after its mark (before its first delete): its
+            // renewals stop too.
+            self.frozen.store(true, Ordering::SeqCst);
+            sleep(Duration::from_millis(pause)).await;
+        }
+        self.step().await;
+        // No delete of a removal or a finish names a history key above its
+        // generation: the next incarnation's are all above it.
+        let g = self.removing.load(Ordering::SeqCst);
+        if let (Some(rel), Some(out), true) = (key.strip_prefix(HISTORY), &self.out, g != u64::MAX)
+        {
+            let one = Listing::from_keys([rel]);
+            let above = one
+                .segments
+                .iter()
+                .any(|s| s.id.generation > g || s.parent_generation > g)
+                || one.snapshots.iter().any(|s| s.generation > g);
+            if above {
+                out.lock()
+                    .unwrap()
+                    .violations
+                    .push(format!("a removal at {g} deleted {rel}"));
+            }
+        }
+        self.ep.delete(key).await
+    }
+}
+
+#[derive(Debug, Default)]
+struct Outcome {
+    /// Generations acquired, in order, by whom.
+    acquired: Vec<(String, u64)>,
+    violations: Vec<String>,
+    removed: u64,
+    unfinished: u64,
+    changed: u64,
+    fenced: u64,
+    finished: u64,
+    lapses: u64,
+    pauses: u64,
+    deaths: u64,
+    local_checked: u64,
+    /// The holds of `a`, `b` and `l` in their tenure: from the acquisition
+    /// until their release is sent. Another acquisition then means their
+    /// record was deleted or written over under them.
+    holding: Vec<(String, u64)>,
+}
+
+impl Outcome {
+    /// An event's hold acquired: no other one is in its tenure.
+    fn holds(&mut self, who: &str, generation: u64) {
+        if let Some((other, g)) = self.holding.first() {
+            self.violations.push(format!(
+                "{who} acquired generation {generation} while {other} held {g}: its record \
+                 was deleted or written over"
+            ));
+        }
+        self.holding.push((who.to_owned(), generation));
+        self.acquired(who, generation);
+    }
+
+    /// An event's hold ends: its release is sent.
+    fn releases(&mut self, who: &str) {
+        self.holding.retain(|(w, _)| w != who);
+    }
+
+    fn acquired(&mut self, who: &str, generation: u64) {
+        if let Some((by, last)) = self
+            .acquired
+            .iter()
+            .max_by_key(|(_, g)| *g)
+            .filter(|(_, g)| *g >= generation)
+        {
+            self.violations.push(format!(
+                "{who} acquired generation {generation}, not above {by}'s {last}"
+            ));
+        }
+        self.acquired.push((who.to_owned(), generation));
+    }
+}
+
+/// A node lease object's bytes, written as `state` for `instance` at
+/// `at_ms`.
+fn lease(state: NodeState, instance: &str, at_ms: u64) -> Vec<u8> {
+    NodeLeaseObject {
+        state,
+        instance: Some(instance.into()),
+        written_at_ms: at_ms,
+    }
+    .encode()
+}
+
+/// An acquisition's first generation, as the server seeds it: the
+/// history's keys, then the app's generation floor.
+async fn first_generation(client: &Client) -> Result<u64, AcquireError> {
+    let listed = wasmkeep_cluster::store::Store::list(client, HISTORY)
+        .await
+        .map_err(|_| AcquireError::Unavailable)?;
+    let listing = Listing::from_keys(listed.iter().filter_map(|m| m.key.strip_prefix(HISTORY)));
+    let (floor, _) = gf::read(client, FLOOR)
+        .await
+        .map_err(|_| AcquireError::Unavailable)?;
+    gf::seed_from(floor, listing.highest_generation())
+        .and_then(|g| g.checked_add(1))
+        .ok_or(AcquireError::Corrupt)
+}
+
+/// Finishes the stale mark `mark` read at `version`, with a deadline made
+/// now.
+async fn finish<C: Clock>(
+    client: &Client,
+    clock: &C,
+    mark: Mark,
+    version: &Version,
+    fault: Fault,
+) -> Result<Removed, removal::RemovalError> {
+    let give_up = sleep(Duration::from_millis(removal::delete_bound_ms(&config())));
+    client.removing.store(mark.generation, Ordering::SeqCst);
+    removal::finish(
+        client,
+        clock,
+        &config(),
+        &keys(),
+        mark,
+        version,
+        || true,
+        give_up,
+        fault,
+    )
+    .await
+}
+
+/// Releases `hold`, again while it has no answer (a release that landed
+/// with its answer lost is then superseded by itself).
+async fn release<C: Clock>(owners: &Owners<Client, C>, hold: &Hold) {
+    for _ in 0..20 {
+        match owners.release(hold).await {
+            Released::Released | Released::Superseded => return,
+            Released::Pending | Released::Unchanged => sleep(Duration::from_millis(300)).await,
+        }
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn simulate(seed: u64, variant: Variant, duration: Duration) -> Outcome {
+    let rt = Runtime::with_seed_and_config(seed, madsim::Config::default());
+    let out = Arc::new(Mutex::new(Outcome::default()));
+    let shared = Arc::clone(&out);
+    rt.block_on(async move {
+        let _modified = bucket::reset_modified();
+        bucket::clear_delays();
+        let handle = Handle::current();
+        let env = SimEnv(Instant::now());
+        let mut rng = Rng::new(seed ^ 0x0E4D_0054);
+        let fault = variant.fault();
+        let store = Store::default();
+        {
+            let mut s = store.lock().unwrap();
+            let floor = GenerationFloor {
+                generation: 0,
+                markers: Markers::None,
+            };
+            s.insert(FLOOR.into(), (floor.encode(), SEEDED));
+            // Deleted at generation 3 (its reset and the snapshot at it),
+            // its record released at 4 by the delete's second erase.
+            let reset = SegmentId {
+                generation: 3,
+                txid: 5,
+            };
+            s.insert(
+                format!(
+                    "{HISTORY}{}",
+                    segment_key(&Segment {
+                        id: reset,
+                        parent_generation: 2
+                    })
+                ),
+                (Vec::new(), SEEDED + 1),
+            );
+            s.insert(
+                format!("{HISTORY}{}", snapshot_key(reset)),
+                (Vec::new(), SEEDED + 2),
+            );
+            s.insert(format!("{ENDED}{:020}", 3), (Vec::new(), SEEDED + 3));
+            let record = OwnerRecord {
+                holder: None,
+                generation: 4,
+                recorded: None,
+            };
+            s.insert(RECORD.into(), (record.encode(), SEEDED + 4));
+            for (i, node) in ["a", "b", "l"].into_iter().enumerate() {
+                s.insert(
+                    format!("{NODES}{node}"),
+                    (
+                        lease(NodeState::Live, &format!("{node}0"), EPOCH_MS),
+                        SEEDED + 10 + i as u64,
+                    ),
+                );
+            }
+        }
+        shared.lock().unwrap().acquired.push(("setup".into(), 4));
+        let _bucket = handle
+            .create_node()
+            .name("bucket")
+            .ip("10.0.0.1".parse().unwrap())
+            .init({
+                let store = Arc::clone(&store);
+                move || {
+                    bucket_node_with(
+                        Arc::clone(&store),
+                        bucket::Faults {
+                            slow_one_in: 8,
+                            late_reply_one_in: 20,
+                        },
+                    )
+                }
+            })
+            .build();
+        let skew = |rng: &mut Rng| i64::try_from(rng.below(401)).unwrap() - 200;
+
+        // The remover.
+        let r_seed = rng.next_u64();
+        let r_skew = skew(&mut rng);
+        let r_out = Arc::clone(&shared);
+        let _r = handle
+            .create_node()
+            .name("r")
+            .ip("10.0.1.1".parse().unwrap())
+            .init(move || {
+                let out = Arc::clone(&r_out);
+                async move {
+                    remover(r_seed, r_skew, env, fault, out).await;
+                }
+            })
+            .build();
+
+        // The acquirers.
+        for (i, who) in ["a", "b"].into_iter().enumerate() {
+            let seed = rng.next_u64();
+            let skew = skew(&mut rng);
+            let out = Arc::clone(&shared);
+            handle
+                .create_node()
+                .name(who)
+                .ip(format!("10.0.2.{}", i + 1).parse().unwrap())
+                .init(move || {
+                    let out = Arc::clone(&out);
+                    async move { acquirer(who, seed, skew, env, fault, out).await }
+                })
+                .build();
+        }
+
+        // The finishers.
+        for (i, who) in ["f1", "f2"].into_iter().enumerate() {
+            let seed = rng.next_u64();
+            let skew = skew(&mut rng);
+            let out = Arc::clone(&shared);
+            handle
+                .create_node()
+                .name(who)
+                .ip(format!("10.0.3.{}", i + 1).parse().unwrap())
+                .init(move || {
+                    let out = Arc::clone(&out);
+                    async move { finisher(who, seed, skew, env, fault, out).await }
+                })
+                .build();
+        }
+
+        // The node that kept its file from before the delete.
+        let l_seed = rng.next_u64();
+        let l_skew = skew(&mut rng);
+        let l_out = Arc::clone(&shared);
+        handle
+            .create_node()
+            .name("l")
+            .ip("10.0.4.1".parse().unwrap())
+            .init(move || {
+                let out = Arc::clone(&l_out);
+                async move { local(l_seed, l_skew, env, variant, out).await }
+            })
+            .build();
+
+        sleep(duration).await;
+    });
+    drop(rt);
+    Arc::try_unwrap(out)
+        .ok()
+        .map_or_else(Outcome::default, |m| m.into_inner().unwrap())
+}
+
+/// The remover: a removal now and then, while the record is released.
+async fn remover(seed: u64, skew: i64, env: SimEnv, fault: Fault, out: Arc<Mutex<Outcome>>) {
+    let mut rng = Rng::new(seed);
+    let clock = SkewedClock {
+        global: move || env.now(),
+        skew_ms: skew,
+    };
+    let mut incarnation = 0u32;
+    loop {
+        incarnation += 1;
+        let instance = format!("r{incarnation}");
+        // This process's lease: written live, renewed while it is not
+        // frozen; valid until `VALID_MS` after its last renewal.
+        let frozen = Arc::new(AtomicBool::new(false));
+        let valid_until = Arc::new(AtomicU64::new(0));
+        let dies = Arc::new(AtomicU64::new(u64::MAX));
+        let pause = Arc::new(AtomicU64::new(0));
+        let lease_client = Client::plain().await;
+        while lease_client
+            .ep
+            .put(
+                &format!("{NODES}r"),
+                lease(NodeState::Live, &instance, clock.now_ms()),
+            )
+            .await
+            .is_err()
+        {}
+        valid_until.store(env.now() + VALID_MS, Ordering::SeqCst);
+        {
+            let (frozen, valid_until) = (Arc::clone(&frozen), Arc::clone(&valid_until));
+            madsim::task::spawn(async move {
+                while !frozen.load(Ordering::SeqCst) {
+                    sleep(Duration::from_millis(500)).await;
+                    if !frozen.load(Ordering::SeqCst) {
+                        valid_until.store(env.now() + VALID_MS, Ordering::SeqCst);
+                    }
+                }
+                // Stopped renewing: once the lease ran out, another node
+                // fences it, as a takeover's fence does.
+                sleep(Duration::from_millis(config().ttl_ms())).await;
+                let fencer = Client::plain().await;
+                let _ = fencer
+                    .ep
+                    .put(
+                        &format!("{NODES}r"),
+                        NodeLeaseObject {
+                            state: NodeState::Fenced,
+                            instance: None,
+                            written_at_ms: env.now(),
+                        }
+                        .encode(),
+                    )
+                    .await;
+            });
+        }
+        let mut client =
+            Client::new(Arc::clone(&dies), Arc::clone(&pause), Arc::clone(&frozen)).await;
+        client.out = Some(Arc::clone(&out));
+        let owners = Owners::new(
+            Client::new(Arc::clone(&dies), Arc::default(), Arc::default()).await,
+            SkewedClock {
+                global: move || env.now(),
+                skew_ms: skew,
+            },
+            "r",
+            instance.clone(),
+            NODES,
+            config(),
+        );
+        // Rounds while this process lives and may act.
+        while !frozen.load(Ordering::SeqCst) {
+            sleep(Duration::from_millis(200 + rng.below(1_500))).await;
+            let valid = {
+                let valid_until = Arc::clone(&valid_until);
+                move || env.now() < valid_until.load(Ordering::SeqCst)
+            };
+            // As the pass: the record listed, and taken only once it was
+            // not written for the age (`AGE_MS`), at the version listed.
+            let Ok(listed) = client.ep.list_versions(RECORD).await else {
+                continue;
+            };
+            let Some((_, version, modified)) = listed.into_iter().find(|(k, _, _)| k == RECORD)
+            else {
+                continue;
+            };
+            if env.now() <= EPOCH_MS + modified + AGE_MS {
+                continue;
+            }
+            let hold = match owners
+                .acquire_unchanged(RECORD, |v| v.0 == version, &valid)
+                .await
+            {
+                Ok(hold) => hold,
+                Err(_) => continue,
+            };
+            out.lock().unwrap().acquired("r", hold.generation);
+            let Ok(listed) = wasmkeep_cluster::store::Store::list(&client, HISTORY).await else {
+                let _ = owners.release(&hold).await;
+                continue;
+            };
+            let history: Vec<String> = listed
+                .iter()
+                .filter_map(|m| m.key.strip_prefix(HISTORY).map(str::to_owned))
+                .collect();
+            // Faults of this removal: a lapse at some point, a pause
+            // right after the mark, one with the mark's write sent and a
+            // takeover meanwhile, a death after a few requests.
+            match rng.below(9) {
+                0 => {
+                    let at = rng.below(3_000);
+                    let frozen = Arc::clone(&frozen);
+                    out.lock().unwrap().lapses += 1;
+                    madsim::task::spawn(async move {
+                        sleep(Duration::from_millis(at)).await;
+                        frozen.store(true, Ordering::SeqCst);
+                    });
+                }
+                1 | 2 => {
+                    pause.store(48_000 + rng.below(12_000), Ordering::SeqCst);
+                    out.lock().unwrap().pauses += 1;
+                }
+                3 => {
+                    dies.store(1 + rng.below(7), Ordering::SeqCst);
+                    out.lock().unwrap().deaths += 1;
+                }
+                4 => {
+                    pause.store(BEFORE_MARK | (16_000 + rng.below(6_000)), Ordering::SeqCst);
+                    out.lock().unwrap().pauses += 1;
+                }
+                _ => {}
+            }
+            let may_send = valid.clone();
+            let give_up = sleep(Duration::from_millis(removal::delete_bound_ms(&config())));
+            client.removing.store(hold.generation, Ordering::SeqCst);
+            let done = removal::remove(
+                &client,
+                &clock,
+                &keys(),
+                hold.generation,
+                &hold.version,
+                &history,
+                may_send,
+                give_up,
+                fault,
+            )
+            .await;
+            let fenced = {
+                let mut o = out.lock().unwrap();
+                match done {
+                    Ok(Removed::Done) => o.removed += 1,
+                    Ok(Removed::Unfinished) => o.unfinished += 1,
+                    Ok(Removed::Changed) => o.changed += 1,
+                    Err(_) => o.fenced += 1,
+                }
+                done.is_err()
+            };
+            if fenced && valid() {
+                let _ = owners.release(&hold).await;
+            }
+        }
+        // Frozen (a lapse or a pause): a new process, once the old lease
+        // is fenced and a removal's mark can no longer be this one's.
+        sleep(Duration::from_millis(config().ttl_ms() + 2_000)).await;
+    }
+}
+
+/// An acquirer: wakes the actor now and then.
+async fn acquirer(
+    who: &'static str,
+    seed: u64,
+    skew: i64,
+    env: SimEnv,
+    fault: Fault,
+    out: Arc<Mutex<Outcome>>,
+) {
+    let mut rng = Rng::new(seed);
+    let clock = SkewedClock {
+        global: move || env.now(),
+        skew_ms: skew,
+    };
+    let owners = Owners::new(
+        Client::plain().await,
+        SkewedClock {
+            global: move || env.now(),
+            skew_ms: skew,
+        },
+        who,
+        format!("{who}0"),
+        NODES,
+        config(),
+    );
+    let mut client = Client::plain().await;
+    client.out = Some(Arc::clone(&out));
+    let mut txid = 1_000u64;
+    loop {
+        // Busy now and then, quiet for longer than the age now and then.
+        let quiet = if rng.chance(25) {
+            2_000 + rng.below(6_000)
+        } else {
+            50 + rng.below(800)
+        };
+        sleep(Duration::from_millis(quiet)).await;
+        let acquired = owners
+            .acquire(RECORD, || true, async || first_generation(&client).await)
+            .await;
+        let hold = match acquired {
+            Ok(hold) => hold,
+            Err(AcquireError::Removing { mark, version }) => {
+                if mark.stale(clock.now_ms(), &config())
+                    && let Ok(Removed::Done) = finish(&client, &clock, mark, &version, fault).await
+                {
+                    out.lock().unwrap().finished += 1;
+                }
+                continue;
+            }
+            Err(_) => continue,
+        };
+        out.lock().unwrap().holds(who, hold.generation);
+        // Half the holds write: a segment of their own generation.
+        if rng.chance(50) {
+            txid += 1;
+            let key = format!(
+                "{HISTORY}{}",
+                segment_key(&Segment {
+                    id: SegmentId {
+                        generation: hold.generation,
+                        txid,
+                    },
+                    parent_generation: hold.generation,
+                })
+            );
+            let _ = client.ep.put(&key, Vec::new()).await;
+        }
+        sleep(Duration::from_millis(rng.below(400))).await;
+        out.lock().unwrap().releases(who);
+        release(&owners, &hold).await;
+    }
+}
+
+/// A finisher, as the removal pass: a stale mark it finds is finished;
+/// `f2` is paused now and then between its read and its claim.
+async fn finisher(
+    who: &'static str,
+    seed: u64,
+    skew: i64,
+    env: SimEnv,
+    fault: Fault,
+    out: Arc<Mutex<Outcome>>,
+) {
+    let mut rng = Rng::new(seed);
+    let clock = SkewedClock {
+        global: move || env.now(),
+        skew_ms: skew,
+    };
+    let mut client = Client::plain().await;
+    client.out = Some(Arc::clone(&out));
+    loop {
+        sleep(Duration::from_millis(200 + rng.below(1_500))).await;
+        let Ok(Some((body, version))) = Bucket::get(&client, RECORD).await else {
+            continue;
+        };
+        let Some(mark) = Mark::decode(&body) else {
+            continue;
+        };
+        if !mark.stale(clock.now_ms(), &config()) {
+            continue;
+        }
+        if who == "f2" && rng.chance(50) {
+            sleep(Duration::from_millis(500 + rng.below(4_500))).await;
+        }
+        if let Ok(Removed::Done) = finish(&client, &clock, mark, &version, fault).await {
+            out.lock().unwrap().finished += 1;
+        }
+    }
+}
+
+/// The node that kept the actor's database from before its delete: once
+/// a removal has run, it wakes the actor, and over an empty history
+/// decides whether to adopt its file.
+async fn local(seed: u64, skew: i64, env: SimEnv, variant: Variant, out: Arc<Mutex<Outcome>>) {
+    let mut rng = Rng::new(seed);
+    let owners = Owners::new(
+        Client::plain().await,
+        SkewedClock {
+            global: move || env.now(),
+            skew_ms: skew,
+        },
+        "l",
+        "l0",
+        NODES,
+        config(),
+    );
+    let client = Client::plain().await;
+    loop {
+        sleep(Duration::from_millis(300 + rng.below(1_000))).await;
+        if out.lock().unwrap().removed == 0 {
+            continue;
+        }
+        let Ok(hold) = owners
+            .acquire(RECORD, || true, async || first_generation(&client).await)
+            .await
+        else {
+            continue;
+        };
+        out.lock().unwrap().holds("l", hold.generation);
+        let listed = wasmkeep_cluster::store::Store::list(&client, HISTORY).await;
+        let floor = gf::read(&client, FLOOR).await;
+        if let (Ok(listed), Ok((floor, _))) = (listed, floor)
+            && listed.is_empty()
+        {
+            let adopts =
+                variant == Variant::AdoptsLocal || removal::adopts_local(true, floor.generation);
+            let mut o = out.lock().unwrap();
+            o.local_checked += 1;
+            if adopts {
+                o.violations.push(format!(
+                    "l adopted its database from before the delete over an empty history \
+                     (generation floor {})",
+                    floor.generation
+                ));
+            }
+        }
+        out.lock().unwrap().releases("l");
+        release(&owners, &hold).await;
+        // Its file is set aside or replaced by now: once is the case.
+        return;
+    }
+}
+
+fn broken(o: &Outcome) -> Option<String> {
+    o.violations.first().cloned()
+}
+
+#[test]
+fn removals_never_reuse_a_generation_or_lose_a_hold() {
+    let range = only_seed().map_or(0..seeds(), |s| s..s + 1);
+    let mut total = Outcome::default();
+    for seed in range {
+        let o = simulate(seed, Variant::Correct, Duration::from_secs(150));
+        if let Some(why) = broken(&o) {
+            panic!("seed {seed}: {why}; {:?}", o.acquired);
+        }
+        total.removed += o.removed;
+        total.unfinished += o.unfinished;
+        total.changed += o.changed;
+        total.fenced += o.fenced;
+        total.finished += o.finished;
+        total.lapses += o.lapses;
+        total.pauses += o.pauses;
+        total.deaths += o.deaths;
+        total.local_checked += o.local_checked;
+    }
+    eprintln!("totals: {total:?}");
+    if only_seed().is_none() {
+        assert!(total.removed > 0, "no removal finished: {total:?}");
+        assert!(total.finished > 0, "no mark was finished: {total:?}");
+        assert!(
+            total.unfinished > 0,
+            "no removal stopped after its mark: {total:?}"
+        );
+        assert!(
+            total.changed > 0,
+            "no mark was refused after a takeover: {total:?}"
+        );
+        assert!(
+            total.fenced > 0,
+            "no removal stopped at its fence: {total:?}"
+        );
+        assert!(
+            total.pauses > 0 && total.deaths > 0 && total.lapses > 0,
+            "{total:?}"
+        );
+        assert!(
+            total.local_checked > 0,
+            "l never woke the removed actor: {total:?}"
+        );
+    }
+}
+
+#[test]
+fn each_broken_removal_rule_is_caught() {
+    for variant in [
+        Variant::FloorAfterMark,
+        Variant::Unclaimed,
+        Variant::Unfenced,
+        Variant::AdoptsLocal,
+    ] {
+        let caught = (0..seeds().max(200)).find_map(|seed| {
+            broken(&simulate(seed, variant, Duration::from_secs(150))).map(|why| (seed, why))
+        });
+        let Some((seed, why)) = caught else {
+            panic!("{variant:?} was never caught");
+        };
+        eprintln!("{variant:?} caught on seed {seed}: {why}");
+    }
+}

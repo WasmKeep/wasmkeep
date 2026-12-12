@@ -1562,6 +1562,22 @@ impl ActorState {
                             Ok(true) => {
                                 let head = replica.head();
                                 self.owe_second_erase(head);
+                                // ADR 0054, section 3: this hold's release,
+                                // if nothing is acknowledged after the
+                                // reset, writes the actor's ended entry.
+                                if let (Some(cluster), Some(generation)) =
+                                    (&self.cluster, self.hold_generation())
+                                {
+                                    cluster.note_ended_shape(
+                                        &cluster.owner_key(&self.address),
+                                        generation,
+                                        wasmkeep_cluster::recorded_head::Position::Known {
+                                            generation: head.generation,
+                                            txid: head.txid,
+                                            checksum: 0,
+                                        },
+                                    );
+                                }
                                 let request = CollectRequest {
                                     collector: replica.collector(),
                                     snapshot: head,
@@ -1685,7 +1701,7 @@ impl ActorState {
     }
 
     /// Removes the actor's local files, its database closed.
-    fn remove_files(
+    pub(super) fn remove_files(
         &self,
     ) -> impl std::future::Future<Output = Result<(), String>> + Send + 'static {
         let storage = self.storage.clone();

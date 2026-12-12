@@ -192,6 +192,11 @@ pub(crate) fn report_on(
         // never reported as not placed.
         let (holder, since_ms) = match read {
             None => (None, None),
+            // A removal under way (ADR 0054): the actor is ending, held by
+            // nobody.
+            Some((body, _)) if wasmkeep_cluster::removal::Mark::decode(&body).is_some() => {
+                (None, None)
+            }
             Some((body, modified)) => {
                 let record = OwnerRecord::decode(&body).ok_or_else(|| {
                     anyhow::anyhow!(

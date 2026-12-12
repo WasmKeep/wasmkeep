@@ -179,6 +179,13 @@ pub struct NodeInfo {
     /// that imports the interface are written only while every live node
     /// of the app announces it ([`crate::upgrade::CONNECT_MYSQL`]).
     pub can_connect_mysql: bool,
+    /// It knows the removal of ended actors' records (heartbeat line 11,
+    /// `records-removed`, ADR 0054, section 7): it reads the mark
+    /// `wasmkeep-owner-removed 1` under `owners/` and the ended index. The
+    /// mark, the index and a node's raise of the generation floor are
+    /// written only while every live node of the app announces it
+    /// ([`crate::upgrade::RECORDS_REMOVED`]).
+    pub can_remove_records: bool,
     /// It runs components built for WASI 0.3, an experimental world its
     /// operator opted into (heartbeat line 11, `wasi3`, ADR 0048,
     /// amendment of 2026-12-05, section 6): a version holding such a
@@ -482,6 +489,7 @@ impl NodeInfo {
             can_connect: words.can_connect,
             can_connect_redis: words.can_connect_redis,
             can_connect_mysql: words.can_connect_mysql,
+            can_remove_records: words.can_remove_records,
             can_wasi3: words.can_wasi3,
             witness_store: words.witness_store,
             can_trace: words.can_trace,
@@ -506,8 +514,8 @@ impl NodeInfo {
     /// (`take`, `front`, `handoff`, `ends`, `flush`, `rate_limits`, `restore`,
     /// `actor-restore`, `recorded-head`, `multi-app`, `assets`, `blobs`,
     /// `place`, `apart`, `genfloor`, `witness`, `witness-landings`,
-    /// `witness-open`, `connect`, `connect-redis`, `connect-mysql`, `traces`,
-    /// `wasi3`).
+    /// `witness-open`, `connect`, `connect-redis`, `connect-mysql`,
+    /// `records-removed`, `traces`, `wasi3`).
     /// Readers ignore words they do not know.
     pub fn capabilities(&self) -> impl Iterator<Item = &'static str> {
         [
@@ -532,6 +540,7 @@ impl NodeInfo {
             (self.can_connect, "connect"),
             (self.can_connect_redis, "connect-redis"),
             (self.can_connect_mysql, "connect-mysql"),
+            (self.can_remove_records, crate::removal::WORD),
             (self.can_trace, "traces"),
             (self.can_wasi3, "wasi3"),
         ]
@@ -585,6 +594,7 @@ impl NodeInfo {
             can_connect: words.contains(&"connect"),
             can_connect_redis: words.contains(&"connect-redis"),
             can_connect_mysql: words.contains(&"connect-mysql"),
+            can_remove_records: words.contains(&crate::removal::WORD),
             can_wasi3: words.contains(&"wasi3"),
             witness_store: words.iter().find_map(|w| {
                 let value = w.strip_prefix("witness-store=")?;
@@ -950,6 +960,9 @@ impl<D: Directory, C: Clock> Membership<D, C> {
             can_connect: crate::upgrade::CONNECTIONS_BUILT,
             can_connect_redis: crate::upgrade::CONNECT_REDIS_BUILT,
             can_connect_mysql: crate::upgrade::CONNECT_MYSQL_BUILT,
+            // ADR 0054, section 7: every node of this version knows the
+            // mark and the ended index.
+            can_remove_records: true,
             can_wasi3: self.wasi3,
             witness_store: self.witness_store.get().copied(),
             can_trace: self.traces,
@@ -1315,6 +1328,7 @@ mod tests {
             can_connect: false,
             can_connect_redis: false,
             can_connect_mysql: false,
+            can_remove_records: false,
             can_wasi3: false,
             witness_store: None,
             can_trace: false,
@@ -1381,6 +1395,7 @@ mod tests {
             can_connect: false,
             can_connect_redis: false,
             can_connect_mysql: false,
+            can_remove_records: false,
             can_wasi3: false,
             witness_store: None,
             can_trace: false,
@@ -1664,6 +1679,7 @@ mod tests {
             can_connect: false,
             can_connect_redis: false,
             can_connect_mysql: false,
+            can_remove_records: false,
             can_wasi3: false,
             witness_store: None,
             can_trace: false,
@@ -1784,7 +1800,7 @@ mod tests {
         assert_eq!(
             payload.lines().nth(8),
             Some(
-                "take front handoff ends flush rate_limits restore actor-restore recorded-head multi-app assets blobs apart genfloor connect connect-redis connect-mysql"
+                "take front handoff ends flush rate_limits restore actor-restore recorded-head multi-app assets blobs apart genfloor connect connect-redis connect-mysql records-removed"
             ),
             "{payload}"
         );
@@ -2231,6 +2247,7 @@ mod tests {
             can_connect: false,
             can_connect_redis: false,
             can_connect_mysql: false,
+            can_remove_records: false,
             can_wasi3: false,
             witness_store: None,
             can_trace: false,
@@ -2311,6 +2328,7 @@ mod tests {
             can_connect: true,
             can_connect_redis: true,
             can_connect_mysql: true,
+            can_remove_records: false,
             can_wasi3: false,
             can_trace: true,
             ..loaded_node()

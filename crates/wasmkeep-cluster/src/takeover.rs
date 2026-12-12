@@ -614,7 +614,10 @@ pub async fn records_naming<B: crate::store::Store>(
         };
         match crate::node_lease::OwnerObject::decode(&body) {
             None => naming.unreadable += 1,
-            Some(crate::node_lease::OwnerObject::Tombstone { .. }) => {}
+            Some(
+                crate::node_lease::OwnerObject::Tombstone { .. }
+                | crate::node_lease::OwnerObject::Removed(_),
+            ) => {}
             Some(crate::node_lease::OwnerObject::Record(record)) => {
                 if pointer(&record).is_some_and(|(named, _, _)| named.as_str() == node) {
                     naming.records += 1;
@@ -646,6 +649,10 @@ pub async fn accept_loss<B: Bucket>(
     let Some((body, version)) = bucket.get(key).await? else {
         return Ok(Loss::Absent);
     };
+    // A removal's mark (ADR 0054): an ended actor, with no pointer.
+    if crate::removal::Mark::decode(&body).is_some() {
+        return Ok(Loss::NoPointer);
+    }
     let Some(record) = OwnerRecord::decode(&body) else {
         return Ok(Loss::Corrupt);
     };

@@ -724,7 +724,9 @@ also delete it. Start the nodes again when the check has passed.
    an actor the bucket knows nothing about, the local database becomes
    its first snapshot: with the old directories in place, actors created
    after the backup come back from disk, on whichever node has their
-   file.
+   file (once the app is finalized at 0.15 and its generation floor is
+   above 0, as after any removal of an ended actor, such a file is set
+   aside as `<name>.db.replaced` instead).
 4. **Start the nodes** with `--bucket` naming the restored prefix, and
    with the same node ids as before.
 5. **Check**: `wasmkeep cluster status` lists every node live, and the
