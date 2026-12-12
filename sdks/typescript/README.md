@@ -416,6 +416,17 @@ pg.batch("main", [                                    // one transaction: all ke
   the call reached the server: `unavailable`) and `unknownOutcome` (what
   it changes may have been kept: `timeout`, `unknown-outcome`, and
   `too-large` after `query` or `exec`; after `batch`, nothing was kept).
+- **Transactions across calls** (`0.15.0`) are `@wasmkeep/sdk/pg-transactions`,
+  a module of its own so that only a component that uses them imports
+  `wasmkeep:connect/postgres-transactions` (deployed once every node
+  carries it): `const tx = pgTransactions.begin("main")`, `tx.query`,
+  `tx.exec`, then `tx.commit()` or `tx.rollback()`; `tx.close()` (or
+  `using`) rolls back one not committed. One open per event, and no plain
+  `pg.query`, `exec` or `batch` on its binding meanwhile; at most the
+  binding's `transaction-timeout-ms` (5 s by default, at most 10 s),
+  never past the event, after which every call on it throws `timeout`; a
+  lost `COMMIT` answer is `unknown-outcome`; refused on a `read-only`
+  binding. The guide's "Transactions across calls" says what holds.
 
 **The host never sends a statement twice**, and an event can run again
 (a client's retry, an alarm, a failover), so a write must be safe to run

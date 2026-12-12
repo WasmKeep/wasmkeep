@@ -28,6 +28,7 @@
 /// <reference path="./interfaces/wasmkeep-actor-websockets.d.ts" />
 /// <reference path="./interfaces/wasmkeep-connect-mysql.d.ts" />
 /// <reference path="./interfaces/wasmkeep-connect-nats.d.ts" />
+/// <reference path="./interfaces/wasmkeep-connect-postgres-transactions.d.ts" />
 /// <reference path="./interfaces/wasmkeep-connect-postgres.d.ts" />
 /// <reference path="./interfaces/wasmkeep-connect-redis.d.ts" />
 /// <reference path="./interfaces/wasmkeep-connect-types.d.ts" />
@@ -62,6 +63,7 @@ declare module 'wasmkeep:actor/actor@0.2.0' {
   export type * as WasmkeepActorWebsockets020 from 'wasmkeep:actor/websockets@0.2.0'; // import wasmkeep:actor/websockets@0.2.0
   export type * as WasmkeepConnectMysql010 from 'wasmkeep:connect/mysql@0.1.0'; // import wasmkeep:connect/mysql@0.1.0
   export type * as WasmkeepConnectNats010 from 'wasmkeep:connect/nats@0.1.0'; // import wasmkeep:connect/nats@0.1.0
+  export type * as WasmkeepConnectPostgresTransactions010 from 'wasmkeep:connect/postgres-transactions@0.1.0'; // import wasmkeep:connect/postgres-transactions@0.1.0
   export type * as WasmkeepConnectPostgres010 from 'wasmkeep:connect/postgres@0.1.0'; // import wasmkeep:connect/postgres@0.1.0
   export type * as WasmkeepConnectRedis010 from 'wasmkeep:connect/redis@0.1.0'; // import wasmkeep:connect/redis@0.1.0
   export type * as WasmkeepConnectTypes010 from 'wasmkeep:connect/types@0.1.0'; // import wasmkeep:connect/types@0.1.0

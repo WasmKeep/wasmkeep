@@ -255,6 +255,17 @@ let rows = pg::query_with("main", "SELECT ...", &[], &pg::Options::timeout_ms(50
   | `Timeout`, `UnknownOutcome` | may have been: `is_unknown_outcome()` | only a keyed write |
   | `TooLarge` | `batch`: nothing; `query`, `exec`: may have been (`is_unknown_outcome()`) | only a keyed write |
 
+- **Transactions across calls** (`0.15.0`): `pg::begin("main")?` lends a
+  connection to this event; `tx.query`, `tx.exec`, then `tx.commit()`
+  (or `tx.rollback()`; dropped, it rolls back). One open per event, and
+  no plain `pg::query`, `exec` or `batch` on its binding meanwhile; at
+  most the binding's `transaction-timeout-ms` (5 s by default, at most
+  10 s), never past the event, after which every call on it is
+  `Timeout`; a lost `COMMIT` answer is `UnknownOutcome`; refused on a
+  `read-only` binding. A component that calls `pg::begin` imports
+  `wasmkeep:connect/postgres-transactions`, deployed once every node
+  carries it. The guide's "Transactions across calls" says what holds.
+
 **The host never sends a statement twice**, and an event can run again
 (a client's retry, an alarm, a failover), so a write must be safe to run
 twice: key it with a unique column and `ON CONFLICT DO NOTHING`, with a

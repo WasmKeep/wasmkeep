@@ -429,6 +429,11 @@ pub const MAX_ROWS: u64 = 10_000;
 /// The byte cap of an answer, and the most a binding may ask for (ADR
 /// 0032, section 8).
 pub const MAX_BYTES: u64 = 8 * 1024 * 1024;
+/// How long a transaction across calls lives from its `begin` when the
+/// binding says nothing (ADR 0032, section 6), in milliseconds.
+pub const DEFAULT_TRANSACTION_TIMEOUT_MS: u32 = 5_000;
+/// The most `transaction-timeout-ms` may ask for (ADR 0032, section 6).
+pub const MAX_TRANSACTION_TIMEOUT_MS: u32 = 10_000;
 
 /// One connection of a version (ADR 0032, section 3): what kind, who may
 /// use it and its caps. Its URL is the app's `_connection` secret of the
@@ -460,6 +465,12 @@ pub struct Connection {
     /// Written as a trailing `mode=<mode>` token only when set, followed
     /// in sentinel mode by `master=<name>`.
     pub mode: Option<RedisMode>,
+    /// `transaction-timeout-ms` (PostgreSQL only, from 0.15): how long a
+    /// transaction across calls lives from its `begin`, 1 to
+    /// [`MAX_TRANSACTION_TIMEOUT_MS`]; `None` is
+    /// [`DEFAULT_TRANSACTION_TIMEOUT_MS`]. Written as a trailing
+    /// `transaction-timeout-ms=<ms>` token only when set.
+    pub transaction_timeout_ms: Option<u32>,
 }
 
 /// How a Redis binding reaches its servers (`mode` on a binding; ADR
@@ -614,6 +625,18 @@ impl Connection {
                 "connection {binding}: pooler applies to a postgres connection only"
             ));
         }
+        if let Some(ms) = self.transaction_timeout_ms {
+            if self.kind != "postgres" {
+                return Err(format!(
+                    "connection {binding}: transaction-timeout-ms applies to a postgres connection only"
+                ));
+            }
+            if !(1..=MAX_TRANSACTION_TIMEOUT_MS).contains(&ms) {
+                return Err(format!(
+                    "connection {binding}: transaction-timeout-ms must be 1 to {MAX_TRANSACTION_TIMEOUT_MS}"
+                ));
+            }
+        }
         if self.mode.is_some() && self.kind != "redis" {
             return Err(format!(
                 "connection {binding}: mode applies to a redis connection only"
@@ -649,6 +672,10 @@ impl Connection {
             keys.push_str(" pooler=");
             keys.push_str(pooler.name());
         }
+        if let Some(ms) = self.transaction_timeout_ms {
+            keys.push_str(" transaction-timeout-ms=");
+            keys.push_str(&ms.to_string());
+        }
         if let Some(mode) = &self.mode {
             keys.push_str(" mode=");
             keys.push_str(mode.name());
@@ -668,12 +695,26 @@ impl Connection {
     }
 
     /// Whether the line carries a key of 0.15 (`read-only`, `pooler`,
-    /// `mode`): a
+    /// `transaction-timeout-ms`, `mode`): a
     /// node before 0.15 refuses such a line, and with it the whole
     /// manifest (`upgrade::CONNECTION_KEYS`).
     #[must_use]
     pub fn has_keys(&self) -> bool {
-        self.read_only || self.pooler.is_some() || self.mode.is_some()
+        self.read_only
+            || self.pooler.is_some()
+            || self.transaction_timeout_ms.is_some()
+            || self.mode.is_some()
+    }
+
+    /// How long a transaction across calls on this binding lives from its
+    /// `begin` (ADR 0032, section 6).
+    #[must_use]
+    pub fn transaction_timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(u64::from(
+            self.transaction_timeout_ms
+                .unwrap_or(DEFAULT_TRANSACTION_TIMEOUT_MS)
+                .min(MAX_TRANSACTION_TIMEOUT_MS),
+        ))
     }
 
     /// Reads a `connection` line: `(binding, connection)`, or `None` if it
@@ -716,6 +757,20 @@ impl Connection {
             }
             None => None,
         };
+        let number = |text: &str| -> Option<u64> {
+            let canonical = !text.is_empty()
+                && text.bytes().all(|b| b.is_ascii_digit())
+                && !text.starts_with('0');
+            canonical.then(|| text.parse().ok()).flatten()
+        };
+        let transaction_timeout_ms =
+            match next.and_then(|t| t.strip_prefix("transaction-timeout-ms=")) {
+                Some(ms) => {
+                    next = parts.next();
+                    Some(u32::try_from(number(ms)?).ok()?)
+                }
+                None => None,
+            };
         let mode = match next.and_then(|t| t.strip_prefix("mode=")) {
             // `mode=sentinel` is always followed by its primary's name.
             Some("sentinel") => {
@@ -734,12 +789,6 @@ impl Connection {
         if next.is_some() {
             return None;
         }
-        let number = |text: &str| -> Option<u64> {
-            let canonical = !text.is_empty()
-                && text.bytes().all(|b| b.is_ascii_digit())
-                && !text.starts_with('0');
-            canonical.then(|| text.parse().ok()).flatten()
-        };
         let mut set = std::collections::BTreeSet::new();
         let mut last: Option<&str> = None;
         for class in classes.split(',') {
@@ -759,6 +808,7 @@ impl Connection {
             read_only,
             pooler,
             mode,
+            transaction_timeout_ms,
         };
         connection.check(binding).ok()?;
         Some((binding.to_owned(), connection))

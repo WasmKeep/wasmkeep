@@ -23,6 +23,13 @@
 //! nothing running on its server: its connection, closed, frees its slot
 //! at once.
 //!
+//! A PostgreSQL connection may also be lent to one event for a
+//! transaction across calls ([`Lent`], [`super::pg_tx`]): it stays in use,
+//! counted against the bound and its class, out of the idle list (so no
+//! other call and no [`Endpoints::fit`] sees it), until the transaction
+//! ends. At most `pool - 1` connections of a binding are lent at once (all
+//! of a pool of 1), so calls outside transactions keep one.
+//!
 //! A binding's connections may go to several endpoints (the hosts of its
 //! URL, or ones its kind learned): the bound counts them all together, and
 //! which endpoint a connection goes to, and whether an idle one still
@@ -47,7 +54,7 @@ use crate::apps::Connection;
 use crate::secrets::{ConnectionKind, ConnectionUrl, Endpoint, parse_connection_url};
 
 /// A PostgreSQL call's timeout when it asks for none (ADR 0032, section 8).
-const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
+pub(super) const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
 /// A Redis or NATS call's timeout when it asks for none (ADR 0032,
 /// section 8).
 const DEFAULT_REDIS_TIMEOUT: Duration = Duration::from_secs(2);
@@ -57,7 +64,7 @@ const DEFAULT_REDIS_TIMEOUT: Duration = Duration::from_secs(2);
 /// it gave up on, not how long the server works (ADR 0032, section 7).
 pub(super) const REDIS_CLOSING: Duration = Duration::from_secs(2);
 /// The longest a call waits for a connection (ADR 0032, section 7).
-const MAX_WAIT: Duration = Duration::from_secs(1);
+pub(super) const MAX_WAIT: Duration = Duration::from_secs(1);
 /// An idle connection is closed after this long.
 pub(super) const IDLE_CLOSE: Duration = Duration::from_secs(60);
 /// The request cap: SQL and parameters (ADR 0032, section 8).
@@ -465,6 +472,129 @@ impl AppConnectors {
         record.outcome = Some(outcome);
         drop(record);
         result
+    }
+
+    /// Counts one call of a transaction across calls, as [`Self::call`]
+    /// counts its own.
+    pub(super) fn record(&self, binding: &str, outcome: &'static str, started: std::time::Instant) {
+        crate::metrics::connect_call(
+            &self.app,
+            self.label(binding),
+            ConnectionKind::Postgres.name(),
+            outcome,
+            started.elapsed(),
+        );
+    }
+
+    /// The node's budget of calls in flight, and this app's part of it,
+    /// for one call of a transaction: held until its answer is read.
+    pub(super) fn budget(&self) -> Result<CallBudget, Failure> {
+        let Ok(node) = Arc::clone(&self.policy.calls).try_acquire_owned() else {
+            return Err(Failure::Unavailable("node busy".into()));
+        };
+        let Ok(app) = Arc::clone(&self.policy.app_calls).try_acquire_owned() else {
+            return Err(Failure::Unavailable("node busy".into()));
+        };
+        Ok(CallBudget(node, app))
+    }
+
+    /// Lends a PostgreSQL connection of `binding` to a transaction of
+    /// `class` (ADR 0032, section 6): refused on a `read-only` binding
+    /// before anything is sent; else a connection taken as a call takes
+    /// one, within `timeout_ms` and the event's `deadline`, once the
+    /// binding has a connection it may lend. The binding's connection
+    /// line, and the call's budget, come with it.
+    pub(super) async fn lend(
+        &self,
+        class: &str,
+        deadline: Instant,
+        binding: &str,
+        timeout_ms: Option<u32>,
+    ) -> Result<(Lent, Connection, CallBudget, Instant), Failure> {
+        let started = std::time::Instant::now();
+        let (pool, connection) = self.pool_for(class, binding, ConnectionKind::Postgres)?;
+        if connection.read_only {
+            return Err(Failure::NotAllowed(format!(
+                "connection {binding} is read-only: a transaction is refused"
+            )));
+        }
+        let now = Instant::now();
+        if deadline <= now {
+            return Err(Failure::Timeout);
+        }
+        let asked = timeout_ms.map_or(DEFAULT_TIMEOUT, |ms| Duration::from_millis(u64::from(ms)));
+        if asked.is_zero() {
+            return Err(Failure::Timeout);
+        }
+        let end = deadline.min(now + asked);
+        let budget = self.budget()?;
+        let wait = end.min(now + MAX_WAIT);
+        // A connection the binding may lend: the others' transactions
+        // never hold its last one. Its waiters count as the pool's do: at
+        // most `4 x pool`.
+        let busy = || {
+            Failure::Unavailable(
+                "pool busy: the binding's transactions hold every connection they may".into(),
+            )
+        };
+        let lendable = match Arc::clone(&pool.lendable).try_acquire_owned() {
+            Ok(permit) => permit,
+            Err(_) => {
+                let waiters = pool.lend_waiting.fetch_add(1, Ordering::SeqCst);
+                let _leave = LendWaiter(&pool.lend_waiting);
+                if waiters >= 4 * pool.size {
+                    return Err(busy());
+                }
+                let Ok(Ok(permit)) =
+                    tokio::time::timeout_at(wait, Arc::clone(&pool.lendable).acquire_owned()).await
+                else {
+                    crate::metrics::connect_pool_wait(&self.app, binding, started.elapsed());
+                    return Err(busy());
+                };
+                permit
+            }
+        };
+        let work = Work::Exec(Statement {
+            sql: String::new(),
+            params: Vec::new(),
+            rows: false,
+        });
+        let to_try = pool.endpoints.to_try(&pool.url, &work);
+        let multi = connection.classes.len() > 1;
+        let lease = pool
+            .checkout(class, multi, wait, &work, !to_try.is_empty())
+            .await;
+        crate::metrics::connect_pool_wait(&self.app, binding, started.elapsed());
+        let conn = match lease? {
+            Lease::Idle(conn) => *conn,
+            Lease::New => {
+                // The connect owns the slot until it hands the connection
+                // over, as for a call ([`Self::piece`]).
+                let (_task, mut waiting) = start_opening(&self.policy, &pool, class, to_try);
+                let opened = match waiting.rx.as_mut() {
+                    Some(rx) => tokio::time::timeout_at(end, rx).await,
+                    None => return Err(Failure::Unavailable(CONNECT_FAILED.into())),
+                };
+                match opened {
+                    Ok(Ok(Ok(conn))) => {
+                        waiting.rx = None;
+                        conn
+                    }
+                    Ok(Ok(Err(failure))) => return Err(failure),
+                    Ok(Err(_)) => return Err(Failure::Unavailable(CONNECT_FAILED.into())),
+                    Err(_) => return Err(Failure::Unavailable("no connection in time".into())),
+                }
+            }
+        };
+        let lent = Lent {
+            pool,
+            class: class.to_owned(),
+            conn: Some(conn),
+            busy: false,
+            poisoned: false,
+            _lendable: lendable,
+        };
+        Ok((lent, connection, budget, end))
     }
 
     async fn run(
@@ -1146,6 +1276,90 @@ pub(super) fn lifted_bytes(statements: &[Statement]) -> usize {
     )
 }
 
+/// A transaction counted among its pool's waiters for a connection to
+/// lend, until it leaves.
+struct LendWaiter<'a>(&'a std::sync::atomic::AtomicUsize);
+
+impl Drop for LendWaiter<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// A call's place in the node's budget of calls in flight and in its
+/// app's part of it: freed when dropped.
+pub(super) struct CallBudget(
+    #[allow(dead_code)] tokio::sync::OwnedSemaphorePermit,
+    #[allow(dead_code)] tokio::sync::OwnedSemaphorePermit,
+);
+
+/// A PostgreSQL connection lent to one transaction across calls (ADR 0032,
+/// section 6). Its slot stays in use, counted against the pool's bound
+/// and its class, and the connection out of the idle list, so no other
+/// call, event or actor can take it, until the lend ends:
+/// [`Self::give_back`] when the session is idle again, else closed.
+/// Dropped, it is closed (the server rolls back what was open), and the
+/// cancel is sent first if a statement may still be running
+/// ([`Self::busy`]).
+pub(super) struct Lent {
+    pool: Arc<Pool>,
+    class: String,
+    conn: Option<Conn>,
+    /// A message of a statement, or of the transaction's end, may have
+    /// left and its answer is not read yet.
+    pub(super) busy: bool,
+    /// The server refused a write as read-only (one host): the connection
+    /// is never reused.
+    pub(super) poisoned: bool,
+    /// One of the connections the binding may lend.
+    _lendable: tokio::sync::OwnedSemaphorePermit,
+}
+
+impl Lent {
+    /// The session.
+    pub(super) fn wire(&mut self) -> Option<&mut wire::Conn> {
+        match self.conn.as_mut().map(|c| &mut c.link) {
+            Some(Link::Pg(conn)) => Some(conn),
+            _ => None,
+        }
+    }
+
+    /// Whether the binding reaches a pooler in transaction mode.
+    pub(super) fn pooler(&self) -> bool {
+        self.pool.keys.pooler
+    }
+
+    /// `statement_timeout`, as the binding's sessions open with it.
+    pub(super) fn server_timeout(&self) -> Duration {
+        self.pool.server_timeout
+    }
+
+    /// The lend ends with the session idle: the connection back to the
+    /// pool if `reusable`, else closed.
+    pub(super) fn give_back(mut self, reusable: bool) {
+        if let Some(conn) = self.conn.take() {
+            let keep = reusable && !self.poisoned;
+            self.pool.release(&self.class, keep.then_some(conn));
+        }
+    }
+
+    /// The lend ends with the session in an unknown state: closed, the
+    /// cancel sent if a statement may be running.
+    pub(super) fn abandon(self) {
+        drop(self);
+    }
+}
+
+impl Drop for Lent {
+    fn drop(&mut self) {
+        match self.conn.take().map(|c| c.link) {
+            Some(Link::Pg(conn)) if self.busy => self.pool.close_cancelling(&self.class, conn),
+            Some(_) => self.pool.release(&self.class, None),
+            None => {}
+        }
+    }
+}
+
 /// A call holding a pool slot. Dropped before it finished (the event was
 /// stopped: its wall, its lease, a trap), it closes the connection and
 /// sends the cancel, as a timeout does.
@@ -1342,6 +1556,11 @@ pub(super) struct Pool {
     state: Mutex<PoolState>,
     changed: tokio::sync::Notify,
     retired: AtomicBool,
+    /// Connections that may be lent to transactions at once: `size - 1`,
+    /// or 1 for a pool of 1 ([`Lent`]).
+    lendable: Arc<tokio::sync::Semaphore>,
+    /// Transactions waiting for one of them.
+    lend_waiting: std::sync::atomic::AtomicUsize,
 }
 
 #[derive(Default)]
@@ -1388,6 +1607,8 @@ impl Pool {
             state: Mutex::default(),
             changed: tokio::sync::Notify::new(),
             retired: AtomicBool::new(false),
+            lendable: Arc::new(tokio::sync::Semaphore::new(size.saturating_sub(1).max(1))),
+            lend_waiting: std::sync::atomic::AtomicUsize::new(0),
         });
         // Idle connections close after a minute, so a quiet cluster holds
         // none.

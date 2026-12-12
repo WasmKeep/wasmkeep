@@ -51,9 +51,10 @@ pub use delete::{DeleteApp, LATE_WRITES, delete_app};
 pub use diff::Diff;
 pub use follow::slow_follower_compiles;
 pub use manifest::{
-    CONNECTION_KINDS, Changes, Connection, Current, DEFAULT_POOL, FrontChange, MAX_BYTES,
-    MAX_CONNECTIONS, MAX_MASTER_NAME, MAX_POOL, MAX_ROWS, Manifest, Part, Pooler, RedisMode,
-    Version, VersionFront, format_config,
+    CONNECTION_KINDS, Changes, Connection, Current, DEFAULT_POOL, DEFAULT_TRANSACTION_TIMEOUT_MS,
+    FrontChange, MAX_BYTES, MAX_CONNECTIONS, MAX_MASTER_NAME, MAX_POOL, MAX_ROWS,
+    MAX_TRANSACTION_TIMEOUT_MS, Manifest, Part, Pooler, RedisMode, Version, VersionFront,
+    format_config,
 };
 pub use readers::{Readers, RestoreCheck, live_nodes};
 
@@ -1122,6 +1123,10 @@ pub struct StorageImports {
     /// `wasmkeep:connect/nats`: a node announcing `connect-nats`, on an
     /// app finalized at 0.15 (ADR 0032, section 4).
     pub connect_nats: bool,
+    /// `wasmkeep:connect/postgres-transactions`: a node announcing
+    /// `connect-postgres-transactions`, on an app finalized at 0.15 (ADR
+    /// 0032, section 6).
+    pub connect_postgres_transactions: bool,
     /// Any `wasi:*@0.3.*` import or export: a component built for WASI
     /// 0.3, linked only by a node announcing `wasi3` (ADR 0048, amendment
     /// of 2026-12-05, section 6).
@@ -1155,6 +1160,8 @@ impl StorageImports {
                 found.connect_redis |= name.starts_with("wasmkeep:connect/redis@");
                 found.connect_mysql |= name.starts_with("wasmkeep:connect/mysql@");
                 found.connect_nats |= name.starts_with("wasmkeep:connect/nats@");
+                found.connect_postgres_transactions |=
+                    name.starts_with("wasmkeep:connect/postgres-transactions@");
                 continue;
             }
             if !name.starts_with("wasmkeep:actor/storage@") {

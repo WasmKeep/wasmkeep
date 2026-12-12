@@ -43,6 +43,7 @@ const POSTGRES = "wasmkeep:connect/postgres@0.1.0";
 const REDIS = "wasmkeep:connect/redis@0.1.0";
 const MYSQL = "wasmkeep:connect/mysql@0.1.0";
 const NATS = "wasmkeep:connect/nats@0.1.0";
+const TRANSACTIONS = "wasmkeep:connect/postgres-transactions@0.1.0";
 const CONNECT = "wasmkeep:connect/";
 const connects = (got: string[]) => got.some((i) => i.startsWith(CONNECT));
 
@@ -101,6 +102,19 @@ for (const [fixture, world, files, postgres, redis, mysql, nats, engines] of [
       assert.equal(got.includes(MYSQL), mysql, got.join(", "));
       assert.equal(got.includes(NATS), nats, got.join(", "));
       assert.equal(connects(got), postgres || redis || mysql || nats, got.join(", "));
+      assert(!got.includes(TRANSACTIONS), got.join(", "));
     });
   }
+}
+
+// Transactions across calls (`@wasmkeep/sdk/pg-transactions`): the one
+// interface that needs `connect-postgres-transactions`, imported only by a
+// component that uses it (none of the fixtures above does), and no other
+// connector.
+for (const engine of ["quickjs", "starlingmonkey"]) {
+  test(`pg-transactions-actor.js on ${engine} imports postgres-transactions`, () => {
+    const got = imports("pg-transactions-actor.js", "actor", engine);
+    assert(got.includes(TRANSACTIONS), got.join(", "));
+    for (const other of [BLOBS, REDIS, MYSQL, NATS]) assert(!got.includes(other), got.join(", "));
+  });
 }

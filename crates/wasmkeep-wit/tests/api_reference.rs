@@ -45,6 +45,33 @@ const SDK_NAMES: &[(&str, [&str; 5])] = &[
         "connect/redis.atomic",
         ["redis::atomic", "redis.atomic", "", "", ""],
     ),
+    // PostgreSQL transactions across calls (ADR 0032, section 6).
+    (
+        "connect/postgres-transactions.begin",
+        ["pg::begin", "pg.begin", "", "", ""],
+    ),
+    (
+        "connect/postgres-transactions.transaction.query",
+        ["pg::Transaction::query", "Transaction.query", "", "", ""],
+    ),
+    (
+        "connect/postgres-transactions.transaction.exec",
+        ["pg::Transaction::exec", "Transaction.exec", "", "", ""],
+    ),
+    (
+        "connect/postgres-transactions.transaction.commit",
+        ["pg::Transaction::commit", "Transaction.commit", "", "", ""],
+    ),
+    (
+        "connect/postgres-transactions.transaction.rollback",
+        [
+            "pg::Transaction::rollback",
+            "Transaction.rollback",
+            "",
+            "",
+            "",
+        ],
+    ),
     // MySQL (`@wasmkeep/sdk/mysql`) and NATS (`@wasmkeep/sdk/nats`).
     (
         "connect/mysql.query",
@@ -720,12 +747,14 @@ fn the_narrow_worlds_lack_only_files_and_connectors() {
         "wasmkeep:connect/redis@0.1.0",
         "wasmkeep:connect/mysql@0.1.0",
         "wasmkeep:connect/nats@0.1.0",
+        "wasmkeep:connect/postgres-transactions@0.1.0",
     ];
     let postgres = ["wasmkeep:connect/postgres@0.1.0"];
     let redis = ["wasmkeep:connect/redis@0.1.0"];
     let later = [
         "wasmkeep:connect/mysql@0.1.0",
         "wasmkeep:connect/nats@0.1.0",
+        "wasmkeep:connect/postgres-transactions@0.1.0",
     ];
     let set = |parts: &[&[&str]]| -> BTreeSet<String> {
         parts

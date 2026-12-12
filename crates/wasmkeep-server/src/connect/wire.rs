@@ -873,6 +873,117 @@ impl Conn {
         }
     }
 
+    /// Opens a transaction across calls (ADR 0032, section 6): `BEGIN`,
+    /// then, for it alone (`SET LOCAL`), the server's own limits: a
+    /// statement at most `statement_ms`, the session idle in it at most
+    /// `idle_ms` (what holds if the node stops). Through a pooler in
+    /// transaction mode, whose sessions open with neither, they are the
+    /// only ones. `sent` is set before the first byte is written.
+    ///
+    /// `Ok(Err(..))`: the server refused; the session is not reused.
+    pub(super) async fn begin(
+        &mut self,
+        statement_ms: u64,
+        idle_ms: u64,
+        sent: &mut bool,
+    ) -> Result<Result<(), SqlError>, ReadError> {
+        let mut out = BytesMut::new();
+        let sql = format!(
+            "BEGIN; SET LOCAL statement_timeout = {statement_ms}; \
+             SET LOCAL idle_in_transaction_session_timeout = {idle_ms}"
+        );
+        frontend::query(&sql, &mut out).map_err(|_| ReadError::Protocol)?;
+        *sent = true;
+        self.send(&out).await?;
+        match self.read_simple(None).await? {
+            (Ok(_), b'T') => Ok(Ok(())),
+            (Err(e), _) => Ok(Err(e)),
+            _ => Err(ReadError::Protocol),
+        }
+    }
+
+    /// Runs one statement inside the open transaction, and reads it to the
+    /// sync: its outcome or its SQL error (which aborts the transaction on
+    /// the server: later statements are refused there, and `COMMIT` rolls
+    /// back), and whether the session must not be reused once the
+    /// transaction ends (a write the server refused as read-only, with one
+    /// host: see [`Self::refused_a_write`]). Anything but a session still in
+    /// the transaction after the sync is a protocol error.
+    pub(super) async fn run_in_transaction(
+        &mut self,
+        statement: &Statement,
+        caps: (u64, u64),
+        sent: &mut bool,
+    ) -> Result<(Result<Outcome, SqlError>, bool), ReadError> {
+        let mut out = BytesMut::new();
+        encode_statement(&mut out, statement)?;
+        frontend::sync(&mut out);
+        *sent = true;
+        self.send(&out).await?;
+        let mut budget = Budget::new(caps.0, caps.1);
+        let answer = self.read_statement(&mut budget, statement.rows).await?;
+        let (status, late) = self.read_sync(Some(&mut budget)).await?;
+        if !matches!(status, b'T' | b'E') {
+            return Err(ReadError::Protocol);
+        }
+        let answer = match (answer, late) {
+            (Ok(_), Some(e)) => Err(e),
+            (answer, _) => answer,
+        };
+        let poisoned = self.refused_a_write(&answer);
+        Ok((answer, poisoned))
+    }
+
+    /// Ends the open transaction: `COMMIT` (`commit`) or `ROLLBACK`, and
+    /// the reset (`DISCARD ALL`, but through a pooler in transaction
+    /// mode) pipelined with it. `committing` is set once a `COMMIT` may
+    /// have left: from there a failure to read its answer is an unknown
+    /// outcome, never a refusal.
+    ///
+    /// `Ok((Ok(()), status))`: committed (or rolled back) as asked.
+    /// `Ok((Err(..), status))`: a `COMMIT` that kept nothing: the server
+    /// refused it (a deferred constraint), or the transaction had been
+    /// aborted by an earlier error and the server answered `ROLLBACK`.
+    /// `status` is the session's after it, for [`Self::reset_after`], which
+    /// reads the reset: the outcome is known before it.
+    pub(super) async fn end_transaction(
+        &mut self,
+        commit: bool,
+        committing: &mut bool,
+    ) -> Result<(Result<(), SqlError>, u8), ReadError> {
+        let mut out = BytesMut::new();
+        let end = if commit { "COMMIT" } else { "ROLLBACK" };
+        frontend::query(end, &mut out).map_err(|_| ReadError::Protocol)?;
+        if !self.opened.pooler() {
+            frontend::query("DISCARD ALL", &mut out).map_err(|_| ReadError::Protocol)?;
+        }
+        *committing = commit;
+        self.send(&out).await?;
+        let (answer, status) = self.read_simple(None).await?;
+        let answer = match answer {
+            Ok(tag) if tag == end => Ok(()),
+            // `COMMIT` of a transaction an earlier error aborted: the
+            // server rolled it back.
+            Ok(tag) if commit && tag == "ROLLBACK" => Err(SqlError {
+                sqlstate: "25P02".into(),
+                message: "the transaction was aborted by an earlier error: COMMIT rolled it back, \
+                          nothing was kept"
+                    .into(),
+                detail: None,
+                statement: None,
+            }),
+            Ok(_) => return Err(ReadError::Protocol),
+            Err(e) => Err(e),
+        };
+        Ok((answer, status))
+    }
+
+    /// After [`Self::end_transaction`] left the session in `status`: whether
+    /// it is idle and reset, so it may go back to the pool.
+    pub(super) async fn reset_after(&mut self, status: u8) -> bool {
+        status == b'I' && self.reset_done().await
+    }
+
     /// The cancel request's key: the backend's process id and secret.
     pub(super) fn cancel_key(&self) -> Option<(i32, i32)> {
         self.key

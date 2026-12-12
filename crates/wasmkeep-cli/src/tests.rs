@@ -678,6 +678,7 @@ fn a_move_target_that_cannot_take_it_gets_a_warning() {
         can_connect_redis: false,
         can_connect_mysql: false,
         can_connect_nats: false,
+        can_connect_postgres_transactions: false,
         can_remove_records: false,
         can_wasi3: false,
         witness_store: None,

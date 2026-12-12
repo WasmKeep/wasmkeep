@@ -55,6 +55,12 @@ enum Mode {
     /// Reads the startup message, counts it, and never answers it: a
     /// client stays inside its handshake until it gives up.
     HeldHello,
+    /// Answers as `Answer`, but closes the connection on a `COMMIT`, once
+    /// read: the server has it, the client gets no answer.
+    CutAtCommit,
+    /// Answers as `Answer`, but never answers a statement's sync inside a
+    /// transaction.
+    StallInTransaction,
 }
 
 #[derive(Default)]
@@ -287,6 +293,10 @@ async fn run_session<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
                 }
             }
             b'S' => {
+                if mode == Mode::StallInTransaction && in_tx {
+                    pending.clear();
+                    continue;
+                }
                 let mut out = Vec::new();
                 let mut failed = false;
                 for (sql, described) in pending.drain(..) {
@@ -357,8 +367,23 @@ async fn run_session<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
             b'Q' => {
                 let sql = text(&body);
                 seen.sql.lock().unwrap().push(sql.clone());
+                if sql.starts_with("BEGIN;") {
+                    in_tx = true;
+                    let mut out = complete("BEGIN");
+                    out.extend(complete("SET"));
+                    out.extend(complete("SET"));
+                    out.extend(ready(b'T'));
+                    socket.write_all(&out).await?;
+                    continue;
+                }
+                if sql == "ROLLBACK" {
+                    in_tx = false;
+                }
                 if sql == "COMMIT" {
                     in_tx = false;
+                    if mode == Mode::CutAtCommit {
+                        return Ok(());
+                    }
                     if mode == Mode::HugeCommit {
                         let mut head = vec![b'E'];
                         head.extend((4u32 + (2 << 20)).to_be_bytes());
@@ -412,6 +437,7 @@ fn binding(pool: u32, classes: &[&str]) -> Connection {
         read_only: false,
         pooler: None,
         mode: None,
+        transaction_timeout_ms: None,
         max_bytes: 4096,
         classes: classes
             .iter()
@@ -2462,4 +2488,375 @@ async fn a_mysql_timeout_kills_the_query_within_the_socket_budget() {
     eventually("the kill answered", || s.kills.load(Ordering::SeqCst) == 1).await;
     eventually("closing ends", || c.counts("main") == Some((0, 0, 0))).await;
     eventually("every socket back", || c.sockets_available() == sockets).await;
+}
+
+// Transactions across calls (ADR 0032, section 6): the state machine,
+// against the scripted server.
+
+use super::pg_tx::{EventTransactions, TxHandle, begin};
+
+fn tx_insert(n: i32) -> Statement {
+    Statement {
+        sql: format!("INSERT INTO t VALUES ({n})"),
+        params: Vec::new(),
+        rows: false,
+    }
+}
+
+/// `main` (pool `pool`, transactions `tx_ms` long when set) as an `Arc`,
+/// as the hosts hold an app's connectors.
+fn tx_connectors(s: &Server, pool: u32, tx_ms: Option<u32>) -> Arc<AppConnectors> {
+    let c = connectors_for(opened(s.addr), &plain_url(s.addr), pool);
+    let mut b = binding(pool, &["c"]);
+    b.transaction_timeout_ms = tx_ms;
+    c.set_bindings(BTreeMap::from([("main".to_owned(), b)]));
+    Arc::new(c)
+}
+
+async fn begun(ev: &mut EventTransactions, c: &Arc<AppConnectors>) -> TxHandle {
+    begin(ev, Some(Arc::clone(c)), "c", far(), "main", None)
+        .await
+        .unwrap()
+}
+
+/// What the server read after the session opened, `BEGIN; SET LOCAL ...`
+/// shortened to `BEGIN`.
+fn statements(s: &Server) -> Vec<String> {
+    s.seen
+        .sql
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|q| {
+            if q.starts_with("BEGIN;") {
+                "BEGIN".to_owned()
+            } else {
+                q.clone()
+            }
+        })
+        .collect()
+}
+
+fn sql(text: &str) -> Statement {
+    Statement {
+        sql: text.into(),
+        params: Vec::new(),
+        rows: false,
+    }
+}
+
+#[tokio::test]
+async fn a_transaction_begins_runs_commits_and_gives_its_connection_back_clean() {
+    let s = server(Mode::Answer).await;
+    let c = tx_connectors(&s, 2, None);
+    let mut ev = EventTransactions::default();
+    let tx = begun(&mut ev, &c).await;
+    // Lent: in use, not idle, until the transaction ends.
+    assert_eq!(c.counts("main"), Some((0, 1, 0)));
+    tx.run(far(), tx_insert(1), None).await.unwrap();
+    // SET LOCAL passes inside it; what controls the transaction does not,
+    // and is not sent.
+    tx.run(far(), sql("SET LOCAL lock_timeout = 100"), None)
+        .await
+        .unwrap();
+    for refused in ["COMMIT", "SAVEPOINT a", "SET search_path = x", "BEGIN"] {
+        let e = tx.run(far(), sql(refused), None).await.unwrap_err();
+        assert!(matches!(e, Failure::NotAllowed(_)), "{refused}: {e:?}");
+    }
+    assert!(tx.is_open(), "a refused statement leaves it open");
+    tx.commit(far()).await.unwrap();
+    assert_eq!(
+        statements(&s),
+        [
+            "BEGIN",
+            "INSERT INTO t VALUES (1)",
+            "SET LOCAL lock_timeout = 100",
+            "COMMIT",
+            "DISCARD ALL"
+        ]
+    );
+    let begin_sql = s.seen.sql.lock().unwrap()[0].clone();
+    // What is left of its 5 s, and a second.
+    let idle: u64 = begin_sql
+        .split("idle_in_transaction_session_timeout = ")
+        .nth(1)
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap();
+    assert!((5_000..=6_000).contains(&idle), "{begin_sql}");
+    assert_eq!(c.counts("main"), Some((1, 0, 0)), "back idle, reset");
+    // Ended: every later call says so, and sends nothing.
+    let e = tx.run(far(), tx_insert(2), None).await.unwrap_err();
+    assert!(
+        matches!(&e, Failure::NotAllowed(m) if m.contains("committed")),
+        "{e:?}"
+    );
+    assert!(tx.commit(far()).await.is_err());
+    assert!(tx.rollback().await.is_err());
+    assert_eq!(statements(&s).len(), 5);
+    // The connection serves the next call, on the same session.
+    c.call("c", far(), "main", select(), None).await.unwrap();
+    assert_eq!(s.seen.accepted.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn rollback_and_drop_roll_back_and_give_the_connection_back() {
+    let s = server(Mode::Answer).await;
+    let c = tx_connectors(&s, 2, None);
+    let mut ev = EventTransactions::default();
+    let tx = begun(&mut ev, &c).await;
+    tx.run(far(), tx_insert(1), None).await.unwrap();
+    tx.rollback().await.unwrap();
+    assert_eq!(c.counts("main"), Some((1, 0, 0)));
+    let e = tx.run(far(), tx_insert(2), None).await.unwrap_err();
+    assert!(
+        matches!(&e, Failure::NotAllowed(m) if m.contains("rolled back")),
+        "{e:?}"
+    );
+    // A second transaction in the same event, once the first ended.
+    let tx = begun(&mut ev, &c).await;
+    tx.run(far(), tx_insert(3), None).await.unwrap();
+    ev.forget(&tx);
+    tx.dropped().await;
+    assert_eq!(c.counts("main"), Some((1, 0, 0)));
+    assert_eq!(
+        statements(&s),
+        [
+            "BEGIN",
+            "INSERT INTO t VALUES (1)",
+            "ROLLBACK",
+            "DISCARD ALL",
+            "BEGIN",
+            "INSERT INTO t VALUES (3)",
+            "ROLLBACK",
+            "DISCARD ALL"
+        ]
+    );
+    assert_eq!(s.seen.accepted.load(Ordering::SeqCst), 1, "one session");
+}
+
+#[tokio::test]
+async fn one_open_transaction_per_event_and_no_plain_call_on_its_binding() {
+    let s = server(Mode::Answer).await;
+    let c = tx_connectors(&s, 3, None);
+    let mut ev = EventTransactions::default();
+    let tx = begun(&mut ev, &c).await;
+    let e = begin(&mut ev, Some(Arc::clone(&c)), "c", far(), "main", None)
+        .await
+        .err()
+        .unwrap();
+    assert!(
+        matches!(&e, Failure::NotAllowed(m) if m.contains("one transaction per event")),
+        "{e:?}"
+    );
+    let e = ev.check_plain_call("main").unwrap_err();
+    assert!(matches!(e, Failure::NotAllowed(_)), "{e:?}");
+    assert!(ev.check_plain_call("other").is_ok());
+    // Another event has its own, on another session.
+    let mut other = EventTransactions::default();
+    let theirs = begun(&mut other, &c).await;
+    assert!(other.check_plain_call("main").is_err());
+    assert_eq!(c.counts("main"), Some((0, 2, 0)), "two sessions lent");
+    theirs.commit(far()).await.unwrap();
+    tx.commit(far()).await.unwrap();
+    assert!(ev.check_plain_call("main").is_ok());
+    assert_eq!(s.seen.accepted.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn the_end_of_the_event_rolls_back_and_a_kept_handle_is_refused() {
+    let s = server(Mode::Answer).await;
+    let c = tx_connectors(&s, 2, None);
+    let mut ev = EventTransactions::default();
+    let tx = begun(&mut ev, &c).await;
+    tx.run(far(), tx_insert(1), None).await.unwrap();
+    ev.end_event();
+    // The handle a guest kept in a global, used at once in its next event,
+    // before the rollback ran: refused, nothing sent.
+    let e = tx.run(far(), tx_insert(2), None).await.unwrap_err();
+    assert!(
+        matches!(&e, Failure::NotAllowed(m) if m.contains("event ended")),
+        "{e:?}"
+    );
+    assert!(tx.commit(far()).await.is_err());
+    eventually("rolled back", || c.counts("main") == Some((1, 0, 0))).await;
+    assert_eq!(
+        statements(&s)[2..],
+        ["ROLLBACK".to_owned(), "DISCARD ALL".to_owned()]
+    );
+    assert!(ev.check_plain_call("main").is_ok());
+}
+
+#[tokio::test]
+async fn a_trap_drops_the_host_and_its_connection_closes() {
+    let s = server(Mode::Answer).await;
+    let c = tx_connectors(&s, 2, None);
+    let mut ev = EventTransactions::default();
+    let tx = begun(&mut ev, &c).await;
+    tx.run(far(), tx_insert(1), None).await.unwrap();
+    // A trap drops the store: the event's state and the guest's handles go
+    // at once.
+    drop(ev);
+    drop(tx);
+    eventually("given back", || {
+        c.counts("main").is_some_and(|(_, in_use, _)| in_use == 0)
+    })
+    .await;
+    // Rolled back (and kept idle) or closed (the server rolls back):
+    // never committed.
+    let sql = statements(&s);
+    assert!(!sql.contains(&"COMMIT".to_owned()), "{sql:?}");
+}
+
+#[tokio::test]
+async fn the_node_rolls_back_at_the_timeout_and_later_calls_time_out() {
+    let s = server(Mode::Answer).await;
+    let c = tx_connectors(&s, 2, Some(200));
+    let mut ev = EventTransactions::default();
+    let tx = begun(&mut ev, &c).await;
+    tx.run(far(), tx_insert(1), None).await.unwrap();
+    // The guest does nothing: the node's own timer rolls back.
+    eventually("rolled back by the timer", || {
+        statements(&s).contains(&"ROLLBACK".to_owned())
+    })
+    .await;
+    eventually("given back", || c.counts("main") == Some((1, 0, 0))).await;
+    assert_eq!(
+        tx.run(far(), tx_insert(2), None).await.unwrap_err(),
+        Failure::Timeout
+    );
+    assert_eq!(tx.commit(far()).await.unwrap_err(), Failure::Timeout);
+    assert!(!statements(&s).contains(&"COMMIT".to_owned()));
+    // A statement still running at the deadline is cut there, cancelled.
+    let s = server(Mode::StallInTransaction).await;
+    let c = tx_connectors(&s, 2, Some(300));
+    let mut ev = EventTransactions::default();
+    let tx = begun(&mut ev, &c).await;
+    let started = std::time::Instant::now();
+    assert_eq!(
+        tx.run(far(), tx_insert(1), Some(5_000)).await.unwrap_err(),
+        Failure::Timeout
+    );
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert_eq!(
+        tx.run(far(), tx_insert(2), None).await.unwrap_err(),
+        Failure::Timeout
+    );
+    eventually("cancelled", || s.seen.cancels.load(Ordering::SeqCst) == 1).await;
+}
+
+#[tokio::test]
+async fn a_lost_commit_answer_is_an_unknown_outcome() {
+    let s = server(Mode::CutAtCommit).await;
+    let c = tx_connectors(&s, 2, None);
+    let mut ev = EventTransactions::default();
+    let tx = begun(&mut ev, &c).await;
+    tx.run(far(), tx_insert(1), None).await.unwrap();
+    let e = tx.commit(far()).await.unwrap_err();
+    assert!(
+        matches!(&e, Failure::Unknown(m) if m.contains("may have been kept")),
+        "{e:?}"
+    );
+    eventually("closed", || {
+        c.counts("main")
+            .is_some_and(|(idle, in_use, _)| idle + in_use == 0)
+    })
+    .await;
+    // A statement whose connection broke: rolled back, and said so.
+    let s = server(Mode::CutAfterComplete).await;
+    let c = tx_connectors(&s, 2, None);
+    let mut ev = EventTransactions::default();
+    let tx = begun(&mut ev, &c).await;
+    let e = tx.run(far(), tx_insert(1), None).await.unwrap_err();
+    assert!(
+        matches!(&e, Failure::Unknown(m) if m.contains("rolled back")),
+        "{e:?}"
+    );
+    assert!(tx.commit(far()).await.is_err());
+}
+
+#[tokio::test]
+async fn a_read_only_binding_refuses_begin_before_connecting() {
+    let s = server(Mode::Answer).await;
+    let c = connectors_for(opened(s.addr), &plain_url(s.addr), 2);
+    let mut b = binding(2, &["c"]);
+    b.read_only = true;
+    c.set_bindings(BTreeMap::from([("main".to_owned(), b)]));
+    let mut ev = EventTransactions::default();
+    let e = begin(&mut ev, Some(Arc::new(c)), "c", far(), "main", None)
+        .await
+        .err()
+        .unwrap();
+    assert!(
+        matches!(&e, Failure::NotAllowed(m) if m.contains("read-only")),
+        "{e:?}"
+    );
+    assert_eq!(s.seen.accepted.load(Ordering::SeqCst), 0, "nothing opened");
+}
+
+#[tokio::test]
+async fn transactions_never_take_a_pools_last_connection() {
+    let s = server(Mode::Answer).await;
+    let c = tx_connectors(&s, 2, None);
+    let mut one = EventTransactions::default();
+    let mut two = EventTransactions::default();
+    let tx = begun(&mut one, &c).await;
+    // A pool of 2 lends one: a second transaction waits, and is refused.
+    let e = begin(&mut two, Some(Arc::clone(&c)), "c", far(), "main", None)
+        .await
+        .err()
+        .unwrap();
+    assert!(
+        matches!(&e, Failure::Unavailable(m) if m.contains("pool busy")),
+        "{e:?}"
+    );
+    // Calls outside transactions still get the other connection.
+    c.call("c", far(), "main", select(), None).await.unwrap();
+    assert!(s.seen.most_open.load(Ordering::SeqCst) <= 2);
+    tx.commit(far()).await.unwrap();
+    let tx = begun(&mut two, &c).await;
+    tx.rollback().await.unwrap();
+    // A pool of 1 lends its one connection: other events' plain calls wait
+    // for it, within the pool's bound, and are refused at the wait's end.
+    let s = server(Mode::Answer).await;
+    let c = tx_connectors(&s, 1, None);
+    let mut ev = EventTransactions::default();
+    let tx = begun(&mut ev, &c).await;
+    let e = c
+        .call("c", far(), "main", select(), None)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&e, Failure::Unavailable(m) if m.contains("pool busy")),
+        "{e:?}"
+    );
+    assert_eq!(s.seen.most_open.load(Ordering::SeqCst), 1);
+    tx.commit(far()).await.unwrap();
+}
+
+#[tokio::test]
+async fn through_a_pooler_a_rolled_back_connection_is_closed_not_reset() {
+    let s = server(Mode::Answer).await;
+    let c = connectors_for(opened(s.addr), &plain_url(s.addr), 2);
+    let mut b = binding(2, &["c"]);
+    b.pooler = Some(crate::apps::Pooler::Transaction);
+    c.set_bindings(BTreeMap::from([("main".to_owned(), b)]));
+    let c = Arc::new(c);
+    let mut ev = EventTransactions::default();
+    let tx = begun(&mut ev, &c).await;
+    tx.run(far(), tx_insert(1), None).await.unwrap();
+    tx.rollback().await.unwrap();
+    assert_eq!(c.counts("main"), Some((0, 0, 0)), "closed");
+    let tx = begun(&mut ev, &c).await;
+    tx.commit(far()).await.unwrap();
+    assert_eq!(c.counts("main"), Some((1, 0, 0)), "a commit keeps it");
+    assert_eq!(
+        statements(&s),
+        [
+            "BEGIN",
+            "INSERT INTO t VALUES (1)",
+            "ROLLBACK",
+            "BEGIN",
+            "COMMIT"
+        ]
+    );
 }

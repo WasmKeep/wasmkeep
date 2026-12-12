@@ -590,6 +590,7 @@ fn binding() -> Connection {
         read_only: false,
         pooler: None,
         mode: None,
+        transaction_timeout_ms: None,
         max_bytes: 4096,
         classes: ["c".to_owned()].into(),
     }

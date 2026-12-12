@@ -89,6 +89,7 @@ fn connection(pool: u32, max_rows: u64, max_bytes: u64) -> Connection {
         read_only: false,
         pooler: pooler().then_some(wasmkeep_server::apps::Pooler::Transaction),
         mode: None,
+        transaction_timeout_ms: None,
         max_bytes,
         classes: BTreeSet::from(["pg".to_owned()]),
     }
@@ -1181,4 +1182,562 @@ async fn a_failover_under_calls_is_followed_without_a_restart() {
     let (_, last) = second.last().copied().unwrap();
     assert_eq!(last, Said::Done, "{second:?}");
     relay.cut();
+}
+
+// Transactions across calls (ADR 0032, section 6), against a real
+// PostgreSQL (and, with WASMKEEP_TEST_POSTGRES_POOLER, through PgBouncer in
+// transaction mode: a transaction keeps its one server session there).
+
+/// A `/tx` script's answer, one line per step.
+async fn tx(node: &Node, actor: &str, query: &str, steps: &[&str]) -> Vec<String> {
+    let route = if query.is_empty() {
+        "tx".to_owned()
+    } else {
+        format!("tx?{query}")
+    };
+    post(node, actor, &route, &steps.join("\n"))
+        .await
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Rows of `t` with `id`, as the binding `admin` (outside any transaction)
+/// sees them.
+async fn count(node: &Node, t: &str, id: i64) -> String {
+    post(
+        node,
+        "counter",
+        "query?b=admin",
+        &format!("SELECT count(*) FROM {t} WHERE id = {id}"),
+    )
+    .await
+}
+
+/// A node with `main` (pool `pool`, transactions `short` long if set)
+/// and `admin` (pool 2), and a table of its own.
+async fn tx_node(
+    url: &str,
+    db: SocketAddr,
+    dir: &Path,
+    short: Option<u32>,
+    pool: u32,
+) -> (Node, String) {
+    let mut main = connection(pool, 100, 65_536);
+    main.transaction_timeout_ms = short;
+    let mut setup =
+        Setup::new(url, db).binding("admin", url.to_owned(), connection(2, 100, 65_536));
+    setup.connections.insert("main".into(), main);
+    let node = setup.start(dir).await;
+    let t = table("tx");
+    post(
+        &node,
+        "a",
+        "exec?b=admin",
+        &format!("CREATE TABLE {t} (id bigint PRIMARY KEY)"),
+    )
+    .await;
+    (node, t)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_transaction_commits_visibly_and_rolls_back_invisibly() {
+    let (url, db) = database_or_skip!();
+    let dir = tempfile::tempdir().unwrap();
+    let (node, t) = tx_node(&url, db, dir.path(), None, 2).await;
+    let answers = tx(
+        &node,
+        "a",
+        "p=admin",
+        &[
+            "begin",
+            &format!("exec INSERT INTO {t} VALUES (1)"),
+            &format!("query SELECT count(*) FROM {t} WHERE id = 1"),
+            // Another session does not see it before the commit.
+            &format!(
+                "plain INSERT INTO {t} SELECT 100 WHERE NOT EXISTS (SELECT 1 FROM {t} WHERE id = 1)"
+            ),
+            "commit",
+            // Ended: refused, nothing sent.
+            &format!("exec INSERT INTO {t} VALUES (2)"),
+        ],
+    )
+    .await;
+    assert_eq!(
+        answers[..5],
+        ["begun", "changed 1", "Int64(1)", "changed 1", "committed"]
+    );
+    assert!(
+        answers[5].contains("NotAllowed") && answers[5].contains("committed"),
+        "{answers:?}"
+    );
+    assert_eq!(count(&node, &t, 1).await, "Int64(1)");
+    assert_eq!(count(&node, &t, 2).await, "Int64(0)");
+    let answers = tx(
+        &node,
+        "a",
+        "",
+        &[
+            "begin",
+            &format!("exec INSERT INTO {t} VALUES (3)"),
+            "rollback",
+        ],
+    )
+    .await;
+    assert_eq!(answers, ["begun", "changed 1", "rolled back"]);
+    assert_eq!(count(&node, &t, 3).await, "Int64(0)");
+    // A SQL error aborts it: the commit keeps nothing, and says so.
+    let answers = tx(
+        &node,
+        "a",
+        "",
+        &[
+            "begin",
+            &format!("exec INSERT INTO {t} VALUES (4)"),
+            &format!("exec INSERT INTO {t} VALUES (1)"),
+            "commit",
+        ],
+    )
+    .await;
+    assert!(answers[2].contains("23505"), "{answers:?}");
+    assert!(answers[3].contains("25P02"), "{answers:?}");
+    assert_eq!(count(&node, &t, 4).await, "Int64(0)");
+    post(&node, "a", "exec?b=admin", &format!("DROP TABLE {t}")).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dropped_transaction_or_one_its_event_left_open_is_rolled_back() {
+    let (url, db) = database_or_skip!();
+    let dir = tempfile::tempdir().unwrap();
+    let (node, t) = tx_node(&url, db, dir.path(), None, 2).await;
+    let dropped = tx(
+        &node,
+        "a",
+        "",
+        &["begin", &format!("exec INSERT INTO {t} VALUES (1)"), "drop"],
+    )
+    .await;
+    assert_eq!(dropped, ["begun", "changed 1", "dropped"]);
+    assert_eq!(count(&node, &t, 1).await, "Int64(0)");
+    // Left open, kept in a global: rolled back when the event ends, and
+    // refused in the next event.
+    let kept = tx(
+        &node,
+        "b",
+        "",
+        &["begin", &format!("exec INSERT INTO {t} VALUES (2)"), "keep"],
+    )
+    .await;
+    assert_eq!(kept, ["begun", "changed 1", "kept"]);
+    eventually("rolled back at the event's end", async || {
+        count(&node, &t, 2).await == "Int64(0)"
+    })
+    .await;
+    let later = tx(
+        &node,
+        "b",
+        "",
+        &[&format!("kept INSERT INTO {t} VALUES (3)")],
+    )
+    .await;
+    assert!(
+        later[0].contains("NotAllowed") && later[0].contains("event ended"),
+        "{later:?}"
+    );
+    assert_eq!(count(&node, &t, 3).await, "Int64(0)");
+    // The pool is whole: two transactions one after the other, each on
+    // the binding's one lendable connection.
+    for id in [10, 11] {
+        let ok = tx(
+            &node,
+            "c",
+            "",
+            &[
+                "begin",
+                &format!("exec INSERT INTO {t} VALUES ({id})"),
+                "commit",
+            ],
+        )
+        .await;
+        assert_eq!(ok, ["begun", "changed 1", "committed"]);
+    }
+    post(&node, "a", "exec?b=admin", &format!("DROP TABLE {t}")).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_trap_rolls_back_and_frees_the_connection() {
+    let (url, db) = database_or_skip!();
+    let dir = tempfile::tempdir().unwrap();
+    let (node, t) = tx_node(&url, db, dir.path(), None, 2).await;
+    let trapped = post(
+        &node,
+        "a",
+        "tx",
+        &format!("begin\nexec INSERT INTO {t} VALUES (1)\ntrap"),
+    )
+    .await;
+    assert!(!trapped.contains("committed"), "{trapped}");
+    eventually("rolled back after the trap", async || {
+        count(&node, &t, 1).await == "Int64(0)"
+    })
+    .await;
+    let again = tx(
+        &node,
+        "a",
+        "",
+        &[
+            "begin",
+            &format!("exec INSERT INTO {t} VALUES (2)"),
+            "commit",
+        ],
+    )
+    .await;
+    assert_eq!(again, ["begun", "changed 1", "committed"]);
+    post(&node, "a", "exec?b=admin", &format!("DROP TABLE {t}")).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn past_its_timeout_a_transaction_is_rolled_back_and_answers_timeout() {
+    let (url, db) = database_or_skip!();
+    let dir = tempfile::tempdir().unwrap();
+    let (node, t) = tx_node(&url, db, dir.path(), Some(1_000), 2).await;
+    let answers = tx(
+        &node,
+        "a",
+        "p=admin",
+        &[
+            "begin",
+            &format!("exec INSERT INTO {t} VALUES (1)"),
+            "sleep 1500",
+            &format!("exec INSERT INTO {t} VALUES (2)"),
+            "commit",
+        ],
+    )
+    .await;
+    assert_eq!(answers[..3], ["begun", "changed 1", "slept"]);
+    assert!(answers[3].contains("Timeout"), "{answers:?}");
+    assert!(answers[4].contains("Timeout"), "{answers:?}");
+    assert_eq!(count(&node, &t, 1).await, "Int64(0)");
+    assert_eq!(count(&node, &t, 2).await, "Int64(0)");
+    // A statement running at the deadline is cut there.
+    let answers = tx(
+        &node,
+        "a",
+        "",
+        &["begin", "query SELECT pg_sleep(5) /* k2txsleep */"],
+    )
+    .await;
+    assert!(answers[1].contains("Timeout"), "{answers:?}");
+    post(&node, "a", "exec?b=admin", &format!("DROP TABLE {t}")).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn two_events_never_share_a_transaction() {
+    let (url, db) = database_or_skip!();
+    let dir = tempfile::tempdir().unwrap();
+    // A pool of 3: two transactions at once, one connection left.
+    let (node, t) = tx_node(&url, db, dir.path(), None, 3).await;
+    let wide = std::sync::Arc::new(node);
+    let first = {
+        let (wide, t) = (wide.clone(), t.clone());
+        tokio::spawn(async move {
+            tx(
+                &wide,
+                "a",
+                "",
+                &[
+                    "begin",
+                    "query SELECT txid_current()",
+                    &format!("exec INSERT INTO {t} VALUES (1)"),
+                    "sleep 1000",
+                    &format!("query SELECT count(*) FROM {t} WHERE id = 1"),
+                    "commit",
+                ],
+            )
+            .await
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let second = tx(
+        &wide,
+        "b",
+        "",
+        &[
+            "begin",
+            "query SELECT txid_current()",
+            &format!("query SELECT count(*) FROM {t} WHERE id = 1"),
+            "commit",
+        ],
+    )
+    .await;
+    let first = first.await.unwrap();
+    assert_eq!(first[4], "Int64(1)", "its own write: {first:?}");
+    assert_eq!(second[2], "Int64(0)", "not the other's: {second:?}");
+    assert_ne!(first[1], second[1], "two transactions");
+    assert_eq!(first[5], "committed");
+    assert_eq!(count(&wide, &t, 1).await, "Int64(1)");
+    post(&wide, "a", "exec?b=admin", &format!("DROP TABLE {t}")).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn begin_is_refused_on_a_read_only_binding_and_plain_calls_on_its_binding() {
+    let (url, db) = database_or_skip!();
+    let dir = tempfile::tempdir().unwrap();
+    let mut ro = connection(2, 100, 65_536);
+    ro.read_only = true;
+    let node = Setup::new(&url, db)
+        .binding("ro", named(&url, "k2txro"), ro)
+        .binding(
+            "admin",
+            named(&url, "k2txadmin"),
+            connection(1, 100, 65_536),
+        )
+        .start(dir.path())
+        .await;
+    let refused = tx(&node, "a", "b=ro", &["begin"]).await;
+    assert!(
+        refused[0].contains("NotAllowed") && refused[0].contains("read-only"),
+        "{refused:?}"
+    );
+    if !pooler() {
+        // Nothing was opened for it.
+        assert_eq!(
+            post(
+                &node,
+                "q",
+                "query?b=admin",
+                "SELECT count(*) FROM pg_stat_activity WHERE application_name = 'k2txro'",
+            )
+            .await,
+            "Int64(0)"
+        );
+    }
+    // A plain call on the binding the event holds a transaction on is
+    // refused; on another binding it runs.
+    let answers = tx(&node, "a", "p=main", &["begin", "plain SELECT 1", "commit"]).await;
+    assert_eq!(answers[0], "begun");
+    assert!(
+        answers[1].contains("NotAllowed") && answers[1].contains("holds a transaction"),
+        "{answers:?}"
+    );
+    assert_eq!(answers[2], "committed");
+    let answers = tx(
+        &node,
+        "a",
+        "p=admin",
+        &["begin", "plain SELECT 1", "commit"],
+    )
+    .await;
+    assert_eq!(answers, ["begun", "changed 1", "committed"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_killed_inside_a_transaction_is_an_unknown_outcome_that_kept_nothing() {
+    let (url, db) = database_or_skip!();
+    not_through_a_pooler!(
+        "the pooler answers for the server session it lost: there is no client session to end"
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let (node, t) = tx_node(&url, db, dir.path(), None, 2).await;
+    // The transaction's session is ended from outside, mid-way.
+    let answers = post(
+        &node,
+        "a",
+        "tx?p=admin",
+        &format!(
+            "begin\nexec INSERT INTO {t} VALUES (2)\nplain SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE backend_xid IS NOT NULL AND query LIKE '%INSERT INTO {t} VALUES (2)%' AND pid <> pg_backend_pid()\nsleep 200\nexec INSERT INTO {t} VALUES (3)\ncommit"
+        ),
+    )
+    .await;
+    let lines: Vec<&str> = answers.lines().collect();
+    assert_eq!(lines[..2], ["begun", "changed 1"], "{answers}");
+    assert!(lines[4].contains("UnknownOutcome"), "{answers}");
+    assert!(lines[5].contains("NotAllowed"), "{answers}");
+    assert_eq!(count(&node, &t, 2).await, "Int64(0)");
+    assert_eq!(count(&node, &t, 3).await, "Int64(0)");
+    post(&node, "a", "exec?b=admin", &format!("DROP TABLE {t}")).await;
+}
+
+/// A TCP relay to `to` that passes everything, but closes both sides once
+/// a client message carrying `COMMIT` has reached the server, before the
+/// server's answer: the commit happens, its answer is lost.
+async fn commit_cutter(to: SocketAddr) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((client, _)) = listener.accept().await else {
+                return;
+            };
+            tokio::spawn(async move {
+                let Ok(server) = TcpStream::connect(to).await else {
+                    return;
+                };
+                let (mut cr, mut cw) = client.into_split();
+                let (mut sr, mut sw) = server.into_split();
+                let (cut, mut cutting) = tokio::sync::watch::channel(false);
+                let up = async move {
+                    let mut buf = vec![0u8; 65_536];
+                    loop {
+                        let Ok(n) = cr.read(&mut buf).await else {
+                            return;
+                        };
+                        if n == 0 || sw.write_all(&buf[..n]).await.is_err() {
+                            return;
+                        }
+                        if buf[..n].windows(6).any(|w| w == b"COMMIT") {
+                            let _ = cut.send(true);
+                            // The server has it: let it commit, then close.
+                            tokio::time::sleep(Duration::from_millis(300)).await;
+                            return;
+                        }
+                    }
+                };
+                let down = async move {
+                    let mut buf = vec![0u8; 65_536];
+                    loop {
+                        tokio::select! {
+                            _ = cutting.changed() => return,
+                            r = sr.read(&mut buf) => {
+                                let Ok(n) = r else { return };
+                                if n == 0 || cw.write_all(&buf[..n]).await.is_err() {
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                };
+                tokio::join!(up, down);
+            });
+        }
+    });
+    addr
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_commit_whose_answer_is_lost_is_an_unknown_outcome() {
+    let (url, db) = database_or_skip!();
+    let dir = tempfile::tempdir().unwrap();
+    let cutter = commit_cutter(db).await;
+    let cut_url = url.replacen(&format!("@{db}/"), &format!("@{cutter}/"), 1);
+    assert_ne!(cut_url, url);
+    let mut setup = Setup::new(&url, db)
+        .binding("admin", url.clone(), connection(2, 100, 65_536))
+        .binding("cut", cut_url, connection(2, 100, 65_536));
+    setup.allow.push(cutter.to_string().parse().unwrap());
+    let node = setup.start(dir.path()).await;
+    let t = table("txcut");
+    post(
+        &node,
+        "a",
+        "exec?b=admin",
+        &format!("CREATE TABLE {t} (id bigint PRIMARY KEY)"),
+    )
+    .await;
+    let answers = tx(
+        &node,
+        "a",
+        "b=cut",
+        &[
+            "begin",
+            &format!("exec INSERT INTO {t} VALUES (1)"),
+            "commit",
+        ],
+    )
+    .await;
+    assert_eq!(answers[..2], ["begun", "changed 1"]);
+    assert!(
+        answers[2].contains("UnknownOutcome") && answers[2].contains("may have been kept"),
+        "{answers:?}"
+    );
+    // It was kept: the server had the COMMIT.
+    eventually("the commit is visible", async || {
+        count(&node, &t, 1).await == "Int64(1)"
+    })
+    .await;
+    post(&node, "a", "exec?b=admin", &format!("DROP TABLE {t}")).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn transactions_stay_within_the_pool_and_leave_it_a_connection() {
+    let (url, db) = database_or_skip!();
+    let dir = tempfile::tempdir().unwrap();
+    let node = Setup::new(&url, db)
+        .binding("busy", named(&url, "k2txpool"), connection(3, 100, 65_536))
+        .binding(
+            "admin",
+            named(&url, "k2txadmin2"),
+            connection(1, 100, 65_536),
+        )
+        .start(dir.path())
+        .await;
+    let node = std::sync::Arc::new(node);
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let most = std::sync::Arc::new(std::sync::atomic::AtomicI64::new(0));
+    let sampler = {
+        let (node, stop, most) = (node.clone(), stop.clone(), most.clone());
+        tokio::spawn(async move {
+            while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                let n = post(
+                    &node,
+                    "sampler",
+                    "query?b=admin",
+                    "SELECT count(*) FROM pg_stat_activity WHERE application_name = 'k2txpool'",
+                )
+                .await;
+                if let Some(n) = n
+                    .strip_prefix("Int64(")
+                    .and_then(|s| s.strip_suffix(')'))
+                    .and_then(|s| s.parse::<i64>().ok())
+                {
+                    most.fetch_max(n, std::sync::atomic::Ordering::SeqCst);
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+    };
+    // Six events at once, each holding a transaction for 400 ms: a pool of
+    // 3 lends at most 2 at a time; the others wait their second and are
+    // refused, `pool busy`.
+    let held: Vec<_> = (0..6)
+        .map(|i| {
+            let node = node.clone();
+            tokio::spawn(async move {
+                tx(
+                    &node,
+                    &format!("w{i}"),
+                    "b=busy",
+                    &["begin", "query SELECT 1", "sleep 400", "commit"],
+                )
+                .await
+            })
+        })
+        .collect();
+    // Meanwhile a call outside transactions still gets the third.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(
+        post(&node, "plain", "query?b=busy", "SELECT 1").await,
+        "Int32(1)"
+    );
+    let mut answers = Vec::new();
+    for h in held {
+        answers.push(h.await.unwrap());
+    }
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    sampler.await.unwrap();
+    let done = answers
+        .iter()
+        .filter(|a| a.last().is_some_and(|l| l == "committed"))
+        .count();
+    assert!(done >= 2, "{answers:?}");
+    assert!(
+        answers
+            .iter()
+            .all(|a| a.last().is_some_and(|l| l == "committed") || a[0].contains("pool busy")),
+        "{answers:?}"
+    );
+    if !pooler() {
+        let most = most.load(std::sync::atomic::Ordering::SeqCst);
+        assert!((1..=3).contains(&most), "{most} sessions at once");
+    }
 }

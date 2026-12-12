@@ -1554,9 +1554,13 @@ struct ActorHost {
     batched: Option<BatchedEvent>,
     /// The actor's files (ADR 0030): its namespace, and its hold for writes.
     blob: crate::blobs::host::Caller,
+    /// The running event's PostgreSQL transaction across calls (ADR 0032,
+    /// section 6), rolled back when the event ends.
+    pg_tx: crate::connect::pg_tx::EventTransactions,
 }
 
 crate::blobs::host::impl_blobs_host!(ActorHost);
+crate::connect::pg_tx::impl_pg_transactions_host!(ActorHost);
 
 /// What a batched hold's event gives its `flush` (ADR 0034, section 4).
 struct BatchedEvent {

@@ -12,6 +12,12 @@
 //! - `POST /keyed?key=K&ms=SLEEP`: a batch inserting K into `keyed`
 //!   (`ON CONFLICT DO NOTHING`), sleeping SLEEP ms on the server between
 //!   two inserts of K's two halves; answers the outcomes
+//! - `POST /tx` with a script as the body, one step a line, run in one
+//!   event: `begin`, `exec SQL`, `query SQL` (on the transaction), `plain
+//!   SQL` (`exec` on the binding `?p=NAME`, `main` by default, outside the
+//!   transaction), `commit`, `rollback`, `drop`, `keep` (the transaction
+//!   kept in a global, past the event), `kept SQL` (`exec` on the kept
+//!   one), `sleep MS`, `trap`; answers one line per step
 //!
 //! Every error answers `error: ` and its `Debug` form.
 
@@ -19,7 +25,86 @@ use wasmkeep_sdk::Actor;
 use wasmkeep_sdk::front::bindings::wasmkeep::connect::postgres::{
     self as pg, Error, Options, Outcome, Rows, Statement, Value,
 };
+use wasmkeep_sdk::front::bindings::wasmkeep::connect::postgres_transactions as tx;
 use wasmkeep_sdk::http::{self, IncomingRequest, ResponseOutparam};
+
+thread_local! {
+    /// A transaction kept past its event (`keep`).
+    static KEPT: std::cell::RefCell<Option<tx::Transaction>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Runs a `/tx` script in this event; one line per step.
+fn script(body: &str, binding: &str, plain: &str, options: Options) -> String {
+    let mut open: Option<tx::Transaction> = None;
+    let mut out = Vec::new();
+    for step in body.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        let (verb, rest) = step.split_once(' ').unwrap_or((step, ""));
+        let answer = match verb {
+            "begin" => match tx::begin(binding, options) {
+                Ok(t) => {
+                    open = Some(t);
+                    "begun".to_owned()
+                }
+                Err(e) => error(&e),
+            },
+            "exec" | "query" => match &open {
+                None => "no transaction".to_owned(),
+                Some(t) if verb == "exec" => match t.exec(rest, &[], options) {
+                    Ok(n) => format!("changed {n}"),
+                    Err(e) => error(&e),
+                },
+                Some(t) => match t.query(rest, &[], options) {
+                    Ok(r) => rows(&r).replace('\n', " / "),
+                    Err(e) => error(&e),
+                },
+            },
+            "plain" => match pg::exec(plain, rest, &[], options) {
+                Ok(n) => format!("changed {n}"),
+                Err(e) => error(&e),
+            },
+            "commit" | "rollback" => match open.take() {
+                None => "no transaction".to_owned(),
+                Some(t) => {
+                    let r = if verb == "commit" {
+                        t.commit()
+                    } else {
+                        t.rollback()
+                    };
+                    // A handle that ended answers errors: kept for `again`.
+                    open = Some(t);
+                    match r {
+                        Ok(()) => format!("{verb}ted").replace("rollbackted", "rolled back"),
+                        Err(e) => error(&e),
+                    }
+                }
+            },
+            "drop" => {
+                drop(open.take());
+                "dropped".to_owned()
+            }
+            "keep" => {
+                let t = open.take();
+                KEPT.with(|k| *k.borrow_mut() = t);
+                "kept".to_owned()
+            }
+            "kept" => KEPT.with(|k| match &*k.borrow() {
+                None => "nothing kept".to_owned(),
+                Some(t) => match t.exec(rest, &[], options) {
+                    Ok(n) => format!("changed {n}"),
+                    Err(e) => error(&e),
+                },
+            }),
+            "sleep" => {
+                std::thread::sleep(std::time::Duration::from_millis(rest.parse().unwrap_or(0)));
+                "slept".to_owned()
+            }
+            "trap" => panic!("the script asked for a trap"),
+            other => format!("unknown step {other}"),
+        };
+        out.push(answer);
+    }
+    out.join("\n")
+}
 
 struct PgActor;
 
@@ -161,6 +246,10 @@ impl http::Guest for PgActor {
                     Ok(o) => outcomes(&o),
                     Err(e) => error(&e),
                 }
+            }
+            "/tx" => {
+                let plain = query_param(&full, "p").unwrap_or_else(|| "main".into());
+                script(&body, &binding, &plain, options)
             }
             _ => "unknown route".to_owned(),
         };
