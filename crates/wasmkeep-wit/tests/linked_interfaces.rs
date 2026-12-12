@@ -84,7 +84,7 @@ fn an_interface_or_version_not_listed_is_named() {
         Some("wasmkeep:actor/storage@0.2.1")
     );
     assert_eq!(
-        unlinked_import(["wasmkeep:connect/mysql@0.1.0"]),
-        Some("wasmkeep:connect/mysql@0.1.0")
+        unlinked_import(["wasmkeep:connect/mysql@0.2.0"]),
+        Some("wasmkeep:connect/mysql@0.2.0")
     );
 }

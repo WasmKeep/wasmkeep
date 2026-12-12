@@ -16,7 +16,10 @@
 //! while the server may still be running its command (a timeout, a stopped
 //! event, a pipeline or a block whose answers passed a cap) keeps its slot
 //! `closing` for [`REDIS_CLOSING`]; one the server closed, or whose single
-//! command's answer passed a cap, frees it at once.
+//! command's answer passed a cap, frees it at once. A MySQL connection is
+//! closed and its statement ended with `KILL QUERY` on a second
+//! connection, its slot `closing` until the kill was answered or the
+//! server-side timeout passed, as a PostgreSQL cancel.
 //!
 //! A binding's connections may go to several endpoints (the hosts of its
 //! URL, or ones its kind learned): the bound counts them all together, and
@@ -37,7 +40,7 @@ use wasmkeep_wit::wasmkeep::connect::redis::Reply;
 use super::endpoints::{self, Endpoints, Fit, Keys};
 use super::policy::{ConnectFailure, ConnectPolicy};
 use super::wire::{self, ReadError, Route, Startup};
-use super::{CONNECT_FAILED, Failure, redis, sql};
+use super::{CONNECT_FAILED, Failure, mysql, redis, sql};
 use crate::apps::Connection;
 use crate::secrets::{ConnectionKind, ConnectionUrl, Endpoint, parse_connection_url};
 
@@ -84,6 +87,8 @@ pub(crate) enum Work {
     Pipeline(Vec<Vec<Vec<u8>>>),
     /// Redis commands as `MULTI` ... `EXEC`.
     Atomic(Vec<Vec<Vec<u8>>>),
+    /// A MySQL statement, or several in one transaction.
+    Mysql(mysql::Call),
 }
 
 impl Work {
@@ -91,7 +96,22 @@ impl Work {
         match self {
             Self::Query(s) | Self::Exec(s) => std::slice::from_ref(s),
             Self::Batch(s) => s,
-            Self::Command(_) | Self::Pipeline(_) | Self::Atomic(_) => &[],
+            Self::Command(_) | Self::Pipeline(_) | Self::Atomic(_) | Self::Mysql(_) => &[],
+        }
+    }
+
+    /// Several statements in one transaction: a connection that breaks
+    /// before its `COMMIT` left leaves nothing of it.
+    fn is_batch(&self) -> bool {
+        matches!(self, Self::Batch(_) | Self::Mysql(mysql::Call::Batch(_)))
+    }
+
+    /// A call that writes by its kind: refused on a `read-only` binding.
+    fn writes(&self) -> bool {
+        match self {
+            Self::Exec(_) | Self::Batch(_) => true,
+            Self::Mysql(call) => call.writes(),
+            _ => false,
         }
     }
 
@@ -100,6 +120,7 @@ impl Work {
         match self {
             Self::Query(_) | Self::Exec(_) | Self::Batch(_) => ConnectionKind::Postgres,
             Self::Command(_) | Self::Pipeline(_) | Self::Atomic(_) => ConnectionKind::Redis,
+            Self::Mysql(_) => ConnectionKind::Mysql,
         }
     }
 
@@ -108,6 +129,7 @@ impl Work {
         match self {
             Self::Batch(s) => s.is_empty(),
             Self::Pipeline(c) | Self::Atomic(c) => c.is_empty(),
+            Self::Mysql(mysql::Call::Batch(s)) => s.is_empty(),
             _ => false,
         }
     }
@@ -123,6 +145,8 @@ pub(crate) enum Answer {
     Reply(Reply),
     /// One result per Redis command.
     Replies(Vec<Result<Reply, String>>),
+    /// A MySQL call's answer.
+    Mysql(mysql::Answer),
 }
 
 /// A pooled connection: the endpoint it was opened to, and the kind's
@@ -138,6 +162,8 @@ pub(super) struct Conn {
 pub(super) enum Link {
     Pg(wire::Conn),
     Redis(redis::Conn),
+    /// Boxed: a MySQL session carries its route and login for `KILL QUERY`.
+    Mysql(Box<mysql::wire::Conn>),
 }
 
 impl Conn {
@@ -145,6 +171,7 @@ impl Conn {
         match &self.link {
             Link::Pg(c) => c.idle_since,
             Link::Redis(c) => c.idle_since,
+            Link::Mysql(c) => c.idle_since,
         }
     }
 
@@ -152,6 +179,7 @@ impl Conn {
         match &mut self.link {
             Link::Pg(c) => c.idle_since = at,
             Link::Redis(c) => c.idle_since = at,
+            Link::Mysql(c) => c.idle_since = at,
         }
     }
 
@@ -159,6 +187,7 @@ impl Conn {
         match &mut self.link {
             Link::Pg(c) => c.is_clean(),
             Link::Redis(c) => c.is_clean(),
+            Link::Mysql(c) => c.is_clean(),
         }
     }
 
@@ -168,6 +197,7 @@ impl Conn {
         match &mut self.link {
             Link::Pg(c) => c.socket = Some(socket),
             Link::Redis(c) => c.socket = Some(socket),
+            Link::Mysql(c) => c.socket = Some(socket),
         }
     }
 }
@@ -433,7 +463,7 @@ impl AppConnectors {
         let (pool, connection) = self.pool_for(class, binding, kind)?;
         // A `read-only` binding: nothing that writes by its kind is sent,
         // nor connected for (`query` runs read-only on the server).
-        if connection.read_only && matches!(work, Work::Exec(_) | Work::Batch(_)) {
+        if connection.read_only && work.writes() {
             return Err(Failure::NotAllowed(format!(
                 "connection {binding} is read-only: exec and batch are refused"
             )));
@@ -442,6 +472,7 @@ impl AppConnectors {
         if work.is_empty_list() {
             return Ok(match work {
                 Work::Batch(_) => Answer::Batch(Vec::new()),
+                Work::Mysql(_) => Answer::Mysql(mysql::Answer::Batch(Vec::new())),
                 _ => Answer::Replies(Vec::new()),
             });
         }
@@ -450,7 +481,7 @@ impl AppConnectors {
             return Err(Failure::Timeout);
         }
         let default = match kind {
-            ConnectionKind::Postgres => DEFAULT_TIMEOUT,
+            ConnectionKind::Postgres | ConnectionKind::Mysql => DEFAULT_TIMEOUT,
             ConnectionKind::Redis => DEFAULT_REDIS_TIMEOUT,
         };
         let asked = timeout_ms.map_or(default, |ms| Duration::from_millis(u64::from(ms)));
@@ -617,7 +648,7 @@ impl AppConnectors {
                         "the answer to COMMIT was lost: the batch may have been kept".into(),
                     ),
                     ReadError::TooLarge => Failure::TooLarge,
-                    ReadError::Broken if matches!(work, Work::Batch(_)) => {
+                    ReadError::Broken if work.is_batch() => {
                         Failure::Unknown(
                             "the connection broke before COMMIT was sent: the server rolls the batch back"
                                 .into(),
@@ -841,6 +872,37 @@ async fn open_one(
         };
         Some((config, name))
     };
+    if url.kind == ConnectionKind::Mysql {
+        // TLS starts inside MySQL's own handshake, after the server's
+        // greeting: the connection's first exchange.
+        let route = mysql::wire::Route {
+            addr,
+            tls,
+            login: std::sync::Arc::new(mysql::wire::Login {
+                user: url.user.clone(),
+                password: url.password.clone(),
+                database: url.database.clone(),
+            }),
+        };
+        let startup = mysql::wire::Startup {
+            server_timeout_ms: u64::try_from(
+                (policy.max_call + Duration::from_secs(1)).as_millis(),
+            )
+            .unwrap_or(u64::MAX),
+            read_only: keys.read_only,
+            probe: url.hosts.len() > 1,
+        };
+        let conn = tokio::time::timeout_at(
+            deadline,
+            mysql::wire::Conn::start(Box::new(tcp), route, startup),
+        )
+        .await
+        .map_err(|_| ConnectFailure::Failed)??;
+        return Ok(Conn {
+            at: at.clone(),
+            link: Link::Mysql(Box::new(conn)),
+        });
+    }
     if url.kind == ConnectionKind::Redis {
         let io = tokio::time::timeout_at(deadline, redis::secure(tcp, tls.as_ref()))
             .await
@@ -914,6 +976,7 @@ pub(super) fn check_request(work: &Work) -> Result<(), Failure> {
     match work {
         Work::Command(args) => return check_redis(std::slice::from_ref(args)),
         Work::Pipeline(commands) | Work::Atomic(commands) => return check_redis(commands),
+        Work::Mysql(call) => return mysql::check(call),
         _ => {}
     }
     let statements = work.statements();
@@ -1072,10 +1135,46 @@ impl InFlight {
                     _ => return Err(ReadError::Protocol),
                 });
             }
+            Link::Mysql(conn) => {
+                let Work::Mysql(call) = work else {
+                    return Err(ReadError::Protocol);
+                };
+                return Ok(match call {
+                    mysql::Call::Query(s) | mysql::Call::Exec(s) => {
+                        let statement = wasmkeep_wit::wasmkeep::connect::mysql::Statement {
+                            sql: s.sql.clone(),
+                            params: s.params.clone(),
+                            rows: matches!(call, mysql::Call::Query(_)),
+                        };
+                        let (answer, reusable) =
+                            conn.run_one(&statement, caps, &mut self.sent).await?;
+                        let answer = answer.map(|o| match o {
+                            wasmkeep_wit::wasmkeep::connect::mysql::Outcome::Rows(r) => {
+                                Answer::Mysql(mysql::Answer::Rows(r))
+                            }
+                            wasmkeep_wit::wasmkeep::connect::mysql::Outcome::Changed(c) => {
+                                Answer::Mysql(mysql::Answer::Changed(c))
+                            }
+                        });
+                        (answer, reusable)
+                    }
+                    mysql::Call::Batch(statements) => {
+                        let (answer, reusable) = conn
+                            .run_batch(statements, caps, &mut self.sent, &mut self.committing)
+                            .await?;
+                        (
+                            answer.map(|o| Answer::Mysql(mysql::Answer::Batch(o))),
+                            reusable,
+                        )
+                    }
+                });
+            }
             Link::Pg(conn) => conn,
         };
         match work {
-            Work::Command(_) | Work::Pipeline(_) | Work::Atomic(_) => Err(ReadError::Protocol),
+            Work::Command(_) | Work::Pipeline(_) | Work::Atomic(_) | Work::Mysql(_) => {
+                Err(ReadError::Protocol)
+            }
             Work::Query(s) | Work::Exec(s) => {
                 let keep = matches!(work, Work::Query(_));
                 let statement = Statement {
@@ -1120,6 +1219,7 @@ impl InFlight {
         self.finished = true;
         match self.conn.take().map(|c| c.link) {
             Some(Link::Pg(conn)) if self.sent => self.pool.close_cancelling(&self.class, conn),
+            Some(Link::Mysql(conn)) if self.sent => self.pool.close_killing(&self.class, *conn),
             Some(Link::Redis(conn)) if self.sent && !self.settled => {
                 self.pool.close_holding(&self.class, conn, REDIS_CLOSING);
             }
@@ -1422,6 +1522,49 @@ impl Pool {
         }
     }
 
+    /// A MySQL connection in an unknown state: closed at once, never
+    /// reused, and its statement ended with `KILL QUERY` on a second
+    /// connection to the same checked address, with the same login and
+    /// TLS. That connection takes the closed one's socket of the node's
+    /// budget, held until the slot leaves `closing`: when the kill was
+    /// answered, or the server-side timeout passed (ADR 0032, section 7).
+    fn close_killing(self: &Arc<Self>, class: &str, mut conn: mysql::wire::Conn) {
+        {
+            let mut state = lock(&self.state);
+            state.in_use -= 1;
+            state.closing += 1;
+        }
+        self.gauge("in_use", -1);
+        self.gauge("closing", 1);
+        let route = conn.route.clone();
+        let thread = conn.thread;
+        let socket = conn.socket.take();
+        drop(conn);
+        let until = self.server_timeout;
+        let guard = ClosingGuard {
+            pool: Arc::clone(self),
+            class: class.to_owned(),
+        };
+        let done = async move {
+            let _guard = guard;
+            let started = tokio::time::Instant::now();
+            let answered = matches!(
+                tokio::time::timeout(until, mysql::wire::kill(&route, thread)).await,
+                Ok(true)
+            );
+            if !answered {
+                tokio::time::sleep_until(started + until).await;
+            }
+            drop(socket);
+        };
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) => {
+                handle.spawn(done);
+            }
+            Err(_) => drop(done),
+        }
+    }
+
     /// A Redis connection closed while the server may still run its
     /// command: closed at once, never reused, its slot (and its socket of
     /// the node's budget) counted `closing` for `hold`.
@@ -1486,7 +1629,7 @@ impl Pool {
         crate::metrics::connect_connect(&self.app, &self.binding, why.label());
         if log {
             // The binding and the cause, never a part of the URL.
-            tracing::warn!(app = %self.app, binding = %self.binding, cause = why.label(), "connection {} could not be opened ({}); retried with backoff", self.binding, why.label());
+            tracing::warn!(app = %self.app, binding = %self.binding, cause = why.label(), "connection {} could not be opened ({}{}); retried with backoff", self.binding, why.label(), why.hint());
         }
     }
 

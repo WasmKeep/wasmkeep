@@ -23,8 +23,8 @@
 //! Redis keeps its single-host behaviour through it: the URL's hosts in
 //! order, the first that opens, and any idle connection for any call
 //! ([`FirstThatConnects`]); in cluster mode each call goes to its slot's
-//! primary ([`super::redis::cluster`]). PostgreSQL connects to the host that takes
-//! writes, or prefers a standby for a `read-only` binding
+//! primary ([`super::redis::cluster`]). PostgreSQL and MySQL connect to the
+//! host that takes writes, or prefer a standby for a `read-only` binding
 //! ([`super::pg_hosts`]).
 
 use std::sync::Arc;
@@ -125,7 +125,9 @@ impl Endpoints for FirstThatConnects {
 /// kind's own change replaces.
 pub(super) fn for_url(url: &ConnectionUrl, keys: Keys) -> Box<dyn Endpoints> {
     match url.kind {
-        ConnectionKind::Postgres => Box::new(super::pg_hosts::PgHosts::new(url, keys)),
+        ConnectionKind::Postgres | ConnectionKind::Mysql => {
+            Box::new(super::pg_hosts::PgHosts::new(url, keys))
+        }
         ConnectionKind::Redis if keys.cluster => Box::new(Cluster::new(url)),
         ConnectionKind::Redis => Box::new(FirstThatConnects),
     }

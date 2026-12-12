@@ -40,8 +40,8 @@ class Runner(unittest.TestCase):
         self.bin.mkdir()
         stub = '''#!/bin/bash
 name=${0##*/}
-printf '%s %s flags=%s seeds=%s pg=%s redis=%s\\n' "$name" "$*" "${RUSTFLAGS:-}" "${WASMKEEP_SIM_SEEDS:-}" \
-  "${WASMKEEP_TEST_POSTGRES_URL:-}" "${WASMKEEP_TEST_REDIS_URL:-}" >> "$CALLS"
+printf '%s %s flags=%s seeds=%s pg=%s redis=%s mysql=%s\\n' "$name" "$*" "${RUSTFLAGS:-}" "${WASMKEEP_SIM_SEEDS:-}" \
+  "${WASMKEEP_TEST_POSTGRES_URL:-}" "${WASMKEEP_TEST_REDIS_URL:-}" "${WASMKEEP_TEST_MYSQL_URL:-}" >> "$CALLS"
 if [[ -n "${FAIL_MATCH:-}" && "$name $*" == *"$FAIL_MATCH"* ]]; then exit 9; fi
 case "$name $*" in
   'rustc --print target-libdir --target wasm32-wasip2') echo \"$TARGET_LIBDIR\" ;;
@@ -184,6 +184,13 @@ exit 0
         self.env['WASMKEEP_TEST_PGBOUNCER_URL'] = 'postgres://u:secret@pgbouncer.invalid/x'
         self.env['WASMKEEP_TEST_REDIS_CLUSTER'] = 'node1.invalid:7000,node2.invalid:7000'
 
+    def given_mysql(self):
+        """The MySQL, the MariaDB and the MySQL failover pair named, so that none is started."""
+        self.env['WASMKEEP_TEST_MYSQL_URL'] = 'mysql://u:secret@mysql.invalid/x'
+        self.env['WASMKEEP_TEST_MARIADB_URL'] = 'mysql://u:secret@mariadb.invalid/x'
+        self.env['WASMKEEP_TEST_MYSQL_FIRST_URL'] = 'mysql://u:secret@first.invalid/x'
+        self.env['WASMKEEP_TEST_MYSQL_SECOND_URL'] = 'mysql://u:secret@second.invalid/x'
+
     def test_connect_without_a_runtime_is_listed_as_not_run(self):
         self.write('crates/wasmkeep-server/tests/connect_postgres.rs', '')
         result, calls = self.run_check('--connect')
@@ -259,9 +266,14 @@ exit 0
         self.env['WASMKEEP_TEST_POSTGRES_URL'] = 'postgres://u:secret@db.invalid/x'
         self.env['WASMKEEP_TEST_REDIS_URL'] = 'redis://:secret@cache.invalid'
         self.given_pair_and_pooler()
+        self.given_mysql()
         result, calls = self.run_check('--connect')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertNotIn('\ndocker ', '\n' + calls)
+        # The MySQL suite against each server named, MariaDB's second.
+        self.assertIn('mysql=mysql://u:secret@mysql.invalid/x', calls)
+        self.assertIn('--locked --test connect_mysql flags=', calls)
+        self.assertIn('mysql=mysql://u:secret@mariadb.invalid/x', calls)
         self.assertIn('redis=redis://:secret@cache.invalid', calls)
         self.assertIn('the Redis restart test', result.stdout)
         self.assertIn('--test connect_postgres -E', calls)
@@ -307,6 +319,36 @@ exit 0
         self.assertRegex(calls, r'valkey-cli --cluster create 127\.0\.0\.1:\d+ 127\.0\.0\.1:\d+ 127\.0\.0\.1:\d+')
         self.assertEqual(calls.count('docker rm -f wasmkeep-connect-vcluster-'), 3)
         self.assertNotIn('the Redis cluster', result.stdout.split('== not run')[-1])
+
+    def test_connect_starts_a_mysql_and_a_mariadb_and_the_mysql_failover_pair(self):
+        self.docker()
+        self.write('crates/wasmkeep-server/tests/connect_mysql.rs', '')
+        self.env['WASMKEEP_TEST_POSTGRES_URL'] = 'postgres://u:secret@db.invalid/x'
+        self.env['WASMKEEP_TEST_REDIS_URL'] = 'redis://:secret@cache.invalid'
+        self.given_pair_and_pooler()
+        result, calls = self.run_check('--connect')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('docker.io/library/mysql:8.4.6', calls)
+        self.assertIn('docker.io/library/mariadb:11.8.9', calls)
+        # One login over TLS fills MySQL's cache before the suite runs.
+        self.assertIn('mysql -h 127.0.0.1 -uroot -pconnect-test --ssl-mode=REQUIRED', calls)
+        self.assertIn('mysql=mysql://root:connect-test@127.0.0.1:55432/connect_test', calls)
+        self.assertIn('--locked --test connect_mysql flags=', calls)
+        for c in ('mysql', 'mariadb', 'mysql-first', 'mariadb-second'):
+            self.assertIn('docker rm -f wasmkeep-connect-' + c + '-', calls)
+        self.assertNotIn('MySQL suites (no docker', result.stdout)
+
+    def test_a_mysql_that_never_answers_fails_the_run(self):
+        self.docker(ready=False)
+        self.write('crates/wasmkeep-server/tests/connect_mysql.rs', '')
+        self.env['WASMKEEP_TEST_POSTGRES_URL'] = 'postgres://u:secret@db.invalid/x'
+        self.env['WASMKEEP_TEST_REDIS_URL'] = 'redis://:secret@cache.invalid'
+        self.given_pair_and_pooler()
+        self.write('bin/sleep', '#!/bin/sh\nexit 0\n', executable=True)
+        result, calls = self.run_check('--connect')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn('nextest run --build-jobs', calls)
+        self.assertIn('docker rm -f wasmkeep-connect-mysql-', calls)
 
     def test_connect_failure_propagates_and_removes_the_container(self):
         self.docker()

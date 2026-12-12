@@ -11,6 +11,29 @@ The text under a version's heading is its GitHub release text
 
 ### Added
 
+- **MySQL and MariaDB through a connection** (`kind = "mysql"`,
+  [guide](docs/connect-mysql.md)): `query`, `exec` and `batch` as for
+  PostgreSQL, with prepared statements over MySQL's binary protocol,
+  `exec` answering the rows matched and the `AUTO_INCREMENT` value
+  generated, and errors carrying the MySQL error number and SQLSTATE.
+  The URL is `mysql://user:password@host:3306/db` (`ssl-mode`,
+  `connect_timeout`), up to eight hosts: the binding connects to one that
+  takes writes (`@@global.read_only` and `super_read_only` off) and
+  follows a server that turns read-only without a restart; `read-only =
+  true` prefers a read-only server and refuses `exec` and `batch` before
+  anything is sent. The node speaks the protocol itself (no driver crate):
+  `caching_sha2_password` and `mysql_native_password` only, the full
+  `caching_sha2_password` exchange only over TLS (no RSA key exchange),
+  `COM_RESET_CONNECTION` and the session's settings after every call, a
+  timeout ended with `KILL QUERY` on a second connection counted against
+  the node's sockets. Statements that control the transaction or the
+  session are refused, and in a `batch` the ones MySQL commits on its own.
+  Rust (`wasmkeep_sdk::mysql`) and TypeScript (`@wasmkeep/sdk/mysql`)
+  functions, and `examples/mysql`. Gated on the floor at 0.15 and the
+  capability word `connect-mysql`. The TypeScript build now writes the
+  world it targets (the base, plus files and each connector the code
+  imports) instead of picking one of the package's narrow worlds.
+
 - **The `mysql` and `nats` interfaces of `wasmkeep:connect`.** `mysql`
   has the shape of `postgres` (`query`, `exec`, `batch`) with its own
   value type, `exec` answering the rows matched and the `AUTO_INCREMENT`
@@ -19,11 +42,11 @@ The text under a version's heading is its GitHub release text
   message or, when its options ask, once a JetStream stream acknowledged
   it, and `request`, which waits for one reply. Both are added to the
   `actor`, `actor-core`, `front` and `front-core` worlds; a component
-  that does not call them does not import them. The narrow worlds
-  `actor-without-mysql-nats` and `front-without-mysql-nats` (files,
-  PostgreSQL and Redis) are what a TypeScript build that uses all three
-  targets, so it imports what it imported in 0.14. The node does not link
-  them yet, and a deploy of a component that imports one is refused.
+  that does not call them does not import them (the narrow worlds
+  `actor-without-mysql-nats` and `front-without-mysql-nats` are the
+  package's files, PostgreSQL and Redis). The node links `mysql` (below);
+  a deploy of a component that imports `nats` is refused until its
+  connector comes.
 
 - **A connection's URL may list several hosts.** `postgres://`,
   `redis://` and `rediss://` URLs take up to eight hosts separated by

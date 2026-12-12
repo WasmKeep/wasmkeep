@@ -471,6 +471,39 @@ host never sends a command twice**: key a write that may be retried
 `examples/ts-redis` shows one. The Rust SDK's `redis` module has the same
 functions.
 
+## MySQL
+
+`@wasmkeep/sdk/mysql` reaches an external MySQL or MariaDB through a
+binding of `kind = "mysql"` in `[connections]` (the guide is
+`docs/connect-mysql.md` in the repository; new in `0.15.0`). The shape of
+`@wasmkeep/sdk/pg`, with `?` parameters:
+
+```ts
+import * as mysql from "@wasmkeep/sdk/mysql";
+
+const rows = mysql.query("main", "SELECT id, total FROM orders WHERE customer = ?", [customer]);
+mysql.objects(rows);  // [{ id: 7n, total: "12.50" }]: every integer a bigint, DECIMAL as text
+const { changed, lastInsertId } = mysql.exec("main",
+  "INSERT IGNORE INTO orders (idempotency_key, customer) VALUES (?, ?)", [key, customer]);
+mysql.batch("main", [mysql.execStmt("UPDATE stock SET n = n - 1 WHERE item = ?", [item])]);
+```
+
+- **Its own module**, imported only by a component that calls it.
+- **Parameters**: `null`, booleans (1 or 0), numbers (a whole one as a
+  `BIGINT`), `bigint`s (unsigned above 2^63 - 1), strings, bytes, `Date`s
+  (a `DATETIME` in UTC), and typed values (`mysql.decimal("12.50")`,
+  `json`, `date`, `time`, `datetime`, `uint64`, `float32`).
+- **Values read**: `null`, `bigint` for every integer, `number` for `FLOAT`
+  and `DOUBLE`, `Uint8Array` for binary strings, and strings for the rest
+  (`DECIMAL` exact, dates and times in ISO 8601, UTC).
+- **Errors** throw `mysql.MysqlError`: `kind` as `pg`'s, with the MySQL
+  error number (`code`) and `sqlstate` for `sql`, and the same
+  `safeToRetry` and `unknownOutcome`.
+
+The host never sends a statement twice: key a write that may be retried
+(`INSERT IGNORE` on a unique key from the caller's request). The Rust
+SDK's `mysql` module has the same functions.
+
 ## How it works
 
 `wasmkeep-ts build` bundles your code with esbuild and turns it into a

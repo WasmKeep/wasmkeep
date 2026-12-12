@@ -25,6 +25,17 @@
 # once and start it again, `{port}` standing for its port, for the failure
 # test): without it, this starts three Valkey nodes on the host's network,
 # each announcing 127.0.0.1 and its own port, and makes them a cluster.
+# The MySQL suite runs against a MySQL 8.4 (WASMKEEP_TEST_MYSQL_URL) and
+# again against a MariaDB (WASMKEEP_TEST_MARIADB_URL), and its failover
+# test against a MySQL and a MariaDB of its own, which it turns read-only
+# (WASMKEEP_TEST_MYSQL_FIRST_URL and _SECOND_URL); each one this starts
+# when its variable is unset. Each server started here gets one login over
+# TLS first, which fills `caching_sha2_password`'s cache: the connector
+# logs in over plain TCP only through it. A server started here also gets
+# its client as an administrator's command (WASMKEEP_TEST_MYSQL_ADMIN,
+# _FIRST_ADMIN, _SECOND_ADMIN: SQL on its standard input), for the tests
+# that do what a guest may not (`KILL`, `SET GLOBAL`); without one they
+# skip themselves.
 # With neither a URL nor a runtime, it runs nothing and says so: the line
 # goes to $CONNECT_SKIPPED, which check.sh lists as not run. It installs
 # nothing.
@@ -38,6 +49,8 @@ cd "$(dirname "$0")/.."
 POSTGRES_IMAGE=docker.io/library/postgres:18.4
 VALKEY_IMAGE=docker.io/valkey/valkey:8.1.13
 PGBOUNCER_IMAGE=docker.io/edoburu/pgbouncer:v1.25.1-p0
+MYSQL_IMAGE=docker.io/library/mysql:8.4.6
+MARIADB_IMAGE=docker.io/library/mariadb:11.8.9
 skipped_list=${CONNECT_SKIPPED:-/dev/null}
 not_run() { echo "not run: $*"; echo "$*" >> "$skipped_list"; }
 
@@ -67,9 +80,11 @@ pair_standby=
 pair_net=
 pgbouncer=
 vcluster=
+mysql_containers=()
 cleanup() {
   # shellcheck disable=SC2086 # the cluster's containers, a list
-  for c in "$container" "$valkey" "$pair_primary" "$pair_standby" "$pgbouncer" $vcluster; do
+  for c in "$container" "$valkey" "$pair_primary" "$pair_standby" "$pgbouncer" $vcluster \
+    "${mysql_containers[@]}"; do
     if [ -n "$c" ]; then "$runtime" rm -f "$c" >/dev/null 2>&1 || true; fi
   done
   if [ -n "$pair_net" ]; then "$runtime" network rm "$pair_net" >/dev/null 2>&1 || true; fi
@@ -97,9 +112,43 @@ wait_postgres() {
   return 1
 }
 
+# Starts a MySQL (`mysql`) or a MariaDB (`mariadb`) named $2 and prints
+# its URL once it answers over TCP, after one login over TLS (MySQL),
+# which fills `caching_sha2_password`'s cache for root, then its client as
+# an administrator's command. Run in a subshell: the caller lists the
+# container for the cleanup first, and checks the URL came.
+start_mysql() {
+  local flavor=$1 name=$2 image client tls args=() port _
+  if [ "$flavor" = mysql ]; then
+    image=$MYSQL_IMAGE client=mysql tls=--ssl-mode=REQUIRED
+    args=(--mysql-native-password=ON)
+  else
+    image=$MARIADB_IMAGE client=mariadb tls=
+  fi
+  "$runtime" run -d --rm --name "$name" -e MYSQL_ROOT_PASSWORD=connect-test \
+    -e MYSQL_DATABASE=connect_test -p 127.0.0.1::3306 "$image" "${args[@]}" >/dev/null
+  port=$("$runtime" port "$name" 3306/tcp | sed -n 's/.*:\([0-9][0-9]*\)$/\1/p' | head -n 1)
+  if [ -z "$port" ]; then echo "no host port published for $name" >&2; return 1; fi
+  for _ in $(seq 1 120); do
+    # shellcheck disable=SC2086 # $tls is one flag or none
+    if "$runtime" exec "$name" "$client" -h 127.0.0.1 -uroot -pconnect-test $tls \
+      -e 'SELECT 1' >/dev/null 2>&1; then
+      echo "mysql://root:connect-test@127.0.0.1:$port/connect_test"
+      echo "$runtime exec -i $name $client -h 127.0.0.1 -uroot -pconnect-test"
+      return 0
+    fi
+    sleep 1
+  done
+  echo "$name did not answer within 120 s" >&2
+  "$runtime" logs "$name" >&2 || true
+  return 1
+}
+
 if [ -z "${WASMKEEP_TEST_POSTGRES_URL:-}" ] || [ -z "${WASMKEEP_TEST_REDIS_URL:-}" ] \
   || [ -z "${WASMKEEP_TEST_POSTGRES_STANDBY_URL:-}" ] || [ -z "${WASMKEEP_TEST_PGBOUNCER_URL:-}" ] \
-  || [ -z "${WASMKEEP_TEST_REDIS_CLUSTER:-}" ]; then
+  || [ -z "${WASMKEEP_TEST_REDIS_CLUSTER:-}" ] \
+  || [ -z "${WASMKEEP_TEST_MYSQL_URL:-}" ] || [ -z "${WASMKEEP_TEST_MARIADB_URL:-}" ] \
+  || [ -z "${WASMKEEP_TEST_MYSQL_FIRST_URL:-}" ]; then
   # A runtime whose daemon does not answer counts as none.
   for candidate in docker podman; do
     if command -v "$candidate" >/dev/null 2>&1 && "$candidate" info >/dev/null 2>&1; then
@@ -300,6 +349,47 @@ else
   echo "The Redis cluster suite against three $VALKEY_IMAGE primaries ($runtime, $nodes)"
 fi
 
+# MySQL 8.4 and MariaDB, and the failover test's pair (a MySQL first, a
+# MariaDB second, which the test turns read-only and back).
+if [ -n "${WASMKEEP_TEST_MYSQL_URL:-}" ]; then
+  echo 'MySQL suites against the server WASMKEEP_TEST_MYSQL_URL names'
+elif [ -z "$runtime" ]; then
+  not_run 'the MySQL suites (no docker or podman answering; or set WASMKEEP_TEST_MYSQL_URL)'
+else
+  mysql_containers+=("wasmkeep-connect-mysql-$$")
+  { read -r WASMKEEP_TEST_MYSQL_URL; read -r WASMKEEP_TEST_MYSQL_ADMIN; } \
+    < <(start_mysql mysql "wasmkeep-connect-mysql-$$")
+  [ -n "$WASMKEEP_TEST_MYSQL_URL" ] || exit 1
+  export WASMKEEP_TEST_MYSQL_URL WASMKEEP_TEST_MYSQL_ADMIN
+  echo "MySQL suites against $MYSQL_IMAGE ($runtime)"
+fi
+if [ -n "${WASMKEEP_TEST_MARIADB_URL:-}" ]; then
+  echo 'The MySQL suite again against the server WASMKEEP_TEST_MARIADB_URL names'
+elif [ -z "$runtime" ]; then
+  not_run 'the MySQL suite against MariaDB (no docker or podman answering; or set WASMKEEP_TEST_MARIADB_URL)'
+else
+  mysql_containers+=("wasmkeep-connect-mariadb-$$")
+  { read -r WASMKEEP_TEST_MARIADB_URL; read -r WASMKEEP_TEST_MARIADB_ADMIN; } \
+    < <(start_mysql mariadb "wasmkeep-connect-mariadb-$$")
+  [ -n "$WASMKEEP_TEST_MARIADB_URL" ] || exit 1
+  export WASMKEEP_TEST_MARIADB_URL WASMKEEP_TEST_MARIADB_ADMIN
+  echo "The MySQL suite again against $MARIADB_IMAGE ($runtime)"
+fi
+if [ -n "${WASMKEEP_TEST_MYSQL_FIRST_URL:-}" ] && [ -n "${WASMKEEP_TEST_MYSQL_SECOND_URL:-}" ]; then
+  echo 'The MySQL failover test against WASMKEEP_TEST_MYSQL_FIRST_URL and _SECOND_URL'
+elif [ -z "$runtime" ]; then
+  not_run 'the MySQL failover test (no docker or podman answering; or set WASMKEEP_TEST_MYSQL_FIRST_URL and _SECOND_URL)'
+else
+  mysql_containers+=("wasmkeep-connect-mysql-first-$$" "wasmkeep-connect-mariadb-second-$$")
+  { read -r WASMKEEP_TEST_MYSQL_FIRST_URL; read -r WASMKEEP_TEST_MYSQL_FIRST_ADMIN; } \
+    < <(start_mysql mysql "wasmkeep-connect-mysql-first-$$")
+  { read -r WASMKEEP_TEST_MYSQL_SECOND_URL; read -r _; } \
+    < <(start_mysql mariadb "wasmkeep-connect-mariadb-second-$$")
+  [ -n "$WASMKEEP_TEST_MYSQL_FIRST_URL" ] && [ -n "$WASMKEEP_TEST_MYSQL_SECOND_URL" ] || exit 1
+  export WASMKEEP_TEST_MYSQL_FIRST_URL WASMKEEP_TEST_MYSQL_FIRST_ADMIN WASMKEEP_TEST_MYSQL_SECOND_URL
+  echo "The MySQL failover test against a MySQL and a MariaDB of its own ($runtime)"
+fi
+
 cargo nextest run --build-jobs 4 --test-threads "$threads" -p wasmkeep-server --locked "${tests[@]}" \
   -E 'binary(/^connect_/) | (binary(=cluster) & test(/^connect::/))'
 
@@ -311,4 +401,13 @@ if [ -n "${WASMKEEP_TEST_PGBOUNCER_URL:-}" ]; then
     WASMKEEP_TEST_POSTGRES_PRIMARY_URL='' WASMKEEP_TEST_POSTGRES_STANDBY_URL='' \
     cargo nextest run --build-jobs 4 --test-threads "$threads" -p wasmkeep-server --locked \
     --test connect_postgres
+fi
+
+# The MySQL suite against MariaDB (the failover test ran in the first pass).
+if [ -n "${WASMKEEP_TEST_MARIADB_URL:-}" ]; then
+  WASMKEEP_TEST_MYSQL_URL=$WASMKEEP_TEST_MARIADB_URL \
+    WASMKEEP_TEST_MYSQL_ADMIN=${WASMKEEP_TEST_MARIADB_ADMIN:-} \
+    WASMKEEP_TEST_MYSQL_FIRST_URL='' WASMKEEP_TEST_MYSQL_SECOND_URL='' \
+    cargo nextest run --build-jobs 4 --test-threads "$threads" -p wasmkeep-server --locked \
+    --test connect_mysql
 fi

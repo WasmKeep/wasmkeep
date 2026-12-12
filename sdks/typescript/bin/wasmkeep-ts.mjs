@@ -6,14 +6,10 @@
 // `defineActor({...})`, and turns it into a WebAssembly component
 // implementing the `wasmkeep:actor/actor` world; with `--world front`, a
 // front whose default export is `defineFront({...})` (from
-// `@wasmkeep/sdk/front`), implementing `wasmkeep:actor/front`. Without
-// `@wasmkeep/sdk/blobs` (files) or a connector (`wasmkeep:connect`), the
-// narrowest world that has what the code uses instead
-// (`actor-without-files`, `actor-without-connect`, `actor-without-redis`,
-// `actor-without-postgres`, `actor-connect-without-files` for PostgreSQL
-// alone, `actor-redis-without-files`,
-// `actor-postgres-redis-without-files`, `actor-without-mysql-nats` for
-// files, PostgreSQL and Redis, and the same for `front`). By default with
+// `@wasmkeep/sdk/front`), implementing `wasmkeep:actor/front`: or rather
+// the narrowest world that has what the code uses, written for the build
+// (`actor-base` or `front-base`, plus files and each connector only when
+// the code imports them, plus `guest-wasi`). By default with
 // componentize-qjs (the QuickJS engine: small, and light per actor), or
 // with ComponentizeJS (StarlingMonkey, with Web APIs such as fetch, URL
 // and crypto) under `--engine starlingmonkey`. Either way the engine is
@@ -23,7 +19,7 @@ import { build } from "esbuild";
 import { spawn } from "node:child_process";
 import { createRequire } from "node:module";
 import { rmSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { constants, tmpdir } from "node:os";
 import { dirname, resolve, join, basename } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -103,6 +99,7 @@ const bundle = await build({
     "@wasmkeep/sdk/blobs": join(sdkRoot, "src", "blobs.ts"),
     "@wasmkeep/sdk/pg": join(sdkRoot, "src", "pg.ts"),
     "@wasmkeep/sdk/redis": join(sdkRoot, "src", "redis.ts"),
+    "@wasmkeep/sdk/mysql": join(sdkRoot, "src", "mysql.ts"),
     "@wasmkeep/sdk":join(sdkRoot, "src", "index.ts"),
   },
   logLevel: "warning",
@@ -118,16 +115,29 @@ const source = bundle.outputFiles[0].text;
 // alone imports no `redis`, and is not held back until every node carries
 // that connector. No build imports `mysql` or `nats` yet: the node does not
 // link them.
+//
+// One world per combination does not scale with the connectors, so the
+// build writes the world it needs beside a copy of the WIT: the base, then
+// `blobs` and each connector the bundle imports, then `guest-wasi`. Its
+// imports are exactly those of the matching narrow world of the package,
+// where one exists (`actor-without-files`, `actor-without-redis`, ...).
 const usesFiles = /["']wasmkeep:actor\/blobs@/.test(source);
-const usesPostgres = /["']wasmkeep:connect\/postgres@/.test(source);
-const usesRedis = /["']wasmkeep:connect\/redis@/.test(source);
-const witWorld = usesFiles
-  ? usesPostgres
-    ? usesRedis ? `${world}-without-mysql-nats` : `${world}-without-redis`
-    : usesRedis ? `${world}-without-postgres` : `${world}-without-connect`
-  : usesPostgres
-    ? usesRedis ? `${world}-postgres-redis-without-files` : `${world}-connect-without-files`
-    : usesRedis ? `${world}-redis-without-files` : `${world}-without-files`;
+const connectors = ["postgres", "redis", "mysql"].filter((kind) =>
+  new RegExp(`["']wasmkeep:connect/${kind}@`).test(source),
+);
+const witWorld = "wasmkeep-build";
+const worldWit = [
+  "package wasmkeep:actor@0.2.0;",
+  "",
+  `/// What this build imports: \`${world}\` less what the code does not use.`,
+  `world ${witWorld} {`,
+  `    include ${world}-base;`,
+  ...(usesFiles ? ["    import blobs;"] : []),
+  ...connectors.map((kind) => `    import wasmkeep:connect/${kind}@0.1.0;`),
+  "    include guest-wasi;",
+  "}",
+  "",
+].join("\n");
 
 // Componentize with jco. QuickJS is built without component-model async
 // (`--backend-qjs-disable-async`): the host runs synchronous exports.
@@ -188,6 +198,10 @@ for (const sig of ["SIGINT", "SIGTERM", "SIGHUP"]) {
 // its own directory.
 const jcoTemp = join(work, "tmp");
 await mkdir(jcoTemp);
+// The package's WIT and the build's world, in a directory of the build's.
+const witDir = join(work, "wit");
+await cp(join(sdkRoot, "wit"), witDir, { recursive: true });
+await writeFile(join(witDir, "wasmkeep-build.wit"), worldWit);
 await mkdir(join(work, "src"));
 const sourcePath = join(work, "src", ".wasmkeep-actor.js");
 await writeFile(sourcePath, source);
@@ -198,7 +212,7 @@ const jcoArgs = [
   "componentize",
   sourcePath,
   "--wit",
-  join(sdkRoot, "wit"),
+  witDir,
   "--world-name",
   witWorld,
   ...(engine === "quickjs" ? ["--backend", "quickjs", "--backend-qjs-disable-async"] : []),

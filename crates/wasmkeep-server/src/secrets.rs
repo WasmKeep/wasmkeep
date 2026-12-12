@@ -612,6 +612,8 @@ pub enum ConnectionKind {
     Postgres,
     /// `redis://` (plain), `rediss://` (TLS).
     Redis,
+    /// `mysql://`: MySQL and MariaDB.
+    Mysql,
 }
 
 impl ConnectionKind {
@@ -621,6 +623,7 @@ impl ConnectionKind {
         match self {
             Self::Postgres => "postgres",
             Self::Redis => "redis",
+            Self::Mysql => "mysql",
         }
     }
 }
@@ -694,7 +697,7 @@ impl std::fmt::Debug for Endpoint {
 /// The kinds ADR 0032 plans that this build does not carry, each with the
 /// release that adds it: the manifest and the URL parser refuse them by
 /// name. A kind's own change removes its row.
-pub const PLANNED_KINDS: &[(&str, &str)] = &[("mysql", "0.15"), ("nats", "0.15")];
+pub const PLANNED_KINDS: &[(&str, &str)] = &[("nats", "0.15")];
 
 /// The release that adds `kind`, if it is a planned kind this build does
 /// not carry.
@@ -722,17 +725,19 @@ pub fn parse_connection_url(binding: &str, url: &str) -> Result<ConnectionUrl, S
         return parse_redis_url(binding, rest, true);
     } else if let Some(rest) = url.strip_prefix("rediss://") {
         return parse_redis_url(binding, rest, false);
+    } else if let Some(rest) = url.strip_prefix("mysql://") {
+        return parse_mysql_url(binding, rest);
     } else if let Some((kind, release)) = url
         .split_once("://")
         .and_then(|(scheme, _)| planned_kind(scheme).map(|r| (scheme, r)))
     {
         return Err(refuse(&format!(
             "is a {kind} URL, a kind this version does not carry yet: WasmKeep {release} adds \
-             it (this version carries postgres and redis)"
+             it (this version carries postgres, redis and mysql)"
         )));
     } else {
         return Err(refuse(
-            "is not a postgres://, postgresql://, redis:// or rediss:// URL",
+            "is not a postgres://, postgresql://, redis://, rediss:// or mysql:// URL",
         ));
     };
     if rest.contains('#') {
@@ -982,6 +987,99 @@ fn parse_redis_url(binding: &str, rest: &str, plain: bool) -> Result<ConnectionU
         plain,
         application_name: None,
         connect_timeout: None,
+    })
+}
+
+/// A `mysql://` URL after its scheme, by the closed grammar of ADR 0032,
+/// section 9, for MySQL and MariaDB: one user and one password, one to
+/// eight hosts as for PostgreSQL (port 3306 when one gives none), one
+/// database, and only the parameters `ssl-mode` (`DISABLED`, `REQUIRED`,
+/// `VERIFY_CA`, `VERIFY_IDENTITY`, any case; all but `DISABLED` verify the
+/// host's name) and `connect_timeout`, each once. Refused: an empty or
+/// repeated host, a Unix socket, any other parameter (`socket`, `ssl-ca`,
+/// `allowPublicKeyRetrieval`, ...), a fragment, and a NUL or control
+/// character after percent-decoding.
+fn parse_mysql_url(binding: &str, rest: &str) -> Result<ConnectionUrl, SecretsError> {
+    let refuse =
+        |why: &str| SecretsError::BadConnection(format!("connection {binding}: the URL {why}"));
+    if rest.contains('#') {
+        return Err(refuse("has a fragment"));
+    }
+    let (rest, query) = match rest.split_once('?') {
+        Some((rest, query)) => (rest, Some(query)),
+        None => (rest, None),
+    };
+    let Some((authority, database)) = rest.split_once('/') else {
+        return Err(refuse("names no database"));
+    };
+    let database =
+        decoded(database).ok_or_else(|| refuse("has a database that does not decode"))?;
+    if database.is_empty() || database.contains('/') {
+        return Err(refuse("must name exactly one database"));
+    }
+    let Some((userinfo, host)) = authority.rsplit_once('@') else {
+        return Err(refuse("names no user"));
+    };
+    if userinfo.contains('@') {
+        return Err(refuse("has `@` in its user or password: percent-encode it"));
+    }
+    let Some((user, password)) = userinfo.split_once(':') else {
+        return Err(refuse("names no password"));
+    };
+    let user = decoded(user).ok_or_else(|| refuse("has a user that does not decode"))?;
+    let password =
+        decoded(password).ok_or_else(|| refuse("has a password that does not decode"))?;
+    if user.is_empty() {
+        return Err(refuse("names no user"));
+    }
+    if password.is_empty() {
+        return Err(refuse("names no password"));
+    }
+    let hosts = host_list(host, 3306, &refuse)?;
+    let mut seen: Vec<&str> = Vec::new();
+    let (mut plain, mut connect_timeout) = (false, None);
+    for pair in query.into_iter().flat_map(|q| q.split('&')) {
+        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        let value = decoded(value).ok_or_else(|| refuse("has a parameter that does not decode"))?;
+        let known = match key {
+            "ssl-mode" => {
+                let mode = value.to_ascii_uppercase();
+                if !["DISABLED", "REQUIRED", "VERIFY_CA", "VERIFY_IDENTITY"]
+                    .contains(&mode.as_str())
+                {
+                    return Err(refuse(
+                        "has an ssl-mode other than DISABLED, REQUIRED, VERIFY_CA or VERIFY_IDENTITY",
+                    ));
+                }
+                plain = mode == "DISABLED";
+                "ssl-mode"
+            }
+            "connect_timeout" => {
+                connect_timeout = Some(
+                    Some(value.as_str())
+                        .filter(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
+                        .and_then(|v| v.parse::<u64>().ok())
+                        .ok_or_else(|| refuse("has a connect_timeout that is not a number"))?,
+                );
+                "connect_timeout"
+            }
+            "socket" | "host" => return Err(refuse("gives a host as a parameter")),
+            _ => return Err(refuse("has an unknown parameter")),
+        };
+        if seen.contains(&known) {
+            return Err(refuse(&format!("gives {known} twice")));
+        }
+        seen.push(known);
+    }
+    Ok(ConnectionUrl {
+        kind: ConnectionKind::Mysql,
+        user,
+        password,
+        hosts,
+        database,
+        plain,
+        application_name: None,
+        connect_timeout,
     })
 }
 

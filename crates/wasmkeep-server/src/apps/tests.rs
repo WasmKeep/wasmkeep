@@ -1612,6 +1612,100 @@ async fn a_redis_connection_and_its_import_are_gated() {
     app.check_imports(None, &given, &[]).await.unwrap();
 }
 
+/// ADR 0032, section 4: a version with a MySQL connection, and a component
+/// importing `wasmkeep:connect/mysql`, are refused beside a node of 0.14
+/// (which reads `mysql` as a kind it does not carry, and cannot link the
+/// interface) and before the finalize at 0.15; accepted once every live
+/// node announces `connect-mysql` on an app finalized at 0.15.
+#[tokio::test]
+async fn a_mysql_connection_and_its_import_are_gated() {
+    use wasmkeep_cluster::app_format::floor::{self, Minor};
+    let (fourteen, fifteen) = (
+        Minor {
+            major: 0,
+            minor: 14,
+        },
+        Minor {
+            major: 0,
+            minor: 15,
+        },
+    );
+    let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let floor_at = |m: Minor| {
+        let store = Arc::clone(&store);
+        async move {
+            store
+                .put(
+                    &"formats/default/shop/floor".into(),
+                    floor::encode(m).into(),
+                )
+                .await
+                .unwrap();
+        }
+    };
+    floor_at(fourteen).await;
+    let every = "take front handoff ends flush rate_limits assets blobs apart recorded-head connect connect-redis";
+    heartbeat_of(&store, "old", "0.14.1", every).await;
+    let app = AppRef::new(Arc::clone(&store), "", "default", "shop")
+        .as_version(fifteen)
+        .with_connections_built(true);
+    let mut mysql = two_classes();
+    mysql
+        .connections
+        .insert("main".into(), connection("mysql", &["counter"]));
+    let e = app.check_readers(&mysql).await.unwrap_err().to_string();
+    assert!(
+        e.contains("connection main (mysql)") && e.contains("old (0.14.1)"),
+        "{e}"
+    );
+    let importing = StorageImports {
+        connect: true,
+        connect_mysql: true,
+        ..StorageImports::default()
+    };
+    let given = [("counter".to_owned(), importing)];
+    let e = app
+        .check_imports(None, &given, &[])
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        e.contains("class counter imports `wasmkeep:connect/mysql`"),
+        "{e}"
+    );
+    // Every node at 0.15, the floor still at 0.14: the floor, and the
+    // finalize.
+    heartbeat_of(&store, "old", "0.15.0", &format!("{every} connect-mysql")).await;
+    let e = app.check_readers(&mysql).await.unwrap_err().to_string();
+    assert!(e.contains("floor") && e.contains("finalize"), "{e}");
+    floor_at(fifteen).await;
+    // A node of 0.15 without the word: named with it.
+    heartbeat_of(&store, "old", "0.15.0", every).await;
+    let e = app.check_readers(&mysql).await.unwrap_err().to_string();
+    assert!(e.contains("`connect-mysql`") && e.contains("old"), "{e}");
+    let e = app
+        .check_imports(None, &given, &[])
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("`connect-mysql`"), "{e}");
+    heartbeat_of(&store, "old", "0.15.0", &format!("{every} connect-mysql")).await;
+    app.check_readers(&mysql).await.unwrap();
+    app.check_imports(None, &given, &[]).await.unwrap();
+}
+
+/// A real component importing `wasmkeep:connect/mysql` is read as such.
+#[test]
+fn a_component_importing_mysql_is_read_as_such() {
+    let runtime =
+        wasmkeep_runtime::Runtime::new(&wasmkeep_runtime::RuntimeConfig::default()).unwrap();
+    let wasm = wat::parse_str(r#"(component (import "wasmkeep:connect/mysql@0.1.0" (instance)))"#)
+        .unwrap();
+    let component = runtime.compile(&wasm).unwrap();
+    let found = StorageImports::of(&runtime, &component);
+    assert!(found.connect && found.connect_mysql && !found.connect_redis);
+}
+
 /// ADR 0032, section 3 (0.15): a version whose postgres connection says
 /// `read-only` or `pooler` is refused beside a node of 0.14 (which refuses
 /// the manifest whole) and before the finalize at 0.15; the same binding

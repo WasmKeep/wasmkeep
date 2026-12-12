@@ -173,6 +173,12 @@ pub struct NodeInfo {
     /// every live node of the app announces it
     /// ([`crate::upgrade::CONNECT_REDIS`]).
     pub can_connect_redis: bool,
+    /// It carries the MySQL connector: it reads a `connection` line of
+    /// kind `mysql` and links `wasmkeep:connect/mysql` (`connect-mysql`,
+    /// ADR 0032, section 4). A version with such a line and a component
+    /// that imports the interface are written only while every live node
+    /// of the app announces it ([`crate::upgrade::CONNECT_MYSQL`]).
+    pub can_connect_mysql: bool,
     /// It runs components built for WASI 0.3, an experimental world its
     /// operator opted into (heartbeat line 11, `wasi3`, ADR 0048,
     /// amendment of 2026-12-05, section 6): a version holding such a
@@ -475,6 +481,7 @@ impl NodeInfo {
             can_witness_open: words.can_witness_open,
             can_connect: words.can_connect,
             can_connect_redis: words.can_connect_redis,
+            can_connect_mysql: words.can_connect_mysql,
             can_wasi3: words.can_wasi3,
             witness_store: words.witness_store,
             can_trace: words.can_trace,
@@ -499,7 +506,8 @@ impl NodeInfo {
     /// (`take`, `front`, `handoff`, `ends`, `flush`, `rate_limits`, `restore`,
     /// `actor-restore`, `recorded-head`, `multi-app`, `assets`, `blobs`,
     /// `place`, `apart`, `genfloor`, `witness`, `witness-landings`,
-    /// `witness-open`, `connect`, `connect-redis`, `traces`, `wasi3`).
+    /// `witness-open`, `connect`, `connect-redis`, `connect-mysql`, `traces`,
+    /// `wasi3`).
     /// Readers ignore words they do not know.
     pub fn capabilities(&self) -> impl Iterator<Item = &'static str> {
         [
@@ -523,6 +531,7 @@ impl NodeInfo {
             (self.can_witness_open, "witness-open"),
             (self.can_connect, "connect"),
             (self.can_connect_redis, "connect-redis"),
+            (self.can_connect_mysql, "connect-mysql"),
             (self.can_trace, "traces"),
             (self.can_wasi3, "wasi3"),
         ]
@@ -575,6 +584,7 @@ impl NodeInfo {
             can_witness_open: words.contains(&"witness-open"),
             can_connect: words.contains(&"connect"),
             can_connect_redis: words.contains(&"connect-redis"),
+            can_connect_mysql: words.contains(&"connect-mysql"),
             can_wasi3: words.contains(&"wasi3"),
             witness_store: words.iter().find_map(|w| {
                 let value = w.strip_prefix("witness-store=")?;
@@ -939,6 +949,7 @@ impl<D: Directory, C: Clock> Membership<D, C> {
             // manifest lines and secrets scope.
             can_connect: crate::upgrade::CONNECTIONS_BUILT,
             can_connect_redis: crate::upgrade::CONNECT_REDIS_BUILT,
+            can_connect_mysql: crate::upgrade::CONNECT_MYSQL_BUILT,
             can_wasi3: self.wasi3,
             witness_store: self.witness_store.get().copied(),
             can_trace: self.traces,
@@ -1303,6 +1314,7 @@ mod tests {
             can_witness_open: false,
             can_connect: false,
             can_connect_redis: false,
+            can_connect_mysql: false,
             can_wasi3: false,
             witness_store: None,
             can_trace: false,
@@ -1368,6 +1380,7 @@ mod tests {
             can_witness_open: false,
             can_connect: false,
             can_connect_redis: false,
+            can_connect_mysql: false,
             can_wasi3: false,
             witness_store: None,
             can_trace: false,
@@ -1650,6 +1663,7 @@ mod tests {
             can_witness_open: false,
             can_connect: false,
             can_connect_redis: false,
+            can_connect_mysql: false,
             can_wasi3: false,
             witness_store: None,
             can_trace: false,
@@ -1770,7 +1784,7 @@ mod tests {
         assert_eq!(
             payload.lines().nth(8),
             Some(
-                "take front handoff ends flush rate_limits restore actor-restore recorded-head multi-app assets blobs apart genfloor connect connect-redis"
+                "take front handoff ends flush rate_limits restore actor-restore recorded-head multi-app assets blobs apart genfloor connect connect-redis connect-mysql"
             ),
             "{payload}"
         );
@@ -2216,6 +2230,7 @@ mod tests {
             can_witness_open: false,
             can_connect: false,
             can_connect_redis: false,
+            can_connect_mysql: false,
             can_wasi3: false,
             witness_store: None,
             can_trace: false,
@@ -2295,19 +2310,23 @@ mod tests {
         let both = NodeInfo {
             can_connect: true,
             can_connect_redis: true,
+            can_connect_mysql: true,
             can_wasi3: false,
             can_trace: true,
             ..loaded_node()
         };
         let words: Vec<&str> = both.capabilities().collect();
         assert_eq!(
-            &words[words.len() - 3..],
-            ["connect", "connect-redis", "traces"]
+            &words[words.len() - 4..],
+            ["connect", "connect-redis", "connect-mysql", "traces"]
         );
         // `connect-redis` (ADR 0032, section 4): after `connect`, and
         // unknown to a heartbeat without it (a node of 0.13).
         assert!(NodeInfo::words(Some("take connect connect-redis")).can_connect_redis);
         assert!(!NodeInfo::words(Some("take connect")).can_connect_redis);
+        // `connect-mysql` (0.15): unknown to a heartbeat of 0.14.
+        assert!(NodeInfo::words(Some("take connect connect-mysql")).can_connect_mysql);
+        assert!(!NodeInfo::words(Some("take connect connect-redis")).can_connect_mysql);
     }
 
     /// The Redis connector's word is announced by a build that carries it,

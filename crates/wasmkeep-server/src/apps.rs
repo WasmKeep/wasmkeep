@@ -1116,6 +1116,9 @@ pub struct StorageImports {
     /// `wasmkeep:connect/redis`: a node announcing `connect-redis`, on an
     /// app finalized at 0.14 (ADR 0032, section 4).
     pub connect_redis: bool,
+    /// `wasmkeep:connect/mysql`: a node announcing `connect-mysql`, on an
+    /// app finalized at 0.15 (ADR 0032, section 4).
+    pub connect_mysql: bool,
     /// Any `wasi:*@0.3.*` import or export: a component built for WASI
     /// 0.3, linked only by a node announcing `wasi3` (ADR 0048, amendment
     /// of 2026-12-05, section 6).
@@ -1147,6 +1150,7 @@ impl StorageImports {
             if name.starts_with("wasmkeep:connect/") {
                 found.connect = true;
                 found.connect_redis |= name.starts_with("wasmkeep:connect/redis@");
+                found.connect_mysql |= name.starts_with("wasmkeep:connect/mysql@");
                 continue;
             }
             if !name.starts_with("wasmkeep:actor/storage@") {

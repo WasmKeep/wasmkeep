@@ -64,6 +64,7 @@ rust_examples=(
   'db/app|db_app|actor'
   'pg||actor'
   'redis||actor'
+  'mysql||actor'
   'todo-front/todos|todo_todos|actor'
   'todo-front/front|todo_front|front'
 )
