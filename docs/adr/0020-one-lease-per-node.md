@@ -3146,3 +3146,12 @@ In `cluster::tests`: `a_stop_while_the_first_lease_write_answers_releases_it`,
 `the_stop_limit_covers_two_first_tries_and_the_release`,
 `a_stop_before_the_first_try_sends_nothing`, and
 `a_stop_during_the_start_check_writes_no_lease`.
+
+## Amendment of 2026-12-12: the records the lease remover reads
+
+[ADR 0054](0054-ownership-records-that-are-removed.md), sections 4 and 8:
+the remover's sweep reads the records in pages with a cursor (built in
+`0.15`), and from `0.15` the records of ended actors are removed, so it
+reads what exists, not every actor ever created. A removal's mark
+(`wasmkeep-owner-removed 1`) under `owners/` names nobody, as a
+migration tombstone does.

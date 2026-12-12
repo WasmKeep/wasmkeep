@@ -1,6 +1,8 @@
 # 0054. Removing the ownership records of ended actors
 
-- Status: proposed (2026-12-10), not built.
+- Status: accepted (2026-12-12), built in `0.15.0`: sections 6 and 8
+  first (ungated), then sections 2 to 5 and 7, with the amendments of
+  the [build](#amendments-from-the-build-2026-12-12).
 - Milestone: `0.14.0` for this record; the build is `0.15.0`'s first
   carry-over, gated on the app's upgrade floor at `0.15`
   ([section 7](#7-the-gate-and-mixed-versions)).
@@ -517,3 +519,88 @@ unfinished mark; acknowledged writes lost (0).
 - The removal of whole deploy versions and stale node ids beyond
   section 8: `0.14`'s collector and ADR 0020.
 - A negative cache for `existing` misses (ADR 0010): unchanged.
+
+## Amendments from the build (2026-12-12)
+
+What the build found, and what it changed in the record above.
+
+1. **Not every replicated database has a sidecar** (section 4, the first
+   *to verify*). The sidecar written after an upload is a hint: written
+   without an fsync (a power loss can lose or empty it), and only after
+   the upload landed (a process stopped between the two leaves a file
+   with history in the bucket and no sidecar). So the record's own
+   fallback applies, narrowed: an empty history adopts no local database
+   once the app's upgrade floor is `0.15` **and its generation floor is
+   above 0** (`removal::adopts_local`). A removal raises the generation
+   floor to its generation (at least 1) before it deletes anything, so a
+   removed actor's empty history is never read beside a floor of 0, and
+   an app no removal ever ran in (a new bucket under an existing node's
+   databases, as `single-node` describes) keeps adopting them. The file
+   is set aside as `<name>.db.replaced`, never deleted. The floor is read
+   only when a local file meets an empty history; no answer, and the
+   restore is retried. Durable writes are never lost by this: a durable
+   acknowledgement is in the bucket, or on a witness whose tail the
+   restore resolves into the bucket first (ADR 0046); only a batched
+   class's plain writes, which promise nothing, can be on disk alone.
+2. **A backup failed its run when an actor's history went under it**
+   (the second *to verify*): a relisted empty history met "actor has no
+   retained history", which failed the actor and the run as partial.
+   Fixed: an actor first listed with an ended shape (nothing, or one
+   segment and the snapshot at it) whose relisting is empty is left out
+   of the run, which completes and verifies, as if the removal had run
+   before its listing.
+3. **The entry's key** is `ended/<class>/<record>/<generation, 20
+   digits>`, where `<record>` is the last segment of the actor's
+   ownership record key as `owners/<class>/` lists it (the name escaped
+   as the record's key escapes it), not the name in hex: idle expiry
+   compares the two listings by key, without decoding a name.
+4. **A later generation does not clear an entry.** Every delete is
+   followed by its second erase (ADR 0028, #520), whose hold acquires the
+   record again and releases it one generation up, writing nothing. So
+   the pass does not take "the record's generation is above the entry's"
+   for "written since": it judges every listed actor whose record names
+   nobody, carries no pointer and is older than *A*, under a hold. The
+   entries go when the judgment finds the actor written (or with an
+   alarm); one not old enough, with a request pending, or with its erase
+   not finished, is judged again later. An absent record clears its
+   entries; a mark is finished when stale.
+5. **The age also bounds a late first record.** An acquisition that read
+   the record absent, then the keys and the floor, sends a conditional
+   create; held by the network, it lands later, and if the record was
+   removed meanwhile it would write a generation below the floor. The
+   simulation found this with *A* at zero. With *A* far above any
+   request's life (the late-write bound) no create sent before the
+   removal's own acquisition can still land after it; the simulation
+   runs with an age above its bucket's slowest request.
+6. **The order of the floor and the mark.** The finisher raises the
+   floor "in case", and the mark keeps every acquirer off: so a remover
+   that raised the floor right after its mark, not before it, would still
+   be safe. The order that matters is the floor before the mark's
+   delete. The broken variant every new simulation is seen failing with
+   raises the floor only after the mark's delete.
+7. **Entries are written by a per-node queue**, flushed every second once
+   the gate reads open, after the release's own answer said it landed (a
+   release retried in the background queues it when it lands). Lost
+   entries (a full queue, a stop, a closed gate) cost liveness only: the
+   expiry or the backfill finds the actor.
+8. **Readers of `owners/`, as built.** A mark decodes as
+   `OwnerObject::Removed`, never as a record. Acquisition: young, the
+   actor answers 503 and is retried; stale, finished then acquired
+   again, at most once per request. An expiry's or a removal's
+   acquisition and every check of "does the record still name this hold"
+   take a mark as not theirs. The lease remover and `records_naming`: a
+   mark names nobody. The idle sweep: a mark is counted with the held
+   records. `actor where`: nobody holds it. `wasmkeep status`: not a
+   record naming the node. `backup restore` in place and `cluster markers
+   clean`: its `<G>` is collected as a record's generation. `cluster
+   verify`: a mark older than a removal takes is a note. The traces'
+   key families have `ended`.
+9. **The pass period** is the expiry's (ten minutes), or
+   `ended_record_age` if shorter (a test's: the command line refuses
+   less than two hours; a hidden option for the mixed-version check
+   goes lower).
+10. **The empty-history case is rare**: an activation uploads a first
+    snapshot (of an empty database) before its first event, so an actor
+    woken and never written has a snapshot without a delete's label, and
+    is not ended; only an acquisition that never activated (an expiry's
+    or a removal's own) leaves an empty history.

@@ -56,3 +56,25 @@ What 0.15.0 changes for an operator, in one list:
   calls routed to it answer `not-allowed`. A binding without the mode
   pointed at a cluster node, which in 0.14 handed the guest the `MOVED`
   or `ASK` text naming another node, now gets a fixed text instead.
+- **Ended actors' records are removed, and under `existing` access a
+  deleted name is unknown again after a day** (ADR 0054). Once the app is
+  finalized at 0.15, the collecting node removes the ownership record and
+  last history of an actor deleted (or acquired and never written) whose
+  record was not written for `ended_record_age`
+  (`serve --ended-record-age-secs`, 24 hours by default, two hours at
+  least): a request to that name under `existing` access then answers
+  404, as on a single node, and under `open` it starts a new, empty actor
+  above every generation the old one had. An app that relies on a
+  deleted name staying reachable must use `open` or an `existing:NAME`
+  list for it before the finalize. Nothing is removed before the
+  finalize, and a node of 0.14 cannot start after it. Actors deleted
+  before 0.15 have no entry in the new ended index: after the finalize,
+  run `wasmkeep cluster records backfill --bucket URL --app TENANT/APP`
+  (it prints counts; `--yes` writes the entries, resumable with
+  `--after`), and the nodes remove them over the next passes.
+- **A local database over an empty history is set aside, not adopted**,
+  once the app is finalized at 0.15 and a removal has raised its
+  generation floor: a node that held an actor before its delete never
+  serves its old file after the actor was removed. To bring a node's
+  databases from before it joined a cluster into a bucket, start it on a
+  bucket no removal ran in (a new app), as before.

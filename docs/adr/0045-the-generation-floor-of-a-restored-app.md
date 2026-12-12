@@ -512,3 +512,13 @@ Section 6, for `0.11`, against the `0.10` tree: once an app's floor is
   fence, and merging instead of creating, are not caught: the placement
   at a first acquisition excludes the interleavings they would need. They
   stay as defence in depth, and the model checks them harmless.
+
+## Amendment of 2026-12-12: a node raises the floor
+
+[ADR 0054](0054-ownership-records-that-are-removed.md), section 4, step 3
+(section 5, "Writers"): from `0.15`, with the app's upgrade floor there,
+a node raises the generation floor too, to the generation of a removal's
+hold, before it writes the mark: by a conditional write that keeps the
+`markers` field, never over an absent or unreadable floor, under its
+valid lease and the app's fences. A finisher of a stale mark raises it to
+the mark's generation as well.

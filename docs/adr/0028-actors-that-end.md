@@ -623,3 +623,13 @@ filed. App delete resumes match the existing tombstone ID. A 0.5.0 CLI reports
 a superseded delete as dropped (fails closed); a 0.5.0 node neither recognises
 nor expires `.superseded`. Bindings and durable receipts move to 0.6.0.
 See [operation recovery](../operations.md).
+
+## Amendment of 2026-12-12: what stays, and for how long
+
+[ADR 0054](0054-ownership-records-that-are-removed.md), from `0.15`
+(section 1, "What stays"): the reset segment, its snapshot and the
+ownership record of a deleted actor stay until their removal,
+`ended_record_age` (a day by default) after the record's last write,
+not for good. The release of a delete's hold writes the actor's entry in
+the ended index, and idle expiry removes a deleted actor it visits once
+its record is that old, and takes no actor with an entry.

@@ -759,9 +759,8 @@ async fn read_changed(
             objects = history::list_objects(store, &actor_prefix).await?;
         }
         if objects.is_empty() {
-            if !new_incarnation {
-                eprintln!("{relative}: absent from app and actor listings");
-            }
+            // An ended actor's record and last history are removed a day
+            // after its delete (ADR 0054): absent is expected, no warning.
             return Ok(Some(Changed {
                 class: class.into(),
                 encoded: encoded.into(),

@@ -845,3 +845,9 @@ What was built differs from the Decision in two ways.
   Parquet only); and the connection has no built-in TLS. The operator
   guide is [the change feed](../change-feed.md#postgresql-target).
   DuckDB stays a later target.
+
+## Amendment of 2026-12-12: an actor removed
+
+[ADR 0054](0054-ownership-records-that-are-removed.md): an actor missing
+from a complete listing is expected once an ended actor was removed; the
+feed emits `deleted`, reason `absent`, with no warning.

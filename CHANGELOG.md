@@ -11,6 +11,37 @@ The text under a version's heading is its GitHub release text
 
 ### Added
 
+- **The ownership records of ended actors are removed** (ADR 0054; #478,
+  #479, #473, #483, #521). A deleted actor (and one acquired and never
+  written) keeps its record, its reset segment and the snapshot at it
+  only until its record has not been written for `ended_record_age` (a
+  day by default; `serve --ended-record-age-secs`, two hours at least).
+  Then the app's collecting node takes it under a hold, checks that its
+  database is a delete's own (or empty) with nothing written since, no
+  alarm, no witness or tail and no delete or move request pending,
+  raises the app's generation floor to the hold's generation, writes the
+  mark `wasmkeep-owner-removed 1` over the record, deletes the history
+  (only keys at or below that generation), then the mark. A removal
+  stopped after its mark is finished by the next node that meets it once
+  the mark is stale, after claiming it. `owners/` and every pass over it
+  now cost what exists, not what ever existed, and a restart of the
+  collecting node no longer acquires every deleted actor again.
+  - **The ended index** (`state/<tenant>/<app>/ended/<class>/<record>/<generation>`,
+    an empty object) is written after the release of a delete's hold,
+    and lists what the removal looks at; idle expiry takes no actor that
+    has an entry.
+  - **`wasmkeep cluster records backfill --bucket URL --app TENANT/APP
+    [--yes]`** writes the entries of the actors that ended before 0.15
+    (deleted, or never written). It removes nothing; resumable with
+    `--after`, idempotent.
+  - Idle expiry removes a deleted actor it visits inline, once its record
+    is old enough. `wasmkeep_records_removed_total{by}` counts removals
+    by the pass, by expiry and by a finisher of a stale mark;
+    `cluster verify` notes a mark older than a removal takes.
+  - Gated on the app's upgrade floor at 0.15 and the capability word
+    `records-removed`: before the finalize a 0.15 node writes exactly what
+    0.14 does.
+
 - **MySQL and MariaDB through a connection** (`kind = "mysql"`,
   [guide](docs/connect-mysql.md)): `query`, `exec` and `batch` as for
   PostgreSQL, with prepared statements over MySQL's binary protocol,
@@ -99,6 +130,19 @@ The text under a version's heading is its GitHub release text
 
 ### Changed
 
+- **Under `existing` access, a deleted name is unknown again** once its
+  record is removed, `ended_record_age` (a day by default) after its last
+  write: as on a single node. An app that relied on a deleted name
+  staying reachable must use `open` or an `existing:NAME` list for it
+  (ADR 0054, ADR 0010).
+- **Once the app's upgrade floor is 0.15 and its generation floor above
+  0, a node no longer adopts a local database over an empty history**:
+  the file is set aside as `<name>.db.replaced`, since the actor may have
+  been removed and the file be its old data. An app no removal ever ran
+  in (a new bucket under an existing node's data) still adopts them.
+- **A backup that meets an ended actor's history removed during its
+  run** leaves that actor out and completes, instead of failing the run
+  as partial.
 - **A `MOVED` or `ASK` answer no longer reaches the guest with the
   address it names** (#596). Outside cluster mode it comes back as a
   server error with a fixed text that says to set `mode = "cluster"`.

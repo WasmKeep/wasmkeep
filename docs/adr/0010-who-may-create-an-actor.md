@@ -107,3 +107,12 @@ node of a cluster must get the same rules.
 - If a node cannot read the cluster secret, calls from other nodes look
   like outside requests: an `internal` class answers them 403. This fails
   closed.
+
+## Amendment of 2026-12-12: a deleted name is unknown again
+
+[ADR 0054](0054-ownership-records-that-are-removed.md), from `0.15`: in a
+cluster, a deleted actor still counts as existing only until its
+ownership record and last history are removed, `ended_record_age` (a day
+by default) after the record's last write, once the app's upgrade floor
+is at `0.15`. Then the name is unknown again under `existing`, as on a
+single node: the gap the Consequences name closes in that direction.

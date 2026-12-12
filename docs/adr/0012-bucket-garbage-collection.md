@@ -504,3 +504,11 @@ One PR each, with tests that fail before it:
   generation outranks them.
 - Restore lists the prefix once (ADR 0007; twice before 2026-11-07);
   collection bounds the size of that listing, not its existence.
+
+## Amendment of 2026-12-12: deleted actors' last objects
+
+[ADR 0054](0054-ownership-records-that-are-removed.md), from `0.15`: a
+deleted actor's reset segment and the snapshot at it are no longer kept
+for good. They go with its ownership record once the record was not
+written for `ended_record_age`, the app's generation floor raised first
+to carry the generation they did.
