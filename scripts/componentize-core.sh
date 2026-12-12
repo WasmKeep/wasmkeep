@@ -10,7 +10,7 @@
 # unpacked. For another version, take the new `cksum` from
 # https://index.crates.io/wa/si/wasi-preview1-component-adapter-provider.
 set -euo pipefail
-ADAPTER_VERSION=50.0.1   # the guest-side WASI 0.1 adapter; the host pin in Cargo.toml may be a later patch
+ADAPTER_VERSION=50.0.1   # the guest-side WASI 0.1 adapter; the host pin in Cargo.toml may be a later release (the adapter targets WASI 0.2, which every later host runs)
 ADAPTER_CRATE_SHA256=08af31e188aec735fabb6370000e3c5954eae92d434a63ad22f665b55b01dda4   # of the .crate, as crates.io's index lists it
 root="$(cd "$(dirname "$0")/.." && pwd)"
 dir="$root/target/wasi-adapter/$ADAPTER_VERSION"

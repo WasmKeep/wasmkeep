@@ -238,6 +238,29 @@ mod tests {
         .unwrap();
     }
 
+    /// #546: an opted-in engine turns on the asynchronous ABI's callback
+    /// form only. A function lifted `async` without a callback (stackful)
+    /// would keep a fiber stack of its own for each suspended task; it is
+    /// refused when compiled, which is why a 0.3 actor holds one stack.
+    #[test]
+    fn a_stackful_async_lift_is_refused_on_an_opted_in_engine() {
+        let stackful = wat::parse_str(
+            r#"(component
+                (import "wasi:cli/stdout@0.3.0" (instance))
+                (core module $m (func (export "f")))
+                (core instance $i (instantiate $m))
+                (type $t (func async))
+                (func (export "f") (type $t) (canon lift (core func $i "f") async)))"#,
+        )
+        .unwrap();
+        let runtime = runtime(true);
+        assert!(runtime.compile(&stackful).is_err());
+        let e = wasmtime::component::Component::new(runtime.engine(), &stackful)
+            .map(|_| ())
+            .unwrap_err();
+        assert!(format!("{e:#}").contains("stackful"), "{e:#}");
+    }
+
     #[test]
     fn a_component_is_read_at_its_top_level_only() {
         let p2 = wat::parse_str(
