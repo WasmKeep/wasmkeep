@@ -38,6 +38,12 @@ The text under a version's heading is its GitHub release text
     is old enough. `wasmkeep_records_removed_total{by}` counts removals
     by the pass, by expiry and by a finisher of a stale mark;
     `cluster verify` notes a mark older than a removal takes.
+  - Idle expiry reads at most ten pages of the alarm index a pass, from
+    where the previous pass stopped, instead of the whole index into
+    memory (#479, #473). An actor whose entry it did not read is still
+    kept by its expiry job's check of its database, which arms the alarm
+    on the collecting node; that node's timer then keeps the actor out of
+    later passes until the alarm is delivered (not with `--no-alarms`).
   - Gated on the app's upgrade floor at 0.15 and the capability word
     `records-removed`: before the finalize a 0.15 node writes exactly what
     0.14 does.

@@ -243,6 +243,9 @@ pub struct ClusterConfig {
     /// What one idle-expiry pass may start: 100 expiries and 1,000 visits
     /// to deleted actors (#521); tests lower them.
     pub expiry_budget: wasmkeep_cluster::expiry::Budget,
+    /// Pages of the alarm index one idle-expiry pass lists, at most
+    /// (`ALARM_PAGES_PER_PASS`, #479); tests lower it.
+    pub expiry_alarm_pages: usize,
     /// `ended_record_age` (ADR 0054, section 2): how long the ownership
     /// record of an ended actor stays unwritten before it is removed with
     /// its last history. A day by default, never below two hours from
@@ -369,6 +372,7 @@ impl ClusterConfig {
             failover_wait_max: crate::http::ServeLimits::default().max_connections / 4,
             expiry_every: Duration::from_millis(wasmkeep_cluster::expiry::PASS_EVERY_MS),
             expiry_budget: wasmkeep_cluster::expiry::Budget::default(),
+            expiry_alarm_pages: wasmkeep_cluster::expiry::ALARM_PAGES_PER_PASS,
             ended_record_age: Duration::from_millis(wasmkeep_cluster::removal::DEFAULT_AGE_MS),
             witness_sweep_age: crate::cluster::witness::SWEEP_AGE,
             removal_pass: true,
@@ -679,6 +683,8 @@ pub(crate) struct Cluster {
     pub(crate) expiry_every: Duration,
     /// What one idle-expiry pass may start (#521).
     pub(crate) expiry_budget: wasmkeep_cluster::expiry::Budget,
+    /// [`ClusterConfig::expiry_alarm_pages`].
+    pub(crate) expiry_alarm_pages: usize,
     /// [`ClusterConfig::ended_record_age`].
     ended_record_age: Duration,
     /// [`ClusterConfig::witness_sweep_age`].
@@ -1184,6 +1190,7 @@ impl Cluster {
             failover: FailoverWait::new(config),
             expiry_every: config.expiry_every,
             expiry_budget: config.expiry_budget,
+            expiry_alarm_pages: config.expiry_alarm_pages.max(1),
             ended_record_age: config.ended_record_age,
             witness_sweep_age: config.witness_sweep_age,
             removal_pass: config.removal_pass,

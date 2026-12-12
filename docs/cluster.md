@@ -323,7 +323,7 @@ expiry. Startup, retries, changed deploys and lease lapses are excluded.
 | File sweep records (`blob-sweeps/`), on the collecting node only | 1 LIST per minute, even with no records | +0.017 LIST/s on that node |
 | Hourly file epoch cleanup and usage count, on the collecting node only | With no files: 4 GETs (two fresh reads each of `recreated` and `restored`), 2 LISTs and 1 PUT | +0.0011 GET/s, +0.0006 LIST/s, +0.0003 PUT/s on that node; code-derived, outside the short measurement |
 | Readiness and the node file | Readiness uses local state; the node file is read locally at start | 0 bucket GET/s |
-| Idle expiry, on one node, for an app whose classes expire | 2 LISTs (`owners/<class>/`, `alarms/`) every 10 minutes for a small app; at most 10 pages of `owners/<class>/` per class per pass | 0.003 LIST/s on that node |
+| Idle expiry, on one node, for an app whose classes expire | 2 LISTs (`owners/<class>/`, `alarms/`) every 10 minutes for a small app; at most 10 pages of `alarms/` and 10 pages of `owners/<class>/` per class per pass | 0.003 LIST/s on that node |
 
 **Between hourly passes: 3.350 GET/s, 0.333 PUT/s and 0.117 LIST/s
 per process, plus 0.017 LIST/s on the collecting node.**

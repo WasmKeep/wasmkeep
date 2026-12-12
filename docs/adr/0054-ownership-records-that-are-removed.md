@@ -298,7 +298,7 @@ pass). None of the costs below depends on actors ever created.
 
 | Pass | After this record |
 |---|---|
-| Idle expiry (#479) | Lists `owners/<class>/` with a cursor (`list_with_offset`), at most 10 pages a pass, and the alarm index, whose size is the pending alarms. Starts up to 1,000 expiries a pass instead of 100, ending at the pass period. A full cycle of the class takes *N*/10,000 passes; the gauge planned for `0.14` (section 9) shows the backlog |
+| Idle expiry (#479) | Lists `owners/<class>/` with a cursor (`list_with_offset`), at most 10 pages a pass, and at most 10 pages of the alarm index from a cursor of its own (amendment 15). Starts up to 1,000 expiries a pass instead of 100, ending at the pass period. A full cycle of the class takes *N*/10,000 passes; the gauge planned for `0.14` (section 9) shows the backlog |
 | Idle sweep (#473, item 2) | Streams the listing; keeps the oldest `JUDGED_MAX` candidates past its cursor in a bounded heap and the skip set of (key, `ETag`) capped as today. Memory is bounded by the caps, not by *N* |
 | Deleted records (#521) | No acquisition for an actor with an `ended/` entry; at most *A* worth of deleted actors exist at all |
 | Lease removal (#478) | [Section 8](#8-the-scan-of-the-lease-remover-and-fenced-leases) |
@@ -634,4 +634,19 @@ What the build found, and what it changed in the record above.
 14. **`--ended-record-age-ms-for-tests`** is hidden, for the
     mixed-version check, and unsafe below the late-request bound
     (amendment 5); a node given it says nothing of it.
+15. **Idle expiry reads a part of the alarm index** (#479, #473): at
+    most 10 pages a pass, from where the previous pass stopped, wrapping
+    at its end, instead of the whole index. The index is keyed by due
+    time first, so it cannot be read per class or per actor. The part
+    read only spares jobs: what keeps an actor with an alarm is the
+    expiry job's check of the restored database, under a hold taken
+    only on the version listed (an alarm set since the listing was set
+    under a hold that rewrote the record). A job that finds an alarm
+    arms it on the collecting node, and a pass leaves out the records
+    of actors whose alarm that node's timer holds, so such an actor is
+    restored once per collector while the registration lasts, not once
+    per cycle (each cycle on a `--no-alarms` collector, whose timer
+    fires nothing and is not asked). Leaving a record out never expires
+    an actor; a registration for an alarm since cleared on another node
+    defers the actor's expiry until its time.
 

@@ -10,8 +10,10 @@
 //! (in the actor's database, then in the alarm index, best effort), then a
 //! release, as a hibernation. Now and then it runs an expiry pass as the
 //! collecting node does: a window of two records of `owners/` (versions and
-//! last-modified times) from the node's cursor, one listing of `alarms/`,
-//! the due records of the window (`wasmkeep_cluster::expiry::due`), one
+//! last-modified times) from the node's cursor, a part of `alarms/` (one
+//! entry, from where the node's previous pass stopped, wrapping: the
+//! server reads a bounded part a pass, #479), the due records of the
+//! window (`wasmkeep_cluster::expiry::due`), one
 //! visited a pass, in key order, the cursor moved on as the server moves it
 //! (`wasmkeep_cluster::expiry::next_cursor`), and for each, after a pause (the
 //! job waits in the actor's mailbox), the expiry's own acquisition
@@ -24,9 +26,17 @@
 //! generation acknowledged less than the limit, less the clocks' skew,
 //! before the expiry acquired it: a wake lost), and none whose database
 //! holds an alarm. The correct run must expire actors and must see
-//! expiries refused because the record changed since the listing. Two
-//! broken variants must be caught on some seed: an expiry that acquires as
-//! an event does (ignoring the listing), and one that ignores alarms.
+//! expiries refused because the record changed since the listing, and
+//! expiries kept by the restored database's alarm (the index part read
+//! missed it). Three broken variants must be caught on some seed: an
+//! expiry that acquires as an event does (ignoring the listing), one that
+//! ignores alarms, and one that trusts the part of the index it read and
+//! skips the restored database's alarm.
+//!
+//! `an_alarm_set_during_a_pass_keeps_the_actor` scripts the race: an event
+//! sets the alarm after the pass listed the record and the index, before
+//! the expiry acquires. The record changed, so the acquisition is refused;
+//! and once the index entry is lost, the restored database keeps it.
 //!
 //! With idle passes on (ADR 0042, section 3), a node also remembers each
 //! release of a hold that ran events (the version the release wrote) and,
@@ -81,6 +91,9 @@ const IDLE_MS: u64 = 1_500;
 const PASS_DELAY_MS: u64 = 400;
 /// Actors: the first is woken often, the others seldom.
 const ACTORS: [&str; 3] = ["a0", "a1", "a2"];
+/// Entries of the alarm index a pass reads, at most (the server's
+/// `ALARM_PAGES_PER_PASS` pages, scaled down): fewer than the actors.
+const ALARM_PART: usize = 1;
 
 /// ttl 1 s, grace 500 ms, safety 200 ms: tolerates 350 ms of skew.
 fn config() -> LeaseConfig {
@@ -113,6 +126,9 @@ struct Wrong {
     plain_acquire: bool,
     /// It skips the alarm listing and the restored database's alarm.
     ignore_alarms: bool,
+    /// It takes the part of the alarm index it read as complete and skips
+    /// the restored database's alarm.
+    trust_index: bool,
     /// Not a fault: nodes also run idle passes (ADR 0042).
     idle_passes: bool,
     /// The idle pass acquires as an event does, whatever its release
@@ -266,6 +282,7 @@ async fn run_node(
         // In memory: lost with the process.
         let mut queue: Vec<Due> = Vec::new();
         let mut cursor: Option<String> = None;
+        let mut alarms_from: Option<String> = None;
         while !node.lost() {
             match rng.below(100) {
                 0..=39 => {
@@ -281,7 +298,8 @@ async fn run_node(
                 }
                 40..=54 => {
                     let pass = Pass { clock, env, wrong };
-                    expiry_pass(&node, &client, pass, &mut cursor, &mut rng, &shared).await;
+                    let cursors = (&mut cursor, &mut alarms_from);
+                    expiry_pass(&node, &client, pass, cursors, &mut rng, &shared).await;
                 }
                 55..=64 if wrong.idle_passes => {
                     idle_passes(&node, env, &mut rng, wrong, &mut queue, &shared).await;
@@ -418,14 +436,26 @@ struct Pass<C> {
     wrong: Wrong,
 }
 
+/// The part of the alarm index a pass reads: at most [`ALARM_PART`]
+/// entries after `from`, and where the next pass starts (`None`: the
+/// index's end was reached).
+fn alarm_part(mut names: Vec<String>, from: Option<&str>) -> (BTreeSet<String>, Option<String>) {
+    names.sort();
+    names.retain(|n| from.is_none_or(|f| n.as_str() > f));
+    let next = (names.len() > ALARM_PART).then(|| names[ALARM_PART - 1].clone());
+    names.truncate(ALARM_PART);
+    (names.into_iter().collect(), next)
+}
+
 /// An expiry pass: the listings, a window of the records from `cursor`,
-/// its due records in key order, then each one's expiry, and the cursor
-/// moved on as the server moves it (`next_cursor`).
+/// a part of the alarm index from `alarms_from`, its due records in key
+/// order, then each one's expiry, and the cursors moved on as the server
+/// moves them (`next_cursor`).
 async fn expiry_pass<F: Fn() -> u64 + Copy>(
     node: &LeaseNode<EpBucket, SkewedClock<F>>,
     client: &EpBucket,
     pass: Pass<SkewedClock<F>>,
-    cursor: &mut Option<String>,
+    (cursor, alarms_from): (&mut Option<String>, &mut Option<String>),
     rng: &mut Rng,
     shared: &Mutex<Shared>,
 ) {
@@ -439,10 +469,13 @@ async fn expiry_pass<F: Fn() -> u64 + Copy>(
         let Ok(alarms) = client.list_versions(ALARMS).await else {
             return;
         };
-        alarms
+        let names = alarms
             .into_iter()
             .filter_map(|(k, _, _)| k.strip_prefix(ALARMS).map(str::to_owned))
-            .collect()
+            .collect();
+        let (part, next) = alarm_part(names, alarms_from.as_deref());
+        *alarms_from = next;
+        part
     };
     let mut listed: Vec<Listed> = owners
         .into_iter()
@@ -501,7 +534,7 @@ async fn expiry_pass<F: Fn() -> u64 + Copy>(
             .get(&c.name)
             .copied()
             .unwrap_or(false);
-        if alarm && !wrong.ignore_alarms {
+        if alarm && !wrong.ignore_alarms && !wrong.trust_index {
             shared.lock().unwrap().kept_for_alarm += 1;
             let _ = node.release(&h).await;
             continue;
@@ -620,6 +653,7 @@ fn an_expiry_never_loses_a_wake_nor_an_alarm() {
         changed >= floor,
         "{changed} refused as changed, want {floor}"
     );
+    assert!(kept >= 1, "no expiry kept for the database's alarm");
 }
 
 #[test]
@@ -641,6 +675,17 @@ fn an_expiry_that_ignores_alarms_is_caught() {
             ..Wrong::default()
         },
         "alarms ignored",
+    );
+}
+
+#[test]
+fn an_expiry_that_trusts_the_part_of_the_index_it_read_is_caught() {
+    caught(
+        Wrong {
+            trust_index: true,
+            ..Wrong::default()
+        },
+        "index part trusted",
     );
 }
 
@@ -824,6 +869,135 @@ fn idle_origin_after_a_pass(seed: u64, give_origin: bool) -> bool {
                         10,
                     );
                     *out.lock().unwrap() = Some(!chosen.is_empty());
+                }
+            })
+            .build();
+        sleep(Duration::from_secs(10)).await;
+    });
+    let r = *out.lock().unwrap();
+    r.expect("the script did not finish")
+}
+
+/// #479: the race of an alarm set during a pass, scripted. The pass lists
+/// the record and its part of the alarm index (no entry); an event then
+/// takes the actor, sets its alarm (database, then index) and releases;
+/// the expiry's acquisition on the listed version is refused: the record
+/// changed. Then the index entry is lost (it is best effort, and a pass
+/// reads only part of the index anyway): the next pass finds the record
+/// due and no entry, and its acquisition succeeds: only the restored
+/// database's alarm stands between it and the delete, which is why the
+/// expiry checks it (`an_expiry_that_trusts_the_part_of_the_index_it_read_is_caught`
+/// catches one that does not).
+#[test]
+fn an_alarm_set_during_a_pass_keeps_the_actor() {
+    for seed in 0..seeds().min(50) {
+        assert_eq!(
+            alarm_during_a_pass(seed),
+            (true, true),
+            "seed {seed}: (the first acquisition refused as changed, the second \
+             reaching the database's alarm)"
+        );
+    }
+}
+
+/// One scripted life: whether the expiry listed before the event found the
+/// record changed, and whether the next pass's expiry, with no index entry
+/// read, acquired the actor whose database holds the alarm.
+fn alarm_during_a_pass(seed: u64) -> (bool, bool) {
+    let rt = Runtime::with_seed_and_config(seed, madsim::Config::default());
+    let result = Arc::new(Mutex::new(None));
+    let out = Arc::clone(&result);
+    rt.block_on(async move {
+        let _timestamps = reset_modified();
+        let handle = Handle::current();
+        let env = SimEnv(Instant::now());
+        let _bucket = handle
+            .create_node()
+            .name("bucket")
+            .ip("10.0.0.1".parse().unwrap())
+            .init(|| bucket_node_with(Store::default(), bucket::Faults::default()))
+            .build();
+        let _node = handle
+            .create_node()
+            .name("n1")
+            .ip("10.0.1.1".parse().unwrap())
+            .init(move || {
+                let out = Arc::clone(&result);
+                async move {
+                    let clock = SkewedClock {
+                        global: move || env.now(),
+                        skew_ms: 0,
+                    };
+                    let client = EpBucket::connect().await;
+                    let owners = Owners::new(
+                        EpBucket::connect().await,
+                        clock,
+                        "n1",
+                        "i1",
+                        NODES,
+                        config(),
+                    );
+                    let key = format!("{OWNERS}a0");
+                    let alarm_key = format!("{ALARMS}a0");
+                    let hold = owners.acquire(&key, || true, async || Ok(1)).await.unwrap();
+                    assert_eq!(owners.release(&hold).await, Released::Released);
+                    sleep(Duration::from_millis(IDLE_MS + 200)).await;
+                    // A pass: the window and its part of the index, then
+                    // the due records.
+                    let pass = async || {
+                        let owners = client.list_versions(OWNERS).await.unwrap();
+                        let alarms = client.list_versions(ALARMS).await.unwrap();
+                        let names = alarms
+                            .into_iter()
+                            .filter_map(|(k, _, _)| k.strip_prefix(ALARMS).map(str::to_owned))
+                            .collect();
+                        let (part, _) = alarm_part(names, None);
+                        let listed = owners
+                            .into_iter()
+                            .filter_map(|(k, version, modified_ms)| {
+                                Some(Listed {
+                                    name: k.strip_prefix(OWNERS)?.to_owned(),
+                                    modified_ms,
+                                    version,
+                                    idle_since_ms: None,
+                                })
+                            })
+                            .collect();
+                        let now = clock.now_ms().saturating_sub(EPOCH_MS);
+                        due(listed, &part, |_| false, now, IDLE_MS)
+                    };
+                    let first = pass().await;
+                    assert_eq!(first.len(), 1, "idle past the limit, no entry");
+                    // The event, during the pass: the alarm in the actor's
+                    // database, then in the index.
+                    let event = owners.acquire(&key, || true, async || Ok(1)).await.unwrap();
+                    client.put(&alarm_key, b"x".to_vec()).await.unwrap();
+                    assert_eq!(owners.release(&event).await, Released::Released);
+                    // The expiry's acquisition, on the version listed: the
+                    // event rewrote the record.
+                    let changed = matches!(
+                        owners
+                            .acquire_unchanged(&key, |v| v.0 == first[0].version, || true)
+                            .await,
+                        Err(AcquireError::Changed)
+                    );
+                    // The entry is lost; idle past the limit again.
+                    client.delete(&alarm_key).await.unwrap();
+                    sleep(Duration::from_millis(IDLE_MS + 200)).await;
+                    let second = pass().await;
+                    assert_eq!(second.len(), 1, "no entry read: due again");
+                    // Acquired: the restored database's alarm decides.
+                    let reached = match owners
+                        .acquire_unchanged(&key, |v| v.0 == second[0].version, || true)
+                        .await
+                    {
+                        Ok(expiry) => {
+                            let _ = owners.release(&expiry).await;
+                            true
+                        }
+                        Err(_) => false,
+                    };
+                    *out.lock().unwrap() = Some((changed, reached));
                 }
             })
             .build();
