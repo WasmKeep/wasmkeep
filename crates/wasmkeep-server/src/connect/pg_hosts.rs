@@ -122,7 +122,7 @@ fn role(conn: &Conn) -> Option<wire::Role> {
     match &conn.link {
         Link::Pg(c) => Some(c.role),
         Link::Mysql(c) => Some(c.role),
-        Link::Redis(_) => None,
+        Link::Redis(_) | Link::Nats(_) => None,
     }
 }
 

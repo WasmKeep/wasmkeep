@@ -42,6 +42,28 @@ The text under a version's heading is its GitHub release text
     `records-removed`: before the finalize a 0.15 node writes exactly what
     0.14 does.
 
+- **NATS through a connection** (`kind = "nats"`,
+  [guide](docs/connect-nats.md)): `publish`, which returns once the
+  server answered a `PING` sent after the message, or with `jetstream`
+  in its options once the JetStream stream acknowledged it (stream,
+  sequence, `duplicate` for a `Nats-Msg-Id` it already held); and
+  `request`, which sends the message with a reply subject of the call's
+  own and returns the first reply. No subscribe. Nobody listening is
+  `no-responders`; a stream's refusal is `jetstream` with its codes; a
+  permissions refusal is `server`. The URL is `nats://` (plain) or
+  `tls://`, with `user:password@` or `token@` and up to eight servers of
+  one cluster (port 4222), the first that opens; the servers a server
+  names in its `INFO` are never connected to. No NKey or JWT. The node
+  speaks the protocol itself (no client crate): TLS after the server's
+  `INFO` and before anything else, `CONNECT` written by a JSON encoder,
+  a message's announced size checked against the caps before its body is
+  read, a reply taken only on the call's own subject. Subjects of the
+  server's own (`$SYS.`, `$JS.API.`, `$JSC.`), `_INBOX.`, wildcards and
+  headers that could break a line are refused before anything is sent.
+  Rust (`wasmkeep_sdk::nats`) and TypeScript (`@wasmkeep/sdk/nats`)
+  functions, and `examples/nats`. Gated on the floor at 0.15 and the
+  capability word `connect-nats`.
+
 - **MySQL and MariaDB through a connection** (`kind = "mysql"`,
   [guide](docs/connect-mysql.md)): `query`, `exec` and `batch` as for
   PostgreSQL, with prepared statements over MySQL's binary protocol,
@@ -75,9 +97,7 @@ The text under a version's heading is its GitHub release text
   `actor`, `actor-core`, `front` and `front-core` worlds; a component
   that does not call them does not import them (the narrow worlds
   `actor-without-mysql-nats` and `front-without-mysql-nats` are the
-  package's files, PostgreSQL and Redis). The node links `mysql` (below);
-  a deploy of a component that imports `nats` is refused until its
-  connector comes.
+  package's files, PostgreSQL and Redis). The node links both (above).
 
 - **A connection's URL may list several hosts.** `postgres://`,
   `redis://` and `rediss://` URLs take up to eight hosts separated by
@@ -149,9 +169,6 @@ The text under a version's heading is its GitHub release text
 - **A block refused while queueing with `TRYAGAIN` or `CLUSTERDOWN`
   answers `unavailable`** (nothing ran; try again), no longer
   `not-allowed`.
-- **`kind = "mysql"` and `kind = "nats"`, and `mysql://` and `nats://`
-  URLs, are refused naming the release that adds them** rather than as
-  a kind not built yet.
 - **Passes over ownership records cost what they find, not what the app
   ever created** (ADR 0054, sections 6 and 8; #478, #479, #473, #483).
   No new object or format in the bucket: a 0.14 node beside a 0.15 one

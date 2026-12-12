@@ -66,6 +66,8 @@ thiserror.workspace = true
 rusqlite.workspace = true
 # Implementing object_store's async trait (the request-counting bucket); already in the tree through object_store.
 async-trait.workspace = true
+# The NATS connector's JSON (a server's INFO, a JetStream acknowledgement, the CONNECT it writes); already in the tree through wasmkeep-cli and wit-component.
+serde_json.workspace = true
 
 [dev-dependencies]
 # This crate with its test hooks, for its integration tests.
@@ -73,7 +75,6 @@ wasmkeep-server = { path = ".", features = ["test-hooks"] }
 parquet.workspace = true
 wasmkeep-cli = { path = "../wasmkeep-cli" }
 clap.workspace = true
-serde_json.workspace = true
 tracing-subscriber.workspace = true
 tokio-tungstenite = { workspace = true, features = ["connect"] }
 futures-util.workspace = true

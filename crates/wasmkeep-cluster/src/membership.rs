@@ -179,6 +179,12 @@ pub struct NodeInfo {
     /// that imports the interface are written only while every live node
     /// of the app announces it ([`crate::upgrade::CONNECT_MYSQL`]).
     pub can_connect_mysql: bool,
+    /// It carries the NATS connector: it reads a `connection` line of
+    /// kind `nats` and links `wasmkeep:connect/nats` (`connect-nats`,
+    /// ADR 0032, section 4). A version with such a line and a component
+    /// that imports the interface are written only while every live node
+    /// of the app announces it ([`crate::upgrade::CONNECT_NATS`]).
+    pub can_connect_nats: bool,
     /// It knows the removal of ended actors' records (heartbeat line 11,
     /// `records-removed`, ADR 0054, section 7): it reads the mark
     /// `wasmkeep-owner-removed 1` under `owners/` and the ended index. The
@@ -489,6 +495,7 @@ impl NodeInfo {
             can_connect: words.can_connect,
             can_connect_redis: words.can_connect_redis,
             can_connect_mysql: words.can_connect_mysql,
+            can_connect_nats: words.can_connect_nats,
             can_remove_records: words.can_remove_records,
             can_wasi3: words.can_wasi3,
             witness_store: words.witness_store,
@@ -514,7 +521,7 @@ impl NodeInfo {
     /// (`take`, `front`, `handoff`, `ends`, `flush`, `rate_limits`, `restore`,
     /// `actor-restore`, `recorded-head`, `multi-app`, `assets`, `blobs`,
     /// `place`, `apart`, `genfloor`, `witness`, `witness-landings`,
-    /// `witness-open`, `connect`, `connect-redis`, `connect-mysql`,
+    /// `witness-open`, `connect`, `connect-redis`, `connect-mysql`, `connect-nats`,
     /// `records-removed`, `traces`, `wasi3`).
     /// Readers ignore words they do not know.
     pub fn capabilities(&self) -> impl Iterator<Item = &'static str> {
@@ -540,6 +547,7 @@ impl NodeInfo {
             (self.can_connect, "connect"),
             (self.can_connect_redis, "connect-redis"),
             (self.can_connect_mysql, "connect-mysql"),
+            (self.can_connect_nats, "connect-nats"),
             (self.can_remove_records, crate::removal::WORD),
             (self.can_trace, "traces"),
             (self.can_wasi3, "wasi3"),
@@ -594,6 +602,7 @@ impl NodeInfo {
             can_connect: words.contains(&"connect"),
             can_connect_redis: words.contains(&"connect-redis"),
             can_connect_mysql: words.contains(&"connect-mysql"),
+            can_connect_nats: words.contains(&"connect-nats"),
             can_remove_records: words.contains(&crate::removal::WORD),
             can_wasi3: words.contains(&"wasi3"),
             witness_store: words.iter().find_map(|w| {
@@ -960,6 +969,7 @@ impl<D: Directory, C: Clock> Membership<D, C> {
             can_connect: crate::upgrade::CONNECTIONS_BUILT,
             can_connect_redis: crate::upgrade::CONNECT_REDIS_BUILT,
             can_connect_mysql: crate::upgrade::CONNECT_MYSQL_BUILT,
+            can_connect_nats: crate::upgrade::CONNECT_NATS_BUILT,
             // ADR 0054, section 7: every node of this version knows the
             // mark and the ended index.
             can_remove_records: true,
@@ -1328,6 +1338,7 @@ mod tests {
             can_connect: false,
             can_connect_redis: false,
             can_connect_mysql: false,
+            can_connect_nats: false,
             can_remove_records: false,
             can_wasi3: false,
             witness_store: None,
@@ -1395,6 +1406,7 @@ mod tests {
             can_connect: false,
             can_connect_redis: false,
             can_connect_mysql: false,
+            can_connect_nats: false,
             can_remove_records: false,
             can_wasi3: false,
             witness_store: None,
@@ -1679,6 +1691,7 @@ mod tests {
             can_connect: false,
             can_connect_redis: false,
             can_connect_mysql: false,
+            can_connect_nats: false,
             can_remove_records: false,
             can_wasi3: false,
             witness_store: None,
@@ -1800,7 +1813,7 @@ mod tests {
         assert_eq!(
             payload.lines().nth(8),
             Some(
-                "take front handoff ends flush rate_limits restore actor-restore recorded-head multi-app assets blobs apart genfloor connect connect-redis connect-mysql records-removed"
+                "take front handoff ends flush rate_limits restore actor-restore recorded-head multi-app assets blobs apart genfloor connect connect-redis connect-mysql connect-nats records-removed"
             ),
             "{payload}"
         );
@@ -2247,6 +2260,7 @@ mod tests {
             can_connect: false,
             can_connect_redis: false,
             can_connect_mysql: false,
+            can_connect_nats: false,
             can_remove_records: false,
             can_wasi3: false,
             witness_store: None,
@@ -2328,6 +2342,7 @@ mod tests {
             can_connect: true,
             can_connect_redis: true,
             can_connect_mysql: true,
+            can_connect_nats: true,
             can_remove_records: false,
             can_wasi3: false,
             can_trace: true,
@@ -2335,8 +2350,14 @@ mod tests {
         };
         let words: Vec<&str> = both.capabilities().collect();
         assert_eq!(
-            &words[words.len() - 4..],
-            ["connect", "connect-redis", "connect-mysql", "traces"]
+            &words[words.len() - 5..],
+            [
+                "connect",
+                "connect-redis",
+                "connect-mysql",
+                "connect-nats",
+                "traces"
+            ]
         );
         // `connect-redis` (ADR 0032, section 4): after `connect`, and
         // unknown to a heartbeat without it (a node of 0.13).
@@ -2345,6 +2366,9 @@ mod tests {
         // `connect-mysql` (0.15): unknown to a heartbeat of 0.14.
         assert!(NodeInfo::words(Some("take connect connect-mysql")).can_connect_mysql);
         assert!(!NodeInfo::words(Some("take connect connect-redis")).can_connect_mysql);
+        // `connect-nats` (0.15): unknown to a heartbeat of 0.14.
+        assert!(NodeInfo::words(Some("take connect connect-nats")).can_connect_nats);
+        assert!(!NodeInfo::words(Some("take connect connect-mysql")).can_connect_nats);
     }
 
     /// The Redis connector's word is announced by a build that carries it,

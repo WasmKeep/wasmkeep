@@ -1266,6 +1266,87 @@ impl wit_mysql::Host for ActorHost {
     }
 }
 
+use wasmkeep_wit::wasmkeep::connect::nats as wit_nats;
+
+/// A guest's message, as the NATS connector takes it.
+fn nats_message(
+    subject: String,
+    headers: Vec<wit_nats::Header>,
+    payload: Vec<u8>,
+) -> crate::connect::nats::Message {
+    crate::connect::nats::Message {
+        subject,
+        headers,
+        payload,
+    }
+}
+
+impl ActorHost {
+    /// One NATS call of this actor: as [`Self::connect`].
+    async fn connect_nats(
+        &mut self,
+        binding: &str,
+        call: crate::connect::nats::Call,
+        timeout_ms: Option<u32>,
+    ) -> Result<crate::connect::nats::Answer, wit_nats::Error> {
+        if self.replication_stopped() {
+            return Err(crate::connect::Failure::Unavailable("not held".into()).into_nats());
+        }
+        let Some(ctx) = self.call.clone() else {
+            return Err(crate::connect::Failure::Unavailable("not held".into()).into_nats());
+        };
+        let connectors = ctx
+            .service
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade)
+            .map(|inner| Arc::clone(&inner.connectors));
+        crate::connect::call_nats(
+            connectors,
+            ctx.me.class(),
+            ctx.deadline,
+            binding,
+            call,
+            timeout_ms,
+        )
+        .await
+    }
+}
+
+impl wit_nats::Host for ActorHost {
+    async fn publish(
+        &mut self,
+        binding: String,
+        subject: String,
+        headers: Vec<wit_nats::Header>,
+        payload: Vec<u8>,
+        options: wit_nats::PublishOptions,
+    ) -> wasmtime::Result<Result<Option<wit_nats::Ack>, wit_nats::Error>> {
+        let call = crate::connect::nats::Call::Publish {
+            message: nats_message(subject, headers, payload),
+            jetstream: options.jetstream,
+        };
+        Ok(self
+            .connect_nats(&binding, call, options.timeout_ms)
+            .await
+            .map(crate::connect::nats::published))
+    }
+
+    async fn request(
+        &mut self,
+        binding: String,
+        subject: String,
+        headers: Vec<wit_nats::Header>,
+        payload: Vec<u8>,
+        options: wit_nats::RequestOptions,
+    ) -> wasmtime::Result<Result<wit_nats::Reply, wit_nats::Error>> {
+        let call = crate::connect::nats::Call::Request(nats_message(subject, headers, payload));
+        Ok(self
+            .connect_nats(&binding, call, options.timeout_ms)
+            .await
+            .map(crate::connect::nats::reply))
+    }
+}
+
 use wasmkeep_wit::wasmkeep::connect::postgres as pg;
 
 impl pg::Host for ActorHost {

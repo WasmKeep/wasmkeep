@@ -23,6 +23,16 @@ What 0.15.0 changes for an operator, in one list:
   only. Over plain TCP a MySQL 8 user (`caching_sha2_password`) logs in
   only once the server's cache holds it: use TLS, or see the guide.
 
+- **NATS connections** (`kind = "nats"`, [guide](../connect-nats.md)),
+  gated as MySQL's: a deploy with such a binding, or of a component that
+  imports `wasmkeep:connect/nats`, is refused during the roll, naming
+  the node of 0.14 that blocks, and before the finalize naming the
+  floor; deploy it once every node runs 0.15, announces `connect-nats`,
+  and `wasmkeep cluster upgrade finalize` ran. Its URL (`nats://`,
+  `tls://`) can be set before: a node of 0.14 refuses it, and fails that
+  binding's calls only. Streams are created by the operator (`nats
+  stream add`): the node refuses the JetStream API to guests.
+
 - **A connection URL may list several hosts** (`db1:5432,db2`, up to
   eight; [PostgreSQL](../connect-postgres.md#declare-the-binding-set-its-url),
   [Redis](../connect-redis.md#declare-the-binding-set-its-url)). During the

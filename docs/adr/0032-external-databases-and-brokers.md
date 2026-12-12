@@ -30,7 +30,11 @@
   (`peer-held` classes).
 - Amended 2026-12-12 (0.15.0): a connection's URL may list several
   hosts, each checked by the connection policy; see "Amendment of
-  2026-12-12" at the end.
+  2026-12-12" at the end. Amended 2026-12-12 (0.15.0, NATS): `publish`
+  waits for a stream's acknowledgement only when its options ask
+  (`jetstream`), since the node does not discover whether a subject
+  belongs to a stream; without them it returns at the server's `PONG`
+  (section 4, "MySQL and NATS").
 - Amends: ADR 0016 (a secrets scope for connections), ADR 0026 (a
   `[connections]` table), and the `actor` and `front` worlds (a new
   imported package).
@@ -288,7 +292,10 @@ one, and brings its own capability word (`connect-redis`,
 `connect-pg-tx`, …), gated like `connect` (section 15). 0.15.0 links
 `mysql` (`kind = "mysql"`, word `connect-mysql`; its choice of host reads
 `@@global.read_only` and `super_read_only`, as PostgreSQL's reads
-`transaction_read_only`). The first build
+`transaction_read_only`), and `nats` (`kind = "nats"`, word
+`connect-nats`; `nats://` or `tls://`, the URL's servers a NATS
+cluster's, the servers a server names never followed; the JetStream API,
+`$SYS.` and `_INBOX.` subjects refused to guests). The first build
 accepts `kind = "postgres"` only; another kind in the project file is
 refused at deploy with the release that will carry it. 0.14.0 adds
 `kind = "redis"`.

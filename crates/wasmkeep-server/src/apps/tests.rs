@@ -1143,7 +1143,7 @@ fn a_connection_makes_format_10_and_reads_back() {
 /// ADR 0032, sections 4 and 15: a connection of a kind the reader does not
 /// carry makes the manifest unreadable to it, which is why a version with
 /// a `redis` connection is written only once every live node announces
-/// `connect-redis` (a node of 0.13 read `redis` as this one reads `nats`).
+/// `connect-redis` (a node of 0.13 read `redis` as this one reads `oracle`).
 #[test]
 fn a_connection_of_a_kind_the_reader_does_not_carry_is_refused() {
     let head = "wasmkeep-manifest 10\nclass chat 11\n";
@@ -1151,13 +1151,13 @@ fn a_connection_of_a_kind_the_reader_does_not_carry_is_refused() {
     let parsed = Manifest::parse(&redis).expect("a redis connection is read");
     assert_eq!(parsed.connections["cache"].kind, "redis");
     assert_eq!(parsed.format(), redis);
-    for kind in ["nats", "oracle"] {
+    for kind in ["oracle", "kafka"] {
         let text = format!("{head}connection cache {kind} 5 10000 8388608 chat\n");
         assert_eq!(Manifest::parse(&text), None, "{kind}");
     }
-    let e = connection("nats", &["chat"]).check("cache").unwrap_err();
+    let e = connection("oracle", &["chat"]).check("cache").unwrap_err();
     assert!(
-        e.contains("not built yet") && e.contains("postgres, redis, mysql"),
+        e.contains("unknown kind") && e.contains("postgres, redis, mysql, nats"),
         "{e}"
     );
 }
@@ -1263,7 +1263,7 @@ fn connection_lines_are_refused_where_they_do_not_belong() {
         line("main postgres 5 10000 8388608 chat,chat"),
         line("main postgres 5 10000 8388608 chat,"),
         // A kind this version does not carry, or no kind at all.
-        line("main nats 5 10000 8388608 chat"),
+        line("main oracle 5 10000 8388608 chat"),
         line("main Postgres 5 10000 8388608 chat"),
         // Caps above the defaults, a zero, a number not canonical.
         line("main postgres 5 10001 8388608 chat"),
@@ -1704,6 +1704,99 @@ fn a_component_importing_mysql_is_read_as_such() {
     let component = runtime.compile(&wasm).unwrap();
     let found = StorageImports::of(&runtime, &component);
     assert!(found.connect && found.connect_mysql && !found.connect_redis);
+}
+
+/// ADR 0032, section 4: a version with a NATS connection, and a component
+/// importing `wasmkeep:connect/nats`, are refused beside a node of 0.14
+/// (which reads `nats` as a kind it does not carry, and cannot link the
+/// interface) and before the finalize at 0.15; accepted once every live
+/// node announces `connect-nats` on an app finalized at 0.15.
+#[tokio::test]
+async fn a_nats_connection_and_its_import_are_gated() {
+    use wasmkeep_cluster::app_format::floor::{self, Minor};
+    let (fourteen, fifteen) = (
+        Minor {
+            major: 0,
+            minor: 14,
+        },
+        Minor {
+            major: 0,
+            minor: 15,
+        },
+    );
+    let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let floor_at = |m: Minor| {
+        let store = Arc::clone(&store);
+        async move {
+            store
+                .put(
+                    &"formats/default/shop/floor".into(),
+                    floor::encode(m).into(),
+                )
+                .await
+                .unwrap();
+        }
+    };
+    floor_at(fourteen).await;
+    let every = "take front handoff ends flush rate_limits assets blobs apart recorded-head connect connect-redis connect-mysql";
+    heartbeat_of(&store, "old", "0.14.1", every).await;
+    let app = AppRef::new(Arc::clone(&store), "", "default", "shop")
+        .as_version(fifteen)
+        .with_connections_built(true);
+    let mut nats = two_classes();
+    nats.connections
+        .insert("main".into(), connection("nats", &["counter"]));
+    let e = app.check_readers(&nats).await.unwrap_err().to_string();
+    assert!(
+        e.contains("connection main (nats)") && e.contains("old (0.14.1)"),
+        "{e}"
+    );
+    let importing = StorageImports {
+        connect: true,
+        connect_nats: true,
+        ..StorageImports::default()
+    };
+    let given = [("counter".to_owned(), importing)];
+    let e = app
+        .check_imports(None, &given, &[])
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        e.contains("class counter imports `wasmkeep:connect/nats`"),
+        "{e}"
+    );
+    // Every node at 0.15, the floor still at 0.14: the floor, and the
+    // finalize.
+    heartbeat_of(&store, "old", "0.15.0", &format!("{every} connect-nats")).await;
+    let e = app.check_readers(&nats).await.unwrap_err().to_string();
+    assert!(e.contains("floor") && e.contains("finalize"), "{e}");
+    floor_at(fifteen).await;
+    // A node of 0.15 without the word: named with it.
+    heartbeat_of(&store, "old", "0.15.0", every).await;
+    let e = app.check_readers(&nats).await.unwrap_err().to_string();
+    assert!(e.contains("`connect-nats`") && e.contains("old"), "{e}");
+    let e = app
+        .check_imports(None, &given, &[])
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("`connect-nats`"), "{e}");
+    heartbeat_of(&store, "old", "0.15.0", &format!("{every} connect-nats")).await;
+    app.check_readers(&nats).await.unwrap();
+    app.check_imports(None, &given, &[]).await.unwrap();
+}
+
+/// A real component importing `wasmkeep:connect/nats` is read as such.
+#[test]
+fn a_component_importing_nats_is_read_as_such() {
+    let runtime =
+        wasmkeep_runtime::Runtime::new(&wasmkeep_runtime::RuntimeConfig::default()).unwrap();
+    let wasm =
+        wat::parse_str(r#"(component (import "wasmkeep:connect/nats@0.1.0" (instance)))"#).unwrap();
+    let component = runtime.compile(&wasm).unwrap();
+    let found = StorageImports::of(&runtime, &component);
+    assert!(found.connect && found.connect_nats && !found.connect_mysql);
 }
 
 /// ADR 0032, section 3 (0.15): a version whose postgres connection says

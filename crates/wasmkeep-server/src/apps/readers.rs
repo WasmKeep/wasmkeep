@@ -432,6 +432,14 @@ impl AppRef {
                     DeployError::Refused(format!("{app}: connection {binding} (mysql): {e}"))
                 })?;
             }
+            // A NATS connection (0.15): a node of 0.14 reads the kind as
+            // one it does not carry and could not read the manifest at all.
+            if let Some((binding, _)) = manifest.connections.iter().find(|(_, c)| c.kind == "nats")
+            {
+                upgrade::connect_nats(readers.floor().clone(), readers.live()).map_err(|e| {
+                    DeployError::Refused(format!("{app}: connection {binding} (nats): {e}"))
+                })?;
+            }
             // A connection line with `read-only` or `pooler` (0.15): a node
             // of 0.14 reads it as no connection line and refuses the
             // manifest whole.
@@ -901,7 +909,8 @@ impl AppRef {
     /// Refuses `imports` when one of them imports `wasmkeep:connect` and
     /// [`upgrade::connections`] says no (ADR 0032, section 15), or
     /// `wasmkeep:connect/redis` and [`upgrade::connect_redis`] says no, or
-    /// `wasmkeep:connect/mysql` and [`upgrade::connect_mysql`] says no.
+    /// `wasmkeep:connect/mysql` and [`upgrade::connect_mysql`] says no, or
+    /// `wasmkeep:connect/nats` and [`upgrade::connect_nats`] says no.
     fn check_connect_imports<'a>(
         &self,
         readers: &Readers,
@@ -947,6 +956,16 @@ impl AppRef {
             upgrade::connect_mysql(readers.floor().clone(), readers.live()).map_err(|e| {
                 DeployError::Refused(format!(
                     "{}: {} imports `wasmkeep:connect/mysql`: {e}",
+                    self.name(),
+                    who(class)
+                ))
+            })?;
+        }
+        // `wasmkeep:connect/nats` (0.15): a node of 0.14 cannot link it.
+        if let Some((class, _)) = imports.iter().find(|(_, i)| i.connect_nats) {
+            upgrade::connect_nats(readers.floor().clone(), readers.live()).map_err(|e| {
+                DeployError::Refused(format!(
+                    "{}: {} imports `wasmkeep:connect/nats`: {e}",
                     self.name(),
                     who(class)
                 ))

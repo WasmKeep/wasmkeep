@@ -65,6 +65,7 @@ rust_examples=(
   'pg||actor'
   'redis||actor'
   'mysql||actor'
+  'nats||actor'
   'todo-front/todos|todo_todos|actor'
   'todo-front/front|todo_front|front'
 )

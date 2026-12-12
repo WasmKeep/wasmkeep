@@ -45,8 +45,7 @@ const SDK_NAMES: &[(&str, [&str; 5])] = &[
         "connect/redis.atomic",
         ["redis::atomic", "redis.atomic", "", "", ""],
     ),
-    // MySQL (`@wasmkeep/sdk/mysql`); NATS: declared, linked and given SDK
-    // functions later.
+    // MySQL (`@wasmkeep/sdk/mysql`) and NATS (`@wasmkeep/sdk/nats`).
     (
         "connect/mysql.query",
         ["mysql::query", "mysql.query", "", "", ""],
@@ -59,8 +58,14 @@ const SDK_NAMES: &[(&str, [&str; 5])] = &[
         "connect/mysql.batch",
         ["mysql::batch", "mysql.batch", "", "", ""],
     ),
-    ("connect/nats.publish", ["", "", "", "", ""]),
-    ("connect/nats.request", ["", "", "", "", ""]),
+    (
+        "connect/nats.publish",
+        ["nats::publish", "nats.publish", "", "", ""],
+    ),
+    (
+        "connect/nats.request",
+        ["nats::request", "nats.request", "", "", ""],
+    ),
     // Files (ADR 0030): Rust and TypeScript first, TypeScript without
     // streams; "" is "not yet".
     ("blobs.head", ["blobs::head", "blobs.head", "", "", ""]),

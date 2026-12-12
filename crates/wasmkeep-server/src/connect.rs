@@ -21,7 +21,9 @@
 //!    `DISCARD ALL` before it goes back to the pool; or the Redis commands
 //!    over RESP2 ([`redis`]), under the same caps (nodes for rows); or
 //!    MySQL's prepared statements over its binary protocol ([`mysql`]),
-//!    resetting the session with `COM_RESET_CONNECTION`. A connection
+//!    resetting the session with `COM_RESET_CONNECTION`; or a NATS publish
+//!    or request ([`nats`]), each a message and a `PING` read to its
+//!    `PONG`, a reply taken only on the call's own subject. A connection
 //!    whose state is unknown is closed, never reused.
 //!
 //! No part of a URL is in a log line, a metric, a trace or an error: errors
@@ -29,6 +31,7 @@
 
 mod endpoints;
 pub(crate) mod mysql;
+pub(crate) mod nats;
 mod pg_hosts;
 pub mod policy;
 pub(crate) mod pool;
@@ -43,6 +46,7 @@ pub use policy::{AllowConnection, ConnectPolicy};
 pub(crate) use pool::AppConnectors;
 
 use wasmkeep_wit::wasmkeep::connect::mysql as wit_mysql;
+use wasmkeep_wit::wasmkeep::connect::nats as wit_nats;
 use wasmkeep_wit::wasmkeep::connect::postgres;
 use wasmkeep_wit::wasmkeep::connect::redis as wit_redis;
 use wasmkeep_wit::wasmkeep::connect::types::ConnectError;
@@ -66,6 +70,11 @@ pub(crate) enum Failure {
     Server(String),
     /// A MySQL server answered an error.
     Mysql(wit_mysql::SqlError),
+    /// Nobody listens: no subscriber for a NATS request, or no stream for
+    /// a publish that asked for its acknowledgement.
+    NoResponders,
+    /// A JetStream stream refused the message.
+    Jetstream(wit_nats::JetstreamError),
 }
 
 impl PartialEq for Failure {
@@ -75,7 +84,12 @@ impl PartialEq for Failure {
             | (Self::Unavailable(a), Self::Unavailable(b))
             | (Self::Unknown(a), Self::Unknown(b))
             | (Self::Server(a), Self::Server(b)) => a == b,
-            (Self::Timeout, Self::Timeout) | (Self::TooLarge, Self::TooLarge) => true,
+            (Self::Timeout, Self::Timeout)
+            | (Self::TooLarge, Self::TooLarge)
+            | (Self::NoResponders, Self::NoResponders) => true,
+            (Self::Jetstream(a), Self::Jetstream(b)) => {
+                (a.code, a.err_code, &a.description) == (b.code, b.err_code, &b.description)
+            }
             (Self::Sql(a), Self::Sql(b)) => {
                 (&a.sqlstate, &a.message, &a.detail, a.statement)
                     == (&b.sqlstate, &b.message, &b.detail, b.statement)
@@ -98,7 +112,11 @@ impl Failure {
             Self::Timeout => "timeout",
             Self::Unknown(_) => "unknown_outcome",
             Self::TooLarge => "too_large",
-            Self::Sql(_) | Self::Server(_) | Self::Mysql(_) => "error",
+            Self::Sql(_)
+            | Self::Server(_)
+            | Self::Mysql(_)
+            | Self::NoResponders
+            | Self::Jetstream(_) => "error",
         }
     }
 
@@ -114,6 +132,17 @@ impl Failure {
             Self::TooLarge => ConnectError::TooLarge,
             Self::Sql(e) => ConnectError::NotAllowed(e.message),
             Self::Mysql(e) => ConnectError::NotAllowed(e.message),
+            Self::NoResponders => ConnectError::NotAllowed("no responders".into()),
+            Self::Jetstream(e) => ConnectError::NotAllowed(e.description),
+        }
+    }
+
+    pub(crate) fn into_nats(self) -> wit_nats::Error {
+        match self {
+            Self::Server(m) => wit_nats::Error::Server(m),
+            Self::NoResponders => wit_nats::Error::NoResponders,
+            Self::Jetstream(e) => wit_nats::Error::Jetstream(e),
+            other => wit_nats::Error::Connect(other.into_connect()),
         }
     }
 
@@ -216,6 +245,32 @@ pub(crate) async fn call_mysql(
         Ok(pool::Answer::Mysql(answer)) => Ok(answer),
         Ok(_) => Err(Failure::Unknown("the answer was not a MySQL answer".into()).into_mysql()),
         Err(f) => Err(f.into_mysql()),
+    }
+}
+
+/// One guest call to a NATS binding, as [`call_mysql`]; `timeout_ms` from
+/// the call's options.
+pub(crate) async fn call_nats(
+    connectors: Option<std::sync::Arc<AppConnectors>>,
+    class: &str,
+    deadline: tokio::time::Instant,
+    binding: &str,
+    call: nats::Call,
+    timeout_ms: Option<u32>,
+) -> Result<nats::Answer, wit_nats::Error> {
+    let Some(connectors) = connectors else {
+        return Err(Failure::NotAllowed(format!(
+            "no connection named {binding} in the deployed version"
+        ))
+        .into_nats());
+    };
+    match connectors
+        .call(class, deadline, binding, pool::Work::Nats(call), timeout_ms)
+        .await
+    {
+        Ok(pool::Answer::Nats(answer)) => Ok(answer),
+        Ok(_) => Err(Failure::Unknown("the answer was not a NATS answer".into()).into_nats()),
+        Err(f) => Err(f.into_nats()),
     }
 }
 

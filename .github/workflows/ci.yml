@@ -601,7 +601,8 @@ jobs:
     # runs the PostgreSQL suite again, a Valkey cluster of three primaries
     # on the host's network for the Redis cluster suite, and a MySQL 8.4
     # and a MariaDB for the MySQL suite (run once against each), with a
-    # MySQL and a MariaDB of their own for its failover test. Not a
+    # MySQL and a MariaDB of their own for its failover test, and a
+    # nats-server with JetStream for the NATS suite. Not a
     # required check; its name stays.
     name: connect (PostgreSQL)
     timeout-minutes: 45

@@ -345,6 +345,71 @@ impl wit_mysql::Host for FrontHost {
     }
 }
 
+use wasmkeep_wit::wasmkeep::connect::nats as wit_nats;
+
+impl FrontHost {
+    /// One NATS call of the front: as [`Self::connect`].
+    async fn connect_nats(
+        &mut self,
+        binding: &str,
+        call: crate::connect::nats::Call,
+        timeout_ms: Option<u32>,
+    ) -> Result<crate::connect::nats::Answer, wit_nats::Error> {
+        let now = tokio::time::Instant::now();
+        let deadline = self
+            .deadline
+            .saturating_duration_since(now)
+            .checked_sub(CALL_MARGIN)
+            .map_or(now, |left| now + left);
+        let connectors = self.actors.as_ref().map(ActorService::connectors);
+        crate::connect::call_nats(connectors, FRONT_CLASS, deadline, binding, call, timeout_ms)
+            .await
+    }
+}
+
+impl wit_nats::Host for FrontHost {
+    async fn publish(
+        &mut self,
+        binding: String,
+        subject: String,
+        headers: Vec<wit_nats::Header>,
+        payload: Vec<u8>,
+        options: wit_nats::PublishOptions,
+    ) -> wasmtime::Result<Result<Option<wit_nats::Ack>, wit_nats::Error>> {
+        let call = crate::connect::nats::Call::Publish {
+            message: crate::connect::nats::Message {
+                subject,
+                headers,
+                payload,
+            },
+            jetstream: options.jetstream,
+        };
+        Ok(self
+            .connect_nats(&binding, call, options.timeout_ms)
+            .await
+            .map(crate::connect::nats::published))
+    }
+
+    async fn request(
+        &mut self,
+        binding: String,
+        subject: String,
+        headers: Vec<wit_nats::Header>,
+        payload: Vec<u8>,
+        options: wit_nats::RequestOptions,
+    ) -> wasmtime::Result<Result<wit_nats::Reply, wit_nats::Error>> {
+        let call = crate::connect::nats::Call::Request(crate::connect::nats::Message {
+            subject,
+            headers,
+            payload,
+        });
+        Ok(self
+            .connect_nats(&binding, call, options.timeout_ms)
+            .await
+            .map(crate::connect::nats::reply))
+    }
+}
+
 impl wit_redis::Host for FrontHost {
     async fn command(
         &mut self,
@@ -636,6 +701,11 @@ impl FrontVersion {
             )
             .map_err(Error::linker)?;
             wasmkeep_wit::wasmkeep::connect::mysql::add_to_linker::<FrontHost, HasSelf<FrontHost>>(
+                &mut linker,
+                get,
+            )
+            .map_err(Error::linker)?;
+            wasmkeep_wit::wasmkeep::connect::nats::add_to_linker::<FrontHost, HasSelf<FrontHost>>(
                 &mut linker,
                 get,
             )
