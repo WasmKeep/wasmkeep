@@ -847,7 +847,8 @@ async fn the_url_is_in_no_log_line_metric_or_error() {
     const PASSWORD: &str = "sentinelpass9f2";
     const HOST: &str = "sentinelhost4b8.test";
     const DATABASE: &str = "sentineldb3e5";
-    let sentinels = [USER, PASSWORD, HOST, DATABASE];
+    const HOST2: &str = "sentinelalt6d1.test";
+    let sentinels = [USER, PASSWORD, HOST, HOST2, DATABASE];
     let mut errors = Vec::new();
     let mut logs = String::new();
     // A name that resolves to an address the policy refuses, one that
@@ -881,6 +882,23 @@ async fn the_url_is_in_no_log_line_metric_or_error() {
     );
     let (result, text) = logged(bad.call("c", far(), "main", select(), None)).await;
     errors.push(format!("{:?}", result.unwrap_err()));
+    logs.push_str(&text);
+    // A list of hosts: the first refuses the connection, the second is
+    // refused by the policy. Neither name is told.
+    let s = server(Mode::Answer).await;
+    let (port, down) = (s.addr.port(), closed_port().await);
+    let policy = ConnectPolicy::allowing(vec![format!("127.0.0.1:{down}").parse().unwrap()])
+        .resolving_with(move |_, p| Ok(vec![SocketAddr::from(([127, 0, 0, 1], p))]));
+    let listed = connectors_for(
+        policy,
+        &format!(
+            "postgres://{USER}:{PASSWORD}@{HOST}:{down},{HOST2}:{port}/{DATABASE}?sslmode=disable"
+        ),
+        2,
+    );
+    let (result, text) = logged(listed.call("c", far(), "main", select(), None)).await;
+    errors.push(format!("{:?}", result.unwrap_err()));
+    errors.push(format!("{listed:?}"));
     logs.push_str(&text);
     let metrics = crate::metrics::render(crate::metrics::Gauges::default());
     for sentinel in sentinels {
@@ -1541,4 +1559,245 @@ fn a_request_under_the_caps_lifts_under_the_call_bound() {
         lifted_bytes(&one),
         std::mem::size_of::<Statement>() + 13 + 2 * std::mem::size_of::<Value>() + 10
     );
+}
+
+/// A free loopback port nothing listens on.
+async fn closed_port() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    listener.local_addr().unwrap().port()
+}
+
+/// ADR 0032, section 9, for a URL of several hosts: every host of the list
+/// is resolved and checked before anything connects to it. A host the
+/// policy does not open, listed after one that fails, is refused and never
+/// reached; opened, it is the one connected to.
+#[tokio::test]
+async fn every_host_of_a_list_is_checked_before_it_is_connected_to() {
+    let s = server(Mode::Answer).await;
+    let down = closed_port().await;
+    let url = format!(
+        "postgres://user:pw@127.0.0.1:{down},127.0.0.1:{}/db?sslmode=disable",
+        s.addr.port()
+    );
+    // Only the first host's port is opened: it refuses the connection,
+    // and the second is never connected to.
+    let first_only = ConnectPolicy::allowing(vec![format!("127.0.0.1:{down}").parse().unwrap()]);
+    let c = connectors_for(first_only, &url, 2);
+    let (result, logs) = logged(c.call("c", far(), "main", select(), None)).await;
+    assert_eq!(
+        result.unwrap_err(),
+        Failure::Unavailable(CONNECT_FAILED.into())
+    );
+    assert_eq!(s.seen.accepted.load(Ordering::SeqCst), 0);
+    // The cause the operator sees is the policy's refusal.
+    assert!(logs.contains("refused"), "{logs}");
+    eventually("the slot freed", || c.counts("main") == Some((0, 0, 0))).await;
+    // The same through a name: a host whose name resolves to an address
+    // the policy does not open is refused the same way.
+    let port = s.addr.port();
+    let named = ConnectPolicy::allowing(vec![format!("127.0.0.1:{down}").parse().unwrap()])
+        .resolving_with(move |_, _| Ok(vec![SocketAddr::from(([127, 0, 0, 1], port))]));
+    let c = connectors_for(
+        named,
+        &format!("postgres://user:pw@127.0.0.1:{down},db2.test:{port}/db?sslmode=disable"),
+        2,
+    );
+    assert!(c.call("c", far(), "main", select(), None).await.is_err());
+    assert_eq!(s.seen.accepted.load(Ordering::SeqCst), 0);
+    // Both opened: the first fails, the second answers.
+    let both = ConnectPolicy::allowing(vec![
+        format!("127.0.0.1:{down}").parse().unwrap(),
+        s.addr.to_string().parse().unwrap(),
+    ]);
+    let c = connectors_for(both, &url, 2);
+    assert!(c.call("c", far(), "main", select(), None).await.is_ok());
+    assert_eq!(s.seen.accepted.load(Ordering::SeqCst), 1);
+    // A private host listed after one that answers is not reached.
+    let c = connectors_for(
+        opened(s.addr),
+        &format!(
+            "postgres://user:pw@127.0.0.1:{},10.9.9.9:5432/db?sslmode=disable",
+            s.addr.port()
+        ),
+        2,
+    );
+    assert!(c.call("c", far(), "main", select(), None).await.is_ok());
+    assert_eq!(s.seen.accepted.load(Ordering::SeqCst), 2);
+}
+
+/// A kind that sends each call to the endpoint its statement names
+/// (`SELECT <port>` on the loopback), none for port 0: the shape of a
+/// cluster's per-shard routing, for the pool's side of it.
+struct ByPort;
+
+fn port_of(work: &Work) -> Option<u16> {
+    match work {
+        Work::Query(s) => s.sql.strip_prefix("SELECT ")?.parse().ok(),
+        _ => None,
+    }
+}
+
+impl super::endpoints::Endpoints for ByPort {
+    fn to_try(
+        &self,
+        _: &crate::secrets::ConnectionUrl,
+        work: &Work,
+    ) -> Vec<crate::secrets::Endpoint> {
+        port_of(work)
+            .filter(|p| *p != 0)
+            .map(|port| {
+                vec![crate::secrets::Endpoint {
+                    host: "127.0.0.1".into(),
+                    port,
+                }]
+            })
+            .unwrap_or_default()
+    }
+
+    fn fit(&self, conn: &super::pool::Conn, work: &Work) -> super::endpoints::Fit {
+        if Some(conn.at.port) == port_of(work) {
+            super::endpoints::Fit::Use
+        } else {
+            super::endpoints::Fit::Skip
+        }
+    }
+}
+
+fn by_port(_: &crate::secrets::ConnectionUrl) -> Box<dyn super::endpoints::Endpoints> {
+    Box::new(ByPort)
+}
+
+fn to(port: u16) -> Work {
+    Work::Query(Statement {
+        sql: format!("SELECT {port}"),
+        params: Vec::new(),
+        rows: true,
+    })
+}
+
+/// A binding's connections to several endpoints are held under its one
+/// `pool` bound: an idle connection serves only the calls its kind says
+/// it fits, one that serves other calls is closed (the oldest first) to
+/// make room rather than starve a call, and the bound holds under load.
+/// An endpoint a kind names is checked by the policy like a listed host.
+#[tokio::test]
+async fn one_bound_holds_connections_to_several_endpoints() {
+    let (a, b, d) = (
+        server(Mode::Answer).await,
+        server(Mode::Answer).await,
+        server(Mode::Answer).await,
+    );
+    let loopback = || ConnectPolicy::allowing(vec!["127.0.0.1/32".parse().unwrap()]);
+    let c = Arc::new(connectors_for(loopback(), &plain_url(a.addr), 2).steering(by_port));
+    let accepted = |s: &Server| s.seen.accepted.load(Ordering::SeqCst);
+    let (pa, pb, pd) = (a.addr.port(), b.addr.port(), d.addr.port());
+    c.call("c", far(), "main", to(pa), None).await.unwrap();
+    // Not full: an idle connection to `a` stays, and `b` gets its own.
+    c.call("c", far(), "main", to(pb), None).await.unwrap();
+    assert_eq!((accepted(&a), accepted(&b)), (1, 1));
+    assert_eq!(c.counts("main"), Some((2, 0, 0)));
+    // An idle connection to the right endpoint is reused.
+    c.call("c", far(), "main", to(pa), None).await.unwrap();
+    assert_eq!(accepted(&a), 1);
+    // Full of connections to other endpoints: the oldest idle one (to
+    // `b`) is closed for the new one; the bound holds.
+    c.call("c", far(), "main", to(pd), None).await.unwrap();
+    assert_eq!(accepted(&d), 1);
+    assert_eq!(c.counts("main"), Some((2, 0, 0)));
+    eventually("b's connection closed", || {
+        b.seen.closed.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    c.call("c", far(), "main", to(pa), None).await.unwrap();
+    assert_eq!(accepted(&a), 1);
+    // No endpoint for a call: unavailable, nothing opened, no slot kept.
+    assert_eq!(
+        c.call("c", far(), "main", to(0), None).await.unwrap_err(),
+        Failure::Unavailable(CONNECT_FAILED.into())
+    );
+    assert_eq!(c.counts("main"), Some((2, 0, 0)));
+    // Under load across the three endpoints, never more than `pool`.
+    let done = Arc::new(AtomicBool::new(false));
+    let most = Arc::new(AtomicUsize::new(0));
+    let sampler = {
+        let (c, done, most) = (Arc::clone(&c), Arc::clone(&done), Arc::clone(&most));
+        tokio::spawn(async move {
+            while !done.load(Ordering::SeqCst) {
+                if let Some((idle, in_use, closing)) = c.counts("main") {
+                    most.fetch_max(idle + in_use + closing, Ordering::SeqCst);
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+    };
+    let calls: Vec<_> = (0..12)
+        .map(|i| {
+            let c = Arc::clone(&c);
+            let port = [pa, pb, pd][i % 3];
+            tokio::spawn(async move {
+                let mut ok = 0;
+                for _ in 0..5 {
+                    if c.call("c", far(), "main", to(port), None).await.is_ok() {
+                        ok += 1;
+                    }
+                }
+                ok
+            })
+        })
+        .collect();
+    let mut ok = 0;
+    for call in calls {
+        ok += call.await.unwrap();
+    }
+    done.store(true, Ordering::SeqCst);
+    sampler.await.unwrap();
+    assert!(ok > 0);
+    assert!(most.load(Ordering::SeqCst) <= 2, "{most:?}");
+    // An endpoint a kind names goes through the policy as a listed host:
+    // with only `a` opened, a call routed to `b` reaches nothing.
+    let before = accepted(&b);
+    let only_a = connectors_for(opened(a.addr), &plain_url(a.addr), 2).steering(by_port);
+    assert_eq!(
+        only_a
+            .call("c", far(), "main", to(pb), None)
+            .await
+            .unwrap_err(),
+        Failure::Unavailable(CONNECT_FAILED.into())
+    );
+    assert_eq!(accepted(&b), before);
+}
+
+/// What a node does with a URL its parser refuses (a node of 0.14 with a
+/// URL of several hosts, which the floor keeps from it): the set opens,
+/// that binding's calls are refused naming it, and the other bindings
+/// serve as before.
+#[tokio::test]
+async fn a_url_the_node_cannot_read_fails_only_its_bindings_calls() {
+    let s = server(Mode::Answer).await;
+    let c = AppConnectors::new(
+        crate::metrics::app_labels("t", "a"),
+        opened(s.addr),
+        BTreeMap::new(),
+    );
+    c.set_bindings(BTreeMap::from([
+        ("main".to_owned(), binding(2, &["c"])),
+        ("other".to_owned(), binding(2, &["c"])),
+    ]));
+    c.set_sealed(BTreeMap::from([
+        ("main".to_owned(), plain_url(s.addr)),
+        (
+            "other".to_owned(),
+            "postgres://zq7user:Zq7Secret@a,b,c,d,e,f,g,h,zq7host/zq7db".to_owned(),
+        ),
+    ]));
+    let e = c
+        .call("c", far(), "other", select(), None)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        e,
+        Failure::NotAllowed("connection other: its URL is refused".into())
+    );
+    assert!(c.call("c", far(), "main", select(), None).await.is_ok());
+    assert_eq!(s.seen.accepted.load(Ordering::SeqCst), 1);
 }

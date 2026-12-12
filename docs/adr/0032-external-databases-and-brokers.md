@@ -28,6 +28,9 @@
   [ADR 0044](0044-traces.md) (traces) and
   [ADR 0046](0046-a-write-acknowledged-once-another-node-holds-it.md)
   (`peer-held` classes).
+- Amended 2026-12-12 (0.15.0): a connection's URL may list several
+  hosts, each checked by the connection policy; see "Amendment of
+  2026-12-12" at the end.
 - Amends: ADR 0016 (a secrets scope for connections), ADR 0026 (a
   `[connections]` table), and the `actor` and `front` worlds (a new
   imported package).
@@ -730,7 +733,8 @@ per app, reserved at start.
 
 - **The host parses the URL itself, with a closed grammar, and the
   driver never sees it.** `postgres://` or `postgresql://`, one user, one
-  password, exactly one host (a name or an IP literal), an optional port,
+  password, exactly one host (a name or an IP literal; from 0.15, up to
+  eight: see "Amendment of 2026-12-12"), an optional port,
   one database, and only these parameters: `sslmode` (`disable`,
   `require`, `verify-ca`, `verify-full`; all but `disable` mean
   `verify-full`), `application_name`, `connect_timeout`. Anything else is
@@ -1173,3 +1177,37 @@ For the package and the pool:
 | Postgres transactions across calls | M |
 | MySQL | M |
 | NATS publish and request | M |
+
+## Amendment of 2026-12-12: several hosts in one URL
+
+Section 9 allowed exactly one host. From 0.15 a URL may list up to eight
+(`host1:5432,host2:5432`, the same syntax for every kind), so a binding
+can follow a primary that moves, or reach a cluster whose nodes it learns
+from its first answer.
+
+- **The grammar.** Each entry is a name or an IP literal (IPv6 in
+  brackets) with its own optional port, the kind's default otherwise. An
+  empty entry, the same host and port twice, or more than eight are
+  refused. Everything else in section 9 is unchanged: `host` and
+  `hostaddr` as parameters, a Unix socket and `target_session_attrs` stay
+  refused.
+- **Where a connection goes is the kind's.** The pool asks the binding's
+  kind which endpoints a new connection may go to, in order, whether the
+  one it opened is the right one, and whether an idle connection still
+  serves a call. The kinds of 0.14 keep their behaviour: the hosts in
+  order, the first that opens. A kind may also name endpoints its server
+  told it of (a cluster's shards); the pool holds connections to every
+  endpoint under the binding's one `pool` bound.
+- **Every address is checked.** A kind names endpoints and never opens a
+  socket. The pool opens each connection through the connection policy,
+  which resolves the endpoint's name itself and checks every address it
+  connects to, whether the endpoint came from the URL or from a server.
+  TLS is verified against the name of the endpoint connected to. A host
+  of the list is never told to the guest, logged or counted.
+- **The gate.** A node of 0.14 refuses such a URL when it opens the
+  binding: the secrets set still opens, and that binding's calls fail
+  with `not-allowed` on that node only. `wasmkeep secrets set` and
+  `reset` therefore write a URL of several hosts only when the app's
+  floor is at 0.15 and every live node of the app runs 0.15 and announces
+  `connect` (`upgrade::CONNECTION_HOSTS`, ADR 0043). A node's own URL
+  file is read by that node alone and is not gated.

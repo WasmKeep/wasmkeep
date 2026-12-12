@@ -32,12 +32,14 @@ file). Its grammar is closed:
 - `redis://` (plain TCP) or `rediss://` (TLS);
 - an optional `user:password@` or `:password@` (a user needs a password;
   without either, no `AUTH` is sent);
-- exactly one host, a name or an IP literal (IPv6 in brackets), and an
-  optional port (6379);
+- one host, a name or an IP literal (IPv6 in brackets), and an optional
+  port (6379); from 0.15, up to eight hosts separated by commas, each
+  with its own port (`:pw@r1,r2:6380` before the index), accepted under the same
+  floor as for [PostgreSQL](connect-postgres.md#declare-the-binding-set-its-url);
 - an optional database index, `/0` to `/9999` (0 when absent).
 
-Anything else (a query such as `?db=1`, a fragment, several hosts, a Unix
-socket) is refused when the secret is set, naming the binding and the
+Anything else (a query such as `?db=1`, a fragment, an empty or repeated
+host, a Unix socket) is refused when the secret is set, naming the binding and the
 reason, never a part of the URL. A binding of kind `redis` whose URL is a
 `postgres://` one, or the other way round, fails its calls with
 `not-allowed`.

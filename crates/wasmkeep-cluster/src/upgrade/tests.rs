@@ -2292,6 +2292,57 @@ fn a_redis_connection_needs_the_floor_and_the_word() {
     assert!(e.contains("finalize"), "{e}");
 }
 
+/// ADR 0032, section 9 as amended for 0.15: a secrets write that gives a
+/// connection a URL with several hosts needs the floor at 0.15 and every
+/// live node at 0.15 announcing `connect`. A node of 0.14 (whose parser
+/// refuses the URL) is named before the floor; a write that adds no such
+/// URL is never asked.
+#[test]
+fn a_url_with_several_hosts_needs_the_floor_at_0_15() {
+    let words = "take front ends flush rate_limits assets apart connect connect-redis";
+    let new = node("new", "0.15.0", "live", words);
+    let old = node("old", "0.14.1", "live", words);
+    let quiet = node(
+        "quiet",
+        "0.15.0",
+        "live",
+        "take front ends flush rate_limits assets apart",
+    );
+    assert_eq!(connection_hosts(true, Ok(Some(v(0, 15))), [&new]), Ok(()));
+    let e = connection_hosts(true, Ok(Some(v(0, 14))), [&new]).unwrap_err();
+    assert!(matches!(e, Blocked::Floor { .. }), "{e}");
+    let e = e.to_string();
+    assert!(
+        e.contains("connection url hosts") && e.contains("0.15") && e.contains("finalize"),
+        "{e}"
+    );
+    // Beside an older node, the node is named before the floor.
+    for floor in [v(0, 14), v(0, 15)] {
+        let e = connection_hosts(true, Ok(Some(floor)), [&new, &old]).unwrap_err();
+        assert!(matches!(e, Blocked::OlderNodes { .. }), "{e}");
+        assert!(e.to_string().contains("old (0.14.1)"), "{e}");
+    }
+    assert!(matches!(
+        connection_hosts(true, Ok(Some(v(0, 15))), [&new, &quiet]),
+        Err(Blocked::Nodes {
+            word: "connect",
+            ..
+        })
+    ));
+    assert!(matches!(
+        connection_hosts(true, Err(Unknown { len: 3 }), [&new]),
+        Err(Blocked::FloorUnreadable { .. })
+    ));
+    // Nothing is asked of a write without such a URL.
+    for floor in [Ok(Some(v(0, 13))), Err(Unknown { len: 3 })] {
+        assert_eq!(connection_hosts(false, floor, [&old]), Ok(()));
+    }
+    assert_eq!(
+        format("connection url hosts").map(|r| r.since),
+        Some(CONNECTION_HOSTS_SINCE)
+    );
+}
+
 /// A move request with an id (ADR 0017, amendment of 2026-12-10) is
 /// written only once the app's floor is at 0.14 and no live node is
 /// older: a node of 0.13 skips its key and never expires it.

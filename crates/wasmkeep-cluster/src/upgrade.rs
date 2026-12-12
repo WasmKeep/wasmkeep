@@ -365,6 +365,59 @@ pub fn connect_redis<'a>(
     gate(&CONNECT_REDIS, floor, live)
 }
 
+/// The version from which a connection's URL may list several hosts.
+pub const CONNECTION_HOSTS_SINCE: Minor = m(0, 15);
+
+/// The row of a connection URL that lists several hosts
+/// (`host1:5432,host2:5432`, ADR 0032, section 9 as amended for 0.15): a
+/// node before 0.15 refuses such a URL when it opens the binding, so that
+/// binding's calls fail on it (the set still opens: a node does not check
+/// the URLs of a set it opens). A `_connection` secret that holds one is
+/// written only when the app's floor is at 0.15 and every live node of the
+/// app runs 0.15 or later and announces `connect`. Unlike a URL of a kind
+/// (see [`CONNECT_REDIS`]), this form is gated: a node that refuses it
+/// would fail calls that a newer node serves.
+pub const CONNECTION_HOSTS: Format = row(
+    "connection url hosts",
+    CONNECTION_HOSTS_SINCE,
+    Rule::Gate(&["connect"]),
+    "a_url_the_node_cannot_read_fails_only_its_bindings_calls",
+);
+
+/// Whether a secrets write that gives a connection a URL with several
+/// hosts (`adds`) may be written now ([`CONNECTION_HOSTS`]): every live
+/// node of the app at 0.15 or later, the floor at 0.15, and every node
+/// announcing `connect`. An older live node is named first: it is what
+/// blocks, and the finalize would be refused beside it. Nothing is asked
+/// of a write that adds no such URL. A node's own URL file is not a
+/// cluster format: the node that reads it judges it at its start.
+///
+/// # Errors
+/// What blocks, and what to do.
+pub fn connection_hosts<'a>(
+    adds: bool,
+    floor: Result<Option<Minor>, floor::Unknown>,
+    live: impl IntoIterator<Item = &'a NodeInfo> + Clone,
+) -> Result<(), Blocked> {
+    if !adds {
+        return Ok(());
+    }
+    let nodes: Vec<String> = live
+        .clone()
+        .into_iter()
+        .filter(|n| Minor::of_node_version(&n.version).is_none_or(|v| v < CONNECTION_HOSTS_SINCE))
+        .map(|n| format!("{} ({})", n.id, n.version))
+        .collect();
+    if !nodes.is_empty() {
+        return Err(Blocked::OlderNodes {
+            format: CONNECTION_HOSTS.name,
+            needs: CONNECTION_HOSTS_SINCE,
+            nodes,
+        });
+    }
+    gate(&CONNECTION_HOSTS, floor, live)
+}
+
 /// The row of a move request with an id of its own
 /// (`<target>.<id>`, [`crate::control::checked_move_key_with_id`]; ADR
 /// 0017, amendment of 2026-12-10): new in 0.14, behind the floor, with no
@@ -571,6 +624,7 @@ pub const FORMATS: &[Format] = &[
     ),
     CONNECTION_SECRETS,
     CONNECT_REDIS,
+    CONNECTION_HOSTS,
     row(
         "wasmkeep-app-deleted 1",
         m(0, 4),

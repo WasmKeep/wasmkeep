@@ -40,9 +40,24 @@ log line, metric, trace or error. The URL is
 `postgres://` (or `postgresql://`) followed by `user:password@host:port/database`
 (the port optional), with only these
 parameters: `sslmode` (`disable`, `require`, `verify-ca`, `verify-full`),
-`application_name` and `connect_timeout`. Anything else (several hosts, a
-Unix socket, `options`, client certificates) is refused when the secret
-is set, naming the binding and the reason, never a part of the URL.
+`application_name` and `connect_timeout`. Anything else (a Unix socket,
+`options`, `target_session_attrs`, client certificates) is refused when
+the secret is set, naming the binding and the reason, never a part of the
+URL.
+
+From 0.15 the URL may list up to eight hosts, separated by commas, each
+with its own port (5432 when it gives none):
+`user:password@db1:5432,db2:6432` in place of `user:password@host:port`. An empty
+entry, or the same host and port twice, is refused. A new connection
+goes to the first host of the list that accepts it; each host's
+addresses are checked against `--allow-connection` before anything
+connects to them, as for one host, and TLS is verified against the name
+of the host connected to. Such a URL is accepted by `wasmkeep secrets`
+only once every node of the app runs 0.15 or later and the app's upgrade
+floor is at 0.15 (`wasmkeep cluster upgrade finalize`): a node of 0.14
+refuses the URL, and would fail that binding's calls. A node's own file
+(`--connection`, `[dev] connections`) is read by that node alone and is
+not gated.
 
 A node without the app's secrets takes the URL from a file:
 `wasmkeep serve --connection main=FILE` (the file readable by the

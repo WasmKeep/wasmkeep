@@ -6,7 +6,7 @@ use super::{ROOTED_TOKEN, Writes, hex, limits};
 use crate::access::AccessRules;
 use crate::actor::FRONT_CLASS as FRONT;
 use crate::env::Vars;
-use crate::secrets::valid_binding;
+use crate::secrets::{planned_kind, valid_binding};
 
 /// What `current` points at.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -412,10 +412,10 @@ pub struct Manifest {
 }
 
 /// The connection kinds this version carries (ADR 0032, section 2); the
-/// others are refused by name until their own change brings them.
+/// others are refused by name until their own change brings them, the
+/// planned ones ([`crate::secrets::PLANNED_KINDS`]) naming the release that
+/// adds them.
 pub const CONNECTION_KINDS: &[&str] = &["postgres", "redis"];
-/// The kinds the record plans, refused with a sentence of their own.
-pub(super) const PLANNED_KINDS: &[&str] = &["mysql", "nats"];
 /// At most this many connections in a version (ADR 0032, section 3).
 pub const MAX_CONNECTIONS: usize = 8;
 /// A binding's pool when the file says nothing (ADR 0032, section 7).
@@ -462,9 +462,10 @@ impl Connection {
             ));
         }
         if !CONNECTION_KINDS.contains(&self.kind.as_str()) {
-            return Err(if PLANNED_KINDS.contains(&self.kind.as_str()) {
+            return Err(if let Some(release) = planned_kind(&self.kind) {
                 format!(
-                    "connection {binding}: kind `{}` is not built yet; this version carries {}",
+                    "connection {binding}: kind `{}` is not built yet (WasmKeep {release} adds \
+                     it); this version carries {}",
                     self.kind,
                     CONNECTION_KINDS.join(", ")
                 )
