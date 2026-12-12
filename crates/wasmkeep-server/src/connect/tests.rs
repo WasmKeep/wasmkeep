@@ -81,6 +81,9 @@ struct Seen {
     old: AtomicBool,
     /// Every startup parameter received, by name.
     startup: Mutex<Vec<String>>,
+    /// Sessions open when the last cancel request arrived, its own
+    /// included.
+    open_at_cancel: AtomicUsize,
 }
 
 const PRIMARY: u8 = 0;
@@ -184,6 +187,8 @@ async fn run_session<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     let mut rest = vec![0u8; len - 8];
     socket.read_exact(&mut rest).await?;
     if code == 80_877_102 {
+        seen.open_at_cancel
+            .store(seen.open.load(Ordering::SeqCst), Ordering::SeqCst);
         seen.cancels.fetch_add(1, Ordering::SeqCst);
         return Ok(());
     }
@@ -2272,4 +2277,36 @@ async fn a_change_of_keys_builds_a_new_pool() {
         c.call("c", far(), "main", insert(), None).await,
         Err(Failure::NotAllowed(_))
     ));
+}
+
+/// Through a pooler, a statement given up on is cancelled while the
+/// connection that sent it is still open (a pooler forwards a cancel only
+/// for a client still connected), holding a second socket of the node's
+/// budget meanwhile; both are given back once the cancel was answered.
+#[tokio::test]
+async fn through_a_pooler_the_cancel_goes_before_the_close_within_the_socket_budget() {
+    let s = server(Mode::Stall).await;
+    let c = keyed(opened(s.addr), &plain_url(s.addr), false, true);
+    let sockets = c.sockets_available();
+    assert_eq!(
+        c.call("c", far(), "main", select(), Some(100))
+            .await
+            .unwrap_err(),
+        Failure::Timeout
+    );
+    eventually("the cancel sent", || {
+        s.seen.cancels.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    assert_eq!(
+        s.seen.open_at_cancel.load(Ordering::SeqCst),
+        2,
+        "the stalled session was still open when the cancel came"
+    );
+    eventually("closing ends", || c.counts("main") == Some((0, 0, 0))).await;
+    eventually("the session closed", || {
+        s.seen.closed.load(Ordering::SeqCst) == 2
+    })
+    .await;
+    eventually("every socket back", || c.sockets_available() == sockets).await;
 }

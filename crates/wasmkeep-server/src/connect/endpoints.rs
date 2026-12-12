@@ -84,11 +84,13 @@ pub(super) trait Endpoints: Send + Sync {
     fn to_try(&self, url: &ConnectionUrl, work: &Work) -> Vec<Endpoint>;
 
     /// Whether `conn`, just opened and through its handshake, is on the
-    /// right endpoint. Refused, it is closed and the next endpoint is
-    /// tried. What it is judged by (a startup parameter, a role) is read
-    /// in the kind's handshake: this runs no I/O.
-    fn accept(&self, conn: &Conn) -> bool {
-        let _ = conn;
+    /// right endpoint; `tried` is its endpoint's place in the list
+    /// [`Self::to_try`] gave this connect (a kind that lists a host twice
+    /// tells the rounds apart by it). Refused, it is closed and the next
+    /// endpoint is tried. What it is judged by (a startup parameter, a
+    /// role) is read in the kind's handshake: this runs no I/O.
+    fn accept(&self, conn: &Conn, tried: usize) -> bool {
+        let _ = (conn, tried);
         true
     }
 

@@ -22,7 +22,7 @@
 //! connection is judged by its own handshake, and every address is still
 //! checked by the policy when it is connected to.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Mutex;
 
 use super::endpoints::{Endpoints, Fit, Keys};
@@ -50,9 +50,6 @@ pub(super) struct PgHosts {
     hosts: Vec<Endpoint>,
     /// What each host was last seen as, by the handshakes so far.
     seen: Mutex<HashMap<Endpoint, Seen>>,
-    /// Primaries a `read-only` binding passed over in a connect's first
-    /// round, looking for a standby: taken when met again.
-    passed: Mutex<HashSet<Endpoint>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -66,7 +63,6 @@ impl PgHosts {
             several: url.hosts.len() > 1,
             hosts: url.hosts.clone(),
             seen: Mutex::default(),
-            passed: Mutex::default(),
         }
     }
 
@@ -100,23 +96,19 @@ impl PgHosts {
         hosts
     }
 
-    /// Whether a `read-only` binding takes a session on a primary: when no
-    /// host of the list can be a standby, or on the second round, once the
-    /// first passed it over.
-    fn takes_primary(&self, at: &Endpoint) -> bool {
-        let mut passed = lock(&self.passed);
-        if passed.remove(at) {
+    /// Whether a `read-only` binding takes a session on a primary, met at
+    /// place `tried` of its connect's list: on the second round (the first
+    /// found no standby), or when no other host of the list can be one.
+    /// Judged from the connect's own place in its list, so concurrent
+    /// connects never decide for each other.
+    fn takes_primary(&self, at: &Endpoint, tried: usize) -> bool {
+        if tried >= self.hosts.len() {
             return true;
         }
         let seen = lock(&self.seen);
-        let none_can_be_a_standby = self
-            .hosts
+        self.hosts
             .iter()
-            .all(|h| h == at || matches!(seen.get(h), Some(Seen::Primary | Seen::ReadOnly)));
-        if !none_can_be_a_standby {
-            passed.insert(at.clone());
-        }
-        none_can_be_a_standby
+            .all(|h| h == at || matches!(seen.get(h), Some(Seen::Primary | Seen::ReadOnly)))
     }
 }
 
@@ -143,7 +135,7 @@ impl Endpoints for PgHosts {
         both
     }
 
-    fn accept(&self, conn: &Conn) -> bool {
+    fn accept(&self, conn: &Conn, tried: usize) -> bool {
         if !self.several {
             return true;
         }
@@ -156,13 +148,10 @@ impl Endpoints for PgHosts {
         }
         if self.read_only {
             match seen {
-                Some(Seen::Standby) => {
-                    lock(&self.passed).clear();
-                    true
-                }
+                Some(Seen::Standby) => true,
                 // A primary, or a server whose role is unknown (the probe
                 // always tells it): only when no standby answered.
-                _ => self.takes_primary(&conn.at),
+                _ => self.takes_primary(&conn.at, tried),
             }
         } else {
             seen == Some(Seen::Primary)
@@ -269,15 +258,15 @@ mod tests {
         let u = url("a:5432,b:5432,c:5432");
         let hosts = PgHosts::new(&u, Keys::default());
         assert_eq!(names(&hosts.to_try(&u, &query())), ["a", "b", "c"]);
-        assert!(!hosts.accept(&conn("a", STANDBY)));
-        assert!(!hosts.accept(&conn("b", READ_ONLY)));
-        assert!(!hosts.accept(&conn("b", UNKNOWN)));
-        assert!(hosts.accept(&conn("c", PRIMARY)));
+        assert!(!hosts.accept(&conn("a", STANDBY), 0));
+        assert!(!hosts.accept(&conn("b", READ_ONLY), 1));
+        assert!(!hosts.accept(&conn("b", UNKNOWN), 1));
+        assert!(hosts.accept(&conn("c", PRIMARY), 2));
         // The primary first next time, the hosts seen as not taking writes
         // last; the list is tried once.
         assert_eq!(names(&hosts.to_try(&u, &query())), ["c", "a", "b"]);
         // After a failover: `a` promoted, `c` gone read-only.
-        assert!(hosts.accept(&conn("a", PRIMARY)));
+        assert!(hosts.accept(&conn("a", PRIMARY), 1));
         assert_eq!(hosts.fit(&conn("c", READ_ONLY), &query()), Fit::Close);
         assert_eq!(hosts.fit(&conn("c", STANDBY), &query()), Fit::Close);
         assert_eq!(names(&hosts.to_try(&u, &query())), ["a", "b", "c"]);
@@ -287,7 +276,7 @@ mod tests {
         // unaware: closed too, by what the binding saw of `c`.
         assert_eq!(hosts.fit(&conn("c", PRIMARY), &query()), Fit::Close);
         // `c` taking writes again, judged at a handshake: kept.
-        assert!(hosts.accept(&conn("c", PRIMARY)));
+        assert!(hosts.accept(&conn("c", PRIMARY), 2));
         assert_eq!(hosts.fit(&conn("c", PRIMARY), &query()), Fit::Use);
     }
 
@@ -301,24 +290,30 @@ mod tests {
         let hosts = PgHosts::new(&u, keys);
         // Two rounds: a standby first, a primary on the second.
         assert_eq!(names(&hosts.to_try(&u, &query())), ["p", "s", "p", "s"]);
-        assert!(!hosts.accept(&conn("p", PRIMARY)), "passed over");
-        assert!(hosts.accept(&conn("s", STANDBY)));
+        assert!(!hosts.accept(&conn("p", PRIMARY), 0), "passed over");
+        assert!(hosts.accept(&conn("s", STANDBY), 1));
         assert_eq!(names(&hosts.to_try(&u, &query())), ["s", "p", "s", "p"]);
-        // The standby down: the primary is passed over once, then taken.
-        assert!(!hosts.accept(&conn("p", PRIMARY)));
-        assert!(hosts.accept(&conn("p", PRIMARY)));
+        // The standby down: the primary is passed over on the first round,
+        // taken on the second. Each connect by its own place in its list:
+        // a concurrent connect's second round takes nothing for this one.
+        assert!(!hosts.accept(&conn("p", PRIMARY), 1));
+        assert!(hosts.accept(&conn("p", PRIMARY), 3));
+        assert!(!hosts.accept(&conn("p", PRIMARY), 1));
         // A read-only binding's idle sessions are kept, on any server.
         assert_eq!(hosts.fit(&conn("p", PRIMARY), &query()), Fit::Use);
         assert_eq!(hosts.fit(&conn("s", STANDBY), &query()), Fit::Use);
         // Every host known to be a primary: no standby to wait for.
         let u = url("p:5432,q:5432");
         let hosts = PgHosts::new(&u, keys);
-        assert!(!hosts.accept(&conn("p", PRIMARY)), "q may be a standby");
+        assert!(!hosts.accept(&conn("p", PRIMARY), 0), "q may be a standby");
         assert!(
-            hosts.accept(&conn("q", PRIMARY)),
+            hosts.accept(&conn("q", PRIMARY), 1),
             "no host can be a standby"
         );
-        assert!(hosts.accept(&conn("p", PRIMARY)), "both seen as primaries");
+        assert!(
+            hosts.accept(&conn("p", PRIMARY), 0),
+            "both seen as primaries"
+        );
     }
 
     #[test]
@@ -334,7 +329,7 @@ mod tests {
             );
             assert_eq!(names(&hosts.to_try(&u, &query())), ["a"]);
             for role in [PRIMARY, STANDBY, READ_ONLY, UNKNOWN] {
-                assert!(hosts.accept(&conn("a", role)), "{role:?}");
+                assert!(hosts.accept(&conn("a", role), 0), "{role:?}");
                 assert_eq!(hosts.fit(&conn("a", role), &query()), Fit::Use);
             }
         }

@@ -376,6 +376,7 @@ impl AppConnectors {
             (url, keys),
             size,
             self.policy.max_call + Duration::from_secs(1),
+            Arc::clone(&self.policy.sockets),
         );
         if let Some(old) = state.pools.insert(binding.to_owned(), Arc::clone(&pool)) {
             old.retire();
@@ -740,7 +741,7 @@ async fn open(policy: &ConnectPolicy, pool: &Pool, to_try: &[Endpoint]) -> Resul
         let left = u32::try_from(to_try.len() - i).unwrap_or(u32::MAX);
         let until = now + (deadline - now) / left;
         let why = match open_one(policy, &pool.url, pool.keys, at, until).await {
-            Ok(mut conn) if pool.endpoints.accept(&conn) => {
+            Ok(mut conn) if pool.endpoints.accept(&conn, i) => {
                 conn.hold(socket);
                 return Ok(conn);
             }
@@ -1089,6 +1090,10 @@ pub(super) struct Pool {
     /// `statement_timeout`: how long a statement the host gave up on may
     /// still run on the server.
     server_timeout: Duration,
+    /// The process's connector sockets ([`ConnectPolicy::sockets`]): a
+    /// cancel through a pooler takes a second one while the connection
+    /// it cancels stays open.
+    sockets: Arc<tokio::sync::Semaphore>,
     state: Mutex<PoolState>,
     changed: tokio::sync::Notify,
     retired: AtomicBool,
@@ -1124,6 +1129,7 @@ impl Pool {
         (url, keys): (ConnectionUrl, Keys),
         size: usize,
         server_timeout: Duration,
+        sockets: Arc<tokio::sync::Semaphore>,
     ) -> Arc<Self> {
         let pool = Arc::new(Self {
             app,
@@ -1133,6 +1139,7 @@ impl Pool {
             keys,
             size,
             server_timeout,
+            sockets,
             state: Mutex::default(),
             changed: tokio::sync::Notify::new(),
             retired: AtomicBool::new(false),
@@ -1299,9 +1306,17 @@ impl Pool {
         let socket = conn.socket.take();
         // Through a pooler, a cancel reaches the server session only while
         // the client that sent the statement is still connected to the
-        // pooler: that connection is closed once the cancel was tried,
-        // not before. Directly, it is closed at once.
-        let held = if self.keys.pooler {
+        // pooler: that connection is closed once the cancel was tried, not
+        // before, holding a second socket of the node's budget for the
+        // cancel's own connection meanwhile. With none to spare, or
+        // directly, it is closed at once (through a pooler the statement
+        // then runs on until the server's own timeout).
+        let spare = if self.keys.pooler {
+            Arc::clone(&self.sockets).try_acquire_owned().ok()
+        } else {
+            None
+        };
+        let held = if spare.is_some() {
             Some(conn)
         } else {
             wire::discard(conn);
@@ -1329,6 +1344,7 @@ impl Pool {
             if let Some(conn) = held {
                 wire::discard(conn);
             }
+            drop(spare);
             if !answered {
                 tokio::time::sleep_until(started + until).await;
             }
