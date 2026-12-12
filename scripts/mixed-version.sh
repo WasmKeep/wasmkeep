@@ -2971,19 +2971,29 @@ if [ $markers_required = 1 ]; then
   if [ -n "$(s3obj "state/$SIDE_APP/leases/t/gone")" ]; then pass "nothing was cleaned at start"
   else fail "the marker of t/gone was removed by the refused start"; fi
   if kill -0 "${pid[d]}" 2>/dev/null; then stop_node d; else wait "${pid[d]}" 2>/dev/null; pid[d]=; fi
-  # From a new side of 0.15 the cleanup is the old release's (0.14), the
-  # last that has it: the refusal names it, and the new CLI has none.
-  clean_side=new
-  if minor_ge "$new_minor" 0.15; then
-    clean_side=old
-    if tail -n +"$log_from" "$run/d.log" | grep -F 'wasmkeep cluster markers clean' | grep -qF 'of 0.14'; then pass "node d (new) names the cleanup of 0.14"
+  # `cluster markers clean` was removed in 0.15: the cleanup is run by a
+  # side whose binary still has it (the old one, 0.14, from a new side of
+  # 0.15). A new side without it names the cleanup of 0.14 and refuses the
+  # command; with neither side having it, 0.14's end state is written by
+  # hand (the marker folded into the floor, deleted, `markers none`).
+  has_markers() { "$1" cluster markers --help >/dev/null 2>&1; }
+  clean_side=""
+  if has_markers "$new_bin"; then clean_side=new; elif has_markers "$old_bin"; then clean_side=old; fi
+  if ! has_markers "$new_bin"; then
+    if tail -n +"$log_from" "$run/d.log" | grep -F 'wasmkeep cluster markers clean' | grep -qF 'with a `wasmkeep` of 0.14'; then pass "node d (new) names the cleanup of 0.14"
     else fail "node d (new) on the uncleaned $SIDE_APP does not name the cleanup of 0.14: $said"; fi
     run_cli marks-gone new cluster markers clean --bucket "$BUCKET" --app "$SIDE_APP" --yes
-    if [ "$RC" != 0 ]; then pass "the new CLI has no cluster markers (exit $RC)"
-    else fail "the new CLI ran cluster markers clean: $OUT"; fi
+    if [ "$RC" = 2 ] && grep -qi 'unrecognized subcommand' "$run/marks-gone.txt"; then pass "the new CLI has no cluster markers (exit 2, unrecognized subcommand)"
+    else fail "the new CLI's cluster markers clean: exit $RC (want 2, unrecognized subcommand): $OUT"; fi
   fi
-  run_cli marks-clean "$clean_side" cluster markers clean --bucket "$BUCKET" --app "$SIDE_APP" --yes
-  [ "$RC" = 0 ] || fail "$clean_side CLI cluster markers clean of $SIDE_APP: exit $RC: $OUT"
+  if [ -n "$clean_side" ]; then
+    run_cli marks-clean "$clean_side" cluster markers clean --bucket "$BUCKET" --app "$SIDE_APP" --yes
+    [ "$RC" = 0 ] || fail "$clean_side CLI cluster markers clean of $SIDE_APP: exit $RC: $OUT"
+  else
+    s3 "state/$SIDE_APP/generation-floor" -X PUT --data-binary $'wasmkeep-generation-floor 1\n41\nmarkers none\n' >/dev/null \
+      || fail "writing the cleaned generation floor of $SIDE_APP failed"
+    del_obj "state/$SIDE_APP/leases/t/gone"
+  fi
   start_side "$new_bin"
   if wait_ready d 90; then
     req POST d /actor/t/gone/durable

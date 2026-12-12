@@ -536,7 +536,9 @@ acquisition), now says to run it with a `wasmkeep` of `0.14`. An app is
 cleaned before its first node of `0.15`: once its upgrade floor is
 `0.15`, a `0.14` CLI is refused as older than the floor. A finalize at
 `0.15` cannot reach an uncleaned app, since it needs a node of `0.15` to
-have served it. The restore in place keeps reading a marker's number as
+have served it. The other way through is a whole-app restore in place
+with a `0.15` CLI, which collects the markers' numbers before it clears
+the state and leaves `markers none`. The restore in place keeps reading a marker's number as
 a seed; the per-actor lease from before node leases (`version 1`) is no
 longer decoded, and a restore that meets one fails, naming the cleanup
 of `0.14`.

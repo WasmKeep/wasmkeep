@@ -170,8 +170,11 @@ Do it before the roll: once the app's upgrade floor is 0.15, a 0.14
 `wasmkeep` is refused as older than the floor, and the app's nodes of
 0.15 cannot start on it. A finalize at 0.15 cannot reach an uncleaned
 app (it needs a node of 0.15 to have served it, and none starts there),
-so the way through is always the cleanup with 0.14 first. Take a backup
-before the roll.
+so the way through is the cleanup with 0.14 first. The one other way is
+a whole-app `backup restore --in-place` of the app with a 0.15
+`wasmkeep`: it collects each marker's generation before it clears the
+app's state, and leaves the generation floor at `markers none`. Take a
+backup before the roll.
 
 A tenant whose actor state is still in the layout before 0.4.0, or a
 bucket prefix a 0.8.x `cluster migrate` holds, is refused by every node
