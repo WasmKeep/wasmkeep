@@ -519,36 +519,48 @@ async fn released(b: &ObjectStoreBucket, id: &str, at: u64) {
 
 /// A live lease of the app not written for the removal period, by its own
 /// date and by the bucket's, is fenced (#483, ADR 0054 section 8), and the
-/// next round that reads it fenced removes it. A live lease whose date is
-/// old but which the bucket shows written lately (a node whose clock is
-/// behind) is left alone, as is the remover's own.
+/// next round that reads it fenced removes it; the paused process's next
+/// conditional heartbeat is refused. A live peer the bucket shows written
+/// lately is never fenced, even by a remover whose clock went two days
+/// ahead: the bucket's age is taken against the listing's latest write,
+/// not against this node's clock.
 #[tokio::test]
 async fn a_live_lease_not_written_for_the_period_is_fenced_then_removed() {
-    let b = bucket();
+    let inner = bucket();
     let start = now();
-    finalized(&b).await;
+    finalized(&inner).await;
     put(
-        &b,
+        &inner,
         "nodes/stale",
         body("acme/shop", "stale", "0.9.0", "live", start - 2 * DAY),
     )
     .await;
-    // Written now by the bucket's clock: not fenced, whatever its date.
-    let mut r = Remover::new();
-    let early = round(&mut r, &b, start).await;
-    assert!(early.is_idle(), "{early:?}");
-    assert!(present(&b, "nodes/stale").await);
-    // Two days later by the bucket's clock too.
-    let later = start + 2 * DAY;
     put(
-        &b,
-        "nodes/a",
-        body("acme/shop", "a", "0.15.0", "live", later),
+        &inner,
+        "nodes/peer",
+        body("acme/shop", "peer", "0.15.0", "live", start),
     )
     .await;
-    // The paused process's last write: what its next heartbeat names.
+    put(
+        &inner,
+        "nodes/a",
+        body("acme/shop", "a", "0.15.0", "live", start),
+    )
+    .await;
+    let clock = std::cell::Cell::new(start);
+    let b = Timed::new(inner, &clock);
+    let ahead = start + 2 * DAY;
+    // Both written just now by the bucket's clock: neither is fenced, the
+    // remover's clock two days ahead notwithstanding.
+    let mut r = Remover::new();
+    clock.set(ahead);
+    let early = timed_round(&mut r, &b).await;
+    assert!(early.is_idle(), "{early:?}");
+    // The bucket shows `stale` unwritten for two days.
+    b.aged.borrow_mut().insert("nodes/stale".into(), 2 * DAY);
     let (_, paused) = b.get("nodes/stale").await.unwrap().unwrap();
-    let fenced = round(&mut r, &b, later).await;
+    clock.set(ahead + 1);
+    let fenced = timed_round(&mut r, &b).await;
     assert_eq!(fenced.fenced, ["stale"], "{fenced:?}");
     assert!(fenced.removed.is_empty(), "{fenced:?}");
     let (lease, _) = b.get("nodes/stale").await.unwrap().unwrap();
@@ -560,18 +572,32 @@ async fn a_live_lease_not_written_for_the_period_is_fenced_then_removed() {
         "the fence keeps the date"
     );
     // Read again, fenced: removed by the same steps as a released lease.
-    let removed = round(&mut r, &b, later + 1).await;
+    clock.set(ahead + 2);
+    let removed = timed_round(&mut r, &b).await;
     assert_eq!(removed.removed, ["stale"], "{removed:?}");
-    assert!(!present(&b, "nodes/stale").await);
-    assert!(present(&b, "nodes/a").await);
+    assert!(!present(&b.inner, "nodes/stale").await);
+    assert!(present(&b.inner, "nodes/peer").await);
     // The paused process comes back: its conditional heartbeat is refused,
     // and it stops, as after any fence.
-    let heartbeat = body("acme/shop", "stale", "0.9.0", "live", later);
+    let heartbeat = body("acme/shop", "stale", "0.9.0", "live", ahead);
     assert_eq!(
         b.replace("nodes/stale", heartbeat, &paused).await,
         Err(BucketError::Conflict)
     );
-    assert!(!present(&b, "nodes/stale").await);
+    assert!(!present(&b.inner, "nodes/stale").await);
+}
+
+async fn timed_round(r: &mut Remover, b: &Timed<'_>) -> Round {
+    r.round(
+        b,
+        &crate::lease::tests::At(b.clock),
+        "acme/shop",
+        &settings(),
+        std::future::pending,
+        || true,
+    )
+    .await
+    .unwrap()
 }
 
 /// Small bounds, so a sweep crosses pages and apps over several rounds.
@@ -748,6 +774,21 @@ struct Timed<'a> {
     in_flight: std::cell::Cell<usize>,
     most: std::cell::Cell<usize>,
     gets: std::cell::Cell<usize>,
+    /// Keys of `nodes/` listed as written this long before they were.
+    aged: std::cell::RefCell<HashMap<String, u64>>,
+}
+
+impl<'a> Timed<'a> {
+    fn new(inner: ObjectStoreBucket, clock: &'a std::cell::Cell<u64>) -> Self {
+        Self {
+            inner,
+            clock,
+            in_flight: std::cell::Cell::new(0),
+            most: std::cell::Cell::new(0),
+            gets: std::cell::Cell::new(0),
+            aged: std::cell::RefCell::default(),
+        }
+    }
 }
 
 const LIST_MS: u64 = 50;
@@ -791,7 +832,14 @@ impl Bucket for Timed<'_> {
 
 impl Keys for Timed<'_> {
     async fn list_keys(&self, prefix: &str) -> Result<Vec<(String, u64)>, BucketError> {
-        self.inner.list_keys(prefix).await
+        let mut listed = self.inner.list_keys(prefix).await?;
+        let aged = self.aged.borrow();
+        for (key, modified) in &mut listed {
+            if let Some(by) = aged.get(key.as_str()) {
+                *modified = modified.saturating_sub(*by);
+            }
+        }
+        Ok(listed)
     }
     async fn put_empty(&self, key: &str) -> Result<(), BucketError> {
         self.inner.put_empty(key).await
@@ -909,13 +957,7 @@ async fn with_100000_records_each_round_stays_inside_its_budget() {
     }
     put(&inner, "state/acme/shop/owners/c/z", record_naming("n")).await;
     let clock = std::cell::Cell::new(start);
-    let b = Timed {
-        inner,
-        clock: &clock,
-        in_flight: std::cell::Cell::new(0),
-        most: std::cell::Cell::new(0),
-        gets: std::cell::Cell::new(0),
-    };
+    let b = Timed::new(inner, &clock);
     let s = settings();
     let mut r = Remover::new();
     let first = sweep(&mut r, &b, &clock, &s).await;

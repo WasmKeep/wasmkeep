@@ -2266,7 +2266,10 @@ check, since no write of the instance can have landed there.
   `released` ones), and then a retry of that create landing over the
   absence. The retry succeeds, so nothing tells the start that its
   instance was ended. Deleting a fenced lease is outside supported
-  operation, as deleting a live one is.
+  operation, as deleting a live one is. (From 0.15 the live nodes also
+  remove a `fenced` lease, ADR 0054 section 8, but only once it is older
+  than the removal period, a day by default: far past any retry of a
+  start's create, which ends within its attempts.)
 - Nodes of 0.10.0 and before keep the old start and can still break the
   premise in a cluster beside 0.10.1 nodes: it needs a first write that
   landed without an answer and then ttl plus grace without the bucket on

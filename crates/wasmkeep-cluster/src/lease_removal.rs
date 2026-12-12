@@ -709,6 +709,11 @@ impl Remover {
             })
             .collect();
         let keys: HashSet<&str> = listed.iter().map(|(k, _)| k.as_str()).collect();
+        // The bucket's time, as near as the listing tells it: the latest
+        // write under `nodes/` (this node's own lease among them). Never
+        // this node's clock, which may have stepped ahead since its start.
+        let bucket_now = listed.iter().map(|(_, m)| *m).max().unwrap_or(0);
+        let listed_at: HashMap<&str, u64> = listed.iter().map(|(k, m)| (k.as_str(), *m)).collect();
         self.seen.retain(|key, _| keys.contains(key.as_str()));
         self.held
             .retain(|key, until| keys.contains(key.as_str()) && *until > started);
@@ -792,19 +797,23 @@ impl Remover {
             .max(least_age_ms(&settings.config, settings.horizon_ms));
 
         // Live leases of this app not written for the removal period, by
-        // the node's own date and by the bucket's: fenced, as a takeover
+        // the node's own date and, as listed now, by the bucket's against
+        // its latest write (a clock of this node gone ahead fences no
+        // live peer): fenced, as a takeover
         // fences, and removed once read again as fenced (#483).
         let mut stale_live: Vec<(u64, String, String)> = self
             .seen
             .iter()
-            .filter_map(|(key, (modified, seen))| match seen {
+            .filter_map(|(key, (_, seen))| match seen {
                 Seen::Live {
                     app: of,
                     instance,
                     written_at_ms,
                 } if of == app
                     && started.saturating_sub(*written_at_ms) > least
-                    && started.saturating_sub(*modified) > least =>
+                    && listed_at
+                        .get(key.as_str())
+                        .is_some_and(|m| bucket_now.saturating_sub(*m) > least) =>
                 {
                     Some((*written_at_ms, key.clone(), instance.clone()))
                 }

@@ -323,7 +323,10 @@ none of them.
 
 **Before the finalize a `0.15` node writes exactly what `0.14` does.**
 The paged listings of section 6 and section 8 read differently and
-write nothing new, so they ship ungated. A `0.14` node therefore never
+write nothing new, so they ship ungated. Section 8's removal of fenced
+and stale leases writes only what `0.14` already writes and reads (a
+fence, the mark, its delete), each conditional; a `0.14` node beside it
+finds a removed lease as after `cluster forget`. A `0.14` node therefore never
 meets a mark or an `ended/` entry: none is written while it can be live,
 and after the finalize it cannot start.
 
@@ -373,7 +376,16 @@ one, once no record names it. A `live` lease not written for the
 removal period is first fenced by the remover, by the conditional write
 a takeover already makes, and is then a fenced one. A process that was
 paused and comes back finds its conditional heartbeat refused and
-stops, as after any fence.
+stops, as after any fence. Its age is judged by its `written_at` and by
+the bucket's last-modified time against the latest write the listing of
+`nodes/` shows, never against the remover's clock alone, so a remover
+whose clock went ahead fences no live peer. A node starting under the id
+whose ended lease is removed during its start check checks again over
+the absence, as for a released one. What stays open: a process resumed
+with a wall clock stale by more than its lease (a suspended machine, before
+time sync) may write a record naming itself after its fenced lease was
+removed; that record is then freed only by `cluster fence` or a start
+under that id.
 
 ### 9. What `0.14` plans, not decided here
 

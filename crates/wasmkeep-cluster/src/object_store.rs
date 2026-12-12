@@ -365,18 +365,33 @@ impl crate::store::Store for ObjectStoreBucket {
         let base = self.path(prefix);
         // The offset is the key as written, escaped again as it was when
         // written: the very location listed (S3 sends it as StartAfter).
-        let mut listing = match after {
-            Some(after) => self.store.list_with_offset(Some(&base), &self.path(after)),
+        let offset = after.map(|after| self.path(after));
+        let mut listing = match &offset {
+            Some(offset) => self.store.list_with_offset(Some(&base), offset),
             None => self.store.list(Some(&base)),
         };
         let mut page = crate::store::Page::default();
         let mut seen = 0_usize;
+        // A cursor is only as good as the order: a store that lists out
+        // of order, or past its offset, would make a pass skip objects or
+        // list the same ones for ever. Refused rather than trusted.
+        let mut last = offset;
         while seen < max {
             let Some(next) = listing.next().await else {
                 page.next = None;
                 return Ok(page);
             };
             let meta = next.map_err(|e| BucketError::Unavailable(e.to_string()))?;
+            if last
+                .as_ref()
+                .is_some_and(|l| meta.location.as_ref() <= l.as_ref())
+            {
+                return Err(BucketError::Unavailable(format!(
+                    "the store listed {} out of key order",
+                    meta.location
+                )));
+            }
+            last = Some(meta.location.clone());
             seen += 1;
             let Some(key) = self.written_key(&meta.location) else {
                 continue;
