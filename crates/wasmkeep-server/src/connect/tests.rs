@@ -119,7 +119,10 @@ struct Server {
 }
 
 async fn server(mode: Mode) -> Server {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    server_on(TcpListener::bind("127.0.0.1:0").await.unwrap(), mode)
+}
+
+fn server_on(listener: TcpListener, mode: Mode) -> Server {
     let addr = listener.local_addr().unwrap();
     let seen = Arc::new(Seen::default());
     let s = Arc::clone(&seen);
@@ -2858,5 +2861,435 @@ async fn through_a_pooler_a_rolled_back_connection_is_closed_not_reset() {
             "BEGIN",
             "COMMIT"
         ]
+    );
+}
+
+// ---------------------------------------------------------------------
+// The breaker per binding, and the metrics per binding
+// ---------------------------------------------------------------------
+
+use super::breaker::{FIRST_PAUSE, Phase, TRIP_AFTER};
+
+/// `main` of kind `kind` for app `app`, its URL a sealed one (so a test
+/// can change it), allowed by `policy`.
+fn sealed_connectors(app: &str, kind: &str, policy: ConnectPolicy, url: &str) -> AppConnectors {
+    let c = AppConnectors::new(
+        crate::metrics::app_labels("t", app),
+        policy,
+        BTreeMap::new(),
+    );
+    let mut b = binding(5, &["c"]);
+    b.kind = kind.into();
+    c.set_bindings(BTreeMap::from([("main".to_owned(), b)]));
+    c.set_sealed(BTreeMap::from([("main".to_owned(), url.to_owned())]));
+    c
+}
+
+/// Calls `main` until its breaker opens: each answer `unavailable`.
+async fn trip(c: &AppConnectors, work: impl Fn() -> Work) {
+    let until = std::time::Instant::now() + Duration::from_secs(20);
+    while c.breaker("main") != Some(Phase::Open) {
+        assert!(
+            std::time::Instant::now() < until,
+            "the breaker never opened"
+        );
+        let e = c.call("c", far(), "main", work(), None).await.unwrap_err();
+        assert!(matches!(e, Failure::Unavailable(_)), "{e:?}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Calls `main` until one is answered, within `secs`.
+async fn answers_again(c: &AppConnectors, work: impl Fn() -> Work, secs: u64) -> Duration {
+    let started = std::time::Instant::now();
+    loop {
+        if c.call("c", far(), "main", work(), None).await.is_ok() {
+            return started.elapsed();
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(secs),
+            "the binding never answered again"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// The value of the series `name` for app `app` (and `also`) on the
+/// metrics page.
+fn series(name: &str, app: &str, also: &str) -> Option<String> {
+    let page = crate::metrics::render(crate::metrics::Gauges::default());
+    page.lines()
+        .find(|l| {
+            l.starts_with(&format!("{name}{{"))
+                && l.contains(&format!("app=\"{app}\""))
+                && l.contains(also)
+        })
+        .and_then(|l| l.rsplit(' ').next())
+        .map(str::to_owned)
+}
+
+fn dead(port: u16) -> SocketAddr {
+    SocketAddr::from(([127, 0, 0, 1], port))
+}
+
+/// A binding whose server is down opens its breaker after failed
+/// connects, answers `unavailable("pool busy")` at once while open,
+/// dialling nothing, and closes again once the server is back on the same
+/// address: the probe after the pause reaches it.
+#[tokio::test]
+async fn a_dead_postgres_opens_the_breaker_and_a_live_one_closes_it() {
+    let port = closed_port().await;
+    let at = dead(port);
+    let c = sealed_connectors("breaker-pg", "postgres", opened(at), &plain_url(at));
+    trip(&c, select).await;
+    // Open: refused at once, as the pool's busy signal.
+    let started = std::time::Instant::now();
+    let e = c
+        .call("c", far(), "main", select(), None)
+        .await
+        .unwrap_err();
+    assert_eq!(e, Failure::Unavailable("pool busy".into()));
+    assert!(started.elapsed() < Duration::from_millis(200));
+    assert_eq!(
+        series("wasmkeep_connect_breaker_state", "breaker-pg", "").as_deref(),
+        Some("1")
+    );
+    assert_eq!(
+        series("wasmkeep_connect_breaker_trips_total", "breaker-pg", "").as_deref(),
+        Some("1")
+    );
+    // The server back on the same port: answered again after the pause.
+    let s = server_on(TcpListener::bind(at).await.unwrap(), Mode::Answer);
+    let waited = answers_again(&c, select, 15).await;
+    assert!(waited >= FIRST_PAUSE / 2, "{waited:?}");
+    assert_eq!(c.breaker("main"), Some(Phase::Closed));
+    assert_eq!(
+        series("wasmkeep_connect_breaker_state", "breaker-pg", "").as_deref(),
+        Some("0")
+    );
+    assert!(s.seen.accepted.load(Ordering::SeqCst) >= 1);
+    assert!(
+        series(
+            "wasmkeep_connect_errors_total",
+            "breaker-pg",
+            "error=\"unavailable\""
+        )
+        .is_some_and(|n| n.parse::<u64>().unwrap() >= u64::from(TRIP_AFTER))
+    );
+}
+
+/// A scripted Redis: `PING` answers `PONG`, any other command `OK`.
+fn redis_on(listener: TcpListener) {
+    use tokio::io::AsyncBufReadExt;
+    tokio::spawn(async move {
+        while let Ok((socket, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let (read, mut write) = socket.into_split();
+                let mut read = tokio::io::BufReader::new(read);
+                loop {
+                    let mut line = String::new();
+                    if read.read_line(&mut line).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let n: usize = line.trim()[1..].parse().unwrap();
+                    let mut first = Vec::new();
+                    for i in 0..n {
+                        let mut len = String::new();
+                        read.read_line(&mut len).await.unwrap();
+                        let len: usize = len.trim()[1..].parse().unwrap();
+                        let mut arg = vec![0u8; len + 2];
+                        read.read_exact(&mut arg).await.unwrap();
+                        if i == 0 {
+                            first = arg[..len].to_vec();
+                        }
+                    }
+                    let reply: &[u8] = if first.eq_ignore_ascii_case(b"PING") {
+                        b"+PONG\r\n"
+                    } else {
+                        b"+OK\r\n"
+                    };
+                    if write.write_all(reply).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+}
+
+fn set() -> Work {
+    Work::Command(vec![b"SET".to_vec(), b"k".to_vec(), b"v".to_vec()])
+}
+
+/// The same for Redis, through the same pool path.
+#[tokio::test]
+async fn a_dead_redis_opens_the_breaker_and_a_live_one_closes_it() {
+    let port = closed_port().await;
+    let at = dead(port);
+    let url = format!("redis://127.0.0.1:{port}");
+    let c = sealed_connectors("breaker-redis", "redis", opened(at), &url);
+    trip(&c, set).await;
+    let e = c.call("c", far(), "main", set(), None).await.unwrap_err();
+    assert_eq!(e, Failure::Unavailable("pool busy".into()));
+    redis_on(TcpListener::bind(at).await.unwrap());
+    answers_again(&c, set, 15).await;
+    assert_eq!(c.breaker("main"), Some(Phase::Closed));
+}
+
+/// A new URL (a rotation) builds a new pool, whose breaker starts closed:
+/// the open one of the old URL refuses nothing on the new.
+#[tokio::test]
+async fn a_new_url_starts_with_a_closed_breaker() {
+    let port = closed_port().await;
+    let at = dead(port);
+    let s = server(Mode::Answer).await;
+    let policy = opening(&[at, s.addr]);
+    let c = sealed_connectors("breaker-rotation", "postgres", policy, &plain_url(at));
+    trip(&c, select).await;
+    c.set_sealed(BTreeMap::from([("main".to_owned(), plain_url(s.addr))]));
+    assert!(c.call("c", far(), "main", select(), None).await.is_ok());
+    assert_eq!(c.breaker("main"), Some(Phase::Closed));
+    assert_eq!(
+        series("wasmkeep_connect_breaker_state", "breaker-rotation", "").as_deref(),
+        Some("0")
+    );
+}
+
+/// Calls sent whose server says nothing back for a second, then time
+/// out, count; calls whose own timeout is shorter than that never do, and
+/// neither do the server's errors.
+#[tokio::test]
+async fn silent_timeouts_count_short_ones_and_server_errors_do_not() {
+    // Short timeouts on a server that never answers: closed.
+    let s = server(Mode::Stall).await;
+    let c = sealed_connectors(
+        "breaker-short",
+        "postgres",
+        opened(s.addr),
+        &plain_url(s.addr),
+    );
+    for _ in 0..2 * TRIP_AFTER {
+        let e = c
+            .call("c", far(), "main", select(), Some(50))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(e, Failure::Timeout | Failure::Unavailable(_)),
+            "{e:?}"
+        );
+    }
+    assert_eq!(c.breaker("main"), Some(Phase::Closed));
+    // Errors the server answers (a write on a read-only server): closed.
+    let s = server(Mode::Answer).await;
+    s.seen.role.store(READ_ONLY, Ordering::SeqCst);
+    let c = sealed_connectors(
+        "breaker-sql",
+        "postgres",
+        opened(s.addr),
+        &plain_url(s.addr),
+    );
+    for _ in 0..2 * TRIP_AFTER {
+        let e = c
+            .call("c", far(), "main", insert(), None)
+            .await
+            .unwrap_err();
+        assert!(matches!(e, Failure::Sql(_)), "{e:?}");
+    }
+    assert_eq!(c.breaker("main"), Some(Phase::Closed));
+    // Cut by the event's deadline, not their own timeout: closed.
+    let s = server(Mode::Stall).await;
+    let c = sealed_connectors(
+        "breaker-event-end",
+        "postgres",
+        opened(s.addr),
+        &plain_url(s.addr),
+    );
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(1_200);
+    let calls = (0..TRIP_AFTER).map(|_| c.call("c", deadline, "main", select(), None));
+    for e in futures_util::future::join_all(calls).await {
+        assert_eq!(e.unwrap_err(), Failure::Timeout);
+    }
+    assert_eq!(c.breaker("main"), Some(Phase::Closed));
+    // Silent for longer than a second, five at once: open.
+    let s = server(Mode::Stall).await;
+    let c = sealed_connectors(
+        "breaker-silent",
+        "postgres",
+        opened(s.addr),
+        &plain_url(s.addr),
+    );
+    let calls = (0..TRIP_AFTER).map(|_| c.call("c", far(), "main", select(), Some(1_200)));
+    for e in futures_util::future::join_all(calls).await {
+        assert_eq!(e.unwrap_err(), Failure::Timeout);
+    }
+    assert_eq!(c.breaker("main"), Some(Phase::Open));
+    assert_eq!(
+        c.call("c", far(), "main", select(), None)
+            .await
+            .unwrap_err(),
+        Failure::Unavailable("pool busy".into())
+    );
+}
+
+/// A refusal by the connection allowlist is not a server down: however
+/// many, the breaker stays closed.
+#[tokio::test]
+async fn refusals_by_the_allowlist_never_open_the_breaker() {
+    let s = server(Mode::Answer).await;
+    let c = sealed_connectors(
+        "breaker-refused",
+        "postgres",
+        ConnectPolicy::allowing(Vec::new()),
+        &plain_url(s.addr),
+    );
+    let until = std::time::Instant::now() + Duration::from_millis(3_500);
+    while std::time::Instant::now() < until {
+        let e = c
+            .call("c", far(), "main", select(), None)
+            .await
+            .unwrap_err();
+        assert_eq!(e, Failure::Unavailable(CONNECT_FAILED.into()));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        series(
+            "wasmkeep_connect_connects_total",
+            "breaker-refused",
+            "outcome=\"refused\""
+        )
+        .is_some_and(|n| n.parse::<u64>().unwrap() >= u64::from(TRIP_AFTER)),
+        "enough refused connects to have opened it"
+    );
+    assert_eq!(c.breaker("main"), Some(Phase::Closed));
+    assert_eq!(s.seen.accepted.load(Ordering::SeqCst), 0);
+}
+
+/// `begin` passes through the breaker as a call does: refused at once
+/// while it is open, and through once the binding answers again.
+#[tokio::test]
+async fn begin_is_refused_while_the_breaker_is_open() {
+    let port = closed_port().await;
+    let at = dead(port);
+    let c = Arc::new(sealed_connectors(
+        "breaker-begin",
+        "postgres",
+        opened(at),
+        &plain_url(at),
+    ));
+    trip(&c, select).await;
+    let mut ev = EventTransactions::default();
+    let e = begin(&mut ev, Some(Arc::clone(&c)), "c", far(), "main", None)
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(e, Failure::Unavailable("pool busy".into()));
+    let s = server_on(TcpListener::bind(at).await.unwrap(), Mode::Answer);
+    answers_again(&c, select, 15).await;
+    let tx = begin(&mut ev, Some(Arc::clone(&c)), "c", far(), "main", None)
+        .await
+        .unwrap();
+    tx.commit(far()).await.unwrap();
+    assert!(s.seen.accepted.load(Ordering::SeqCst) >= 1);
+}
+
+/// A failover the binding followed is counted, by what changed; the
+/// binding, never a host, is in the series.
+#[tokio::test]
+async fn a_primary_change_is_counted() {
+    let a = server(Mode::Answer).await;
+    let b = server(Mode::Answer).await;
+    b.seen.role.store(STANDBY, Ordering::SeqCst);
+    let addrs = [a.addr, b.addr];
+    let c = sealed_connectors(
+        "failover-seen",
+        "postgres",
+        opening(&addrs),
+        &url_of(&addrs),
+    );
+    assert!(c.call("c", far(), "main", insert(), None).await.is_ok());
+    a.seen.role.store(READ_ONLY, Ordering::SeqCst);
+    b.seen.role.store(PRIMARY, Ordering::SeqCst);
+    let _ = c.call("c", far(), "main", insert(), None).await;
+    assert!(c.call("c", far(), "main", insert(), None).await.is_ok());
+    assert_eq!(
+        series(
+            "wasmkeep_connect_failovers_total",
+            "failover-seen",
+            "change=\"primary\""
+        )
+        .as_deref(),
+        Some("1")
+    );
+    let page = crate::metrics::render(crate::metrics::Gauges::default());
+    for l in page.lines().filter(|l| l.contains("app=\"failover-seen\"")) {
+        assert!(!l.contains("127.0.0.1"), "{l}");
+    }
+    assert_eq!(
+        series(
+            "wasmkeep_connect_errors_total",
+            "failover-seen",
+            "error=\"sql\""
+        )
+        .as_deref(),
+        Some("1")
+    );
+}
+
+/// Lent connections, `begin`'s waits and rollbacks by reason.
+#[tokio::test]
+async fn transactions_are_counted_lent_waited_for_and_rolled_back_by_reason() {
+    let s = server(Mode::Answer).await;
+    let c = Arc::new(sealed_connectors(
+        "tx-metrics",
+        "postgres",
+        opened(s.addr),
+        &plain_url(s.addr),
+    ));
+    let mut ev = EventTransactions::default();
+    let tx = begun(&mut ev, &c).await;
+    assert_eq!(
+        series("wasmkeep_connect_lent_connections", "tx-metrics", "").as_deref(),
+        Some("1")
+    );
+    tx.rollback().await.unwrap();
+    let tx = begun(&mut ev, &c).await;
+    ev.forget(&tx);
+    tx.dropped().await;
+    let _kept = begun(&mut ev, &c).await;
+    ev.end_event();
+    eventually("the event's transaction rolled back", || {
+        series(
+            "wasmkeep_connect_rollbacks_total",
+            "tx-metrics",
+            "reason=\"event_end\"",
+        )
+        .as_deref()
+            == Some("1")
+    })
+    .await;
+    for reason in ["rollback", "dropped"] {
+        assert_eq!(
+            series(
+                "wasmkeep_connect_rollbacks_total",
+                "tx-metrics",
+                &format!("reason=\"{reason}\"")
+            )
+            .as_deref(),
+            Some("1"),
+            "{reason}"
+        );
+    }
+    eventually("every lent connection given back", || {
+        series("wasmkeep_connect_lent_connections", "tx-metrics", "").as_deref() == Some("0")
+    })
+    .await;
+    assert_eq!(
+        series(
+            "wasmkeep_connect_begin_wait_seconds_count",
+            "tx-metrics",
+            ""
+        )
+        .as_deref(),
+        Some("3")
     );
 }

@@ -190,6 +190,23 @@ The text under a version's heading is its GitHub release text
   mode; a write cut by a failover answers `unknown-outcome`. Deployed
   under the same floor as `mode = "cluster"`
   ([Redis or Valkey Sentinel](docs/connect-redis.md#redis-or-valkey-sentinel)).
+- **A circuit breaker per binding** ([when the server is down](docs/connect-postgres.md#when-the-server-is-down)).
+  After 5 failures in a row to reach a binding's server (a failed
+  connect, or a call sent that heard nothing back for a second before it
+  timed out), the binding answers `unavailable("pool busy")` at once,
+  dialling and sending nothing, for 1 s; then one call goes through, and
+  the pause doubles up to 30 s while that call fails. Any answer from the
+  server closes it. Errors the server answers, refusals by the node, a
+  refused login or TLS handshake and `unknown-outcome` never count. Every
+  kind, `begin` included; a new URL starts closed. Not gated.
+- **Connector metrics per binding:** `wasmkeep_connect_errors_total`
+  (by the failure's kind), `wasmkeep_connect_failovers_total` (`primary`,
+  `server`, `topology`, `moved`), `wasmkeep_connect_breaker_state` and
+  `wasmkeep_connect_breaker_trips_total`, and for transactions
+  `wasmkeep_connect_lent_connections`,
+  `wasmkeep_connect_begin_wait_seconds` and
+  `wasmkeep_connect_rollbacks_total` (`rollback`, `timeout`,
+  `event_end`, `dropped`) ([metrics](docs/reference/metrics.md)).
 
 ### Changed
 

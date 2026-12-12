@@ -501,8 +501,8 @@ impl Conn {
     /// for it (refused, as `tls`, when the server offers none), sends
     /// `CONNECT` and a `PING`, and waits for the `PONG`. The server's
     /// answers are never kept.
-    pub(super) async fn start(
-        mut tcp: tokio::net::TcpStream,
+    pub(super) async fn start<S: Io + 'static>(
+        mut tcp: S,
         s: &Startup<'_>,
     ) -> Result<Self, ConnectFailure> {
         let mut buf = BytesMut::with_capacity(4096);

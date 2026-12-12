@@ -611,6 +611,37 @@ ALTER ROLE shop_orders SET statement_timeout = '31s';
 ALTER ROLE shop_orders SET idle_in_transaction_session_timeout = '31s';
 ```
 
+## When the server is down
+
+Each binding has a circuit breaker on each node. After **5 failures in a
+row** to reach its server, the binding answers `unavailable("pool busy")`
+at once, without dialling and without sending, for **1 s**; then one
+call goes through. If that call reaches the server, calls flow again; if
+not, the pause doubles (2 s, 4 s, ... up to **30 s**). So a server that
+comes back is used again within 30 s at the latest, and a dead one costs
+a node one connect per pause instead of one per call.
+
+Only these count as failures: a connect that failed (no host answered,
+or none within the connect timeout), and a call sent whose server sent
+nothing back for at least a second before the call's own timeout passed
+(a call cut by its event's deadline does not count). A call whose own
+timeout is shorter than a second never counts, so short
+timeouts cannot open the breaker. None of these count: an error the
+server answered (`sql`), a refused login or TLS handshake, a refusal by
+the connection allowlist, a statement refused before sending, a limit
+passed, the pool or the node busy, and a connection that broke after a
+byte left (`unknown-outcome`). Any answer from the server closes the
+breaker. A [transaction's](#transactions-across-calls) `begin` goes
+through the same breaker. A new URL (a [rotation](#rotating-the-url))
+starts with a closed breaker.
+
+The answer is the pool's busy signal, `unavailable`, safe to retry: an
+actor that answers its caller `503` for it is still the actor's answer,
+and the node it runs on is never taken for a failed node. Watch
+`wasmkeep_connect_breaker_state` (0 closed, 1 open, 2 half-open) and
+`wasmkeep_connect_breaker_trips_total`; each trip is logged once with the
+binding and the pause, never the host.
+
 ## Watching it
 
 The [metrics](reference/metrics.md) carry the binding's name, never its
@@ -620,7 +651,15 @@ URL: `wasmkeep_connect_calls_total{binding,kind,outcome}`,
 `closing` until its cancel is answered or `statement_timeout` passes),
 `wasmkeep_connect_pool_wait_seconds` and
 `wasmkeep_connect_connects_total{outcome}` (`ok`, `refused` by the
-allowlist, `tls`, `auth`, `failed`). An authentication failure is logged
+allowlist, `tls`, `auth`, `failed`). Also per binding:
+`wasmkeep_connect_errors_total{error}` (the failure's kind: `sql`,
+`unavailable`, `timeout`, ...), `wasmkeep_connect_failovers_total{change}`
+(`primary`: a new connection went to another host than the last, as
+after a [failover](#failover)), the [breaker](#when-the-server-is-down)'s
+state and trips, and for [transactions](#transactions-across-calls)
+`wasmkeep_connect_lent_connections`, `wasmkeep_connect_begin_wait_seconds`
+and `wasmkeep_connect_rollbacks_total{reason}` (`rollback`, `timeout`,
+`event_end`, `dropped`). An authentication failure is logged
 once per change of cause, naming the binding and the cause, not the host.
 A trace's `connect` span carries the binding, the kind and the outcome,
 never SQL or a parameter.

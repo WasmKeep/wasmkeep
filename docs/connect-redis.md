@@ -387,9 +387,28 @@ whose single command's answer passed a cap, frees its slot at once. The
 server's own `maxclients` is the hard ceiling; size it above 2 × nodes ×
 `pool` per binding.
 
+## When the server is down
+
+The binding's circuit breaker works as
+[PostgreSQL's](connect-postgres.md#when-the-server-is-down): after 5
+failures in a row to reach the server (a failed connect, or a call sent
+that heard nothing back for a second before it timed out) it answers
+`unavailable("pool busy")` at once for 1 s, then lets one call through;
+the pause doubles up to 30 s while that call fails, and any answer closes
+it. A cluster binding has one breaker for all its shards; a sentinel
+binding counts its primary's connects and calls, not the sentinels'
+answers. Errors the server answers, refusals by the node and
+`unknown-outcome` never count.
+
 ## Watching it
 
 The metrics are PostgreSQL's, with `kind="redis"` on
-`wasmkeep_connect_calls_total` and `wasmkeep_connect_call_seconds`; a
+`wasmkeep_connect_calls_total`, `wasmkeep_connect_call_seconds` and
+`wasmkeep_connect_errors_total` (`error="server"` for a server's error).
+`wasmkeep_connect_failovers_total{change}` counts `primary` (a sentinel
+binding's new connection went to another primary than the last),
+`server` (a binding listing several servers moved to another),
+`topology` (a cluster's map replaced by a different one) and `moved` (a
+slot moved by `MOVED`); a
 trace's `connect` span carries the binding, the kind and the outcome,
 never a command or a reply.

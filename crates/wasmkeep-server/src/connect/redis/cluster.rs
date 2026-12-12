@@ -622,6 +622,10 @@ impl Shards {
 pub(crate) struct Topology {
     plain: bool,
     map: Mutex<Map>,
+    /// Answers that replaced a loaded map with a different one.
+    replaced: std::sync::atomic::AtomicU64,
+    /// `MOVED` redirects that moved a slot.
+    moved: std::sync::atomic::AtomicU64,
 }
 
 struct Map {
@@ -657,7 +661,17 @@ impl Topology {
                 refresh_asked: None,
                 checked: HashMap::new(),
             }),
+            replaced: std::sync::atomic::AtomicU64::new(0),
+            moved: std::sync::atomic::AtomicU64::new(0),
         }
+    }
+
+    /// The map's changes so far: answers that replaced it with a
+    /// different one, and slots moved by `MOVED` (for
+    /// `wasmkeep_connect_failovers_total`).
+    pub(crate) fn changes(&self) -> (u64, u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        (self.replaced.load(Relaxed), self.moved.load(Relaxed))
     }
 
     /// Whether the nodes' TLS ports are the ones to use.
@@ -669,6 +683,10 @@ impl Topology {
     pub(crate) fn apply(&self, shards: Shards) {
         let Some(owner) = shards.owner else { return };
         let mut map = lock(&self.map);
+        if map.loaded && (map.owner != owner || map.primaries != shards.primaries) {
+            self.replaced
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         map.owner = owner;
         map.primaries = shards.primaries;
         map.known = shards.known.into_iter().collect();
@@ -698,7 +716,12 @@ impl Topology {
                     map.primaries.len() - 1
                 }
             };
-            map.owner[usize::from(r.slot)] = u16::try_from(i).unwrap_or(NO_OWNER);
+            let owner = u16::try_from(i).unwrap_or(NO_OWNER);
+            if map.owner[usize::from(r.slot)] != owner {
+                self.moved
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            map.owner[usize::from(r.slot)] = owner;
             map.asks.remove(&r.slot);
         }
         true

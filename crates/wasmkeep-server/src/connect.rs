@@ -29,6 +29,7 @@
 //! No part of a URL is in a log line, a metric, a trace or an error: errors
 //! name the binding and a reason from a fixed list.
 
+pub(crate) mod breaker;
 mod endpoints;
 pub(crate) mod mysql;
 pub(crate) mod nats;
@@ -118,6 +119,22 @@ impl Failure {
             | Self::Mysql(_)
             | Self::NoResponders
             | Self::Jetstream(_) => "error",
+        }
+    }
+
+    /// The `error` label of `wasmkeep_connect_errors_total`: the failure's
+    /// kind, never its text (a MySQL error is `sql`, as PostgreSQL's).
+    pub(crate) fn error_kind(&self) -> &'static str {
+        match self {
+            Self::NotAllowed(_) => "not_allowed",
+            Self::Unavailable(_) => "unavailable",
+            Self::Timeout => "timeout",
+            Self::Unknown(_) => "unknown_outcome",
+            Self::TooLarge => "too_large",
+            Self::Sql(_) | Self::Mysql(_) => "sql",
+            Self::Server(_) => "server",
+            Self::NoResponders => "no_responders",
+            Self::Jetstream(_) => "jetstream",
         }
     }
 

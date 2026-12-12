@@ -175,8 +175,8 @@ pub(super) struct Conn {
 
 /// Wraps `tcp` in TLS unless the connection is plain (`rediss://`: a
 /// handshake verified against `name`, from the first byte).
-pub(super) async fn secure(
-    tcp: tokio::net::TcpStream,
+pub(super) async fn secure<S: Io + 'static>(
+    tcp: S,
     tls: Option<&(
         Arc<rustls::ClientConfig>,
         rustls::pki_types::ServerName<'static>,

@@ -115,6 +115,15 @@ What 0.15.0 changes for an operator, in one list:
   only after the finalize and a first removal starts empty, its file set
   aside; move that file back by hand with the node stopped
   ([backup and restore](backup-and-restore.md)), then wake the actor.
+- **A binding whose server is down answers `pool busy` at once.** Each
+  node keeps a circuit breaker per binding: after 5 failures in a row to
+  reach the server, calls answer `unavailable("pool busy")` without
+  dialling, for 1 s doubling to 30 s, until one call reaches the server
+  ([when the server is down](../connect-postgres.md#when-the-server-is-down)).
+  Code that retries `unavailable` needs no change. Nothing is gated: it
+  runs on each node of 0.15 from its start. Watch the new
+  `wasmkeep_connect_breaker_state` and
+  `wasmkeep_connect_breaker_trips_total` ([metrics](../reference/metrics.md)).
 - **Witness stores sweep bytes no owner will land** (#550). A node of
   0.15 drops what its witness store holds of a tenure that no owner has
   called about for a day, once the bucket returns that tenure's last
