@@ -59,12 +59,28 @@ pub const DEFAULT_AGE_MS: u64 = 24 * 60 * 60 * 1000;
 /// bound on a late upload.
 pub const MIN_AGE_MS: u64 = 2 * 60 * 60 * 1000;
 
+/// How long a request a node sent may still be applied by the bucket
+/// (ms): the late-write bound the nodes assume (`LATE_WRITES`, 40 s: the
+/// bucket client's 30 s request timeout plus a lease's ttl at the
+/// defaults).
+pub const LATE_REQUEST_MS: u64 = 40_000;
+
 /// How old a mark must be, by its own date on the reader's clock, before
-/// it is finished by someone else: the same age as a node lease's mark
-/// ([`crate::lease_removal::stale_mark_ms`]), above
-/// [`forget_delete_bound_ms`] plus the skew allowed.
+/// it is claimed and finished by someone else: [`forget_delete_bound_ms`]
+/// (after which no earlier writer of the mark sends its delete) plus
+/// [`LATE_REQUEST_MS`] (after which none sent is still applied) plus the
+/// skew allowed (51 s at the defaults). A claim never meets an earlier
+/// DELETE still in flight: a remover's held DELETE landing on a claimed
+/// mark, then the finisher's own DELETE landing on the record an
+/// acquisition wrote over the absent key meanwhile, would delete a live
+/// record. Longer than a node lease's mark
+/// ([`crate::lease_removal::stale_mark_ms`]) for that reason: a holder
+/// never writes its ownership record again, so a record deleted under it
+/// is not noticed as a lost lease would be.
 pub fn stale_mark_ms(config: &LeaseConfig) -> u64 {
-    crate::lease_removal::stale_mark_ms(config)
+    forget_delete_bound_ms(config)
+        .saturating_add(LATE_REQUEST_MS)
+        .saturating_add(config.max_skew_ms())
 }
 
 /// The removal mark (ADR 0054, section 4, step 4).
@@ -252,35 +268,46 @@ pub struct Keys {
 }
 
 /// Raises the app's generation floor to at least `g`, keeping its
-/// `markers` field: conditional writes only, a lost race read again
-/// ([`generation_floor::raise`]). An absent or unreadable floor is never
-/// written: the removal stops there, as every seed would.
+/// `markers` field: a conditional replace on the version read, a lost race
+/// read again (8 tries). An absent or unreadable floor is never written
+/// (one deleted with its app is never created again): the removal stops
+/// there, as every seed would. `may_send` is asked before each write.
 ///
 /// # Errors
-/// [`RemovalError::Floor`].
-pub async fn raise_floor<S: Store>(store: &S, key: &str, g: u64) -> Result<(), RemovalError> {
+/// [`RemovalError::Floor`], or [`RemovalError::Fenced`].
+pub async fn raise_floor<S: Store>(
+    store: &S,
+    key: &str,
+    g: u64,
+    may_send: &impl Fn() -> bool,
+) -> Result<(), RemovalError> {
     let floor = |e: FloorError| RemovalError::Floor(e.to_string());
-    let (found, version) = generation_floor::read(store, key).await.map_err(floor)?;
-    if version.is_none() {
-        return Err(RemovalError::Floor(format!(
-            "the app's generation floor `{key}` is absent"
-        )));
+    for _ in 0..8 {
+        let (found, version) = generation_floor::read(store, key).await.map_err(floor)?;
+        let Some(version) = version else {
+            return Err(RemovalError::Floor(format!(
+                "the app's generation floor `{key}` is absent"
+            )));
+        };
+        if found.generation >= g {
+            return Ok(());
+        }
+        if !may_send() {
+            return Err(RemovalError::Fenced);
+        }
+        let to = GenerationFloor {
+            generation: g,
+            markers: found.markers,
+        };
+        match store.replace(key, to.encode(), &version).await {
+            Ok(_) => return Ok(()),
+            Err(BucketError::Conflict) => {}
+            Err(e) => return Err(RemovalError::Floor(e.to_string())),
+        }
     }
-    if found.generation >= g {
-        return Ok(());
-    }
-    let to = GenerationFloor {
-        generation: g,
-        markers: found.markers,
-    };
-    let raised = generation_floor::raise(store, key, to)
-        .await
-        .map_err(floor)?;
-    if raised.generation >= g {
-        Ok(())
-    } else {
-        Err(RemovalError::Floor("not raised".to_owned()))
-    }
+    Err(RemovalError::Floor(
+        "other writers changed it on every try".to_owned(),
+    ))
 }
 
 /// `work`'s output, or `None` once `give_up` ended first (polled first,
@@ -351,7 +378,7 @@ pub async fn remove<S: Store, C: Clock>(
         if !may_send() {
             return Err(RemovalError::Fenced);
         }
-        raise_floor(store, &keys.floor, g).await?;
+        raise_floor(store, &keys.floor, g, &may_send).await?;
     }
     if !may_send() {
         return Err(RemovalError::Fenced);
@@ -368,7 +395,7 @@ pub async fn remove<S: Store, C: Clock>(
     let done = finish_after_mark(store, keys, g, history, &may_send, give_up.as_mut()).await;
     // A broken variant raises the floor only once its mark is gone.
     if !floor_first && done == Removed::Done {
-        let _ = raise_floor(store, &keys.floor, g).await;
+        let _ = raise_floor(store, &keys.floor, g, &may_send).await;
     }
     Ok(done)
 }
@@ -489,7 +516,7 @@ pub async fn finish<S: Store, C: Clock>(
     if !may_send() {
         return Ok(Removed::Unfinished);
     }
-    if raise_floor(store, &keys.floor, g).await.is_err() {
+    if raise_floor(store, &keys.floor, g, &may_send).await.is_err() {
         return Ok(Removed::Unfinished);
     }
     if !may_send() {
@@ -557,7 +584,7 @@ mod tests {
             at_ms: 1_000,
         };
         let age = stale_mark_ms(&config);
-        assert!(age > forget_delete_bound_ms(&config) + config.max_skew_ms());
+        assert!(age > forget_delete_bound_ms(&config) + LATE_REQUEST_MS + config.max_skew_ms() - 1);
         assert!(!mark.stale(1_000 + age, &config));
         assert!(mark.stale(1_001 + age, &config));
         assert!(!mark.stale(0, &config));

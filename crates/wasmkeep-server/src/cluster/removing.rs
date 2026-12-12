@@ -67,7 +67,11 @@ impl Cluster {
         {
             return open;
         }
-        let open = self.read_records_removed_gate().await.unwrap_or(false);
+        // No answer: what was last read stands (closed if never read),
+        // and the next call reads again.
+        let Some(open) = self.read_records_removed_gate().await else {
+            return cached.is_some_and(|(_, open)| open);
+        };
         *self.removals.gate.lock().unwrap_or_else(|p| p.into_inner()) =
             Some((tokio::time::Instant::now(), open));
         open
@@ -290,7 +294,7 @@ impl Cluster {
     /// to its end, `None`): idle expiry takes none of them. Listed in
     /// pages over the same range of keys (an entry's key is its record's
     /// segment, then `/` and digits, so every entry of a record in the
-    /// window sorts after `from` and at or before `to/~`), at most
+    /// window sorts after `from` and at or before the bound below), at most
     /// [`ENDED_PAGES`] pages.
     pub(crate) async fn ended_in_window(
         &self,
@@ -300,7 +304,14 @@ impl Cluster {
     ) -> Result<std::collections::HashSet<String>, String> {
         use wasmkeep_cluster::store::Store as _;
         let folder = removal::ended_class(&self.root, class);
-        let end = to.map(|to| format!("{folder}{to}/~"));
+        // Every key `r/<digits>` of a record `r` at or before `to` sorts
+        // at or before `T~`, where `T` is `to` cut before its first byte
+        // below `/` (`-`, `.`, `%` sort before it: `a/0…` comes after
+        // `a-b/…`).
+        let end = to.map(|to| {
+            let cut = to.bytes().position(|b| b < b'/').unwrap_or(to.len());
+            format!("{folder}{}~", &to[..cut])
+        });
         let mut after = from.map(|from| format!("{folder}{from}"));
         let mut found = std::collections::HashSet::new();
         for _ in 0..ENDED_PAGES {

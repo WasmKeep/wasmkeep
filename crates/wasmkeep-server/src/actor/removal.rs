@@ -227,11 +227,10 @@ impl ActorState {
                 cluster.release_taken(hold);
                 Removal::Refused(e.to_string())
             }
-            // The mark's condition failed: another node took the actor,
-            // or the record is not at the version the hold took (a write
-            // of its own that landed unanswered). Released as a dropped
-            // hold would be: superseded in the first case, the record
-            // freed in the second.
+            // The mark's condition failed: another node took the actor, or
+            // this mark landed unanswered and a retry met it. Released as
+            // a dropped hold would be: superseded either way (a mark that
+            // landed is finished once stale).
             Ok(Removed::Changed) => {
                 cluster.release_taken(hold);
                 Removal::Changed

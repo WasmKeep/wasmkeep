@@ -37,9 +37,10 @@
 //!
 //! Timings: ttl 6 s, grace 2 s, safety 1 s, 200 ms of skew. A mark's
 //! delete is given up 5.3 s after the timer made before its write, and a
-//! mark is stale 8.2 s after its date: a delete the bucket holds (2.5 s at
-//! most here) lands before any finisher can claim the mark. One held
-//! longer is the residual case the record keeps (ADR 0054, Failure cases).
+//! mark is stale 45.5 s after its date (the late-request bound of 40 s
+//! added): a delete the bucket holds (2.5 s at most here) lands long
+//! before any finisher can claim the mark. A paused remover is held past
+//! that.
 //!
 //! `RUSTFLAGS="--cfg madsim" cargo test -p wasmkeep-sim --test madsim_removal --target-dir target/madsim`
 
@@ -668,7 +669,7 @@ async fn remover(seed: u64, skew: i64, env: SimEnv, fault: Fault, out: Arc<Mutex
                     });
                 }
                 1 | 2 => {
-                    pause.store(10_000 + rng.below(6_000), Ordering::SeqCst);
+                    pause.store(48_000 + rng.below(12_000), Ordering::SeqCst);
                     out.lock().unwrap().pauses += 1;
                 }
                 3 => {
@@ -888,7 +889,7 @@ fn removals_never_reuse_a_generation_or_lose_a_hold() {
     let range = only_seed().map_or(0..seeds(), |s| s..s + 1);
     let mut total = Outcome::default();
     for seed in range {
-        let o = simulate(seed, Variant::Correct, Duration::from_secs(90));
+        let o = simulate(seed, Variant::Correct, Duration::from_secs(150));
         if let Some(why) = broken(&o) {
             panic!("seed {seed}: {why}; {:?}", o.acquired);
         }
@@ -938,7 +939,7 @@ fn each_broken_removal_rule_is_caught() {
         Variant::AdoptsLocal,
     ] {
         let caught = (0..seeds().max(200)).find_map(|seed| {
-            broken(&simulate(seed, variant, Duration::from_secs(90))).map(|why| (seed, why))
+            broken(&simulate(seed, variant, Duration::from_secs(150))).map(|why| (seed, why))
         });
         let Some((seed, why)) = caught else {
             panic!("{variant:?} was never caught");

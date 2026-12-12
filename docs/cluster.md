@@ -994,8 +994,10 @@ generation floor to its hold's generation, writes the mark
 keys at or below that generation), deletes the mark, then the entry.
 Each request is sent only while the node's lease is valid and the app is
 not deleted. A removal stopped after its mark is finished by the next
-acquisition or pass that meets the mark once it is 16 s old (the lease's
-ttl and grace plus the skew, at the defaults), after claiming it. Idle
+acquisition or pass that meets the mark once it is 51 s old (its
+delete's deadline, plus the 40 s a request may still land after it was
+sent, plus the skew, at the defaults), after claiming it; until then a
+request for the actor answers 503. Idle
 expiry removes a deleted actor it visits the same way, and takes no
 actor that has an entry. Afterwards the name is unknown again under
 `existing` access, and a new actor of that name starts above every

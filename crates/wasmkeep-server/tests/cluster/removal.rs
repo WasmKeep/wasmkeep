@@ -387,7 +387,11 @@ async fn idle_expiry_removes_a_deleted_actor_it_visits() {
         config
             .expire_after_idle
             .insert("v".into(), Duration::from_secs(1));
-        config.cluster.as_mut().unwrap().removal_pass = false;
+        let cluster = config.cluster.as_mut().unwrap();
+        cluster.removal_pass = false;
+        // Old enough at the expiry's first visit: a visit that finds it
+        // younger keeps it as deleted (in memory) and visits it no more.
+        cluster.ended_record_age = Duration::from_millis(300);
     })
     .await;
     settle().await;
