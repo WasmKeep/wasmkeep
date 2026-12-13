@@ -523,3 +523,43 @@ async fn an_actor_that_writes_once_per_wake_keeps_a_bounded_history() {
     let r = send(p.b.addr, "GET", "/actor/t/w/durable", "").await;
     assert_eq!((r.status, r.body.trim()), (200, "70"), "{}", r.body);
 }
+
+/// A bucket whose periodic snapshots all failed holds the first snapshot
+/// and a chain of 64 segments or more (the history the restore bench's
+/// `chain` rows replay, issue #645). Another node that restores it by
+/// download replays the chain, and its first event finds a periodic
+/// snapshot due: that snapshot is taken and uploaded, and the actor keeps
+/// writing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_long_chain_restored_elsewhere_takes_its_periodic_snapshot() {
+    let p = pair_waiting(NO_HIBERNATION, Duration::from_secs(600)).await;
+    write(&p, "x", 1).await;
+    // Every periodic snapshot on `a` fails: the bucket keeps the first
+    // snapshot and every segment.
+    p.flaky.fail_snapshot_puts.store(u32::MAX, Ordering::SeqCst);
+    let mut written = 1;
+    while written < 70 {
+        written += 1;
+        write(&p, "x", written).await;
+    }
+    assert_eq!(snapshots_of(&p, "x").await.len(), 1, "only the first");
+    let r = b_restores(&p).await;
+    assert_eq!(
+        (r.status, r.body.trim(), r.node.as_deref()),
+        (200, written.to_string().as_str(), Some("b")),
+        "{}",
+        r.body
+    );
+    eventually("b uploads the periodic snapshot", async || {
+        snapshots_of(&p, "x").await.len() == 2
+    })
+    .await;
+    written += 1;
+    let r = send(p.b.addr, "POST", "/actor/t/x/durable", "").await;
+    assert_eq!(
+        (r.status, r.body.trim(), r.node.as_deref()),
+        (200, written.to_string().as_str(), Some("b")),
+        "{}",
+        r.body
+    );
+}
