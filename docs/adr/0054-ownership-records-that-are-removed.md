@@ -677,6 +677,16 @@ What the build found, and what it changed in the record above.
     that saw both the deleted database and its own write decides. An
     entry is a hint, so a clear is never unsafe.
 
+    **An erase owed past *A* clears too.** A `delete-self-durable` now
+    writes its entry like any delete, and idle expiry takes no actor with
+    one, so a delete whose second erase was lost (an object older than
+    its reset left in the history) was erased by nothing: the pass judged
+    it "erase owed" again at every turn (amendment 4). The pass now clears
+    the entries of such an actor, as of one written since: past *A* its
+    second erase is long overdue, and the next expiry visit deletes the
+    actor again, erasing what was left, and its release writes a new
+    entry.
+
     **A lost clear is not retried.** Nothing remembers it, and the
     actor's database is no longer a delete's at its head, so no later
     hold notes it. It is lost when the node crashes or is killed before

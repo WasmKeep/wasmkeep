@@ -110,10 +110,14 @@ impl ActorState {
             Ok(Ok(history)) => self.remove_under_hold(&cluster, history, "pass").await,
             Ok(Err(why)) => {
                 // A hint proved wrong (woken and written since): its
-                // entries go, the actor is released as usual. One not old
-                // enough yet, with a request pending or an erase owed is
-                // judged again by a later pass.
-                if matches!(why, "written" | "alarm" | "local") {
+                // entries go, the actor is released as usual. So do those
+                // of a delete whose erase is still owed this long after
+                // (the history holds objects older than its reset): its
+                // second erase was lost, and idle expiry, which takes no
+                // actor with an entry, deletes it again and erases them
+                // (ADR 0054, amendment 16). One not old enough yet, or
+                // with a request pending, is judged again by a later pass.
+                if matches!(why, "written" | "alarm" | "local" | "erase") {
                     cluster.judged_not_ended(&cluster.owner_key(&self.address), generation);
                     let record = wasmkeep_storage::encode_segment(self.address.name());
                     cluster

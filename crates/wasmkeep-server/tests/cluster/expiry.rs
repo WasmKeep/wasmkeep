@@ -412,7 +412,11 @@ async fn an_actor_written_again_after_its_delete_still_expires() {
 /// An object left below a delete's reset (an erase that failed, or was
 /// lost, and no second erase: a class with an idle limit has no idle
 /// sweep to retry it) is erased by the next expiry visit, which deletes
-/// the actor again instead of keeping it as deleted.
+/// the actor again instead of keeping it as deleted. With the removal of
+/// ended records on (an app at 0.15), the delete's release wrote the
+/// actor's ended entry, which keeps idle expiry off it: the removal pass,
+/// once the record is old enough, finds the erase still owed and clears
+/// the entry, and the expiry visit follows (ADR 0054, amendment 16).
 #[tokio::test(flavor = "multi_thread")]
 async fn history_left_under_a_deleted_head_is_erased_by_the_next_expiry() {
     use object_store::ObjectStoreExt as _;
@@ -420,10 +424,15 @@ async fn history_left_under_a_deleted_head_is_erased_by_the_next_expiry() {
     let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
     let idle = Duration::from_millis(200);
     let limit = Duration::from_secs(1);
-    // No second erase within the test.
-    let late = Duration::from_secs(600);
-    let _a = expiring_with("a", dirs[0].path(), &store, idle, limit, late).await;
-    let b = expiring_with("b", dirs[1].path(), &store, idle, limit, late).await;
+    let adjust = |config: &mut ActorConfig| {
+        let cluster = config.cluster.as_mut().unwrap();
+        // No second erase within the test.
+        cluster.late_landing = Duration::from_secs(600);
+        // Past the leftover's landing below, well within the test.
+        cluster.ended_record_age = Duration::from_secs(3);
+    };
+    let _a = expiring_adjusted("a", dirs[0].path(), &store, idle, limit, adjust).await;
+    let b = expiring_adjusted("b", dirs[1].path(), &store, idle, limit, adjust).await;
     settle().await;
     write(b.addr, "left", 3).await;
     let old = actor_keys(&store, "left").await;
@@ -448,7 +457,12 @@ async fn history_left_under_a_deleted_head_is_erased_by_the_next_expiry() {
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    eventually("deleted", async || deleted(&store, "left").await).await;
+    // Deleted again: the reset and its snapshot, or, with the removal on,
+    // nothing once the actor is removed.
+    eventually("deleted or removed", async || {
+        actor_keys(&store, "left").await.len() <= 2
+    })
+    .await;
 }
 
 /// The count of one series of this process's metrics page (0 if absent).
