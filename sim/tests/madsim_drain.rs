@@ -850,6 +850,15 @@ async fn claim_and_run(world: &World, node: usize, lease: &Node, actor: u64, ret
         .entry(actor)
         .or_default()
         .insert(node);
+    // The server's acquisition waits for the actor's lock, which the
+    // resolver takes for one pass over an unresolved acquire of it; the
+    // sim's acquisition backs off instead. Retried a second later, each
+    // try could meet the next pass, every pass until the entry ends, 3 s
+    // later (seed 4598 beside a stop at 20,000 seeds: three tries in a
+    // row, after an acquire left unresolved by a bucket outage).
+    while lease.locked(&key(actor)) {
+        sleep(Duration::from_millis(1)).await;
+    }
     match lease.acquire(&key(actor), 1).await {
         Ok(held) => {
             world.claim(node, actor, &held, lease);
@@ -1585,6 +1594,18 @@ fn a_peer_stopping_during_a_drain_takes_no_actor() {
     eprintln!(
         "drain beside a stop: {seeds} seeds, {refused} hand-offs refused by a stopping peer \
          ({s_refused} seeds); AcceptWhileStopping caught at seed {seed}: {why}"
+    );
+}
+
+/// Seed 4598 beside a stop, past the default seeds: p2's acquire went
+/// unresolved in its bucket outage, and each later try met the resolver's
+/// pass over that entry and backed off where the server waits for the
+/// actor's lock, so the alarm came 320 ms past its bound.
+#[test]
+fn an_acquire_waits_for_the_resolver_beside_a_stop() {
+    assert_eq!(
+        violation(&simulate_with(4598, Rule::Production, true)).map(|(_, why)| why),
+        None
     );
 }
 
