@@ -415,8 +415,8 @@ async fn an_actor_written_again_after_its_delete_still_expires() {
 /// the actor again instead of keeping it as deleted. With the removal of
 /// ended records on (an app at 0.15), the delete's release wrote the
 /// actor's ended entry, which keeps idle expiry off it: the removal pass,
-/// once the record is old enough, finds the erase still owed and clears
-/// the entry, and the expiry visit follows (ADR 0054, amendment 16).
+/// once the record is old enough, finds the erase still owed and deletes
+/// the actor again itself (ADR 0054, amendment 16).
 #[tokio::test(flavor = "multi_thread")]
 async fn history_left_under_a_deleted_head_is_erased_by_the_next_expiry() {
     use object_store::ObjectStoreExt as _;

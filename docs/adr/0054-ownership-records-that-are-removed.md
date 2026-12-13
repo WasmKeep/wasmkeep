@@ -677,15 +677,24 @@ What the build found, and what it changed in the record above.
     that saw both the deleted database and its own write decides. An
     entry is a hint, so a clear is never unsafe.
 
-    **An erase owed past *A* clears too.** A `delete-self-durable` now
-    writes its entry like any delete, and idle expiry takes no actor with
-    one, so a delete whose second erase was lost (an object older than
-    its reset left in the history) was erased by nothing: the pass judged
-    it "erase owed" again at every turn (amendment 4). The pass now clears
-    the entries of such an actor, as of one written since: past *A* its
-    second erase is long overdue, and the next expiry visit deletes the
-    actor again, erasing what was left, and its release writes a new
-    entry.
+    **An erase owed past *A* is done by the pass.** A delete's second
+    erase is owed in memory only, so a node that stops before it leaves
+    an object older than the reset in the history; and idle expiry takes
+    no actor with an entry (and never visits a class without an idle
+    limit), so nothing erased it: the pass judged it "erase owed" again at
+    every turn (amendment 4). Now the pass, judging that past *A*, deletes
+    the actor again under its own hold, as idle expiry deletes such an
+    actor: a reset and a snapshot of the pass's generation, whose own
+    erase at once takes every older object (the late-landing window is
+    long past at *A*), the alarm entry and operator marker carried as the
+    expiry's delete carries them. Its release writes a new entry at that
+    generation and a later pass removes the actor, in every class. The
+    old entries stay until then. A delete that fails leaves them, and the
+    next pass judges the actor again. One node's memory of a deleted
+    record (`DeletedRecords`, #471) may keep its expiry skipping a version
+    that is no longer the delete's until it restarts; and a history key
+    that does not parse is read as a leftover, so such an actor is deleted
+    again once per *A*: both cost only work.
 
     **A lost clear is not retried.** Nothing remembers it, and the
     actor's database is no longer a delete's at its head, so no later

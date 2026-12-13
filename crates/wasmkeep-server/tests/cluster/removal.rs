@@ -545,3 +545,55 @@ async fn a_delete_under_the_waking_hold_writes_its_entry() {
     )
     .await;
 }
+
+/// A deleted actor of a class without an idle limit (no idle expiry ever
+/// visits it), its second erase lost (owed in memory only, here put off
+/// past the test) and an object left under its reset: once the record is
+/// old enough, the removal pass deletes it again under its hold, which
+/// erases the leftover, and a later pass removes it (ADR 0054, amendment
+/// 16).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_second_erase_is_done_by_the_pass_in_a_class_without_a_limit() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let data = tempfile::tempdir().unwrap();
+    let a = removing("a", data.path(), &store, |config| {
+        let cluster = config.cluster.as_mut().unwrap();
+        // No second erase within the test.
+        cluster.late_landing = Duration::from_secs(600);
+        // Past the leftover's landing below.
+        cluster.ended_record_age = Duration::from_secs(3);
+    })
+    .await;
+    settle().await;
+    let history = format!("{}/", test_key(Family::History, "v/left"));
+    for _ in 0..3 {
+        let r = send(a.addr, "POST", "/actor/v/left/durable", "").await;
+        assert_eq!(r.status, 200, "{}", r.body);
+    }
+    let old = keys_under(&store, &history).await;
+    let r = send(a.addr, "POST", "/actor/v/left/delete-durable", "").await;
+    assert_eq!((r.status, r.body.trim()), (200, "deleted"), "{}", r.body);
+    // The delete's own erase: the reset and its snapshot left.
+    within("the delete's erase", Duration::from_secs(10), async || {
+        keys_under(&store, &history).await.len() == 2
+    })
+    .await;
+    let now = keys_under(&store, &history).await;
+    let leftover = old.iter().find(|k| !now.contains(k)).unwrap().clone();
+    store
+        .put(
+            &object_store::path::Path::from(leftover.as_str()),
+            vec![0].into(),
+        )
+        .await
+        .unwrap();
+    within(
+        "the leftover erased and the actor removed",
+        Duration::from_secs(30),
+        async || {
+            owners_key(&store, "v", "left").await.is_none()
+                && keys_under(&store, &history).await.is_empty()
+        },
+    )
+    .await;
+}
