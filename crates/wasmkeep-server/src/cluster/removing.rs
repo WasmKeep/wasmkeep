@@ -45,6 +45,15 @@ pub(crate) struct Removals {
     judged: Mutex<HashMap<String, u64>>,
     /// Entries to write, after their release landed.
     queued: Mutex<Vec<String>>,
+    /// Holds that restored a deleted actor (a delete's own database at its
+    /// head), or replaced its database (an operator restore): by record
+    /// key, their generation. Their release, if they wrote, clears the
+    /// actor's entries ([`removal::release_clears`]).
+    woke: Mutex<HashMap<String, u64>>,
+    /// Entries to clear, after the release of a hold that wrote over an
+    /// ended actor landed: the actor's entries folder and the hold's
+    /// generation, at or below which they go.
+    clears: Mutex<Vec<(String, u64)>>,
 }
 
 impl Cluster {
@@ -404,6 +413,29 @@ impl Cluster {
         judged.insert(key.to_owned(), generation);
     }
 
+    /// The hold of `key` at `generation` restored a deleted actor (a
+    /// delete's own database at its head), or replaced its database (an
+    /// operator restore). If it writes, its release clears the actor's
+    /// entries (ADR 0054, section 3, amendment 16).
+    pub(crate) fn note_woke_ended(&self, key: &str, generation: u64) {
+        let mut woke = self.removals.woke.lock().unwrap_or_else(|p| p.into_inner());
+        if woke.len() >= ENTRIES_MAX && !woke.contains_key(key) {
+            woke.clear();
+        }
+        woke.insert(key.to_owned(), generation);
+    }
+
+    /// A delete's reset shipped under the hold of `key`: its release
+    /// writes the actor's entry, if ended-shaped, and never clears one,
+    /// whatever its restore found (ADR 0054, amendment 16).
+    pub(crate) fn forget_woke_ended(&self, key: &str) {
+        self.removals
+            .woke
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(key);
+    }
+
     /// A release of `hold` landed: if its actor is ended-shaped (a
     /// delete's own database at its head, or an empty history restored
     /// and nothing written, and no tail kept), its entry is queued. Only
@@ -422,25 +454,43 @@ impl Cluster {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .remove(&hold.key);
-        if judged == Some(hold.generation)
-            || !matches!(hold.head.peers.released_tail(hold.generation), Ok(None))
-        {
-            return;
-        }
-        let shaped = match (noted, hold.head.acknowledged) {
-            (Some((generation, reset)), Some(at)) => {
-                generation == hold.generation && same_position(reset, at)
-            }
-            // A verified restore of an empty history, nothing written.
-            (None, Some(Position::Empty)) => true,
-            _ => false,
-        };
-        if !shaped {
-            return;
-        }
+        let woke = self
+            .removals
+            .woke
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&hold.key)
+            == Some(hold.generation);
+        let shaped = judged != Some(hold.generation)
+            && matches!(hold.head.peers.released_tail(hold.generation), Ok(None))
+            && match (noted, hold.head.acknowledged) {
+                (Some((generation, reset)), Some(at)) => {
+                    generation == hold.generation && same_position(reset, at)
+                }
+                // A verified restore of an empty history, nothing written.
+                (None, Some(Position::Empty)) => true,
+                _ => false,
+            };
         let Some((class, record)) = self.class_and_record(&hold.key) else {
             return;
         };
+        if removal::release_clears(hold, woke, shaped) {
+            // Written over an ended actor: the entries an earlier release
+            // wrote are no longer true, and would keep idle expiry off it.
+            let folder = removal::ended_actor(&self.root, class, record);
+            let mut clears = self
+                .removals
+                .clears
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if clears.len() < ENTRIES_MAX {
+                clears.push((folder, hold.generation));
+            }
+            return;
+        }
+        if !shaped {
+            return;
+        }
         let key = removal::ended_key(&self.root, class, record, hold.generation);
         let mut queued = self
             .removals
@@ -461,8 +511,20 @@ impl Cluster {
             .then_some((class, record))
     }
 
-    /// Writes the queued entries, once the gate reads open; a closed gate
-    /// drops them (nothing gated is written before the finalize).
+    /// Writes what is queued now, within `limit`, at a clean stop: after
+    /// the last releases, before the node lease goes. `false` if it did
+    /// not finish.
+    pub(crate) async fn flush_ended_entries(&self, limit: Duration) -> bool {
+        tokio::time::timeout(limit, self.write_entries())
+            .await
+            .is_ok()
+    }
+
+    /// Writes the queued entries, then the queued clears, once the gate
+    /// reads open; a closed gate drops both (nothing gated is written
+    /// before the finalize, and no entry exists before it). Entries first:
+    /// one this node queued for an earlier hold of an actor is then
+    /// cleared by a later hold's clear queued here meanwhile.
     async fn write_entries(&self) {
         use wasmkeep_cluster::control::Keys as _;
         let queued = std::mem::take(
@@ -472,7 +534,14 @@ impl Cluster {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner()),
         );
-        if queued.is_empty() || !self.records_removed_gate(false).await {
+        let clears = std::mem::take(
+            &mut *self
+                .removals
+                .clears
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()),
+        );
+        if (queued.is_empty() && clears.is_empty()) || !self.records_removed_gate(false).await {
             return;
         }
         for key in queued {
@@ -480,6 +549,16 @@ impl Cluster {
                 tokio::time::timeout(self.lease_attempt, self.control_keys.put_empty(&key)).await;
             if !matches!(written, Ok(Ok(()))) {
                 tracing::debug!(key = %crate::logging::text(&key), "writing an ended entry failed; the actor is found by its expiry or the backfill");
+            }
+        }
+        for (folder, generation) in clears {
+            let cleared = tokio::time::timeout(
+                self.lease_attempt.saturating_mul(4),
+                removal::delete_entries(&self.control_keys, &folder, generation),
+            )
+            .await;
+            if cleared.is_err() {
+                tracing::debug!(folder = %crate::logging::text(&folder), "clearing the entries of an actor written again timed out; the removal pass judges it");
             }
         }
     }

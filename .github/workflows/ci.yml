@@ -445,6 +445,47 @@ jobs:
             *) echo "::error::a test shard on ubuntu-24.04-arm did not pass ($RESULT): see the shard jobs"; exit 1 ;;
           esac
 
+  # The cluster suite and its TLS copy again as the next minor release
+  # (scripts/next-release-suites.sh): nodes that report it create a fresh
+  # app's upgrade floor there, so every format the release turns on is in
+  # force. Without it such a format first runs in these suites on the
+  # release's own pull request (the removal of ended actors' records at
+  # 0.15 did). Three shards, on every run, a pull request too; not a
+  # required check.
+  test-next-release:
+    name: cluster suites as the next release (${{ matrix.shard }}/3)
+    timeout-minutes: 45
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.result != 'skipped' && (needs.changes.result != 'success' || needs.changes.outputs.code != 'false') }}
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' && matrix.shard == 1 }}
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 26
+          cache: npm
+          cache-dependency-path: sdks/typescript/package-lock.json
+      - name: TypeScript SDK dependencies (fronts built by server tests)
+        working-directory: sdks/typescript
+        run: npm ci
+      - uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
+        with:
+          tool: cargo-nextest@0.9.151
+      - name: Test guests
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/test-guests-build
+        run: |
+          ./scripts/build-test-guests.sh "$RUNNER_TEMP/test-guests"
+          echo "WASMKEEP_TEST_GUESTS=$RUNNER_TEMP/test-guests" >> "$GITHUB_ENV"
+      - run: ./scripts/next-release-suites.sh --no-tests=pass --no-fail-fast --partition hash:${{ matrix.shard }}/3 ${{ github.event_name == 'pull_request' && '--profile pr' || '' }}
+
   # Not on pull requests or pushes, and not part of "full suite": macOS is
   # no release target and has no code path of its own, its runners are the
   # scarcest, and this is the slowest job. It runs nightly and in a run
@@ -951,6 +992,7 @@ jobs:
       - test-linux-result
       - test-linux-arm
       - test-linux-arm-result
+      - test-next-release
       - msrv
       - sim
       - s3

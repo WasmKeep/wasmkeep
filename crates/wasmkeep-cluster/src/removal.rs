@@ -135,6 +135,29 @@ pub fn adopts_local(floor_at_since: bool, generation_floor: u64) -> bool {
     !floor_at_since || generation_floor == 0
 }
 
+/// Whether the landed release of `hold` clears the actor's entries at or
+/// below its generation (ADR 0054, section 3, amendment 16): the hold
+/// restored an ended actor (`woke_ended`: a delete's own database at its
+/// head) or replaced its database (an operator restore), it wrote since
+/// (an upload of its own generation acknowledged, or a tail kept: writes
+/// acknowledged on a witness), and its release is not ended-shaped itself
+/// (`shaped`: that one writes an entry instead). An entry is a hint, so a
+/// clear is never unsafe; without it idle expiry would skip the actor,
+/// written again, until the removal pass judged it, and the pass waits
+/// for a record unwritten for `ended_record_age`, which every wake of the
+/// actor puts off. A later generation alone is no proof of a write (a
+/// delete's second erase acquires and releases one generation up), so
+/// only the hold that saw both ends decides.
+pub fn release_clears(hold: &crate::node_lease::Hold, woke_ended: bool, shaped: bool) -> bool {
+    use crate::recorded_head::Position;
+    let wrote = matches!(
+        hold.head.acknowledged,
+        Some(Position::Known { generation, .. }) if generation == hold.generation
+    );
+    let tail = !matches!(hold.head.peers.released_tail(hold.generation), Ok(None));
+    woke_ended && !shaped && (wrote || tail)
+}
+
 /// The ended index's folder of `class`, relative to the bucket prefix,
 /// ending in `/`: `state/<t>/<a>/ended/<class>/`.
 pub fn ended_class(root: &StateRoot, class: &str) -> String {
@@ -588,6 +611,45 @@ mod tests {
         assert!(!mark.stale(1_000 + age, &config));
         assert!(mark.stale(1_001 + age, &config));
         assert!(!mark.stale(0, &config));
+    }
+
+    #[test]
+    fn only_a_hold_that_wrote_over_an_ended_actor_clears_its_entries() {
+        use crate::recorded_head::Position;
+        let at = |acknowledged: Option<Position>| crate::node_lease::Hold {
+            key: "state/acme/shop/owners/c/x".into(),
+            generation: 5,
+            version: Version("v5".into()),
+            previous: None,
+            head: crate::hold_cell::HoldHead {
+                acknowledged,
+                ..Default::default()
+            },
+        };
+        let known = |generation| Position::Known {
+            generation,
+            txid: 9,
+            checksum: 0,
+        };
+        // Woken from a delete's database (its reset at 4) and written: the
+        // entries go.
+        assert!(release_clears(&at(Some(known(5))), true, false));
+        // Only read, as a second erase or an idle pass is: the actor is
+        // still ended, its entries stay.
+        assert!(!release_clears(&at(Some(known(4))), true, false));
+        assert!(!release_clears(&at(Some(Position::Empty)), true, false));
+        assert!(!release_clears(&at(None), true, false));
+        // Written, but not woken from an ended actor: no entry to clear,
+        // and no request spent looking.
+        assert!(!release_clears(&at(Some(known(5))), false, false));
+        // Written, then deleted again under the same hold: its release
+        // writes an entry instead.
+        assert!(!release_clears(&at(Some(known(5))), true, true));
+        // Deleted under the hold but not ended-shaped at its release (the
+        // snapshot after the reset failed, a tail kept): the node forgot
+        // that the hold woke an ended actor when the reset shipped, so
+        // nothing is cleared, and the old entry still marks the actor.
+        assert!(!release_clears(&at(Some(known(5))), false, false));
     }
 
     #[test]

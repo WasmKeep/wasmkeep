@@ -108,11 +108,12 @@ impl ActorState {
         };
         match self.judge_ended(&cluster, modified_ms).await {
             Ok(Ok(history)) => self.remove_under_hold(&cluster, history, "pass").await,
+            Ok(Err("erase")) => self.erase_again().await,
             Ok(Err(why)) => {
                 // A hint proved wrong (woken and written since): its
                 // entries go, the actor is released as usual. One not old
-                // enough yet, with a request pending or an erase owed is
-                // judged again by a later pass.
+                // enough yet, or with a request pending, is judged again
+                // by a later pass.
                 if matches!(why, "written" | "alarm" | "local") {
                     cluster.judged_not_ended(&cluster.owner_key(&self.address), generation);
                     let record = wasmkeep_storage::encode_segment(self.address.name());
@@ -123,6 +124,34 @@ impl ActorState {
                 Removal::NotEnded(why)
             }
             Err(e) => Removal::Refused(e),
+        }
+    }
+
+    /// A deleted actor whose history still holds objects older than its
+    /// delete's reset, this long after the delete (its second erase was
+    /// lost: it is owed in memory only): deleted again under this hold, as
+    /// idle expiry deletes such an actor (ADR 0054, amendment 16). The new
+    /// delete's reset and snapshot are of this hold's generation, so its
+    /// own erase, at once, takes every older object, whatever the class's
+    /// idle limit; its release writes a new entry, and a later pass
+    /// removes the actor. The old entries stay until then. Not done: the
+    /// entries stay, and the next pass judges it again.
+    async fn erase_again(&mut self) -> Removal {
+        let (marker, stale, alarm) = match self.delete_marks().await {
+            Ok(read) => read,
+            Err(e) => return Removal::Refused(format!("reading the database: {e}")),
+        };
+        if alarm.is_some() {
+            return Removal::NotEnded("alarm");
+        }
+        // The operator delete's marker is carried over, as the expiry's
+        // delete carries it.
+        match self.delete_recorded(stale, marker, true).await {
+            Ok(()) => {
+                tracing::info!(app = %crate::logging::app(&self.address), actor = %crate::logging::actor(&self.address), "removal: deleted again to erase what its lost second erase left");
+                Removal::NotEnded("erase")
+            }
+            Err(e) => Removal::Refused(format!("deleting again to erase: {e}")),
         }
     }
 

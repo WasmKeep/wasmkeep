@@ -20,7 +20,7 @@ class Runner(unittest.TestCase):
             shutil.copy2(SCRIPTS / name, self.root / 'scripts' / name)
         self.write('CHANGELOG.md', '# Changelog\n\n## 1.2.3\n\nNotes.\n')
         for name in ('docs-site.sh', 'cli-reference.sh', 'licenses.sh', 's3-suites.sh', 'languages.sh',
-                     'package-rust-sdk.sh'):
+                     'package-rust-sdk.sh', 'next-release-suites.sh'):
             self.write('scripts/' + name, '#!/bin/sh\necho "' + name + '" >> "$CALLS"\n', executable=True)
         for name in ('test_check_benchmark_paths.py', 'test_check_runner.py'):
             self.write('scripts/' + name, '')
@@ -520,7 +520,8 @@ exit 0
                          'cargo +1.97 check --workspace --all-targets --locked',
                          'cargo deny check', 'licenses.sh', 'cli-reference.sh', 'docs-site.sh',
                          'npm test --silent', 'python-sdk-tests', 'c-sdk-tests', 'c-sdk-body-tests',
-                         'd-sdk-body-tests', 'go vet ./...', 'go test ./...'):
+                         'd-sdk-body-tests', 'go vet ./...', 'go test ./...',
+                         'next-release-suites.sh'):
             self.assertIn(expected, calls)
         # No MoonBit core bundled (MOON_HOME below): listed as not run.
         self.assertNotIn('moonbit-sdk-body-tests', calls)
