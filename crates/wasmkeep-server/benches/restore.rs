@@ -288,6 +288,95 @@ fn count(history: &History, kind: &str) -> usize {
     history.iter().filter(|(k, _)| k.starts_with(kind)).count()
 }
 
+/// The writer's actor: every history here is its own.
+const WRITER: &str = "w";
+
+/// A local storage laid out as a node's, for the default app.
+fn storage(dir: &std::path::Path) -> wasmkeep_storage::Storage {
+    wasmkeep_storage::Storage::new(
+        wasmkeep_storage::StorageConfig::new(dir),
+        wasmkeep_server::state_dir(&wasmkeep_server::StateRoot::new("", "default", "default")),
+    )
+}
+
+/// The writer's database at the head of `history`, replayed into a
+/// directory of its own: what a restore of it installs.
+fn head_database(history: &History) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let path = storage(dir.path()).db_path("counter", WRITER);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let last = history
+        .iter()
+        .filter(|(k, _)| k.starts_with("snapshot/"))
+        .max_by(|a, b| a.0.cmp(&b.0))
+        .unwrap();
+    let mut segments: Vec<_> = history
+        .iter()
+        .filter(|(k, _)| k.starts_with("wal/") && k[4..20] > last.0[9..25])
+        .collect();
+    segments.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut restorer = wasmkeep_storage::wal::Restorer::create(&path, 1 << 30).unwrap();
+    for (_, bytes) in std::iter::once(last).chain(segments) {
+        restorer.apply(bytes).unwrap();
+    }
+    restorer.finish().unwrap();
+    dir
+}
+
+/// `history`, the writer's, as a history of actor `name`. A node records
+/// an actor's address in its database, and the writer's database names
+/// the writer: one restored under another name is not at its head once
+/// opened (the open records the new address, a commit no segment holds),
+/// so its first write is refused and a periodic snapshot is too, as for
+/// any database changed outside replication. One more segment, as the
+/// writer would have uploaded it, records `name`'s address: the history
+/// is then one a node of `name` could have written. `head` is the
+/// writer's database at the head of `history` ([`head_database`]).
+fn renamed(history: &History, head: &std::path::Path, name: &str) -> History {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = storage(dir.path());
+    let path = storage.db_path("counter", WRITER);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::copy(storage_path(head), &path).unwrap();
+    let mut db = storage.open("counter", WRITER).unwrap();
+    db.start_capture().unwrap();
+    let address = format!("{}/counter/{name}", storage.state().tenant);
+    db.set_meta("address", &address).unwrap();
+    let changes = db.take_changes().unwrap().unwrap();
+    // The last object's position: every key starts with its transaction,
+    // then its generation.
+    let (txid, generation) = history
+        .iter()
+        .map(|(k, _)| {
+            let tail = k.split_once('/').unwrap().1;
+            (
+                u64::from_str_radix(&tail[..16], 16).unwrap(),
+                u64::from_str_radix(&tail[17..33], 16).unwrap(),
+            )
+        })
+        .max()
+        .unwrap();
+    let segment = wasmkeep_cluster::replication::Segment {
+        id: wasmkeep_cluster::replication::SegmentId {
+            generation,
+            txid: txid + 1,
+        },
+        parent_generation: generation,
+    };
+    let bytes = changes.to_ltx(txid + 1, txid + 1, 0).unwrap();
+    let mut history = history.clone();
+    history.push((
+        wasmkeep_cluster::replication::segment_key(&segment),
+        Bytes::from(bytes),
+    ));
+    history
+}
+
+/// The writer's database file in a directory made by [`head_database`].
+fn storage_path(dir: &std::path::Path) -> std::path::PathBuf {
+    storage(dir).db_path("counter", WRITER)
+}
+
 #[allow(clippy::too_many_lines)]
 fn benches(c: &mut Criterion) {
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -348,10 +437,25 @@ fn benches(c: &mut Criterion) {
     // snapshot and its `on_init` segment, an actor restored from 64
     // segments or more a periodic snapshot. Each iteration waits for those
     // (untimed) so they do not overlap the next one, then clears the prefix.
+    // Each copy is the writer's history made the copy's own ([`renamed`]):
+    // one more segment, so a restore replays one more than the writer's.
     let mut fresh = 0u64;
+    // The writer's database at each head, shared by the three histories
+    // of a size (they end at the same segment).
+    let mut heads: std::collections::HashMap<String, tempfile::TempDir> =
+        std::collections::HashMap::new();
     let mut restore_once = |client: &mut Client, history: &History| {
         fresh += 1;
         let name = format!("r{fresh}");
+        let copy;
+        let history = if history.is_empty() {
+            history
+        } else {
+            let last = history.iter().map(|(k, _)| k).max().unwrap().clone();
+            let head = heads.entry(last).or_insert_with(|| head_database(history));
+            copy = renamed(history, head.path(), &name);
+            &copy
+        };
         rt.block_on(put_history(&store, &name, history));
         let start = Instant::now();
         let body = client.ok("GET", &format!("/actor/counter/{name}"));
