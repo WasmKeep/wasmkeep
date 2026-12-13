@@ -616,6 +616,16 @@ impl<B: Bucket, C: Clock + Copy> LeaseNode<B, C> {
             })
     }
 
+    /// Whether an acquisition or the resolver holds the actor's lock for
+    /// `key` now: [`Self::acquire`] backs off with
+    /// [`AcquireError::Unavailable`] meanwhile, where the server's
+    /// acquisition waits for the lock (`LeaseHold::acquire_for`). A
+    /// simulation that times what follows waits while this holds, then
+    /// acquires with no await between.
+    pub fn locked(&self, key: &str) -> bool {
+        lock(&self.shared).acquiring.contains(key)
+    }
+
     /// Whether the record at `key` is parked here.
     pub fn is_parked(&self, key: &str) -> bool {
         lock(&self.shared).parked.contains(key)
