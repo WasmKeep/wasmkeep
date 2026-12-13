@@ -154,7 +154,15 @@ impl World {
             match self.store.append(ID, late) {
                 Err(Error::Sealed) => self.out.late_refused += 1,
                 Ok(_) => {}
-                Err(e) => panic!("unexpected late append: {e:?}"),
+                // The real store refuses it as sealed, nothing else. A
+                // mutant may have lost what refuses it (the newest tenure,
+                // its seal), take it, then sweep it and refuse its replay
+                // (`Conflict`): its violation is looked for elsewhere.
+                Err(e) => assert_ne!(
+                    self.mutation,
+                    Mutation::None,
+                    "unexpected late append: {e:?}"
+                ),
             }
         }
     }
