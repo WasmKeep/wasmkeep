@@ -425,6 +425,17 @@ impl Cluster {
         woke.insert(key.to_owned(), generation);
     }
 
+    /// A delete's reset shipped under the hold of `key`: its release
+    /// writes the actor's entry, if ended-shaped, and never clears one,
+    /// whatever its restore found (ADR 0054, amendment 16).
+    pub(crate) fn forget_woke_ended(&self, key: &str) {
+        self.removals
+            .woke
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(key);
+    }
+
     /// A release of `hold` landed: if its actor is ended-shaped (a
     /// delete's own database at its head, or an empty history restored
     /// and nothing written, and no tail kept), its entry is queued. Only
@@ -498,6 +509,15 @@ impl Cluster {
         let (class, record) = rest.split_once('/')?;
         (!class.is_empty() && !record.is_empty() && !record.contains('/'))
             .then_some((class, record))
+    }
+
+    /// Writes what is queued now, within `limit`, at a clean stop: after
+    /// the last releases, before the node lease goes. `false` if it did
+    /// not finish.
+    pub(crate) async fn flush_ended_entries(&self, limit: Duration) -> bool {
+        tokio::time::timeout(limit, self.write_entries())
+            .await
+            .is_ok()
     }
 
     /// Writes the queued entries, then the queued clears, once the gate

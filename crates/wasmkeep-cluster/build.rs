@@ -12,12 +12,14 @@
 //! versions. Uncommitted changes are not marked.
 //!
 //! Test-only: with the cargo feature `test-version` (off by default, set
-//! by no release build, and by nothing but `scripts/mixed-version.sh`) and
+//! by no release build, and only by `scripts/mixed-version.sh` and
+//! `scripts/next-release-suites.sh`) and
 //! `WASMKEEP_TEST_VERSION=<major>.<minor>.<patch>` in the build's
 //! environment, the build reports that version instead, always marked:
 //! `<that version>+test.<commit>`. It lets the mixed-version check run a
 //! build of this checkout as the next minor version before the workspace
-//! version is bumped (ADR 0043, section 8). The variable is read here,
+//! version is bumped (ADR 0043, section 8), and the cluster suites run as
+//! that release, every format it gates in force. The variable is read here,
 //! when the binary is built: nothing changes the version of a built
 //! binary, and without the feature the variable is ignored.
 

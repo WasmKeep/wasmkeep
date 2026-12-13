@@ -473,3 +473,75 @@ async fn a_deleted_actor_written_again_has_its_entry_cleared_and_expires_again()
     let r = send(a.addr, "GET", "/actor/v/again/durable", "").await;
     assert_eq!((r.status, r.body.trim()), (200, "0"), "{}", r.body);
 }
+
+/// A node of 0.15 whose class `v` expires after a second of idleness, its
+/// records young for the removal (a day): only expiry and the entries act.
+async fn expiring_v(data: &Path, store: &Arc<dyn ObjectStore>) -> Node {
+    removing("a", data, store, |config| {
+        config
+            .expire_after_idle
+            .insert("v".into(), Duration::from_secs(1));
+        config.cluster.as_mut().unwrap().ended_record_age = Duration::from_secs(24 * 3600);
+    })
+    .await
+}
+
+/// `v/again` written, then expired: its first entries.
+async fn deleted_once(a: &Node, store: &Arc<dyn ObjectStore>) -> Vec<u64> {
+    let r = send(a.addr, "POST", "/actor/v/again/durable", "").await;
+    assert_eq!((r.status, r.body.trim()), (200, "1"), "{}", r.body);
+    within("the first entry", Duration::from_secs(20), async || {
+        !entries(store, "v", "again").await.is_empty()
+    })
+    .await;
+    entries(store, "v", "again").await
+}
+
+/// A clean stop right after the release of the hold that wrote over the
+/// deleted actor still clears its entry: the queue is written after the
+/// last releases, before the node lease goes (nothing retries a clear).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_clean_stop_right_after_a_rewrite_still_clears_the_entry() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let data = tempfile::tempdir().unwrap();
+    let a = expiring_v(data.path(), &store).await;
+    settle().await;
+    let first = deleted_once(&a, &store).await;
+    let r = send(a.addr, "POST", "/actor/v/again/durable", "").await;
+    assert_eq!((r.status, r.body.trim()), (200, "1"), "{}", r.body);
+    // Stopped at once: the actor's release is the stop's own.
+    a.service.shutdown(Duration::from_secs(5)).await;
+    let left = entries(&store, "v", "again").await;
+    assert!(
+        left.iter().all(|g| first.iter().all(|f| g > f)),
+        "the first entries {first:?} stayed: {left:?}"
+    );
+}
+
+/// A delete under the hold that woke the deleted actor and wrote: its
+/// release writes the new entry, and does not only clear the old one, or
+/// the record of an actor deleted again would never be removed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_delete_under_the_waking_hold_writes_its_entry() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let data = tempfile::tempdir().unwrap();
+    let a = expiring_v(data.path(), &store).await;
+    settle().await;
+    let first = deleted_once(&a, &store).await;
+    // Woken, written and deleted under one hold.
+    let r = send(a.addr, "POST", "/actor/v/again/durable", "").await;
+    assert_eq!((r.status, r.body.trim()), (200, "1"), "{}", r.body);
+    let r = send(a.addr, "POST", "/actor/v/again/delete-durable", "").await;
+    assert_eq!((r.status, r.body.trim()), (200, "deleted"), "{}", r.body);
+    within(
+        "an entry above the first",
+        Duration::from_secs(20),
+        async || {
+            entries(&store, "v", "again")
+                .await
+                .iter()
+                .any(|g| first.iter().all(|f| g > f))
+        },
+    )
+    .await;
+}

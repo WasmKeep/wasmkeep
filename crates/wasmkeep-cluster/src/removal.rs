@@ -645,6 +645,11 @@ mod tests {
         // Written, then deleted again under the same hold: its release
         // writes an entry instead.
         assert!(!release_clears(&at(Some(known(5))), true, true));
+        // Deleted under the hold but not ended-shaped at its release (the
+        // snapshot after the reset failed, a tail kept): the node forgot
+        // that the hold woke an ended actor when the reset shipped, so
+        // nothing is cleared, and the old entry still marks the actor.
+        assert!(!release_clears(&at(Some(known(5))), false, false));
     }
 
     #[test]

@@ -1539,6 +1539,11 @@ impl ActorState {
                 };
                 match shipped {
                     Ok(()) => {
+                        // A delete's reset under this hold: its release
+                        // writes the entry, never clears one (ADR 0054,
+                        // amendment 16). Written again later, the actor is
+                        // noted again by its next activation.
+                        self.forget_woke_ended();
                         // Acknowledged under a valid hold: the delete is
                         // done, and the old namespace is swept.
                         if self.held.as_ref().is_some_and(Held::is_valid)
@@ -1565,19 +1570,7 @@ impl ActorState {
                                 // ADR 0054, section 3: this hold's release,
                                 // if nothing is acknowledged after the
                                 // reset, writes the actor's ended entry.
-                                if let (Some(cluster), Some(generation)) =
-                                    (&self.cluster, self.hold_generation())
-                                {
-                                    cluster.note_ended_shape(
-                                        &cluster.owner_key(&self.address),
-                                        generation,
-                                        wasmkeep_cluster::recorded_head::Position::Known {
-                                            generation: head.generation,
-                                            txid: head.txid,
-                                            checksum: 0,
-                                        },
-                                    );
-                                }
+                                self.note_ended_shape_at(head);
                                 let request = CollectRequest {
                                     collector: replica.collector(),
                                     snapshot: head,
@@ -1660,6 +1653,10 @@ impl ActorState {
     /// 0028): the snapshot of the empty database at it, then the erase,
     /// at once and bounded (the actor is given up right after).
     async fn after_durable_delete(&mut self, empty: wasmkeep_storage::wal::Changes) {
+        // The reset is in the bucket: as after any delete, this hold's
+        // release writes the entry, never clears one (ADR 0054, amendment
+        // 16).
+        self.forget_woke_ended();
         let Some(slot) = self.replica().cloned() else {
             return;
         };
@@ -1671,6 +1668,9 @@ impl ActorState {
             Ok(true) => {
                 let head = replica.head();
                 self.owe_second_erase(head);
+                // ADR 0054, section 3: this hold's release, if nothing is
+                // acknowledged after the reset, writes the actor's entry.
+                self.note_ended_shape_at(head);
                 let request = CollectRequest {
                     collector: replica.collector(),
                     snapshot: head,
@@ -1807,6 +1807,31 @@ impl ActorState {
             self.release_hold();
         }
         recorded
+    }
+
+    /// ADR 0054, section 3: the release of this hold, if nothing is
+    /// acknowledged after the delete's reset at `head`, writes the actor's
+    /// ended entry.
+    fn note_ended_shape_at(&self, head: wasmkeep_cluster::replication::SegmentId) {
+        if let (Some(cluster), Some(generation)) = (&self.cluster, self.hold_generation()) {
+            cluster.note_ended_shape(
+                &cluster.owner_key(&self.address),
+                generation,
+                wasmkeep_cluster::recorded_head::Position::Known {
+                    generation: head.generation,
+                    txid: head.txid,
+                    checksum: 0,
+                },
+            );
+        }
+    }
+
+    /// A delete's reset shipped under this hold: whatever its restore
+    /// found, its release clears no entry (ADR 0054, amendment 16).
+    fn forget_woke_ended(&self) {
+        if let Some(cluster) = &self.cluster {
+            cluster.forget_woke_ended(&cluster.owner_key(&self.address));
+        }
     }
 
     /// ADR 0054, section 3, amendment 16: a hold whose restore found the

@@ -289,6 +289,16 @@ impl wasmkeep_cluster::store::Store for Client {
                     .push(format!("a removal at {g} deleted {rel}"));
             }
         }
+        // Nor of an entry above it: a removal's, a finish's or a clear's
+        // (amendment 16) are all at or below the generation it acts for,
+        // so the entry a later hold wrote stays.
+        if let (Some(rel), Some(out), true) = (key.strip_prefix(ENDED), &self.out, g != u64::MAX)
+            && rel.parse::<u64>().is_ok_and(|entry| entry > g)
+        {
+            out.lock().unwrap().violations.push(format!(
+                "a delete of entries at {g} deleted the entry {rel}"
+            ));
+        }
         self.ep.delete(key).await
     }
 }
@@ -810,7 +820,9 @@ async fn acquirer(
             // actor clears its entries at or below its generation after its
             // release (every writing hold here: a clear is only a hint's
             // delete, racing the removals' and the finishers' own).
+            client.removing.store(hold.generation, Ordering::SeqCst);
             removal::delete_entries(&client, ENDED, hold.generation).await;
+            client.removing.store(u64::MAX, Ordering::SeqCst);
             out.lock().unwrap().cleared += 1;
         } else {
             // The entry the release of an ended-shaped actor writes.

@@ -663,19 +663,30 @@ What the build found, and what it changed in the record above.
     head), or that replaced its database (an operator restore), and that
     wrote (an upload of its own generation acknowledged, or a tail kept)
     clears the actor's entries at or below its generation once its
-    release landed (`removal::release_clears`), unless its release
-    writes an entry itself. The clear is queued beside the entries and
-    sent after them, once the gate reads open: one LIST and the
+    release landed (`removal::release_clears`). A hold that shipped a
+    delete's reset clears nothing, whatever its restore found: its
+    release writes its own entry if ended-shaped (a `delete-self-durable`
+    notes the shape too), so a delete under the waking hold never leaves
+    the actor with no entry; if the actor is written again after that
+    delete, its next activation notes it again. The clear is queued
+    beside the entries and sent after them, once the gate reads open, and
+    the queue is written once more at a clean stop, after the last
+    releases and before the node lease is released: one LIST and the
     DELETEs, only for a deleted actor woken and written. A later
     generation alone still clears nothing (amendment 4): only the hold
     that saw both the deleted database and its own write decides. An
-    entry is a hint, so a clear is never unsafe. A clear can still be
-    lost: the writing hold's release does not land from that process (it
-    stops, its lease lapses, the release is superseded), the gate reads
-    closed, the node's queue or its memory of such holds is full, or an
-    entry another node queued for an earlier hold lands after the clear.
-    Such an actor keeps the delay this amendment removes (unbounded while
-    it is woken more often than *A*) until its next write over a deleted
-    database. The empty-history case (amendment 10) is not covered: a
-    hold cannot tell an empty history under a record that existed from a
-    new actor without a request, so such an entry waits for the pass.
+    entry is a hint, so a clear is never unsafe.
+
+    **A lost clear is not retried.** Nothing remembers it, and the
+    actor's database is no longer a delete's at its head, so no later
+    hold notes it. It is lost when the node crashes or is killed before
+    the queue is written, its lease lapses (the hold's release does not
+    land from that process, or the release is superseded), the gate
+    reads closed, the node's queue is full or its memory of such holds is
+    wiped at its bound, the stop's flush runs out of time, or an entry
+    another node queued for an earlier hold lands after the clear. Such
+    an actor keeps the delay this amendment removes (unbounded while it
+    is woken more often than *A*) until it is deleted and written again.
+    The empty-history case (amendment 10) is not covered either: a hold
+    cannot tell an empty history under a record that existed from a new
+    actor without a request, so such an entry waits for the pass.

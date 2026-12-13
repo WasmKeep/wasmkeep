@@ -29,8 +29,8 @@ next=${NEXT_RELEASE_VERSION:-${BASH_REMATCH[1]}.$((BASH_REMATCH[2] + 1)).0}
   echo "NEXT_RELEASE_VERSION '$next' is not X.Y.Z" >&2; exit 2; }
 suites=(--test cluster --test cluster_over_tls)
 for arg in "$@"; do
-  # A `--test` given chooses the suites itself.
-  if [ "$arg" = --test ]; then suites=(); fi
+  # A `--test` given (`--test NAME` or `--test=NAME`) chooses the suites.
+  case "$arg" in --test|--test=*) suites=() ;; esac
 done
 threads=()
 if [ -n "${WASMKEEP_TEST_THREADS:-}" ]; then

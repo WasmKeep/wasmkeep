@@ -834,6 +834,15 @@ impl ActorService {
                      write frees their records (or, if that fails too, a peer's fence)"
                 );
             }
+            // The ended entries and clears those releases queued (ADR 0054,
+            // amendment 16), before the lease that writes them goes: a clear
+            // lost here is never retried.
+            if !cluster.flush_ended_entries(Duration::from_secs(3)).await {
+                tracing::warn!(
+                    "shutdown: the queued ended entries were not all written; the removal pass \
+                     or the backfill finds those actors"
+                );
+            }
             // Last, the node lease: `released`, so peers need not fence it
             // and a restart under this id waits less (ADR 0020).
             if !cluster
