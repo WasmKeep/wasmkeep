@@ -16,7 +16,11 @@
 //!   (`Owners::acquire`, seeding a first record from the history's keys
 //!   and the generation floor as the server does), finish a stale mark
 //!   they meet (`removal::finish`) and try again, write a segment of their
-//!   generation now and then, and release.
+//!   generation now and then, and release. A hold that wrote then clears
+//!   the entries at or below its generation, as the server's release of a
+//!   hold that wrote over an ended actor does (amendment 16); one that did
+//!   not writes the entry of its generation. Both race the removals' and
+//!   the finishers' deletes of entries.
 //! - Two **finishers** (`f1`, `f2`) finish a stale mark they find, as the
 //!   removal pass does; `f2` is paused now and then between its read of
 //!   the mark and its claim.
@@ -303,6 +307,8 @@ struct Outcome {
     pauses: u64,
     deaths: u64,
     local_checked: u64,
+    /// Clears of the ended entries sent by acquirers that wrote.
+    cleared: u64,
     /// The holds of `a`, `b` and `l` in their tenure: from the acquisition
     /// until their release is sent. Another acquisition then means their
     /// record was deleted or written over under them.
@@ -581,6 +587,7 @@ async fn remover(seed: u64, skew: i64, env: SimEnv, fault: Fault, out: Arc<Mutex
         valid_until.store(env.now() + VALID_MS, Ordering::SeqCst);
         {
             let (frozen, valid_until) = (Arc::clone(&frozen), Arc::clone(&valid_until));
+            let fenced = instance.clone();
             madsim::task::spawn(async move {
                 while !frozen.load(Ordering::SeqCst) {
                     sleep(Duration::from_millis(500)).await;
@@ -589,21 +596,31 @@ async fn remover(seed: u64, skew: i64, env: SimEnv, fault: Fault, out: Arc<Mutex
                     }
                 }
                 // Stopped renewing: once the lease ran out, another node
-                // fences it, as a takeover's fence does.
+                // fences it, as a takeover's fence does: only while the
+                // lease is still this incarnation's, by a conditional
+                // write. An unconditional one the bucket applied late
+                // could land over the next incarnation's live lease, and a
+                // record that incarnation holds would be taken from it.
                 sleep(Duration::from_millis(config().ttl_ms())).await;
                 let fencer = Client::plain().await;
-                let _ = fencer
-                    .ep
-                    .put(
-                        &format!("{NODES}r"),
-                        NodeLeaseObject {
-                            state: NodeState::Fenced,
-                            instance: None,
-                            written_at_ms: env.now(),
-                        }
-                        .encode(),
-                    )
-                    .await;
+                let key = format!("{NODES}r");
+                if let Ok(Some((body, version))) = fencer.get(&key).await
+                    && NodeLeaseObject::decode(&body)
+                        .is_some_and(|l| l.instance.as_deref() == Some(fenced.as_str()))
+                {
+                    let _ = fencer
+                        .replace(
+                            &key,
+                            NodeLeaseObject {
+                                state: NodeState::Fenced,
+                                instance: None,
+                                written_at_ms: env.now(),
+                            }
+                            .encode(),
+                            &version,
+                        )
+                        .await;
+                }
             });
         }
         let mut client =
@@ -770,7 +787,8 @@ async fn acquirer(
         };
         out.lock().unwrap().holds(who, hold.generation);
         // Half the holds write: a segment of their own generation.
-        if rng.chance(50) {
+        let wrote = rng.chance(50);
+        if wrote {
             txid += 1;
             let key = format!(
                 "{HISTORY}{}",
@@ -787,6 +805,20 @@ async fn acquirer(
         sleep(Duration::from_millis(rng.below(400))).await;
         out.lock().unwrap().releases(who);
         release(&owners, &hold).await;
+        if wrote {
+            // ADR 0054, amendment 16: a hold that wrote over an ended
+            // actor clears its entries at or below its generation after its
+            // release (every writing hold here: a clear is only a hint's
+            // delete, racing the removals' and the finishers' own).
+            removal::delete_entries(&client, ENDED, hold.generation).await;
+            out.lock().unwrap().cleared += 1;
+        } else {
+            // The entry the release of an ended-shaped actor writes.
+            let _ = client
+                .ep
+                .put(&format!("{ENDED}{:020}", hold.generation), Vec::new())
+                .await;
+        }
     }
 }
 
@@ -902,6 +934,7 @@ fn removals_never_reuse_a_generation_or_lose_a_hold() {
         total.pauses += o.pauses;
         total.deaths += o.deaths;
         total.local_checked += o.local_checked;
+        total.cleared += o.cleared;
     }
     eprintln!("totals: {total:?}");
     if only_seed().is_none() {
@@ -927,6 +960,7 @@ fn removals_never_reuse_a_generation_or_lose_a_hold() {
             total.local_checked > 0,
             "l never woke the removed actor: {total:?}"
         );
+        assert!(total.cleared > 0, "no acquirer cleared entries: {total:?}");
     }
 }
 

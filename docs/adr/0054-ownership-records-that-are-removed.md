@@ -143,9 +143,10 @@ an empty object. It is a hint: nothing is removed because it exists.
   does (ADR 0009, rule R1): no write recreates a key a removal may be
   deleting.
 - **Deleted** by the removal, after the record ([section 4](#4-the-removal),
-  step 7), and by any removal attempt that finds the actor not ended
-  (woken and written since): one DELETE, never conditional, of an exact
-  key.
+  step 7), by any removal attempt that finds the actor not ended
+  (woken and written since), and by the release of a hold that woke the
+  actor ended and wrote ([amendment 16](#amendments-from-the-build-2026-12-12)):
+  one DELETE, never conditional, of an exact key.
 - **Lost** (the PUT failed, the node stopped): the actor is not removed
   until it is found another way ([section 5](#5-who-removes)). Liveness
   only.
@@ -154,8 +155,10 @@ This is #521's durable marker. Idle expiry lists `ended/<class>/` beside
 `owners/<class>/` (its size is the actors ended within *A*, not ever)
 and does not take a record whose actor has an entry: a listing shows no
 record's generation, so any entry counts. An entry left behind by a wake
-that wrote since delays that actor's expiry until the removal pass
-judges it and clears the entry, within *A* and one pass. A
+that wrote since is cleared by that wake's own release
+([amendment 16](#amendments-from-the-build-2026-12-12)); one whose clear was
+lost delays that actor's expiry until the removal pass judges it and
+clears the entry, which waits for a record unwritten for *A*. A
 restart then costs no acquisition per deleted actor: the memory of
 `DeletedRecords` becomes an optimisation, not the only protection.
 
@@ -649,4 +652,30 @@ What the build found, and what it changed in the record above.
     fires nothing and is not asked). Leaving a record out never expires
     an actor; a registration for an alarm since cleared on another node
     defers the actor's expiry until its time.
-
+16. **A wake that writes clears the entries** (found when the cluster
+    suites first ran at the 0.15 floor). Only the removal pass cleared an
+    entry left by an earlier release, and it judges a record only once
+    unwritten for *A*; every wake rewrites the record, a read too. So an
+    actor deleted, written again, then woken more often than *A*, kept
+    its old entry, and idle expiry, which takes no record with an entry,
+    never expired it again (the #471 case, with removal on). Now a hold
+    whose restore found the actor deleted (a delete's own database at its
+    head), or that replaced its database (an operator restore), and that
+    wrote (an upload of its own generation acknowledged, or a tail kept)
+    clears the actor's entries at or below its generation once its
+    release landed (`removal::release_clears`), unless its release
+    writes an entry itself. The clear is queued beside the entries and
+    sent after them, once the gate reads open: one LIST and the
+    DELETEs, only for a deleted actor woken and written. A later
+    generation alone still clears nothing (amendment 4): only the hold
+    that saw both the deleted database and its own write decides. An
+    entry is a hint, so a clear is never unsafe. A clear can still be
+    lost: the writing hold's release does not land from that process (it
+    stops, its lease lapses, the release is superseded), the gate reads
+    closed, the node's queue or its memory of such holds is full, or an
+    entry another node queued for an earlier hold lands after the clear.
+    Such an actor keeps the delay this amendment removes (unbounded while
+    it is woken more often than *A*) until its next write over a deleted
+    database. The empty-history case (amendment 10) is not covered: a
+    hold cannot tell an empty history under a record that existed from a
+    new actor without a request, so such an entry waits for the pass.

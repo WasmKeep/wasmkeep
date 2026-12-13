@@ -536,6 +536,13 @@ impl ActorState {
             return Restored::Retry;
         }
         let head = replica.head();
+        // ADR 0054, amendment 16: the database replaced under this hold,
+        // an entry an earlier release left in the ended index is no longer
+        // true. This hold's release clears it, or idle expiry would skip
+        // the restored actor until the removal pass judged it.
+        if let Some(generation) = self.hold_generation() {
+            cluster.note_woke_ended(&cluster.owner_key(&self.address), generation);
+        }
         let body = format!("{}:{}", head.generation, head.txid);
         // Publish done before retiring anything. A failed outcome leaves the
         // request for the next holder, which recognizes its durable marker.

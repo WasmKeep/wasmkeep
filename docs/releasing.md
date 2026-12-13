@@ -280,6 +280,14 @@ or on a tag anything but the tag's version. Without the variable, a
 checkout whose version still has the old release's minor version runs the
 same-minor mode.
 
+The same feature runs the cluster suites as the next minor release before
+the bump: `./scripts/next-release-suites.sh` (CI's "cluster suites as the
+next release" jobs, and the cluster suite in `./scripts/check.sh --full`).
+Its nodes create a fresh app's upgrade floor at the next minor version, so
+every format the release turns on is in force there, as it will be on the
+release's pull request. A test that fails only there blocks the release:
+fix it on `main` first.
+
 Four paths of the upgrade have checks of their own, each failing when it
 could not be brought about:
 

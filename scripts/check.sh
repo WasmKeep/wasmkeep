@@ -282,6 +282,12 @@ if $full || $rust; then
     # StarlingMonkey is speed-sensitive; its QuickJS variant runs always.
     cargo nextest run -p wasmkeep-server --test big_room --test room_edge --locked --run-ignored only \
       -E '(binary(big_room) & (test(/^typescript_big_room_distinct_positions_at_default_budget(_starlingmonkey)?$/) | test(=typescript_big_room_full_window_at_default_budget_starlingmonkey))) | (binary(room_edge) & (test(/^fanout_500_(quickjs|starlingmonkey)_default_budget$/) | test(=wake_500_starlingmonkey_default_budget)))' "${threads[@]}"
+    # The cluster suite again as the next minor release, every format it
+    # gates in force (scripts/next-release-suites.sh); its TLS copy runs
+    # so in CI.
+    step 'cluster suite as the next release'
+    ./scripts/next-release-suites.sh --test cluster
+    skip 'the cluster suite over TLS as the next release (CI)'
   else
     # The cluster suite over TLS repeats the cluster suite on another
     # transport: --full only.

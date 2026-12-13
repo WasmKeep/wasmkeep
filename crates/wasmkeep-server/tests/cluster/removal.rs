@@ -415,3 +415,61 @@ async fn idle_expiry_removes_a_deleted_actor_it_visits() {
     .await;
     assert!(generation_floor(&store).await > 0);
 }
+
+/// The generations of `class/name`'s entries in the ended index.
+async fn entries(store: &Arc<dyn ObjectStore>, class: &str, name: &str) -> Vec<u64> {
+    let folder = format!(
+        "{}/",
+        test_key(
+            Family::Ended,
+            &format!("{class}/{}", wasmkeep_storage::encode_segment(name))
+        )
+    );
+    keys_under(store, &folder)
+        .await
+        .iter()
+        .filter_map(|k| k.strip_prefix(&folder)?.parse().ok())
+        .collect()
+}
+
+/// A deleted actor written again has the entry its delete's release
+/// wrote cleared by the release of the hold that wrote, so idle expiry
+/// takes it again: the record is young for the removal (a day), and every
+/// wake rewrites it, so the removal pass would never judge it and clear
+/// the entry (ADR 0054, amendment 16; #471 with removal on).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deleted_actor_written_again_has_its_entry_cleared_and_expires_again() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let data = tempfile::tempdir().unwrap();
+    let a = removing("a", data.path(), &store, |config| {
+        config
+            .expire_after_idle
+            .insert("v".into(), Duration::from_secs(1));
+        config.cluster.as_mut().unwrap().ended_record_age = Duration::from_secs(24 * 3600);
+    })
+    .await;
+    settle().await;
+    let r = send(a.addr, "POST", "/actor/v/again/durable", "").await;
+    assert_eq!((r.status, r.body.trim()), (200, "1"), "{}", r.body);
+    // Expired: its delete's release writes its entry.
+    within("the first entry", Duration::from_secs(20), async || {
+        !entries(&store, "v", "again").await.is_empty()
+    })
+    .await;
+    let first = entries(&store, "v", "again").await;
+    // Written again.
+    let r = send(a.addr, "POST", "/actor/v/again/durable", "").await;
+    assert_eq!((r.status, r.body.trim()), (200, "1"), "{}", r.body);
+    // The first entry goes, and the actor expires again: a newer entry.
+    within(
+        "the first entry cleared and the actor expired again",
+        Duration::from_secs(20),
+        async || {
+            let now = entries(&store, "v", "again").await;
+            !now.is_empty() && now.iter().all(|g| first.iter().all(|f| g > f))
+        },
+    )
+    .await;
+    let r = send(a.addr, "GET", "/actor/v/again/durable", "").await;
+    assert_eq!((r.status, r.body.trim()), (200, "0"), "{}", r.body);
+}
