@@ -261,6 +261,11 @@ The text under a version's heading is its GitHub release text
     makes; a later round removes it. Counted by
     `wasmkeep_node_lease_removals_total{outcome="fenced"}`.
 
+- **Wasmtime stays at 50.0.4 in 0.15.** Wasmtime 51 was measured and
+  moves to 0.16 (#614); WASI 0.3 stays experimental
+  ([ADR 0048](docs/adr/0048-wasi-0-3-beside-0-2.md), re-checked against
+  51.0.1).
+
 ### Fixed
 
 - **A witness store no longer keeps for good the bytes of a tenure whose
@@ -280,6 +285,15 @@ The text under a version's heading is its GitHub release text
   tenures every ten minutes. No new format, nothing gated.
   `wasmkeep_witness_sweeps_total{outcome}` and
   `wasmkeep_witness_swept_bytes_total` count it.
+
+- **A WebSocket closed by the node, during a shutdown or when a channel's
+  grant is revoked, could be sent a close frame with no code** (#644). A
+  close racing the end of the socket's outgoing queue was missed by the
+  writer, which then ended the socket with a bare close frame (shown as
+  1005 by a client) instead of the code the node chose (1012 for a
+  shutdown), and a channel's leg that was ended this way could wait for
+  its client's close and not tell the channel. The writer now looks for
+  the close once more when the queue has ended.
 
 ### Removed
 
