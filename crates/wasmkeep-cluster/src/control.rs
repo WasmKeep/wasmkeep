@@ -229,6 +229,28 @@ impl DeleteOutcome {
     }
 }
 
+/// Whether the delete request at `key` has ended, by one listing of its
+/// folder: an outcome is written beside it, or its key is gone. A listing
+/// of the key itself would show only what is under it, never the key nor
+/// its outcomes, so the folder is listed. An outcome exists only once the
+/// delete's reset was acknowledged, or once a hold that found it carried
+/// out fenced; so does no key with no outcome (the request expired, or a
+/// malformed one dropped). A request whose key is there with no outcome is
+/// pending.
+///
+/// # Errors
+///
+/// The listing's.
+pub async fn delete_request_ended<K: Keys>(keys: &K, key: &str) -> Result<bool, BucketError> {
+    let folder = format!("{}/", key.rsplit_once('/').map_or("", |(f, _)| f));
+    let listed = keys.list_keys(&folder).await?;
+    let present = listed.iter().any(|(k, _)| k == key);
+    let outcome = listed
+        .iter()
+        .any(|(k, _)| DeleteOutcome::of(k, key).is_some());
+    Ok(outcome || !present)
+}
+
 /// `<tenant>/<app>/deletes/<class>/<name hex>/<id>.<outcome>`, after
 /// `state/`.
 fn parse_outcome(rest: &str) -> bool {
@@ -1318,6 +1340,40 @@ mod tests {
         assert!(checked_move_key(&StateRoot::new("", "acme", "blog"), "", "x", "c").is_err());
         assert!(checked_move_key(&StateRoot::new("", "acme", "blog"), "..", "x", "c").is_err());
         assert!(checked_move_key(&StateRoot::new("", "acme", "blog"), "room", "", "c").is_err());
+    }
+}
+
+#[cfg(test)]
+mod delete_request_ended_tests {
+    use super::*;
+    use crate::object_store::ObjectStoreBucket;
+
+    /// Over a real `object_store` client, whose listing of a key itself
+    /// shows neither the key nor the objects beside it.
+    #[tokio::test]
+    async fn a_request_is_pending_until_an_outcome_or_its_end() {
+        let store: std::sync::Arc<dyn object_store::ObjectStore> =
+            std::sync::Arc::new(object_store::memory::InMemory::new());
+        let keys = ObjectStoreBucket::new(store, "pre");
+        let root = StateRoot::new("", "acme", "shop");
+        let key = checked_delete_key(&root, "cart", "a", "0123456789abcdef").unwrap();
+        let other = checked_delete_key(&root, "cart", "a", "0123456789abcdee").unwrap();
+        // Gone: nothing to end.
+        assert!(delete_request_ended(&keys, &key).await.unwrap());
+        // Pending, beside another request's outcome.
+        keys.put_empty(&key).await.unwrap();
+        keys.put_empty(&DeleteOutcome::Done.key(&other))
+            .await
+            .unwrap();
+        assert!(!delete_request_ended(&keys, &key).await.unwrap());
+        // Its outcome written, its key still there.
+        keys.put_empty(&DeleteOutcome::Done.key(&key))
+            .await
+            .unwrap();
+        assert!(delete_request_ended(&keys, &key).await.unwrap());
+        // And deleted.
+        keys.delete(&key).await.unwrap();
+        assert!(delete_request_ended(&keys, &key).await.unwrap());
     }
 }
 

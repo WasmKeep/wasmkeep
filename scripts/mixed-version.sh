@@ -722,16 +722,24 @@ run_cli() { # run_cli NAME COMMAND... (its input: the file RUN_STDIN, or none)
     fail "$name: the command crashed (exit $RC): $OUT"
   fi
 }
-# Waits (SECS at most) until every running node of NODES logged that it
-# runs the deployed version VERSION. A node follows a deploy within its
-# check period plus the time to prepare the version, which on a loaded
-# host took longer than a fixed sleep: checks of what the deploy changes
-# wait for this instead.
-wait_running() { # wait_running VERSION SECS
-  local deadline=$((SECONDS + $2)) n
+# Each node's log length in lines, "a:N b:N c:N": taken before a deploy,
+# so that `wait_running` reads only what the nodes logged after it.
+log_marks() {
+  local n out=""
+  for n in "${NODES[@]}"; do out="$out $n:$(wc -l < "$run/$n.log" 2>/dev/null || echo 0)"; done
+  printf '%s\n' "${out# }"
+}
+# Waits (SECS at most) until every running node of NODES logged, after the
+# line MARKS (from `log_marks`) gives for it, that it runs the deployed
+# version VERSION. A node follows a deploy within its check period plus
+# the time to prepare the version, which on a loaded host took longer
+# than a fixed sleep: checks of what the deploy changes wait for this.
+wait_running() { # wait_running VERSION SECS MARKS
+  local deadline=$((SECONDS + $2)) n from
   for n in "${NODES[@]}"; do
     kill -0 "${pid[$n]}" 2>/dev/null || continue
-    until grep -q "now running the deployed version version=$1 " "$run/$n.log"; do
+    from=$(printf '%s\n' "$3" | tr ' ' '\n' | sed -n "s/^$n://p")
+    until tail -n +"$((${from:-0} + 1))" "$run/$n.log" | grep -q "now running the deployed version version=$1 "; do
       if [ $SECONDS -ge $deadline ]; then
         note "node $n does not run version $1 after $2 s"; return 1
       fi
@@ -2553,7 +2561,7 @@ if [ $gated = 1 ]; then
   phase=gate
   if [ $gate_manifest = 1 ]; then begin gated-deploy; else begin deploy-keys; fi
   gated=0
-  before=$(current)
+  before=$(current); marks=$(log_marks)
   run_cli deploy-keys new deploy --project "$run/project/keys" --bucket "$BUCKET" --yes
   after=$(current)
   # With the counter's class peer-held from the start its manifest is 9.
@@ -2562,7 +2570,7 @@ if [ $gated = 1 ]; then
     pass "after the finalize the same deploy is accepted, in manifest format $keys_format: $(tail -n 1 "$run/deploy-keys.txt")"; gated=1
   else fail "the deploy with apart-from and spread after the finalize: exit $RC, current '$before' -> '$after': $OUT"; fi
   note "the plan of the gated deploy: $(grep -v '^ *$' "$run/deploy-keys.txt" | head -12 | tr '\n' '|' | cut -c1-600)"
-  if [ $gated = 1 ]; then wait_running "${after% *}" 90 || true; else sleep 8; fi
+  if [ $gated = 1 ]; then wait_running "${after% *}" 90 "$marks" || true; else sleep 8; fi
   # Placement follows the keys: a fan no longer wakes beside its feed.
   sent_before=$(metric a wasmkeep_placement_apart_total 'outcome="sent"')
   apart=0; together=""
@@ -2586,14 +2594,14 @@ if [ $gated = 1 ]; then
   if [ $gate_peer_held = 1 ]; then
     phase=gate
     begin peer-held-deploy
-    before=$(current)
+    before=$(current); marks=$(log_marks)
     run_cli deploy-held new deploy --project "$run/project/held" --bucket "$BUCKET" --yes
     after=$(current)
     if [ $finalized = 1 ] && [ "$RC" = 0 ] && [ "${after#* }" = 9 ] && [ "$after" != "$before" ]; then
       pass "after the finalize the peer-held deploy is accepted, in manifest format 9: $(tail -n 1 "$run/deploy-held.txt")"
     else fail "the peer-held deploy after the finalize: exit $RC, current '$before' -> '$after': $OUT"; fi
     note "the plan of the peer-held deploy: $(grep -v '^ *$' "$run/deploy-held.txt" | head -12 | tr '\n' '|' | cut -c1-600)"
-    if [ "$after" != "$before" ] && [ -n "$after" ]; then wait_running "${after% *}" 90 || true; else sleep 8; fi
+    if [ "$after" != "$before" ] && [ -n "$after" ]; then wait_running "${after% *}" 90 "$marks" || true; else sleep 8; fi
     named=""
     for k in 1 2 3; do
       req_retry 20 POST a "/actor/t/held-$k/durable"

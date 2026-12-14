@@ -232,6 +232,63 @@ async fn a_delete_request_left_behind_is_not_carried_out_twice() {
     assert_eq!(read(b.addr, "again").await, "2", "deleted twice");
 }
 
+/// A request carried out whose outcome was never written (its carrier's
+/// PUT failed, then the carrier stopped) is still pending: the node that
+/// finds it carried out fences and writes the outcome, and never deletes
+/// the request without one (ADR 0054, amendment 17).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_carried_out_without_its_outcome_is_ended_with_one() {
+    use object_store::ObjectStoreExt as _;
+    let shared: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let flaky = Arc::new(Flaky::new(
+        Arc::clone(&shared),
+        Arc::new(AtomicBool::new(false)),
+    ));
+    let seen: Arc<dyn ObjectStore> = Arc::clone(&flaky) as Arc<dyn ObjectStore>;
+    let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let a = node_with(
+        "a",
+        da.path(),
+        &seen,
+        Duration::from_secs(30),
+        "t",
+        test_actor_wasm(),
+    )
+    .await;
+    settle().await;
+    write(a.addr, "unended", 2).await;
+    let key = wasmkeep_cluster::control::checked_delete_key(
+        &wasmkeep_cluster::state_root::StateRoot::new("", "default", "default"),
+        "t",
+        "unended",
+        &wasmkeep_cluster::control::new_request_id(),
+    )
+    .unwrap();
+    *flaky.fail_puts_of.lock().unwrap() = Some(format!("{key}.done"));
+    let key = object_store::path::Path::from(key);
+    shared.put(&key, Vec::new().into()).await.unwrap();
+    announce_intent(&shared).await;
+    wait_delete_recorded(&shared, "unended").await;
+    // The carrier's outcome cannot land; it stops with the request pending.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    drop(a);
+    *flaky.fail_puts_of.lock().unwrap() = None;
+    assert!(
+        exists(&shared, &key).await,
+        "the request went without an outcome"
+    );
+    let _b = node_with(
+        "b",
+        db.path(),
+        &seen,
+        Duration::from_secs(30),
+        "t",
+        test_actor_wasm(),
+    )
+    .await;
+    ended_within(&shared, &key, ".done", Duration::from_secs(30)).await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_delete_request_for_no_such_actor_creates_nothing() {
     let (store, _a, _b, _dirs) = two_nodes(Duration::from_secs(30)).await;

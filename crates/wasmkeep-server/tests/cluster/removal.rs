@@ -193,10 +193,10 @@ async fn a_deleted_actor_is_removed_then_unknown_then_created_above_it() {
 
 /// A delete request carried out and ended (its outcome written) but still
 /// listed, as by a node whose copy predates the end or after a DELETE of
-/// its key that failed, is found carried out by the next hold. That hold
-/// writes nothing: a fence upload would put a segment above the delete's
-/// reset, and the actor would never again be ended (ADR 0054, section 2),
-/// its record and history kept for good.
+/// its key that failed, is found carried out by another node's hold. That
+/// hold writes nothing: a fence upload would put a segment above the
+/// delete's reset, and the actor would never again be ended (ADR 0054,
+/// section 2), its record and history kept for good.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_delete_request_listed_after_its_end_leaves_the_actor_removable() {
     let shared: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
@@ -205,12 +205,12 @@ async fn a_delete_request_listed_after_its_end_leaves_the_actor_removable() {
         Arc::new(AtomicBool::new(false)),
     ));
     let store: Arc<dyn ObjectStore> = Arc::clone(&flaky) as Arc<dyn ObjectStore>;
-    let data = tempfile::tempdir().unwrap();
-    // Old enough only once the request was listed again a few times.
-    let a = removing("a", data.path(), &store, |config| {
+    let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    // Old enough only once the request was taken again.
+    let age = |config: &mut ActorConfig| {
         config.cluster.as_mut().unwrap().ended_record_age = Duration::from_secs(6);
-    })
-    .await;
+    };
+    let a = removing("a", da.path(), &store, age).await;
     settle().await;
     let r = send(
         a.addr,
@@ -233,7 +233,12 @@ async fn a_delete_request_listed_after_its_end_leaves_the_actor_removable() {
         Some(OwnerObject::Record(r)) => r.generation,
         other => panic!("{other:?}"),
     };
-    // Listed again and taken by a later hold, which finds it carried out.
+    // The carrier, which keeps the actor while the key stays, stops; the
+    // request is listed again and taken by another node's hold, which
+    // finds it carried out.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    drop(a);
+    let _b = removing("b", db.path(), &store, age).await;
     within(
         "the request taken again",
         Duration::from_secs(20),
