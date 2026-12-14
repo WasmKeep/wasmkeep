@@ -1131,7 +1131,7 @@ A tenure **rewrites** its record when:
 | It acquired with a tail, resolved it, and its restore is verified | the witness chosen for it, or none |
 | It acquired with no witness, and one can be chosen now | that witness |
 | Its witness's node answers as another store (an empty or replaced data directory) | the witness chosen for it, or none |
-| Its witness's node drains or withholds the word, or has been out of the view for 2 minutes | the witness chosen for it, or none |
+| Its witness's node is asked to drain or withholds the word, or has been out of the view (or said `draining` unasked) for 2 minutes | the witness chosen for it, or none |
 | Its witness has not answered for 2 minutes and another node can be chosen | that node's store |
 
 The witness is chosen as at an acquisition (section 3.2), the store being
@@ -1243,7 +1243,14 @@ write.
   rewrite spends a store the tenure can never name again. So a witness
   out of the view is waited for 2 minutes, as a silent one is, and the
   level resumes on it when it is back; only one that drains or withholds
-  the word is left at once.
+  the word is left at once. "Drains" means asked to (`control/`): a
+  node whose process stops also says `draining` in its heartbeats until
+  its ports close, and its peers' views keep that a moment after, so a
+  tenure whose level ends then treats it as out of the view (corrected
+  2026-12-13: it was left at once, and a restart under writes could
+  spend a store). So is a node that cannot open the app's secrets, which
+  says `draining` unasked too: its store is left after 2 minutes, not at
+  once.
 - **A tenure that names no witness has a backlog**, on a node whose floor
   allows a rewrite: its level is off and its writes wait for the bucket,
   as those of a tenure whose level ended do, instead of being uploaded

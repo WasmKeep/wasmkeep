@@ -157,10 +157,12 @@ pub(crate) enum Standing {
     /// Its node publishes another store id: an empty or replaced data
     /// directory.
     OtherStore,
-    /// Its node is in the view and drains, or withholds the word.
+    /// Its node is in the view and is asked to drain, or withholds the
+    /// word.
     Leaving,
-    /// Its node is not in the view: stopped, restarting, or gone. Told
-    /// apart from leaving only by how long it lasts ([`SILENT_FOR`]).
+    /// Its node is not in the view, or says `draining` unasked (its
+    /// process stops): stopped, restarting, or gone. Told apart from
+    /// leaving only by how long it lasts ([`SILENT_FOR`]).
     Away,
 }
 

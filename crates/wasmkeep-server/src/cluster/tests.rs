@@ -8354,3 +8354,78 @@ async fn an_expiry_window_lists_at_most_its_pages_from_the_cursor() {
     assert_eq!(MAX_PER_PASS, 1_000);
     assert_eq!(Budget::default().expiries, 1_000);
 }
+
+/// What a tenure reads of its witness's node (ADR 0046, "a node out of the
+/// view is not a node that left"): a process stop says `draining` in its
+/// heartbeats until its ports close (issue #484), and peers keep that in
+/// their view a moment longer. A tenure whose level ends in that moment
+/// sees a restart, not a node that left: away, waited for as a node out
+/// of the view is, not leaving, which would have the record name another
+/// store at once. Asked to drain, drained, stuck, or withholding the word
+/// is leaving, as before.
+#[tokio::test]
+async fn a_witness_whose_process_stops_is_away_not_leaving() {
+    use crate::replica::Standing;
+    use wasmkeep_cluster::recorded_head::{NodeName, Witness};
+    use wasmkeep_cluster::witness::StoreId;
+    let me = node("me");
+    let peer = |drain: Option<DrainState>, can_witness: bool, store: u8| Peer {
+        plain: Some("http://w".into()),
+        tls: Some("https://w:7443".into()),
+        app: "t/default".into(),
+        drain,
+        can_take: false,
+        can_handoff: false,
+        can_end: false,
+        can_blobs: false,
+        instance: None,
+        can_place: false,
+        traces: false,
+        seen: None,
+        version: String::new(),
+        can_witness,
+        can_witness_landings: true,
+        can_witness_open: true,
+        witness_store: Some(StoreId([store; 16])),
+        serving_since: None,
+    };
+    let named = Witness {
+        node: NodeName::new("w").unwrap(),
+        store: wasmkeep_cluster::recorded_head::StoreId([1; 16]),
+    };
+    let standing = |p: Option<Peer>| {
+        let mut peers = me.peers.write().unwrap();
+        peers.clear();
+        if let Some(p) = p {
+            peers.insert("w".to_owned(), p);
+        }
+        drop(peers);
+        me.witness_standing(named)
+    };
+    let serving = Some(DrainState::Serving);
+    let draining = Some(DrainState::Draining);
+    assert_eq!(standing(Some(peer(serving, true, 1))), Standing::Here);
+    assert_eq!(standing(None), Standing::Away);
+    // Its process stops: not asked to drain, it says `draining`.
+    assert_eq!(standing(Some(peer(draining, true, 1))), Standing::Away);
+    assert_eq!(standing(Some(peer(serving, true, 2))), Standing::OtherStore);
+    assert_eq!(
+        standing(Some(peer(draining, true, 2))),
+        Standing::OtherStore
+    );
+    // Withholding the word, or a drain state past `draining` (only a
+    // drain sets those), or no drain line at all: leaving.
+    assert_eq!(standing(Some(peer(serving, false, 1))), Standing::Leaving);
+    assert_eq!(standing(Some(peer(draining, false, 1))), Standing::Leaving);
+    for state in [DrainState::Drained, DrainState::Stuck] {
+        assert_eq!(
+            standing(Some(peer(Some(state), true, 1))),
+            Standing::Leaving
+        );
+    }
+    assert_eq!(standing(Some(peer(None, true, 1))), Standing::Leaving);
+    // Asked to drain (`control/`): leaving, whatever its heartbeat says.
+    me.control.write().unwrap().draining.insert("w".to_owned());
+    assert_eq!(standing(Some(peer(serving, true, 1))), Standing::Leaving);
+    assert_eq!(standing(Some(peer(draining, true, 1))), Standing::Leaving);
+}
