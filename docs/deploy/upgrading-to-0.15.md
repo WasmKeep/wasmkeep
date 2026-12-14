@@ -100,7 +100,11 @@ What 0.15.0 changes for an operator, in one list:
   before 0.15 have no entry in the new ended index: after the finalize,
   run `wasmkeep cluster records backfill --bucket URL --app TENANT/APP`
   (it prints counts; `--yes` writes the entries, resumable with
-  `--after`), and the nodes remove them over the next passes.
+  `--after`), and the nodes remove them over the next passes. A deleted
+  actor that a second node took after its delete, on nodes of 0.15.0 or
+  older, may have an upload above its reset: the backfill counts it
+  "with history" and it is never removed. Delete it again (`wasmkeep
+  actor delete`) and it is removed once its record is old enough.
 - **A local database over an empty history is set aside, not adopted**,
   once the app is finalized at 0.15 and its generation floor is above 0
   (any removal raises it, and so does a whole-app restore): a node that

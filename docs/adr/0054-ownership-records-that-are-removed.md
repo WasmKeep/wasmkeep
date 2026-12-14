@@ -709,3 +709,30 @@ What the build found, and what it changed in the record above.
     The empty-history case (amendment 10) is not covered either: a hold
     cannot tell an empty history under a record that existed from a new
     actor without a request, so such an entry waits for the pass.
+17. **A delete request found carried out writes nothing once it has
+    ended** (found by the first mixed-version run of 0.15's removal on
+    release binaries). Every node lists the delete requests and acts on
+    its copy until its next listing, so a node whose copy predated the
+    end took the actor once its carrier released it, found the request
+    carried out, and fenced before answering done (ADR 0028, section 3):
+    an upload of its own generation above the delete's reset. The actor
+    was then no longer a delete's own database at its head, the backfill
+    saw three objects, and nothing ever removed it. Now a hold that finds
+    the request carried out first lists the request's folder. The rule
+    it relies on goes one way: **an outcome exists only after an
+    acknowledged reset, or after a fence by a hold that found the request
+    carried out** (nothing says the carrier wrote it before its release:
+    the outcome is written outside the job, and a failed write, a drain,
+    an idle release, a lapsed lease or a stop can come between). So an
+    outcome beside the key, or the key gone (an expired or dropped
+    request), ends it with no upload: the job deletes the key if it is
+    still there and forgets the request. A key with no outcome is pending,
+    and so is a listing that fails: the hold fences and writes the outcome,
+    as before. A node whose `Done` (or this ending) could not write the
+    outcome or delete the key keeps the actor instead of releasing it, so
+    its next pass ends the request under the same hold, whose fence is
+    then its own reset, with no upload. What stays: a request ended by a
+    fence of another node (its carrier released the actor before the
+    outcome landed), and actors fenced this way by nodes before this
+    amendment, keep their record until they are deleted again (a liveness
+    cost, as a lost entry is; the backfill counts them "with history").

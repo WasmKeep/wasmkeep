@@ -12,7 +12,14 @@
 //! that a request listed again is never carried out twice. The node writes
 //! the request's outcome beside it, then deletes it, only once the reset
 //! is acknowledged (or, for a request found carried out, once this hold's
-//! own upload ends the history).
+//! own upload ends the history). An outcome exists only after one of
+//! those: so a request found carried out whose outcome is already written,
+//! or whose key is gone, is dropped with no upload, since one above the
+//! delete's reset would keep the actor from ever being ended (ADR 0054,
+//! amendment 17). A request still pending with no outcome is fenced and
+//! ended as before. The node that ended a request keeps the actor while
+//! its outcome or the key's delete fails, so its next pass ends it again
+//! under the same hold, with no upload.
 
 use std::collections::HashSet;
 use std::sync::Mutex;
@@ -41,6 +48,9 @@ pub(super) enum Deleted {
     /// The delete is in the bucket (now, or by an earlier run of this
     /// request or a later one).
     Done,
+    /// Carried out and already ended (its outcome written, or its key
+    /// gone): nothing written by this job.
+    Ended,
     /// No such actor: nothing to delete, nothing created.
     NoSuchActor,
     /// The submitted incarnation no longer exists.
@@ -74,7 +84,7 @@ impl ActorState {
     /// one) already did. `at_ms` is the request's time, the bucket's clock,
     /// and `id` its own id. Sockets are closed (and the job answers
     /// `Busy`) only once the delete is known to be needed.
-    pub(super) async fn operator_delete(&mut self, at_ms: u64, id: String) -> Deleted {
+    pub(super) async fn operator_delete(&mut self, at_ms: u64, id: String, key: String) -> Deleted {
         self.owner_hint = None;
         match self.exists().await {
             Ok(true) => {}
@@ -103,6 +113,21 @@ impl ActorState {
             Err(e) => return Deleted::Refused(format!("reading the database: {e}")),
         };
         if carried_out(marker.as_deref(), at_ms, &id) {
+            // An outcome exists only once a hold's reset was acknowledged
+            // or a hold that found it carried out fenced: such a request
+            // (or one whose key is gone) needs no fence of this hold, and
+            // an upload here would be a write above the delete's reset,
+            // after which the actor is never ended (ADR 0054, section 2).
+            // Pending with no outcome, or no answer: fenced, as before.
+            if let Some(cluster) = &self.cluster {
+                match cluster.delete_request_ended(&key).await {
+                    Ok(true) => return Deleted::Ended,
+                    Ok(false) => {}
+                    Err(e) => {
+                        tracing::debug!(app = %crate::logging::app(&self.address), actor = %crate::logging::actor(&self.address), error = %e, "delete request: listing it failed; fenced as pending");
+                    }
+                }
+            }
             // What was restored is the state only once this hold's own
             // upload ends the history: until then an earlier holder's
             // upload landing late could still become it (ADR 0007), and
@@ -280,14 +305,14 @@ async fn delete_one(inner: &Arc<ServiceInner>, cluster: &Arc<Cluster>, intent: &
         }
     }
     inner.forget_owner(&address);
-    let (at, id) = (intent.written_at_ms, intent.id.clone());
+    let (at, id, key) = (intent.written_at_ms, intent.id.clone(), intent.key());
     let run = || {
-        let id = id.clone();
+        let (id, key) = (id.clone(), key.clone());
         let job =
             inner
                 .mailboxes
                 .submit_wait(&address, ADMISSION_WAIT, move |state: &mut ActorState| {
-                    Box::pin(state.operator_delete(at, id))
+                    Box::pin(state.operator_delete(at, id, key))
                 });
         async move {
             match tokio::time::timeout(DELETE_WAIT, job).await {
@@ -310,12 +335,25 @@ async fn delete_one(inner: &Arc<ServiceInner>, cluster: &Arc<Cluster>, intent: &
     match outcome {
         Deleted::Done => {
             tracing::info!(app = %crate::logging::app(&address), actor = %crate::logging::actor(&address), request_ms = at, "deleted on request");
-            cluster
+            // Released once ended: the next event, wherever it lands,
+            // restores the empty database. Not ended (the outcome or the
+            // key's delete failed): kept, so this node's next pass ends it
+            // under the same hold, with no upload, and no other node takes
+            // the actor to fence above the reset.
+            if cluster
                 .end_delete_request(intent, Some(DeleteOutcome::Done))
-                .await;
-            // Released: the next event, wherever it lands, restores the
-            // empty database.
-            inner.mailboxes.hibernate(&address);
+                .await
+            {
+                inner.mailboxes.hibernate(&address);
+            }
+        }
+        Deleted::Ended => {
+            tracing::debug!(app = %crate::logging::app(&address), actor = %crate::logging::actor(&address), request_ms = at, "delete request: carried out and ended already");
+            // Its outcome is there (or it is gone): the key deleted, if
+            // left behind, and forgotten; kept as for `Done` otherwise.
+            if cluster.end_delete_request(intent, None).await {
+                inner.mailboxes.hibernate(&address);
+            }
         }
         Deleted::NoSuchActor => {
             tracing::info!(app = %crate::logging::app(&address), actor = %crate::logging::actor(&address), "delete request: no such actor; dropped");

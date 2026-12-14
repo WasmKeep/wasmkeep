@@ -7,6 +7,23 @@ command line; its notes say what changed and how to move.
 The text under a version's heading is its GitHub release text
 (`.github/workflows/release.yml` copies it).
 
+## Unreleased
+
+### Fixed
+
+- **A deleted actor taken by a second node is removed again** (ADR 0054,
+  amendment 17). Every node acts on its copy of the delete requests, so
+  a node whose copy predated a request's end took the deleted actor,
+  found the delete carried out and fenced: an upload above the delete's
+  reset, after which the removal of 0.15 never judged the actor ended and
+  its record and history stayed. Such a node now writes nothing when the
+  request's outcome is already written or its key is gone, and the node
+  that carried out a delete keeps the actor until its outcome is
+  written. Actors fenced this way before this release stay: `cluster
+  records backfill` counts them "with history"; delete each again
+  (`wasmkeep actor delete`) and it is removed once its record is old
+  enough.
+
 ## 0.15.0 (2026-12-13)
 
 ### Added

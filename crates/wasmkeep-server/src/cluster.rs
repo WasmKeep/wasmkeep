@@ -2492,23 +2492,23 @@ impl Cluster {
     /// the command waiting on it, then deletes the request, best effort (a
     /// request left behind is listed again and found done). Nothing is
     /// deleted if the outcome could not be written: the next pass tries
-    /// again.
+    /// again. Whether the outcome (if any) was written and the key deleted.
     pub(crate) async fn end_delete_request(
         &self,
         intent: &wasmkeep_cluster::control::DeleteIntent,
         outcome: Option<wasmkeep_cluster::control::DeleteOutcome>,
-    ) {
+    ) -> bool {
         use wasmkeep_cluster::control::Keys as _;
         let key = intent.key();
         if let Some(outcome) = outcome
             && let Err(e) = self.control_keys.put_empty(&outcome.key(&key)).await
         {
             tracing::debug!(error = %e, "recording a delete request's outcome failed");
-            return;
+            return false;
         }
         if let Err(e) = self.control_keys.delete(&key).await {
             tracing::debug!(error = %e, "deleting a delete request failed");
-            return;
+            return false;
         }
         // Forgotten here, and the other nodes told (ADR 0014, amendment of
         // 2026-11-14): without it they would act on their copy, a restore
@@ -2524,6 +2524,18 @@ impl Cluster {
         if let Err(e) = control::announce(&self.control_keys, &self.change_token()).await {
             tracing::debug!(error = %e, "announcing an ended delete request failed");
         }
+        true
+    }
+
+    /// Whether the delete request at `key` (an intent's key) has ended:
+    /// an outcome beside it, or its key gone
+    /// ([`wasmkeep_cluster::control::delete_request_ended`], one listing of
+    /// its folder). A hold that finds such a request carried out ends it
+    /// with no upload of its own (ADR 0054, amendment 17).
+    pub(crate) async fn delete_request_ended(&self, key: &str) -> Result<bool, String> {
+        wasmkeep_cluster::control::delete_request_ended(&self.control_keys, key)
+            .await
+            .map_err(|e| e.to_string())
     }
 
     /// Two clock comparisons (collector and request reader), plus one second
