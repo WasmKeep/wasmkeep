@@ -1131,7 +1131,7 @@ A tenure **rewrites** its record when:
 | It acquired with a tail, resolved it, and its restore is verified | the witness chosen for it, or none |
 | It acquired with no witness, and one can be chosen now | that witness |
 | Its witness's node answers as another store (an empty or replaced data directory) | the witness chosen for it, or none |
-| Its witness's node is asked to drain or withholds the word, or has been out of the view (or said `draining` unasked) for 2 minutes | the witness chosen for it, or none |
+| Its witness's node is asked to drain, says `drained` or `stuck`, has no drain line, or withholds the word; or its level ended and the node has been out of the view (or said `draining` unasked) for 2 minutes since | the witness chosen for it, or none |
 | Its witness has not answered for 2 minutes and another node can be chosen | that node's store |
 
 The witness is chosen as at an acquisition (section 3.2), the store being
@@ -1246,11 +1246,13 @@ write.
   the word is left at once. "Drains" means asked to (`control/`): a
   node whose process stops also says `draining` in its heartbeats until
   its ports close, and its peers' views keep that a moment after, so a
-  tenure whose level ends then treats it as out of the view (corrected
-  2026-12-13: it was left at once, and a restart under writes could
-  spend a store). So is a node that cannot open the app's secrets, which
-  says `draining` unasked too: its store is left after 2 minutes, not at
-  once.
+  tenure treats it as out of the view (corrected 2026-12-13: it was
+  left at once, so a restart spent a store for any tenure whose level
+  ended in that window, and for any tenure whose look at its standing
+  with the level on, every 30 s, fell in the stop). A node that cannot
+  open the app's secrets says `draining` unasked too, but runs the whole
+  drain: its store is left once it says `drained` or `stuck`, or after
+  2 minutes.
 - **A tenure that names no witness has a backlog**, on a node whose floor
   allows a rewrite: its level is off and its writes wait for the bucket,
   as those of a tenure whose level ended do, instead of being uploaded

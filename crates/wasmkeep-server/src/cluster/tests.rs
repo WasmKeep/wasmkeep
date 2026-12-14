@@ -8424,6 +8424,10 @@ async fn a_witness_whose_process_stops_is_away_not_leaving() {
         );
     }
     assert_eq!(standing(Some(peer(None, true, 1))), Standing::Leaving);
+    // A node that publishes no store id: leaving.
+    let mut storeless = peer(serving, true, 1);
+    storeless.witness_store = None;
+    assert_eq!(standing(Some(storeless)), Standing::Leaving);
     // Asked to drain (`control/`): leaving, whatever its heartbeat says.
     me.control.write().unwrap().draining.insert("w".to_owned());
     assert_eq!(standing(Some(peer(serving, true, 1))), Standing::Leaving);
