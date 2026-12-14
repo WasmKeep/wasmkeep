@@ -739,7 +739,7 @@ wait_running() { # wait_running VERSION SECS MARKS
   for n in "${NODES[@]}"; do
     kill -0 "${pid[$n]}" 2>/dev/null || continue
     from=$(printf '%s\n' "$3" | tr ' ' '\n' | sed -n "s/^$n://p")
-    until tail -n +"$((${from:-0} + 1))" "$run/$n.log" | grep -q "now running the deployed version version=$1 "; do
+    until tail -n +"$((${from:-0} + 1))" "$run/$n.log" | grep "now running the deployed version version=$1 " >/dev/null; do
       if [ $SECONDS -ge $deadline ]; then
         note "node $n does not run version $1 after $2 s"; return 1
       fi
