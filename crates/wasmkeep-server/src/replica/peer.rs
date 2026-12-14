@@ -151,16 +151,18 @@ pub(crate) trait WitnessCalls: Send + Sync + std::fmt::Debug {
 /// What a node's view says of the store a record names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Standing {
-    /// Its node is there, announces `witness`, publishes that store id
-    /// and is not draining.
+    /// Its node is there, announces `witness`, publishes that store id,
+    /// says `serving` and is not asked to drain.
     Here,
     /// Its node publishes another store id: an empty or replaced data
     /// directory.
     OtherStore,
-    /// Its node is in the view and drains, or withholds the word.
+    /// Its node is in the view and is asked to drain, or withholds the
+    /// word.
     Leaving,
-    /// Its node is not in the view: stopped, restarting, or gone. Told
-    /// apart from leaving only by how long it lasts ([`SILENT_FOR`]).
+    /// Its node is not in the view, or says `draining` unasked (its
+    /// process stops): stopped, restarting, or gone. Told apart from
+    /// leaving only by how long it lasts ([`SILENT_FOR`]).
     Away,
 }
 
@@ -183,7 +185,9 @@ pub(crate) enum Why {
     Unnamed,
     /// Its witness's node answers as another store.
     Gone,
-    /// Its witness's node drains, withholds the word, or left.
+    /// Its witness's node is asked to drain (or says `drained` or
+    /// `stuck`), withholds the word, or has been away for
+    /// [`SILENT_FOR`].
     Leaving,
     /// Its witness has not answered for [`SILENT_FOR`].
     Silent,
@@ -1207,7 +1211,11 @@ async fn tend(t: Tended) {
                 }
                 // A witness that is leaving, or whose node answers as
                 // another store: no more is asked of it. One whose node is
-                // only away fails an append by itself.
+                // away keeps the level: out of the view, it fails an
+                // append by itself; still in it while its process stops,
+                // it answers "no room" until its ports close (the stop's
+                // grace bounds that), and the wait below starts once the
+                // level has ended.
                 match t.calls.standing(witness) {
                     Standing::Leaving | Standing::OtherStore => {
                         t.shared.queue().end_level();
@@ -1228,9 +1236,11 @@ async fn tend(t: Tended) {
                 match t.calls.standing(witness) {
                     Standing::OtherStore => trigger = Some(Why::Gone),
                     Standing::Leaving => trigger = Some(Why::Leaving),
-                    // Not in the view: a node that restarts is back within
+                    // Not in the view, or saying `draining` unasked (its
+                    // process stops): a node that restarts is back within
                     // seconds, and the level resumes on it. Only one that
-                    // stays away is left for another.
+                    // stays away, counted from when the level ended, is
+                    // left for another.
                     Standing::Away => {
                         let away = *silent_since.get_or_insert(since);
                         if now - away >= SILENT_FOR {

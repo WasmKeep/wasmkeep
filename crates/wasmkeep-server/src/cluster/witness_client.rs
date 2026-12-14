@@ -249,10 +249,10 @@ struct NodeWitness(Weak<Cluster>);
 impl Cluster {
     /// What this node's view says of the store `witness` names (ADR 0046,
     /// the holder's second write): there under that id, there under
-    /// another (an empty or replaced data directory), leaving (its node
-    /// drains or withholds `witness`), or away (its node is not in the
-    /// view: it stopped, and may be restarting). A node that is only
-    /// suspected, or slow, is still there.
+    /// another (an empty or replaced data directory), leaving (its node is
+    /// asked to drain, or withholds `witness`), or away (its node is not in
+    /// the view, or says `draining` unasked: it stops, and may be
+    /// restarting). A node that is only suspected, or slow, is still there.
     pub(crate) fn witness_standing(&self, witness: Named) -> crate::replica::Standing {
         use crate::replica::Standing;
         let node = witness.node.as_str();
@@ -268,13 +268,16 @@ impl Cluster {
         };
         match peer.witness_store {
             Some(store) if store.0 != witness.store.0 => Standing::OtherStore,
-            Some(_)
-                if peer.can_witness
-                    && !asked_to_drain
-                    && peer.drain == Some(super::DrainState::Serving) =>
-            {
-                Standing::Here
-            }
+            Some(_) if peer.can_witness && !asked_to_drain => match peer.drain {
+                Some(super::DrainState::Serving) => Standing::Here,
+                // `draining` while not asked to: its process stops (issue
+                // #484; or it cannot open the secrets), and its heartbeat
+                // says so until its ports close, then stays in this view a
+                // moment. A node that restarts is back under the same
+                // store: away, as once it is out of the view, not leaving.
+                Some(super::DrainState::Draining) => Standing::Away,
+                _ => Standing::Leaving,
+            },
             _ => Standing::Leaving,
         }
     }

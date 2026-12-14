@@ -165,6 +165,43 @@ async fn a_restarted_witness_is_resumed_without_a_release() {
     t.flaky[0].hold_wal_puts.send_replace(false);
 }
 
+/// A witness whose process stops says `draining` in its heartbeats
+/// through the stop's grace, its listener still up: a restart under way,
+/// not a node asked to drain. The tenure's look at its standing while the
+/// level is on (every 30 s) finds it away, not leaving: the level is not
+/// ended for it, and the record is not written again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stopping_witness_is_not_taken_for_one_that_left() {
+    if !over_tls() || !tends() {
+        return;
+    }
+    let t = trio().await;
+    let (witness, _other) = owned_by_a(&t).await;
+    let before = record(&t.shared).await.unwrap();
+    let rewrites = rewrites_written(&metrics_page().await);
+    // Past the wait before a first rewrite.
+    tokio::time::sleep(Duration::from_secs(12)).await;
+    write_on_a(&t, 2).await;
+    // Its stop signal: its listener stays up, as during the grace.
+    t.node(witness).service.begin_shutdown();
+    wait_drain_line(&t.shared, witness, "draining").await;
+    // Writes past the tenure's next look at its witness's standing.
+    let started = std::time::Instant::now();
+    let mut n = 2;
+    while started.elapsed() < Duration::from_secs(35) {
+        n += 1;
+        write_on_a(&t, n).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let page = metrics_page().await;
+    assert_eq!(
+        rewrites_written(&page),
+        rewrites,
+        "a stopping witness is waited for, not left:\n{page}"
+    );
+    assert_eq!(record(&t.shared).await.unwrap(), before);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_replaced_witness_store_is_renamed_and_the_owner_killed() {
     if !over_tls() || !tends() {

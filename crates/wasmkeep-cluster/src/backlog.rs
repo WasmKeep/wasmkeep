@@ -289,8 +289,8 @@ impl<T> Queue<T> {
         Ok(())
     }
 
-    /// Ends the level on purpose: its witness is leaving (it drains, or
-    /// withdrew the word). Every later write waits for the bucket, as
+    /// Ends the level on purpose: its witness is leaving (it is asked to
+    /// drain, or withdrew the word) or answers as another store. Every later write waits for the bucket, as
     /// after a witness that did not answer.
     pub fn end_level(&mut self) {
         self.owner.end();
