@@ -18,7 +18,10 @@
 //!   returned: a refusal is `auth` or `failed`, nothing more;
 //! - a reply is taken only on the subject and subscription id the call
 //!   made for it, once (`UNSUB <sid> 1` goes before the message), and
-//!   anything else closes the connection.
+//!   anything else closes the connection. A reply with a status (the
+//!   server's "no responders" is not counted against that `1`) is
+//!   followed by an `UNSUB <sid>` of its own, so no subscription outlives
+//!   its call on a pooled connection.
 //!
 //! `publish` writes the message and a `PING`, and returns at the server's
 //! `PONG`: the server has the message, which says nothing of a JetStream
@@ -640,7 +643,8 @@ impl Conn {
 
     /// Runs `call`: the message, a `PING`, and for a request or a
     /// JetStream publish a subscription of the call's own, made before
-    /// the message and ended by the server after one reply. Returns the
+    /// the message and ended by the server after one reply, or by the
+    /// call itself after a reply with a status. Returns the
     /// answer and whether the connection may be reused; `sent` once a
     /// byte may have left. A reply's headers count against the answer's
     /// rows, its bytes against its bytes (`caps`).
@@ -772,7 +776,7 @@ impl Conn {
                 Frame::Msg { .. } => return Err(ReadError::Protocol),
             }
         }
-        let reusable = !self.spoiled;
+        let mut reusable = !self.spoiled;
         if let Some(e) = refused {
             if e.to_ascii_lowercase().contains("subscription") {
                 // The message went; its answer cannot come.
@@ -795,6 +799,21 @@ impl Conn {
             Some(block) => parse_headers(&block, caps.0)?,
             None => (None, Vec::new()),
         };
+        // A status ends the call, and the subscription may outlive it: the
+        // server writes its own "no responders" straight to the client,
+        // and it does not count against `UNSUB <sid> 1`. Ended here by
+        // name, before the connection goes back to the pool, whatever the
+        // status (the server ignores an id it no longer has). The answer
+        // is known whatever comes of this write; a connection it fails on
+        // is not reused.
+        if status.is_some()
+            && self
+                .send(format!("UNSUB {sid}\r\n").as_bytes())
+                .await
+                .is_err()
+        {
+            reusable = false;
+        }
         // Charged as kept: a byte that is not UTF-8 becomes three.
         let kept = headers.iter().fold(payload.len() as u64, |n, h| {
             n.saturating_add((h.name.len() + h.value.len()) as u64)

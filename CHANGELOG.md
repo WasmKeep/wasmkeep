@@ -23,6 +23,12 @@ The text under a version's heading is its GitHub release text
   records backfill` counts them "with history"; delete each again
   (`wasmkeep actor delete`) and it is removed once its record is old
   enough.
+- **A NATS request answered "no responders" no longer leaves its inbox
+  subscription behind** (#666). The server's 503 status does not count
+  against the `UNSUB <sid> 1` a request's inbox is made with, so each such
+  request left a subscription on the pooled connection, without bound.
+  After any reply with a status, the connector now ends the subscription
+  with an `UNSUB <sid>` of its own before the connection is reused.
 
 ## 0.15.0 (2026-12-13)
 
