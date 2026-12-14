@@ -6,6 +6,7 @@
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -367,30 +368,39 @@ struct Server {
     addr: SocketAddr,
     /// Every line and body each session sent, in order.
     seen: Arc<Mutex<Vec<String>>>,
+    /// The subscriptions live on the server, all sessions together, as
+    /// of the last line it read (exact while a session waits for a line:
+    /// the tests run on one thread).
+    live: Arc<AtomicUsize>,
 }
 
 async fn server(mode: Mode) -> Server {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let seen = Arc::new(Mutex::new(Vec::new()));
-    let s = Arc::clone(&seen);
+    let live = Arc::new(AtomicUsize::new(0));
+    let (s, l) = (Arc::clone(&seen), Arc::clone(&live));
     tokio::spawn(async move {
         while let Ok((socket, _)) = listener.accept().await {
-            let s = Arc::clone(&s);
+            let (s, l) = (Arc::clone(&s), Arc::clone(&l));
             tokio::spawn(async move {
                 if mode == Mode::Tls {
-                    let _ = tls_session(socket, &s).await;
+                    let _ = tls_session(socket, &s, &l).await;
                 } else {
-                    let _ = session(socket, mode, &s, true).await;
+                    let _ = session(socket, mode, &s, &l, true).await;
                 }
             });
         }
     });
-    Server { addr, seen }
+    Server { addr, seen, live }
 }
 
 /// The `INFO` in the clear, then TLS, then the session as [`Mode::Answer`].
-async fn tls_session(mut socket: TcpStream, seen: &Mutex<Vec<String>>) -> std::io::Result<()> {
+async fn tls_session(
+    mut socket: TcpStream,
+    seen: &Mutex<Vec<String>>,
+    live: &AtomicUsize,
+) -> std::io::Result<()> {
     use rustls::pki_types::pem::PemObject as _;
     let fixture = |name: &str| {
         std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -418,7 +428,7 @@ async fn tls_session(mut socket: TcpStream, seen: &Mutex<Vec<String>>) -> std::i
         .accept(socket)
         .await?;
     seen.lock().unwrap().push("TLS".into());
-    session(tls, Mode::Answer, seen, false).await
+    session(tls, Mode::Answer, seen, live, false).await
 }
 
 async fn read_line<S: tokio::io::AsyncRead + Unpin>(
@@ -462,6 +472,7 @@ async fn session<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     mut io: S,
     mode: Mode,
     seen: &Mutex<Vec<String>>,
+    live: &AtomicUsize,
     send_info: bool,
 ) -> std::io::Result<()> {
     let info = match mode {
@@ -473,11 +484,14 @@ async fn session<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
         io.write_all(format!("INFO {info}\r\n").as_bytes()).await?;
     }
     let mut buf = Vec::new();
-    // Subscriptions: sid to subject.
-    let mut subs: BTreeMap<String, String> = BTreeMap::new();
+    // Subscriptions, as `nats-server` keeps them: sid to subject and the
+    // deliveries left before it ends (`UNSUB <sid> <max>`), if any.
+    let mut subs: BTreeMap<String, (String, Option<u64>)> = BTreeMap::new();
     let mut connected = false;
     loop {
+        live.fetch_add(subs.len(), Ordering::SeqCst);
         let line = read_line(&mut io, &mut buf).await?;
+        live.fetch_sub(subs.len(), Ordering::SeqCst);
         seen.lock().unwrap().push(line.clone());
         let words: Vec<&str> = line.split(' ').collect();
         match words[0] {
@@ -507,9 +521,20 @@ async fn session<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
             }
             "PONG" => {}
             "SUB" => {
-                subs.insert(words[2].to_owned(), words[1].to_owned());
+                subs.insert(words[2].to_owned(), (words[1].to_owned(), None));
             }
-            "UNSUB" => {}
+            // `UNSUB <sid>` ends it now; `UNSUB <sid> <max>` after `max`
+            // deliveries in all.
+            "UNSUB" => match words.get(2) {
+                None => {
+                    subs.remove(words[1]);
+                }
+                Some(max) => {
+                    if let Some(sub) = subs.get_mut(words[1]) {
+                        sub.1 = Some(max.parse().unwrap());
+                    }
+                }
+            },
             "PUB" | "HPUB" => {
                 if mode == Mode::Cut {
                     return Ok(());
@@ -542,7 +567,7 @@ async fn session<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
                 let reply = words[2];
                 let sid = subs
                     .iter()
-                    .find(|(_, s)| s.as_str() == reply)
+                    .find(|(_, (s, _))| s.as_str() == reply)
                     .map(|(sid, _)| sid.clone())
                     .unwrap();
                 let out = match mode {
@@ -576,6 +601,19 @@ async fn session<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
                     }
                 };
                 io.write_all(out.as_bytes()).await?;
+                // A message delivered counts against the subscription's
+                // `max`. The server's own no-responders status is written
+                // to the client directly and does not: the subscription
+                // stays.
+                if mode != Mode::NoResponders {
+                    let left = subs.get_mut(&sid).and_then(|sub| sub.1.as_mut());
+                    if let Some(left) = left {
+                        *left = left.saturating_sub(1);
+                        if *left == 0 {
+                            subs.remove(&sid);
+                        }
+                    }
+                }
             }
             other => panic!("unexpected {other}"),
         }
@@ -729,6 +767,45 @@ async fn nobody_listening_is_no_responders() {
     assert_eq!(
         run(&c, publish("orders", true)).await.unwrap_err(),
         Failure::NoResponders
+    );
+}
+
+/// The server's no-responders status does not count against the
+/// `UNSUB <sid> 1` a request's inbox was made with: the client ends the
+/// subscription itself, or each such request on a pooled connection would
+/// leave one behind (issue 666).
+#[tokio::test]
+async fn no_responders_leaves_no_subscription_on_the_pooled_connection() {
+    let s = server(Mode::NoResponders).await;
+    let c = connectors(s.addr, &plain(s.addr));
+    run(&c, publish("orders", false)).await.unwrap();
+    let baseline = s.live.load(Ordering::SeqCst);
+    for _ in 0..20 {
+        assert_eq!(
+            run(&c, Call::Request(message("svc"))).await.unwrap_err(),
+            Failure::NoResponders
+        );
+        assert_eq!(
+            run(&c, publish("orders", true)).await.unwrap_err(),
+            Failure::NoResponders
+        );
+    }
+    // A publish returns at its `PONG`: the server has read every line
+    // before it.
+    run(&c, publish("orders", false)).await.unwrap();
+    let seen = s.seen.lock().unwrap().clone();
+    assert_eq!(
+        s.live.load(Ordering::SeqCst),
+        baseline,
+        "subscriptions left after 40 no-responders answers"
+    );
+    // One session, reused throughout, each subscription ended by name.
+    assert_eq!(seen.iter().filter(|l| l.starts_with("CONNECT ")).count(), 1);
+    assert_eq!(
+        seen.iter()
+            .filter(|l| l.starts_with("UNSUB ") && l.split(' ').count() == 2)
+            .count(),
+        40
     );
 }
 
