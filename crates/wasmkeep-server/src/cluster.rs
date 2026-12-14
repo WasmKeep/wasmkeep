@@ -2526,6 +2526,25 @@ impl Cluster {
         }
     }
 
+    /// Whether the delete request at `key` (an intent's key) has ended:
+    /// an outcome is written beside it, or its key is gone. One LIST. A
+    /// node whose copy of the requests predates their end, or that lists a
+    /// request whose key could not be deleted, finds it ended here and
+    /// needs no fence of its own to end it (ADR 0054, amendment 17).
+    pub(crate) async fn delete_request_ended(&self, key: &str) -> Result<bool, String> {
+        use wasmkeep_cluster::control::{DeleteOutcome, Keys as _};
+        let listed = self
+            .control_keys
+            .list_keys(key)
+            .await
+            .map_err(|e| e.to_string())?;
+        let present = listed.iter().any(|(k, _)| k == key);
+        let outcome = listed
+            .iter()
+            .any(|(k, _)| DeleteOutcome::of(k, key).is_some());
+        Ok(outcome || !present)
+    }
+
     /// Two clock comparisons (collector and request reader), plus one second
     /// for buckets that expose last-modified at whole-second precision.
     pub(crate) fn restore_delete_retention_bound(&self) -> Duration {

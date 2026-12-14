@@ -191,6 +191,77 @@ async fn a_deleted_actor_is_removed_then_unknown_then_created_above_it() {
     }
 }
 
+/// A delete request carried out and ended (its outcome written) but still
+/// listed, as by a node whose copy predates the end or after a DELETE of
+/// its key that failed, is found carried out by the next hold. That hold
+/// writes nothing: a fence upload would put a segment above the delete's
+/// reset, and the actor would never again be ended (ADR 0054, section 2),
+/// its record and history kept for good.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_delete_request_listed_after_its_end_leaves_the_actor_removable() {
+    let shared: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let flaky = Arc::new(Flaky::new(
+        Arc::clone(&shared),
+        Arc::new(AtomicBool::new(false)),
+    ));
+    let store: Arc<dyn ObjectStore> = Arc::clone(&flaky) as Arc<dyn ObjectStore>;
+    let data = tempfile::tempdir().unwrap();
+    // Old enough only once the request was listed again a few times.
+    let a = removing("a", data.path(), &store, |config| {
+        config.cluster.as_mut().unwrap().ended_record_age = Duration::from_secs(6);
+    })
+    .await;
+    settle().await;
+    let r = send(
+        a.addr,
+        "POST",
+        "/actor/v/maker/call?to=t/left&path=%2Fdurable",
+        "",
+    )
+    .await;
+    assert_eq!((r.status, r.body.trim()), (200, "200:1"), "{}", r.body);
+    flaky.fail_request_deletes.store(true, Ordering::SeqCst);
+    let key = request_delete_of(&shared, "t", "left").await;
+    let done = object_store::path::Path::from(format!("{key}.done"));
+    within(
+        "the delete carried out",
+        Duration::from_secs(20),
+        async || shared.head(&done).await.is_ok(),
+    )
+    .await;
+    let carried = match owners_key(&shared, "t", "left").await {
+        Some(OwnerObject::Record(r)) => r.generation,
+        other => panic!("{other:?}"),
+    };
+    // Listed again and taken by a later hold, which finds it carried out.
+    within(
+        "the request taken again",
+        Duration::from_secs(20),
+        async || matches!(owners_key(&shared, "t", "left").await, Some(OwnerObject::Record(r)) if r.generation > carried),
+    )
+    .await;
+    flaky.fail_request_deletes.store(false, Ordering::SeqCst);
+    within(
+        "the request's key gone",
+        Duration::from_secs(20),
+        async || shared.head(&key).await.is_err(),
+    )
+    .await;
+    let (snapshots, segments) = history_of(&shared, "left").await;
+    assert!(
+        snapshots.len() == 1 && segments == snapshots,
+        "written above the delete's reset: snapshots {snapshots:?}, segments {segments:?}"
+    );
+    let ended = format!("{}/", test_key(Family::Ended, "t/left"));
+    let history = format!("{}/", test_key(Family::History, "t/left"));
+    within("t/left removed", Duration::from_secs(40), async || {
+        owners_key(&shared, "t", "left").await.is_none()
+            && keys_under(&shared, &history).await.is_empty()
+            && keys_under(&shared, &ended).await.is_empty()
+    })
+    .await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_stale_mark_is_finished_by_the_acquisition_that_meets_it() {
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());

@@ -709,3 +709,21 @@ What the build found, and what it changed in the record above.
     The empty-history case (amendment 10) is not covered either: a hold
     cannot tell an empty history under a record that existed from a new
     actor without a request, so such an entry waits for the pass.
+17. **A delete request found carried out writes nothing once it has
+    ended** (found by the first mixed-version run of 0.15's removal on
+    release binaries). Every node lists the delete requests and acts on
+    its copy until its next listing, so a node whose copy predates the
+    end took the actor once its carrier released it, found the request
+    carried out, and fenced before answering done (ADR 0028, section 3):
+    an upload of its own generation above the delete's reset. The actor
+    was then no longer a delete's own database at its head, the backfill
+    saw three objects, and nothing ever removed it. Now a hold that finds
+    the request carried out first lists the request's key: an outcome
+    beside it, or the key gone, means the carrier ended it, which it does
+    before its hold is released, so before this one began. The job then
+    writes nothing, deletes the key if it is still there and forgets the
+    request. It fences, as before, only when the request is still pending
+    with no outcome (its carrier stopped between its acknowledged reset
+    and its outcome) or the listing fails: such an actor, and one fenced
+    this way by a node before this amendment, keeps its record until it
+    is deleted again (a liveness cost, as a lost entry is).

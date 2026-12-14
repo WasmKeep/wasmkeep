@@ -722,6 +722,23 @@ run_cli() { # run_cli NAME COMMAND... (its input: the file RUN_STDIN, or none)
     fail "$name: the command crashed (exit $RC): $OUT"
   fi
 }
+# Waits (SECS at most) until every running node of NODES logged that it
+# runs the deployed version VERSION. A node follows a deploy within its
+# check period plus the time to prepare the version, which on a loaded
+# host took longer than a fixed sleep: checks of what the deploy changes
+# wait for this instead.
+wait_running() { # wait_running VERSION SECS
+  local deadline=$((SECONDS + $2)) n
+  for n in "${NODES[@]}"; do
+    kill -0 "${pid[$n]}" 2>/dev/null || continue
+    until grep -q "now running the deployed version version=$1 " "$run/$n.log"; do
+      if [ $SECONDS -ge $deadline ]; then
+        note "node $n does not run version $1 after $2 s"; return 1
+      fi
+      sleep 0.5
+    done
+  done
+}
 # The app's current version and its manifest format, as "VERSION FORMAT".
 current() {
   status_json | jq -r --arg a "$APP" '.apps[] | select(.app == $a) | "\(.version) \(.manifest_format)"' 2>/dev/null
@@ -2448,12 +2465,17 @@ if [ $gated = 1 ]; then
         && [ -z "$(bucket_keys state/mv/test/actors/t/rm1/)" ]; then
       pass "after the finalize, t/rm1 (deleted before it) is found by the backfill and removed"
     else fail "after the finalize, t/rm1: backfill exit $RC, record '$(bucket_keys state/mv/test/owners/t/rm1)', history '$(bucket_keys state/mv/test/actors/t/rm1/)' (want none): $OUT"; fi
-    rm_floor=$(bucket_line state/mv/test/generation-floor 2)
-    req_retry 30 POST a /actor/t/rm1/durable
-    rm_gen=$(bucket_line state/mv/test/owners/t/rm1 3)
-    if [ "$RS|$(printf %s "$RB" | tr -d ' \n')" = "200|1" ] && [ "${rm_gen:-0}" -gt "${rm_floor:-0}" ]; then
-      pass "the removed t/rm1 is created again at generation $rm_gen, above the floor $rm_floor"
-    else fail "t/rm1 created again: $RS '$RB', generation '$rm_gen', floor '$rm_floor' (want 200 1, above the floor)"; fi
+    # Created again above the floor only once removed: a record that stays
+    # goes on from its own generation, whatever the floor (ADR 0045), and
+    # the line above has failed already.
+    if [ -z "$(bucket_keys state/mv/test/owners/t/rm1)" ]; then
+      rm_floor=$(bucket_line state/mv/test/generation-floor 2)
+      req_retry 30 POST a /actor/t/rm1/durable
+      rm_gen=$(bucket_line state/mv/test/owners/t/rm1 3)
+      if [ "$RS|$(printf %s "$RB" | tr -d ' \n')" = "200|1" ] && [ "${rm_gen:-0}" -gt "${rm_floor:-0}" ]; then
+        pass "the removed t/rm1 is created again at generation $rm_gen, above the floor $rm_floor"
+      else fail "t/rm1 created again: $RS '$RB', generation '$rm_gen', floor '$rm_floor' (want 200 1, above the floor)"; fi
+    else note "t/rm1 was not removed: its creation again is not checked"; fi
   fi
   if [ $gate_protected = 1 ] && [ $finalized = 1 ]; then
     protected_name protected-after after
@@ -2540,7 +2562,7 @@ if [ $gated = 1 ]; then
     pass "after the finalize the same deploy is accepted, in manifest format $keys_format: $(tail -n 1 "$run/deploy-keys.txt")"; gated=1
   else fail "the deploy with apart-from and spread after the finalize: exit $RC, current '$before' -> '$after': $OUT"; fi
   note "the plan of the gated deploy: $(grep -v '^ *$' "$run/deploy-keys.txt" | head -12 | tr '\n' '|' | cut -c1-600)"
-  sleep 8
+  if [ $gated = 1 ]; then wait_running "${after% *}" 90 || true; else sleep 8; fi
   # Placement follows the keys: a fan no longer wakes beside its feed.
   sent_before=$(metric a wasmkeep_placement_apart_total 'outcome="sent"')
   apart=0; together=""
@@ -2571,7 +2593,7 @@ if [ $gated = 1 ]; then
       pass "after the finalize the peer-held deploy is accepted, in manifest format 9: $(tail -n 1 "$run/deploy-held.txt")"
     else fail "the peer-held deploy after the finalize: exit $RC, current '$before' -> '$after': $OUT"; fi
     note "the plan of the peer-held deploy: $(grep -v '^ *$' "$run/deploy-held.txt" | head -12 | tr '\n' '|' | cut -c1-600)"
-    sleep 8
+    if [ "$after" != "$before" ] && [ -n "$after" ]; then wait_running "${after% *}" 90 || true; else sleep 8; fi
     named=""
     for k in 1 2 3; do
       req_retry 20 POST a "/actor/t/held-$k/durable"
