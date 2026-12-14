@@ -1,16 +1,15 @@
 name: CodeQL
 
 # Code scanning, advanced setup: replaces the repository's default setup,
-# which must be turned off when this file lands (both cannot run). Every
-# push to main, once a week, and by hand; not on pull requests, so a
-# pull request waits for no scan. Each language keeps the category default
-# setup gave it (`/language:<lang>`), so its alerts and their dismissals
-# carry over. .github/codeql/codeql-config.yml says which paths are not
-# scanned (tests) and why.
+# which must be turned off when this file lands (both cannot run). Runs
+# once a week on main and by hand; not on push and not on pull requests,
+# so a merge or a pull request waits for no scan and adds nothing to the
+# shared queue. Each language keeps the category default setup gave it
+# (`/language:<lang>`), so its alerts and their dismissals carry over.
+# .github/codeql/codeql-config.yml says which paths are not scanned
+# (tests) and why.
 
 on:
-  push:
-    branches: [main]
   schedule:
     - cron: "41 4 * * 1"
   workflow_dispatch:
@@ -24,8 +23,8 @@ defaults:
   run:
     shell: bash
 
-# A newer push to main replaces the scan in progress: only the latest
-# commit's alerts matter, and the next one scans everything again.
+# A newer run replaces the scan in progress: only the latest commit's
+# alerts matter, and the next one scans everything again.
 concurrency:
   group: codeql-${{ github.ref }}
   cancel-in-progress: true
