@@ -717,6 +717,57 @@ pub fn connection_total<'a>(
     gate(&CONNECTION_TOTAL, floor, live)
 }
 
+/// The version from which a binding may narrow where its connections go
+/// (`allow-connection` on its line, #627).
+pub const CONNECTION_ALLOW_SINCE: Minor = m(0, 16);
+
+/// The row of a connection line with `allow-connection=<a>,<b>` (#627;
+/// ADR 0032, "where a binding's credentials may go"): a node before 0.16
+/// reads such a line as not a connection line and refuses the whole
+/// manifest, so a
+/// version with one is written only when the app's floor is at 0.16 and
+/// every live node of the app runs 0.16 or later and announces `connect`.
+/// No word of its own: every node of 0.16 reads the key and dials the
+/// binding under it. A line without it keeps its bytes and its version id.
+pub const CONNECTION_ALLOW: Format = row(
+    "connection allow",
+    CONNECTION_ALLOW_SINCE,
+    Rule::Gate(&["connect"]),
+    "a_connection_line_with_allow_connection_an_older_reader_does_not_know_is_refused",
+);
+
+/// Whether a version with a binding that states `allow-connection`
+/// (`allow`) may be written now ([`CONNECTION_ALLOW`]): every live node
+/// of the app at 0.16 or later, the floor at 0.16, and every node
+/// announcing `connect`. An older live node is named first: it is what
+/// blocks. Nothing is asked of a version without one.
+///
+/// # Errors
+/// What blocks, and what to do.
+pub fn connection_allow<'a>(
+    allow: bool,
+    floor: Result<Option<Minor>, floor::Unknown>,
+    live: impl IntoIterator<Item = &'a NodeInfo> + Clone,
+) -> Result<(), Blocked> {
+    if !allow {
+        return Ok(());
+    }
+    let nodes: Vec<String> = live
+        .clone()
+        .into_iter()
+        .filter(|n| Minor::of_node_version(&n.version).is_none_or(|v| v < CONNECTION_ALLOW_SINCE))
+        .map(|n| format!("{} ({})", n.id, n.version))
+        .collect();
+    if !nodes.is_empty() {
+        return Err(Blocked::OlderNodes {
+            format: CONNECTION_ALLOW.name,
+            needs: CONNECTION_ALLOW_SINCE,
+            nodes,
+        });
+    }
+    gate(&CONNECTION_ALLOW, floor, live)
+}
+
 /// The row of a move request with an id of its own
 /// (`<target>.<id>`, [`crate::control::checked_move_key_with_id`]; ADR
 /// 0017, amendment of 2026-12-10): new in 0.14, behind the floor, with no
@@ -945,6 +996,7 @@ pub const FORMATS: &[Format] = &[
     CONNECTION_HOSTS,
     CONNECTION_KEYS,
     CONNECTION_TOTAL,
+    CONNECTION_ALLOW,
     row(
         "wasmkeep-app-deleted 1",
         m(0, 4),

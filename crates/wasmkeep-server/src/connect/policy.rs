@@ -11,6 +11,17 @@
 //! TCP (`sslmode=disable`) is allowed only to an address inside an
 //! `--allow-connection` range: a private network the operator opened,
 //! never the internet.
+//!
+//! A binding may narrow this further with its own `allow-connection`
+//! (0.16, #627; ADR 0032, "where a binding's credentials may go"): the
+//! binding's pool dials under [`ConnectPolicy::scoped`], which admits an
+//! address only when the node's
+//! policy admits it *and* one of the binding's entries contains it. It
+//! only ever narrows: an entry opens no private range, no blocked port and
+//! no plain TCP the node refuses. Every socket of the binding (its URL's
+//! hosts, a sentinel, the primary a sentinel names, a cluster's node, a
+//! cancel's second connection) goes through it, so an address outside the
+//! binding's set never receives a byte, its credentials included.
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, OnceLock};
@@ -46,6 +57,16 @@ pub struct AllowConnection {
 impl AllowConnection {
     fn contains(&self, addr: SocketAddr) -> bool {
         self.range.contains_ip(addr.ip()) && self.port.is_none_or(|p| p == addr.port())
+    }
+
+    /// Whether `text` is this entry's one spelling on a manifest line:
+    /// what [`std::fmt::Display`] writes (`10.0.0.0/24`,
+    /// `[10.0.0.5/32]:6379`), its range a network address (no bit set
+    /// past the prefix). A binding's `allow-connection` is written so
+    /// (#627).
+    #[must_use]
+    pub fn is_canonical(&self, text: &str) -> bool {
+        self.range.is_network() && self.to_string() == text
     }
 }
 
@@ -170,6 +191,9 @@ pub(crate) type Resolver = Arc<dyn Fn(&str, u16) -> std::io::Result<Vec<SocketAd
 #[derive(Clone)]
 pub struct ConnectPolicy {
     allow: Vec<AllowConnection>,
+    /// A binding's own `allow-connection` (#627): checked as well as
+    /// `allow` and the rest, never instead. `None` for the node's policy.
+    scope: Option<Arc<Scope>>,
     allow_ports: Vec<u16>,
     extra_roots: Vec<rustls::pki_types::CertificateDer<'static>>,
     tls: Arc<OnceLock<Result<Arc<rustls::ClientConfig>, String>>>,
@@ -193,8 +217,16 @@ impl std::fmt::Debug for ConnectPolicy {
             .field("allow", &self.allow)
             .field("allow_ports", &self.allow_ports)
             .field("max_per_binding", &self.max_per_binding)
+            .field("scope", &self.scope)
             .finish_non_exhaustive()
     }
+}
+
+/// A binding's own set of addresses ([`ConnectPolicy::scoped`]).
+#[derive(Debug)]
+struct Scope {
+    binding: Arc<str>,
+    allow: Vec<AllowConnection>,
 }
 
 impl Default for ConnectPolicy {
@@ -210,6 +242,10 @@ pub(crate) enum ConnectFailure {
     /// No address of the name is allowed, or the port is blocked, or plain
     /// TCP to an address outside the `--allow-connection` ranges.
     Refused,
+    /// The node's policy admits an address of the name, but none is in
+    /// the binding's own `allow-connection` (#627): nothing was opened.
+    /// Counted as `refused`.
+    OutsideBinding,
     /// The TLS handshake failed, or the server does not speak TLS.
     Tls,
     /// The server refused the credentials, or asked for a password in a
@@ -240,13 +276,16 @@ impl ConnectFailure {
                 ": the server asked for an authentication method this host does not answer \
                  (only caching_sha2_password and mysql_native_password); nothing was sent"
             }
+            Self::OutsideBinding => {
+                ": the address is outside the binding's allow-connection; nothing was sent"
+            }
             _ => "",
         }
     }
 
     pub(crate) fn label(self) -> &'static str {
         match self {
-            Self::Refused => "refused",
+            Self::Refused | Self::OutsideBinding => "refused",
             Self::Tls => "tls",
             Self::Auth | Self::AuthNeedsTls | Self::AuthMethod => "auth",
             Self::Failed => "failed",
@@ -259,6 +298,7 @@ impl ConnectPolicy {
     pub fn allowing(allow: Vec<AllowConnection>) -> Self {
         Self {
             allow,
+            scope: None,
             allow_ports: Vec::new(),
             extra_roots: Vec::new(),
             tls: Arc::default(),
@@ -354,10 +394,44 @@ impl ConnectPolicy {
         &self.allow
     }
 
+    /// This policy narrowed to `binding`'s own `allow-connection` (#627):
+    /// an address is then allowed only when this policy allows it and one
+    /// of `allow` contains it. Budgets and TLS are this policy's. An empty
+    /// `allow` narrows nothing.
+    #[must_use]
+    pub fn scoped(&self, binding: &str, allow: &[AllowConnection]) -> Self {
+        let mut scoped = self.clone();
+        scoped.scope = (!allow.is_empty()).then(|| {
+            Arc::new(Scope {
+                binding: Arc::from(binding),
+                allow: allow.to_vec(),
+            })
+        });
+        scoped
+    }
+
+    /// The binding whose `allow-connection` narrows this policy, if any.
+    pub(crate) fn scope_binding(&self) -> Option<&str> {
+        self.scope.as_deref().map(|s| &*s.binding)
+    }
+
     /// Whether a connection to `addr` is allowed: inside an
     /// `--allow-connection` range (with its port), or public on a port
-    /// that is not blocked. Plain TCP (`plain`) only inside a range.
+    /// that is not blocked. Plain TCP (`plain`) only inside a range. A
+    /// scoped policy also asks the binding's own set.
     pub(crate) fn permits(&self, addr: SocketAddr, plain: bool) -> bool {
+        self.permits_node(addr, plain) && self.in_scope(addr)
+    }
+
+    /// Whether the binding's own set (if any) contains `addr`.
+    fn in_scope(&self, addr: SocketAddr) -> bool {
+        self.scope
+            .as_ref()
+            .is_none_or(|s| s.allow.iter().any(|a| a.contains(addr)))
+    }
+
+    /// The node's rule alone.
+    fn permits_node(&self, addr: SocketAddr, plain: bool) -> bool {
         // The blocked ports apply inside an opened range too.
         if !self.permits_port(addr.port()) {
             return false;
@@ -408,9 +482,6 @@ impl ConnectPolicy {
         deadline: tokio::time::Instant,
     ) -> Result<(TcpStream, Checked), ConnectFailure> {
         let allowed = self.allowed_addresses(host, port, plain, deadline).await?;
-        if allowed.is_empty() {
-            return Err(ConnectFailure::Refused);
-        }
         let mut last = ConnectFailure::Failed;
         for (i, &addr) in allowed.iter().enumerate() {
             let now = tokio::time::Instant::now();
@@ -442,23 +513,29 @@ impl ConnectPolicy {
 
     /// Whether `host` has an address this policy allows, resolved as
     /// [`Self::connect`] resolves it: the check before a node a server
-    /// named (a cluster's redirect) is dialled, so that it answers
-    /// `not-allowed`. The connect checks the address it dials again.
-    pub(crate) async fn admits(
+    /// named (a cluster's redirect, a sentinel's primary) is dialled, so
+    /// that it answers `not-allowed`. The connect checks the
+    /// address it dials again. Says which rule refused: the node's, or
+    /// only the binding's own `allow-connection`.
+    pub(crate) async fn admission(
         &self,
         host: &str,
         port: u16,
         plain: bool,
         deadline: tokio::time::Instant,
-    ) -> bool {
-        self.allowed_addresses(host, port, plain, deadline)
-            .await
-            .is_ok_and(|a| !a.is_empty())
+    ) -> Admission {
+        match self.allowed_addresses(host, port, plain, deadline).await {
+            Ok(_) => Admission::Admitted,
+            Err(ConnectFailure::OutsideBinding) => Admission::OutsideBinding,
+            Err(_) => Admission::Outside,
+        }
     }
 
     /// `host`'s addresses (an IP literal as it is; a name resolved,
     /// bounded by the node's lookup budget) that this policy allows, at
-    /// most [`MAX_ADDRESSES`].
+    /// most [`MAX_ADDRESSES`], never none: `OutsideBinding` when the
+    /// node's rule allows one and the binding's own set none, `Refused`
+    /// when the node's rule allows none.
     async fn allowed_addresses(
         &self,
         host: &str,
@@ -490,13 +567,36 @@ impl ConnectPolicy {
                 .map_err(|_| ConnectFailure::Failed)?
                 .map_err(|_| ConnectFailure::Failed)?
         };
-        Ok(addrs
+        let node: Vec<SocketAddr> = addrs
             .iter()
             .copied()
-            .filter(|a| self.permits(*a, plain))
+            .filter(|a| self.permits_node(*a, plain))
+            .collect();
+        if node.is_empty() {
+            return Err(ConnectFailure::Refused);
+        }
+        let allowed: Vec<SocketAddr> = node
+            .into_iter()
+            .filter(|a| self.in_scope(*a))
             .take(MAX_ADDRESSES)
-            .collect())
+            .collect();
+        if allowed.is_empty() {
+            return Err(ConnectFailure::OutsideBinding);
+        }
+        Ok(allowed)
     }
+}
+
+/// What [`ConnectPolicy::admission`] found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Admission {
+    /// An address of the name is allowed.
+    Admitted,
+    /// The node's policy allows none.
+    Outside,
+    /// The node's policy allows one, the binding's `allow-connection`
+    /// none.
+    OutsideBinding,
 }
 
 #[cfg(test)]
@@ -564,5 +664,122 @@ mod tests {
             true,
         );
         assert_eq!(blocked.dial().await.unwrap_err(), ConnectFailure::Refused);
+    }
+
+    #[tokio::test]
+    async fn a_binding_scope_only_narrows_the_node_policy() {
+        // #627: the node opens the loopback range; the binding allows one
+        // of the two servers in it. The other is refused before any
+        // socket opens, and named as the binding's refusal.
+        let (inside, inside_addr) = listener().await;
+        let (outside, outside_addr) = listener().await;
+        let node = ConnectPolicy::allowing(vec!["127.0.0.0/8".parse().unwrap()]);
+        let scope: AllowConnection = format!("[127.0.0.1/32]:{}", inside_addr.port())
+            .parse()
+            .unwrap();
+        let binding = node.scoped("main", &[scope]);
+        assert_eq!(binding.scope_binding(), Some("main"));
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let e = binding
+            .connect("127.0.0.1", outside_addr.port(), true, deadline)
+            .await
+            .unwrap_err();
+        assert_eq!(e, ConnectFailure::OutsideBinding);
+        assert_eq!(e.label(), "refused");
+        assert!(e.hint().contains("allow-connection"), "{}", e.hint());
+        assert!(
+            !accepted(&outside).await,
+            "a server outside the binding was dialled"
+        );
+        assert_eq!(
+            binding
+                .admission("127.0.0.1", outside_addr.port(), true, deadline)
+                .await,
+            Admission::OutsideBinding
+        );
+        // The node's own policy still reaches it.
+        let _ = node
+            .connect("127.0.0.1", outside_addr.port(), true, deadline)
+            .await
+            .unwrap();
+        assert!(accepted(&outside).await);
+        // The one inside the binding's set opens, and its second
+        // connection (a cancel's) is dialled under the binding again.
+        let (_c, checked) = binding
+            .connect("127.0.0.1", inside_addr.port(), true, deadline)
+            .await
+            .unwrap();
+        assert!(accepted(&inside).await);
+        let _second = checked.dial().await.unwrap();
+        assert!(accepted(&inside).await);
+        let stray = Checked::under(&binding, outside_addr, true);
+        assert_eq!(stray.dial().await.unwrap_err(), ConnectFailure::Refused);
+        assert!(!accepted(&outside).await);
+        // An empty set narrows nothing.
+        assert!(node.scoped("main", &[]).scope_binding().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_binding_scope_never_widens_the_node_policy() {
+        // #627: a binding's entry opens no private range, no blocked port
+        // and no plain TCP the node refuses: those stay the node's
+        // refusal, not the binding's.
+        let (l, addr) = listener().await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let all: AllowConnection = "0.0.0.0/0".parse().unwrap();
+        let closed = ConnectPolicy::default().scoped("main", &[all]);
+        let e = closed
+            .connect(&addr.ip().to_string(), addr.port(), true, deadline)
+            .await
+            .unwrap_err();
+        assert_eq!(e, ConnectFailure::Refused);
+        assert!(!accepted(&l).await);
+        assert!(!closed.permits(SocketAddr::from(([1, 1, 1, 1], 5432)), true));
+        let opened = ConnectPolicy::allowing(vec!["127.0.0.0/8".parse().unwrap()])
+            .scoped("main", &["127.0.0.0/8".parse().unwrap()]);
+        assert!(!opened.permits(SocketAddr::from(([127, 0, 0, 1], 25)), true));
+    }
+
+    #[tokio::test]
+    async fn a_name_keeps_only_its_addresses_inside_the_binding() {
+        // #627: a name that resolves to an address inside the binding's set
+        // and one outside it dials only the one inside, whatever the order
+        // the resolver gives.
+        let (inside, inside_addr) = listener().await;
+        let (outside, outside_addr) = listener().await;
+        let both = [outside_addr, inside_addr];
+        let node = ConnectPolicy::allowing(vec!["127.0.0.0/8".parse().unwrap()])
+            .resolving_with(move |_, _| Ok(both.to_vec()));
+        let scope: AllowConnection = format!("[127.0.0.1/32]:{}", inside_addr.port())
+            .parse()
+            .unwrap();
+        let binding = node.scoped("main", &[scope]);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let (_c, checked) = binding.connect("db", 0, true, deadline).await.unwrap();
+        assert_eq!(checked.addr(), inside_addr);
+        assert!(accepted(&inside).await);
+        assert!(!accepted(&outside).await);
+        assert_eq!(
+            binding.admission("db", 0, true, deadline).await,
+            Admission::Admitted
+        );
+    }
+
+    #[test]
+    fn an_entry_has_one_spelling_on_a_manifest_line() {
+        for (text, canonical) in [
+            ("10.0.0.0/24", true),
+            ("[10.0.0.5/32]:6379", true),
+            ("[fd00::/8]:5432", true),
+            ("fd00::/8", true),
+            ("10.0.0.5", false),
+            ("10.0.0.5/24", false),
+            ("10.0.0.5/32:6379", false),
+            ("10.0.0.5:6379", false),
+            ("[fd00::1/8]:5432", false),
+        ] {
+            let entry: AllowConnection = text.parse().unwrap();
+            assert_eq!(entry.is_canonical(text), canonical, "{text}");
+        }
     }
 }

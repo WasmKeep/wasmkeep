@@ -138,6 +138,7 @@ const CONNECTION: &[&str] = &[
     "mode",
     "master",
     "pool-total",
+    "allow-connection",
 ];
 
 /// A position in the file, for errors: `path:line:column`.
@@ -813,8 +814,9 @@ fn parse_inner(text: &str, path: &Path, app_only: bool) -> Result<Project, Strin
 /// binding `mode` (`"cluster"`, or `"sentinel"` with `master`, the name
 /// the sentinels monitor the primary under), and for any kind `pool-total`
 /// (1 to 4,096: the most connections the cluster's nodes hold together,
-/// `pool` then each node's ceiling and the total when unset), optional, any
-/// other key refused. A class listed must be one of the file's, or `_front` beside a
+/// `pool` then each node's ceiling and the total when unset) and
+/// `allow-connection` (#627: the addresses and ranges the binding may
+/// reach, within the node's policy), optional, any other key refused. A class listed must be one of the file's, or `_front` beside a
 /// `[front]`; at most eight bindings.
 fn connections(
     src: &Source<'_>,
@@ -991,6 +993,7 @@ fn connections(
                 .unwrap_or(wasmkeep_server::apps::DEFAULT_TRANSACTION_TIMEOUT_MS),
             ),
         };
+        let allow_connection = allow_connection(src, ct, &what, value.span())?;
         let connection = Connection {
             kind,
             pool: u32::try_from(pool).unwrap_or(DEFAULT_POOL),
@@ -1002,6 +1005,7 @@ fn connections(
             mode,
             transaction_timeout_ms,
             pool_total,
+            allow_connection,
         };
         if let Err(why) = connection.check(binding) {
             let span = get(ct, "kind").map_or(value.span(), |(_, v)| v.span());
@@ -1016,6 +1020,67 @@ fn connections(
         );
     }
     Ok(out)
+}
+
+/// A binding's `allow-connection` (#627): a non-empty list of addresses
+/// and ranges in `--allow-connection`'s form (`10.0.0.5`, `10.0.1.0/24`,
+/// `10.0.0.5:6379`, `[fd00::/8]:5432`), never a name. Kept in the one
+/// spelling a manifest line writes, in name order, each once; a range
+/// with an address set past its prefix is refused rather than widened or
+/// narrowed silently.
+fn allow_connection(
+    src: &Source<'_>,
+    ct: &Table<'_>,
+    what: &str,
+    at: std::ops::Range<usize>,
+) -> Result<Vec<wasmkeep_server::apps::AllowConnection>, String> {
+    use wasmkeep_server::apps::{AllowConnection, MAX_ALLOW_CONNECTION};
+    let listed = strings(src, ct, "allow-connection", what)?;
+    if listed.is_empty() {
+        if let Some((k, v)) = get(ct, "allow-connection") {
+            return src.err(
+                k.span().start..v.span().end,
+                format!(
+                    "{what} allow-connection: list at least one address or range (leave it out \
+                     for the node's policy alone)"
+                ),
+            );
+        }
+        return Ok(Vec::new());
+    }
+    let mut out: BTreeMap<String, AllowConnection> = BTreeMap::new();
+    for (text, span) in listed {
+        let entry: AllowConnection = match text.parse() {
+            Ok(e) => e,
+            Err(why) => {
+                return src.err(
+                    span,
+                    format!(
+                        "{what} allow-connection: {why} (an IP address or range, with an \
+                         optional port: names are not accepted)"
+                    ),
+                );
+            }
+        };
+        let canonical = entry.to_string();
+        if !entry.is_canonical(&canonical) {
+            return src.err(
+                span,
+                format!(
+                    "{what} allow-connection: {text:?} sets an address past its prefix; write \
+                     the range's first address"
+                ),
+            );
+        }
+        out.insert(canonical, entry);
+    }
+    if out.len() > MAX_ALLOW_CONNECTION {
+        return src.err(
+            at,
+            format!("{what} allow-connection: at most {MAX_ALLOW_CONNECTION} entries"),
+        );
+    }
+    Ok(out.into_values().collect())
 }
 
 /// Reads and parses the project file at `path`.
@@ -2170,6 +2235,50 @@ env = ".env.dev"
              config = \"urls\"\n[dev]\nconnections = \"urls\"\n",
         );
         assert!(e.contains("[dev] connections file"), "{e}");
+    }
+
+    /// #627: a binding's `allow-connection` takes `--allow-connection`'s
+    /// forms, is kept in its one spelling, in name order, each once, and
+    /// refuses a name, an address past its prefix, an empty list and more
+    /// than sixteen entries.
+    #[test]
+    fn a_binding_narrows_where_its_connections_go() {
+        let base = "[app]\ntenant = \"acme\"\nname = \"shop\"\n[classes.orders]\ncomponent = \
+                    \"o.wasm\"\n";
+        let p = parse_ok(&format!(
+            "{base}[connections.cache]\nkind = \"redis\"\nclasses = [\"orders\"]\n\
+             mode = \"sentinel\"\nmaster = \"m\"\nallow-connection = [\"10.0.1.5:26379\", \
+             \"10.0.0.0/24\", \"10.0.0.0/24\", \"fd00::/8\"]\n"
+        ));
+        let shown: Vec<String> = p.connections["cache"]
+            .allow_connection
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(shown, ["10.0.0.0/24", "[10.0.1.5/32]:26379", "fd00::/8"]);
+        let parts = Parts {
+            front: Some(Vec::new()),
+            classes: vec![("orders".into(), Vec::new())],
+            config: BTreeMap::new(),
+        };
+        assert_eq!(
+            to_changes(&p, parts).connections.as_ref(),
+            Some(&p.connections)
+        );
+        let seventeen: Vec<String> = (0..17).map(|i| format!("\"10.0.{i}.0/24\"")).collect();
+        for (bad, says) in [
+            ("[\"db.internal\"]", "names are not accepted"),
+            ("[\"10.0.0.5/24\"]", "past its prefix"),
+            ("[]", "at least one"),
+            ("\"10.0.0.0/24\"", "expected a list"),
+            (&format!("[{}]", seventeen.join(", ")), "at most 16"),
+        ] {
+            let e = parse_err(&format!(
+                "{base}[connections.main]\nkind = \"postgres\"\nclasses = [\"orders\"]\n\
+                 allow-connection = {bad}\n"
+            ));
+            assert!(e.contains(says), "{bad}: {e}");
+        }
     }
 
     /// The `[dev] connections` file is never published: not inside the

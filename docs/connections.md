@@ -74,6 +74,47 @@ They say where a new connection may go:
 However many hosts there are, the pool bound below is per binding, not per
 host.
 
+## Where a binding's credentials may go: `allow-connection`
+
+A node reaches the public addresses and the private ranges its operator
+opens with `--allow-connection`, for every binding of every app it
+serves. From 0.16 a binding may narrow that for itself:
+
+```toml
+[connections.cache]
+kind = "redis"
+classes = ["orders"]
+mode = "sentinel"
+master = "mymaster"
+allow-connection = ["10.0.1.0/24", "10.0.2.7:26379"]
+```
+
+- Each entry takes the forms of `--allow-connection`: an address, a
+  range, either with a port (`10.0.2.7:26379`, `[fd00::/8]:6379`).
+  Names are not accepted. At most 16 entries; a range must be written
+  from its first address (`10.0.1.0/24`, not `10.0.1.5/24`).
+- An address is reached only when the node's policy admits it **and** an
+  entry of the binding holds it. The list never opens what the node
+  refuses: a private range, a blocked port or plain TCP the node does not
+  allow stays refused.
+- It applies to every socket the binding opens: its URL's hosts, the
+  Sentinels and the primary they name, the nodes a Redis cluster lists
+  or redirects to (`MOVED`, `ASK`), the servers of a multi-host
+  PostgreSQL or MySQL URL, and the second connection of a PostgreSQL
+  cancel or a MySQL `KILL QUERY`. So list the Sentinels as well as the
+  servers.
+- An address outside the list is refused before anything is sent to it:
+  no connection opens, so it never receives the URL's user or password.
+  The call answers `not-allowed`, naming the binding and
+  `allow-connection`, never the address; the node logs the refusal as
+  `refused` (`wasmkeep_connect_connects_total`).
+
+Use it when the node's ranges are wider than one binding needs: a
+Sentinel that is compromised or misconfigured can then name only a
+server of the binding's own list. A deploy with `allow-connection` needs
+every node of the app on 0.16 and the upgrade finalized
+([upgrading to 0.16](deploy/upgrading-to-0.16.md#where-a-bindings-credentials-may-go-allow-connection)).
+
 ## Pools
 
 - **One pool per node, per app, per binding.** Two apps never share a

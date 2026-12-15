@@ -733,7 +733,9 @@ impl AppConnectors {
             (url, keys),
             size,
             self.policy.max_call + Duration::from_secs(1),
-            Arc::clone(&self.policy.sockets),
+            // Every socket of the pool is dialled under the binding's own
+            // `allow-connection` as well as the node's policy (#627).
+            self.policy.scoped(binding, &connection.allow_connection),
             slots,
             Arc::clone(&self.lease),
         );
@@ -925,7 +927,7 @@ impl AppConnectors {
             Lease::New => {
                 // The connect owns the slot until it hands the connection
                 // over, as for a call ([`Self::piece`]).
-                let (_task, mut waiting) = start_opening(&self.policy, &pool, class, to_try);
+                let (_task, mut waiting) = start_opening(&pool, class, to_try);
                 let opened = match waiting.rx.as_mut() {
                     Some(rx) => tokio::time::timeout_at(end, rx).await,
                     None => return Err(Failure::Unavailable(CONNECT_FAILED.into())),
@@ -1028,7 +1030,7 @@ impl AppConnectors {
         if let Some(topology) = pool.endpoints.cluster() {
             let call = redis::cluster::Call {
                 topology,
-                policy: &self.policy,
+                policy: &pool.policy,
                 url: &pool.url,
                 caps: (connection.max_rows, connection.max_bytes),
                 end,
@@ -1055,7 +1057,7 @@ impl AppConnectors {
         // again after a call that met trouble on it.
         if let Some(primary) = pool.endpoints.sentinel() {
             let ask = redis::sentinel::Ask {
-                policy: &self.policy,
+                policy: &pool.policy,
                 url: &pool.url,
                 end,
             };
@@ -1148,7 +1150,7 @@ impl AppConnectors {
                 // the connection, once open, goes idle for the next call. A
                 // deadline cut is never counted as a failed connect.
                 call.finished = true;
-                let (_task, mut waiting) = start_opening(&self.policy, &pool, class, to_try);
+                let (_task, mut waiting) = start_opening(&pool, class, to_try);
                 let opened = match waiting.rx.as_mut() {
                     Some(rx) => tokio::time::timeout_at(end, rx).await,
                     None => return Err(Failure::Unavailable(CONNECT_FAILED.into())),
@@ -1273,13 +1275,13 @@ impl From<ConnectFailure> for OpenError {
 /// into the task, so a task dropped before its first poll (aborted, or the
 /// runtime shutting down) still frees the slot.
 fn start_opening(
-    policy: &ConnectPolicy,
     pool: &Arc<Pool>,
     class: &str,
     to_try: Vec<Endpoint>,
 ) -> (tokio::task::JoinHandle<()>, Opening) {
     let (tx, rx) = tokio::sync::oneshot::channel();
-    let (policy, task_pool) = (policy.clone(), Arc::clone(pool));
+    // The pool's own policy: the node's, narrowed to the binding (#627).
+    let (policy, task_pool) = (pool.policy.clone(), Arc::clone(pool));
     let task = spawn_holding_slot(pool, class, move |slot| {
         opening(policy, task_pool, to_try, slot, tx)
     });
@@ -1340,9 +1342,28 @@ async fn opening(
         Err(OpenError::Failed(why)) => {
             pool.failed_connect(why);
             drop(slot);
-            let _ = tx.send(Err(Failure::Unavailable(CONNECT_FAILED.into())));
+            // Refused by the binding's own `allow-connection` (#627): a
+            // setting of the app's, not a server's state, so it is named
+            // (never the address). Nothing was opened, so it says nothing
+            // of which addresses answer.
+            let failure = if why == ConnectFailure::OutsideBinding {
+                Failure::NotAllowed(outside_binding(&pool.binding, "its URL names a server"))
+            } else {
+                Failure::Unavailable(CONNECT_FAILED.into())
+            };
+            let _ = tx.send(Err(failure));
         }
     }
+}
+
+/// What a call answers when the binding's own `allow-connection` refused
+/// the server `what` names (#627): the binding and the key, never the
+/// address.
+pub(super) fn outside_binding(binding: &str, what: &str) -> String {
+    format!(
+        "connection {binding}: {what} outside the binding's allow-connection: nothing was sent \
+         to it"
+    )
 }
 
 /// The half-open breaker's one call through: dropped without a verdict
@@ -2090,6 +2111,11 @@ pub(super) struct Pool {
     /// cancel through a pooler takes a second one while the connection
     /// it cancels stays open.
     sockets: Arc<tokio::sync::Semaphore>,
+    /// The node's policy narrowed to the binding's `allow-connection`
+    /// ([`ConnectPolicy::scoped`], #627): every socket the pool opens (a
+    /// connection, a sentinel's question, a cluster's node) is dialled
+    /// under it, and only under it.
+    policy: ConnectPolicy,
     state: Mutex<PoolState>,
     /// The binding's count, shared with its other generations.
     slots: Arc<Slots>,
@@ -2187,10 +2213,11 @@ impl Pool {
         (url, keys): (ConnectionUrl, Keys),
         size: usize,
         server_timeout: Duration,
-        sockets: Arc<tokio::sync::Semaphore>,
+        policy: ConnectPolicy,
         slots: Arc<Slots>,
         lease: Arc<std::sync::OnceLock<LeaseCheck>>,
     ) -> Arc<Self> {
+        let sockets = Arc::clone(&policy.sockets);
         let (shown_app, shown_binding) = (Arc::clone(&app), binding.to_owned());
         let breaker = Breaker::new(Box::new(move |phase: Phase| {
             crate::metrics::connect_breaker(&shown_app, &shown_binding, phase.value());
@@ -2204,6 +2231,7 @@ impl Pool {
             size,
             server_timeout,
             sockets,
+            policy,
             state: Mutex::default(),
             slots,
             lease,
@@ -2915,7 +2943,7 @@ impl AppConnectors {
             .unwrap();
         assert!(matches!(lease, Lease::New));
         let attempting_before = lock(&pool.state).attempting;
-        let (task, waiting) = start_opening(&self.policy, &pool, class, pool.url.hosts.clone());
+        let (task, waiting) = start_opening(&pool, class, pool.url.hosts.clone());
         if let Some(reached) = reached {
             let until = Instant::now() + Duration::from_secs(10);
             while !reached() {

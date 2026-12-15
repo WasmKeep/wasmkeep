@@ -462,6 +462,7 @@ fn binding(pool: u32, classes: &[&str]) -> Connection {
         mode: None,
         transaction_timeout_ms: None,
         pool_total: None,
+        allow_connection: Vec::new(),
         max_bytes: 4096,
         classes: classes
             .iter()
@@ -2290,6 +2291,88 @@ async fn a_url_the_node_cannot_read_fails_only_its_bindings_calls() {
     );
     assert!(c.call("c", far(), "main", select(), None).await.is_ok());
     assert_eq!(s.seen.accepted.load(Ordering::SeqCst), 1);
+}
+
+// A binding's own `allow-connection` (#627).
+
+/// `addr` alone, as a binding's `allow-connection` entry.
+fn only(addr: SocketAddr) -> AllowConnection {
+    format!("[{}/32]:{}", addr.ip(), addr.port())
+        .parse()
+        .unwrap()
+}
+
+/// #627: the node's policy admits both hosts of the URL, the binding's own
+/// `allow-connection` only the second. The first is never dialled, so it
+/// never receives the password; the calls go to the second. A URL that
+/// names only a host outside the set answers `not-allowed` naming the
+/// binding and the key, never the address, and opens nothing.
+#[tokio::test]
+async fn a_host_outside_the_bindings_allow_connection_never_gets_its_password() {
+    let outside = server(Mode::Answer).await;
+    let inside = server(Mode::Answer).await;
+    let c = AppConnectors::new(
+        crate::metrics::app_labels("t", "a"),
+        opening(&[outside.addr, inside.addr]),
+        BTreeMap::from([
+            ("main".to_owned(), url_of(&[outside.addr, inside.addr])),
+            ("far".to_owned(), url_of(&[outside.addr])),
+        ]),
+    );
+    let scoped = Connection {
+        allow_connection: vec![only(inside.addr)],
+        ..binding(2, &["c"])
+    };
+    c.set_bindings(BTreeMap::from([
+        ("main".to_owned(), scoped.clone()),
+        ("far".to_owned(), scoped),
+    ]));
+    assert!(c.call("c", far(), "main", select(), None).await.is_ok());
+    assert_eq!(inside.seen.accepted.load(Ordering::SeqCst), 1);
+    let e = c.call("c", far(), "far", select(), None).await.unwrap_err();
+    let Failure::NotAllowed(text) = &e else {
+        panic!("{e:?}")
+    };
+    assert!(
+        text.contains("connection far") && text.contains("allow-connection"),
+        "{text}"
+    );
+    assert!(!text.contains(&outside.addr.port().to_string()), "{text}");
+    assert_eq!(outside.seen.accepted.load(Ordering::SeqCst), 0);
+    assert_eq!(outside.seen.passwords.load(Ordering::SeqCst), 0);
+}
+
+/// #627: a deploy that narrows a binding builds a new pool under the new
+/// set: its idle connection to a server now outside the set is closed,
+/// never reused, and the next call goes only where the set allows.
+#[tokio::test]
+async fn a_deploy_that_narrows_a_binding_closes_its_connections_outside_the_set() {
+    let first = server(Mode::Answer).await;
+    let second = server(Mode::Answer).await;
+    let c = AppConnectors::new(
+        crate::metrics::app_labels("t", "a"),
+        opening(&[first.addr, second.addr]),
+        BTreeMap::from([("main".to_owned(), url_of(&[first.addr, second.addr]))]),
+    );
+    c.set_bindings(BTreeMap::from([("main".to_owned(), binding(2, &["c"]))]));
+    assert!(c.call("c", far(), "main", select(), None).await.is_ok());
+    assert_eq!(first.seen.accepted.load(Ordering::SeqCst), 1);
+    c.set_bindings(BTreeMap::from([(
+        "main".to_owned(),
+        Connection {
+            allow_connection: vec![only(second.addr)],
+            ..binding(2, &["c"])
+        },
+    )]));
+    assert!(c.call("c", far(), "main", select(), None).await.is_ok());
+    assert_eq!(second.seen.accepted.load(Ordering::SeqCst), 1);
+    assert_eq!(first.seen.accepted.load(Ordering::SeqCst), 1);
+    eventually("the connection outside the set closed", || {
+        first.seen.closed.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    assert!(c.call("c", far(), "main", select(), None).await.is_ok());
+    assert_eq!(first.seen.accepted.load(Ordering::SeqCst), 1);
 }
 
 // PostgreSQL failover, `read-only` and `pooler` (0.15).

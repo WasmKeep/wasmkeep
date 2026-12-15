@@ -4,7 +4,8 @@ This page is for an operator moving a cluster from 0.15.x. The previous
 page is [upgrading to 0.15.0](upgrading-to-0.15.md).
 
 Sections are added here as the features land: the rebuild order for the
-scaling patterns, `check` after a restore, and `pool-total`.
+scaling patterns, `check` after a restore, `pool-total` and a binding's
+`allow-connection`.
 
 ## What 0.16.0 changes for an operator
 
@@ -61,6 +62,23 @@ node from the first node that loads it.
 Without `pool-total` nothing changes, except one thing that applies to
 every binding: a URL rotation no longer doubles a binding's connections.
 The old and the new pool share the one `pool` (#595).
+
+## Where a binding's credentials may go: `allow-connection`
+
+A binding may now list the addresses and ranges it may connect to
+(`allow-connection = ["10.0.1.0/24", "10.0.2.7:26379"]`), checked as well
+as the node's `--allow-connection`, never instead
+([connections](../connections.md#where-a-bindings-credentials-may-go-allow-connection)).
+It is a new connection key: a node of 0.15 refuses a manifest with it.
+So a deploy with `allow-connection` is refused until every node runs
+0.16 and `wasmkeep cluster upgrade finalize` has raised the app's floor
+to 0.16; the refusal names the 0.15 node, or the floor.
+
+When adding it, list every server the binding reaches: the URL's hosts,
+and for Redis the Sentinels as well as the servers they may name, or
+every node of the cluster. An address left out answers `not-allowed`
+naming the binding and `allow-connection`. Without the key nothing
+changes.
 
 ## Connector refusals
 

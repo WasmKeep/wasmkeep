@@ -58,6 +58,7 @@ fn connection(mode: Option<RedisMode>) -> Connection {
         mode,
         transaction_timeout_ms: None,
         pool_total: None,
+        allow_connection: Vec::new(),
     }
 }
 
@@ -71,6 +72,17 @@ async fn start(
     data: &Path,
     bindings: &[(&str, String, Option<RedisMode>)],
     allow: &[String],
+) -> Node {
+    start_scoped(data, bindings, allow, &[]).await
+}
+
+/// [`start`], every binding narrowed to `scope` (its `allow-connection`,
+/// #627) when it is not empty.
+async fn start_scoped(
+    data: &Path,
+    bindings: &[(&str, String, Option<RedisMode>)],
+    allow: &[String],
+    scope: &[SocketAddr],
 ) -> Node {
     capture_logs();
     let wasm = guests::build_guest("tests/guests/redis-actor", "redis_actor");
@@ -93,9 +105,22 @@ async fn start(
         .iter()
         .map(|(n, u, _)| ((*n).to_owned(), u.clone()))
         .collect();
+    let mut scope: Vec<AllowConnection> = scope
+        .iter()
+        .map(|a| format!("[{}/32]:{}", a.ip(), a.port()).parse().unwrap())
+        .collect();
+    scope.sort_by_key(ToString::to_string);
     config.connections = bindings
         .iter()
-        .map(|(n, _, m)| ((*n).to_owned(), connection(m.clone())))
+        .map(|(n, _, m)| {
+            (
+                (*n).to_owned(),
+                Connection {
+                    allow_connection: scope.clone(),
+                    ..connection(m.clone())
+                },
+            )
+        })
         .collect();
     let service = ActorService::new(runtime, config, vec![("rd".into(), component, wasm)]).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -397,6 +422,110 @@ async fn a_sentinel_naming_a_primary_outside_the_policy_is_refused_and_never_dia
         !logged.contains(&hidden(outside.addr)) && !logged.contains(&hidden(inside.addr)),
         "a primary's port was logged"
     );
+}
+
+/// #627: the node's policy admits every server here, but the binding's own
+/// `allow-connection` leaves out the primary `s1` names. That primary is
+/// never dialled, so it never receives the binding's password, and the
+/// call answers `not-allowed` naming the binding and the key, never the
+/// address. A sentinel naming one inside the set is followed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_primary_outside_the_bindings_allow_connection_never_gets_its_credentials() {
+    let outside = scripted(server("master", "+OK\r\n")).await;
+    let inside = scripted(server("master", "+OK\r\n")).await;
+    let s1 = scripted(sentinel_naming(outside.addr)).await;
+    let s2 = scripted(sentinel_naming(inside.addr)).await;
+    let dir = tempfile::tempdir().unwrap();
+    let node = start_scoped(
+        dir.path(),
+        &[
+            (
+                "one",
+                format!("redis://:pw@{}", s1.addr),
+                sentinel_mode("mymaster"),
+            ),
+            (
+                "two",
+                format!("redis://:pw@{},{}", s1.addr, s2.addr),
+                sentinel_mode("mymaster"),
+            ),
+        ],
+        // The node opens all four.
+        &allow(&[s1.addr, s2.addr, inside.addr, outside.addr]),
+        // The bindings, all but `outside`.
+        &[s1.addr, s2.addr, inside.addr],
+    )
+    .await;
+
+    for route in ["command?b=one", "pipeline?b=one", "atomic?b=one"] {
+        let e = post(&node, "x", route, "GET\nk").await;
+        assert!(
+            e.contains("NotAllowed")
+                && e.contains("connection one")
+                && e.contains("allow-connection"),
+            "{route}: {e}"
+        );
+        assert!(!e.contains(&hidden(outside.addr)), "{e}");
+    }
+    assert_eq!(
+        outside.accepted(),
+        0,
+        "the primary outside the binding was dialled"
+    );
+    assert!(!outside.saw("AUTH"));
+
+    let ok = post(&node, "x", "command?b=two", "GET\nk").await;
+    assert_eq!(ok, format!("Bulk({:?})", b"v".to_vec()));
+    assert_eq!(
+        outside.accepted(),
+        0,
+        "the primary outside the binding was dialled"
+    );
+    let logged = String::from_utf8_lossy(&logs().lock().unwrap()).into_owned();
+    assert!(
+        !logged.contains(&hidden(outside.addr)),
+        "a primary's port was logged"
+    );
+}
+
+/// #627: a sentinel gets the URL's credentials too, so one outside the
+/// binding's own `allow-connection` is never asked, even though the
+/// node's policy admits it. With no other sentinel the call answers
+/// `not-allowed` naming the binding and the key.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sentinel_outside_the_bindings_allow_connection_is_never_asked() {
+    let primary = scripted(server("master", "+OK\r\n")).await;
+    let s1 = scripted(sentinel_naming(primary.addr)).await;
+    let s2 = scripted(sentinel_naming(primary.addr)).await;
+    let dir = tempfile::tempdir().unwrap();
+    let node = start_scoped(
+        dir.path(),
+        &[
+            (
+                "one",
+                format!("redis://:pw@{}", s1.addr),
+                sentinel_mode("mymaster"),
+            ),
+            (
+                "two",
+                format!("redis://:pw@{},{}", s1.addr, s2.addr),
+                sentinel_mode("mymaster"),
+            ),
+        ],
+        &allow(&[s1.addr, s2.addr, primary.addr]),
+        &[s2.addr, primary.addr],
+    )
+    .await;
+
+    let e = post(&node, "x", "command?b=one", "GET\nk").await;
+    assert!(
+        e.contains("NotAllowed") && e.contains("connection one") && e.contains("allow-connection"),
+        "{e}"
+    );
+    assert!(!e.contains(&hidden(s1.addr)), "{e}");
+    let ok = post(&node, "x", "command?b=two", "GET\nk").await;
+    assert_eq!(ok, format!("Bulk({:?})", b"v".to_vec()));
+    assert_eq!(s1.accepted(), 0, "a sentinel outside the binding was asked");
 }
 
 /// A server that is not the primary is not kept: `ROLE` at the handshake,

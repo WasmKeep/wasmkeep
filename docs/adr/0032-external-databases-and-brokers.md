@@ -28,6 +28,9 @@
   [ADR 0044](0044-traces.md) (traces) and
   [ADR 0046](0046-a-write-acknowledged-once-another-node-holds-it.md)
   (`peer-held` classes).
+- Amended 2026-12-15 (0.16.0): a binding may narrow where its
+  credentials go (`allow-connection`); see "Amendment of 2026-12-15:
+  where a binding's credentials may go" at the end.
 - Amended 2026-12-12 (0.15.0): a connection's URL may list several
   hosts, each checked by the connection policy; see "Amendment of
   2026-12-12" at the end. Amended 2026-12-12 (0.15.0, NATS): `publish`
@@ -1366,3 +1369,78 @@ Built in `0.16`.
   answer before its timeout answers `unknown-outcome` (it may have been
   kept), not `timeout`. A MySQL connection that breaks at a statement's
   prepare, before its execution left, answers `unavailable`.
+
+## Amendment of 2026-12-15: where a binding's credentials may go
+
+Built in `0.16` (#627). Section 9's connection allowlist is per node:
+every binding of every app a node serves reaches the same ranges. A
+binding whose servers name other servers (a Sentinel naming the primary,
+a Redis cluster listing its nodes or redirecting a call, a multi-host
+PostgreSQL or MySQL URL) therefore sends the URL's credentials to any
+server inside those ranges that it is pointed at. A Sentinel that is
+compromised or misconfigured could point a binding at another server of
+the node's ranges, which would then receive the binding's password.
+
+**The key.** A binding may state `allow-connection`, a list of 1 to 16
+addresses or ranges with an optional port, in the forms of
+`--allow-connection` (`10.0.1.0/24`, `10.0.2.7:26379`,
+`[fd00::/8]:6379`), never a name:
+
+```toml
+[connections.cache]
+kind = "redis"
+classes = ["orders"]
+mode = "sentinel"
+master = "mymaster"
+allow-connection = ["10.0.1.0/24", "10.0.2.7:26379"]
+```
+
+**What it means.** The binding's pool dials under the node's policy
+narrowed to the list: an address is reached only when the node's policy
+admits it *and* an entry of the binding holds it. It only ever narrows:
+an entry opens no private range, no blocked port and no plain TCP the
+node refuses. The narrowed policy is the pool's own, and every socket of
+the binding is opened through it: the URL's hosts, each Sentinel (which
+also receives the URL's credentials), the primary a Sentinel names, the
+nodes of a Redis cluster's `CLUSTER SHARDS` or `CLUSTER SLOTS` answer and
+of a `MOVED` or `ASK`, every host of a multi-host PostgreSQL or MySQL
+URL, and the second connection of a PostgreSQL cancel or a MySQL `KILL
+QUERY`, which is dialled through the policy it was checked under. NATS
+servers named in `INFO` were never followed and still are not. A name is
+resolved as before, and only its addresses inside both are kept. Since
+the check is on the address before the socket opens, a server outside
+the list never receives a byte: no TLS handshake, no `AUTH`, no
+`CONNECT`, no startup message. A deploy that changes the list builds a
+new pool, so no connection, known primary or checked cluster node of the
+old list is reused.
+
+**What a refused call answers.** `not-allowed`, naming the binding and
+the key, never the address: `connection cache: a sentinel named a
+primary outside the binding's allow-connection: nothing was sent to it`
+(likewise for a host of the URL, a Sentinel of the URL, and a cluster
+node). This departs from section 9's one fixed text for a connect that
+failed, on purpose: the refusal is a setting of the app, not a state of
+the network, and it happens before any socket opens, so it tells the
+guest nothing about which addresses answer. The operator's log and
+`wasmkeep_connect_connects_total` count it as `refused`, with the hint
+that the binding's `allow-connection` refused it. It is not a server's
+failure: the binding's breaker does not count it.
+
+**The manifest line.** `allow-connection=<a>,<b>` after the mode (and
+`master`) and before `pool-total`, only when set, so a line without it
+keeps its bytes and its version id. Each entry is written in one
+spelling (what the node prints for it: `10.0.1.0/24`,
+`[10.0.2.7/32]:26379`, its range from its first address), in name order,
+each once. A reader refuses any other spelling, order, a repeat, an empty
+entry or more than 16 entries, and with the line the manifest: a list it
+cannot read never becomes "no list". The project file is normalised to
+that spelling and refuses a name, an empty list and a range written from
+an address past its prefix.
+
+**Compatibility.** A node of 0.15 reads such a line as not a connection
+line and refuses the whole manifest. A version with `allow-connection` is
+gated by a new row of `upgrade::FORMATS`, `connection allow`, since
+`0.16`, words `connect`: written only once the app's floor is at 0.16
+and every live node of the app runs 0.16 or later. No capability word of
+its own: every node of 0.16 reads the key and dials under it. The
+refusal names the older node first, then the floor.

@@ -48,7 +48,7 @@ use wasmkeep_wit::wasmkeep::connect::redis::{Node, Reply};
 
 use super::super::Failure;
 use super::super::endpoints::{Endpoints, Fit};
-use super::super::policy::ConnectPolicy;
+use super::super::policy::{Admission, ConnectPolicy};
 use super::super::pool::{Answer, Conn, Work};
 use crate::secrets::{ConnectionUrl, Endpoint};
 
@@ -638,8 +638,9 @@ struct Map {
     loaded: bool,
     /// When a redirect last asked for a refresh.
     refresh_asked: Option<Instant>,
-    /// Nodes checked against the policy: allowed or not, and when.
-    checked: HashMap<Endpoint, (bool, Instant)>,
+    /// Nodes checked against the policy: allowed or not (and by which
+    /// rule), and when.
+    checked: HashMap<Endpoint, (Admission, Instant)>,
     /// Per node, whether its last connection opened found `MIGRATE` or
     /// `CLUSTER MEET` open to the binding's user (scripts refused there).
     scripts: HashMap<Endpoint, bool>,
@@ -763,12 +764,18 @@ impl Topology {
         map.primaries.get(usize::from(i)).cloned()
     }
 
+    /// Whether `at` was found allowed, while that finding holds.
     fn checked(&self, at: &Endpoint) -> Option<bool> {
+        self.admission(at).map(|a| a == Admission::Admitted)
+    }
+
+    /// What checking `at` found, while that finding holds.
+    fn admission(&self, at: &Endpoint) -> Option<Admission> {
         let map = lock(&self.map);
         map.checked
             .get(at)
             .filter(|(_, when)| when.elapsed() < CHECKED_FOR)
-            .map(|(ok, _)| *ok)
+            .map(|(found, _)| *found)
     }
 
     /// Whether scripts are refused on `at`, as its last connection opened
@@ -786,12 +793,12 @@ impl Topology {
         map.scripts.insert(at.clone(), open);
     }
 
-    fn set_checked(&self, at: &Endpoint, ok: bool) {
+    fn set_checked(&self, at: &Endpoint, found: Admission) {
         let mut map = lock(&self.map);
         if map.checked.len() >= 4 * MAX_NODES {
             map.checked.clear();
         }
-        map.checked.insert(at.clone(), (ok, Instant::now()));
+        map.checked.insert(at.clone(), (found, Instant::now()));
     }
 }
 
@@ -1097,18 +1104,29 @@ impl Call<'_> {
         if self.url.hosts.contains(at) {
             return Ok(());
         }
-        let ok = match self.topology.checked(at) {
-            Some(ok) => ok,
+        let found = match self.topology.admission(at) {
+            Some(found) => found,
             None => {
-                let ok = self
+                let found = self
                     .policy
-                    .admits(&at.host, at.port, self.url.plain, self.end)
+                    .admission(&at.host, at.port, self.url.plain, self.end)
                     .await;
-                self.topology.set_checked(at, ok);
-                ok
+                self.topology.set_checked(at, found);
+                found
             }
         };
-        if ok { Ok(()) } else { Err(outside()) }
+        match found {
+            Admission::Admitted => Ok(()),
+            Admission::Outside => Err(outside()),
+            // The binding's own `allow-connection` (#627): named, so the
+            // operator sees which setting refused.
+            Admission::OutsideBinding => {
+                Err(Failure::NotAllowed(super::super::pool::outside_binding(
+                    self.binding,
+                    "the cluster sent the call to a node",
+                )))
+            }
+        }
     }
 }
 
@@ -1673,12 +1691,14 @@ mod tests {
         // `foo` (12182) is the second shard's: not checked yet, so only
         // the seeds; checked and allowed, first; refused, never.
         assert_eq!(c.to_try(&url, &get("foo")), [at("seed", 7000)]);
-        c.topology.set_checked(&at("10.0.0.2", 7001), true);
+        c.topology
+            .set_checked(&at("10.0.0.2", 7001), Admission::Admitted);
         assert_eq!(
             c.to_try(&url, &get("foo")),
             [at("10.0.0.2", 7001), at("seed", 7000)]
         );
-        c.topology.set_checked(&at("10.0.0.1", 7000), false);
+        c.topology
+            .set_checked(&at("10.0.0.1", 7000), Admission::Outside);
         assert_eq!(
             c.to_try(&url, &get("bar")),
             [at("10.0.0.2", 7001), at("seed", 7000)]

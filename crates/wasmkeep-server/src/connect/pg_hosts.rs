@@ -297,6 +297,7 @@ mod tests {
             pooler: false,
             cluster: false,
             master: None,
+            allow_connection: String::new(),
         };
         let hosts = PgHosts::new(&u, &keys);
         // Two rounds: a standby first, a primary on the second.
@@ -338,6 +339,7 @@ mod tests {
                     pooler: false,
                     cluster: false,
                     master: None,
+                    allow_connection: String::new(),
                 },
             );
             assert_eq!(names(&hosts.to_try(&u, &query())), ["a"]);
