@@ -972,7 +972,8 @@ impl ActorService {
 
     /// Tests: sends `peer` a take call for actor `class/name` of the
     /// default tenant, as a move does (retried for `retry_for` while
-    /// answered `503`): its answer, as `Debug` prints it.
+    /// answered `503` or refused at the handshake): its answer, as `Debug`
+    /// prints it.
     #[cfg(feature = "test-hooks")]
     pub async fn send_take_for_tests(
         &self,

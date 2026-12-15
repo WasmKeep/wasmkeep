@@ -1660,7 +1660,7 @@ bound:
   again, as before).
 
 A wake-up is still never refused: a socket waits for its home's answer
-(at most the take's 10 s, its retries after a `503` at most 2 s), then
+(at most the take's 10 s, its retries after a `503` or a refused handshake at most 2 s), then
 wakes the actor where it landed.
 
 **Tests.** `rebalance::decide` (a node stopped within the bound pauses

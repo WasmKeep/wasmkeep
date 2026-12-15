@@ -1137,7 +1137,7 @@ pub(super) async fn move_resident(
             return (MoveEnd::Elsewhere, closed);
         }
         TakeAnswer::Unavailable(_) => {
-            tracing::info!(app = %crate::logging::app(address), actor = %crate::logging::actor(address), %target, ?answer, "move: the target asked to retry for the take's whole time; tried again later");
+            tracing::info!(app = %crate::logging::app(address), actor = %crate::logging::actor(address), %target, ?answer, "move: the target asked to retry, or refused the handshake, for the take's whole time; tried again later");
             return (MoveEnd::Unavailable, closed);
         }
         TakeAnswer::NoSuchActor | TakeAnswer::Failed(_) => {
