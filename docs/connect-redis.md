@@ -246,13 +246,22 @@ another is refused at the call. Then:
   counts the connections to every primary together. An idle connection
   to a node that is no longer a primary of the map is closed. When the
   pool is full and a call needs a primary none of its idle connections
-  reaches, the oldest idle connection (another primary's) is closed to
-  open one: a pool smaller than the calls in flight across the primaries
-  reopens connections continuously, even with nothing moving in the
-  cluster. Until the pool bounds each primary on its own, size `pool` at
-  least to the calls a node runs at once on the binding, and no lower
-  than the number of primaries; a shift of the calls from one primary to
-  another still reopens up to `pool` connections each time.
+  reaches, it waits for a connection of its own primary that is in use,
+  rather than close another primary's idle one. Another primary's idle
+  connection is closed to open one for it only when its primary has
+  none, when that idle connection has served nothing for 250 ms, or,
+  once the call has waited 500 ms (half its wait if shorter), when that
+  primary keeps another connection. So steady calls over every primary
+  keep their connections, and a shift of the calls from one primary to
+  another moves connections over in a fraction of a second. A pool
+  smaller than the calls in flight still moves a spare connection
+  between primaries now and then (a few a second at most, where it
+  reopened one per call before). Size `pool` at least to the number of
+  primaries plus the calls a node runs at once on the binding: a call to
+  a primary whose only connection is held by a slow call waits for it,
+  and answers `pool busy` after 1 s if no other primary has a connection
+  to spare. A call to a primary whose connects fail closes nothing for
+  room while the node waits before its next attempt.
 
 Every node the cluster names (in its shards' answer or in a redirect) is
 checked against the [connection policy](#where-a-connection-may-go)
@@ -368,7 +377,7 @@ holds: **every external write must be safe to run twice.**
 | --- | --- | --- |
 | `server` (`command` only) | The server answered an error; the command did not run | After fixing the cause |
 | `not-allowed` | No such binding, another kind, the class is not listed, no URL, a refused command, a block the server refused, or a server outside the policy that a cluster or a sentinel named; nothing ran | No |
-| `unavailable` | Nothing of the call ran: `pool busy`, `node busy`, `not held`, the connect failed, or the server refused a block for now (loading, busy, a cluster's slot migrating or down), or a cluster's slot kept moving | Yes, it cannot run twice |
+| `unavailable` | Nothing of the call ran: `pool busy`, `breaker open`, `node busy`, `not held`, the connect failed, or the server refused a block for now (loading, busy, a cluster's slot migrating or down), or a cluster's slot kept moving | Yes, it cannot run twice |
 | `timeout` | The deadline passed after the call was sent: what it changes may have happened, and may still | Only if keyed |
 | `unknown-outcome` | The connection broke once a byte may have left: what it changes may have happened | Only if keyed |
 | `too-large` | The request or the answer passed a limit. A request over a limit is not sent; an answer is read after its commands ran, so they ran, `atomic` included, and only the replies are lost | Only if keyed |
@@ -453,7 +462,7 @@ The binding's circuit breaker works as
 [PostgreSQL's](connect-postgres.md#when-the-server-is-down): after 5
 failures in a row to reach the server (a failed connect, or a call sent
 that heard nothing back for a second before it timed out) it answers
-`unavailable("pool busy")` at once for 1 s, then lets one call through;
+`unavailable("breaker open")` at once for 1 s, then lets one call through;
 the pause doubles up to 30 s while that call fails, and any answer closes
 it. A cluster binding has one breaker for all its shards; a sentinel
 binding counts its primary's connects and calls, not the sentinels'

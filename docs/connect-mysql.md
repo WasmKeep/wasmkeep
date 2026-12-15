@@ -186,8 +186,13 @@ stays `closing` until the kill is answered or the server-side timeout
 write whose kill could not be sent the `closing` window is accounting,
 not a promise that the statement ended. A call given up on while its
 statement was still being prepared (a prepare can wait on a lock) is
-ended the same way, and answers `timeout`. A batch cut before its
-`COMMIT` is rolled back by the server when the session closes. `KILL
+ended the same way, and answers `timeout`. A connection that breaks at
+the prepare (most often an idle session the server had closed) ran
+nothing of the statement and answers `unavailable`, safe to retry; one
+that breaks once the execution left answers `unknown-outcome`. A batch
+cut before its `COMMIT` is rolled back by the server when the session
+closes; one whose `COMMIT` left and got no answer before the call's
+timeout answers `unknown-outcome`: it may have been kept. `KILL
 QUERY` names the session by the id its server gave at the handshake:
 behind a proxy that shares one address between several servers it can
 reach another server's session of the same user, so point a binding at a
@@ -262,7 +267,7 @@ The binding's circuit breaker works as
 [PostgreSQL's](connect-postgres.md#when-the-server-is-down): after 5
 failures in a row to reach the server (a failed connect, or a call sent
 that heard nothing back for a second before it timed out) it answers
-`unavailable("pool busy")` at once for 1 s, then lets one call through;
+`unavailable("breaker open")` at once for 1 s, then lets one call through;
 the pause doubles up to 30 s while that call fails, and any answer closes
 it. A new connection to another host than the last is counted in `wasmkeep_connect_failovers_total{change="primary"}`; a MySQL error is `error="sql"` in `wasmkeep_connect_errors_total`. Errors the server answers, refusals by the node and
 `unknown-outcome` never count.

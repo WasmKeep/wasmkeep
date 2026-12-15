@@ -78,6 +78,11 @@ The old and the new pool share the one `pool` (#595).
 - A NATS binding's `server` and `jetstream` errors carry the node's text,
   not the server's: match on the error's kind and on `err_code`, never on
   the description.
+- A binding whose circuit breaker is open now answers
+  `unavailable("breaker open")`, no longer `unavailable("pool busy")`, so
+  a log tells a server that is down from a pool that is full. Both are
+  `unavailable` and safe to retry; code that matched the text `pool busy`
+  to spot a down server matches `breaker open` now.
 
 ## Ended actors with long names
 

@@ -251,7 +251,7 @@ let rows = pg::query_with("main", "SELECT ...", &[], &pg::Options::timeout_ms(50
   | --- | --- | --- |
   | `Sql` (a SQLSTATE: `23505` for a unique violation) | nothing | after fixing the cause |
   | `NotAllowed` (no such binding, class not listed, no URL, a statement that controls the transaction) | nothing was sent | no |
-  | `Unavailable` (`pool busy`, `node busy`, `not held`, the connect failed) | nothing was sent: `is_safe_to_retry()` | yes |
+  | `Unavailable` (`pool busy`, `breaker open`, `node busy`, `not held`, the connect failed) | nothing was sent: `is_safe_to_retry()` | yes |
   | `Timeout`, `UnknownOutcome` | may have been: `is_unknown_outcome()` | only a keyed write |
   | `TooLarge` | `batch`: nothing; `query`, `exec`: may have been (`is_unknown_outcome()`) | only a keyed write |
 

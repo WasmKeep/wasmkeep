@@ -1235,19 +1235,21 @@ impl Conn {
     ///
     /// `Ok((answer, reusable))`: the statement's outcome or its error, and
     /// whether the connection may go back to the pool (the reset
-    /// succeeded). `sent` is set before the execution is written.
+    /// succeeded). `sent` is set before the prepare is written, `executed`
+    /// (false when called) before the execution is: a connection that
+    /// breaks before it ran nothing of the statement.
     pub(in crate::connect) async fn run_one(
         &mut self,
         statement: &Statement,
         caps: (u64, u64),
         sent: &mut bool,
+        executed: &mut bool,
     ) -> Result<(Result<Outcome, Failure>, bool), ReadError> {
         let mut budget = Budget::new(caps.0, caps.1);
         let mut reset = Vec::new();
         self.reset(&mut reset)?;
-        let mut executed = false;
         let answer = match self
-            .statement(statement, &mut budget, &reset, sent, &mut executed)
+            .statement(statement, &mut budget, &reset, sent, executed)
             .await?
         {
             Ok(answer) => answer,
@@ -1255,7 +1257,7 @@ impl Conn {
             Err(f) => return Ok((Err(f), true)),
         };
         // The prepare refused: nothing ran, and no reset was sent.
-        if !executed {
+        if !*executed {
             return Ok((answer.map(|(o, _)| o).map_err(Failure::Mysql), true));
         }
         let answer = answer
@@ -1285,13 +1287,14 @@ impl Conn {
     ///
     /// `Ok(Err(..))` is the first error: nothing more is sent, the
     /// transaction is not committed, and the connection is not reused
-    /// (closed, the server rolls back). `committing` is set once the
-    /// `COMMIT` may have left.
+    /// (closed, the server rolls back). `sent` is set before a statement's
+    /// prepare is written, `executed` before its execution is, and
+    /// `committing` once the `COMMIT` may have left.
     pub(in crate::connect) async fn run_batch(
         &mut self,
         statements: &[Statement],
         caps: (u64, u64),
-        sent: &mut bool,
+        (sent, executed): (&mut bool, &mut bool),
         committing: &mut bool,
     ) -> Result<(Result<Vec<Outcome>, Failure>, bool), ReadError> {
         let mut out = Vec::new();
@@ -1305,9 +1308,8 @@ impl Conn {
         let mut budget = Budget::new(caps.0, caps.1);
         let mut outcomes = Vec::with_capacity(statements.len());
         for (i, statement) in statements.iter().enumerate() {
-            let mut executed = false;
             match self
-                .statement(statement, &mut budget, &[], sent, &mut executed)
+                .statement(statement, &mut budget, &[], sent, executed)
                 .await?
             {
                 // The transaction ended under the batch (a procedure that

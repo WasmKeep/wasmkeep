@@ -66,6 +66,9 @@ pub(crate) enum Ended {
     /// Its `COMMIT` may have left and its answer was lost: it may have
     /// been kept.
     Unknown,
+    /// Its app's connectors were closed (the app's tombstone, the service
+    /// stopping): rolled back at once, a statement running cancelled.
+    Closed,
 }
 
 impl Ended {
@@ -79,6 +82,7 @@ impl Ended {
             Self::Dropped => Some("dropped"),
             Self::CommitRefused => Some("commit_refused"),
             Self::Broken => Some("broken"),
+            Self::Closed => Some("closed"),
             Self::Committed | Self::Unknown => None,
         }
     }
@@ -93,6 +97,7 @@ impl Ended {
             Self::Dropped => "it was dropped",
             Self::Broken => "a call on it failed, and it was rolled back",
             Self::Unknown => "the answer to its COMMIT was lost: it may have been kept",
+            Self::Closed => "the app's connections were closed, and it was rolled back",
         };
         Failure::NotAllowed(format!("the transaction has ended: {why}"))
     }
@@ -181,6 +186,13 @@ impl Shared {
                 self.count_rollback(Ended::WithItsEvent);
                 roll_back(*lent).await;
                 Err(Ended::WithItsEvent.failure())
+            }
+            State::Open(lent) if *self.connectors.closing().borrow() => {
+                *state = State::Ended(Ended::Closed);
+                self.open.store(false, Ordering::SeqCst);
+                self.count_rollback(Ended::Closed);
+                roll_back(*lent).await;
+                Err(Ended::Closed.failure())
             }
             State::Open(lent) if Instant::now() >= self.deadline => {
                 *state = State::Ended(Ended::TimedOut);
@@ -323,17 +335,31 @@ impl TxHandle {
         let end = event_deadline.min(shared.deadline).min(now + asked);
         let mut sent = false;
         lent.busy = true;
+        let closing = shared.connectors.closing();
         let ran = match lent.wire() {
             Some(conn) => {
-                tokio::time::timeout_at(
-                    end,
-                    conn.run_in_transaction(&statement, shared.caps, &mut sent),
-                )
-                .await
+                tokio::select! {
+                    ran = tokio::time::timeout_at(
+                        end,
+                        conn.run_in_transaction(&statement, shared.caps, &mut sent),
+                    ) => Some(ran),
+                    () = closed(closing) => None,
+                }
             }
-            None => Ok(Err(ReadError::Protocol)),
+            None => Some(Ok(Err(ReadError::Protocol))),
         };
         drop(budget);
+        // The app's pools closed under it (#631): cut, the cancel sent,
+        // the transaction rolled back.
+        let Some(ran) = ran else {
+            lent.abandon();
+            shared.ended(&mut state, Ended::Closed);
+            shared.count_rollback(Ended::Closed);
+            shared.stop_timer();
+            return Err(Failure::Unknown(
+                "the app's connections were closed: the transaction was rolled back".into(),
+            ));
+        };
         match ran {
             Ok(Ok((answer, poisoned))) => {
                 lent.busy = false;
@@ -503,6 +529,14 @@ impl TxHandle {
     /// Whether this is the transaction `other` names.
     fn is(&self, other: &Arc<Shared>) -> bool {
         Arc::ptr_eq(&self.shared, other)
+    }
+}
+
+/// Waits until the app's connectors are closed ([`AppConnectors::close_all`]):
+/// at once if they are; never if their signal is gone.
+async fn closed(mut closing: tokio::sync::watch::Receiver<bool>) {
+    if closing.wait_for(|c| *c).await.is_err() {
+        std::future::pending::<()>().await;
     }
 }
 
@@ -682,11 +716,17 @@ async fn begin_counted(
     // is doing. The timer holds the transaction weakly: one dropped before
     // is gone already.
     let weak: Weak<Shared> = Arc::downgrade(&shared);
+    // The app's pools closed (#631), before or after this: rolled back at
+    // once, as at the deadline.
+    let closing = connectors.closing();
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
         let timer = handle.spawn(async move {
-            tokio::time::sleep_until(tx_deadline).await;
+            let why = tokio::select! {
+                () = tokio::time::sleep_until(tx_deadline) => Ended::TimedOut,
+                () = closed(closing) => Ended::Closed,
+            };
             if let Some(shared) = weak.upgrade() {
-                shared.end(Ended::TimedOut).await;
+                shared.end(why).await;
             }
         });
         *lock(&shared.timer) = Some(timer.abort_handle());

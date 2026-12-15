@@ -863,13 +863,14 @@ pub(crate) const CONNECT_ERRORS: [&str; 9] = [
 pub(crate) const CONNECT_FAILOVER_CHANGES: [&str; 4] = ["primary", "server", "topology", "moved"];
 
 /// The `reason` of `wasmkeep_connect_rollbacks_total`.
-pub(crate) const CONNECT_ROLLBACK_REASONS: [&str; 6] = [
+pub(crate) const CONNECT_ROLLBACK_REASONS: [&str; 7] = [
     "rollback",
     "timeout",
     "event_end",
     "dropped",
     "commit_refused",
     "broken",
+    "closed",
 ];
 
 /// The `outcome` of `wasmkeep_connect_calls_total` (ADR 0032, section 11).
