@@ -102,7 +102,9 @@ const reply = nats.request("events", "pricing.quote", "sku-1");
   `Nats-Msg-Id` within its duplicate window (and kept the earlier one).
   No stream for the subject is `no-responders`; a stream that refuses the
   message (`Nats-Expected-Last-Sequence` not met, say) is `jetstream`
-  with its status code and JetStream's own code (`10071`).
+  with its status code, JetStream's own code (`10071`) and the node's
+  text for that code (`wrong last sequence`); a code the node does not
+  know reads `the stream refused the message`.
 - **`request`** sends the message with a reply subject the node owns and
   returns the first reply, its headers and body; later replies to the
   same request are never read. Nobody listening is `no-responders`; no
@@ -135,7 +137,9 @@ JetStream headers (`Nats-Msg-Id`, `Nats-Expected-Stream`,
 binding may publish to beyond that is the NATS user's permissions: give
 it a user that may publish only to its subjects, and subscribe only to
 `_INBOX.>` (the replies). A permissions refusal comes back as `server`
-with the server's text, and the connection goes on.
+with a fixed text naming the subject the guest sent (`publishing to
+"orders" is refused by the server's permissions`), and the connection
+goes on.
 
 ## The failure model
 
@@ -185,12 +189,14 @@ The URL and the credentials are in no log line, metric, trace or error.
 A connect that fails reaches the guest as `unavailable("the connection
 could not be opened")` whatever the cause; the cause (refused by policy,
 TLS, `auth`) goes to the operator's log and to
-`wasmkeep_connect_connects_total`. A permissions error's text and a
-stream's refusal go to the guest as the server sent them (they name the
-subject) and are never logged by the node. That text, like a reply, is
-the server's: a server that has the binding's credentials could send
-them back, so a binding's URL is only as secret as its server is
-trusted.
+`wasmkeep_connect_connects_total`. No text of the server's reaches the
+guest in an error: a permissions refusal is a fixed text with the
+subject the guest sent, and a stream's refusal carries its two codes and
+the node's text for its `err_code`. A reply is the server's, though: a
+server that has the binding's credentials could send them back in one,
+so a binding's URL is only as secret as its server is trusted. The same
+holds for a stream's acknowledgement: its `stream` name (with the
+sequence and `duplicate`) is the server's, passed to the guest as sent.
 
 ## Pools
 

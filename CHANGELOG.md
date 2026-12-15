@@ -141,6 +141,38 @@ The text under a version's heading is its GitHub release text
   connection reaped after 60 s is also counted until its socket is
   closed. Size the database's limit above nodes x `pool`, no longer twice
   that.
+- **Redis: `MIGRATE` and `SENTINEL` are refused on every binding**
+  (#604, ADR 0032, section 9). `MIGRATE` makes the Redis server connect
+  to a host and port the guest names and send it a key's value, from the
+  server's network position, which the node's `--allow-connection`
+  policy never checked; outside cluster mode it was allowed. It is now
+  `not-allowed` in any mode, as is `SENTINEL` (`SENTINEL MONITOR` on a
+  binding that points at a sentinel). `REPLICAOF`, `SLAVEOF`, `FAILOVER`
+  and `CLUSTER` were already refused.
+- **Redis: scripts and functions are refused with `not-allowed` unless
+  the binding's Redis user cannot run `MIGRATE` and `CLUSTER MEET`**
+  (#604). A script can call either, and the node cannot see inside it.
+  Each connection now probes the user's ACL when it opens, and while
+  either command is open to the user, `EVAL`, `EVAL_RO`, `EVALSHA`,
+  `EVALSHA_RO`, `FCALL` and `FCALL_RO` answer `not-allowed` without being
+  sent; everything else is served. An app that uses scripts needs
+  `ACL SETUSER <user> -migrate -cluster|meet` on the server before
+  upgrading; on the `default` user, scripts stop at the call.
+- **NATS: no server text reaches the guest in an error** (#618). A
+  permissions refusal is now `server` with the text `publishing to
+  "SUBJECT" is refused by the server's permissions`, the subject the guest sent,
+  and a stream's refusal (`jetstream`) carries its two codes and the
+  node's description of the `err_code` (`wrong last sequence` for
+  `10071`; `the stream refused the message` for a code it does not
+  know), not the server's text. A compromised server that holds the
+  binding's credentials can no longer reflect them to the guest in an
+  error.
+- **The PostgreSQL cancel and MySQL's `KILL QUERY` are dialled through
+  the connection policy** (#597, ADR 0032, section 9). They went to the
+  address the first connection was checked for without asking the
+  policy again; they now go through it like every other connector
+  socket. No behaviour changes while a pool's policy is the one it was
+  opened under.
 - **A mapped key request ends as `closed` once its retry time is spent**
   (ADR 0049). The client checked the time only before a wait, so a hint,
   a read of the map, or a wait cut at the deadline could still send the

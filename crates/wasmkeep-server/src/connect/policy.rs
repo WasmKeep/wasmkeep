@@ -28,7 +28,8 @@ const PER_NODE_LOOKUPS: usize = 32;
 /// Addresses of one name tried, at most.
 const MAX_ADDRESSES: usize = 4;
 /// Connections per binding a node holds at most, whatever the version asks
-/// (`--max-connections-per-binding`, ADR 0032, section 7).
+/// (ADR 0032, section 7): a built-in bound, not a flag; tests lower it with
+/// [`ConnectPolicy::with_max_per_binding`].
 pub const DEFAULT_MAX_PER_BINDING: u32 = 32;
 /// A call's longest timeout, the event's wall: what `statement_timeout`
 /// is set from (plus a second).
@@ -106,6 +107,57 @@ impl std::fmt::Display for AllowConnection {
             Some(p) => write!(f, "[{}]:{p}", self.range),
             None => write!(f, "{}", self.range),
         }
+    }
+}
+
+/// An address a connection was opened to, as [`ConnectPolicy::connect`]
+/// checked it: where a second connection to the same server (a PostgreSQL
+/// cancel request, a MySQL `KILL QUERY`) goes, without a second lookup.
+/// Made only by the policy, and dialled only through it again
+/// ([`Checked::dial`]): every socket a connector opens goes through the
+/// policy by construction. Its `Debug` holds no address.
+#[derive(Clone)]
+pub(crate) struct Checked {
+    addr: SocketAddr,
+    plain: bool,
+    policy: ConnectPolicy,
+}
+
+impl std::fmt::Debug for Checked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Checked")
+    }
+}
+
+impl Checked {
+    /// The address, as checked.
+    #[cfg(test)]
+    pub(crate) fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    /// `addr` under `policy`, checked only when dialled (tests).
+    #[cfg(test)]
+    pub(crate) fn under(policy: &ConnectPolicy, addr: SocketAddr, plain: bool) -> Self {
+        Self {
+            addr,
+            plain,
+            policy: policy.clone(),
+        }
+    }
+
+    /// Connects to the checked address again once the policy still
+    /// permits it (the blocked ports, the ranges, plain TCP only inside a
+    /// range); `Refused`, before any socket is opened, otherwise.
+    pub(crate) async fn dial(&self) -> Result<TcpStream, ConnectFailure> {
+        if !self.policy.permits(self.addr, self.plain) {
+            return Err(ConnectFailure::Refused);
+        }
+        let stream = TcpStream::connect(self.addr)
+            .await
+            .map_err(|_| ConnectFailure::Failed)?;
+        let _ = stream.set_nodelay(true);
+        Ok(stream)
     }
 }
 
@@ -345,15 +397,16 @@ impl ConnectPolicy {
     /// Resolves `host` (bounded by the node's lookup budget), keeps the
     /// addresses this policy allows, and connects to the first that
     /// answers before `deadline`. Returns the stream and the address it
-    /// was checked for, where the cancel request of the same connection
-    /// goes without a second lookup.
+    /// was checked for ([`Checked`]), where the cancel request (or `KILL
+    /// QUERY`) of the same connection goes without a second lookup, and
+    /// through this policy again.
     pub(crate) async fn connect(
         &self,
         host: &str,
         port: u16,
         plain: bool,
         deadline: tokio::time::Instant,
-    ) -> Result<(TcpStream, SocketAddr), ConnectFailure> {
+    ) -> Result<(TcpStream, Checked), ConnectFailure> {
         let allowed = self.allowed_addresses(host, port, plain, deadline).await?;
         if allowed.is_empty() {
             return Err(ConnectFailure::Refused);
@@ -374,7 +427,12 @@ impl ConnectPolicy {
             match tokio::time::timeout_at(until, TcpStream::connect(addr)).await {
                 Ok(Ok(stream)) => {
                     let _ = stream.set_nodelay(true);
-                    return Ok((stream, addr));
+                    let checked = Checked {
+                        addr,
+                        plain,
+                        policy: self.clone(),
+                    };
+                    return Ok((stream, checked));
                 }
                 Ok(Err(_)) | Err(_) => last = ConnectFailure::Failed,
             }
@@ -438,5 +496,73 @@ impl ConnectPolicy {
             .filter(|a| self.permits(*a, plain))
             .take(MAX_ADDRESSES)
             .collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::panic)]
+
+    use super::*;
+
+    /// A loopback listener: private, so reachable only through an
+    /// `--allow-connection` range.
+    async fn listener() -> (tokio::net::TcpListener, SocketAddr) {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        (l, addr)
+    }
+
+    /// Whether `l` accepts a connection within a short while.
+    async fn accepted(l: &tokio::net::TcpListener) -> bool {
+        tokio::time::timeout(Duration::from_millis(200), l.accept())
+            .await
+            .is_ok()
+    }
+
+    #[tokio::test]
+    async fn a_checked_address_is_dialled_through_the_policy_again() {
+        let (l, addr) = listener().await;
+        let open = ConnectPolicy::allowing(vec![addr.to_string().parse().unwrap()]);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let (_first, checked) = open
+            .connect(&addr.ip().to_string(), addr.port(), true, deadline)
+            .await
+            .unwrap();
+        assert!(accepted(&l).await);
+        assert_eq!(checked.addr(), addr);
+        assert!(!format!("{checked:?}").contains(&addr.port().to_string()));
+        // Allowed: the second connection (a cancel's) reaches the server.
+        let _second = checked.dial().await.unwrap();
+        assert!(accepted(&l).await);
+    }
+
+    #[tokio::test]
+    async fn a_dial_the_policy_does_not_permit_opens_no_socket() {
+        // #597: a second connection to a server dialled outside the policy
+        // would reach whatever address it holds. A private address under a
+        // policy without its range, plain TCP to a public address and a
+        // blocked port inside an opened range are refused before any
+        // socket opens.
+        let (l, addr) = listener().await;
+        let closed = Checked::under(&ConnectPolicy::default(), addr, false);
+        assert_eq!(closed.dial().await.unwrap_err(), ConnectFailure::Refused);
+        assert!(!accepted(&l).await);
+        let plain_public = Checked::under(
+            &ConnectPolicy::default(),
+            SocketAddr::from(([1, 1, 1, 1], 5432)),
+            true,
+        );
+        assert_eq!(
+            plain_public.dial().await.unwrap_err(),
+            ConnectFailure::Refused
+        );
+        let range: AllowConnection = "127.0.0.0/8".parse().unwrap();
+        let blocked = Checked::under(
+            &ConnectPolicy::allowing(vec![range]),
+            SocketAddr::from(([127, 0, 0, 1], 25)),
+            true,
+        );
+        assert_eq!(blocked.dial().await.unwrap_err(), ConnectFailure::Refused);
     }
 }

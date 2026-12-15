@@ -22,7 +22,6 @@
 //!   (`pg_hosts.rs`) needs no I/O of its own.
 
 use std::io;
-use std::net::SocketAddr;
 use std::sync::Arc;
 
 use bytes::BytesMut;
@@ -35,7 +34,7 @@ use wasmkeep_wit::wasmkeep::connect::postgres::{
     Column, Outcome, Rows, SqlError, Statement, Value,
 };
 
-use super::policy::ConnectFailure;
+use super::policy::{Checked, ConnectFailure};
 use super::sql;
 
 /// The most a message other than a data row or a row description may be:
@@ -52,7 +51,7 @@ impl<T: AsyncRead + AsyncWrite + Send + Unpin> Io for T {}
 /// address it was checked for, and TLS with the same name.
 #[derive(Clone)]
 pub(super) struct Route {
-    pub(super) addr: SocketAddr,
+    pub(super) addr: Checked,
     pub(super) tls: Option<(
         Arc<rustls::ClientConfig>,
         rustls::pki_types::ServerName<'static>,
@@ -999,7 +998,11 @@ impl Conn {
             buf: BytesMut::new(),
             key: None,
             route: Route {
-                addr: std::net::SocketAddr::from(([127, 0, 0, 1], 1)),
+                addr: Checked::under(
+                    &super::ConnectPolicy::default(),
+                    std::net::SocketAddr::from(([127, 0, 0, 1], 1)),
+                    true,
+                ),
                 tls: None,
             },
             role,
@@ -1077,11 +1080,12 @@ fn sql_error(
 }
 
 /// Sends a cancel request for the statement `key` names, on a new
-/// connection to the same checked address, with the same TLS, and waits
-/// for the server to close it: what tells the pool the cancel was answered
-/// (build question 7). Best effort: it has no acknowledgement of its own.
+/// connection to the same checked address, dialled through the policy
+/// again, with the same TLS, and waits for the server to close it: what
+/// tells the pool the cancel was answered. Best effort: it has no
+/// acknowledgement of its own.
 pub(super) async fn cancel(route: &Route, key: (i32, i32)) -> bool {
-    let Ok(tcp) = tokio::net::TcpStream::connect(route.addr).await else {
+    let Ok(tcp) = route.addr.dial().await else {
         return false;
     };
     let Ok(mut io) = secure(tcp, route.tls.as_ref()).await else {
@@ -1115,6 +1119,42 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::panic)]
 
     use super::*;
+
+    /// A plain route to a loopback listener under `policy`.
+    fn route_to(policy: &super::super::ConnectPolicy, addr: std::net::SocketAddr) -> Route {
+        Route {
+            addr: Checked::under(policy, addr, true),
+            tls: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cancel_goes_only_where_the_policy_allows() {
+        // #597: the cancel's connection is dialled through the policy, not
+        // straight to the address it holds. Under a policy that does not
+        // allow the server's address, no socket reaches it.
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let closed = route_to(&super::super::ConnectPolicy::default(), addr);
+        assert!(!cancel(&closed, (1, 2)).await);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(200), l.accept())
+                .await
+                .is_err(),
+            "the cancel reached an address the policy does not allow"
+        );
+        // Allowed: the server reads the cancel request and closes.
+        let open = super::super::ConnectPolicy::allowing(vec![addr.to_string().parse().unwrap()]);
+        let server = tokio::spawn(async move {
+            let (mut s, _) = l.accept().await.unwrap();
+            let mut got = [0u8; 16];
+            s.read_exact(&mut got).await.unwrap();
+            got
+        });
+        assert!(cancel(&route_to(&open, addr), (1, 2)).await);
+        let got = server.await.unwrap();
+        assert_eq!(&got[..4], &16u32.to_be_bytes());
+    }
 
     fn msg(tag: u8, body: &[u8]) -> Vec<u8> {
         let mut out = vec![tag];
@@ -1152,7 +1192,11 @@ mod tests {
             buf: BytesMut::new(),
             key: None,
             route: Route {
-                addr: "127.0.0.1:1".parse().unwrap(),
+                addr: Checked::under(
+                    &super::super::ConnectPolicy::default(),
+                    "127.0.0.1:1".parse().unwrap(),
+                    true,
+                ),
                 tls: None,
             },
             role: Role::default(),

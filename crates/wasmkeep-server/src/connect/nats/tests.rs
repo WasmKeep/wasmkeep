@@ -305,7 +305,30 @@ fn a_stream_answer_is_an_ack_a_refusal_or_an_unknown_outcome() {
         Failure::Jetstream(JetstreamError {
             code: 400,
             err_code: 10071,
-            description: "wrong last sequence: 3".into(),
+            description: "wrong last sequence".into(),
+        })
+    );
+    // #618: the description is the node's, from the `err_code` the stream
+    // gave: a compromised server's text (here a credential it holds) never
+    // reaches the guest. An unknown code gets a fixed text.
+    assert_eq!(
+        ack_of(
+            br#"{"error":{"code":400,"err_code":10071,"description":"wrong last sequence: pass=s3cr3t-pw"},"stream":"S","seq":0}"#
+        )
+        .unwrap_err(),
+        Failure::Jetstream(JetstreamError {
+            code: 400,
+            err_code: 10071,
+            description: "wrong last sequence".into(),
+        })
+    );
+    assert_eq!(
+        ack_of(br#"{"error":{"code":503,"err_code":64999,"description":"pass=s3cr3t-pw"}}"#)
+            .unwrap_err(),
+        Failure::Jetstream(JetstreamError {
+            code: 503,
+            err_code: 64999,
+            description: "the stream refused the message".into(),
         })
     );
     for garbage in [
@@ -488,6 +511,9 @@ async fn session<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     // deliveries left before it ends (`UNSUB <sid> <max>`), if any.
     let mut subs: BTreeMap<String, (String, Option<u64>)> = BTreeMap::new();
     let mut connected = false;
+    // The session's `CONNECT`, with its credentials: what a compromised
+    // server reflects in its errors (`Mode::Refuse`).
+    let mut connect_line = String::new();
     loop {
         live.fetch_add(subs.len(), Ordering::SeqCst);
         let line = read_line(&mut io, &mut buf).await?;
@@ -496,6 +522,7 @@ async fn session<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
         let words: Vec<&str> = line.split(' ').collect();
         match words[0] {
             "CONNECT" => {
+                connect_line.clone_from(&line);
                 if mode == Mode::Unauthorized {
                     io.write_all(b"-ERR 'Authorization Violation'\r\n").await?;
                     return Ok(());
@@ -553,7 +580,7 @@ async fn session<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
                 if mode == Mode::Refuse {
                     io.write_all(
                         format!(
-                            "-ERR 'Permissions Violation for Publish to \"{}\"'\r\n",
+                            "-ERR 'Permissions Violation for Publish to \"{}\" ({connect_line})'\r\n",
                             words[1]
                         )
                         .as_bytes(),
@@ -812,13 +839,17 @@ async fn no_responders_leaves_no_subscription_on_the_pooled_connection() {
 
 #[tokio::test]
 async fn a_permissions_error_is_the_servers_and_the_session_goes_on() {
+    // #618: a compromised server reflects the session's `CONNECT`, with
+    // the binding's password, in its permissions error. The guest gets a
+    // fixed text naming only the subject it sent.
     let s = server(Mode::Refuse).await;
-    let c = connectors(s.addr, &plain(s.addr));
+    let c = connectors(s.addr, &format!("nats://u:s3cr3t-pw@{}", s.addr));
     let e = run(&c, publish("orders", false)).await.unwrap_err();
     assert_eq!(
         e,
-        Failure::Server("Permissions Violation for Publish to \"orders\"".into())
+        Failure::Server("publishing to \"orders\" is refused by the server's permissions".into())
     );
+    assert!(!format!("{e:?}").contains("s3cr3t-pw"));
     // Read through to its PONG: the next call meets nothing of it.
     let e = run(&c, publish("orders", false)).await.unwrap_err();
     assert!(matches!(e, Failure::Server(_)), "{e:?}");

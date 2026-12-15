@@ -182,15 +182,16 @@ pub(crate) enum Call {
 /// Why a call failed.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Error {
-    /// The server refused the message: `Permissions Violation for Publish
-    /// to "orders"`.
+    /// The server's permissions refused the message: `publishing to
+    /// "orders" is refused by the server's permissions` (the node's text,
+    /// never the server's).
     Server(String),
     /// Nobody listens: no subscriber for a request, or no stream for a
     /// publish to a stream. Nothing was kept.
     NoResponders,
     /// The stream refused the message, and did not keep it: its status
     /// code, JetStream's own code (`10071` for a wrong last sequence) and
-    /// description.
+    /// the node's description of that code.
     Jetstream(JetstreamError),
     /// The binding does not exist, this class is not listed, it has no
     /// URL, or the subject or a header is refused (`$SYS.`, `_INBOX.`, a

@@ -511,7 +511,14 @@ commands (`BLPOP`, `BRPOP`, `BLMOVE`, `BLMPOP`, `BZPOPMIN`, `BZPOPMAX`,
 subscribe family, `MULTI`, `EXEC`, `DISCARD`, `WATCH`, `UNWATCH`,
 `SELECT`, `AUTH`, `HELLO`, `CLIENT`, `MONITOR`, `RESET`, `QUIT`, and the
 administrative ones (`CONFIG`, `DEBUG`, `SHUTDOWN`, `REPLICAOF`,
-`FLUSHALL`, `FLUSHDB`, `SCRIPT KILL`, `FUNCTION KILL`). Scripts
+`FLUSHALL`, `FLUSHDB`, `SCRIPT KILL`, `FUNCTION KILL`), and since 0.16
+the ones that make the server connect to an address the caller names
+(`MIGRATE`, `SENTINEL`, beside `REPLICAOF`, `SLAVEOF`, `FAILOVER` and
+`CLUSTER`), on every binding: section 9 holds for the server's own
+connections too, as far as the node can see them (a script calling
+`MIGRATE` is the Redis user's ACL to refuse: each connection probes
+whether its user may run `MIGRATE` or `CLUSTER MEET`, and while either
+is open, scripts and functions answer `not-allowed`). Scripts
 (`EVAL`, `FCALL`) are allowed: they are how Redis does a conditional
 write atomically, and they are bounded by the call's timeout like any
 command, after which the connection is closed. Cluster mode (`MOVED`,
@@ -618,8 +625,8 @@ HTTP. A pool of 5 per node could be held by five slow events. So:
 ### 7. Pools
 
 - **One pool per node, per app, per binding.** Connections are opened on
-  first use, at most `pool` at once (default 5, at most the node's
-  `--max-connections-per-binding`, default 32), and closed after 60 s
+  first use, at most `pool` at once (default 5, at most 32 per binding
+  on a node, a built-in bound with no flag), and closed after 60 s
   idle, so a quiet cluster holds none. A binding's pool is the app's
   alone: no connection, pool or URL is ever shared between two apps,
   even when their bindings have the same name and the same URL.
@@ -759,7 +766,7 @@ outbound HTTP's, and a call counts from the moment it asks for a
 connection until its answer is read. In a process that runs several apps
 it is divided as ADR 0038 divides every shared budget: each app has an
 equal part, half of it a floor never lent. Pool connections count in the
-descriptor budget of ADR 0037: bindings × `--max-connections-per-binding`
+descriptor budget of ADR 0037: bindings × the per-binding bound (32)
 per app, reserved at start.
 
 ### 9. Security
@@ -781,7 +788,10 @@ per app, reserved at start.
   host connected, never a host name and never the string. The cancel
   request of section 5 is a second connection: it goes to the address
   the first one was checked for, with the same TLS and the same name,
-  and is not resolved again.
+  and is not resolved again. Since 0.16 it (and MySQL's `KILL QUERY`
+  session) is dialled through the policy again, which checks that
+  address as it checks every other: every socket a connector opens
+  goes through the policy by construction.
 - **Connections have their own allowlist.** A connector reaches public
   addresses, and the private ones the operator names with
   `--allow-connection RANGE[:PORT]` (per app in the node file).

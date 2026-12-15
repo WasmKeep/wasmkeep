@@ -20,11 +20,15 @@ visit once. The same app in TypeScript is
 
 You need a Redis or Valkey on this machine (`wasmkeep dev` opens the
 loopback to connections; any other private address needs
-`--allow-connection` on a node). From this directory:
+`--allow-connection` on a node). The example counts with a script, and
+scripts run only for a Redis user that cannot run `MIGRATE` or `CLUSTER
+MEET` ([why](../../docs/connect-redis.md#scripts-need-a-narrowed-redis-user)),
+so give it one. From this directory:
 
 ```bash
+redis-cli ACL SETUSER visits on '>visits-pw' '~*' '&*' '+@all' -migrate '-cluster|meet'
 # The URL is read by the node only: keep this file out of version control.
-echo 'cache=redis://127.0.0.1:6379/0' > .connections.local
+echo 'cache=redis://visits:visits-pw@127.0.0.1:6379/0' > .connections.local
 chmod 600 .connections.local
 cargo run --manifest-path ../../Cargo.toml -p wasmkeep-cli -- dev
 ```

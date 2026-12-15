@@ -88,8 +88,8 @@ export type NatsErrorKind = (typeof NATS_ERROR_KINDS)[number];
 type Call = "publish" | "request";
 
 /** Why a call failed (ADR 0032, section 10).
- * - `server`: the server refused the message (`Permissions Violation for
- *   Publish to "orders"`);
+ * - `server`: the server's permissions refused the message (`publishing
+ *   to "orders" is refused by the server's permissions`, the node's text);
  * - `no-responders`: nobody listens (no subscriber for a request, no
  *   stream for a publish to a stream): nothing was kept, safe to retry;
  * - `jetstream`: the stream refused the message and did not keep it

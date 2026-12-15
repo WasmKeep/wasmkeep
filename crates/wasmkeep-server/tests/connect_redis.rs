@@ -45,13 +45,32 @@ fn server() -> Option<SocketAddr> {
         .collect();
     // The address the server answers on: a name such as `localhost` can
     // resolve to one it does not listen on.
-    Some(
-        addrs
-            .iter()
-            .copied()
-            .find(|a| std::net::TcpStream::connect_timeout(a, Duration::from_secs(2)).is_ok())
-            .unwrap_or(addrs[0]),
-    )
+    let addr = addrs
+        .iter()
+        .copied()
+        .find(|a| std::net::TcpStream::connect_timeout(a, Duration::from_secs(2)).is_ok())
+        .unwrap_or(addrs[0]);
+    // Scripts run only for a user that cannot run `MIGRATE` or `CLUSTER
+    // MEET` (#604): the suite's server is a test server, whose `default`
+    // user is narrowed so (as an operator would narrow the binding's).
+    narrow(addr, "default");
+    Some(addr)
+}
+
+/// Takes `MIGRATE` and `CLUSTER MEET` from `user`, as the guide asks of a
+/// binding's user that runs scripts.
+fn narrow(addr: SocketAddr, user: &str) {
+    use std::io::{BufRead as _, Write as _};
+    let args = ["ACL", "SETUSER", user, "-migrate", "-cluster|meet"];
+    let mut out = format!("*{}\r\n", args.len());
+    for a in args {
+        out.push_str(&format!("${}\r\n{a}\r\n", a.len()));
+    }
+    let mut s = std::net::TcpStream::connect(addr).unwrap();
+    s.write_all(out.as_bytes()).unwrap();
+    let mut line = String::new();
+    std::io::BufReader::new(s).read_line(&mut line).unwrap();
+    assert_eq!(line, "+OK\r\n", "ACL SETUSER {user}");
 }
 
 macro_rules! server_or_skip {
@@ -364,6 +383,72 @@ async fn a_command_a_pipeline_and_an_atomic_block_run() {
     );
     // Empty lists answer at once.
     assert_eq!(post(&node, "a", "pipeline", "").await, "");
+}
+
+/// #604: a script can call `MIGRATE` (and `CLUSTER MEET`), which make the
+/// server connect to an address the guest names. On a server whose
+/// binding user may run either, every script and function answers
+/// `not-allowed` and is never sent; the rest is served. Once the user's
+/// ACL takes both away, the next connection serves scripts.
+#[tokio::test(flavor = "multi_thread")]
+async fn scripts_run_only_for_a_user_that_cannot_migrate_or_meet() {
+    let addr = server_or_skip!();
+    for user in ["k2open", "k2narrow"] {
+        let set = raw(
+            addr,
+            0,
+            &[
+                "ACL", "SETUSER", user, "reset", "on", ">k2-pw", "~*", "&*", "+@all",
+            ],
+        )
+        .await;
+        assert_eq!(set, "+OK", "{user}");
+    }
+    narrow(addr, "k2narrow");
+    let k = key("scripted");
+    let script = format!("EVAL\nreturn redis.call('SET', KEYS[1], 'ran')\n1\n{k}");
+    let dir = tempfile::tempdir().unwrap();
+    let open = Setup::new(&format!("redis://k2open:k2-pw@{addr}/4"), addr)
+        .start(dir.path())
+        .await;
+    for (route, body) in [
+        ("command", script.clone()),
+        ("command", format!("FCALL\nnone\n1\n{k}")),
+        (
+            "command",
+            "evalsha_ro\n0000000000000000000000000000000000000000\n0".to_owned(),
+        ),
+        (
+            "pipeline",
+            lines(&[&["GET", &k], &["EVAL", "return 1", "0"]]),
+        ),
+        (
+            "atomic",
+            lines(&[&["SET", &k, "x"], &["EVAL", "return 1", "0"]]),
+        ),
+    ] {
+        let e = post(&open, "a", route, &body).await;
+        assert!(
+            e.contains("NotAllowed") && e.contains("cache") && e.contains("-migrate"),
+            "{route} {body}: {e}"
+        );
+    }
+    // Nothing of them was sent: the key was never set.
+    assert_eq!(raw(addr, 4, &["GET", &k]).await, "nil");
+    // The rest is served.
+    assert_eq!(
+        post(&open, "a", "command", &format!("SET\n{k}\nplain")).await,
+        "Status(\"OK\")"
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let narrow = Setup::new(&format!("redis://k2narrow:k2-pw@{addr}/4"), addr)
+        .start(dir.path())
+        .await;
+    assert_eq!(
+        post(&narrow, "a", "command", &script).await,
+        "Status(\"OK\")"
+    );
+    assert_eq!(raw(addr, 4, &["GET", &k]).await, "ran");
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -640,6 +640,9 @@ struct Map {
     refresh_asked: Option<Instant>,
     /// Nodes checked against the policy: allowed or not, and when.
     checked: HashMap<Endpoint, (bool, Instant)>,
+    /// Per node, whether its last connection opened found `MIGRATE` or
+    /// `CLUSTER MEET` open to the binding's user (scripts refused there).
+    scripts: HashMap<Endpoint, bool>,
 }
 
 const NO_OWNER: u16 = u16::MAX;
@@ -660,6 +663,7 @@ impl Topology {
                 loaded: false,
                 refresh_asked: None,
                 checked: HashMap::new(),
+                scripts: HashMap::new(),
             }),
             replaced: std::sync::atomic::AtomicU64::new(0),
             moved: std::sync::atomic::AtomicU64::new(0),
@@ -765,6 +769,21 @@ impl Topology {
             .get(at)
             .filter(|(_, when)| when.elapsed() < CHECKED_FOR)
             .map(|(ok, _)| *ok)
+    }
+
+    /// Whether scripts are refused on `at`, as its last connection opened
+    /// found; `None` before any.
+    fn scripts_open(&self, at: &Endpoint) -> Option<bool> {
+        lock(&self.map).scripts.get(at).copied()
+    }
+
+    /// What a connection to `at` found when it opened.
+    pub(crate) fn set_scripts(&self, at: &Endpoint, open: bool) {
+        let mut map = lock(&self.map);
+        if map.scripts.len() >= 4 * MAX_NODES {
+            map.scripts.clear();
+        }
+        map.scripts.insert(at.clone(), open);
     }
 
     fn set_checked(&self, at: &Endpoint, ok: bool) {
@@ -1055,6 +1074,8 @@ pub(crate) struct Call<'a> {
     pub(crate) url: &'a ConnectionUrl,
     pub(crate) caps: (u64, u64),
     pub(crate) end: Instant,
+    /// The binding's name, for a refusal's text.
+    pub(crate) binding: &'a str,
 }
 
 const ASKING: &[u8] = b"ASKING";
@@ -1173,6 +1194,69 @@ where
     Err(moving())
 }
 
+/// A pipeline over several nodes with a script in it (#604): every node a
+/// script goes to must be known to refuse `MIGRATE` and `CLUSTER MEET` to
+/// the binding's user before any part is sent, or the whole call is
+/// `not-allowed`, nothing of it sent (a refusal at the script's own node
+/// would come after the other parts ran). A node with no connection yet
+/// gets one first, through an `EXISTS` of the script's first key (read
+/// only; its connection's probes run as it opens). A script with no key
+/// may go to any primary: every primary must be known closed. A pipeline
+/// on one node needs none of this: its connection refuses it whole.
+async fn scripts_preflight<F, Fut>(
+    call: &Call<'_>,
+    commands: &[Vec<Vec<u8>>],
+    slots: &[Option<u16>],
+    hop: &mut F,
+) -> Result<(), Failure>
+where
+    F: FnMut(Work, (u64, u64)) -> Fut,
+    Fut: Future<Output = Result<Answer, Failure>>,
+{
+    if !commands.iter().any(|c| super::is_script(c)) {
+        return Ok(());
+    }
+    let mut nodes: Vec<Option<Endpoint>> = Vec::new();
+    for s in slots {
+        let at = call.topology.node(*s, false);
+        if !nodes.contains(&at) {
+            nodes.push(at);
+        }
+    }
+    if nodes.len() < 2 {
+        return Ok(());
+    }
+    let refused = || Failure::NotAllowed(super::scripts_refused(call.binding));
+    for (i, c) in commands.iter().enumerate() {
+        if !super::is_script(c) {
+            continue;
+        }
+        let Some(at) = call.topology.node(slots[i], false) else {
+            let primaries = lock(&call.topology.map).primaries.clone();
+            if primaries.is_empty()
+                || primaries
+                    .iter()
+                    .any(|p| call.topology.scripts_open(p) != Some(false))
+            {
+                return Err(refused());
+            }
+            continue;
+        };
+        if call.topology.scripts_open(&at).is_none() {
+            call.check(Some(&at)).await?;
+            let key = keys(c).ok().and_then(|k| k.first().map(|k| k.to_vec()));
+            let Some(key) = key else {
+                return Err(refused());
+            };
+            hop(Work::Command(vec![b"EXISTS".to_vec(), key]), (1, 64)).await?;
+        }
+        if call.topology.scripts_open(&at) != Some(false) {
+            return Err(refused());
+        }
+    }
+    Ok(())
+}
+
 fn protocol() -> Failure {
     Failure::Unknown("the server's answer did not follow the protocol".into())
 }
@@ -1214,6 +1298,7 @@ where
 {
     let n = commands.len();
     let slots: Vec<Option<u16>> = commands.iter().map(|c| first_slot(c)).collect();
+    scripts_preflight(call, &commands, &slots, hop).await?;
     let mut out: Vec<Option<Result<Reply, String>>> = vec![None; n];
     // Per command: sent with `ASKING` next, and whether it was already.
     let mut asking = vec![false; n];

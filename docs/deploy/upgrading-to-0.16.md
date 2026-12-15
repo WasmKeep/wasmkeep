@@ -62,6 +62,23 @@ Without `pool-total` nothing changes, except one thing that applies to
 every binding: a URL rotation no longer doubles a binding's connections.
 The old and the new pool share the one `pool` (#595).
 
+## Connector refusals
+
+- A Redis binding now answers `not-allowed` to `MIGRATE` and `SENTINEL`
+  in every mode (before, outside cluster mode, `MIGRATE` was sent). An
+  app that moved keys between servers with `MIGRATE` must do it outside
+  the binding.
+- Redis: scripts and functions are refused with `not-allowed` unless the
+  binding's Redis user cannot run `MIGRATE` and `CLUSTER MEET`. An app
+  that uses scripts needs `ACL SETUSER <user> -migrate -cluster|meet` on
+  the server before upgrading; on the `default` user, scripts stop at
+  the call. Narrow the user with these two rules rather than
+  `-@dangerous`, which also takes `ROLE` from a sentinel binding
+  ([scripts need a narrowed Redis user](../connect-redis.md#scripts-need-a-narrowed-redis-user)).
+- A NATS binding's `server` and `jetstream` errors carry the node's text,
+  not the server's: match on the error's kind and on `err_code`, never on
+  the description.
+
 ## Ended actors with long names
 
 An actor whose name is too long to sit in a bucket key as it is (over
