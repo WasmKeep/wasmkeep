@@ -62,6 +62,7 @@
 - [Upgrade a cluster to 0.13.0](deploy/upgrading-to-0.13.md)
 - [Upgrade a cluster to 0.14.0](deploy/upgrading-to-0.14.md)
 - [Upgrade a cluster to 0.15.0](deploy/upgrading-to-0.15.md)
+- [Upgrade a cluster to 0.16.0](deploy/upgrading-to-0.16.md)
 - [An upgrade, a verify and a trace](deploy/operating.md)
 - [Monitoring](monitoring.md)
 - [Troubleshooting](troubleshooting.md)

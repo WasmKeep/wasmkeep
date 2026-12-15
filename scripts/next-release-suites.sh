@@ -13,7 +13,9 @@
 # as well, and the cluster suites are where nodes meet a gated format.
 #
 # NEXT_RELEASE_VERSION=X.Y.Z overrides the version (default: the workspace
-# version's next minor, X.(Y+1).0). Arguments go to nextest after the
+# version's next minor, X.(Y+1).0, and never below 0.17.0: while 0.16 is
+# built, the suites run as 0.17.0, so a format 0.16 turns on is in force
+# too). Arguments go to nextest after the
 # suites' own: `--test cluster` alone runs one copy, and `--partition
 # hash:1/3` or `--profile pr` work as in any run. WASMKEEP_TEST_THREADS=N
 # caps nextest's threads, as in scripts/check.sh.
@@ -24,7 +26,12 @@ cd "$(dirname "$0")/.."
 version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)
 [[ $version =~ ^([0-9]+)\.([0-9]+)\.[0-9]+$ ]] || {
   echo "the workspace version '$version' is not X.Y.Z" >&2; exit 2; }
-next=${NEXT_RELEASE_VERSION:-${BASH_REMATCH[1]}.$((BASH_REMATCH[2] + 1)).0}
+default_next=${BASH_REMATCH[1]}.$((BASH_REMATCH[2] + 1)).0
+# Never below 0.17.0 (0.16 is being built; its formats are in force there).
+if [ "$(printf '%s\n0.17.0\n' "$default_next" | sort -V | tail -1)" = 0.17.0 ]; then
+  default_next=0.17.0
+fi
+next=${NEXT_RELEASE_VERSION:-$default_next}
 [[ $next =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || {
   echo "NEXT_RELEASE_VERSION '$next' is not X.Y.Z" >&2; exit 2; }
 suites=(--test cluster --test cluster_over_tls)
