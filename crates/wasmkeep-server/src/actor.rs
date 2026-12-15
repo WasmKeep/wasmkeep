@@ -113,6 +113,9 @@ const INIT_VERSION_KEY: &str = "init_version";
 /// the pending releases) before the node lease is released (ADR 0034,
 /// section 10).
 const STOP_STEP_EXTRA: Duration = Duration::from_millis(500);
+/// How long a clean stop waits for the connections of the bindings with a
+/// pool total to close before it writes `released` (ADR 0055, section 5).
+const TOTALS_CLOSE_LIMIT: Duration = Duration::from_secs(5);
 
 /// What `publish_alarm` left the actor's alarm index entry as.
 struct Published {
@@ -843,11 +846,29 @@ impl ActorService {
                      or the backfill finds those actors"
                 );
             }
+            // A `released` lease no longer counts its pool claims (ADR 0055,
+            // section 5): it is written once the pools of the bindings with
+            // a total are closed. Connections still closing past the limit
+            // (a cancel unanswered) leave the lease live, for a peer to
+            // fence once this process is gone.
+            self.inner.connectors.close_all();
+            let closed = self
+                .inner
+                .connectors
+                .totals_closed(TOTALS_CLOSE_LIMIT)
+                .await;
+            if !closed {
+                tracing::warn!(
+                    "shutdown: connections of a binding with a pool total were still closing; \
+                     the node lease is left live, so peers count its claims until they fence it"
+                );
+            }
             // Last, the node lease: `released`, so peers need not fence it
             // and a restart under this id waits less (ADR 0020).
-            if !cluster
-                .stop_node_lease(cluster.node_lease_stop_limit())
-                .await
+            if closed
+                && !cluster
+                    .stop_node_lease(cluster.node_lease_stop_limit())
+                    .await
             {
                 tracing::warn!(
                     "shutdown: the node lease was not released; it stays live, so peers free \

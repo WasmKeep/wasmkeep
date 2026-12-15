@@ -513,7 +513,12 @@ impl ActorService {
                 cluster.validity.subscribe(),
             ));
             // The bindings with a pool total (ADR 0055): this node's
-            // claims, kept by the cluster; a lapsed lease holds none.
+            // claims, kept by the cluster; a lapsed lease holds none, and a
+            // checkout verifies the lease first.
+            let lease = Arc::downgrade(&cluster);
+            service.inner.connectors.set_lease_check(Arc::new(move || {
+                lease.upgrade().is_some_and(|c| c.node_lease_valid())
+            }));
             tokio::spawn(crate::cluster::pool_claims::claims_loop(
                 Arc::downgrade(&cluster),
                 Arc::downgrade(&service.inner.connectors),

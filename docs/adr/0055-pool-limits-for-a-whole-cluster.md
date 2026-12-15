@@ -625,8 +625,12 @@ its build questions and what the build found.
   acknowledged write of that number or a later one, for at most three
   lease attempts. Without the acknowledgement it does not list, and the
   lease may show the higher claim until the next write, which only
-  overcounts. The raises a period asks are written together, in one write,
-  and checked against one listing.
+  overcounts. An acknowledged write may be an earlier write of this
+  process, one the lease task adopted after a lost reply, which carries an
+  older claim. So the raise counts only when the listing shows this
+  process's own lease (its instance, `live`) with the raised claim. The
+  raises a period asks are written together, in one write, and checked
+  against one listing, read with a timeout of one lease attempt.
 - **A binding counts across its pool generations (#595)**, so the rule
   of section 2 covers a rotation: both pools sit under the one bound, with
   or without a total (ADR 0032, amendment of 2026-12-15). Section 9's
@@ -639,8 +643,15 @@ its build questions and what the build found.
   closes its idle connections at once. The actors' events are stopped with
   the lease, which ends their calls. A front call in flight is not
   cancelled: it ends within its own timeout, and its connection closes
-  then, because it is past the bound. The node is not counted while its
-  lease is not valid.
+  then, because it is past the bound. A checkout on a binding with a total
+  verifies the lease first, before any lapse is noticed, and so does
+  `begin`. A binding with a bound of 0 answers `no pool share` before
+  anything else, so a sentinel binding does not ask its sentinels.
+- **A clean stop** writes `released` only after the pools of the bindings
+  with a total are closed: it closes every pool and waits up to 5 s for
+  their connections to go, `closing` slots included. If some are still
+  closing (a cancel with no answer), it leaves the lease live, and peers
+  count the node's claims until they fence it.
 - **A deploy that adds a total** under a running node sets the bound to
   what the node holds at that moment, never more. A node that starts holds
   nothing, so it begins at 0. The claims task then lowers that bound to the
@@ -667,7 +678,8 @@ raise; and with a fenced claim dropped at the fence instead of when its
 node's actors are free.
 
 The record's third mutation, a silent node's claim dropped when it leaves
-the view, cannot fail against the property as section 7 states it. A view
+the view, does not fail against the property as section 7 states it. The
+simulation runs it as a switch and the bound holds at every seed. A view
 drops a node whose heartbeat is older than ttl plus the skew, 11 s. That
 node's own lease ran out 8 s after its last write, and the property counts
 only nodes that hold a valid lease. Counting a silent claim until the

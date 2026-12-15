@@ -261,7 +261,13 @@ pub(crate) struct AppConnectors {
     /// total ([`Self::claims_managed`]); without one, a node holds the
     /// whole total.
     managed: AtomicBool,
+    /// Whether this node's lease is valid now, in a cluster: a checkout on
+    /// a binding with a total verifies it first (ADR 0055, section 4).
+    lease: std::sync::OnceLock<LeaseCheck>,
 }
+
+/// Whether this node's lease is valid now.
+pub(crate) type LeaseCheck = Arc<dyn Fn() -> bool + Send + Sync>;
 
 /// A binding with a total in the deployed version, as the claims task
 /// sees it (ADR 0055).
@@ -320,6 +326,7 @@ impl AppConnectors {
             endpoints: endpoints::for_url,
             state: Mutex::default(),
             managed: AtomicBool::new(false),
+            lease: std::sync::OnceLock::new(),
         }
     }
 
@@ -350,6 +357,12 @@ impl AppConnectors {
     /// per-binding limit.
     fn ceiling(&self, c: &Connection) -> u32 {
         c.pool.min(self.policy.max_per_binding).max(1)
+    }
+
+    /// How a checkout on a binding with a total learns whether this node's
+    /// lease is valid (a cluster's; set once, before the first call).
+    pub(crate) fn set_lease_check(&self, check: LeaseCheck) {
+        let _ = self.lease.set(check);
     }
 
     /// From now on a cluster's claims task sets the bounds of the bindings
@@ -401,6 +414,23 @@ impl AppConnectors {
         state.slots.get(binding).map_or(0, |s| {
             u32::try_from(lock(&s.state).open).unwrap_or(u32::MAX)
         })
+    }
+
+    /// Waits, up to `limit`, until this node holds no connection for any
+    /// binding with a total (idle, in use or `closing`, every generation):
+    /// what a clean stop waits for before its `released` write. `false` if
+    /// some remain.
+    pub(crate) async fn totals_closed(&self, limit: Duration) -> bool {
+        let until = Instant::now() + limit;
+        loop {
+            if self.totals().iter().all(|t| self.held(&t.binding) == 0) {
+                return true;
+            }
+            if Instant::now() >= until {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 
     /// This node's lease lapsed (ADR 0055, section 4): every binding with
@@ -584,6 +614,7 @@ impl AppConnectors {
             self.policy.max_call + Duration::from_secs(1),
             Arc::clone(&self.policy.sockets),
             slots,
+            self.lease.get().cloned(),
         );
         if let Some(old) = state.pools.insert(binding.to_owned(), Arc::clone(&pool)) {
             old.retire();
@@ -843,6 +874,11 @@ impl AppConnectors {
         // The binding's breaker: while it is open the call answers
         // `unavailable` at once, dialling and sending nothing; half-open,
         // this call may be its probe, released however it ends.
+        // No share: nothing is asked of anyone, a sentinel included.
+        if pool.cap_now() == 0 {
+            crate::metrics::connect_no_share(&self.app, binding);
+            return Err(Failure::Unavailable(NO_SHARE.into()));
+        }
         let _probe = pool.admit()?;
         // The node's budget, from asking for a connection until the answer
         // is read.
@@ -1881,6 +1917,8 @@ pub(super) struct Pool {
     state: Mutex<PoolState>,
     /// The binding's count, shared with its other generations.
     slots: Arc<Slots>,
+    /// Whether this node's lease is valid now, in a cluster.
+    lease: Option<LeaseCheck>,
     retired: AtomicBool,
     /// Connections that may be lent to transactions at once: `size - 1`,
     /// or 1 for a pool of 1 ([`Lent`]).
@@ -1969,6 +2007,7 @@ impl Pool {
         server_timeout: Duration,
         sockets: Arc<tokio::sync::Semaphore>,
         slots: Arc<Slots>,
+        lease: Option<LeaseCheck>,
     ) -> Arc<Self> {
         let (shown_app, shown_binding) = (Arc::clone(&app), binding.to_owned());
         let breaker = Breaker::new(Box::new(move |phase: Phase| {
@@ -1985,6 +2024,7 @@ impl Pool {
             sockets,
             state: Mutex::default(),
             slots,
+            lease,
             retired: AtomicBool::new(false),
             lendable: Arc::new(tokio::sync::Semaphore::new(size.saturating_sub(1).max(1))),
             lend_waiting: std::sync::atomic::AtomicUsize::new(0),
@@ -2011,7 +2051,13 @@ impl Pool {
     /// This node's bound for the binding: the pool's size, within the
     /// node's confirmed claim for a binding with a total.
     fn cap(&self, slots: &SlotsState) -> usize {
-        slots.bound.map_or(self.size, |b| b.min(self.size))
+        match slots.bound {
+            None => self.size,
+            // A lease that is not valid holds nothing, before its lapse is
+            // even noticed (ADR 0055, section 4).
+            Some(_) if self.lease.as_ref().is_some_and(|valid| !valid()) => 0,
+            Some(b) => b.min(self.size),
+        }
     }
 
     /// Closes idle connections past the bound, oldest first.

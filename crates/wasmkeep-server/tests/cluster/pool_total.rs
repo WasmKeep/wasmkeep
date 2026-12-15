@@ -177,6 +177,30 @@ async fn a_node_cut_off_keeps_its_claim_counted_until_it_is_fenced() {
     // `c` loses the bucket: its lease lapses, it holds nothing, and a peer
     // fences it. Until then its claim counts and nobody raises.
     downs[2].store(true, Ordering::SeqCst);
+    // Not before: while `c`'s lease counts, `a` and `b` stay at 4.
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        // The bounds first: once `c` no longer counts it never does again,
+        // so a bound above 4 read before a lease that still counts it was
+        // raised while it counted.
+        let (a, b) = (
+            nodes[0].service.pool_bound("main").unwrap_or(0),
+            nodes[1].service.pool_bound("main").unwrap_or(0),
+        );
+        let c_counts = leases(&shared)
+            .await
+            .iter()
+            .any(|(id, counts, _)| id == "c" && *counts);
+        if !c_counts {
+            break;
+        }
+        assert!(
+            a <= 4 && b <= 4,
+            "a part taken while c's claim counts: {a}, {b}"
+        );
+        assert!(std::time::Instant::now() < deadline, "c was never fenced");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     let claims = until_claims(&shared, &nodes, 12, "c fenced and its part taken", |c| {
         !c.contains_key("c") && c.len() == 2 && c.values().all(|v| *v == 6)
     })

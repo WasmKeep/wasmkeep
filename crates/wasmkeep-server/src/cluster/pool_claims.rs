@@ -158,11 +158,26 @@ impl Cluster {
         let number = self.membership.set_pool_claims(asked);
         let acknowledged = self.claims_on_lease(number).await;
         // 2. Every lease under `nodes/`, listed after it.
+        // Bounded: a listing that hangs never holds the lowerings back.
         let listed = if acknowledged {
-            self.membership.heartbeats().await.ok()
+            tokio::time::timeout(self.lease_attempt, self.membership.heartbeats())
+                .await
+                .ok()
+                .and_then(Result::ok)
         } else {
             None
         };
+        // This process's own lease, as the listing shows it: a write the
+        // lease task acknowledged may be an earlier one of this process it
+        // adopted, carrying an older claim. A raise is checked only when
+        // the listing shows it.
+        let mine = listed.as_ref().and_then(|nodes| {
+            nodes.iter().find(|n| {
+                n.id == self.node_id
+                    && n.lease == Some(NodeState::Live)
+                    && n.instance.as_deref() == self.membership.instance()
+            })
+        });
         let now = now_ms();
         let rank = |nodes: &[String]| nodes.iter().position(|n| *n == self.node_id).unwrap_or(0);
         for r in raises {
@@ -170,7 +185,12 @@ impl Cluster {
             let track = tracks.entry(binding.clone()).or_default();
             track.above = 0;
             // 3. The claims that count, this node's raised one among them.
-            let verdict = listed.as_ref().map(|nodes| {
+            let shown = mine.is_some_and(|n| {
+                n.pool_claims
+                    .get(&binding)
+                    .is_some_and(|claim| *claim >= r.asked)
+            });
+            let verdict = listed.as_ref().filter(|_| shown).map(|nodes| {
                 pool_total::check(
                     nodes
                         .iter()

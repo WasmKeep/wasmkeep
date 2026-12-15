@@ -1404,6 +1404,79 @@ mod tests {
             .unwrap();
     }
 
+    /// Node `id`'s heartbeat for `acme/shop` as of [`NOW`], with a claim
+    /// for `main` when given (ADR 0055).
+    async fn beat_claiming(store: &Arc<dyn ObjectStore>, id: &str, claim: Option<u32>) {
+        let bucket = ObjectStoreBucket::new(Arc::clone(store), "demo");
+        let m = Membership::new(
+            bucket,
+            At(Arc::new(AtomicU64::new(NOW))),
+            id,
+            format!("http://{id}:8080"),
+            9_000,
+            1_000,
+        )
+        .unwrap()
+        .with_app("acme/shop");
+        if let Some(claim) = claim {
+            m.set_pool_claims(std::collections::BTreeMap::from([(
+                "main".to_owned(),
+                claim,
+            )]));
+        }
+        let body = wasmkeep_cluster::node_lease::NodeLeaseObject {
+            state: NodeState::Live,
+            instance: Some(format!("i-{id}")),
+            written_at_ms: NOW,
+        }
+        .encode_with(&m.lease_payload());
+        store
+            .put(
+                &StorePath::from(format!("demo/nodes/{id}")),
+                PutPayload::from(body),
+            )
+            .await
+            .unwrap();
+    }
+
+    /// ADR 0055, section 11: a line per binding with a total, each live
+    /// node's claim and their sum; a warning when the total is below what
+    /// the nodes need, and one naming a live node that shows no claim.
+    #[test]
+    fn pool_totals_show_each_claim_their_sum_and_what_is_short() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        block_on(async {
+            beat_claiming(&store, "a", Some(1)).await;
+            beat_claiming(&store, "b", Some(1)).await;
+            beat_claiming(&store, "c", None).await;
+        });
+        let mut r = report(store);
+        r.apps = vec![App {
+            name: "acme/shop".into(),
+            current: Ok(None),
+            front: None,
+            manifest_format: None,
+            pool_totals: vec![PoolTotal {
+                binding: "main".into(),
+                total: 2,
+                shared: false,
+                front: false,
+            }],
+        }];
+        let text = r.to_text();
+        assert!(
+            text.contains("pool total of acme/shop main: total 2, claims a=1 b=1 c=?, sum 2\n"),
+            "{text}"
+        );
+        assert!(text.contains("main: total 2 below 1 × 3 nodes"), "{text}");
+        assert!(text.contains("main: c show no claim"), "{text}");
+        let j = r.to_json();
+        let total = &j["apps"][0]["pool_totals"][0];
+        assert_eq!(total["sum"], 2);
+        assert_eq!(total["claims"]["a"], 1);
+        assert!(total["claims"]["c"].is_null());
+    }
+
     async fn put(store: &Arc<dyn ObjectStore>, key: &str, body: &str) {
         store
             .put(&StorePath::from(key), PutPayload::from(body.to_owned()))

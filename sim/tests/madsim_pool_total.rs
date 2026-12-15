@@ -24,7 +24,8 @@
 //! node's view instead of a listing; the listing read before the raised
 //! claim is written; the node opening before the listing confirmed the
 //! raise; a fenced lease's claim dropped at the fence instead of when its
-//! node's actors are free.
+//! node's actors are free. A silent claim dropped at the view instead of
+//! at the fence keeps the bound (the view outlasts the lease's validity).
 //!
 //! `RUSTFLAGS="--cfg madsim" cargo test -p wasmkeep-sim --test madsim_pool_total --target-dir target/madsim`
 
@@ -68,6 +69,9 @@ enum Mutation {
     OpenFirst,
     /// A fenced lease's claim stops counting at the fence.
     FencedDropped,
+    /// A live claim stops counting once its lease leaves the view (older
+    /// than ttl and skew), instead of at its fence.
+    SilentDropped,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -288,6 +292,12 @@ async fn read_known(w: &Shared, i: usize) -> Option<BTreeMap<String, Vec<u8>>> {
 /// Whether `lease`'s claim counts, by the rule or by the mutation.
 fn counts(w: &World, i: usize, lease: &NodeLeaseObject) -> bool {
     if w.mutation == Mutation::FencedDropped && lease.state == NodeState::Fenced {
+        return false;
+    }
+    if w.mutation == Mutation::SilentDropped
+        && lease.state == NodeState::Live
+        && w.clock(i).saturating_sub(lease.written_at_ms) > HORIZON_MS
+    {
         return false;
     }
     pool_total::counts(lease, w.clock(i), &config())
@@ -828,6 +838,23 @@ fn opening_before_the_listing_confirms_the_raise_passes_the_total() {
 #[test]
 fn a_fenced_claim_dropped_at_the_fence_passes_the_total() {
     seen_failing(Mutation::FencedDropped);
+}
+
+/// The record's third mutation (its Tests section), a silent node's claim
+/// dropped when it leaves the view instead of at its fence, does not pass
+/// the bound as section 7 states it: the view drops a lease older than ttl
+/// and skew (11 s), and that node's own lease ran out 8 s after its last
+/// write, so it holds nothing the property counts. Counting a silent claim
+/// until the fence covers section 7's second sentence (a frozen process's
+/// connections), not its first; the fence by hand is what fails
+/// ([`a_fenced_claim_dropped_at_the_fence_passes_the_total`]).
+#[test]
+fn a_silent_claim_dropped_at_the_view_keeps_the_bound() {
+    for seed in 0..wasmkeep_sim::seeds() {
+        if let Some(v) = simulate(seed, Mutation::SilentDropped).violation {
+            panic!("seed {seed}: {v}");
+        }
+    }
 }
 
 #[test]

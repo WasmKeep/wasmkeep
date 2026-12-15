@@ -1742,6 +1742,34 @@ async fn a_lapsed_lease_closes_the_pools_of_a_binding_with_a_total() {
     );
 }
 
+/// ADR 0055, section 4: a checkout on a binding with a total verifies the
+/// node's lease first, before its lapse is even noticed; a binding without
+/// a total does not ask.
+#[tokio::test]
+async fn a_checkout_verifies_the_lease_first() {
+    let s = server(Mode::Answer).await;
+    let valid = Arc::new(AtomicBool::new(true));
+    let c = connectors_with_total(
+        opened(s.addr),
+        &plain_url(s.addr),
+        with_total(binding(4, &["c"]), 12),
+        true,
+    );
+    let seen = Arc::clone(&valid);
+    c.set_lease_check(Arc::new(move || seen.load(Ordering::SeqCst)));
+    c.set_bound("main", Some(4));
+    c.call("c", far(), "main", select(), None).await.unwrap();
+    valid.store(false, Ordering::SeqCst);
+    assert_eq!(
+        c.call("c", far(), "main", select(), None)
+            .await
+            .unwrap_err(),
+        Failure::Unavailable("no pool share".into())
+    );
+    valid.store(true, Ordering::SeqCst);
+    c.call("c", far(), "main", select(), None).await.unwrap();
+}
+
 /// A deploy that adds a total under a running cluster node: the bound is
 /// what it holds now, never above, until the claims task confirms more
 /// (ADR 0055, section 6); one that removes it goes back to `pool`.
