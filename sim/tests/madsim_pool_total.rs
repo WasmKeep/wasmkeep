@@ -72,6 +72,14 @@ enum Mutation {
     /// A live claim stops counting once its lease leaves the view (older
     /// than ttl and skew), instead of at its fence.
     SilentDropped,
+    /// A raise is confirmed on its write's acknowledgement alone, though
+    /// that acknowledgement may be of an earlier write of the process (one
+    /// whose reply was lost, adopted when this one found it), which shows
+    /// an older claim.
+    TrustAck,
+    /// The claim written is the bound alone, below what is held while a
+    /// lowering's calls end (against section 2's rule).
+    ClaimBelowHeld,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -212,7 +220,7 @@ async fn write_lease(w: &Shared, i: usize, state: NodeState, claim: u32) -> Wrot
         return Wrote::NoAnswer;
     }
     latency(w).await;
-    let (landed, lost) = {
+    let (landed, lost, adopted) = {
         let mut w = w.lock().unwrap();
         let (id, instance) = (w.procs[i].id.clone(), w.procs[i].instance.clone());
         let ours = match w.bucket.get(&id) {
@@ -223,7 +231,12 @@ async fn write_lease(w: &Shared, i: usize, state: NodeState, claim: u32) -> Wrot
                     && lease.state == NodeState::Live
             }
         };
-        if ours {
+        // The lease task adopts an earlier write of this process, whose
+        // reply was lost, when this one finds it: acknowledged, and the
+        // object shows that earlier write's claim (ADR 0020's re-read).
+        let adopted =
+            ours && state == NodeState::Live && w.bucket.contains_key(&id) && w.rng.chance(4);
+        if ours && !adopted {
             let written_at = match state {
                 NodeState::Live => send,
                 _ => w
@@ -235,8 +248,12 @@ async fn write_lease(w: &Shared, i: usize, state: NodeState, claim: u32) -> Wrot
             w.bucket.insert(id, new);
         }
         let lost = w.rng.chance(3);
-        (ours, lost)
+        (ours, lost, adopted)
     };
+    if adopted {
+        latency(w).await;
+        return Wrote::Acknowledged;
+    }
     if lost {
         return Wrote::NoAnswer;
     }
@@ -403,7 +420,24 @@ async fn raise(w: &Shared, i: usize, old: u32, asked: u32, rank: usize) -> Optio
             claim: *claim,
         })
         .collect();
-    let verdict = pool_total::check(listed, TOTAL);
+    // This process's own lease must show the raised claim: the write
+    // acknowledged may have been an earlier one, adopted. (The mutations
+    // that skip a step of the raise skip this one too: it would refuse
+    // them for another reason.)
+    let shown = matches!(
+        w.mutation,
+        Mutation::TrustAck | Mutation::View | Mutation::ReadFirst
+    ) || decoded.iter().any(|(id, lease, claim)| {
+        *id == w.procs[i].id
+            && lease.instance.as_deref() == Some(w.procs[i].instance.as_str())
+            && lease.state == NodeState::Live
+            && claim.is_some_and(|c| c >= asked)
+    });
+    let verdict = if shown {
+        pool_total::check(listed, TOTAL)
+    } else {
+        Verdict::Refused { sum: 0 }
+    };
     // What the listing showed becomes the view.
     w.procs[i].known = listing.keys().cloned().collect();
     w.procs[i].view = listing;
@@ -546,15 +580,21 @@ async fn heartbeat(w: Shared, i: usize) {
         };
         backoff = backoff.saturating_sub(1);
         if may_ask {
-            if let Some(wait) = raise(&w, i, old, asked, rank).await {
-                backoff = wait;
+            // A refusal does not start the ten periods again: the next ask
+            // comes after one period plus one per rank.
+            match raise(&w, i, old, asked, rank).await {
+                Some(wait) => backoff = wait,
+                None => above = 0,
             }
-            above = 0;
         } else {
             // The claim the lease shows: never below what is held.
             let claim = {
                 let w = w.lock().unwrap();
-                w.procs[i].bound.max(w.procs[i].held)
+                if w.mutation == Mutation::ClaimBelowHeld {
+                    w.procs[i].bound
+                } else {
+                    w.procs[i].bound.max(w.procs[i].held)
+                }
             };
             if write_lease(&w, i, NodeState::Live, claim).await == Wrote::Refused {
                 ended(&mut w.lock().unwrap(), i);
@@ -578,15 +618,11 @@ async fn usage(w: Shared, i: usize) {
         if !world.procs[i].running {
             return;
         }
+        // A lapsed lease holds a bound of 0: nothing more opens, and the
+        // calls in flight end on their own, their connections closed then,
+        // as the build does (it does not cut a front call).
         if !world.valid(i) {
-            let p = &mut world.procs[i];
-            if p.held > 0 || p.bound > 0 {
-                p.held = 0;
-                p.closing = 0;
-                p.bound = 0;
-                p.epoch += 1;
-            }
-            continue;
+            world.procs[i].bound = 0;
         }
         let open = world.rng.chance(60);
         let close = world.rng.chance(25);
@@ -833,6 +869,16 @@ fn a_listing_read_before_the_raised_claim_is_written_passes_the_total() {
 #[test]
 fn opening_before_the_listing_confirms_the_raise_passes_the_total() {
     seen_failing(Mutation::OpenFirst);
+}
+
+#[test]
+fn a_raise_confirmed_on_an_adopted_earlier_write_passes_the_total() {
+    seen_failing(Mutation::TrustAck);
+}
+
+#[test]
+fn a_claim_written_below_what_is_held_passes_the_total() {
+    seen_failing(Mutation::ClaimBelowHeld);
 }
 
 #[test]

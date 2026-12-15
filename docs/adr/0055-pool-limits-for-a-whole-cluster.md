@@ -655,7 +655,31 @@ its build questions and what the build found.
 - **A deploy that adds a total** under a running node sets the bound to
   what the node holds at that moment, never more. A node that starts holds
   nothing, so it begins at 0. The claims task then lowers that bound to the
-  node's part, and raises it only through the check.
+  node's part, and raises it only through the check. The same holds for a
+  binding whose total comes back after a version without it, or after the
+  binding left the version: never the bound it had before. A bound is set
+  only while the deployed version gives the binding a total, checked under
+  the lock a deploy swaps the bindings under, so a bound computed before a
+  deploy that dropped the total (by the claims task, or a lapse) never
+  lands on the binding after it.
+- **The claims task runs at once** when the node starts, then every
+  heartbeat period, and every 200 ms while the node's lease is not valid
+  yet (the first write, or after a lapse): a node that starts asks from a
+  claim of 0 as soon as its lease is valid.
+- **A refused raise asks again after one period plus one per rank** of the
+  node among the live nodes (section 4), whatever claim it raises from: a
+  refusal does not start the ten periods again. So section 6's "the
+  joiner's next ask passes" two to three periods after its start reads,
+  as built: from its start, one period until the others see it (a hello)
+  and lower, plus one period and one per rank for its next ask, about
+  2 + rank periods; a joiner whose id sorts last among many waits longest.
+- **A node whose lease lapsed while its process runs**: a front call in
+  flight is not cut, so it may hold its connection up to the node's
+  largest call timeout (30 s by default) past the lapse, while peers may
+  take the node's part once they fenced it (about 15 s after its last
+  write). Section 7's bound counts nodes holding a valid lease and does
+  not cover it; the guide sizes the database's limit at the total plus one
+  node's ceiling, which does.
 - **The metrics** are those of section 11. The claim gauge's `asked` state
   is the claim the lease shows: the confirmed bound, or more while a raise
   is in flight or calls close past a lowering. The gauges stay at their
@@ -671,11 +695,15 @@ its build questions and what the build found.
 nodes that raise, lower, join, stop cleanly, are killed without closing,
 lose the bucket until their lease lapses, and are fenced by a peer or by
 hand. It runs with skew, lost replies and late views. The bound holds on
-every seed. It is seen failing four ways: with the raise checked against
+every seed. It is seen failing six ways: with the raise checked against
 the view instead of a listing; with the listing read before the raised
 claim is written; with connections opened before the listing confirmed the
-raise; and with a fenced claim dropped at the fence instead of when its
-node's actors are free.
+raise; with a fenced claim dropped at the fence instead of when its
+node's actors are free; with a raise confirmed on its write's
+acknowledgement when that acknowledgement was of an earlier write the
+lease task adopted, its lease not showing the raise; and with a claim
+written below what the node holds while a lowering's calls end. Its nodes
+keep their calls in flight at a lapse, as the build does.
 
 The record's third mutation, a silent node's claim dropped when it leaves
 the view, does not fail against the property as section 7 states it. The

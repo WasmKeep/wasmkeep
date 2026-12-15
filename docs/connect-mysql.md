@@ -238,7 +238,12 @@ binding's user `mysql_native_password` where the server allows it.
 ## The database user
 
 Give each binding a user of its own, with only the rights its classes
-need, and a connection limit from the pool (above nodes x `pool`):
+need, and a connection limit from the pool: above nodes x `pool`, with a
+few more per node for the `KILL QUERY` connections. A call the node gives
+up on is ended by `KILL QUERY` on a second connection, logged in as this
+user, while the first one closes; its slot counts once against `pool`
+but the server counts both until the kill is answered
+([connections](connections.md#pools)):
 
 ```sql
 CREATE USER 'shop_orders'@'10.0.%' IDENTIFIED BY '...' WITH MAX_USER_CONNECTIONS 40;
