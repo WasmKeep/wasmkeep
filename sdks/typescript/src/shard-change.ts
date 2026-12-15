@@ -1,8 +1,9 @@
 /** Source-driven split/merge protocol. Calls leave the source only in drive(). */
 import { Reader, Writer } from './wire';
 import { point } from './directory-state';
-import { WALKED, PAGE_ROWS, U64_MAX, ShardError, corrupt, invalid, eq, sat, contains, nextAction, retry, newChange, decodeAsk, encodeAsk, decodePage, encodePage, decodeProgress, encodeProgress, encodeShardStatus, pageDecision, parseCursor, walkCursor, num, bytes, text, end, one, u64s, type ChangeRow, type Config, type Page, type Progress, type PageDecision, type Reply, type Row } from './shard-state';
+import { WALKED, PAGE_ROWS, U64_MAX, ShardError, askMoving, corrupt, invalid, eq, sat, contains, nextAction, retry, newChange, decodeAsk, encodeAsk, decodePage, encodePage, decodeProgress, encodeProgress, encodeShardStatus, pageDecision, parseCursor, walkCursor, num, bytes, text, end, one, u64s, type ChangeRow, type Config, type Page, type Progress, type PageDecision, type Reply, type Row } from './shard-state';
 import { inspect } from './shard-restore';
+import { serveRepair } from './shard-repair';
 import { transaction, flush, heldIn, heldAnswer, HOLD_RECHECK_MS, releaseHeld, coalesce, loadChange, saveChange, deleteChange, meta, setEnded, outcome, setRange, namesOf, shardCaller, rangesIn, pt, optPt, int, blob, str, textReply, errorReply, callOrFail, type Db, type Env, type Store } from './shard-node';
 type Next = 'continue' | 'yield' | bigint;
 const succeeded = (r: ChangeRow) => { r.retryAt = 0n; r.backoff = 0n; };
@@ -13,8 +14,12 @@ const keeper = (e: Env): string => namesOf(e)[0].keeper();
 export function drive(env: Env, store: Store, config: Config): bigint | undefined {
     const now = env.nowMs();
     // The hold (ADR 0049, section 9): no step of a change, nothing released.
-    if (heldIn(env))
-        return loadChange(env) ? sat(now + HOLD_RECHECK_MS) : undefined;
+    // A move (a repair's) goes on: it is the repair.
+    if (heldIn(env)) {
+        const held = loadChange(env);
+        if (held?.kind?.kind !== 'move')
+            return held ? sat(now + HOLD_RECHECK_MS) : undefined;
+    }
     if (!releaseHeld(env))
         return now + 50n;
     for (let i = 0; i < 32; i++) {
@@ -83,11 +88,13 @@ function begin(env: Env, r: ChangeRow, now: bigint): Next {
     const kind = r.kind ?? corrupt(), body = encodeAsk({ lo: r.entry, hi: r.hi, kind }, new Writer().bytes(r.request)).finish();
     const answer = callOrFail(env, keeper(env), 'begin', body);
     if (answer?.status === 200) {
-        const rd = new Reader(answer.body), op = num(rd), target = text(rd);
-        num(rd);
+        const rd = new Reader(answer.body), op = num(rd), target = text(rd), expect = num(rd);
         end(rd);
         r.op = op;
         r.peer = target;
+        // A move: the map already names the target, its version is the activation's.
+        if (kind.kind === 'move')
+            r.version = expect;
         r.started = now;
         succeeded(r);
         transaction(env, false, db => {
@@ -99,6 +106,8 @@ function begin(env: Env, r: ChangeRow, now: bigint): Next {
                         corrupt();
                     db.exec("INSERT INTO wasmkeep_shard_ranges (lo, hi, state, version) SELECT ?1, ?2, 'serving', version FROM wasmkeep_shard_ranges WHERE lo = ?3", [pt(kind.at), optPt(r.hi), pt(r.entry)]);
                 }
+                if (kind.kind === 'move')
+                    cutOut(db, r.lo, r.hi);
                 r.step = 'copying';
                 r.have = undefined;
             }
@@ -113,6 +122,51 @@ function begin(env: Env, r: ChangeRow, now: bigint): Next {
     }
     return failed(env, r, now);
 }
+/** Section 9's guard: the source removed `delta` keys for `pages` pages the
+ * target answered, so a target that answers a lower `have` was put back
+ * behind the copy (a restore), and the copy starts again from an empty
+ * target. */
+export function behind(r: ChangeRow, p: Progress): boolean { return p.have < r.pages; }
+/** Empties the target's range (`reset`, a page of rows per call), then
+ * starts the copy again from the start. A source past the seal stays closed
+ * and sends the copy and the seal again, never reopening. */
+function resetTarget(env: Env, r: ChangeRow, now: bigint): Next {
+    const a = callOrFail(env, peer(r), 'reset', u64s(opOf(r)));
+    if (a?.status !== 200)
+        return failed(env, r, now);
+    if (!eq(a.body, u64s(1n)))
+        return 'yield';
+    r.have = 0n;
+    r.cursor = new Uint8Array();
+    r.lastId = new Uint8Array();
+    r.pages = 0n;
+    r.walked = undefined;
+    r.started = now;
+    if (r.step === 'sealed' || r.step === 'committed')
+        r.step = 'closed';
+    succeeded(r);
+    saveChange(env, r);
+    return 'continue';
+}
+/** Whether the range `[rlo, rhi)` holds `[lo, hi)`. */
+export function holdsRange(rlo: bigint, rhi: bigint | undefined, lo: bigint, hi: bigint | undefined): boolean {
+    return rlo <= lo && (rhi === undefined || (hi !== undefined && hi <= rhi));
+}
+/** A move's cut: `[lo, hi)` becomes a serving row of its own, out of the
+ * serving row that holds it. */
+function cutOut(db: Db, lo: bigint, hi: bigint | undefined): void {
+    const r = rangesIn(db)[0].find(r => r.state === 'serving' && !r.held && holdsRange(r.lo, r.hi, lo, hi)) ?? corrupt();
+    if (r.lo === lo && r.hi === hi)
+        return;
+    db.exec('DELETE FROM wasmkeep_shard_ranges WHERE lo = ?1', [pt(r.lo)]);
+    const pieces: [bigint, bigint | undefined][] = [[lo, hi]];
+    if (r.lo < lo)
+        pieces.push([r.lo, lo]);
+    if (hi !== undefined && (r.hi === undefined || hi < r.hi))
+        pieces.push([hi, r.hi]);
+    for (const [a, b] of pieces)
+        db.exec("INSERT INTO wasmkeep_shard_ranges (lo, hi, state, version) VALUES (?1, ?2, 'serving', ?3)", [pt(a), optPt(b), r.version]);
+}
 function adopt(r: ChangeRow, p: Progress, now: bigint): void { r.have = p.have; r.cursor = p.cursor; r.lastId = p.lastId; if (eq(r.cursor, WALKED) && r.walked === undefined)
     r.walked = now; }
 function sealed(env: Env, r: ChangeRow, now: bigint): Next { r.sealed = r.round; r.step = 'sealed'; succeeded(r); saveChange(env, r); return flush(env) ? 'continue' : now + 50n; }
@@ -121,6 +175,8 @@ function progress(env: Env, r: ChangeRow, now: bigint): Next {
     if (a?.status !== 200)
         return failed(env, r, now);
     const p = decodeProgress(a.body);
+    if (behind(r, p))
+        return resetTarget(env, r, now);
     adopt(r, p, now);
     if (r.step === 'closed' && p.sealed === r.round)
         return sealed(env, r, now);
@@ -154,6 +210,8 @@ function walk(env: Env, store: Store, config: Config, r: ChangeRow, now: bigint)
     const p = send(env, r, page);
     if (!p)
         return failed(env, r, now);
+    if (behind(r, p))
+        return resetTarget(env, r, now);
     adopt(r, p, now);
     if (eq(p.lastId, page.id)) {
         r.pages++;
@@ -196,6 +254,8 @@ function sendDelta(env: Env, r: ChangeRow, d: DeltaPage, last: bigint, seal: Uin
     const p = send(env, r, page);
     if (!p)
         return failed(env, r, now);
+    if (behind(r, p))
+        return resetTarget(env, r, now);
     adopt(r, p, now);
     if (eq(p.lastId, page.id)) {
         r.pages++;
@@ -256,6 +316,15 @@ function commit(env: Env, r: ChangeRow, now: bigint): Next {
         corrupt();
     if (!flush(env))
         return now + 50n;
+    if (r.kind?.kind === 'move') {
+        // No directory step: the map names the target already.
+        if (r.version === undefined)
+            corrupt();
+        r.step = 'committed';
+        succeeded(r);
+        saveChange(env, r);
+        return 'continue';
+    }
     const a = callOrFail(env, keeper(env), 'commit', u64s(opOf(r)));
     if (a?.status === 200) {
         r.version = one(a.body)[0];
@@ -272,7 +341,15 @@ function commit(env: Env, r: ChangeRow, now: bigint): Next {
 }
 function open(env: Env, r: ChangeRow, now: bigint): Next {
     const a = callOrFail(env, peer(r), 'open', u64s(opOf(r), r.round, r.version ?? corrupt()));
-    if (a?.status !== 200)
+    const said = a?.status === 409 ? new TextDecoder().decode(a.body) : '';
+    // The target was put back before its seal, or before its first page:
+    // section 9's guard.
+    if (said.startsWith('not sealed') || said.startsWith('stale: no such change'))
+        return resetTarget(env, r, now);
+    // Ended at the target: it opened and its `done` came (a source put back
+    // before its `open`'s answer, section 9). A target ends a committed
+    // change no other way: it drops only a change cancelled before its commit.
+    if (a?.status !== 200 && !said.startsWith('stale: that change has ended here'))
         return failed(env, r, now);
     r.step = 'cleaning';
     r.closedMs += sat(now - (r.closedAt ?? now));
@@ -328,8 +405,12 @@ function start(env: Env, body: Uint8Array): Reply {
         return textReply(409, `busy: a change is in progress (step ${current.step})`);
     if (!rangesIn(env)[0].some(r => r.state === 'serving' && !r.held && r.lo === ask.lo && r.hi === ask.hi))
         return textReply(409, 'refused: this shard does not serve that entry');
-    const now = env.nowMs(), r = newChange('source', 'asked', ask.kind.kind === 'split' ? ask.kind.at : ask.lo, ask.hi, now);
-    env.exec('UPDATE wasmkeep_shard_meta SET asks = asks + 1 WHERE id = 1');
+    const now = env.nowMs(), [lo, hi] = askMoving(ask), r = newChange('source', 'asked', lo, hi, now);
+    // The request is this shard's own counter, never reused: the keeper
+    // refuses a request at or below the last it saw from this shard. It
+    // starts again past the clock, so that a shard put back by a restore (its
+    // counter with it) asks past what the keeper saw.
+    env.exec('UPDATE wasmkeep_shard_meta SET asks = max(asks + 1, ?1) WHERE id = 1', [now]);
     r.request = u64s(int(env.query('SELECT asks FROM wasmkeep_shard_meta WHERE id = 1')[0]?.[0]) ?? corrupt());
     r.kind = ask.kind;
     r.entry = ask.lo;
@@ -364,7 +445,11 @@ function cancel(env: Env, body: Uint8Array): Reply {
             flush(env);
             break;
         case 'copying':
+            cancelNow(env, r, now);
+            break;
         case 'closed':
+            if (r.sealed === r.round)
+                return textReply(409, 'sealed: the change can no longer be cancelled');
             cancelNow(env, r, now);
             break;
         case 'cancelling': break;
@@ -505,6 +590,33 @@ function targetDrop(env: Env, store: Store, c: Config, caller: string, body: Uin
     } setEnded(db, op); });
     return flush(env) ? { status: 200, body: u64s(1n) } : textReply(503, 'not durable: still uploading');
 }
+/** Section 9's guard at the target: empties the range of an `incoming`
+ * change (a page of rows per call) and its progress, so that the copy
+ * starts again; answers 1 once done. A target with no row for the change
+ * has nothing to empty. Never an opened range. */
+function targetReset(env: Env, store: Store, c: Config, caller: string, body: Uint8Array): Reply {
+    const batch = Math.max(c.cleanRows, 1), op = one(body)[0];
+    let r = targetRow(env, caller, op);
+    if (!r)
+        return textReply(409, 'stale: that change has ended here');
+    if ('status' in r) {
+        if (r.status !== 404)
+            return r;
+        r = undefined;
+    }
+    if (r) {
+        if (r.step === 'open')
+            return textReply(409, 'open: an opened range is never reset');
+        if (store.deleteRange(env, r.lo, r.hi, batch) === BigInt(batch))
+            return { status: 200, body: u64s(0n) };
+        r.have = 0n;
+        r.cursor = new Uint8Array();
+        r.lastId = new Uint8Array();
+        r.sealed = 0n;
+        saveChange(env, r);
+    }
+    return flush(env) ? { status: 200, body: u64s(1n) } : textReply(503, 'not durable: still uploading');
+}
 function targetDone(env: Env, caller: string, body: Uint8Array): Reply {
     const op = one(body)[0], r = targetRow(env, caller, op);
     // Ended here: answered once that end is in the bucket (`targetDrop`).
@@ -526,6 +638,8 @@ export function serveWith(env: Env, store: Store, config: Config, caller: string
             case 'cancel': return cancel(env, body);
             case 'status': return status(env, config);
             case 'inspect': return inspect(env, store);
+            case 'repair': return serveRepair(env, body);
+            case 'reset': return targetReset(env, store, config, caller, body);
             case 'page': return page(env, store, caller, body);
             case 'progress': return targetProgress(env, caller, body);
             case 'open': return targetOpen(env, caller, body);

@@ -783,6 +783,7 @@ fn decoded(message: &str, body: &[u8]) -> Result<String, Error> {
                         "left"
                     }
                 ),
+                Kind::Move => format!("move {}", range(a.lo, a.hi)),
             }
         }
         // `start`'s 200, as `Admin::start` reads it.
@@ -832,6 +833,14 @@ fn decoded(message: &str, body: &[u8]) -> Result<String, Error> {
                 .collect::<Vec<_>>()
                 .join(";");
             format!("change={change};outcomes={outcomes}")
+        }
+        // A repair's step, as the shard numbered 0 reads it.
+        "repair" => repair::decode_step(body, 0)?.to_string(),
+        "keeper-raise" => {
+            let mut r = Reader::new(body);
+            let op = r.u64().ok_or_else(invalid)?;
+            let shard = r.u64().ok_or_else(invalid)?;
+            format!("{op},{shard}")
         }
         "inspect" => {
             let v = ShardView::decode(body)?;
@@ -949,6 +958,18 @@ fn first_bytes(message: &str) -> Vec<u8> {
                 outcomes: vec![(vec![0, 2], None, "refused: busy".into())],
             }
             .encode();
+        }
+        "repair" => {
+            return repair::encode_step(&RepairStep::Aside {
+                shard: 0,
+                lo: 1 << 63,
+                hi: None,
+                op: 3,
+            })
+            .unwrap();
+        }
+        "keeper-raise" => {
+            w.u64(6).u64(2);
         }
         "inspect" => {
             return ShardView {
@@ -1188,6 +1209,11 @@ fn shard_view(names: &Names, s: &str) -> Option<ShardView> {
     if s == "!" {
         return None;
     }
+    // `@N `: the highest op the shard ended.
+    let (ended, s) = match s.strip_prefix('@').and_then(|r| r.split_once(' ')) {
+        Some((n, rest)) => (n.parse().unwrap(), rest),
+        None => (0, s),
+    };
     let (held, s) = match s.strip_prefix('~') {
         Some(rest) => (false, rest),
         None => (true, s),
@@ -1239,7 +1265,7 @@ fn shard_view(names: &Names, s: &str) -> Option<ShardView> {
         held,
         version: 1,
         seen: 0,
-        ended: 0,
+        ended,
         ranges,
         change,
     })
@@ -1416,4 +1442,101 @@ fn a_boundary_moves_by_a_split_then_a_merge() {
             "{lo} {at}"
         );
     }
+}
+
+#[test]
+fn repair_vectors() {
+    let names = Names::new("kv", "m");
+    let mut seen = 0;
+    for line in lines(include_str!("repair-vectors.txt")) {
+        let p: Vec<_> = line.split('|').collect();
+        assert_eq!(p.len(), 5, "{line}");
+        let highest = p[0].parse().ok();
+        let shards: Vec<_> = p[1].split(';').map(|s| shard_view(&names, s)).collect();
+        let map = (p[2] != "!").then(|| entries_of(&names, p[2]));
+        let keeper = (p[3] != "!").then(|| {
+            let (grant, ended) = p[3].split_once('/').unwrap();
+            KeeperStatus {
+                current: grant.split_once(':').map(|(op, n)| Granted {
+                    op: op.parse().unwrap(),
+                    source: names.shard(n.parse().unwrap()),
+                    target: String::new(),
+                    state: "granted".into(),
+                    begun: 0,
+                    ended: None,
+                }),
+                last_ended: ended.parse().unwrap(),
+                changes: vec![],
+            }
+        });
+        let lines = analyze(&names, highest, &shards, keeper.as_ref(), map.as_ref());
+        let report = Report {
+            highest,
+            lines,
+            shards,
+            keeper,
+            map,
+        };
+        let got = match repair_plan(&names, &report) {
+            Ok(steps) => steps
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(";"),
+            Err(Error::Refused(_)) => "refused".into(),
+            Err(e) => panic!("{line}: {e}"),
+        };
+        assert_eq!(got, p[4], "{line}");
+        seen += 1;
+    }
+    assert!(seen >= 15, "{seen}");
+}
+
+#[test]
+fn a_repair_step_round_trips_through_its_call() {
+    let steps = [
+        RepairStep::Aside {
+            shard: 3,
+            lo: 4,
+            hi: None,
+            op: 0,
+        },
+        RepairStep::Aside {
+            shard: 3,
+            lo: 4,
+            hi: Some(9),
+            op: 2,
+        },
+        RepairStep::Open {
+            shard: 3,
+            lo: 4,
+            hi: Some(9),
+            op: 2,
+            version: 7,
+        },
+        RepairStep::EndTarget { shard: 3, op: 2 },
+        RepairStep::Move {
+            shard: 3,
+            lo: 0,
+            hi: Some(1 << 63),
+        },
+        RepairStep::Adopt {
+            shard: 3,
+            op: 6,
+            how: repair::Adopt::Commit,
+            version: 4,
+        },
+        RepairStep::Adopt {
+            shard: 3,
+            op: 6,
+            how: repair::Adopt::Cancel,
+            version: 4,
+        },
+    ];
+    for step in steps {
+        let body = repair::encode_step(&step).unwrap();
+        assert_eq!(repair::decode_step(&body, 3).unwrap(), step);
+        assert!(repair::decode_step(&body[..body.len() - 1], 3).is_err());
+    }
+    assert!(repair::encode_step(&RepairStep::Abandon { op: 1 }).is_none());
 }

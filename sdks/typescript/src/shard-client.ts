@@ -7,6 +7,7 @@ import { call } from './call';
 import { dispose } from './stream-error';
 import { Reader, Writer, toBytes } from './wire';
 import { analyze, decodeShardView, reportClean, shardViewSize, type Line, type ShardView } from './shard-restore';
+import { repairRun, encodeStep, encodeRaise, stepShard } from './shard-repair';
 import { Names, ShardError, invalid, PREFIX, RETRY_FOR_MS, shapeShard, checkShape, widestCut, encodeAsk, decodeKeeperStatus, decodeShardStatus, followsHint, num, bytes, end, eq, type Answer, type Route, type Kind, type KeeperStatus, type ShardStatus } from './shard-state';
 export interface Io {
     nowMs(): number;
@@ -243,6 +244,32 @@ export class Admin {
                 shards.push(quiet(() => this.inspect(this.names.shard(n))));
         const lines = analyze(this.names, highest, shards, keeper, map);
         return { highest, lines, shards, keeper, map, clean: reportClean({ highest, lines }) };
+    }
+    /** After a restore, with the map held (ADR 0049, section 9): `check`
+     * with `highest`, then the record's one rule, until the report is clean
+     * or nothing more can be done by it. The directory decides who serves,
+     * rows travel only by the protocol (a move, the one change a held shard
+     * steps), and nothing is deleted outside it: of two copies it sets aside
+     * the one the directory does not name, and keeps an `incoming` range it
+     * cannot open. Returns the last report: what is left in it is the
+     * operator's. Refused without a complete report or with a shard not
+     * held; `not-built` when a move outlasts this call's time (run it
+     * again). */
+    repair(highest: bigint): Report {
+        this.names.validate();
+        const deadline = Date.now() + SETUP_FOR_MS, names = this.names;
+        return repairRun(names, {
+            report: () => this.check(highest),
+            apply: step => {
+                if (step.kind === 'raise')
+                    this.call(names.keeper(), 'raise', encodeRaise(step.op, step.shard));
+                else if (step.kind === 'abandon')
+                    this.call(names.keeper(), 'abandon', new Writer().u64(step.op).finish());
+                else
+                    this.call(names.shard(stepShard(step) ?? invalid()), 'repair', encodeStep(step) ?? invalid());
+            },
+            wait: () => { pause(50); return Date.now() < deadline; },
+        });
     }
     private waitUntil(op: bigint, deadline: number): void {
         for (;;) {

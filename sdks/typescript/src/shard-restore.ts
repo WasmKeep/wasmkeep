@@ -177,6 +177,14 @@ export type Line =
     shard: bigint;
     op: bigint;
 }
+/** A source put back into its closed window behind its change: its target
+ * was activated, or the map names it, so a reopening would make two
+ * servers. Blocks until `repair` takes it on from its commit. */
+ | {
+    kind: 'behind';
+    shard: bigint;
+    op: bigint;
+}
 /** A range set aside by a repair: kept, never served. Does not make the
  * report unclean. */
  | {
@@ -217,6 +225,7 @@ export function lineText(l: Line): string {
         case 'grant': return `grant ${l.op} ${l.source}`;
         case 'ungranted': return `ungranted ${l.shard} ${l.op}`;
         case 'orphan': return `orphan ${l.shard} ${l.op}`;
+        case 'behind': return `behind ${l.shard} ${l.op}`;
         case 'aside': return `aside ${l.shard} ${span(l.lo, l.hi)}`;
         case 'change': return `change ${l.shard} ${l.op} ${l.step}`;
         case 'not-held': return `not-held ${l.shard}`;
@@ -284,6 +293,15 @@ export function analyze(names: Names, highest: bigint | undefined, shards: (Shar
             set.add(e.hi);
     }
     const cuts = [...set].sort((a, b) => a < b ? -1 : a > b ? 1 : 0);
+    // The keeper's grant of `op` to `me`, whose source asks again (put back
+    // before it learnt the op): its change goes on.
+    const askedAgain = (op: bigint, me: string): boolean => {
+        const g = keeper?.current;
+        if (!g || g.op !== op || g.target !== me)
+            return false;
+        const sn = names.shardNumber(g.source), c = sn === undefined ? undefined : seen(sn)?.change;
+        return !!c && c.source && c.step === 'asked' && c.op === undefined;
+    };
     const rangeAt = (n: bigint, p: bigint) => seen(n)?.ranges.find(r => contains(r.lo, r.hi, p));
     const two: Line[] = [], none: Line[] = [], unnamed: Line[] = [];
     for (let i = 0; i < cuts.length; i++) {
@@ -312,7 +330,9 @@ export function analyze(names: Names, highest: bigint | undefined, shards: (Shar
                 const me = names.shard(n);
                 const c = v.change;
                 const targetOp = c && !c.source && c.lo === r.lo && c.hi === r.hi ? c.op : undefined;
-                const brought = targetOp !== undefined && moving.some(([, s]) => s.op === targetOp && s.peer === me);
+                // Brought by a source's change of that op, or by the keeper's
+                // grant of it to this shard while its source asks again.
+                const brought = targetOp !== undefined && (moving.some(([, s]) => s.op === targetOp && s.peer === me) || askedAgain(targetOp, me));
                 if (!brought)
                     lines.push({ kind: 'incoming', shard: n, lo: r.lo, hi: r.hi, sealed: targetOp !== undefined && c ? c.sealed : 0n, rows: r.rows });
             }
@@ -325,9 +345,18 @@ export function analyze(names: Names, highest: bigint | undefined, shards: (Shar
         if (!c || c.source)
             continue;
         const me = names.shard(n);
-        if (!moving.some(([, s]) => s.op === c.op && s.peer === me))
+        if (!moving.some(([, s]) => s.op === c.op && s.peer === me) && !askedAgain(c.op ?? 0n, me))
             lines.push({ kind: 'orphan', shard: n, op: c.op ?? 0n });
     }
+    // A change's target activated (an open change of that op, or the range
+    // served there), or named by the map for all of the range.
+    const activatedOrNamed = (c: ChangeView, op: bigint): boolean => {
+        const t = names.shardNumber(c.peer), tv = t === undefined ? undefined : seen(t);
+        const activated = !!tv && ((!!tv.change && !tv.change.source && tv.change.op === op && tv.change.step === 'open')
+            || tv.ranges.some(r => r.state === 'serving' && (r.hi === undefined || c.lo < r.hi) && (c.hi === undefined || r.lo < c.hi)));
+        const named = !!map && map.entries.filter(e => (e.hi === undefined || c.lo < e.hi) && (c.hi === undefined || e.lo < c.hi)).every(e => e.target === c.peer);
+        return activated || named;
+    };
     const grant = keeper?.current;
     const lastEnded = keeper?.lastEnded ?? 0n;
     for (const [n, c] of moving) {
@@ -337,7 +366,9 @@ export function analyze(names: Names, highest: bigint | undefined, shards: (Shar
         // Ending: the keeper has released the grant, the source finishes.
         const ending = (c.step === 'finishing' || c.step === 'cancelling') && op <= lastEnded;
         const granted = grant !== undefined && grant.op === op && grant.source === names.shard(n);
-        if (keeper !== undefined && !granted && !ending)
+        if (c.step === 'closed' && c.sealed !== c.round && activatedOrNamed(c, op))
+            lines.push({ kind: 'behind', shard: n, op });
+        else if (keeper !== undefined && !granted && !ending)
             lines.push({ kind: 'ungranted', shard: n, op });
         else
             lines.push({ kind: 'change', shard: n, op, step: c.step });

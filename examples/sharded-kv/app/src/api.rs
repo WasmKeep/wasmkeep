@@ -74,6 +74,21 @@ fn route(r: &IncomingRequest) -> Result<(u16, Vec<u8>), String> {
                 });
                 Ok((if report.clean() { 200 } else { 409 }, out.into_bytes()))
             }
+            // With the map held, after `check`: the record's one rule.
+            (Method::Post, "/admin/repair") => {
+                let Some(highest) = param(&path, "highest").and_then(|v| v.parse::<u64>().ok())
+                else {
+                    return Ok((400, b"give highest as a decimal u64\n".to_vec()));
+                };
+                let report = admin.repair(highest).map_err(|e| e.to_string())?;
+                let mut out: String = report.lines.iter().map(|l| format!("{l}\n")).collect();
+                out.push_str(if report.clean() {
+                    "clean\n"
+                } else {
+                    "not clean\n"
+                });
+                Ok((if report.clean() { 200 } else { 409 }, out.into_bytes()))
+            }
             (Method::Get, "/admin/map") => text(
                 admin
                     .entries()

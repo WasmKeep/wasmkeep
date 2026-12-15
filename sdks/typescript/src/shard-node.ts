@@ -218,10 +218,10 @@ export function loadChange(db: Db): ChangeRow | undefined {
     const keep = str(r[6]);
     if (kind === 'merge' && keep !== 'left' && keep !== 'right')
         corrupt();
-    if (kind !== undefined && kind !== 'split' && kind !== 'merge')
+    if (kind !== undefined && kind !== 'split' && kind !== 'merge' && kind !== 'move')
         corrupt();
     return { side, step: step as ChangeRow['step'], op: int(r[1]), request: blob(r[2]) ?? new Uint8Array(),
-        kind: kind === 'split' ? { kind, at: pointOf(r[5]) } : kind === 'merge' ? { kind, keep: keep as 'left' | 'right' } : undefined,
+        kind: kind === 'split' ? { kind, at: pointOf(r[5]) } : kind === 'merge' ? { kind, keep: keep as 'left' | 'right' } : kind === 'move' ? { kind } : undefined,
         entry: optPoint(r[4]) ?? 0n, lo: pointOf(r[7]), hi: optPoint(r[8]), peer: str(r[9]), round: n(11), have: int(r[12]),
         cursor: blob(r[13]) ?? corrupt(), lastId: blob(r[14]) ?? corrupt(), sealed: n(15), walked: int(r[16]), closedAt: int(r[17]),
         fenceAfter: n(18), fenceWait: n(19), retryAt: n(20), backoff: n(21), version: int(r[22]), cancel: n(23) !== 0n,

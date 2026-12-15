@@ -28,11 +28,16 @@ An app with a sharded map (`kv::Client::on_map`) can now be restored. After
 run `check` before the app takes requests again: deploy the shard class
 with `WASMKEEP_SHARD_HOLD` naming the map, count its shards with
 `wasmkeep actor list TENANT/APP CLASS --map MAP`, call
-`Admin::check(Some(highest))` (`admin.check(highest)` in TypeScript), and
-deploy without the hold once the report is clean
+`Admin::check(Some(highest))` (`admin.check(highest)` in TypeScript),
+`Admin::repair(highest)` if it is not clean, and deploy without the hold
+once the report is clean
 ([back up and restore](backup-and-restore.md#a-sharded-key-value-store-hold-then-check)).
 The shard class and the app that calls `check` need the 0.16 SDK: a 0.15
-shard has no `inspect`, and `check` reports it as silent.
+shard has no `inspect`, and `check` reports it as silent. While a move
+that `repair` started runs, its source holds a change of the kind `move`,
+which an SDK before 0.16 reads as a corrupt row: let it end before rolling
+the class back to 0.15. From 0.16 a shard's request numbers start past the clock, so
+that a shard put back by a restore asks the keeper past what it saw.
 
 ## Pool limits for a whole cluster: `pool-total`
 

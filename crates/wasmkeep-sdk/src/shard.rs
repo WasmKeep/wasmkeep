@@ -782,6 +782,26 @@ impl Admin {
             map,
         })
     }
+    /// After a restore, with the map held (ADR 0049, section 9): `check`
+    /// with `highest`, then the record's one rule, until the report is
+    /// clean or nothing more can be done by it. The directory decides who
+    /// serves, rows travel only by the protocol (a move, the one change a
+    /// held shard steps), and nothing is deleted outside it: of two copies
+    /// it sets aside the one the directory does not name, and keeps an
+    /// `incoming` range it cannot open. Returns the last report: what is
+    /// left in it is the operator's. Refused without a complete report or
+    /// with a shard not held; [`Error::NotBuilt`] when a move outlasts this
+    /// call's time (run it again).
+    #[cfg(feature = "actor")]
+    pub fn repair(&self, highest: u64) -> Result<Report, Error> {
+        self.names.validate()?;
+        let mut io = LiveRepair {
+            admin: self,
+            highest,
+            deadline: crate::now_ms().saturating_add(SETUP_FOR_MS),
+        };
+        repair::run(&self.names, &mut io)
+    }
     /// Moves the boundary at the end of the entry at `lo` to `at`: a split
     /// and a merge, one after the other (`lo < at`, and `at` at most the next
     /// entry's end). Waits for each; returns once the entry at `lo` ends at
@@ -846,7 +866,54 @@ mod keeper;
 #[cfg(feature = "actor")]
 pub mod node;
 #[cfg(feature = "actor")]
+mod repair;
+#[cfg(feature = "actor")]
 mod restore;
+#[cfg(feature = "actor")]
+pub use repair::{RepairStep, plan as repair_plan};
+/// [`Admin::repair`]'s loop on the host.
+#[cfg(feature = "actor")]
+struct LiveRepair<'a> {
+    admin: &'a Admin,
+    highest: u64,
+    deadline: u64,
+}
+#[cfg(feature = "actor")]
+impl repair::RepairIo for LiveRepair<'_> {
+    fn report(&mut self) -> Result<Report, Error> {
+        self.admin.check(Some(self.highest))
+    }
+    fn apply(&mut self, step: &RepairStep) -> Result<(), Error> {
+        let names = &self.admin.names;
+        let (to, op, body) = match step {
+            RepairStep::Raise { op, shard } => {
+                let mut w = Writer::default();
+                w.u64(*op).u64(*shard);
+                (names.keeper(), "raise", w.finish())
+            }
+            RepairStep::Abandon { op } => {
+                let mut w = Writer::default();
+                w.u64(*op);
+                (names.keeper(), "abandon", w.finish())
+            }
+            s => (
+                names.shard(repair::step_shard(s).ok_or_else(invalid)?),
+                "repair",
+                repair::encode_step(s).ok_or_else(invalid)?,
+            ),
+        };
+        let (status, body) = self.admin.call(&to, op, body)?;
+        if status == 200 {
+            Ok(())
+        } else {
+            Err(answer_error(status, &body))
+        }
+    }
+    fn wait(&mut self) -> bool {
+        pause(50);
+        crate::now_ms() < self.deadline
+    }
+}
 #[cfg(feature = "actor")]
 pub use change::{
     Action, Ask, CLEAN_ROWS, ChangeRow, ChangeStatus, Kind, PAGE_BYTES, PAGE_ROWS, Page,

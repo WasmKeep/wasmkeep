@@ -172,7 +172,7 @@ async fn shards_serve_only_their_own_ranges_and_the_client_follows_the_map() {
 /// (`WASMKEEP_SHARD_HOLD`): every shard answers `503 held` for keys and
 /// takes no change, `check` names the range, and `status` counts rows.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_held_map_refuses_keys_and_check_names_what_a_restore_doubled() {
+async fn a_held_map_refuses_keys_and_check_names_what_a_restore_doubled_and_repair_sets_it_aside() {
     let guest = guests::build_guest("../wasmkeep-sdk/tests/shard-guest", "shard_guest");
     let data = tempfile::tempdir().unwrap();
     let server = start(data.path(), &guest).await;
@@ -186,6 +186,11 @@ async fn a_held_map_refuses_keys_and_check_names_what_a_restore_doubled() {
     )
     .await;
     command(server.addr, "held-check").await;
+    // Section 9's repair, still held; then the hold lifted.
+    command(server.addr, "held-repair").await;
+    server.stop().await;
+    let server = start(data.path(), &guest).await;
+    command(server.addr, "after-repair").await;
     server.stop().await;
 }
 

@@ -200,12 +200,19 @@ export interface Config {
     cleanRows: number;
 }
 export const defaultConfig: Config = { closeBudgetMs: 5000n, stallAfterMs: 300000n, giveUpAfterMs: 3600000n, pageRows: PAGE_ROWS, pageBytes: PAGE_BYTES, cleanRows: CLEAN_ROWS };
+/** A split moves `[at, hi)` of an entry to a new shard; a merge moves a
+ * whole entry to its neighbour. A move, which only a repair starts or takes
+ * over (ADR 0049, section 9), gives `[lo, hi)` to the shard the map already
+ * names for it: the steps of a change without the directory's, taken while
+ * the map is held. */
 export type Kind = {
     kind: 'split';
     at: bigint;
 } | {
     kind: 'merge';
     keep: Keep;
+} | {
+    kind: 'move';
 };
 export type Step = 'asked' | 'copying' | 'closed' | 'sealed' | 'committed' | 'cleaning' | 'finishing' | 'cancelling' | 'incoming' | 'open';
 export interface ChangeRow {
@@ -260,12 +267,19 @@ export function nextAction(r: ChangeRow, now: bigint, c: Config, fits: boolean, 
             if (empty)
                 return { wait: giveUp !== undefined && giveUp < r.fenceAfter ? giveUp : r.fenceAfter };
             return 'delta';
-        case 'closed':
-            if (r.cancel)
+        case 'closed': {
+            // A seal of this round already seen (a target put back behind
+            // it, section 9's guard): the copy is sent again, never
+            // reopened, since the map may name the target.
+            const sealedBefore = r.sealed === r.round;
+            if (r.cancel && !sealedBefore)
                 return 'cancel';
-            if (r.closedAt !== undefined && now >= sat(r.closedAt + c.closeBudgetMs))
+            if (!sealedBefore && r.closedAt !== undefined && now >= sat(r.closedAt + c.closeBudgetMs))
                 return 'reopen';
-            return r.have === undefined ? 'progress' : 'last';
+            if (r.have === undefined)
+                return 'progress';
+            return eq(r.cursor, WALKED) ? 'last' : 'walk';
+        }
         case 'sealed': return 'commit';
         case 'committed': return 'open';
         case 'cleaning': return 'clean';
@@ -311,13 +325,20 @@ export interface Ask {
     hi?: bigint;
     kind: Kind;
 }
-export function encodeAsk(a: Ask, w = new Writer()): Writer { putHi(w.u64(a.lo), a.hi); return a.kind.kind === 'split' ? w.u64(0).u64(a.kind.at) : w.u64(1).u64(a.kind.keep === 'right' ? 1 : 0); }
+export function encodeAsk(a: Ask, w = new Writer()): Writer { putHi(w.u64(a.lo), a.hi); return a.kind.kind === 'split' ? w.u64(0).u64(a.kind.at) : a.kind.kind === 'merge' ? w.u64(1).u64(a.kind.keep === 'right' ? 1 : 0) : w.u64(2).u64(0); }
+/** The range an ask moves: a split's upper part, a merge's or a move's whole range. */
+export function askMoving(a: Ask): [
+    bigint,
+    bigint | undefined
+] { return a.kind.kind === 'split' ? [a.kind.at, a.hi] : [a.lo, a.hi]; }
 export function decodeAsk(r: Reader): Ask {
     const lo = num(r), hi = getHi(r, lo), kind = num(r), x = num(r);
     if (kind === 0n && x > lo && (hi === undefined || x < hi))
         return { lo, hi, kind: { kind: 'split', at: x } };
     if (kind === 1n && x <= 1n)
         return { lo, hi, kind: { kind: 'merge', keep: x === 0n ? 'left' : 'right' } };
+    if (kind === 2n && x === 0n)
+        return { lo, hi, kind: { kind: 'move' } };
     return invalid();
 }
 export interface Row {

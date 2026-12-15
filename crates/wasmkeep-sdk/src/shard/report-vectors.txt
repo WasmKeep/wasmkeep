@@ -67,3 +67,6 @@
 1|0-max:serving;8000000000000000-max:aside|0-max:0|-/1|clean|aside 1 8000000000000000-max
 # a shard the hold does not name: reported, and clean
 1|0-8000000000000000:serving;~8000000000000000-max:serving|0-8000000000000000:0,8000000000000000-max:1|-/1|clean|not-held 1
+# a source put back into its closed window (before its seal) while its
+# target serves: a reopening would make two servers, so it blocks
+1|0-8000000000000000:serving,8000000000000000-max:closed/src:4:closed:8000000000000000-max:1;8000000000000000-max:serving/tgt:4:open:8000000000000000-max:0:1|0-8000000000000000:0,8000000000000000-max:1|4:0/3|unclean|behind 0 4

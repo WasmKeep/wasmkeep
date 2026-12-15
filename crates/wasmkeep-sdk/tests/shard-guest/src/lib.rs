@@ -637,6 +637,49 @@ fn held_check() -> Result<(), String> {
     Ok(())
 }
 
+/// Still held: `repair` leaves shard 1 (the shard the map names) serving
+/// the upper half and sets shard 0's copy aside, deleting no row; `check`
+/// is then clean and lists the aside range.
+fn held_repair() -> Result<(), String> {
+    let admin = Admin::new("kv", "back");
+    let rows = |r: &shard::Report, n: usize| {
+        r.shards[n]
+            .as_ref()
+            .and_then(|v| v.size())
+            .map(|s| s.0)
+            .unwrap_or_default()
+    };
+    let before = admin.check(Some(1)).map_err(err)?;
+    let report = admin.repair(1).map_err(err)?;
+    if !report.clean() {
+        return Err(format!("not clean after repair: {:?}", report.lines));
+    }
+    let aside = report
+        .lines
+        .iter()
+        .any(|l| matches!(l, shard::Line::Aside { shard: 0, lo, hi: None, .. } if *lo == HALF));
+    if !aside {
+        return Err(format!("no aside range: {:?}", report.lines));
+    }
+    expect(
+        (rows(&report, 0), rows(&report, 1)),
+        (rows(&before, 0), rows(&before, 1)),
+    )?;
+    Ok(())
+}
+/// The hold lifted: every key reads its current value, from shard 1.
+fn after_repair() -> Result<(), String> {
+    let c = Client::on_map("kv", "back");
+    for i in 0..40 {
+        expect(
+            c.get(format!("b{i}")).map_err(err)?.map(|e| e.value),
+            Some(b"new".to_vec()),
+        )?;
+    }
+    expect(c.list("b", None, 100).map_err(err)?.len(), 40)?;
+    Ok(())
+}
+
 /// A change's calls to a blocked shard: answered `503`, as a node that does
 /// not answer.
 fn blocked(path: &str) -> bool {
@@ -695,6 +738,8 @@ impl http::Guest for Guest {
                 "ttl" => ttl(),
                 "restore-both" => restore_both(),
                 "held-check" => held_check(),
+                "held-repair" => held_repair(),
+                "after-repair" => after_repair(),
                 _ => Err("unknown command".into()),
             },
             _ => Err("not found".into()),

@@ -8,6 +8,7 @@ import type { Map } from '../src/directory-state';
 import { holdNames } from '../src/shard-node';
 import { analyze, lineText, reportClean, encodeShardView, decodeShardView, shardViewSize, type ShardView, type RangeView } from '../src/shard-restore';
 import { boundaryStep } from '../src/shard-client';
+import { repairPlan, stepText, encodeStep, decodeStep, stepShard, type RepairStep } from '../src/shard-repair';
 const lines = (name: string) => readFileSync(`../../crates/wasmkeep-sdk/src/shard/${name}-vectors.txt`, 'utf8').split('\n').filter(l => l && !l.startsWith('#'));
 const hp = (v: string) => BigInt('0x' + v);
 function spanOf(s: string): [
@@ -21,6 +22,10 @@ const STATES = ['serving', 'closed', 'incoming', 'aside'];
 function shardView(names: Names, spec: string): ShardView | undefined {
     if (spec === '!')
         return undefined;
+    // `@N `: the highest op the shard ended.
+    const m = /^@([0-9]+) (.*)$/.exec(spec), ended = m ? BigInt(m[1]) : 0n;
+    if (m)
+        spec = m[2];
     const held = !spec.startsWith('~'), s = held ? spec : spec.slice(1);
     const slash = s.indexOf('/'), rs = slash < 0 ? s : s.slice(0, slash), cs = slash < 0 ? undefined : s.slice(slash + 1);
     const ranges: RangeView[] = rs === '-' ? [] : rs.split(',').map(r => {
@@ -33,7 +38,7 @@ function shardView(names: Names, spec: string): ShardView | undefined {
         change = { source: p[0] === 'src', op: /^[0-9]+$/.test(p[1]) ? BigInt(p[1]) : undefined, step: p[2], kind: p[0] === 'src' ? 'split' : '', lo, hi,
             peer: /^[0-9]+$/.test(p[4]) ? names.shard(BigInt(p[4])) : '', round: 1n, sealed: p[5] === undefined ? 0n : BigInt(p[5]) };
     }
-    return { held, version: 1n, seen: 0n, ended: 0n, ranges, change };
+    return { held, version: 1n, seen: 0n, ended, ranges, change };
 }
 function entriesOf(names: Names, spec: string): Map {
     return { version: 1n, entries: spec.split(',').map(e => { const [span, n] = e.split(':'), [lo, hi] = spanOf(span); return { lo, hi, target: names.shard(BigInt(n)), version: 1n, meta: new Uint8Array() }; }) };
@@ -115,4 +120,52 @@ test('a boundary moves by a split then a merge', () => {
     assert.throws(() => step('0-8:0,8-c:1,c-max:2', undefined, 1n, 4n), e => e instanceof ShardError && e.kind === 'refused');
     for (const [lo, at] of [[0xcn, 0xdn], [0n, 0n], [0n, 0xdn]])
         assert.throws(() => step('0-8:0,8-c:1,c-max:2', undefined, lo, at), e => e instanceof ShardError && e.kind === 'invalid', `${lo} ${at}`);
+});
+test('shared shard repair vectors: the plan of a repair', () => {
+    const names = new Names('kv', 'm');
+    let seen = 0;
+    for (const line of lines('repair')) {
+        const p = line.split('|');
+        assert.equal(p.length, 5, line);
+        const highest = /^[0-9]+$/.test(p[0]) ? BigInt(p[0]) : undefined;
+        const shards = p[1].split(';').map(s => shardView(names, s));
+        const map = p[2] === '!' ? undefined : entriesOf(names, p[2]);
+        let keeper: KeeperStatus | undefined;
+        if (p[3] !== '!') {
+            const [grant, ended] = p[3].split('/'), g = grant.split(':');
+            keeper = { current: g.length === 2 ? { op: BigInt(g[0]), source: names.shard(BigInt(g[1])), target: '', state: 'granted', begun: 0n } : undefined, lastEnded: BigInt(ended), changes: [] };
+        }
+        const report = { highest, lines: analyze(names, highest, shards, keeper, map), shards, keeper, map };
+        let got: string;
+        try {
+            got = repairPlan(names, report).map(stepText).join(';');
+        }
+        catch (e) {
+            assert(e instanceof ShardError && e.kind === 'refused', `${line}: ${e}`);
+            got = 'refused';
+        }
+        assert.equal(got, p[4], line);
+        seen++;
+    }
+    assert(seen >= 15, `${seen}`);
+});
+test('a repair step round trips through its call', () => {
+    const steps: RepairStep[] = [
+        { kind: 'aside', shard: 3n, lo: 4n, hi: undefined, op: 0n },
+        { kind: 'aside', shard: 3n, lo: 4n, hi: 9n, op: 2n },
+        { kind: 'open', shard: 3n, lo: 4n, hi: 9n, op: 2n, version: 7n },
+        { kind: 'end-target', shard: 3n, op: 2n },
+        { kind: 'move', shard: 3n, lo: 0n, hi: 1n << 63n },
+        { kind: 'adopt', shard: 3n, op: 6n, how: 'commit', version: 4n },
+        { kind: 'adopt', shard: 3n, op: 6n, how: 'cancel', version: 4n },
+        { kind: 'adopt', shard: 3n, op: 0n, how: 'forget', version: 4n },
+        { kind: 'adopt', shard: 3n, op: 6n, how: 'forget-aside', version: 4n },
+    ];
+    for (const step of steps) {
+        const body = encodeStep(step)!;
+        assert.deepEqual(decodeStep(body, 3n), step);
+        assert.throws(() => decodeStep(body.slice(0, -1), 3n), e => e instanceof ShardError && e.kind === 'invalid');
+    }
+    assert.equal(encodeStep({ kind: 'abandon', op: 1n }), undefined);
+    assert.equal(stepShard({ kind: 'raise', op: 1n, shard: 2n }), undefined);
 });

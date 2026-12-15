@@ -2,7 +2,7 @@
 import { Reader, Writer, toBytes } from './wire';
 import { DirectoryError, MAX_ENTRIES, type Change, type Map } from './directory-state';
 import { Names, ShardError, checkShape, corrupt, invalid, decodeAsk, encodeAsk, encodeKeeperStatus, end, eq, num, bytes, text, one, u64s, parseRole, type Ask, type Reply, type Granted } from './shard-state';
-import { int, str, blob, transaction, flushed, textReply, errorReply, type Db, type Env, type Dir, type Value } from './shard-node';
+import { int, str, blob, transaction, flushed, textReply, errorReply, HOLD_VAR, holdNames, type Db, type Env, type Dir, type Value } from './shard-node';
 import { ensure, fromPlain } from './schema';
 import { SHARD_KEEPER } from './forms';
 export function initKeeper(db: Db): void {
@@ -75,14 +75,66 @@ function setup(env: Env, dir: Dir, names: Names, body: Uint8Array): Reply {
         save(env, { directory: names.directory(), nextShard: 1n, nextOp: 1n, lastEnded: 0n });
     return flushed(env, { status: 200, body: u64s(BigInt(map.entries.length)) });
 }
-/** The caller gives the source entry to its neighbour on keep's side. */
+/** Whether the hold names the keeper's map: a repair's calls and a move are
+ * served only then. */
+function keeperHeld(env: Env, map: string): boolean {
+    const v = env.var?.(HOLD_VAR);
+    return v !== undefined && v !== null && holdNames(v, map);
+}
+const REPAIR_REFUSED = 'refused: repair runs only while the map is held';
+/** A repair's first step (ADR 0049, section 9): the counters raised past
+ * every `op` the shards have seen and every shard number the bucket holds,
+ * so that a keeper put back by a restore never issues one twice. */
+function raise(env: Env, body: Uint8Array): Reply {
+    const r = new Reader(body), op = num(r), shard = num(r);
+    end(r);
+    const k = load(env);
+    if (!k)
+        return textReply(409, 'refused: the map is not set up');
+    if (k.nextOp < op + 1n)
+        k.nextOp = op + 1n;
+    if (k.nextShard < shard)
+        k.nextShard = shard;
+    save(env, k);
+    return flushed(env, textReply(200, 'raised'));
+}
+/** A repair's step: ends the grant whose source has no change (the source
+ * was put back before it), as its `end` would. */
+function abandon(env: Env, body: Uint8Array): Reply {
+    const op = one(body)[0], k = load(env);
+    if (!k)
+        return textReply(409, 'refused: the map is not set up');
+    const g = k.current === undefined ? undefined : grantWhere(env, 'seq = ?1', [k.current]);
+    if (g && g.op === op) {
+        const now = env.nowMs();
+        k.current = undefined;
+        if (op > k.lastEnded)
+            k.lastEnded = op;
+        transaction(env, false, db => { db.exec("UPDATE wasmkeep_shard_grants SET state = 'ended', ended = ?1 WHERE seq = ?2", [now, g.seq]); save(db, k); });
+        return flushed(env, textReply(200, 'ended'));
+    }
+    return op > 0n && op < k.nextOp ? flushed(env, textReply(200, 'ended')) : textReply(409, 'stale: the keeper never issued that op');
+}
+/** Whether `map` holds `change`: a split's new entry, a merge's entry gone. */
+function holds(map: Map, c: Change): boolean {
+    return c.kind === 'split' ? map.entries.some(e => e.lo === c.at && e.target === c.target) : !map.entries.some(e => e.lo === c.lo);
+}
+/** The caller gives the source entry to its neighbour on keep's side. A
+ * repair's move changes no entry: the range lies in one entry, which names
+ * another shard of the map. */
 export function plan(names: Names, map: Map, caller: string, ask: Ask, nextShard: bigint): [
-    Change,
+    Change | undefined,
     string,
     bigint
 ] {
-    const i = map.entries.findIndex(e => e.lo === ask.lo && e.hi === ask.hi);
     const refuse = (s: string): never => { throw new ShardError('refused', s); };
+    if (ask.kind.kind === 'move') {
+        const e = map.entries.find(e => e.lo <= ask.lo && (e.hi === undefined || (ask.hi !== undefined && ask.hi <= e.hi))) ?? refuse('the map has no entry holding that range');
+        if (e.target === caller || names.shardNumber(e.target) === undefined)
+            refuse('the map does not give that range to another shard');
+        return [undefined, e.target, nextShard];
+    }
+    const i = map.entries.findIndex(e => e.lo === ask.lo && e.hi === ask.hi);
     if (i < 0)
         refuse('the map has no such entry');
     if (ask.kind.kind === 'split') {
@@ -138,6 +190,12 @@ function begin(env: Env, dir: Dir, names: Names, caller: string, body: Uint8Arra
         transaction(env, false, db => record(db, answer, undefined, 'refused'));
         return flushed(env, answer);
     }
+    // A move is granted only while the map is held: it is a repair's.
+    if (ask.kind.kind === 'move' && !keeperHeld(env, names.map)) {
+        const answer = textReply(409, 'refused: a move is granted only while the map is held');
+        transaction(env, false, db => record(db, answer, undefined, 'refused'));
+        return flushed(env, answer);
+    }
     let map: Map;
     try {
         map = dir.entries(k.directory);
@@ -147,7 +205,7 @@ function begin(env: Env, dir: Dir, names: Names, caller: string, body: Uint8Arra
             throw e;
         return textReply(503, `the directory did not answer: ${e}`);
     }
-    let c: Change, target: string, next: bigint;
+    let c: Change | undefined, target: string, next: bigint;
     try {
         [c, target, next] = plan(names, map, caller, ask, k.nextShard);
     }
@@ -160,7 +218,8 @@ function begin(env: Env, dir: Dir, names: Names, caller: string, body: Uint8Arra
     }
     const op = k.nextOp++;
     k.nextShard = next;
-    c.op = op.toString();
+    if (c)
+        c.op = op.toString();
     const answer = { status: 200, body: new Writer().u64(op).bytes(toBytes(target)).u64(map.version).finish() };
     transaction(env, false, db => { k.current = record(db, answer, op, 'granted', c, target); save(db, k); });
     return flushed(env, answer);
@@ -182,10 +241,19 @@ function commit(env: Env, dir: Dir, caller: string, body: Uint8Array): Reply {
         return textReply(409, 'stale: not the change in progress');
     let state: string, version: bigint | undefined, answer: Reply;
     try {
-        const m = dir.change(k.directory, g.change ?? corrupt());
-        state = 'committed';
-        version = m.version;
-        answer = { status: 200, body: u64s(version) };
+        const change = g.change ?? corrupt(), m = dir.change(k.directory, change);
+        // The map the directory answers must hold the change: a directory put
+        // back by a restore can remember this `op` from a change a keeper put
+        // back issued before.
+        if (holds(m, change)) {
+            state = 'committed';
+            version = m.version;
+            answer = { status: 200, body: u64s(version) };
+        }
+        else {
+            state = 'failed';
+            answer = textReply(409, 'failed');
+        }
     }
     catch (e) {
         if (e instanceof DirectoryError && e.status === 409) {
@@ -241,6 +309,8 @@ export function serveKeeperWith(env: Env, dir: Dir, caller: string, op: string, 
             case 'commit': return commit(env, dir, local, body);
             case 'end': return endGrant(env, local, body);
             case 'status': return status(env);
+            case 'raise': return keeperHeld(env, role.map) ? raise(env, body) : textReply(409, REPAIR_REFUSED);
+            case 'abandon': return keeperHeld(env, role.map) ? abandon(env, body) : textReply(409, REPAIR_REFUSED);
         }
     }
     catch (e) {

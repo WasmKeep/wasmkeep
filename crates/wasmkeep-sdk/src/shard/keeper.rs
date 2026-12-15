@@ -241,6 +241,8 @@ pub(crate) fn serve<E: Env, D: Dir>(
         "commit" => commit(env, dir, &local, body),
         "end" => end_grant(env, &local, body),
         "status" => status(env),
+        "raise" => held(env, &map).and_then(|()| raise(env, body)),
+        "abandon" => held(env, &map).and_then(|()| abandon(env, body)),
         _ => return None,
     };
     Some(match result {
@@ -248,8 +250,67 @@ pub(crate) fn serve<E: Env, D: Dir>(
         Err(Error::Forbidden) => reply(403, "forbidden"),
         Err(Error::Conflict) => reply(409, "conflict: the map belongs to another actor"),
         Err(Error::Invalid(m)) => reply(400, &m),
+        Err(Error::Refused(m)) => reply(409, &format!("refused: {m}")),
         Err(e) => reply(500, &e.to_string()),
     })
+}
+/// A repair's calls are served only while the hold names the map.
+fn held<E: Env>(env: &mut E, map: &str) -> Result<(), Error> {
+    if env
+        .var(super::node::HOLD_VAR)
+        .is_some_and(|v| super::node::hold_names(&v, map))
+    {
+        Ok(())
+    } else {
+        Err(Error::Refused(
+            "repair runs only while the map is held".into(),
+        ))
+    }
+}
+/// A repair's first step (ADR 0049, section 9): the counters raised past
+/// every `op` the shards have seen and every shard number the bucket
+/// holds, so that a keeper put back by a restore never issues one twice.
+fn raise<E: Env>(env: &mut E, body: &[u8]) -> Result<(u16, Vec<u8>), Error> {
+    let mut r = Reader::new(body);
+    let (op, shard) = (r.u64().ok_or_else(invalid)?, r.u64().ok_or_else(invalid)?);
+    end(&r);
+    let Some(mut k) = load(env)? else {
+        return Ok(reply(409, "refused: the map is not set up"));
+    };
+    k.next_op = k.next_op.max(op.saturating_add(1));
+    k.next_shard = k.next_shard.max(shard);
+    save(env, &k)?;
+    flushed(env, reply(200, "raised"))
+}
+/// A repair's step: ends the grant whose source has no change (the source
+/// was put back before it), as its `end` would.
+fn abandon<E: Env>(env: &mut E, body: &[u8]) -> Result<(u16, Vec<u8>), Error> {
+    let op = op_body(body)?;
+    let Some(mut k) = load(env)? else {
+        return Ok(reply(409, "refused: the map is not set up"));
+    };
+    let current = match k.current {
+        Some(seq) => grant_where(env, "seq = ?1", &[i(seq)])?,
+        None => None,
+    };
+    match current {
+        Some(g) if g.op == Some(op) => {
+            let now = env.now_ms();
+            k.current = None;
+            k.last_ended = k.last_ended.max(op);
+            transaction(env, false, |db| {
+                db.exec(
+                    "UPDATE wasmkeep_shard_grants SET state = 'ended', ended = ?1 WHERE seq = ?2",
+                    &[i(now), i(g.seq)],
+                )
+                .map_err(sql)?;
+                save(db, &k)
+            })?;
+            flushed(env, reply(200, "ended"))
+        }
+        _ if op > 0 && op < k.next_op => flushed(env, reply(200, "ended")),
+        _ => Ok(reply(409, "stale: the keeper never issued that op")),
+    }
 }
 /// Creates the map naming shard `0` (repeated, it changes nothing) and
 /// records the directory's class; answers the entry count.
@@ -301,7 +362,27 @@ fn plan(
     caller: &str,
     ask: &Ask,
     next_shard: u64,
-) -> Result<(directory::Change, String, u64), String> {
+) -> Result<(Option<directory::Change>, String, u64), String> {
+    if ask.kind == Kind::Move {
+        // A repair's move: the range lies in one entry, which names
+        // another shard of the map; the map does not change.
+        let e = map
+            .entries
+            .iter()
+            .find(|e| {
+                e.lo <= ask.lo
+                    && match (ask.hi, e.hi) {
+                        (_, None) => true,
+                        (None, Some(_)) => false,
+                        (Some(a), Some(b)) => a <= b,
+                    }
+            })
+            .ok_or("the map has no entry holding that range")?;
+        if e.target == caller || names.shard_number(&e.target).is_none() {
+            return Err("the map does not give that range to another shard".into());
+        }
+        return Ok((None, e.target.clone(), next_shard));
+    }
     let idx = map
         .entries
         .iter()
@@ -324,14 +405,14 @@ fn plan(
             let n = next_shard.max(highest + 1);
             let target = names.shard(n);
             Ok((
-                directory::Change::Split {
+                Some(directory::Change::Split {
                     lo: ask.lo,
                     at,
                     target: target.clone(),
                     meta: Vec::new(),
                     expect: map.version,
                     op: String::new(),
-                },
+                }),
                 target,
                 n + 1,
             ))
@@ -353,7 +434,7 @@ fn plan(
                 return Err("both entries are the caller's".into());
             }
             Ok((
-                directory::Change::Merge {
+                Some(directory::Change::Merge {
                     lo: map.entries[right].lo,
                     keep: match keep {
                         directory::Keep::Left => directory::Keep::Left,
@@ -361,11 +442,12 @@ fn plan(
                     },
                     expect: map.version,
                     op: String::new(),
-                },
+                }),
                 target.target.clone(),
                 next_shard,
             ))
         }
+        Kind::Move => Err("not a change of the map".into()),
     }
 }
 /// P2 at the keeper. A shard's last request, asked again with the same
@@ -420,7 +502,7 @@ fn begin<E: Env, D: Dir>(
                   answer: &[u8],
                   op: Option<u64>,
                   state: &str,
-                  change: Option<(&directory::Change, &str)>|
+                  change: Option<(Option<&directory::Change>, &str)>|
      -> Result<u64, Error> {
         db.exec(
             "INSERT INTO wasmkeep_shard_grants (request, caller, args, status, answer, op, state, change, target, begun) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
@@ -432,7 +514,9 @@ fn begin<E: Env, D: Dir>(
                 Value::Blob(answer.to_vec()),
                 op.map_or(Value::Null, i),
                 Value::Text(state.into()),
-                change.map_or(Value::Null, |c| Value::Blob(encode_change(c.0))),
+                change
+                    .and_then(|c| c.0)
+                    .map_or(Value::Null, |c| Value::Blob(encode_change(c))),
                 change.map_or(Value::Null, |c| Value::Text(c.1.into())),
                 i(now),
             ],
@@ -472,6 +556,14 @@ fn begin<E: Env, D: Dir>(
         })?;
         return flushed(env, (409, answer));
     }
+    // A move is granted only while the map is held: it is a repair's.
+    if ask.kind == Kind::Move && held(env, names.map()).is_err() {
+        let answer = b"refused: a move is granted only while the map is held\n".to_vec();
+        transaction(env, false, |db| {
+            record(db, &k, 409, &answer, None, "refused", None).map(drop)
+        })?;
+        return flushed(env, (409, answer));
+    }
     let map = match dir.entries(&k.directory) {
         Ok(map) => map,
         Err(e) => return Ok(reply(503, &format!("the directory did not answer: {e}"))),
@@ -487,10 +579,10 @@ fn begin<E: Env, D: Dir>(
         }
     };
     let op = k.next_op;
-    match &mut change {
-        directory::Change::Split { op: o, .. } | directory::Change::Merge { op: o, .. } => {
-            *o = op.to_string();
-        }
+    if let Some(directory::Change::Split { op: o, .. } | directory::Change::Merge { op: o, .. }) =
+        &mut change
+    {
+        *o = op.to_string();
     }
     k.next_op += 1;
     k.next_shard = next_shard;
@@ -505,7 +597,7 @@ fn begin<E: Env, D: Dir>(
             &answer,
             Some(op),
             "granted",
-            Some((&change, &target)),
+            Some((change.as_ref(), &target)),
         )?;
         k.current = Some(seq);
         save(db, &k)
@@ -564,6 +656,10 @@ fn commit<E: Env, D: Dir>(
     }
     let change = g.change.ok_or_else(corrupt)?;
     let (state, version, answer) = match dir.change(&k.directory, &change) {
+        // The map the directory answers must hold the change: a directory
+        // put back by a restore can remember this `op` from a change a
+        // keeper put back issued before.
+        Ok(map) if !holds(&map, &change) => ("failed", None, reply(409, "failed")),
         Ok(map) => ("committed", Some(map.version), version_answer(map.version)),
         Err(directory::Error::Conflict(_)) => ("failed", None, reply(409, "failed")),
         Err(e) => return Ok(reply(503, &format!("the directory did not answer: {e}"))),
@@ -578,6 +674,16 @@ fn commit<E: Env, D: Dir>(
     )
     .map_err(sql)?;
     flushed(env, answer)
+}
+/// Whether `map` holds `change`: a split's new entry, a merge's entry gone.
+fn holds(map: &Map, change: &directory::Change) -> bool {
+    match change {
+        directory::Change::Split { at, target, .. } => map
+            .entries
+            .iter()
+            .any(|e| e.lo == *at && e.target == *target),
+        directory::Change::Merge { lo, .. } => !map.entries.iter().any(|e| e.lo == *lo),
+    }
 }
 /// Releases the grant once committed, failed, or cancelled before any
 /// commit. Any other `op` the keeper issued has ended already: `ok`.

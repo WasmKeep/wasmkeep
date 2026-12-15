@@ -8,6 +8,7 @@ import { decodeKeeperSetup } from '../src/shard-keeper';
 import { decodeCancel } from '../src/shard-change';
 import { refuseIn, pt, heldAnswer, type Db } from '../src/shard-node';
 import { decodeShardView, encodeShardView } from '../src/shard-restore';
+import { decodeStep, encodeStep, encodeRaise, stepText } from '../src/shard-repair';
 import { Writer, Reader, hex, toBytes } from '../src/wire';
 import { encodeListing, decodeListing, encodeMapEntry, decodeMapEntry, mappedGet, mappedPut, mappedDelete } from '../src/kv-map-client';
 import { KvError } from '../src/kv';
@@ -151,7 +152,13 @@ function wireDecoded(message: string, body: Uint8Array): string {
         case 'keeper-setup': { const [n, cls] = decodeKeeperSetup(body); return `${n},${cls}`; }
         case 'ask': {
             const a = s.decodeAsk(new Reader(body));
-            return a.kind.kind === 'split' ? `split ${range(a.lo, a.hi)} at ${a.kind.at.toString(16).padStart(16, '0')}` : `merge ${range(a.lo, a.hi)} ${a.kind.keep}`;
+            return a.kind.kind === 'split' ? `split ${range(a.lo, a.hi)} at ${a.kind.at.toString(16).padStart(16, '0')}` : a.kind.kind === 'merge' ? `merge ${range(a.lo, a.hi)} ${a.kind.keep}` : `move ${range(a.lo, a.hi)}`;
+        }
+        // A repair's step, as the shard numbered 0 reads it.
+        case 'repair': return stepText(decodeStep(body, 0n));
+        case 'keeper-raise': {
+            const r = new Reader(body);
+            return `${s.num(r)},${s.num(r)}`;
         }
         case 'start-reply': return hex(s.bytes(new Reader(body)));
         case 'cancel': { const [op, request] = decodeCancel(body); return `${op},${hex(request)}`; }
@@ -184,6 +191,8 @@ test('shared shard wire vectors: the v1 bytes, trailing bytes ignored, short bod
         'start-reply': new Writer().bytes(new Uint8Array([0, 1])).finish(),
         cancel: new Writer().u64(3).bytes(new Uint8Array()).finish(),
         'keeper-status': s.encodeKeeperStatus({ current: { op: 2n, source: 'kv/users.0', target: 'kv/users.1', state: 'granted', begun: 100n }, lastEnded: 1n, changes: [{ op: 1n, source: 'kv/users.0', target: 'kv/users.1', state: 'ended', begun: 10n, ended: 20n }] }),
+        repair: encodeStep({ kind: 'aside', shard: 0n, lo: 1n << 63n, hi: undefined, op: 3n })!,
+        'keeper-raise': encodeRaise(6n, 2n),
         inspect: encodeShardView({ held: true, version: 2n, seen: 4n, ended: 3n, ranges: [
                 { lo: 0n, hi: 1n << 63n, state: 'serving', held: false, version: 2n, rows: 5n, bytes: 120n },
                 { lo: 1n << 63n, hi: undefined, state: 'closed', held: false, version: 2n, rows: undefined, bytes: undefined },

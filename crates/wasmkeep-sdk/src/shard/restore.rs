@@ -211,6 +211,10 @@ pub enum Line {
     Ungranted { shard: u64, op: u64 },
     /// A target's change that no source's change names.
     Orphan { shard: u64, op: u64 },
+    /// A source put back into its closed window behind its change: its
+    /// target was activated, or the map names it, so a reopening would make
+    /// two servers. Blocks until `repair` takes it on from its commit.
+    Behind { shard: u64, op: u64 },
     /// A range set aside by a repair: kept, never served; for the operator
     /// to export. Does not make the report unclean.
     Aside {
@@ -277,6 +281,7 @@ impl std::fmt::Display for Line {
             Self::Grant { op, source } => write!(f, "grant {op} {source}"),
             Self::Ungranted { shard, op } => write!(f, "ungranted {shard} {op}"),
             Self::Orphan { shard, op } => write!(f, "orphan {shard} {op}"),
+            Self::Behind { shard, op } => write!(f, "behind {shard} {op}"),
             Self::Aside { shard, lo, hi, .. } => write!(f, "aside {shard} {}", span(*lo, *hi)),
             Self::Change { shard, op, step } => write!(f, "change {shard} {op} {step}"),
             Self::NotHeld(n) => write!(f, "not-held {n}"),
@@ -366,6 +371,22 @@ pub fn analyze(
     }
     cuts.sort_unstable();
     cuts.dedup();
+    // The keeper's grant of `op` to `me`, whose source asks again (put
+    // back before it learnt the op): its change goes on.
+    let asked_again = |op: u64, me: &str| {
+        keeper.and_then(|k| k.current.as_ref()).is_some_and(|g| {
+            g.op == op
+                && g.target == me
+                && names
+                    .shard_number(&g.source)
+                    .and_then(seen)
+                    .is_some_and(|sv| {
+                        sv.change
+                            .as_ref()
+                            .is_some_and(|c| c.source && c.step == "asked" && c.op.is_none())
+                    })
+        })
+    };
     let range_at = |n: u64, p: u64| {
         seen(n).and_then(|v| {
             v.ranges
@@ -429,8 +450,12 @@ pub fn analyze(
                         .as_ref()
                         .filter(|c| !c.source && c.lo == r.lo && c.hi == r.hi)
                         .and_then(|c| c.op);
+                    // Brought by a source's change of that op, or by the
+                    // keeper's grant of it to this shard while its source
+                    // asks again (put back before it learnt the op).
                     let brought = target_op.is_some_and(|op| {
                         moving.iter().any(|(_, c)| c.op == Some(op) && c.peer == me)
+                            || asked_again(op, &me)
                     });
                     if !brought {
                         let sealed = v.change.as_ref().filter(|_| target_op.is_some());
@@ -462,10 +487,33 @@ pub fn analyze(
         };
         let me = names.shard(n);
         let op = c.op.unwrap_or(0);
-        if !moving.iter().any(|(_, s)| s.op == c.op && s.peer == me) {
+        if !moving.iter().any(|(_, s)| s.op == c.op && s.peer == me) && !asked_again(op, &me) {
             lines.push(Line::Orphan { shard: n, op });
         }
     }
+    // A change's target activated (an open change of that op, or the range
+    // served there), or named by the map for all of the range.
+    let activated_or_named = |c: &ChangeView, op: u64| {
+        let activated = names.shard_number(&c.peer).is_some_and(|t| {
+            seen(t).is_some_and(|tv| {
+                tv.change
+                    .as_ref()
+                    .is_some_and(|tc| !tc.source && tc.op == Some(op) && tc.step == "open")
+                    || tv.ranges.iter().any(|r| {
+                        r.state == State::Serving
+                            && r.hi.is_none_or(|h| c.lo < h)
+                            && c.hi.is_none_or(|h| r.lo < h)
+                    })
+            })
+        });
+        let named = map.is_some_and(|m| {
+            m.entries
+                .iter()
+                .filter(|e| e.hi.is_none_or(|h| c.lo < h) && c.hi.is_none_or(|h| e.lo < h))
+                .all(|e| e.target == c.peer)
+        });
+        activated || named
+    };
     let grant = keeper.and_then(|k| k.current.as_ref());
     let last_ended = keeper.map_or(0, |k| k.last_ended);
     for (n, c) in &moving {
@@ -473,7 +521,9 @@ pub fn analyze(
         // Ending: the keeper has released the grant, the source finishes.
         let ending = matches!(c.step.as_str(), "finishing" | "cancelling") && op <= last_ended;
         let granted = grant.is_some_and(|g| g.op == op && g.source == names.shard(*n));
-        if keeper.is_some() && !granted && !ending {
+        if c.step == "closed" && c.sealed != c.round && activated_or_named(c, op) {
+            lines.push(Line::Behind { shard: *n, op });
+        } else if keeper.is_some() && !granted && !ending {
             lines.push(Line::Ungranted { shard: *n, op });
         } else {
             lines.push(Line::Change {
@@ -605,6 +655,7 @@ mod node_side {
                 None => String::new(),
                 Some(super::super::change::Kind::Split { .. }) => "split".into(),
                 Some(super::super::change::Kind::Merge { .. }) => "merge".into(),
+                Some(super::super::change::Kind::Move) => "move".into(),
             },
             lo: c.lo,
             hi: c.hi,

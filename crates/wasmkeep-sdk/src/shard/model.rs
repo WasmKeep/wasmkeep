@@ -833,7 +833,7 @@ fn one_server(w: &World, c: &Clients, context: &str) {
         let serving: Vec<u64> = (0..SHARDS)
             .filter(|n| {
                 let r = mapped::key_request(&mut w.ctx(&shard(*n), true), key, KeyOp::Get).unwrap();
-                parse_refusal(r.0, &r.1).is_none()
+                parse_refusal(r.0, &r.1).is_none() && !r.1.starts_with(b"held")
             })
             .collect();
         assert!(
@@ -1948,3 +1948,6 @@ fn a_source_names_the_target_only_when_asked_and_only_past_the_commit() {
 
 #[path = "model_restore.rs"]
 mod restores;
+
+#[path = "model_repair.rs"]
+mod repairs;

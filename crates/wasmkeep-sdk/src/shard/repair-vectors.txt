@@ -1,0 +1,80 @@
+# ADR 0049, section 9: `repair`'s plan, a pure function of what `check`
+# read, for a map of the shard class `kv`, map `m`.
+# highest|shards|map|keeper|steps
+#
+# highest, shards, map, keeper: as in report-vectors.txt (the map's version
+# is 1); a shard may start with "@N ", the highest op it has ended. steps: the plan, ";" separated, in order, or "refused" (the report
+# is incomplete, or a shard is not held):
+#   raise op=N shard=S  the keeper's counters raised past op N, to shard S
+#   abandon N           the keeper's grant N, whose source has no change
+#   end-target S N      shard S's open target change N, no source naming it
+#   adopt S N cancel    shard S's change N the keeper does not hold, before
+#                       its seal, its target not activated: cancelled
+#   adopt S N committed V   ... past its commit, or fenced and the map names
+#                       its target: goes on from its commit, map version V
+#   adopt S N forget    ... its target activated (op 0: one still asking for
+#                       its grant): the row forgotten, its range serving
+#   aside S lo-hi [end N]   the range set aside on S (and the orphan target
+#                       change N that held it incoming, ended)
+#   open S lo-hi end N vV   S's sealed incoming range opened at version V
+#   move S lo-hi        S gives the range to the shard the map names
+#
+# a clean map: the counters only
+1|0-8000000000000000:serving;8000000000000000-max:serving|0-8000000000000000:0,8000000000000000-max:1|-/1|raise op=1 shard=2
+# never without the whole inventory, or with a shard the hold does not name
+-|0-8000000000000000:serving;8000000000000000-max:serving|0-8000000000000000:0,8000000000000000-max:1|-/1|refused
+1|0-8000000000000000:serving;!|0-8000000000000000:0,8000000000000000-max:1|-/1|refused
+1|0-8000000000000000:serving;8000000000000000-max:serving|!|-/1|refused
+1|0-8000000000000000:serving;8000000000000000-max:serving|0-8000000000000000:0,8000000000000000-max:1|!|refused
+1|0-max:serving;~8000000000000000-max:serving|0-8000000000000000:0,8000000000000000-max:1|-/1|refused
+# both serving: the shard the map does not name is set aside
+1|0-max:serving;8000000000000000-max:serving|0-8000000000000000:0,8000000000000000-max:1|-/1|raise op=1 shard=2;aside 0 8000000000000000-max
+# both serving, the map naming neither: no rule can choose, both aside
+2|0-max:serving;8000000000000000-max:serving;-|0-8000000000000000:0,8000000000000000-max:2|-/1|raise op=1 shard=3;aside 0 8000000000000000-max;aside 1 8000000000000000-max
+# a sealed incoming range the map names, its source cleaned: opened
+1|0-8000000000000000:serving;8000000000000000-max:incoming/tgt:3:incoming:8000000000000000-max:0:1|0-8000000000000000:0,8000000000000000-max:1|-/3|raise op=3 shard=2;open 1 8000000000000000-max end 3 v1
+# ... its source put back before its fence: the source is set aside first
+1|0-max:serving;8000000000000000-max:incoming/tgt:3:incoming:8000000000000000-max:0:1|0-8000000000000000:0,8000000000000000-max:1|-/3|raise op=3 shard=2;aside 0 8000000000000000-max;open 1 8000000000000000-max end 3 v1
+# not sealed: kept aside, never dropped
+1|0-8000000000000000:serving;8000000000000000-max:incoming/tgt:3:incoming:8000000000000000-max:0:0|0-8000000000000000:0,8000000000000000-max:1|-/3|raise op=3 shard=2;aside 1 8000000000000000-max end 3
+# sealed, the map not naming it: kept aside
+1|0-max:serving;8000000000000000-max:incoming/tgt:3:incoming:8000000000000000-max:0:1|0-max:0|-/3|raise op=3 shard=2;aside 1 8000000000000000-max end 3
+# a range the map gives to another shard that holds nothing of it: moved
+1|0-max:serving;-|0-8000000000000000:0,8000000000000000-max:1|-/1|raise op=1 shard=2;move 0 8000000000000000-max
+# ... that holds some of it: no rule brings rows there, set aside
+1|0-max:serving;8000000000000000-max:aside|0-8000000000000000:0,8000000000000000-max:1|-/1|raise op=1 shard=2;aside 0 8000000000000000-max
+# a grant with no source: ended
+1|0-max:serving;-|0-max:0|5:0/4|raise op=5 shard=2;abandon 5
+# an open target change no source names: ended, its range served
+1|0-8000000000000000:serving;8000000000000000-max:serving/tgt:4:open:8000000000000000-max:0:1|0-8000000000000000:0,8000000000000000-max:1|-/4|raise op=4 shard=2;end-target 1 4
+# a change the keeper does not hold (the keeper put back): sealed, the map
+# naming its target, it goes on from its commit; before that, cancelled
+1|0-8000000000000000:serving,8000000000000000-max:closed/src:6:sealed:8000000000000000-max:1;8000000000000000-max:incoming/tgt:6:incoming:8000000000000000-max:0:1|0-8000000000000000:0,8000000000000000-max:1|-/5|raise op=6 shard=2;adopt 0 6 committed 1
+1|0-8000000000000000:serving,8000000000000000-max:closed/src:6:sealed:8000000000000000-max:1;8000000000000000-max:incoming/tgt:6:incoming:8000000000000000-max:0:1|0-max:0|-/5|raise op=6 shard=2;adopt 0 6 cancel
+1|0-8000000000000000:serving,8000000000000000-max:serving/src:6:copying:8000000000000000-max:1;-|0-max:0|-/5|raise op=6 shard=2;adopt 0 6 cancel
+1|0-8000000000000000:serving/src:6:finishing:8000000000000000-max:1;8000000000000000-max:serving|0-8000000000000000:0,8000000000000000-max:1|-/5|raise op=6 shard=2;adopt 0 6 committed 1
+# a change still asking for its grant, which the keeper does not hold:
+# forgotten (adopt with op 0); what it overlaps waits for the next round
+1|0-max:serving/src:-:asked:8000000000000000-max:-;8000000000000000-max:serving|0-8000000000000000:0,8000000000000000-max:1|-/1|raise op=1 shard=2;adopt 0 0 forget
+# a source put back into its closed window, its target activated, the
+# keeper still granting: on from its commit, never reopened
+1|0-8000000000000000:serving,8000000000000000-max:closed/src:4:closed:8000000000000000-max:1;8000000000000000-max:serving/tgt:4:open:8000000000000000-max:0:1|0-8000000000000000:0,8000000000000000-max:1|4:0/3|raise op=4 shard=2;adopt 0 4 committed 1
+# sealed, its target activated, the map put back before the commit: on
+# from its commit too; the target is then moved back by the protocol
+1|0-8000000000000000:serving,8000000000000000-max:closed/src:4:sealed:8000000000000000-max:1;8000000000000000-max:serving/tgt:4:open:8000000000000000-max:0:1|0-max:0|4:0/3|raise op=4 shard=2;adopt 0 4 committed 1
+# copying (before its fence), its target activated: forgotten; the map
+# naming the target, its copy is set aside in the same step
+1|0-8000000000000000:serving,8000000000000000-max:serving/src:4:copying:8000000000000000-max:1;8000000000000000-max:serving/tgt:4:open:8000000000000000-max:0:1|0-8000000000000000:0,8000000000000000-max:1|4:0/3|raise op=4 shard=2;adopt 0 4 forget-aside
+# a fenced source whose target serves the range under another history (put
+# back before an earlier change that gave it the range) and knows nothing
+# of this op: the target would refuse the copy, so the change is forgotten
+# and, the map not naming the source, its range set aside
+1|0-max:serving;8000000000000000-max:closed/src:9:closed:8000000000000000-max:0|0-max:0|-/8|raise op=9 shard=2;adopt 1 9 forget-aside
+# a fenced source whose target ended that op without serving the range
+# (it dropped a copy cancelled under another history): ended is a
+# watermark, not an activation, so the change is cancelled, never taken on
+# to its cleaning (which would delete the only copy)
+1|0-8000000000000000:serving,8000000000000000-max:closed/src:4:closed:8000000000000000-max:1;@4 -|0-max:0|-/3|raise op=4 shard=2;adopt 0 4 cancel
+1|0-8000000000000000:serving,8000000000000000-max:closed/src:4:closed:8000000000000000-max:1;@4 -|0-8000000000000000:0,8000000000000000-max:1|-/3|raise op=4 shard=2;adopt 0 4 cancel
+# ... and one that serves it ended that op after opening it: on from its commit
+1|0-8000000000000000:serving,8000000000000000-max:closed/src:4:closed:8000000000000000-max:1;@4 8000000000000000-max:serving|0-8000000000000000:0,8000000000000000-max:1|-/3|raise op=4 shard=2;adopt 0 4 committed 1
