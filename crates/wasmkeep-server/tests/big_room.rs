@@ -497,8 +497,9 @@ async fn heavy(suffix: &str) {
 async fn typescript_big_room_full_window_at_default_budget() {
     heavy("").await;
 }
-// Failed once in CI on a CPU-budget trap (a slow shared runner's CPU past the
-// real 50 ms budget) and passed on a re-run: kept out of the pull-request jobs.
+// Failed in CI on CPU-budget traps (a slow shared runner's CPU past the real
+// 50 ms budget), each passing on a re-run, the last on a push to main (#689):
+// run by the nightly and manual CI runs and `scripts/check.sh --full` only.
 // The pusher's alarm, measured as the budget charges it (#357), over ten runs
 // on a desktop (debug test build): a round takes 1.5 ms at the median;
 // the heaviest, the first after the cold restart onto the seeded topology,

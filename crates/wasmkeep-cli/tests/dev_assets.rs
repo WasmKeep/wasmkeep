@@ -37,11 +37,20 @@ fn dev_assets_build_watch_live_disk_and_refused_names() {
     std::fs::write(dev.dir.join("public/.secret"), "secret").unwrap();
     std::os::unix::fs::symlink("/etc/passwd", dev.dir.join("public/link.txt")).unwrap();
     std::fs::write(dev.dir.join("public/index.html.gz"), "unchecked").unwrap();
-    std::thread::sleep(Duration::from_millis(150));
+    // The scan that saw the hidden file and the link logs both; the
+    // refusals are checked against the index it left.
+    let start = Instant::now();
+    while !(dev.log().contains("link.txt") && dev.log().contains("skipped asset .secret")) {
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "never logged: {}",
+            dev.log()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
     for path in ["/.secret", "/link.txt", "/index.html.gz", "/api/a"] {
         assert_eq!(get(path).0, 404);
     }
-    assert!(dev.log().contains("link.txt"));
     assert_eq!(
         support::request(dev.addr, "GET", "/navigation", "Accept: text/html\r\n", "").unwrap(),
         (200, "on disk".into())

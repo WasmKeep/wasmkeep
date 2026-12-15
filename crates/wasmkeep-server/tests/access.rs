@@ -168,13 +168,24 @@ async fn a_deleted_actor_s_sockets_go_with_it_and_cannot_bring_it_back() {
     .await
     .unwrap();
     assert_eq!(closed.map(|f| u16::from(f.code)), Some(1000));
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    // The answer and the close go out before the delete's event ends and
+    // removes the files: waited for, not assumed.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !databases(dir.path(), "t").is_empty() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{:?}",
+            databases(dir.path(), "t")
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(send(addr, "GET", "/actor/t/made/durable").await.0, 404);
+    // Nothing brought it back: not the socket's close, not the request.
     assert!(
         databases(dir.path(), "t").is_empty(),
         "{:?}",
         databases(dir.path(), "t")
     );
-    assert_eq!(send(addr, "GET", "/actor/t/made/durable").await.0, 404);
 }
 
 #[tokio::test(flavor = "multi_thread")]

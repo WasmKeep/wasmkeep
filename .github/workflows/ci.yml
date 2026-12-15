@@ -901,7 +901,12 @@ jobs:
       # runner's few cores push over.
       - name: the big room against the default CPU budget, alone
         run: cargo nextest run -p wasmkeep-server --test big_room --locked
+      # Nightly and by hand only: its heaviest alarm takes about 20 ms of
+      # the real 50 ms CPU budget on a fast machine, and a shared runner
+      # under load traps it (#689); a failure on a push says nothing of the
+      # commit.
       - name: the speed-sensitive StarlingMonkey full-window test (ignored in the other jobs)
+        if: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
         run: cargo nextest run -p wasmkeep-server --test big_room --locked --run-ignored only -E 'test(=typescript_big_room_full_window_at_default_budget_starlingmonkey)'
       - name: the todo front, in Rust and in TypeScript, with its actor; the projects wasmkeep new writes
         run: cargo nextest run -p wasmkeep-cli --test todo_front --test new_project --locked
